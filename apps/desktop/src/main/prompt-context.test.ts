@@ -296,6 +296,19 @@ describe('prompt context compiler', () => {
     expect(compiled.context.environment.currentDate).toBe('2026-08-11');
   });
 
+  it('tells the primary agent with a workspace and tools how to ask for another folder', () => {
+    const marker = '作業フォルダーにフォルダーを追加してください。';
+    const base = { workspace, workspaceRules: [], vcs: [] };
+    const withTools = compilePromptGuidance({
+      ...base,
+      toolCatalog: catalog([tool('read_file', 'workspace.read', 'workspace', 'read')]),
+    });
+    expect(withTools.content).toContain(`回答の最後の行に「${marker}」とだけ書く`);
+    expect(withTools.content).toContain('追加される前に中身を推測しない');
+    const withoutTools = compilePromptGuidance({ ...base, toolCatalog: catalog([]) });
+    expect(withoutTools.content).not.toContain(marker);
+  });
+
   it('tells a write-capable agent how to use Sprint Coder desktop control and what it must not operate', () => {
     const base = {
       workspace,

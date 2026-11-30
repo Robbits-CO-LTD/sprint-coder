@@ -14,7 +14,11 @@ import type { RuntimeContextFragment, RuntimeWorkspaceSet } from '../runtime-hos
 import { resolveDesktopControlCommand } from './desktop-control';
 import { digestCanonical } from './context-compiler';
 import { gitExecFile, safeGitExec, safeGitExecFile } from './safe-git';
-import { SKILL_REQUEST_GUIDANCE, WORKSPACE_REQUEST_GUIDANCE } from '../chat-continuation';
+import {
+  FOLDER_ADD_REQUEST_GUIDANCE,
+  SKILL_REQUEST_GUIDANCE,
+  WORKSPACE_REQUEST_GUIDANCE,
+} from '../chat-continuation';
 
 export const PROMPT_CONTEXT_VERSION = 1;
 const MAX_WORKSPACE_RULE_BYTES = 24 * 1024;
@@ -465,6 +469,12 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
     (context.tools.length > 0 || context.desktopControlNeedsProject)
   )
     lines.push(`- ${WORKSPACE_REQUEST_GUIDANCE}`);
+  if (
+    context.agent.role === 'primary' &&
+    context.environment.workspaceRoots.length > 0 &&
+    context.tools.length > 0
+  )
+    lines.push(`- ${FOLDER_ADD_REQUEST_GUIDANCE}`);
   if (context.environment.workspaceRoots.length > 1)
     lines.push(
       '- 複数のWorkspaceフォルダがある。primary以外のフォルダを読む・書く・コマンドを実行するときは、ツールの rootId に workspaceRoots のそのフォルダの rootId を渡す（path はそのフォルダからの相対パス）。rootId を省いた相対パスは primary のフォルダとして扱う。どれか1つのフォルダの中を指す絶対パスは、rootId を省いてもそのフォルダとして扱う。',

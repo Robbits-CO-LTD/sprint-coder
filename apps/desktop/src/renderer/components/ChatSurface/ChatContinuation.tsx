@@ -1,5 +1,6 @@
 import { skillRuntimeForConnection } from './skill-runtime';
-import { requestedSkill, WORKSPACE_REQUEST } from '../../../chat-continuation';
+import { FOLDER_ADD_REQUEST, requestedSkill, WORKSPACE_REQUEST } from '../../../chat-continuation';
+import { FolderAddRequest } from './FolderAddRequest';
 import type { SkillCatalogItem, TurnSkillSelection } from '@sprint-coder/contracts';
 import { useAppStore } from '../../store/appStore';
 import { taskHasEffectiveWorkspaceRoot } from '../../lib/effective-workspace-root';
@@ -26,6 +27,18 @@ export function ChatContinuation({
   const connection = picker.taskId === taskId ? picker.selection?.connectionId : null;
   const lastLine = reply.content.trimEnd().split('\n').at(-1)?.trim();
   const folderRequested = lastLine === WORKSPACE_REQUEST;
+  if (lastLine === FOLDER_ADD_REQUEST && hasFolder)
+    return (
+      <FolderAddRequest
+        taskId={taskId}
+        onResume={() => {
+          const state = useAppStore.getState();
+          if (state.sendingByTask[taskId] || state.messagesByTask[taskId]?.at(-1)?.id !== reply.id)
+            return;
+          onResume('追加したフォルダーで、先ほどの依頼を続けてください。', []);
+        }}
+      />
+    );
   const match = requestedSkill(lastLine ?? '');
   const skill =
     match && catalog.find(({ ref }) => ref.source === match[1] && ref.skillId === match[2]);
