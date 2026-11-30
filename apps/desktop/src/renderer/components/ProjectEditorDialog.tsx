@@ -14,11 +14,14 @@ export function ProjectEditorDialog({
   project,
   onClose,
   onSaved,
+  folderPick = 'replace',
 }: {
   open: boolean;
   project: ProjectSummary | null;
   onClose: () => void;
   onSaved: (project: ProjectSummary) => void;
+  /** `append` keeps the current folders and their Primary; picked folders are added after them. */
+  folderPick?: 'replace' | 'append';
 }) {
   if (!open) return null;
   return (
@@ -27,6 +30,7 @@ export function ProjectEditorDialog({
       project={project}
       onClose={onClose}
       onSaved={onSaved}
+      folderPick={folderPick}
     />
   );
 }
@@ -35,10 +39,12 @@ function ProjectEditorDialogOpen({
   project,
   onClose,
   onSaved,
+  folderPick,
 }: {
   project: ProjectSummary | null;
   onClose: () => void;
   onSaved: (project: ProjectSummary) => void;
+  folderPick: 'replace' | 'append';
 }) {
   const createProject = useAppStore((state) => state.createProject);
   const updateProject = useAppStore((state) => state.updateProject);
@@ -111,7 +117,11 @@ function ProjectEditorDialogOpen({
   async function chooseFolders(): Promise<void> {
     const picked = await pickProjectFolders();
     if (picked.canceled) return;
-    setFolders(draftFoldersFromPicker(folders, picked.folders));
+    setFolders(
+      folderPick === 'append'
+        ? appendFoldersFromPicker(folders, picked.folders)
+        : draftFoldersFromPicker(folders, picked.folders),
+    );
   }
 
   async function relinkFolder(index: number): Promise<void> {
@@ -334,6 +344,28 @@ export function draftFoldersFromPicker(
       status: existing?.status ?? 'available',
     };
   });
+}
+
+export const MAX_PROJECT_FOLDERS = 16;
+
+/** Adds newly picked folders after the current ones without changing ids, order or Primary. */
+export function appendFoldersFromPicker(
+  current: readonly DraftProjectFolder[],
+  picked: readonly { path: string; label: string }[],
+): DraftProjectFolder[] {
+  const known = new Set(current.map(({ path }) => path));
+  const added: DraftProjectFolder[] = [];
+  for (const folder of picked) {
+    if (known.has(folder.path)) continue;
+    known.add(folder.path);
+    added.push({
+      path: folder.path,
+      label: folder.label,
+      role: current.length === 0 && added.length === 0 ? 'primary' : 'secondary',
+      status: 'available',
+    });
+  }
+  return [...current, ...added.slice(0, Math.max(0, MAX_PROJECT_FOLDERS - current.length))];
 }
 
 function folderStatusLabel(status: ProjectFolder['status']): string {

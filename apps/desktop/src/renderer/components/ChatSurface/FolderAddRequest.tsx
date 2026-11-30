@@ -31,6 +31,7 @@ export function FolderAddRequest({ taskId, onResume }: { taskId: string; onResum
         <ProjectEditorDialog
           open
           project={project}
+          folderPick="append"
           onClose={() => setEditing(false)}
           onSaved={() => {
             setEditing(false);
