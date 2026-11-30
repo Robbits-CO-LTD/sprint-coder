@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ToolCatalogSnapshot } from '@sprint-coder/domain';
 import type { RuntimeWorkspaceSet } from '../runtime-host/protocol';
+import { GITHUB_INPUT_EXAMPLES } from '../github-issue-request';
 import {
   compilePromptGuidance,
   captureVcsSnapshot,
@@ -294,6 +295,22 @@ describe('prompt context compiler', () => {
     expect(compiled.content).toContain('このTurnで明示的に選択されたSkill:');
     expect(compiled.content).toContain('このTurnで接続済みの統合:');
     expect(compiled.context.environment.currentDate).toBe('2026-08-11');
+  });
+
+  it('tells the primary agent how the user hands a GitHub write to the app, subagents not', () => {
+    const base = { workspace, toolCatalog: catalog([]), workspaceRules: [], vcs: [] };
+    const primary = compilePromptGuidance(base);
+    expect(primary.content).toContain('GitHubへの書き込み:');
+    expect(primary.content).toContain(
+      'Sprint Coderアプリが利用者のGitHub CLIのログインで承認つきで実行する',
+    );
+    expect(primary.content).toContain('この文面だけをそのまま送ると');
+    expect(primary.content).toContain(JSON.stringify(GITHUB_INPUT_EXAMPLES.issue));
+    const subagent = compilePromptGuidance({
+      ...base,
+      agent: { role: 'subagent', mode: 'read-only', parentToolNames: [] },
+    });
+    expect(subagent.content).not.toContain('GitHubへの書き込み:');
   });
 
   it('tells a write-capable agent how to use Sprint Coder desktop control and what it must not operate', () => {

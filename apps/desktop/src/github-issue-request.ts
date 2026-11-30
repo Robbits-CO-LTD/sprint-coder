@@ -23,6 +23,18 @@ const MAX_TITLE_LENGTH = 120;
 const MAX_BODY_LENGTH = 500;
 const MAX_BODY_LINES = 8;
 
+// The app, not the model, performs GitHub writes: only a user message in this exact shape reaches
+// the approval-gated path. Tell the model so it hands the user a ready-to-send message instead of
+// claiming GitHub is unreachable or sending them to a terminal.
+export const GITHUB_WRITE_GUIDANCE = [
+  'GitHubのIssue起票・Issueへのコメント・PR作成は、Sprint Coderアプリが利用者のGitHub CLIのログインで承認つきで実行する。あなたが実行するのではない。',
+  '依頼されたら「できない」「端末で実行して」と言わず、次の書式の文面を1つのコードブロックで返し、「Skillや画像を付けずに、この文面だけをそのまま送ると、承認したうえで起票されます」と案内する。',
+  `書式は1行目が送信先と操作、2行目以降が各項目。タイトルは${MAX_TITLE_LENGTH}文字以内、本文は${MAX_BODY_LINES}行・${MAX_BODY_LENGTH}文字以内に要約する。`,
+  `Issue起票の例: ${JSON.stringify(GITHUB_INPUT_EXAMPLES.issue)}`,
+  `コメントの例: ${JSON.stringify(GITHUB_INPUT_EXAMPLES.comment)}`,
+  `PR作成の例: ${JSON.stringify(GITHUB_INPUT_EXAMPLES.pull)}`,
+].join(' ');
+
 export function githubInputHelp(action: GithubAction): string {
   return [
     action === 'comment'
