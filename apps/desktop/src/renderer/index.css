@@ -1347,9 +1347,9 @@ body.is-resizing-sidebar iframe {
   display: grid;
   place-items: center;
   font-size: 13px;
-  font-weight: 700;
-  background: linear-gradient(140deg, var(--accent), var(--ai-accent));
-  color: var(--bg-app);
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
 }
 /* Global (demo/index.html lines 169-171): shared by the Leader's SurfaceHeader *and* Worker
    cards' `.w-head` (WorkerNode uses the identical role-line/role-name/role-sub markup) — must not
