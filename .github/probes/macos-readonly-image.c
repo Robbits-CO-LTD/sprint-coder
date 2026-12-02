@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -80,6 +81,61 @@ static void verify_image(const char *image, const char *mount, const char *execu
            (uintmax_t)file.st_dev, (uintmax_t)file.st_ino);
 }
 
+static void verify_held_file(int fd, const char *path) {
+    struct stat held, named;
+    verify_ancestry(path, false, &named);
+    require(fstat(fd, &held) == 0 && held.st_dev == named.st_dev && held.st_ino == named.st_ino &&
+            held.st_size == named.st_size, "held-file-identity-mismatch");
+    struct statfs held_fs, named_fs;
+    require(fstatfs(fd, &held_fs) == 0 && statfs(path, &named_fs) == 0 &&
+            held_fs.f_owner == named_fs.f_owner && held_fs.f_flags == named_fs.f_flags &&
+            memcmp(&held_fs.f_fsid, &named_fs.f_fsid, sizeof(held_fs.f_fsid)) == 0 &&
+            strcmp(held_fs.f_mntfromname, named_fs.f_mntfromname) == 0 &&
+            strcmp(held_fs.f_mntonname, named_fs.f_mntonname) == 0,
+            "held-file-filesystem-mismatch");
+}
+
+static void hold_fixture(const char *image, const char *mount, const char *executable) {
+    int backing = open(image, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int file = open(executable, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    require(backing >= 0 && file >= 0, "cannot-hold-fixture-files");
+    verify_held_file(backing, image);
+    verify_held_file(file, executable);
+    verify_image(image, mount, executable);
+    require(fflush(stdout) == 0, "cannot-publish-held-witness");
+    // Parent holds this pipe open until the sandbox child is reaped. EOF releases a failed probe.
+    if (getchar() == '\n') {
+        verify_held_file(backing, image);
+        verify_held_file(file, executable);
+        verify_image(image, mount, executable);
+    }
+    require(close(file) == 0 && close(backing) == 0, "cannot-close-fixture-files");
+}
+
+static void require_busy_fixture(const char *image, const char *mount, const char *executable,
+                                 const char *device) {
+    static const char prefix[] = "/Library/sprint-coder-1404.";
+    static const char suffix[] = "/volume";
+    const size_t base_len = sizeof(prefix) - 1 + 8;
+    require(geteuid() == 0 && strlen(mount) == base_len + sizeof(suffix) - 1 &&
+            strncmp(mount, prefix, sizeof(prefix) - 1) == 0 &&
+            strcmp(mount + base_len, suffix) == 0, "unmount-outside-owned-fixture");
+    for (size_t i = sizeof(prefix) - 1; i < base_len; i++) {
+        require(isalnum((unsigned char)mount[i]), "unmount-outside-owned-fixture");
+    }
+    char expected[PATH_MAX];
+    snprintf(expected, sizeof(expected), "%.*s/fixture.dmg", (int)base_len, mount);
+    require(strcmp(image, expected) == 0, "unmount-outside-owned-fixture");
+    snprintf(expected, sizeof(expected), "%s/fixture", mount);
+    require(strcmp(executable, expected) == 0, "unmount-outside-owned-fixture");
+    verify_image(image, mount, executable);
+    struct statfs mounted;
+    require(statfs(mount, &mounted) == 0 && strcmp(mounted.f_mntfromname, device) == 0 &&
+            strcmp(mounted.f_mntonname, mount) == 0, "unmount-fixture-device-mismatch");
+    require(unmount(mount, 0) == -1 && errno == EBUSY, "ordinary-unmount-did-not-return-ebusy");
+    puts("SC1404 ordinary_unmount_while_held=EBUSY");
+}
+
 static void image_uuid(const struct mach_header *header, char text[33]) {
     require(header != NULL && header->magic == MH_MAGIC_64, "invalid-loaded-header");
     const uint8_t *cursor = (const uint8_t *)header + sizeof(struct mach_header_64);
@@ -112,7 +168,15 @@ static void confirm_workspace_boundary(const char *permitted, const char *blocke
 }
 
 int main(int argc, char **argv) {
+    if (argc == 6 && strcmp(argv[1], "--expect-busy") == 0) {
+        require_busy_fixture(argv[2], argv[3], argv[4], argv[5]);
+        return EXIT_SUCCESS;
+    }
     require(getuid() != 0 && geteuid() == getuid(), "fixture-must-be-unprivileged");
+    if (argc == 5 && strcmp(argv[1], "--hold") == 0) {
+        hold_fixture(argv[2], argv[3], argv[4]);
+        return EXIT_SUCCESS;
+    }
     require(argc == 4 || argc == 7, "invalid-fixture-arguments");
     verify_image(argv[1], argv[2], argv[3]);
     if (argc == 4) return EXIT_SUCCESS;

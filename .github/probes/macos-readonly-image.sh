@@ -94,8 +94,8 @@ attach_attempted=1
 sudo -n /usr/bin/hdiutil attach -readonly -owners on -nobrowse -noautoopen \
   -mountpoint "$mount_dir" -quiet "$image"
 
-mounted_device() {
-  sudo -n /usr/bin/hdiutil info -plist | /usr/bin/python3 -c '
+parse_mounted_device() {
+  /usr/bin/python3 -c '
 import plistlib, sys
 image, mount = sys.argv[1:]
 volumes = [entry["dev-entry"] for item in plistlib.loads(sys.stdin.buffer.read())["images"]
@@ -106,11 +106,20 @@ if len(volumes) != 1 or not volumes[0].startswith("/dev/disk"):
 print(volumes[0])
 ' "$image" "$mount_dir"
 }
+mounted_device() {
+  sudo -n /usr/bin/hdiutil info -plist | parse_mounted_device
+}
 run_as_fixture_user() {
   sudo -n -u nobody -- /usr/bin/env -i PATH=/usr/bin:/bin HOME="$root_dir/home" "$@"
 }
 
 device_before=$(mounted_device)
+if unprivileged_device=$(run_as_fixture_user /usr/bin/hdiutil info -plist 2>/dev/null | parse_mounted_device 2>/dev/null) &&
+  [[ $unprivileged_device == "$device_before" ]]; then
+  echo 'SC1404 unprivileged_backing_mapping=confirmed'
+else
+  echo 'SC1404 unprivileged_backing_mapping=unsupported'
+fi
 [[ $(sha256 "$executable") == "$expected_sha" ]]
 /usr/bin/codesign --verify --strict "$executable"
 /usr/bin/xcrun otool -L "$executable"
@@ -119,9 +128,8 @@ mount_before=$(run_as_fixture_user "$root_dir/fixture" "$image" "$mount_dir" "$e
 outside="$root_dir/outside/marker"
 run_as_fixture_user /usr/bin/touch "$outside"
 sudo -n /bin/rm "$outside"
-output=$(run_as_fixture_user "$root_dir/sandbox-runner" --exec workspace-write "$root_dir/workspace" \
-  --protected-home "$root_dir/home" -- "$executable" "$image" "$mount_dir" "$executable" \
-  "$uuid" "$root_dir/workspace/marker" "$outside")
+output=$(/usr/bin/python3 .github/probes/macos-mount-lifecycle.py \
+  "$root_dir" "$image" "$mount_dir" "$executable" "$device_before" "$uuid")
 mount_after=$(run_as_fixture_user "$root_dir/fixture" "$image" "$mount_dir" "$executable")
 [[ $mount_before == "$mount_after" && $mount_before == "${output%%$'\n'*}" ]]
 [[ $device_before == "$(mounted_device)" && $(sha256 "$image") == "$image_sha" ]]
@@ -173,3 +181,13 @@ while IFS= read -r library; do
   printf 'SC1404 gh_loaded_library=%s\n' "$library"
 done <<< "$observed_libraries"
 printf 'SC1404 gh_live_executable_uuid=%s result=mounted-gh-system-library-observation-confirmed\n' "$gh_uuid"
+
+# The observer released both descriptors. Finish with ordinary detach and prove the old path is gone.
+sudo -n /usr/bin/hdiutil detach "$mount_dir" >/dev/null
+attach_attempted=0
+run_as_fixture_user /bin/test ! -e "$executable"
+if run_as_fixture_user "$root_dir/fixture" "$image" "$mount_dir" "$executable" >/dev/null 2>&1; then
+  echo 'SC1404 result=unsupported reason=detached-fixture-witness-still-valid' >&2
+  exit 1
+fi
+printf 'SC1404 result=owned-readonly-mount-lifecycle-confirmed\n'
