@@ -18,6 +18,7 @@ import {
   type ProjectPermissionSettings,
   type ProjectPermissionTarget,
 } from './project-permission-settings';
+import type { ProjectPermissionTrust } from './project-permission-trust';
 import type { PermissionPolicyRecord, PersistenceClient } from './persistence';
 import { LocalGithubPushError, readLocalGithubPush } from './local-github-push';
 import {
@@ -112,9 +113,10 @@ export class PermissionBroker {
   constructor(
     private readonly persistence: PermissionPersistence,
     private readonly coordinator: PolicyRevocationCoordinator = new NoActivePolicySubjects(),
-    private readonly projectPermissions?: {
-      snapshot(workspacePath: string, expectedRootIdentity?: string): ProjectPermissionSettings;
-    },
+    private readonly projectPermissions?: Pick<
+      ProjectPermissionTrust,
+      'snapshot' | 'snapshotGlobal'
+    >,
     private readonly referenceFolderRoot?: (
       taskId: string,
       referenceId: string,
@@ -364,18 +366,34 @@ export class PermissionBroker {
   }
 
   referenceReadFilter(taskId: string, turnId: string, guard: PathGuard): (path: string) => boolean {
-    if (!this.projectPermissions) return () => true;
     const workspace = this.policyWorkspace(taskId, turnId);
-    const restrictions: ProjectPermissionSettings[] = [];
-    for (const root of workspace?.roots ?? []) {
-      const settings = this.settingsForRoot(workspace, root.rootId);
-      if (!settings?.valid) return () => false;
-      restrictions.push({ ...settings, allow: [] });
+    const global = this.projectPermissions?.snapshotGlobal();
+    if (!workspace || !global?.valid || !this.projectPermissions) return () => false;
+    const globalRestrictions = { ...global, allow: [] };
+    const restrictions: { root: string; settings: ProjectPermissionSettings }[] = [];
+    const identities = this.persistence.getTurnWorkspaceRootIdentities(turnId);
+    for (const root of workspace.roots) {
+      const identity = identities.get(root.rootId);
+      if (identity === undefined) return () => false;
+      const settings = this.projectPermissions.snapshot(root.path, identity);
+      if (!settings.valid) return () => false;
+      restrictions.push({ root: root.path, settings: { ...settings, allow: [] } });
     }
+    // Preserve denies in the reference view and check containing workspaces at their original paths.
     return (path) =>
-      restrictions.every(
-        (settings) => fileRuleDecision(settings, 'Read', guard.workspacePath, path) !== 'deny',
-      );
+      fileRuleDecision(globalRestrictions, 'Read', guard.workspacePath, path) !== 'deny' &&
+      restrictions.every(({ root, settings }) => {
+        if (fileRuleDecision(settings, 'Read', guard.workspacePath, path) === 'deny') return false;
+        const fold = (value: string) =>
+          process.platform === 'linux' ? value : value.normalize('NFC').toLowerCase();
+        const name = relative(fold(root), fold(path));
+        return (
+          isAbsolute(name) ||
+          name === '..' ||
+          name.startsWith('..' + sep) ||
+          matchProjectPermissionRules(settings, { tool: 'Read', relativePath: name }) !== 'deny'
+        );
+      });
   }
 
   projectDecision(input: PermissionEvaluationInput): 'deny' | 'allow' | null {
