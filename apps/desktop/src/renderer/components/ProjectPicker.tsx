@@ -128,7 +128,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
             disabled={pending}
             onClick={() => openEditor(selected)}
           >
-            フォルダー未設定・追加
+            作業フォルダー未設定・追加
           </button>
         )}
         {open && (
@@ -185,7 +185,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
                       <span className="project-picker-item-copy">
                         <strong>{project.name}</strong>
                         {project.folderCount === 0 ? (
-                          <small>フォルダー未設定</small>
+                          <small>作業フォルダー未設定</small>
                         ) : (
                           project.primaryFolder != null && (
                             <small>{project.primaryFolder.path}</small>

@@ -12,7 +12,7 @@ export const ACCESS_PRESET_LABEL: Record<AccessPreset, string> = {
 
 export type AccessEnforcement = 'os-sandbox' | 'command-unavailable';
 
-export const NO_WORKSPACE_ACCESS = '作業フォルダー未設定のため、ファイルとコマンドは使えません。';
+export const NO_WORKSPACE_ACCESS = 'ファイルの編集やコマンドの実行には作業フォルダーが必要です。';
 
 export function accessEnforcement(capability: CommandSandboxCapability | null): AccessEnforcement {
   return capability?.available === true ? 'os-sandbox' : 'command-unavailable';
