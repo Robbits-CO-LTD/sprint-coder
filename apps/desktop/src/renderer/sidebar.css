@@ -778,15 +778,23 @@
   }
 }
 
-/* Forced colours drop fills and shadows, which is all the selected row, the field and the key are
-   drawn with. Each gets a line instead. */
+/* Keep the selection frame separate from the focus outline when forced colours remove shadows. */
 @media (forced-colors: active) {
-  .sb-row.active {
-    outline: 1px solid Highlight;
-    outline-offset: -1px;
+  .sb-row.active::after {
+    position: absolute;
+    inset: 0;
+    border: 1px solid Highlight;
+    border-radius: inherit;
+    pointer-events: none;
+    content: '';
   }
   .sb-row.active::before {
     background: Highlight;
+  }
+  .sb-row:focus-visible,
+  .sb-item:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: -4px;
   }
   .sb-new,
   .sb-search,
@@ -797,8 +805,10 @@
     outline: 1px solid CanvasText;
     outline-offset: -1px;
   }
+  .sb-new:focus-visible,
   .sb-search:focus-within {
     outline: 2px solid Highlight;
+    outline-offset: -2px;
   }
   .sb-task-activity--running {
     border-color: CanvasText;

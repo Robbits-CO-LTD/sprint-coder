@@ -236,6 +236,17 @@ describe.each(THEME_IDS)('thinking pill sheen gradient (issue #17), theme %s', (
   });
 });
 
+it('keeps the forced-colors sidebar focus ring separate from the selection and control frames', () => {
+  const forced = sidebarCss.slice(sidebarCss.indexOf('@media (forced-colors: active)'));
+  expect(forced).toMatch(/\.sb-row\.active::after\s*\{[^}]*border:\s*1px solid Highlight/);
+  expect(forced).toMatch(
+    /\.sb-row:focus-visible,\s*\.sb-item:focus-visible\s*\{[^}]*outline:\s*2px solid CanvasText[^}]*outline-offset:\s*-4px/,
+  );
+  expect(forced).toMatch(
+    /\.sb-new:focus-visible,\s*\.sb-search:focus-within\s*\{[^}]*outline:\s*2px solid Highlight/,
+  );
+});
+
 describe.each(THEME_IDS)('opacity-dimmed text usages (real text), theme %s', (theme) => {
   const tokenRgb = tokenReader(theme);
 
