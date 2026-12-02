@@ -7,17 +7,17 @@
    - one right column: what a row *is* besides its title (count, pin, 未開始, running, waiting,
      done) sits at the row's end, and the row's actions take that same place while it is pointed
      at or focused, so nothing in a row moves when the pointer crosses it;
-   - three weights of text: the selected Task (primary, 600), Project names (primary, 500), every
-     other Task (secondary, regular).
+   - selected Tasks and Project names use primary text at medium weight; other Tasks use
+     secondary text at regular weight.
    Colour is spent on four small marks only: the selected Task's rail, the running ring, the
    waiting triangle and the done check. The shell's rules for the panel as a whole (width, collapse,
    overlay, resizer) are in index.css. */
 
 .sidebar {
-  --sb-row: 30px;
+  --sb-row: 32px;
   /* A Project's Tasks are set in by this much, so that with a row's own 8px their titles start
-     under the Project's name (4px + 16px chevron + 6px gap = 26px). */
-  --sb-indent: 18px;
+     under the Project's name (4px + 16px chevron + 8px gap = 28px). */
+  --sb-indent: 20px;
 }
 
 /* ---------- New Task / search ---------- */
@@ -25,7 +25,7 @@
 .sb-new-row {
   display: flex;
   flex-direction: column;
-  padding-top: 2px;
+  padding-top: 4px;
 }
 .sb-new-hint {
   margin: 0 8px 8px;
@@ -40,9 +40,9 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  height: 32px;
+  height: var(--sb-row);
   margin-bottom: 8px;
-  padding: 0 10px 0 8px;
+  padding: 0 8px;
   border-radius: var(--r-md);
   background: var(--neutral-wash);
   box-shadow: inset 0 0 0 1px var(--hairline);
@@ -80,7 +80,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 30px;
+  height: var(--sb-row);
   padding: 0 8px;
   border-radius: var(--r-md);
   background: color-mix(in srgb, var(--bg-app) 55%, transparent);
@@ -156,7 +156,7 @@
   align-items: center;
   gap: 4px;
   width: 100%;
-  padding: 16px 8px 6px;
+  padding: 20px 8px 8px;
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 500;
@@ -221,7 +221,7 @@
   position: relative;
 }
 .sb-project + .sb-project {
-  margin-top: 2px;
+  margin-top: 4px;
 }
 .sb-project-heading {
   position: relative;
@@ -234,16 +234,16 @@
 .sb-project-heading:hover {
   background: var(--neutral-wash);
 }
-/* The right 56px is the heading's own column: the Task count at rest, the two actions on hover or
+/* The right 60px is the heading's own column: the Task count at rest, the two actions on hover or
    focus. The name never runs under it, so it is cut in the same place in both states. */
 .sb-project-toggle {
   display: flex;
   flex: 1;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   height: var(--sb-row);
-  padding: 0 56px 0 4px;
+  padding: 0 60px 0 4px;
   border-radius: inherit;
   color: var(--text-primary);
   font-size: 13px;
@@ -262,7 +262,7 @@
   right: 8px;
   display: grid;
   place-items: center;
-  min-width: 14px;
+  min-width: 16px;
   height: 100%;
   color: var(--text-secondary);
   font-family: var(--font-mono);
@@ -277,7 +277,7 @@
   top: 4px;
   right: 4px;
   display: flex;
-  gap: 2px;
+  gap: 4px;
   opacity: 0;
   transition: opacity var(--t-quick) var(--ease-ui);
 }
@@ -292,8 +292,8 @@
 .sb-project-new-task {
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: var(--r-xs);
   color: var(--text-secondary);
   transition:
@@ -309,14 +309,14 @@
 /* A Project's Tasks start under its name, and a hairline down from its chevron ties them to it. */
 .sb-project-tasks {
   position: relative;
-  padding: 1px 0 4px var(--sb-indent);
+  padding: 4px 0 4px var(--sb-indent);
   animation: sb-open var(--t-quick) var(--ease-ui);
 }
 .sb-project-tasks::before {
   position: absolute;
-  top: 3px;
-  bottom: 7px;
-  left: 11.5px;
+  top: 4px;
+  bottom: 8px;
+  left: 12px;
   width: 1px;
   background: var(--hairline);
   content: '';
@@ -330,7 +330,7 @@
   }
 }
 .sb-project-empty {
-  padding: 6px 8px;
+  padding: 8px;
   color: var(--text-secondary);
   font-size: 12px;
 }
@@ -338,9 +338,9 @@
 .sb-task-archive > button {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   width: 100%;
-  height: 26px;
+  height: var(--sb-row);
   padding: 0 8px;
   border-radius: var(--r-sm);
   color: var(--text-secondary);
@@ -358,9 +358,7 @@
 
 /* ---------- Task rows ---------- */
 
-/* The selected Task is said three ways, so none of them has to shout: a brighter plane, heavier
-   and brighter text, and a 2px rail at the row's left edge — the one place the logo's colours
-   appear in the list. */
+/* The accent rail identifies selection independently of hover and keyboard focus. */
 .sb-row {
   position: relative;
   display: flex;
@@ -372,36 +370,21 @@
 .sb-row + .sb-row,
 .sb-row + .sb-task-archive,
 .sb-task-archive > button + .sb-row {
-  margin-top: 1px;
+  margin-top: 2px;
 }
-.sb-row:hover {
-  background: var(--neutral-wash);
-}
+.sb-row:hover,
 .sb-row.active {
-  background: var(--accent-wash-strong);
-  box-shadow: inset 0 0 0 1px var(--accent-line-soft);
+  background: var(--neutral-wash);
 }
 .sb-row.active::before {
   position: absolute;
   top: 8px;
   left: 0;
-  width: 3px;
+  width: 2px;
   height: calc(var(--sb-row) - 16px);
   border-radius: 1px;
-  background: linear-gradient(
-    to bottom,
-    var(--brand-cyan),
-    var(--brand-blue) 55%,
-    var(--brand-violet)
-  );
+  background: var(--accent);
   content: '';
-  animation: sb-rail var(--t-quick) var(--ease-ui);
-}
-@keyframes sb-rail {
-  from {
-    opacity: 0;
-    transform: scaleY(0.4);
-  }
 }
 
 .sb-item {
@@ -432,7 +415,7 @@
 }
 .sb-row.active .sb-item {
   color: var(--text-primary);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 /* The row's end column. Never narrower than the menu button that takes its place, so a title is
@@ -442,8 +425,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 6px;
-  min-width: 18px;
+  gap: 4px;
+  min-width: 24px;
   color: var(--text-secondary);
   font-weight: 400;
   transition: opacity var(--t-quick) var(--ease-ui);
@@ -511,8 +494,8 @@
 .sb-menu > summary {
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: var(--r-xs);
   color: var(--text-secondary);
   cursor: pointer;
@@ -593,7 +576,7 @@
 }
 /* Why an item cannot be pressed, set under that item's label (past its icon). */
 .sb-menu-note {
-  margin: 0 8px 8px 29px;
+  margin: 0 8px 8px 32px;
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.5;
@@ -630,7 +613,7 @@
   cursor: default;
 }
 .sb-menu-popover button.sb-stop-commands {
-  margin: 0 8px 8px 29px;
+  margin: 0 8px 8px 32px;
 }
 
 /* ---------- Main's refusal of an archive, on the Task's row ---------- */
@@ -647,8 +630,8 @@
   flex-wrap: wrap;
   align-items: flex-start;
   gap: 8px;
-  margin: 2px 4px 4px;
-  padding: 8px 28px 8px 11px;
+  margin: 4px;
+  padding: 8px 32px 8px 12px;
   border-radius: var(--r-sm);
   background: var(--bg-elevated);
   box-shadow:
@@ -668,12 +651,12 @@
 }
 .sb-task-notice-close {
   position: absolute;
-  top: 5px;
-  right: 5px;
+  top: 4px;
+  right: 4px;
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   border-radius: var(--r-xs);
   color: var(--text-secondary);
   transition:
@@ -692,7 +675,7 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 4px;
-  padding: 6px 8px;
+  padding: 8px;
 }
 .sb-empty p {
   margin: 0;
@@ -728,7 +711,7 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  height: 32px;
+  height: var(--sb-row);
   margin-top: 8px;
   padding: 0 8px;
   border-radius: var(--r-sm);

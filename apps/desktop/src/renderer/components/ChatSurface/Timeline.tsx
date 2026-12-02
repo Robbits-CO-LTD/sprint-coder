@@ -395,7 +395,7 @@ export function Timeline({
                         onClick={() => setDraft(taskId, s)}
                       >
                         <span>{s}</span>
-                        <ArrowUp size={15} className="timeline-welcome-suggestion-arrow" />
+                        <ArrowUp size={16} className="timeline-welcome-suggestion-arrow" />
                       </button>
                     ))}
                   </div>

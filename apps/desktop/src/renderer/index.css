@@ -189,11 +189,10 @@
     0 32px 80px rgba(var(--shade-rgb), calc(0.46 * var(--shadow-k)));
 }
 
-/* Inline SVG icon set (see components/icons.tsx). Nudged down 1px so the stroke's optical
-   center lines up with adjacent text baselines, same convention everywhere it's used. */
+/* Flex and grid rows center their icons; inline icons align to adjacent text. */
 .icon {
   flex: none;
-  vertical-align: -2px;
+  vertical-align: middle;
 }
 
 *,
