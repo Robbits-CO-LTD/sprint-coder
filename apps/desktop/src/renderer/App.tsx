@@ -308,6 +308,9 @@ export default function App() {
   }
   // The first run's Setup holds the whole window until its "最初の Task を始める" makes a Task.
   const showSetupWizard = launchSetup === 'first-run' && tasks.length === 0;
+  // The first commit that replaces the wizard already needs the reveal. The effect below keeps it
+  // mounted for the rest of the transition after clearing the first-run launch state.
+  const showSetupReveal = setupReveal || (launchSetup === 'first-run' && !showSetupWizard);
   // People who already have Tasks get the same Setup over the app, without the Workspace step.
   const launchReplayOpen = launchSetup === 'returning';
   // However it ends (×, Escape, "完了", or the browser closing the dialog), this Setup counts as
@@ -478,7 +481,7 @@ export default function App() {
           className={[
             'app-shell',
             chromeInert ? 'team-mode' : '',
-            setupReveal ? 'setup-reveal' : '',
+            showSetupReveal ? 'setup-reveal' : '',
             sidebarCollapsed ? 'sidebar-collapsed' : '',
             sidebarOverlay ? 'sidebar-overlay' : '',
           ]
@@ -627,7 +630,9 @@ export default function App() {
             />
           )}
         </div>
-        {setupReveal && <div className="setup-reveal-veil" data-theme="black" aria-hidden="true" />}
+        {showSetupReveal && (
+          <div className="setup-reveal-veil" data-theme="black" aria-hidden="true" />
+        )}
       </div>
     </TaskBoundaryProvider>
   );
