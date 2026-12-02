@@ -346,6 +346,7 @@ async function workspaceRuleCandidates(root: string): Promise<string[]> {
     root,
     [
       'ls-files',
+      '-z',
       '--cached',
       '--others',
       '--exclude-standard',
@@ -356,7 +357,7 @@ async function workspaceRuleCandidates(root: string): Promise<string[]> {
     PROMPT_GIT_OPTIONS,
   );
   if (output !== null) {
-    for (const item of output.split(/\r?\n/u).filter(Boolean).slice(0, 64)) {
+    for (const item of output.split('\0').filter(Boolean).slice(0, 64)) {
       const path = resolve(root, item);
       const nested = relative(root, path);
       if (nested !== '..' && !nested.startsWith('..' + sep) && !isAbsolute(nested))
