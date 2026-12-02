@@ -155,6 +155,7 @@ function createHarness() {
     providerConnections: { list: () => [] },
     teamRuntimeAvailability: { isAvailable: () => true },
     modelCatalog: new ModelCatalogService(),
+    attachmentDropObservations: new Map(),
     canceledRuntimeTurns: new Set(),
     quarantinedRuntimeTasks: new Set(),
     quarantinedRuntimeKinds: new Set(),
