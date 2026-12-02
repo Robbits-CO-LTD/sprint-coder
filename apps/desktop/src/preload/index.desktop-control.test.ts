@@ -48,4 +48,23 @@ describe('desktop-control permission bridge', () => {
     expect(() => api.desktopControl.openPermissionSettings('camera' as never)).toThrow();
     expect(bridge.send).toHaveBeenCalledTimes(1);
   });
+
+  it('forwards validated activity generations to the window', () => {
+    const listener = vi.fn();
+    const unsubscribe = api.desktopControl.subscribeActivity(listener);
+    const [channel, receive] = bridge.on.mock.lastCall!;
+    expect(channel).toBe(IPC_CHANNELS.desktopControlActivityEvent);
+
+    receive({}, { active: false });
+    receive({}, { active: false, generation: -1 });
+    receive({}, { active: true, generation: 4 });
+    receive({}, { active: false, generation: 4 });
+
+    expect(listener.mock.calls).toEqual([
+      [{ active: true, generation: 4 }],
+      [{ active: false, generation: 4 }],
+    ]);
+    unsubscribe();
+    expect(bridge.removeListener).toHaveBeenCalledWith(channel, receive);
+  });
 });

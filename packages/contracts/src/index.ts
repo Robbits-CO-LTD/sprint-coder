@@ -3458,7 +3458,9 @@ export type UpdateHealth = z.infer<typeof updateHealthSchema>;
  * after it, while a drop from it can still arrive). While it is, the windows refuse every drop
  * from outside, so a drag the run lets go over Sprint Coder lands nothing in it.
  */
-export const desktopControlActivitySchema = z.object({ active: z.boolean() }).strict();
+export const desktopControlActivitySchema = z
+  .object({ active: z.boolean(), generation: z.number().int().nonnegative() })
+  .strict();
 export type DesktopControlActivity = z.infer<typeof desktopControlActivitySchema>;
 /**
  * Whether macOS lets this app use what desktop control needs. `applicable` is true only on macOS

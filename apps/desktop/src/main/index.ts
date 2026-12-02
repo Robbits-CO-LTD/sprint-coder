@@ -125,10 +125,10 @@ protocol.registerSchemesAsPrivileged([
 app.enableSandbox();
 
 // Every window refuses drops from outside while a desktop-control run may move the pointer.
-desktopControlActivity.subscribe((active) =>
+desktopControlActivity.subscribe(() =>
   sendDesktopControlActivity(
     BrowserWindow.getAllWindows().map((window) => window.webContents),
-    active,
+    desktopControlActivity.current,
   ),
 );
 
@@ -558,7 +558,7 @@ function createWindow(): BrowserWindow {
   window.on('unmaximize', publishMaximizedState);
   // A page (re)loaded during a run starts out accepting drops; tell it the current state.
   window.webContents.on('did-finish-load', () =>
-    sendDesktopControlActivity([window.webContents], desktopControlActivity.active),
+    sendDesktopControlActivity([window.webContents], desktopControlActivity.current),
   );
   window.once('closed', () => {
     if (mainWindow === window) mainWindow = null;
