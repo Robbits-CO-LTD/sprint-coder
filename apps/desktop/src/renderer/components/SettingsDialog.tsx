@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useAppStore } from '../store/appStore';
+import type { TurnRuntimeState } from '../store/task-turn-projection';
 import { Check, X } from './icons';
 import {
   CLI_CHECKING_LABEL,
@@ -821,6 +822,10 @@ export function UpdateHealthGroup() {
   );
 }
 
+function activeDiagnosticTurnId(turn: TurnRuntimeState | undefined): string | undefined {
+  return turn?.status === 'running' || turn?.status === 'canceling' ? turn.turnId : undefined;
+}
+
 function failureDiagnosticTarget(
   taskId: string | null,
   latestFailedTurnId: string | null | undefined,
@@ -832,10 +837,11 @@ function failureDiagnosticTarget(
     runtimeStatus.taskId === taskId &&
     runtimeStatus.turnId !== null &&
     (runtimeStatus.turnId === latestFailedTurnId ||
-      (latestFailedTurnId === null && runtimeStatus.turnId === activeTurnId))
+      (latestFailedTurnId !== undefined && runtimeStatus.turnId === activeTurnId))
       ? runtimeStatus
       : null;
-  const turnId = latestFailedTurnId ?? matchingNativeFailure?.turnId ?? undefined;
+  // Native status can arrive just before the terminal Turn event updates the Task snapshot.
+  const turnId = matchingNativeFailure?.turnId ?? latestFailedTurnId ?? undefined;
   const workerOnly = latestFailedTurnId === null && matchingNativeFailure === null;
   return {
     turnId,
@@ -857,7 +863,7 @@ export function DiagnosticsGroup() {
     selectedTaskId === null ? undefined : s.latestFailedTurnIdByTask[selectedTaskId],
   );
   const activeTurnId = useAppStore((s) =>
-    selectedTaskId === null ? undefined : s.turnByTask[selectedTaskId]?.turnId,
+    selectedTaskId === null ? undefined : activeDiagnosticTurnId(s.turnByTask[selectedTaskId]),
   );
   const target = failureDiagnosticTarget(
     selectedTaskId,
@@ -929,7 +935,7 @@ export function DiagnosticsGroup() {
       const currentTarget = failureDiagnosticTarget(
         current.selectedTaskId,
         current.latestFailedTurnIdByTask[taskId],
-        current.turnByTask[taskId]?.turnId,
+        activeDiagnosticTurnId(current.turnByTask[taskId]),
         current.runtimeStatus,
       );
       return (

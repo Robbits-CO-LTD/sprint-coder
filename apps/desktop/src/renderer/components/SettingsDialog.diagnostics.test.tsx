@@ -11,6 +11,7 @@ afterEach(() => {
     selectedTaskId: null,
     runtimeStatus: null,
     latestFailedTurnIdByTask: {},
+    turnByTask: {},
     loadingMessages: false,
   });
 });
@@ -44,9 +45,17 @@ it.each([
     latestFailedTurnId: null,
     query: { workerOnly: true },
   },
+  {
+    taskId: 'task-1',
+    turnId: 'active-native-turn',
+    diagnosticId: 'active-native-record',
+    latestFailedTurnId: 'previous-failed-turn',
+    active: true,
+    query: { turnId: 'active-native-turn', diagnosticId: 'active-native-record' },
+  },
 ])(
   'copies the current Task failure with native status $taskId/$turnId',
-  async ({ taskId, turnId, diagnosticId, latestFailedTurnId, query }) => {
+  async ({ taskId, turnId, diagnosticId, latestFailedTurnId, active, query }) => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     const writeText = vi.fn().mockResolvedValue(undefined);
     const getFailureDiagnostic = vi.fn().mockResolvedValue('sanitized diagnostic fixture');
@@ -58,6 +67,20 @@ it.each([
     useAppStore.setState({
       selectedTaskId: 'task-1',
       latestFailedTurnIdByTask: { 'task-1': latestFailedTurnId },
+      turnByTask: active
+        ? {
+            'task-1': {
+              turnId,
+              stage: 'executing',
+              runtimeStarting: false,
+              reachedStageIndex: 2,
+              status: 'running',
+              startedAt: 0,
+              streamingMessageId: null,
+              streamingContent: '',
+            },
+          }
+        : {},
       runtimeStatus: {
         kind: 'codex',
         state: 'failed',
