@@ -2942,7 +2942,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   flex-wrap: wrap;
   gap: 4px 8px;
   margin: 0;
-  padding: 4px 14px 0;
+  padding: 4px var(--composer-inset) 0;
   list-style: none;
 }
 .composer-skill-chip {
@@ -3246,7 +3246,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .composer-editor[data-image-drop-highlighted] {
   outline: 2px solid var(--accent);
   outline-offset: 4px;
-  border-radius: 4px;
+  border-radius: var(--r-xs);
   background: var(--accent-wash);
 }
 .composer-editor .composer-input {
@@ -6413,8 +6413,8 @@ button.composer-permission-chip[aria-expanded='true'] {
 .team-model-mode label {
   display: flex;
   align-items: flex-start;
-  gap: 9px;
-  padding: 9px 10px;
+  gap: 8px;
+  padding: 8px 12px;
   border: 1px solid var(--hairline);
   border-radius: var(--r-sm);
   cursor: pointer;
