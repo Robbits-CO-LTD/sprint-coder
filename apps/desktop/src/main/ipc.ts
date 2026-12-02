@@ -11,7 +11,7 @@ import {
   type GithubSkillRequest,
   type SkillReviewer,
 } from './github-skill-import';
-import { writeGithubContent, GithubIssueError } from './github-issue';
+import { writeGithubContent, GithubIssueError, githubLocalLoginStatus } from './github-issue';
 import { GithubPushResultUnknown, pushApprovedGithubCommit } from './github-push-transport';
 import { LocalGithubPushError } from './local-github-push';
 import { APPROVAL_DISPLAY_UNDISPLAYABLE_CHARACTERS } from './approval-display-characters';
@@ -205,6 +205,10 @@ import {
   skillDraftCreateInputSchema,
   skillDraftInstallInputSchema,
   skillDraftIdInputSchema,
+  settingsProposalDecisionSchema,
+  settingsProposalViewSchema,
+  type SettingsProposalInput,
+  type SettingsProposalOutcome,
   skillExportInputSchema,
   reasoningBatchSchema,
   runtimeStatusSchema,
@@ -411,6 +415,11 @@ import {
   skillSettingsPublicError,
 } from './skill-settings-service';
 import { clipPublicMessage } from './zod-issue-message';
+import {
+  SettingsProposalService,
+  SettingsProposalStaleError,
+  type PreparedSettingsChange,
+} from './settings-proposal-service';
 
 /** sha256 of nothing, used when a refusal has no file to hash. */
 const EMPTY_FILE_DIGEST = createHash('sha256').update('').digest('hex');
@@ -1091,6 +1100,20 @@ export function leaderTurnTeamTools(teamTurn: boolean, teamToolsReachable: boole
   return teamTurn && teamToolsReachable;
 }
 
+const settingsApprovalInvisibleCharacters = new RegExp(
+  APPROVAL_DISPLAY_UNDISPLAYABLE_CHARACTERS.source,
+  'gu',
+);
+
+function settingsApprovalLabel(value: string): string {
+  return clipPublicMessage(value)
+    .replace(
+      settingsApprovalInvisibleCharacters,
+      (character) => `\\u{${character.codePointAt(0)!.toString(16)}}`,
+    )
+    .slice(0, 1024);
+}
+
 type InvokeEvent = IpcMainInvokeEvent;
 type PortBinding = { taskId: string; port: MessagePortMain };
 type ActiveRuntimeKind = RuntimeKind | 'provider';
@@ -1228,6 +1251,14 @@ export class IpcRouter {
   private readonly taskTitleProviderAborts = new TaskTitleAbortRegistry();
   private disposed = false;
   private readonly updateInstallMutationGate = new UpdateInstallMutationGate();
+  private settingsProposalWindowEpoch = 0;
+  private readonly settingsProposals = new SettingsProposalService((view) => {
+    if (!this.window.isDestroyed() && !this.window.webContents.isDestroyed())
+      this.window.webContents.send(
+        IPC_CHANNELS.settingsProposalsUpdated,
+        settingsProposalViewSchema.parse(view),
+      );
+  });
   private readonly turnRuntimes = new Map<string, ActiveRuntimeKind>();
   /**
    * Whether a Turn the user did not ask Team for may be offered Team in this Task's Workspace
@@ -1444,6 +1475,12 @@ export class IpcRouter {
     providerEndpointPolicy: ProviderEndpointPolicy = new ProviderEndpointPolicy(),
     private readonly graphs: GraphRenderService | null = null,
   ) {
+    this.window.webContents.on('did-start-navigation', (details) => {
+      if (details.isMainFrame && !details.isSameDocument) {
+        this.settingsProposalWindowEpoch += 1;
+        this.settingsProposals.dispose();
+      }
+    });
     this.graphSourceMonitor = new GraphSourceMonitor({
       document: (input) => {
         this.persistence.getTask(input.taskId);
@@ -2086,6 +2123,8 @@ export class IpcRouter {
           : this.resolveReferenceFolder(context.taskId, referenceId),
       referenceReadFilter: (context, guard) =>
         this.permissionBroker.referenceReadFilter(context.taskId, context.turnId, guard),
+      proposeSettingsChange: (input, context, control) =>
+        this.proposeSettingsChange(input, context, control),
       policyEpochFor: (taskId) => this.persistence.getPermissionPolicy(taskId).policyEpoch,
       authorizer: this.approvalCoordinator.authorizeTool.bind(this.approvalCoordinator),
       ...(this.graphs === null
@@ -2981,6 +3020,18 @@ export class IpcRouter {
         this.runMutation(event, envelope, input.taskId, IPC_CHANNELS.skillsSetDraftSelection, () =>
           this.persistence.setDraftSkillSelections(input.taskId, input.skills),
         ).value,
+    );
+    this.handle(
+      IPC_CHANNELS.settingsProposalsGet,
+      taskIdPayloadSchema,
+      settingsProposalViewSchema.nullable(),
+      ({ taskId }) => this.settingsProposals.view(taskId),
+    );
+    this.handle(
+      IPC_CHANNELS.settingsProposalsDecide,
+      settingsProposalDecisionSchema,
+      z.undefined(),
+      (input) => this.settingsProposals.decide(input),
     );
     this.handle(IPC_CHANNELS.skillsListDrafts, emptyPayloadSchema, z.array(skillDraftSchema), () =>
       this.skillSettings
@@ -5131,12 +5182,14 @@ export class IpcRouter {
     turnId: string,
     outcome: Parameters<ApprovalCoordinator['turnEnded']>[2],
   ): void {
+    this.settingsProposals?.cancel(taskId, turnId);
     this.githubActions.get(turnId)?.abort();
     this.approvalCoordinator.turnEnded(taskId, turnId, outcome);
   }
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.settingsProposals?.dispose();
     let streamingFailure: { cause: unknown } | undefined;
     try {
       this.turnStreamingResources.dispose();
@@ -5965,6 +6018,193 @@ export class IpcRouter {
     return task.archived || typeof task.projectId !== 'string'
       ? null
       : this.persistence.getProjectReferenceFolderRoot(task.projectId, referenceId);
+  }
+
+  private settingsProposalTurnAvailable(taskId: string): boolean {
+    const task = this.persistence.getTask(taskId);
+    return (
+      !task.archived &&
+      task.localOnly !== true &&
+      task.goalState?.status !== 'active' &&
+      task.goalState?.status !== 'waiting'
+    );
+  }
+
+  private async prepareSettingsSkillDraft(
+    draftId: string,
+    { digest, skillId }: { digest: string; skillId: string },
+  ): Promise<PreparedSettingsChange> {
+    const draft = await this.skillSettings.loadDraftForInstall(draftId, digest);
+    if (draft.skillId !== skillId) throw new SettingsProposalStaleError();
+    return {
+      target: `${settingsApprovalLabel(draft.name)} (${skillId})`,
+      details: settingsApprovalLabel(draft.description),
+      files: draft.files,
+      apply: ({ assertCurrent }) =>
+        this.mailbox.run('__global__', () =>
+          this.updateInstallMutationGate.run(async () => {
+            await this.skillSettings.installDraft(draft.id, digest, assertCurrent, skillId);
+            return 'skill_installed' as const;
+          }),
+        ),
+    };
+  }
+
+  private async proposeSettingsChange(
+    input: SettingsProposalInput,
+    context: { taskId: string; turnId: string; policyEpoch: number },
+    control: { callId: string; signal?: AbortSignal },
+  ): Promise<SettingsProposalOutcome> {
+    const { taskId, turnId, policyEpoch } = context;
+    const windowEpoch = this.settingsProposalWindowEpoch;
+    const projectId = this.persistence.getTask(taskId).projectId;
+    const project = this.persistence.listProjects().find(({ id }) => id === projectId);
+    const isCurrent = () => {
+      try {
+        return (
+          !this.disposed &&
+          this.settingsProposalWindowEpoch === windowEpoch &&
+          this.updateInstallMutationGate.isAccepting() &&
+          !this.pendingPermissionChanges.has(taskId) &&
+          !this.canceledRuntimeTurns.has(turnId) &&
+          !this.managedWorkerCall.has(JSON.stringify([turnId, control.callId])) &&
+          this.settingsProposalTurnAvailable(taskId) &&
+          this.persistence.isTurnAwaitingSettingsProposal(taskId, turnId) &&
+          this.persistence.getTask(taskId).projectId === projectId &&
+          this.persistence.getPermissionPolicy(taskId).policyEpoch === policyEpoch &&
+          (projectId === null ||
+            this.persistence
+              .listProjects()
+              .some(
+                ({ id, archived, revision }) =>
+                  id === projectId && !archived && revision === project?.revision,
+              ))
+        );
+      } catch {
+        return false;
+      }
+    };
+    const proposal = {
+      taskId,
+      turnId,
+      action: input.action,
+      isCurrent,
+      ...(control.signal === undefined ? {} : { signal: control.signal }),
+      ...(project === undefined
+        ? {}
+        : { projectLabel: settingsApprovalLabel(project.name).slice(0, 255) }),
+    } as const;
+    if (!isCurrent()) return 'stale';
+    if (input.action === 'check_github_login') {
+      return this.settingsProposals.offer({
+        ...proposal,
+        initialTarget: 'github.com',
+        prepared: {
+          target: 'github.com',
+          apply: async ({ assertCurrent, signal }) => {
+            assertCurrent();
+            return githubLocalLoginStatus(signal);
+          },
+        },
+      });
+    }
+    if (input.action === 'install_skill_draft') {
+      const draftId = input.draftId;
+      const receipt =
+        draftId === undefined ? null : this.persistence.getTaskSkillDraftReceipt(taskId, draftId);
+      if (draftId !== undefined && receipt !== null) {
+        try {
+          const prepared = await this.prepareSettingsSkillDraft(draftId, receipt);
+          return this.settingsProposals.offer({ ...proposal, initialTarget: '', prepared });
+        } catch {
+          return 'stale';
+        }
+      }
+      let drafts;
+      try {
+        drafts = await this.skillSettings.listDrafts();
+      } catch {
+        return 'failed';
+      }
+      const choices = new Map(
+        drafts.map((draft) => [
+          String(randomUUID()),
+          {
+            draftId: draft.id,
+            digest: draft.digest,
+            skillId: draft.skillId,
+            label: `${settingsApprovalLabel(draft.name).slice(0, 120)} (${draft.skillId})`,
+          },
+        ]),
+      );
+      if (choices.size === 0) return 'stale';
+      return this.settingsProposals.offer({
+        ...proposal,
+        initialTarget: '',
+        choices: [...choices].map(([id, { label }]) => ({ id, label })),
+        select: async ({ assertCurrent }, choiceId) => {
+          assertCurrent();
+          const selected = choiceId === undefined ? undefined : choices.get(choiceId);
+          if (selected === undefined) throw new SettingsProposalStaleError();
+          return this.prepareSettingsSkillDraft(selected.draftId, selected);
+        },
+      });
+    }
+    if (project === undefined || project.archived) return 'stale';
+    const binding = {
+      taskId,
+      turnId,
+      projectId: project.id,
+      expectedProjectRevision: project.revision,
+      expectedPolicyEpoch: policyEpoch,
+    };
+    return this.settingsProposals.offer({
+      ...proposal,
+      initialTarget: '',
+      select: async ({ assertCurrent }) => {
+        const selected = await dialog.showOpenDialog(this.window, {
+          title: '読み取り専用の参照フォルダーを選ぶ',
+          properties: ['openDirectory', 'dontAddToRecent'],
+        });
+        assertCurrent();
+        if (selected.canceled || selected.filePaths.length === 0) return null;
+        if (selected.filePaths.length !== 1) throw new Error('Invalid reference selection');
+        const selection = this.persistence.prepareProjectReferenceFolderSelection(
+          selected.filePaths,
+          binding,
+        );
+        const folder = selection.folders[0];
+        if (
+          folder === undefined ||
+          folder.path.length > 2048 ||
+          /\p{Cc}/u.test(folder.path) ||
+          APPROVAL_DISPLAY_UNDISPLAYABLE_CHARACTERS.test(folder.path)
+        )
+          throw new Error('Reference selection cannot be displayed safely');
+        return {
+          target: folder.path,
+          apply: ({ assertCurrent }) =>
+            this.mailbox.run('__global__', () =>
+              this.updateInstallMutationGate.run(() => {
+                assertCurrent();
+                try {
+                  const result = this.persistence.addApprovedProjectReferenceFolders({
+                    ...binding,
+                    selection,
+                  });
+                  if (result.added.length > 0) return 'reference_added';
+                  return result.alreadyRegistered > 0
+                    ? 'reference_already_registered'
+                    : 'reference_unchanged';
+                } catch (error) {
+                  if (error instanceof ProjectConflictError) throw new SettingsProposalStaleError();
+                  throw error;
+                }
+              }),
+            ),
+        };
+      },
+    });
   }
 
   private referenceFolderAvailable(taskId: string, referenceIds?: readonly string[]): boolean {
@@ -7146,6 +7386,7 @@ export class IpcRouter {
         `${blockedSkill.name}は選択中のRuntimeで実行できません。Portable版へ変換してください。`,
       );
     const referenceFolders = this.referenceFoldersForTask(taskId);
+    const settingsProposals = !teamTurn && this.settingsProposalTurnAvailable(taskId);
     const toolCatalogSnapshot = this.managedCodingHarness.startTurn(
       {
         taskId,
@@ -7158,6 +7399,7 @@ export class IpcRouter {
         projectMemory: memoryTurn,
         skillDrafts: skillCreatorTurn,
         skillActivation: autoSkills.length > 0,
+        settingsProposals,
         ...(referenceFolders === undefined ? {} : { referenceFolders }),
         // The same answer the Leader MCP registration was given (`allowTeamTools: teamTurn`).
         teamTools: leaderTurnTeamTools(teamTurn, teamMcp !== undefined),
@@ -9675,12 +9917,14 @@ export class IpcRouter {
       );
       const referenceFolders =
         toolCalling === false ? undefined : this.referenceFoldersForTask(taskId);
+      const settingsProposals = !teamTurn && this.settingsProposalTurnAvailable(taskId);
       const managedToolsEligible =
         toolCalling !== false &&
         (workspaceToolsEligible ||
           teamTurn ||
           memoryTurn ||
           referenceFolders !== undefined ||
+          settingsProposals ||
           skillCreatorTurn ||
           autoSkills.length > 0);
       workspaceToolSnapshot = managedToolsEligible
@@ -9697,6 +9941,7 @@ export class IpcRouter {
               projectMemory: memoryTurn,
               skillDrafts: skillCreatorTurn,
               skillActivation: autoSkills.length > 0,
+              settingsProposals,
               ...(referenceFolders === undefined ? {} : { referenceFolders }),
               teamTools: leaderTurnTeamTools(teamTurn, true),
             },
@@ -10550,8 +10795,10 @@ export class IpcRouter {
           // `synthesizing` is the CLI saying its Turn is over. A card still waiting at that point
           // belongs to a call the CLI no longer waits for (issue #1170): cancel it, so its call never
           // runs and the Turn leaves `waiting_approval`, instead of failing the Turn on the transition.
-          if (runtimeEvent.stage === 'synthesizing')
+          if (runtimeEvent.stage === 'synthesizing') {
+            this.settingsProposals?.cancel(taskId, turnId);
             this.approvalCoordinator.cancelUnansweredForTurn(taskId, turnId);
+          }
           this.publish(this.persistence.changeStage(taskId, turnId, runtimeEvent.stage));
         } else if (runtimeEvent.type === 'reasoning')
           this.pushReasoning(taskId, turnId, runtimeEvent.text);

@@ -90,6 +90,20 @@ export async function githubLoginToken(signal: AbortSignal): Promise<string> {
   return token;
 }
 
+export async function githubLocalLoginStatus(
+  signal: AbortSignal,
+  readToken: typeof githubLoginToken = githubLoginToken,
+): Promise<'github_login_present' | 'github_cli_missing' | 'github_login_unavailable'> {
+  try {
+    await readToken(signal);
+    return 'github_login_present';
+  } catch (error) {
+    return error instanceof GithubCliNotFoundError
+      ? 'github_cli_missing'
+      : 'github_login_unavailable';
+  }
+}
+
 export async function writeGithubContent(
   request: GithubWriteRequest,
   signal: AbortSignal,

@@ -4,6 +4,70 @@ const idSchema = z.string().min(1).max(128);
 const timestampSchema = z.string().datetime();
 const taskTextSchema = z.string().max(100_000);
 
+export const settingsProposalActionSchema = z.enum([
+  'add_reference_folder',
+  'install_skill_draft',
+  'check_github_login',
+]);
+export const settingsProposalInputSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('add_reference_folder') }).strict(),
+  z.object({ action: z.literal('install_skill_draft'), draftId: idSchema.optional() }).strict(),
+  z.object({ action: z.literal('check_github_login') }).strict(),
+]);
+export type SettingsProposalInput = z.infer<typeof settingsProposalInputSchema>;
+
+export const settingsProposalOutcomeSchema = z.enum([
+  'reference_added',
+  'reference_already_registered',
+  'reference_unchanged',
+  'skill_installed',
+  'github_login_present',
+  'github_cli_missing',
+  'github_login_unavailable',
+  'declined',
+  'canceled',
+  'expired',
+  'stale',
+  'busy',
+  'failed',
+  'unknown',
+]);
+export type SettingsProposalOutcome = z.infer<typeof settingsProposalOutcomeSchema>;
+
+const settingsProposalChoiceSchema = z
+  .object({ id: idSchema, label: z.string().min(1).max(255) })
+  .strict();
+export type SettingsProposalChoice = z.infer<typeof settingsProposalChoiceSchema>;
+
+export const settingsProposalViewSchema = z
+  .object({
+    id: idSchema,
+    taskId: idSchema,
+    turnId: idSchema,
+    revision: z.number().int().positive(),
+    action: settingsProposalActionSchema,
+    phase: z.enum(['selection', 'picking', 'approval', 'applying', 'finished']),
+    target: z.string().max(2048),
+    projectLabel: z.string().max(255).optional(),
+    details: z.string().max(1024).optional(),
+    choices: z.array(settingsProposalChoiceSchema).optional(),
+    files: z.lazy(() => skillDraftSchema.shape.files).optional(),
+    outcome: settingsProposalOutcomeSchema.optional(),
+  })
+  .strict();
+export type SettingsProposalView = z.infer<typeof settingsProposalViewSchema>;
+
+export const settingsProposalDecisionSchema = z
+  .object({
+    taskId: idSchema,
+    id: idSchema,
+    revision: z.number().int().positive(),
+    decision: z.enum(['select', 'approve', 'decline']),
+    choiceId: idSchema.optional(),
+  })
+  .strict();
+export type SettingsProposalDecision = z.infer<typeof settingsProposalDecisionSchema>;
+
 function isSafeSkillDraftPath(value: string): boolean {
   if (value.startsWith('/') || value.includes('\\')) return false;
   const parts = value.split('/');
@@ -5106,6 +5170,11 @@ export interface SprintCoderApi {
     getDefaultTeamPolicy(): Promise<TeamPolicy>;
     setDefaultTeamPolicy(policy: TeamPolicy): Promise<void>;
   };
+  settingsProposals: {
+    get(taskId: string): Promise<SettingsProposalView | null>;
+    decide(input: SettingsProposalDecision): Promise<void>;
+    subscribe(listener: (view: SettingsProposalView) => void): () => void;
+  };
   skills: {
     list(taskId?: string): Promise<SkillCatalog>;
     getDraftSelection(taskId: string): Promise<TurnSkillSelection[]>;
@@ -5299,6 +5368,9 @@ export const IPC_CHANNELS = {
   settingsSetRuntime: 'sprint-coder:settings:set-runtime',
   settingsSetModel: 'sprint-coder:settings:set-model',
   settingsSetEffort: 'sprint-coder:settings:set-effort',
+  settingsProposalsGet: 'sprint-coder:settings-proposals:get',
+  settingsProposalsDecide: 'sprint-coder:settings-proposals:decide',
+  settingsProposalsUpdated: 'sprint-coder:settings-proposals:updated',
   skillsList: 'sprint-coder:skills:list',
   skillsGetDraftSelection: 'sprint-coder:skills:get-draft-selection',
   skillsSetDraftSelection: 'sprint-coder:skills:set-draft-selection',

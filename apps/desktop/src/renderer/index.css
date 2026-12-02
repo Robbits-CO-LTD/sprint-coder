@@ -2200,6 +2200,61 @@ body.is-resizing-sidebar iframe {
 .approval-card__actions .danger {
   color: var(--danger);
 }
+.settings-proposal-card {
+  flex: none;
+  width: min(calc(100% - 2 * var(--gutter)), var(--measure));
+  max-height: 35vh;
+  margin: 0 auto 8px;
+  padding: 12px 16px;
+  overflow: auto;
+}
+.settings-proposal-card .approval-card__head {
+  gap: 8px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.settings-proposal-card .approval-card__actions {
+  flex-wrap: wrap;
+}
+.settings-proposal-status {
+  margin: 8px 0 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.settings-proposal-status p {
+  margin: 0 0 8px;
+}
+.settings-proposal-choice,
+.settings-proposal-files {
+  display: block;
+  margin: 8px 0 0;
+  font-size: 13px;
+}
+.settings-proposal-choice select {
+  display: block;
+  max-width: 100%;
+  margin-top: 4px;
+}
+.settings-proposal-files summary {
+  cursor: pointer;
+}
+.settings-proposal-files ul {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+}
+.settings-proposal-files code,
+.settings-proposal-files pre {
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+}
+.settings-proposal-files pre {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+}
 /* Desktop control: a run that takes the person's mouse and keyboard carries the danger edge. */
 .approval-card--foreground {
   border-color: var(--danger-line);

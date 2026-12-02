@@ -92,6 +92,99 @@ it('enforces the persisted draft limit before listing and across simultaneous cr
   expect(await atLimit.listDrafts()).toHaveLength(64);
 });
 
+describe('approved Skill Draft installation', () => {
+  const input = {
+    kind: 'chat' as const,
+    skillId: 'review-helper',
+    files: [
+      {
+        path: 'SKILL.md',
+        content: '---\nname: Review\ndescription: Review changes.\n---\nCheck the tests.',
+      },
+    ],
+  };
+
+  it('loads review metadata from the verified content and binds the destination Skill ID', async () => {
+    const root = await home();
+    const service = new SkillSettingsService({ homePath: root });
+    const draft = await service.createDraft(input);
+    const path = join(root, '.sprintcoder', 'skills', 'drafts', draft.id, 'draft.json');
+    await writeFile(path, JSON.stringify({ ...draft, name: 'Replacement name' }));
+    const shown = await service.loadDraftForInstall(draft.id, draft.digest);
+    expect(shown).toMatchObject({
+      id: draft.id,
+      skillId: input.skillId,
+      name: 'Review',
+      digest: draft.digest,
+    });
+    await writeFile(path, JSON.stringify({ ...draft, skillId: 'different-skill' }));
+    const stillApproved = vi.fn();
+    await expect(
+      service.installDraft(shown.id, shown.digest, stillApproved, shown.skillId),
+    ).rejects.toMatchObject({ code: 'SOURCE_CHANGED' });
+    expect((await service.listCatalog()).items).toEqual([]);
+  });
+
+  it('checks the live authorization at the final catalog commit and leaves the Draft on refusal', async () => {
+    const service = new SkillSettingsService({ homePath: await home() });
+    const draft = await service.createDraft(input);
+    const staleApproval = new Error('Expired synthetic approval');
+    const beforeCommit = vi
+      .fn()
+      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => {
+        throw staleApproval;
+      });
+
+    await expect(
+      service.installDraft(draft.id, draft.digest, beforeCommit, draft.skillId),
+    ).rejects.toBe(staleApproval);
+    expect(beforeCommit).toHaveBeenCalledTimes(3);
+    expect(await service.listDrafts()).toEqual([draft]);
+    expect((await service.listCatalog()).items).toEqual([]);
+    await expect(service.installDraft(draft.id, draft.digest)).resolves.toMatchObject({
+      ref: { skillId: draft.skillId, digest: draft.digest },
+    });
+  });
+
+  it('serializes a manual discard with an approved install for the same persisted Draft', async () => {
+    const root = await home();
+    const service = new SkillSettingsService({ homePath: root });
+    const draft = await service.createDraft(input);
+    const manual = new SkillSettingsService({ homePath: root });
+    const manualStore = await manual.getStore();
+    const remove = manualStore.removeCreatedDraft.bind(manualStore);
+    let signalEntered!: () => void;
+    let releaseRemove!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      signalEntered = resolve;
+    });
+    const release = new Promise<void>((resolve) => {
+      releaseRemove = resolve;
+    });
+    vi.spyOn(manualStore, 'removeCreatedDraft').mockImplementationOnce(async (draftId) => {
+      signalEntered();
+      await release;
+      return remove(draftId);
+    });
+    const discard = manual.discardDraft(draft.id);
+    await entered;
+    const beforeCommit = vi.fn();
+    const install = service.installDraft(draft.id, draft.digest, beforeCommit, draft.skillId);
+    const rejected = expect(install).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+      expect(beforeCommit).not.toHaveBeenCalled();
+    } finally {
+      releaseRemove();
+    }
+    await discard;
+    await rejected;
+    expect((await service.listCatalog()).items).toEqual([]);
+  });
+});
+
 describe('local folder Skill import', () => {
   const skill = '---\nname: Review\ndescription: Review files\n---\nReview.';
 

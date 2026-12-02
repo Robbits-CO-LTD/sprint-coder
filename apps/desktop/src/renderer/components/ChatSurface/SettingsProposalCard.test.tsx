@@ -1,0 +1,330 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { SettingsProposalView } from '@sprint-coder/contracts';
+import { useAppStore } from '../../store/appStore';
+import { SettingsProposalCard } from './SettingsProposalCard';
+
+const initial = useAppStore.getInitialState();
+const selection: SettingsProposalView = {
+  taskId: 'task-a',
+  turnId: 'turn-a',
+  id: 'proposal-a',
+  revision: 1,
+  action: 'add_reference_folder',
+  phase: 'selection',
+  projectLabel: '確認用プロジェクト',
+  target: '',
+};
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((accept) => {
+    resolve = accept;
+  });
+  return { promise, resolve };
+}
+
+let host: HTMLDivElement;
+let root: Root;
+let current: Map<string, SettingsProposalView>;
+let subscribers: Set<(view: SettingsProposalView) => void>;
+let get: ReturnType<typeof vi.fn>;
+let decide: ReturnType<typeof vi.fn>;
+let unsubscribed: ReturnType<typeof vi.fn>;
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  useAppStore.setState({ selectedTaskId: 'task-a' });
+  current = new Map();
+  subscribers = new Set();
+  get = vi.fn(async (taskId: string) => current.get(taskId) ?? null);
+  decide = vi.fn().mockResolvedValue(undefined);
+  unsubscribed = vi.fn();
+  Object.defineProperty(window, 'sprintCoder', {
+    configurable: true,
+    value: {
+      settingsProposals: {
+        get,
+        decide,
+        subscribe(listener: (view: SettingsProposalView) => void) {
+          subscribers.add(listener);
+          return () => {
+            subscribers.delete(listener);
+            unsubscribed();
+          };
+        },
+      },
+    },
+  });
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  Reflect.deleteProperty(window, 'sprintCoder');
+  useAppStore.setState(initial, true);
+  vi.unstubAllGlobals();
+});
+
+function mount(taskId = 'task-a') {
+  return act(async () =>
+    root.render(
+      <SettingsProposalCard key={taskId} taskId={taskId} taskTitle={`タスク名 ${taskId}`} />,
+    ),
+  );
+}
+
+function publish(proposal: SettingsProposalView): void {
+  current.set(proposal.taskId, proposal);
+  for (const listener of subscribers) listener(proposal);
+}
+
+function button(label: string) {
+  return [...host.querySelectorAll('button')].find((candidate) => candidate.textContent === label);
+}
+
+it('preserves an update received before get finishes and ignores other tasks or older revisions', async () => {
+  const delayed = deferred<SettingsProposalView>();
+  get.mockReturnValueOnce(delayed.promise);
+  await mount();
+  const latest = {
+    ...selection,
+    revision: 2,
+    phase: 'approval',
+    target: 'Selected directory',
+  } as const;
+  await act(async () => {
+    publish(latest);
+    publish({ ...selection, taskId: 'other-task', projectLabel: 'Other Project' });
+  });
+  await act(async () => delayed.resolve(selection));
+  await act(async () => {
+    for (const listener of subscribers) listener(selection);
+  });
+  expect(host.textContent).toContain('Selected directory');
+  expect(host.textContent).not.toContain('Other Project');
+  expect(button('読み取り専用で追加')).toBeDefined();
+  expect(button('参照フォルダーを選ぶ')).toBeUndefined();
+  expect(document.activeElement).toBe(host.querySelector('section'));
+  expect(decide).not.toHaveBeenCalled();
+});
+
+it('selects a folder once, requests separate approval and removes target details on completion', async () => {
+  current.set(selection.taskId, selection);
+  await mount();
+  expect(host.textContent).toContain('読み取り専用');
+  expect(host.textContent).toContain('タスク名 task-a');
+  expect(host.textContent).toContain(selection.projectLabel);
+  expect(decide).not.toHaveBeenCalled();
+  const picking = deferred<void>();
+  decide.mockReturnValueOnce(picking.promise);
+  await act(async () => {
+    button('参照フォルダーを選ぶ')!.click();
+    button('参照フォルダーを選ぶ')!.click();
+    publish({ ...selection, revision: 2, phase: 'picking' });
+  });
+  expect(decide).toHaveBeenCalledExactlyOnceWith({
+    taskId: 'task-a',
+    id: 'proposal-a',
+    revision: 1,
+    decision: 'select',
+  });
+  expect(host.textContent).toContain('対象の選択を待っています');
+  expect(button('読み取り専用で追加')).toBeUndefined();
+  await act(async () => {
+    publish({
+      ...selection,
+      revision: 3,
+      phase: 'approval',
+      target: 'Selected directory',
+      details: 'Physical location shown for confirmation',
+    });
+    picking.resolve(undefined);
+  });
+  expect(host.textContent).toContain('Selected directory');
+  expect(host.textContent).toContain('Physical location shown for confirmation');
+  const applying = deferred<void>();
+  decide.mockReturnValueOnce(applying.promise);
+  await act(async () => {
+    button('読み取り専用で追加')!.click();
+    publish({ ...selection, revision: 4, phase: 'applying', target: 'Selected directory' });
+  });
+  expect(decide).toHaveBeenLastCalledWith({
+    taskId: 'task-a',
+    id: 'proposal-a',
+    revision: 3,
+    decision: 'approve',
+  });
+  expect(host.textContent).toContain('承認した操作を処理中');
+  expect(host.textContent).not.toContain('追加しました');
+  await act(async () => {
+    publish({
+      ...selection,
+      revision: 5,
+      phase: 'finished',
+      outcome: 'reference_added',
+      target: 'Selected directory',
+      details: 'Physical location shown for confirmation',
+    });
+    applying.resolve(undefined);
+  });
+  expect(host.textContent).toContain('参照フォルダーを読み取り専用で追加しました');
+  expect(host.textContent).not.toContain('Selected directory');
+  expect(host.textContent).not.toContain('Physical location shown for confirmation');
+  expect(button('読み取り専用で追加')).toBeUndefined();
+});
+
+it('requires an explicit Skill choice and a separate review of the current draft before installing', async () => {
+  const skillSelection: SettingsProposalView = {
+    ...selection,
+    action: 'install_skill_draft',
+    choices: [
+      { id: 'choice-1', label: 'Imported draft' },
+      { id: 'choice-2', label: 'Other draft' },
+    ],
+  };
+  current.set(selection.taskId, skillSelection);
+  await mount();
+  const chooseButton = 'Skillの下書きを選ぶ';
+  expect(button(chooseButton)?.disabled).toBe(true);
+  expect([...host.querySelectorAll('option')].map((option) => option.textContent)).toEqual([
+    '下書きを選択',
+    'Imported draft',
+    'Other draft',
+  ]);
+  await act(async () => {
+    const select = host.querySelector('select')!;
+    select.value = 'choice-1';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect(button(chooseButton)?.disabled).toBe(false);
+
+  await act(async () => publish({ ...skillSelection, revision: 2 }));
+  expect(button(chooseButton)?.disabled).toBe(true);
+  await act(async () => {
+    const select = host.querySelector('select')!;
+    select.value = 'choice-2';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await act(async () => button(chooseButton)!.click());
+  expect(decide).toHaveBeenCalledExactlyOnceWith({
+    taskId: 'task-a',
+    id: 'proposal-a',
+    revision: 2,
+    decision: 'select',
+    choiceId: 'choice-2',
+  });
+
+  const preview: SettingsProposalView = {
+    ...skillSelection,
+    revision: 3,
+    phase: 'approval',
+    target: 'Other draft',
+    files: [{ path: 'SKILL.md', content: '<b>literal</b>\nValue \u202Etext' }],
+  };
+  await act(async () => publish(preview));
+  expect(host.querySelector('select')).toBeNull();
+  expect(button('インストール')?.disabled).toBe(true);
+  expect(host.querySelector('li code')?.textContent).toBe('SKILL.md');
+  expect(host.querySelector('pre')?.textContent).toBe('<b>literal</b>\nValue \\u{202e}text');
+  expect(host.querySelector('pre b')).toBeNull();
+  const openReview = () => {
+    const details = host.querySelector('details')!;
+    details.open = true;
+    details.dispatchEvent(new Event('toggle'));
+  };
+  await act(async () => openReview());
+  expect(button('インストール')?.disabled).toBe(false);
+
+  await act(async () => publish({ ...preview, revision: 4 }));
+  expect(host.querySelector('details')?.open).toBe(false);
+  expect(button('インストール')?.disabled).toBe(true);
+  await act(async () => openReview());
+  await act(async () => button('インストール')!.click());
+  expect(decide).toHaveBeenCalledTimes(2);
+  expect(decide).toHaveBeenLastCalledWith({
+    taskId: 'task-a',
+    id: 'proposal-a',
+    revision: 4,
+    decision: 'approve',
+  });
+  await act(async () => {
+    publish({ ...preview, revision: 5, phase: 'applying' });
+  });
+  expect(host.querySelector('pre')?.textContent).toContain('<b>literal</b>');
+  expect(button('インストール')).toBeUndefined();
+  await act(async () => {
+    publish({ ...preview, revision: 6, phase: 'finished', outcome: 'skill_installed' });
+  });
+  expect(host.textContent).toContain('Skillをインストールしました');
+  expect(host.querySelector('details')).toBeNull();
+  expect(host.textContent).not.toContain('Other draft');
+});
+
+it('keeps Skill installation disabled when Main has supplied no files to review', async () => {
+  current.set(selection.taskId, {
+    ...selection,
+    action: 'install_skill_draft',
+    phase: 'approval',
+    target: 'Draft',
+  });
+  await mount();
+  expect(host.textContent).toContain('確認できるSkillのファイルがありません。');
+  expect(button('インストール')?.disabled).toBe(true);
+  await act(async () => button('インストール')!.click());
+  expect(decide).not.toHaveBeenCalled();
+  expect(button('拒否')?.disabled).toBe(false);
+});
+
+it('does not replay a decision whose response was lost and can recheck before declining', async () => {
+  current.set(selection.taskId, selection);
+  await mount();
+  decide.mockRejectedValueOnce(new Error('Synthetic transport detail'));
+  await act(async () => button('参照フォルダーを選ぶ')!.click());
+  expect(host.textContent).toContain('操作結果を確認できませんでした');
+  expect(host.textContent).not.toContain('Synthetic transport detail');
+  expect(button('参照フォルダーを選ぶ')).toBeUndefined();
+  await act(async () => button('状態を再確認')!.click());
+  expect(decide).toHaveBeenCalledOnce();
+  await act(async () => {
+    button('拒否')!.click();
+    publish({ ...selection, revision: 2, phase: 'finished', outcome: 'declined' });
+  });
+  expect(decide).toHaveBeenLastCalledWith({
+    taskId: 'task-a',
+    id: 'proposal-a',
+    revision: 1,
+    decision: 'decline',
+  });
+  expect(host.textContent).toContain('提案を拒否しました');
+});
+
+it('does not show a stale update when switching tasks during an outstanding read', async () => {
+  const previous = deferred<SettingsProposalView>();
+  get.mockReturnValueOnce(previous.promise);
+  await mount();
+  const oldListener = [...subscribers][0]!;
+  useAppStore.setState({ selectedTaskId: 'task-b' });
+  current.set('task-b', {
+    ...selection,
+    id: 'proposal-b',
+    taskId: 'task-b',
+    action: 'check_github_login',
+    phase: 'finished',
+    outcome: 'github_cli_missing',
+    projectLabel: 'Second Project',
+  });
+  await mount('task-b');
+  expect(unsubscribed).toHaveBeenCalledOnce();
+  await act(async () => {
+    previous.resolve(selection);
+    oldListener(selection);
+  });
+  expect(host.textContent).toContain('GitHub CLIが見つかりません');
+  expect(host.textContent).not.toContain(selection.projectLabel);
+  expect(decide).not.toHaveBeenCalled();
+});
