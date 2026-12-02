@@ -322,6 +322,19 @@ export function workspacePermissionResourceFromGuard(
   });
 }
 
+export function referencePermissionResourceFromGuard(
+  guard: PathGuard,
+): Extract<PermissionResource, { kind: 'external-path' }> {
+  const { canonicalPath, identityDigest, classification } =
+    workspacePermissionResourceFromGuard(guard);
+  return {
+    kind: 'external-path',
+    canonicalPath,
+    identityDigest,
+    classification: classification === 'workspace' ? 'external' : classification,
+  };
+}
+
 /**
  * The protected classification a Workspace root itself carries, or null for an ordinary folder.
  * The home folder and a drive root stay null here: they have their own confirmation.
@@ -378,8 +391,8 @@ export function protectedWorkspaceRootLocationUnknown(
 export function protectedWorkspaceRootLabel(
   classification: Exclude<PathClassification, 'workspace' | 'unclassified'>,
 ): string {
-  if (classification === 'os-protected') return 'OS のシステムフォルダ';
-  if (classification === 'credential') return '認証情報を置くフォルダ';
+  if (classification === 'os-protected') return 'OS のシステムフォルダー';
+  if (classification === 'credential') return '認証情報を置くフォルダー';
   if (classification === 'app-private') return 'アプリの内部データの場所（AppData など）';
   return '鍵などを置く保護された場所';
 }

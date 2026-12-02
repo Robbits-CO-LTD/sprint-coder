@@ -4,12 +4,34 @@ import { IpcRouter } from './ipc';
 import { ProviderVerificationRequiredError } from './provider-verification';
 import { LIST_WORKSPACE_TOOL, SKILL_DRAFT_TOOL } from './provider-workspace-tools';
 import { ToolRegistry } from '@sprint-coder/domain';
-import type { ProviderExecutionRequest } from '@sprint-coder/contracts';
+import { IPC_CHANNELS, type ProviderExecutionRequest } from '@sprint-coder/contracts';
+import { GITHUB_WRITE_GUIDANCE, parseGithubActionInput } from '../github-issue-request';
+import type { StartedTurn } from './persistence';
+import type * as GithubIssueModule from './github-issue';
+
+const { approve, login, fetchIssue } = vi.hoisted(() => ({
+  approve: vi.fn<() => Promise<{ response: number }>>(),
+  login: vi.fn<() => Promise<string>>(),
+  fetchIssue: vi.fn<typeof fetch>(),
+}));
+
+vi.mock('./github-issue', async (importOriginal) => {
+  const actual = await importOriginal<typeof GithubIssueModule>();
+  return {
+    ...actual,
+    writeGithubContent: (...args: Parameters<typeof actual.writeGithubContent>) =>
+      actual.writeGithubContent(args[0], args[1], args[2], {
+        ...args[3],
+        readToken: login,
+        fetch: fetchIssue,
+      }),
+  };
+});
 
 vi.mock('electron', () => ({
   app: { isPackaged: false },
   clipboard: {},
-  dialog: {},
+  dialog: { showMessageBox: approve },
   ipcMain: { handle: vi.fn(), removeHandler: vi.fn(), removeListener: vi.fn() },
   MessageChannelMain: class {},
   BrowserWindow: class {},
@@ -30,9 +52,16 @@ it.each([
   { reasoning: false, verificationFailure: 'api_timeout' },
   { reasoning: false, rejectTools: 'draft' },
   { reasoning: false, rejectTools: 'ordinary' },
+  { reasoning: false, slowAntigravityLeader: true },
+  { reasoning: false, antigravityTimeout: true },
+  { reasoning: false, githubIssueDraft: true },
 ] as const)(
-  'settles the Provider Turn ($reasoning, $verificationFailure, $rejectTools)',
+  'settles the Provider Turn ($reasoning, $verificationFailure, $rejectTools, $slowAntigravityLeader, $antigravityTimeout, $githubIssueDraft)',
   async ({ reasoning, ...options }) => {
+    const slowAntigravityLeader = 'slowAntigravityLeader' in options;
+    const antigravityTimeout = 'antigravityTimeout' in options;
+    const githubIssueDraft = 'githubIssueDraft' in options;
+    const antigravity = slowAntigravityLeader || antigravityTimeout;
     const verificationFailure =
       'verificationFailure' in options ? options.verificationFailure : undefined;
     const rejectTools = 'rejectTools' in options ? options.rejectTools : undefined;
@@ -47,13 +76,20 @@ it.each([
     const taskId = 'task-658';
     const turnId = 'turn-658';
     const userMessageId = 'message-658';
+    const earlierReport = 'Windowsで設定を開くと画面が応答しなくなります。';
+    const draftRequest = 'https://github.com/team/repo/issues?q=is%3Aissue\nに起票して';
+    const draftText = [
+      'https://github.com/team/repo に Issue を起票して',
+      'タイトル: 設定を開くと応答しない',
+      `本文: ${earlierReport}`,
+    ].join('\n');
     const emit = vi.fn();
     const resources = new TurnStreamingResources(emit);
     if (reasoning) resources.begin(taskId, turnId);
     const connection = {
-      id: 'profile:ollama-658',
-      providerId: 'ollama',
-      runtimeKind: 'openai_compatible',
+      id: antigravity ? 'builtin:antigravity-cli' : 'profile:ollama-658',
+      providerId: antigravity ? 'antigravity' : 'ollama',
+      runtimeKind: antigravity ? 'builtin_cli' : 'openai_compatible',
       displayName: 'terminal',
       enabled: true,
       secretReference: null,
@@ -78,6 +114,20 @@ it.each([
     const execute = vi.fn((_connection: unknown, request: ProviderExecutionRequest) =>
       (async function* () {
         try {
+          if (slowAntigravityLeader) await new Promise((resolve) => setTimeout(resolve, 100_000));
+          if (antigravityTimeout) {
+            yield {
+              type: 'error' as const,
+              error: {
+                category: 'timeout' as const,
+                message: 'raw CLI detail must not be shown',
+                retryable: false,
+                retryAfterMs: null,
+                providerCode: 'request_timeout',
+              },
+            };
+            return;
+          }
           if (rejectTools !== undefined && request.tools?.length) {
             yield {
               type: 'error' as const,
@@ -96,7 +146,12 @@ it.each([
             resources.release(turnId);
             yield { type: 'reasoning_delta' as const, text: 'late after release\n' };
           }
-          yield { type: 'output_delta' as const, text: 'done' };
+          yield {
+            type: 'output_delta' as const,
+            text: githubIssueDraft
+              ? `\`\`\`text\n${draftText}\n\`\`\`\nこの文面だけを送ると承認したうえで起票できます。`
+              : 'done',
+          };
           yield { type: 'completed' as const, stopReason: 'completed' };
           // Only reached when the caller asks for another event after the terminal one.
           readAfterCompleted = true;
@@ -106,8 +161,33 @@ it.each([
         }
       })(),
     );
-    const appendDelta = vi.fn(() => ({ type: 'message.delta' }));
-    const fakeRouter = Object.create(IpcRouter.prototype) as Record<string, unknown>;
+    const appendDelta = vi.fn(
+      (_taskId: string, _turnId: string, _messageId: string, _text: string) => ({
+        type: 'message.delta',
+      }),
+    );
+    let activeTurn: string | null = githubIssueDraft ? null : turnId;
+    const fakeRouter = Object.create(IpcRouter.prototype) as Record<string, unknown> & {
+      register(): void;
+      startSelectedRuntime(turn: StartedTurn, userChatInput: boolean): Promise<void>;
+      startProviderTurn(
+        turn: StartedTurn,
+        connectionId: string,
+        teamTurn: boolean,
+        autoSkills: readonly unknown[],
+      ): Promise<void>;
+    };
+    const persistence = {
+      getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
+      getProviderConnection: () => connection,
+      getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
+      getActiveTurnId: () => activeTurn,
+      readTurnWorkspaceSetForTask: () => null,
+      changeStage: vi.fn(() => ({ type: 'stage.changed' })),
+      appendDelta,
+      recordTurnToolsDisabled,
+      recordRuntimeFailureDiagnostic: vi.fn(() => ({ diagnosticId: 'fixture' })),
+    };
     Object.assign(fakeRouter, {
       turnStreamingResources: resources,
       canceledRuntimeTurns: new Set<string>(),
@@ -142,29 +222,33 @@ it.each([
         })),
         revalidate: vi.fn(() => ({ valid: true, reason: 'test_valid' })),
       },
-      persistence: {
-        getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
-        getProviderConnection: () => connection,
-        getPermissionPolicy: () => ({ policyEpoch: 1 }),
-        getActiveTurnId: () => turnId,
-        readTurnWorkspaceSetForTask: () => null,
-        changeStage: vi.fn(() => ({ type: 'stage.changed' })),
-        appendDelta,
-        recordTurnToolsDisabled,
-        recordRuntimeFailureDiagnostic: vi.fn(() => ({ diagnosticId: 'fixture' })),
-      },
+      persistence,
       mailbox: { run: async (_taskId: string, action: () => unknown) => action() },
       publish: vi.fn(),
       ensureProviderEndpointConsent: vi.fn().mockResolvedValue(undefined),
       prepareContext: vi.fn(() => ({
         fragments: [
+          ...(githubIssueDraft
+            ? [
+                {
+                  id: 'earlier',
+                  taskId,
+                  source: 'history',
+                  trust: 'user',
+                  tokenEstimate: 10,
+                  content: earlierReport,
+                  createdAt: new Date(0).toISOString(),
+                  messageId: 'previous-message',
+                },
+              ]
+            : []),
           {
             id: 'current',
             taskId,
             source: 'history',
             trust: 'user',
             tokenEstimate: 1,
-            content: 'hello',
+            content: githubIssueDraft ? draftRequest : 'hello',
             createdAt: new Date(0).toISOString(),
             messageId: userMessageId,
           },
@@ -172,6 +256,7 @@ it.each([
         projectItems: [],
         projectSnapshotDigest: null,
       })),
+      acknowledgeRuntimeContext: vi.fn(),
       prepareProviderTurnImageAttachments: vi.fn(() => undefined),
       providerImageAttachmentStillValid: vi.fn().mockResolvedValue(true),
       providerEgressTrustForConnection: () => 'trusted-local',
@@ -179,13 +264,18 @@ it.each([
       applyProviderTurnEvent: vi.fn(),
       captureProviderToolImageBinding: vi.fn().mockResolvedValue(null),
       beginProviderSynthesis: vi.fn().mockResolvedValue(undefined),
-      completeProviderTeamTurn: vi.fn().mockResolvedValue('completed'),
-      finishAndAdvance: vi.fn(),
+      completeProviderTeamTurn: vi.fn(async () => {
+        if (githubIssueDraft) activeTurn = null;
+        return 'completed';
+      }),
+      finishAndAdvance: vi.fn((_taskId: string, completedTurnId: string) => {
+        if (githubIssueDraft && activeTurn === completedTurnId) activeTurn = null;
+      }),
       cancelProviderExecution: vi.fn().mockResolvedValue(undefined),
     });
     const started = {
       turnId,
-      text: 'hello',
+      text: githubIssueDraft ? draftRequest : 'hello',
       skills:
         rejectTools === 'draft'
           ? [{ selection: { ref: { source: 'builtin', skillId: 'skill-creator' } } }]
@@ -211,20 +301,104 @@ it.each([
       teamTurn: boolean,
       autoSkills: readonly unknown[],
     ) => Promise<void>;
+    type Handler = (input: object, event: object, envelope: object) => Promise<unknown>;
+    const handlers = new Map<string, Handler>();
+    const startSelected = vi.spyOn(fakeRouter, 'startSelectedRuntime');
+    const startProvider = vi.spyOn(fakeRouter, 'startProviderTurn');
+    let postTurnNumber = 0;
+    const send = (text: string, operationId: string) => {
+      const payload = { taskId, text, skills: [], attachmentIds: [] };
+      return handlers.get(IPC_CHANNELS.turnsStart)!(payload, {}, { payload, operationId });
+    };
+    if (githubIssueDraft) {
+      const register = (channel: string, _input: unknown, _output: unknown, handler: Handler) =>
+        handlers.set(channel, handler);
+      Object.assign(persistence, {
+        startTurn: (_taskId: string, text: string) => {
+          expect(activeTurn).toBeNull();
+          activeTurn = text === draftRequest ? turnId : `github-post-${++postTurnNumber}`;
+          return {
+            ...started,
+            turnId: activeTurn,
+            text,
+            skills: [],
+            autoSkills: [],
+            teamTurn: false,
+            runtimeKind: 'mock',
+            contextUsageEvents: [],
+          };
+        },
+      });
+      Object.assign(fakeRouter, {
+        handle: register,
+        handleMutation: register,
+        window: { webContents: { once: vi.fn() } },
+        githubActions: new Map(),
+        pendingTaskTitles: new Map(),
+        attachmentCapabilityByTurn: new Map(),
+        quarantinedRuntimeTasks: new Set(),
+        turnWorkspaceByTurn: new Map(),
+        turnLogCategoryByTurn: new Map(),
+        turnLogStartedAtByTurn: new Map(),
+        turnLogRuntimeByTurn: new Map(),
+        refreshTeamOfferWorkspace: vi.fn(),
+        rememberTaskTitleRequest: vi.fn(),
+        runMutation: (
+          _event: unknown,
+          _envelope: unknown,
+          _taskId: unknown,
+          _channel: unknown,
+          action: () => unknown,
+        ) => ({ executed: true, value: action() }),
+      });
+      fakeRouter.register();
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
+    if (slowAntigravityLeader) vi.useFakeTimers();
     try {
-      await Promise.race([
-        startProviderTurn.call(fakeRouter, started, connection.id, false, []),
+      const settled = Promise.race([
+        githubIssueDraft
+          ? (async () => {
+              await expect(send(draftRequest, 'draft-original')).resolves.toEqual({ turnId });
+              await startSelected.mock.results[0]?.value;
+              expect(startProvider).toHaveBeenCalledOnce();
+              await startProvider.mock.results[0]?.value;
+            })()
+          : startProviderTurn.call(fakeRouter, started, connection.id, slowAntigravityLeader, []),
         new Promise((_, reject) => {
           timer = setTimeout(
             () => reject(new Error('Provider Turn still waiting after completed')),
-            1_000,
+            slowAntigravityLeader ? 110_000 : 1_000,
           );
         }),
       ]);
+      if (slowAntigravityLeader) await vi.advanceTimersByTimeAsync(100_000);
+      await settled;
     } finally {
       clearTimeout(timer);
       resources.dispose();
+      if (slowAntigravityLeader) vi.useRealTimers();
+    }
+    if (slowAntigravityLeader) {
+      expect(fakeRouter.completeProviderTeamTurn).toHaveBeenCalledOnce();
+      expect(fakeRouter.cancelProviderExecution).not.toHaveBeenCalled();
+    }
+    if (antigravityTimeout) {
+      expect(appendDelta).toHaveBeenCalledExactlyOnceWith(
+        taskId,
+        turnId,
+        expect.any(String),
+        expect.stringContaining('制限時間'),
+      );
+      expect(fakeRouter.finishAndAdvance).toHaveBeenCalledWith(
+        taskId,
+        turnId,
+        'failed',
+        undefined,
+        'cli_failed',
+      );
+      expect(execute).toHaveBeenCalledOnce();
+      return;
     }
     if (verificationFailure !== undefined) {
       expect(execute).not.toHaveBeenCalled();
@@ -267,6 +441,99 @@ it.each([
       return;
     }
     expect(execute).toHaveBeenCalledOnce();
+    expect(execute.mock.calls[0]?.[1].messages).toContainEqual({
+      role: 'system',
+      content: GITHUB_WRITE_GUIDANCE,
+    });
+    if (githubIssueDraft) {
+      const messages = execute.mock.calls[0]?.[1].messages;
+      expect(messages).toEqual(
+        expect.arrayContaining([
+          { role: 'user', content: earlierReport },
+          { role: 'user', content: draftRequest },
+        ]),
+      );
+      expect(appendDelta).toHaveBeenCalledOnce();
+      const output = appendDelta.mock.calls[0]?.[3];
+      const copiedDraft = /^```text\n([\s\S]*?)\n```/u.exec(output ?? '')?.[1];
+      expect(copiedDraft).toBe(draftText);
+      if (copiedDraft === undefined) throw new Error('Provider did not return a copyable draft');
+      expect(parseGithubActionInput(copiedDraft)).toEqual({
+        kind: 'create',
+        request: {
+          action: 'issue',
+          repository: 'team/repo',
+          title: '設定を開くと応答しない',
+          body: earlierReport,
+        },
+      });
+      expect(approve).not.toHaveBeenCalled();
+      expect(login).not.toHaveBeenCalled();
+      expect(fetchIssue).not.toHaveBeenCalled();
+
+      approve.mockResolvedValueOnce({ response: 0 });
+      await expect(send(copiedDraft, 'draft-cancel')).resolves.toEqual({ turnId: 'github-post-1' });
+      await startSelected.mock.results[1]?.value;
+      expect(approve).toHaveBeenCalledOnce();
+      expect(login).not.toHaveBeenCalled();
+      expect(fetchIssue).not.toHaveBeenCalled();
+      expect(appendDelta).toHaveBeenLastCalledWith(
+        taskId,
+        'github-post-1',
+        expect.any(String),
+        expect.stringContaining('取り消しました'),
+      );
+
+      let approvePost!: () => void;
+      approve.mockReturnValueOnce(
+        new Promise((resolve) => {
+          approvePost = () => resolve({ response: 1 });
+        }),
+      );
+      login.mockResolvedValueOnce('fixture-token');
+      const issueUrl = 'https://github.com/team/repo/issues/42';
+      fetchIssue.mockResolvedValueOnce(
+        Response.json(
+          { number: 42, repository_url: 'https://api.github.com/repos/team/repo' },
+          { status: 201 },
+        ),
+      );
+      await expect(send(copiedDraft, 'draft-approve')).resolves.toEqual({
+        turnId: 'github-post-2',
+      });
+      expect(approve).toHaveBeenCalledTimes(2);
+      expect(approve).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          defaultId: 0,
+          detail: [
+            '送信先: https://github.com/team/repo',
+            'タイトル: 設定を開くと応答しない',
+            `本文:\n${earlierReport}`,
+          ].join('\n\n'),
+        }),
+      );
+      expect(login).not.toHaveBeenCalled();
+      expect(fetchIssue).not.toHaveBeenCalled();
+      approvePost();
+      await startSelected.mock.results[2]?.value;
+      expect(login).toHaveBeenCalledOnce();
+      expect(fetchIssue).toHaveBeenCalledExactlyOnceWith(
+        'https://api.github.com/repos/team/repo/issues',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ title: '設定を開くと応答しない', body: earlierReport }),
+        }),
+      );
+      expect(appendDelta).toHaveBeenLastCalledWith(
+        taskId,
+        'github-post-2',
+        expect.any(String),
+        expect.stringContaining(issueUrl),
+      );
+      expect(activeTurn).toBeNull();
+      expect(execute).toHaveBeenCalledOnce();
+    }
     expect(readAfterCompleted).toBe(false);
     expect(streamClosed).toBe(true);
     expect(resources.size).toBe(0);

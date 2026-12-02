@@ -738,7 +738,7 @@ export function ProviderConnectionCard({
               disabled={disabled || verifying}
               onClick={() => onRetry(connection)}
             >
-              <RefreshCw size={13} />
+              <RefreshCw size={14} />
               {verifying ? '検証中' : login ? 'ログイン・接続確認' : '接続を再検証'}
             </button>
           </div>
@@ -979,7 +979,7 @@ export function ProviderAddConnectionForm({
               title={showKey ? 'APIキーを隠す' : 'APIキーを表示'}
               onClick={onToggleKey}
             >
-              {showKey ? <EyeOff size={15} /> : <Eye size={15} />}
+              {showKey ? <EyeOff size={16} /> : <Eye size={16} />}
             </button>
           </div>
           <p className="settings-hint" id={KEY_HINT_ID}>
@@ -1355,7 +1355,7 @@ export function ProviderSettingsSection({ active }: { active: boolean }) {
             onClick={() => void refresh(true)}
             disabled={busy || !supported || (canRedetectCli && checkingCli)}
           >
-            <RefreshCw size={13} />
+            <RefreshCw size={14} />
             {canRedetectCli ? (checkingCli ? CLI_CHECKING_LABEL : CLI_RECHECK_LABEL) : '再読み込み'}
           </button>
         </div>

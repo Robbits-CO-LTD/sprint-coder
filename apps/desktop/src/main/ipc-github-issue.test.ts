@@ -63,7 +63,7 @@ const commentInput =
 const pullInput =
   'https://github.com/team/repo にPRを作成して\n元ブランチ: fix/settings\n先ブランチ: main\nタイトル: 設定の修正\n本文: 設定画面を修正しました。';
 
-function harness(text = input) {
+function harness(text = input, connected = false, withSkill = false) {
   const localOnly = vi.fn(() => false);
   let activeTurn: string | null = 'turn-1';
   let policyEpoch = 1;
@@ -71,6 +71,7 @@ function harness(text = input) {
     activeTurn = null;
   });
   const appendDelta = vi.fn();
+  const startProviderTurn = vi.fn().mockResolvedValue(undefined);
   const prepareLocalGithubPush = vi.fn();
   const cancelTurnAndFinishGoal = vi.fn((_taskId: string, _turnId: string, _message?: string) => {
     activeTurn = null;
@@ -81,11 +82,19 @@ function harness(text = input) {
     return { started: { turnId: activeTurn }, canceledEvent: null };
   });
   const persistence = {
+    getRuntime: () => 'mock',
+    getStoredRuntime: () => null,
     getActiveTurnId: () => activeTurn,
     getOperationResult: () => ({ found: false }),
     replaceActiveTurn,
     getPermissionPolicy: () => ({ policyEpoch, revokedCapabilities: [] }),
     getTask: () => ({ localOnly: localOnly() }),
+    getProviderConnection: () => ({
+      enabled: connected,
+      providerId: 'test-provider',
+      verification: { status: 'unavailable' },
+    }),
+    getTaskModelSelection: () => started.modelSelection,
     readTurnWorkspaceSetForTask: () => ({
       primaryRootId: 'root',
       roots: [{ rootId: 'root', path: '/fixture' }],
@@ -106,6 +115,11 @@ function harness(text = input) {
       canceledRuntimeTurns: new Set(),
       pendingTaskTitles: new Map(),
       attachmentCapabilityByTurn: new Map(),
+      quarantinedRuntimeTasks: new Set(),
+      turnStreamingResources: { begin: () => ({}) },
+      turnRuntimes: new Map(),
+      turnWorkspaceByTurn: new Map(),
+      startProviderTurn,
       publish: vi.fn(),
       finishAndAdvance: finish,
     },
@@ -115,8 +129,27 @@ function harness(text = input) {
     text,
     runtimeKind: 'mock',
     model: 'auto',
-    modelSelection: { connectionId: null, requestedProvider: null, requestedModel: null },
-    skills: [],
+    modelSelection: connected
+      ? {
+          connectionId: 'test-connection',
+          requestedProvider: 'test-provider',
+          requestedModel: 'test-model',
+        }
+      : { connectionId: null, requestedProvider: null, requestedModel: null },
+    skills: withSkill
+      ? [
+          {
+            selection: {
+              kind: 'chat',
+              ref: { source: 'builtin', skillId: 'test-skill', digest: 'a'.repeat(64) },
+            },
+            name: 'Fixture',
+            description: '',
+            content: 'Draft from the conversation.',
+            packagePath: '/fixture',
+          },
+        ]
+      : [],
     autoSkills: [],
     teamTurn: false,
     sealId: 'seal',
@@ -138,6 +171,7 @@ function harness(text = input) {
   };
   return {
     prepareLocalGithubPush,
+    startProviderTurn,
     start: () => router.startSelectedRuntime(started, true),
     registerIpc() {
       type Handler = (input: object, event: object, envelope: object) => Promise<unknown>;
@@ -153,7 +187,7 @@ function harness(text = input) {
         handle: register,
         handleMutation: register,
         refreshTeamOfferWorkspace: vi.fn(),
-        resolveTurnSkills: async () => [],
+        resolveTurnSkills: async () => started.skills,
         pendingStopAndSendByOperation: new Map(),
         cancelRuntime: async () => {
           await running;
@@ -178,7 +212,12 @@ function harness(text = input) {
       return {
         start: async () => {
           const accepted = await handlers.get(IPC_CHANNELS.turnsStart)!(
-            { taskId: started.event.taskId, text, skills: [], attachmentIds: [] },
+            {
+              taskId: started.event.taskId,
+              text,
+              skills: started.skills.map(({ selection }) => selection),
+              attachmentIds: [],
+            },
             {},
             {},
           );
@@ -281,6 +320,19 @@ describe('GitHub Issue request in chat', () => {
     expect(parseGithubActionInput(input.replace('github.com', 'example.com'))).toMatchObject({
       kind: 'incomplete',
     });
+  });
+
+  it('uses copied list links only as drafting context and never as write destinations', () => {
+    const copied = 'https://github.com/team/repo/issues?q=is%3Aissue#results';
+    const request = `${copied} に Issue を起票して`;
+    expect(parseGithubActionInput(request)).toEqual({ kind: 'incomplete', action: 'issue' });
+    expect(parseGithubActionInput(`${request}\nタイトル: 設定\n本文: 開かない`)).toEqual({
+      kind: 'incomplete',
+      action: 'issue',
+    });
+    expect(
+      parseGithubActionInput(`${copied.replace('github.com', 'github.com.example')}\nに起票して`),
+    ).toBeNull();
   });
 
   it('shows the exact request, and performs one fixed POST after explicit approval', async () => {
@@ -464,6 +516,73 @@ describe('GitHub Issue request in chat', () => {
       expect.stringContaining(GITHUB_ISSUE_INPUT_EXAMPLE),
     );
   });
+
+  it.each([
+    'GitHubにIssueを起票して',
+    'GitHub に起票して',
+    'https://github.com/team/repo/issues\nに起票して',
+    'https://github.com/team/repo/issues\n\nIssueを起票して',
+    'https://github.com/team/repo/issues に Issue を起票して',
+    'https://github.com/team/repo/issues?q=is%3Aissue\r\nに起票して',
+    'https://github.com/team/repo/issues?q=is%3Aissue#results に Issue を起票して',
+    'team/repo に起票して',
+    'https://github.com/team/repo/issues に起票して',
+    'https://github.com/team/repo/issues?q=is%3Aissue に起票して',
+  ])(
+    'drafts a short issue request through the selected AI without GitHub egress (%s)',
+    async (text) => {
+      const online = harness(text, true);
+      await online.registerIpc().start();
+      expect(online.startProviderTurn).toHaveBeenCalledWith(
+        expect.objectContaining({ text }),
+        'test-connection',
+        false,
+        [],
+      );
+
+      const local = harness(text, true);
+      local.localOnly.mockReturnValue(true);
+      await local.registerIpc().start();
+      expect(local.startProviderTurn).not.toHaveBeenCalled();
+      expect(local.finish).toHaveBeenCalledWith(
+        'task-1',
+        'turn-1',
+        'completed',
+        expect.stringContaining(GITHUB_ISSUE_INPUT_EXAMPLE),
+      );
+      expect(showMessageBox).not.toHaveBeenCalled();
+      expect(login).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
+
+  it('allows a Skill while preparing an issue draft and rejects it on the write itself', async () => {
+    const draft = harness('https://github.com/team/repo/issues\nに起票して', true, true);
+    await draft.registerIpc().start();
+    expect(draft.startProviderTurn).toHaveBeenCalledWith(
+      expect.objectContaining({ skills: [expect.objectContaining({ name: 'Fixture' })] }),
+      'test-connection',
+      false,
+      [],
+    );
+
+    const write = harness(input, true, true);
+    await expect(write.registerIpc().start()).rejects.toThrow('画像やSkillを外して');
+    expect(showMessageBox).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'keeps the issue format available with a selected Skill and no usable AI (localOnly=%s)',
+    async (isLocal) => {
+      const draft = harness('GitHub に起票して', false, true);
+      draft.localOnly.mockReturnValue(isLocal);
+      await expect(draft.registerIpc().start()).rejects.toThrow(GITHUB_ISSUE_INPUT_EXAMPLE);
+      expect(draft.startProviderTurn).not.toHaveBeenCalled();
+      expect(showMessageBox).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
 
   it('blocks a local-only Task and rechecks authority after reading the login', async () => {
     const local = harness();

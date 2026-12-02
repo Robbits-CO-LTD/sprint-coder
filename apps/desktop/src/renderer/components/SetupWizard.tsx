@@ -543,6 +543,7 @@ export function SetupWizard({
   const rootRef = useRef<HTMLElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const skyRef = useRef<SetupSky | null>(null);
+  const animateSky = animate && step === 'team';
   const lastPress = useRef<{ x: number; y: number; at: number } | null>(null);
   // The logo film plays once per Setup, before the welcome: the full one until this person has
   // seen it — in the first run's Setup and in the one laid over the app at launch alike — a short
@@ -574,14 +575,14 @@ export function SetupWizard({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (canvas === null) return;
-    const sky = new SetupSky(canvas, { animate });
+    const sky = new SetupSky(canvas, { animate: animateSky });
     sky.setTeamPalette(SKY_TEAM);
     skyRef.current = sky;
     return () => {
       sky.destroy();
       skyRef.current = null;
     };
-  }, [animate]);
+  }, [animateSky]);
 
   // The stage's colour, pace and crowd follow the step — and, on "返事の仕方", the choices.
   useEffect(() => {
@@ -592,11 +593,9 @@ export function SetupWizard({
     sky.setDensity(look.density);
     // On the Team step the racing cursors keep to the band under the scene, where nothing covers them.
     if (step === 'team') sky.setTeam(teamMode, 0.86, 0.045);
-    // On the welcome, the swarm crosses the whole window, one lane in each band.
-    else if (step === 'welcome') sky.setTeam('proactive', 0.5, 0.19);
     else sky.setTeam(null);
     // A sky made again (motion switched on or off) must get the current look too.
-  }, [animate, preferences, step, teamMode]);
+  }, [animateSky, preferences, step, teamMode]);
 
   /** Where a choice was made: the last press if it was just now, else the focused control. */
   const choicePoint = useCallback((): { x: number; y: number } => {
@@ -920,7 +919,7 @@ export function SetupWizard({
             ?.querySelector<HTMLElement>('.setup-error, [data-testid="setup-finish"]')
             ?.focus({ preventScroll: true }),
         );
-        setError('最初の Task を作れませんでした。もう一度お試しください。');
+        setError('最初のタスクを作れませんでした。もう一度お試しください。');
         return;
       }
       writeSetupComplete();
@@ -1096,7 +1095,7 @@ export function SetupWizard({
         };
       }}
       onPointerMove={(event) => {
-        if (!animate) return;
+        if (!animateSky) return;
         const box = event.currentTarget.getBoundingClientRect();
         skyRef.current?.setPointer(event.clientX - box.left, event.clientY - box.top);
       }}
@@ -1143,7 +1142,7 @@ export function SetupWizard({
             // Not while a step is being saved: it closes once the save is over.
             disabled={busy}
           >
-            <X size={18} />
+            <X size={16} />
           </button>
         )}
       </header>
@@ -1171,7 +1170,7 @@ export function SetupWizard({
       {/* If making the first Task takes a while, say so: never a screen with nothing on it. */}
       {leaving && (
         <p className="setup-leaving-note" role="status" data-testid="setup-leaving-note">
-          最初の Task を準備しています…
+          最初のタスクを準備しています…
         </p>
       )}
 
@@ -1283,7 +1282,7 @@ export function SetupWizard({
                     </button>
                   )}
                   <button type="button" className="setup-secondary" onClick={openSettings}>
-                    <Settings size={15} /> 接続を設定
+                    <Settings size={16} /> 接続を設定
                   </button>
                 </div>
               </>
@@ -1493,12 +1492,12 @@ export function SetupWizard({
                   onClick={() => void chooseFolder()}
                   disabled={busy}
                 >
-                  <Folder size={19} />
+                  <Folder size={16} />
                   <span>
                     <strong>{folder?.label ?? 'フォルダーを選ぶ'}</strong>
                     <small>{folder?.path ?? '今あるフォルダーでも、新しいフォルダーでも'}</small>
                   </span>
-                  {folder && <Check size={17} />}
+                  {folder && <Check size={16} />}
                 </button>
               </>
             )}
@@ -1587,7 +1586,7 @@ export function SetupWizard({
               onClick={() => void leave('back')}
               disabled={busy}
             >
-              <ArrowLeft size={15} /> 戻る
+              <ArrowLeft size={16} /> 戻る
             </button>
             {/* In the footer, so it stays in view however small the window is. */}
             {step === 'done' && (
@@ -1598,7 +1597,7 @@ export function SetupWizard({
                 onClick={() => void finish()}
                 disabled={busy}
               >
-                {replay ? '完了' : busy ? 'Task を準備中…' : '最初の Task を始める'}{' '}
+                {replay ? '完了' : busy ? 'タスクを準備中…' : '最初のタスクを始める'}{' '}
                 {replay ? <Check size={16} /> : <ArrowRight size={16} />}
               </button>
             )}
@@ -1628,7 +1627,7 @@ export function SetupWizard({
                     : step === 'workspace' && folder === null
                       ? 'あとで設定'
                       : '続ける'}{' '}
-                  <ArrowRight size={15} />
+                  <ArrowRight size={16} />
                 </button>
               </span>
             )}

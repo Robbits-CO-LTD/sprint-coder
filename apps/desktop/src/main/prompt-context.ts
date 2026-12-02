@@ -16,9 +16,12 @@ import { digestCanonical } from './context-compiler';
 import { gitExecFile, safeGitExec, safeGitExecFile } from './safe-git';
 import {
   FOLDER_ADD_REQUEST_GUIDANCE,
+  REFERENCE_FOLDER_PROJECT_GUIDANCE,
+  REFERENCE_FOLDER_TOOL_GUIDANCE,
   SKILL_REQUEST_GUIDANCE,
   WORKSPACE_REQUEST_GUIDANCE,
 } from '../chat-continuation';
+import { GITHUB_WRITE_GUIDANCE } from '../github-issue-request';
 
 export const PROMPT_CONTEXT_VERSION = 1;
 const MAX_WORKSPACE_RULE_BYTES = 24 * 1024;
@@ -350,6 +353,7 @@ async function workspaceRuleCandidates(root: string): Promise<string[]> {
     root,
     [
       'ls-files',
+      '-z',
       '--cached',
       '--others',
       '--exclude-standard',
@@ -360,7 +364,7 @@ async function workspaceRuleCandidates(root: string): Promise<string[]> {
     PROMPT_GIT_OPTIONS,
   );
   if (output !== null) {
-    for (const item of output.split(/\r?\n/u).filter(Boolean).slice(0, 64)) {
+    for (const item of output.split('\0').filter(Boolean).slice(0, 64)) {
       const path = resolve(root, item);
       const nested = relative(root, path);
       if (nested !== '..' && !nested.startsWith('..' + sep) && !isAbsolute(nested))
@@ -469,12 +473,11 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
     (context.tools.length > 0 || context.desktopControlNeedsProject)
   )
     lines.push(`- ${WORKSPACE_REQUEST_GUIDANCE}`);
-  if (
-    context.agent.role === 'primary' &&
-    context.environment.workspaceRoots.length > 0 &&
-    context.tools.length > 0
-  )
-    lines.push(`- ${FOLDER_ADD_REQUEST_GUIDANCE}`);
+  if (context.agent.role === 'primary') {
+    if (context.tools.some(({ name }) => name === 'list_reference_folders'))
+      lines.push(`- ${FOLDER_ADD_REQUEST_GUIDANCE}`, `- ${REFERENCE_FOLDER_TOOL_GUIDANCE}`);
+    else lines.push(`- ${REFERENCE_FOLDER_PROJECT_GUIDANCE}`);
+  }
   if (context.environment.workspaceRoots.length > 1)
     lines.push(
       '- 複数のWorkspaceフォルダがある。primary以外のフォルダを読む・書く・コマンドを実行するときは、ツールの rootId に workspaceRoots のそのフォルダの rootId を渡す（path はそのフォルダからの相対パス）。rootId を省いた相対パスは primary のフォルダとして扱う。どれか1つのフォルダの中を指す絶対パスは、rootId を省いてもそのフォルダとして扱う。',
@@ -494,7 +497,9 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
       );
     if (context.tools.some(({ name }) => name === 'exec_command' || name === 'sprint_exec_command'))
       lines.push(
-        '作業フォルダーのコマンドはフルアクセスでも外部と通信できない。GitHub CLIでの起票、リモートとのgit clone・push、パッケージ取得が必要で専用ツールもないときは、最初に制限を説明し、利用者の端末で実行する手順を示す。',
+        context.agent.role === 'primary'
+          ? '作業フォルダーのコマンドはフルアクセスでも外部と通信できない。GitHubのIssue起票・コメント・PR作成は下の「GitHubへの書き込み」の書式で案内する。リモートとのgit clone、パッケージ取得が必要で専用ツールもないときは、最初に制限を説明し、利用者の端末で実行する手順を示す。'
+          : '作業フォルダーのコマンドはフルアクセスでも外部と通信できない。GitHub CLIでの起票、リモートとのgit clone・push、パッケージ取得が必要で専用ツールもないときは、最初に制限を説明し、利用者の端末で実行する手順を示す。',
       );
     lines.push('一覧にないツールを利用可能だと仮定しない。');
   }
@@ -503,6 +508,8 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
     for (const skill of context.skills) lines.push(`- ${skill}`);
     lines.push('未選択のSkillを利用可能だと仮定しない。');
   }
+  if (context.agent.role === 'primary')
+    lines.push('', 'GitHubへの書き込み:', `- ${GITHUB_WRITE_GUIDANCE}`);
   if (context.integrations.length > 0) {
     lines.push('', 'このTurnで接続済みの統合:');
     for (const integration of context.integrations) lines.push(`- ${integration}`);
@@ -558,7 +565,7 @@ export function renderDesktopControl(command: string, macos: boolean): string[] 
     '- attached が true で、handed_off も new_instance も true でない時の窓は、利用者が元から開いていた窓。新しい窓を開けるアプリ（ブラウザー・エディターなど）では、--no-attach を付けて 1 回だけ起動し直し、新しく開いた窓で作業する（利用者の窓の中身、開いているタブや書きかけは変えない）。結果に existing_window: true が付いた時（--no-attach でも新しい窓が出なかった、またはトレイのアプリが隠していた窓を出し直した。window は起動の前からあった窓。メールやチャットのように窓が 1 つのアプリ）は、--no-attach を繰り返さず、利用者が頼んだ作業の範囲でその窓を使ってよい。読むのが目的なら読むだけにし、開いている画面・書きかけ・設定を変えず、閉じない。',
     '- 利用者が「今開いている〇〇の窓で」と頼んだ時は、その窓を使う。同じアプリの窓が複数ある時は list-windows で id を調べて --window-id を付ける。',
     '- launch の結果の窓の id で WINDOW_NOT_FOUND になったら、起動の途中に出た splash の窓が閉じたことがある。list-windows で窓を取り直す。',
-    '- 操作の対象は ref か --window-id で指定する。利用者は承認カードで「このアプリは Task 中許可」を選べ、そのアプリへの読み取りと裏の操作は確認なしで進むが、対象を確かめられない実行・前面を使う操作・起動・終了は毎回確認になる。Task の権限がフルアクセスの時は、確認のカードは出ず、どの操作も確認なしで実行される（拒否される形は拒否のまま）。確認があるかどうかは権限の設定による。許可の有無で操作の進め方は変えない。',
+    '- 操作の対象は ref か --window-id で指定する。利用者は承認カードで「このアプリはタスク中許可」を選べ、そのアプリへの読み取りと裏の操作は確認なしで進むが、対象を確かめられない実行・前面を使う操作・起動・終了は毎回確認になる。Task の権限がフルアクセスの時は、確認のカードは出ず、どの操作も確認なしで実行される（拒否される形は拒否のまま）。確認があるかどうかは権限の設定による。許可の有無で操作の進め方は変えない。',
     '- メニューが click で開かない時は expand を使い、開いた直後の中身は batch で expand と snapshot を続けて読む（batch の引数は [{"command":"expand","args":{"ref_id":"<ref>"}},{"command":"snapshot","args":{"window_id":"<id>"}}] の形）。',
     ...(macos
       ? [

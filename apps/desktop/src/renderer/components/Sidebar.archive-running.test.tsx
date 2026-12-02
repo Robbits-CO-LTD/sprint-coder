@@ -110,7 +110,7 @@ describe('the sidebar’s archive of a Task that still moves (issue #1225)', () 
       expect(button.getAttribute('aria-disabled')).toBe('true');
       // Still focusable (no disabled attribute), so the reason is reachable and read out.
       expect(button.disabled).toBe(false);
-      const reason = `このTaskは、まだ動いています（${part}）。${stop}で止めてから、アーカイブしてください。`;
+      const reason = `このタスクは、まだ動いています（${part}）。${stop}で止めてから、アーカイブしてください。`;
       expect(button.title).toBe(reason);
       const note = document.getElementById(button.getAttribute('aria-describedby')!);
       expect(note?.textContent).toBe(reason);
@@ -132,7 +132,7 @@ describe('the sidebar’s archive of a Task that still moves (issue #1225)', () 
     const button = archiveButton();
     expect(button.getAttribute('aria-disabled')).toBe('true');
     expect(button.title).toBe(
-      'このTaskは、まだ動いています（停止を確認できなかったAIの作業）。停止を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。',
+      'このタスクは、まだ動いています（停止を確認できなかったAIの作業）。停止を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。',
     );
     await act(async () => button.click());
     expect(onToggleArchive).not.toHaveBeenCalled();
@@ -151,7 +151,7 @@ describe('the sidebar’s archive of a Task that still moves (issue #1225)', () 
     const button = archiveButton();
     expect(button.getAttribute('aria-disabled')).toBe('true');
     const reason =
-      'このTaskは、まだ動いています（終了を確かめているWorker 1人）。Workerの終了を確かめ終わるまで少し待ってから、アーカイブしてください。待っても続く時は、アプリを再起動してください。';
+      'このタスクは、まだ動いています（終了を確かめているWorker 1人）。Workerの終了を確かめ終わるまで少し待ってから、アーカイブしてください。待っても続く時は、アプリを再起動してください。';
     expect(button.title).toBe(reason);
     expect(document.getElementById(button.getAttribute('aria-describedby')!)?.textContent).toBe(
       reason,
@@ -209,7 +209,7 @@ describe('the sidebar’s archive of a Task that still moves (issue #1225)', () 
   it('shows Main’s refusal on the row as an alert, until it is closed', async () => {
     const onDismiss = vi.fn();
     const message =
-      'このTaskは、まだ動いています（AIの作業）。AIの作業は入力欄の「実行を停止」で止めてから、アーカイブしてください。';
+      'このタスクは、まだ動いています（AIの作業）。AIの作業は入力欄の「実行を停止」で止めてから、アーカイブしてください。';
     await renderRow(task, { notice: message, onDismiss });
     const alert = container.querySelector('[role="alert"]');
     expect(alert?.textContent).toContain(message);
@@ -309,7 +309,7 @@ describe('the sidebar’s archive of a Task that still moves (issue #1225)', () 
     const running = { ...task, runningWork: { turn: false, team: false, workers: 0, commands: 2 } };
     useAppStore.setState({ tasks: [running] });
     await act(async () =>
-      root.render(<StoreRow notice="このTaskは、まだ動いています（実行中のコマンド 2件）。" />),
+      root.render(<StoreRow notice="このタスクは、まだ動いています（実行中のコマンド 2件）。" />),
     );
     const notice = container.querySelector('.sb-task-notice')!;
     expect(notice.querySelector('.sb-stop-commands')?.textContent).toBe('実行中のコマンドを停止');
@@ -328,7 +328,7 @@ describe('the store’s archive (issue #1225)', () => {
       runningWork: { turn: true, team: false, workers: 0, commands: 0 },
     };
     const refusal =
-      'このTaskは、まだ動いています（AIの作業）。先に停止してから、アーカイブしてください。';
+      'このタスクは、まだ動いています（AIの作業）。先に停止してから、アーカイブしてください。';
     vi.stubGlobal('sprintCoder', {
       tasks: {
         setArchived: vi.fn(async () => {

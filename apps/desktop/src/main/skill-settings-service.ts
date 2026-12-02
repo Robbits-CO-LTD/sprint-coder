@@ -17,6 +17,7 @@ import {
   SkillStore,
   SkillStoreError,
   type CreatedSkillFile,
+  type CreatedSkillValidation,
   type ResolvedSkillPackage,
   type SkillCatalogSnapshotEntry,
 } from './skill-store';
@@ -357,6 +358,22 @@ export class SkillSettingsService {
           : 'Chat SkillへTeam Blueprintを含めることはできません',
       );
     assertDraftCompatibility(validation.compatibility);
+    return this.saveDraft(store, validation, input.files);
+  }
+
+  async importDraftFromFolder(folder: string): Promise<SkillDraft> {
+    const store = await this.getStore();
+    const { skillId, files } = await store.readSelectedDraftSource(folder);
+    const validation = store.validateCreatedSkill(skillId, files);
+    return this.saveDraft(store, validation, files, validation.compatibility);
+  }
+
+  private async saveDraft(
+    store: SkillStore,
+    validation: CreatedSkillValidation,
+    files: readonly CreatedSkillFile[],
+    compatibility?: SkillCompatibilityReport,
+  ): Promise<SkillDraft> {
     await store.assertCreatedSkillNameAvailable(validation.skillId);
     const now = new Date(this.now()).toISOString();
     const draft: SkillDraft = {
@@ -366,7 +383,8 @@ export class SkillSettingsService {
       name: validation.name,
       description: validation.description,
       digest: validation.digest,
-      files: input.files.map((file) => ({ ...file })),
+      files: files.map((file) => ({ ...file })),
+      ...(compatibility === undefined ? {} : { compatibility }),
       createdAt: now,
       updatedAt: now,
     };
@@ -376,16 +394,27 @@ export class SkillSettingsService {
   }
 
   async installDraft(draftId: string, expectedDigest: string): Promise<SkillCatalogItem> {
-    const draft =
-      this.drafts.get(draftId) ?? (await this.listDrafts()).find(({ id }) => id === draftId);
-    if (draft === undefined)
-      throw new SkillSettingsError('NOT_FOUND', 'Skill Draftが見つかりません');
+    const store = await this.getStore();
+    const draft = await store.readCreatedDraft(draftId);
+    if (draft === null) throw new SkillSettingsError('NOT_FOUND', 'Skill Draftが見つかりません');
     if (draft.digest !== expectedDigest)
       throw new SkillSettingsError('SOURCE_CHANGED', SKILL_DRAFT_SOURCE_CHANGED);
-    const validation = (await this.getStore()).validateCreatedSkill(draft.skillId, draft.files);
+    const validation = store.validateCreatedSkill(draft.skillId, draft.files);
     assertDraftCompatibility(validation.compatibility);
-    const installed = await (await this.getStore()).installCreatedSkill(draft.skillId, draft.files);
-    await (await this.getStore()).removeCreatedDraft(draftId);
+    const installed = await store
+      .installCreatedSkill(draft.skillId, draft.files)
+      .catch(async (error: unknown) => {
+        if (!(error instanceof SkillStoreError && error.code === 'NAME_EXISTS')) throw error;
+        // A previous install can commit before the draft is removed. A retry may finish that
+        // cleanup, but it must never overwrite a different Skill with the same name.
+        const existing = (await store.listSelectable()).find(
+          ({ source, skillId, digest }) =>
+            source === 'created' && skillId === draft.skillId && digest === expectedDigest,
+        );
+        if (existing === undefined) throw error;
+        return existing;
+      });
+    await store.removeCreatedDraft(draftId);
     this.drafts.delete(draftId);
     await this.refreshContextCatalog();
     return {

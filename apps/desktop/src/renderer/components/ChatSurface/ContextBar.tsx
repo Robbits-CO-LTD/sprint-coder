@@ -302,7 +302,7 @@ function ContextUsageChip({ taskId }: { taskId: string }) {
               </li>
             ))}
             <li className="ctx-usage-row" data-testid="context-project-tokens">
-              <span className="ctx-usage-label">Project</span>
+              <span className="ctx-usage-label">プロジェクト</span>
               <span className="ctx-usage-tokens">{usage.projectTokens.toLocaleString()}</span>
             </li>
           </ul>

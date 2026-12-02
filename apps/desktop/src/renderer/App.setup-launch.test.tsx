@@ -8,13 +8,25 @@ import { LOGO_INTRO_SEEN_KEY } from './lib/setup-logo-intro';
 import { SETUP_COMPLETE_KEY, SETUP_REPLAY_EVENT, isSetupShowing } from './lib/setup-preference';
 import type * as UiSound from './lib/ui-sound';
 
+const observeSidebarMount = vi.hoisted(() => vi.fn());
+
 // The app shell around the Setup is stubbed: these tests are about which Setup the launch shows.
 vi.mock('./lib/ui-sound', async (importOriginal) => ({
   ...(await importOriginal<typeof UiSound>()),
   playInterfaceCue: vi.fn(),
   unlockSoundEffects: vi.fn().mockResolvedValue(false),
 }));
-vi.mock('./components/Sidebar', () => ({ Sidebar: () => <nav data-testid="stub-sidebar" /> }));
+vi.mock('./components/Sidebar', async () => {
+  const { useLayoutEffect } = await import('react');
+  return {
+    Sidebar: () => {
+      useLayoutEffect(() => {
+        observeSidebarMount();
+      }, []);
+      return <nav data-testid="stub-sidebar" />;
+    },
+  };
+});
 vi.mock('./components/TaskHeader', () => ({ TaskHeader: () => null }));
 vi.mock('./components/GraphPanel', () => ({ GraphPanel: () => null }));
 vi.mock('./components/ChatSurface/SurfaceLayer', () => ({
@@ -118,6 +130,7 @@ async function press(testId: string) {
 }
 
 beforeEach(() => {
+  observeSidebarMount.mockReset();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal(
     'matchMedia',
@@ -163,6 +176,29 @@ describe('the Setup at launch', () => {
     expect(q('[data-testid="stub-sidebar"]')).toBeNull();
     expect(progress()).toMatch(/^1 \/ 7/);
     expect(isSetupShowing()).toBe(true);
+  });
+
+  it('mounts the first Task with the handoff veil in the same commit', async () => {
+    bridge();
+    launchWith({ initialized: true, tasks: [] });
+    await mount();
+    const firstCommit = () => ({
+      setupTheme: q('.app-frame')?.getAttribute('data-theme'),
+      reveal: q('.app-shell')?.classList.contains('setup-reveal'),
+      veilTheme: q('.setup-reveal-veil')?.getAttribute('data-theme'),
+    });
+    observeSidebarMount.mockImplementation(firstCommit);
+
+    expect(firstCommit()).toEqual({ setupTheme: 'black', reveal: false, veilTheme: undefined });
+    await act(async () => {
+      launchWith({ initialized: true, tasks: [task('task-1')] });
+    });
+
+    expect(observeSidebarMount.mock.results[0]?.value).toEqual({
+      setupTheme: null,
+      reveal: true,
+      veilTheme: 'black',
+    });
   });
 
   it('the first run also comes when only the older Setup’s mark is there', async () => {
@@ -211,7 +247,7 @@ describe('the Setup at launch', () => {
     await press('setup-start');
     for (let n = 0; n < 6 && q('[data-testid="setup-next"]'); n++) await press('setup-next');
     expect(q('[data-testid="setup-wizard"]')?.dataset.step).toBe('done');
-    expect(container.textContent).not.toContain('最初の Task を始める');
+    expect(container.textContent).not.toContain('最初のタスクを始める');
     await press('setup-finish');
     expect(q('[data-testid="setup-replay-dialog"]')).toBeNull();
     expect(localStorage.getItem(SETUP_COMPLETE_KEY)).toBe('1');

@@ -366,8 +366,8 @@ export function Timeline({
                   <img src={sprintCoderIcon} alt="" draggable={false} />
                 </div>
                 <div className="timeline-welcome-copy">
-                  <p className="timeline-welcome-kicker">SPRINT CODER</p>
-                  <h2 id="timeline-welcome-title">なんでも相談してください</h2>
+                  <p className="timeline-welcome-kicker">Sprint Coder</p>
+                  <h2 id="timeline-welcome-title">コードの調査や編集を依頼する</h2>
                   <p>
                     {hasWorkspace
                       ? '相談のほか、作業フォルダーのファイルを調べたり編集したりできます。操作の確認は権限の設定に従います。'
@@ -395,7 +395,7 @@ export function Timeline({
                         onClick={() => setDraft(taskId, s)}
                       >
                         <span>{s}</span>
-                        <ArrowUp size={15} className="timeline-welcome-suggestion-arrow" />
+                        <ArrowUp size={16} className="timeline-welcome-suggestion-arrow" />
                       </button>
                     ))}
                   </div>

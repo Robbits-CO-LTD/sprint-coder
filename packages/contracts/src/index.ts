@@ -230,12 +230,12 @@ export function taskRunningWorkArchiveRefusal(work: TaskRunningWork): string {
     // clears a Worker whose exit is still being confirmed as well.
     parts.push('停止を確認できなかったAIの作業');
     const unconfirmed = unconfirmedWorkers > 0 ? '停止や終了' : '停止';
-    return `このTaskは、まだ動いています（${parts.join('／')}）。${first}${unconfirmed}を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。`;
+    return `このタスクは、まだ動いています（${parts.join('／')}）。${first}${unconfirmed}を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。`;
   }
   if (unconfirmedWorkers > 0)
     // Nothing to stop: the background check clears it once the Worker's exit is confirmed.
-    return `このTaskは、まだ動いています（${parts.join('／')}）。${first}Workerの終了を確かめ終わるまで少し待ってから、アーカイブしてください。待っても続く時は、アプリを再起動してください。`;
-  return `このTaskは、まだ動いています（${parts.join('／')}）。${stops.join('、')}で止めてから、アーカイブしてください。`;
+    return `このタスクは、まだ動いています（${parts.join('／')}）。${first}Workerの終了を確かめ終わるまで少し待ってから、アーカイブしてください。待っても続く時は、アプリを再起動してください。`;
+  return `このタスクは、まだ動いています（${parts.join('／')}）。${stops.join('、')}で止めてから、アーカイブしてください。`;
 }
 
 export const taskSummarySchema = z
@@ -1734,9 +1734,31 @@ export const imageAttachmentCapabilitySchema = z
     status: z.enum(['pending', 'supported', 'unsupported']),
     reason: z.string().min(1).max(500).nullable(),
     selectionIdentity: z.string().min(1).max(512).nullable(),
+    retryable: z.boolean().optional(),
   })
   .strict();
 export type ImageAttachmentCapability = z.infer<typeof imageAttachmentCapabilitySchema>;
+/** Private Preload-to-Main input. Only a native drop can supply these paths. */
+export const imageAttachmentDropInputSchema = z
+  .object({
+    taskId: idSchema,
+    selectionIdentity: imageAttachmentCapabilitySchema.shape.selectionIdentity.unwrap(),
+    generation: z.number().int().nonnegative(),
+    paths: z.array(z.string().min(1).max(32_767)).min(1).max(IMAGE_ATTACHMENT_MAX_COUNT),
+  })
+  .strict();
+export const imageAttachmentDropResultSchema = z
+  .object({
+    taskId: idSchema,
+    added: z.number().int().min(0).max(IMAGE_ATTACHMENT_MAX_COUNT),
+    rejected: z.array(z.string().min(1).max(500)).max(IMAGE_ATTACHMENT_MAX_COUNT + 2),
+    refreshCapability: z.boolean().optional(),
+  })
+  .strict();
+export type ImageAttachmentDropResult = z.infer<typeof imageAttachmentDropResultSchema>;
+export type ImageAttachmentDropEvent =
+  | { phase: 'start'; taskId: string; operationId: string }
+  | ({ phase: 'result'; operationId: string } & ImageAttachmentDropResult);
 export const imageAttachmentRemoveInputSchema = z
   .object({ taskId: idSchema, attachmentId: idSchema })
   .strict();
@@ -1876,6 +1898,7 @@ export const skillDraftSchema = z
     description: z.string().min(1).max(2_000),
     digest: skillDigestSchema,
     files: z.array(skillDraftFileSchema).min(1).max(256),
+    compatibility: skillCompatibilityReportSchema.optional(),
     createdAt: timestampSchema,
     updatedAt: timestampSchema,
   })
@@ -3456,7 +3479,9 @@ export type UpdateHealth = z.infer<typeof updateHealthSchema>;
  * after it, while a drop from it can still arrive). While it is, the windows refuse every drop
  * from outside, so a drag the run lets go over Sprint Coder lands nothing in it.
  */
-export const desktopControlActivitySchema = z.object({ active: z.boolean() }).strict();
+export const desktopControlActivitySchema = z
+  .object({ active: z.boolean(), generation: z.number().int().nonnegative() })
+  .strict();
 export type DesktopControlActivity = z.infer<typeof desktopControlActivitySchema>;
 /**
  * Whether macOS lets this app use what desktop control needs. `applicable` is true only on macOS
@@ -3673,7 +3698,7 @@ export const teamModelSettingsSchema = z
 export type TeamModelSettings = z.infer<typeof teamModelSettingsSchema>;
 export const teamModelRestrictionSetInputSchema = teamModelRestrictionSchema;
 export const runtimeCodexEffortSetInputSchema = z
-  .object({ effort: effortOptionSchema.shape.id })
+  .object({ effort: effortOptionSchema.shape.id, taskId: idSchema.optional() })
   .strict();
 export const modelCatalogCapabilitySchema = z.enum([
   'toolCalling',
@@ -4535,6 +4560,34 @@ export const projectReferenceRemoveInputSchema = z
   .object({ referenceId: idSchema, expectedRevision: z.number().int().positive() })
   .strict();
 export type ProjectReference = z.infer<typeof projectReferenceSchema>;
+export const PROJECT_REFERENCE_FOLDER_LIMIT = 16;
+export const projectReferenceFolderSchema = z
+  .object({ id: idSchema, label: z.string().min(1).max(255) })
+  .strict();
+export const projectReferenceFolderListSchema = z
+  .array(projectReferenceFolderSchema)
+  .max(PROJECT_REFERENCE_FOLDER_LIMIT);
+export const projectReferenceFolderPickResultSchema = z
+  .object({
+    added: projectReferenceFolderListSchema,
+    alreadyRegistered: z.number().int().nonnegative(),
+    skipped: z.number().int().nonnegative(),
+    canceled: z.boolean(),
+  })
+  .strict();
+export const projectReferenceFolderRemoveInputSchema = z
+  .object({ projectId: idSchema, referenceId: idSchema })
+  .strict();
+export const projectReferenceFolderAvailabilityInputSchema = z
+  .object({
+    taskId: idSchema,
+    referenceIds: z.array(idSchema).min(1).max(PROJECT_REFERENCE_FOLDER_LIMIT).optional(),
+  })
+  .strict();
+export type ProjectReferenceFolder = z.infer<typeof projectReferenceFolderSchema>;
+export type ProjectReferenceFolderPickResult = z.infer<
+  typeof projectReferenceFolderPickResultSchema
+>;
 export const projectMemorySchema = z
   .object({
     id: idSchema,
@@ -4856,6 +4909,8 @@ export interface SprintCoderApi {
     /** Downscaled bytes as base64, for a `data:` URL thumbnail. Rejects an unknown draft. */
     preview(input: { taskId: string; attachmentId: string }): Promise<ImageAttachmentPreview>;
     remove(input: { taskId: string; attachmentId: string }): Promise<void>;
+    /** Observes native drops. The Renderer cannot supply a path or initiate a drop. */
+    subscribeDrop(listener: (event: ImageAttachmentDropEvent) => void): () => void;
   };
   projects: {
     list(): Promise<ProjectSummary[]>;
@@ -4895,6 +4950,12 @@ export interface SprintCoderApi {
         enabled: boolean;
       }): Promise<ProjectReference>;
       remove(input: { referenceId: string; expectedRevision: number }): Promise<void>;
+    };
+    referenceFolders: {
+      available(taskId: string, referenceIds?: readonly string[]): Promise<boolean>;
+      list(projectId: string): Promise<ProjectReferenceFolder[]>;
+      pick(projectId: string): Promise<ProjectReferenceFolderPickResult>;
+      remove(projectId: string, referenceId: string): Promise<void>;
     };
     memories: {
       list(input: { projectId: string }): Promise<ProjectMemory[]>;
@@ -5024,7 +5085,7 @@ export interface SprintCoderApi {
     setEffort(effort: ClaudeEffort): Promise<void>;
     /** Codex reasoning level. Rejects a level the selected model does not advertise (see
      * `effortOptionSchema`) — Codex fails the whole turn on an unsupported one. */
-    setCodexEffort(effort: string): Promise<void>;
+    setCodexEffort(effort: string, taskId?: string): Promise<void>;
     getTeamModelResearch(): Promise<TeamModelResearchSettings>;
     setTeamModelResearch(input: TeamModelResearchSettings): Promise<void>;
     getTeamConcurrency(): Promise<TeamConcurrencySettings>;
@@ -5050,6 +5111,7 @@ export interface SprintCoderApi {
     getDraftSelection(taskId: string): Promise<TurnSkillSelection[]>;
     setDraftSelection(taskId: string, skills: TurnSkillSelection[]): Promise<void>;
     listDrafts(): Promise<SkillDraft[]>;
+    importFolder(): Promise<SkillDraft | null>;
     createDraft(input: SkillDraftCreateInput): Promise<SkillDraft>;
     installDraft(
       draftId: string,
@@ -5183,6 +5245,7 @@ export const IPC_CHANNELS = {
   attachmentsCapability: 'sprint-coder:attachments:capability',
   attachmentsPick: 'sprint-coder:attachments:pick',
   attachmentsPaste: 'sprint-coder:attachments:paste',
+  attachmentsDrop: 'sprint-coder:attachments:drop',
   attachmentsListDraft: 'sprint-coder:attachments:list-draft',
   attachmentsPreview: 'sprint-coder:attachments:preview',
   attachmentsRemove: 'sprint-coder:attachments:remove',
@@ -5196,6 +5259,10 @@ export const IPC_CHANNELS = {
   projectsGetContextManifest: 'sprint-coder:projects:get-context-manifest',
   projectsReferencesList: 'sprint-coder:projects:references:list',
   projectsReferencesPick: 'sprint-coder:projects:references:pick',
+  projectsReferenceFoldersList: 'sprint-coder:projects:reference-folders:list',
+  projectsReferenceFoldersAvailable: 'sprint-coder:projects:reference-folders:available',
+  projectsReferenceFoldersPick: 'sprint-coder:projects:reference-folders:pick',
+  projectsReferenceFoldersRemove: 'sprint-coder:projects:reference-folders:remove',
   projectsReferencesAdd: 'sprint-coder:projects:references:add',
   projectsReferencesUpdate: 'sprint-coder:projects:references:update',
   projectsReferencesRemove: 'sprint-coder:projects:references:remove',
@@ -5236,6 +5303,7 @@ export const IPC_CHANNELS = {
   skillsGetDraftSelection: 'sprint-coder:skills:get-draft-selection',
   skillsSetDraftSelection: 'sprint-coder:skills:set-draft-selection',
   skillsListDrafts: 'sprint-coder:skills:list-drafts',
+  skillsImportFolder: 'sprint-coder:skills:import-folder',
   skillsCreateDraft: 'sprint-coder:skills:create-draft',
   skillsInstallDraft: 'sprint-coder:skills:install-draft',
   skillsDiscardDraft: 'sprint-coder:skills:discard-draft',

@@ -159,49 +159,49 @@ describe('archiving a Task that still moves is refused (issue #1225)', () => {
     [
       'its Turn runs (or waits for an approval)',
       { recorded: { turn: true, team: false, workers: 0 }, commands: 0 },
-      'このTaskは、まだ動いています（AIの作業）。AIの作業は入力欄の「実行を停止」で止めてから、アーカイブしてください。',
+      'このタスクは、まだ動いています（AIの作業）。AIの作業は入力欄の「実行を停止」で止めてから、アーカイブしてください。',
     ],
     [
       'its Team’s Workers go on after the Leader’s Turn',
       { recorded: { turn: false, team: true, workers: 2 }, commands: 0 },
-      'このTaskは、まだ動いています（TeamのWorker 2人）。Teamは「すべて停止」（Workerの起動中は、少し待ってから）で止めてから、アーカイブしてください。',
+      'このタスクは、まだ動いています（TeamのWorker 2人）。Teamは「すべて停止」（Workerの起動中は、少し待ってから）で止めてから、アーカイブしてください。',
     ],
     [
       'a command goes on in the background after its Turn',
       { recorded: IDLE, commands: 1 },
-      'このTaskは、まだ動いています（実行中のコマンド 1件）。コマンドは「実行中のコマンドを停止」で止めてから、アーカイブしてください。',
+      'このタスクは、まだ動いています（実行中のコマンド 1件）。コマンドは「実行中のコマンドを停止」で止めてから、アーカイブしてください。',
     ],
     [
       'all three move',
       { recorded: { turn: true, team: true, workers: 1 }, commands: 3 },
-      'このTaskは、まだ動いています（AIの作業／TeamのWorker 1人／実行中のコマンド 3件）。AIの作業は入力欄の「実行を停止」、Teamは「すべて停止」（Workerの起動中は、少し待ってから）、コマンドは「実行中のコマンドを停止」で止めてから、アーカイブしてください。',
+      'このタスクは、まだ動いています（AIの作業／TeamのWorker 1人／実行中のコマンド 3件）。AIの作業は入力欄の「実行を停止」、Teamは「すべて停止」（Workerの起動中は、少し待ってから）、コマンドは「実行中のコマンドを停止」で止めてから、アーカイブしてください。',
     ],
     [
       // The Turn is recorded as canceled, so nothing recorded moves; its process may still run.
       'a stop of its AI work could not be confirmed',
       { recorded: IDLE, commands: 0, stopUnconfirmed: true },
-      'このTaskは、まだ動いています（停止を確認できなかったAIの作業）。停止を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。',
+      'このタスクは、まだ動いています（停止を確認できなかったAIの作業）。停止を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。',
     ],
     [
       'an unconfirmed stop and a running command',
       { recorded: IDLE, commands: 1, stopUnconfirmed: true },
-      'このTaskは、まだ動いています（実行中のコマンド 1件／停止を確認できなかったAIの作業）。コマンドは「実行中のコマンドを停止」で止め、停止を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。',
+      'このタスクは、まだ動いています（実行中のコマンド 1件／停止を確認できなかったAIの作業）。コマンドは「実行中のコマンドを停止」で止め、停止を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。',
     ],
     [
       // The Worker is recorded as failed, so nothing recorded moves; its process may still run.
       'a Worker’s exit could not be confirmed yet (issue #1263)',
       { recorded: IDLE, commands: 0, unconfirmedWorkers: 2 },
-      'このTaskは、まだ動いています（終了を確かめているWorker 2人）。Workerの終了を確かめ終わるまで少し待ってから、アーカイブしてください。待っても続く時は、アプリを再起動してください。',
+      'このタスクは、まだ動いています（終了を確かめているWorker 2人）。Workerの終了を確かめ終わるまで少し待ってから、アーカイブしてください。待っても続く時は、アプリを再起動してください。',
     ],
     [
       'an unconfirmed Worker exit and a running command',
       { recorded: IDLE, commands: 1, unconfirmedWorkers: 1 },
-      'このTaskは、まだ動いています（実行中のコマンド 1件／終了を確かめているWorker 1人）。コマンドは「実行中のコマンドを停止」で止め、Workerの終了を確かめ終わるまで少し待ってから、アーカイブしてください。待っても続く時は、アプリを再起動してください。',
+      'このタスクは、まだ動いています（実行中のコマンド 1件／終了を確かめているWorker 1人）。コマンドは「実行中のコマンドを停止」で止め、Workerの終了を確かめ終わるまで少し待ってから、アーカイブしてください。待っても続く時は、アプリを再起動してください。',
     ],
     [
       'an unconfirmed Worker exit and an unconfirmed stop of the Leader',
       { recorded: IDLE, commands: 0, stopUnconfirmed: true, unconfirmedWorkers: 1 },
-      'このTaskは、まだ動いています（終了を確かめているWorker 1人／停止を確認できなかったAIの作業）。停止や終了を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。',
+      'このタスクは、まだ動いています（終了を確かめているWorker 1人／停止を確認できなかったAIの作業）。停止や終了を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。',
     ],
   ])('while %s, naming what moves', async (_name, state, message) => {
     const { archive, setArchived, revokePendingHires, endArchivedTaskDesktopControl } =

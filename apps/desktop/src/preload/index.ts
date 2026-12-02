@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { z } from 'zod';
 import {
   graphRenderInputSchema,
@@ -73,6 +73,10 @@ import {
   projectMemorySchema,
   projectMemoryUpdateInputSchema,
   projectReferenceAddInputSchema,
+  projectReferenceFolderListSchema,
+  projectReferenceFolderAvailabilityInputSchema,
+  projectReferenceFolderPickResultSchema,
+  projectReferenceFolderRemoveInputSchema,
   projectReferencePickInputSchema,
   projectReferenceRemoveInputSchema,
   projectReferenceSchema,
@@ -129,6 +133,8 @@ import {
   goalRunResultSchema,
   goalStartInputSchema,
   imageAttachmentCapabilitySchema,
+  imageAttachmentDropInputSchema,
+  imageAttachmentDropResultSchema,
   imageAttachmentMetadataListSchema,
   imageAttachmentMetadataSchema,
   imageAttachmentPreviewInputSchema,
@@ -191,6 +197,7 @@ import {
   type SprintCoderApi,
 } from '@sprint-coder/contracts';
 import { createTeamSubscriptionBuffer } from './team-subscription-buffer';
+import { createImageDropCapture } from './image-drop';
 import { WINDOW_CONTROL_CHANNELS } from '../window-controls';
 import {
   applyThemeBeforeFirstPaint,
@@ -266,6 +273,34 @@ window.addEventListener(
   },
   true,
 );
+
+const imageDropCapture =
+  typeof document === 'undefined'
+    ? undefined
+    : createImageDropCapture(document, {
+        pathForFile: (file) => webUtils.getPathForFile(file),
+        newOperationId: () => crypto.randomUUID(),
+        importDrop: (input, operationId) =>
+          invokeEnvelope(
+            IPC_CHANNELS.attachmentsDrop,
+            imageAttachmentDropInputSchema,
+            imageAttachmentDropResultSchema,
+            input,
+            crypto.randomUUID(),
+            operationId,
+          ),
+      });
+
+if (imageDropCapture !== undefined) {
+  // Bubble after both the window capture guard and the Composer's local file-drop handler.
+  for (const type of ['dragenter', 'dragover', 'dragleave', 'dragend', 'drop'] as const)
+    document.addEventListener(type, imageDropCapture[type]);
+  window.addEventListener('blur', imageDropCapture.blur);
+  ipcRenderer.on(IPC_CHANNELS.desktopControlActivityEvent, (_event, raw) => {
+    const activity = desktopControlActivitySchema.safeParse(raw);
+    if (activity.success) imageDropCapture.updateActivity(activity.data);
+  });
+}
 
 const api: SprintCoderApi = {
   graphs: {
@@ -497,6 +532,7 @@ const api: SprintCoderApi = {
         { taskId },
       );
     },
+    subscribeDrop: (listener) => imageDropCapture?.subscribe(listener) ?? (() => undefined),
     listDraft: (taskId) =>
       invoke(
         IPC_CHANNELS.attachmentsListDraft,
@@ -608,6 +644,39 @@ const api: SprintCoderApi = {
           projectReferenceRemoveInputSchema,
           z.undefined(),
           input,
+        ),
+    },
+    referenceFolders: {
+      available: (taskId, referenceIds) =>
+        invoke(
+          IPC_CHANNELS.projectsReferenceFoldersAvailable,
+          projectReferenceFolderAvailabilityInputSchema,
+          z.boolean(),
+          {
+            taskId,
+            ...(referenceIds === undefined ? {} : { referenceIds: [...referenceIds] }),
+          },
+        ),
+      list: (projectId) =>
+        invoke(
+          IPC_CHANNELS.projectsReferenceFoldersList,
+          projectReferencesListInputSchema,
+          projectReferenceFolderListSchema,
+          { projectId },
+        ),
+      pick: (projectId) =>
+        invoke(
+          IPC_CHANNELS.projectsReferenceFoldersPick,
+          projectReferencesListInputSchema,
+          projectReferenceFolderPickResultSchema,
+          { projectId },
+        ),
+      remove: (projectId, referenceId) =>
+        invoke(
+          IPC_CHANNELS.projectsReferenceFoldersRemove,
+          projectReferenceFolderRemoveInputSchema,
+          z.undefined(),
+          { projectId, referenceId },
         ),
     },
     memories: {
@@ -941,10 +1010,13 @@ const api: SprintCoderApi = {
     // fixed enum, Codex's is whatever the selected model advertises (issue #6). Main validates the
     // level against that model's set and rejects an unsupported one, since Codex fails the whole
     // turn rather than falling back.
-    setCodexEffort: (effort) =>
-      invoke(IPC_CHANNELS.settingsSetCodexEffort, runtimeCodexEffortSetInputSchema, z.undefined(), {
-        effort,
-      }),
+    setCodexEffort: (effort, taskId) =>
+      invoke(
+        IPC_CHANNELS.settingsSetCodexEffort,
+        runtimeCodexEffortSetInputSchema,
+        z.undefined(),
+        taskId === undefined ? { effort } : { effort, taskId },
+      ),
     getTeamModelResearch: () =>
       invoke(
         IPC_CHANNELS.settingsGetTeamModelResearch,
@@ -1067,6 +1139,8 @@ const api: SprintCoderApi = {
       }),
     listDrafts: () =>
       invoke(IPC_CHANNELS.skillsListDrafts, emptyPayloadSchema, z.array(skillDraftSchema), {}),
+    importFolder: () =>
+      invoke(IPC_CHANNELS.skillsImportFolder, emptyPayloadSchema, skillDraftSchema.nullable(), {}),
     createDraft: (input) =>
       invoke(IPC_CHANNELS.skillsCreateDraft, skillDraftCreateInputSchema, skillDraftSchema, input),
     installDraft: (draftId, expectedDigest, confirmed) =>

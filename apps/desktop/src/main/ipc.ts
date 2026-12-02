@@ -1,7 +1,7 @@
 import { matchProjectPermissionRules } from './project-permission-settings';
 import { APPROVAL_POLICY_CHANGED_MESSAGE } from '../approval-feedback';
 import { runtimeWorkspaceSetFromLegacyPath } from '../runtime-host/protocol';
-import { ExternalAcpRuntime } from './external-acp-runtime';
+import { ExternalAcpError, ExternalAcpRuntime } from './external-acp-runtime';
 import { EXTERNAL_ACP_AGENTS, isExternalAcpConnection } from './external-acp-profile';
 import {
   downloadGithubSkill,
@@ -17,12 +17,19 @@ import { LocalGithubPushError } from './local-github-push';
 import { APPROVAL_DISPLAY_UNDISPLAYABLE_CHARACTERS } from './approval-display-characters';
 import {
   GITHUB_PUSH_INPUT_EXAMPLE,
+  GITHUB_WRITE_GUIDANCE,
   githubInputHelp,
+  isGithubIssueDraftRequest,
   parseGithubChatInput,
   type parseGithubActionInput,
   type parseGithubPushInput,
 } from '../github-issue-request';
-import { SKILL_REQUEST_GUIDANCE } from '../chat-continuation';
+import {
+  FOLDER_ADD_REQUEST_GUIDANCE,
+  REFERENCE_FOLDER_PROJECT_GUIDANCE,
+  REFERENCE_FOLDER_TOOL_GUIDANCE,
+  SKILL_REQUEST_GUIDANCE,
+} from '../chat-continuation';
 import { projectFolderIdentity } from './project-folder-identity';
 import { FullAccessConfirmation, fullAccessConfirmationDetail } from './full-access-confirmation';
 import {
@@ -157,6 +164,11 @@ import {
   projectReferenceRemoveInputSchema,
   projectReferenceSchema,
   projectReferencesListInputSchema,
+  projectReferenceFolderListSchema,
+  projectReferenceFolderAvailabilityInputSchema,
+  projectReferenceFolderPickResultSchema,
+  projectReferenceFolderRemoveInputSchema,
+  type ProjectReferenceFolderPickResult,
   projectReferenceUpdateInputSchema,
   projectSummarySchema,
   projectUnassignTaskInputSchema,
@@ -206,6 +218,9 @@ import {
   goalRunResultSchema,
   goalStartInputSchema,
   imageAttachmentCapabilitySchema,
+  imageAttachmentDropInputSchema,
+  imageAttachmentDropResultSchema,
+  type ImageAttachmentCapability,
   imageAttachmentMetadataListSchema,
   imageAttachmentMetadataSchema,
   imageAttachmentPreviewInputSchema,
@@ -258,6 +273,7 @@ import {
   effectiveWorkspaceSetSchema,
   type EffectiveWorkspaceSet,
   type CommandEnvelope,
+  type ImageAttachmentDropResult,
   type CommandResult,
   type AccessPreset,
   type CanonicalProviderEvent,
@@ -292,10 +308,12 @@ import {
   type ToolImageAuditInput,
 } from './tool-image-bridge';
 import { AttachmentCustodyStore, type AttachmentCustodyLease } from './attachment-custody-store';
+import { desktopControlActivity } from './desktop-control-activity';
 import { windowsNoReparseImageReaderAvailable } from './native-file-publication';
 import {
   toPublicProviderImageAttachmentCapability,
   toPublicImageAttachmentCapability,
+  PROVIDER_IMAGE_ATTACHMENT_SELECTION_CHANGED_MESSAGE,
   validateImageAttachmentCapabilitySnapshot,
   validateProviderImageAttachmentCapabilitySnapshot,
   validateProviderImageAttachmentCurrent,
@@ -350,6 +368,7 @@ import {
 } from './persistence';
 import { MockRuntimeAdapter } from './runtime';
 import { RuntimeHostClient, toRuntimeContextFragment } from './runtime-host';
+import { clampCodexEffort } from './codex-effort';
 import { PermissionBroker, protectedWorkspaceRootDenialReason } from './permission-broker';
 import { ProjectPermissionTrust, projectRuleReviewPages } from './project-permission-trust';
 import { projectCommandFacts } from './command-runner';
@@ -395,8 +414,29 @@ import { clipPublicMessage } from './zod-issue-message';
 
 /** sha256 of nothing, used when a refusal has no file to hash. */
 const EMPTY_FILE_DIGEST = createHash('sha256').update('').digest('hex');
+const REFERENCE_FOLDER_PROVIDER_GUIDANCE = `${FOLDER_ADD_REQUEST_GUIDANCE}\n${REFERENCE_FOLDER_TOOL_GUIDANCE}`;
 const MAX_PROVIDER_LEADER_ROUNDS = 32;
 const PROVIDER_IMAGE_CAPABILITY_TIMEOUT_MS = 5_000;
+// Local draft ingestion can reuse a recent capability observation without probing the Provider.
+// Turn acceptance and egress still use the stricter send-time validators.
+const IMAGE_DROP_OBSERVATION_MAX_AGE_MS = 5 * 60_000;
+const IMAGE_DROP_OBSERVED_TASK_LIMIT = 64;
+const IMAGE_DROP_OPERATION_LIMIT = 256;
+
+type ImageDropCapabilityObservation = {
+  binding?:
+    | CodexImageAttachmentCapabilityBinding
+    | (ProviderImageAttachmentCapabilityBinding & { connectionDigest: string });
+};
+
+class ImageAttachmentDropError extends Error {
+  constructor(
+    message: string,
+    readonly refreshCapability = false,
+  ) {
+    super(message);
+  }
+}
 const SKILL_DRAFT_UNAVAILABLE_MESSAGE =
   'この接続ではSkillを作れません。ツールに対応するモデルを選んでください。';
 /** The longest a screenshot waits to learn whether its Turn's CLI model takes images. */
@@ -517,6 +557,72 @@ class ProviderImageAttachmentError extends Error {
     super('Provider image attachment binding is stale');
     this.name = 'ProviderImageAttachmentError';
   }
+}
+
+class ProviderImageProbeError extends Error {
+  constructor(readonly code: 'probe_timeout' | 'connection_disabled' | 'selection_changed') {
+    super(code);
+  }
+}
+
+class ProviderEndpointConsentRequiredError extends Error {
+  constructor() {
+    super('Local Provider endpoint requires explicit consent');
+  }
+}
+
+function providerImageProbeFailure(error: unknown): ImageAttachmentCapability {
+  const code =
+    error instanceof ProviderVerificationRequiredError
+      ? error.failureReason
+      : error instanceof ProviderEndpointConsentRequiredError
+        ? 'consent_required'
+        : error instanceof ProviderImageProbeError || error instanceof ExternalAcpError
+          ? error.code
+          : null;
+  let reason: string;
+  switch (code) {
+    case 'api_credentials':
+      reason = '接続の認証を確認できません。ログインやAPIキーの設定を確認してください。';
+      break;
+    case 'authentication_required':
+      reason = '選択中の接続にログインしてください。ログイン後に画像添付の対応を再確認できます。';
+      break;
+    case 'api_network':
+      reason = '接続を確認できません。ネットワークとプロバイダー接続の設定を確認してください。';
+      break;
+    case 'api_timeout':
+    case 'request_timeout':
+    case 'probe_timeout':
+      reason = '接続の確認が時間内に終わりませんでした。接続状態を確認して再確認してください。';
+      break;
+    case 'connection_disabled':
+      reason = '現在の接続は無効です。設定で接続を有効にするか、別のモデルを選んでください。';
+      break;
+    case 'consent_required':
+      reason = '接続先の許可が必要です。「設定」の「モデルと接続」で接続先を確認してください。';
+      break;
+    case 'selection_changed':
+      reason = PROVIDER_IMAGE_ATTACHMENT_SELECTION_CHANGED_MESSAGE;
+      break;
+    case 'cli_missing':
+      reason = '選択中の接続に必要なCLIが見つかりません。CLIをインストールして再確認してください。';
+      break;
+    case 'unsupported_cli_version':
+      reason = '選択中の接続で使えるCLIのバージョンを確認し、CLIを更新してください。';
+      break;
+    case 'stop_unconfirmed':
+      reason = 'CLIの停止を確認できませんでした。アプリを再起動してから再確認してください。';
+      break;
+    default:
+      reason = '選択中の接続では画像入力対応を確認できません。接続設定を確認してください。';
+  }
+  return {
+    status: 'unsupported',
+    reason,
+    selectionIdentity: null,
+    retryable: code !== 'stop_unconfirmed',
+  };
 }
 
 class ProviderTurnFailureError extends Error {
@@ -794,6 +900,7 @@ import {
   PROVIDER_WORKSPACE_GUIDANCE,
   ManagedCodingHarness,
   providerDisclosureAuthorizationFacts,
+  projectReferenceAuthorizationFacts,
   teamResultReadAuthorizationFacts,
   type ManagedTeamResultReadRequest,
   providerToolsFromSnapshot,
@@ -1308,6 +1415,9 @@ export class IpcRouter {
   private readonly attachmentDraftStore: ImageAttachmentDraftStore;
   private readonly attachmentCustodyStore: AttachmentCustodyStore;
   private readonly attachmentCapabilityByTurn = new Map<string, ImageAttachmentCapabilityBinding>();
+  private readonly attachmentDropObservations = new Map<string, ImageDropCapabilityObservation>();
+  private readonly attachmentDropOperations = new Map<string, number>();
+  private readonly attachmentDropTasks = new Set<string>();
   private readonly attachmentCustodyByTurn = new Map<string, AttachmentCustodyLease>();
   private attachmentCustodyReady = false;
   private teamSkillReady = false;
@@ -1944,6 +2054,7 @@ export class IpcRouter {
         policyEpochChanged: (taskId, policyEpoch) => this.policyEpochChanged(taskId, policyEpoch),
       },
       this.projectPermissionTrust,
+      (taskId, referenceId) => this.resolveReferenceFolder(taskId, referenceId),
     );
     this.managedCodingHarness = new ManagedCodingHarness({
       workspaceFor: (taskId, turnId, callId) =>
@@ -1969,6 +2080,12 @@ export class IpcRouter {
       readTeamResult: (request, read) => this.readManagedTeamResult(request, read),
       workspaceReadFilter: (context, guard) =>
         this.permissionBroker.workspaceReadFilter(context.taskId, context.turnId, guard),
+      referenceFolderRoot: (context, referenceId, callId) =>
+        callId !== undefined && this.managedWorkerCall.has(JSON.stringify([context.turnId, callId]))
+          ? null
+          : this.resolveReferenceFolder(context.taskId, referenceId),
+      referenceReadFilter: (context, guard) =>
+        this.permissionBroker.referenceReadFilter(context.taskId, context.turnId, guard),
       policyEpochFor: (taskId) => this.persistence.getPermissionPolicy(taskId).policyEpoch,
       authorizer: this.approvalCoordinator.authorizeTool.bind(this.approvalCoordinator),
       ...(this.graphs === null
@@ -2454,18 +2571,38 @@ export class IpcRouter {
       imageAttachmentCapabilitySchema,
       async (input) => {
         this.persistence.listDraftImageAttachments(input.taskId);
+        const observation = this.beginImageDropObservation(input.taskId);
         const selection = this.persistence.getImageAttachmentAcceptanceSelection(input.taskId);
         const builtin = builtinRuntimeForModelSelection(selection.modelSelection);
         if (builtin === null && selection.modelSelection.connectionId !== null)
           try {
             const snapshot = await this.captureProviderImageAttachmentCapability(selection);
-            return toPublicProviderImageAttachmentCapability(selection, snapshot, Date.now());
-          } catch {
-            return {
-              status: 'unsupported' as const,
-              reason: '選択中の接続では画像入力対応を確認できません',
-              selectionIdentity: null,
-            };
+            const current = this.persistence.getImageAttachmentAcceptanceSelection(input.taskId);
+            const capability = toPublicProviderImageAttachmentCapability(
+              current,
+              snapshot,
+              Date.now(),
+            );
+            if (capability.status === 'supported' && capability.selectionIdentity !== null)
+              observation.binding = {
+                kind: 'provider_inline',
+                snapshot,
+                selectionIdentity: capability.selectionIdentity,
+                connectionDigest: snapshot.connectionDigest,
+              };
+            return capability;
+          } catch (error) {
+            const previous = selection.modelSelection;
+            const current = this.persistence.getImageAttachmentAcceptanceSelection(
+              input.taskId,
+            ).modelSelection;
+            if (
+              previous.connectionId !== current.connectionId ||
+              previous.requestedProvider !== current.requestedProvider ||
+              previous.requestedModel !== current.requestedModel
+            )
+              return providerImageProbeFailure(new ProviderImageProbeError('selection_changed'));
+            return providerImageProbeFailure(error);
           }
         if (builtin?.runtimeKind === 'claude' || builtin?.runtimeKind === 'grok')
           return {
@@ -2480,13 +2617,26 @@ export class IpcRouter {
             selectionIdentity: null,
           };
         const snapshot = await this.codexRuntime.captureImageAttachmentCapability();
-        return toPublicImageAttachmentCapability(
+        const capability = toPublicImageAttachmentCapability(
           selection,
           snapshot,
           this.codexRuntime.currentImageAttachmentCapability(),
           Date.now(),
         );
+        if (capability.status === 'supported' && capability.selectionIdentity !== null)
+          observation.binding = {
+            kind: 'codex_cli',
+            snapshot,
+            selectionIdentity: capability.selectionIdentity,
+          };
+        return capability;
       },
+    );
+    this.handle(
+      IPC_CHANNELS.attachmentsDrop,
+      imageAttachmentDropInputSchema,
+      imageAttachmentDropResultSchema,
+      (input, _event, envelope) => this.dropImageAttachments(input, envelope.operationId),
     );
     this.handle(
       IPC_CHANNELS.attachmentsPick,
@@ -2837,6 +2987,24 @@ export class IpcRouter {
         .listDrafts()
         .catch((error) => Promise.reject(skillSettingsPublicError(error))),
     );
+    this.handleMutation(
+      IPC_CHANNELS.skillsImportFolder,
+      emptyPayloadSchema,
+      skillDraftSchema.nullable(),
+      async () => {
+        try {
+          const result = await dialog.showOpenDialog(this.window, {
+            title: 'SKILL.mdのあるフォルダーを選択',
+            properties: ['openDirectory'],
+          });
+          const folder = result.filePaths[0];
+          if (result.canceled || folder === undefined) return null;
+          return await this.skillSettings.importDraftFromFolder(folder);
+        } catch (error) {
+          throw skillSettingsPublicError(error);
+        }
+      },
+    );
     this.handle(
       IPC_CHANNELS.skillsCreateDraft,
       skillDraftCreateInputSchema,
@@ -2846,7 +3014,7 @@ export class IpcRouter {
           .createDraft(input)
           .catch((error) => Promise.reject(skillSettingsPublicError(error))),
     );
-    this.handle(
+    this.handleMutation(
       IPC_CHANNELS.skillsInstallDraft,
       skillDraftInstallInputSchema,
       skillCatalogItemSchema,
@@ -2855,10 +3023,14 @@ export class IpcRouter {
           .installDraft(input.draftId, input.expectedDigest)
           .catch((error) => Promise.reject(skillSettingsPublicError(error))),
     );
-    this.handle(IPC_CHANNELS.skillsDiscardDraft, skillDraftIdInputSchema, z.undefined(), (input) =>
-      this.skillSettings
-        .discardDraft(input.draftId)
-        .catch((error) => Promise.reject(skillSettingsPublicError(error))),
+    this.handleMutation(
+      IPC_CHANNELS.skillsDiscardDraft,
+      skillDraftIdInputSchema,
+      z.undefined(),
+      (input) =>
+        this.skillSettings
+          .discardDraft(input.draftId)
+          .catch((error) => Promise.reject(skillSettingsPublicError(error))),
     );
     this.handle(
       IPC_CHANNELS.skillsRemoveCreated,
@@ -3195,6 +3367,9 @@ export class IpcRouter {
             if (runtime !== null) {
               this.persistence.setRuntime(runtime.runtimeKind);
               this.persistence.setModel(runtime.model);
+              this.attachmentDropObservations.clear();
+            } else {
+              this.attachmentDropObservations.delete(input.taskId);
             }
             return (
               this.persistence.setTaskModelSelection(input.taskId, input.selection) ??
@@ -3220,6 +3395,7 @@ export class IpcRouter {
           IPC_CHANNELS.settingsSetRuntime,
           () => {
             this.persistence.setRuntime(input.kind);
+            this.attachmentDropObservations.clear();
             if (input.taskId !== undefined)
               this.persistence.setTaskModelSelection(
                 input.taskId,
@@ -3256,15 +3432,14 @@ export class IpcRouter {
             if (this.persistence.getRuntime() !== runtimeKind)
               this.persistence.setRuntime(runtimeKind);
             this.persistence.setModel(input.model);
+            this.attachmentDropObservations.clear();
             if (input.taskId !== undefined)
               this.persistence.setTaskModelSelection(
                 input.taskId,
                 modelSelectionForRuntime(runtimeKind, input.model),
               );
-            // Models advertise different reasoning levels, so a model change can strand the stored
-            // Codex level (Sol advertises `ultra`, GPT-5.5 does not). Re-clamp and persist here so
-            // the synchronous turn dispatch can trust `getCodexEffort()` without a probe — leaving
-            // it stale would fail the next turn outright rather than degrade.
+            // Match the stored preference to the newly selected model. The runtime also clamps it
+            // at dispatch because Tasks can keep different models from the global selection.
             if (runtimeKind === 'codex')
               this.persistence.setCodexEffort(
                 clampCodexEffort(this.persistence.getCodexEffort(), capability.models, input.model),
@@ -3422,11 +3597,29 @@ export class IpcRouter {
         // an unsupported level does not fall back — it fails the turn with an API 400.
         const capability = await this.runtimeFor('codex').probe();
         if (capability.readiness !== 'ready') throw new RuntimeUnavailableError('codex');
-        const selected = capability.models.find(({ id }) => id === this.persistence.getModel());
-        if (!selected?.efforts?.some(({ id }) => id === input.effort))
-          throw new InvalidEffortError(selected?.displayName ?? 'このモデル');
-        return this.runMutation(event, envelope, '', IPC_CHANNELS.settingsSetCodexEffort, () =>
-          this.persistence.setCodexEffort(input.effort),
+        return this.runMutation(
+          event,
+          envelope,
+          input.taskId ?? '',
+          IPC_CHANNELS.settingsSetCodexEffort,
+          () => {
+            const taskSelection =
+              input.taskId === undefined
+                ? null
+                : this.persistence.getTaskModelSelection(input.taskId);
+            const taskRuntime =
+              taskSelection === null ? null : builtinRuntimeForModelSelection(taskSelection);
+            const model =
+              taskRuntime?.runtimeKind === 'codex'
+                ? taskRuntime.model
+                : taskSelection?.connectionId == null
+                  ? this.persistence.getModel()
+                  : null;
+            const selected = capability.models.find(({ id }) => id === model);
+            if (!selected?.efforts?.some(({ id }) => id === input.effort))
+              throw new InvalidEffortError(selected?.displayName ?? 'このモデル');
+            this.persistence.setCodexEffort(input.effort);
+          },
         ).value;
       },
     );
@@ -3505,7 +3698,7 @@ export class IpcRouter {
                 signal,
                 type: 'warning',
                 title: 'フルアクセスを有効にしますか？',
-                message: 'フルアクセスはTaskのWorkspace操作を拡張します。',
+                message: 'フルアクセスはタスクのWorkspace操作を拡張します。',
                 detail: fullAccessConfirmationDetail(process.platform),
                 buttons: ['キャンセル', 'フルアクセスを有効化'],
                 defaultId: 0,
@@ -4034,6 +4227,61 @@ export class IpcRouter {
         ).value;
       },
     );
+    this.handle(
+      IPC_CHANNELS.projectsReferenceFoldersAvailable,
+      projectReferenceFolderAvailabilityInputSchema,
+      z.boolean(),
+      ({ taskId, referenceIds }) => this.referenceFolderAvailable(taskId, referenceIds),
+    );
+    this.handle(
+      IPC_CHANNELS.projectsReferenceFoldersList,
+      projectReferencesListInputSchema,
+      projectReferenceFolderListSchema,
+      ({ projectId }) => this.persistence.listProjectReferenceFolders(projectId),
+    );
+    this.handleMutation(
+      IPC_CHANNELS.projectsReferenceFoldersPick,
+      projectReferencesListInputSchema,
+      projectReferenceFolderPickResultSchema,
+      async ({ projectId }, event, envelope) => {
+        const scope = `project:${projectId}`;
+        const channel = IPC_CHANNELS.projectsReferenceFoldersPick;
+        const cached = this.persistence.getOperationResult<ProjectReferenceFolderPickResult>(
+          principalFor(event),
+          scope,
+          channel,
+          envelope.operationId,
+          requestHash(envelope.payload),
+        );
+        if (cached.found && cached.value !== undefined) return cached.value;
+        this.persistence.listProjectReferenceFolders(projectId);
+        const selected = await dialog.showOpenDialog(this.window, {
+          title: '読み取り専用の参照フォルダーを選ぶ',
+          properties: ['openDirectory', 'multiSelections', 'dontAddToRecent'],
+        });
+        return this.runMutation(event, envelope, scope, channel, () => {
+          if (selected.canceled || selected.filePaths.length === 0)
+            return { added: [], alreadyRegistered: 0, skipped: 0, canceled: true };
+          return {
+            ...this.persistence.addProjectReferenceFolders(projectId, selected.filePaths),
+            canceled: false,
+          };
+        }).value;
+      },
+    );
+    this.handleMutation(
+      IPC_CHANNELS.projectsReferenceFoldersRemove,
+      projectReferenceFolderRemoveInputSchema,
+      z.undefined(),
+      ({ projectId, referenceId }, event, envelope) =>
+        this.runMutation(
+          event,
+          envelope,
+          `project:${projectId}`,
+          IPC_CHANNELS.projectsReferenceFoldersRemove,
+          () => this.persistence.removeProjectReferenceFolder(projectId, referenceId),
+        ).value,
+    );
     this.handleMutation(
       IPC_CHANNELS.projectsReferencesUpdate,
       projectReferenceUpdateInputSchema,
@@ -4369,16 +4617,22 @@ export class IpcRouter {
       turnStartResultSchema,
       async (input, event, envelope) => {
         const githubAction = parseGithubChatInput(input.text);
+        const hasExtras = input.skills.length > 0 || input.attachmentIds.length > 0;
+        const draftWithExtras = hasExtras && isGithubIssueDraftRequest(input.text);
         let skills: PersistedTurnSkill[] = [];
-        if (githubAction === null) {
+        if (githubAction === null || draftWithExtras) {
           const selection = this.persistence.getTaskModelSelection(input.taskId);
+          if (draftWithExtras && !(await this.canDraftGithubIssueWithAi(input.taskId, selection)))
+            throw new GithubIssueError(
+              `AIによる起票文の作成を利用できません。\n${githubInputHelp('issue')}`,
+            );
           if (selection !== null)
             assertNotRetiredManagedLocal(selection.connectionId, selection.requestedProvider);
           await this.assertChatAiConnected(selection);
           skills = await this.resolveTurnSkills(input.taskId, input.text, input.skills).catch(
             (error) => Promise.reject(skillSettingsPublicError(error)),
           );
-        } else if (input.skills.length > 0 || input.attachmentIds.length > 0) {
+        } else if (hasExtras) {
           throw new GithubIssueError(
             'GitHubに投稿するときは、画像やSkillを外して文章だけを送ってください。',
           );
@@ -4944,7 +5198,9 @@ export class IpcRouter {
   async prepareUpdateInstall(): Promise<boolean> {
     // Close the common mutation boundary first, then drain handlers that entered before the gate.
     // This covers TeamCoordinator calls and dialog-backed mutations that do not use runMutation.
-    return this.updateInstallMutationGate.closeWhenIdle(() => !this.hasActiveWorkForUpdate());
+    return this.updateInstallMutationGate.closeWhenIdle(
+      () => !this.disposed && !this.hasActiveWorkForUpdate(),
+    );
   }
 
   private handle<TInput, TOutput>(
@@ -5704,6 +5960,54 @@ export class IpcRouter {
     }
   }
 
+  private resolveReferenceFolder(taskId: string, referenceId: string) {
+    const task = this.persistence.getTask(taskId);
+    return task.archived || typeof task.projectId !== 'string'
+      ? null
+      : this.persistence.getProjectReferenceFolderRoot(task.projectId, referenceId);
+  }
+
+  private referenceFolderAvailable(taskId: string, referenceIds?: readonly string[]): boolean {
+    const task = this.persistence.getTask(taskId);
+    const projectId = task.projectId;
+    if (
+      task.archived ||
+      projectId === null ||
+      !this.persistence.listProjects().some(({ id, archived }) => id === projectId && !archived) ||
+      referenceIds?.some(
+        (id) => this.persistence.getProjectReferenceFolderRoot(projectId, id) === null,
+      )
+    )
+      return false;
+    const selection = this.persistence.getTaskModelSelection(taskId);
+    if (selection === null || selection.connectionId === null || selection.requestedModel === null)
+      return this.persistence.getRuntime() !== 'mock';
+    if (builtinRuntimeForModelSelection(selection) !== null) return true;
+    try {
+      const connection = this.persistence.getProviderConnection(selection.connectionId);
+      return (
+        connection.enabled &&
+        (isExternalAcpConnection(connection.id) ||
+          this.modelCatalog.find(connection.id, selection.requestedModel)?.toolCalling.value !==
+            false)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private referenceFoldersForTask(taskId: string) {
+    const task = this.persistence.getTask(taskId);
+    return task.archived || typeof task.projectId !== 'string'
+      ? undefined
+      : this.persistence
+          .listProjectReferenceFolders(task.projectId)
+          .filter(
+            ({ id }) =>
+              this.persistence.getProjectReferenceFolderRoot(task.projectId!, id) !== null,
+          );
+  }
+
   private async evaluateToolPermission(
     request: ToolAuthorizationRequest,
     capability: Capability,
@@ -5731,6 +6035,10 @@ export class IpcRouter {
     const stdin =
       capability === 'shell.execute' ? managedStdinAuthorizationFacts(request.input) : undefined;
     const disclosure = providerDisclosureAuthorizationFacts(request.input);
+    const referenceRead =
+      capability === 'filesystem.external.read'
+        ? projectReferenceAuthorizationFacts(request.input)
+        : undefined;
     // Provider-issued process authority covers both starting a command and feeding one that is
     // already running: `write_stdin` carries `shell.execute` without being a command-runner Tool
     // (Issue #473). Outside the Full preset a preset-wide allow must not cover it silently either.
@@ -5789,6 +6097,7 @@ export class IpcRouter {
       },
       now: new Date().toISOString(),
       ...(projectCommand === undefined ? {} : { projectCommand }),
+      ...(referenceRead === undefined ? {} : { referenceRead }),
       ...(stdin === undefined
         ? {}
         : {
@@ -6515,17 +6824,31 @@ export class IpcRouter {
     }
     if (githubAction?.operation === 'write') {
       const githubIssue = githubAction.input;
-      await this.runGithubWrite(
-        started,
-        started.skills.length === 0 && !this.attachmentCapabilityByTurn.has(started.turnId)
-          ? githubIssue
-          : {
-              kind: 'incomplete',
-              action:
-                githubIssue.kind === 'create' ? githubIssue.request.action : githubIssue.action,
-            },
-      );
-      return;
+      const textOnly =
+        started.skills.length === 0 && !this.attachmentCapabilityByTurn.has(started.turnId);
+      const draftWithAi =
+        githubIssue.kind === 'incomplete' &&
+        githubIssue.action === 'issue' &&
+        isGithubIssueDraftRequest(started.text) &&
+        (await this.canDraftGithubIssueWithAi(taskId, started.modelSelection, started.runtimeKind));
+      if (
+        this.canceledRuntimeTurns.has(started.turnId) ||
+        this.persistence.getActiveTurnId(taskId) !== started.turnId
+      )
+        return;
+      if (!draftWithAi || this.persistence.getTask(taskId).localOnly) {
+        await this.runGithubWrite(
+          started,
+          textOnly
+            ? githubIssue
+            : {
+                kind: 'incomplete',
+                action:
+                  githubIssue.kind === 'create' ? githubIssue.request.action : githubIssue.action,
+              },
+        );
+        return;
+      }
     }
     const retired = isRetiredManagedLocal(
       started.modelSelection.connectionId,
@@ -6592,7 +6915,7 @@ export class IpcRouter {
         this.handleRuntimeFailure(kind, taskId, started.turnId, {
           code: 'RUNTIME_FAILED',
           userMessage:
-            'Projectのフォルダが見つからないか、読取不能、または別のフォルダへ変更されています。再リンクしてから再試行してください。',
+            'プロジェクトのフォルダーが見つからないか、読取不能、または別のフォルダーへ変更されています。再リンクしてから再試行してください。',
           retryable: false,
         });
         return;
@@ -6822,6 +7145,7 @@ export class IpcRouter {
         'INVALID_SKILL',
         `${blockedSkill.name}は選択中のRuntimeで実行できません。Portable版へ変換してください。`,
       );
+    const referenceFolders = this.referenceFoldersForTask(taskId);
     const toolCatalogSnapshot = this.managedCodingHarness.startTurn(
       {
         taskId,
@@ -6834,6 +7158,7 @@ export class IpcRouter {
         projectMemory: memoryTurn,
         skillDrafts: skillCreatorTurn,
         skillActivation: autoSkills.length > 0,
+        ...(referenceFolders === undefined ? {} : { referenceFolders }),
         // The same answer the Leader MCP registration was given (`allowTeamTools: teamTurn`).
         teamTools: leaderTurnTeamTools(teamTurn, teamMcp !== undefined),
       },
@@ -6989,10 +7314,7 @@ export class IpcRouter {
             // --append-system-prompt. The serializer independently removes its duplicate from the
             // user payload while retaining the authority-labelled context fragment.
             teamMcp,
-            // Reasoning effort: read live (not captured on StartedTurn) since it isn't persisted
-            // per-turn, unlike model — see persistence.ts's getEffort doc comment. The Codex value
-            // needs no probe here because setModel/setCodexEffort keep the stored level clamped to
-            // the selected model's advertised set; '' means "no override".
+            // Effort is a live preference. The Codex host clamps it against the turn's sealed model.
             kind === 'claude'
               ? this.persistence.getEffort()
               : kind === 'codex'
@@ -7740,10 +8062,11 @@ export class IpcRouter {
   } {
     const manifest = this.persistence.getContextSealManifest('turn', context.turnId);
     if (manifest.taskId !== context.taskId || manifest.projectId === null)
-      throw new Error('Projectに所属しないTurnではProject Memoryを利用できません');
+      throw new Error('プロジェクトに所属しないTurnではプロジェクトメモリを利用できません');
     const projectId = manifest.projectId;
     const project = this.persistence.listProjects().find(({ id }) => id === projectId);
-    if (project === undefined) throw new Error('Project Memoryの対象Projectが見つかりません');
+    if (project === undefined)
+      throw new Error('プロジェクトメモリの対象プロジェクトが見つかりません');
     return { projectId, projectName: project.name };
   }
 
@@ -7755,10 +8078,10 @@ export class IpcRouter {
     const content = parseProjectMemoryCandidate(input);
     const manifest = this.persistence.getContextSealManifest('turn', context.turnId);
     if (manifest.taskId !== context.taskId || manifest.projectId === null)
-      throw new Error('Projectに所属しないTurnではProject Memoryを利用できません');
+      throw new Error('プロジェクトに所属しないTurnではプロジェクトメモリを利用できません');
     // The approval named one Project; a memory is never queued for any other.
     if (expectedProjectId !== undefined && manifest.projectId !== expectedProjectId)
-      throw new Error('承認したProjectとTurnのProjectが一致しません');
+      throw new Error('承認したプロジェクトとTurnのプロジェクトが一致しません');
     const pending = appendProjectMemoryCandidate(
       this.pendingProjectMemoriesByTurn.get(context.turnId) ?? [],
       { projectId: manifest.projectId, content },
@@ -8122,7 +8445,7 @@ export class IpcRouter {
     const prepared = await this.providerEndpointChallenges.prepare(baseUrl);
     try {
       if (prepared.endpoint.trust === 'trusted-local') {
-        if (!allowLocalPrompt) throw new Error('Local Provider endpoint requires explicit consent');
+        if (!allowLocalPrompt) throw new ProviderEndpointConsentRequiredError();
         const confirmation = await dialog.showMessageBox(this.window, {
           type: 'warning',
           title: 'ローカルProviderへの再同意',
@@ -8260,15 +8583,145 @@ export class IpcRouter {
       }));
   }
 
+  private beginImageDropObservation(taskId: string): ImageDropCapabilityObservation {
+    if (this.attachmentDropObservations.size >= IMAGE_DROP_OBSERVED_TASK_LIMIT) {
+      const oldest = this.attachmentDropObservations.keys().next().value;
+      if (oldest !== undefined) this.attachmentDropObservations.delete(oldest);
+    }
+    // A pending or failed confirmation supersedes the old positive observation. An older
+    // asynchronous reply can only update its own entry and cannot restore authorization.
+    const observation: ImageDropCapabilityObservation = {};
+    this.attachmentDropObservations.delete(taskId);
+    this.attachmentDropObservations.set(taskId, observation);
+    return observation;
+  }
+
+  private async dropImageAttachments(
+    input: z.infer<typeof imageAttachmentDropInputSchema>,
+    operationId: string,
+  ): Promise<ImageAttachmentDropResult> {
+    const { taskId } = input;
+    const result: ImageAttachmentDropResult = { taskId, added: 0, rejected: [] };
+    const now = Date.now();
+    for (const [id, startedAt] of this.attachmentDropOperations) {
+      if (now - startedAt > IMAGE_DROP_OBSERVATION_MAX_AGE_MS)
+        this.attachmentDropOperations.delete(id);
+    }
+    if (this.attachmentDropOperations.has(operationId))
+      return { ...result, rejected: ['このドロップはすでに受け付けました。'] };
+    if (
+      this.attachmentDropOperations.size >= IMAGE_DROP_OPERATION_LIMIT ||
+      this.attachmentDropTasks.has(taskId)
+    )
+      return { ...result, rejected: ['画像の追加処理中です。少し待ってからやり直してください。'] };
+    this.attachmentDropOperations.set(operationId, now);
+    this.attachmentDropTasks.add(taskId);
+    try {
+      const observation = this.attachmentDropObservations.get(taskId);
+      const assertStillAllowed = () => this.assertImageDropAllowed(input, observation);
+      assertStillAllowed();
+      for (const [index, path] of [...new Set(input.paths)].entries()) {
+        try {
+          if (!isAbsolute(path) || path.includes('\0'))
+            throw new ImageAttachmentValidationError('unsafe_file');
+          await this.attachmentDraftStore.addFromPath(taskId, path, assertStillAllowed);
+          result.added += 1;
+        } catch (error) {
+          if (error instanceof ImageAttachmentDropError || error instanceof NotFoundError)
+            throw error;
+          const reason =
+            error instanceof ImageAttachmentValidationError ||
+            error instanceof ImageAttachmentLimitError
+              ? toPublicError(error).userMessage
+              : '画像を追加できませんでした。もう一度お試しください。';
+          result.rejected.push(`画像${index + 1}：${reason}`);
+        }
+      }
+    } catch (error) {
+      if (error instanceof ImageAttachmentDropError) {
+        result.rejected.push(error.message);
+        if (error.refreshCapability) result.refreshCapability = true;
+      } else {
+        result.rejected.push(
+          error instanceof NotFoundError
+            ? toPublicError(error).userMessage
+            : '画像を追加できませんでした。もう一度お試しください。',
+        );
+      }
+    } finally {
+      this.attachmentDropTasks.delete(taskId);
+    }
+    return result;
+  }
+
+  private assertImageDropAllowed(
+    input: z.infer<typeof imageAttachmentDropInputSchema>,
+    observation: ImageDropCapabilityObservation | undefined,
+  ): void {
+    const control = desktopControlActivity.current;
+    if (control.active || control.generation !== input.generation)
+      throw new ImageAttachmentDropError('デスクトップ操作中のドロップは受け付けられません。');
+    if (this.disposed || !this.updateInstallMutationGate.isAccepting())
+      throw new ImageAttachmentDropError(
+        '今は画像を追加できません。少し待ってからやり直してください。',
+      );
+    const task = this.persistence.getTask(input.taskId);
+    if (task.archived)
+      throw new ImageAttachmentDropError('アーカイブ済みのタスクには画像を追加できません。');
+    if (task.goalState?.status === 'active' || this.taskRunningWork(input.taskId) !== null)
+      throw new ImageAttachmentDropError(
+        'このタスクの作業を実行中です。完了後に画像を追加してください。',
+      );
+    const binding = observation?.binding;
+    if (
+      this.attachmentDropObservations.get(input.taskId) !== observation ||
+      binding === undefined ||
+      binding.selectionIdentity !== input.selectionIdentity
+    )
+      throw new ImageAttachmentDropError(PROVIDER_IMAGE_ATTACHMENT_SELECTION_CHANGED_MESSAGE, true);
+    const check = {
+      selection: this.persistence.getImageAttachmentAcceptanceSelection(input.taskId),
+      expectedSelectionIdentity: input.selectionIdentity,
+      nowMs: Date.now(),
+      maxAgeMs: IMAGE_DROP_OBSERVATION_MAX_AGE_MS,
+    };
+    if (binding.kind === 'codex_cli') {
+      if (
+        this.attachmentCustodyReady &&
+        validateImageAttachmentCapabilitySnapshot({
+          ...check,
+          snapshot: binding.snapshot,
+          current: this.codexRuntime.currentImageAttachmentCapability(),
+        })
+      )
+        return;
+    } else if (
+      validateProviderImageAttachmentCapabilitySnapshot({ ...check, snapshot: binding.snapshot })
+    ) {
+      try {
+        const connection = this.persistence.getProviderConnection(binding.snapshot.connectionId);
+        if (connection.enabled && binding.connectionDigest === digestCanonical(connection)) return;
+      } catch (error) {
+        if (!(error instanceof NotFoundError)) throw error;
+        // A connection may be deleted while the selected model's snapshot is still in cache.
+      }
+    }
+    throw new ImageAttachmentDropError(
+      '画像添付の準備状況が変わりました。もう一度確認してください。',
+      true,
+    );
+  }
+
   private async captureProviderImageAttachmentCapability(
     selection: ImageAttachmentAcceptanceSelection,
     signal: AbortSignal = new AbortController().signal,
-  ): Promise<ProviderImageAttachmentCapabilitySnapshot> {
+  ): Promise<ProviderImageAttachmentCapabilitySnapshot & { connectionDigest: string }> {
     signal.throwIfAborted();
     const controller = new AbortController();
-    const abort = (): void => controller.abort();
+    const abort = (): void => controller.abort(signal.reason);
     signal.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(() => controller.abort(), PROVIDER_IMAGE_CAPABILITY_TIMEOUT_MS);
+    const timeout = new ProviderImageProbeError('probe_timeout');
+    const timer = setTimeout(() => controller.abort(timeout), PROVIDER_IMAGE_CAPABILITY_TIMEOUT_MS);
     try {
       const modelSelection = selection.modelSelection;
       if (
@@ -8277,20 +8730,22 @@ export class IpcRouter {
         modelSelection.requestedModel === null ||
         builtinRuntimeForModelSelection(modelSelection) !== null
       )
-        throw new Error('Provider image capability requires an external Provider selection');
+        throw new ProviderImageProbeError('selection_changed');
       const connection = this.persistence.getProviderConnection(modelSelection.connectionId);
+      if (!connection.enabled) throw new ProviderImageProbeError('connection_disabled');
       await this.ensureProviderEndpointConsent(connection, false);
+      controller.signal.throwIfAborted();
       const verified = await this.providerVerification.requireVerifiedForExecution(
         connection.id,
         controller.signal,
       );
       controller.signal.throwIfAborted();
+      if (!verified.enabled) throw new ProviderImageProbeError('connection_disabled');
       if (
-        !verified.enabled ||
         verified.providerId !== modelSelection.requestedProvider ||
         verified.id !== modelSelection.connectionId
       )
-        throw new Error('Provider image capability selection changed');
+        throw new ProviderImageProbeError('selection_changed');
       const capability = await captureProviderImageInputCapability(
         this.providerRegistry.resolve(verified),
         verified,
@@ -8303,8 +8758,17 @@ export class IpcRouter {
         connectionId: verified.id,
         providerId: verified.providerId,
         modelId: modelSelection.requestedModel,
+        connectionDigest: digestCanonical(verified),
         ...capability,
       });
+    } catch (error) {
+      // If the CLI could not be stopped, its quarantine and restart advice take precedence.
+      if (
+        controller.signal.reason === timeout &&
+        !(error instanceof ExternalAcpError && error.code === 'stop_unconfirmed')
+      )
+        throw timeout;
+      throw error;
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);
@@ -8320,6 +8784,35 @@ export class IpcRouter {
       kind,
       capability.models.map(({ id }) => id),
     );
+  }
+
+  private async canDraftGithubIssueWithAi(
+    taskId: string,
+    modelSelection: ModelSelection | null,
+    fallbackRuntime?: RuntimeKind,
+  ): Promise<boolean> {
+    if (this.persistence.getTask(taskId).localOnly) return false;
+    try {
+      if (
+        modelSelection !== null &&
+        isRetiredManagedLocal(modelSelection.connectionId, modelSelection.requestedProvider)
+      )
+        return false;
+      const builtin =
+        modelSelection === null ? null : builtinRuntimeForModelSelection(modelSelection);
+      if (builtin === null && modelSelection?.connectionId != null) {
+        const connection = this.persistence.getProviderConnection(modelSelection.connectionId);
+        return (
+          connection.enabled &&
+          connection.providerId === modelSelection.requestedProvider &&
+          connection.verification.status !== 'invalid_credentials'
+        );
+      }
+      const kind = builtin?.runtimeKind ?? fallbackRuntime ?? this.persistence.getRuntime();
+      return kind !== 'mock' && (await this.runtimeFor(kind).probe()).readiness === 'ready';
+    } catch {
+      return false;
+    }
   }
 
   private allowsMockRuntime(): boolean {
@@ -9180,11 +9673,14 @@ export class IpcRouter {
         started.workspaceSet.roots.length,
         toolCalling,
       );
+      const referenceFolders =
+        toolCalling === false ? undefined : this.referenceFoldersForTask(taskId);
       const managedToolsEligible =
         toolCalling !== false &&
         (workspaceToolsEligible ||
           teamTurn ||
           memoryTurn ||
+          referenceFolders !== undefined ||
           skillCreatorTurn ||
           autoSkills.length > 0);
       workspaceToolSnapshot = managedToolsEligible
@@ -9201,6 +9697,7 @@ export class IpcRouter {
               projectMemory: memoryTurn,
               skillDrafts: skillCreatorTurn,
               skillActivation: autoSkills.length > 0,
+              ...(referenceFolders === undefined ? {} : { referenceFolders }),
               teamTools: leaderTurnTeamTools(teamTurn, true),
             },
           )
@@ -9220,13 +9717,22 @@ export class IpcRouter {
       ]);
       if (roundTools.some((tool) => tool.name === 'project_memory_remember'))
         messages.unshift({ role: 'system', content: PROJECT_MEMORY_MCP_GUIDANCE });
+      messages.unshift({
+        role: 'system',
+        content: roundTools.some((tool) => tool.name === 'list_reference_folders')
+          ? REFERENCE_FOLDER_PROVIDER_GUIDANCE
+          : REFERENCE_FOLDER_PROJECT_GUIDANCE,
+      });
       const workspaceGuidance = providerTurnToolGuidance({
         platform: process.platform,
         roots: started.workspaceSet.roots,
         toolCalling,
         tools: roundTools,
       });
-      messages.unshift({ role: 'system', content: workspaceGuidance });
+      messages.unshift(
+        { role: 'system', content: workspaceGuidance },
+        { role: 'system', content: GITHUB_WRITE_GUIDANCE },
+      );
       if (externalCli && roundTools.some((tool) => tool.name === 'exec_command')) {
         const command = resolveDesktopControlCommand();
         if (command)
@@ -9312,7 +9818,7 @@ export class IpcRouter {
               modelPreparation: 'not_required',
             },
             describeProviderEgressDenial(initialEgress.disclosureReasons) ??
-              '送信ポリシーでProviderへの送信が拒否されました。Taskのローカル限定設定と機密情報の有無を確認してください。',
+              '送信ポリシーでProviderへの送信が拒否されました。タスクのローカル限定設定と機密情報の有無を確認してください。',
           );
         if (
           providerImageDispatch !== undefined &&
@@ -9413,23 +9919,24 @@ export class IpcRouter {
               '画像を安全に送信できなかったため、Providerへの送信を中止しました。',
             );
         }
-        for await (const providerEvent of providerEventsWithSafeFailure(
-          providerEventsWithDeadline(
-            runtime.execute(
-              connection,
-              {
-                executionId,
-                connectionId,
-                modelId,
-                messages: dispatchRound.messages,
-                ...(dispatchRound.tools === undefined || dispatchRound.tools.length === 0
-                  ? {}
-                  : { tools: dispatchRound.tools }),
-              },
-              controller.signal,
-              streamBudget,
-            ),
-            {
+        const events = runtime.execute(
+          connection,
+          {
+            executionId,
+            connectionId,
+            modelId,
+            messages: dispatchRound.messages,
+            ...(dispatchRound.tools === undefined || dispatchRound.tools.length === 0
+              ? {}
+              : { tools: dispatchRound.tools }),
+          },
+          controller.signal,
+          streamBudget,
+        );
+        // ACP has its own bounded requests and publishes tool calls only after the CLI stops.
+        const boundedEvents = externalCli
+          ? events
+          : providerEventsWithDeadline(events, {
               executionId,
               firstEventTimeoutMs: providerFirstEventTimeoutMs({
                 providerId: connection.providerId,
@@ -9439,8 +9946,9 @@ export class IpcRouter {
                 ),
               }),
               idleTimeoutMs: PROVIDER_IDLE_TIMEOUT_MS,
-            },
-          ),
+            });
+        for await (const providerEvent of providerEventsWithSafeFailure(
+          boundedEvents,
           connection.providerId === 'ollama' ? 'completed' : 'not_required',
         )) {
           if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
@@ -9551,6 +10059,8 @@ export class IpcRouter {
                 messages[index]?.content === SKILL_REQUEST_GUIDANCE
               )
                 messages.splice(index, 1);
+              else if (messages[index]?.content === REFERENCE_FOLDER_PROVIDER_GUIDANCE)
+                messages[index] = { role: 'system', content: REFERENCE_FOLDER_PROJECT_GUIDANCE };
             continue;
           }
           const cause = providerCauseFromNormalizedError(
@@ -10669,27 +11179,6 @@ class RuntimeUnavailableError extends Error {
     super();
   }
 }
-/**
- * Narrows a stored Codex reasoning level to something the given model actually advertises.
- *
- * Returns '' ("no override, use the CLI's own default") whenever there is nothing trustworthy to
- * send: the `auto` sentinel, a model that publishes no level set, or a cache we could not read.
- * Otherwise an unsupported stored value falls back to the model's advertised default rather than
- * being dropped, so raising effort on Sol and switching to GPT-5.5 keeps a deliberate level
- * instead of silently reverting to whatever the CLI defaults to.
- */
-export function clampCodexEffort(
-  stored: string,
-  models: readonly CodexModelOption[],
-  selectedModelId: string,
-): string {
-  if (stored === '' || selectedModelId === 'auto') return '';
-  const efforts = models.find(({ id }) => id === selectedModelId)?.efforts;
-  if (efforts === undefined || efforts.length === 0) return '';
-  if (efforts.some(({ id }) => id === stored)) return stored;
-  return models.find(({ id }) => id === selectedModelId)?.defaultEffort ?? '';
-}
-
 class InvalidModelError extends Error {
   constructor(readonly kind: 'codex' | 'claude' | 'grok' | 'provider' = 'codex') {
     super();
@@ -11290,7 +11779,7 @@ async function confirmProjectFolderAccess(
     buttons: ['追加する', 'キャンセル'],
     defaultId: 1,
     cancelId: 1,
-    title: '保護された場所のフォルダ',
+    title: '保護された場所のフォルダー',
     ...warning,
   });
   if (confirmation.response !== 0)
@@ -11313,10 +11802,10 @@ export async function confirmProjectFolderRelink(
     return;
   const confirmation = await dialog.showMessageBox(window, {
     type: 'warning',
-    title: 'Projectフォルダの再リンク',
-    message: '識別情報が変わったフォルダを再登録しますか？',
+    title: 'プロジェクトフォルダーの再リンク',
+    message: '識別情報が変わったフォルダーを再登録しますか？',
     detail:
-      '同じパスでもフォルダが置き換わっている場合があります。同一性を確認できない保存済み参照は無効にして保持します。',
+      '同じパスでもフォルダーが置き換わっている場合があります。同一性を確認できない保存済み参照は無効にして保持します。',
     buttons: ['キャンセル', '再登録する'],
     defaultId: 0,
     cancelId: 0,
@@ -11339,18 +11828,18 @@ export function protectedProjectFolderWarning(
       : [
           `・${path}（${protectedWorkspaceRootLabel(classification)}${
             protectedWorkspaceRootLocationUnknown(path)
-              ? '。保護フォルダの実際の場所を特定できず、同じ名前のフォルダを保護しています'
+              ? '。保護フォルダーの実際の場所を特定できず、同じ名前のフォルダーを保護しています'
               : ''
           }）`,
         ];
   });
   if (protectedFolders.length === 0) return null;
   return {
-    message: 'このフォルダは保護された場所にあります。Projectに追加しますか？',
+    message: 'このフォルダーは保護された場所にあります。プロジェクトに追加しますか？',
     detail: [
       ...protectedFolders,
       '',
-      'AIはこの場所のファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダへ移動してから追加することをおすすめします。',
+      'AIはこの場所のファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダーへ移動してから追加することをおすすめします。',
     ].join('\n'),
   };
 }
@@ -11368,8 +11857,8 @@ async function confirmHomeDirectoryAccess(
     buttons: ['許可する', 'キャンセル'],
     defaultId: 1,
     cancelId: 1,
-    title: 'ホームフォルダへのアクセス',
-    message: 'ホームフォルダ全体をProjectに追加しますか？',
+    title: 'ホームフォルダーへのアクセス',
+    message: 'ホームフォルダー全体をプロジェクトに追加しますか？',
     detail: '広い範囲のファイルが読み書き対象になります。',
   });
   if (confirmation.response !== 0)
@@ -11449,37 +11938,37 @@ export function toPublicError(error: unknown): PublicError {
   if (error instanceof ProjectConflictError)
     return {
       code: 'OPERATION_CONFLICT',
-      userMessage: 'Projectが別の操作で更新されました。最新状態を読み直してください。',
+      userMessage: 'プロジェクトが別の操作で更新されました。最新状態を読み直してください。',
       retryable: true,
     };
   if (error instanceof ProjectFolderMutationBlockedError)
     return {
       code: 'OPERATION_CONFLICT',
-      userMessage: '実行中または復旧中の作業があるため、Projectのフォルダを変更できません。',
+      userMessage: '実行中または復旧中の作業があるため、プロジェクトのフォルダーを変更できません。',
       retryable: true,
     };
   if (error instanceof ProjectArchivedError)
     return {
       code: 'INVALID_REQUEST',
-      userMessage: 'アーカイブ済みProjectにはTaskを追加できません。',
+      userMessage: 'アーカイブ済みプロジェクトにはタスクを追加できません。',
       retryable: false,
     };
   if (error instanceof TaskAssignmentBlockedError)
     return {
       code: 'INVALID_REQUEST',
-      userMessage: 'Teamの実行またはMissionが進行中のため、Taskを移動できません。',
+      userMessage: 'Teamの実行またはMissionが進行中のため、タスクを移動できません。',
       retryable: false,
     };
   if (error instanceof ReferenceInUseError)
     return {
       code: 'REFERENCE_IN_USE',
-      userMessage: 'このTaskの参照ファイルをProjectから削除してから移動してください。',
+      userMessage: 'このタスクの参照ファイルをプロジェクトから削除してから移動してください。',
       retryable: false,
     };
   if (error instanceof InvalidProjectError)
     return {
       code: 'INVALID_REQUEST',
-      userMessage: 'Projectの入力内容を確認してください。',
+      userMessage: 'プロジェクトの入力内容を確認してください。',
       retryable: false,
     };
   if (error instanceof MutationQuarantinedError)
@@ -11647,6 +12136,8 @@ function shouldSealBuiltinTeamSkill(text: string, skills: readonly PersistedTurn
 
 function externalCliFailureDetail(code: string | null): string | undefined {
   switch (code) {
+    case 'request_timeout':
+      return 'CLIが制限時間内に応答しませんでした。接続状態と直前の操作結果を確認し、必要な作業だけをもう一度依頼してください。';
     case 'images_unsupported':
       return 'この接続は画像入力に対応していません。';
     case 'free_limit':

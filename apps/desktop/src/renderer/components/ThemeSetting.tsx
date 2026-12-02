@@ -32,7 +32,7 @@ export function ThemeSetting() {
             </span>
             <span className="theme-option-name">
               {label}
-              <Check size={13} />
+              <Check size={14} />
             </span>
           </label>
         ))}

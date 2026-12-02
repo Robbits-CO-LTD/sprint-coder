@@ -20,6 +20,7 @@ import { prepareExecutionSpec, projectCommandFacts } from './command-runner';
 import type { ProjectPermissionSettings } from './project-permission-settings';
 import {
   createPathGuard,
+  referencePermissionResourceFromGuard,
   workspacePermissionResourceFromGuard,
   type PathGuard,
 } from './path-guard';
@@ -83,6 +84,7 @@ function fixture(
   revokedCapabilities: Capability[] = [],
   projectPermissions?: { snapshot(path: string): ProjectPermissionSettings },
   secondaryRoot?: string,
+  referenceFolderRoot?: ConstructorParameters<typeof PermissionBroker>[3],
 ) {
   const events: string[] = [];
   let policy: PermissionPolicyRecord = {
@@ -198,11 +200,73 @@ function fixture(
       },
     },
     projectPermissions,
+    referenceFolderRoot,
   );
   return { broker, events, audits, pending };
 }
 
 describe('Main PermissionBroker', () => {
+  it.each(['ask', 'auto'] as const)(
+    'honors only the live reference read in %s mode',
+    async (preset) => {
+      const referenceId = 'selected-reference';
+      const guard = await createPathGuard({
+        rootId: referenceId,
+        workspacePath: selectedWorkspacePath,
+        targetPath: 'src/app.ts',
+        operation: 'read',
+      });
+      let selected = true;
+      const { broker } = fixture(undefined, [], undefined, undefined, (_taskId, id) =>
+        selected && id === referenceId
+          ? { path: guard.workspacePath, identityDigest: guard.rootIdentityDigest }
+          : null,
+      );
+      if (preset === 'ask') await broker.setAccessPreset(request.taskId, preset, 2);
+      const external: PermissionRequest = {
+        ...request,
+        capability: 'filesystem.external.read',
+        resource: referencePermissionResourceFromGuard(guard),
+      };
+      const externalCeiling: CapabilityCeiling = {
+        ...ceiling,
+        entries: [
+          {
+            ...ceiling.entries[0]!,
+            capability: 'filesystem.external.read',
+            resourceSet: { kind: 'path-exact', canonicalPath: guard.resolvedPath },
+          },
+        ],
+      };
+      const input = {
+        taskId: request.taskId,
+        turnId: 'turn-with-reference',
+        request: external,
+        referenceRead: { referenceId, guard },
+        now: NOW,
+        basePolicy: {
+          managedDeny: [],
+          projectDeny: [],
+          parentCeiling: externalCeiling,
+          modeCeiling: externalCeiling,
+          sandbox: { feasible: true, profile: 'read-only' as const },
+        },
+      };
+      expect(broker.preview(input).decision).toBe('allow');
+      expect(() =>
+        broker.preview({
+          ...input,
+          request: { ...external, capability: 'filesystem.external.write', operation: 'write' },
+        }),
+      ).toThrow();
+      expect(() =>
+        broker.preview({ ...input, referenceRead: { referenceId: 'not-selected', guard } }),
+      ).toThrow();
+      selected = false;
+      expect(() => broker.preview(input)).toThrow();
+    },
+  );
+
   it('admits an Auto workspace read once after the selected model approves its bound facts', async () => {
     const { broker } = fixture();
     const tool = { kind: 'fileRead', sideEffect: 'read', risk: 'low' } as const;
@@ -705,7 +769,7 @@ describe('Main PermissionBroker', () => {
       }),
     ).toMatchObject({ decision: 'deny', reason: 'immutable_protected_resource' });
     expect(protectedWorkspaceRootDenialReason(guard)).toBe(
-      'このWorkspaceは保護された場所（アプリの内部データの場所（AppData など））にあるため、AIはここでファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダへ移動してから、Projectのフォルダに設定し直してください。',
+      'このWorkspaceは保護された場所（アプリの内部データの場所（AppData など））にあるため、AIはここでファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダーへ移動してから、プロジェクトのフォルダーに設定し直してください。',
     );
     expect(protectedWorkspaceRootDenialReason(pathGuard)).toBeUndefined();
     expect(protectedWorkspaceRootDenialReason(undefined)).toBeUndefined();
@@ -715,10 +779,10 @@ describe('Main PermissionBroker', () => {
   // located is told so, instead of being told it is in that folder.
   it('says when the protected folder itself could not be located', () => {
     expect(protectedWorkspaceRootMessage('credential', true)).toBe(
-      'このWorkspaceは保護された場所（認証情報を置くフォルダ）にある可能性があるため（保護フォルダの実際の場所を特定できず、同じ名前のフォルダを保護しています）、AIはここでファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダへ移動してから、Projectのフォルダに設定し直してください。',
+      'このWorkspaceは保護された場所（認証情報を置くフォルダー）にある可能性があるため（保護フォルダーの実際の場所を特定できず、同じ名前のフォルダーを保護しています）、AIはここでファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダーへ移動してから、プロジェクトのフォルダーに設定し直してください。',
     );
     expect(protectedWorkspaceRootMessage('credential')).toContain(
-      '保護された場所（認証情報を置くフォルダ）にあるため、',
+      '保護された場所（認証情報を置くフォルダー）にあるため、',
     );
   });
 

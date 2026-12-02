@@ -319,7 +319,7 @@ describe('ApprovalCard Project memory and Skill Draft approvals (Issue #546)', (
     const html = renderToStaticMarkup(
       <ApprovalCard approval={memoryApproval} busy={false} onDecision={() => undefined} />,
     );
-    expect(html).toContain('Project メモリに追加');
+    expect(html).toContain('プロジェクトメモリに追加');
     expect(html).toContain('Project「Synthetic」のメモリ');
     expect(html).toContain('この Turn が成功すると追加され、以後の Turn の文脈に入ります');
     expect(html).toContain('保存する内容');
@@ -332,7 +332,7 @@ describe('ApprovalCard Project memory and Skill Draft approvals (Issue #546)', (
     expect(html).toContain('data-testid="approval-allow-once"');
     expect(html).toContain('data-testid="approval-deny"');
     expect(html).not.toContain('data-testid="approval-allow-task"');
-    expect(html).not.toContain('Task中許可');
+    expect(html).not.toContain('タスク中許可');
     expect(html.match(/<button/g) ?? []).toHaveLength(2);
     expect(html).toMatch(/data-testid="approval-allow-once"(?![^>]*disabled)/);
   });
@@ -399,7 +399,7 @@ describe('ApprovalCard Project memory and Skill Draft approvals (Issue #546)', (
     );
     expect(html).toContain('実行の承認が必要です');
     expect(html).toContain('requested resource');
-    expect(html).not.toContain('Project メモリに追加');
+    expect(html).not.toContain('プロジェクトメモリに追加');
     expect(html).toContain('data-testid="approval-allow-task"');
   });
 

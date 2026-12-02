@@ -38,6 +38,7 @@ afterEach(() => {
 function setup() {
   let send: (activity: DesktopControlActivity) => void = () => undefined;
   let subscribed = 0;
+  let generation = 0;
   cleanups.push(
     installDesktopControlDropGuard(window, (listener) => {
       send = listener;
@@ -53,7 +54,10 @@ function setup() {
   const files: string[] = [];
   cleanups.push(insertsOnDrop(textarea, files));
   return {
-    send: (active: boolean) => send({ active }),
+    send: (active: boolean) => {
+      if (active) generation += 1;
+      send({ active, generation });
+    },
     textarea,
     files,
     subscribed: () => subscribed,

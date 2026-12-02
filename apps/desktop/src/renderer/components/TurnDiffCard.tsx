@@ -76,7 +76,7 @@ export function TurnDiffCard({
     <section className="turn-diff-card" data-testid="turn-diff-card" aria-labelledby={headingId}>
       <div className="turn-diff-head">
         <span className="turn-diff-check" aria-hidden="true">
-          <Check size={12} />
+          <Check size={14} />
         </span>
         <h3 className="turn-diff-title" id={headingId}>
           {entries.length}件のファイルを編集

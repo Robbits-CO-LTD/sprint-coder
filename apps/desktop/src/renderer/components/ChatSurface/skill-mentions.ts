@@ -9,19 +9,6 @@ const skillSources = new Set<string>(skillSourceSchema.options);
 
 export type SkillMention = { start: number; end: number; selection: TurnSkillSelection };
 
-export function isSkillCreator({ ref }: TurnSkillSelection): boolean {
-  return ref.source === 'builtin' && ref.skillId === 'skill-creator';
-}
-
-export function removeSkillCreatorMention(text: string, selections: readonly TurnSkillSelection[]) {
-  const mentions = skillMentions(text, selections).filter(({ selection }) =>
-    isSkillCreator(selection),
-  );
-  for (const mention of mentions.reverse())
-    text = text.slice(0, mention.start) + text.slice(mention.end);
-  return text;
-}
-
 export function mentionText(ref: SkillRef, refs: readonly SkillRef[]): string {
   const ambiguous = refs.some(
     (other) => other.skillId === ref.skillId && other.source !== ref.source,
@@ -115,17 +102,4 @@ export function skillMentions(
     }
   }
   return mentions;
-}
-
-/** Settings and older drafts may have a selection but no inline spelling yet. */
-export function presentSkillDraft(text: string, selections: readonly TurnSkillSelection[]) {
-  const mentions = skillMentions(text, selections);
-  const present = new Set(mentions.map((mention) => mention.selection));
-  const missing = selections.filter((skill) => !present.has(skill));
-  if (!missing.length) return { text, mentions };
-  const refs = selections.map((skill) => skill.ref);
-  const appended = missing.map((skill) => mentionText(skill.ref, refs)).join(' ');
-  const separator = text && !/\s$/u.test(text) ? ' ' : '';
-  const visible = text + separator + appended + ' ';
-  return { text: visible, mentions: skillMentions(visible, selections) };
 }

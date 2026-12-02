@@ -1,5 +1,13 @@
-import { mkdtempSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import {
+  mkdtempSync,
+  mkdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -48,8 +56,156 @@ function folderBinding(path: string, role: 'primary' | 'secondary', identity: st
   };
 }
 
+function referenceFixtureDirectory(): string {
+  // The normal Windows temp location is AppData, which reference registration must reject.
+  const root = mkdtempSync(
+    join(process.platform === 'win32' ? homedir() : tmpdir(), 'sprint-ref-'),
+  );
+  directories.push(root);
+  return realpathSync.native(root);
+}
+
 if (runsWithElectronAbi)
   describe('Project persistence', () => {
+    it('migrates v110 to empty reference-folder receipts without changing existing Projects', () => {
+      const { persistence, path } = createPersistence();
+      const existing = persistence.createProject('Old Project');
+      persistence.close();
+      const legacy = new Database(path);
+      try {
+        legacy.exec(
+          'DROP TABLE project_reference_folders; DELETE FROM schema_migrations WHERE version = 111;',
+        );
+      } finally {
+        legacy.close();
+      }
+      const migrated = new SqlitePersistenceClient(path);
+      try {
+        expect(migrated.listProjects()).toEqual([existing]);
+        expect(migrated.listProjectReferenceFolders(existing.id)).toEqual([]);
+      } finally {
+        migrated.close();
+      }
+    });
+
+    it('persists only project-scoped read-only reference folders and revokes their old receipt', async () => {
+      const { persistence, path } = createPersistence();
+      const directory = referenceFixtureDirectory();
+      const external = join(directory, 'external');
+      const work = join(directory, 'work');
+      mkdirSync(external);
+      mkdirSync(work);
+      const project = persistence.createProject({
+        name: 'A',
+        folders: [
+          {
+            ...(await projectFolderIdentity(work)),
+            path: work,
+            role: 'primary',
+            label: 'work',
+          },
+        ],
+      });
+      const other = persistence.createProject('B');
+      const task = persistence.createTask('Scoped', false, project.id);
+      const projectsWithTask = persistence.listProjects();
+      let grantedId: string;
+      try {
+        const original = persistence.getEffectiveWorkspaceSet(task.id);
+        const originalInstruction = persistence.getProjectInstruction(project.id);
+        const result = persistence.addProjectReferenceFolders(project.id, [external, external]);
+        expect(result).toEqual({
+          added: [{ id: expect.any(String), label: 'external' }],
+          alreadyRegistered: 1,
+          skipped: 0,
+        });
+        grantedId = result.added[0]!.id;
+        expect(persistence.getProjectInstruction(project.id)).toEqual({
+          ...originalInstruction,
+          contextEpoch: originalInstruction.contextEpoch + 1,
+        });
+        expect(persistence.listProjects()).toEqual(projectsWithTask);
+        expect(persistence.getEffectiveWorkspaceSet(task.id)).toEqual(original);
+        expect(persistence.getProjectReferenceFolderRoot(other.id, grantedId)).toBeNull();
+        expect(() => persistence.removeProjectReferenceFolder(other.id, grantedId)).toThrow(
+          'Reference folder not found',
+        );
+      } finally {
+        persistence.close();
+      }
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.listProjectReferenceFolders(project.id)).toEqual([
+          { id: grantedId, label: 'external' },
+        ]);
+        expect(reopened.getProjectReferenceFolderRoot(project.id, grantedId)).toEqual({
+          path: external,
+          identityDigest: expect.stringMatching(/^[a-f0-9]{64}$/u),
+        });
+        renameSync(external, join(directory, 'old-external'));
+        mkdirSync(external);
+        expect(reopened.getProjectReferenceFolderRoot(project.id, grantedId)).toBeNull();
+        expect(reopened.addProjectReferenceFolders(project.id, [external])).toEqual({
+          added: [],
+          alreadyRegistered: 0,
+          skipped: 1,
+        });
+        const beforeRemoval = reopened.getProjectInstruction(project.id);
+        reopened.removeProjectReferenceFolder(project.id, grantedId);
+        expect(reopened.getProjectInstruction(project.id)).toEqual({
+          ...beforeRemoval,
+          contextEpoch: beforeRemoval.contextEpoch + 1,
+        });
+        expect(reopened.listProjects()).toEqual(projectsWithTask);
+        const next = reopened.addProjectReferenceFolders(project.id, [external]).added[0]!;
+        expect(next.id).not.toBe(grantedId);
+        expect(reopened.getProjectReferenceFolderRoot(project.id, grantedId)).toBeNull();
+        expect(reopened.getProjectReferenceFolderRoot(project.id, next.id)?.path).toBe(external);
+      } finally {
+        reopened.close();
+      }
+    });
+
+    it('limits reference folders and skips protected, aliased, non-directory and relative selections', () => {
+      const { persistence } = createPersistence();
+      const directory = referenceFixtureDirectory();
+      const project = persistence.createProject('Bounded references');
+      const choices = Array.from({ length: 17 }, (_, index) => join(directory, `folder-${index}`));
+      for (const path of choices) mkdirSync(path);
+      const protectedPath = join(directory, '.ssh');
+      mkdirSync(protectedPath);
+      const file = join(directory, 'file.txt');
+      writeFileSync(file, 'test');
+      const link = join(directory, 'alias');
+      symlinkSync(choices[0]!, link, process.platform === 'win32' ? 'junction' : 'dir');
+      try {
+        const first = persistence.addProjectReferenceFolders(project.id, [
+          ...choices.slice(0, 15),
+          protectedPath,
+          file,
+          link,
+          'relative-folder',
+        ]);
+        expect(first).toMatchObject({ alreadyRegistered: 0, skipped: 4 });
+        expect(first.added).toHaveLength(15);
+        const partial = persistence.addProjectReferenceFolders(project.id, [
+          choices[0]!,
+          ...choices.slice(15),
+        ]);
+        expect(partial).toMatchObject({
+          alreadyRegistered: 1,
+          skipped: 1,
+          added: [{ label: 'folder-15' }],
+        });
+        expect(persistence.listProjectReferenceFolders(project.id)).toEqual([
+          ...first.added,
+          ...partial.added,
+        ]);
+      } finally {
+        persistence.close();
+      }
+    });
+
     it('migrates v57 databases through explicit memory and provenance schemas', () => {
       const { persistence, path } = createPersistence();
       persistence.createProject('pre-memory');

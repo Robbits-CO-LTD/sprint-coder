@@ -146,7 +146,12 @@ function buildCompatibility(
   const hasFileReferences = /(^|[\s(])@[.\w/-]+/mu.test(withoutMarkdownExamples(body));
   const hasDynamicCommand = /^\s*!`[^`\r\n]+`\s*$/mu.test(body);
   if (hasArguments) features.add('claude:arguments');
-  if (hasFileReferences) features.add('claude:file-reference');
+  if (hasFileReferences) {
+    features.add('claude:file-reference');
+    warnings.push(
+      'SKILL.mdの@によるファイル参照を、ファイルを読む通常の手順に書き換えてください。',
+    );
+  }
   if (hasDynamicCommand) {
     features.add('claude:dynamic-command');
     blockers.push('!commandはManaged Harnessを迂回するため実行できません');
@@ -170,10 +175,14 @@ function buildCompatibility(
       : 'portable';
   const unknownBlocked = unknownFields.length > 0;
   const claudeBlocked = hasDynamicCommand || unknownBlocked;
-  const crossRuntimeBlocked =
-    unknownBlocked ||
-    hasDynamicCommand ||
-    ['context', 'agent', 'model', 'shell'].some((key) => key in frontmatter);
+  const claudeOnlyFields = ['context', 'agent', 'model', 'shell'].filter(
+    (key) => key in frontmatter,
+  );
+  if (claudeOnlyFields.length > 0)
+    warnings.push(
+      `Claude Code専用の項目を通常の手順に書き換えてください（${claudeOnlyFields.join('、')}）。`,
+    );
+  const crossRuntimeBlocked = unknownBlocked || hasDynamicCommand || claudeOnlyFields.length > 0;
 
   const runtimeSupport: SkillCompatibilityReport['runtimeSupport'] = {
     grok:

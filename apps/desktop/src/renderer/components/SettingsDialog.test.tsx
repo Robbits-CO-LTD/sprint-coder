@@ -254,7 +254,7 @@ describe('which body the flag selects', () => {
     stubBridge();
     for (const html of [workspace(), legacy()]) {
       expect(html).toContain('data-testid="settings-sound-effects"');
-      expect(html).toContain('Taskの重要な状態を音で知らせる');
+      expect(html).toContain('タスクの重要な状態を音で知らせる');
       expect(html).toContain('data-testid="settings-sound-effects-enabled"');
       expect(html).toContain('data-testid="settings-sound-effects-volume"');
     }

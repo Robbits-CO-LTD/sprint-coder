@@ -220,7 +220,7 @@ describe('FileEditorDialog while a save is in flight (issue #958)', () => {
     [
       'refused',
       { outcome: 'refused', digest: null, reason: 'io_error', conflictPath: null },
-      '保存できませんでした。ファイルとProjectの状態を確認してください。',
+      '保存できませんでした。ファイルとプロジェクトの状態を確認してください。',
     ],
     ['reject', new Error('ipc failed'), '保存に失敗しました。内容は画面に残っています。'],
   ] as const)(

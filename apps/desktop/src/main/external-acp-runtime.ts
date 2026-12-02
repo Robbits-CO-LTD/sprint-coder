@@ -13,7 +13,12 @@ import {
 import { AcpClient, acpRecord } from '../runtime-host/acp-client';
 import { spawnOwnedCliProcess, stopOwnedCliProcess } from '../runtime-host/owned-cli-process';
 import { terminateRuntimeProcessTree } from '../runtime-host/process-tree';
-import type { ProviderRuntime, ProviderVerificationResult } from './provider-runtime';
+import type {
+  ProviderImageInputCapabilitySnapshot,
+  ProviderRuntime,
+  ProviderVerificationResult,
+} from './provider-runtime';
+import { digestCanonical } from './context-compiler';
 import {
   prepareExternalAcpProfile,
   resolveExternalAcpCli,
@@ -69,7 +74,7 @@ function sessionModels(session: JsonRecord): ModelSelection {
   };
 }
 
-class ExternalAcpError extends Error {
+export class ExternalAcpError extends Error {
   constructor(readonly code: string) {
     super('External agent connection failed');
   }
@@ -136,6 +141,26 @@ export class ExternalAcpRuntime implements ProviderRuntime {
     return probe.finally(() => this.probes.delete(controller));
   }
 
+  async captureImageInputCapability(
+    connection: ProviderConnection,
+    modelId: string,
+    signal: AbortSignal,
+  ): Promise<ProviderImageInputCapabilitySnapshot> {
+    const models = await this.listModels(connection, signal);
+    const value = models.find((model) => model.modelId === modelId)?.multimodalInput.value ?? null;
+    return {
+      value,
+      revision: digestCanonical({
+        connectionId: connection.id,
+        providerId: connection.providerId,
+        connectionUpdatedAt: connection.updatedAt,
+        modelId,
+        value,
+      }),
+      capturedAtMs: Date.now(),
+    };
+  }
+
   private async discoverModels(
     connection: ProviderConnection,
     signal: AbortSignal,
@@ -159,7 +184,10 @@ export class ExternalAcpRuntime implements ProviderRuntime {
         maxOutputTokens: unknown,
         toolCalling: { value: true, source: 'runtime_metadata' },
         structuredOutput: { value: false, source: 'unknown' },
-        multimodalInput: { value: session.acceptsImages, source: 'runtime_metadata' },
+        multimodalInput:
+          session.acceptsImages === null
+            ? unknown
+            : { value: session.acceptsImages, source: 'runtime_metadata' },
         reasoning: unknown,
       }));
     } finally {
@@ -356,6 +384,7 @@ export class ExternalAcpRuntime implements ProviderRuntime {
       const canceled = signal.aborted && !stopUnconfirmed;
       const auth = code === 'authentication_required';
       const rateLimited = code === 'free_limit';
+      const timedOut = code === 'request_timeout';
       const invalid =
         code === 'images_unsupported' ||
         code === 'model_not_available' ||
@@ -369,9 +398,11 @@ export class ExternalAcpRuntime implements ProviderRuntime {
               ? 'credentials'
               : rateLimited
                 ? 'rate_limited'
-                : invalid
-                  ? 'invalid_request'
-                  : 'provider_unavailable',
+                : timedOut
+                  ? 'timeout'
+                  : invalid
+                    ? 'invalid_request'
+                    : 'provider_unavailable',
           message: canceled
             ? 'チャットを停止しました。'
             : stopUnconfirmed
@@ -382,11 +413,13 @@ export class ExternalAcpRuntime implements ProviderRuntime {
                   ? `${this.agent.name} CLI でログインしてください。`
                   : rateLimited
                     ? 'OpenCode の無料利用上限に達しました。別の無料モデルを選ぶか、上限が回復してから再試行してください。'
-                    : invalid
-                      ? `${this.agent.name} で選択モデルを確認できませんでした。`
-                      : code === 'unexpected_native_tool'
-                        ? `${this.agent.name} が CLI 独自のツールを使用したため、処理を停止しました。`
-                        : `${this.agent.name} CLI との接続を完了できませんでした。`,
+                    : timedOut
+                      ? `${this.agent.name} CLIが制限時間内に応答しませんでした。`
+                      : invalid
+                        ? `${this.agent.name} で選択モデルを確認できませんでした。`
+                        : code === 'unexpected_native_tool'
+                          ? `${this.agent.name} が CLI 独自のツールを使用したため、処理を停止しました。`
+                          : `${this.agent.name} CLI との接続を完了できませんでした。`,
           retryable: false,
           retryAfterMs: null,
           providerCode: code,
@@ -546,9 +579,10 @@ export class ExternalAcpRuntime implements ProviderRuntime {
         models.choices = models.choices.filter(
           ({ id }) => id.startsWith('gemini-') && !id.includes('orchestrator'),
         );
-      const acceptsImages =
-        record(record(initialized['agentCapabilities'])?.['promptCapabilities'])?.['image'] ===
-        true;
+      const imageCapability = record(
+        record(initialized['agentCapabilities'])?.['promptCapabilities'],
+      )?.['image'];
+      const acceptsImages = typeof imageCapability === 'boolean' ? imageCapability : null;
       return { rpc, sessionId, models, acceptsImages, close };
     } catch (error) {
       await close();

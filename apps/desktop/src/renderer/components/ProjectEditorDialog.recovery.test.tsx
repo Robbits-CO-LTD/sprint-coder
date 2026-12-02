@@ -7,9 +7,9 @@ import { useAppStore } from '../store/appStore';
 import { ProjectEditorDialog } from './ProjectEditorDialog';
 
 const PARTIAL_ERROR =
-  'フォルダ変更は保存済みです。Project名を保存できませんでした。再試行してください。';
-const FOLDER_ERROR = 'Project foldersを保存できませんでした。';
-const NAME_ERROR = 'Project名を保存できませんでした。';
+  'フォルダー変更は保存済みです。プロジェクト名を保存できませんでした。再試行してください。';
+const FOLDER_ERROR = 'プロジェクトのフォルダーを保存できませんでした。';
+const NAME_ERROR = 'プロジェクト名を保存できませんでした。';
 
 const summary = (overrides: Partial<ProjectSummary> = {}): ProjectSummary => ({
   id: 'project-1',
@@ -175,10 +175,7 @@ afterEach(async () => {
 
 // Sidebar keeps the ProjectSummary from when editing started, so the prop stays at the opening
 // revision even after the store has absorbed newer summaries.
-async function openEditor(
-  project: ProjectSummary | null = summary(),
-  folderPick: 'replace' | 'append' = 'replace',
-) {
+async function openEditor(project: ProjectSummary | null = summary()) {
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
@@ -189,15 +186,7 @@ async function openEditor(
   });
   const render = (next: ProjectSummary | null) =>
     act(async () =>
-      root.render(
-        <ProjectEditorDialog
-          open
-          project={next}
-          onClose={() => {}}
-          onSaved={onSaved}
-          folderPick={folderPick}
-        />,
-      ),
+      root.render(<ProjectEditorDialog open project={next} onClose={() => {}} onSaved={onSaved} />),
     );
   await render(project);
   const nameInput = () => container.querySelector<HTMLInputElement>('input[maxlength="120"]')!;
@@ -209,6 +198,7 @@ async function openEditor(
     onSaved,
     dialogOpenAtSave,
     rerender: render,
+    references: () => container.querySelector<HTMLElement>('.project-reference-folders')!,
     alert: () => container.querySelector('[role="alert"]')?.textContent ?? null,
     name: () => nameInput().value,
     paths: () =>
@@ -232,7 +222,7 @@ async function openEditor(
         canceled: false,
         folders: paths.map((path) => ({ path, label: path.split('/').at(-1)! })),
       });
-      await act(async () => button('フォルダを選択').click());
+      await act(async () => button('フォルダーを選択').click());
     },
     async makePrimary(path: string) {
       const row = [...container.querySelectorAll('li')].find(
@@ -253,58 +243,38 @@ const replaceRevisions = () =>
 const updateRevisions = () =>
   boundary.updateRequests.map(({ expectedRevision }) => expectedRevision);
 
-describe('ProjectEditorDialog append picker', () => {
-  it.each([15, 16])(
-    'rejects the selection when %i existing folders leave too little space',
-    async (count) => {
-      boundary.api.folders.list.mockResolvedValueOnce(
-        Array.from({ length: count }, (_, ordinal): ProjectFolder => ({
-          id: `root-${ordinal}`,
-          projectId: 'project-1',
-          path: `/workspace/${ordinal}`,
-          label: String(ordinal),
-          role: ordinal === 0 ? 'primary' : 'secondary',
-          ordinal,
-          status: 'available',
-        })),
-      );
-      const editor = await openEditor(summary({ folderCount: count }), 'append');
-      const existing = editor.paths();
-      await editor.pick('/workspace/new-one', '/workspace/new-two');
-      await editor.save();
-
-      expect(editor.alert()).toContain('16件');
-      expect(editor.paths()).toEqual(existing);
-      expect(editor.primaryPath()).toBe('/workspace/0');
-      expect(boundary.replaceRequests).toEqual([]);
-      expect(editor.onSaved).not.toHaveBeenCalled();
-    },
+it('lists, adds and revokes read-only references without changing the working roots', async () => {
+  const list = vi.fn().mockResolvedValue([{ id: 'old-ref', label: 'Saved reference' }]);
+  const pick = vi.fn().mockResolvedValue({
+    added: [{ id: 'new-ref', label: 'New reference' }],
+    alreadyRegistered: 1,
+    skipped: 1,
+    canceled: false,
+  });
+  const remove = vi.fn().mockResolvedValue(undefined);
+  Object.assign(boundary.api, { referenceFolders: { list, pick, remove } });
+  const editor = await openEditor();
+  const section = editor.references();
+  expect(list).toHaveBeenCalledExactlyOnceWith('project-1');
+  expect(section.textContent).toContain('読み取り専用');
+  expect(section.textContent).toContain('Saved reference');
+  const choose = [...section.querySelectorAll('button')].find(
+    (button) => button.textContent === '参照フォルダーを選ぶ',
+  )!;
+  await act(async () => choose.click());
+  expect(pick).toHaveBeenCalledExactlyOnceWith('project-1');
+  expect(section.textContent).toContain('New reference');
+  expect(section.querySelector('[role="status"]')?.textContent).toContain('1件は登録済み');
+  await act(async () =>
+    section.querySelector<HTMLButtonElement>('[aria-label="Saved referenceの参照を解除"]')!.click(),
   );
-
-  it('keeps the editor open when only an already registered folder is picked', async () => {
-    const editor = await openEditor(summary(), 'append');
-    await editor.pick('/workspace/one');
-    await editor.save();
-
-    expect(editor.alert()).toContain('登録済み');
-    expect(boundary.replaceRequests).toEqual([]);
-    expect(editor.onSaved).not.toHaveBeenCalled();
-  });
-
-  it('only reports a save after a non-duplicate folder is appended', async () => {
-    const editor = await openEditor(summary(), 'append');
-    await editor.save();
-    expect(editor.onSaved).not.toHaveBeenCalled();
-
-    await editor.pick('/workspace/one', '/workspace/two');
-    await editor.save();
-
-    expect(boundary.replaceRequests[0]?.folders).toEqual([
-      { id: 'root-1', path: '/workspace/one', label: 'one', role: 'primary' },
-      { path: '/workspace/two', label: 'two', role: 'secondary' },
-    ]);
-    expect(editor.onSaved).toHaveBeenCalledOnce();
-  });
+  expect(remove).toHaveBeenCalledExactlyOnceWith('project-1', 'old-ref');
+  expect(section.querySelector('[aria-label="Saved referenceの参照を解除"]')).toBeNull();
+  expect(editor.paths()).toEqual(['/workspace/one']);
+  expect(editor.primaryPath()).toBe('/workspace/one');
+  expect(boundary.replaceRequests).toEqual([]);
+  expect(boundary.updateRequests).toEqual([]);
+  expect(editor.onSaved).not.toHaveBeenCalled();
 });
 
 describe('ProjectEditorDialog partial save recovery (#959)', () => {

@@ -30,7 +30,7 @@
   /* Text */
   --text-primary: #ededf0;
   --text-secondary: #a1a1aa;
-  --text-muted: #c9c9d2;
+  --text-muted: #94949e;
   /* Disabled text is exempt from WCAG 1.4.3, so this one keeps the specified value. Its use is
      confined to genuinely inactive controls; anything a user is expected to read uses
      --text-muted or above. */
@@ -189,11 +189,10 @@
     0 32px 80px rgba(var(--shade-rgb), calc(0.46 * var(--shadow-k)));
 }
 
-/* Inline SVG icon set (see components/icons.tsx). Nudged down 1px so the stroke's optical
-   center lines up with adjacent text baselines, same convention everywhere it's used. */
+/* Flex and grid rows center their icons; inline icons align to adjacent text. */
 .icon {
   flex: none;
-  vertical-align: -2px;
+  vertical-align: middle;
 }
 
 *,
@@ -215,7 +214,6 @@ body {
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.5;
-  letter-spacing: -0.006em;
   font-feature-settings:
     'kern' 1,
     'liga' 1,
@@ -260,8 +258,7 @@ samp,
 }
 
 /* Large headings (20px and up) set their kana proportionally ('palt'), as Japanese display type
-   is; at running-text sizes the even full-width rhythm reads better and is left alone. Each of
-   these already has its own tight letter-spacing, which is kept. */
+   is; at running-text sizes the even full-width rhythm reads better and is left alone. */
 .setup-step h1,
 .timeline-welcome h2,
 .empty-state h2,
@@ -281,28 +278,31 @@ samp,
    the left, then the working surface resolves a beat later. Scoped to the one-shot class App adds
    after setup so ordinary Task switches and app launches never replay the ceremony. */
 .app-shell.setup-reveal .sidebar {
-  animation: setup-sidebar-enter 980ms both;
+  animation: setup-sidebar-enter var(--t-cinematic) var(--ease-spatial) both;
 }
 
 .app-shell.setup-reveal .main {
-  animation: setup-chat-enter 780ms var(--ease-spatial) 150ms both;
+  animation: setup-chat-enter var(--t-cinematic) var(--ease-spatial) var(--t-instant) both;
 }
 
 /* Under a theme other than 黒, this is also the moment the window goes from the Setup's dark stage
    to the theme's own colours. A veil in the stage's colour (setup.css) lifts off the whole window
    over the same beat, so the colours cross over instead of cutting. 黒 keeps the handoff it always
    had: no veil. */
-:root[data-theme]:not([data-theme='black']) .app-frame:has(> .app-shell.setup-reveal) {
+:root[data-theme]:not([data-theme='black']) .app-frame:has(> .setup-reveal-veil) {
   position: relative;
 }
-:root[data-theme]:not([data-theme='black']) .app-frame:has(> .app-shell.setup-reveal)::after {
+.setup-reveal-veil {
+  display: none;
+}
+:root[data-theme]:not([data-theme='black']) .setup-reveal-veil {
+  display: block;
   position: absolute;
   inset: 0;
   z-index: 30;
-  background: #070b14;
-  content: '';
+  background: var(--bg-app);
   pointer-events: none;
-  animation: setup-veil-lift 720ms cubic-bezier(0.45, 0, 0.55, 1) both;
+  animation: setup-veil-lift var(--t-spatial) var(--ease-ui) both;
 }
 
 @keyframes setup-veil-lift {
@@ -314,24 +314,21 @@ samp,
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .app-shell.setup-reveal .sidebar,
+  .app-shell.setup-reveal .main {
+    animation: none;
+  }
+
+  :root[data-theme]:not([data-theme='black']) .setup-reveal-veil {
+    display: none;
+  }
+}
+
 @keyframes setup-sidebar-enter {
   from {
     opacity: 0;
-    transform: translate3d(-72px, 0, 0);
-    animation-timing-function: cubic-bezier(0.18, 0.82, 0.24, 1);
-  }
-  54% {
-    opacity: 1;
-    transform: translate3d(8px, 0, 0);
-    animation-timing-function: cubic-bezier(0.22, 0.72, 0.28, 1);
-  }
-  74% {
-    transform: translate3d(-3px, 0, 0);
-    animation-timing-function: cubic-bezier(0.22, 0.72, 0.28, 1);
-  }
-  89% {
-    transform: translate3d(1px, 0, 0);
-    animation-timing-function: cubic-bezier(0.22, 0.72, 0.28, 1);
+    transform: translate3d(-32px, 0, 0);
   }
   to {
     opacity: 1;
@@ -431,7 +428,7 @@ button {
   );
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   letter-spacing: 0.01em;
   line-height: 1;
   user-select: none;
@@ -530,8 +527,8 @@ button {
   border-radius: 0;
   color: inherit;
   transition:
-    color var(--t-instant) linear,
-    background var(--t-instant) linear;
+    color var(--t-instant) var(--ease-ui),
+    background var(--t-instant) var(--ease-ui);
   -webkit-app-region: no-drag;
   app-region: no-drag;
 }
@@ -591,7 +588,7 @@ button {
 }
 .unavailable-card p {
   color: var(--text-secondary);
-  font-size: 13.5px;
+  font-size: 14px;
   margin: 0;
 }
 
@@ -831,15 +828,43 @@ body.is-resizing-sidebar iframe {
 }
 .project-folders-heading span {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .project-folders-heading button,
 .project-folder-list button,
+.project-reference-folder-list button,
 .project-folders-clear {
   padding: 6px 9px;
   border: 1px solid var(--hairline);
   border-radius: var(--r-xs);
   color: var(--text-primary);
+}
+.project-reference-folders {
+  display: grid;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+}
+.project-reference-folder-list {
+  display: grid;
+  max-height: 220px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  gap: 4px;
+  list-style: none;
+}
+.project-reference-folder-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.project-reference-folder-list li span {
+  overflow-wrap: anywhere;
+}
+.project-reference-folder-list button {
+  flex-shrink: 0;
 }
 .project-folder-list {
   display: grid;
@@ -861,7 +886,7 @@ body.is-resizing-sidebar iframe {
   background: var(--bg-app);
 }
 .project-folder-list li[data-folder-status]:not([data-folder-status='available']) {
-  border-color: var(--warning-border, var(--border-subtle));
+  border-color: color-mix(in srgb, var(--warning) 38%, transparent);
 }
 .project-dialog .project-folder-primary {
   display: flex;
@@ -880,11 +905,11 @@ body.is-resizing-sidebar iframe {
 }
 .project-folder-path {
   color: var(--text-secondary);
-  font: 11px/1.4 var(--font-mono);
+  font: 12px/1.4 var(--font-mono);
 }
 .project-folder-health {
   color: var(--warning);
-  font-size: 11px;
+  font-size: 12px;
 }
 .project-folders-clear {
   justify-self: start;
@@ -1039,7 +1064,7 @@ body.is-resizing-sidebar iframe {
   background: var(--neutral-wash);
 }
 .graph-diff-field dd > span {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 .graph-diff-field pre {
@@ -1073,7 +1098,7 @@ body.is-resizing-sidebar iframe {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 14px 0 12px;
+  padding: 0 12px;
   background: transparent;
   border-bottom: 1px solid var(--hairline);
   transition:
@@ -1104,15 +1129,15 @@ body.is-resizing-sidebar iframe {
   display: inline-flex;
   align-items: center;
   flex: none;
-  gap: 6px;
-  min-height: 25px;
+  gap: 4px;
+  min-height: 24px;
   padding: 0 8px;
   border: 1px solid color-mix(in srgb, var(--status-tone) 32%, transparent);
-  border-radius: 999px;
+  border-radius: var(--r-xs);
   color: var(--status-tone);
   background: color-mix(in srgb, var(--status-tone) 9%, transparent);
-  font-size: 11px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   white-space: nowrap;
 }
 .task-header-status--waiting {
@@ -1146,8 +1171,8 @@ body.is-resizing-sidebar iframe {
 .model-effort-settings {
   flex: none;
   border-top: 1px solid var(--hairline-strong);
-  margin-top: 6px;
-  padding: 9px 8px 6px;
+  margin-top: 8px;
+  padding: 8px;
 }
 .model-effort-label {
   display: flex;
@@ -1160,7 +1185,7 @@ body.is-resizing-sidebar iframe {
 }
 .model-effort-label small {
   color: var(--text-muted);
-  font-weight: 450;
+  font-weight: 400;
 }
 .model-effort-label select {
   max-width: 48%;
@@ -1168,22 +1193,22 @@ body.is-resizing-sidebar iframe {
   color: var(--text-primary);
   border: 1px solid var(--border-strong);
   border-radius: var(--r-sm);
-  padding: 4px 6px;
+  padding: 4px 8px;
   font: inherit;
 }
 .model-effort-label select:disabled {
-  color: var(--text-muted);
+  color: var(--text-disabled);
 }
 .model-effort-settings p {
-  margin: 5px 0 0;
+  margin: 4px 0 0;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .task-title {
   min-width: 0;
   font-weight: 600;
-  font-size: 13.5px;
+  font-size: 14px;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
@@ -1248,9 +1273,9 @@ body.is-resizing-sidebar iframe {
   border: none;
   border-radius: var(--r-md);
   background: transparent;
-  color: var(--text-muted);
-  font-size: 12.5px;
-  font-weight: 550;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
   letter-spacing: 0.005em;
   box-shadow: inset 0 0 0 1px var(--hairline-strong);
   transition:
@@ -1278,26 +1303,6 @@ body.is-resizing-sidebar iframe {
   box-shadow:
     var(--relief-press),
     inset 2px 0 0 var(--accent);
-}
-/* Post-first-turn nudge toward Team mode (demo/index.html lines 91-100). Not currently wired to
-   a trigger in the real app; ported so a future "hint after first turn" affordance is a
-   class-toggle away. */
-.team-btn.hinted {
-  color: var(--info);
-  border-color: var(--info-line);
-  box-shadow: 0 0 0 0 color-mix(in srgb, var(--info) 35%, transparent);
-  animation: hintPulse 2.2s var(--ease-ui) infinite;
-}
-@keyframes hintPulse {
-  0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--info) 30%, transparent);
-  }
-  60% {
-    box-shadow: 0 0 0 9px color-mix(in srgb, var(--info) 0%, transparent);
-  }
-  100% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--info) 0%, transparent);
-  }
 }
 .icon-btn {
   width: 28px;
@@ -1347,9 +1352,9 @@ body.is-resizing-sidebar iframe {
   display: grid;
   place-items: center;
   font-size: 13px;
-  font-weight: 700;
-  background: linear-gradient(140deg, var(--accent), var(--ai-accent));
-  color: var(--bg-app);
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
 }
 /* Global (demo/index.html lines 169-171): shared by the Leader's SurfaceHeader *and* Worker
    cards' `.w-head` (WorkerNode uses the identical role-line/role-name/role-sub markup) — must not
@@ -1366,7 +1371,7 @@ body.is-resizing-sidebar iframe {
   font-weight: 600;
 }
 .role-sub {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 /* Worker heads are a single fixed row (mock: role-name + role-sub share one baseline row with
@@ -1378,7 +1383,7 @@ body.is-resizing-sidebar iframe {
 }
 .leader-chip {
   margin-left: auto;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--accent);
   border: 1px solid var(--accent-line);
@@ -1454,7 +1459,7 @@ body.is-resizing-sidebar iframe {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-primary);
   background: var(--bg-elevated);
   border: 1px solid var(--accent-line);
@@ -1500,7 +1505,7 @@ body.is-resizing-sidebar iframe {
   font-size: 20px;
   display: grid;
   place-items: center;
-  font-weight: 700;
+  font-weight: 600;
   border: 1px solid var(--accent-line);
   background: var(--accent-wash-strong);
   color: var(--accent);
@@ -1514,7 +1519,7 @@ body.is-resizing-sidebar iframe {
 }
 .empty-state p {
   color: var(--text-secondary);
-  font-size: 13.5px;
+  font-size: 14px;
   margin: 0;
   max-width: 400px;
 }
@@ -1531,7 +1536,7 @@ body.is-resizing-sidebar iframe {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-secondary);
   background: var(--bg-elevated);
   border: none;
@@ -1608,13 +1613,13 @@ body.is-resizing-sidebar iframe {
 }
 /* The eyebrow is set in the same quiet grey as other section labels. It used to be the only blue
    thing above the fold, which made a piece of static branding read like a live status. */
-.timeline-welcome-kicker {
-  margin: 0 0 12px !important;
-  color: var(--text-secondary) !important;
-  font-size: 11px !important;
+.timeline-welcome .timeline-welcome-kicker {
+  margin: 0 0 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
   font-weight: 600;
-  line-height: 1 !important;
-  letter-spacing: 0.12em !important;
+  line-height: 1;
+  letter-spacing: 0.02em;
 }
 /* Dropped from a 46px display headline to something close to a document title. At the old size the
    greeting was the loudest object in the app on every empty Task; the presence now comes from the
@@ -1627,13 +1632,12 @@ body.is-resizing-sidebar iframe {
   line-height: 1.25;
   letter-spacing: -0.016em;
 }
-.timeline-welcome p {
+.timeline-welcome-copy > p:not(.timeline-welcome-kicker) {
   max-width: 460px;
   margin: 12px auto 0;
   color: var(--text-secondary);
-  font-size: 13.5px;
+  font-size: 14px;
   line-height: 1.75;
-  letter-spacing: -0.008em;
   line-break: strict;
 }
 .timeline-welcome-actions {
@@ -1647,8 +1651,8 @@ body.is-resizing-sidebar iframe {
   display: block;
   margin: 0 0 8px 2px;
   color: var(--text-secondary);
-  font-size: 11.5px;
-  font-weight: 550;
+  font-size: 12px;
+  font-weight: 500;
   letter-spacing: 0.02em;
 }
 .timeline-welcome-suggestions {
@@ -1671,7 +1675,6 @@ body.is-resizing-sidebar iframe {
   text-align: left;
   transition:
     color var(--t-quick) var(--ease-ui),
-    padding var(--t-quick) var(--ease-ui),
     background var(--t-quick) var(--ease-ui);
 }
 /* Hover is a neutral wash, not a blue sweep: these are three ordinary suggestions, and tinting them
@@ -1770,7 +1773,7 @@ body.is-resizing-sidebar iframe {
   border: 1px solid var(--accent-line);
   border-radius: 8px;
   background: var(--accent-wash);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .message-attachment-name {
   overflow: hidden;
@@ -1825,14 +1828,14 @@ body.is-resizing-sidebar iframe {
   white-space: nowrap;
 }
 .run-title {
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 500;
   color: var(--text-secondary);
 }
 .run-elapsed,
 .run-stop {
   flex: none;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -1885,7 +1888,7 @@ body.is-resizing-sidebar iframe {
 .command-card__kind {
   color: var(--info);
   font-size: 12px;
-  font-weight: 650;
+  font-weight: 600;
 }
 .command-card__status,
 .command-card__duration {
@@ -1905,7 +1908,7 @@ body.is-resizing-sidebar iframe {
   border-radius: var(--r-xs);
   color: var(--text-secondary);
   background: var(--bg-hover);
-  font-size: 11px;
+  font-size: 12px;
 }
 .command-card__duration {
   margin-left: auto;
@@ -1941,7 +1944,7 @@ body.is-resizing-sidebar iframe {
   gap: 8px;
   margin: 4px 0;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .command-card__fact--wide {
   grid-template-columns: 64px minmax(0, 1fr);
@@ -1949,7 +1952,7 @@ body.is-resizing-sidebar iframe {
 .command-card__details {
   margin-top: 4px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .command-card__details > summary {
   cursor: pointer;
@@ -1957,7 +1960,7 @@ body.is-resizing-sidebar iframe {
 .command-card__fact code {
   overflow-wrap: anywhere;
   color: var(--text-primary);
-  font: 11.5px/1.55 var(--font-mono);
+  font: 12px/1.55 var(--font-mono);
 }
 .command-card__copy,
 .command-card__footer button {
@@ -1965,7 +1968,7 @@ body.is-resizing-sidebar iframe {
   border: 1px solid var(--hairline);
   border-radius: var(--r-sm);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .command-card__copy:hover,
 .command-card__footer button:hover {
@@ -1980,7 +1983,7 @@ body.is-resizing-sidebar iframe {
   border-top: 1px solid var(--hairline);
   background: var(--well-tint);
   color: var(--text-secondary);
-  font: 11.5px/22px var(--font-mono);
+  font: 12px/22px var(--font-mono);
 }
 .command-card__environment {
   display: grid;
@@ -1989,12 +1992,12 @@ body.is-resizing-sidebar iframe {
   padding: 7px 16px;
   border-top: 1px solid var(--hairline);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .command-card__environment code {
   overflow-wrap: anywhere;
   color: var(--text-primary);
-  font: 11px/1.5 var(--font-mono);
+  font: 12px/1.5 var(--font-mono);
 }
 .command-card__output--virtual {
   height: 242px;
@@ -2011,14 +2014,13 @@ body.is-resizing-sidebar iframe {
 .command-card__output-line.is-stderr::before {
   content: 'stderr ';
   color: var(--warning);
-  font-size: 10px;
-  text-transform: uppercase;
+  font-size: 12px;
 }
 .command-card__notice {
   margin: 0;
   padding: 5px 16px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .command-card__notice.is-error {
   color: var(--danger);
@@ -2030,7 +2032,7 @@ body.is-resizing-sidebar iframe {
   min-height: 34px;
   padding: 5px 12px 7px 16px;
   color: var(--warning);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 /* Waiting on the user is the one state in the timeline that must be found at a glance, but it is
@@ -2061,7 +2063,7 @@ body.is-resizing-sidebar iframe {
   border-radius: var(--r-md);
   color: var(--warning);
   background: color-mix(in srgb, var(--warning) 14%, transparent);
-  font-weight: 800;
+  font-weight: 600;
 }
 .approval-card__tool {
   color: var(--text-secondary);
@@ -2097,7 +2099,7 @@ body.is-resizing-sidebar iframe {
   overflow-wrap: anywhere;
   color: var(--text-primary);
   font-size: 13px;
-  font-weight: 650;
+  font-weight: 600;
 }
 /* The color of an agent's desktop cursor (team cursors), drawn with Main's palette as is. It always
    sits beside the words naming the same agent; the ring keeps the darker colors visible on the
@@ -2118,7 +2120,7 @@ body.is-resizing-sidebar iframe {
   flex: none;
   padding: 2px 8px;
   border-radius: var(--r-xs);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
   color: var(--text-primary);
@@ -2128,8 +2130,7 @@ body.is-resizing-sidebar iframe {
   margin-left: auto;
   padding: 2px 8px;
   border-radius: var(--r-xs);
-  text-transform: uppercase;
-  font: 600 10px/1.6 var(--font-mono);
+  font: 600 12px/1.6 var(--font-mono);
   background: color-mix(in srgb, var(--warning) 16%, transparent);
 }
 .approval-card__facts {
@@ -2163,7 +2164,7 @@ body.is-resizing-sidebar iframe {
   margin-top: 6px;
   padding: 3px 0;
   color: var(--info);
-  font-size: 11px;
+  font-size: 12px;
 }
 .approval-card__actions {
   display: flex;
@@ -2177,8 +2178,8 @@ body.is-resizing-sidebar iframe {
   border-radius: var(--r-md);
   background: transparent;
   color: var(--text-primary);
-  font-size: 12.5px;
-  font-weight: 550;
+  font-size: 13px;
+  font-weight: 500;
 }
 .approval-card__actions button:hover:not(:disabled) {
   background: var(--neutral-wash);
@@ -2207,7 +2208,7 @@ body.is-resizing-sidebar iframe {
   margin-left: auto;
   padding: 2px 8px;
   border-radius: var(--r-xs);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -2226,7 +2227,7 @@ body.is-resizing-sidebar iframe {
   padding-left: 20px;
 }
 .approval-card__steps li > strong {
-  font-size: 12.5px;
+  font-size: 13px;
 }
 .approval-card__steps .approval-card__mode {
   margin-left: 8px;
@@ -2268,7 +2269,7 @@ body.is-resizing-sidebar iframe {
 .approval-audit__scope {
   margin-left: auto;
   color: var(--text-secondary);
-  font: 11px/1.5 var(--font-mono);
+  font: 12px/1.5 var(--font-mono);
 }
 /* One Turn's Auto decisions behind one summary line (issue #863). */
 .auto-decision-group > summary {
@@ -2303,6 +2304,7 @@ body.is-resizing-sidebar iframe {
    frame. They now share a single matte face, a single edge and a single shadow; the only line
    inside is the hairline that separates the strip from the field. */
 .composer-panel {
+  --composer-inset: 12px;
   position: relative;
   border-radius: var(--r-composer);
   background: var(--bg-elevated);
@@ -2350,11 +2352,11 @@ body.is-resizing-sidebar iframe {
   gap: 7px;
   min-width: 0;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .goal-progress-label {
   color: var(--text-primary);
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: 0.02em;
 }
 .goal-progress-status {
@@ -2394,7 +2396,7 @@ body.is-resizing-sidebar iframe {
   margin: 2px 0 0;
   overflow: hidden;
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2446,10 +2448,10 @@ body.is-resizing-sidebar iframe {
   z-index: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: 34px;
+  gap: 4px;
+  min-height: 32px;
   margin: 0;
-  padding: 6px 10px 0;
+  padding: 4px var(--composer-inset) 0;
   border: none;
   border-radius: 0;
   background: transparent;
@@ -2460,14 +2462,13 @@ body.is-resizing-sidebar iframe {
 .ctx-chip {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
+  gap: 4px;
+  padding: 4px 8px;
   border-radius: var(--r-xs);
   border: 1px solid var(--hairline);
   background: color-mix(in srgb, var(--bg-panel) 88%, transparent);
 }
 .context-bar .ctx-chip {
-  padding-inline: 7px;
   border-color: transparent;
   background: transparent;
 }
@@ -2532,12 +2533,12 @@ body.is-resizing-sidebar iframe {
 }
 .project-picker-header strong {
   font-size: 14px;
-  font-weight: 650;
+  font-weight: 600;
   line-height: 20px;
 }
 .project-picker-header span {
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 17px;
 }
 .project-picker-header kbd {
@@ -2548,7 +2549,7 @@ body.is-resizing-sidebar iframe {
   background: color-mix(in srgb, var(--bg-panel) 80%, transparent);
   box-shadow: 0 1px 0 rgba(var(--sheen-rgb), 0.04);
   color: var(--text-secondary);
-  font: 11px/14px var(--font-mono);
+  font: 12px/14px var(--font-mono);
   text-align: center;
 }
 .project-picker-search {
@@ -2621,11 +2622,10 @@ body.is-resizing-sidebar iframe {
   justify-content: space-between;
   padding: 10px 14px 5px;
   color: var(--text-secondary);
-  font-size: 11px;
-  font-weight: 650;
-  letter-spacing: 0.045em;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
   line-height: 15px;
-  text-transform: uppercase;
 }
 .project-picker-options {
   display: grid;
@@ -2644,7 +2644,7 @@ body.is-resizing-sidebar iframe {
   padding: 6px 8px;
   border-radius: var(--r-sm);
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: 13px;
   text-align: left;
   transition:
     background var(--t-instant) var(--ease-ui),
@@ -2692,7 +2692,7 @@ body.is-resizing-sidebar iframe {
 }
 .project-picker-item-copy strong {
   overflow: hidden;
-  font-weight: 560;
+  font-weight: 600;
   line-height: 18px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2700,7 +2700,7 @@ body.is-resizing-sidebar iframe {
 .project-picker-options small {
   overflow: hidden;
   color: var(--text-secondary);
-  font: 10.5px/14px var(--font-mono);
+  font: 12px/14px var(--font-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -2731,13 +2731,13 @@ body.is-resizing-sidebar iframe {
 .project-picker-empty strong {
   margin-bottom: 4px;
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   line-height: 18px;
 }
 .project-picker-empty > span:last-child {
   max-width: 270px;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 18px;
 }
 .project-picker-actions {
@@ -2794,7 +2794,7 @@ body.is-resizing-sidebar iframe {
   border: 1px solid var(--border-strong);
   border-radius: var(--r-lg);
   background: var(--bg-panel);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-3);
   color: var(--text-primary);
 }
 .file-editor-header,
@@ -2810,7 +2810,7 @@ body.is-resizing-sidebar iframe {
 }
 .file-editor-header h2 {
   margin: 0 0 4px;
-  font-size: 15px;
+  font-size: 16px;
 }
 .file-editor-header code {
   display: block;
@@ -2852,7 +2852,7 @@ body.is-resizing-sidebar iframe {
   border: 1px solid var(--warning);
   border-radius: var(--r-sm);
   background: var(--bg-elevated);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-2);
 }
 .file-editor-discard span {
   margin-right: auto;
@@ -2900,19 +2900,19 @@ body.is-resizing-sidebar iframe {
 .composer-access-status {
   padding-inline: 7px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .composer-permission-chip {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
-  padding: 4px 7px;
+  padding: 4px 8px;
   border: none;
-  border-radius: var(--r-xs);
+  border-radius: var(--r-md);
   color: var(--text-secondary);
   background: transparent;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.5;
   white-space: nowrap;
   transition:
@@ -2928,14 +2928,60 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--warning);
 }
 .composer-permission-pending,
-.composer-skill-hint {
+.composer-skill-loading {
   padding: 6px 14px;
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.5;
 }
-.composer-skill-hint {
+.composer-skill-loading {
   margin: 0;
+}
+.composer-skill-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin: 0;
+  padding: 4px 14px 0;
+  list-style: none;
+}
+.composer-skill-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 4px 2px 8px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-md);
+  color: var(--text-primary);
+  background: var(--accent-wash);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.composer-skill-chip-label {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.composer-skill-chip-error {
+  color: var(--danger);
+}
+.composer-skill-remove {
+  display: inline-grid;
+  min-width: 24px;
+  min-height: 24px;
+  flex: none;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+}
+.composer-skill-remove:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--neutral-wash);
 }
 .composer-ai-connection {
   display: flex;
@@ -2969,7 +3015,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   padding: 7px 9px;
   border-radius: var(--r-sm);
   text-align: left;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .permission-confirm-action {
   margin-top: 3px;
@@ -3079,7 +3125,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--text-primary);
   padding: 8px 16px;
   border-radius: var(--r-md);
-  font-size: 12.5px;
+  font-size: 13px;
   box-shadow: var(--shadow-2);
   z-index: 5;
   cursor: pointer;
@@ -3096,7 +3142,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   background: transparent;
   border: none;
   border-radius: 0;
-  padding: 8px 12px 10px 16px;
+  padding: 8px var(--composer-inset) var(--composer-inset);
 }
 .slash-command-menu {
   position: absolute;
@@ -3123,7 +3169,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   gap: 16px;
   padding: 5px 9px 7px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   letter-spacing: 0.02em;
 }
 .slash-command-item {
@@ -3144,7 +3190,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .slash-command-name {
   color: var(--accent);
-  font: 12.5px/1.4 var(--font-mono);
+  font: 13px/1.4 var(--font-mono);
 }
 .slash-command-copy {
   display: flex;
@@ -3154,13 +3200,13 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .slash-command-label {
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
 }
 .slash-command-description,
 .slash-command-empty {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .slash-command-group {
   justify-self: end;
@@ -3168,7 +3214,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   border: 1px solid var(--hairline);
   border-radius: var(--r-xs);
   color: var(--text-secondary);
-  font-size: 10.5px;
+  font-size: 12px;
   white-space: nowrap;
 }
 .slash-command-item.unavailable .slash-command-name,
@@ -3196,6 +3242,12 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .composer-editor {
   position: relative;
+}
+.composer-editor[data-image-drop-highlighted] {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 4px;
+  background: var(--accent-wash);
 }
 .composer-editor .composer-input {
   box-sizing: border-box;
@@ -3227,38 +3279,38 @@ button.composer-permission-chip[aria-expanded='true'] {
 
 .composer-auto-skill-status {
   align-self: center;
-  color: var(--text-tertiary);
-  font-size: 11px;
+  color: var(--text-muted);
+  font-size: 12px;
   letter-spacing: 0.02em;
   padding: 2px 6px;
 }
 .composer-attachments {
   display: grid;
-  gap: 6px;
-  margin: -1px 0 7px;
+  gap: 8px;
+  margin: 0 0 8px;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--hairline);
 }
 .composer-attachment-scope,
 .composer-attachment-status {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.4;
 }
 .composer-attachment-error {
-  margin-bottom: 7px;
-  padding: 7px 9px;
+  margin-bottom: 8px;
+  padding: 8px;
   border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border-subtle));
-  border-radius: 7px;
+  border-radius: var(--r-md);
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 8%, transparent);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.45;
 }
 .composer-attachment-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
   /* Room for the remove control, which sits on the tile's top-right corner. */
   padding: 8px 8px 0 0;
@@ -3268,14 +3320,14 @@ button.composer-permission-chip[aria-expanded='true'] {
   width: 72px;
   height: 72px;
   border: 1px solid var(--accent-line);
-  border-radius: 10px;
+  border-radius: var(--r-lg);
   background: var(--accent-wash);
 }
 .composer-attachment-thumb {
   display: block;
   width: 100%;
   height: 100%;
-  border-radius: 9px;
+  border-radius: inherit;
   object-fit: cover;
 }
 .composer-attachment-thumb.placeholder {
@@ -3292,7 +3344,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   width: 20px;
   height: 20px;
   border: 1px solid var(--border-subtle);
-  border-radius: 50%;
+  border-radius: var(--r-xs);
   /* The tile underneath is arbitrary image content, so the control carries its own opaque ground
      rather than relying on contrast with whatever was pasted. */
   background: var(--bg-elevated);
@@ -3315,28 +3367,25 @@ button.composer-permission-chip[aria-expanded='true'] {
    not more of the message, and running them together made the composer read as one undifferentiated
    box. */
 .composer-row {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 2px;
-  margin-top: 10px;
-  margin-left: -6px;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 8px;
 }
 .composer-run-controls {
   display: flex;
   align-items: center;
-  gap: 0;
+  gap: 4px;
   min-width: 0;
   margin-left: auto;
 }
 .composer-run-controls .cmp-chip {
-  padding-inline: 5px;
+  padding-inline: 4px;
 }
 .composer-run-controls .model-chip {
   color: var(--text-primary);
-}
-.composer-run-controls .runtime-menu {
-  right: 0;
-  left: auto;
 }
 /* flex: none, or the row's free-space negotiation shrinks the primary action below its own content
    at narrow measures — the "キュー" label then paints outside the button's own background, which is
@@ -3345,31 +3394,31 @@ button.composer-permission-chip[aria-expanded='true'] {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 6px;
-  margin-left: 6px;
+  gap: 4px;
+  margin-left: auto;
 }
 .composer-action-unavailable {
   max-width: 220px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.3;
   text-align: right;
   white-space: normal;
 }
 .composer-interrupt-btn {
   min-width: 24px;
-  min-height: 30px;
+  min-height: 32px;
   display: inline-flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  padding: 4px 9px;
+  gap: 4px;
+  padding: 4px 8px;
   border: 1px solid color-mix(in srgb, var(--danger) 32%, transparent);
-  border-radius: var(--r-sm);
+  border-radius: var(--r-md);
   background: var(--bg-elevated);
   color: var(--danger);
-  font-size: 11.5px;
+  font-size: 12px;
   white-space: nowrap;
   box-shadow: var(--relief);
 }
@@ -3395,10 +3444,10 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .cmp-chip {
   min-height: 28px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--text-secondary);
-  padding: 0 9px;
+  padding: 0 8px;
   border-radius: var(--r-md);
   border: 1px solid transparent;
   transition:
@@ -3438,6 +3487,10 @@ button.composer-permission-chip[aria-expanded='true'] {
   padding: 4px;
   box-shadow: var(--shadow-2);
   animation: msgIn var(--t-quick) var(--ease-ui);
+}
+.composer-run-controls .runtime-menu {
+  right: 0;
+  left: auto;
 }
 .model-menu {
   min-width: 280px;
@@ -3499,20 +3552,18 @@ button.composer-permission-chip[aria-expanded='true'] {
    requires is added: a fixed row height, and a scrollport whose own height is the constant the
    arithmetic in lib/model-picker-virtualization.ts uses. */
 .model-picker-v2 {
-  /* Wider than the menus it inherits from, by exactly what the provider rail takes: the rail is a
-     column every row pays for, so the model name keeps the width it had before grouping. Still
-     capped against the viewport — `min-width` would otherwise win over `max-width` and let a narrow
-     window push the popup off screen. */
-  min-width: min(380px, calc(100vw - 32px));
-  max-width: min(420px, calc(100vw - 32px));
+  /* The full action row anchors the picker, so changes in the trigger's position or the number
+     of wrapped controls cannot move its right edge. Even the minimum width must fit that row. */
+  min-width: min(380px, 100%);
+  max-width: min(420px, 100%);
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 .mpv2-search {
   width: 100%;
-  padding: 6px 9px;
-  font-size: 12.5px;
+  padding: 8px;
+  font-size: 13px;
   color: var(--text-primary);
   background: var(--bg-app);
   border: 1px solid var(--hairline);
@@ -3524,19 +3575,21 @@ button.composer-permission-chip[aria-expanded='true'] {
 /* API / サブスク toggle: a two-up track, the on segment carrying the selected wash. */
 .mpv2-access {
   display: flex;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--r-sm);
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--r-md);
   background: var(--bg-app);
   border: 1px solid var(--hairline);
 }
 .mpv2-access-btn {
   flex: 1;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
-  padding: 4px 9px;
-  border-radius: var(--r-sm);
-  transition: all var(--t-quick) var(--ease-ui);
+  padding: 4px 8px;
+  border-radius: var(--r-xs);
+  transition:
+    color var(--t-quick) var(--ease-ui),
+    background var(--t-quick) var(--ease-ui);
 }
 .mpv2-access-btn:hover {
   color: var(--text-primary);
@@ -3547,7 +3600,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .mpv2-count {
   padding: 0 2px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 /* Which provider band the scrollport is on. Indented to the rail's own column so it reads as that
@@ -3555,11 +3608,10 @@ button.composer-permission-chip[aria-expanded='true'] {
    the two together. */
 .mpv2-group-cue {
   min-height: 1lh;
-  padding: 0 10px;
-  font-size: 10.5px;
+  padding: 0 8px;
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3583,10 +3635,10 @@ button.composer-permission-chip[aria-expanded='true'] {
   display: grid;
   grid-template-columns: 68px minmax(0, 1fr);
   align-items: center;
-  column-gap: 9px;
+  column-gap: 8px;
   /* No vertical padding: the rail stretches the row's full height, and a padded row would break
      its line into dashes between neighbours instead of one column down the band. */
-  padding: 0 10px;
+  padding: 0 8px;
   border-radius: var(--r-sm);
   cursor: pointer;
 }
@@ -3615,17 +3667,16 @@ button.composer-permission-chip[aria-expanded='true'] {
   display: flex;
   align-items: center;
   min-width: 0;
-  padding-right: 9px;
+  padding-right: 8px;
   border-right: 1px solid var(--hairline);
 }
 /* Catalog text, only cased by CSS: the label is whatever the connection or the model author is
    called upstream, so no brand name is written down here. */
 .mpv2-rail-label {
   min-width: 0;
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3643,7 +3694,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .mpv2-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 .mpv2-author-icon {
   flex: 0 0 16px;
@@ -3652,7 +3703,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .mpv2-title {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
   overflow: hidden;
@@ -3662,11 +3713,11 @@ button.composer-permission-chip[aria-expanded='true'] {
 .mpv2-provider-badge {
   flex: 0 1 auto;
   max-width: 42%;
-  padding: 1px 5px;
+  padding: 0 4px;
   border: 1px solid var(--hairline);
-  border-radius: 999px;
+  border-radius: var(--r-xs);
   background: var(--bg-app);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
   overflow: hidden;
@@ -3675,13 +3726,13 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .mpv2-meta-line {
   display: flex;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
 }
 .mpv2-conn {
   flex: 0 1 auto;
   max-width: 42%;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3690,7 +3741,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .mpv2-meta {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3710,7 +3761,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   justify-content: center;
   gap: 10px;
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 13px;
   pointer-events: none;
   animation: mpv2LoadingIn var(--t-quick) var(--ease-ui) both;
 }
@@ -3756,7 +3807,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .mpv2-empty,
 .mpv2-more {
   padding: 0 2px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 @media (prefers-reduced-motion: reduce) {
@@ -3767,12 +3818,12 @@ button.composer-permission-chip[aria-expanded='true'] {
   }
 }
 .runtime-menu-title {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
 }
 .runtime-menu-desc {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 .send-btn {
@@ -3780,13 +3831,12 @@ button.composer-permission-chip[aria-expanded='true'] {
   flex: none;
   width: 32px;
   height: 32px;
-  /* The one round control in the app: the send key is the point every turn ends on. */
-  border-radius: 50%;
+  border-radius: var(--r-md);
   background: var(--accent);
   color: var(--accent-ink);
   display: grid;
   place-items: center;
-  font-size: 15px;
+  font-size: 16px;
   box-shadow: inset 0 1px 0 rgba(var(--sheen-rgb), 0.24);
   /* Deliberately not transitioning `background`. This button swaps between "unavailable" and "the
      primary action" as the turn state changes, and interpolating that swap paints a stretch of
@@ -3804,14 +3854,13 @@ button.composer-permission-chip[aria-expanded='true'] {
   width: auto;
   min-width: 32px;
   grid-auto-flow: column;
-  gap: 5px;
-  padding-inline: 11px;
+  gap: 4px;
+  padding-inline: 12px;
   border: none;
-  border-radius: 16px;
 }
 .send-btn-label {
-  font-size: 11px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
   line-height: 1;
 }
 .send-btn:hover:not(:disabled) {
@@ -3843,7 +3892,6 @@ button.composer-permission-chip[aria-expanded='true'] {
 @media (max-width: 560px) {
   .composer-row {
     align-items: flex-start;
-    flex-wrap: wrap;
   }
   .composer-action-buttons {
     width: 100%;
@@ -3895,7 +3943,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   letter-spacing: -0.01em;
 }
 .md-body h3 {
-  font-size: 15.5px;
+  font-size: 16px;
 }
 .md-body h4 {
   font-size: 14px;
@@ -3933,7 +3981,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .md-body code {
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 13px;
   background: var(--neutral-wash);
   padding: 1.5px 6px;
   border-radius: var(--r-xs);
@@ -3950,7 +3998,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   border: 1px solid var(--hairline);
   overflow-x: auto;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.55;
 }
 .md-pre-wrap pre code {
@@ -3961,13 +4009,13 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .md-body strong {
   color: var(--text-primary);
-  font-weight: 650;
+  font-weight: 600;
 }
 .md-copy-btn {
   position: absolute;
   top: 8px;
   right: 8px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
   border: 1px solid var(--hairline);
   padding: 3px 9px;
@@ -4057,7 +4105,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   border-collapse: collapse;
   width: 100%;
   min-width: 520px;
-  font-size: 13.5px;
+  font-size: 14px;
 }
 .md-body th,
 .md-body td {
@@ -4140,7 +4188,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .turn-diff-drift-note {
   flex: none;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .turn-diff-drift-note {
   margin: 8px 0 0;
@@ -4163,7 +4211,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .turn-diff-partial {
   color: var(--text-secondary);
   font-family: var(--font-sans);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .turn-diff-list {
@@ -4207,8 +4255,8 @@ button.composer-permission-chip[aria-expanded='true'] {
   border: 1px solid var(--hairline);
   border-radius: var(--r-xs);
   color: var(--text-secondary);
-  font-size: 11px;
-  letter-spacing: 0.04em;
+  font-size: 12px;
+  letter-spacing: 0.02em;
 }
 /* Colour is never the only signal — each chip also carries its own word. */
 .turn-diff-kind--add {
@@ -4229,7 +4277,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .turn-diff-workers-title {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 .turn-diff-workers ul {
@@ -4244,7 +4292,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   justify-content: space-between;
   gap: 12px;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .turn-diff-workers li > span:first-child {
   overflow: hidden;
@@ -4268,7 +4316,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   background: transparent;
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   transition:
     color var(--t-quick) var(--ease-ui),
     background var(--t-quick) var(--ease-ui),
@@ -4309,10 +4357,9 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .skill-draft-card header span {
   color: var(--accent);
-  font-size: 11px;
-  font-weight: 650;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
 }
 .skill-draft-card h3,
 .skill-draft-card p {
@@ -4329,7 +4376,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .skill-draft-card code {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .skill-draft-card details {
   font-size: 12px;
@@ -4349,7 +4396,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   border-radius: var(--r-sm);
   background: var(--bg-app);
   color: var(--text-primary);
-  font: 11px/1.55 var(--font-mono);
+  font: 12px/1.55 var(--font-mono);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -4484,7 +4531,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   gap: 6px;
   padding: 16px 18px;
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.55;
 }
 .team-empty-hint-copy strong {
@@ -4603,7 +4650,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   border: 1px solid var(--hairline);
   border-radius: var(--r-sm);
   padding: 7px 12px;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 .cc-btn:hover:not(:disabled) {
@@ -4620,7 +4667,7 @@ button.composer-permission-chip[aria-expanded='true'] {
    bottom-right edge rather than as a caption. A real surface, a border and a lift make it a plate
    that sits *on* the canvas instead of bleeding into it. */
 .cc-hint {
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.55;
   color: var(--text-secondary);
   opacity: 0.9;
@@ -4670,7 +4717,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   text-overflow: ellipsis;
 }
 .team-badge {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--info);
   border: 1px solid var(--info-line);
   padding: 2px 9px;
@@ -4678,7 +4725,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   flex: none;
 }
 .team-status-chip {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
   border: 1px solid var(--hairline);
   padding: 2px 9px;
@@ -4759,7 +4806,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 .team-exec-canvas {
@@ -4880,9 +4927,9 @@ button.composer-permission-chip[aria-expanded='true'] {
 .team-work-transcript-label {
   margin: 0 0 8px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
 }
 .team-work-transcript .md-body {
   font-size: inherit;
@@ -4911,7 +4958,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .team-activity-time {
   color: var(--text-secondary);
-  font: 11px/1.6 var(--font-mono);
+  font: 12px/1.6 var(--font-mono);
 }
 .team-activity-headline {
   margin: 0;
@@ -4923,7 +4970,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   margin: 0;
   min-width: 0;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .worker.spawn {
   animation: workerIn var(--t-spatial) var(--ease-spatial) forwards;
@@ -4956,7 +5003,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   display: grid;
   place-items: center;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1;
   flex: none;
   /* A Worker with no desktop cursor has no color of its own: drawn neutral, so that a color on a
@@ -4981,7 +5028,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   width: 20px;
   height: 20px;
   border-radius: var(--r-xs);
-  font-size: 11px;
+  font-size: 12px;
 }
 .w-status {
   margin-left: auto;
@@ -5028,7 +5075,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   }
 }
 .w-stop-btn {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
   border: 1px solid var(--hairline-strong);
   padding: 3px 9px;
@@ -5058,7 +5105,7 @@ button.composer-permission-chip[aria-expanded='true'] {
    spec diffs their innerText, so the markup is the same in both and only the Canvas card dresses
    them as a thread. */
 .w-line {
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-secondary);
   animation: msgIn var(--t-quick) var(--ease-ui);
 }
@@ -5077,7 +5124,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--text-primary);
 }
 .w-line .tag {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--info);
   margin-right: 7px;
   border: 1px solid color-mix(in srgb, var(--info) 35%, transparent);
@@ -5098,8 +5145,8 @@ button.composer-permission-chip[aria-expanded='true'] {
   padding: 0;
   border: none;
   color: var(--text-secondary);
-  font-size: 11px;
-  font-weight: 550;
+  font-size: 12px;
+  font-weight: 500;
   letter-spacing: 0.02em;
 }
 .worker .w-line.msg-in {
@@ -5134,7 +5181,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   gap: 8px;
   min-height: 22px;
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 13px;
   animation: msgIn var(--t-quick) var(--ease-ui);
 }
 .w-step + .w-step {
@@ -5155,7 +5202,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .w-step-label {
   min-width: 0;
   overflow: hidden;
-  font-size: 12.5px;
+  font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -5182,14 +5229,14 @@ button.composer-permission-chip[aria-expanded='true'] {
 .w-run-detail {
   min-width: 0;
   overflow: hidden;
-  font-size: 12.5px;
+  font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .w-empty {
   margin: auto 0;
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 13px;
   text-align: center;
 }
 /* An execution that needs the user (waiting to resume, rate limit, failure, isolation alert) is the
@@ -5212,7 +5259,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   justify-content: flex-end;
   gap: 10px;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .w-latest-btn {
   margin-right: auto;
@@ -5291,17 +5338,18 @@ button.composer-permission-chip[aria-expanded='true'] {
    reduced-motion override below (instant, no animation). */
 .team-canvas[data-lod='1'] .worker .w-body,
 .team-canvas[data-lod='2'] .worker .w-body {
-  opacity: 0;
+  /* Keep the scrollport's history while removing its controls from keyboard navigation. */
+  visibility: hidden;
   min-height: 0;
   max-height: 0;
   padding-top: 0;
   padding-bottom: 0;
   border-top-width: 0;
   overflow: hidden;
-  pointer-events: none;
-  transition:
-    opacity var(--t-quick) var(--ease-ui),
-    max-height var(--t-quick) var(--ease-ui);
+}
+.team-canvas[data-lod='1'] .worker .w-latest-btn,
+.team-canvas[data-lod='2'] .worker .w-latest-btn {
+  display: none;
 }
 /* The body leaves the card, but the card keeps its size (placement, Fit view and cables all work
    from the fixed 480x420 box), so the freed space shows WorkerNode's glance instead — the state
@@ -5325,14 +5373,14 @@ button.composer-permission-chip[aria-expanded='true'] {
   overflow: hidden;
   color: var(--text-primary);
   font-size: 34px;
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.2;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .w-glance-state {
   font-size: 26px;
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.2;
   color: var(--text-secondary);
 }
@@ -5371,8 +5419,8 @@ button.composer-permission-chip[aria-expanded='true'] {
   transition: opacity var(--t-quick) var(--ease-ui);
 }
 .team-canvas[data-lod='2'] .worker .role-name {
-  font-size: 15px;
-  font-weight: 700;
+  font-size: 16px;
+  font-weight: 600;
 }
 .team-canvas[data-lod='2'] .worker .w-status {
   font-size: 13px;
@@ -5522,7 +5570,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .tlv-objective,
 .tlv-activity {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 .tlv-steps {
@@ -5557,7 +5605,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   display: flex;
   gap: 16px;
   margin: 0;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 .tlv-usage div {
@@ -5566,9 +5614,8 @@ button.composer-permission-chip[aria-expanded='true'] {
   gap: 2px;
 }
 .tlv-usage dt {
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  font-size: 11px;
+  letter-spacing: 0.02em;
+  font-size: 12px;
 }
 .tlv-usage dd {
   margin: 0;
@@ -5599,7 +5646,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .tlv-timeline li {
   border-bottom: 1px solid var(--hairline);
   padding-bottom: 8px;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 .tlv-timeline li button {
   color: var(--info);
@@ -5618,7 +5665,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .tlv-empty {
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -5669,7 +5716,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   /* 12px, not 8: at 8 the status line sat hard against the window's bottom edge and read as
      clipped rather than as the last row of the layout. */
   padding: 0 24px 12px;
-  font-size: 11.5px;
+  font-size: 12px;
   /* Tighter than the body's 1.6: the footer is a status strip, and inside the Leader node's fixed
      620px card every row it costs is a row the conversation does not get. */
   line-height: 1.4;
@@ -5948,7 +5995,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .team-policy-header h2 {
   flex: 1;
   margin: 0;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
 }
 .team-policy-actions {
@@ -5967,7 +6014,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   border-radius: var(--r-sm);
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 7%, transparent);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.5;
 }
 /* Retained Worker worktrees (issue #544): the Team Policy dialog's frame and form controls, a wider
@@ -5989,7 +6036,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .team-retained-notice {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 .team-retained-list {
@@ -6120,8 +6167,8 @@ button.composer-permission-chip[aria-expanded='true'] {
 .settings-body {
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  padding: 18px 20px 22px;
+  gap: 20px;
+  padding: 20px;
   overflow-y: auto;
   max-height: inherit;
 }
@@ -6133,7 +6180,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .settings-header h2 {
   margin: 0;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   flex: 1;
 }
@@ -6180,7 +6227,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .settings-workspace > .settings-header {
   grid-area: header;
-  padding: 16px 18px;
+  padding: 16px 20px;
   border-bottom: 1px solid var(--hairline);
   background: color-mix(in srgb, var(--bg-panel) 92%, var(--bg-app));
 }
@@ -6189,7 +6236,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   flex: 1;
 }
 .settings-workspace > .settings-header p {
-  margin: 3px 0 0;
+  margin: 4px 0 0;
   color: var(--text-secondary);
   font-size: 12px;
 }
@@ -6200,7 +6247,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   gap: 4px;
   min-height: 0;
   overflow-y: auto;
-  padding: 13px 12px;
+  padding: 12px;
   border-right: 1px solid var(--hairline);
   background: var(--bg-sidebar);
 }
@@ -6209,9 +6256,9 @@ button.composer-permission-chip[aria-expanded='true'] {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
+  gap: 4px;
   width: 100%;
-  padding: 9px 11px;
+  padding: 8px 12px;
   border: 1px solid transparent;
   border-radius: var(--r-sm);
   color: var(--text-secondary);
@@ -6244,7 +6291,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .settings-nav button > small {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.35;
 }
 /* Each nav row owns a real page. Only that page is visible; the page itself may scroll when its
@@ -6260,8 +6307,8 @@ button.composer-permission-chip[aria-expanded='true'] {
 .settings-page {
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  padding: 26px 28px 34px;
+  gap: 20px;
+  padding: 24px 28px 32px;
   min-height: 100%;
   animation: settings-page-in 140ms var(--ease-ui);
 }
@@ -6300,15 +6347,8 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .settings-page-heading > p:last-child {
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.55;
-}
-.settings-eyebrow {
-  color: var(--text-secondary);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
 }
 .team-default-policy-grid {
   display: grid;
@@ -6358,11 +6398,11 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .settings-count-badge {
   flex: none;
-  padding: 3px 8px;
+  padding: 4px 8px;
   border-radius: var(--r-xs);
   color: var(--text-secondary);
   background: var(--neutral-wash);
-  font-size: 11px;
+  font-size: 12px;
   white-space: nowrap;
 }
 .team-model-mode {
@@ -6431,7 +6471,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .team-provider-permission small {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .team-provider-actions {
   display: flex;
@@ -6458,7 +6498,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   font-size: 20px;
   line-height: 1;
   transform: rotate(0deg);
-  transition: transform 140ms ease;
+  transition: transform var(--t-quick) var(--ease-ui);
 }
 .team-provider-expand[aria-expanded='true'] > span {
   transform: rotate(90deg);
@@ -6495,11 +6535,11 @@ button.composer-permission-chip[aria-expanded='true'] {
   overflow-wrap: break-word;
 }
 .team-model-row strong {
-  font-size: 12.5px;
+  font-size: 13px;
 }
 .team-model-row small {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .team-model-row.unavailable {
   opacity: 0.72;
@@ -6510,7 +6550,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .team-default-policy .settings-field small {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .settings-inline-actions {
   display: flex;
@@ -6524,7 +6564,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 
 .settings-note {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.6;
   color: var(--text-secondary);
 }
@@ -6558,9 +6598,8 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .settings-group legend,
 .settings-field-label {
-  font-size: 11px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font-size: 12px;
+  letter-spacing: 0.02em;
   color: var(--text-secondary);
   padding: 0;
 }
@@ -6579,8 +6618,8 @@ button.composer-permission-chip[aria-expanded='true'] {
   }
   .settings-nav {
     flex-direction: row;
-    gap: 6px;
-    padding: 9px 12px;
+    gap: 8px;
+    padding: 8px 12px;
     overflow-x: auto;
     border-right: none;
     border-bottom: 1px solid var(--hairline);
@@ -6588,13 +6627,13 @@ button.composer-permission-chip[aria-expanded='true'] {
   .settings-nav button {
     flex: none;
     width: auto;
-    padding: 7px 10px;
+    padding: 8px 12px;
   }
   .settings-nav button > small {
     display: none;
   }
   .settings-page {
-    padding: 20px 18px 28px;
+    padding: 20px 16px 28px;
   }
   .team-model-list {
     min-width: 0;
@@ -6682,7 +6721,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   gap: 6px;
   color: var(--text-secondary);
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 500;
 }
 .theme-option-name .icon {
   color: var(--accent);
@@ -6906,10 +6945,10 @@ button.composer-permission-chip[aria-expanded='true'] {
   border-radius: var(--r-sm);
   background: var(--bg-app);
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 13px;
 }
 .genimg-caption {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 /* Absence of an image after an explicit request is a real outcome, not a blank space — it gets the
@@ -6917,7 +6956,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .genimg-missing {
   align-self: flex-start;
   max-width: 100%;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.6;
   color: var(--warning);
   border: 1px solid color-mix(in srgb, var(--warning) 38%, transparent);
@@ -7010,9 +7049,9 @@ button.composer-permission-chip[aria-expanded='true'] {
   border: 1px solid var(--accent-line-soft);
   border-radius: var(--r-xs);
   color: var(--accent);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
 }
 .settings-license-details {
   border-top: 1px solid var(--hairline);
@@ -7037,7 +7076,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   border-radius: var(--r-sm);
   background: var(--bg-app);
   color: var(--text-secondary);
-  font: 11px/1.55 var(--font-mono);
+  font: 12px/1.55 var(--font-mono);
   white-space: pre-wrap;
 }
 .settings-font-credits {
@@ -7054,7 +7093,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   gap: 2px 10px;
 }
 .settings-font-credits strong {
-  font-size: 12.5px;
+  font-size: 13px;
 }
 .settings-ok {
   color: var(--success);
@@ -7093,7 +7132,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .settings-skill-guide,
 .settings-cli-skills {
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
@@ -7152,7 +7191,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   justify-content: space-between;
   gap: 12px;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 .settings-skill-counts dt {
   color: var(--text-secondary);
@@ -7186,10 +7225,9 @@ button.composer-permission-chip[aria-expanded='true'] {
 .settings-skill-drafts h4 {
   margin: 0;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
 }
 .settings-skill-draft-card {
   display: grid;
@@ -7208,16 +7246,16 @@ button.composer-permission-chip[aria-expanded='true'] {
 .settings-skill-draft-card p {
   margin: 0;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.5;
 }
 .settings-skill-draft-card code {
   align-self: flex-start;
-  font-size: 11px;
+  font-size: 12px;
 }
 .settings-skill-draft-files {
   margin-top: 5px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .settings-skill-draft-files summary {
   cursor: pointer;
@@ -7234,7 +7272,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   border-radius: var(--r-sm);
   background: var(--bg-app);
   color: var(--text-primary);
-  font: 11px/1.5 var(--font-mono);
+  font: 12px/1.5 var(--font-mono);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -7270,7 +7308,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .settings-skill-list legend {
   padding: 0 0 5px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 .settings-skill-row {
@@ -7279,7 +7317,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   gap: 9px;
   padding: 7px 8px;
   border-radius: var(--r-sm);
-  font-size: 12.5px;
+  font-size: 13px;
 }
 .settings-skill-row:hover:not(.disabled) {
   background: var(--neutral-wash);
@@ -7393,7 +7431,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   margin: 0;
 }
 .settings-connection-group-heading h4 {
-  font-size: 13.5px;
+  font-size: 14px;
   line-height: 1.35;
 }
 .settings-connection-group-heading p {
@@ -7416,7 +7454,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .settings-list-label {
   margin: 4px 0 0;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 .settings-provider-empty {
@@ -7431,7 +7469,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .settings-provider-empty p {
   margin: 4px 0 0;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .settings-connection-list {
   list-style: none;
@@ -7450,7 +7488,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   min-width: 0;
   border-bottom: 1px solid var(--hairline);
   background: transparent;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 .settings-connection-card:last-child {
   border-bottom: none;
@@ -7462,9 +7500,9 @@ button.composer-permission-chip[aria-expanded='true'] {
   display: grid;
   grid-template-columns: 36px minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 10px;
-  min-height: 58px;
-  padding: 9px 11px;
+  gap: 8px;
+  min-height: 60px;
+  padding: 8px 12px;
 }
 .settings-connection-icon {
   display: grid;
@@ -7502,11 +7540,11 @@ button.composer-permission-chip[aria-expanded='true'] {
    beside it, which made 「確認不要」look like something a user could press. */
 .settings-connection-badge {
   flex: none;
-  padding: 3px 7px;
+  padding: 4px 8px;
   border: none;
   border-radius: var(--r-xs);
   background: none;
-  font-size: 11.5px;
+  font-size: 12px;
   white-space: nowrap;
   cursor: default;
 }
@@ -7594,7 +7632,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   min-width: 0;
 }
 .settings-provider-model-release strong {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
 }
 .settings-provider-model-release small {
@@ -7635,7 +7673,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   border: 1px solid var(--accent-line-soft);
   border-radius: var(--r-sm);
   color: var(--accent);
-  font-size: 12.5px;
+  font-size: 13px;
   transition:
     background var(--t-quick) var(--ease-ui),
     border-color var(--t-quick) var(--ease-ui);
@@ -7684,12 +7722,12 @@ button.composer-permission-chip[aria-expanded='true'] {
 .settings-provider-form-heading p {
   margin-top: 3px;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .settings-provider-form-heading > span {
   flex: none;
   color: var(--success);
-  font-size: 11px;
+  font-size: 12px;
 }
 .settings-provider-basic-fields {
   display: grid;
@@ -7882,7 +7920,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   padding: 2px 0;
 }
 .filechange-title {
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 .filechange-list {
@@ -7914,8 +7952,8 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .filechange-kind {
   flex: none;
-  font-size: 11px;
-  letter-spacing: 0.04em;
+  font-size: 12px;
+  letter-spacing: 0.02em;
   padding: 1px 6px;
   border-radius: var(--r-xs);
   border: 1px solid var(--hairline);
@@ -7968,7 +8006,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   overflow-wrap: anywhere;
 }
 .inline-graph-meta {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 .inline-graph-open {

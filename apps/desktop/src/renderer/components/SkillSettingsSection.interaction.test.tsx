@@ -97,6 +97,79 @@ it('explains a failed AI-assisted Skill creation and lets the user retry', async
   }
 });
 
+it('imports a folder as a draft, handles cancellation and prevents installing a draft that needs conversion', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const draft: SkillDraft = {
+    id: 'draft-local',
+    kind: 'chat',
+    skillId: 'review',
+    name: 'Review',
+    description: 'Review files',
+    digest: 'a'.repeat(64),
+    files: [{ path: 'SKILL.md', content: 'Read @guide.md.' }],
+    compatibility: {
+      profile: 'claude-native',
+      runtimeSupport: { codex: 'blocked', claude: 'full', grok: 'blocked', provider: 'blocked' },
+      features: ['claude:file-reference'],
+      requestedTools: [],
+      warnings: [],
+      blockers: ['@によるファイル参照は変換が必要です。'],
+      requiresConversion: true,
+      nativeModeConsentRequired: true,
+    },
+    createdAt: '2026-10-27T00:00:00.000Z',
+    updatedAt: '2026-10-27T00:00:00.000Z',
+  };
+  const listDrafts = vi.fn<() => Promise<SkillDraft[]>>().mockResolvedValue([]);
+  const importFolder = vi
+    .fn<() => Promise<SkillDraft | null>>()
+    .mockResolvedValueOnce(null)
+    .mockImplementationOnce(async () => {
+      listDrafts.mockResolvedValue([draft]);
+      return draft;
+    });
+  const installDraft = vi.fn();
+  const discardDraft = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(window, 'sprintCoder', {
+    configurable: true,
+    value: {
+      skills: {
+        list: vi.fn().mockResolvedValue({ items: [] }),
+        listDrafts,
+        importFolder,
+        installDraft,
+        discardDraft,
+      },
+    },
+  });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const button = (label: string) =>
+    [...container.querySelectorAll('button')].find(({ textContent }) => textContent === label)!;
+  try {
+    await act(async () => root.render(<SkillSettingsSection active />));
+    await act(async () => button('フォルダーから取り込む').click());
+    expect(container.querySelector('.settings-skill-draft-card')).toBeNull();
+    await act(async () => button('フォルダーから取り込む').click());
+    const card = container.querySelector('.settings-skill-draft-card')!;
+    expect(card.textContent).toContain('変換が必要です');
+    expect(card.textContent).toContain('@によるファイル参照');
+    await act(async () => {
+      card.querySelector('details')!.open = true;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(card.querySelector('pre')?.textContent).toBe('Read @guide.md.');
+    expect(button('内容を確認してインストール').disabled).toBe(true);
+    expect(installDraft).not.toHaveBeenCalled();
+    await act(async () => button('破棄').click());
+    expect(discardDraft).toHaveBeenCalledExactlyOnceWith('draft-local');
+    expect(container.querySelector('.settings-skill-draft-card')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    Reflect.deleteProperty(window, 'sprintCoder');
+  }
+});
+
 it.each([false, true])(
   'keeps draft review local through native toggles and reload (strict=%s)',
   async (strict) => {

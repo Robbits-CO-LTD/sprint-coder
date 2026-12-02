@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +10,7 @@ import type {
   ProviderModel,
 } from '@sprint-coder/contracts';
 import { ModelPickerV2 } from './ModelPickerV2';
+import { Composer } from './ChatSurface/Composer';
 import { useAppStore } from '../store/appStore';
 import { OPEN_PROVIDER_SETTINGS_EVENT } from '../lib/settings-navigation';
 
@@ -101,6 +104,37 @@ afterEach(async () => {
   Reflect.deleteProperty(window, 'sprintCoder');
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it('bounds the composer model menu by the full action row, even when the trigger is inset', async () => {
+  const stylesheet = document.createElement('style');
+  stylesheet.textContent = readFileSync(join(__dirname, '../index.css'), 'utf8');
+  document.head.append(stylesheet);
+  try {
+    const longName = 'This is a deliberately long model display name for the compact composer';
+    query.mockResolvedValue(catalogResult([model({ displayName: longName })]));
+    await act(async () => root.render(<Composer taskId="task-a" />));
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="model-picker-v2-trigger"]',
+    )!;
+    await act(async () => trigger.click());
+    const row = trigger.closest('.composer-row');
+    const popup = container.querySelector<HTMLElement>('[data-testid="model-picker-v2"]')!;
+    let anchor = popup.parentElement;
+    while (anchor && ['', 'static'].includes(getComputedStyle(anchor).position))
+      anchor = anchor.parentElement;
+
+    expect(row).not.toBeNull();
+    expect(anchor).toBe(row);
+    const { left, right, minWidth, maxWidth } = getComputedStyle(popup);
+    expect(left).toBe('auto');
+    expect(right).toBe('0px');
+    expect(minWidth).toBe('min(380px, 100%)');
+    expect(maxWidth).toBe('min(420px, 100%)');
+    expect(popup.textContent).toContain(longName);
+  } finally {
+    stylesheet.remove();
+  }
 });
 
 describe('ModelPickerV2 next-page recovery', () => {

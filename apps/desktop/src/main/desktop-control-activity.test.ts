@@ -77,6 +77,23 @@ describe('desktop-control activity', () => {
     expect(seen).toEqual([true, false]);
   });
 
+  it('distinguishes inactivity before and after a guarded interval', () => {
+    vi.useFakeTimers();
+    const activity = new DesktopControlActivity(20);
+    const before = activity.current;
+    const end = activity.begin();
+    const during = activity.current;
+    end();
+    vi.advanceTimersByTime(20);
+    const after = activity.current;
+
+    expect(before).toEqual({ active: false, generation: 0 });
+    expect(during).toEqual({ active: true, generation: 1 });
+    expect(after).toEqual({ active: false, generation: 1 });
+    activity.begin();
+    expect(activity.current).toEqual({ active: true, generation: 2 });
+  });
+
   it('sends the state on its channel to every window that is still there', () => {
     const sent: unknown[][] = [];
     const live = { isDestroyed: () => false, send: (...args: unknown[]) => void sent.push(args) };
@@ -92,11 +109,11 @@ describe('desktop-control activity', () => {
         throw new Error('Object has been destroyed');
       },
     };
-    sendDesktopControlActivity([closed, closing, live], true);
-    sendDesktopControlActivity([live], false);
+    sendDesktopControlActivity([closed, closing, live], { active: true, generation: 1 });
+    sendDesktopControlActivity([live], { active: false, generation: 1 });
     expect(sent).toEqual([
-      [IPC_CHANNELS.desktopControlActivityEvent, { active: true }],
-      [IPC_CHANNELS.desktopControlActivityEvent, { active: false }],
+      [IPC_CHANNELS.desktopControlActivityEvent, { active: true, generation: 1 }],
+      [IPC_CHANNELS.desktopControlActivityEvent, { active: false, generation: 1 }],
     ]);
   });
 });
