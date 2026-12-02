@@ -348,6 +348,65 @@ it('requires explicit Draft selection and a separate approval when the model nam
   }
 });
 
+it('reports a definite name conflict if a different version of the imported Skill is installed during review', async () => {
+  const homePath = await mkdtemp(join(tmpdir(), 'sprint-coder-settings-draft-conflict-'));
+  const service = new SkillSettingsService({ homePath });
+  const folder = join(homePath, 'review-helper');
+  const manifest = '---\nname: Review Helper\ndescription: Review changes.\n---\n';
+  try {
+    await mkdir(folder);
+    await writeFile(join(folder, 'SKILL.md'), manifest + 'Review the tests.');
+    const imported = await service.importDraftFromFolder(folder);
+    const router = settingsRouter(service);
+    try {
+      const pending = router.propose(owner, { action: 'install_skill_draft' });
+      const selection = await vi.waitFor(async () => {
+        const view = await router.view(owner);
+        expect(view).toMatchObject({ phase: 'selection' });
+        return view!;
+      });
+      expect(selection.choices).toHaveLength(1);
+      await router.decide(
+        owner,
+        selection.id,
+        selection.revision,
+        'select',
+        selection.choices![0]!.id,
+      );
+      const approval = (await router.view(owner))!;
+      expect(approval).toMatchObject({ phase: 'approval', files: imported.files });
+      const competing = await service.createDraft({
+        kind: imported.kind,
+        skillId: imported.skillId,
+        files: [{ path: 'SKILL.md', content: manifest + 'Review the release notes.' }],
+      });
+      expect(competing.digest).not.toBe(imported.digest);
+      await service.installDraft(competing.id, competing.digest);
+
+      expect(await router.decide(owner, approval.id, approval.revision, 'approve')).toMatchObject({
+        ok: true,
+      });
+      await expect(pending).resolves.toBe('skill_name_conflict');
+      const finished = await router.view(owner);
+      expect(finished).toMatchObject({
+        phase: 'finished',
+        outcome: 'skill_name_conflict',
+        target: '',
+      });
+      expect(finished?.files).toBeUndefined();
+      expect(finished?.details).toBeUndefined();
+      expect(await service.listDrafts()).toEqual([imported]);
+      expect((await service.listCatalog()).items.map(({ ref }) => ref)).toEqual([
+        expect.objectContaining({ skillId: competing.skillId, digest: competing.digest }),
+      ]);
+    } finally {
+      router.dispose();
+    }
+  } finally {
+    await rm(homePath, { recursive: true, force: true });
+  }
+});
+
 it.each(['runtime stop', 'synthesis'] as const)(
   'refuses to install after %s has started while the old Turn is still active in persistence',
   async (transition) => {

@@ -6052,8 +6052,16 @@ export class IpcRouter {
       apply: ({ assertCurrent }) =>
         this.mailbox.run('__global__', () =>
           this.updateInstallMutationGate.run(async () => {
-            await this.skillSettings.installDraft(draft.id, digest, assertCurrent, skillId);
-            return 'skill_installed' as const;
+            try {
+              await this.skillSettings.installDraft(draft.id, digest, assertCurrent, skillId);
+              return 'skill_installed' as const;
+            } catch (error) {
+              // NAME_EXISTS is emitted before publication. installDraft handles recovery for an
+              // already-installed matching digest before returning this error.
+              if (error instanceof SkillStoreError && error.code === 'NAME_EXISTS')
+                return 'skill_name_conflict' as const;
+              throw error;
+            }
           }),
         ),
     };

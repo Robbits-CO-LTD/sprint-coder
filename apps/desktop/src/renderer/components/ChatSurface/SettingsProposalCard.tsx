@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { SettingsProposalDecision, SettingsProposalView } from '@sprint-coder/contracts';
+import { SKILL_CONFLICT_REASONS } from '../../../skill-feedback';
 import { ShieldAlert } from '../icons';
 import { useAppStore } from '../../store/appStore';
 
@@ -32,6 +33,7 @@ const OUTCOMES = {
   reference_already_registered: 'この参照フォルダーは登録済みです。',
   reference_unchanged: '参照フォルダーは追加されませんでした。',
   skill_installed: 'Skillをインストールしました。',
+  skill_name_conflict: `Skillをインストールできませんでした。${SKILL_CONFLICT_REASONS.nameExists}`,
   github_login_present: 'github.comのローカル認証情報があります。',
   github_cli_missing: 'GitHub CLIが見つかりません。',
   github_login_unavailable: 'github.comのローカル認証状態を確認できませんでした。',
