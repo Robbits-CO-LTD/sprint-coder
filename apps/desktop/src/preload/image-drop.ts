@@ -16,6 +16,7 @@ type DropListener = (event: ImageAttachmentDropEvent) => void;
 const EDITOR_SELECTOR = '.composer-editor';
 const TASK_ATTRIBUTE = 'data-image-drop-task';
 const SELECTION_ATTRIBUTE = 'data-image-drop-selection';
+const REARM_REQUIRED_ATTRIBUTE = 'data-image-drop-rearm-required';
 const INVALID_FILE = '端末に保存された画像ファイルをドロップしてください。';
 const IMPORT_FAILED = '画像を取り込めませんでした。画像を選び直してください。';
 
@@ -54,6 +55,7 @@ export function createImageDropCapture(
     binding: DropBinding;
     invalidated: boolean;
   } | null = null;
+  let rearmRequiredEditor: Element | null = null;
   const pendingTasks = new Set<string>();
   const listeners = new Set<DropListener>();
 
@@ -80,9 +82,17 @@ export function createImageDropCapture(
 
   const observer = new MutationObserver(checkMutations);
 
+  function showRearmRequired(editor: Element | null): void {
+    if (rearmRequiredEditor === editor) return;
+    rearmRequiredEditor?.removeAttribute(REARM_REQUIRED_ATTRIBUTE);
+    rearmRequiredEditor = editor;
+    rearmRequiredEditor?.setAttribute(REARM_REQUIRED_ATTRIBUTE, '');
+  }
+
   function clear(): void {
     gesture = null;
     observer.disconnect();
+    showRearmRequired(null);
   }
 
   function publish(event: ImageAttachmentDropEvent): void {
@@ -131,8 +141,14 @@ export function createImageDropCapture(
   function checkTarget(target: EventTarget | null): void {
     if (gesture === null) return;
     const editor = editorFor(target);
-    if (editor === null) clear();
-    else if (editor !== gesture.editor) invalidate();
+    if (editor === null) {
+      clear();
+      return;
+    }
+    if (editor !== gesture.editor) invalidate();
+    // A replacement Composer has no state from the old gesture. This DOM marker only informs
+    // its highlight and retry text; it is never consulted when granting a file read.
+    showRearmRequired(gesture.invalidated ? editor : null);
   }
 
   return {
@@ -177,8 +193,9 @@ export function createImageDropCapture(
     },
 
     dragleave(event: DragEvent): void {
-      if (!event.isTrusted || gesture === null || editorFor(event.target) !== gesture.editor)
-        return;
+      if (!event.isTrusted || gesture === null) return;
+      const editor = editorFor(event.target);
+      if (editor === null || (editor !== gesture.editor && editor !== rearmRequiredEditor)) return;
       // Chromium can omit relatedTarget on an external drag. Hit-test the new pointer position so
       // moving among descendants does not reset the binding or permit an invalidated one to rearm.
       checkTarget(event.relatedTarget ?? document.elementFromPoint(event.clientX, event.clientY));

@@ -760,7 +760,10 @@ export function Composer({ taskId }: { taskId: string }) {
     event.preventDefault();
     if (imageDropSelection === undefined)
       setAttachmentError(taskId, imageDropUnavailableReason ?? '画像添付の準備状況を確認中です');
-    else if (imageDropTarget?.invalidated && imageDropTarget.taskId === taskId)
+    else if (
+      event.currentTarget.hasAttribute('data-image-drop-rearm-required') ||
+      (imageDropTarget?.invalidated && imageDropTarget.taskId === taskId)
+    )
       setAttachmentError(
         taskId,
         '画像をドロップできる状態が変わりました。もう一度ドラッグしてください。',
