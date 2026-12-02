@@ -11,7 +11,7 @@
 | Homebrew 版 `gh` | Homebrew 公開の SHA-256 と一致する配布物から arm64 の `gh` 2.105.0 を取り出した。同じバイト列を読み取り専用の配置から実行し、`gh --version` が終了コード 0 で成功した。                                                                  |
 | 読み込まれた実体 | 診断用の別実行で、Apple のローダーが報告した `gh` の実行時 UUID `71F4F6E2-FAC8-3947-B415-6ED730C58AEE` が配布物と一致した。直接依存の4件を含む、観測された599件のライブラリーはすべて macOS のシステムパスだった。                       |
 
-配布物の SHA-256 は `37b15d760c279e04215c5a6ec2b43e7a2cb2fc5b60158b58c2658ac81af90b9c`、実行ファイルは `ca6c859f0ff8a048a24130985ab058d407717035c07a8ede88c83d1d3f886193`。下準備で公開配布物を取得し、実行には設定や認証情報のない試験用 HOME を渡した。試験コマンドは `--version`。ライブラリーの確認には Apple のローダー診断を使用した。[ローダー診断の仕様](https://developer.apple.com/library/archive/documentation/DeveloperTools/Conceptual/DynamicLibraries/100-Articles/LoggingDynamicLoaderEvents.html)
+配布物の SHA-256 は `37b15d760c279e04215c5a6ec2b43e7a2cb2fc5b60158b58c2658ac81af90b9c`、実行ファイルは `ca6c859f0ff8a048a24130985ab058d407717035c07a8ede88c83d1d3f886193`。下準備で公開配布物を取得し、HFS+ の読み取り専用ディスクイメージ（UDRO）に配置した。実行には設定や認証情報のない試験用 HOME を渡した。通常の `--version` 実行とローダー診断を有効にした実行を分け、両方で同じバージョン表示を確認した。[ローダー診断の仕様](https://developer.apple.com/library/archive/documentation/DeveloperTools/Conceptual/DynamicLibraries/100-Articles/LoggingDynamicLoaderEvents.html)
 
 ## 受入条件の判定
 
