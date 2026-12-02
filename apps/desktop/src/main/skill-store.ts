@@ -277,13 +277,22 @@ export class SkillStore {
     if (!canonical.isDirectory() || canonical.isSymbolicLink())
       throw new SkillStoreError('UNSAFE_SOURCE', 'Skill source must be a real directory');
     assertSkillDirectoryIdentity(before, canonical);
-    const skillId = basename(sourcePath);
-    assertSkillId(skillId);
+    const folderName = basename(sourcePath);
+    if (folderName === '' || RESERVED_NAMES.has(folderName.toLowerCase()))
+      throw new SkillStoreError('INVALID_SKILL', 'Skill folder is invalid');
+    const manifestStat = await lstat(join(sourcePath, 'SKILL.md')).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (manifestStat === null)
+      throw invalidCreatedSkill('選んだフォルダーにSKILL.mdが見つかりません。');
+    if (!manifestStat.isFile() || manifestStat.isSymbolicLink())
+      throw new SkillStoreError('UNSAFE_SOURCE', 'Skill manifest must be a real file');
     const candidate: SkillCandidate = Object.freeze({
       provider: 'agents',
       sourceRoot: dirname(sourcePath),
       sourcePath,
-      skillId,
+      skillId: folderName,
       valid: true,
       problems: Object.freeze([]),
     });
@@ -293,7 +302,16 @@ export class SkillStore {
     if (!after.isDirectory() || after.isSymbolicLink())
       throw new SkillStoreError('SOURCE_CHANGED', 'Skill source changed identity');
     assertSkillDirectoryIdentity(before, after);
-    return snapshot;
+    const skillFile = snapshot.files.find(({ path }) => path === 'SKILL.md');
+    if (skillFile === undefined)
+      throw invalidCreatedSkill('選んだフォルダーにSKILL.mdが見つかりません。');
+    if (isCreatedSkillId(folderName)) return snapshot;
+    // Folder names are filesystem labels. Only the installed Skill ID must be portable.
+    const { name } = analyzeSkill(Buffer.from(skillFile.content, 'utf8'));
+    return {
+      ...snapshot,
+      skillId: isCreatedSkillId(name) ? name : `skill-${snapshot.digest.slice(0, 12)}`,
+    };
   }
 
   private async readTextSource(
@@ -1806,12 +1824,15 @@ async function normalizeManifest(path: string, value: unknown): Promise<SkillMan
 }
 
 function assertSkillId(skillId: string): void {
-  if (
-    !SKILL_ID.test(skillId) ||
-    !isWindowsSafePathSegment(skillId) ||
-    RESERVED_NAMES.has(skillId.toLowerCase())
-  )
-    throw new SkillStoreError('INVALID_SKILL', 'Skill id is invalid');
+  if (!isCreatedSkillId(skillId)) throw new SkillStoreError('INVALID_SKILL', 'Skill id is invalid');
+}
+
+function isCreatedSkillId(skillId: string): boolean {
+  return (
+    SKILL_ID.test(skillId) &&
+    isWindowsSafePathSegment(skillId) &&
+    !RESERVED_NAMES.has(skillId.toLowerCase())
+  );
 }
 
 function assertSkillIdForSource(source: SkillSource, skillId: string): void {
