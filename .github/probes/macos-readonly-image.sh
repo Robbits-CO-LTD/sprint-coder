@@ -10,8 +10,8 @@ printf 'SC1404 os=%s build=%s architecture=arm64\n' "$(sw_vers -productVersion)"
 
 runner="$PWD/apps/desktop/sandbox-runner/target/release/sprint-coder-sandbox-runner"
 source_file="$PWD/.github/probes/macos-readonly-image.c"
-root_dir=$(sudo -n /usr/bin/mktemp -d /private/var/run/sprint-coder-1404.XXXXXXXX)
-[[ $root_dir =~ ^/private/var/run/sprint-coder-1404\.[[:alnum:]]{8}$ && ! -L $root_dir ]]
+root_dir=$(sudo -n /usr/bin/mktemp -d /Library/sprint-coder-1404.XXXXXXXX)
+[[ $root_dir =~ ^/Library/sprint-coder-1404\.[[:alnum:]]{8}$ && ! -L $root_dir ]]
 build_dir=''
 attach_attempted=0
 cleanup() {
