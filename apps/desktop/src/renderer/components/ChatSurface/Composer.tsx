@@ -53,13 +53,17 @@ import {
 } from './slash-commands';
 import {
   hasUnselectedSkillMention,
-  isSkillCreator,
   mentionText,
-  presentSkillDraft,
   skillMentions,
   typedSkillAlias,
 } from './skill-mentions';
-import { buildSkillSearchIndex, filterSkillSearchIndex, skillUnavailable } from './skill-picker';
+import {
+  buildSkillSearchIndex,
+  filterSkillSearchIndex,
+  matchesSkillSelection,
+  skillAdditionUnavailable,
+  skillUnavailable,
+} from './skill-picker';
 import { useTaskBoundary } from '../TaskBoundary';
 // Shared with the preload bridge, which arms the clipboard read from the same predicate — the two
 // must agree on what an image paste is.
@@ -84,6 +88,8 @@ import type {
 } from '../../types/sprint-coder';
 
 const EMPTY_SKILL_SELECTION: readonly TurnSkillSelection[] = [];
+const EMPTY_SKILL_CATALOG: readonly SkillCatalogItem[] = [];
+const SKILL_SELECTION_LOADING_MESSAGE = '選択済みのSkillを読み込み中です';
 const EMPTY_ACTIVATED_SKILLS: readonly {
   turnId: string;
   ref: TurnSkillSelection['ref'];
@@ -317,13 +323,16 @@ export function Composer({ taskId }: { taskId: string }) {
   const runtime = useAppStore((s) => s.runtime);
   const aiConnectionRequired = runtime.aiConnectionRequired === true;
   const currentTeam = useAppStore((s) => s.teamByTask[taskId]);
-  const skillCatalog = useAppStore((s) => s.skillCatalog);
+  const skillCatalog = useAppStore((s) =>
+    s.skillCatalogTaskId === taskId ? s.skillCatalog : EMPTY_SKILL_CATALOG,
+  );
+  const skillCatalogTaskId = useAppStore((s) => s.skillCatalogTaskId);
   const skillCatalogRevision = useAppStore((s) => s.skillCatalogRevision);
   const selectedSkills =
     useAppStore((s) => s.skillSelectionByTask[taskId]) ?? EMPTY_SKILL_SELECTION;
-  const creatingSkill = selectedSkills.some(isSkillCreator);
-  const { text: presentedDraft, mentions } = useMemo(
-    () => presentSkillDraft(storedDraft, selectedSkills),
+  const skillSelectionLoading = useAppStore((s) => s.skillSelectionLoadingByTask[taskId] === true);
+  const mentions = useMemo(
+    () => skillMentions(storedDraft, selectedSkills),
     [storedDraft, selectedSkills],
   );
   const aliasCaretRef = useRef<number | null>(null);
@@ -331,13 +340,8 @@ export function Composer({ taskId }: { taskId: string }) {
   const mirrorRef = useRef<HTMLDivElement>(null);
   const [compositionDraft, setCompositionDraft] = useState<string | null>(null);
   const composing = compositionDraft !== null;
-  const draft = compositionDraft ?? presentedDraft;
-  // An untouched legacy draft carries its selections separately and may contain a standalone command.
-  const sendText = storedDraft.trim()
-    ? storedDraft
-    : selectedSkills.length === 1 && creatingSkill
-      ? ''
-      : presentedDraft;
+  const draft = compositionDraft ?? storedDraft;
+  const sendText = storedDraft;
   const activatedSkills =
     useAppStore((s) => s.activatedSkillsByTask[taskId]) ?? EMPTY_ACTIVATED_SKILLS;
   const loadSkills = useAppStore((s) => s.loadSkills);
@@ -487,7 +491,7 @@ export function Composer({ taskId }: { taskId: string }) {
     () => buildSkillSearchIndex(skillCatalog),
     // Main returns a stable revision. Avoid rebuilding the index when unrelated store state changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [skillCatalogRevision],
+    [skillCatalogRevision, skillCatalogTaskId],
   );
   const slashCommands = useMemo(
     () => (slashQuery === null || skillOnly ? [] : filterSlashCommands(SLASH_COMMANDS, slashQuery)),
@@ -502,6 +506,20 @@ export function Composer({ taskId }: { taskId: string }) {
     s.modelPicker.taskId === taskId ? s.modelPicker.selection?.connectionId : null,
   );
   const skillRuntime = skillRuntimeForConnection(connection, runtime.kind);
+  const selectedSkillChips = selectedSkills.map((selection) => {
+    const catalogItem =
+      skillCatalogTaskId === taskId && skillCatalogRevision !== null
+        ? skillCatalog.find((item) => matchesSkillSelection(selection, item))
+        : undefined;
+    const unavailable =
+      skillCatalogTaskId !== taskId || skillCatalogRevision === null
+        ? undefined
+        : catalogItem === undefined
+          ? '選択した内容のSkillが見つかりません'
+          : skillUnavailable(catalogItem, skillRuntime, selectedSkills, teamStarted, true);
+    return { selection, catalogItem, unavailable };
+  });
+  const unavailableSkill = selectedSkillChips.some(({ unavailable }) => unavailable !== undefined);
   const autoSkillCount = skillCatalog.filter(
     (item) =>
       item.enabled &&
@@ -553,7 +571,9 @@ export function Composer({ taskId }: { taskId: string }) {
       })),
       ...slashSkills.map((skill) => {
         const skillKey = `${skill.ref.source}:${skill.ref.skillId}:${skill.ref.digest}`;
-        const unavailable = skillUnavailable(skill, skillRuntime, selectedSkills, teamStarted);
+        const unavailable = skillSelectionLoading
+          ? SKILL_SELECTION_LOADING_MESSAGE
+          : skillUnavailable(skill, skillRuntime, selectedSkills, teamStarted);
         return {
           key: `skill:${skillKey}`,
           group:
@@ -578,6 +598,7 @@ export function Composer({ taskId }: { taskId: string }) {
     [
       teamStarted,
       selectedSkills,
+      skillSelectionLoading,
       skillRuntime,
       skillOnly,
       slashCommands,
@@ -638,6 +659,8 @@ export function Composer({ taskId }: { taskId: string }) {
       : null;
   const sendBlocked =
     (aiConnectionRequired && githubAction === null) ||
+    skillSelectionLoading ||
+    unavailableSkill ||
     githubActionHasExtras ||
     composing ||
     permissionChanging ||
@@ -754,7 +777,12 @@ export function Composer({ taskId }: { taskId: string }) {
   }
 
   function handleSend() {
-    if (goalStartPendingRef.current || attachmentDraftIsUnresolved(useAppStore.getState(), taskId))
+    const state = useAppStore.getState();
+    if (
+      goalStartPendingRef.current ||
+      state.skillSelectionLoadingByTask[taskId] ||
+      attachmentDraftIsUnresolved(state, taskId)
+    )
       return;
     const raw = sendText;
     if (!raw.trim() || actionPolicy.primary.disabled || actionPolicy.primary.kind === 'cancel')
@@ -808,7 +836,7 @@ export function Composer({ taskId }: { taskId: string }) {
       return;
     }
     if (actionPolicy.primary.kind === 'queue') {
-      runTurnAction('queue', () => queueMessage(taskId, text, selectedSkills));
+      runTurnAction('queue', () => queueMessage(taskId, text));
     }
   }
 
@@ -891,7 +919,7 @@ export function Composer({ taskId }: { taskId: string }) {
     updateImageRequested(false);
     const imageRequestRevision = imageRequestRevisionRef.current;
     runTurnAction('interrupt', async () => {
-      const result = await stopAndSend(taskId, text, selectedSkills);
+      const result = await stopAndSend(taskId, text);
       if (!result.completed) {
         const recovery = imageRequestFailureRecovery({
           currentDraft: useAppStore.getState().draftByTask[taskId] ?? '',
@@ -978,6 +1006,7 @@ export function Composer({ taskId }: { taskId: string }) {
   }
 
   function selectSkill(skill: SkillCatalogItem): void {
+    if (useAppStore.getState().skillSelectionLoadingByTask[taskId]) return;
     const selection: TurnSkillSelection = { kind: skill.kind, ref: skill.ref };
     if (!slashMatch) return;
     const token = mentionText(
@@ -998,6 +1027,26 @@ export function Composer({ taskId }: { taskId: string }) {
     });
   }
 
+  function removeSelectedSkill(selection: TurnSkillSelection): void {
+    const state = useAppStore.getState();
+    if (state.skillSelectionLoadingByTask[taskId]) return;
+    const current = state.skillSelectionByTask[taskId] ?? EMPTY_SKILL_SELECTION;
+    const selected = current.find((item) => matchesSkillSelection(item, selection));
+    if (selected === undefined) return;
+    const raw = state.draftByTask[taskId] ?? '';
+    let text = raw;
+    for (const mention of skillMentions(raw, current).reverse()) {
+      if (mention.selection === selected)
+        text = text.slice(0, mention.start) + text.slice(mention.end);
+    }
+    void setSkillSelection(
+      taskId,
+      current.filter((item) => item !== selected),
+    );
+    if (text !== raw) setDraft(taskId, text);
+    textareaRef.current?.focus({ preventScroll: true });
+  }
+
   function selectSlashItem(item: SlashMenuItem): void {
     if (item.key.startsWith('command:')) {
       const command = SLASH_COMMANDS.find(({ id }) => `command:${id}` === item.key);
@@ -1015,11 +1064,14 @@ export function Composer({ taskId }: { taskId: string }) {
     caret: number,
     mode: 'edit' | 'typed' | 'space-key' = 'edit',
   ): boolean {
-    const existing = new Set(skillMentions(next, selectedSkills).map((m) => m.selection));
-    const retained = selectedSkills.filter((skill) => existing.has(skill));
-    const alias = mode === 'edit' ? null : typedSkillAlias(next, caret, skillCatalog);
+    const alias =
+      mode === 'edit' || useAppStore.getState().skillSelectionLoadingByTask[taskId]
+        ? null
+        : typedSkillAlias(next, caret, skillCatalog);
     const available =
-      alias !== null && !skillUnavailable(alias.skill, skillRuntime, retained, teamStarted, true);
+      alias !== null &&
+      skillAdditionUnavailable(alias.skill, skillRuntime, selectedSkills, teamStarted) ===
+        undefined;
     if (mode === 'space-key' && (!available || next[alias.trigger] !== '$')) return false;
     if (warnedSkillDraft.current?.taskId === taskId && warnedSkillDraft.current.text !== next) {
       warnedSkillDraft.current = null;
@@ -1027,23 +1079,15 @@ export function Composer({ taskId }: { taskId: string }) {
     }
     if (available) {
       const { ref, kind } = alias.skill;
-      // A draft can still have a pinned, same-name Skill from an earlier catalog.
       const spelling = mentionText(
         ref,
-        retained.map((selection) => selection.ref),
+        selectedSkills.map((selection) => selection.ref),
       );
       next = next.slice(0, alias.trigger) + spelling + next.slice(alias.trigger + alias.length);
       caret += spelling.length - alias.length;
-      if (!retained.some((s) => s.ref.source === ref.source && s.ref.skillId === ref.skillId)) {
-        retained.push({ ref, kind });
-      }
+      if (!selectedSkills.some((selection) => matchesSkillSelection(selection, alias.skill)))
+        void setSkillSelection(taskId, [...selectedSkills, { ref, kind }]);
       aliasCaretRef.current = caret;
-    }
-    if (
-      retained.length !== selectedSkills.length ||
-      retained.some((skill, i) => skill !== selectedSkills[i])
-    ) {
-      void setSkillSelection(taskId, retained);
     }
     if (slashTokenAtCursor(next, caret)?.query !== slashQuery) setSlashSelection(0);
     setComposerCursor(caret);
@@ -1135,6 +1179,13 @@ export function Composer({ taskId }: { taskId: string }) {
           <GoalProgress
             goal={goal}
             controlsPending={goalControlPending}
+            resumeUnavailableReason={
+              skillSelectionLoading
+                ? SKILL_SELECTION_LOADING_MESSAGE
+                : unavailableSkill
+                  ? '使えないSkillの選択を解除してから再開してください'
+                  : undefined
+            }
             onPause={() => runGoalControl(() => pauseGoal(taskId))}
             onResume={() => runGoalControl(() => resumeGoal(taskId))}
             onEdit={editGoal}
@@ -1145,12 +1196,39 @@ export function Composer({ taskId }: { taskId: string }) {
             shadow rather than stacking two framed boxes on top of each other. */}
         <div className="composer-panel">
           <ContextBar taskId={taskId} />
-          {selectedSkills.length > 0 && (
-            <p className="composer-skill-hint">
-              {creatingSkill
-                ? 'Skill作成は下書きができるまで、このタスクで続けられます。ほかのSkillはこの送信だけで使います。'
-                : '選択したSkillはこの送信だけで使います。'}
+          {skillSelectionLoading && (
+            <p className="composer-skill-loading" role="status">
+              {SKILL_SELECTION_LOADING_MESSAGE}
             </p>
+          )}
+          {selectedSkillChips.length > 0 && (
+            <ul className="composer-skill-list" aria-label="このタスクで使うSkill">
+              {selectedSkillChips.map(({ selection, catalogItem, unavailable }) => {
+                const { source, skillId, digest } = selection.ref;
+                const name = catalogItem?.name ?? skillId;
+                return (
+                  <li
+                    key={`${source}:${skillId}:${digest}`}
+                    className="composer-skill-chip"
+                    title={`${source}/${skillId}`}
+                  >
+                    <span className="composer-skill-chip-label">{name}</span>
+                    {unavailable && (
+                      <span className="composer-skill-chip-error">{unavailable}</span>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`Skill ${source}/${skillId} の選択を解除`}
+                      className="composer-skill-remove"
+                      disabled={skillSelectionLoading}
+                      onClick={() => removeSelectedSkill(selection)}
+                    >
+                      <X size={14} aria-hidden="true" />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
           )}
           {aiConnectionRequired && githubAction === null && (
             <div className="composer-ai-connection">
@@ -1197,9 +1275,8 @@ export function Composer({ taskId }: { taskId: string }) {
             {!turnActive &&
               !sending &&
               !sendBlocked &&
-              !draft &&
+              !draft.trim() &&
               !draftAttachments.length &&
-              !selectedSkills.length &&
               !imageRequested &&
               !goalRequested &&
               turnActionPending === null && (
@@ -1319,7 +1396,7 @@ export function Composer({ taskId }: { taskId: string }) {
                   editSkillDraft(
                     event.currentTarget.value,
                     event.currentTarget.selectionStart,
-                    event.data && event.currentTarget.value !== presentedDraft ? 'typed' : 'edit',
+                    event.data && event.currentTarget.value !== storedDraft ? 'typed' : 'edit',
                   );
                 }}
                 onScroll={(event) => syncMirrorScroll(event.currentTarget)}
@@ -1484,6 +1561,7 @@ export function Composer({ taskId }: { taskId: string }) {
 function GoalProgress({
   goal,
   controlsPending,
+  resumeUnavailableReason,
   onPause,
   onResume,
   onEdit,
@@ -1491,6 +1569,7 @@ function GoalProgress({
 }: {
   goal: GoalSummary;
   controlsPending: boolean;
+  resumeUnavailableReason: string | undefined;
   onPause: () => void;
   onResume: () => void;
   onEdit: () => void;
@@ -1575,9 +1654,9 @@ function GoalProgress({
           <button
             type="button"
             onClick={onResume}
-            disabled={controlsPending}
+            disabled={controlsPending || resumeUnavailableReason !== undefined}
             aria-label="Goalを再開"
-            title="再開"
+            title={resumeUnavailableReason ?? '再開'}
           >
             <Play size={14} />
           </button>

@@ -9,7 +9,7 @@ import {
 } from '@sprint-coder/contracts';
 import { Composer } from './Composer';
 import { useAppStore } from '../../store/appStore';
-import { mentionText, presentSkillDraft, skillMentions } from './skill-mentions';
+import { mentionText, skillMentions } from './skill-mentions';
 
 function item(id: string, source: SkillCatalogItem['ref']['source']): SkillCatalogItem {
   return {
@@ -35,14 +35,14 @@ function item(id: string, source: SkillCatalogItem['ref']['source']): SkillCatal
 }
 const first = item('outline', 'created');
 const second = item('review', 'agents');
-it('restores old drafts and distinguishes same-name skills from different sources', () => {
+it('distinguishes same-name skills from different sources without adding inline text', () => {
   const other = item('outline', 'agents');
   const selections = [first, other].map(({ ref, kind }) => ({ ref, kind }));
-  const text = presentSkillDraft('本文', selections).text;
-  expect(text).toBe('本文 $created:outline $agents:outline ');
-  expect(presentSkillDraft(text, selections).mentions.map((m) => m.selection)).toEqual(selections);
+  const text = '本文 $created:outline $agents:outline ';
+  expect(skillMentions('本文', selections)).toEqual([]);
+  expect(skillMentions(text, selections).map((m) => m.selection)).toEqual(selections);
   expect(mentionText(first.ref, [first.ref])).toBe('$outline');
-  expect(presentSkillDraft('$review is literal', []).mentions).toHaveLength(0);
+  expect(skillMentions('$review is literal', [])).toHaveLength(0);
 });
 it('reads qualified mentions from every contracted source and leaves unknown qualifiers literal', () => {
   const selections = skillSourceSchema.options.map((source) => item('review', source));
@@ -73,7 +73,7 @@ const completedReply = {
 
 it('continues the same conversation with the enabled Skill the user approves', async () => {
   const creator = item('skill-creator', 'builtin');
-  await withComposer('', [creator], [], async ({ container, send }) => {
+  await withComposer('', [first, creator], [firstSelection], async ({ container, send }) => {
     const button = () =>
       [...container.querySelectorAll('button')].find(
         (element) => element.textContent === 'builtin/skill-creator を使って続ける',
@@ -83,24 +83,56 @@ it('continues the same conversation with the enabled Skill the user approves', a
         messagesByTask: {
           [taskId]: [{ ...completedReply, content: '使用するSkill「builtin/skill-creator」' }],
         },
-        skillCatalog: [{ ...creator, enabled: false }],
+        skillCatalog: [first, { ...creator, enabled: false }],
       }),
     );
     expect(button()).toBeUndefined();
-    await act(async () => useAppStore.setState({ skillCatalog: [creator] }));
+    await act(async () => useAppStore.setState({ skillCatalog: [first, creator] }));
     expect(send).not.toHaveBeenCalled();
     await act(async () => button()!.click());
     expect(send).toHaveBeenCalledWith(
       expect.objectContaining({
         taskId,
-        skills: [{ kind: creator.kind, ref: creator.ref }],
+        skills: [firstSelection, { kind: creator.kind, ref: creator.ref }],
+      }),
+    );
+    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([firstSelection]);
+  });
+});
+
+it('uses recovered Task selections when a continuation retries a failed initial read', async () => {
+  const creator = item('skill-creator', 'builtin');
+  await withComposer('', [first, creator], [], async ({ container, send }) => {
+    const read = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('一時的な読み込み失敗'))
+      .mockResolvedValue([firstSelection]);
+    Object.assign(window.sprintCoder!.skills, { getDraftSelection: read });
+    await act(async () => {
+      useAppStore.setState({
+        messagesByTask: {
+          [taskId]: [{ ...completedReply, content: '使用するSkill「builtin/skill-creator」' }],
+        },
+        skillSelectionByTask: {},
+      });
+      expect(await useAppStore.getState().refreshSkillSelection(taskId)).toBe(false);
+    });
+    const button = [...container.querySelectorAll('button')].find(
+      (element) => element.textContent === 'builtin/skill-creator を使って続ける',
+    )!;
+    await act(async () => button.click());
+    expect(read.mock.calls).toEqual([[taskId], [taskId]]);
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        taskId,
+        skills: [firstSelection, { kind: creator.kind, ref: creator.ref }],
       }),
     );
   });
 });
 
 it('waits for a folder selection before resuming a folderless chat', async () => {
-  await withComposer('', [], [], async ({ container, send }) => {
+  await withComposer('', [first], [firstSelection], async ({ container, send }) => {
     const select = vi
       .fn()
       .mockResolvedValueOnce(null)
@@ -137,11 +169,111 @@ it('waits for a folder selection before resuming a folderless chat', async () =>
     expect(select).toHaveBeenCalledWith(taskId);
     expect(send).not.toHaveBeenCalled();
     await act(async () => button('この作業フォルダーで続ける')!.click());
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({ taskId, skills: [] }));
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({ taskId, skills: [firstSelection] }),
+    );
   });
 });
 const teamDraft = '/team リポジトリを並列調査して';
 const firstSelection = { kind: first.kind, ref: first.ref };
+
+it('keeps typing available while saved selections load without selecting, clearing or sending', async () => {
+  await withComposer(
+    '',
+    [first, second],
+    [firstSelection],
+    async ({ container, textarea, key, send, change }) => {
+      await act(async () =>
+        useAppStore.setState({ skillSelectionLoadingByTask: { [taskId]: true } }),
+      );
+      expect(container.textContent).toContain('選択済みのSkillを読み込み中です');
+      const remove = container.querySelector<HTMLButtonElement>(
+        '[aria-label="Skill created/outline の選択を解除"]',
+      )!;
+      expect(remove.disabled).toBe(true);
+      await change('本文 &review ', 11);
+      expect(textarea.value).toBe('本文 &review ');
+      expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([firstSelection]);
+      await key('Enter');
+      expect(send).not.toHaveBeenCalled();
+      await act(async () => useAppStore.setState({ skillSelectionLoadingByTask: {} }));
+      expect(remove.disabled).toBe(false);
+      await change('続けてください', 7);
+      await key('Enter');
+      expect(send).toHaveBeenCalledWith(
+        expect.objectContaining({ text: '続けてください', skills: [firstSelection] }),
+      );
+    },
+  );
+});
+
+it('shows a durable Skill chip without filling the editor or enabling an empty send', async () => {
+  await withComposer(
+    '',
+    [first],
+    [firstSelection],
+    async ({ container, textarea, key, send, change }) => {
+      expect(textarea.value).toBe('');
+      expect(container.querySelector('.composer-skill-chip')?.textContent).toBe(first.name);
+      await key('Enter');
+      expect(send).not.toHaveBeenCalled();
+      await change('次の依頼', 4);
+      await key('Enter');
+      expect(send).toHaveBeenCalledWith(
+        expect.objectContaining({ text: '次の依頼', skills: [firstSelection] }),
+      );
+      expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([firstSelection]);
+    },
+  );
+});
+
+it('marks a changed digest unavailable using only the current Task catalog', async () => {
+  const updated = { ...first, ref: { ...first.ref, digest: 'b'.repeat(64) } };
+  await withComposer(
+    '本文 $outline 続き',
+    [updated],
+    [firstSelection],
+    async ({ container, textarea, send, key }) => {
+      expect(container.textContent).toContain('選択した内容のSkillが見つかりません');
+      await key('Enter');
+      expect(send).not.toHaveBeenCalled();
+      await act(async () => useAppStore.setState({ skillCatalogTaskId: 'different-task' }));
+      expect(container.textContent).not.toContain('選択した内容のSkillが見つかりません');
+      await act(async () => useAppStore.setState({ skillCatalogTaskId: taskId }));
+      const remove = container.querySelector<HTMLButtonElement>(
+        '[aria-label="Skill created/outline の選択を解除"]',
+      )!;
+      await act(async () => remove.click());
+      expect(document.activeElement).toBe(textarea);
+      expect(textarea.value).toBe('本文  続き');
+      expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([]);
+      await key('Enter');
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ skills: [] }));
+    },
+  );
+});
+
+it('explains a continuation Skill limit without clearing or sending the Task selections', async () => {
+  const pins = Array.from({ length: 5 }, (_, index) => item(`kept-${index}`, 'created'));
+  const selections = pins.map(({ kind, ref }) => ({ kind, ref }));
+  await withComposer('', [...pins, first], selections, async ({ container, send }) => {
+    await act(async () =>
+      useAppStore.setState({
+        messagesByTask: {
+          [taskId]: [{ ...completedReply, content: '使用するSkill「created/outline」' }],
+        },
+      }),
+    );
+    const button = [...container.querySelectorAll('button')].find(
+      (element) => element.textContent === 'created/outline を使って続ける',
+    );
+    expect(button?.disabled).toBe(true);
+    expect(container.textContent).toContain('Chat Skillは最大5件です');
+    await act(async () => button?.click());
+    expect(send).not.toHaveBeenCalled();
+    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual(selections);
+  });
+});
 
 async function withComposer(
   draft: string,
@@ -178,6 +310,7 @@ async function withComposer(
       skillSelectionByTask: { [taskId]: selections },
       skillCatalog: catalog,
       skillCatalogRevision: '1',
+      skillCatalogTaskId: taskId,
       permissionByTask: { [taskId]: { preset: 'ask', policyEpoch: 0 } },
     },
     true,
@@ -232,7 +365,7 @@ it.each(['both', 'remove', 'ime', 'legacy-team'])(
       scenario === 'legacy-team' ? [firstSelection] : [],
       async ({ container, textarea, send, showCaret, key, change }) => {
         if (scenario === 'legacy-team') {
-          expect(textarea.value).toBe(teamDraft + ' $outline ');
+          expect(textarea.value).toBe(teamDraft);
           await showCaret(textarea.value.length);
           await key('Enter');
           expect(send).toHaveBeenCalledWith(
@@ -273,6 +406,14 @@ it.each(['both', 'remove', 'ime', 'legacy-team'])(
           await key('Backspace');
           expect(textarea.value).toBe('先に  本文 $review ');
           expect(container.querySelectorAll('.composer-skill-mention')).toHaveLength(1);
+          expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual(picked);
+          await act(async () =>
+            container
+              .querySelector<HTMLButtonElement>(
+                '[aria-label="Skill created/outline の選択を解除"]',
+              )!
+              .click(),
+          );
         }
         await key('Enter');
         expect(send).toHaveBeenCalledWith(
@@ -400,7 +541,9 @@ it('defers shared prefixes and respects source ambiguity, availability and the s
     expect(textarea.value).toBe('$review ');
     await change('&review-pr', 10, 'insertFromPaste');
     expect(textarea.value).toBe('&review-pr');
-    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([]);
+    expect(
+      useAppStore.getState().skillSelectionByTask[taskId]?.map(({ ref }) => ref.skillId),
+    ).toEqual(['review-pr', 'review']);
   });
   const selected = Array.from({ length: 5 }, (_, i) => item('picked-' + i, 'created'));
   const raw = selected.map((s) => '$' + s.ref.skillId).join(' ') + ' &review';
@@ -416,12 +559,12 @@ it('defers shared prefixes and respects source ambiguity, availability and the s
   );
 });
 
-it('keeps the source of a same-name Skill pinned before a catalog change', async () => {
+it('keeps both qualified sources when a second same-name Skill is explicitly selected', async () => {
   const older = item('review', 'created');
-  const raw = '$review &review';
+  const raw = '$review &agents:review';
   await withComposer(
-    '$review &revie',
-    [second],
+    '$review &agents:revie',
+    [older, second],
     [{ kind: older.kind, ref: older.ref }],
     async ({ change, textarea, send, key }) => {
       await change(raw, raw.length);

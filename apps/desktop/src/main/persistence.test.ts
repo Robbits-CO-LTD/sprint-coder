@@ -96,6 +96,7 @@ import { structuredPatchDigest, type PreparedStructuredPatch } from './structure
 import { nextGraphDocument } from './graph-document';
 import { GraphRenderService } from './graph-render';
 import { BUILTIN_TEAM_SKILL_FRAGMENT_ID } from './team-skill';
+import { SkillSettingsService } from './skill-settings-service';
 import {
   TEAM_USAGE_OFFER_FRAGMENT_PREFIX,
   teamUsageGuidance,
@@ -1865,9 +1866,10 @@ if (runsWithElectronAbi)
       },
     );
 
-    it('clears only the built-in Skill creator selection when its draft is recorded', () => {
-      const { persistence } = createPersistence();
+    it('retains the Skill creator selection after a draft and preserves explicit removal across reopens', () => {
+      const { persistence, path } = createPersistence();
       const task = persistence.createTask('Skill creation');
+      const unrelated = persistence.createTask('Independent Skill selection');
       const creator = {
         kind: 'chat' as const,
         ref: { source: 'builtin' as const, skillId: 'skill-creator', digest: 'a'.repeat(64) },
@@ -1876,25 +1878,102 @@ if (runsWithElectronAbi)
         kind: 'chat' as const,
         ref: { source: 'created' as const, skillId: 'review', digest: 'b'.repeat(64) },
       };
+      const at = '2026-10-18T00:00:00.000Z';
+      const draft = {
+        id: 'draft-1',
+        skillId: 'review',
+        name: 'Review',
+        description: 'Review code',
+        kind: 'chat' as const,
+        digest: 'c'.repeat(64),
+        files: [{ path: 'SKILL.md', content: '# Review' }],
+        createdAt: at,
+        updatedAt: at,
+      };
+      let turnId: string;
       try {
         const turn = persistence.startTurn(task.id, 'Create a Skill');
+        turnId = turn.turnId;
         persistence.setDraftSkillSelections(task.id, [creator, other]);
-        const at = '2026-10-18T00:00:00.000Z';
-        const event = persistence.recordSkillDraft(task.id, turn.turnId, {
-          id: 'draft-1',
-          skillId: 'review',
-          name: 'Review',
-          description: 'Review',
-          kind: 'chat',
-          digest: 'c'.repeat(64),
-          files: [{ path: 'SKILL.md', content: '# Review' }],
-          createdAt: at,
-          updatedAt: at,
+        persistence.setDraftSkillSelections(unrelated.id, [creator]);
+        const event = persistence.recordSkillDraft(task.id, turnId, draft);
+        expect(event).toMatchObject({
+          type: 'skill.draft.created',
+          taskId: task.id,
+          turnId,
+          draft,
         });
-        expect(event.type).toBe('skill.draft.created');
-        expect(persistence.getDraftSkillSelections(task.id)).toEqual([other]);
+        expect(persistence.getDraftSkillSelections(task.id)).toEqual([creator, other]);
       } finally {
         persistence.close();
+      }
+
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.getDraftSkillSelections(task.id)).toEqual([creator, other]);
+        reopened.setDraftSkillSelections(task.id, [other]);
+        reopened.recordSkillDraft(task.id, turnId, { ...draft, id: 'draft-2' });
+        expect(reopened.getDraftSkillSelections(task.id)).toEqual([other]);
+      } finally {
+        reopened.close();
+      }
+
+      const afterRemoval = new SqlitePersistenceClient(path);
+      try {
+        expect(afterRemoval.getDraftSkillSelections(task.id)).toEqual([other]);
+        expect(afterRemoval.getDraftSkillSelections(unrelated.id)).toEqual([creator]);
+      } finally {
+        afterRemoval.close();
+      }
+    });
+
+    it('does not execute a restored Task Skill when disabled or replaced by another digest', async () => {
+      const { persistence, path } = createPersistence();
+      const task = persistence.createTask('Review Skills');
+      const skillId = 'review-local';
+      const skills = new SkillSettingsService({ homePath: dirname(path) });
+      const install = async (body: string) => {
+        const draft = await skills.createDraft({
+          kind: 'chat',
+          skillId,
+          files: [
+            {
+              path: 'SKILL.md',
+              content: `---\nname: Review\ndescription: Review files\n---\n\n${body}`,
+            },
+          ],
+        });
+        return skills.installDraft(draft.id, draft.digest);
+      };
+      let selection: ReturnType<SqlitePersistenceClient['getDraftSkillSelections']>[number];
+      try {
+        const installed = await install('Review the selected files.');
+        selection = { kind: 'chat', ref: installed.ref };
+        persistence.setDraftSkillSelections(task.id, [selection]);
+      } finally {
+        persistence.close();
+      }
+
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        const restored = reopened.getDraftSkillSelections(task.id);
+        expect(restored).toEqual([selection]);
+        await expect(skills.resolveSelections(restored)).resolves.toMatchObject([{ selection }]);
+
+        await skills.setCreatedEnabled(skillId, selection.ref.digest, false);
+        await expect(skills.resolveSelections(restored)).rejects.toMatchObject({
+          code: 'INVALID_SKILL',
+        });
+        await skills.setCreatedEnabled(skillId, selection.ref.digest, true);
+        await skills.removeCreated(skillId, selection.ref.digest);
+        const replacement = await install('Review only the selected TypeScript files.');
+        expect(replacement.ref.digest).not.toBe(selection.ref.digest);
+        await expect(skills.resolveSelections(restored)).rejects.toMatchObject({
+          code: 'SOURCE_CHANGED',
+        });
+        expect(reopened.getDraftSkillSelections(task.id)).toEqual([selection]);
+      } finally {
+        reopened.close();
       }
     });
 

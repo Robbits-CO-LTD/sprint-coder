@@ -2900,14 +2900,60 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--warning);
 }
 .composer-permission-pending,
-.composer-skill-hint {
+.composer-skill-loading {
   padding: 6px 14px;
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.5;
 }
-.composer-skill-hint {
+.composer-skill-loading {
   margin: 0;
+}
+.composer-skill-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin: 0;
+  padding: 4px 14px 0;
+  list-style: none;
+}
+.composer-skill-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 4px 2px 8px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-md);
+  color: var(--text-primary);
+  background: var(--accent-wash);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.composer-skill-chip-label {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.composer-skill-chip-error {
+  color: var(--danger);
+}
+.composer-skill-remove {
+  display: inline-grid;
+  min-width: 24px;
+  min-height: 24px;
+  flex: none;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+}
+.composer-skill-remove:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--neutral-wash);
 }
 .composer-ai-connection {
   display: flex;

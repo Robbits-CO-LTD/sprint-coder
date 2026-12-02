@@ -22,6 +22,8 @@ import { ThemeSetting } from './ThemeSetting';
 import { useTheme } from '../lib/theme';
 import { THEME_ATTRIBUTE } from '../../window-theme';
 import { useTaskBoundary } from './TaskBoundary';
+import { matchesSkillSelection, skillAdditionUnavailable } from './ChatSurface/skill-picker';
+import { skillRuntimeForConnection } from './ChatSurface/skill-runtime';
 import {
   TEAM_CONCURRENCY_DEFAULT,
   TEAM_CONCURRENCY_RANGE,
@@ -165,26 +167,58 @@ export function SettingsDialog({
   const beginSkillCreation: SkillCreationHandler = async (request) => {
     const api = window.sprintCoder?.skills;
     if (typeof api?.list !== 'function') return 'catalog-unavailable';
-    const catalog = await api.list().catch(() => null);
+    let taskId = request === undefined ? null : useAppStore.getState().selectedTaskId;
+    const catalog = await api.list(taskId ?? undefined).catch(() => null);
     if (catalog === null) return 'catalog-unavailable';
     const builtinSkillId = request?.builtinSkillId ?? 'skill-creator';
     const creator = catalog.items.find(
       ({ ref, enabled }) => ref.source === 'builtin' && ref.skillId === builtinSkillId && enabled,
     );
     if (creator === undefined) return 'builtin-unavailable';
-    let state = useAppStore.getState();
-    if (request === undefined || state.selectedTaskId === null) {
+    if (taskId === null) {
       // Always a new Task: the skill selection and the prompt below are written into it, and an
       // unstarted Task may already hold the user's own draft.
       const created = await createTask(undefined, { reuseUnstarted: false }).catch(() => null);
       if (created === null) return 'task-unavailable';
-      state = useAppStore.getState();
+      taskId = created.id;
     }
-    const taskId = state.selectedTaskId;
-    if (taskId === null) return 'task-unavailable';
-    await state.setSkillSelection(taskId, [{ kind: creator.kind, ref: creator.ref }]);
+    const selectedTaskId = taskId;
+    const before = useAppStore.getState();
+    if (before.selectedTaskId !== selectedTaskId) return 'task-unavailable';
+    if (
+      before.skillSelectionByTask[selectedTaskId] === undefined &&
+      !(await before.refreshSkillSelection(selectedTaskId))
+    )
+      return 'selection-unavailable';
+    const state = useAppStore.getState();
+    if (state.selectedTaskId !== selectedTaskId) return 'task-unavailable';
+    const pins = state.skillSelectionByTask[selectedTaskId] ?? [];
+    const connection =
+      state.modelPicker.taskId === selectedTaskId
+        ? state.modelPicker.selection?.connectionId
+        : null;
+    if (
+      skillAdditionUnavailable(
+        creator,
+        skillRuntimeForConnection(connection, state.runtime.kind),
+        pins,
+        false,
+      ) !== undefined
+    )
+      return 'selection-unavailable';
+    const selection = { kind: creator.kind, ref: creator.ref };
+    if (!pins.some((pin) => matchesSkillSelection(pin, selection)))
+      await state.setSkillSelection(selectedTaskId, [...pins, selection]);
+    const after = useAppStore.getState();
+    if (after.selectedTaskId !== selectedTaskId) return 'task-unavailable';
+    if (
+      !(after.skillSelectionByTask[selectedTaskId] ?? pins).some((pin) =>
+        matchesSkillSelection(pin, selection),
+      )
+    )
+      return 'selection-unavailable';
     state.setDraft(
-      taskId,
+      selectedTaskId,
       request?.prompt ??
         '作りたいSkillを説明してください。Chat SkillかTeam Skillかも指定できます。',
     );
