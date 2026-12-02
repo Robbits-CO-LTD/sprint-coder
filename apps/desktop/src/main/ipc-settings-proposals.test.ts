@@ -408,6 +408,59 @@ it('reports a definite name conflict if a different version of the imported Skil
   }
 });
 
+it('ends a Skill proposal as stale when its selected Draft was removed before review', async () => {
+  const homePath = await mkdtemp(join(tmpdir(), 'sprint-coder-settings-draft-selection-'));
+  const service = new SkillSettingsService({ homePath });
+  try {
+    const draft = await service.createDraft({
+      kind: 'chat',
+      skillId: 'review-helper',
+      files: [
+        {
+          path: 'SKILL.md',
+          content: '---\nname: Review Helper\ndescription: Review changes.\n---\nReview the tests.',
+        },
+      ],
+    });
+    const router = settingsRouter(service);
+    try {
+      const pending = router.propose(owner, { action: 'install_skill_draft' });
+      const selection = await vi.waitFor(async () => {
+        const view = await router.view(owner);
+        expect(view).toMatchObject({ phase: 'selection' });
+        return view!;
+      });
+      expect(selection.choices).toHaveLength(1);
+      await service.discardDraft(draft.id);
+      const install = vi.spyOn(service, 'installDraft');
+
+      expect(
+        await router.decide(
+          owner,
+          selection.id,
+          selection.revision,
+          'select',
+          selection.choices![0]!.id,
+        ),
+      ).toMatchObject({ ok: true });
+
+      await expect(pending).resolves.toBe('stale');
+      const finished = await router.view(owner);
+      expect(finished).toMatchObject({ phase: 'finished', outcome: 'stale', target: '' });
+      expect(finished?.files).toBeUndefined();
+      expect(router.publish).not.toHaveBeenCalledWith(
+        expect.objectContaining({ phase: 'approval' }),
+      );
+      expect(install).not.toHaveBeenCalled();
+      expect((await service.listCatalog()).items).toEqual([]);
+    } finally {
+      router.dispose();
+    }
+  } finally {
+    await rm(homePath, { recursive: true, force: true });
+  }
+});
+
 it.each([
   'discarded',
   'new digest',

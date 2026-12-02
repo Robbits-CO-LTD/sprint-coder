@@ -6049,7 +6049,11 @@ export class IpcRouter {
     draftId: string,
     { digest, skillId }: { digest: string; skillId: string },
   ): Promise<PreparedSettingsChange> {
-    const draft = await this.skillSettings.loadDraftForInstall(draftId, digest);
+    const draft = await this.skillSettings.loadDraftForInstall(draftId, digest).catch((error) => {
+      const { code } = skillSettingsPublicError(error);
+      if (code === 'NOT_FOUND' || code === 'SOURCE_CHANGED') throw new SettingsProposalStaleError();
+      throw error;
+    });
     if (draft.skillId !== skillId) throw new SettingsProposalStaleError();
     return {
       target: `${settingsApprovalLabel(draft.name)} (${skillId})`,
