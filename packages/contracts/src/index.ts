@@ -230,12 +230,12 @@ export function taskRunningWorkArchiveRefusal(work: TaskRunningWork): string {
     // clears a Worker whose exit is still being confirmed as well.
     parts.push('停止を確認できなかったAIの作業');
     const unconfirmed = unconfirmedWorkers > 0 ? '停止や終了' : '停止';
-    return `このTaskは、まだ動いています（${parts.join('／')}）。${first}${unconfirmed}を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。`;
+    return `このタスクは、まだ動いています（${parts.join('／')}）。${first}${unconfirmed}を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。`;
   }
   if (unconfirmedWorkers > 0)
     // Nothing to stop: the background check clears it once the Worker's exit is confirmed.
-    return `このTaskは、まだ動いています（${parts.join('／')}）。${first}Workerの終了を確かめ終わるまで少し待ってから、アーカイブしてください。待っても続く時は、アプリを再起動してください。`;
-  return `このTaskは、まだ動いています（${parts.join('／')}）。${stops.join('、')}で止めてから、アーカイブしてください。`;
+    return `このタスクは、まだ動いています（${parts.join('／')}）。${first}Workerの終了を確かめ終わるまで少し待ってから、アーカイブしてください。待っても続く時は、アプリを再起動してください。`;
+  return `このタスクは、まだ動いています（${parts.join('／')}）。${stops.join('、')}で止めてから、アーカイブしてください。`;
 }
 
 export const taskSummarySchema = z
@@ -1734,6 +1734,7 @@ export const imageAttachmentCapabilitySchema = z
     status: z.enum(['pending', 'supported', 'unsupported']),
     reason: z.string().min(1).max(500).nullable(),
     selectionIdentity: z.string().min(1).max(512).nullable(),
+    retryable: z.boolean().optional(),
   })
   .strict();
 export type ImageAttachmentCapability = z.infer<typeof imageAttachmentCapabilitySchema>;
@@ -3494,6 +3495,8 @@ export const updateCheckResultSchema = z.discriminatedUnion('status', [
     .strict(),
 ]);
 export type UpdateCheckResult = z.infer<typeof updateCheckResultSchema>;
+export const updateInstallStateSchema = z.enum(['unavailable', 'busy', 'ready', 'restarting']);
+export type UpdateInstallState = z.infer<typeof updateInstallStateSchema>;
 export const resolvedCliCommandSchema = z
   .object({
     source: z.enum([
@@ -3671,7 +3674,7 @@ export const teamModelSettingsSchema = z
 export type TeamModelSettings = z.infer<typeof teamModelSettingsSchema>;
 export const teamModelRestrictionSetInputSchema = teamModelRestrictionSchema;
 export const runtimeCodexEffortSetInputSchema = z
-  .object({ effort: effortOptionSchema.shape.id })
+  .object({ effort: effortOptionSchema.shape.id, taskId: idSchema.optional() })
   .strict();
 export const modelCatalogCapabilitySchema = z.enum([
   'toolCalling',
@@ -4973,6 +4976,9 @@ export interface SprintCoderApi {
   };
   updates: {
     subscribeHealth(listener: (health: UpdateHealth) => void): () => void;
+    subscribeInstallState(listener: (state: UpdateInstallState) => void): () => void;
+    getInstallState(): Promise<UpdateInstallState>;
+    restartToInstall(): Promise<void>;
     checkNow(): Promise<UpdateCheckResult>;
     openManualUpdate(): void;
     openUpdateLog(): void;
@@ -5019,7 +5025,7 @@ export interface SprintCoderApi {
     setEffort(effort: ClaudeEffort): Promise<void>;
     /** Codex reasoning level. Rejects a level the selected model does not advertise (see
      * `effortOptionSchema`) — Codex fails the whole turn on an unsupported one. */
-    setCodexEffort(effort: string): Promise<void>;
+    setCodexEffort(effort: string, taskId?: string): Promise<void>;
     getTeamModelResearch(): Promise<TeamModelResearchSettings>;
     setTeamModelResearch(input: TeamModelResearchSettings): Promise<void>;
     getTeamConcurrency(): Promise<TeamConcurrencySettings>;
@@ -5244,6 +5250,9 @@ export const IPC_CHANNELS = {
   runtimeStatusEvent: 'sprint-coder:runtime:status',
   /** Push-only update health contains classifications, never raw updater errors or paths. */
   updateHealthEvent: 'sprint-coder:update:health',
+  updateInstallStateEvent: 'sprint-coder:update:install-state',
+  updateGetInstallState: 'sprint-coder:update:get-install-state',
+  updateRestartToInstall: 'sprint-coder:update:restart-to-install',
   updateCheckNow: 'sprint-coder:update:check-now',
   updateOpenManual: 'sprint-coder:update:open-manual',
   updateOpenLog: 'sprint-coder:update:open-log',

@@ -1853,11 +1853,11 @@ export function checkWorktreePathLengths(
  * path's own length would read as within the limit.
  */
 function gitPathTooLongMessage(): string {
-  return '作業用フォルダの中のファイルを含めたパスが長すぎるため、Worker の worktree を作成できません。アプリのデータ保存先やリポジトリを、より浅い場所へ移動してから再実行してください。';
+  return '作業用フォルダーの中のファイルを含めたパスが長すぎるため、Worker の worktree を作成できません。アプリのデータ保存先やリポジトリを、より浅い場所へ移動してから再実行してください。';
 }
 
 function worktreePathTooLongMessage(length: number, limit: number): string {
-  return `作業用フォルダのパスが長すぎるため、Worker の worktree を作成できません（${length} 文字、上限の目安 ${limit} 文字）。アプリのデータ保存先やリポジトリを、より浅い場所へ移動してから再実行してください。`;
+  return `作業用フォルダーのパスが長すぎるため、Worker の worktree を作成できません（${length} 文字、上限の目安 ${limit} 文字）。アプリのデータ保存先やリポジトリを、より浅い場所へ移動してから再実行してください。`;
 }
 
 function validateWorktreeId(worktreeId: string): void {

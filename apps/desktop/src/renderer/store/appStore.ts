@@ -1393,6 +1393,32 @@ export const useAppStore = create<AppState>((set, get) => {
     };
   };
 
+  const pendingAttachmentSelectionChanges = new Map<string, number>();
+
+  function beginAttachmentSelectionChange(taskId: string | null): () => Promise<void> {
+    if (taskId === null) return async () => {};
+    pendingAttachmentSelectionChanges.set(
+      taskId,
+      (pendingAttachmentSelectionChanges.get(taskId) ?? 0) + 1,
+    );
+    set((state) => ({
+      attachmentCapabilityByTask: { ...state.attachmentCapabilityByTask, [taskId]: undefined },
+      attachmentRequestRevisionByTask: {
+        ...state.attachmentRequestRevisionByTask,
+        [taskId]: (state.attachmentRequestRevisionByTask[taskId] ?? 0) + 1,
+      },
+    }));
+    return async () => {
+      const remaining = (pendingAttachmentSelectionChanges.get(taskId) ?? 1) - 1;
+      if (remaining > 0) {
+        pendingAttachmentSelectionChanges.set(taskId, remaining);
+        return;
+      }
+      pendingAttachmentSelectionChanges.delete(taskId);
+      await get().refreshDraftAttachments(taskId);
+    };
+  }
+
   async function reconcileAttachmentMutation(
     taskId: string,
     mutationError?: string,
@@ -1755,6 +1781,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!window.sprintCoder || typeof window.sprintCoder.models?.setSelection !== 'function')
         return;
       const previous = get().modelPicker;
+      const finishAttachmentSelectionChange = beginAttachmentSelectionChange(taskId);
       // A write is an intent too, so it takes a token: an in-flight read issued before it must not
       // land afterwards and undo the choice the user just made.
       const token = (modelPickerToken += 1);
@@ -1778,7 +1805,6 @@ export const useAppStore = create<AppState>((set, get) => {
           set({ modelPicker: { taskId, enabled: get().modelPicker.enabled, selection: saved } });
         await get().loadRuntime();
         void get().loadSkills();
-        await get().refreshDraftAttachments(taskId);
       } catch (err) {
         // Task-safe: only undoes this write, and only while the store still holds it. A rejection
         // that arrives after the user switched Tasks must not restore the old Task's snapshot over
@@ -1793,6 +1819,8 @@ export const useAppStore = create<AppState>((set, get) => {
           }),
         });
         set({ error: describeError(err) });
+      } finally {
+        await finishAttachmentSelectionChange();
       }
     },
 
@@ -1802,13 +1830,13 @@ export const useAppStore = create<AppState>((set, get) => {
       const previous = get().runtime;
       const taskId = get().selectedTaskId;
       if (previous.kind === kind) return;
+      const finishAttachmentSelectionChange = beginAttachmentSelectionChange(taskId);
       set({ runtime: { ...previous, kind } });
       try {
         await window.sprintCoder.settings.setRuntime(kind, taskId ?? undefined);
         await get().loadRuntime();
         void get().loadSkills();
         await refreshModelPicker(get);
-        if (taskId !== null) await get().refreshDraftAttachments(taskId);
       } catch (err) {
         set({ runtime: previous });
         const code = errorCode(err);
@@ -1823,6 +1851,8 @@ export const useAppStore = create<AppState>((set, get) => {
         } else {
           set({ error: describeError(err) });
         }
+      } finally {
+        await finishAttachmentSelectionChange();
       }
     },
 
@@ -1832,15 +1862,17 @@ export const useAppStore = create<AppState>((set, get) => {
       const previous = get().runtime;
       const taskId = get().selectedTaskId;
       if (previous.model === model || !previous.models.some(({ id }) => id === model)) return;
+      const finishAttachmentSelectionChange = beginAttachmentSelectionChange(taskId);
       set({ runtime: { ...previous, model } });
       try {
         await window.sprintCoder.settings.setModel(model, taskId ?? undefined);
         await get().loadRuntime();
         await refreshModelPicker(get);
-        if (taskId !== null) await get().refreshDraftAttachments(taskId);
       } catch (err) {
         set({ runtime: previous });
         set({ error: describeError(err) });
+      } finally {
+        await finishAttachmentSelectionChange();
       }
     },
 
@@ -1863,16 +1895,19 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!window.sprintCoder || typeof window.sprintCoder.settings?.setCodexEffort !== 'function')
         return;
       const previous = get().runtime;
+      const taskId = get().selectedTaskId;
       if (previous.codexEffort === effort) return;
-      set({ runtime: { ...previous, codexEffort: effort } });
+      const optimistic = { ...previous, codexEffort: effort };
+      set({ runtime: optimistic });
       try {
-        await window.sprintCoder.settings.setCodexEffort(effort);
+        await window.sprintCoder.settings.setCodexEffort(effort, taskId ?? undefined);
         await get().loadRuntime();
       } catch (err) {
-        // Main rejects a level the selected model does not advertise, so the optimistic update has
-        // to be rolled back — unlike Claude, a bad Codex level would fail the turn outright.
-        set({ runtime: previous });
-        set({ error: describeError(err) });
+        if (get().selectedTaskId !== taskId) return;
+        set((state) => ({
+          ...(state.runtime === optimistic ? { runtime: previous } : {}),
+          error: describeError(err),
+        }));
       }
     },
 
@@ -2857,7 +2892,7 @@ export const useAppStore = create<AppState>((set, get) => {
       });
       try {
         const [capability, attachments] = await Promise.all([
-          api.capability(taskId),
+          pendingAttachmentSelectionChanges.has(taskId) ? undefined : api.capability(taskId),
           api.listDraft(taskId),
         ]);
         if (get().attachmentRequestRevisionByTask[taskId] !== revision) return;
@@ -2872,10 +2907,14 @@ export const useAppStore = create<AppState>((set, get) => {
             recovery.minimumRequestRevision === mutationRevision &&
             revision >= recovery.minimumRequestRevision;
           return {
-            attachmentCapabilityByTask: {
-              ...state.attachmentCapabilityByTask,
-              [taskId]: capability,
-            },
+            ...(capability === undefined
+              ? {}
+              : {
+                  attachmentCapabilityByTask: {
+                    ...state.attachmentCapabilityByTask,
+                    [taskId]: capability,
+                  },
+                }),
             draftAttachmentsByTask: { ...state.draftAttachmentsByTask, [taskId]: attachments },
             attachmentReconciliationByTask: reconciled
               ? { ...state.attachmentReconciliationByTask, [taskId]: undefined }

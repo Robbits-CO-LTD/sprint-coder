@@ -50,7 +50,7 @@ vi.mock('../runtime-host/owned-cli-process', async (load) => {
 const fixtureServer = String.raw`
 const rl = require('node:readline').createInterface({ input: process.stdin });
 const scenario = process.argv[1];
-const model = 'opencode/test-free';
+const model = scenario.startsWith('neon-') ? 'gemini-4-neon' : 'opencode/test-free';
 const send = (payload) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n');
 const selection = { id: 'model', category: 'model', currentValue: model,
   options: [{ value: model, name: 'Test Free' }] };
@@ -63,7 +63,7 @@ rl.on('line', line => {
   const reply = (result) => send({ id: request.id, result });
   switch (request.method) {
     case 'initialize':
-      reply({ protocolVersion: 1, agentCapabilities:{promptCapabilities:{image:scenario === 'picture'}}, agentInfo: { name: 'OpenCode',
+      reply({ protocolVersion: 1, agentCapabilities:{promptCapabilities:scenario === 'neon-unknown' ? {} : {image:scenario === 'picture' || scenario === 'neon-picture'}}, agentInfo: { name: 'OpenCode',
         version: scenario === 'old_version' ? '1.9.0' : '2.2.5' } });
       break;
     case 'session/new':
@@ -185,6 +185,33 @@ describe('External ACP text chat', () => {
       { type: 'error', error: { providerCode: 'images_unsupported' } },
     ]);
   });
+
+  it('binds attachment capability to a listed Gemini model and the current ACP attestation', async () => {
+    const agent = EXTERNAL_ACP_AGENTS.find(({ providerId }) => providerId === 'antigravity')!;
+    const selectedConnection = {
+      ...connection,
+      id: agent.connectionId,
+      providerId: agent.providerId,
+    };
+    const active = new ExternalAcpRuntime(agent, root);
+    runtime = active;
+    const capture = (model = 'gemini-4-neon') =>
+      active.captureImageInputCapability(selectedConnection, model, AbortSignal.timeout(10_000));
+
+    scenario.behavior = 'neon-picture';
+    const supported = await capture();
+    expect(supported.value).toBe(true);
+    expect((await capture()).revision).toBe(supported.revision);
+    expect((await capture('gemini-other')).value).toBeNull();
+
+    scenario.behavior = 'neon-no-picture';
+    const unsupported = await capture();
+    expect(unsupported.value).toBe(false);
+    expect(unsupported.revision).not.toBe(supported.revision);
+
+    scenario.behavior = 'neon-unknown';
+    expect((await capture()).value).toBeNull();
+  }, 15_000);
   it('decodes a split managed call, rejects unoffered tools and returns the actual result to the model', async () => {
     const tools = [
       { name: 'team_get_status', description: 'Team status', inputSchema: { type: 'object' } },

@@ -449,7 +449,7 @@ export default function App() {
           <p>
             このUIはElectronアプリのRendererとして動作します。ブラウザから直接開いた場合、
             <code>window.sprintCoder</code>{' '}
-            が公開されないため、Taskの読み込みやメッセージ送信はできません。
+            が公開されないため、タスクの読み込みやメッセージ送信はできません。
           </p>
         </div>
       </div>
@@ -509,7 +509,7 @@ export default function App() {
               type="button"
               className="sidebar-scrim"
               data-testid="sidebar-scrim"
-              aria-label="Task履歴を閉じる"
+              aria-label="タスク履歴を閉じる"
               onClick={toggleSidebar}
             />
           )}
@@ -543,10 +543,10 @@ export default function App() {
                   aria-expanded={!sidebarCollapsed}
                   onClick={toggleSidebar}
                 >
-                  <List size={14} /> Task履歴を{sidebarCollapsed ? '開く' : '閉じる'}
+                  <List size={14} /> タスク履歴を{sidebarCollapsed ? '開く' : '閉じる'}
                 </button>
-                <h2>Taskを選択してください</h2>
-                <p>左のTask履歴から選ぶか、新しいタスクを作成して会話を始めます。</p>
+                <h2>タスクを選択してください</h2>
+                <p>履歴からタスクを選ぶか、新しく作成してください。</p>
                 {showWorkspaceNote && (
                   <p id="empty-state-new-task-workspace">
                     新しく作るタスクには作業フォルダーがありません。
@@ -627,6 +627,7 @@ export default function App() {
             />
           )}
         </div>
+        {setupReveal && <div className="setup-reveal-veil" data-theme="black" aria-hidden="true" />}
       </div>
     </TaskBoundaryProvider>
   );

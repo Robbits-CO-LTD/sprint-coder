@@ -87,7 +87,7 @@ describe('desktop-control approval card', () => {
     expect(html).toContain('詳細（実行内容）');
     expect(html).toContain('shell.execute');
     expect(html).toContain('desktop-control.exe');
-    expect(html).toContain('Task中許可');
+    expect(html).toContain('タスク中許可');
   });
 
   it('names the Team Worker that asked, and nobody for the Leader’s own run', () => {
@@ -205,12 +205,12 @@ describe('desktop-control approval card', () => {
     expect(html).toContain('approval-deny');
   });
 
-  it('offers 「このアプリは Task 中許可」 only when Main offered it beside 「Task中許可」', async () => {
+  it('offers 「このアプリはタスク中許可」 only when Main offered it beside 「タスク中許可」', async () => {
     const offered = { ...typing, appGrant: { app: 'charmap.exe' } };
     const html = card(offered);
-    expect(html).toContain('このアプリは Task 中許可');
+    expect(html).toContain('このアプリはタスク中許可');
     expect(html).toContain(
-      'この Task の間、「charmap.exe」のすべての窓（前から開いていた窓も含む）で、読み取りと、裏での操作（押す・値を入れる・選ぶ・窓の移動や大きさの変更など）を確認なしで進めます。キー入力、窓を前に出す操作、アプリの起動と終了、画面全体を読む操作は、毎回確認します。読み取りには窓の画像を撮ることも含み、撮った画像はこの Task の AI（接続先のサービス）に送ります。クラウドAPIには、画像を送るたびに接続先とモデルを表示し、承認を求めます。',
+      'このタスクの間、「charmap.exe」のすべての窓（前から開いていた窓も含む）で、読み取りと、裏での操作（押す・値を入れる・選ぶ・窓の移動や大きさの変更など）を確認なしで進めます。キー入力、窓を前に出す操作、アプリの起動と終了、画面全体を読む操作は、毎回確認します。読み取りには窓の画像を撮ることも含み、撮った画像はこのタスクの AI（接続先のサービス）に送ります。クラウドAPIには、画像を送るたびに接続先とモデルを表示し、承認を求めます。',
     );
     // The existing choices stay.
     expect(html).toContain('approval-allow-once');
@@ -365,7 +365,7 @@ describe('desktop-control approval card', () => {
     );
     expect(plain).toContain('実行の承認が必要です');
     expect(plain).toContain('aria-label="ツール実行の承認"');
-    expect(plain).toContain('Task中許可');
+    expect(plain).toContain('タスク中許可');
     expect(plain).not.toContain('デスクトップ操作');
     expect(plain).not.toContain('詳細（実行内容）');
 

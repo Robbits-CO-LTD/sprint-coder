@@ -17,7 +17,9 @@ import { LocalGithubPushError } from './local-github-push';
 import { APPROVAL_DISPLAY_UNDISPLAYABLE_CHARACTERS } from './approval-display-characters';
 import {
   GITHUB_PUSH_INPUT_EXAMPLE,
+  GITHUB_WRITE_GUIDANCE,
   githubInputHelp,
+  isGithubIssueDraftRequest,
   parseGithubChatInput,
   type parseGithubActionInput,
   type parseGithubPushInput,
@@ -350,6 +352,7 @@ import {
 } from './persistence';
 import { MockRuntimeAdapter } from './runtime';
 import { RuntimeHostClient, toRuntimeContextFragment } from './runtime-host';
+import { clampCodexEffort } from './codex-effort';
 import { PermissionBroker, protectedWorkspaceRootDenialReason } from './permission-broker';
 import { ProjectPermissionTrust, projectRuleReviewPages } from './project-permission-trust';
 import { projectCommandFacts } from './command-runner';
@@ -2465,6 +2468,7 @@ export class IpcRouter {
               status: 'unsupported' as const,
               reason: '選択中の接続では画像入力対応を確認できません',
               selectionIdentity: null,
+              retryable: true,
             };
           }
         if (builtin?.runtimeKind === 'claude' || builtin?.runtimeKind === 'grok')
@@ -3261,10 +3265,8 @@ export class IpcRouter {
                 input.taskId,
                 modelSelectionForRuntime(runtimeKind, input.model),
               );
-            // Models advertise different reasoning levels, so a model change can strand the stored
-            // Codex level (Sol advertises `ultra`, GPT-5.5 does not). Re-clamp and persist here so
-            // the synchronous turn dispatch can trust `getCodexEffort()` without a probe — leaving
-            // it stale would fail the next turn outright rather than degrade.
+            // Match the stored preference to the newly selected model. The runtime also clamps it
+            // at dispatch because Tasks can keep different models from the global selection.
             if (runtimeKind === 'codex')
               this.persistence.setCodexEffort(
                 clampCodexEffort(this.persistence.getCodexEffort(), capability.models, input.model),
@@ -3422,11 +3424,29 @@ export class IpcRouter {
         // an unsupported level does not fall back — it fails the turn with an API 400.
         const capability = await this.runtimeFor('codex').probe();
         if (capability.readiness !== 'ready') throw new RuntimeUnavailableError('codex');
-        const selected = capability.models.find(({ id }) => id === this.persistence.getModel());
-        if (!selected?.efforts?.some(({ id }) => id === input.effort))
-          throw new InvalidEffortError(selected?.displayName ?? 'このモデル');
-        return this.runMutation(event, envelope, '', IPC_CHANNELS.settingsSetCodexEffort, () =>
-          this.persistence.setCodexEffort(input.effort),
+        return this.runMutation(
+          event,
+          envelope,
+          input.taskId ?? '',
+          IPC_CHANNELS.settingsSetCodexEffort,
+          () => {
+            const taskSelection =
+              input.taskId === undefined
+                ? null
+                : this.persistence.getTaskModelSelection(input.taskId);
+            const taskRuntime =
+              taskSelection === null ? null : builtinRuntimeForModelSelection(taskSelection);
+            const model =
+              taskRuntime?.runtimeKind === 'codex'
+                ? taskRuntime.model
+                : taskSelection?.connectionId == null
+                  ? this.persistence.getModel()
+                  : null;
+            const selected = capability.models.find(({ id }) => id === model);
+            if (!selected?.efforts?.some(({ id }) => id === input.effort))
+              throw new InvalidEffortError(selected?.displayName ?? 'このモデル');
+            this.persistence.setCodexEffort(input.effort);
+          },
         ).value;
       },
     );
@@ -3505,7 +3525,7 @@ export class IpcRouter {
                 signal,
                 type: 'warning',
                 title: 'フルアクセスを有効にしますか？',
-                message: 'フルアクセスはTaskのWorkspace操作を拡張します。',
+                message: 'フルアクセスはタスクのWorkspace操作を拡張します。',
                 detail: fullAccessConfirmationDetail(process.platform),
                 buttons: ['キャンセル', 'フルアクセスを有効化'],
                 defaultId: 0,
@@ -4369,8 +4389,13 @@ export class IpcRouter {
       turnStartResultSchema,
       async (input, event, envelope) => {
         const githubAction = parseGithubChatInput(input.text);
+        const hasExtras = input.skills.length > 0 || input.attachmentIds.length > 0;
+        const draftWithExtras =
+          hasExtras &&
+          isGithubIssueDraftRequest(input.text) &&
+          !this.persistence.getTask(input.taskId).localOnly;
         let skills: PersistedTurnSkill[] = [];
-        if (githubAction === null) {
+        if (githubAction === null || draftWithExtras) {
           const selection = this.persistence.getTaskModelSelection(input.taskId);
           if (selection !== null)
             assertNotRetiredManagedLocal(selection.connectionId, selection.requestedProvider);
@@ -4378,7 +4403,7 @@ export class IpcRouter {
           skills = await this.resolveTurnSkills(input.taskId, input.text, input.skills).catch(
             (error) => Promise.reject(skillSettingsPublicError(error)),
           );
-        } else if (input.skills.length > 0 || input.attachmentIds.length > 0) {
+        } else if (hasExtras) {
           throw new GithubIssueError(
             'GitHubに投稿するときは、画像やSkillを外して文章だけを送ってください。',
           );
@@ -4932,49 +4957,20 @@ export class IpcRouter {
     return this.graphs?.response(url) ?? new Response('Not found', { status: 404 });
   }
 
-  getActiveTurnsForUpdate(): readonly {
-    taskId: string;
-    turnId: string | null;
-    taskTitle: string;
-  }[] {
-    return this.persistence.listTasks().flatMap((task) => {
-      const turnId = this.persistence.getActiveTurnId(task.id);
-      const teamBusy = this.teamCoordinator.hasBusyWorkers(task.id);
-      return turnId === null && !teamBusy
-        ? []
-        : [{ taskId: task.id, turnId, taskTitle: task.title }];
-    });
-  }
-
-  async stopActiveTurnsForUpdate(
-    expected: readonly { taskId: string; turnId: string | null }[],
-  ): Promise<void> {
-    for (const turn of expected)
-      await this.mailbox.run(turn.taskId, async () => {
-        if (turn.turnId !== null && this.persistence.getActiveTurnId(turn.taskId) === turn.turnId) {
-          const runtimeStopped = await this.cancelRuntime(turn.taskId, turn.turnId);
-          if (!runtimeStopped)
-            throw new Error(
-              'Runtime停止を確認できないため、更新を開始しません。Runtimeの停止を再試行してください。',
-            );
-          this.notifyTurnEnded(turn.taskId, turn.turnId, 'canceled');
-          const completion = this.persistence.cancelTurnAndFinishGoal(turn.taskId, turn.turnId);
-          if (completion.task !== null) this.pushTaskUpdated(completion.task);
-          if (completion.event !== null) this.publish(completion.event);
-          this.releaseCanceledRuntime(turn.turnId);
-        }
-        if (this.teamCoordinator.hasBusyWorkers(turn.taskId))
-          await this.teamCoordinator.stopAll(turn.taskId);
-        // Do not start the next queued input: the user chose to update, and the queued work remains
-        // durable for the relaunched app.
-      });
+  hasActiveWorkForUpdate(): boolean {
+    return this.persistence
+      .listTasks()
+      .some(
+        ({ id }) =>
+          this.persistence.getActiveTurnId(id) !== null || this.teamCoordinator.hasBusyWorkers(id),
+      );
   }
 
   async prepareUpdateInstall(): Promise<boolean> {
     // Close the common mutation boundary first, then drain handlers that entered before the gate.
     // This covers TeamCoordinator calls and dialog-backed mutations that do not use runMutation.
     return this.updateInstallMutationGate.closeWhenIdle(
-      () => this.getActiveTurnsForUpdate().length === 0,
+      () => !this.disposed && !this.hasActiveWorkForUpdate(),
     );
   }
 
@@ -6546,17 +6542,31 @@ export class IpcRouter {
     }
     if (githubAction?.operation === 'write') {
       const githubIssue = githubAction.input;
-      await this.runGithubWrite(
-        started,
-        started.skills.length === 0 && !this.attachmentCapabilityByTurn.has(started.turnId)
-          ? githubIssue
-          : {
-              kind: 'incomplete',
-              action:
-                githubIssue.kind === 'create' ? githubIssue.request.action : githubIssue.action,
-            },
-      );
-      return;
+      const textOnly =
+        started.skills.length === 0 && !this.attachmentCapabilityByTurn.has(started.turnId);
+      const draftWithAi =
+        githubIssue.kind === 'incomplete' &&
+        githubIssue.action === 'issue' &&
+        isGithubIssueDraftRequest(started.text) &&
+        (!textOnly || (await this.canDraftGithubIssueWithAi(started)));
+      if (
+        this.canceledRuntimeTurns.has(started.turnId) ||
+        this.persistence.getActiveTurnId(taskId) !== started.turnId
+      )
+        return;
+      if (!draftWithAi || this.persistence.getTask(taskId).localOnly) {
+        await this.runGithubWrite(
+          started,
+          textOnly
+            ? githubIssue
+            : {
+                kind: 'incomplete',
+                action:
+                  githubIssue.kind === 'create' ? githubIssue.request.action : githubIssue.action,
+              },
+        );
+        return;
+      }
     }
     const retired = isRetiredManagedLocal(
       started.modelSelection.connectionId,
@@ -6623,7 +6633,7 @@ export class IpcRouter {
         this.handleRuntimeFailure(kind, taskId, started.turnId, {
           code: 'RUNTIME_FAILED',
           userMessage:
-            'Projectのフォルダが見つからないか、読取不能、または別のフォルダへ変更されています。再リンクしてから再試行してください。',
+            'プロジェクトのフォルダーが見つからないか、読取不能、または別のフォルダーへ変更されています。再リンクしてから再試行してください。',
           retryable: false,
         });
         return;
@@ -7020,10 +7030,7 @@ export class IpcRouter {
             // --append-system-prompt. The serializer independently removes its duplicate from the
             // user payload while retaining the authority-labelled context fragment.
             teamMcp,
-            // Reasoning effort: read live (not captured on StartedTurn) since it isn't persisted
-            // per-turn, unlike model — see persistence.ts's getEffort doc comment. The Codex value
-            // needs no probe here because setModel/setCodexEffort keep the stored level clamped to
-            // the selected model's advertised set; '' means "no override".
+            // Effort is a live preference. The Codex host clamps it against the turn's sealed model.
             kind === 'claude'
               ? this.persistence.getEffort()
               : kind === 'codex'
@@ -7771,10 +7778,11 @@ export class IpcRouter {
   } {
     const manifest = this.persistence.getContextSealManifest('turn', context.turnId);
     if (manifest.taskId !== context.taskId || manifest.projectId === null)
-      throw new Error('Projectに所属しないTurnではProject Memoryを利用できません');
+      throw new Error('プロジェクトに所属しないTurnではプロジェクトメモリを利用できません');
     const projectId = manifest.projectId;
     const project = this.persistence.listProjects().find(({ id }) => id === projectId);
-    if (project === undefined) throw new Error('Project Memoryの対象Projectが見つかりません');
+    if (project === undefined)
+      throw new Error('プロジェクトメモリの対象プロジェクトが見つかりません');
     return { projectId, projectName: project.name };
   }
 
@@ -7786,10 +7794,10 @@ export class IpcRouter {
     const content = parseProjectMemoryCandidate(input);
     const manifest = this.persistence.getContextSealManifest('turn', context.turnId);
     if (manifest.taskId !== context.taskId || manifest.projectId === null)
-      throw new Error('Projectに所属しないTurnではProject Memoryを利用できません');
+      throw new Error('プロジェクトに所属しないTurnではプロジェクトメモリを利用できません');
     // The approval named one Project; a memory is never queued for any other.
     if (expectedProjectId !== undefined && manifest.projectId !== expectedProjectId)
-      throw new Error('承認したProjectとTurnのProjectが一致しません');
+      throw new Error('承認したプロジェクトとTurnのプロジェクトが一致しません');
     const pending = appendProjectMemoryCandidate(
       this.pendingProjectMemoriesByTurn.get(context.turnId) ?? [],
       { projectId: manifest.projectId, content },
@@ -8351,6 +8359,28 @@ export class IpcRouter {
       kind,
       capability.models.map(({ id }) => id),
     );
+  }
+
+  private async canDraftGithubIssueWithAi(started: StartedTurn): Promise<boolean> {
+    if (this.persistence.getTask(started.event.taskId).localOnly) return false;
+    const { modelSelection } = started;
+    try {
+      if (isRetiredManagedLocal(modelSelection.connectionId, modelSelection.requestedProvider))
+        return false;
+      const builtin = builtinRuntimeForModelSelection(modelSelection);
+      if (builtin === null && modelSelection.connectionId !== null) {
+        const connection = this.persistence.getProviderConnection(modelSelection.connectionId);
+        return (
+          connection.enabled &&
+          connection.providerId === modelSelection.requestedProvider &&
+          connection.verification.status !== 'invalid_credentials'
+        );
+      }
+      const kind = builtin?.runtimeKind ?? started.runtimeKind;
+      return kind !== 'mock' && (await this.runtimeFor(kind).probe()).readiness === 'ready';
+    } catch {
+      return false;
+    }
   }
 
   private allowsMockRuntime(): boolean {
@@ -9257,7 +9287,10 @@ export class IpcRouter {
         toolCalling,
         tools: roundTools,
       });
-      messages.unshift({ role: 'system', content: workspaceGuidance });
+      messages.unshift(
+        { role: 'system', content: workspaceGuidance },
+        { role: 'system', content: GITHUB_WRITE_GUIDANCE },
+      );
       if (externalCli && roundTools.some((tool) => tool.name === 'exec_command')) {
         const command = resolveDesktopControlCommand();
         if (command)
@@ -9343,7 +9376,7 @@ export class IpcRouter {
               modelPreparation: 'not_required',
             },
             describeProviderEgressDenial(initialEgress.disclosureReasons) ??
-              '送信ポリシーでProviderへの送信が拒否されました。Taskのローカル限定設定と機密情報の有無を確認してください。',
+              '送信ポリシーでProviderへの送信が拒否されました。タスクのローカル限定設定と機密情報の有無を確認してください。',
           );
         if (
           providerImageDispatch !== undefined &&
@@ -10702,27 +10735,6 @@ class RuntimeUnavailableError extends Error {
     super();
   }
 }
-/**
- * Narrows a stored Codex reasoning level to something the given model actually advertises.
- *
- * Returns '' ("no override, use the CLI's own default") whenever there is nothing trustworthy to
- * send: the `auto` sentinel, a model that publishes no level set, or a cache we could not read.
- * Otherwise an unsupported stored value falls back to the model's advertised default rather than
- * being dropped, so raising effort on Sol and switching to GPT-5.5 keeps a deliberate level
- * instead of silently reverting to whatever the CLI defaults to.
- */
-export function clampCodexEffort(
-  stored: string,
-  models: readonly CodexModelOption[],
-  selectedModelId: string,
-): string {
-  if (stored === '' || selectedModelId === 'auto') return '';
-  const efforts = models.find(({ id }) => id === selectedModelId)?.efforts;
-  if (efforts === undefined || efforts.length === 0) return '';
-  if (efforts.some(({ id }) => id === stored)) return stored;
-  return models.find(({ id }) => id === selectedModelId)?.defaultEffort ?? '';
-}
-
 class InvalidModelError extends Error {
   constructor(readonly kind: 'codex' | 'claude' | 'grok' | 'provider' = 'codex') {
     super();
@@ -11323,7 +11335,7 @@ async function confirmProjectFolderAccess(
     buttons: ['追加する', 'キャンセル'],
     defaultId: 1,
     cancelId: 1,
-    title: '保護された場所のフォルダ',
+    title: '保護された場所のフォルダー',
     ...warning,
   });
   if (confirmation.response !== 0)
@@ -11346,10 +11358,10 @@ export async function confirmProjectFolderRelink(
     return;
   const confirmation = await dialog.showMessageBox(window, {
     type: 'warning',
-    title: 'Projectフォルダの再リンク',
-    message: '識別情報が変わったフォルダを再登録しますか？',
+    title: 'プロジェクトフォルダーの再リンク',
+    message: '識別情報が変わったフォルダーを再登録しますか？',
     detail:
-      '同じパスでもフォルダが置き換わっている場合があります。同一性を確認できない保存済み参照は無効にして保持します。',
+      '同じパスでもフォルダーが置き換わっている場合があります。同一性を確認できない保存済み参照は無効にして保持します。',
     buttons: ['キャンセル', '再登録する'],
     defaultId: 0,
     cancelId: 0,
@@ -11372,18 +11384,18 @@ export function protectedProjectFolderWarning(
       : [
           `・${path}（${protectedWorkspaceRootLabel(classification)}${
             protectedWorkspaceRootLocationUnknown(path)
-              ? '。保護フォルダの実際の場所を特定できず、同じ名前のフォルダを保護しています'
+              ? '。保護フォルダーの実際の場所を特定できず、同じ名前のフォルダーを保護しています'
               : ''
           }）`,
         ];
   });
   if (protectedFolders.length === 0) return null;
   return {
-    message: 'このフォルダは保護された場所にあります。Projectに追加しますか？',
+    message: 'このフォルダーは保護された場所にあります。プロジェクトに追加しますか？',
     detail: [
       ...protectedFolders,
       '',
-      'AIはこの場所のファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダへ移動してから追加することをおすすめします。',
+      'AIはこの場所のファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダーへ移動してから追加することをおすすめします。',
     ].join('\n'),
   };
 }
@@ -11401,8 +11413,8 @@ async function confirmHomeDirectoryAccess(
     buttons: ['許可する', 'キャンセル'],
     defaultId: 1,
     cancelId: 1,
-    title: 'ホームフォルダへのアクセス',
-    message: 'ホームフォルダ全体をProjectに追加しますか？',
+    title: 'ホームフォルダーへのアクセス',
+    message: 'ホームフォルダー全体をプロジェクトに追加しますか？',
     detail: '広い範囲のファイルが読み書き対象になります。',
   });
   if (confirmation.response !== 0)
@@ -11482,37 +11494,37 @@ export function toPublicError(error: unknown): PublicError {
   if (error instanceof ProjectConflictError)
     return {
       code: 'OPERATION_CONFLICT',
-      userMessage: 'Projectが別の操作で更新されました。最新状態を読み直してください。',
+      userMessage: 'プロジェクトが別の操作で更新されました。最新状態を読み直してください。',
       retryable: true,
     };
   if (error instanceof ProjectFolderMutationBlockedError)
     return {
       code: 'OPERATION_CONFLICT',
-      userMessage: '実行中または復旧中の作業があるため、Projectのフォルダを変更できません。',
+      userMessage: '実行中または復旧中の作業があるため、プロジェクトのフォルダーを変更できません。',
       retryable: true,
     };
   if (error instanceof ProjectArchivedError)
     return {
       code: 'INVALID_REQUEST',
-      userMessage: 'アーカイブ済みProjectにはTaskを追加できません。',
+      userMessage: 'アーカイブ済みプロジェクトにはタスクを追加できません。',
       retryable: false,
     };
   if (error instanceof TaskAssignmentBlockedError)
     return {
       code: 'INVALID_REQUEST',
-      userMessage: 'Teamの実行またはMissionが進行中のため、Taskを移動できません。',
+      userMessage: 'Teamの実行またはMissionが進行中のため、タスクを移動できません。',
       retryable: false,
     };
   if (error instanceof ReferenceInUseError)
     return {
       code: 'REFERENCE_IN_USE',
-      userMessage: 'このTaskの参照ファイルをProjectから削除してから移動してください。',
+      userMessage: 'このタスクの参照ファイルをプロジェクトから削除してから移動してください。',
       retryable: false,
     };
   if (error instanceof InvalidProjectError)
     return {
       code: 'INVALID_REQUEST',
-      userMessage: 'Projectの入力内容を確認してください。',
+      userMessage: 'プロジェクトの入力内容を確認してください。',
       retryable: false,
     };
   if (error instanceof MutationQuarantinedError)

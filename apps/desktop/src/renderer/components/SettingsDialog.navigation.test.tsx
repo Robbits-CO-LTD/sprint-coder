@@ -72,7 +72,7 @@ afterEach(async () => {
 it.each([
   { cause: 'catalog', message: 'Skill一覧を取得できませんでした' },
   { cause: 'builtin', message: 'Skill作成に必要な組み込みSkillを読み込めませんでした' },
-  { cause: 'task', message: '新しいTaskを作れませんでした' },
+  { cause: 'task', message: '新しいタスクを作れませんでした' },
 ])('explains AI-assisted Skill creation failure for $cause', async ({ cause, message }) => {
   useAppStore.setState({ settingsWorkspaceV2: false });
   const creator = { ref: { source: 'builtin', skillId: 'skill-creator' }, enabled: true };

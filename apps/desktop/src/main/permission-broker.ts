@@ -607,9 +607,9 @@ export function protectedWorkspaceRootMessage(
 ): string {
   const place = `保護された場所（${protectedWorkspaceRootLabel(classification)}）`;
   const where = locationUnknown
-    ? `${place}にある可能性があるため（保護フォルダの実際の場所を特定できず、同じ名前のフォルダを保護しています）`
+    ? `${place}にある可能性があるため（保護フォルダーの実際の場所を特定できず、同じ名前のフォルダーを保護しています）`
     : `${place}にあるため`;
-  return `このWorkspaceは${where}、AIはここでファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダへ移動してから、Projectのフォルダに設定し直してください。`;
+  return `このWorkspaceは${where}、AIはここでファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダーへ移動してから、プロジェクトのフォルダーに設定し直してください。`;
 }
 
 function operationForCapability(capability: Capability): PermissionOperation {

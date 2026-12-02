@@ -204,6 +204,7 @@ describe('provider image attachment capability identity', () => {
     ).toMatchObject({
       status: 'unsupported',
       reason: '選択中のモデルは画像入力に対応していません',
+      retryable: false,
     });
     expect(
       toPublicProviderImageAttachmentCapability(
@@ -214,6 +215,7 @@ describe('provider image attachment capability identity', () => {
     ).toMatchObject({
       status: 'unsupported',
       reason: '選択中のモデルは画像入力対応を確認できません',
+      retryable: true,
     });
     const selectionIdentity = imageAttachmentSelectionIdentityDigest(
       buildProviderImageAttachmentSelectionIdentity(providerSelection, providerSnapshot)!,

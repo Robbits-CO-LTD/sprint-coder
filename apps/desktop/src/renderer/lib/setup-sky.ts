@@ -631,8 +631,8 @@ export class SetupSky {
     if (this.pointer && this.animate) {
       const age = (now - this.pointer.seen) / 2400;
       if (age < 1) {
-        const size = 420;
-        ctx.globalAlpha = fade * 0.22 * (1 - age);
+        const size = 120;
+        ctx.globalAlpha = fade * 0.12 * (1 - age);
         ctx.drawImage(
           this.sprite(this.theme.colors[0]),
           this.pointer.x - size / 2,

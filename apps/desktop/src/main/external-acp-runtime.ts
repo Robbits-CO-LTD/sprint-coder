@@ -13,7 +13,12 @@ import {
 import { AcpClient, acpRecord } from '../runtime-host/acp-client';
 import { spawnOwnedCliProcess, stopOwnedCliProcess } from '../runtime-host/owned-cli-process';
 import { terminateRuntimeProcessTree } from '../runtime-host/process-tree';
-import type { ProviderRuntime, ProviderVerificationResult } from './provider-runtime';
+import type {
+  ProviderImageInputCapabilitySnapshot,
+  ProviderRuntime,
+  ProviderVerificationResult,
+} from './provider-runtime';
+import { digestCanonical } from './context-compiler';
 import {
   prepareExternalAcpProfile,
   resolveExternalAcpCli,
@@ -136,6 +141,26 @@ export class ExternalAcpRuntime implements ProviderRuntime {
     return probe.finally(() => this.probes.delete(controller));
   }
 
+  async captureImageInputCapability(
+    connection: ProviderConnection,
+    modelId: string,
+    signal: AbortSignal,
+  ): Promise<ProviderImageInputCapabilitySnapshot> {
+    const models = await this.listModels(connection, signal);
+    const value = models.find((model) => model.modelId === modelId)?.multimodalInput.value ?? null;
+    return {
+      value,
+      revision: digestCanonical({
+        connectionId: connection.id,
+        providerId: connection.providerId,
+        connectionUpdatedAt: connection.updatedAt,
+        modelId,
+        value,
+      }),
+      capturedAtMs: Date.now(),
+    };
+  }
+
   private async discoverModels(
     connection: ProviderConnection,
     signal: AbortSignal,
@@ -159,7 +184,10 @@ export class ExternalAcpRuntime implements ProviderRuntime {
         maxOutputTokens: unknown,
         toolCalling: { value: true, source: 'runtime_metadata' },
         structuredOutput: { value: false, source: 'unknown' },
-        multimodalInput: { value: session.acceptsImages, source: 'runtime_metadata' },
+        multimodalInput:
+          session.acceptsImages === null
+            ? unknown
+            : { value: session.acceptsImages, source: 'runtime_metadata' },
         reasoning: unknown,
       }));
     } finally {
@@ -546,9 +574,10 @@ export class ExternalAcpRuntime implements ProviderRuntime {
         models.choices = models.choices.filter(
           ({ id }) => id.startsWith('gemini-') && !id.includes('orchestrator'),
         );
-      const acceptsImages =
-        record(record(initialized['agentCapabilities'])?.['promptCapabilities'])?.['image'] ===
-        true;
+      const imageCapability = record(
+        record(initialized['agentCapabilities'])?.['promptCapabilities'],
+      )?.['image'];
+      const acceptsImages = typeof imageCapability === 'boolean' ? imageCapability : null;
       return { rpc, sessionId, models, acceptsImages, close };
     } catch (error) {
       await close();

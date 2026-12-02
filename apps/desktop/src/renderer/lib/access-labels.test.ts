@@ -28,9 +28,9 @@ describe('managed access labels', () => {
     const description = accessDescription('ask', null);
     expect(description).toContain('作業フォルダー内のファイルの読み取り・一覧も含め');
     expect(description).toContain('許可ルールにない操作は実行前に確認します');
-    // The card offers 「Task中許可」 (allow_task), after which the same operation runs without one.
+    // The card offers 「タスク中許可」 (allow_task), after which the same operation runs without one.
     expect(description).toContain(
-      '「Task中許可」を選ぶと、このTaskでは同じ操作を確認なしで続けます',
+      '「タスク中許可」を選ぶと、このタスクでは同じ操作を確認なしで続けます',
     );
     expect(description).not.toContain('1回ごと');
     expect(description).not.toContain('読み取りは共通Harnessで実行し');

@@ -10,7 +10,7 @@ const creationFailureMessages: Record<SkillCreationFailure, string> = {
   'catalog-unavailable': 'Skill一覧を取得できませんでした。もう一度試してください。',
   'builtin-unavailable':
     'Skill作成に必要な組み込みSkillを読み込めませんでした。もう一度試し、解消しない場合はアプリを再起動してください。',
-  'task-unavailable': '新しいTaskを作れませんでした。もう一度試してください。',
+  'task-unavailable': '新しいタスクを作れませんでした。もう一度試してください。',
 };
 
 export function SkillSettingsSection({

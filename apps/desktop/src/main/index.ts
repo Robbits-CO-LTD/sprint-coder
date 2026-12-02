@@ -70,7 +70,9 @@ import {
   desktopControlPermissionsSchema,
   updateCheckResultSchema,
   updateHealthSchema,
+  updateInstallStateSchema,
   type UpdateHealth,
+  type UpdateInstallState,
 } from '@sprint-coder/contracts';
 import {
   applyWindowControl,
@@ -90,6 +92,7 @@ import {
   type ThemeId,
 } from '../window-theme';
 import { readStoredTheme, saveStoredTheme } from './window-theme-store';
+import { createRendererCrashRecovery } from './renderer-crash-recovery';
 import {
   initializeUserConfig,
   readGlobalSprintCoderInstructions,
@@ -156,6 +159,14 @@ ipcMain.handle(IPC_CHANNELS.updateCheckNow, async (event) => {
   if (trustedMainWindowTarget(event) === null || autoUpdateController === null)
     return updateCheckResultSchema.parse({ status: 'unsupported' });
   return updateCheckResultSchema.parse(await autoUpdateController.checkNow());
+});
+ipcMain.handle(IPC_CHANNELS.updateGetInstallState, (event) =>
+  trustedMainWindowTarget(event) === null
+    ? 'unavailable'
+    : (autoUpdateController?.getInstallState() ?? 'unavailable'),
+);
+ipcMain.handle(IPC_CHANNELS.updateRestartToInstall, async (event) => {
+  if (trustedMainWindowTarget(event) !== null) await autoUpdateController?.restart();
 });
 ipcMain.on(IPC_CHANNELS.updateOpenManual, (event) => {
   if (trustedMainWindowTarget(event) === null) return;
@@ -276,12 +287,11 @@ if (squirrelStartup || !hasLock) {
       publishUpdateHealth(persistence.getUpdateHealth());
       autoUpdateController = startAutoUpdate({
         updater: autoUpdater,
-        dialog,
         fetch: (url, init) => net.fetch(url, init),
         logger: secureLogger,
         restartToInstall: restartToInstallUpdate,
-        getActiveTurns: async () => router?.getActiveTurnsForUpdate() ?? [],
-        stopActiveTurns: async (turns) => router?.stopActiveTurnsForUpdate(turns),
+        hasActiveWork: () => router?.hasActiveWorkForUpdate() ?? false,
+        onInstallStateChanged: publishUpdateInstallState,
         currentVersion: app.getVersion(),
         isPackaged: app.isPackaged,
         platform: process.platform,
@@ -417,7 +427,10 @@ app.on('before-quit', (event) => {
 
 async function restartToInstallUpdate(): Promise<'started' | 'busy' | 'shutdown_in_progress'> {
   if (shutdownCommitted || shutdownInFlight) return 'shutdown_in_progress';
-  if (router !== null && !(await router.prepareUpdateInstall())) return 'busy';
+  const ready = router === null || (await router.prepareUpdateInstall());
+  // A normal quit can take ownership while accepted IPC requests drain.
+  if (shutdownCommitted || shutdownInFlight) return 'shutdown_in_progress';
+  if (!ready) return 'busy';
   shutdownInFlight = true;
   try {
     await disposeApplicationResources();
@@ -486,6 +499,40 @@ function createWindow(): BrowserWindow {
       ...(usesHiddenWindowPresentation() ? { backgroundThrottling: false } : {}),
     },
   });
+  const recoverRenderer = createRendererCrashRecovery({
+    canRecover: () => !shutdownInFlight && !shutdownCommitted && !window.isDestroyed(),
+    reload: () => {
+      secureLogger.info(
+        'Reloading the main window after a renderer failure',
+        { process: 'renderer' },
+        { event: 'system.renderer.reload_requested', status: 'started' },
+      );
+      window.webContents.reload();
+    },
+    confirmRetry: async () => {
+      const { response } = await dialog.showMessageBox(window, {
+        type: 'warning',
+        title: 'Sprint Coder の画面を再読み込み',
+        message: '画面の表示に失敗しました。',
+        detail: 'アプリを終了せず、画面だけを再読み込みできます。',
+        buttons: ['再読み込み', 'キャンセル'],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+      });
+      return response === 0;
+    },
+    reportFailure: (error) => {
+      secureLogger.error(
+        'Renderer recovery failed',
+        { process: 'renderer', error },
+        { event: 'system.renderer.recovery_failed', status: 'failed' },
+      );
+    },
+  });
+  window.webContents.on('render-process-gone', (_event, details) => {
+    void recoverRenderer(details.reason);
+  });
   if (process.platform !== 'darwin') window.setMenu(null);
   window.webContents.on('will-navigate', (event) => event.preventDefault());
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -552,6 +599,15 @@ function publishUpdateHealth(health: UpdateHealth): void {
   const window = mainWindow;
   if (window === null || window.isDestroyed() || window.webContents.isDestroyed()) return;
   window.webContents.send(IPC_CHANNELS.updateHealthEvent, safe);
+}
+
+function publishUpdateInstallState(state: UpdateInstallState): void {
+  const window = mainWindow;
+  if (window === null || window.isDestroyed() || window.webContents.isDestroyed()) return;
+  window.webContents.send(
+    IPC_CHANNELS.updateInstallStateEvent,
+    updateInstallStateSchema.parse(state),
+  );
 }
 
 function showMainWindow(): void {

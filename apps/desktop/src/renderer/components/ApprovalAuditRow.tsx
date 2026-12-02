@@ -4,7 +4,7 @@ import { desktopActionSummary } from '../lib/desktop-action';
 
 const DECISION_LABEL = {
   allow_once: '今回のみ許可しました',
-  allow_task: 'このTask中は許可しました',
+  allow_task: 'このタスク中は許可しました',
   deny: '拒否しました — Runは代替案を続行しました',
 } as const;
 
@@ -19,9 +19,9 @@ export function ApprovalAuditRow({ approval }: { approval: ApprovalSummary }) {
     >
       <span>
         {selectedChoice === null && approval.decision === 'deny' ? (
-          <X size={13} />
+          <X size={14} />
         ) : (
-          <Check size={13} />
+          <Check size={14} />
         )}
       </span>
       <span>{selectedChoice ?? DECISION_LABEL[approval.decision]}</span>

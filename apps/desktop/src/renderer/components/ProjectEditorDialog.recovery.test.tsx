@@ -7,9 +7,9 @@ import { useAppStore } from '../store/appStore';
 import { ProjectEditorDialog } from './ProjectEditorDialog';
 
 const PARTIAL_ERROR =
-  'フォルダ変更は保存済みです。Project名を保存できませんでした。再試行してください。';
-const FOLDER_ERROR = 'Project foldersを保存できませんでした。';
-const NAME_ERROR = 'Project名を保存できませんでした。';
+  'フォルダー変更は保存済みです。プロジェクト名を保存できませんでした。再試行してください。';
+const FOLDER_ERROR = 'プロジェクトのフォルダーを保存できませんでした。';
+const NAME_ERROR = 'プロジェクト名を保存できませんでした。';
 
 const summary = (overrides: Partial<ProjectSummary> = {}): ProjectSummary => ({
   id: 'project-1',
@@ -221,7 +221,7 @@ async function openEditor(project: ProjectSummary | null = summary()) {
         canceled: false,
         folders: paths.map((path) => ({ path, label: path.split('/').at(-1)! })),
       });
-      await act(async () => button('フォルダを選択').click());
+      await act(async () => button('フォルダーを選択').click());
     },
     async makePrimary(path: string) {
       const row = [...container.querySelectorAll('li')].find(

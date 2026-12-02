@@ -138,7 +138,7 @@ function writeApprovalNote(preset: AccessPreset | undefined): string {
   switch (preset) {
     case 'ask':
       // issue #848: 承認カードで「Task中許可」を選ぶと、この Task では同じ操作が確認なしで続く。
-      return '書き込みは実行前に利用者の承認カードで確認されます（「Task中許可」を選ぶと、このTaskでは同じ操作を確認なしで続けます）。';
+      return '書き込みは実行前に利用者の承認カードで確認されます（「タスク中許可」を選ぶと、このTaskでは同じ操作を確認なしで続けます）。';
     case 'auto':
       // issue #526: Workspace内のファイルの作成・編集は自動で許可される。issue #825: コマンドと、自動
       // レビューが安全と判定しなかった操作は、拒否ではなく利用者の承認カードで確認される。

@@ -10,7 +10,19 @@ import {
 import type { RuntimeState } from '../../store/appStore';
 import { ContextBar, PermissionChip } from './ContextBar';
 import { ChatContinuation } from './ChatContinuation';
-import { ArrowUp, Paperclip, Pause, Pencil, Play, Plus, Square, Target, Trash, X } from '../icons';
+import {
+  ArrowUp,
+  Paperclip,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Square,
+  Target,
+  Trash,
+  X,
+} from '../icons';
 import { ComposerMenu } from './ComposerMenu';
 import { ModelPickerV2 } from '../ModelPickerV2';
 import { isModelPickerV2Active } from '../../lib/model-picker-parity';
@@ -19,6 +31,7 @@ import { IMAGEGEN_PREFIX } from './imagegen';
 import {
   GITHUB_INPUT_EXAMPLES,
   GITHUB_PUSH_INPUT_EXAMPLE,
+  isGithubIssueDraftRequest,
   parseGithubChatInput,
 } from '../../../github-issue-request';
 import type { ComposerMenuItem } from './ComposerMenu';
@@ -223,7 +236,7 @@ export function ComposerActionButtons({
           aria-label={policy.interrupt.label}
           title={policy.interrupt.title}
         >
-          <Square size={11} />
+          <Square size={14} />
           <span>{policy.interrupt.label}</span>
         </button>
       )}
@@ -238,11 +251,11 @@ export function ComposerActionButtons({
         title={policy.primary.title}
       >
         {policy.primary.kind === 'cancel' ? (
-          <Square size={13} />
+          <Square size={14} />
         ) : (
           <>
             {policy.primary.kind === 'queue' && <span className="send-btn-label">キュー</span>}
-            <ArrowUp size={15} />
+            <ArrowUp size={16} />
           </>
         )}
       </button>
@@ -522,8 +535,11 @@ export function Composer({ taskId }: { taskId: string }) {
   }, [sending]);
 
   const githubAction = !goalRequested && !imageRequested ? parseGithubChatInput(sendText) : null;
+  const githubDraft = githubAction !== null && isGithubIssueDraftRequest(sendText);
   const githubActionHasExtras =
-    githubAction !== null && (draftAttachments.length > 0 || selectedSkills.length > 0);
+    githubAction !== null &&
+    !githubDraft &&
+    (draftAttachments.length > 0 || selectedSkills.length > 0);
   const githubExample =
     githubAction?.input.kind === 'incomplete'
       ? githubAction.operation === 'push'
@@ -982,7 +998,7 @@ export function Composer({ taskId }: { taskId: string }) {
           {selectedSkills.length > 0 && (
             <p className="composer-skill-hint">
               {creatingSkill
-                ? 'Skill作成は下書きができるまで、このTaskで続けられます。ほかのSkillはこの送信だけで使います。'
+                ? 'Skill作成は下書きができるまで、このタスクで続けられます。ほかのSkillはこの送信だけで使います。'
                 : '選択したSkillはこの送信だけで使います。'}
             </p>
           )}
@@ -1002,7 +1018,11 @@ export function Composer({ taskId }: { taskId: string }) {
               <p role="status">
                 {githubActionHasExtras
                   ? 'GitHubに送るときは、画像やSkillを外してください。'
-                  : '送信先と内容を確認し、承認した場合にだけGitHubに送ります。'}
+                  : githubAction.operation === 'write' &&
+                      githubAction.input.kind === 'incomplete' &&
+                      githubAction.input.action === 'issue'
+                    ? '起票案または入力例を表示します。'
+                    : '送信先と内容を確認し、承認した場合にだけGitHubに送ります。'}
               </p>
               {githubExample !== null && (
                 <button
@@ -1049,7 +1069,7 @@ export function Composer({ taskId }: { taskId: string }) {
               </div>
             )}
             {activatedSkills.length > 0 && (
-              <div className="composer-auto-skill-status" aria-label="このTaskで発火したSkill">
+              <div className="composer-auto-skill-status" aria-label="このタスクで発火したSkill">
                 Activated {activatedSkills.map(({ name }) => name).join(', ')}
               </div>
             )}
@@ -1149,8 +1169,8 @@ export function Composer({ taskId }: { taskId: string }) {
                   goalRequested
                     ? 'Goalを入力（Enterで開始 / Escでキャンセル）'
                     : turnActive
-                      ? 'Turn実行中です。既定ではキューに追加されます (Enter)'
-                      : 'メッセージを送信 (Enterで送信 / Shift+Enterで改行)。/ で Skill を選べます。'
+                      ? '実行中（Enter は既定でキューに追加）'
+                      : '作業を依頼（/ で Skill）'
                 }
                 value={draft}
                 disabled={sending}
@@ -1200,6 +1220,11 @@ export function Composer({ taskId }: { taskId: string }) {
                 errorId={attachmentErrorId}
                 triggerRef={plusTriggerRef}
                 onRequestAttachment={() => void pickDraftAttachment(taskId)}
+                onRetryAttachmentCapability={
+                  attachmentCapability?.retryable && !turnActive && !attachmentBlocked
+                    ? () => void refreshDraftAttachments(taskId)
+                    : undefined
+                }
                 onRequestImage={() => {
                   cancelGoalRequest();
                   updateImageRequested(true);
@@ -1214,7 +1239,7 @@ export function Composer({ taskId }: { taskId: string }) {
                   title="次の送信内容でGoalを開始します。クリックで取り消し"
                   onClick={cancelGoalRequest}
                 >
-                  <Target size={13} /> Goal <X size={12} />
+                  <Target size={14} /> Goal <X size={14} />
                 </button>
               )}
               {!goalRequested && goalDraftRecovered && (
@@ -1249,7 +1274,7 @@ export function Composer({ taskId }: { taskId: string }) {
                   title="この送信で画像生成を呼び出します。クリックで取り消し"
                   onClick={() => updateImageRequested(false)}
                 >
-                  画像生成 <X size={12} />
+                  画像生成 <X size={14} />
                 </button>
               )}
               <div className="composer-run-controls" data-testid="composer-run-controls">
@@ -1263,14 +1288,13 @@ export function Composer({ taskId }: { taskId: string }) {
                   one Task, so switching Tasks remounts it rather than adjusting that state during
                   render. */}
                 {modelPickerV2 ? (
-                  <ModelPickerV2 key={taskId} taskId={taskId} />
+                  <ModelPickerV2 key={taskId} taskId={taskId} footer={<ModelEffortSettings />} />
                 ) : (
                   <>
                     <RuntimeChip />
                     <ModelChip />
                   </>
                 )}
-                <EffortChip />
               </div>
               <ComposerActionButtons
                 policy={
@@ -1346,7 +1370,7 @@ function GoalProgress({
       aria-busy={controlsPending}
     >
       <div className="goal-progress-mark" aria-hidden="true">
-        <Target size={15} />
+        <Target size={16} />
       </div>
       <div className="goal-progress-copy">
         <div className="goal-progress-title-row">
@@ -1434,8 +1458,7 @@ function formatGoalDuration(totalSeconds: number): string {
   return rest === 0 ? `${hours}時間` : `${hours}時間${rest}分`;
 }
 
-// Runtime selector chip (FR-SET-03). Falls back to the legacy dummy "GPT-6.2 mini" chip when
-// the backend hasn't wired the `settings` API yet — graceful degrade per the sprint-coder.d.ts contract.
+// Legacy runtime selector for environments that expose the runtime settings bridge.
 function RuntimeChip() {
   const runtimeSupported =
     typeof window !== 'undefined' && typeof window.sprintCoder?.settings?.getRuntime === 'function';
@@ -1453,13 +1476,7 @@ function RuntimeChip() {
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, [open]);
 
-  if (!runtimeSupported) {
-    return (
-      <button type="button" className="cmp-chip" disabled title="モデル選択は今回のスコープ外です">
-        GPT-6.2 mini
-      </button>
-    );
-  }
+  if (!runtimeSupported) return null;
 
   function choose(kind: RuntimeKind) {
     if (runtimeReadinessOf(kind, runtime) !== 'ready') return;
@@ -1589,21 +1606,24 @@ function ModelChip() {
         {selected.displayName}
       </button>
       {open && (
-        <div className="runtime-menu model-menu" role="menu" aria-label="Model選択">
-          {runtime.models.map((model) => (
-            <button
-              data-testid={`model-option-${model.id}`}
-              key={model.id}
-              type="button"
-              role="menuitemradio"
-              aria-checked={runtime.model === model.id}
-              className={`runtime-menu-item${runtime.model === model.id ? ' active' : ''}`}
-              onClick={() => choose(model.id)}
-            >
-              <span className="runtime-menu-title">{model.displayName}</span>
-              <span className="runtime-menu-desc">{model.description}</span>
-            </button>
-          ))}
+        <div className="runtime-menu model-menu">
+          <div role="menu" aria-label="Model選択">
+            {runtime.models.map((model) => (
+              <button
+                data-testid={`model-option-${model.id}`}
+                key={model.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={runtime.model === model.id}
+                className={`runtime-menu-item${runtime.model === model.id ? ' active' : ''}`}
+                onClick={() => choose(model.id)}
+              >
+                <span className="runtime-menu-title">{model.displayName}</span>
+                <span className="runtime-menu-desc">{model.description}</span>
+              </button>
+            ))}
+          </div>
+          <ModelEffortSettings />
         </div>
       )}
     </div>
@@ -1619,20 +1639,6 @@ function effortLabel(id: string): string {
     EFFORT_LABEL[id as ClaudeEffort] ??
     (id === 'ultra' ? 'Ultra' : id.replace(/^./, (c) => c.toUpperCase()))
   );
-}
-
-/** Compact Japanese labels keep Model + Effort readable as one control cluster in the Composer. */
-function compactEffortLabel(id: string): string {
-  const labels: Record<string, string> = {
-    low: '低',
-    medium: '中程度',
-    high: '高',
-    xhigh: '非常に高',
-    max: '最大',
-    ultra: 'Ultra',
-    ultracode: 'Ultracode',
-  };
-  return labels[id] ?? effortLabel(id);
 }
 
 /**
@@ -1701,81 +1707,47 @@ function effortChoicesFor(runtime: RuntimeState): {
   };
 }
 
-// Effort selector (FR-SET-03 follow-up), now available for both real Runtimes. Mock has no effort
-// concept at all, so it stays disabled with a static display, mirroring how ModelChip disables for
-// an inactive Runtime.
-function EffortChip() {
+// A model's reasoning options live with the model, not on the main composer toolbar.
+function ModelEffortSettings() {
   const runtime = useAppStore((s) => s.runtime);
   const setEffort = useAppStore((s) => s.setEffort);
   const setCodexEffort = useAppStore((s) => s.setCodexEffort);
-  const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
   const supported =
-    typeof window !== 'undefined' &&
-    typeof window.sprintCoder?.settings?.setEffort === 'function' &&
-    typeof window.sprintCoder?.settings?.setCodexEffort === 'function';
+    (runtime.kind === 'claude' && typeof window.sprintCoder?.settings?.setEffort === 'function') ||
+    (runtime.kind === 'codex' &&
+      typeof window.sprintCoder?.settings?.setCodexEffort === 'function');
   const { choices, selected, disabledReason } = effortChoicesFor(runtime);
-  const enabled = supported && disabledReason === null && choices.length > 0;
+  const enabled = supported && choices.length > 0 && disabledReason === null;
+  const selectedChoice = choices.find(({ id }) => id === selected);
 
-  useEffect(() => {
-    if (!open) return;
-    function handlePointerDown(e: MouseEvent) {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
-    }
-    document.addEventListener('mousedown', handlePointerDown);
-    return () => document.removeEventListener('mousedown', handlePointerDown);
-  }, [open]);
-
-  function choose(effort: string) {
-    setOpen(false);
-    if (effort === selected) return;
-    if (runtime.kind === 'claude') void setEffort(effort as ClaudeEffort);
-    else if (runtime.kind === 'codex') void setCodexEffort(effort);
-  }
-
-  if (runtime.kind === 'grok') return null;
+  if (runtime.kind !== 'claude' && runtime.kind !== 'codex') return null;
 
   return (
-    <div
-      className="runtime-chip-wrap"
-      ref={wrapRef}
-      onKeyDown={(e) => {
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          setOpen(false);
-        }
-      }}
-    >
-      <button
-        data-testid="effort-selector"
-        type="button"
-        className="cmp-chip runtime-chip effort-chip"
-        aria-haspopup="menu"
-        aria-expanded={open}
-        disabled={!enabled}
-        onClick={() => setOpen((value) => !value)}
-        title={enabled ? 'Effortを選択' : (disabledReason ?? 'Effortを変更できません')}
-      >
-        {selected === '' ? '—' : compactEffortLabel(selected)}
-      </button>
-      {open && (
-        <div className="runtime-menu effort-menu" role="menu" aria-label="Effort選択">
-          {choices.map(({ id, label, description }) => (
-            <button
-              data-testid={`effort-option-${id}`}
-              key={id}
-              type="button"
-              role="menuitemradio"
-              aria-checked={selected === id}
-              className={`runtime-menu-item${selected === id ? ' active' : ''}`}
-              onClick={() => choose(id)}
-            >
-              <span className="runtime-menu-title">{label}</span>
-              <span className="runtime-menu-desc">{description}</span>
-            </button>
+    <div className="model-effort-settings">
+      <label className="model-effort-label">
+        <span>
+          推論の強さ <small>Effort</small>
+        </span>
+        <select
+          data-testid="effort-selector"
+          value={selectedChoice?.id ?? ''}
+          onChange={(event) => {
+            const effort = event.currentTarget.value;
+            if (!enabled || effort === selected || !choices.some(({ id }) => id === effort)) return;
+            if (runtime.kind === 'claude') void setEffort(effort as ClaudeEffort);
+            else void setCodexEffort(effort);
+          }}
+          disabled={!enabled}
+        >
+          {selectedChoice === undefined && <option value="">自動</option>}
+          {choices.map(({ id, label }) => (
+            <option key={id} value={id}>
+              {label}
+            </option>
           ))}
-        </div>
-      )}
+        </select>
+      </label>
+      <p>{enabled ? selectedChoice?.description : (disabledReason ?? 'Effortを変更できません')}</p>
     </div>
   );
 }
@@ -1793,6 +1765,7 @@ function PlusMenu({
   errorId,
   triggerRef,
   onRequestAttachment,
+  onRetryAttachmentCapability,
   onRequestImage,
 }: {
   attachmentSupported: boolean;
@@ -1800,6 +1773,7 @@ function PlusMenu({
   errorId?: string | undefined;
   triggerRef: RefObject<HTMLButtonElement | null>;
   onRequestAttachment: () => void;
+  onRetryAttachmentCapability?: (() => void) | undefined;
   onRequestImage: () => void;
 }) {
   const runtime = useAppStore((s) => s.runtime);
@@ -1831,13 +1805,23 @@ function PlusMenu({
     },
   ];
 
+  if (onRetryAttachmentCapability !== undefined) {
+    items.splice(1, 0, {
+      id: 'retry-attachment-capability',
+      label: '画像添付の対応を再確認',
+      description: '選択中のモデルが画像入力に対応しているか確認する',
+      icon: <RefreshCw size={14} />,
+      onSelect: onRetryAttachmentCapability,
+    });
+  }
+
   return (
     <ComposerMenu
       items={items}
       triggerTestId="composer-plus"
       triggerLabel="操作を追加"
       menuLabel="Composerの操作"
-      triggerIcon={<Plus size={15} />}
+      triggerIcon={<Plus size={16} />}
       externalTriggerRef={triggerRef}
       triggerAriaDescribedBy={errorId}
     />
@@ -2018,7 +2002,7 @@ export function AttachmentDraftList({
                 if (!busy) onRemove(attachment.id);
               }}
             >
-              <X size={13} />
+              <X size={14} />
             </button>
           </div>
         ))}

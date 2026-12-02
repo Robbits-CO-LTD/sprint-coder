@@ -89,36 +89,32 @@ type SkillCreationHandler = (
 ) => Promise<SkillCreationFailure | undefined>;
 
 /** The left-hand list, in order. It is the nav and the page switcher's source of truth, so a section
- * can never exist in one and not the other. `label` is both the nav row and the section's heading;
- * `eyebrow` is the Latin line above it. "Skill" is singular on purpose — SkillSettingsSection
+ * can never exist in one and not the other. `label` is both the nav row and the section's heading.
+ * "Skill" is singular on purpose — SkillSettingsSection
  * already contributes a heading called "Skills", and two headings with one name is something a
  * screen-reader rotor and a by-name locator both trip over. */
 export const SETTINGS_SECTIONS: readonly {
   id: SettingsSection;
   label: string;
   description: string;
-  eyebrow: string;
 }[] = [
   {
     id: 'models',
     label: 'モデルと接続',
     description: 'モデル・Effort・API',
-    eyebrow: 'Models & Connections',
   },
   {
     id: 'replies',
     label: '返事の仕方',
     description: '言葉づかい・長さ・進め方',
-    eyebrow: 'Replies',
   },
-  { id: 'team', label: 'Team', description: '新しいTeamの既定値', eyebrow: 'Team' },
-  { id: 'skills', label: 'Skill', description: '読み込みと有効化', eyebrow: 'Skills' },
-  { id: 'appearance', label: '見た目', description: 'テーマ', eyebrow: 'Appearance' },
+  { id: 'team', label: 'Team', description: '新しいTeamの既定値' },
+  { id: 'skills', label: 'Skill', description: '読み込みと有効化' },
+  { id: 'appearance', label: '見た目', description: 'テーマ' },
   {
     id: 'advanced',
     label: '詳細',
     description: '事前プロンプト・CLI検出・診断',
-    eyebrow: 'Advanced',
   },
 ];
 
@@ -443,7 +439,6 @@ function WorkspacePage({
       tabIndex={-1}
     >
       <div className="settings-page-heading">
-        <p className="settings-eyebrow">{meta.eyebrow}</p>
         <h3 id={`${uid}-${meta.id}-title`}>{meta.label}</h3>
         <p>{meta.description}</p>
       </div>
@@ -678,7 +673,7 @@ export function updateCheckResultText(result: UpdateCheckUiResult): string {
     case 'up_to_date':
       return '最新版を使用しています。';
     case 'update_available':
-      return `v${result.version.replace(/^v/, '')} が見つかりました。バックグラウンドでダウンロードしています。`;
+      return `v${result.version.replace(/^v/, '')} が見つかりました。準備ができるとタイトルバーに更新ボタンが表示されます。`;
     case 'already_checking':
       return 'アップデートを確認中です。少し待ってからもう一度お試しください。';
     case 'unsupported':
@@ -846,7 +841,7 @@ export function DiagnosticsGroup() {
       });
       if (!diagnosticsMounted.current || generation !== diagnosticRequestGeneration.current) return;
       if (diagnostic === null) {
-        setCopyResult({ key: selectionKey, text: 'このTaskに失敗診断はありません' });
+        setCopyResult({ key: selectionKey, text: 'このタスクに失敗診断はありません' });
         return;
       }
       await navigator.clipboard.writeText(diagnostic);
@@ -998,7 +993,7 @@ function SoundEffectsGroup() {
           onChange={(event) => setEnabled(event.target.checked)}
         />
         <span>
-          <strong>Taskの重要な状態を音で知らせる</strong>
+          <strong>タスクの重要な状態を音で知らせる</strong>
           <small>完了、失敗、承認待ちだけをMinimalサウンドで知らせます。</small>
         </span>
       </label>

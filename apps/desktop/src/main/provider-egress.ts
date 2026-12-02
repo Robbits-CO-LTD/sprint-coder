@@ -52,7 +52,7 @@ export function describeProviderEgressDenial(
     ),
   ];
   if (found.length === 0) found.push('秘密の情報に見える文字列');
-  return `送る内容（依頼の文や、この Task のこれまでの会話）に${found.join('・')}が入っているため、AI に送りませんでした。この Task からは送れないままなので、その部分を外して、新しい Task で依頼してください。`;
+  return `送る内容（依頼の文や、このタスクのこれまでの会話）に${found.join('・')}が入っているため、AI に送りませんでした。このタスクからは送れないままなので、その部分を外して、新しいタスクで依頼してください。`;
 }
 
 /** Normalize Provider-owned transport values before scanning the egress policy projection. */

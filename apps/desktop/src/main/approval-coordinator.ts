@@ -1296,7 +1296,7 @@ function perCallApprovalSubject(
       return null;
     return {
       target: `${PROJECT_MEMORY_RESOURCE_PREFIX}${memory.projectId}`,
-      label: `Project「${memory.projectName}」のメモリ`,
+      label: `プロジェクト「${memory.projectName}」のメモリ`,
       execution: stableStringify({
         projectId: memory.projectId,
         projectName: memory.projectName,

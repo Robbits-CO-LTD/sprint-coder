@@ -107,6 +107,7 @@ import {
   reasoningBatchSchema,
   runtimeStatusSchema,
   updateCheckResultSchema,
+  updateInstallStateSchema,
   updateHealthSchema,
   desktopControlActivitySchema,
   desktopControlPermissionPaneSchema,
@@ -813,6 +814,19 @@ const api: SprintCoderApi = {
       ),
   },
   updates: {
+    subscribeInstallState: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, raw: unknown) => {
+        const parsed = updateInstallStateSchema.safeParse(raw);
+        if (parsed.success) listener(parsed.data);
+      };
+      ipcRenderer.on(IPC_CHANNELS.updateInstallStateEvent, handler);
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.updateInstallStateEvent, handler);
+    },
+    getInstallState: async () =>
+      updateInstallStateSchema.parse(await ipcRenderer.invoke(IPC_CHANNELS.updateGetInstallState)),
+    restartToInstall: async () => {
+      await ipcRenderer.invoke(IPC_CHANNELS.updateRestartToInstall);
+    },
     subscribeHealth: (listener) => {
       const handler = (_event: Electron.IpcRendererEvent, raw: unknown) => {
         const parsed = updateHealthSchema.safeParse(raw);
@@ -927,10 +941,13 @@ const api: SprintCoderApi = {
     // fixed enum, Codex's is whatever the selected model advertises (issue #6). Main validates the
     // level against that model's set and rejects an unsupported one, since Codex fails the whole
     // turn rather than falling back.
-    setCodexEffort: (effort) =>
-      invoke(IPC_CHANNELS.settingsSetCodexEffort, runtimeCodexEffortSetInputSchema, z.undefined(), {
-        effort,
-      }),
+    setCodexEffort: (effort, taskId) =>
+      invoke(
+        IPC_CHANNELS.settingsSetCodexEffort,
+        runtimeCodexEffortSetInputSchema,
+        z.undefined(),
+        taskId === undefined ? { effort } : { effort, taskId },
+      ),
     getTeamModelResearch: () =>
       invoke(
         IPC_CHANNELS.settingsGetTeamModelResearch,
