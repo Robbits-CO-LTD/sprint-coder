@@ -321,7 +321,7 @@ export function Sidebar({
           aria-describedby={showWorkspaceNote ? newTaskWorkspaceNoteId : undefined}
           onClick={() => void createTask(newTaskProjectId)}
         >
-          <Plus size={15} /> 新規タスク
+          <Plus size={16} /> 新規タスク
         </button>
         {showWorkspaceNote && (
           <p className="sb-new-hint" id={newTaskWorkspaceNoteId}>
@@ -330,7 +330,7 @@ export function Sidebar({
         )}
       </div>
       <div className="sb-search">
-        <Search size={14} />
+        <Search size={16} />
         <input
           type="search"
           value={query}
@@ -527,7 +527,7 @@ export function Sidebar({
         disabled={onOpenSettings === undefined}
         title={onOpenSettings === undefined ? '設定は利用できません' : undefined}
       >
-        <Settings size={15} /> 設定
+        <Settings size={16} /> 設定
       </button>
 
       <dialog
@@ -704,19 +704,19 @@ function ProjectGroup({
             <div className="sb-menu-popover">
               {onEdit && (
                 <button onClick={onEdit}>
-                  <Pencil size={13} />
+                  <Pencil size={16} />
                   {editLabel}
                 </button>
               )}
               {onArchive && (
                 <button onClick={onArchive}>
-                  <Archive size={13} />
+                  <Archive size={16} />
                   アーカイブ
                 </button>
               )}
               {onRestore && (
                 <button onClick={onRestore}>
-                  <ArchiveRestore size={13} />
+                  <ArchiveRestore size={16} />
                   復元
                 </button>
               )}
@@ -806,7 +806,7 @@ export function TaskRow({
         {/* One column at the row's end for everything the Task is, besides its title. The Task's
             menu takes this place while the row is pointed at or holds the focus. */}
         <span className="sb-item-meta">
-          {task.pinned && <Pin size={12} />}
+          {task.pinned && <Pin size={14} />}
           {task.hasConversation === false && <span className="sb-unstarted">未開始</span>}
           <TaskActivityIndicator activity={activity} />
         </span>
@@ -825,7 +825,7 @@ export function TaskRow({
           </summary>
           <div className="sb-menu-popover">
             <button onClick={() => onTogglePin(task)}>
-              {task.pinned ? <PinOff size={13} /> : <Pin size={13} />}
+              {task.pinned ? <PinOff size={16} /> : <Pin size={16} />}
               {task.pinned ? 'ピンを解除' : 'ピン留め'}
             </button>
             {/* aria-disabled, not disabled: the item stays focusable so its reason is read. */}
@@ -837,7 +837,7 @@ export function TaskRow({
                 if (archiveBlockedReason === null) onToggleArchive(task);
               }}
             >
-              {task.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}
+              {task.archived ? <ArchiveRestore size={16} /> : <Archive size={16} />}
               {task.archived ? '復元' : 'アーカイブ'}
             </button>
             {archiveBlockedReason !== null && (
@@ -848,7 +848,7 @@ export function TaskRow({
             {commandsRunning && <StopTaskCommandsButton taskId={task.id} />}
             {canMove && (task.projectId !== null || activeProjects.length > 0) && (
               <button onClick={() => onMove(task)}>
-                <ArrowRightLeft size={13} />
+                <ArrowRightLeft size={16} />
                 Projectを移動
               </button>
             )}
@@ -866,7 +866,7 @@ export function TaskRow({
             title="閉じる"
             onClick={() => onDismissArchiveNotice?.()}
           >
-            <X size={12} />
+            <X size={14} />
           </button>
         </div>
       )}
@@ -897,7 +897,7 @@ function StopTaskCommandsButton({ taskId }: { taskId: string }) {
           });
         }}
       >
-        <Square size={11} />
+        <Square size={14} />
         {stopping ? '停止中…' : '実行中のコマンドを停止'}
       </button>
       {failure !== null && (
@@ -913,7 +913,7 @@ function StopTaskCommandsButton({ taskId }: { taskId: string }) {
 function Chevron() {
   return (
     <span className="sb-chevron" aria-hidden="true">
-      <ChevronDown size={12} />
+      <ChevronDown size={14} />
     </span>
   );
 }
@@ -946,7 +946,7 @@ export function TaskActivityIndicator({ activity }: { activity: TaskActivityStat
         aria-label="承認待ち"
         title="承認待ち"
       >
-        <TriangleAlert size={13} />
+        <TriangleAlert size={14} />
       </span>
     );
   return (
@@ -956,7 +956,7 @@ export function TaskActivityIndicator({ activity }: { activity: TaskActivityStat
       aria-label="完了"
       title="完了"
     >
-      <Check size={13} />
+      <Check size={14} />
     </span>
   );
 }

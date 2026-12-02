@@ -80,7 +80,7 @@ export function SurfaceFooter({ variant = 'main' }: { variant?: 'main' | 'node' 
     >
       {recoveryText !== null && (
         <div className="sf-row sf-row--notice" data-testid="surface-footer-recovery">
-          <TriangleAlert size={13} />
+          <TriangleAlert size={14} />
           <span className="sf-text">{recoveryText}</span>
           <button
             type="button"
@@ -89,14 +89,14 @@ export function SurfaceFooter({ variant = 'main' }: { variant?: 'main' | 'node' 
             aria-label="復元の通知を閉じる"
             onClick={acknowledgeRecovery}
           >
-            <X size={12} />
+            <X size={14} />
           </button>
         </div>
       )}
       {connection !== null && (
         <div className="sf-row" data-testid="surface-footer-connection" data-tone={connection.tone}>
           <span className="sf-dot sf-dot--failed" aria-hidden="true">
-            <X size={11} />
+            <X size={14} />
           </span>
           <span className="sf-text">{connection.text}</span>
         </div>

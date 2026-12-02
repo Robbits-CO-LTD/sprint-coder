@@ -19,9 +19,9 @@ export function ApprovalAuditRow({ approval }: { approval: ApprovalSummary }) {
     >
       <span>
         {selectedChoice === null && approval.decision === 'deny' ? (
-          <X size={13} />
+          <X size={14} />
         ) : (
-          <Check size={13} />
+          <Check size={14} />
         )}
       </span>
       <span>{selectedChoice ?? DECISION_LABEL[approval.decision]}</span>

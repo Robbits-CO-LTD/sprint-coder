@@ -117,6 +117,15 @@ describe.each(THEME_IDS)('design-token contrast audit (WCAG 2.2 AA), theme %s', 
     });
   });
 
+  it.each(CONTENT_SURFACES)('keeps primary, secondary and muted in order on --%s', (bg) => {
+    const surface = tokenRgb(bg);
+    const primary = contrastRatio(tokenRgb('text-primary'), surface);
+    const secondary = contrastRatio(tokenRgb('text-secondary'), surface);
+    const muted = contrastRatio(tokenRgb('text-muted'), surface);
+    expect(primary).toBeGreaterThan(secondary);
+    expect(secondary).toBeGreaterThan(muted);
+  });
+
   // WCAG 1.4.11: a boundary that carries meaning (an input's edge) is a non-text UI component and
   // needs 3:1. `--border-strong` exists precisely for those, so it is the token that must clear it.
   it.each(CONTROL_SURFACES)(
