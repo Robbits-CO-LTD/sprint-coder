@@ -941,10 +941,13 @@ const api: SprintCoderApi = {
     // fixed enum, Codex's is whatever the selected model advertises (issue #6). Main validates the
     // level against that model's set and rejects an unsupported one, since Codex fails the whole
     // turn rather than falling back.
-    setCodexEffort: (effort) =>
-      invoke(IPC_CHANNELS.settingsSetCodexEffort, runtimeCodexEffortSetInputSchema, z.undefined(), {
-        effort,
-      }),
+    setCodexEffort: (effort, taskId) =>
+      invoke(
+        IPC_CHANNELS.settingsSetCodexEffort,
+        runtimeCodexEffortSetInputSchema,
+        z.undefined(),
+        taskId === undefined ? { effort } : { effort, taskId },
+      ),
     getTeamModelResearch: () =>
       invoke(
         IPC_CHANNELS.settingsGetTeamModelResearch,

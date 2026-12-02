@@ -383,7 +383,7 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
             disabled={loading || busy}
             onClick={() => void load()}
           >
-            <RefreshCw size={13} /> 一覧を更新
+            <RefreshCw size={14} /> 一覧を更新
           </button>
           <button
             type="button"
@@ -494,7 +494,7 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
                       disabled={!worktree.existsOnDisk || busy}
                       onClick={() => void openFolder(worktree)}
                     >
-                      <Folder size={13} /> フォルダーを開く
+                      <Folder size={14} /> フォルダーを開く
                     </button>
                     <button
                       type="button"
@@ -506,7 +506,7 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
                       }
                       onClick={() => setConfirming(worktree)}
                     >
-                      <Trash size={13} /> 破棄
+                      <Trash size={14} /> 破棄
                     </button>
                   </div>
                   {inspection !== undefined && (

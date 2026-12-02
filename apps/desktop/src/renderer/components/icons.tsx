@@ -11,7 +11,7 @@ import type { SVGProps } from 'react';
 // `aria-hidden={false}` (and drop the parent's own label) for the rare icon-only case
 // that needs its own accessible name instead.
 
-type IconProps = SVGProps<SVGSVGElement> & { size?: number };
+type IconProps = SVGProps<SVGSVGElement> & { size?: 14 | 16 };
 
 function Icon({
   size = 16,
@@ -26,7 +26,7 @@ function Icon({
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth={1.75}
+      strokeWidth={1.5}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"

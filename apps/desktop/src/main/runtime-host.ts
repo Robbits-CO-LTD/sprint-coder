@@ -46,6 +46,7 @@ import {
 } from './runtime-start-acceptance-deadline';
 import { compilePromptGuidance, injectPromptGuidance, type PromptAgent } from './prompt-context';
 import { secureLogger } from './secure-logger';
+import { clampCodexEffort } from './codex-effort';
 import { runtimeStopConfirmationTimeoutMs } from '../runtime-host/stop-budget';
 
 type ActiveTurn = {
@@ -227,7 +228,7 @@ export class RuntimeHostClient {
     toolCatalogSnapshot: ToolCatalogSnapshot,
     preparedContext?: PreparedContext,
     teamMcp?: RuntimeTeamMcpOption,
-    // Claude-only reasoning effort (see the ADR amendment); ignored by the Codex adapter.
+    // Claude or Codex reasoning effort, depending on the runtime kind.
     effort?: string,
     // How much this Turn may write (issue #37). Decided by the caller from the Task's Access preset
     // and whether a Workspace exists — never defaulted to anything permissive here.
@@ -327,6 +328,10 @@ export class RuntimeHostClient {
       toolControllers: new Map(),
     });
     startAcceptanceDeadline.start();
+    const resolvedEffort =
+      this.kind === 'codex'
+        ? clampCodexEffort(effort ?? '', this.capabilityState.report.models, model) || undefined
+        : effort;
     const startPayload = {
       ...this.base(taskId, turnId, operationId, 1),
       input,
@@ -342,7 +347,7 @@ export class RuntimeHostClient {
       // Runtime adapters need the complete sealed guidance. Claude places it in its system prompt;
       // serializeCliExecutionPayload only removes the duplicate from the user payload.
       ...(teamMcp === undefined ? {} : { teamMcp }),
-      ...(effort === undefined ? {} : { effort }),
+      ...(resolvedEffort === undefined ? {} : { effort: resolvedEffort }),
       ...(writeScope === undefined ? {} : { writeScope }),
     };
     this.post(

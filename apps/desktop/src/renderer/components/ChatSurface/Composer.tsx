@@ -223,7 +223,7 @@ export function ComposerActionButtons({
           aria-label={policy.interrupt.label}
           title={policy.interrupt.title}
         >
-          <Square size={11} />
+          <Square size={14} />
           <span>{policy.interrupt.label}</span>
         </button>
       )}
@@ -238,11 +238,11 @@ export function ComposerActionButtons({
         title={policy.primary.title}
       >
         {policy.primary.kind === 'cancel' ? (
-          <Square size={13} />
+          <Square size={14} />
         ) : (
           <>
             {policy.primary.kind === 'queue' && <span className="send-btn-label">キュー</span>}
-            <ArrowUp size={15} />
+            <ArrowUp size={16} />
           </>
         )}
       </button>
@@ -1214,7 +1214,7 @@ export function Composer({ taskId }: { taskId: string }) {
                   title="次の送信内容でGoalを開始します。クリックで取り消し"
                   onClick={cancelGoalRequest}
                 >
-                  <Target size={13} /> Goal <X size={12} />
+                  <Target size={14} /> Goal <X size={14} />
                 </button>
               )}
               {!goalRequested && goalDraftRecovered && (
@@ -1249,7 +1249,7 @@ export function Composer({ taskId }: { taskId: string }) {
                   title="この送信で画像生成を呼び出します。クリックで取り消し"
                   onClick={() => updateImageRequested(false)}
                 >
-                  画像生成 <X size={12} />
+                  画像生成 <X size={14} />
                 </button>
               )}
               <div className="composer-run-controls" data-testid="composer-run-controls">
@@ -1345,7 +1345,7 @@ function GoalProgress({
       aria-busy={controlsPending}
     >
       <div className="goal-progress-mark" aria-hidden="true">
-        <Target size={15} />
+        <Target size={16} />
       </div>
       <div className="goal-progress-copy">
         <div className="goal-progress-title-row">
@@ -1784,7 +1784,7 @@ function PlusMenu({
       triggerTestId="composer-plus"
       triggerLabel="操作を追加"
       menuLabel="Composerの操作"
-      triggerIcon={<Plus size={15} />}
+      triggerIcon={<Plus size={16} />}
       externalTriggerRef={triggerRef}
       triggerAriaDescribedBy={errorId}
     />
@@ -1965,7 +1965,7 @@ export function AttachmentDraftList({
                 if (!busy) onRemove(attachment.id);
               }}
             >
-              <X size={13} />
+              <X size={14} />
             </button>
           </div>
         ))}

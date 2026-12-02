@@ -118,7 +118,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
           onClick={() => setOpen((value) => !value)}
           title={selected?.primaryFolder?.path ?? selected?.name ?? 'プロジェクトを選択'}
         >
-          <Folder size={15} />
+          <Folder size={16} />
           {selected?.name ?? 'プロジェクトを選択'}
         </button>
         {selected?.folderCount === 0 && (
@@ -141,7 +141,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
               <kbd>Esc</kbd>
             </div>
             <div className="project-picker-search">
-              <Search size={17} />
+              <Search size={16} />
               <input
                 autoFocus
                 type="search"
@@ -194,7 +194,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
                       </span>
                       {task?.projectId === project.id && (
                         <span className="project-picker-selection" aria-label="選択中">
-                          <Check size={15} />
+                          <Check size={16} />
                         </span>
                       )}
                     </button>
@@ -214,7 +214,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
                 {filtered.length === 0 && (
                   <div className="project-picker-empty" role="status">
                     <span className="project-picker-empty-icon">
-                      <Search size={19} />
+                      <Search size={16} />
                     </span>
                     <strong>
                       {query.trim() === ''
@@ -244,7 +244,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
                 <span>プロジェクトなしで作業</span>
                 {task?.projectId === null && (
                   <span className="project-picker-selection" aria-label="選択中">
-                    <Check size={15} />
+                    <Check size={16} />
                   </span>
                 )}
               </button>

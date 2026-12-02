@@ -89,36 +89,32 @@ type SkillCreationHandler = (
 ) => Promise<SkillCreationFailure | undefined>;
 
 /** The left-hand list, in order. It is the nav and the page switcher's source of truth, so a section
- * can never exist in one and not the other. `label` is both the nav row and the section's heading;
- * `eyebrow` is the Latin line above it. "Skill" is singular on purpose — SkillSettingsSection
+ * can never exist in one and not the other. `label` is both the nav row and the section's heading.
+ * "Skill" is singular on purpose — SkillSettingsSection
  * already contributes a heading called "Skills", and two headings with one name is something a
  * screen-reader rotor and a by-name locator both trip over. */
 export const SETTINGS_SECTIONS: readonly {
   id: SettingsSection;
   label: string;
   description: string;
-  eyebrow: string;
 }[] = [
   {
     id: 'models',
     label: 'モデルと接続',
     description: 'モデル・Effort・API',
-    eyebrow: 'Models & Connections',
   },
   {
     id: 'replies',
     label: '返事の仕方',
     description: '言葉づかい・長さ・進め方',
-    eyebrow: 'Replies',
   },
-  { id: 'team', label: 'Team', description: '新しいTeamの既定値', eyebrow: 'Team' },
-  { id: 'skills', label: 'Skill', description: '読み込みと有効化', eyebrow: 'Skills' },
-  { id: 'appearance', label: '見た目', description: 'テーマ', eyebrow: 'Appearance' },
+  { id: 'team', label: 'Team', description: '新しいTeamの既定値' },
+  { id: 'skills', label: 'Skill', description: '読み込みと有効化' },
+  { id: 'appearance', label: '見た目', description: 'テーマ' },
   {
     id: 'advanced',
     label: '詳細',
     description: '事前プロンプト・CLI検出・診断',
-    eyebrow: 'Advanced',
   },
 ];
 
@@ -443,7 +439,6 @@ function WorkspacePage({
       tabIndex={-1}
     >
       <div className="settings-page-heading">
-        <p className="settings-eyebrow">{meta.eyebrow}</p>
         <h3 id={`${uid}-${meta.id}-title`}>{meta.label}</h3>
         <p>{meta.description}</p>
       </div>

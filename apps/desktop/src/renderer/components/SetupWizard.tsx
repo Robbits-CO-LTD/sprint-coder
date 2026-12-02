@@ -1142,7 +1142,7 @@ export function SetupWizard({
             // Not while a step is being saved: it closes once the save is over.
             disabled={busy}
           >
-            <X size={18} />
+            <X size={16} />
           </button>
         )}
       </header>
@@ -1282,7 +1282,7 @@ export function SetupWizard({
                     </button>
                   )}
                   <button type="button" className="setup-secondary" onClick={openSettings}>
-                    <Settings size={15} /> 接続を設定
+                    <Settings size={16} /> 接続を設定
                   </button>
                 </div>
               </>
@@ -1492,12 +1492,12 @@ export function SetupWizard({
                   onClick={() => void chooseFolder()}
                   disabled={busy}
                 >
-                  <Folder size={19} />
+                  <Folder size={16} />
                   <span>
                     <strong>{folder?.label ?? 'フォルダーを選ぶ'}</strong>
                     <small>{folder?.path ?? '今あるフォルダーでも、新しいフォルダーでも'}</small>
                   </span>
-                  {folder && <Check size={17} />}
+                  {folder && <Check size={16} />}
                 </button>
               </>
             )}
@@ -1586,7 +1586,7 @@ export function SetupWizard({
               onClick={() => void leave('back')}
               disabled={busy}
             >
-              <ArrowLeft size={15} /> 戻る
+              <ArrowLeft size={16} /> 戻る
             </button>
             {/* In the footer, so it stays in view however small the window is. */}
             {step === 'done' && (
@@ -1627,7 +1627,7 @@ export function SetupWizard({
                     : step === 'workspace' && folder === null
                       ? 'あとで設定'
                       : '続ける'}{' '}
-                  <ArrowRight size={15} />
+                  <ArrowRight size={16} />
                 </button>
               </span>
             )}
