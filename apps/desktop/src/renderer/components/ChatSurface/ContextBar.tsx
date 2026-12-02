@@ -65,7 +65,7 @@ export function PermissionChip({ taskId }: { taskId: string }) {
   const accessStatus = hasWorkspace ? commandDescription : NO_WORKSPACE_ACCESS;
   const restriction = enforcement === 'command-unavailable' && (
     <span id={restrictionId} className="composer-access-status" title={accessStatus}>
-      {hasWorkspace ? commandDescription : 'ファイル・コマンド不可（フォルダー未設定）'}
+      {hasWorkspace ? commandDescription : 'コマンド不可（作業フォルダー未設定）'}
     </span>
   );
   const [open, setOpen] = useState(false);

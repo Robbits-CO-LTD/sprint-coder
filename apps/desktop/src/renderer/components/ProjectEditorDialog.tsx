@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { NO_WORKSPACE_ACCESS } from '../lib/access-labels';
 import type { ProjectFolder, ProjectFolderInput, ProjectSummary } from '../types/sprint-coder';
 import { useAppStore } from '../store/appStore';
 import { ProjectReferenceFolders } from './ProjectReferenceFolders';
@@ -226,8 +227,8 @@ function ProjectEditorDialogOpen({
         ) : loadFailed ? null : folders.length === 0 ? (
           <p className="project-folders-empty">
             {project === null || project.folderCount > 0
-              ? 'フォルダー未設定の間は、このプロジェクトのタスクでファイルの読み書きやコマンドの実行はできません。'
-              : 'フォルダー未設定です。'}
+              ? NO_WORKSPACE_ACCESS
+              : '作業フォルダー未設定です。'}
           </p>
         ) : (
           <ol className="project-folder-list">

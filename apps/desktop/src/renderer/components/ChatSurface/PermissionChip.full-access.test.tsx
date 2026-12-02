@@ -86,7 +86,7 @@ it('shows the real restriction by Full Access when the Task has no workspace', a
   const button = container.querySelector<HTMLButtonElement>('[data-testid="access-selector"]')!;
   expect(button.textContent).toContain('フルアクセス');
   expect(document.getElementById(button.getAttribute('aria-describedby')!)?.textContent).toContain(
-    'ファイル・コマンド不可（フォルダー未設定）',
+    'コマンド不可（作業フォルダー未設定）',
   );
   const text = await openFullAccessImpact();
   expect(text).not.toContain('作業フォルダー内のファイルの読み書き');
