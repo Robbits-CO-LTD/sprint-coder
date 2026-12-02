@@ -63,10 +63,10 @@ sudo -n /usr/bin/hdiutil attach -readonly -owners on -nobrowse -noautoopen \
   -mountpoint "$mount_dir" -quiet "$image"
 
 mounted_device() {
-  sudo -n /usr/bin/hdiutil info -plist | python3 -c '
+  sudo -n /usr/bin/hdiutil info -plist | /usr/bin/python3 -c '
 import plistlib, sys
 image, mount = sys.argv[1:]
-volumes = [entry["dev-entry"] for item in plistlib.load(sys.stdin.buffer)["images"]
+volumes = [entry["dev-entry"] for item in plistlib.loads(sys.stdin.buffer.read())["images"]
            if item.get("image-path") == image for entry in item["system-entities"]
            if entry.get("mount-point") == mount]
 if len(volumes) != 1 or not volumes[0].startswith("/dev/disk"):
