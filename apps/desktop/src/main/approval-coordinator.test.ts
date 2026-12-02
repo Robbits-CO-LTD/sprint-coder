@@ -1119,7 +1119,7 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
       capability: 'project.memory.write',
       input: { content: 'Use pnpm for installs' },
       target: 'project-memory:project-1',
-      label: 'Project「Synthetic」のメモリ',
+      label: 'プロジェクト「Synthetic」のメモリ',
     },
     draft: {
       providerName: 'skill_draft_create',

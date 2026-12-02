@@ -828,13 +828,14 @@ describe('Project protected-folder warning (issue #830)', () => {
       const ordinaryCredential = join(root, 'elsewhere', 'keys', '.ssh');
       await mkdir(ordinaryCredential, { recursive: true });
       process.env[homeVariable] = home;
-      const sentence = '保護フォルダの実際の場所を特定できず、同じ名前のフォルダを保護しています';
+      const sentence =
+        '保護フォルダーの実際の場所を特定できず、同じ名前のフォルダーを保護しています';
       expect(protectedProjectFolderWarning([lookalike])?.detail).toContain(
-        `・${lookalike}（認証情報を置くフォルダ。${sentence}）`,
+        `・${lookalike}（認証情報を置くフォルダー。${sentence}）`,
       );
       // A folder protected by its own name, not by a guess, does not carry the sentence.
       const located = protectedProjectFolderWarning([ordinaryCredential])?.detail;
-      expect(located).toContain(`・${ordinaryCredential}（認証情報を置くフォルダ）`);
+      expect(located).toContain(`・${ordinaryCredential}（認証情報を置くフォルダー）`);
       expect(located).not.toContain(sentence);
     } finally {
       if (previousHome === undefined) delete process.env[homeVariable];
@@ -8261,7 +8262,7 @@ describe('toolPermissionFacts over every path an Edit Saga call touches (issue #
 // managed harness, ApprovalCoordinator, IpcRouter.evaluateToolPermission and a real PermissionBroker.
 describe('a high-risk call in a Workspace under a protected location (issue #836)', () => {
   const protectedReason =
-    'このWorkspaceは保護された場所（アプリの内部データの場所（AppData など））にあるため、AIはここでファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダへ移動してから、Projectのフォルダに設定し直してください。';
+    'このWorkspaceは保護された場所（アプリの内部データの場所（AppData など））にあるため、AIはここでファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダーへ移動してから、プロジェクトのフォルダーに設定し直してください。';
 
   async function dispatchCreateFile(
     root: string,

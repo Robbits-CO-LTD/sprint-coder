@@ -23,7 +23,7 @@ export function skillUnavailable(
   if (skill.kind === 'chat' && count >= 5) return 'Chat Skillは最大5件です';
   if (skill.kind === 'team' && count >= 1) return 'Team Skillは最大1件です';
   if (skill.kind === 'team' && teamStarted)
-    return 'このTaskではTeamが開始済みです。別のTeam Skillは新規Taskで使用してください';
+    return 'このタスクではTeamが開始済みです。別のTeam Skillは新規タスクで使用してください';
   return undefined;
 }
 

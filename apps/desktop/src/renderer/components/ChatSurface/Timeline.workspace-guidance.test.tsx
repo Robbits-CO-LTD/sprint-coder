@@ -96,7 +96,7 @@ it('opens the current Project editor when its Task needs a folder', async () => 
   try {
     await act(async () => root.render(<Timeline taskId={task.id} />));
     await act(async () => button('作業フォルダーを選ぶ')?.click());
-    expect(container.querySelector('dialog[open] h2')?.textContent).toBe('Projectを編集');
+    expect(container.querySelector('dialog[open] h2')?.textContent).toBe('プロジェクトを編集');
     expect(listProjectFolders).toHaveBeenCalledExactlyOnceWith(project.id);
     expect(select).not.toHaveBeenCalled();
   } finally {

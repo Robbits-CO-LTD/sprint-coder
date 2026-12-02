@@ -92,9 +92,9 @@ export function TaskHeader({
           className="sidebar-toggle"
           data-testid="sidebar-toggle"
           aria-expanded={!sidebarCollapsed}
-          aria-label={sidebarCollapsed ? 'Task履歴を開く' : 'Task履歴を閉じる'}
+          aria-label={sidebarCollapsed ? 'タスク履歴を開く' : 'タスク履歴を閉じる'}
           aria-keyshortcuts={SIDEBAR_SHORTCUT_ARIA}
-          title={`${sidebarCollapsed ? 'Task履歴を開く' : 'Task履歴を閉じる'} (${SIDEBAR_SHORTCUT_LABEL})`}
+          title={`${sidebarCollapsed ? 'タスク履歴を開く' : 'タスク履歴を閉じる'} (${SIDEBAR_SHORTCUT_LABEL})`}
           onClick={onToggleSidebar}
         >
           <PanelLeft size={16} />
@@ -116,7 +116,7 @@ export function TaskHeader({
               cancel();
             }
           }}
-          aria-label="Task名を編集"
+          aria-label="タスク名を編集"
           className="task-title-input"
         />
       ) : (
@@ -125,9 +125,9 @@ export function TaskHeader({
           className="task-title"
           style={{ cursor: 'text' }}
           onClick={() => setEditing(true)}
-          title="クリックしてTask名を変更"
+          title="クリックしてタスク名を変更"
         >
-          {task.title || '無題のTask'}
+          {task.title || '無題のタスク'}
         </button>
       )}
       <span className="sr-only" role="status">

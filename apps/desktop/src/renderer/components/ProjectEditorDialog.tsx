@@ -71,7 +71,7 @@ function ProjectEditorDialogOpen({
     void listProjectFolders(projectId).then((loaded) => {
       if (!active) return;
       if (loaded === null) {
-        setError('Project foldersを読み込めませんでした。再試行してください。');
+        setError('プロジェクトのフォルダーを読み込めませんでした。再試行してください。');
         setLoadFailed(true);
         setLoading(false);
         return;
@@ -135,7 +135,7 @@ function ProjectEditorDialogOpen({
       foldersChanged &&
       savedProject.taskCount > 0 &&
       !window.confirm(
-        `${savedProject.taskCount}件の所属Taskへフォルダ変更を反映します。進行中の作業がある場合は保存が拒否されます。続けますか？`,
+        `${savedProject.taskCount}件の所属タスクへフォルダー変更を反映します。進行中の作業がある場合は保存が拒否されます。続けますか？`,
       )
     )
       return;
@@ -146,7 +146,7 @@ function ProjectEditorDialogOpen({
     try {
       if (savedProject === null) {
         const created = await createProject(submittedName, folderInputs(submittedFolders));
-        if (created === null) throw new Error('Projectを作成できませんでした。');
+        if (created === null) throw new Error('プロジェクトを作成できませんでした。');
         finishSave(created);
         return;
       }
@@ -158,7 +158,7 @@ function ProjectEditorDialogOpen({
           current.revision,
           folderInputs(submittedFolders),
         );
-        if (replaced === null) throw new Error('Project foldersを保存できませんでした。');
+        if (replaced === null) throw new Error('プロジェクトのフォルダーを保存できませんでした。');
         current = replaced;
         savedFolders = true;
         setSavedProject(replaced);
@@ -171,8 +171,8 @@ function ProjectEditorDialogOpen({
         if (renamed === null)
           throw new Error(
             savedFolders
-              ? 'フォルダ変更は保存済みです。Project名を保存できませんでした。再試行してください。'
-              : 'Project名を保存できませんでした。',
+              ? 'フォルダー変更は保存済みです。プロジェクト名を保存できませんでした。再試行してください。'
+              : 'プロジェクト名を保存できませんでした。',
           );
         current = renamed;
       }
@@ -200,9 +200,9 @@ function ProjectEditorDialogOpen({
           void save();
         }}
       >
-        <h2>{project === null ? '新しいProject' : 'Projectを編集'}</h2>
+        <h2>{project === null ? '新しいプロジェクト' : 'プロジェクトを編集'}</h2>
         <label>
-          Project名
+          プロジェクト名
           <input
             autoFocus
             required
@@ -213,19 +213,19 @@ function ProjectEditorDialogOpen({
         </label>
         <div className="project-folders-heading">
           <div>
-            <strong>フォルダ</strong>
+            <strong>フォルダー</strong>
             <span>{folders.length}/16</span>
           </div>
           <button type="button" onClick={() => void chooseFolders()} disabled={pending}>
-            フォルダを選択
+            フォルダーを選択
           </button>
         </div>
         {loading ? (
-          <p role="status">フォルダを読み込み中…</p>
+          <p role="status">フォルダーを読み込み中…</p>
         ) : loadFailed ? null : folders.length === 0 ? (
           <p className="project-folders-empty">
             {project === null || project.folderCount > 0
-              ? 'フォルダー未設定の間は、このProjectのTaskでファイルの読み書きやコマンドの実行はできません。'
+              ? 'フォルダー未設定の間は、このプロジェクトのタスクでファイルの読み書きやコマンドの実行はできません。'
               : 'フォルダー未設定です。'}
           </p>
         ) : (
@@ -343,7 +343,7 @@ function folderStatusLabel(status: ProjectFolder['status']): string {
     case 'unreadable':
       return '読取不能';
     case 'identity_changed':
-      return '別のフォルダです';
+      return '別のフォルダーです';
     case 'available':
       return '利用可能';
   }

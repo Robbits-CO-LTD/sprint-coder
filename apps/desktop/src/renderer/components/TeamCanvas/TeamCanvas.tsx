@@ -996,7 +996,7 @@ export function TeamCanvas({
             {loadFailed
               ? 'Teamを取得できませんでした'
               : detail === null
-                ? 'このTaskにはTeamがありません'
+                ? 'このタスクにはTeamがありません'
                 : 'Teamを準備しています'}
           </div>
           <button

@@ -26,7 +26,7 @@ export function accessDescription(
   if (!hasWorkspace) return NO_WORKSPACE_ACCESS;
   const sandbox = commandSandboxDescription(capability);
   if (preset === 'ask')
-    return `作業フォルダー内のファイルの読み取り・一覧も含め、許可ルールにない操作は実行前に確認します（「Task中許可」を選ぶと、このTaskでは同じ操作を確認なしで続けます）。 ${sandbox}`;
+    return `作業フォルダー内のファイルの読み取り・一覧も含め、許可ルールにない操作は実行前に確認します（「タスク中許可」を選ぶと、このタスクでは同じ操作を確認なしで続けます）。 ${sandbox}`;
   if (preset === 'full')
     return `作業フォルダー内のファイルの読み書きや、使えるコマンドは都度確認なしで実行します。 ${sandbox}`;
   const commandApproval = capability?.available ? '未許可のコマンドは実行前に確認します。' : '';

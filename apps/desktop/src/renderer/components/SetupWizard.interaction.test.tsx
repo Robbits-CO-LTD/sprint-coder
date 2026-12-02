@@ -481,7 +481,7 @@ describe('SetupWizard', () => {
     await press('setup-next');
     await press('setup-finish');
     await waitForHandOff();
-    expect(container.textContent).toContain('最初の Task を作れませんでした');
+    expect(container.textContent).toContain('最初のタスクを作れませんでした');
     await press('setup-back');
     await press('setup-folder');
     await press('setup-next');
@@ -1108,7 +1108,7 @@ describe('SetupWizard', () => {
     expect(localStorage.getItem(SETUP_COMPLETE_KEY)).toBe('1');
   });
 
-  it('"最初の Task を始める" pressed twice in the same moment makes one Project and one Task', async () => {
+  it('"最初のタスクを始める" pressed twice in the same moment makes one Project and one Task', async () => {
     installBridge({});
     pickProjectFolders.mockResolvedValue({
       canceled: false,
@@ -1179,7 +1179,7 @@ describe('SetupWizard', () => {
     await press('setup-next');
     await press('setup-finish');
     await waitForHandOff();
-    expect(container.textContent).toContain('最初の Task を作れませんでした');
+    expect(container.textContent).toContain('最初のタスクを作れませんでした');
     // The hand-off is undone: the board and the sky come back.
     expect(q('[data-testid="setup-wizard"]')?.classList.contains('is-leaving')).toBe(false);
     expect(recover).toHaveBeenCalled();

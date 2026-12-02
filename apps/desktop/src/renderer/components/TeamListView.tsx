@@ -96,7 +96,7 @@ export function TeamListView({
           {loadFailed
             ? 'Teamを取得できませんでした'
             : detail === null
-              ? 'このTaskにはTeamがありません'
+              ? 'このタスクにはTeamがありません'
               : 'Teamを準備しています'}
         </h2>
         <button type="button" className="team-back-btn" data-testid="team-back" onClick={onBack}>

@@ -919,7 +919,7 @@ export function SetupWizard({
             ?.querySelector<HTMLElement>('.setup-error, [data-testid="setup-finish"]')
             ?.focus({ preventScroll: true }),
         );
-        setError('最初の Task を作れませんでした。もう一度お試しください。');
+        setError('最初のタスクを作れませんでした。もう一度お試しください。');
         return;
       }
       writeSetupComplete();
@@ -1170,7 +1170,7 @@ export function SetupWizard({
       {/* If making the first Task takes a while, say so: never a screen with nothing on it. */}
       {leaving && (
         <p className="setup-leaving-note" role="status" data-testid="setup-leaving-note">
-          最初の Task を準備しています…
+          最初のタスクを準備しています…
         </p>
       )}
 
@@ -1597,7 +1597,7 @@ export function SetupWizard({
                 onClick={() => void finish()}
                 disabled={busy}
               >
-                {replay ? '完了' : busy ? 'Task を準備中…' : '最初の Task を始める'}{' '}
+                {replay ? '完了' : busy ? 'タスクを準備中…' : '最初のタスクを始める'}{' '}
                 {replay ? <Check size={16} /> : <ArrowRight size={16} />}
               </button>
             )}

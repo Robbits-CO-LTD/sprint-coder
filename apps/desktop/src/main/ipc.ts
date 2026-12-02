@@ -3505,7 +3505,7 @@ export class IpcRouter {
                 signal,
                 type: 'warning',
                 title: 'フルアクセスを有効にしますか？',
-                message: 'フルアクセスはTaskのWorkspace操作を拡張します。',
+                message: 'フルアクセスはタスクのWorkspace操作を拡張します。',
                 detail: fullAccessConfirmationDetail(process.platform),
                 buttons: ['キャンセル', 'フルアクセスを有効化'],
                 defaultId: 0,
@@ -6592,7 +6592,7 @@ export class IpcRouter {
         this.handleRuntimeFailure(kind, taskId, started.turnId, {
           code: 'RUNTIME_FAILED',
           userMessage:
-            'Projectのフォルダが見つからないか、読取不能、または別のフォルダへ変更されています。再リンクしてから再試行してください。',
+            'プロジェクトのフォルダーが見つからないか、読取不能、または別のフォルダーへ変更されています。再リンクしてから再試行してください。',
           retryable: false,
         });
         return;
@@ -7740,10 +7740,11 @@ export class IpcRouter {
   } {
     const manifest = this.persistence.getContextSealManifest('turn', context.turnId);
     if (manifest.taskId !== context.taskId || manifest.projectId === null)
-      throw new Error('Projectに所属しないTurnではProject Memoryを利用できません');
+      throw new Error('プロジェクトに所属しないTurnではプロジェクトメモリを利用できません');
     const projectId = manifest.projectId;
     const project = this.persistence.listProjects().find(({ id }) => id === projectId);
-    if (project === undefined) throw new Error('Project Memoryの対象Projectが見つかりません');
+    if (project === undefined)
+      throw new Error('プロジェクトメモリの対象プロジェクトが見つかりません');
     return { projectId, projectName: project.name };
   }
 
@@ -7755,10 +7756,10 @@ export class IpcRouter {
     const content = parseProjectMemoryCandidate(input);
     const manifest = this.persistence.getContextSealManifest('turn', context.turnId);
     if (manifest.taskId !== context.taskId || manifest.projectId === null)
-      throw new Error('Projectに所属しないTurnではProject Memoryを利用できません');
+      throw new Error('プロジェクトに所属しないTurnではプロジェクトメモリを利用できません');
     // The approval named one Project; a memory is never queued for any other.
     if (expectedProjectId !== undefined && manifest.projectId !== expectedProjectId)
-      throw new Error('承認したProjectとTurnのProjectが一致しません');
+      throw new Error('承認したプロジェクトとTurnのプロジェクトが一致しません');
     const pending = appendProjectMemoryCandidate(
       this.pendingProjectMemoriesByTurn.get(context.turnId) ?? [],
       { projectId: manifest.projectId, content },
@@ -9312,7 +9313,7 @@ export class IpcRouter {
               modelPreparation: 'not_required',
             },
             describeProviderEgressDenial(initialEgress.disclosureReasons) ??
-              '送信ポリシーでProviderへの送信が拒否されました。Taskのローカル限定設定と機密情報の有無を確認してください。',
+              '送信ポリシーでProviderへの送信が拒否されました。タスクのローカル限定設定と機密情報の有無を確認してください。',
           );
         if (
           providerImageDispatch !== undefined &&
@@ -11290,7 +11291,7 @@ async function confirmProjectFolderAccess(
     buttons: ['追加する', 'キャンセル'],
     defaultId: 1,
     cancelId: 1,
-    title: '保護された場所のフォルダ',
+    title: '保護された場所のフォルダー',
     ...warning,
   });
   if (confirmation.response !== 0)
@@ -11313,10 +11314,10 @@ export async function confirmProjectFolderRelink(
     return;
   const confirmation = await dialog.showMessageBox(window, {
     type: 'warning',
-    title: 'Projectフォルダの再リンク',
-    message: '識別情報が変わったフォルダを再登録しますか？',
+    title: 'プロジェクトフォルダーの再リンク',
+    message: '識別情報が変わったフォルダーを再登録しますか？',
     detail:
-      '同じパスでもフォルダが置き換わっている場合があります。同一性を確認できない保存済み参照は無効にして保持します。',
+      '同じパスでもフォルダーが置き換わっている場合があります。同一性を確認できない保存済み参照は無効にして保持します。',
     buttons: ['キャンセル', '再登録する'],
     defaultId: 0,
     cancelId: 0,
@@ -11339,18 +11340,18 @@ export function protectedProjectFolderWarning(
       : [
           `・${path}（${protectedWorkspaceRootLabel(classification)}${
             protectedWorkspaceRootLocationUnknown(path)
-              ? '。保護フォルダの実際の場所を特定できず、同じ名前のフォルダを保護しています'
+              ? '。保護フォルダーの実際の場所を特定できず、同じ名前のフォルダーを保護しています'
               : ''
           }）`,
         ];
   });
   if (protectedFolders.length === 0) return null;
   return {
-    message: 'このフォルダは保護された場所にあります。Projectに追加しますか？',
+    message: 'このフォルダーは保護された場所にあります。プロジェクトに追加しますか？',
     detail: [
       ...protectedFolders,
       '',
-      'AIはこの場所のファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダへ移動してから追加することをおすすめします。',
+      'AIはこの場所のファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダーへ移動してから追加することをおすすめします。',
     ].join('\n'),
   };
 }
@@ -11368,8 +11369,8 @@ async function confirmHomeDirectoryAccess(
     buttons: ['許可する', 'キャンセル'],
     defaultId: 1,
     cancelId: 1,
-    title: 'ホームフォルダへのアクセス',
-    message: 'ホームフォルダ全体をProjectに追加しますか？',
+    title: 'ホームフォルダーへのアクセス',
+    message: 'ホームフォルダー全体をプロジェクトに追加しますか？',
     detail: '広い範囲のファイルが読み書き対象になります。',
   });
   if (confirmation.response !== 0)
@@ -11449,37 +11450,37 @@ export function toPublicError(error: unknown): PublicError {
   if (error instanceof ProjectConflictError)
     return {
       code: 'OPERATION_CONFLICT',
-      userMessage: 'Projectが別の操作で更新されました。最新状態を読み直してください。',
+      userMessage: 'プロジェクトが別の操作で更新されました。最新状態を読み直してください。',
       retryable: true,
     };
   if (error instanceof ProjectFolderMutationBlockedError)
     return {
       code: 'OPERATION_CONFLICT',
-      userMessage: '実行中または復旧中の作業があるため、Projectのフォルダを変更できません。',
+      userMessage: '実行中または復旧中の作業があるため、プロジェクトのフォルダーを変更できません。',
       retryable: true,
     };
   if (error instanceof ProjectArchivedError)
     return {
       code: 'INVALID_REQUEST',
-      userMessage: 'アーカイブ済みProjectにはTaskを追加できません。',
+      userMessage: 'アーカイブ済みプロジェクトにはタスクを追加できません。',
       retryable: false,
     };
   if (error instanceof TaskAssignmentBlockedError)
     return {
       code: 'INVALID_REQUEST',
-      userMessage: 'Teamの実行またはMissionが進行中のため、Taskを移動できません。',
+      userMessage: 'Teamの実行またはMissionが進行中のため、タスクを移動できません。',
       retryable: false,
     };
   if (error instanceof ReferenceInUseError)
     return {
       code: 'REFERENCE_IN_USE',
-      userMessage: 'このTaskの参照ファイルをProjectから削除してから移動してください。',
+      userMessage: 'このタスクの参照ファイルをプロジェクトから削除してから移動してください。',
       retryable: false,
     };
   if (error instanceof InvalidProjectError)
     return {
       code: 'INVALID_REQUEST',
-      userMessage: 'Projectの入力内容を確認してください。',
+      userMessage: 'プロジェクトの入力内容を確認してください。',
       retryable: false,
     };
   if (error instanceof MutationQuarantinedError)

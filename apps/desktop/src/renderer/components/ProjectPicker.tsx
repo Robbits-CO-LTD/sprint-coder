@@ -132,11 +132,11 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
           </button>
         )}
         {open && (
-          <div className="project-picker-popover" role="dialog" aria-label="Projectを選択">
+          <div className="project-picker-popover" role="dialog" aria-label="プロジェクトを選択">
             <div className="project-picker-header">
               <div>
-                <strong>Projectを切り替え</strong>
-                <span>このTaskの作業場所を選択</span>
+                <strong>プロジェクトを切り替え</strong>
+                <span>このタスクの作業場所を選択</span>
               </div>
               <kbd>Esc</kbd>
             </div>
@@ -146,8 +146,8 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
                 autoFocus
                 type="search"
                 value={query}
-                placeholder="Projectを検索"
-                aria-label="Projectを検索"
+                placeholder="プロジェクトを検索"
+                aria-label="プロジェクトを検索"
                 onChange={(event) => setQuery(event.target.value)}
               />
               {query !== '' && (
@@ -169,7 +169,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
               <div
                 className="project-picker-options"
                 role={filtered.length > 0 ? 'list' : undefined}
-                aria-label={filtered.length > 0 ? 'Project一覧' : undefined}
+                aria-label={filtered.length > 0 ? 'プロジェクト一覧' : undefined}
               >
                 {filtered.map((project) => (
                   <div className="project-picker-option-row" role="listitem" key={project.id}>
@@ -218,12 +218,12 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
                     </span>
                     <strong>
                       {query.trim() === ''
-                        ? 'Projectはまだありません'
-                        : '一致するProjectはありません'}
+                        ? 'プロジェクトはまだありません'
+                        : '一致するプロジェクトはありません'}
                     </strong>
                     <span>
                       {query.trim() === ''
-                        ? '新しく作成するか、Projectなしで作業を続けられます。'
+                        ? '新しく作成するか、プロジェクトなしで作業を続けられます。'
                         : '検索語を変えて、もう一度お試しください。'}
                     </span>
                   </div>
@@ -235,13 +235,13 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
                 <span className="project-picker-action-icon project-picker-action-icon-accent">
                   <Plus size={16} />
                 </span>
-                <span>新しいProject</span>
+                <span>新しいプロジェクト</span>
               </button>
               <button type="button" disabled={pending} onClick={() => void choose(null)}>
                 <span className="project-picker-action-icon">
                   <X size={16} />
                 </span>
-                <span>Projectなしで作業</span>
+                <span>プロジェクトなしで作業</span>
                 {task?.projectId === null && (
                   <span className="project-picker-selection" aria-label="選択中">
                     <Check size={15} />
@@ -250,7 +250,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
               </button>
             </div>
             <div className="sr-only" aria-live="polite">
-              {pending ? 'Projectを変更中です' : `${filtered.length}件のProject`}
+              {pending ? 'プロジェクトを変更中です' : `${filtered.length}件のプロジェクト`}
             </div>
           </div>
         )}

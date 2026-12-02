@@ -536,11 +536,11 @@ describe('TeamRetainedWorktreesDialog (issue #544)', () => {
     await renderDialog();
     const [withSubmodule, plain] = items();
     expect(withSubmodule!.textContent).toContain(
-      '（フォルダはもうありません。破棄すると、Gitの記録に残っているsubmoduleのコミットも削除されます）',
+      '（フォルダーはもうありません。破棄すると、Gitの記録に残っているsubmoduleのコミットも削除されます）',
     );
     expect(withSubmodule!.textContent).not.toContain('記録だけを片付けます');
     expect(plain!.textContent).toContain(
-      '（フォルダはもうありません。破棄すると記録だけを片付けます）',
+      '（フォルダーはもうありません。破棄すると記録だけを片付けます）',
     );
     expect(plain!.textContent).not.toContain('submoduleのコミット');
 
