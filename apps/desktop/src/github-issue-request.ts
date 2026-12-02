@@ -53,6 +53,8 @@ export function githubInputHelp(action: GithubAction): string {
 
 const issueLine =
   /^(?:(.*?)\s*(?:に|へ)\s*)?(?:(?:GitHub(?:\s+CLI)?|gh)\s*(?:の|で)?\s*)?Issue\s*を\s*(?:起票|作成)して(?:ください)?[。！!]?$/iu;
+const issueDraftFollowup =
+  /^(?:に|へ)\s*(?:Issue\s*を\s*)?(?:起票|作成)して(?:ください)?[。！!]?$/iu;
 const repositoryName =
   /^(?:https:\/\/github\.com\/)?([a-z\d][a-z\d-]{0,38})\/([a-z\d_.-]{1,100})\/?$/iu;
 const fields = /^タイトル[ \t]*[:：][ \t]*([^\n]+)\n本文[ \t]*[:：][ \t]*([\s\S]*)$/u;
@@ -154,6 +156,27 @@ export function parseGithubChatInput(text: string) {
   return write === null ? null : { operation: 'write' as const, input: write };
 }
 
+export function isGithubIssueDraftRequest(text: string): boolean {
+  const [first = '', second, ...rest] = text.trim().split(/\r?\n/u);
+  if (second === undefined) {
+    const issue = issueLine.exec(first);
+    const target = issue?.[1]?.trim();
+    return (
+      issue !== null &&
+      (target === undefined ||
+        /^GitHub$/iu.test(target) ||
+        parseGithubIssueRepository(target) !== null)
+    );
+  }
+  if (rest.length > 0 || !issueDraftFollowup.test(second.trim())) return false;
+  const target = first.trim();
+  return (
+    /^https:\/\/github\.com\//iu.test(target) &&
+    (parseGithubIssueRepository(target) !== null ||
+      parseGithubIssueRepository(target.replace(/\/issues\/?$/iu, '')) !== null)
+  );
+}
+
 export function parseGithubActionInput(
   text: string,
 ):
@@ -170,7 +193,7 @@ export function parseGithubActionInput(
   const issueTarget = issueTargetPattern.exec(issuePath);
   // File paths may include “github” or “issue”; only an Issue URL or explicit intent opts in.
   if (!issue && !pull && (!comment || (!issueTarget && !explicitCommentLine.test(namedLine))))
-    return null;
+    return isGithubIssueDraftRequest(text) ? { kind: 'incomplete', action: 'issue' } : null;
   const action = issue ? 'issue' : pull ? 'pull' : 'comment';
   const incomplete = { kind: 'incomplete', action } as const;
   const content = other.join('\n');

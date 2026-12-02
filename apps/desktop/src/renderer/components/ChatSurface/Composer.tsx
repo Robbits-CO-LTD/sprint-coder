@@ -1002,7 +1002,11 @@ export function Composer({ taskId }: { taskId: string }) {
               <p role="status">
                 {githubActionHasExtras
                   ? 'GitHubに送るときは、画像やSkillを外してください。'
-                  : '送信先と内容を確認し、承認した場合にだけGitHubに送ります。'}
+                  : githubAction.operation === 'write' &&
+                      githubAction.input.kind === 'incomplete' &&
+                      githubAction.input.action === 'issue'
+                    ? '起票案または入力例を表示します。'
+                    : '送信先と内容を確認し、承認した場合にだけGitHubに送ります。'}
               </p>
               {githubExample !== null && (
                 <button

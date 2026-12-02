@@ -19,6 +19,7 @@ import {
   GITHUB_PUSH_INPUT_EXAMPLE,
   githubInputHelp,
   parseGithubChatInput,
+  isGithubIssueDraftRequest,
   type parseGithubActionInput,
   type parseGithubPushInput,
 } from '../github-issue-request';
@@ -6515,17 +6516,32 @@ export class IpcRouter {
     }
     if (githubAction?.operation === 'write') {
       const githubIssue = githubAction.input;
-      await this.runGithubWrite(
-        started,
-        started.skills.length === 0 && !this.attachmentCapabilityByTurn.has(started.turnId)
-          ? githubIssue
-          : {
-              kind: 'incomplete',
-              action:
-                githubIssue.kind === 'create' ? githubIssue.request.action : githubIssue.action,
-            },
-      );
-      return;
+      const textOnly =
+        started.skills.length === 0 && !this.attachmentCapabilityByTurn.has(started.turnId);
+      const draftWithAi =
+        textOnly &&
+        githubIssue.kind === 'incomplete' &&
+        githubIssue.action === 'issue' &&
+        isGithubIssueDraftRequest(started.text) &&
+        (await this.canDraftGithubIssueWithAi(started));
+      if (
+        this.canceledRuntimeTurns.has(started.turnId) ||
+        this.persistence.getActiveTurnId(taskId) !== started.turnId
+      )
+        return;
+      if (!draftWithAi || this.persistence.getTask(taskId).localOnly) {
+        await this.runGithubWrite(
+          started,
+          textOnly
+            ? githubIssue
+            : {
+                kind: 'incomplete',
+                action:
+                  githubIssue.kind === 'create' ? githubIssue.request.action : githubIssue.action,
+              },
+        );
+        return;
+      }
     }
     const retired = isRetiredManagedLocal(
       started.modelSelection.connectionId,
@@ -8320,6 +8336,29 @@ export class IpcRouter {
       kind,
       capability.models.map(({ id }) => id),
     );
+  }
+
+  private async canDraftGithubIssueWithAi(started: StartedTurn): Promise<boolean> {
+    if (this.persistence.getTask(started.event.taskId).localOnly) return false;
+    const { modelSelection } = started;
+    try {
+      if (isRetiredManagedLocal(modelSelection.connectionId, modelSelection.requestedProvider))
+        return false;
+      const builtin = builtinRuntimeForModelSelection(modelSelection);
+      if (builtin === null && modelSelection.connectionId !== null) {
+        const connection = this.persistence.getProviderConnection(modelSelection.connectionId);
+        return (
+          connection.enabled &&
+          connection.providerId === modelSelection.requestedProvider &&
+          (connection.verification.status === 'verified' ||
+            connection.verification.status === 'not_required')
+        );
+      }
+      const kind = builtin?.runtimeKind ?? started.runtimeKind;
+      return kind !== 'mock' && (await this.runtimeFor(kind).probe()).readiness === 'ready';
+    } catch {
+      return false;
+    }
   }
 
   private allowsMockRuntime(): boolean {

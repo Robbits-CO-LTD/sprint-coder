@@ -63,7 +63,7 @@ const commentInput =
 const pullInput =
   'https://github.com/team/repo にPRを作成して\n元ブランチ: fix/settings\n先ブランチ: main\nタイトル: 設定の修正\n本文: 設定画面を修正しました。';
 
-function harness(text = input) {
+function harness(text = input, connected = false) {
   const localOnly = vi.fn(() => false);
   let activeTurn: string | null = 'turn-1';
   let policyEpoch = 1;
@@ -71,6 +71,7 @@ function harness(text = input) {
     activeTurn = null;
   });
   const appendDelta = vi.fn();
+  const startProviderTurn = vi.fn().mockResolvedValue(undefined);
   const prepareLocalGithubPush = vi.fn();
   const cancelTurnAndFinishGoal = vi.fn((_taskId: string, _turnId: string, _message?: string) => {
     activeTurn = null;
@@ -86,6 +87,11 @@ function harness(text = input) {
     replaceActiveTurn,
     getPermissionPolicy: () => ({ policyEpoch, revokedCapabilities: [] }),
     getTask: () => ({ localOnly: localOnly() }),
+    getProviderConnection: () => ({
+      enabled: connected,
+      providerId: 'test-provider',
+      verification: { status: 'verified' },
+    }),
     readTurnWorkspaceSetForTask: () => ({
       primaryRootId: 'root',
       roots: [{ rootId: 'root', path: '/fixture' }],
@@ -106,6 +112,11 @@ function harness(text = input) {
       canceledRuntimeTurns: new Set(),
       pendingTaskTitles: new Map(),
       attachmentCapabilityByTurn: new Map(),
+      quarantinedRuntimeTasks: new Set(),
+      turnStreamingResources: { begin: () => ({}) },
+      turnRuntimes: new Map(),
+      turnWorkspaceByTurn: new Map(),
+      startProviderTurn,
       publish: vi.fn(),
       finishAndAdvance: finish,
     },
@@ -115,7 +126,13 @@ function harness(text = input) {
     text,
     runtimeKind: 'mock',
     model: 'auto',
-    modelSelection: { connectionId: null, requestedProvider: null, requestedModel: null },
+    modelSelection: connected
+      ? {
+          connectionId: 'test-connection',
+          requestedProvider: 'test-provider',
+          requestedModel: 'test-model',
+        }
+      : { connectionId: null, requestedProvider: null, requestedModel: null },
     skills: [],
     autoSkills: [],
     teamTurn: false,
@@ -138,6 +155,7 @@ function harness(text = input) {
   };
   return {
     prepareLocalGithubPush,
+    startProviderTurn,
     start: () => router.startSelectedRuntime(started, true),
     registerIpc() {
       type Handler = (input: object, event: object, envelope: object) => Promise<unknown>;
@@ -464,6 +482,34 @@ describe('GitHub Issue request in chat', () => {
       expect.stringContaining(GITHUB_ISSUE_INPUT_EXAMPLE),
     );
   });
+
+  it.each(['GitHubにIssueを起票して', 'https://github.com/team/repo/issues\nに起票して'])(
+    'drafts a short issue request through the selected AI without GitHub egress (%s)',
+    async (text) => {
+      const online = harness(text, true);
+      await online.registerIpc().start();
+      expect(online.startProviderTurn).toHaveBeenCalledWith(
+        expect.objectContaining({ text }),
+        'test-connection',
+        false,
+        [],
+      );
+
+      const local = harness(text, true);
+      local.localOnly.mockReturnValue(true);
+      await local.registerIpc().start();
+      expect(local.startProviderTurn).not.toHaveBeenCalled();
+      expect(local.finish).toHaveBeenCalledWith(
+        'task-1',
+        'turn-1',
+        'completed',
+        expect.stringContaining(GITHUB_ISSUE_INPUT_EXAMPLE),
+      );
+      expect(showMessageBox).not.toHaveBeenCalled();
+      expect(login).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
 
   it('blocks a local-only Task and rechecks authority after reading the login', async () => {
     const local = harness();
