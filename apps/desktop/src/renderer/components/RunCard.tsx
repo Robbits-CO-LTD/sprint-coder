@@ -105,7 +105,7 @@ export function RunCard({
               onClick={() => setExpanded((value) => !value)}
             >
               <span className={`run-title${isWorking ? ' sheen' : ''}`}>{label}</span>
-              <ChevronDown className="think-chevron" size={13} aria-hidden="true" />
+              <ChevronDown className="think-chevron" size={14} aria-hidden="true" />
             </button>
           ) : (
             // Non-interactive span, not a disabled button: there is nothing to disclose, and a
