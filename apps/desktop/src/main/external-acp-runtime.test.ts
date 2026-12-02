@@ -96,7 +96,13 @@ rl.on('line', line => {
       if (scenario.startsWith('tool-')) {
         const prompt = request.params.prompt[0].text;
         const marker = prompt.match(/^SPRINT_TOOL_[a-f0-9-]+$/m)?.[0];
-        if (scenario === 'tool-result') {
+        if (scenario === 'tool-draft-retry') {
+          const continued = prompt.includes('"toolCallId":"approved-draft"') && prompt.includes('"content":"Please try again."');
+          output(sessionId, continued ? 'Recovered from the previous Draft result.' : 'Missing retry context.');
+        } else if (scenario === 'tool-draft-incomplete') {
+          output(sessionId, marker + '\n' + JSON.stringify({name: 'skill_draft_create', input: {}}));
+          reply({stopReason:'max_tokens'}); break;
+        } else if (scenario === 'tool-result') {
           const hasResult = prompt.includes('The final tool message above is the actual result') && prompt.includes('native terminal, filesystem, built-in tools and subagents are disabled') && prompt.includes('"role":"tool"') && prompt.includes('"toolCallId":"call-1"');
           output(sessionId, hasResult ? 'used actual result' : 'missing result');
         } else {
@@ -162,8 +168,7 @@ describe('External ACP text chat', () => {
     request: Partial<ProviderExecutionRequest> = {},
   ) {
     scenario.behavior = behavior;
-    const active = new ExternalAcpRuntime(EXTERNAL_ACP_AGENTS[0], root);
-    runtime = active;
+    const active = (runtime ??= new ExternalAcpRuntime(EXTERNAL_ACP_AGENTS[0], root));
     const output: CanonicalProviderEvent[] = [];
     const signal = AbortSignal.timeout(10_000);
     for await (const event of active.execute(
@@ -305,6 +310,47 @@ describe('External ACP text chat', () => {
       )[0],
     ).toEqual({ type: 'output_delta', text: 'used actual result' });
   });
+  it('discards a Draft call from an incomplete ACP response before a new execution continues', async () => {
+    const draftTool = {
+      name: 'skill_draft_create',
+      description: 'Create a Skill Draft',
+      inputSchema: { type: 'object' },
+    };
+    const messages: ProviderExecutionRequest['messages'] = [
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ callId: 'approved-draft', name: draftTool.name, input: {} }],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'approved-draft',
+        toolName: draftTool.name,
+        content: 'Draft created.',
+      },
+      { role: 'user', content: 'Summarize what happened.' },
+    ];
+    const failed = await execute('tool-draft-incomplete', undefined, {
+      tools: [draftTool],
+      messages,
+    });
+    expect(failed).toMatchObject([
+      { type: 'error', error: { providerCode: 'incomplete_response', retryable: false } },
+    ]);
+    await expect(runtime?.cancel(id)).resolves.toBeUndefined();
+
+    const retried = await execute('tool-draft-retry', undefined, {
+      executionId: `${id}-manual-retry`,
+      tools: [draftTool],
+      messages: [...messages, { role: 'user', content: 'Please try again.' }],
+    });
+    expect(retried).toEqual([
+      { type: 'output_delta', text: 'Recovered from the previous Draft result.' },
+      { type: 'resolution', resolution: { resolvedProvider: 'opencode', resolvedModel: modelId } },
+      { type: 'completed', stopReason: 'end_turn' },
+    ]);
+  });
+
   it('cancels reverse permission requests and discards frames from other sessions', async () => {
     expect(await execute('success')).toEqual([
       { type: 'output_delta', text: 'expected' },
