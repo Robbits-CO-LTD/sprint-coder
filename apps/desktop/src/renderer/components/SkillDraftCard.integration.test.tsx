@@ -6,8 +6,9 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { IPC_CHANNELS, type CommandResult, type SprintCoderApi } from '@sprint-coder/contracts';
-import { IpcRouter } from '../../main/ipc';
+import { IpcRouter, TaskMailbox } from '../../main/ipc';
 import { SkillSettingsService } from '../../main/skill-settings-service';
+import { UpdateInstallMutationGate } from '../../main/update-install-mutation-gate';
 import { useAppStore } from '../store/appStore';
 import { SkillDraftCard } from './SkillDraftCard';
 
@@ -25,7 +26,7 @@ vi.mock('electron', () => ({
   dialog: {},
   globalShortcut: {},
   ipcMain: { handle: bridge.handle, on: vi.fn() },
-  ipcRenderer: { invoke: bridge.invoke },
+  ipcRenderer: { invoke: bridge.invoke, on: vi.fn(), removeListener: vi.fn() },
   MessageChannelMain: class {},
   nativeImage: {},
   safeStorage: {},
@@ -80,7 +81,13 @@ it.each([
     try {
       const draft = await service.createDraft(syntheticSkill);
       if (action === 'install') {
-        const other = await service.createDraft(syntheticSkill);
+        const other = await service.createDraft({
+          ...syntheticSkill,
+          files: syntheticSkill.files.map((file) => ({
+            ...file,
+            content: `${file.content}\nCheck the build.`,
+          })),
+        });
         await service.installDraft(other.id, other.digest);
       } else {
         await service.discardDraft(draft.id);
@@ -111,6 +118,8 @@ it.each([
       // rejection, the service's real disk state and the React card all use product code.
       const router: IpcRouter = Object.assign(Object.create(IpcRouter.prototype), {
         skillSettings: service,
+        mailbox: new TaskMailbox(),
+        updateInstallMutationGate: new UpdateInstallMutationGate(),
         trustedRendererOrigin: 'http://localhost:5173',
         window: { webContents: { id: 1, once: vi.fn() } },
       });

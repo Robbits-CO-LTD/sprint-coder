@@ -84,6 +84,7 @@ function createHarness(
     getActiveTurnId: () => 'turn-1',
     getStoredRuntime: () => 'mock',
     getTask: () => ({ id: 'task-1', projectId: options.projectId ?? null }),
+    listProjectReferenceFolders: () => [],
     getPermissionPolicy: () => ({ preset: 'ask', policyEpoch: 1 }),
     getEffort: () => 'high',
     getCodexEffort: () => '',
@@ -721,8 +722,15 @@ describe('the Workspace check before a Turn may be offered Team (issue #1241)', 
   function entryRouter() {
     const router = Object.create(IpcRouter.prototype) as EntryProbe;
     const handlers = new Map<string, Handler>();
-    const register = (channel: string, _input: unknown, _output: unknown, handler: Handler) =>
-      handlers.set(channel, handler);
+    const register = (
+      channel: string,
+      inputSchema: { parse(input: unknown): Record<string, unknown> },
+      _output: unknown,
+      handler: Handler,
+    ) =>
+      handlers.set(channel, (input, event, envelope) =>
+        handler(inputSchema.parse(input), event, envelope),
+      );
     const order: string[] = [];
     const runMutation = vi.fn(() => {
       order.push('start-transaction');
@@ -752,7 +760,15 @@ describe('the Workspace check before a Turn may be offered Team (issue #1241)', 
   }
 
   it.each([
-    [IPC_CHANNELS.turnsStart, { taskId: 'task-1', text: 'Write three pages', attachmentIds: [] }],
+    [
+      IPC_CHANNELS.turnsStart,
+      {
+        taskId: 'task-1',
+        text: 'Write three pages',
+        attachmentIds: [],
+        attachmentSelectionIdentity: null,
+      },
+    ],
     [IPC_CHANNELS.turnsQueue, { taskId: 'task-1', text: 'Write three pages' }],
     [IPC_CHANNELS.turnsStopAndSend, { taskId: 'task-1', text: 'Write three pages' }],
     [IPC_CHANNELS.goalsStart, { taskId: 'task-1', objective: 'Write three pages' }],
