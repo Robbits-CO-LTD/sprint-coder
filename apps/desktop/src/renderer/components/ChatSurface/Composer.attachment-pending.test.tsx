@@ -44,6 +44,7 @@ beforeEach(async () => {
       turns: { start, cancel: vi.fn().mockResolvedValue(undefined) },
       attachments: {
         paste: vi.fn().mockReturnValue(paste.promise),
+        subscribeDrop: vi.fn(),
         listDraft,
         capability: vi.fn().mockResolvedValue({
           status: 'supported',
@@ -57,6 +58,7 @@ beforeEach(async () => {
     {
       ...useAppStore.getInitialState(),
       selectedTaskId: taskId,
+      desktopControlDropActivity: { active: false, generation: 0 },
       draftByTask: { [taskId]: 'describe image' },
       attachmentCapabilityByTask: {
         [taskId]: { status: 'supported', reason: null, selectionIdentity: 'selection-one' },
@@ -79,6 +81,205 @@ afterEach(async () => {
 });
 const send = () =>
   container.querySelector<HTMLButtonElement>('[data-testid="composer-send-button"]')!;
+const editor = () => container.querySelector<HTMLDivElement>('.composer-editor')!;
+
+function dragEvent(
+  type: string,
+  target: Element,
+  options: {
+    files?: boolean;
+    relatedTarget?: Element;
+  } = {},
+): Event {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  Object.assign(event, {
+    dataTransfer: {
+      types: options.files ? ['Files'] : ['text/plain'],
+      items: [],
+      dropEffect: 'none',
+    },
+    relatedTarget: options.relatedTarget ?? null,
+  });
+  target.dispatchEvent(event);
+  return event;
+}
+
+it('highlights file drags in the editor, preserves text drops and lets a file drop bubble', async () => {
+  const highlighted = () => editor().hasAttribute('data-image-drop-highlighted');
+  expect(editor().dataset.imageDropTask).toBe(taskId);
+  expect(editor().dataset.imageDropSelection).toBe('selection-one');
+  const textarea = editor().querySelector('textarea')!;
+  await act(async () => {
+    expect(dragEvent('dragover', textarea).defaultPrevented).toBe(false);
+    expect(dragEvent('drop', textarea).defaultPrevented).toBe(false);
+  });
+  expect(highlighted()).toBe(false);
+  await act(async () => dragEvent('dragenter', textarea, { files: true }));
+  expect(highlighted()).toBe(true);
+  await act(async () => dragEvent('dragleave', textarea, { relatedTarget: editor() }));
+  expect(highlighted()).toBe(true);
+  await act(async () => dragEvent('dragleave', textarea, { relatedTarget: container }));
+  expect(highlighted()).toBe(false);
+  await act(async () => dragEvent('dragenter', editor(), { files: true }));
+  expect(highlighted()).toBe(true);
+  const observed = vi.fn();
+  document.addEventListener('drop', observed, { once: true });
+  await act(async () => {
+    expect(dragEvent('drop', textarea, { files: true }).defaultPrevented).toBe(true);
+  });
+  expect(observed).toHaveBeenCalledOnce();
+  expect(highlighted()).toBe(false);
+  expect(start).not.toHaveBeenCalled();
+});
+
+it('clears a highlight if the same Composer is moved to another portal host', async () => {
+  const nextHost = document.createElement('div');
+  document.body.append(nextHost);
+  const original = editor();
+  await act(async () => dragEvent('dragenter', original, { files: true }));
+  expect(original.hasAttribute('data-image-drop-highlighted')).toBe(true);
+  await act(async () => nextHost.append(container));
+  expect(editor()).toBe(original);
+  expect(original.hasAttribute('data-image-drop-highlighted')).toBe(false);
+  document.body.append(container);
+  nextHost.remove();
+});
+
+it('clears the highlight when the guard turns on and shows a reason for rejected file drops', async () => {
+  await act(async () => dragEvent('dragenter', editor(), { files: true }));
+  expect(editor().hasAttribute('data-image-drop-highlighted')).toBe(true);
+  await act(async () =>
+    useAppStore.setState({ desktopControlDropActivity: { active: true, generation: 1 } }),
+  );
+  expect(editor().dataset.imageDropSelection).toBeUndefined();
+  expect(editor().hasAttribute('data-image-drop-highlighted')).toBe(false);
+  await act(async () =>
+    useAppStore.setState({ desktopControlDropActivity: { active: false, generation: 1 } }),
+  );
+  expect(editor().dataset.imageDropSelection).toBe('selection-one');
+  expect(editor().hasAttribute('data-image-drop-highlighted')).toBe(false);
+
+  await act(async () => {
+    dragEvent('dragover', editor(), { files: true });
+    dragEvent('dragenter', editor().querySelector('textarea')!, { files: true });
+  });
+  expect(editor().hasAttribute('data-image-drop-highlighted')).toBe(false);
+  await act(async () => dragEvent('dragleave', editor(), { relatedTarget: container }));
+  await act(async () => dragEvent('dragenter', editor(), { files: true }));
+  expect(editor().hasAttribute('data-image-drop-highlighted')).toBe(true);
+  await act(async () => {
+    useAppStore.setState({ desktopControlDropActivity: { active: true, generation: 2 } });
+    useAppStore.setState({ desktopControlDropActivity: { active: false, generation: 2 } });
+  });
+  expect(editor().hasAttribute('data-image-drop-highlighted')).toBe(false);
+
+  await act(async () => {
+    dragEvent('dragenter', editor(), { files: true });
+    useAppStore.setState({
+      attachmentCapabilityByTask: {
+        [taskId]: {
+          status: 'unsupported',
+          reason: 'このモデルは画像入力に対応していません',
+          selectionIdentity: null,
+        },
+      },
+    });
+  });
+  expect(editor().dataset.imageDropSelection).toBeUndefined();
+  expect(editor().hasAttribute('data-image-drop-highlighted')).toBe(false);
+  await act(async () => dragEvent('drop', editor(), { files: true }));
+  expect(container.querySelector('.composer-attachment-error')?.textContent).toContain(
+    'このモデルは画像入力に対応していません',
+  );
+  expect(window.sprintCoder?.attachments.paste).not.toHaveBeenCalled();
+});
+
+it('keeps a drop pending through its exact Task refresh and reports partial failures', async () => {
+  const hydrate = deferred<ImageAttachmentMetadata[]>();
+  listDraft.mockClear().mockReturnValueOnce(hydrate.promise);
+  const readCapability = vi.mocked(window.sprintCoder!.attachments.capability);
+  readCapability.mockClear();
+  await act(async () =>
+    useAppStore.getState().receiveAttachmentDrop({ phase: 'start', taskId, operationId: 'drop-1' }),
+  );
+  expect(send().disabled).toBe(true);
+  expect(editor().dataset.imageDropSelection).toBeUndefined();
+  await act(async () =>
+    useAppStore.getState().receiveAttachmentDrop({
+      phase: 'result',
+      taskId: 'different-task',
+      operationId: 'drop-1',
+      added: 1,
+      rejected: [],
+    }),
+  );
+  expect(listDraft).not.toHaveBeenCalled();
+  let receipt!: Promise<void>;
+  await act(async () => {
+    receipt = useAppStore.getState().receiveAttachmentDrop({
+      phase: 'result',
+      taskId,
+      operationId: 'drop-1',
+      added: 1,
+      rejected: ['無効な画像です'],
+      refreshCapability: true,
+    });
+  });
+  expect(send().disabled).toBe(true);
+  expect(listDraft).toHaveBeenCalledExactlyOnceWith(taskId);
+  expect(readCapability).not.toHaveBeenCalled();
+  await act(async () => {
+    hydrate.resolve([image]);
+    await receipt;
+  });
+  expect(send().disabled).toBe(false);
+  expect(editor().dataset.imageDropSelection).toBeUndefined();
+  expect(container.querySelector('.composer-attachment-error')?.textContent).toContain(
+    '無効な画像です',
+  );
+  expect(container.textContent).toContain('画像を1件追加しました');
+  expect(useAppStore.getState().draftAttachmentsByTask).toEqual({ [taskId]: [image] });
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-testid="composer-plus"]')!.click(),
+  );
+  const retry = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+    (button) => button.textContent?.includes('画像添付の対応を再確認'),
+  );
+  expect(retry).toBeDefined();
+  await act(async () => retry!.click());
+  expect(readCapability).toHaveBeenCalledExactlyOnceWith(taskId);
+  expect(editor().dataset.imageDropSelection).toBe('selection-one');
+  expect(start).not.toHaveBeenCalled();
+});
+
+it('does not require rechecking a new model because the previous drop lost capability', async () => {
+  await act(async () =>
+    useAppStore
+      .getState()
+      .receiveAttachmentDrop({ phase: 'start', taskId, operationId: 'old-model' }),
+  );
+  await act(async () =>
+    useAppStore.setState({
+      attachmentCapabilityByTask: {
+        [taskId]: { status: 'supported', reason: null, selectionIdentity: 'selection-two' },
+      },
+    }),
+  );
+  await act(async () =>
+    useAppStore.getState().receiveAttachmentDrop({
+      phase: 'result',
+      taskId,
+      operationId: 'old-model',
+      added: 0,
+      rejected: ['モデルの選択が変わりました'],
+      refreshCapability: true,
+    }),
+  );
+  expect(editor().dataset.imageDropSelection).toBe('selection-two');
+  expect(container.querySelector('.composer-attachment-error')?.textContent).toContain(
+    'モデルの選択が変わりました',
+  );
+});
 
 it.each([
   '選択中のモデルは画像入力対応を確認できません',

@@ -6,6 +6,8 @@ import { create } from 'zustand';
 import { applyTeamDetailPatch, publicErrorSchema } from '@sprint-coder/contracts';
 import type {
   GraphView,
+  DesktopControlActivity,
+  ImageAttachmentDropEvent,
   ModelSelection,
   ResolvedCliCommand,
   SkillCatalogItem,
@@ -196,6 +198,12 @@ type AppState = {
   attachmentRequestRevisionByTask: Record<string, number | undefined>;
   attachmentAcceptanceRevisionByTask: Record<string, number | undefined>;
   attachmentBusyByTask: Record<string, boolean | undefined>;
+  attachmentDropByTask: Record<
+    string,
+    { operationId: string; selectionIdentity: string | null | undefined } | undefined
+  >;
+  attachmentDropRetryByTask: Record<string, boolean | undefined>;
+  desktopControlDropActivity: DesktopControlActivity | undefined;
   attachmentReconciliationByTask: Record<
     string,
     | {
@@ -385,9 +393,10 @@ type AppState = {
   requestGraphOpen(taskId: string): void;
   loadGraphVersions(taskId: string): Promise<void>;
   noteGraphVersion(view: GraphView): void;
-  refreshDraftAttachments(taskId: string): Promise<void>;
+  refreshDraftAttachments(taskId: string, readCapability?: boolean): Promise<void>;
   pickDraftAttachment(taskId: string): Promise<void>;
   pasteDraftAttachment(taskId: string): Promise<void>;
+  receiveAttachmentDrop(event: ImageAttachmentDropEvent): Promise<void>;
   setAttachmentError(taskId: string, message: string | undefined): void;
   removeDraftAttachment(taskId: string, attachmentId: string): Promise<boolean>;
   loadSkills(): Promise<void>;
@@ -441,11 +450,15 @@ export const PERMISSION_CHANGE_PENDING_MESSAGE =
   '権限の変更が完了するまで送信できません。確認ダイアログが開いている場合は回答してください。';
 
 export function attachmentDraftIsUnresolved(
-  state: Pick<AppState, 'attachmentBusyByTask' | 'attachmentReconciliationByTask'>,
+  state: Pick<
+    AppState,
+    'attachmentBusyByTask' | 'attachmentDropByTask' | 'attachmentReconciliationByTask'
+  >,
   taskId: string,
 ): boolean {
   return (
     state.attachmentBusyByTask[taskId] === true ||
+    state.attachmentDropByTask[taskId] !== undefined ||
     state.attachmentReconciliationByTask[taskId] !== undefined
   );
 }
@@ -1422,9 +1435,22 @@ export const useAppStore = create<AppState>((set, get) => {
   async function reconcileAttachmentMutation(
     taskId: string,
     mutationError?: string,
+    drop?: { added: number; refreshCapability?: boolean | undefined },
   ): Promise<void> {
     set((state) => ({
-      attachmentBusyByTask: { ...state.attachmentBusyByTask, [taskId]: false },
+      ...(drop === undefined
+        ? { attachmentBusyByTask: { ...state.attachmentBusyByTask, [taskId]: false } }
+        : {
+            attachmentDropByTask: { ...state.attachmentDropByTask, [taskId]: undefined },
+            attachmentDropRetryByTask: {
+              ...state.attachmentDropRetryByTask,
+              [taskId]: drop.refreshCapability,
+            },
+            attachmentAnnouncementByTask: {
+              ...state.attachmentAnnouncementByTask,
+              [taskId]: drop.added > 0 ? `画像を${drop.added}件追加しました` : undefined,
+            },
+          }),
       attachmentReconciliationByTask: {
         ...state.attachmentReconciliationByTask,
         // Mutations are single-flight until reconciliation finishes, so this monotonically
@@ -1437,7 +1463,7 @@ export const useAppStore = create<AppState>((set, get) => {
       },
       attachmentErrorByTask: { ...state.attachmentErrorByTask, [taskId]: mutationError },
     }));
-    await get().refreshDraftAttachments(taskId);
+    await get().refreshDraftAttachments(taskId, drop === undefined);
   }
 
   return {
@@ -1469,6 +1495,10 @@ export const useAppStore = create<AppState>((set, get) => {
     attachmentRequestRevisionByTask: {},
     attachmentAcceptanceRevisionByTask: {},
     attachmentBusyByTask: {},
+    attachmentDropByTask: {},
+    attachmentDropRetryByTask: {},
+    // Image intake stays unavailable until Main delivers the initial activity snapshot.
+    desktopControlDropActivity: undefined,
     attachmentReconciliationByTask: {},
     attachmentErrorByTask: {},
     attachmentAnnouncementByTask: {},
@@ -2868,7 +2898,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return restored;
     },
 
-    async refreshDraftAttachments(taskId: string) {
+    async refreshDraftAttachments(taskId: string, readCapability = true) {
       const api = window.sprintCoder?.attachments;
       if (!api) return;
       const revision = (get().attachmentRequestRevisionByTask[taskId] ?? 0) + 1;
@@ -2892,14 +2922,16 @@ export const useAppStore = create<AppState>((set, get) => {
       });
       try {
         const [capability, attachments] = await Promise.all([
-          pendingAttachmentSelectionChanges.has(taskId) ? undefined : api.capability(taskId),
+          !readCapability || pendingAttachmentSelectionChanges.has(taskId)
+            ? undefined
+            : api.capability(taskId),
           api.listDraft(taskId),
         ]);
         if (get().attachmentRequestRevisionByTask[taskId] !== revision) return;
         // A read can have captured drafts before Main moved them to the accepted message.
         // Re-read rather than adopting that snapshot or dropping unsent concurrent attachments.
         if ((get().attachmentAcceptanceRevisionByTask[taskId] ?? 0) !== acceptanceRevision)
-          return get().refreshDraftAttachments(taskId);
+          return get().refreshDraftAttachments(taskId, readCapability);
         set((state) => {
           const recovery = state.attachmentReconciliationByTask[taskId];
           const reconciled =
@@ -2913,6 +2945,10 @@ export const useAppStore = create<AppState>((set, get) => {
                   attachmentCapabilityByTask: {
                     ...state.attachmentCapabilityByTask,
                     [taskId]: capability,
+                  },
+                  attachmentDropRetryByTask: {
+                    ...state.attachmentDropRetryByTask,
+                    [taskId]: undefined,
                   },
                 }),
             draftAttachmentsByTask: { ...state.draftAttachmentsByTask, [taskId]: attachments },
@@ -2928,7 +2964,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (error) {
         if (get().attachmentRequestRevisionByTask[taskId] !== revision) return;
         if ((get().attachmentAcceptanceRevisionByTask[taskId] ?? 0) !== acceptanceRevision)
-          return get().refreshDraftAttachments(taskId);
+          return get().refreshDraftAttachments(taskId, readCapability);
         set((state) => {
           const recovery = state.attachmentReconciliationByTask[taskId];
           return {
@@ -2980,6 +3016,32 @@ export const useAppStore = create<AppState>((set, get) => {
       set((state) => ({
         attachmentErrorByTask: { ...state.attachmentErrorByTask, [taskId]: message },
       }));
+    },
+
+    async receiveAttachmentDrop(event: ImageAttachmentDropEvent) {
+      const { taskId, operationId } = event;
+      if (event.phase === 'start') {
+        set((state) => ({
+          attachmentDropByTask: {
+            ...state.attachmentDropByTask,
+            [taskId]: {
+              operationId,
+              selectionIdentity: state.attachmentCapabilityByTask[taskId]?.selectionIdentity,
+            },
+          },
+          attachmentErrorByTask: { ...state.attachmentErrorByTask, [taskId]: undefined },
+        }));
+        return;
+      }
+      const state = get();
+      const pending = state.attachmentDropByTask[taskId];
+      if (pending?.operationId !== operationId) return;
+      await reconcileAttachmentMutation(taskId, event.rejected.join(' / ') || undefined, {
+        added: event.added,
+        refreshCapability:
+          event.refreshCapability === true &&
+          pending.selectionIdentity === state.attachmentCapabilityByTask[taskId]?.selectionIdentity,
+      });
     },
 
     async pasteDraftAttachment(taskId: string) {

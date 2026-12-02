@@ -3169,6 +3169,12 @@ button.composer-permission-chip[aria-expanded='true'] {
 .composer-editor {
   position: relative;
 }
+.composer-editor[data-image-drop-highlighted] {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 4px;
+  background: var(--accent-wash);
+}
 .composer-editor .composer-input {
   box-sizing: border-box;
   margin: 0;

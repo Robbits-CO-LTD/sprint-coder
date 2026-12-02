@@ -1738,6 +1738,27 @@ export const imageAttachmentCapabilitySchema = z
   })
   .strict();
 export type ImageAttachmentCapability = z.infer<typeof imageAttachmentCapabilitySchema>;
+/** Private Preload-to-Main input. Only a native drop can supply these paths. */
+export const imageAttachmentDropInputSchema = z
+  .object({
+    taskId: idSchema,
+    selectionIdentity: imageAttachmentCapabilitySchema.shape.selectionIdentity.unwrap(),
+    generation: z.number().int().nonnegative(),
+    paths: z.array(z.string().min(1).max(32_767)).min(1).max(IMAGE_ATTACHMENT_MAX_COUNT),
+  })
+  .strict();
+export const imageAttachmentDropResultSchema = z
+  .object({
+    taskId: idSchema,
+    added: z.number().int().min(0).max(IMAGE_ATTACHMENT_MAX_COUNT),
+    rejected: z.array(z.string().min(1).max(500)).max(IMAGE_ATTACHMENT_MAX_COUNT + 2),
+    refreshCapability: z.boolean().optional(),
+  })
+  .strict();
+export type ImageAttachmentDropResult = z.infer<typeof imageAttachmentDropResultSchema>;
+export type ImageAttachmentDropEvent =
+  | { phase: 'start'; taskId: string; operationId: string }
+  | ({ phase: 'result'; operationId: string } & ImageAttachmentDropResult);
 export const imageAttachmentRemoveInputSchema = z
   .object({ taskId: idSchema, attachmentId: idSchema })
   .strict();
@@ -4860,6 +4881,8 @@ export interface SprintCoderApi {
     /** Downscaled bytes as base64, for a `data:` URL thumbnail. Rejects an unknown draft. */
     preview(input: { taskId: string; attachmentId: string }): Promise<ImageAttachmentPreview>;
     remove(input: { taskId: string; attachmentId: string }): Promise<void>;
+    /** Observes native drops. The Renderer cannot supply a path or initiate a drop. */
+    subscribeDrop(listener: (event: ImageAttachmentDropEvent) => void): () => void;
   };
   projects: {
     list(): Promise<ProjectSummary[]>;
@@ -5188,6 +5211,7 @@ export const IPC_CHANNELS = {
   attachmentsCapability: 'sprint-coder:attachments:capability',
   attachmentsPick: 'sprint-coder:attachments:pick',
   attachmentsPaste: 'sprint-coder:attachments:paste',
+  attachmentsDrop: 'sprint-coder:attachments:drop',
   attachmentsListDraft: 'sprint-coder:attachments:list-draft',
   attachmentsPreview: 'sprint-coder:attachments:preview',
   attachmentsRemove: 'sprint-coder:attachments:remove',

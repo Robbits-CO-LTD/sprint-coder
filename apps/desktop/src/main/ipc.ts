@@ -208,6 +208,8 @@ import {
   goalRunResultSchema,
   goalStartInputSchema,
   imageAttachmentCapabilitySchema,
+  imageAttachmentDropInputSchema,
+  imageAttachmentDropResultSchema,
   type ImageAttachmentCapability,
   imageAttachmentMetadataListSchema,
   imageAttachmentMetadataSchema,
@@ -261,6 +263,7 @@ import {
   effectiveWorkspaceSetSchema,
   type EffectiveWorkspaceSet,
   type CommandEnvelope,
+  type ImageAttachmentDropResult,
   type CommandResult,
   type AccessPreset,
   type CanonicalProviderEvent,
@@ -295,6 +298,7 @@ import {
   type ToolImageAuditInput,
 } from './tool-image-bridge';
 import { AttachmentCustodyStore, type AttachmentCustodyLease } from './attachment-custody-store';
+import { desktopControlActivity } from './desktop-control-activity';
 import { windowsNoReparseImageReaderAvailable } from './native-file-publication';
 import {
   toPublicProviderImageAttachmentCapability,
@@ -402,6 +406,26 @@ import { clipPublicMessage } from './zod-issue-message';
 const EMPTY_FILE_DIGEST = createHash('sha256').update('').digest('hex');
 const MAX_PROVIDER_LEADER_ROUNDS = 32;
 const PROVIDER_IMAGE_CAPABILITY_TIMEOUT_MS = 5_000;
+// Local draft ingestion can reuse a recent capability observation without probing the Provider.
+// Turn acceptance and egress still use the stricter send-time validators.
+const IMAGE_DROP_OBSERVATION_MAX_AGE_MS = 5 * 60_000;
+const IMAGE_DROP_OBSERVED_TASK_LIMIT = 64;
+const IMAGE_DROP_OPERATION_LIMIT = 256;
+
+type ImageDropCapabilityObservation = {
+  binding?:
+    | CodexImageAttachmentCapabilityBinding
+    | (ProviderImageAttachmentCapabilityBinding & { connectionDigest: string });
+};
+
+class ImageAttachmentDropError extends Error {
+  constructor(
+    message: string,
+    readonly refreshCapability = false,
+  ) {
+    super(message);
+  }
+}
 const SKILL_DRAFT_UNAVAILABLE_MESSAGE =
   'この接続ではSkillを作れません。ツールに対応するモデルを選んでください。';
 /** The longest a screenshot waits to learn whether its Turn's CLI model takes images. */
@@ -1379,6 +1403,9 @@ export class IpcRouter {
   private readonly attachmentDraftStore: ImageAttachmentDraftStore;
   private readonly attachmentCustodyStore: AttachmentCustodyStore;
   private readonly attachmentCapabilityByTurn = new Map<string, ImageAttachmentCapabilityBinding>();
+  private readonly attachmentDropObservations = new Map<string, ImageDropCapabilityObservation>();
+  private readonly attachmentDropOperations = new Map<string, number>();
+  private readonly attachmentDropTasks = new Set<string>();
   private readonly attachmentCustodyByTurn = new Map<string, AttachmentCustodyLease>();
   private attachmentCustodyReady = false;
   private teamSkillReady = false;
@@ -2525,13 +2552,26 @@ export class IpcRouter {
       imageAttachmentCapabilitySchema,
       async (input) => {
         this.persistence.listDraftImageAttachments(input.taskId);
+        const observation = this.beginImageDropObservation(input.taskId);
         const selection = this.persistence.getImageAttachmentAcceptanceSelection(input.taskId);
         const builtin = builtinRuntimeForModelSelection(selection.modelSelection);
         if (builtin === null && selection.modelSelection.connectionId !== null)
           try {
             const snapshot = await this.captureProviderImageAttachmentCapability(selection);
             const current = this.persistence.getImageAttachmentAcceptanceSelection(input.taskId);
-            return toPublicProviderImageAttachmentCapability(current, snapshot, Date.now());
+            const capability = toPublicProviderImageAttachmentCapability(
+              current,
+              snapshot,
+              Date.now(),
+            );
+            if (capability.status === 'supported' && capability.selectionIdentity !== null)
+              observation.binding = {
+                kind: 'provider_inline',
+                snapshot,
+                selectionIdentity: capability.selectionIdentity,
+                connectionDigest: snapshot.connectionDigest,
+              };
+            return capability;
           } catch (error) {
             const previous = selection.modelSelection;
             const current = this.persistence.getImageAttachmentAcceptanceSelection(
@@ -2558,13 +2598,26 @@ export class IpcRouter {
             selectionIdentity: null,
           };
         const snapshot = await this.codexRuntime.captureImageAttachmentCapability();
-        return toPublicImageAttachmentCapability(
+        const capability = toPublicImageAttachmentCapability(
           selection,
           snapshot,
           this.codexRuntime.currentImageAttachmentCapability(),
           Date.now(),
         );
+        if (capability.status === 'supported' && capability.selectionIdentity !== null)
+          observation.binding = {
+            kind: 'codex_cli',
+            snapshot,
+            selectionIdentity: capability.selectionIdentity,
+          };
+        return capability;
       },
+    );
+    this.handle(
+      IPC_CHANNELS.attachmentsDrop,
+      imageAttachmentDropInputSchema,
+      imageAttachmentDropResultSchema,
+      (input, _event, envelope) => this.dropImageAttachments(input, envelope.operationId),
     );
     this.handle(
       IPC_CHANNELS.attachmentsPick,
@@ -3295,6 +3348,9 @@ export class IpcRouter {
             if (runtime !== null) {
               this.persistence.setRuntime(runtime.runtimeKind);
               this.persistence.setModel(runtime.model);
+              this.attachmentDropObservations.clear();
+            } else {
+              this.attachmentDropObservations.delete(input.taskId);
             }
             return (
               this.persistence.setTaskModelSelection(input.taskId, input.selection) ??
@@ -3320,6 +3376,7 @@ export class IpcRouter {
           IPC_CHANNELS.settingsSetRuntime,
           () => {
             this.persistence.setRuntime(input.kind);
+            this.attachmentDropObservations.clear();
             if (input.taskId !== undefined)
               this.persistence.setTaskModelSelection(
                 input.taskId,
@@ -3356,6 +3413,7 @@ export class IpcRouter {
             if (this.persistence.getRuntime() !== runtimeKind)
               this.persistence.setRuntime(runtimeKind);
             this.persistence.setModel(input.model);
+            this.attachmentDropObservations.clear();
             if (input.taskId !== undefined)
               this.persistence.setTaskModelSelection(
                 input.taskId,
@@ -8396,10 +8454,137 @@ export class IpcRouter {
       }));
   }
 
+  private beginImageDropObservation(taskId: string): ImageDropCapabilityObservation {
+    if (this.attachmentDropObservations.size >= IMAGE_DROP_OBSERVED_TASK_LIMIT) {
+      const oldest = this.attachmentDropObservations.keys().next().value;
+      if (oldest !== undefined) this.attachmentDropObservations.delete(oldest);
+    }
+    // A pending or failed confirmation supersedes the old positive observation. An older
+    // asynchronous reply can only update its own entry and cannot restore authorization.
+    const observation: ImageDropCapabilityObservation = {};
+    this.attachmentDropObservations.delete(taskId);
+    this.attachmentDropObservations.set(taskId, observation);
+    return observation;
+  }
+
+  private async dropImageAttachments(
+    input: z.infer<typeof imageAttachmentDropInputSchema>,
+    operationId: string,
+  ): Promise<ImageAttachmentDropResult> {
+    const { taskId } = input;
+    const result: ImageAttachmentDropResult = { taskId, added: 0, rejected: [] };
+    const now = Date.now();
+    for (const [id, startedAt] of this.attachmentDropOperations) {
+      if (now - startedAt > IMAGE_DROP_OBSERVATION_MAX_AGE_MS)
+        this.attachmentDropOperations.delete(id);
+    }
+    if (this.attachmentDropOperations.has(operationId))
+      return { ...result, rejected: ['このドロップはすでに受け付けました。'] };
+    if (
+      this.attachmentDropOperations.size >= IMAGE_DROP_OPERATION_LIMIT ||
+      this.attachmentDropTasks.has(taskId)
+    )
+      return { ...result, rejected: ['画像の追加処理中です。少し待ってからやり直してください。'] };
+    this.attachmentDropOperations.set(operationId, now);
+    this.attachmentDropTasks.add(taskId);
+    try {
+      const observation = this.attachmentDropObservations.get(taskId);
+      const assertStillAllowed = () => this.assertImageDropAllowed(input, observation);
+      assertStillAllowed();
+      for (const [index, path] of [...new Set(input.paths)].entries()) {
+        try {
+          if (!isAbsolute(path) || path.includes('\0'))
+            throw new ImageAttachmentValidationError('unsafe_file');
+          await this.attachmentDraftStore.addFromPath(taskId, path, assertStillAllowed);
+          result.added += 1;
+        } catch (error) {
+          if (error instanceof ImageAttachmentDropError || error instanceof NotFoundError)
+            throw error;
+          const reason =
+            error instanceof ImageAttachmentValidationError ||
+            error instanceof ImageAttachmentLimitError
+              ? toPublicError(error).userMessage
+              : '画像を追加できませんでした。もう一度お試しください。';
+          result.rejected.push(`画像${index + 1}：${reason}`);
+        }
+      }
+    } catch (error) {
+      if (error instanceof ImageAttachmentDropError) {
+        result.rejected.push(error.message);
+        if (error.refreshCapability) result.refreshCapability = true;
+      } else {
+        result.rejected.push(
+          error instanceof NotFoundError
+            ? toPublicError(error).userMessage
+            : '画像を追加できませんでした。もう一度お試しください。',
+        );
+      }
+    } finally {
+      this.attachmentDropTasks.delete(taskId);
+    }
+    return result;
+  }
+
+  private assertImageDropAllowed(
+    input: z.infer<typeof imageAttachmentDropInputSchema>,
+    observation: ImageDropCapabilityObservation | undefined,
+  ): void {
+    const control = desktopControlActivity.current;
+    if (control.active || control.generation !== input.generation)
+      throw new ImageAttachmentDropError('デスクトップ操作中のドロップは受け付けられません。');
+    if (this.disposed || !this.updateInstallMutationGate.isAccepting())
+      throw new ImageAttachmentDropError(
+        '今は画像を追加できません。少し待ってからやり直してください。',
+      );
+    const task = this.persistence.getTask(input.taskId);
+    if (task.archived)
+      throw new ImageAttachmentDropError('アーカイブ済みのタスクには画像を追加できません。');
+    if (task.goalState?.status === 'active' || this.taskRunningWork(input.taskId) !== null)
+      throw new ImageAttachmentDropError('Turn実行中は画像を追加できません');
+    const binding = observation?.binding;
+    if (
+      this.attachmentDropObservations.get(input.taskId) !== observation ||
+      binding === undefined ||
+      binding.selectionIdentity !== input.selectionIdentity
+    )
+      throw new ImageAttachmentDropError(PROVIDER_IMAGE_ATTACHMENT_SELECTION_CHANGED_MESSAGE, true);
+    const check = {
+      selection: this.persistence.getImageAttachmentAcceptanceSelection(input.taskId),
+      expectedSelectionIdentity: input.selectionIdentity,
+      nowMs: Date.now(),
+      maxAgeMs: IMAGE_DROP_OBSERVATION_MAX_AGE_MS,
+    };
+    if (binding.kind === 'codex_cli') {
+      if (
+        this.attachmentCustodyReady &&
+        validateImageAttachmentCapabilitySnapshot({
+          ...check,
+          snapshot: binding.snapshot,
+          current: this.codexRuntime.currentImageAttachmentCapability(),
+        })
+      )
+        return;
+    } else if (
+      validateProviderImageAttachmentCapabilitySnapshot({ ...check, snapshot: binding.snapshot })
+    ) {
+      try {
+        const connection = this.persistence.getProviderConnection(binding.snapshot.connectionId);
+        if (connection.enabled && binding.connectionDigest === digestCanonical(connection)) return;
+      } catch (error) {
+        if (!(error instanceof NotFoundError)) throw error;
+        // A connection may be deleted while the selected model's snapshot is still in cache.
+      }
+    }
+    throw new ImageAttachmentDropError(
+      '画像添付の準備状況が変わりました。もう一度確認してください。',
+      true,
+    );
+  }
+
   private async captureProviderImageAttachmentCapability(
     selection: ImageAttachmentAcceptanceSelection,
     signal: AbortSignal = new AbortController().signal,
-  ): Promise<ProviderImageAttachmentCapabilitySnapshot> {
+  ): Promise<ProviderImageAttachmentCapabilitySnapshot & { connectionDigest: string }> {
     signal.throwIfAborted();
     const controller = new AbortController();
     const abort = (): void => controller.abort(signal.reason);
@@ -8442,6 +8627,7 @@ export class IpcRouter {
         connectionId: verified.id,
         providerId: verified.providerId,
         modelId: modelSelection.requestedModel,
+        connectionDigest: digestCanonical(verified),
         ...capability,
       });
     } catch (error) {

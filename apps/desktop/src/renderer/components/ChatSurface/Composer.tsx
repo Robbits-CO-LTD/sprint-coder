@@ -1,7 +1,11 @@
 import { providerSkillGroups, skillRuntimeForConnection } from './skill-runtime';
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { ClipboardEvent, KeyboardEvent, RefObject } from 'react';
+import type { ClipboardEvent, DragEvent, KeyboardEvent, RefObject } from 'react';
 import type { GoalSummary, SkillCatalogItem, TurnSkillSelection } from '@sprint-coder/contracts';
+import {
+  IMAGE_ATTACHMENT_MAX_COUNT,
+  IMAGE_ATTACHMENT_MAX_TOTAL_BYTES,
+} from '@sprint-coder/contracts';
 import {
   attachmentDraftIsUnresolved,
   PERMISSION_CHANGE_PENDING_MESSAGE,
@@ -293,8 +297,13 @@ export function Composer({ taskId }: { taskId: string }) {
   const draftAttachments = useAppStore((s) => s.draftAttachmentsByTask[taskId]) ?? [];
   const attachmentCapability = useAppStore((s) => s.attachmentCapabilityByTask[taskId]);
   const attachmentBusy = useAppStore((s) => s.attachmentBusyByTask[taskId]) ?? false;
+  const attachmentDropPending = useAppStore((s) => s.attachmentDropByTask[taskId]) !== undefined;
+  const attachmentDropRetry = useAppStore((s) => s.attachmentDropRetryByTask[taskId]) === true;
+  const desktopControlDropActivity = useAppStore((s) => s.desktopControlDropActivity);
+  const desktopControlDropActive = desktopControlDropActivity?.active !== false;
   const attachmentReconciliation = useAppStore((s) => s.attachmentReconciliationByTask[taskId]);
-  const attachmentBlocked = attachmentBusy || attachmentReconciliation !== undefined;
+  const attachmentBlocked =
+    attachmentBusy || attachmentDropPending || attachmentReconciliation !== undefined;
   const refreshDraftAttachments = useAppStore((s) => s.refreshDraftAttachments);
   const attachmentError = useAppStore((s) => s.attachmentErrorByTask[taskId]);
   const attachmentAnnouncement = useAppStore((s) => s.attachmentAnnouncementByTask[taskId]);
@@ -338,6 +347,13 @@ export function Composer({ taskId }: { taskId: string }) {
   // being off — or the query never arriving — is indistinguishable from today's UI.
   const modelPickerV2 = useAppStore((s) => isModelPickerV2Active(s.modelPicker, taskId));
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const editorRef = useRef<HTMLDivElement>(null);
+  const [imageDropTarget, setImageDropTarget] = useState<{
+    taskId: string;
+    selectionIdentity: string;
+    activityGeneration: number | undefined;
+    invalidated: boolean;
+  } | null>(null);
   const plusTriggerRef = useRef<HTMLButtonElement>(null);
   const attachmentRemoveRefs = useRef(new Map<string, HTMLButtonElement>());
   // `/goal` changes the meaning of this same Composer for one send. It deliberately does not open
@@ -385,6 +401,73 @@ export function Composer({ taskId }: { taskId: string }) {
     capabilityReason: attachmentCapability?.reason ?? '画像添付の準備状況を確認中です',
   });
   const attachmentErrorId = attachmentError ? `composer-attachment-error-${taskId}` : undefined;
+  const imageDropAvailable = typeof window.sprintCoder?.attachments?.subscribeDrop === 'function';
+  const imageDropUnavailableReason =
+    attachmentPolicy.attachUnavailableReason ??
+    (attachmentBlocked ? '画像の準備が完了してから追加してください' : null) ??
+    (permissionChanging || projectSwitching || sending || goalControlPending
+      ? '現在の操作が完了してから画像を追加してください'
+      : null) ??
+    (attachmentDropRetry ? '画像添付の対応を再確認してから追加してください' : null) ??
+    (draftAttachments.length >= IMAGE_ATTACHMENT_MAX_COUNT
+      ? '画像は1回の送信につき4枚まで添付できます'
+      : null) ??
+    (draftAttachments.reduce((total, image) => total + image.byteLength, 0) >=
+    IMAGE_ATTACHMENT_MAX_TOTAL_BYTES
+      ? '画像の合計サイズは16MB以下にしてください'
+      : null);
+  const imageDropSelection =
+    imageDropAvailable && !desktopControlDropActive && imageDropUnavailableReason === null
+      ? (attachmentCapability?.selectionIdentity ?? undefined)
+      : undefined;
+  const imageDropHighlighted =
+    imageDropTarget !== null &&
+    !imageDropTarget.invalidated &&
+    imageDropTarget.taskId === taskId &&
+    imageDropTarget.activityGeneration === desktopControlDropActivity?.generation &&
+    imageDropTarget.selectionIdentity === imageDropSelection;
+  if (imageDropTarget !== null && !imageDropTarget.invalidated && !imageDropHighlighted)
+    setImageDropTarget({ ...imageDropTarget, invalidated: true });
+  useEffect(() => {
+    if (!imageDropAvailable) return;
+    function clearImageDropTarget(): void {
+      setImageDropTarget(null);
+    }
+    function invalidateImageDropTarget(): void {
+      setImageDropTarget((target) => (target === null ? null : { ...target, invalidated: true }));
+    }
+    function clearOutsideEditor(event: Event): void {
+      if (!(event.target instanceof Node) || !editorRef.current?.contains(event.target))
+        clearImageDropTarget();
+    }
+    window.addEventListener('dragenter', clearOutsideEditor);
+    window.addEventListener('dragover', clearOutsideEditor);
+    window.addEventListener('dragend', clearImageDropTarget);
+    window.addEventListener('blur', invalidateImageDropTarget);
+    return () => {
+      window.removeEventListener('dragenter', clearOutsideEditor);
+      window.removeEventListener('dragover', clearOutsideEditor);
+      window.removeEventListener('dragend', clearImageDropTarget);
+      window.removeEventListener('blur', invalidateImageDropTarget);
+    };
+  }, [imageDropAvailable]);
+  useLayoutEffect(() => {
+    if (!imageDropHighlighted) return;
+    const ancestry = new Set<Node>();
+    for (let node: Node | null = editorRef.current; node !== null; node = node.parentNode)
+      ancestry.add(node);
+    const observer = new MutationObserver((changes) => {
+      if (
+        changes.some(({ removedNodes }) =>
+          Array.from(removedNodes).some((node) => ancestry.has(node)),
+        )
+      )
+        setImageDropTarget((target) => (target === null ? null : { ...target, invalidated: true }));
+    });
+    // SurfaceLayer can move an existing Composer without unmounting it.
+    for (const node of ancestry) observer.observe(node, { childList: true });
+    return () => observer.disconnect();
+  }, [imageDropHighlighted]);
 
   const canQueue = typeof window.sprintCoder?.turns?.queue === 'function';
   const canStopAndSend = typeof window.sprintCoder?.turns?.stopAndSend === 'function';
@@ -594,6 +677,57 @@ export function Composer({ taskId }: { taskId: string }) {
       return;
     }
     void pasteDraftAttachment(taskId);
+  }
+
+  function handleImageDragOver(event: DragEvent<HTMLDivElement>): void {
+    if (
+      !imageDropAvailable ||
+      desktopControlDropActive ||
+      !(event.target instanceof Node) ||
+      !event.currentTarget.contains(event.target) ||
+      !carriesDroppedFiles(event.dataTransfer)
+    )
+      return;
+    // Cancelling dragover lets even rejected file drops reach the editor to show their reason.
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    if (imageDropSelection === undefined || !mayCarryDroppedImage(event.dataTransfer)) return;
+    if (event.type === 'dragenter' && imageDropTarget === null)
+      setImageDropTarget({
+        taskId,
+        selectionIdentity: imageDropSelection,
+        activityGeneration: desktopControlDropActivity?.generation,
+        invalidated: false,
+      });
+  }
+
+  function handleImageDragLeave(event: DragEvent<HTMLDivElement>): void {
+    const next =
+      event.relatedTarget ??
+      event.currentTarget.ownerDocument.elementFromPoint?.(event.clientX, event.clientY);
+    if (next instanceof Node && event.currentTarget.contains(next)) return;
+    setImageDropTarget(null);
+  }
+
+  function handleImageDrop(event: DragEvent<HTMLDivElement>): void {
+    setImageDropTarget(null);
+    if (
+      !imageDropAvailable ||
+      desktopControlDropActive ||
+      !(event.target instanceof Node) ||
+      !event.currentTarget.contains(event.target) ||
+      !carriesDroppedFiles(event.dataTransfer)
+    )
+      return;
+    // Prevent a default file navigation. The isolated listener receives the original drop.
+    event.preventDefault();
+    if (imageDropSelection === undefined)
+      setAttachmentError(taskId, imageDropUnavailableReason ?? '画像添付の準備状況を確認中です');
+    else if (imageDropTarget?.invalidated && imageDropTarget.taskId === taskId)
+      setAttachmentError(
+        taskId,
+        '画像をドロップできる状態が変わりました。もう一度ドラッグしてください。',
+      );
   }
 
   async function handleRemoveAttachment(attachmentId: string): Promise<void> {
@@ -1138,7 +1272,17 @@ export function Composer({ taskId }: { taskId: string }) {
                     ? '実行を停止しています'
                     : ''}
             </div>
-            <div className="composer-editor">
+            <div
+              ref={editorRef}
+              className="composer-editor"
+              data-image-drop-task={imageDropAvailable ? taskId : undefined}
+              data-image-drop-selection={imageDropSelection}
+              data-image-drop-highlighted={imageDropHighlighted ? '' : undefined}
+              onDragEnter={handleImageDragOver}
+              onDragOver={handleImageDragOver}
+              onDragLeave={handleImageDragLeave}
+              onDrop={handleImageDrop}
+            >
               {mentions.length > 0 && !composing && (
                 <div
                   ref={mirrorRef}
@@ -1224,7 +1368,9 @@ export function Composer({ taskId }: { taskId: string }) {
                 triggerRef={plusTriggerRef}
                 onRequestAttachment={() => void pickDraftAttachment(taskId)}
                 onRetryAttachmentCapability={
-                  attachmentCapability?.retryable && !turnActive && !attachmentBlocked
+                  (attachmentCapability?.retryable || attachmentDropRetry) &&
+                  !turnActive &&
+                  !attachmentBlocked
                     ? () => void refreshDraftAttachments(taskId)
                     : undefined
                 }
@@ -1860,6 +2006,18 @@ export function attachmentDraftStatus(input: {
   if (input.capabilityStatus !== 'supported')
     return `${input.capabilityReason}。画像を削除すると通常のメッセージを送信できます`;
   return '送信するとこの画像が参照されます';
+}
+
+function carriesDroppedFiles(transfer: DataTransfer): boolean {
+  return (
+    transfer.types.includes('Files') ||
+    Array.from(transfer.items).some((item) => item.kind === 'file')
+  );
+}
+
+function mayCarryDroppedImage(transfer: DataTransfer): boolean {
+  const files = Array.from(transfer.items).filter((item) => item.kind === 'file');
+  return files.length === 0 || files.some(({ type }) => type === '' || type.startsWith('image/'));
 }
 
 export function attachmentInteractionPolicy(input: {

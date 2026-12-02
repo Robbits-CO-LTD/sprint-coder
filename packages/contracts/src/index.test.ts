@@ -144,6 +144,32 @@ describe('public contracts', () => {
     ).toThrow();
   });
 
+  it('keeps native drop paths in a bounded private input and out of the public result', () => {
+    const request = {
+      taskId: 'task-1',
+      selectionIdentity: 'verified-selection',
+      generation: 1,
+      paths: ['C:\\fixtures\\diagram.png'],
+    };
+    expect(contracts.imageAttachmentDropInputSchema.parse(request)).toEqual(request);
+    expect(
+      contracts.imageAttachmentDropInputSchema.safeParse({
+        ...request,
+        paths: Array(contracts.IMAGE_ATTACHMENT_MAX_COUNT + 1).fill(request.paths[0]),
+      }).success,
+    ).toBe(false);
+    expect(
+      contracts.imageAttachmentDropInputSchema.safeParse({ ...request, generation: -1 }).success,
+    ).toBe(false);
+
+    const result = { taskId: request.taskId, added: 0, rejected: ['画像を読み込めませんでした'] };
+    expect(contracts.imageAttachmentDropResultSchema.parse(result)).toEqual(result);
+    expect(
+      contracts.imageAttachmentDropResultSchema.safeParse({ ...result, paths: request.paths })
+        .success,
+    ).toBe(false);
+  });
+
   it.each([
     [
       'start',

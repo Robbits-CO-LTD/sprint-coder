@@ -52,13 +52,19 @@ function imageAttachmentValidationMessage(reason: ImageAttachmentValidationReaso
 export class ImageAttachmentDraftStore {
   constructor(private readonly persistence: PersistenceClient) {}
 
-  async addFromPath(taskId: string, selectedPath: string): Promise<ImageAttachmentMetadata> {
+  async addFromPath(
+    taskId: string,
+    selectedPath: string,
+    assertStillAllowed?: () => void,
+  ): Promise<ImageAttachmentMetadata> {
+    assertStillAllowed?.();
     const fileName = normalizeAttachmentFileName(selectedPath);
     const input =
       process.platform === 'win32'
         ? readSelectedWindowsFile(selectedPath)
         : await readSelectedRegularFile(selectedPath);
     const canonical = await canonicalizeImage(input);
+    assertStillAllowed?.();
     return this.persistence.createDraftImageAttachment({
       taskId,
       fileName,

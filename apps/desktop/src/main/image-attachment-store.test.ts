@@ -44,6 +44,33 @@ function persistenceMock() {
   } as unknown as PersistenceClient;
 }
 
+it('checks the drop decision before reading and again before storing normalized bytes', async () => {
+  const directory = tempDirectory();
+  const path = join(directory, 'valid.png');
+  const persistence = persistenceMock();
+  const store = new ImageAttachmentDraftStore(persistence);
+  const refusal = new Error('Drop state changed');
+  await expect(
+    store.addFromPath('task-1', path, () => {
+      throw refusal;
+    }),
+  ).rejects.toBe(refusal);
+  expect(persistence.createDraftImageAttachment).not.toHaveBeenCalled();
+
+  await sharp({ create: { width: 2, height: 2, channels: 3, background: 'black' } })
+    .png()
+    .toFile(path);
+  const check = vi
+    .fn()
+    .mockImplementationOnce(() => undefined)
+    .mockImplementationOnce(() => {
+      throw refusal;
+    });
+  await expect(store.addFromPath('task-1', path, check)).rejects.toBe(refusal);
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(persistence.createDraftImageAttachment).not.toHaveBeenCalled();
+});
+
 describe.skipIf(process.platform === 'win32')('ImageAttachmentDraftStore POSIX reads', () => {
   it('opens a regular image once and stores canonical bytes without its original path', async () => {
     const directory = tempDirectory();
