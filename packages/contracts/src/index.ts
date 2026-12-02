@@ -35,7 +35,11 @@ export const settingsProposalOutcomeSchema = z.enum([
 export type SettingsProposalOutcome = z.infer<typeof settingsProposalOutcomeSchema>;
 
 const settingsProposalChoiceSchema = z
-  .object({ id: idSchema, label: z.string().min(1).max(255) })
+  .object({
+    id: idSchema,
+    label: z.string().min(1).max(255),
+    requiresConversion: z.literal(true).optional(),
+  })
   .strict();
 export type SettingsProposalChoice = z.infer<typeof settingsProposalChoiceSchema>;
 

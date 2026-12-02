@@ -127,7 +127,9 @@ export class SettingsProposalService {
       if (
         choices === undefined
           ? command.choiceId !== undefined
-          : !choices.some(({ id }) => id === command.choiceId)
+          : !choices.some(
+              ({ id, requiresConversion }) => id === command.choiceId && !requiresConversion,
+            )
       )
         return;
       await this.pick(proposal, command.choiceId);
