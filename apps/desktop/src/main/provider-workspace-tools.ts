@@ -5,9 +5,12 @@ import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:p
 import {
   PROJECT_REFERENCE_FOLDER_LIMIT,
   SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA,
+  settingsProposalInputSchema,
   type EffectiveWorkspaceSet,
   type ProjectReferenceFolder,
   type ProviderTool,
+  type SettingsProposalInput,
+  type SettingsProposalOutcome,
 } from '@sprint-coder/contracts';
 import {
   ToolRegistry,
@@ -228,6 +231,40 @@ export const READ_FILE_TOOL = createToolDefinition({
   priority: 10,
   workspaceBinding: { kind: 'any' },
   providerCompatibility: ['*'],
+});
+
+const PROPOSE_SETTINGS_CHANGE_TOOL = createToolDefinition({
+  toolId: createToolId({
+    provider: 'builtin',
+    namespace: 'settings',
+    name: 'propose_settings_change',
+    version: '1',
+  }),
+  providerName: 'propose_settings_change',
+  description:
+    'When asked by the user, offer a confirmation for adding a read-only reference folder, installing a Skill draft, or checking the local GitHub CLI login. Supply draftId only for a draft created in this task. Otherwise the user selects a draft. Never claim the change was applied unless the tool reports that outcome.',
+  kind: 'search',
+  schemaVersion: 1,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      action: { enum: ['add_reference_folder', 'install_skill_draft', 'check_github_login'] },
+      draftId: { type: 'string', minLength: 1, maxLength: 128 },
+    },
+    required: ['action'],
+    additionalProperties: false,
+  },
+  outputSchema: { type: 'object' },
+  // The model only opens a proposal. A distinct trusted UI request owns any effect.
+  sideEffect: 'none',
+  risk: 'low',
+  requiredCapabilities: [],
+  executionTarget: 'main',
+  implementationKind: 'built-in',
+  priority: 10,
+  workspaceBinding: { kind: 'none' },
+  providerCompatibility: ['*'],
+  supportsCancellation: true,
 });
 
 export const LIST_REFERENCE_FOLDERS_TOOL = createToolDefinition({
@@ -478,6 +515,7 @@ const descriptions = new Map([
   [PROJECT_MEMORY_TOOL.providerName, PROJECT_MEMORY_TOOL.description],
   [SKILL_DRAFT_TOOL.providerName, SKILL_DRAFT_TOOL.description],
   [SKILL_ACTIVATE_TOOL.providerName, SKILL_ACTIVATE_TOOL.description],
+  [PROPOSE_SETTINGS_CHANGE_TOOL.providerName, PROPOSE_SETTINGS_CHANGE_TOOL.description],
   [LIST_REFERENCE_FOLDERS_TOOL.providerName, LIST_REFERENCE_FOLDERS_TOOL.description],
   [READ_REFERENCE_FILE_TOOL.providerName, READ_REFERENCE_FILE_TOOL.description],
   ...GRAPH_TOOLS.map(
@@ -514,6 +552,11 @@ type WorkspaceToolDeps = Readonly<{
     context: ToolExecutionContext,
     guard: PathGuard,
   ): (absolutePath: string) => boolean;
+  proposeSettingsChange?(
+    input: SettingsProposalInput,
+    context: ToolExecutionContext,
+    control: Readonly<{ callId: string; signal?: AbortSignal }>,
+  ): Promise<SettingsProposalOutcome>;
   readTeamResult?<T>(
     request: ManagedTeamResultReadRequest,
     read: (source: TeamResultReadSource) => Promise<T>,
@@ -556,6 +599,7 @@ export type ManagedHarnessTurnOptions = Readonly<{
   skillDrafts?: boolean;
   skillActivation?: boolean;
   referenceFolders?: readonly ProjectReferenceFolder[];
+  settingsProposals?: boolean;
   /**
    * The Turn is given Team (a Leader's Team Turn: `StartedTurn.teamTurn` with its Team MCP, or the
    * mock Team fixture). Without it the catalog has no `team_*` tool, so the broker refuses one.
@@ -638,6 +682,7 @@ export class ManagedCodingHarness {
       registry.register(LIST_REFERENCE_FOLDERS_TOOL);
       registry.register(READ_REFERENCE_FILE_TOOL);
     }
+    if (deps.proposeSettingsChange !== undefined) registry.register(PROPOSE_SETTINGS_CHANGE_TOOL);
     registry.register(SEARCH_WORKSPACE_TOOL);
     registry.register(VIEW_IMAGE_TOOL);
     registry.register(UPDATE_PLAN_TOOL);
@@ -708,6 +753,16 @@ export class ManagedCodingHarness {
       });
     if (deps.auxiliary !== undefined) this.registerAuxiliaryTools(deps.auxiliary);
     if (deps.referenceFolderRoot !== undefined) this.registerReferenceTools();
+    if (deps.proposeSettingsChange !== undefined) {
+      const propose = deps.proposeSettingsChange;
+      this.broker.registerImplementation({
+        toolId: PROPOSE_SETTINGS_CHANGE_TOOL.toolId,
+        implementationKind: 'built-in',
+        execute: async (input, context, control) => ({
+          outcome: await propose(settingsProposalInputSchema.parse(input), context, control),
+        }),
+      });
+    }
     this.broker.registerImplementation({
       toolId: LIST_WORKSPACE_TOOL.toolId,
       implementationKind: 'built-in',
@@ -891,6 +946,9 @@ export class ManagedCodingHarness {
             LIST_REFERENCE_FOLDERS_TOOL.toolId,
             ...(options.referenceFolders.length > 0 ? [READ_REFERENCE_FILE_TOOL.toolId] : []),
           ]),
+      ...(this.deps.proposeSettingsChange === undefined || options.settingsProposals !== true
+        ? []
+        : [PROPOSE_SETTINGS_CHANGE_TOOL.toolId]),
     ];
     const snapshot = this.broker.startTurn(
       context,

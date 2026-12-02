@@ -195,6 +195,7 @@ function shouldPreserveContestedPath(error: unknown): boolean {
 
 const issuedCandidates = new WeakSet<object>();
 const issuedPreviews = new WeakSet<object>();
+const createdDraftMutations = new Map<string, Promise<void>>();
 
 export class SkillStore {
   private draftSave: Promise<void> = Promise.resolve();
@@ -419,7 +420,7 @@ export class SkillStore {
   async installCreatedSkill(
     skillId: string,
     files: readonly CreatedSkillFile[],
-    beforeCommit?: () => void,
+    beforeCommit?: () => void | Promise<void>,
   ): Promise<SelectableSkill> {
     const validated = this.validateCreatedSkill(skillId, files);
     await this.assertCreatedSkillNameAvailable(skillId);
@@ -429,6 +430,15 @@ export class SkillStore {
     const staging = join(createdRoot, `.staging-${randomUUID()}`);
     const paths = new Set<string>();
     let totalBytes = 0;
+    let commitCheckFailed = false;
+    const checkCommit = async () => {
+      try {
+        await beforeCommit?.();
+      } catch (error) {
+        commitCheckFailed = true;
+        throw error;
+      }
+    };
     try {
       await ensurePrivateDirectory(staging);
       for (const file of files) {
@@ -457,9 +467,9 @@ export class SkillStore {
         teamBlueprintSchema.parse(JSON.parse(raw));
       }
       await syncDirectoryTree(staging);
-      beforeCommit?.();
+      if (beforeCommit !== undefined) await checkCommit();
       await this.ensureRevisionFromDirectory('created', skillId, validated.digest, staging);
-      beforeCommit?.();
+      if (beforeCommit !== undefined) await checkCommit();
       await rename(staging, destination);
       await syncDirectory(createdRoot);
       const installed = await this.readSelectableAt('created', skillId, true);
@@ -468,7 +478,7 @@ export class SkillStore {
       return installed;
     } catch (error) {
       await rm(staging, { recursive: true, force: true }).catch(() => undefined);
-      if (error instanceof SkillStoreError) throw error;
+      if (commitCheckFailed || error instanceof SkillStoreError) throw error;
       throw new SkillStoreError('INVALID_SKILL', 'Skill Draftの検証に失敗しました');
     }
   }
@@ -625,6 +635,20 @@ export class SkillStore {
     return parsed.compatibility === undefined
       ? parsed
       : { ...parsed, compatibility: validation.compatibility };
+  }
+
+  withCreatedDraftMutation<T>(draftId: string, effect: () => Promise<T>): Promise<T> {
+    const key = safeDraftPath(join(this.rootPath, 'drafts'), draftId);
+    const current = createdDraftMutations.get(key) ?? Promise.resolve();
+    const result = current.then(effect);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    createdDraftMutations.set(key, tail);
+    return result.finally(() => {
+      if (createdDraftMutations.get(key) === tail) createdDraftMutations.delete(key);
+    });
   }
 
   private async requireRealDraftsRoot(): Promise<string> {

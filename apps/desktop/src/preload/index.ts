@@ -99,6 +99,8 @@ import {
   assistantPreferencesStateSchema,
   assistantPreferencesSetInputSchema,
   assistantPreferencesSetResultSchema,
+  settingsProposalDecisionSchema,
+  settingsProposalViewSchema,
   skillActivationPolicyInputSchema,
   skillCatalogSchema,
   skillCatalogRequestSchema,
@@ -1119,6 +1121,30 @@ const api: SprintCoderApi = {
       invoke(IPC_CHANNELS.settingsGetDefaultTeamPolicy, emptyPayloadSchema, teamPolicySchema, {}),
     setDefaultTeamPolicy: (policy) =>
       invoke(IPC_CHANNELS.settingsSetDefaultTeamPolicy, teamPolicySchema, z.undefined(), policy),
+  },
+  settingsProposals: {
+    get: (taskId) =>
+      invoke(
+        IPC_CHANNELS.settingsProposalsGet,
+        taskIdPayloadSchema,
+        settingsProposalViewSchema.nullable(),
+        { taskId },
+      ),
+    decide: (input) =>
+      invoke(
+        IPC_CHANNELS.settingsProposalsDecide,
+        settingsProposalDecisionSchema,
+        z.undefined(),
+        input,
+      ),
+    subscribe: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, raw: unknown) => {
+        const view = settingsProposalViewSchema.safeParse(raw);
+        if (view.success) listener(view.data);
+      };
+      ipcRenderer.on(IPC_CHANNELS.settingsProposalsUpdated, handler);
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.settingsProposalsUpdated, handler);
+    },
   },
   skills: {
     list: (taskId?: string) =>

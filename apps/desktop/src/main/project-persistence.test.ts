@@ -166,6 +166,111 @@ if (runsWithElectronAbi)
       }
     });
 
+    it('binds a prepared reference selection to its active Task and uses it once', () => {
+      const { persistence } = createPersistence();
+      try {
+        const folder = referenceFixtureDirectory();
+        const project = persistence.createProject('Approved reference');
+        const task = persistence.createTask('Approval task', false, project.id);
+        const other = persistence.createTask('Other task', false, project.id);
+        const turn = persistence.startTurn(task.id, 'Add a reference');
+        const otherTurn = persistence.startTurn(other.id, 'Read another reference');
+        const binding = {
+          taskId: task.id,
+          turnId: turn.turnId,
+          projectId: project.id,
+          expectedProjectRevision: project.revision,
+          expectedPolicyEpoch: persistence.getPermissionPolicy(task.id).policyEpoch,
+        };
+        const selection = persistence.prepareProjectReferenceFolderSelection(
+          [folder, folder, 'relative-path'],
+          binding,
+        );
+        expect(selection.folders).toHaveLength(2);
+        expect(selection.skipped).toBe(1);
+        expect(persistence.listProjectReferenceFolders(project.id)).toEqual([]);
+        expect(() =>
+          persistence.addApprovedProjectReferenceFolders({
+            ...binding,
+            taskId: other.id,
+            turnId: otherTurn.turnId,
+            selection,
+          }),
+        ).toThrow(ProjectConflictError);
+        expect(() =>
+          persistence.addApprovedProjectReferenceFolders({
+            ...binding,
+            selection: { ...selection },
+          }),
+        ).toThrow(ProjectConflictError);
+        const approved = { ...binding, selection };
+        const result = persistence.addApprovedProjectReferenceFolders(approved);
+        expect(result).toMatchObject({ alreadyRegistered: 1, skipped: 1 });
+        expect(result.added).toHaveLength(1);
+        expect(persistence.listProjectReferenceFolders(project.id)).toEqual(result.added);
+        expect(() => persistence.addApprovedProjectReferenceFolders(approved)).toThrow(
+          ProjectConflictError,
+        );
+      } finally {
+        persistence.close();
+      }
+    });
+
+    it.each([
+      'folder replacement',
+      'policy change',
+      'Project change',
+      'Turn cancellation',
+    ] as const)('leaves no saved references when the selection is stale after %s', (change) => {
+      const { persistence } = createPersistence();
+      try {
+        const directory = referenceFixtureDirectory();
+        const first = join(directory, 'first');
+        const second = join(directory, 'second');
+        mkdirSync(first);
+        mkdirSync(second);
+        const project = persistence.createProject('Reference selection');
+        const task = persistence.createTask('Approval task', false, project.id);
+        const turn = persistence.startTurn(task.id, 'Add references');
+        const binding = {
+          taskId: task.id,
+          turnId: turn.turnId,
+          projectId: project.id,
+          expectedProjectRevision: project.revision,
+          expectedPolicyEpoch: persistence.getPermissionPolicy(task.id).policyEpoch,
+        };
+        const selection = persistence.prepareProjectReferenceFolderSelection(
+          [first, second],
+          binding,
+        );
+        if (change === 'folder replacement') {
+          renameSync(second, join(directory, 'original'));
+          mkdirSync(second);
+        } else if (change === 'policy change') {
+          const current = persistence.getPermissionPolicy(task.id);
+          persistence.setAccessPreset(
+            task.id,
+            current.preset === 'ask' ? 'auto' : 'ask',
+            current.policyEpoch,
+          );
+        } else if (change === 'Project change') {
+          persistence.updateProject({
+            projectId: project.id,
+            expectedRevision: project.revision,
+            name: 'Changed Project',
+          });
+        } else {
+          persistence.cancelTurn(task.id, turn.turnId);
+        }
+        expect(() =>
+          persistence.addApprovedProjectReferenceFolders({ ...binding, selection }),
+        ).toThrow(ProjectConflictError);
+        expect(persistence.listProjectReferenceFolders(project.id)).toEqual([]);
+      } finally {
+        persistence.close();
+      }
+    });
+
     it('limits reference folders and skips protected, aliased, non-directory and relative selections', () => {
       const { persistence } = createPersistence();
       const directory = referenceFixtureDirectory();

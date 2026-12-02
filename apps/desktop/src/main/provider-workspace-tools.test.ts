@@ -298,6 +298,46 @@ describe('read-only Project reference folders', () => {
   });
 });
 
+it.each(['codex', 'claude', 'grok', 'ollama'])(
+  'dispatches a settings proposal only from the authorized catalog for %s',
+  async (runtime) => {
+    const propose = vi.fn().mockResolvedValue('declined');
+    const tools = new ProviderWorkspaceTools({
+      workspaceFor: () => null,
+      rootIdentityFor: () => undefined,
+      policyEpochFor: () => 1,
+      authorizer: () => ({ decision: 'allow', reason: 'test' }),
+      proposeSettingsChange: propose,
+    });
+    const context = { taskId: 'task', turnId: 'turn', policyEpoch: 1, workspaceId: null };
+    const call = {
+      taskId: context.taskId,
+      turnId: context.turnId,
+      providerName: 'propose_settings_change',
+      callId: 'settings-call',
+      input: { action: 'check_github_login' },
+    };
+    try {
+      const withoutProposal = tools.startTurn(context, runtime);
+      expect(providerToolsFromSnapshot(withoutProposal).map(({ name }) => name)).not.toContain(
+        call.providerName,
+      );
+      await expect(tools.broker.dispatch(call)).rejects.toThrow();
+      expect(propose).not.toHaveBeenCalled();
+      tools.finishTurn(context.taskId, context.turnId);
+
+      const withProposal = tools.startTurn(context, runtime, { settingsProposals: true });
+      expect(providerToolsFromSnapshot(withProposal).map(({ name }) => name)).toContain(
+        call.providerName,
+      );
+      await expect(tools.broker.dispatch(call)).resolves.toEqual({ outcome: 'declined' });
+      expect(propose).toHaveBeenCalledTimes(1);
+    } finally {
+      await tools.dispose();
+    }
+  },
+);
+
 async function harness(
   options: {
     beforeExecute?: (root: string) => boolean;

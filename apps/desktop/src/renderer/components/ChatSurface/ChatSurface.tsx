@@ -4,6 +4,7 @@ import { useAppStore } from '../../store/appStore';
 import { SurfaceHeader } from './SurfaceHeader';
 import { Timeline } from './Timeline';
 import { Composer } from './Composer';
+import { SettingsProposalCard } from './SettingsProposalCard';
 import { SurfaceFooter } from './SurfaceFooter';
 import type { TaskSummary } from '../../types/sprint-coder';
 
@@ -63,6 +64,7 @@ export function ChatSurface({
         {stageAnnouncement}
       </div>
       <Timeline taskId={task.id} variant={variant} />
+      <SettingsProposalCard key={task.id} taskId={task.id} taskTitle={task.title} />
       <Composer key={task.id} taskId={task.id} />
       <SurfaceFooter variant={variant} />
     </div>

@@ -47,7 +47,6 @@ export type ResolvedTurnSkill = Readonly<{
 }>;
 
 export class SkillSettingsService {
-  private readonly drafts = new Map<string, SkillDraft>();
   private store: Promise<SkillStore> | null = null;
   private contextCatalogEntries: readonly SkillCatalogSnapshotEntry[] = [];
   private autoCandidatesByRuntime: Readonly<
@@ -341,10 +340,7 @@ export class SkillSettingsService {
   }
 
   async listDrafts(): Promise<SkillDraft[]> {
-    const stored = await (await this.getStore()).listCreatedDrafts();
-    this.drafts.clear();
-    for (const draft of stored) this.drafts.set(draft.id, draft);
-    return stored;
+    return (await this.getStore()).listCreatedDrafts();
   }
 
   async createDraft(input: SkillDraftCreateInput): Promise<SkillDraft> {
@@ -389,57 +385,99 @@ export class SkillSettingsService {
       updatedAt: now,
     };
     await store.saveCreatedDraft(draft);
-    this.drafts.set(draft.id, draft);
     return draft;
   }
 
-  async installDraft(draftId: string, expectedDigest: string): Promise<SkillCatalogItem> {
-    const store = await this.getStore();
+  /** Read the exact persisted draft the Main proposal can display for review. */
+  async loadDraftForInstall(draftId: string, expectedDigest?: string): Promise<SkillDraft> {
+    return this.readInstallableDraft(await this.getStore(), draftId, expectedDigest);
+  }
+
+  private async readInstallableDraft(
+    store: SkillStore,
+    draftId: string,
+    expectedDigest?: string,
+    expectedSkillId?: string,
+  ): Promise<SkillDraft> {
     const draft = await store.readCreatedDraft(draftId);
     if (draft === null) throw new SkillSettingsError('NOT_FOUND', 'Skill Draftが見つかりません');
-    if (draft.digest !== expectedDigest)
+    if (
+      (expectedDigest !== undefined && draft.digest !== expectedDigest) ||
+      (expectedSkillId !== undefined && draft.skillId !== expectedSkillId)
+    )
       throw new SkillSettingsError('SOURCE_CHANGED', SKILL_DRAFT_SOURCE_CHANGED);
     const validation = store.validateCreatedSkill(draft.skillId, draft.files);
     assertDraftCompatibility(validation.compatibility);
-    const installed = await store
-      .installCreatedSkill(draft.skillId, draft.files)
-      .catch(async (error: unknown) => {
-        if (!(error instanceof SkillStoreError && error.code === 'NAME_EXISTS')) throw error;
-        // A previous install can commit before the draft is removed. A retry may finish that
-        // cleanup, but it must never overwrite a different Skill with the same name.
-        const existing = (await store.listSelectable()).find(
-          ({ source, skillId, digest }) =>
-            source === 'created' && skillId === draft.skillId && digest === expectedDigest,
-        );
-        if (existing === undefined) throw error;
-        return existing;
-      });
-    await store.removeCreatedDraft(draftId);
-    this.drafts.delete(draftId);
-    await this.refreshContextCatalog();
     return {
-      ref: {
-        skillId: installed.skillId,
-        source: installed.source,
-        digest: installed.digest,
-      },
-      kind: installed.kind,
-      name: installed.name,
-      description: installed.description,
-      enabled: installed.enabled,
-      activationPolicy: installed.activationPolicy,
-      compatibility: installed.compatibility,
-      removable: installed.removable,
-      exportable: installed.exportable,
+      ...draft,
+      name: validation.name,
+      description: validation.description,
+      compatibility: validation.compatibility,
     };
   }
 
+  async installDraft(
+    draftId: string,
+    expectedDigest: string,
+    beforeCommit?: () => void,
+    expectedSkillId?: string,
+  ): Promise<SkillCatalogItem> {
+    const store = await this.getStore();
+    return store.withCreatedDraftMutation(draftId, async () => {
+      beforeCommit?.();
+      const draft = await this.readInstallableDraft(
+        store,
+        draftId,
+        expectedDigest,
+        expectedSkillId,
+      );
+      const verifyCommit =
+        beforeCommit === undefined
+          ? undefined
+          : async () => {
+              await this.readInstallableDraft(store, draftId, expectedDigest, draft.skillId);
+              beforeCommit();
+            };
+      const installed = await store
+        .installCreatedSkill(draft.skillId, draft.files, verifyCommit)
+        .catch(async (error: unknown) => {
+          if (!(error instanceof SkillStoreError && error.code === 'NAME_EXISTS')) throw error;
+          // An interrupted install can leave the same Skill published with its draft still present.
+          const existing = (await store.listSelectable()).find(
+            ({ source, skillId, digest }) =>
+              source === 'created' && skillId === draft.skillId && digest === expectedDigest,
+          );
+          if (existing === undefined) throw error;
+          await verifyCommit?.();
+          return existing;
+        });
+      await store.removeCreatedDraft(draftId);
+      await this.refreshContextCatalog();
+      return {
+        ref: {
+          skillId: installed.skillId,
+          source: installed.source,
+          digest: installed.digest,
+        },
+        kind: installed.kind,
+        name: installed.name,
+        description: installed.description,
+        enabled: installed.enabled,
+        activationPolicy: installed.activationPolicy,
+        compatibility: installed.compatibility,
+        removable: installed.removable,
+        exportable: installed.exportable,
+      };
+    });
+  }
+
   async discardDraft(draftId: string): Promise<void> {
-    const exists =
-      this.drafts.has(draftId) || (await this.listDrafts()).some(({ id }) => id === draftId);
-    if (!exists) throw new SkillSettingsError('NOT_FOUND', 'Skill Draftが見つかりません');
-    await (await this.getStore()).removeCreatedDraft(draftId);
-    this.drafts.delete(draftId);
+    const store = await this.getStore();
+    await store.withCreatedDraftMutation(draftId, async () => {
+      if ((await store.readCreatedDraft(draftId)) === null)
+        throw new SkillSettingsError('NOT_FOUND', 'Skill Draftが見つかりません');
+      await store.removeCreatedDraft(draftId);
+    });
   }
 
   async resolveSelections(

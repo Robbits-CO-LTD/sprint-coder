@@ -1896,6 +1896,7 @@ if (runsWithElectronAbi)
         turnId = turn.turnId;
         persistence.setDraftSkillSelections(task.id, [creator, other]);
         persistence.setDraftSkillSelections(unrelated.id, [creator]);
+        expect(persistence.getTaskSkillDraftReceipt(task.id, draft.id)).toBeNull();
         const event = persistence.recordSkillDraft(task.id, turnId, draft);
         expect(event).toMatchObject({
           type: 'skill.draft.created',
@@ -1912,6 +1913,12 @@ if (runsWithElectronAbi)
       try {
         expect(reopened.getDraftSkillSelections(task.id)).toEqual([creator, other]);
         reopened.setDraftSkillSelections(task.id, [other]);
+        expect(reopened.getTaskSkillDraftReceipt(task.id, draft.id)).toEqual({
+          digest: draft.digest,
+          skillId: draft.skillId,
+        });
+        expect(reopened.getTaskSkillDraftReceipt(unrelated.id, draft.id)).toBeNull();
+        expect(reopened.getTaskSkillDraftReceipt(task.id, 'unknown')).toBeNull();
         reopened.recordSkillDraft(task.id, turnId, { ...draft, id: 'draft-2' });
         expect(reopened.getDraftSkillSelections(task.id)).toEqual([other]);
       } finally {
