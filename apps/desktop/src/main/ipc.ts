@@ -414,6 +414,7 @@ import { openWorkspaceFileForEdit, recoverWorkspaceFileForEdit } from './workspa
 import { executeUserFileSave } from './user-file-save-saga';
 import {
   createSkillDraftWithPublicError,
+  SkillDraftChangedBeforePublicationError,
   SkillSettingsError,
   SkillSettingsService,
   skillSettingsPublicError,
@@ -6061,6 +6062,8 @@ export class IpcRouter {
               await this.skillSettings.installDraft(draft.id, digest, assertCurrent, skillId);
               return 'skill_installed' as const;
             } catch (error) {
+              if (error instanceof SkillDraftChangedBeforePublicationError)
+                throw new SettingsProposalStaleError();
               // NAME_EXISTS is emitted before publication. installDraft handles recovery for an
               // already-installed matching digest before returning this error.
               if (error instanceof SkillStoreError && error.code === 'NAME_EXISTS')

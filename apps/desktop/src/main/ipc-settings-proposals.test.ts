@@ -15,6 +15,7 @@ import { GithubCliNotFoundError } from './github-issue';
 import { IpcRouter, TaskMailbox } from './ipc';
 import { SettingsProposalService } from './settings-proposal-service';
 import { SkillSettingsService } from './skill-settings-service';
+import { SkillStoreError } from './skill-store';
 import { UpdateInstallMutationGate } from './update-install-mutation-gate';
 
 const { handle, readToken } = vi.hoisted(() => ({
@@ -399,6 +400,96 @@ it('reports a definite name conflict if a different version of the imported Skil
       expect((await service.listCatalog()).items.map(({ ref }) => ref)).toEqual([
         expect.objectContaining({ skillId: competing.skillId, digest: competing.digest }),
       ]);
+    } finally {
+      router.dispose();
+    }
+  } finally {
+    await rm(homePath, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  'discarded',
+  'new digest',
+  'stored digest mismatch',
+  'during final read before publication',
+  'after publication',
+] as const)('classifies a reviewed Skill Draft change: %s', async (change) => {
+  const homePath = await mkdtemp(join(tmpdir(), 'sprint-coder-settings-draft-stale-'));
+  const service = new SkillSettingsService({ homePath });
+  const files = (instructions: string) => [
+    {
+      path: 'SKILL.md',
+      content: `---\nname: Reviewed helper\ndescription: Review changes.\n---\n${instructions}`,
+    },
+  ];
+  try {
+    const draft = await service.createDraft({
+      kind: 'chat',
+      skillId: 'reviewed-helper',
+      files: files('Review the tests.'),
+    });
+    const router = settingsRouter(service, {
+      draftId: draft.id,
+      digest: draft.digest,
+      skillId: draft.skillId,
+    });
+    try {
+      const pending = router.propose(owner, { action: 'install_skill_draft', draftId: draft.id });
+      const card = await vi.waitFor(async () => {
+        const view = await router.view(owner);
+        expect(view).toMatchObject({ phase: 'approval', files: draft.files });
+        return view!;
+      });
+      const store = await service.getStore();
+      const changeStoredFiles = () =>
+        writeFile(
+          join(homePath, '.sprintcoder', 'skills', 'drafts', draft.id, 'draft.json'),
+          JSON.stringify({ ...draft, files: files('Review the release notes.') }),
+        );
+      if (change === 'discarded') {
+        await service.discardDraft(draft.id);
+      } else if (change === 'new digest') {
+        const replacement = await service.createDraft({
+          kind: draft.kind,
+          skillId: draft.skillId,
+          files: files('Review the release notes.'),
+        });
+        expect(replacement.digest).not.toBe(draft.digest);
+        await service.discardDraft(draft.id);
+        await service.discardDraft(replacement.id);
+        await store.saveCreatedDraft({ ...replacement, id: draft.id });
+      } else if (change === 'stored digest mismatch') {
+        await changeStoredFiles();
+      } else if (change === 'during final read before publication') {
+        const installCreatedSkill = store.installCreatedSkill.bind(store);
+        let checks = 0;
+        vi.spyOn(store, 'installCreatedSkill').mockImplementationOnce(
+          (skillId, skillFiles, verify) =>
+            installCreatedSkill(skillId, skillFiles, async () => {
+              checks += 1;
+              if (checks === 2) await changeStoredFiles();
+              await verify?.();
+            }),
+        );
+      } else {
+        // Draft cleanup runs only after installCreatedSkill has published the Skill.
+        vi.spyOn(store, 'removeCreatedDraft').mockRejectedValueOnce(
+          new SkillStoreError('SOURCE_CHANGED', 'private cleanup details'),
+        );
+      }
+      expect(await router.decide(owner, card.id, card.revision, 'approve')).toMatchObject({
+        ok: true,
+      });
+      const outcome = change === 'after publication' ? 'unknown' : 'stale';
+      await expect(pending).resolves.toBe(outcome);
+      expect(await router.view(owner)).toMatchObject({ phase: 'finished', outcome, target: '' });
+      const installed = (await service.listCatalog()).items.map(({ ref }) => ref);
+      expect(installed).toEqual(
+        change === 'after publication'
+          ? [expect.objectContaining({ skillId: draft.skillId, digest: draft.digest })]
+          : [],
+      );
     } finally {
       router.dispose();
     }
