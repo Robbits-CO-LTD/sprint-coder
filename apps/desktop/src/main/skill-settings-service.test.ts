@@ -95,6 +95,39 @@ it('enforces the persisted draft limit before listing and across simultaneous cr
 describe('local folder Skill import', () => {
   const skill = '---\nname: Review\ndescription: Review files\n---\nReview.';
 
+  it.each([
+    ['レビュー手順', 'review-helper', /^review-helper$/u],
+    ['Review tools', 'レビュー手順', /^skill-[a-f0-9]{12}$/u],
+  ] as const)(
+    'accepts the selected folder %s under a portable Skill ID',
+    async (directory, name, id) => {
+      const root = await home();
+      const folder = join(root, directory);
+      await mkdir(folder);
+      await writeFile(join(folder, 'SKILL.md'), skill.replace('name: Review', `name: ${name}`));
+      await writeFile(join(folder, '参考資料.md'), 'Sample guidance');
+      const service = new SkillSettingsService({ homePath: root });
+      const draft = await service.importDraftFromFolder(folder);
+      expect(draft.skillId).toMatch(id);
+      expect(draft.name).toBe(name);
+      expect(draft.files).toContainEqual({ path: '参考資料.md', content: 'Sample guidance' });
+      expect((await service.listCatalog()).items).toEqual([]);
+
+      const installed = await service.installDraft(draft.id, draft.digest);
+      expect(installed.ref).toMatchObject({ skillId: draft.skillId, digest: draft.digest });
+    },
+  );
+
+  it('reports a missing root Skill file before walking an unrelated folder', async () => {
+    const root = await home();
+    const folder = join(root, 'selected-folder');
+    await mkdir(folder);
+    await writeFile(join(folder, 'unrelated.txt'), Buffer.alloc(1024 * 1024 + 1));
+    const service = new SkillSettingsService({ homePath: root });
+    await expect(service.importDraftFromFolder(folder)).rejects.toThrow('SKILL.mdが見つかりません');
+    expect(await service.listDrafts()).toEqual([]);
+  });
+
   it('saves a reviewable snapshot and installs only its confirmed contents once', async () => {
     const root = await home();
     const folder = join(root, 'review');
