@@ -982,6 +982,18 @@ if (runsWithElectronAbi)
         httpStatus: 402,
       });
       expect(
+        reopened.getRuntimeFailureDiagnostic({
+          taskId: task.id,
+          workerOnly: true,
+        }),
+      ).toMatchObject({ attemptId: attempt.id, diagnosticId: diagnostic.diagnosticId });
+      expect(
+        reopened.getRuntimeFailureDiagnostic({
+          taskId: task.id,
+          turnId: 'runtime-turn-billing',
+        }),
+      ).toBeNull();
+      expect(
         reopened.getRuntimeFailureDiagnostic({ diagnosticId: diagnostic.diagnosticId }),
       ).toMatchObject({
         attemptId: attempt.id,

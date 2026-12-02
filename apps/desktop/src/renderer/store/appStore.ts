@@ -242,6 +242,7 @@ type AppState = {
    */
   canceledTurnIdsByTask: Record<string, readonly string[]>;
   turnFailuresByTask: Record<string, Readonly<Record<string, TurnFailureReason>>>;
+  latestFailedTurnIdByTask: Record<string, string | null | undefined>;
   /** Images generated per task, oldest first (issue #11). Metadata only — bytes are fetched by the
    * card that displays them, so switching tasks never drags base64 through the store. */
   imagesByTask: Record<string, GeneratedImage[]>;
@@ -1072,12 +1073,23 @@ export function handleTurnEvent(
     case 'turn.completed': {
       apply((state) => {
         const turnFailureUpdate =
-          ev.state === 'failed' && ev.failureReason !== undefined
+          ev.state === 'failed'
             ? {
-                turnFailuresByTask: {
-                  ...state.turnFailuresByTask,
-                  [taskId]: { ...state.turnFailuresByTask[taskId], [ev.turnId]: ev.failureReason },
+                latestFailedTurnIdByTask: {
+                  ...state.latestFailedTurnIdByTask,
+                  [taskId]: ev.turnId,
                 },
+                ...(ev.failureReason === undefined
+                  ? {}
+                  : {
+                      turnFailuresByTask: {
+                        ...state.turnFailuresByTask,
+                        [taskId]: {
+                          ...state.turnFailuresByTask[taskId],
+                          [ev.turnId]: ev.failureReason,
+                        },
+                      },
+                    }),
               }
             : {};
         const turn = state.turnByTask[taskId];
@@ -1543,6 +1555,7 @@ export const useAppStore = create<AppState>((set, get) => {
     interruptedTurnIdsByTask: {},
     canceledTurnIdsByTask: {},
     turnFailuresByTask: {},
+    latestFailedTurnIdByTask: {},
     imagesByTask: {},
     fileChangesByTask: {},
     liveEditTaskId: null,
@@ -2075,7 +2088,12 @@ export const useAppStore = create<AppState>((set, get) => {
           skillCatalogTaskId: null,
         });
       }
-      set({ selectedTaskId: taskId, loadingMessages: true, error: null });
+      set((state) => ({
+        selectedTaskId: taskId,
+        loadingMessages: true,
+        error: null,
+        latestFailedTurnIdByTask: { ...state.latestFailedTurnIdByTask, [taskId]: undefined },
+      }));
       if (currentUnsubscribe) {
         currentUnsubscribe();
         currentUnsubscribe = null;
@@ -2271,6 +2289,10 @@ export const useAppStore = create<AppState>((set, get) => {
             [taskId]: Object.fromEntries(
               (snapshot.turnFailures ?? []).map(({ turnId, reason }) => [turnId, reason]),
             ),
+          },
+          latestFailedTurnIdByTask: {
+            ...state.latestFailedTurnIdByTask,
+            [taskId]: snapshot.latestFailedTurnId,
           },
         }));
       }

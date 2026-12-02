@@ -6081,7 +6081,9 @@ export interface PersistenceClient {
   ): PersistedRuntimeFailureDiagnostic;
   getRuntimeFailureDiagnostic(input: {
     taskId?: string | undefined;
+    turnId?: string | undefined;
     diagnosticId?: string | undefined;
+    workerOnly?: true | undefined;
   }): PersistedRuntimeFailureDiagnostic | null;
   recordTeamAttemptFailureDiagnostic(input: {
     attemptId: string;
@@ -15865,7 +15867,9 @@ ${stopNotice}`,
 
   getRuntimeFailureDiagnostic(input: {
     taskId?: string | undefined;
+    turnId?: string | undefined;
     diagnosticId?: string | undefined;
+    workerOnly?: true | undefined;
   }): PersistedRuntimeFailureDiagnostic | null {
     if (input.taskId === undefined && input.diagnosticId === undefined)
       throw new Error('Task id or diagnostic id is required');
@@ -15881,23 +15885,25 @@ ${stopNotice}`,
         FROM team_attempt_failure_diagnostics
         WHERE diagnostic_json IS NOT NULL
       ) AS failure_diagnostics`;
-    const row = (
-      input.diagnosticId !== undefined
-        ? this.db
-            .prepare(
-              `${source}
-               WHERE id = ? AND length(CAST(diagnostic_json AS BLOB)) <= ?
-               ORDER BY created_at DESC, id DESC LIMIT 1`,
-            )
-            .get(input.diagnosticId, RUNTIME_DIAGNOSTIC_MAX_BYTES)
-        : this.db
-            .prepare(
-              `${source}
-               WHERE task_id = ? AND length(CAST(diagnostic_json AS BLOB)) <= ?
-               ORDER BY created_at DESC, id DESC LIMIT 1`,
-            )
-            .get(input.taskId, RUNTIME_DIAGNOSTIC_MAX_BYTES)
-    ) as
+    const fields = [
+      ['id', input.diagnosticId],
+      ['task_id', input.taskId],
+      ['turn_id', input.turnId],
+    ].filter(([, value]) => value !== undefined);
+    const attemptFilter = input.workerOnly
+      ? 'AND attempt_id IS NOT NULL'
+      : input.turnId !== undefined
+        ? 'AND attempt_id IS NULL'
+        : '';
+    const row = this.db
+      .prepare(
+        `${source}
+         WHERE ${fields.map(([column]) => `${column} = ?`).join(' AND ')}
+           AND length(CAST(diagnostic_json AS BLOB)) <= ?
+           ${attemptFilter}
+         ORDER BY created_at DESC, id DESC LIMIT 1`,
+      )
+      .get(...fields.map(([, value]) => value), RUNTIME_DIAGNOSTIC_MAX_BYTES) as
       | {
           task_id: string;
           turn_id: string;
@@ -20525,6 +20531,14 @@ ${stopNotice}`,
          ORDER BY seq DESC LIMIT 4096`,
       )
       .all(taskId) as Array<{ turn_id: string; reason: unknown }>;
+    const latestFailedTurn = this.db
+      .prepare(
+        `SELECT turn_id FROM turn_events
+         WHERE task_id = ? AND type = 'turn.completed'
+           AND json_extract(payload_json, '$.state') = 'failed'
+         ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(taskId) as { turn_id: string } | undefined;
     const turnFailures = failureRows.flatMap(({ turn_id, reason }) => {
       const parsed = turnFailureReasonSchema.safeParse(reason);
       return parsed.success ? [{ turnId: turn_id, reason: parsed.data }] : [];
@@ -20574,6 +20588,7 @@ ${stopNotice}`,
       interruptedTurnIds: interruptedTurns.map(({ id }) => id),
       canceledTurnIds: canceledTurns.map(({ id }) => id),
       turnFailures,
+      latestFailedTurnId: latestFailedTurn?.turn_id ?? null,
       // Read in the same call as lastSeq, so the rows and counts cover exactly the decisions up
       // to it and a subscription that resumes after lastSeq neither misses nor repeats one
       // (issue #863).
