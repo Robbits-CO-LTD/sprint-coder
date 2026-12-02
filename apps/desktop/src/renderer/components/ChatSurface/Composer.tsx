@@ -651,17 +651,22 @@ export function Composer({ taskId }: { taskId: string }) {
     githubAction !== null &&
     !githubDraft &&
     (draftAttachments.length > 0 || selectedSkills.length > 0);
+  const canOmitSkillsForIssue =
+    githubAction?.operation === 'write' &&
+    githubAction.input.kind === 'create' &&
+    githubAction.input.request.action === 'issue' &&
+    selectedSkills.length > 0 &&
+    draftAttachments.length === 0 &&
+    !turnActive;
   const githubExample =
     githubAction?.input.kind === 'incomplete'
       ? githubAction.operation === 'push'
         ? GITHUB_PUSH_INPUT_EXAMPLE
         : GITHUB_INPUT_EXAMPLES[githubAction.input.action]
       : null;
-  const sendBlocked =
+  const sendBlockedByState =
     (aiConnectionRequired && githubAction === null) ||
     skillSelectionLoading ||
-    unavailableSkill ||
-    githubActionHasExtras ||
     composing ||
     permissionChanging ||
     attachmentBlocked ||
@@ -669,6 +674,8 @@ export function Composer({ taskId }: { taskId: string }) {
     projectSwitching ||
     attachmentPolicy.sendBlocked ||
     (turnActive && goalRequested);
+  const sendBlocked = sendBlockedByState || unavailableSkill || githubActionHasExtras;
+  const issueApprovalDisabled = sendBlockedByState || sending || turnActionPending !== null;
   const actionPolicy = composerActionPolicy({
     turnStatus: turn?.status === 'canceling' ? 'canceling' : turnActive ? 'running' : 'idle',
     hasDraft: sendText.trim().length > 0,
@@ -857,6 +864,24 @@ export function Composer({ taskId }: { taskId: string }) {
     warnedSkillDraft.current = null;
     if (warned?.taskId === taskId) setTurnStartError(null);
     return false;
+  }
+
+  function requestIssueApproval(): void {
+    const state = useAppStore.getState();
+    if (
+      !canOmitSkillsForIssue ||
+      issueApprovalDisabled ||
+      state.selectedTaskId !== taskId ||
+      state.draftByTask[taskId] !== sendText ||
+      state.sendingByTask[taskId] ||
+      state.projectSwitchingByTask[taskId] ||
+      state.skillSelectionLoadingByTask[taskId] ||
+      !state.skillSelectionByTask[taskId]?.length ||
+      state.draftAttachmentsByTask[taskId]?.length ||
+      attachmentDraftIsUnresolved(state, taskId)
+    )
+      return;
+    startMessage(sendText, [], []);
   }
 
   function startMessage(
@@ -1244,14 +1269,26 @@ export function Composer({ taskId }: { taskId: string }) {
           {githubAction !== null && (
             <div className="composer-ai-connection">
               <p role="status">
-                {githubActionHasExtras
-                  ? 'GitHubに送るときは、画像やSkillを外してください。'
-                  : githubAction.operation === 'write' &&
-                      githubAction.input.kind === 'incomplete' &&
-                      githubAction.input.action === 'issue'
-                    ? '起票案または入力例を表示します。'
-                    : '送信先と内容を確認し、承認した場合にだけGitHubに送ります。'}
+                {canOmitSkillsForIssue
+                  ? '選択したSkillはこのタスクに残ります。起票文だけを承認画面に送ります。'
+                  : githubActionHasExtras
+                    ? 'GitHubに送るときは、画像やSkillを外してください。'
+                    : githubAction.operation === 'write' &&
+                        githubAction.input.kind === 'incomplete' &&
+                        githubAction.input.action === 'issue'
+                      ? '起票案または入力例を表示します。'
+                      : '送信先と内容を確認し、承認した場合にだけGitHubに送ります。'}
               </p>
+              {canOmitSkillsForIssue && (
+                <button
+                  type="button"
+                  className="cmp-chip"
+                  disabled={issueApprovalDisabled}
+                  onClick={requestIssueApproval}
+                >
+                  起票の承認へ
+                </button>
+              )}
               {githubExample !== null && (
                 <button
                   type="button"
