@@ -340,3 +340,25 @@ it('does not show a stale update when switching tasks during an outstanding read
   expect(host.textContent).not.toContain(selection.projectLabel);
   expect(decide).not.toHaveBeenCalled();
 });
+
+it.each([
+  {
+    outcome: 'github_cli_missing' as const,
+    firstStep: 'https://cli.github.com/',
+  },
+  {
+    outcome: 'github_login_unavailable' as const,
+    firstStep: 'gh auth status --hostname github.com',
+  },
+])('shows a manual recovery path for $outcome', async ({ outcome, firstStep }) => {
+  current.set(selection.taskId, {
+    ...selection,
+    action: 'check_github_login',
+    phase: 'finished',
+    outcome,
+  });
+  await mount();
+  expect(host.textContent).toContain(firstStep);
+  expect(host.textContent).toContain('gh auth login --hostname github.com');
+  expect(decide).not.toHaveBeenCalled();
+});

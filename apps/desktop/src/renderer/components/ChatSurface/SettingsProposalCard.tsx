@@ -186,9 +186,25 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
         {action.title}
       </h3>
       {proposal.phase === 'finished' ? (
-        <p className="settings-proposal-status" role="status">
-          {proposal.outcome === undefined ? OUTCOMES.unknown : OUTCOMES[proposal.outcome]}
-        </p>
+        <>
+          <p className="settings-proposal-status" role="status">
+            {proposal.outcome === undefined ? OUTCOMES.unknown : OUTCOMES[proposal.outcome]}
+          </p>
+          {proposal.outcome === 'github_cli_missing' && (
+            <p className="settings-proposal-status">
+              公式サイト（<code>https://cli.github.com/</code>）の手順で GitHub CLI を入れたら、
+              ターミナルで <code>gh auth login --hostname github.com</code> を実行してください。
+              その後、Sprint Coder を開き直すと、チャットでログイン状態を再確認できます。
+            </p>
+          )}
+          {proposal.outcome === 'github_login_unavailable' && (
+            <p className="settings-proposal-status">
+              ターミナルで <code>gh auth status --hostname github.com</code> を実行すると、
+              ターミナル側のログイン状態を確認できます。ログインが必要なら、
+              <code>gh auth login --hostname github.com</code> を実行してください。
+            </p>
+          )}
+        </>
       ) : (
         <>
           <p className="settings-proposal-status">{action.scope}</p>
