@@ -3287,6 +3287,7 @@ button.composer-permission-chip[aria-expanded='true'] {
    not more of the message, and running them together made the composer read as one undifferentiated
    box. */
 .composer-row {
+  position: relative;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -3305,10 +3306,6 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .composer-run-controls .model-chip {
   color: var(--text-primary);
-}
-.composer-run-controls .runtime-menu {
-  right: 0;
-  left: auto;
 }
 /* flex: none, or the row's free-space negotiation shrinks the primary action below its own content
    at narrow measures — the "キュー" label then paints outside the button's own background, which is
@@ -3411,6 +3408,10 @@ button.composer-permission-chip[aria-expanded='true'] {
   box-shadow: var(--shadow-2);
   animation: msgIn var(--t-quick) var(--ease-ui);
 }
+.composer-run-controls .runtime-menu {
+  right: 0;
+  left: auto;
+}
 .model-menu {
   min-width: 280px;
   max-width: min(360px, calc(100vw - 32px));
@@ -3471,12 +3472,10 @@ button.composer-permission-chip[aria-expanded='true'] {
    requires is added: a fixed row height, and a scrollport whose own height is the constant the
    arithmetic in lib/model-picker-virtualization.ts uses. */
 .model-picker-v2 {
-  /* Wider than the menus it inherits from, by exactly what the provider rail takes: the rail is a
-     column every row pays for, so the model name keeps the width it had before grouping. Still
-     capped against the viewport — `min-width` would otherwise win over `max-width` and let a narrow
-     window push the popup off screen. */
-  min-width: min(380px, calc(100vw - 32px));
-  max-width: min(420px, calc(100vw - 32px));
+  /* The full action row anchors the picker, so changes in the trigger's position or the number
+     of wrapped controls cannot move its right edge. Even the minimum width must fit that row. */
+  min-width: min(380px, 100%);
+  max-width: min(420px, 100%);
   display: flex;
   flex-direction: column;
   gap: 4px;
