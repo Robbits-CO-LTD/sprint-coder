@@ -58,6 +58,7 @@ async function keyCase(
       draft: useAppStore.getState().draftByTask.keyboard,
       goalArmed: container.querySelector('[data-testid="composer-goal-armed"]') !== null,
       imageArmed: container.querySelector('[data-testid="composer-imagegen-armed"]') !== null,
+      placeholder: container.querySelector('textarea')?.placeholder,
       requests:
         start.mock.calls.length + createTask.mock.calls.length + toggleTeamView.mock.calls.length,
     };
@@ -76,6 +77,7 @@ it.each(['/goal', '/new', '/team', '/image', '/unknown', 'plain text'])(
         draft,
         goalArmed: false,
         imageArmed: false,
+        placeholder: '作業を依頼（/ で Skill）',
         requests: 0,
       });
     }
@@ -88,6 +90,7 @@ it.each(['Enter', 'Tab'])('selects an available Goal once with plain %s', async 
     draft: '',
     goalArmed: true,
     imageArmed: false,
+    placeholder: 'Goalを入力（Enterで開始 / Escでキャンセル）',
     requests: 0,
   });
 });
@@ -98,6 +101,7 @@ it('does not intercept an IME confirmation', async () => {
     draft: '/goal',
     goalArmed: false,
     imageArmed: false,
+    placeholder: '作業を依頼（/ で Skill）',
     requests: 0,
   });
 });
@@ -110,6 +114,7 @@ it.each(['Enter', 'Tab'])(
       draft: '/goal',
       goalArmed: false,
       imageArmed: false,
+      placeholder: '作業を依頼（/ で Skill）',
       requests: 0,
     });
   },
