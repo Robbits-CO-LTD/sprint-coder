@@ -6134,6 +6134,7 @@ export class IpcRouter {
             digest: draft.digest,
             skillId: draft.skillId,
             label: `${settingsApprovalLabel(draft.name).slice(0, 120)} (${draft.skillId})`,
+            requiresConversion: draft.compatibility?.requiresConversion === true,
           },
         ]),
       );
@@ -6141,7 +6142,11 @@ export class IpcRouter {
       return this.settingsProposals.offer({
         ...proposal,
         initialTarget: '',
-        choices: [...choices].map(([id, { label }]) => ({ id, label })),
+        choices: [...choices].map(([id, { label, requiresConversion }]) => ({
+          id,
+          label,
+          ...(requiresConversion ? { requiresConversion: true } : {}),
+        })),
         select: async ({ assertCurrent }, choiceId) => {
           assertCurrent();
           const selected = choiceId === undefined ? undefined : choices.get(choiceId);

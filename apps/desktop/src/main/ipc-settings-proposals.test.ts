@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -276,6 +276,15 @@ it('requires explicit Draft selection and a separate approval when the model nam
       });
     const namedByModel = await create('model-named', 'Model named', 'Review the tests.');
     const chosenByUser = await create('user-chosen', 'User selected', 'Review the release notes.');
+    const legacyFolder = join(homePath, 'legacy-review');
+    await mkdir(legacyFolder);
+    await writeFile(
+      join(legacyFolder, 'SKILL.md'),
+      '---\nname: Legacy Review\ndescription: Review from Claude Code.\n---\nReview using @guide.md.',
+    );
+    await writeFile(join(legacyFolder, 'guide.md'), 'Review the release notes.');
+    const legacyDraft = await service.importDraftFromFolder(legacyFolder);
+    expect(legacyDraft.compatibility?.requiresConversion).toBe(true);
     const router = settingsRouter(service, {
       draftId: namedByModel.id,
       digest: namedByModel.digest,
@@ -296,8 +305,11 @@ it('requires explicit Draft selection and a separate approval when the model nam
       expect(selection.choices?.map(({ id }) => id)).not.toContain(namedByModel.id);
       const choice = selection.choices?.find(({ label }) => label.includes('User selected'));
       expect(choice).toBeDefined();
+      const legacyChoice = selection.choices?.find(({ label }) => label.includes('Legacy Review'));
+      expect(legacyChoice).toMatchObject({ requiresConversion: true });
       await router.decide(other, selection.id, selection.revision, 'approve');
       await router.decide(other, selection.id, selection.revision, 'select', namedByModel.id);
+      await router.decide(other, selection.id, selection.revision, 'select', legacyChoice!.id);
       expect(await router.view(other)).toEqual(selection);
       expect(install).not.toHaveBeenCalled();
 
@@ -325,7 +337,9 @@ it('requires explicit Draft selection and a separate approval when the model nam
         expect.any(Function),
         chosenByUser.skillId,
       );
-      expect(await service.listDrafts()).toEqual([namedByModel]);
+      const remaining = await service.listDrafts();
+      expect(remaining).toHaveLength(2);
+      expect(remaining).toEqual(expect.arrayContaining([namedByModel, legacyDraft]));
     } finally {
       router.dispose();
     }
