@@ -493,6 +493,57 @@ it('passes explicit Task Skills to Goal start and resume without saving a new se
   }
 });
 
+it.each(['startTurn', 'queueMessage', 'stopAndSend'] as const)(
+  'preserves a draft edited while %s retries Skill selection',
+  async (action) => {
+    const edited = 'Skill確認中に書いた次の下書き';
+    let finishRead!: (skills: []) => void;
+    const read = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('最初の読み込み失敗'))
+      .mockReturnValueOnce(
+        new Promise<[]>((resolve) => {
+          finishRead = resolve;
+        }),
+      );
+    const send = vi.fn().mockResolvedValue({ turnId: 'turn-retry' });
+    const setDraft = vi.fn().mockResolvedValue(undefined);
+    vi.useFakeTimers();
+    vi.stubGlobal('window', {
+      sprintCoder: {
+        skills: { getDraftSelection: read },
+        tasks: { setDraft },
+        turns: { start: send, queue: send, stopAndSend: send },
+      },
+    });
+    useAppStore.setState({
+      selectedTaskId: taskId,
+      skillSelectionByTask: {},
+      turnByTask: {},
+      draftByTask: { [taskId]: originalDraft },
+    });
+    try {
+      const store = useAppStore.getState();
+      expect(await store.refreshSkillSelection(taskId)).toBe(false);
+      const sending = store[action](taskId, originalDraft);
+      expect(send).not.toHaveBeenCalled();
+      store.setDraft(taskId, edited);
+      finishRead([]);
+      await sending;
+      await vi.advanceTimersByTimeAsync(400);
+      expect(send).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ taskId, text: originalDraft }),
+      );
+      expect(useAppStore.getState().draftByTask[taskId]).toBe(edited);
+      expect(setDraft).toHaveBeenLastCalledWith(taskId, edited);
+    } finally {
+      await vi.runOnlyPendingTimersAsync();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
 describe.each(['queueMessage', 'stopAndSend'] as const)('%s draft ABA recovery', (kind) => {
   it('does not restore an old draft after a newer draft is typed and deliberately cleared', async () => {
     vi.useFakeTimers();

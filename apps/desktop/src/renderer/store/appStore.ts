@@ -486,6 +486,17 @@ function persistDraftDebounced(taskId: string, text: string) {
   );
 }
 
+function clearSubmittedDraft(state: AppState, taskId: string, revision: number) {
+  return {
+    draftByTask: { ...state.draftByTask, [taskId]: '' },
+    draftRevisionByTask: { ...state.draftRevisionByTask, [taskId]: revision },
+    goalDraftRecoveryRevisionByTask: {
+      ...state.goalDraftRecoveryRevisionByTask,
+      [taskId]: undefined,
+    },
+  };
+}
+
 /** Restores a task's draft from the backend (FR-COMP, §12.3) unless the in-memory draft has
  * already been touched this session — the local value always wins over a backend refetch. */
 async function restoreDraft(
@@ -3218,6 +3229,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     async startTurn(taskId: string, text: string, skills, attachmentIds = []) {
       if (!text.trim() || !window.sprintCoder) return null;
+      const submittedRevision = get().draftRevisionByTask[taskId] ?? 0;
       const selectionRead = skillSelectionBeforeSend(taskId);
       if (selectionRead && !(await selectionRead)) return 'Skill の選択を読み込めませんでした';
       if (attachmentDraftIsUnresolved(get(), taskId))
@@ -3237,6 +3249,8 @@ export const useAppStore = create<AppState>((set, get) => {
       });
       const turn = get().turnByTask[taskId];
       if (turn && (turn.status === 'running' || turn.status === 'canceling')) return null;
+      const ownsDraft = (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision;
+      const clearedRevision = submittedRevision + 1;
 
       const optimisticId = `pending-msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const optimisticMessage: ChatMessage = {
@@ -3255,17 +3269,9 @@ export const useAppStore = create<AppState>((set, get) => {
         },
         pendingOptimisticIdByTask: { ...state.pendingOptimisticIdByTask, [taskId]: optimisticId },
         sendingByTask: { ...state.sendingByTask, [taskId]: true },
-        draftByTask: { ...state.draftByTask, [taskId]: '' },
-        draftRevisionByTask: {
-          ...state.draftRevisionByTask,
-          [taskId]: (state.draftRevisionByTask[taskId] ?? 0) + 1,
-        },
-        goalDraftRecoveryRevisionByTask: {
-          ...state.goalDraftRecoveryRevisionByTask,
-          [taskId]: undefined,
-        },
+        ...(ownsDraft ? clearSubmittedDraft(state, taskId, clearedRevision) : {}),
       }));
-      persistDraftDebounced(taskId, '');
+      if (ownsDraft) persistDraftDebounced(taskId, '');
 
       try {
         const result = await window.sprintCoder.turns.start({
@@ -3319,7 +3325,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const message = code === 'TURN_ACTIVE' ? null : describeError(err);
         let restoredDraft = false;
         set((state) => {
-          restoredDraft = (state.draftByTask[taskId] ?? '') === '';
+          restoredDraft = ownsDraft && state.draftRevisionByTask[taskId] === clearedRevision;
           return {
             messagesByTask: {
               ...state.messagesByTask,
@@ -3330,6 +3336,9 @@ export const useAppStore = create<AppState>((set, get) => {
             draftByTask: restoredDraft
               ? { ...state.draftByTask, [taskId]: text }
               : state.draftByTask,
+            draftRevisionByTask: restoredDraft
+              ? { ...state.draftRevisionByTask, [taskId]: clearedRevision + 1 }
+              : state.draftRevisionByTask,
             error: message,
           };
         });
@@ -3350,23 +3359,17 @@ export const useAppStore = create<AppState>((set, get) => {
         typeof window.sprintCoder.turns.queue !== 'function'
       )
         return false;
+      const submittedRevision = get().draftRevisionByTask[taskId] ?? 0;
       const selectionRead = skillSelectionBeforeSend(taskId);
       if (selectionRead && !(await selectionRead)) return false;
       if (notifyPendingPermissionChange(get(), taskId)) return false;
       const selectedSkills = [...(skills ?? get().skillSelectionByTask[taskId] ?? [])];
-      let draftRevision = 0;
-      set((state) => {
-        draftRevision = (state.draftRevisionByTask[taskId] ?? 0) + 1;
-        return {
-          draftByTask: { ...state.draftByTask, [taskId]: '' },
-          draftRevisionByTask: { ...state.draftRevisionByTask, [taskId]: draftRevision },
-          goalDraftRecoveryRevisionByTask: {
-            ...state.goalDraftRecoveryRevisionByTask,
-            [taskId]: undefined,
-          },
-        };
-      });
-      persistDraftDebounced(taskId, '');
+      const ownsDraft = (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision;
+      const draftRevision = submittedRevision + 1;
+      if (ownsDraft) {
+        set((state) => clearSubmittedDraft(state, taskId, draftRevision));
+        persistDraftDebounced(taskId, '');
+      }
       try {
         await window.sprintCoder.turns.queue({ taskId, text, skills: selectedSkills });
         // queue.changed (delivered via subscription) reconciles the compact queued list.
@@ -3374,7 +3377,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         let restoredDraft = false;
         set((state) => {
-          restoredDraft = state.draftRevisionByTask[taskId] === draftRevision;
+          restoredDraft = ownsDraft && state.draftRevisionByTask[taskId] === draftRevision;
           return {
             draftByTask: restoredDraft
               ? { ...state.draftByTask, [taskId]: text }
@@ -3445,6 +3448,7 @@ export const useAppStore = create<AppState>((set, get) => {
         typeof window.sprintCoder.turns.stopAndSend !== 'function'
       )
         return { completed: false, draftRestored: false };
+      const submittedRevision = get().draftRevisionByTask[taskId] ?? 0;
       const selectionRead = skillSelectionBeforeSend(taskId);
       if (selectionRead && !(await selectionRead))
         return { completed: false, draftRestored: false };
@@ -3452,26 +3456,19 @@ export const useAppStore = create<AppState>((set, get) => {
         return { completed: false, draftRestored: false };
       const selectedSkills = [...(skills ?? get().skillSelectionByTask[taskId] ?? [])];
       const activeTurn = get().turnByTask[taskId];
-      let draftRevision = 0;
-      set((state) => {
-        draftRevision = (state.draftRevisionByTask[taskId] ?? 0) + 1;
-        return {
-          draftByTask: { ...state.draftByTask, [taskId]: '' },
-          draftRevisionByTask: { ...state.draftRevisionByTask, [taskId]: draftRevision },
-          goalDraftRecoveryRevisionByTask: {
-            ...state.goalDraftRecoveryRevisionByTask,
-            [taskId]: undefined,
-          },
-          turnByTask:
-            activeTurn?.status === 'running'
-              ? {
-                  ...state.turnByTask,
-                  [taskId]: { ...activeTurn, status: 'canceling' },
-                }
-              : state.turnByTask,
-        };
-      });
-      persistDraftDebounced(taskId, '');
+      const ownsDraft = (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision;
+      const draftRevision = submittedRevision + 1;
+      set((state) => ({
+        ...(ownsDraft ? clearSubmittedDraft(state, taskId, draftRevision) : {}),
+        turnByTask:
+          activeTurn?.status === 'running'
+            ? {
+                ...state.turnByTask,
+                [taskId]: { ...activeTurn, status: 'canceling' },
+              }
+            : state.turnByTask,
+      }));
+      if (ownsDraft) persistDraftDebounced(taskId, '');
       try {
         await window.sprintCoder.turns.stopAndSend({
           taskId,
@@ -3482,7 +3479,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         let restoredDraft = false;
         set((state) => {
-          restoredDraft = state.draftRevisionByTask[taskId] === draftRevision;
+          restoredDraft = ownsDraft && state.draftRevisionByTask[taskId] === draftRevision;
           const currentTurn = state.turnByTask[taskId];
           const restoreTurn =
             activeTurn?.status === 'running' &&

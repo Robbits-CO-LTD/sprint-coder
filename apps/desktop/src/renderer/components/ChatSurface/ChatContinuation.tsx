@@ -43,12 +43,14 @@ export function ChatContinuation({
 
   if (folderRequested && !hasFolder) return <WorkspaceFolderButton taskId={taskId} />;
   async function resume(item?: SkillCatalogItem) {
+    let state = useAppStore.getState();
+    const draftRevision = state.draftRevisionByTask[taskId];
     const canResume = (state: ReturnType<typeof useAppStore.getState>) =>
       state.selectedTaskId === taskId &&
       !state.skillSelectionLoadingByTask[taskId] &&
       !state.sendingByTask[taskId] &&
+      state.draftRevisionByTask[taskId] === draftRevision &&
       state.messagesByTask[taskId]?.at(-1)?.id === reply?.id;
-    let state = useAppStore.getState();
     if (!canResume(state)) return;
     if (state.skillSelectionByTask[taskId] === undefined) {
       const loaded = await state.refreshSkillSelection(taskId);
