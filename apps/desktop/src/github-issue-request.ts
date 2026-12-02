@@ -159,7 +159,7 @@ export function parseGithubChatInput(text: string) {
 }
 
 function isGithubIssueDraftTarget(value: string): boolean {
-  if (parseGithubIssueRepository(value) !== null) return true;
+  if (value === 'このリポジトリ' || parseGithubIssueRepository(value) !== null) return true;
   if (!/^https:\/\/github\.com\//iu.test(value)) return false;
   const [path = ''] = value.split(/[?#]/u, 1);
   // An issue-list link is useful context for drafting, even with filters attached.
