@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { TaskSummary } from '@sprint-coder/contracts';
+import { createImageDropCapture } from '../../../preload/image-drop';
 import { Composer } from './Composer';
 import { attachmentDraftIsUnresolved, useAppStore } from '../../store/appStore';
 import type { ImageAttachmentMetadata } from '../../types/sprint-coder';
@@ -158,6 +159,66 @@ it('clears a highlight if the same Composer is moved to another portal host', as
   expect(original.hasAttribute('data-image-drop-highlighted')).toBe(false);
   document.body.append(container);
   nextHost.remove();
+});
+
+it('requires a fresh drag when a replacement Task editor receives an old gesture directly', async () => {
+  const importDrop = vi
+    .fn()
+    .mockResolvedValue({ taskId: 'replacement-task', added: 1, rejected: [] });
+  const capture = createImageDropCapture(document, {
+    pathForFile: (file) => file.name,
+    newOperationId: () => 'drop-test',
+    importDrop,
+  });
+  capture.updateActivity({ active: false, generation: 0 });
+  const drag = (type: 'dragenter' | 'drop', target: HTMLElement) => {
+    const event = dragEvent(type, target, { files: true });
+    // JSDOM cannot mark a dispatched event as trusted. Feed the same target and cancellation to
+    // the isolated consumer after React, matching the document-bubble ordering in Preload.
+    capture[type]({
+      target,
+      isTrusted: true,
+      defaultPrevented: event.defaultPrevented,
+      dataTransfer: {
+        types: ['Files'],
+        items: [],
+        files: { length: 1, item: () => new File([], 'example.png') },
+      },
+    } as unknown as DragEvent);
+  };
+  const canHighlight = (target: Element) =>
+    target.matches('[data-image-drop-highlighted]:not([data-image-drop-rearm-required])');
+  const original = editor();
+  await act(async () => drag('dragenter', original));
+  expect(canHighlight(original)).toBe(true);
+
+  const replacement = { ...task, id: 'replacement-task' };
+  await act(async () => {
+    useAppStore.setState((state) => ({
+      tasks: [task, replacement],
+      selectedTaskId: replacement.id,
+      attachmentCapabilityByTask: {
+        ...state.attachmentCapabilityByTask,
+        [replacement.id]: { status: 'supported', reason: null, selectionIdentity: 'selection-two' },
+      },
+    }));
+    root.render(<Composer key={replacement.id} taskId={replacement.id} />);
+  });
+  expect(original.isConnected).toBe(false);
+  await act(async () => drag('dragenter', editor()));
+  const replacementHighlighted = canHighlight(editor());
+  await act(async () => drag('drop', editor()));
+  expect(importDrop).not.toHaveBeenCalled();
+  expect(replacementHighlighted).toBe(false);
+  expect(container.textContent).toContain('もう一度ドラッグしてください');
+
+  await act(async () => drag('dragenter', editor()));
+  expect(canHighlight(editor())).toBe(true);
+  await act(async () => drag('drop', editor()));
+  expect(importDrop).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ taskId: replacement.id }),
+    'drop-test',
+  );
 });
 
 it('clears the highlight when the guard turns on and shows a reason for rejected file drops', async () => {
