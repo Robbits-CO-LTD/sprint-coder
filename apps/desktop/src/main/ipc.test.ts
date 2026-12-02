@@ -3,6 +3,7 @@ import { SKILL_REQUEST_GUIDANCE } from '../chat-continuation';
 import { RetryableActionRegistry } from './retryable-action';
 import * as desktopControlModule from './desktop-control';
 import { describe, expect, it, vi } from 'vitest';
+import { clampCodexEffort } from './codex-effort';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -119,7 +120,6 @@ import {
 } from '@sprint-coder/contracts';
 import { assistantPreferencesPromptContent } from './assistant-preferences-prompt';
 import {
-  clampCodexEffort,
   confirmFullAccessOnce,
   contextFragmentsForRuntime,
   cancelRuntimeWithFinalCleanup,

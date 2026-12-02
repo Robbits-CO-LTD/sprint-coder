@@ -95,7 +95,7 @@ it.each([false, true])(
     Object.defineProperty(window, 'sprintCoder', {
       configurable: true,
       value: {
-        settings: { setModel: vi.fn(), setCodexEffort: vi.fn() },
+        settings: { setModel: vi.fn(), setCodexEffort },
         models: {
           query: vi.fn(async () => ({
             revision: 1,
@@ -112,7 +112,6 @@ it.each([false, true])(
       selectedTaskId: task.id,
       tasks: [task],
       modelPicker: { taskId: task.id, enabled, selection },
-      setCodexEffort,
       runtime: {
         ...initial.runtime,
         kind: 'codex',
@@ -144,6 +143,6 @@ it.each([false, true])(
       effort.value = 'high';
       effort.dispatchEvent(new Event('change', { bubbles: true }));
     });
-    expect(setCodexEffort).toHaveBeenCalledExactlyOnceWith('high');
+    expect(setCodexEffort).toHaveBeenCalledExactlyOnceWith('high', task.id);
   },
 );

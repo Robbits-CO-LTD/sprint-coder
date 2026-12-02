@@ -350,6 +350,7 @@ import {
 } from './persistence';
 import { MockRuntimeAdapter } from './runtime';
 import { RuntimeHostClient, toRuntimeContextFragment } from './runtime-host';
+import { clampCodexEffort } from './codex-effort';
 import { PermissionBroker, protectedWorkspaceRootDenialReason } from './permission-broker';
 import { ProjectPermissionTrust, projectRuleReviewPages } from './project-permission-trust';
 import { projectCommandFacts } from './command-runner';
@@ -3261,10 +3262,8 @@ export class IpcRouter {
                 input.taskId,
                 modelSelectionForRuntime(runtimeKind, input.model),
               );
-            // Models advertise different reasoning levels, so a model change can strand the stored
-            // Codex level (Sol advertises `ultra`, GPT-5.5 does not). Re-clamp and persist here so
-            // the synchronous turn dispatch can trust `getCodexEffort()` without a probe — leaving
-            // it stale would fail the next turn outright rather than degrade.
+            // Match the stored preference to the newly selected model. The runtime also clamps it
+            // at dispatch because Tasks can keep different models from the global selection.
             if (runtimeKind === 'codex')
               this.persistence.setCodexEffort(
                 clampCodexEffort(this.persistence.getCodexEffort(), capability.models, input.model),
@@ -3422,11 +3421,29 @@ export class IpcRouter {
         // an unsupported level does not fall back — it fails the turn with an API 400.
         const capability = await this.runtimeFor('codex').probe();
         if (capability.readiness !== 'ready') throw new RuntimeUnavailableError('codex');
-        const selected = capability.models.find(({ id }) => id === this.persistence.getModel());
-        if (!selected?.efforts?.some(({ id }) => id === input.effort))
-          throw new InvalidEffortError(selected?.displayName ?? 'このモデル');
-        return this.runMutation(event, envelope, '', IPC_CHANNELS.settingsSetCodexEffort, () =>
-          this.persistence.setCodexEffort(input.effort),
+        return this.runMutation(
+          event,
+          envelope,
+          input.taskId ?? '',
+          IPC_CHANNELS.settingsSetCodexEffort,
+          () => {
+            const taskSelection =
+              input.taskId === undefined
+                ? null
+                : this.persistence.getTaskModelSelection(input.taskId);
+            const taskRuntime =
+              taskSelection === null ? null : builtinRuntimeForModelSelection(taskSelection);
+            const model =
+              taskRuntime?.runtimeKind === 'codex'
+                ? taskRuntime.model
+                : taskSelection?.connectionId == null
+                  ? this.persistence.getModel()
+                  : null;
+            const selected = capability.models.find(({ id }) => id === model);
+            if (!selected?.efforts?.some(({ id }) => id === input.effort))
+              throw new InvalidEffortError(selected?.displayName ?? 'このモデル');
+            this.persistence.setCodexEffort(input.effort);
+          },
         ).value;
       },
     );
@@ -6989,10 +7006,7 @@ export class IpcRouter {
             // --append-system-prompt. The serializer independently removes its duplicate from the
             // user payload while retaining the authority-labelled context fragment.
             teamMcp,
-            // Reasoning effort: read live (not captured on StartedTurn) since it isn't persisted
-            // per-turn, unlike model — see persistence.ts's getEffort doc comment. The Codex value
-            // needs no probe here because setModel/setCodexEffort keep the stored level clamped to
-            // the selected model's advertised set; '' means "no override".
+            // Effort is a live preference. The Codex host clamps it against the turn's sealed model.
             kind === 'claude'
               ? this.persistence.getEffort()
               : kind === 'codex'
@@ -10669,27 +10683,6 @@ class RuntimeUnavailableError extends Error {
     super();
   }
 }
-/**
- * Narrows a stored Codex reasoning level to something the given model actually advertises.
- *
- * Returns '' ("no override, use the CLI's own default") whenever there is nothing trustworthy to
- * send: the `auto` sentinel, a model that publishes no level set, or a cache we could not read.
- * Otherwise an unsupported stored value falls back to the model's advertised default rather than
- * being dropped, so raising effort on Sol and switching to GPT-5.5 keeps a deliberate level
- * instead of silently reverting to whatever the CLI defaults to.
- */
-export function clampCodexEffort(
-  stored: string,
-  models: readonly CodexModelOption[],
-  selectedModelId: string,
-): string {
-  if (stored === '' || selectedModelId === 'auto') return '';
-  const efforts = models.find(({ id }) => id === selectedModelId)?.efforts;
-  if (efforts === undefined || efforts.length === 0) return '';
-  if (efforts.some(({ id }) => id === stored)) return stored;
-  return models.find(({ id }) => id === selectedModelId)?.defaultEffort ?? '';
-}
-
 class InvalidModelError extends Error {
   constructor(readonly kind: 'codex' | 'claude' | 'grok' | 'provider' = 'codex') {
     super();

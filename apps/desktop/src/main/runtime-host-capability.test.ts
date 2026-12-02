@@ -592,6 +592,51 @@ describe('RuntimeHostClient image attachment capability state', () => {
   });
 });
 
+it('clamps a saved Codex effort for the actual model of each dispatched turn', async () => {
+  const client = new RuntimeHostClient(vi.fn(), vi.fn());
+  const high = { id: 'high', description: '' };
+  const ultra = { id: 'ultra', description: '' };
+  emitReadyHello(0, true, 'hello', {
+    codexModels: [
+      {
+        id: 'gpt-basic',
+        displayName: 'Basic',
+        description: '',
+        defaultEffort: 'high',
+        efforts: [high],
+      },
+      { id: 'gpt-advanced', displayName: 'Advanced', description: '', efforts: [high, ultra] },
+    ],
+  });
+  const catalog = new ToolRegistry().createSnapshot({ providerId: 'codex', workspaceId: null });
+  try {
+    for (const model of ['gpt-advanced', 'gpt-basic']) {
+      expect(
+        client.start(
+          'task-a',
+          `turn-${model}`,
+          'Test',
+          null,
+          model,
+          catalog,
+          undefined,
+          undefined,
+          'ultra',
+        ),
+      ).toBe(true);
+    }
+    await Promise.resolve();
+    expect(electronMock.children[0]!.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'start', model: 'gpt-advanced', effort: 'ultra' }),
+        expect.objectContaining({ type: 'start', model: 'gpt-basic', effort: 'high' }),
+      ]),
+    );
+  } finally {
+    client.dispose();
+  }
+});
+
 describe('RuntimeHostClient Team process binding', () => {
   async function startTeamTurn(client: RuntimeHostClient): Promise<Record<string, unknown>> {
     const accepted = client.start(

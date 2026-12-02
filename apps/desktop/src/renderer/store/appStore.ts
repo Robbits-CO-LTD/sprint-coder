@@ -1863,16 +1863,19 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!window.sprintCoder || typeof window.sprintCoder.settings?.setCodexEffort !== 'function')
         return;
       const previous = get().runtime;
+      const taskId = get().selectedTaskId;
       if (previous.codexEffort === effort) return;
-      set({ runtime: { ...previous, codexEffort: effort } });
+      const optimistic = { ...previous, codexEffort: effort };
+      set({ runtime: optimistic });
       try {
-        await window.sprintCoder.settings.setCodexEffort(effort);
+        await window.sprintCoder.settings.setCodexEffort(effort, taskId ?? undefined);
         await get().loadRuntime();
       } catch (err) {
-        // Main rejects a level the selected model does not advertise, so the optimistic update has
-        // to be rolled back — unlike Claude, a bad Codex level would fail the turn outright.
-        set({ runtime: previous });
-        set({ error: describeError(err) });
+        if (get().selectedTaskId !== taskId) return;
+        set((state) => ({
+          ...(state.runtime === optimistic ? { runtime: previous } : {}),
+          error: describeError(err),
+        }));
       }
     },
 

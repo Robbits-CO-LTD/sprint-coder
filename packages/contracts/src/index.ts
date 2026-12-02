@@ -3673,7 +3673,7 @@ export const teamModelSettingsSchema = z
 export type TeamModelSettings = z.infer<typeof teamModelSettingsSchema>;
 export const teamModelRestrictionSetInputSchema = teamModelRestrictionSchema;
 export const runtimeCodexEffortSetInputSchema = z
-  .object({ effort: effortOptionSchema.shape.id })
+  .object({ effort: effortOptionSchema.shape.id, taskId: idSchema.optional() })
   .strict();
 export const modelCatalogCapabilitySchema = z.enum([
   'toolCalling',
@@ -5024,7 +5024,7 @@ export interface SprintCoderApi {
     setEffort(effort: ClaudeEffort): Promise<void>;
     /** Codex reasoning level. Rejects a level the selected model does not advertise (see
      * `effortOptionSchema`) — Codex fails the whole turn on an unsupported one. */
-    setCodexEffort(effort: string): Promise<void>;
+    setCodexEffort(effort: string, taskId?: string): Promise<void>;
     getTeamModelResearch(): Promise<TeamModelResearchSettings>;
     setTeamModelResearch(input: TeamModelResearchSettings): Promise<void>;
     getTeamConcurrency(): Promise<TeamConcurrencySettings>;
