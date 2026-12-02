@@ -384,6 +384,7 @@ export class ExternalAcpRuntime implements ProviderRuntime {
       const canceled = signal.aborted && !stopUnconfirmed;
       const auth = code === 'authentication_required';
       const rateLimited = code === 'free_limit';
+      const timedOut = code === 'request_timeout';
       const invalid =
         code === 'images_unsupported' ||
         code === 'model_not_available' ||
@@ -397,9 +398,11 @@ export class ExternalAcpRuntime implements ProviderRuntime {
               ? 'credentials'
               : rateLimited
                 ? 'rate_limited'
-                : invalid
-                  ? 'invalid_request'
-                  : 'provider_unavailable',
+                : timedOut
+                  ? 'timeout'
+                  : invalid
+                    ? 'invalid_request'
+                    : 'provider_unavailable',
           message: canceled
             ? 'チャットを停止しました。'
             : stopUnconfirmed
@@ -410,11 +413,13 @@ export class ExternalAcpRuntime implements ProviderRuntime {
                   ? `${this.agent.name} CLI でログインしてください。`
                   : rateLimited
                     ? 'OpenCode の無料利用上限に達しました。別の無料モデルを選ぶか、上限が回復してから再試行してください。'
-                    : invalid
-                      ? `${this.agent.name} で選択モデルを確認できませんでした。`
-                      : code === 'unexpected_native_tool'
-                        ? `${this.agent.name} が CLI 独自のツールを使用したため、処理を停止しました。`
-                        : `${this.agent.name} CLI との接続を完了できませんでした。`,
+                    : timedOut
+                      ? `${this.agent.name} CLIが制限時間内に応答しませんでした。`
+                      : invalid
+                        ? `${this.agent.name} で選択モデルを確認できませんでした。`
+                        : code === 'unexpected_native_tool'
+                          ? `${this.agent.name} が CLI 独自のツールを使用したため、処理を停止しました。`
+                          : `${this.agent.name} CLI との接続を完了できませんでした。`,
           retryable: false,
           retryAfterMs: null,
           providerCode: code,

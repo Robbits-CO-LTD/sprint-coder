@@ -32,10 +32,13 @@ it.each([
   { reasoning: false, rejectTools: 'draft' },
   { reasoning: false, rejectTools: 'ordinary' },
   { reasoning: false, slowAntigravityLeader: true },
+  { reasoning: false, antigravityTimeout: true },
 ] as const)(
-  'settles the Provider Turn ($reasoning, $verificationFailure, $rejectTools, $slowAntigravityLeader)',
+  'settles the Provider Turn ($reasoning, $verificationFailure, $rejectTools, $slowAntigravityLeader, $antigravityTimeout)',
   async ({ reasoning, ...options }) => {
     const slowAntigravityLeader = 'slowAntigravityLeader' in options;
+    const antigravityTimeout = 'antigravityTimeout' in options;
+    const antigravity = slowAntigravityLeader || antigravityTimeout;
     const verificationFailure =
       'verificationFailure' in options ? options.verificationFailure : undefined;
     const rejectTools = 'rejectTools' in options ? options.rejectTools : undefined;
@@ -54,9 +57,9 @@ it.each([
     const resources = new TurnStreamingResources(emit);
     if (reasoning) resources.begin(taskId, turnId);
     const connection = {
-      id: slowAntigravityLeader ? 'builtin:antigravity-cli' : 'profile:ollama-658',
-      providerId: slowAntigravityLeader ? 'antigravity' : 'ollama',
-      runtimeKind: slowAntigravityLeader ? 'builtin_cli' : 'openai_compatible',
+      id: antigravity ? 'builtin:antigravity-cli' : 'profile:ollama-658',
+      providerId: antigravity ? 'antigravity' : 'ollama',
+      runtimeKind: antigravity ? 'builtin_cli' : 'openai_compatible',
       displayName: 'terminal',
       enabled: true,
       secretReference: null,
@@ -82,6 +85,19 @@ it.each([
       (async function* () {
         try {
           if (slowAntigravityLeader) await new Promise((resolve) => setTimeout(resolve, 100_000));
+          if (antigravityTimeout) {
+            yield {
+              type: 'error' as const,
+              error: {
+                category: 'timeout' as const,
+                message: 'raw CLI detail must not be shown',
+                retryable: false,
+                retryAfterMs: null,
+                providerCode: 'request_timeout',
+              },
+            };
+            return;
+          }
           if (rejectTools !== undefined && request.tools?.length) {
             yield {
               type: 'error' as const,
@@ -238,6 +254,23 @@ it.each([
     if (slowAntigravityLeader) {
       expect(fakeRouter.completeProviderTeamTurn).toHaveBeenCalledOnce();
       expect(fakeRouter.cancelProviderExecution).not.toHaveBeenCalled();
+    }
+    if (antigravityTimeout) {
+      expect(appendDelta).toHaveBeenCalledExactlyOnceWith(
+        taskId,
+        turnId,
+        expect.any(String),
+        expect.stringContaining('制限時間'),
+      );
+      expect(fakeRouter.finishAndAdvance).toHaveBeenCalledWith(
+        taskId,
+        turnId,
+        'failed',
+        undefined,
+        'cli_failed',
+      );
+      expect(execute).toHaveBeenCalledOnce();
+      return;
     }
     if (verificationFailure !== undefined) {
       expect(execute).not.toHaveBeenCalled();
