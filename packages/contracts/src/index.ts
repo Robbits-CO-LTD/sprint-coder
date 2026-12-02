@@ -21,6 +21,7 @@ export const settingsProposalOutcomeSchema = z.enum([
   'reference_already_registered',
   'reference_unchanged',
   'skill_installed',
+  'skill_name_conflict',
   'github_login_present',
   'github_cli_missing',
   'github_login_unavailable',

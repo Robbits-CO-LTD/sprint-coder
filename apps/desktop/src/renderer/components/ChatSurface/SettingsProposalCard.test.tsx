@@ -277,6 +277,20 @@ it('requires an explicit Skill choice and a separate review of the current draft
   expect(host.textContent).not.toContain('Other draft');
 });
 
+it('shows that a name conflict prevented Skill installation', async () => {
+  current.set(selection.taskId, {
+    ...selection,
+    action: 'install_skill_draft',
+    phase: 'finished',
+    outcome: 'skill_name_conflict',
+  });
+  await mount();
+  expect(host.querySelector('[role="status"]')?.textContent).toBe(
+    'Skillをインストールできませんでした。同名のSkillが既に存在します。',
+  );
+  expect(button('インストール')).toBeUndefined();
+});
+
 it('keeps Skill installation disabled when Main has supplied no files to review', async () => {
   current.set(selection.taskId, {
     ...selection,
