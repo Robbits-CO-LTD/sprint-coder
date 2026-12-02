@@ -22,3 +22,6 @@ jobs:
       - name: Check the mounted fixture and Homebrew gh version
         shell: bash
         run: bash .github/probes/macos-readonly-image.sh
+      - name: Inventory Homebrew Git libraries without launching Git
+        shell: bash
+        run: /usr/bin/python3 .github/probes/macos-git-library-inventory.py
