@@ -19,6 +19,7 @@ import { IMAGEGEN_PREFIX } from './imagegen';
 import {
   GITHUB_INPUT_EXAMPLES,
   GITHUB_PUSH_INPUT_EXAMPLE,
+  isGithubIssueDraftRequest,
   parseGithubChatInput,
 } from '../../../github-issue-request';
 import type { ComposerMenuItem } from './ComposerMenu';
@@ -522,8 +523,11 @@ export function Composer({ taskId }: { taskId: string }) {
   }, [sending]);
 
   const githubAction = !goalRequested && !imageRequested ? parseGithubChatInput(sendText) : null;
+  const githubDraft = githubAction !== null && isGithubIssueDraftRequest(sendText);
   const githubActionHasExtras =
-    githubAction !== null && (draftAttachments.length > 0 || selectedSkills.length > 0);
+    githubAction !== null &&
+    !githubDraft &&
+    (draftAttachments.length > 0 || selectedSkills.length > 0);
   const githubExample =
     githubAction?.input.kind === 'incomplete'
       ? githubAction.operation === 'push'

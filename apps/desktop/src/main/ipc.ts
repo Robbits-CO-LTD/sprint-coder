@@ -17,9 +17,10 @@ import { LocalGithubPushError } from './local-github-push';
 import { APPROVAL_DISPLAY_UNDISPLAYABLE_CHARACTERS } from './approval-display-characters';
 import {
   GITHUB_PUSH_INPUT_EXAMPLE,
+  GITHUB_WRITE_GUIDANCE,
   githubInputHelp,
-  parseGithubChatInput,
   isGithubIssueDraftRequest,
+  parseGithubChatInput,
   type parseGithubActionInput,
   type parseGithubPushInput,
 } from '../github-issue-request';
@@ -4370,8 +4371,13 @@ export class IpcRouter {
       turnStartResultSchema,
       async (input, event, envelope) => {
         const githubAction = parseGithubChatInput(input.text);
+        const hasExtras = input.skills.length > 0 || input.attachmentIds.length > 0;
+        const draftWithExtras =
+          hasExtras &&
+          isGithubIssueDraftRequest(input.text) &&
+          !this.persistence.getTask(input.taskId).localOnly;
         let skills: PersistedTurnSkill[] = [];
-        if (githubAction === null) {
+        if (githubAction === null || draftWithExtras) {
           const selection = this.persistence.getTaskModelSelection(input.taskId);
           if (selection !== null)
             assertNotRetiredManagedLocal(selection.connectionId, selection.requestedProvider);
@@ -4379,7 +4385,7 @@ export class IpcRouter {
           skills = await this.resolveTurnSkills(input.taskId, input.text, input.skills).catch(
             (error) => Promise.reject(skillSettingsPublicError(error)),
           );
-        } else if (input.skills.length > 0 || input.attachmentIds.length > 0) {
+        } else if (hasExtras) {
           throw new GithubIssueError(
             'GitHubに投稿するときは、画像やSkillを外して文章だけを送ってください。',
           );
@@ -6519,11 +6525,10 @@ export class IpcRouter {
       const textOnly =
         started.skills.length === 0 && !this.attachmentCapabilityByTurn.has(started.turnId);
       const draftWithAi =
-        textOnly &&
         githubIssue.kind === 'incomplete' &&
         githubIssue.action === 'issue' &&
         isGithubIssueDraftRequest(started.text) &&
-        (await this.canDraftGithubIssueWithAi(started));
+        (!textOnly || (await this.canDraftGithubIssueWithAi(started)));
       if (
         this.canceledRuntimeTurns.has(started.turnId) ||
         this.persistence.getActiveTurnId(taskId) !== started.turnId
@@ -8350,8 +8355,7 @@ export class IpcRouter {
         return (
           connection.enabled &&
           connection.providerId === modelSelection.requestedProvider &&
-          (connection.verification.status === 'verified' ||
-            connection.verification.status === 'not_required')
+          connection.verification.status !== 'invalid_credentials'
         );
       }
       const kind = builtin?.runtimeKind ?? started.runtimeKind;
@@ -9265,7 +9269,10 @@ export class IpcRouter {
         toolCalling,
         tools: roundTools,
       });
-      messages.unshift({ role: 'system', content: workspaceGuidance });
+      messages.unshift(
+        { role: 'system', content: workspaceGuidance },
+        { role: 'system', content: GITHUB_WRITE_GUIDANCE },
+      );
       if (externalCli && roundTools.some((tool) => tool.name === 'exec_command')) {
         const command = resolveDesktopControlCommand();
         if (command)

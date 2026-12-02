@@ -29,6 +29,7 @@ const MAX_BODY_LINES = 8;
 export const GITHUB_WRITE_GUIDANCE = [
   'GitHubのIssue起票・Issueへのコメント・PR作成は、Sprint Coderアプリが利用者のGitHub CLIのログインで承認つきで実行する。あなたが実行するのではない。',
   '依頼されたら「できない」「端末で実行して」と言わず、次の書式の文面を1つのコードブロックで返し、「Skillや画像を付けずに、この文面だけをそのまま送ると、承認したうえで起票されます」と案内する。',
+  '起票案はそれまでの会話に沿って書く。会話から送信先を特定できないときは、リポジトリを確認してから案を作る。',
   `書式は1行目が送信先と操作、2行目以降が各項目。タイトルは${MAX_TITLE_LENGTH}文字以内、本文は${MAX_BODY_LINES}行・${MAX_BODY_LENGTH}文字以内に要約する。`,
   `Issue起票の例: ${JSON.stringify(GITHUB_INPUT_EXAMPLES.issue)}`,
   `コメントの例: ${JSON.stringify(GITHUB_INPUT_EXAMPLES.comment)}`,
@@ -54,7 +55,8 @@ export function githubInputHelp(action: GithubAction): string {
 const issueLine =
   /^(?:(.*?)\s*(?:に|へ)\s*)?(?:(?:GitHub(?:\s+CLI)?|gh)\s*(?:の|で)?\s*)?Issue\s*を\s*(?:起票|作成)して(?:ください)?[。！!]?$/iu;
 const issueDraftFollowup =
-  /^(?:に|へ)\s*(?:Issue\s*を\s*)?(?:起票|作成)して(?:ください)?[。！!]?$/iu;
+  /^(?:(?:に|へ)\s*)?(?:Issue\s*を\s*(?:起票|作成)|起票)して(?:ください)?[。！!]?$/iu;
+const shortGithubIssueDraft = /^GitHub\s*(?:に|へ)\s*起票して(?:ください)?[。！!]?$/iu;
 const repositoryName =
   /^(?:https:\/\/github\.com\/)?([a-z\d][a-z\d-]{0,38})\/([a-z\d_.-]{1,100})\/?$/iu;
 const fields = /^タイトル[ \t]*[:：][ \t]*([^\n]+)\n本文[ \t]*[:：][ \t]*([\s\S]*)$/u;
@@ -157,8 +159,12 @@ export function parseGithubChatInput(text: string) {
 }
 
 export function isGithubIssueDraftRequest(text: string): boolean {
-  const [first = '', second, ...rest] = text.trim().split(/\r?\n/u);
+  const [first = '', second, ...rest] = text
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean);
   if (second === undefined) {
+    if (shortGithubIssueDraft.test(first)) return true;
     const issue = issueLine.exec(first);
     const target = issue?.[1]?.trim();
     return (
@@ -168,12 +174,11 @@ export function isGithubIssueDraftRequest(text: string): boolean {
         parseGithubIssueRepository(target) !== null)
     );
   }
-  if (rest.length > 0 || !issueDraftFollowup.test(second.trim())) return false;
-  const target = first.trim();
+  if (rest.length > 0 || !issueDraftFollowup.test(second)) return false;
   return (
-    /^https:\/\/github\.com\//iu.test(target) &&
-    (parseGithubIssueRepository(target) !== null ||
-      parseGithubIssueRepository(target.replace(/\/issues\/?$/iu, '')) !== null)
+    /^https:\/\/github\.com\//iu.test(first) &&
+    (parseGithubIssueRepository(first) !== null ||
+      parseGithubIssueRepository(first.replace(/\/issues\/?$/iu, '')) !== null)
   );
 }
 
