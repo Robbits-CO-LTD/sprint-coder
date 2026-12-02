@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -6,6 +8,7 @@ import { DEFAULT_ASSISTANT_PREFERENCES } from '@sprint-coder/contracts';
 import { useAppStore } from './store/appStore';
 import { LOGO_INTRO_SEEN_KEY } from './lib/setup-logo-intro';
 import { SETUP_COMPLETE_KEY, SETUP_REPLAY_EVENT, isSetupShowing } from './lib/setup-preference';
+import { NARROW_VIEWPORT_QUERY } from './lib/sidebar-preference';
 import type * as UiSound from './lib/ui-sound';
 
 const observeSidebarMount = vi.hoisted(() => vi.fn());
@@ -23,7 +26,7 @@ vi.mock('./components/Sidebar', async () => {
       useLayoutEffect(() => {
         observeSidebarMount();
       }, []);
-      return <nav data-testid="stub-sidebar" />;
+      return <nav className="sidebar" data-testid="stub-sidebar" />;
     },
   };
 });
@@ -200,6 +203,42 @@ describe('the Setup at launch', () => {
       veilTheme: 'black',
     });
   });
+
+  it.each([true, false])(
+    'only applies the sidebar entrance to an open sidebar (narrow=%s)',
+    async (narrow) => {
+      vi.mocked(window.matchMedia).mockImplementation((query) => ({
+        matches: narrow && query === NARROW_VIEWPORT_QUERY,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      }));
+      localStorage.setItem(LOGO_INTRO_SEEN_KEY, '1');
+      bridge();
+      launchWith({ initialized: true, tasks: [] });
+      const stylesheet = document.createElement('style');
+      stylesheet.textContent = readFileSync(join(__dirname, 'index.css'), 'utf8');
+      document.head.append(stylesheet);
+      try {
+        await mount();
+        expect(q('[data-testid="stub-sidebar"]')).toBeNull();
+        await act(async () => launchWith({ initialized: true, tasks: [task('task-1')] }));
+
+        const shell = q('.app-shell.setup-reveal')!;
+        const sidebar = q('[data-testid="stub-sidebar"]')!;
+        expect(shell.classList.contains('sidebar-collapsed')).toBe(narrow);
+        expect(getComputedStyle(sidebar).animation.includes('setup-sidebar-enter')).toBe(!narrow);
+        if (narrow) expect(getComputedStyle(sidebar).transform).toBe('translateX(-100%)');
+        expect(getComputedStyle(q('.main')!).animation).toContain('setup-chat-enter');
+      } finally {
+        stylesheet.remove();
+      }
+    },
+  );
 
   it('the first run also comes when only the older Setup’s mark is there', async () => {
     bridge();
