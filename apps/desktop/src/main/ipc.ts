@@ -4944,7 +4944,9 @@ export class IpcRouter {
   async prepareUpdateInstall(): Promise<boolean> {
     // Close the common mutation boundary first, then drain handlers that entered before the gate.
     // This covers TeamCoordinator calls and dialog-backed mutations that do not use runMutation.
-    return this.updateInstallMutationGate.closeWhenIdle(() => !this.hasActiveWorkForUpdate());
+    return this.updateInstallMutationGate.closeWhenIdle(
+      () => !this.disposed && !this.hasActiveWorkForUpdate(),
+    );
   }
 
   private handle<TInput, TOutput>(

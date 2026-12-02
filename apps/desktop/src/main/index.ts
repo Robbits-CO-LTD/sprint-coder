@@ -427,7 +427,10 @@ app.on('before-quit', (event) => {
 
 async function restartToInstallUpdate(): Promise<'started' | 'busy' | 'shutdown_in_progress'> {
   if (shutdownCommitted || shutdownInFlight) return 'shutdown_in_progress';
-  if (router !== null && !(await router.prepareUpdateInstall())) return 'busy';
+  const ready = router === null || (await router.prepareUpdateInstall());
+  // A normal quit can take ownership while accepted IPC requests drain.
+  if (shutdownCommitted || shutdownInFlight) return 'shutdown_in_progress';
+  if (!ready) return 'busy';
   shutdownInFlight = true;
   try {
     await disposeApplicationResources();
