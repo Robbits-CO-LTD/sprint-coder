@@ -74,7 +74,7 @@ function sessionModels(session: JsonRecord): ModelSelection {
   };
 }
 
-class ExternalAcpError extends Error {
+export class ExternalAcpError extends Error {
   constructor(readonly code: string) {
     super('External agent connection failed');
   }
