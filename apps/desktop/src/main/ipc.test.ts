@@ -1815,6 +1815,19 @@ describe('Main image attachment dispatch boundary', () => {
       });
     });
 
+    it('keeps restart guidance on an image recheck after an earlier ACP shutdown failure', async () => {
+      const fixture = capabilityHandler();
+      fixture.captureImageInputCapability.mockRejectedValueOnce(
+        new ExternalAcpError('runtime_quarantined'),
+      );
+      await expect(fixture.read()).resolves.toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining('アプリを再起動'),
+        selectionIdentity: null,
+        retryable: false,
+      });
+    });
+
     it('reports a disabled connection without probing or requesting consent', async () => {
       const fixture = capabilityHandler();
       fixture.connection.enabled = false;

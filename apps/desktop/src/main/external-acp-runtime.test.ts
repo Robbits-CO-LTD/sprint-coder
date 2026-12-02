@@ -23,7 +23,7 @@ const modelId = 'opencode/test-free';
 const neonModelId = 'gemini-4-neon';
 const neonImageBase64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWMwq5oAAAIqAUHBh7nTAAAAAElFTkSuQmCC';
-const scenario = vi.hoisted(() => ({ behavior: 'success' }));
+const scenario = vi.hoisted(() => ({ behavior: 'success', launches: 0 }));
 vi.mock('./external-acp-profile', async (load) => {
   const original = await load<typeof ExternalAcpProfile>();
   return {
@@ -35,8 +35,10 @@ vi.mock('../runtime-host/owned-cli-process', async (load) => {
   const original = await load<typeof OwnedCliProcess>();
   return {
     ...original,
-    spawnOwnedCliProcess: (_path: string, _argv: string[], options: SpawnOptionsWithoutStdio) =>
-      spawn(process.execPath, ['-e', fixtureServer, scenario.behavior], options),
+    spawnOwnedCliProcess: (_path: string, _argv: string[], options: SpawnOptionsWithoutStdio) => {
+      scenario.launches += 1;
+      return spawn(process.execPath, ['-e', fixtureServer, scenario.behavior], options);
+    },
     stopOwnedCliProcess: (child: ChildProcessWithoutNullStreams) =>
       process.platform === 'win32'
         ? new Promise<boolean>((resolve) => {
@@ -397,6 +399,31 @@ describe('External ACP text chat', () => {
       { type: 'error', error: { providerCode: 'stop_unconfirmed' } },
     ]);
     await expect(runtime?.cancel(id)).rejects.toMatchObject({ code: 'stop_unconfirmed' });
+  });
+
+  it('keeps restart guidance for a new Turn and image check while ACP is quarantined', async () => {
+    expect(await execute('startup_stop_unconfirmed')).toMatchObject([
+      { type: 'error', error: { providerCode: 'stop_unconfirmed' } },
+    ]);
+    const launches = scenario.launches;
+    expect(await execute('success', undefined, { executionId: 'manual-retry' })).toMatchObject([
+      {
+        type: 'error',
+        error: {
+          providerCode: 'runtime_quarantined',
+          message: expect.stringContaining('アプリを再起動'),
+          retryable: false,
+        },
+      },
+    ]);
+    await expect(
+      runtime!.captureImageInputCapability(connection, modelId, AbortSignal.timeout(10_000)),
+    ).rejects.toMatchObject({ code: 'runtime_quarantined' });
+    await expect(runtime!.verify(connection, AbortSignal.timeout(10_000))).resolves.toMatchObject({
+      status: 'unavailable',
+      message: expect.stringContaining('アプリを再起動'),
+    });
+    expect(scenario.launches).toBe(launches);
   });
 
   it('stops an owned process and never marks the cancelled turn complete', async () => {

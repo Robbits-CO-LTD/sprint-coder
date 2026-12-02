@@ -1,7 +1,11 @@
 import { matchProjectPermissionRules } from './project-permission-settings';
 import { APPROVAL_POLICY_CHANGED_MESSAGE } from '../approval-feedback';
 import { runtimeWorkspaceSetFromLegacyPath } from '../runtime-host/protocol';
-import { ExternalAcpError, ExternalAcpRuntime } from './external-acp-runtime';
+import {
+  ExternalAcpError,
+  ExternalAcpRuntime,
+  externalAcpRestartRequired,
+} from './external-acp-runtime';
 import { EXTERNAL_ACP_AGENTS, isExternalAcpConnection } from './external-acp-profile';
 import {
   downloadGithubSkill,
@@ -621,6 +625,7 @@ function providerImageProbeFailure(error: unknown): ImageAttachmentCapability {
       reason = '選択中の接続で使えるCLIのバージョンを確認し、CLIを更新してください。';
       break;
     case 'stop_unconfirmed':
+    case 'runtime_quarantined':
       reason = 'CLIの停止を確認できませんでした。アプリを再起動してから再確認してください。';
       break;
     default:
@@ -630,7 +635,7 @@ function providerImageProbeFailure(error: unknown): ImageAttachmentCapability {
     status: 'unsupported',
     reason,
     selectionIdentity: null,
-    retryable: code !== 'stop_unconfirmed',
+    retryable: !externalAcpRestartRequired(code),
   };
 }
 
@@ -10693,7 +10698,7 @@ export class IpcRouter {
         ? cliTurnFailureReason(
             input.cause.providerCode === 'cli_missing'
               ? 'RUNTIME_CLI_MISSING'
-              : input.cause.providerCode === 'stop_unconfirmed'
+              : externalAcpRestartRequired(input.cause.providerCode)
                 ? 'RUNTIME_STOP_UNCONFIRMED'
                 : input.cause.category === 'credentials'
                   ? 'RUNTIME_CLI_AUTH_REQUIRED'

@@ -54,14 +54,18 @@ it.each([
   { reasoning: false, rejectTools: 'ordinary' },
   { reasoning: false, slowAntigravityLeader: true },
   { reasoning: false, antigravityTimeout: true },
+  { reasoning: false, antigravityStop: 'stop_unconfirmed' },
+  { reasoning: false, antigravityStop: 'runtime_quarantined' },
   { reasoning: false, githubIssueDraft: true },
 ] as const)(
-  'settles the Provider Turn ($reasoning, $verificationFailure, $rejectTools, $slowAntigravityLeader, $antigravityTimeout, $githubIssueDraft)',
+  'settles the Provider Turn ($reasoning, $verificationFailure, $rejectTools, $slowAntigravityLeader, $antigravityTimeout, $antigravityStop, $githubIssueDraft)',
   async ({ reasoning, ...options }) => {
     const slowAntigravityLeader = 'slowAntigravityLeader' in options;
     const antigravityTimeout = 'antigravityTimeout' in options;
+    const antigravityStop = 'antigravityStop' in options ? options.antigravityStop : undefined;
     const githubIssueDraft = 'githubIssueDraft' in options;
-    const antigravity = slowAntigravityLeader || antigravityTimeout;
+    const antigravity =
+      slowAntigravityLeader || antigravityTimeout || antigravityStop !== undefined;
     const verificationFailure =
       'verificationFailure' in options ? options.verificationFailure : undefined;
     const rejectTools = 'rejectTools' in options ? options.rejectTools : undefined;
@@ -115,15 +119,17 @@ it.each([
       (async function* () {
         try {
           if (slowAntigravityLeader) await new Promise((resolve) => setTimeout(resolve, 100_000));
-          if (antigravityTimeout) {
+          if (antigravityTimeout || antigravityStop !== undefined) {
             yield {
               type: 'error' as const,
               error: {
-                category: 'timeout' as const,
+                category: antigravityTimeout
+                  ? ('timeout' as const)
+                  : ('provider_unavailable' as const),
                 message: 'raw CLI detail must not be shown',
                 retryable: false,
                 retryAfterMs: null,
-                providerCode: 'request_timeout',
+                providerCode: antigravityStop ?? 'request_timeout',
               },
             };
             return;
@@ -188,9 +194,11 @@ it.each([
       recordTurnToolsDisabled,
       recordRuntimeFailureDiagnostic: vi.fn(() => ({ diagnosticId: 'fixture' })),
     };
+    const quarantinedRuntimeTasks = new Set<string>();
     Object.assign(fakeRouter, {
       turnStreamingResources: resources,
       canceledRuntimeTurns: new Set<string>(),
+      quarantinedRuntimeTasks,
       turnRuntimes: new Map([[turnId, 'provider']]),
       providerAbortByTurn: new Map(),
       providerExecutionIdByTurn: new Map(),
@@ -336,7 +344,6 @@ it.each([
         githubActions: new Map(),
         pendingTaskTitles: new Map(),
         attachmentCapabilityByTurn: new Map(),
-        quarantinedRuntimeTasks: new Set(),
         turnWorkspaceByTurn: new Map(),
         turnLogCategoryByTurn: new Map(),
         turnLogStartedAtByTurn: new Map(),
@@ -397,6 +404,18 @@ it.each([
         undefined,
         'cli_failed',
       );
+      expect(execute).toHaveBeenCalledOnce();
+      return;
+    }
+    if (antigravityStop !== undefined) {
+      expect(fakeRouter.finishAndAdvance).toHaveBeenCalledExactlyOnceWith(
+        taskId,
+        turnId,
+        'failed',
+        undefined,
+        'cli_stop_unconfirmed',
+      );
+      expect(quarantinedRuntimeTasks.has(taskId)).toBe(antigravityStop === 'stop_unconfirmed');
       expect(execute).toHaveBeenCalledOnce();
       return;
     }
