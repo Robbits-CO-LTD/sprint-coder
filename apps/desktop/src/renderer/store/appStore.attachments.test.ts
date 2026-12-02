@@ -30,6 +30,8 @@ beforeEach(() => {
     attachmentRequestRevisionByTask: {},
     attachmentAcceptanceRevisionByTask: {},
     attachmentBusyByTask: {},
+    attachmentDropByTask: {},
+    attachmentDropRetryByTask: {},
     attachmentReconciliationByTask: {},
     attachmentErrorByTask: {},
     attachmentAnnouncementByTask: {},
@@ -102,6 +104,59 @@ describe('attachment draft store state', () => {
   it('removes only drafts named by the accepted user message', () => {
     expect(removeAcceptedAttachmentDrafts([first, second], [second])).toEqual([first]);
     expect(removeAcceptedAttachmentDrafts([first], [])).toEqual([first]);
+  });
+
+  it('keeps a newer model capability check when an earlier image drop reconciles', async () => {
+    const selection = {
+      connectionId: 'provider',
+      requestedProvider: 'example',
+      requestedModel: 'new-model',
+    };
+    const capability = {
+      status: 'supported',
+      reason: null,
+      selectionIdentity: 'new-selection',
+    } as const;
+    let finishCapability!: (result: typeof capability) => void;
+    const readCapability = vi.fn(
+      () => new Promise<typeof capability>((resolve) => (finishCapability = resolve)),
+    );
+    vi.stubGlobal('window', {
+      sprintCoder: {
+        models: { setSelection: async () => selection },
+        attachments: { capability: readCapability, listDraft: async () => [] },
+      },
+    });
+    useAppStore.setState({
+      selectedTaskId: taskId,
+      modelPicker: {
+        taskId,
+        enabled: true,
+        selection: { ...selection, requestedModel: 'old-model' },
+      },
+      attachmentCapabilityByTask: {
+        [taskId]: { ...capability, selectionIdentity: 'old-selection' },
+      },
+    });
+
+    const store = useAppStore.getState();
+    await store.receiveAttachmentDrop({ phase: 'start', taskId, operationId: 'drop-old' });
+    const changingModel = store.setModelSelection(taskId, selection);
+    await vi.waitFor(() => expect(readCapability).toHaveBeenCalledOnce());
+    await store.receiveAttachmentDrop({
+      phase: 'result',
+      taskId,
+      operationId: 'drop-old',
+      added: 0,
+      rejected: ['選択が変更されました'],
+      refreshCapability: true,
+    });
+    finishCapability(capability);
+    await changingModel;
+
+    expect(readCapability).toHaveBeenCalledOnce();
+    expect(useAppStore.getState().attachmentCapabilityByTask[taskId]).toEqual(capability);
+    expect(useAppStore.getState().attachmentDropRetryByTask[taskId]).toBeFalsy();
   });
 
   it('passes ordered IDs and metadata optimistically, then preserves a concurrent draft on acceptance', async () => {

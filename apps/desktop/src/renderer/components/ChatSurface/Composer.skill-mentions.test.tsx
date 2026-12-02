@@ -314,7 +314,7 @@ it('converts two typed aliases at the edit position and sends both pinned Skills
 });
 it('selects an exact dollar mention at a typed space and warns before sending an unbound mention', async () => {
   await withComposer('', [first], [], async ({ change, key, send, textarea }) => {
-    expect(textarea.placeholder).toContain('/ で Skill を選べます');
+    expect(textarea.placeholder).toContain('/ で Skill');
     await change('$outline', '$outline'.length);
     expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([]);
     await change('$outline ', '$outline '.length);

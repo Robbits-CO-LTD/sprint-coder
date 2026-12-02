@@ -152,8 +152,12 @@ export function validateProviderImageAttachmentCapabilitySnapshot(input: {
   snapshot: ProviderImageAttachmentCapabilitySnapshot;
   expectedSelectionIdentity: string;
   nowMs: number;
+  maxAgeMs?: number;
 }): boolean {
-  if (!freshProviderCapability(input.snapshot, input.nowMs) || input.snapshot.value !== true)
+  if (
+    !freshProviderCapability(input.snapshot, input.nowMs, input.maxAgeMs) ||
+    input.snapshot.value !== true
+  )
     return false;
   const identity = buildProviderImageAttachmentSelectionIdentity(input.selection, input.snapshot);
   return (
@@ -220,6 +224,7 @@ export function toPublicProviderImageAttachmentCapability(
 function freshProviderCapability(
   snapshot: ProviderImageAttachmentCapabilitySnapshot,
   nowMs: number,
+  maxAgeMs = IMAGE_ATTACHMENT_CAPABILITY_MAX_AGE_MS,
 ): boolean {
   return (
     Number.isSafeInteger(nowMs) &&
@@ -227,7 +232,7 @@ function freshProviderCapability(
     Number.isSafeInteger(snapshot.capturedAtMs) &&
     snapshot.capturedAtMs >= 0 &&
     nowMs >= snapshot.capturedAtMs &&
-    nowMs - snapshot.capturedAtMs <= IMAGE_ATTACHMENT_CAPABILITY_MAX_AGE_MS
+    nowMs - snapshot.capturedAtMs <= maxAgeMs
   );
 }
 
@@ -237,6 +242,7 @@ export function validateImageAttachmentCapabilitySnapshot(input: {
   current: ImageAttachmentRuntimeCurrent;
   expectedSelectionIdentity: string;
   nowMs: number;
+  maxAgeMs?: number;
 }): boolean {
   const { snapshot, current } = input;
   if (!Number.isSafeInteger(input.nowMs) || input.nowMs < 0) return false;
@@ -244,7 +250,7 @@ export function validateImageAttachmentCapabilitySnapshot(input: {
   if (
     !Number.isSafeInteger(snapshot.capturedAtMs) ||
     input.nowMs < snapshot.capturedAtMs ||
-    input.nowMs - snapshot.capturedAtMs > IMAGE_ATTACHMENT_CAPABILITY_MAX_AGE_MS
+    input.nowMs - snapshot.capturedAtMs > (input.maxAgeMs ?? IMAGE_ATTACHMENT_CAPABILITY_MAX_AGE_MS)
   )
     return false;
   if (

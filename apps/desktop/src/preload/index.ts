@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { z } from 'zod';
 import {
   graphRenderInputSchema,
@@ -129,6 +129,8 @@ import {
   goalRunResultSchema,
   goalStartInputSchema,
   imageAttachmentCapabilitySchema,
+  imageAttachmentDropInputSchema,
+  imageAttachmentDropResultSchema,
   imageAttachmentMetadataListSchema,
   imageAttachmentMetadataSchema,
   imageAttachmentPreviewInputSchema,
@@ -191,6 +193,7 @@ import {
   type SprintCoderApi,
 } from '@sprint-coder/contracts';
 import { createTeamSubscriptionBuffer } from './team-subscription-buffer';
+import { createImageDropCapture } from './image-drop';
 import { WINDOW_CONTROL_CHANNELS } from '../window-controls';
 import {
   applyThemeBeforeFirstPaint,
@@ -266,6 +269,34 @@ window.addEventListener(
   },
   true,
 );
+
+const imageDropCapture =
+  typeof document === 'undefined'
+    ? undefined
+    : createImageDropCapture(document, {
+        pathForFile: (file) => webUtils.getPathForFile(file),
+        newOperationId: () => crypto.randomUUID(),
+        importDrop: (input, operationId) =>
+          invokeEnvelope(
+            IPC_CHANNELS.attachmentsDrop,
+            imageAttachmentDropInputSchema,
+            imageAttachmentDropResultSchema,
+            input,
+            crypto.randomUUID(),
+            operationId,
+          ),
+      });
+
+if (imageDropCapture !== undefined) {
+  // Bubble after both the window capture guard and the Composer's local file-drop handler.
+  for (const type of ['dragenter', 'dragover', 'dragleave', 'dragend', 'drop'] as const)
+    document.addEventListener(type, imageDropCapture[type]);
+  window.addEventListener('blur', imageDropCapture.blur);
+  ipcRenderer.on(IPC_CHANNELS.desktopControlActivityEvent, (_event, raw) => {
+    const activity = desktopControlActivitySchema.safeParse(raw);
+    if (activity.success) imageDropCapture.updateActivity(activity.data);
+  });
+}
 
 const api: SprintCoderApi = {
   graphs: {
@@ -497,6 +528,7 @@ const api: SprintCoderApi = {
         { taskId },
       );
     },
+    subscribeDrop: (listener) => imageDropCapture?.subscribe(listener) ?? (() => undefined),
     listDraft: (taskId) =>
       invoke(
         IPC_CHANNELS.attachmentsListDraft,

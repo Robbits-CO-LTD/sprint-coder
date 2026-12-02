@@ -2,6 +2,7 @@ import { TurnStreamingResources } from './turn-streaming-resources';
 import { SKILL_REQUEST_GUIDANCE } from '../chat-continuation';
 import { RetryableActionRegistry } from './retryable-action';
 import * as desktopControlModule from './desktop-control';
+import { desktopControlActivity } from './desktop-control-activity';
 import { describe, expect, it, vi } from 'vitest';
 import { clampCodexEffort } from './codex-effort';
 import { createHash } from 'node:crypto';
@@ -11,6 +12,9 @@ import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import {
   IPC_CHANNELS,
+  imageAttachmentDropInputSchema,
+  type ImageAttachmentCapability,
+  type ImageAttachmentDropResult,
   graphRenderInputSchema,
   graphGetInputSchema,
   graphSourcesInputSchema,
@@ -176,6 +180,7 @@ import {
   buildImageAttachmentSelectionIdentity,
   buildProviderImageAttachmentSelectionIdentity,
   imageAttachmentSelectionIdentityDigest,
+  validateProviderImageAttachmentCapabilitySnapshot,
   type ImageAttachmentRuntimeSnapshot,
 } from './image-attachment-capability';
 import { BUILTIN_CODEX_CONNECTION_ID } from './connection-identity';
@@ -1400,13 +1405,38 @@ describe('Main image attachment dispatch boundary', () => {
       },
     };
 
-    function capabilityHandler() {
+    function capabilityHandler(kind: 'provider' | 'codex' = 'provider') {
       const connection = {
         id: 'builtin:antigravity-cli',
         providerId: 'antigravity',
         enabled: true,
       };
-      const getSelection = vi.fn().mockReturnValue(selection);
+      const getSelection = vi.fn().mockReturnValue(
+        kind === 'provider'
+          ? selection
+          : {
+              ...selection,
+              modelSelection: {
+                connectionId: BUILTIN_CODEX_CONNECTION_ID,
+                requestedProvider: 'openai',
+                requestedModel: selection.model,
+              },
+            },
+      );
+      const codexCurrent = {
+        runtimeKind: 'codex',
+        runtimeInstanceId: 'image-drop-codex',
+        readinessRevision: 1,
+        catalogRevision: 'model-catalog',
+      };
+      const currentImageAttachmentCapability = vi.fn().mockReturnValue(codexCurrent);
+      const captureImageAttachmentCapability = vi.fn(async () => ({
+        ...codexCurrent,
+        available: true,
+        readiness: 'ready',
+        modelIds: [selection.model],
+        capturedAtMs: Date.now(),
+      }));
       const requireVerifiedForExecution = vi.fn().mockResolvedValue(connection);
       const captureImageInputCapability = vi.fn(
         async (_connection: unknown, _model: string, _signal: AbortSignal) => ({
@@ -1417,17 +1447,45 @@ describe('Main image attachment dispatch boundary', () => {
       );
       const ensureProviderEndpointConsent = vi.fn().mockResolvedValue(connection);
       const router = Object.create(IpcRouter.prototype) as IpcRouter;
-      let handler: ((input: { taskId: string }) => Promise<unknown>) | undefined;
+      let handler: ((input: { taskId: string }) => Promise<ImageAttachmentCapability>) | undefined;
+      type DropInput = z.infer<typeof imageAttachmentDropInputSchema>;
+      let handleDrop:
+        | ((
+            input: DropInput,
+            event: object,
+            request: { operationId: string },
+          ) => Promise<ImageAttachmentDropResult>)
+        | undefined;
+      const taskRunningWork = vi.fn().mockReturnValue(null);
+      const getProviderConnection = vi.fn().mockReturnValue(connection);
+      const addFromPath = vi.fn(
+        async (_taskId: string, _path: string, assertAllowed: () => void) => {
+          assertAllowed();
+        },
+      );
       Object.assign(router, {
         window: { webContents: { once: vi.fn() } },
-        handle: (channel: string, _input: unknown, _output: unknown, callback: typeof handler) => {
-          if (channel === IPC_CHANNELS.attachmentsCapability) handler = callback;
+        handle: (channel: string, _input: unknown, _output: unknown, callback: unknown) => {
+          if (channel === IPC_CHANNELS.attachmentsCapability) handler = callback as typeof handler;
+          if (channel === IPC_CHANNELS.attachmentsDrop) handleDrop = callback as typeof handleDrop;
         },
         handleMutation: vi.fn(),
+        attachmentDropObservations: new Map(),
+        attachmentDropOperations: new Map(),
+        attachmentDropTasks: new Set(),
+        attachmentDraftStore: { addFromPath },
+        attachmentCustodyReady: true,
+        codexRuntime: {
+          currentImageAttachmentCapability,
+          captureImageAttachmentCapability,
+        },
+        taskRunningWork,
+        updateInstallMutationGate: { isAccepting: () => true },
         persistence: {
+          getTask: () => ({ updatedAt: new Date(0).toISOString() }),
           getImageAttachmentAcceptanceSelection: getSelection,
           listDraftImageAttachments: vi.fn(),
-          getProviderConnection: () => connection,
+          getProviderConnection,
         },
         ensureProviderEndpointConsent,
         providerVerification: { requireVerifiedForExecution },
@@ -1436,6 +1494,29 @@ describe('Main image attachment dispatch boundary', () => {
       router.register();
       return {
         read: () => handler!({ taskId: selection.taskId }),
+        drop: (
+          selectionIdentity: string,
+          paths: string[],
+          options: Partial<Pick<DropInput, 'taskId' | 'generation'>> & {
+            operationId?: string;
+          } = {},
+        ) =>
+          handleDrop!(
+            {
+              taskId: options.taskId ?? selection.taskId,
+              selectionIdentity,
+              generation: options.generation ?? desktopControlActivity.current.generation,
+              paths,
+            },
+            {},
+            { operationId: options.operationId ?? 'image-drop-1' },
+          ),
+        addFromPath,
+        taskRunningWork,
+        getProviderConnection,
+        codexCurrent,
+        currentImageAttachmentCapability,
+        captureImageAttachmentCapability,
         getSelection,
         requireVerifiedForExecution,
         captureImageInputCapability,
@@ -1443,6 +1524,184 @@ describe('Main image attachment dispatch boundary', () => {
         connection,
       };
     }
+
+    it('partially saves trusted paths, hides their location and handles each operation once without a new probe', async () => {
+      const fixture = capabilityHandler();
+      const capability = await fixture.read();
+      const good = join(tmpdir(), 'drop-one.png');
+      const invalid = join(tmpdir(), 'drop-invalid.png');
+      const other = join(tmpdir(), 'drop-two.png');
+      fixture.addFromPath.mockRejectedValueOnce(
+        new ImageAttachmentValidationError('invalid_image'),
+      );
+      await expect(
+        fixture.drop(capability.selectionIdentity!, [invalid, good, other]),
+      ).resolves.toEqual({
+        taskId: selection.taskId,
+        added: 2,
+        rejected: [expect.stringContaining('静止画像')],
+      });
+      await expect(
+        fixture.drop(capability.selectionIdentity!, [invalid, good]),
+      ).resolves.toMatchObject({
+        added: 0,
+        rejected: [expect.stringContaining('すでに')],
+      });
+      expect(fixture.addFromPath.mock.calls.map(([, path]) => path)).toEqual([
+        invalid,
+        good,
+        other,
+      ]);
+      expect(fixture.captureImageInputCapability).toHaveBeenCalledOnce();
+      expect(fixture.ensureProviderEndpointConsent).toHaveBeenCalledOnce();
+    });
+
+    it('refuses stale or mismatched selection, failed confirmation and a running Task before reading', async () => {
+      const fixture = capabilityHandler();
+      const capability = await fixture.read();
+      const paths = [join(tmpdir(), 'drop-one.png')];
+      const identity = capability.selectionIdentity!;
+      await expect(
+        fixture.drop(identity, paths, { taskId: 'different-task' }),
+      ).resolves.toMatchObject({
+        added: 0,
+        refreshCapability: true,
+      });
+      fixture.getProviderConnection.mockReturnValueOnce({ ...fixture.connection, enabled: false });
+      await expect(
+        fixture.drop(identity, paths, { operationId: 'connection-change' }),
+      ).resolves.toMatchObject({
+        added: 0,
+        refreshCapability: true,
+      });
+      fixture.taskRunningWork.mockReturnValueOnce({ turn: true });
+      await expect(fixture.drop(identity, paths, { operationId: 'active' })).resolves.toMatchObject(
+        {
+          added: 0,
+          rejected: [expect.stringContaining('実行中')],
+        },
+      );
+      fixture.requireVerifiedForExecution.mockRejectedValueOnce(
+        new ProviderVerificationRequiredError('private provider detail', 'api_credentials'),
+      );
+      await expect(fixture.read()).resolves.toMatchObject({ status: 'unsupported' });
+      await expect(
+        fixture.drop(identity, paths, { operationId: 'failed-probe' }),
+      ).resolves.toMatchObject({
+        added: 0,
+        refreshCapability: true,
+      });
+      expect(fixture.addFromPath).not.toHaveBeenCalled();
+    });
+
+    it('invalidates a drop when the desktop-control generation changes during decode', async () => {
+      const fixture = capabilityHandler();
+      const { selectionIdentity } = await fixture.read();
+      const activity = vi.spyOn(desktopControlActivity, 'current', 'get').mockReturnValue({
+        active: true,
+        generation: 7,
+      });
+      try {
+        const path = join(tmpdir(), 'drop.png');
+        await expect(
+          fixture.drop(selectionIdentity!, [path], { generation: 7 }),
+        ).resolves.toMatchObject({
+          added: 0,
+          rejected: [expect.stringContaining('デスクトップ操作')],
+        });
+        expect(fixture.addFromPath).not.toHaveBeenCalled();
+        activity.mockReturnValue({ active: false, generation: 7 });
+        fixture.addFromPath.mockImplementationOnce(async (_taskId, _path, checkBeforeInsert) => {
+          activity.mockReturnValue({ active: false, generation: 8 });
+          checkBeforeInsert();
+        });
+        await expect(
+          fixture.drop(selectionIdentity!, [path], { operationId: 'after-guard', generation: 7 }),
+        ).resolves.toMatchObject({
+          added: 0,
+          rejected: [expect.stringContaining('デスクトップ操作')],
+        });
+        expect(fixture.addFromPath).toHaveBeenCalledOnce();
+        await expect(
+          fixture.drop(selectionIdentity!, [path], { operationId: 'fresh', generation: 8 }),
+        ).resolves.toMatchObject({ added: 1, rejected: [] });
+      } finally {
+        activity.mockRestore();
+      }
+    });
+
+    it('uses a bounded local-draft observation without relaxing or refreshing the send binding', async () => {
+      const fixture = capabilityHandler();
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      try {
+        const { selectionIdentity } = await fixture.read();
+        const paths = [join(tmpdir(), 'drop.png')];
+        clock.mockReturnValue(now + 30_000);
+        expect(
+          validateProviderImageAttachmentCapabilitySnapshot({
+            selection: { ...selection, runtimeKind: 'codex' },
+            snapshot: {
+              runtimeKind: 'provider',
+              connectionId: selection.modelSelection.connectionId,
+              providerId: selection.modelSelection.requestedProvider,
+              modelId: selection.modelSelection.requestedModel,
+              value: true,
+              revision: 'test-revision',
+              capturedAtMs: now,
+            },
+            expectedSelectionIdentity: selectionIdentity!,
+            nowMs: Date.now(),
+          }),
+        ).toBe(false);
+        await expect(fixture.drop(selectionIdentity!, paths)).resolves.toMatchObject({ added: 1 });
+        clock.mockReturnValue(now + 5 * 60_000 + 1);
+        await expect(
+          fixture.drop(selectionIdentity!, paths, { operationId: 'expired' }),
+        ).resolves.toMatchObject({ added: 0, refreshCapability: true });
+        expect(fixture.captureImageInputCapability).toHaveBeenCalledOnce();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('stops processing later files when selection changes before commit', async () => {
+      const fixture = capabilityHandler();
+      const { selectionIdentity } = await fixture.read();
+      const first = join(tmpdir(), 'a.png');
+      const second = join(tmpdir(), 'b.png');
+      const third = join(tmpdir(), 'c.png');
+      fixture.addFromPath
+        .mockImplementationOnce(async (_taskId, _path, allow) => allow())
+        .mockImplementationOnce(async (_taskId, _path, allow) => {
+          fixture.getSelection.mockReturnValue({
+            ...selection,
+            modelSelection: { ...selection.modelSelection, requestedModel: 'other-model' },
+          });
+          allow();
+        });
+      await expect(fixture.drop(selectionIdentity!, [first, second, third])).resolves.toMatchObject(
+        { added: 1, refreshCapability: true },
+      );
+      expect(fixture.addFromPath.mock.calls.map(([, path]) => path)).toEqual([first, second]);
+    });
+
+    it('stops a Codex drop before commit when the observed runtime is replaced', async () => {
+      const fixture = capabilityHandler('codex');
+      const capability = await fixture.read();
+      expect(capability.status).toBe('supported');
+      fixture.addFromPath.mockImplementationOnce(async (_taskId, _path, allow) => {
+        fixture.currentImageAttachmentCapability.mockReturnValue({
+          ...fixture.codexCurrent,
+          readinessRevision: 2,
+        });
+        allow();
+      });
+      await expect(
+        fixture.drop(capability.selectionIdentity!, [join(tmpdir(), 'drop.png')]),
+      ).resolves.toMatchObject({ added: 0, refreshCapability: true });
+      expect(fixture.captureImageAttachmentCapability).toHaveBeenCalledOnce();
+    });
 
     it.each([
       ['api_credentials', 'ログインやAPIキー'],
@@ -8749,6 +9008,7 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.imagesList]: taskIdPayloadSchema,
   [IPC_CHANNELS.imagesRead]: generatedImageRefSchema,
   [IPC_CHANNELS.attachmentsCapability]: taskIdPayloadSchema,
+  [IPC_CHANNELS.attachmentsDrop]: imageAttachmentDropInputSchema,
   [IPC_CHANNELS.attachmentsPick]: taskIdPayloadSchema,
   [IPC_CHANNELS.attachmentsPaste]: taskIdPayloadSchema,
   [IPC_CHANNELS.attachmentsListDraft]: taskIdPayloadSchema,

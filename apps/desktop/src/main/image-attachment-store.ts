@@ -52,13 +52,19 @@ function imageAttachmentValidationMessage(reason: ImageAttachmentValidationReaso
 export class ImageAttachmentDraftStore {
   constructor(private readonly persistence: PersistenceClient) {}
 
-  async addFromPath(taskId: string, selectedPath: string): Promise<ImageAttachmentMetadata> {
+  async addFromPath(
+    taskId: string,
+    selectedPath: string,
+    assertStillAllowed?: () => void,
+  ): Promise<ImageAttachmentMetadata> {
+    assertStillAllowed?.();
     const fileName = normalizeAttachmentFileName(selectedPath);
     const input =
       process.platform === 'win32'
         ? readSelectedWindowsFile(selectedPath)
         : await readSelectedRegularFile(selectedPath);
     const canonical = await canonicalizeImage(input);
+    assertStillAllowed?.();
     return this.persistence.createDraftImageAttachment({
       taskId,
       fileName,
@@ -260,7 +266,11 @@ export async function readSelectedRegularFile(
 ): Promise<Buffer> {
   let handle: FileHandle | null = null;
   try {
-    handle = await open(selectedPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    // Opening a FIFO can wait before we reach fstat and reject the non-regular file.
+    handle = await open(
+      selectedPath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
     const before = await handle.stat({ bigint: true });
     if (!before.isFile() || before.nlink !== 1n)
       throw new ImageAttachmentValidationError('unsafe_file');

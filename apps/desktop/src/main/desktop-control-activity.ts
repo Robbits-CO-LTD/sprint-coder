@@ -8,7 +8,11 @@
  * until the last one ends. It is lowered a short while after that one ends, so a drop the release
  * caused reaches the renderer while it still refuses.
  */
-import { desktopControlActivitySchema, IPC_CHANNELS } from '@sprint-coder/contracts';
+import {
+  desktopControlActivitySchema,
+  IPC_CHANNELS,
+  type DesktopControlActivity as DesktopControlActivityState,
+} from '@sprint-coder/contracts';
 
 export type DesktopControlActivityListener = (active: boolean) => void;
 
@@ -21,9 +25,9 @@ export type DesktopControlActivityTarget = Readonly<{
 /** Tells each of these windows whether the activity is raised; one that cannot be told is skipped. */
 export function sendDesktopControlActivity(
   targets: Iterable<DesktopControlActivityTarget>,
-  active: boolean,
+  state: DesktopControlActivityState,
 ): void {
-  const payload = desktopControlActivitySchema.parse({ active });
+  const payload = desktopControlActivitySchema.parse(state);
   for (const target of targets) {
     try {
       if (!target.isDestroyed()) target.send(IPC_CHANNELS.desktopControlActivityEvent, payload);
@@ -45,6 +49,7 @@ export class DesktopControlActivity {
   private running = 0;
   private lowering: unknown;
   private raised = false;
+  private generation = 0;
   private readonly listeners = new Set<DesktopControlActivityListener>();
 
   constructor(
@@ -63,6 +68,10 @@ export class DesktopControlActivity {
     return this.raised;
   }
 
+  get current(): DesktopControlActivityState {
+    return { active: this.raised, generation: this.generation };
+  }
+
   /**
    * Raises it for one run, telling every listener before this returns, and gives the call that
    * ends that run. The returned call does something only the first time. Never throws.
@@ -75,6 +84,8 @@ export class DesktopControlActivity {
     }
     if (!this.raised) {
       this.raised = true;
+      // A drag begun before this guarded interval stays invalid after the guard lowers.
+      this.generation += 1;
       this.publish(true);
     }
     let ended = false;
