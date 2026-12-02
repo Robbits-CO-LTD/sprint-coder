@@ -377,7 +377,7 @@ export function Sidebar({
               fallbackProjection.archivedTasks.length > 0) && (
               <section aria-labelledby="fallback-tasks-heading">
                 <div className="sb-section" id="fallback-tasks-heading">
-                  Tasks
+                  タスク
                 </div>
                 {fallbackProjection.tasks.map((task) => (
                   <TaskRow key={task.id} task={task} {...rowProps} />
@@ -419,7 +419,7 @@ export function Sidebar({
           )
         ) : (
           <>
-            {projection.activeProjects.length > 0 && <div className="sb-section">Projects</div>}
+            {projection.activeProjects.length > 0 && <div className="sb-section">プロジェクト</div>}
             {projection.activeProjects.map((group) => (
               <ProjectGroup
                 key={group.project.id}
@@ -492,7 +492,7 @@ export function Sidebar({
                   }
                   onClick={() => setArchivedProjectsExpanded((value) => !value)}
                 >
-                  Archived Projects ({projection.archivedProjects.length})
+                  アーカイブ済みプロジェクト（{projection.archivedProjects.length}件）
                   <Chevron />
                 </button>
                 {(archivedProjectsExpanded || projection.forceArchivedProjectsExpanded) &&

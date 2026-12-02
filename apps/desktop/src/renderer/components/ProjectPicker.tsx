@@ -163,7 +163,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
             </div>
             <div className="project-picker-results">
               <div className="project-picker-section-label" aria-hidden="true">
-                <span>Projects</span>
+                <span>プロジェクト</span>
                 <span>{filtered.length}</span>
               </div>
               <div
