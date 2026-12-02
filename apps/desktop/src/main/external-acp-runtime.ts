@@ -25,6 +25,9 @@ import {
   type ExternalAcpAgent,
 } from './external-acp-profile';
 
+const STOP_UNCONFIRMED_MESSAGE =
+  'CLI の停止を確認できませんでした。アプリを再起動してから再試行してください。';
+
 type ModelChoice = { id: string; name: string };
 type ModelSelection = {
   configId: string | null;
@@ -80,6 +83,10 @@ export class ExternalAcpError extends Error {
   }
 }
 
+export function externalAcpRestartRequired(code: string | null): boolean {
+  return code === 'stop_unconfirmed' || code === 'runtime_quarantined';
+}
+
 export class ExternalAcpRuntime implements ProviderRuntime {
   private readonly active = new Map<
     string,
@@ -95,19 +102,26 @@ export class ExternalAcpRuntime implements ProviderRuntime {
     private readonly profileHome: string,
   ) {}
 
+  assertNotQuarantined(): void {
+    // This request did not launch a process. Only the original request has an unconfirmed stop.
+    if (this.quarantined) throw new ExternalAcpError('runtime_quarantined');
+  }
+
   async verify(
     connection: ProviderConnection,
     signal: AbortSignal,
     signIn = false,
-  ): Promise<ProviderVerificationResult> {
+  ): Promise<ProviderVerificationResult & { restartRequired: boolean }> {
     let message: string | null = null;
     let status: ProviderVerificationResult['status'] = 'unavailable';
+    let restartRequired = false;
     try {
       const models = await this.listModels(connection, signal, signIn);
       if (models.length > 0) status = 'verified';
       else message = `${this.agent.name} CLI の利用可能なモデルがありません。`;
     } catch (error) {
       const code = error instanceof ExternalAcpError ? error.code : 'unavailable';
+      restartRequired = externalAcpRestartRequired(code);
       if (code === 'authentication_required') status = 'invalid_credentials';
       message =
         code === 'cli_missing'
@@ -116,13 +130,16 @@ export class ExternalAcpRuntime implements ProviderRuntime {
             ? 'OpenCode CLI 2.2.3 以上のバージョン 2 が必要です。'
             : code === 'authentication_required'
               ? `${this.agent.name} CLI にログインしてください。`
-              : `${this.agent.name} CLI の接続を確認できませんでした。`;
+              : restartRequired
+                ? STOP_UNCONFIRMED_MESSAGE
+                : `${this.agent.name} CLI の接続を確認できませんでした。`;
     }
     return {
       status,
       verifiedAt: new Date().toISOString(),
       expiresAt: new Date(Date.now() + 300_000).toISOString(),
       message,
+      restartRequired,
     };
   }
 
@@ -380,8 +397,8 @@ export class ExternalAcpRuntime implements ProviderRuntime {
       );
       const failure = cleanupError ?? error;
       const code = failure instanceof ExternalAcpError ? failure.code : 'unavailable';
-      const stopUnconfirmed = code === 'stop_unconfirmed';
-      const canceled = signal.aborted && !stopUnconfirmed;
+      const restartRequired = externalAcpRestartRequired(code);
+      const canceled = signal.aborted && !restartRequired;
       const auth = code === 'authentication_required';
       const rateLimited = code === 'free_limit';
       const timedOut = code === 'request_timeout';
@@ -405,8 +422,8 @@ export class ExternalAcpRuntime implements ProviderRuntime {
                     : 'provider_unavailable',
           message: canceled
             ? 'チャットを停止しました。'
-            : stopUnconfirmed
-              ? 'CLI の停止を確認できませんでした。アプリを再起動してから再試行してください。'
+            : restartRequired
+              ? STOP_UNCONFIRMED_MESSAGE
               : code === 'images_unsupported'
                 ? 'この接続は画像入力に対応していません。'
                 : auth
@@ -435,7 +452,8 @@ export class ExternalAcpRuntime implements ProviderRuntime {
     onStopUnconfirmed?: () => void,
   ) {
     signal.throwIfAborted();
-    if (this.disposed || this.quarantined) throw new ExternalAcpError('unavailable');
+    if (this.disposed) throw new ExternalAcpError('unavailable');
+    this.assertNotQuarantined();
     const executable = resolveExternalAcpCli(this.agent);
     if (executable === undefined) throw new ExternalAcpError('cli_missing');
     const profile = prepareExternalAcpProfile(this.agent, this.profileHome);
