@@ -12482,6 +12482,7 @@ if (runsWithElectronAbi)
         { version: 108 },
         { version: 109 },
         { version: 110 },
+        { version: 111 },
       ]);
       for (const [table, columns] of [
         ['team_graph_resource_reservations', ['write_claims_json', 'write_claims_digest']],
@@ -13205,7 +13206,7 @@ if (runsWithElectronAbi)
       }
       expect(refusal).toBeInstanceOf(TeamRehireBlockedError);
       expect((refusal as Error).message).toBe(
-        'この Task の Team は失敗で終わりましたが、失敗した Team の残りが片付いていないため、新しい Worker を雇えません（Team は失敗のままです）。残っているもの: 止まっていない Worker 1 人。Team の画面で、再開待ちの作業を再開して終わらせるか、「すべて停止」で止めてください。片付いてから、もう一度 Worker を雇ってください。',
+        'このタスクの Team は失敗で終わりましたが、失敗した Team の残りが片付いていないため、新しい Worker を雇えません（Team は失敗のままです）。残っているもの: 止まっていない Worker 1 人。Team の画面で、再開待ちの作業を再開して終わらせるか、「すべて停止」で止めてください。片付いてから、もう一度 Worker を雇ってください。',
       );
       expect(persistence.getTeamSnapshot(team.id).agents.map(({ role }) => role)).not.toContain(
         'new',
