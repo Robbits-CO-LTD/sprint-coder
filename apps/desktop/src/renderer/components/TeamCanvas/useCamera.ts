@@ -18,8 +18,7 @@ const DOT_GRID_PX = 26;
 // LOD thresholds (FR-CAN-04): two steps as camera scale shrinks. Chosen so lod1 kicks in once
 // Worker cards are small enough that body text stops being comfortably readable, and lod2 once
 // even the head's sub-line would be illegible — comment mirrors the values in index.css's
-// `[data-lod]` rules, which are the actual visual effect; this hook only owns the threshold math
-// and the data-attribute write.
+// `[data-lod]` rules, which handle the visual switch after this hook updates the threshold and focus.
 export const LOD1_MAX_SCALE = 0.55;
 export const LOD2_MAX_SCALE = 0.32;
 
@@ -120,6 +119,13 @@ export function useCamera(onSettle?: () => void) {
     // write at the moment a threshold is crossed.
     const nextLod = s < LOD2_MAX_SCALE ? '2' : s < LOD1_MAX_SCALE ? '1' : '0';
     if (lodRef.current !== nextLod) {
+      if (lodRef.current === '0') {
+        // Keep focus on the Worker before CSS hides its history and the history's jump button.
+        const focusedHistory =
+          canvas.ownerDocument.activeElement?.closest('.w-body, .w-latest-btn');
+        const worker = focusedHistory?.closest<HTMLElement>('.worker');
+        if (worker && canvas.contains(worker)) worker.focus({ preventScroll: true });
+      }
       lodRef.current = nextLod;
       canvas.dataset.lod = nextLod;
     }

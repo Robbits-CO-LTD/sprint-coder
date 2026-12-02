@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { act, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -280,6 +282,70 @@ describe('automatic and explicit focus controls', () => {
     expect(canvas.dataset.cameraOwner).toBe('user');
     expect(world.style.transform).toBe(panned);
   });
+});
+
+it('hides the detailed Worker history at reduced scale and restores the same content on zoom in', async () => {
+  const stylesheet = document.createElement('style');
+  stylesheet.textContent = readFileSync(join(__dirname, '../../index.css'), 'utf8');
+  document.head.append(stylesheet);
+  try {
+    useAppStore.setState({
+      teamByTask: {
+        [task.id]: detail([{ ...worker('worker-1'), state: 'busy', liveOutput: '進捗を確認中' }]),
+      },
+    });
+    await mount();
+    const card = container.querySelector<HTMLElement>('.worker')!;
+    const history = card.querySelector<HTMLElement>('.w-body')!;
+    const glance = card.querySelector<HTMLElement>('.w-glance')!;
+    const fullScale = Number(world.style.transform.match(/scale\(([^)]+)\)/)?.[1]);
+    const zoom = (from: number, to: number) =>
+      act(() =>
+        canvas.dispatchEvent(
+          new WheelEvent('wheel', {
+            ctrlKey: true,
+            deltaY: Math.log(from / to) * 100,
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+
+    expect(getComputedStyle(history).visibility).toBe('visible');
+    expect(getComputedStyle(glance).display).toBe('none');
+    Object.defineProperty(history, 'scrollHeight', { value: 1000 });
+    act(() => history.dispatchEvent(new Event('scroll')));
+    const latest = card.querySelector<HTMLButtonElement>('.w-latest-btn')!;
+    expect(latest).not.toBeNull();
+    act(() => history.focus());
+    expect(document.activeElement).toBe(history);
+
+    zoom(fullScale, 0.45);
+    expect(canvas.dataset.lod).toBe('1');
+    expect(getComputedStyle(history).visibility).toBe('hidden');
+    expect(getComputedStyle(latest).display).toBe('none');
+    expect(getComputedStyle(glance).display).toBe('flex');
+    expect(glance.getAttribute('aria-hidden')).toBeNull();
+    expect(glance.querySelector('.w-glance-line')?.textContent).toBe('進捗を確認中');
+    expect(document.activeElement).toBe(card);
+
+    zoom(0.45, 0.25);
+    expect(canvas.dataset.lod).toBe('2');
+    expect(getComputedStyle(history).visibility).toBe('hidden');
+
+    zoom(0.25, fullScale);
+    expect(canvas.dataset.lod).toBe('0');
+    expect(card.querySelector('.w-body')).toBe(history);
+    expect(getComputedStyle(history).visibility).toBe('visible');
+    expect(getComputedStyle(latest).display).not.toBe('none');
+    expect(getComputedStyle(glance).display).toBe('none');
+
+    act(() => latest.focus());
+    zoom(fullScale, 0.45);
+    expect(document.activeElement).toBe(card);
+  } finally {
+    stylesheet.remove();
+  }
 });
 
 describe.each([false, true])('node input with reduced motion=%s', (reduced) => {
