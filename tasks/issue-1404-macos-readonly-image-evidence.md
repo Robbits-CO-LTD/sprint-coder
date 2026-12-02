@@ -13,6 +13,18 @@
 
 配布物の SHA-256 は `37b15d760c279e04215c5a6ec2b43e7a2cb2fc5b60158b58c2658ac81af90b9c`、実行ファイルは `ca6c859f0ff8a048a24130985ab058d407717035c07a8ede88c83d1d3f886193`。下準備で公開配布物を取得し、HFS+ の読み取り専用ディスクイメージ（UDRO）に配置した。実行には設定や認証情報のない試験用 HOME を渡した。通常の `--version` 実行とローダー診断を有効にした実行を分け、両方で同じバージョン表示を確認した。[ローダー診断の仕様](https://developer.apple.com/library/archive/documentation/DeveloperTools/Conceptual/DynamicLibraries/100-Articles/LoggingDynamicLoaderEvents.html)
 
+## Homebrew 版 Git の依存関係
+
+公開 SHA-256 と一致した `arm64_tahoe` の配布物から、実行ファイルと直接依存する2つのライブラリーの Mach-O ロードコマンドを読み取った。対象のバイナリーは実行していない。
+
+| ファイル                         | 配布物内の UUID                        | ロードコマンドで見つかった非 Apple の依存                                                                                                                                     |
+| -------------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Git 2.56.1 `bin/git`             | `98b1bdcf-17b0-3f22-aff8-90745a26df0f` | `@@HOMEBREW_PREFIX@@/opt/pcre2/lib/libpcre2-8.0.dylib` と `@@HOMEBREW_PREFIX@@/opt/gettext/lib/libintl.8.dylib`。`LC_RPATH` にも `@@HOMEBREW_PREFIX@@/opt/pcre2/lib` がある。 |
+| pcre2 10.49 `libpcre2-8.0.dylib` | `62682f15-fa68-3f00-94fe-37639b916371` | このファイルの依存は Apple 標準の `libSystem`。                                                                                                                               |
+| gettext 1.0 `libintl.8.dylib`    | `d989156f-e9d3-3b0b-a4cc-d5a2ec16a5fb` | このファイルの依存は Apple 標準の `libiconv`、`CoreFoundation`、`CoreServices`、`libSystem`。                                                                                 |
+
+Homebrew は配布物の置換記号をインストール時のパスに置き換える。従来の Apple Silicon 試験でも、インストール済み Git は `/opt/homebrew/opt` 配下の同じ2ファイルを絶対パスで参照した。Git の実行ファイルを今回の `/Library` 配下の試験イメージに移すだけでは、この2つの参照先を保護できない。表はこの版の静的なロードコマンドに基づく。Git 実行時の読み込みや、Git が別プロセスとして呼ぶプログラムは未確認。[Homebrew のパス置換](https://docs.brew.sh/Reproducible-Builds) · [Git](https://formulae.brew.sh/api/formula/git.json) · [pcre2](https://formulae.brew.sh/api/formula/pcre2.json) · [gettext](https://formulae.brew.sh/api/formula/gettext.json) · [インストール済み Git の実測](https://github.com/Robbits-CO-LTD/sprint-coder/actions/runs/45560752276/job/139023609502)
+
 ## 受入条件の判定
 
 - **AC-1 は保留。** 隔離環境で `gh` のバージョン表示と実行時識別情報を確認した。Sprint Coder の通常のコマンド承認経路へ接続するには、利用者の権限からマウントや配布物を交換できないことを製品環境で確認し、承認した実体との一致を実行のたびに検査する必要がある。
