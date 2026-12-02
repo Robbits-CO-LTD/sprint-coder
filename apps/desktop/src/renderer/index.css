@@ -1606,13 +1606,13 @@ body.is-resizing-sidebar iframe {
 }
 /* The eyebrow is set in the same quiet grey as other section labels. It used to be the only blue
    thing above the fold, which made a piece of static branding read like a live status. */
-.timeline-welcome-kicker {
-  margin: 0 0 12px !important;
-  color: var(--text-secondary) !important;
-  font-size: 12px !important;
+.timeline-welcome .timeline-welcome-kicker {
+  margin: 0 0 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
   font-weight: 600;
-  line-height: 1 !important;
-  letter-spacing: 0.12em !important;
+  line-height: 1;
+  letter-spacing: 0.02em;
 }
 /* Dropped from a 46px display headline to something close to a document title. At the old size the
    greeting was the loudest object in the app on every empty Task; the presence now comes from the
@@ -1625,7 +1625,7 @@ body.is-resizing-sidebar iframe {
   line-height: 1.25;
   letter-spacing: -0.016em;
 }
-.timeline-welcome p {
+.timeline-welcome-copy > p:not(.timeline-welcome-kicker) {
   max-width: 460px;
   margin: 12px auto 0;
   color: var(--text-secondary);
@@ -2009,7 +2009,6 @@ body.is-resizing-sidebar iframe {
   content: 'stderr ';
   color: var(--warning);
   font-size: 12px;
-  text-transform: uppercase;
 }
 .command-card__notice {
   margin: 0;
@@ -2125,7 +2124,6 @@ body.is-resizing-sidebar iframe {
   margin-left: auto;
   padding: 2px 8px;
   border-radius: var(--r-xs);
-  text-transform: uppercase;
   font: 600 12px/1.6 var(--font-mono);
   background: color-mix(in srgb, var(--warning) 16%, transparent);
 }
@@ -2620,9 +2618,8 @@ body.is-resizing-sidebar iframe {
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.045em;
+  letter-spacing: 0.02em;
   line-height: 15px;
-  text-transform: uppercase;
 }
 .project-picker-options {
   display: grid;
@@ -3555,8 +3552,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   padding: 0 10px;
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3621,8 +3617,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   min-width: 0;
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4205,7 +4200,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   border-radius: var(--r-xs);
   color: var(--text-secondary);
   font-size: 12px;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
 }
 /* Colour is never the only signal — each chip also carries its own word. */
 .turn-diff-kind--add {
@@ -4308,8 +4303,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--accent);
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
 }
 .skill-draft-card h3,
 .skill-draft-card p {
@@ -4879,7 +4873,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
 }
 .team-work-transcript .md-body {
   font-size: inherit;
@@ -5563,8 +5557,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   gap: 2px;
 }
 .tlv-usage dt {
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
   font-size: 12px;
 }
 .tlv-usage dd {
@@ -6300,13 +6293,6 @@ button.composer-permission-chip[aria-expanded='true'] {
   font-size: 13px;
   line-height: 1.55;
 }
-.settings-eyebrow {
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-}
 .team-default-policy-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -6556,8 +6542,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .settings-group legend,
 .settings-field-label {
   font-size: 12px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
   color: var(--text-secondary);
   padding: 0;
 }
@@ -7009,7 +6994,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--accent);
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.02em;
 }
 .settings-license-details {
   border-top: 1px solid var(--hairline);
@@ -7185,8 +7170,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
 }
 .settings-skill-draft-card {
   display: grid;
@@ -7912,7 +7896,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .filechange-kind {
   flex: none;
   font-size: 12px;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
   padding: 1px 6px;
   border-radius: var(--r-xs);
   border: 1px solid var(--hairline);

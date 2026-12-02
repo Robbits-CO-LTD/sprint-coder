@@ -366,7 +366,7 @@ export function Timeline({
                   <img src={sprintCoderIcon} alt="" draggable={false} />
                 </div>
                 <div className="timeline-welcome-copy">
-                  <p className="timeline-welcome-kicker">SPRINT CODER</p>
+                  <p className="timeline-welcome-kicker">Sprint Coder</p>
                   <h2 id="timeline-welcome-title">なんでも相談してください</h2>
                   <p>
                     {hasWorkspace
