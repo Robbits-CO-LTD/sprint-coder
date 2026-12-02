@@ -4,7 +4,9 @@ import type { SkillCatalogItem, TurnSkillSelection } from '@sprint-coder/contrac
 import { useAppStore } from '../../store/appStore';
 import { taskHasEffectiveWorkspaceRoot } from '../../lib/effective-workspace-root';
 import { WorkspaceFolderButton } from './WorkspaceFolderButton';
-import { skillUnavailable } from './skill-picker';
+import { matchesSkillSelection, skillAdditionUnavailable } from './skill-picker';
+
+const EMPTY_SKILLS: readonly TurnSkillSelection[] = [];
 
 export function ChatContinuation({
   taskId,
@@ -16,6 +18,8 @@ export function ChatContinuation({
   const reply = useAppStore((s) => s.messagesByTask[taskId]?.at(-1));
   const hasFolder = useAppStore((state) => taskHasEffectiveWorkspaceRoot(taskId, state));
   const catalog = useAppStore((s) => s.skillCatalog);
+  const catalogTaskId = useAppStore((s) => s.skillCatalogTaskId);
+  const pinnedSkills = useAppStore((s) => s.skillSelectionByTask[taskId]) ?? EMPTY_SKILLS;
   const runtime = useAppStore((s) => s.runtime.kind);
   const picker = useAppStore((s) => s.modelPicker);
   const teamStarted = useAppStore((s) =>
@@ -28,31 +32,70 @@ export function ChatContinuation({
   const folderRequested = lastLine === WORKSPACE_REQUEST;
   const match = requestedSkill(lastLine ?? '');
   const skill =
-    match && catalog.find(({ ref }) => ref.source === match[1] && ref.skillId === match[2]);
+    catalogTaskId === taskId && match
+      ? catalog.find(({ ref }) => ref.source === match[1] && ref.skillId === match[2])
+      : undefined;
   const skillRuntime = skillRuntimeForConnection(connection, runtime);
-  if (
-    !folderRequested &&
-    (!skill || skillUnavailable(skill, skillRuntime, [], teamStarted === true))
-  )
-    return null;
+  if (!folderRequested && (!skill || !skill.enabled)) return null;
+  const unavailable = skill
+    ? skillAdditionUnavailable(skill, skillRuntime, pinnedSkills, teamStarted === true)
+    : undefined;
 
   if (folderRequested && !hasFolder) return <WorkspaceFolderButton taskId={taskId} />;
   function resume(item?: SkillCatalogItem) {
     const state = useAppStore.getState();
-    if (state.sendingByTask[taskId] || state.messagesByTask[taskId]?.at(-1)?.id !== reply?.id)
+    if (
+      state.selectedTaskId !== taskId ||
+      state.skillSelectionLoadingByTask[taskId] ||
+      state.sendingByTask[taskId] ||
+      state.messagesByTask[taskId]?.at(-1)?.id !== reply?.id
+    )
       return;
+    const selected = state.skillSelectionByTask[taskId] ?? EMPTY_SKILLS;
+    if (item) {
+      const current = state.skillCatalog.find((candidate) =>
+        matchesSkillSelection(item, candidate),
+      );
+      const currentConnection =
+        state.modelPicker.taskId === taskId ? state.modelPicker.selection?.connectionId : null;
+      if (
+        state.skillCatalogTaskId !== taskId ||
+        current === undefined ||
+        skillAdditionUnavailable(
+          current,
+          skillRuntimeForConnection(currentConnection, state.runtime.kind),
+          selected,
+          state.teamByTask[taskId]?.workers.some((worker) => worker.kind === 'worker') === true,
+        ) !== undefined
+      )
+        return;
+    }
     const text = item
       ? `「${item.ref.skillId}」を使って、先ほどの依頼を続けてください。`
       : '選んだ作業フォルダーで、先ほどの依頼を続けてください。';
-    onResume(text, item ? [{ kind: item.kind, ref: item.ref }] : []);
+    const skills =
+      item && !selected.some((binding) => matchesSkillSelection(binding, item))
+        ? [...selected, { kind: item.kind, ref: item.ref }]
+        : selected;
+    onResume(text, skills);
   }
   return (
     <div>
-      <button type="button" className="turn-diff-action" onClick={() => resume(skill || undefined)}>
+      <button
+        type="button"
+        className="turn-diff-action"
+        disabled={unavailable !== undefined}
+        onClick={() => resume(skill)}
+      >
         {skill
           ? `${skill.ref.source}/${skill.ref.skillId} を使って続ける`
           : 'この作業フォルダーで続ける'}
       </button>
+      {unavailable && (
+        <p className="composer-action-unavailable" role="status">
+          {unavailable}
+        </p>
+      )}
     </div>
   );
 }

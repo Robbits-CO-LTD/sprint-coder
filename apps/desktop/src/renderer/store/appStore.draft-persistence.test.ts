@@ -174,7 +174,7 @@ describe.each<SendKind>(['startTurn', 'queueMessage', 'steerMessage', 'stopAndSe
 );
 
 describe.each(['queueMessage', 'stopAndSend'] as const)('%s skill recovery', (kind) => {
-  it('restores the selected Skill when the request fails', async () => {
+  it('leaves the selected Skill in place when the request fails', async () => {
     const failure = deferredFailure();
     const request = vi.fn().mockReturnValue(failure.promise);
     const selection = {
@@ -199,7 +199,7 @@ describe.each(['queueMessage', 'stopAndSend'] as const)('%s skill recovery', (ki
     });
 
     const send = useAppStore.getState()[kind](taskId, originalDraft);
-    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([]);
+    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([selection]);
     failure.reject(new Error('IPC unavailable'));
     await send;
 
@@ -311,7 +311,7 @@ describe.each(['queueMessage', 'stopAndSend'] as const)('%s skill recovery', (ki
     sendFailure.reject(new Error('late send failure'));
     await send;
 
-    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([selection]);
+    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([]);
     vi.unstubAllGlobals();
   });
 });
@@ -338,12 +338,159 @@ it('does not let an older Skill persistence failure replace a newer successful s
   });
 
   const olderWrite = useAppStore.getState().setSkillSelection(taskId, [olderSelection]);
-  await useAppStore.getState().setSkillSelection(taskId, [newerSelection]);
+  const newerWrite = useAppStore.getState().setSkillSelection(taskId, [newerSelection]);
+  await Promise.resolve();
+  expect(persistSelection).toHaveBeenCalledOnce();
   olderFailure.reject(new Error('older persistence failed'));
-  await olderWrite;
+  await Promise.all([olderWrite, newerWrite]);
 
   expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([newerSelection]);
   vi.unstubAllGlobals();
+});
+
+it('restores the last saved Skill state when consecutive edits both fail', async () => {
+  const initial = {
+    kind: 'chat' as const,
+    ref: { source: 'builtin' as const, skillId: 'review', digest: 'a'.repeat(64) },
+  };
+  const next = {
+    kind: 'chat' as const,
+    ref: { source: 'builtin' as const, skillId: 'security', digest: 'b'.repeat(64) },
+  };
+  const write = vi.fn().mockRejectedValue(new Error('保存できません'));
+  vi.stubGlobal('window', { sprintCoder: { skills: { setDraftSelection: write } } });
+  useAppStore.setState({ skillSelectionByTask: { [taskId]: [initial] }, error: null });
+  try {
+    const store = useAppStore.getState();
+    await Promise.all([
+      store.setSkillSelection(taskId, [next]),
+      store.setSkillSelection(taskId, []),
+    ]);
+    expect(write.mock.calls).toEqual([
+      [taskId, [next]],
+      [taskId, []],
+    ]);
+    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([initial]);
+    expect(useAppStore.getState().error).toBe('保存できません');
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('ignores a delayed Skill read after an explicit removal and a Task round trip', async () => {
+  const initial = {
+    kind: 'chat' as const,
+    ref: { source: 'builtin' as const, skillId: 'review', digest: 'a'.repeat(64) },
+  };
+  const otherTask = 'task-other-skill-draft';
+  let finishRead!: (skills: (typeof initial)[]) => void;
+  const stale = new Promise<(typeof initial)[]>((resolve) => {
+    finishRead = resolve;
+  });
+  const read = vi.fn().mockReturnValueOnce(stale).mockResolvedValue([]);
+  const write = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('window', {
+    sprintCoder: {
+      skills: { getDraftSelection: read, setDraftSelection: write },
+      tasks: { messages: vi.fn().mockResolvedValue([]) },
+      turns: { subscribe: () => () => undefined },
+    },
+  });
+  useAppStore.setState({ selectedTaskId: null, skillSelectionByTask: {} });
+  try {
+    const store = useAppStore.getState();
+    await store.selectTask(taskId);
+    await store.setSkillSelection(taskId, []);
+    await store.selectTask(otherTask);
+    await store.selectTask(taskId);
+    finishRead([initial]);
+    await stale;
+    expect(write).toHaveBeenCalledExactlyOnceWith(taskId, []);
+    expect(read.mock.calls).toEqual([[taskId], [otherTask]]);
+    expect(useAppStore.getState().skillSelectionByTask).toMatchObject({
+      [taskId]: [],
+      [otherTask]: [],
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('waits for saved Skill refs on send and guards an edit using an unhydrated list', async () => {
+  const pinned = [
+    {
+      kind: 'chat' as const,
+      ref: { source: 'builtin' as const, skillId: 'review', digest: 'a'.repeat(64) },
+    },
+  ];
+  let finishRead!: (skills: typeof pinned) => void;
+  const read = vi.fn(
+    () =>
+      new Promise<typeof pinned>((resolve) => {
+        finishRead = resolve;
+      }),
+  );
+  const start = vi.fn().mockResolvedValue({ turnId: 'turn-skill-read' });
+  const write = vi.fn();
+  vi.stubGlobal('window', {
+    setTimeout: vi.fn(),
+    sprintCoder: {
+      skills: { getDraftSelection: read, setDraftSelection: write },
+      tasks: { messages: vi.fn().mockResolvedValue([]) },
+      turns: { start, subscribe: () => () => undefined },
+    },
+  });
+  useAppStore.setState({ selectedTaskId: null, skillSelectionByTask: {}, turnByTask: {} });
+  try {
+    const store = useAppStore.getState();
+    await store.selectTask(taskId);
+    const send = store.startTurn(taskId, '確認して');
+    const edit = store.setSkillSelection(taskId, [
+      {
+        kind: 'chat',
+        ref: { source: 'builtin', skillId: 'security', digest: 'b'.repeat(64) },
+      },
+    ]);
+    expect(useAppStore.getState().skillSelectionLoadingByTask[taskId]).toBe(true);
+    expect(start).not.toHaveBeenCalled();
+    finishRead(pinned);
+    await Promise.all([send, edit]);
+    expect(read).toHaveBeenCalledExactlyOnceWith(taskId);
+    expect(write).not.toHaveBeenCalled();
+    expect(start).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ taskId, skills: pinned }),
+    );
+    expect(useAppStore.getState().skillSelectionLoadingByTask[taskId]).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('passes explicit Task Skills to Goal start and resume without saving a new selection', async () => {
+  const pinned = [
+    {
+      kind: 'chat' as const,
+      ref: { source: 'builtin' as const, skillId: 'review', digest: 'a'.repeat(64) },
+    },
+  ];
+  const start = vi.fn().mockResolvedValue({ task: { id: taskId } });
+  const resume = vi.fn().mockResolvedValue({ task: { id: taskId } });
+  const write = vi.fn();
+  vi.stubGlobal('window', {
+    sprintCoder: { goals: { start, resume }, skills: { setDraftSelection: write } },
+  });
+  useAppStore.setState({ skillSelectionByTask: { [taskId]: pinned }, error: null });
+  try {
+    const store = useAppStore.getState();
+    expect(await store.startGoal(taskId, '確認')).toBe(true);
+    await store.resumeGoal(taskId);
+    expect(start).toHaveBeenCalledWith({ taskId, objective: '確認', skills: pinned });
+    expect(resume).toHaveBeenCalledWith(taskId, pinned);
+    expect(write).not.toHaveBeenCalled();
+    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual(pinned);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 describe.each(['queueMessage', 'stopAndSend'] as const)('%s draft ABA recovery', (kind) => {

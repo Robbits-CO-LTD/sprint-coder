@@ -2,6 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { SkillCatalogItem, TaskSummary, TurnSkillSelection } from '@sprint-coder/contracts';
 import { LOCAL_PROVIDER_PROFILES } from '../../main/bundled-provider-profiles';
 import { useAppStore } from '../store/appStore';
 import { writeAccessPresetDefault } from '../lib/access-preset-preference';
@@ -105,6 +106,87 @@ it.each([
   expect(container.textContent).not.toContain('private catalog location');
   expect(createTask).toHaveBeenCalledTimes(cause === 'task' ? 1 : 0);
   expect(onClose).not.toHaveBeenCalled();
+});
+
+it('adds the creator without replacing saved Skill selections when opening its Composer', async () => {
+  useAppStore.setState({ settingsWorkspaceV2: false });
+  const task: TaskSummary = {
+    id: 'creator-task',
+    projectId: null,
+    title: 'Skill setup',
+    pinned: false,
+    archived: false,
+    goal: null,
+    goalState: null,
+    workspacePath: null,
+    localOnly: false,
+    createdAt: '2026-12-02T00:00:00.000Z',
+    updatedAt: '2026-12-02T00:00:00.000Z',
+  };
+  const previous: TurnSkillSelection = {
+    kind: 'chat',
+    ref: { source: 'created', skillId: 'review', digest: 'a'.repeat(64) },
+  };
+  const creator: SkillCatalogItem = {
+    kind: 'chat',
+    ref: { source: 'builtin', skillId: 'skill-creator', digest: 'b'.repeat(64) },
+    enabled: true,
+    name: 'Skill creator',
+    description: 'Create a Skill draft',
+    removable: false,
+    exportable: false,
+    activationPolicy: 'manual',
+    compatibility: {
+      profile: 'portable',
+      runtimeSupport: { codex: 'full', claude: 'full', grok: 'full', provider: 'full' },
+      features: [],
+      requestedTools: [],
+      warnings: [],
+      blockers: [],
+      requiresConversion: false,
+      nativeModeConsentRequired: false,
+    },
+  };
+  const save = vi.fn().mockResolvedValue(undefined);
+  const setDraft = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(window.sprintCoder, 'tasks', {
+    value: { setDraft },
+  });
+  Object.defineProperty(window.sprintCoder, 'skills', {
+    value: {
+      list: vi.fn().mockResolvedValue({ items: [creator] }),
+      listDrafts: vi.fn().mockResolvedValue([]),
+      getDraftSelection: vi.fn().mockResolvedValue([previous]),
+      setDraftSelection: save,
+    },
+  });
+  const createTask = vi.fn().mockImplementation(async () => {
+    useAppStore.setState({ selectedTaskId: task.id, tasks: [task] });
+    return task;
+  });
+  const onClose = vi.fn();
+  await act(async () =>
+    root.render(
+      <TaskBoundaryProvider value={{ createTask, selectTask: async () => false }}>
+        <SettingsDialog open onClose={onClose} />
+      </TaskBoundaryProvider>,
+    ),
+  );
+  const button = [...container.querySelectorAll('button')].find(
+    (element) => element.textContent === 'AIでSkillを作成',
+  )!;
+  await act(async () => button.click());
+  const expected = [previous, { kind: creator.kind, ref: creator.ref }];
+  expect(save).toHaveBeenCalledExactlyOnceWith(task.id, expected);
+  expect(useAppStore.getState().skillSelectionByTask[task.id]).toEqual(expected);
+  expect(useAppStore.getState().draftByTask[task.id]).toContain('作りたいSkillを説明してください');
+  expect(onClose).toHaveBeenCalledOnce();
+  await vi.waitFor(() =>
+    expect(setDraft).toHaveBeenCalledWith(
+      task.id,
+      expect.stringContaining('作りたいSkillを説明してください'),
+    ),
+  );
 });
 
 it.each([

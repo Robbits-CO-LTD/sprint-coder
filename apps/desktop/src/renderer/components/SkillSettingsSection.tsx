@@ -4,13 +4,15 @@ import { useAppStore } from '../store/appStore';
 import { skillActionFailure } from '../../skill-feedback';
 
 export type SkillCreationFailure =
-  'catalog-unavailable' | 'builtin-unavailable' | 'task-unavailable';
+  'catalog-unavailable' | 'builtin-unavailable' | 'task-unavailable' | 'selection-unavailable';
 
 const creationFailureMessages: Record<SkillCreationFailure, string> = {
   'catalog-unavailable': 'Skill一覧を取得できませんでした。もう一度試してください。',
   'builtin-unavailable':
     'Skill作成に必要な組み込みSkillを読み込めませんでした。もう一度試し、解消しない場合はアプリを再起動してください。',
   'task-unavailable': '新しいタスクを作れませんでした。もう一度試してください。',
+  'selection-unavailable':
+    'Skillを追加できませんでした。タスクの選択済みSkillを確認してから、もう一度試してください。',
 };
 
 export function SkillSettingsSection({
@@ -259,16 +261,17 @@ export function SkillSettingsSection({
           <p>Skillは、AIに繰り返し使わせたい手順をまとめたものです。</p>
         </div>
         <div className="settings-skill-heading-actions">
-          {typeof window.sprintCoder?.skills?.importFolder === 'function' && (
-            <button
-              type="button"
-              className="settings-secondary-button"
-              disabled={loading || importingFolder || pendingDrafts.size > 0}
-              onClick={() => void importFolder()}
-            >
-              フォルダーから取り込む
-            </button>
-          )}
+          {typeof window !== 'undefined' &&
+            typeof window.sprintCoder?.skills?.importFolder === 'function' && (
+              <button
+                type="button"
+                className="settings-secondary-button"
+                disabled={loading || importingFolder || pendingDrafts.size > 0}
+                onClick={() => void importFolder()}
+              >
+                フォルダーから取り込む
+              </button>
+            )}
           {onCreateWithAi && (
             <button
               type="button"

@@ -19936,11 +19936,6 @@ ${stopNotice}`,
   recordSkillDraft(taskId: string, turnId: string, draft: SkillDraft): TurnEvent {
     return this.db.transaction(() => {
       this.getTurn(taskId, turnId);
-      this.db
-        .prepare(
-          "DELETE FROM task_draft_skill_bindings WHERE task_id = ? AND source = 'builtin' AND skill_id = 'skill-creator'",
-        )
-        .run(taskId);
       return this.appendEvent({ type: 'skill.draft.created', taskId, turnId, draft });
     })();
   }

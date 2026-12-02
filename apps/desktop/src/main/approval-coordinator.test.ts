@@ -1134,6 +1134,7 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
     authorizer: ConstructorParameters<typeof ProviderWorkspaceTools>[0]['authorizer'],
   ) {
     const effects: unknown[] = [];
+    const draftNotifications: unknown[] = [];
     const tools = new ProviderWorkspaceTools({
       workspaceFor: () => null,
       rootIdentityFor: () => undefined,
@@ -1145,23 +1146,31 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
           effects.push({ memory: input, target });
           return { queued: true };
         },
-        createSkillDraft: async (input) => {
+        createSkillDraft: async (input, context) => {
           effects.push({ draft: input });
+          draftNotifications.push({ taskId: context.taskId, turnId: context.turnId });
           return { draft: true };
         },
         activateSkill: async () => ({ instructions: 'unused' }),
       },
     });
-    tools.startTurn(toolContext, 'codex', { projectMemory: true, skillDrafts: true });
-    const call = (kind: keyof typeof calls, callId: string, input: unknown = calls[kind].input) =>
+    const startTurn = (context: ToolExecutionContext) =>
+      tools.startTurn(context, 'codex', { projectMemory: true, skillDrafts: true });
+    startTurn(toolContext);
+    const call = (
+      kind: keyof typeof calls,
+      callId: string,
+      input: unknown = calls[kind].input,
+      context = toolContext,
+    ) =>
       tools.broker.dispatch({
-        taskId: toolContext.taskId,
-        turnId: toolContext.turnId,
+        taskId: context.taskId,
+        turnId: context.turnId,
         callId,
         providerName: calls[kind].providerName,
         input,
       });
-    return { tools, effects, call };
+    return { tools, effects, draftNotifications, startTurn, call };
   }
 
   function consumeOnce(harness: ReturnType<typeof createHarness>): Set<string> {
@@ -1248,6 +1257,75 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
     expect(effects).toHaveLength(1);
     await tools.dispose();
   });
+
+  it.each(['ask', 'auto'] as const)(
+    'asks separately under %s for two Drafts in a Task that retains skill-creator',
+    async (preset) => {
+      const harness = createHarness({ accessPreset: preset });
+      const consumed = consumeOnce(harness);
+      const { tools, effects, draftNotifications, startTurn, call } = createAuxiliaryTools(
+        harness.coordinator.authorizeTool.bind(harness.coordinator),
+      );
+      const nextTurn = { ...toolContext, turnId: 'turn-2' };
+      const nextDraft = {
+        kind: 'chat',
+        skillId: 'review-checklist',
+        files: [
+          {
+            path: 'SKILL.md',
+            content: '---\nname: review-checklist\n---\nCheck a change before review.',
+          },
+        ],
+      };
+      const notification = { taskId: toolContext.taskId, turnId: toolContext.turnId };
+
+      try {
+        const first = expect(call('draft', 'first-draft')).resolves.toEqual({ draft: true });
+        const firstApproval = await waitForPublished(harness);
+        expect(firstApproval).toMatchObject({
+          ...notification,
+          callId: 'first-draft',
+          state: 'pending',
+        });
+        expect(JSON.parse(firstApproval.display!.execution)).toEqual(draftInput);
+        expect(effects).toEqual([]);
+        expect(draftNotifications).toEqual([]);
+        harness.coordinator.resolve(resolveCommand(firstApproval, 'allow_once'));
+        await first;
+        expect(effects).toEqual([{ draft: draftInput }]);
+        expect(draftNotifications).toEqual([notification]);
+
+        harness.endTurn(toolContext.turnId);
+        harness.coordinator.turnEnded(toolContext.taskId, toolContext.turnId, 'finished');
+        tools.finishTurn(toolContext.taskId, toolContext.turnId);
+        // The retained creator exposes the same Draft tool in the next Turn, with a fresh catalog.
+        startTurn(nextTurn);
+        const second = expect(call('draft', 'second-draft', nextDraft, nextTurn)).rejects.toThrow(
+          'approval_deny',
+        );
+        await viWaitFor(() => harness.published.length === 2);
+        const secondApproval = harness.published[1]!;
+        expect(secondApproval).toMatchObject({
+          taskId: nextTurn.taskId,
+          turnId: nextTurn.turnId,
+          callId: 'second-draft',
+          state: 'pending',
+        });
+        expect(secondApproval.id).not.toBe(firstApproval.id);
+        expect(JSON.parse(secondApproval.display!.execution)).toEqual(nextDraft);
+        expect(effects).toEqual([{ draft: draftInput }]);
+        expect(draftNotifications).toEqual([notification]);
+        harness.coordinator.resolve(resolveCommand(secondApproval, 'deny'));
+        await second;
+        expect(effects).toEqual([{ draft: draftInput }]);
+        expect(draftNotifications).toEqual([notification]);
+        expect(consumed.size).toBe(1);
+        expect(harness.persistence.grants).toEqual([]);
+      } finally {
+        await tools.dispose();
+      }
+    },
+  );
 
   it.each(['deny', 'turn end', 'policy change'] as const)(
     'has no effect after a %s',

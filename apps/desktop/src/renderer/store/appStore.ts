@@ -46,10 +46,6 @@ import type {
   TurnEvent,
 } from '../types/sprint-coder';
 import { STAGE_LABEL } from '../lib/stages';
-import {
-  isSkillCreator,
-  removeSkillCreatorMention,
-} from '../components/ChatSurface/skill-mentions';
 import { appendReasoning, pruneReasoning } from '../lib/reasoning-buffer';
 import { applyFileEditFrame, clearFileEdits } from '../lib/file-edit-buffer';
 import {
@@ -217,9 +213,11 @@ type AppState = {
   attachmentAnnouncementByTask: Record<string, string | undefined>;
   skillCatalog: SkillCatalogItem[];
   skillCatalogRevision: string | null;
+  skillCatalogTaskId: string | null;
   skillSelectionByTask: Record<string, TurnSkillSelection[] | undefined>;
   // Same ownership invariant as drafts; includes asynchronous selection-persistence rollback.
   skillSelectionRevisionByTask: Record<string, number | undefined>;
+  skillSelectionLoadingByTask: Record<string, boolean | undefined>;
   skillDraftsByTask: Record<string, { turnId: string; draft: SkillDraft }[]>;
   pendingSkillDraftIds: ReadonlySet<string>;
   toolsDisabledTurnIdsByTask: Record<string, string[]>;
@@ -401,6 +399,7 @@ type AppState = {
   removeDraftAttachment(taskId: string, attachmentId: string): Promise<boolean>;
   loadSkills(): Promise<void>;
   setSkillSelection(taskId: string, skills: TurnSkillSelection[]): Promise<void>;
+  refreshSkillSelection(taskId: string): Promise<boolean>;
   installSkillDraft(draft: SkillDraft): Promise<void>;
   discardSkillDraft(draftId: string): Promise<void>;
   /** Failure text for this request, or null when no separate error alert is needed. */
@@ -442,6 +441,11 @@ let skillCatalogRequest = 0;
 // Advances only when the selected Task actually changes. A same-Task re-select (the Turn seq-gap
 // resync) must not look like a switch to an in-flight Team operation, but A -> B -> A still does.
 let taskSwitchGeneration = 0;
+const skillSelectionReads = new Map<string, { generation: number; result: Promise<boolean> }>();
+const skillSelectionWrites = new Map<
+  string,
+  { tail: Promise<void>; committed: TurnSkillSelection[] | undefined }
+>();
 let projectRefreshToken = 0;
 let currentSubscribedTaskId: string | null = null;
 const draftSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -501,35 +505,51 @@ async function restoreDraft(
   }
 }
 
-async function restoreSkillSelection(
+function restoreSkillSelection(
   taskId: string,
   apply: (fn: (state: AppState) => Partial<AppState>) => void,
   get: () => AppState,
-) {
-  const previous = get().skillSelectionByTask[taskId];
+): Promise<boolean> {
   const revision = get().skillSelectionRevisionByTask[taskId];
+  const api = window.sprintCoder?.skills;
   if (
-    !window.sprintCoder ||
-    typeof window.sprintCoder.skills?.getDraftSelection !== 'function' ||
-    (previous !== undefined && !previous.some(isSkillCreator))
+    typeof api?.getDraftSelection !== 'function' ||
+    get().skillSelectionByTask[taskId] !== undefined
   )
-    return;
-  try {
-    const skills = await window.sprintCoder.skills.getDraftSelection(taskId);
-    if (get().selectedTaskId !== taskId || get().skillSelectionRevisionByTask[taskId] !== revision)
-      return;
-    const text = get().draftByTask[taskId] ?? '';
-    const updated =
-      previous?.some(isSkillCreator) && !skills.some(isSkillCreator)
-        ? removeSkillCreatorMention(text, previous)
-        : text;
-    apply((state) => ({
-      skillSelectionByTask: { ...state.skillSelectionByTask, [taskId]: skills },
-    }));
-    if (updated !== text) get().setDraft(taskId, updated);
-  } catch {
-    // A missing optional API must not block the composer.
-  }
+    return Promise.resolve(true);
+  const generation = taskSwitchGeneration;
+  const previous = skillSelectionReads.get(taskId);
+  if (previous?.generation === generation) return previous.result;
+  const result: Promise<boolean> = Promise.resolve()
+    .then(() => api.getDraftSelection(taskId))
+    .then(
+      (skills) => {
+        if (
+          skillSelectionReads.get(taskId)?.result !== result ||
+          taskSwitchGeneration !== generation ||
+          get().selectedTaskId !== taskId ||
+          get().skillSelectionRevisionByTask[taskId] !== revision
+        )
+          return false;
+        apply((state) => ({
+          skillSelectionByTask: { ...state.skillSelectionByTask, [taskId]: skills },
+        }));
+        return true;
+      },
+      () => false,
+    )
+    .finally(() => {
+      if (skillSelectionReads.get(taskId)?.result !== result) return;
+      skillSelectionReads.delete(taskId);
+      apply((state) => ({
+        skillSelectionLoadingByTask: { ...state.skillSelectionLoadingByTask, [taskId]: false },
+      }));
+    });
+  skillSelectionReads.set(taskId, { generation, result });
+  apply((state) => ({
+    skillSelectionLoadingByTask: { ...state.skillSelectionLoadingByTask, [taskId]: true },
+  }));
+  return result;
 }
 
 /** Resolves a display-ready workspace chip value for a task, preferring the dedicated
@@ -1005,46 +1025,17 @@ export function handleTurnEvent(
       break;
     }
     case 'skill.draft.created': {
-      let updatedDraft: string | undefined;
-      apply((state) => {
-        const selections = state.skillSelectionByTask[taskId] ?? [];
-        const text = state.draftByTask[taskId] ?? '';
-        const nextText = removeSkillCreatorMention(text, selections);
-        if (nextText !== text) updatedDraft = nextText;
-        return {
-          ...(selections.some(isSkillCreator)
-            ? {
-                skillSelectionByTask: {
-                  ...state.skillSelectionByTask,
-                  [taskId]: selections.filter((item) => !isSkillCreator(item)),
-                },
-                skillSelectionRevisionByTask: {
-                  ...state.skillSelectionRevisionByTask,
-                  [taskId]: (state.skillSelectionRevisionByTask[taskId] ?? 0) + 1,
-                },
-              }
-            : {}),
-          ...(updatedDraft === undefined
-            ? {}
-            : {
-                draftByTask: { ...state.draftByTask, [taskId]: updatedDraft },
-                draftRevisionByTask: {
-                  ...state.draftRevisionByTask,
-                  [taskId]: (state.draftRevisionByTask[taskId] ?? 0) + 1,
-                },
-              }),
-          skillDraftsByTask: {
-            ...state.skillDraftsByTask,
-            [taskId]: [
-              ...(state.skillDraftsByTask[taskId] ?? []).filter(
-                ({ draft }) => draft.id !== ev.draft.id,
-              ),
-              { turnId: ev.turnId, draft: ev.draft },
-            ],
-          },
-        };
-      });
-      if (updatedDraft !== undefined) persistDraftDebounced(taskId, updatedDraft);
+      apply((state) => ({
+        skillDraftsByTask: {
+          ...state.skillDraftsByTask,
+          [taskId]: [
+            ...(state.skillDraftsByTask[taskId] ?? []).filter(
+              ({ draft }) => draft.id !== ev.draft.id,
+            ),
+            { turnId: ev.turnId, draft: ev.draft },
+          ],
+        },
+      }));
       break;
     }
     case 'skill.activated': {
@@ -1409,6 +1400,21 @@ export const useAppStore = create<AppState>((set, get) => {
   const pendingAttachmentSelectionChanges = new Map<string, number>();
   const attachmentCapabilityRequests = new Map<string, symbol>();
 
+  function skillSelectionBeforeSend(taskId: string): Promise<boolean> | undefined {
+    if (
+      get().skillSelectionByTask[taskId] !== undefined ||
+      typeof window.sprintCoder?.skills?.getDraftSelection !== 'function'
+    )
+      return undefined;
+    return get()
+      .refreshSkillSelection(taskId)
+      .then((ready) => {
+        if (!ready && get().selectedTaskId === taskId)
+          get().showToast('Skill の選択を読み込めませんでした。もう一度お試しください。');
+        return ready && get().selectedTaskId === taskId;
+      });
+  }
+
   function beginAttachmentSelectionChange(taskId: string | null): () => Promise<void> {
     if (taskId === null) return async () => {};
     attachmentCapabilityRequests.delete(taskId);
@@ -1506,8 +1512,10 @@ export const useAppStore = create<AppState>((set, get) => {
     attachmentAnnouncementByTask: {},
     skillCatalog: [],
     skillCatalogRevision: null,
+    skillCatalogTaskId: null,
     skillSelectionByTask: {},
     skillSelectionRevisionByTask: {},
+    skillSelectionLoadingByTask: {},
     skillDraftsByTask: {},
     pendingSkillDraftIds: new Set(),
     toolsDisabledTurnIdsByTask: {},
@@ -2049,7 +2057,12 @@ export const useAppStore = create<AppState>((set, get) => {
       // one Task's file under another's name (issue #39).
       if (get().selectedTaskId !== taskId) {
         clearFileEdits();
-        set({ liveEditTaskId: null, skillCatalog: [], skillCatalogRevision: null });
+        set({
+          liveEditTaskId: null,
+          skillCatalog: [],
+          skillCatalogRevision: null,
+          skillCatalogTaskId: null,
+        });
       }
       set({ selectedTaskId: taskId, loadingMessages: true, error: null });
       if (currentUnsubscribe) {
@@ -2067,7 +2080,7 @@ export const useAppStore = create<AppState>((set, get) => {
         teamLoadFailedByTask: { ...state.teamLoadFailedByTask, [taskId]: false },
       }));
       void restoreDraft(taskId, apply, get);
-      void restoreSkillSelection(taskId, apply, get);
+      void get().refreshSkillSelection(taskId);
       void get().loadSkills();
       void refreshTaskWorkspace(taskId);
       void loadPermission(taskId, apply, get);
@@ -2589,6 +2602,8 @@ export const useAppStore = create<AppState>((set, get) => {
 
     async startGoal(taskId: string, objective: string) {
       if (!window.sprintCoder?.goals) return false;
+      const selectionRead = skillSelectionBeforeSend(taskId);
+      if (selectionRead && !(await selectionRead)) return false;
       if (attachmentDraftIsUnresolved(get(), taskId)) return false;
       if (notifyPendingPermissionChange(get(), taskId)) return false;
       const selectedSkills = [...(get().skillSelectionByTask[taskId] ?? [])];
@@ -2598,12 +2613,9 @@ export const useAppStore = create<AppState>((set, get) => {
           objective,
           skills: selectedSkills,
         });
-        const retainedSkills = (get().skillSelectionByTask[taskId] ?? []).filter(isSkillCreator);
         set((state) => ({
           tasks: state.tasks.map((task) => (task.id === taskId ? result.task : task)),
-          skillSelectionByTask: { ...state.skillSelectionByTask, [taskId]: retainedSkills },
         }));
-        persistSkillDraftSelection(taskId, retainedSkills);
         return true;
       } catch (err) {
         set({ error: describeError(err) });
@@ -2625,16 +2637,15 @@ export const useAppStore = create<AppState>((set, get) => {
 
     async resumeGoal(taskId: string) {
       if (!window.sprintCoder?.goals) return;
+      const selectionRead = skillSelectionBeforeSend(taskId);
+      if (selectionRead && !(await selectionRead)) return;
       if (notifyPendingPermissionChange(get(), taskId)) return;
       const selectedSkills = [...(get().skillSelectionByTask[taskId] ?? [])];
       try {
         const result = await window.sprintCoder.goals.resume(taskId, selectedSkills);
-        const retainedSkills = (get().skillSelectionByTask[taskId] ?? []).filter(isSkillCreator);
         set((state) => ({
           tasks: state.tasks.map((task) => (task.id === taskId ? result.task : task)),
-          skillSelectionByTask: { ...state.skillSelectionByTask, [taskId]: retainedSkills },
         }));
-        persistSkillDraftSelection(taskId, retainedSkills);
       } catch (err) {
         set({ error: describeError(err) });
       }
@@ -3115,45 +3126,79 @@ export const useAppStore = create<AppState>((set, get) => {
         const taskId = get().selectedTaskId;
         const catalog = await window.sprintCoder.skills.list(taskId ?? undefined);
         if (get().selectedTaskId !== taskId || request !== skillCatalogRequest) return;
-        if (get().skillCatalogRevision === catalog.revision) return;
-        set({ skillCatalog: catalog.items, skillCatalogRevision: catalog.revision });
+        if (get().skillCatalogTaskId === taskId && get().skillCatalogRevision === catalog.revision)
+          return;
+        set({
+          skillCatalog: catalog.items,
+          skillCatalogRevision: catalog.revision,
+          skillCatalogTaskId: taskId,
+        });
       } catch {
         // Skills are additive. Chat remains usable when the catalog cannot be loaded.
       }
     },
 
+    refreshSkillSelection(taskId: string) {
+      return restoreSkillSelection(taskId, apply, get);
+    },
+
     async setSkillSelection(taskId: string, skills: TurnSkillSelection[]) {
-      const previous = get().skillSelectionByTask[taskId] ?? [];
-      let selectionRevision = 0;
-      set((state) => {
-        selectionRevision = (state.skillSelectionRevisionByTask[taskId] ?? 0) + 1;
-        return {
-          skillSelectionByTask: { ...state.skillSelectionByTask, [taskId]: [...skills] },
-          skillSelectionRevisionByTask: {
-            ...state.skillSelectionRevisionByTask,
-            [taskId]: selectionRevision,
-          },
-        };
-      });
-      if (!window.sprintCoder || typeof window.sprintCoder.skills?.setDraftSelection !== 'function')
+      const previous = get().skillSelectionByTask[taskId];
+      const api = window.sprintCoder?.skills;
+      if (
+        previous === undefined &&
+        skills.length > 0 &&
+        typeof api?.getDraftSelection === 'function'
+      ) {
+        const ready = await get().refreshSkillSelection(taskId);
+        if (get().selectedTaskId === taskId) {
+          get().showToast(
+            ready
+              ? '保存済みの Skill を読み込みました。追加する Skill を選び直してください。'
+              : 'Skill の選択を読み込めませんでした。もう一度お試しください。',
+          );
+        }
         return;
-      try {
-        await window.sprintCoder.skills.setDraftSelection(taskId, [...skills]);
-      } catch (err) {
-        set((state) => {
-          if (state.skillSelectionRevisionByTask[taskId] !== selectionRevision) {
-            return { error: describeError(err) };
-          }
-          return {
-            skillSelectionByTask: { ...state.skillSelectionByTask, [taskId]: previous },
-            skillSelectionRevisionByTask: {
-              ...state.skillSelectionRevisionByTask,
-              [taskId]: selectionRevision + 1,
-            },
-            error: describeError(err),
-          };
-        });
       }
+      const revision = (get().skillSelectionRevisionByTask[taskId] ?? 0) + 1;
+      const selection = skills.map(({ kind, ref }) => ({ kind, ref }));
+      skillSelectionReads.delete(taskId);
+      set((state) => ({
+        skillSelectionByTask: { ...state.skillSelectionByTask, [taskId]: selection },
+        skillSelectionRevisionByTask: { ...state.skillSelectionRevisionByTask, [taskId]: revision },
+        skillSelectionLoadingByTask: { ...state.skillSelectionLoadingByTask, [taskId]: false },
+      }));
+      if (typeof api?.setDraftSelection !== 'function') return;
+
+      // Serialize writes per Task so a slower write cannot land after a newer explicit choice.
+      const saves = skillSelectionWrites.get(taskId) ?? {
+        tail: Promise.resolve(),
+        committed: previous,
+      };
+      const write = saves.tail.then(async () => {
+        try {
+          await api.setDraftSelection(taskId, selection);
+          saves.committed = selection;
+        } catch (error) {
+          if (get().skillSelectionRevisionByTask[taskId] !== revision) return;
+          if (saves.committed === undefined && typeof api.getDraftSelection === 'function') {
+            try {
+              saves.committed = await api.getDraftSelection(taskId);
+            } catch {
+              // Keep the choice unresolved so a future Task selection can load it again.
+            }
+          }
+          if (get().skillSelectionRevisionByTask[taskId] !== revision) return;
+          set((state) => ({
+            skillSelectionByTask: { ...state.skillSelectionByTask, [taskId]: saves.committed },
+            error: describeError(error),
+          }));
+        }
+      });
+      saves.tail = write;
+      skillSelectionWrites.set(taskId, saves);
+      await write;
+      if (saves.tail === write) skillSelectionWrites.delete(taskId);
     },
 
     async installSkillDraft(draft: SkillDraft) {
@@ -3173,13 +3218,13 @@ export const useAppStore = create<AppState>((set, get) => {
 
     async startTurn(taskId: string, text: string, skills, attachmentIds = []) {
       if (!text.trim() || !window.sprintCoder) return null;
+      const selectionRead = skillSelectionBeforeSend(taskId);
+      if (selectionRead && !(await selectionRead)) return 'Skill の選択を読み込めませんでした';
       if (attachmentDraftIsUnresolved(get(), taskId))
         return '画像の準備が完了してから送信してください';
       if (notifyPendingPermissionChange(get(), taskId)) return null;
       const selectedSkills = [...(skills ?? get().skillSelectionByTask[taskId] ?? [])];
-      const retainedSkills = selectedSkills.filter(isSkillCreator);
       const selectedAttachmentIds = [...attachmentIds];
-      const selectionRevision = (get().skillSelectionRevisionByTask[taskId] ?? 0) + 1;
       const draftsById = new Map(
         (get().draftAttachmentsByTask[taskId] ?? []).map((attachment) => [
           attachment.id,
@@ -3219,14 +3264,8 @@ export const useAppStore = create<AppState>((set, get) => {
           ...state.goalDraftRecoveryRevisionByTask,
           [taskId]: undefined,
         },
-        skillSelectionByTask: { ...state.skillSelectionByTask, [taskId]: retainedSkills },
-        skillSelectionRevisionByTask: {
-          ...state.skillSelectionRevisionByTask,
-          [taskId]: selectionRevision,
-        },
       }));
       persistDraftDebounced(taskId, '');
-      persistSkillDraftSelection(taskId, retainedSkills);
 
       try {
         const result = await window.sprintCoder.turns.start({
@@ -3279,10 +3318,8 @@ export const useAppStore = create<AppState>((set, get) => {
         const code = errorCode(err);
         const message = code === 'TURN_ACTIVE' ? null : describeError(err);
         let restoredDraft = false;
-        let restoredSkills = false;
         set((state) => {
           restoredDraft = (state.draftByTask[taskId] ?? '') === '';
-          restoredSkills = state.skillSelectionRevisionByTask[taskId] === selectionRevision;
           return {
             messagesByTask: {
               ...state.messagesByTask,
@@ -3293,14 +3330,10 @@ export const useAppStore = create<AppState>((set, get) => {
             draftByTask: restoredDraft
               ? { ...state.draftByTask, [taskId]: text }
               : state.draftByTask,
-            skillSelectionByTask: restoredSkills
-              ? { ...state.skillSelectionByTask, [taskId]: selectedSkills }
-              : state.skillSelectionByTask,
             error: message,
           };
         });
         if (restoredDraft) persistDraftDebounced(taskId, text);
-        if (restoredSkills) persistSkillDraftSelection(taskId, selectedSkills);
         if (selectedAttachmentIds.length > 0) void get().refreshDraftAttachments(taskId);
         if (code === 'TURN_ACTIVE') {
           get().showToast('すでに実行中です。もう一度送信するとキューに追加されます');
@@ -3317,13 +3350,12 @@ export const useAppStore = create<AppState>((set, get) => {
         typeof window.sprintCoder.turns.queue !== 'function'
       )
         return false;
+      const selectionRead = skillSelectionBeforeSend(taskId);
+      if (selectionRead && !(await selectionRead)) return false;
       if (notifyPendingPermissionChange(get(), taskId)) return false;
       const selectedSkills = [...(skills ?? get().skillSelectionByTask[taskId] ?? [])];
-      const retainedSkills = selectedSkills.filter(isSkillCreator);
-      let selectionRevision = 0;
       let draftRevision = 0;
       set((state) => {
-        selectionRevision = (state.skillSelectionRevisionByTask[taskId] ?? 0) + 1;
         draftRevision = (state.draftRevisionByTask[taskId] ?? 0) + 1;
         return {
           draftByTask: { ...state.draftByTask, [taskId]: '' },
@@ -3332,25 +3364,17 @@ export const useAppStore = create<AppState>((set, get) => {
             ...state.goalDraftRecoveryRevisionByTask,
             [taskId]: undefined,
           },
-          skillSelectionByTask: { ...state.skillSelectionByTask, [taskId]: retainedSkills },
-          skillSelectionRevisionByTask: {
-            ...state.skillSelectionRevisionByTask,
-            [taskId]: selectionRevision,
-          },
         };
       });
       persistDraftDebounced(taskId, '');
-      persistSkillDraftSelection(taskId, retainedSkills);
       try {
         await window.sprintCoder.turns.queue({ taskId, text, skills: selectedSkills });
         // queue.changed (delivered via subscription) reconciles the compact queued list.
         return true;
       } catch (err) {
         let restoredDraft = false;
-        let restoredSkills = false;
         set((state) => {
           restoredDraft = state.draftRevisionByTask[taskId] === draftRevision;
-          restoredSkills = state.skillSelectionRevisionByTask[taskId] === selectionRevision;
           return {
             draftByTask: restoredDraft
               ? { ...state.draftByTask, [taskId]: text }
@@ -3358,21 +3382,10 @@ export const useAppStore = create<AppState>((set, get) => {
             draftRevisionByTask: restoredDraft
               ? { ...state.draftRevisionByTask, [taskId]: draftRevision + 1 }
               : state.draftRevisionByTask,
-            skillSelectionByTask: {
-              ...state.skillSelectionByTask,
-              [taskId]: restoredSkills ? selectedSkills : state.skillSelectionByTask[taskId],
-            },
-            skillSelectionRevisionByTask: restoredSkills
-              ? {
-                  ...state.skillSelectionRevisionByTask,
-                  [taskId]: selectionRevision + 1,
-                }
-              : state.skillSelectionRevisionByTask,
             error: describeError(err),
           };
         });
         if (restoredDraft) persistDraftDebounced(taskId, text);
-        if (restoredSkills) persistSkillDraftSelection(taskId, selectedSkills);
         return false;
       }
     },
@@ -3432,15 +3445,15 @@ export const useAppStore = create<AppState>((set, get) => {
         typeof window.sprintCoder.turns.stopAndSend !== 'function'
       )
         return { completed: false, draftRestored: false };
+      const selectionRead = skillSelectionBeforeSend(taskId);
+      if (selectionRead && !(await selectionRead))
+        return { completed: false, draftRestored: false };
       if (notifyPendingPermissionChange(get(), taskId))
         return { completed: false, draftRestored: false };
       const selectedSkills = [...(skills ?? get().skillSelectionByTask[taskId] ?? [])];
-      const retainedSkills = selectedSkills.filter(isSkillCreator);
       const activeTurn = get().turnByTask[taskId];
-      let selectionRevision = 0;
       let draftRevision = 0;
       set((state) => {
-        selectionRevision = (state.skillSelectionRevisionByTask[taskId] ?? 0) + 1;
         draftRevision = (state.draftRevisionByTask[taskId] ?? 0) + 1;
         return {
           draftByTask: { ...state.draftByTask, [taskId]: '' },
@@ -3448,11 +3461,6 @@ export const useAppStore = create<AppState>((set, get) => {
           goalDraftRecoveryRevisionByTask: {
             ...state.goalDraftRecoveryRevisionByTask,
             [taskId]: undefined,
-          },
-          skillSelectionByTask: { ...state.skillSelectionByTask, [taskId]: retainedSkills },
-          skillSelectionRevisionByTask: {
-            ...state.skillSelectionRevisionByTask,
-            [taskId]: selectionRevision,
           },
           turnByTask:
             activeTurn?.status === 'running'
@@ -3464,7 +3472,6 @@ export const useAppStore = create<AppState>((set, get) => {
         };
       });
       persistDraftDebounced(taskId, '');
-      persistSkillDraftSelection(taskId, retainedSkills);
       try {
         await window.sprintCoder.turns.stopAndSend({
           taskId,
@@ -3474,10 +3481,8 @@ export const useAppStore = create<AppState>((set, get) => {
         return { completed: true, draftRestored: false };
       } catch (err) {
         let restoredDraft = false;
-        let restoredSkills = false;
         set((state) => {
           restoredDraft = state.draftRevisionByTask[taskId] === draftRevision;
-          restoredSkills = state.skillSelectionRevisionByTask[taskId] === selectionRevision;
           const currentTurn = state.turnByTask[taskId];
           const restoreTurn =
             activeTurn?.status === 'running' &&
@@ -3490,16 +3495,6 @@ export const useAppStore = create<AppState>((set, get) => {
             draftRevisionByTask: restoredDraft
               ? { ...state.draftRevisionByTask, [taskId]: draftRevision + 1 }
               : state.draftRevisionByTask,
-            skillSelectionByTask: {
-              ...state.skillSelectionByTask,
-              [taskId]: restoredSkills ? selectedSkills : state.skillSelectionByTask[taskId],
-            },
-            skillSelectionRevisionByTask: restoredSkills
-              ? {
-                  ...state.skillSelectionRevisionByTask,
-                  [taskId]: selectionRevision + 1,
-                }
-              : state.skillSelectionRevisionByTask,
             turnByTask: restoreTurn
               ? {
                   ...state.turnByTask,
@@ -3510,7 +3505,6 @@ export const useAppStore = create<AppState>((set, get) => {
           };
         });
         if (restoredDraft) persistDraftDebounced(taskId, text);
-        if (restoredSkills) persistSkillDraftSelection(taskId, selectedSkills);
         return { completed: false, draftRestored: restoredDraft };
       }
     },
@@ -3593,9 +3587,4 @@ function describeError(err: unknown): string {
   if (err instanceof Error) return err.message;
   const publicError = publicErrorSchema.safeParse(err);
   return publicError.success ? publicError.data.userMessage : String(err);
-}
-function persistSkillDraftSelection(taskId: string, skills: readonly TurnSkillSelection[]): void {
-  const setter = window.sprintCoder?.skills?.setDraftSelection;
-  if (typeof setter !== 'function') return;
-  void setter(taskId, [...skills]).catch(() => undefined);
 }

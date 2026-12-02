@@ -1,5 +1,31 @@
 import type { SkillCatalogItem, TurnSkillSelection } from '@sprint-coder/contracts';
 
+export function matchesSkillSelection(
+  selected: TurnSkillSelection,
+  candidate: Pick<SkillCatalogItem, 'kind' | 'ref'>,
+): boolean {
+  return (
+    selected.kind === candidate.kind &&
+    selected.ref.source === candidate.ref.source &&
+    selected.ref.skillId === candidate.ref.skillId &&
+    selected.ref.digest === candidate.ref.digest
+  );
+}
+
+export function skillAdditionUnavailable(
+  skill: SkillCatalogItem,
+  runtime: keyof SkillCatalogItem['compatibility']['runtimeSupport'],
+  selections: readonly TurnSkillSelection[],
+  teamStarted: boolean,
+): string | undefined {
+  const selected = selections.find(
+    ({ ref }) => ref.source === skill.ref.source && ref.skillId === skill.ref.skillId,
+  );
+  if (selected !== undefined && !matchesSkillSelection(selected, skill))
+    return '選択中のSkillと内容が異なります。選択を解除してから選び直してください。';
+  return skillUnavailable(skill, runtime, selections, teamStarted, selected !== undefined);
+}
+
 export function skillUnavailable(
   skill: SkillCatalogItem,
   runtime: keyof SkillCatalogItem['compatibility']['runtimeSupport'],
