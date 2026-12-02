@@ -20,6 +20,9 @@ import { terminateRuntimeProcessTree } from '../runtime-host/process-tree';
 import { removeTreeWithoutFollowingLinksSync } from '../runtime-host/link-safe-tree-removal';
 
 const modelId = 'opencode/test-free';
+const neonModelId = 'gemini-4-neon';
+const neonImageBase64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWMwq5oAAAIqAUHBh7nTAAAAAElFTkSuQmCC';
 const scenario = vi.hoisted(() => ({ behavior: 'success' }));
 vi.mock('./external-acp-profile', async (load) => {
   const original = await load<typeof ExternalAcpProfile>();
@@ -50,10 +53,13 @@ vi.mock('../runtime-host/owned-cli-process', async (load) => {
 const fixtureServer = String.raw`
 const rl = require('node:readline').createInterface({ input: process.stdin });
 const scenario = process.argv[1];
-const model = scenario.startsWith('neon-') ? 'gemini-4-neon' : 'opencode/test-free';
+const neon = scenario.startsWith('neon-');
+const model = neon ? ${JSON.stringify(neonModelId)} : 'opencode/test-free';
+const defaultModel = neon ? 'gemini-default' : model;
+let selectedModel = defaultModel;
 const send = (payload) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n');
-const selection = { id: 'model', category: 'model', currentValue: model,
-  options: [{ value: model, name: 'Test Free' }] };
+const configOptions = () => [{ id: 'model', category: 'model', currentValue: selectedModel,
+  options: [...new Set([defaultModel, model])].map(value => ({ value, name: neon ? value : 'Test Free' })) }];
 const sessionId = 'fixture-session';
 const output = (id, text) => send({ method: 'session/update', params: { sessionId: id,
   update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
@@ -63,18 +69,28 @@ rl.on('line', line => {
   const reply = (result) => send({ id: request.id, result });
   switch (request.method) {
     case 'initialize':
-      reply({ protocolVersion: 1, agentCapabilities:{promptCapabilities:scenario === 'neon-unknown' ? {} : {image:scenario === 'picture' || scenario === 'neon-picture'}}, agentInfo: { name: 'OpenCode',
+      reply({ protocolVersion: 1, agentCapabilities:{promptCapabilities:scenario === 'neon-unknown' ? {} : {image:scenario === 'picture' || scenario === 'neon-picture' || scenario === 'neon-unconfirmed'}}, agentInfo: { name: neon ? 'Antigravity' : 'OpenCode',
         version: scenario === 'old_version' ? '1.9.0' : '2.2.5' } });
       break;
     case 'session/new':
       if (scenario === 'startup_stop_unconfirmed')
         send({ id: request.id, error: { code: -32603, message: 'session initialization failed' } });
-      else reply({ sessionId, configOptions: [selection] });
+      else reply({ sessionId, configOptions: configOptions() });
+      break;
+    case 'session/set_config_option':
+      if (scenario !== 'neon-unconfirmed' && request.params.sessionId === sessionId &&
+          request.params.configId === 'model' && request.params.value === model)
+        selectedModel = model;
+      reply({ configOptions: configOptions() });
       break;
     case 'session/prompt':
-      if (scenario === 'picture') {
+      if (scenario === 'picture' || neon) {
         const [text, image] = request.params.prompt;
-        output(sessionId,image?.type === 'image' && image.mimeType === 'image/png' && image.data === 'QUJD' && !text.text.includes('QUJD') ? 'saw image block' : 'wrong image');
+        const expectedImage = neon ? ${JSON.stringify(neonImageBase64)} : 'QUJD';
+        const exactImage = request.params.prompt.length === 2 && image?.type === 'image' &&
+          image.mimeType === 'image/png' && image.data === expectedImage &&
+          text.type === 'text' && !text.text.includes(expectedImage);
+        output(sessionId, selectedModel === model && exactImage ? 'saw image block' : 'wrong model or image');
         reply({stopReason:'end_turn'}); break;
       }
       if (scenario.startsWith('tool-')) {
@@ -186,7 +202,7 @@ describe('External ACP text chat', () => {
     ]);
   });
 
-  it('binds attachment capability to a listed Gemini model and the current ACP attestation', async () => {
+  it('checks and delivers an image to the selected Antigravity model', async () => {
     const agent = EXTERNAL_ACP_AGENTS.find(({ providerId }) => providerId === 'antigravity')!;
     const selectedConnection = {
       ...connection,
@@ -195,22 +211,63 @@ describe('External ACP text chat', () => {
     };
     const active = new ExternalAcpRuntime(agent, root);
     runtime = active;
-    const capture = (model = 'gemini-4-neon') =>
+    const capture = (model = neonModelId) =>
       active.captureImageInputCapability(selectedConnection, model, AbortSignal.timeout(10_000));
+    async function sendImage(): Promise<CanonicalProviderEvent[]> {
+      const events: CanonicalProviderEvent[] = [];
+      for await (const event of active.execute(
+        selectedConnection,
+        {
+          executionId: id,
+          connectionId: selectedConnection.id,
+          modelId: neonModelId,
+          messages: [
+            {
+              role: 'user',
+              content: 'Inspect the synthetic pixel',
+              inlineImages: [{ mimeType: 'image/png', base64: neonImageBase64 }],
+            },
+          ],
+        },
+        AbortSignal.timeout(10_000),
+      ))
+        events.push(event);
+      return events;
+    }
 
     scenario.behavior = 'neon-picture';
     const supported = await capture();
     expect(supported.value).toBe(true);
     expect((await capture()).revision).toBe(supported.revision);
     expect((await capture('gemini-other')).value).toBeNull();
+    const sent = await sendImage();
+    expect(sent).toHaveLength(3);
+    expect(sent).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'resolution',
+          resolution: { resolvedProvider: 'antigravity', resolvedModel: neonModelId },
+        }),
+        { type: 'output_delta', text: 'saw image block' },
+        expect.objectContaining({ type: 'completed', stopReason: 'end_turn' }),
+      ]),
+    );
 
     scenario.behavior = 'neon-no-picture';
+    expect(await sendImage()).toMatchObject([
+      { type: 'error', error: { providerCode: 'images_unsupported' } },
+    ]);
     const unsupported = await capture();
     expect(unsupported.value).toBe(false);
     expect(unsupported.revision).not.toBe(supported.revision);
 
     scenario.behavior = 'neon-unknown';
     expect((await capture()).value).toBeNull();
+
+    scenario.behavior = 'neon-unconfirmed';
+    expect(await sendImage()).toMatchObject([
+      { type: 'error', error: { providerCode: 'model_not_confirmed' } },
+    ]);
   }, 15_000);
   it('decodes a split managed call, rejects unoffered tools and returns the actual result to the model', async () => {
     const tools = [
