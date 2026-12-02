@@ -83,6 +83,20 @@ afterEach(async () => {
 });
 
 describe('Grok CLI runtime controls', () => {
+  it('omits the legacy runtime chip when the runtime settings are unavailable', async () => {
+    Object.defineProperty(window, 'sprintCoder', {
+      configurable: true,
+      value: { settings: {} },
+    });
+    useAppStore.setState({
+      modelPicker: { taskId: 'task-grok', enabled: false, selection: null },
+    });
+    await render(<Composer taskId="task-grok" />);
+
+    expect(container.querySelector('[data-testid="runtime-selector"]')).toBeNull();
+    expect(container.textContent).not.toContain('GPT-6.2 mini');
+  });
+
   it('selects Grok and its model through the task-scoped bridge without writing effort', async () => {
     const settings = bridge();
     useAppStore.setState({ runtime: grokRuntime({ kind: 'mock' }) });

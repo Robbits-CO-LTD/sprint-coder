@@ -1433,8 +1433,7 @@ function formatGoalDuration(totalSeconds: number): string {
   return rest === 0 ? `${hours}時間` : `${hours}時間${rest}分`;
 }
 
-// Runtime selector chip (FR-SET-03). Falls back to the legacy dummy "GPT-6.2 mini" chip when
-// the backend hasn't wired the `settings` API yet — graceful degrade per the sprint-coder.d.ts contract.
+// Legacy runtime selector for environments that expose the runtime settings bridge.
 function RuntimeChip() {
   const runtimeSupported =
     typeof window !== 'undefined' && typeof window.sprintCoder?.settings?.getRuntime === 'function';
@@ -1452,13 +1451,7 @@ function RuntimeChip() {
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, [open]);
 
-  if (!runtimeSupported) {
-    return (
-      <button type="button" className="cmp-chip" disabled title="モデル選択は今回のスコープ外です">
-        GPT-6.2 mini
-      </button>
-    );
-  }
+  if (!runtimeSupported) return null;
 
   function choose(kind: RuntimeKind) {
     if (runtimeReadinessOf(kind, runtime) !== 'ready') return;

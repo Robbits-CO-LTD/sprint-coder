@@ -37,4 +37,10 @@ describe('TaskHeader Team button', () => {
     expect(html).not.toContain('graph-toggle');
     expect(html).not.toContain('グラフ');
   });
+
+  it('omits the placeholder overflow control', () => {
+    const html = renderToStaticMarkup(<TaskHeader task={task} onToggleTeam={() => {}} />);
+    expect(html).not.toContain('その他の操作');
+    expect(html).not.toContain('今回のスコープ外です');
+  });
 });

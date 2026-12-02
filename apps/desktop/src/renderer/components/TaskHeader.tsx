@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAppStore } from '../store/appStore';
-import { MoreHorizontal, PanelLeft } from './icons';
+import { PanelLeft } from './icons';
 import { SIDEBAR_SHORTCUT_ARIA, SIDEBAR_SHORTCUT_LABEL } from '../lib/sidebar-preference';
 import type { TurnStatus } from '../store/appStore';
 import type { TaskSummary } from '../types/sprint-coder';
@@ -161,16 +161,6 @@ export function TaskHeader({
         onClick={onToggleTeam}
       >
         Team
-      </button>
-      <button
-        type="button"
-        className="icon-btn"
-        disabled
-        title="今回のスコープ外です"
-        aria-disabled="true"
-        aria-label="その他の操作"
-      >
-        <MoreHorizontal size={16} />
       </button>
     </header>
   );
