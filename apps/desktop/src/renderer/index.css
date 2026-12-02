@@ -30,7 +30,7 @@
   /* Text */
   --text-primary: #ededf0;
   --text-secondary: #a1a1aa;
-  --text-muted: #c9c9d2;
+  --text-muted: #94949e;
   /* Disabled text is exempt from WCAG 1.4.3, so this one keeps the specified value. Its use is
      confined to genuinely inactive controls; anything a user is expected to read uses
      --text-muted or above. */
@@ -861,7 +861,7 @@ body.is-resizing-sidebar iframe {
   background: var(--bg-app);
 }
 .project-folder-list li[data-folder-status]:not([data-folder-status='available']) {
-  border-color: var(--warning-border, var(--border-subtle));
+  border-color: color-mix(in srgb, var(--warning) 38%, transparent);
 }
 .project-dialog .project-folder-primary {
   display: flex;
@@ -1172,7 +1172,7 @@ body.is-resizing-sidebar iframe {
   font: inherit;
 }
 .model-effort-label select:disabled {
-  color: var(--text-muted);
+  color: var(--text-disabled);
 }
 .model-effort-settings p {
   margin: 5px 0 0;
@@ -1248,7 +1248,7 @@ body.is-resizing-sidebar iframe {
   border: none;
   border-radius: var(--r-md);
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: 12.5px;
   font-weight: 550;
   letter-spacing: 0.005em;
@@ -2794,7 +2794,7 @@ body.is-resizing-sidebar iframe {
   border: 1px solid var(--border-strong);
   border-radius: var(--r-lg);
   background: var(--bg-panel);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-3);
   color: var(--text-primary);
 }
 .file-editor-header,
@@ -2852,7 +2852,7 @@ body.is-resizing-sidebar iframe {
   border: 1px solid var(--warning);
   border-radius: var(--r-sm);
   background: var(--bg-elevated);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-2);
 }
 .file-editor-discard span {
   margin-right: auto;
@@ -3227,7 +3227,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 
 .composer-auto-skill-status {
   align-self: center;
-  color: var(--text-tertiary);
+  color: var(--text-muted);
   font-size: 11px;
   letter-spacing: 0.02em;
   padding: 2px 6px;
