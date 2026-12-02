@@ -836,7 +836,7 @@ export function Composer({ taskId }: { taskId: string }) {
       return;
     }
     if (actionPolicy.primary.kind === 'queue') {
-      runTurnAction('queue', () => queueMessage(taskId, text, selectedSkills));
+      runTurnAction('queue', () => queueMessage(taskId, text));
     }
   }
 
@@ -919,7 +919,7 @@ export function Composer({ taskId }: { taskId: string }) {
     updateImageRequested(false);
     const imageRequestRevision = imageRequestRevisionRef.current;
     runTurnAction('interrupt', async () => {
-      const result = await stopAndSend(taskId, text, selectedSkills);
+      const result = await stopAndSend(taskId, text);
       if (!result.completed) {
         const recovery = imageRequestFailureRecovery({
           currentDraft: useAppStore.getState().draftByTask[taskId] ?? '',

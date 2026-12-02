@@ -100,6 +100,37 @@ it('continues the same conversation with the enabled Skill the user approves', a
   });
 });
 
+it('uses recovered Task selections when a continuation retries a failed initial read', async () => {
+  const creator = item('skill-creator', 'builtin');
+  await withComposer('', [first, creator], [], async ({ container, send }) => {
+    const read = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('一時的な読み込み失敗'))
+      .mockResolvedValue([firstSelection]);
+    Object.assign(window.sprintCoder!.skills, { getDraftSelection: read });
+    await act(async () => {
+      useAppStore.setState({
+        messagesByTask: {
+          [taskId]: [{ ...completedReply, content: '使用するSkill「builtin/skill-creator」' }],
+        },
+        skillSelectionByTask: {},
+      });
+      expect(await useAppStore.getState().refreshSkillSelection(taskId)).toBe(false);
+    });
+    const button = [...container.querySelectorAll('button')].find(
+      (element) => element.textContent === 'builtin/skill-creator を使って続ける',
+    )!;
+    await act(async () => button.click());
+    expect(read.mock.calls).toEqual([[taskId], [taskId]]);
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        taskId,
+        skills: [firstSelection, { kind: creator.kind, ref: creator.ref }],
+      }),
+    );
+  });
+});
+
 it('waits for a folder selection before resuming a folderless chat', async () => {
   await withComposer('', [first], [firstSelection], async ({ container, send }) => {
     const select = vi

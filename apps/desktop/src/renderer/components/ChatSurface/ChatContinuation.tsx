@@ -42,15 +42,23 @@ export function ChatContinuation({
     : undefined;
 
   if (folderRequested && !hasFolder) return <WorkspaceFolderButton taskId={taskId} />;
-  function resume(item?: SkillCatalogItem) {
-    const state = useAppStore.getState();
-    if (
-      state.selectedTaskId !== taskId ||
-      state.skillSelectionLoadingByTask[taskId] ||
-      state.sendingByTask[taskId] ||
-      state.messagesByTask[taskId]?.at(-1)?.id !== reply?.id
-    )
-      return;
+  async function resume(item?: SkillCatalogItem) {
+    const canResume = (state: ReturnType<typeof useAppStore.getState>) =>
+      state.selectedTaskId === taskId &&
+      !state.skillSelectionLoadingByTask[taskId] &&
+      !state.sendingByTask[taskId] &&
+      state.messagesByTask[taskId]?.at(-1)?.id === reply?.id;
+    let state = useAppStore.getState();
+    if (!canResume(state)) return;
+    if (state.skillSelectionByTask[taskId] === undefined) {
+      const loaded = await state.refreshSkillSelection(taskId);
+      state = useAppStore.getState();
+      if (!canResume(state)) return;
+      if (!loaded) {
+        state.showToast('Skill の選択を読み込めませんでした。もう一度お試しください。');
+        return;
+      }
+    }
     const selected = state.skillSelectionByTask[taskId] ?? EMPTY_SKILLS;
     if (item) {
       const current = state.skillCatalog.find((candidate) =>
@@ -85,7 +93,7 @@ export function ChatContinuation({
         type="button"
         className="turn-diff-action"
         disabled={unavailable !== undefined}
-        onClick={() => resume(skill)}
+        onClick={() => void resume(skill)}
       >
         {skill
           ? `${skill.ref.source}/${skill.ref.skillId} を使って続ける`
