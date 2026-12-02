@@ -2465,6 +2465,7 @@ export class IpcRouter {
               status: 'unsupported' as const,
               reason: '選択中の接続では画像入力対応を確認できません',
               selectionIdentity: null,
+              retryable: true,
             };
           }
         if (builtin?.runtimeKind === 'claude' || builtin?.runtimeKind === 'grok')

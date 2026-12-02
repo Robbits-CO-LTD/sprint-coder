@@ -207,6 +207,7 @@ export function toPublicProviderImageAttachmentCapability(
             ? '選択中のモデルは画像入力対応を確認できません'
             : '画像入力の準備状況が変わりました。もう一度確認してください',
       selectionIdentity: null,
+      retryable: snapshot.value !== false,
     };
   return { status: 'supported', reason: null, selectionIdentity };
 }

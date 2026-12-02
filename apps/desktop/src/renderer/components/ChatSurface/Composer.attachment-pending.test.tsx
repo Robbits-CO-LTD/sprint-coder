@@ -80,6 +80,33 @@ afterEach(async () => {
 const send = () =>
   container.querySelector<HTMLButtonElement>('[data-testid="composer-send-button"]')!;
 
+it('lets the user recheck an unknown image capability for the current task', async () => {
+  await act(async () =>
+    useAppStore.setState({
+      attachmentCapabilityByTask: {
+        [taskId]: {
+          status: 'unsupported',
+          reason: '選択中のモデルは画像入力対応を確認できません',
+          selectionIdentity: null,
+          retryable: true,
+        },
+      },
+    }),
+  );
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-testid="composer-plus"]')!.click(),
+  );
+  const retry = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+    (button) => button.textContent?.includes('画像添付の対応を再確認'),
+  );
+  expect(retry).toBeDefined();
+  expect(container.textContent).toContain('選択中のモデルは画像入力対応を確認できません');
+  await act(async () => retry!.click());
+  expect(window.sprintCoder?.attachments.capability).toHaveBeenCalledWith(taskId);
+  expect(useAppStore.getState().attachmentCapabilityByTask[taskId]?.status).toBe('supported');
+  expect(start).not.toHaveBeenCalled();
+});
+
 it('blocks click, Enter and store admission until the displayed image metadata is ready', async () => {
   let operation!: Promise<void>;
   await act(async () => {

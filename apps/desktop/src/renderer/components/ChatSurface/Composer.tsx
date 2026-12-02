@@ -10,7 +10,19 @@ import {
 import type { RuntimeState } from '../../store/appStore';
 import { ContextBar, PermissionChip } from './ContextBar';
 import { ChatContinuation } from './ChatContinuation';
-import { ArrowUp, Paperclip, Pause, Pencil, Play, Plus, Square, Target, Trash, X } from '../icons';
+import {
+  ArrowUp,
+  Paperclip,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Square,
+  Target,
+  Trash,
+  X,
+} from '../icons';
 import { ComposerMenu } from './ComposerMenu';
 import { ModelPickerV2 } from '../ModelPickerV2';
 import { isModelPickerV2Active } from '../../lib/model-picker-parity';
@@ -1200,6 +1212,11 @@ export function Composer({ taskId }: { taskId: string }) {
                 errorId={attachmentErrorId}
                 triggerRef={plusTriggerRef}
                 onRequestAttachment={() => void pickDraftAttachment(taskId)}
+                onRetryAttachmentCapability={
+                  attachmentCapability?.retryable && !turnActive && !attachmentBlocked
+                    ? () => void refreshDraftAttachments(taskId)
+                    : undefined
+                }
                 onRequestImage={() => {
                   cancelGoalRequest();
                   updateImageRequested(true);
@@ -1747,6 +1764,7 @@ function PlusMenu({
   errorId,
   triggerRef,
   onRequestAttachment,
+  onRetryAttachmentCapability,
   onRequestImage,
 }: {
   attachmentSupported: boolean;
@@ -1754,6 +1772,7 @@ function PlusMenu({
   errorId?: string | undefined;
   triggerRef: RefObject<HTMLButtonElement | null>;
   onRequestAttachment: () => void;
+  onRetryAttachmentCapability?: (() => void) | undefined;
   onRequestImage: () => void;
 }) {
   const runtime = useAppStore((s) => s.runtime);
@@ -1784,6 +1803,16 @@ function PlusMenu({
           }),
     },
   ];
+
+  if (onRetryAttachmentCapability !== undefined) {
+    items.splice(1, 0, {
+      id: 'retry-attachment-capability',
+      label: '画像添付の対応を再確認',
+      description: '選択中のモデルが画像入力に対応しているか確認する',
+      icon: <RefreshCw size={14} />,
+      onSelect: onRetryAttachmentCapability,
+    });
+  }
 
   return (
     <ComposerMenu
