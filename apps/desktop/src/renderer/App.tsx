@@ -627,6 +627,7 @@ export default function App() {
             />
           )}
         </div>
+        {setupReveal && <div className="setup-reveal-veil" data-theme="black" aria-hidden="true" />}
       </div>
     </TaskBoundaryProvider>
   );

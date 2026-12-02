@@ -1,11 +1,7 @@
 /* ---------- Setup (first run, the launch after an update, and "セットアップをもう一度") ----------
-   The Setup is where the logo film lets you out, and it stays in the film's world: the same dark
-   blue-black, the logo's three colours (cyan, blue, violet) and no others, lanes of light that
-   fan out and come together, and the race still running quietly behind everything
-   (lib/setup-sky.ts). The whole window is one stage. Across its top runs the track — the product's
-   name and every step by name. Under it each step lays out its own way: the picture and the
-   choices change sides, and "細かい好み" takes the full width so that nothing scrolls. The
-   picture always answers the choices.
+   The stage uses the workspace's black theme. The illustrated previews use colour to distinguish
+   choices, agents and connection states. Across the top, the track shows the product name and
+   each step. The picture and choices change sides, and "細かい好み" takes the full width.
 
    Choosing comes first: large type, large targets, the chosen card unmistakable (a bright frame
    and a check mark, never colour alone), a visible focus ring on every control.
@@ -21,20 +17,18 @@
 }
 
 .setup-wizard {
-  --setup-bg: #05070a;
-  --su-cyan: #45befc;
-  --su-blue: #618ef8;
-  --su-violet: #c679fd;
-  --su-ink: #f3f6ff;
-  --su-ink-2: #c3cbe0;
-  --su-ink-3: #97a2bd;
-  --su-line: rgba(160, 180, 255, 0.16);
-  --su-line-strong: rgba(170, 190, 255, 0.34);
-  --su-fill: rgba(140, 165, 255, 0.055);
-  --su-fill-hover: rgba(140, 165, 255, 0.11);
-  --su-card: rgba(10, 14, 28, 0.78);
-  --su-grad: linear-gradient(90deg, var(--su-cyan), var(--su-blue) 52%, var(--su-violet));
-  --su-ring: #dfe9ff;
+  --su-cyan: var(--brand-cyan);
+  --su-blue: var(--brand-blue);
+  --su-violet: var(--brand-violet);
+  --su-ink: var(--text-primary);
+  --su-ink-2: var(--text-muted);
+  --su-ink-3: var(--text-secondary);
+  --su-line: var(--hairline);
+  --su-line-strong: var(--hairline-strong);
+  --su-fill: var(--bg-panel);
+  --su-fill-hover: var(--bg-hover);
+  --su-card: var(--bg-elevated);
+  --su-ring: var(--focus-ring);
   /* The Team's small pictures: white for the one AI, the logo's colours for its teammates. */
   --setup-leader: #dfe9ff;
   --setup-worker-1: var(--su-cyan);
@@ -52,10 +46,7 @@
   height: 100%;
   min-height: 0;
   overflow: hidden;
-  background:
-    radial-gradient(90% 70% at 0% 0%, rgba(69, 190, 252, 0.1), transparent 60%),
-    radial-gradient(80% 70% at 0% 100%, rgba(198, 121, 253, 0.1), transparent 62%),
-    radial-gradient(120% 100% at 50% 45%, #0c1326, #070b14 55%, var(--setup-bg));
+  background: var(--bg-app);
   color: var(--su-ink);
   container: setup / size;
   isolation: isolate;
@@ -127,7 +118,11 @@
   display: block;
   width: 100%;
   height: 100%;
-  opacity: 0.55;
+  opacity: 0.16;
+}
+
+.setup-wizard[data-step='team'] .setup-sky {
+  opacity: 0.32;
 }
 
 /* ---------- The track across the top ---------- */
@@ -198,11 +193,11 @@
 
 .setup-progress li.is-done + li::before,
 .setup-progress li.is-done::before {
-  background: var(--su-blue);
+  background: var(--accent);
 }
 
 .setup-progress li.is-current::before {
-  background: linear-gradient(90deg, var(--su-blue), var(--su-ring));
+  background: var(--accent);
 }
 
 .setup-progress li > i {
@@ -213,20 +208,18 @@
   height: 14px;
   border: 2px solid var(--su-line-strong);
   border-radius: 50%;
-  background: #080c18;
+  background: var(--bg-panel);
 }
 
 .setup-progress li.is-done > i {
-  border-color: var(--su-blue);
-  background: var(--su-blue);
+  border-color: var(--accent);
+  background: var(--accent);
 }
 
 .setup-progress li.is-current > i {
   border-color: var(--su-ring);
   background: var(--su-ring);
-  box-shadow:
-    0 0 0 4px rgba(97, 142, 248, 0.28),
-    0 0 18px 2px rgba(120, 160, 255, 0.8);
+  box-shadow: 0 0 0 4px var(--accent-wash);
 }
 
 .setup-progress li.is-done {
@@ -432,7 +425,6 @@
   left: 0;
   width: 34%;
   transform: translateY(-50%);
-  box-shadow: 0 0 60px -18px rgba(97, 142, 248, 0.7);
 }
 
 .setup-sw-tag {
@@ -463,16 +455,6 @@
   vertical-align: -0.16em;
 }
 
-.setup-wizard.is-animated .setup-sw-caret,
-.setup-wizard.is-animated .setup-sr-caret {
-  animation: su-blink 1s steps(1) infinite;
-}
-
-.setup-wizard.is-animated .setup-sw-caret.is-typing,
-.setup-wizard.is-animated .setup-sr-caret.is-typing {
-  animation: none;
-}
-
 .setup-sw-team {
   position: absolute;
   inset: 0 34% 0 44%;
@@ -501,7 +483,6 @@
 
 .setup-sw:not([data-phase='0']) .setup-sw-team li {
   opacity: 1;
-  box-shadow: 0 0 30px -12px var(--c);
   transition: opacity 380ms var(--ease-ui) calc(260ms + var(--k) * 60ms);
 }
 
@@ -525,7 +506,7 @@
   display: block;
   width: 100%;
   height: 100%;
-  background: linear-gradient(90deg, var(--c), #fff);
+  background: var(--c);
   transform: scaleX(0);
   transform-origin: left center;
 }
@@ -546,7 +527,6 @@
 
 .setup-sw[data-phase='3'] .setup-sw-result {
   border-color: var(--su-ring);
-  box-shadow: 0 0 70px -14px rgba(198, 121, 253, 0.8);
   opacity: 1;
   transform: translateY(-50%);
   transition:
@@ -573,7 +553,7 @@
   height: 16px;
   margin-top: 4px;
   border-radius: 8px;
-  background: var(--su-grad);
+  background: var(--accent);
 }
 
 .setup-sw-chart {
@@ -586,7 +566,7 @@
 .setup-sw-chart i {
   height: var(--h);
   border-radius: 4px 4px 0 0;
-  background: linear-gradient(180deg, var(--su-cyan), var(--su-violet));
+  background: var(--accent);
 }
 
 .setup-sw-fixed svg {
@@ -632,7 +612,7 @@
 
 .setup-wizard.is-animated .setup-ss-lane--ready path.setup-ss-glint {
   display: inline;
-  animation: su-glint 2.2s linear calc(var(--i) * 0.45s) infinite;
+  animation: su-glint 2.2s linear calc(var(--i) * 0.45s) both;
 }
 
 .setup-ss-node {
@@ -669,7 +649,6 @@
 
 .setup-ss-node--ready i {
   background: var(--c);
-  box-shadow: 0 0 44px -4px var(--c);
 }
 
 .setup-ss-node--ready i svg {
@@ -717,7 +696,6 @@
   border: 1px solid var(--su-line-strong);
   border-radius: 28px;
   background: var(--su-card);
-  box-shadow: 0 0 80px -20px rgba(97, 142, 248, 0.9);
   color: var(--su-ink-2);
   transform: translateY(-50%);
 }
@@ -800,7 +778,7 @@
   width: 38px;
   height: 38px;
   border-radius: 50%;
-  background: var(--su-grad);
+  background: var(--accent);
 }
 
 .setup-sr-avatar i {
@@ -816,10 +794,7 @@
   border: 1px solid color-mix(in srgb, var(--tone-c) 60%, transparent);
   border-top-left-radius: 6px;
   background: var(--su-card);
-  box-shadow: 0 0 80px -24px var(--tone-c);
-  transition:
-    border-color 500ms var(--ease-ui),
-    box-shadow 500ms var(--ease-ui);
+  transition: border-color var(--t-quick) var(--ease-ui);
 }
 
 .setup-sr-chips,
@@ -886,16 +861,12 @@
 }
 
 .setup-st-count b {
-  background: var(--su-grad);
-  background-clip: text;
-  color: transparent;
+  color: var(--accent);
   font-size: clamp(64px, 19cqw, 148px);
   font-variant-numeric: tabular-nums;
   font-weight: 700;
   letter-spacing: -0.04em;
   line-height: 0.92;
-  filter: drop-shadow(0 0 28px rgba(97, 142, 248, 0.55));
-  -webkit-text-fill-color: transparent;
 }
 
 .setup-st-count span {
@@ -929,7 +900,7 @@
   width: 44px;
   height: 44px;
   border-radius: 50%;
-  background: var(--su-grad);
+  background: var(--accent);
   color: #06101f;
   font-size: 19px;
   font-weight: 700;
@@ -988,22 +959,15 @@
   transform: scaleY(0.4);
 }
 
-.setup-wizard.is-animated .setup-sd-sound.is-on i {
-  animation: su-sound 900ms ease-in-out infinite alternate;
-}
-
 .setup-sd-sound.is-on i:nth-child(2) {
-  animation-delay: 150ms;
   transform: scaleY(0.9);
 }
 
 .setup-sd-sound.is-on i:nth-child(3) {
-  animation-delay: 300ms;
   transform: scaleY(0.6);
 }
 
 .setup-sd-sound.is-on i:nth-child(4) {
-  animation-delay: 450ms;
   transform: scaleY(0.8);
 }
 
@@ -1019,7 +983,7 @@
 }
 
 .setup-wizard.is-animated .setup-sf-flow path {
-  animation: su-flow 1.6s linear infinite;
+  animation: su-flow 1.6s linear both;
 }
 
 .setup-sf.is-picked .setup-sf-flow path {
@@ -1065,9 +1029,8 @@
 .setup-sf-front {
   top: 24%;
   bottom: 0;
-  border: 1px solid rgba(190, 210, 255, 0.35);
-  background: linear-gradient(160deg, #3a5cb8, #5a49b8 60%, #7a48b4);
-  box-shadow: 0 30px 90px -30px rgba(97, 142, 248, 0.9);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-muted);
   transform-origin: bottom center;
   transition: transform 520ms var(--ease-spatial);
 }
@@ -1172,7 +1135,6 @@
     rgba(173, 197, 250, 0.2) 70%,
     transparent
   );
-  box-shadow: 0 0 22px 2px rgba(150, 180, 255, 0.55);
   transform: translateY(-50%);
   transform-origin: left center;
 }
@@ -1181,26 +1143,15 @@
   animation: su-beam 620ms var(--ease-spatial) 620ms both;
 }
 
-.setup-sk-halo {
-  position: absolute;
-  inset: -70%;
-  background: radial-gradient(closest-side, rgba(97, 142, 248, 0.34), transparent);
-}
-
 .setup-sk-glyph {
   position: relative;
   display: block;
   width: 100%;
   height: 100%;
-  filter: drop-shadow(0 0 26px rgba(110, 150, 255, 0.65));
 }
 
 .setup-wizard.is-animated .setup-sk-glyph {
   animation: su-mark-in 760ms var(--ease-spatial) 240ms both;
-}
-
-.setup-wizard.is-animated .setup-sk-halo {
-  animation: su-halo 3.6s ease-in-out 1s infinite alternate;
 }
 
 /* Sparks off the arrow's tip, as the film's impact threw them. */
@@ -1237,21 +1188,6 @@
   min-width: 0;
   min-height: 0;
   padding: 0 clamp(20px, 4.4cqw, 64px) clamp(14px, 3cqh, 30px);
-}
-
-/* The race goes on behind the choices too, but dimmed there: nothing bright crosses the words. */
-.setup-content::before {
-  position: absolute;
-  z-index: -1;
-  inset: -4% -3%;
-  background: radial-gradient(
-    closest-side,
-    rgb(6 9 20 / 0.74) 0%,
-    rgb(6 9 20 / 0.62) 62%,
-    rgb(6 9 20 / 0) 100%
-  );
-  content: '';
-  pointer-events: none;
 }
 
 .setup-wizard[data-step='details'] .setup-content {
@@ -1339,14 +1275,11 @@
 }
 
 .setup-kicker b {
-  background: var(--su-grad);
-  background-clip: text;
-  color: transparent;
+  color: var(--accent);
   font-size: 15px;
   font-variant-numeric: tabular-nums;
   font-weight: 700;
   letter-spacing: 0.04em;
-  -webkit-text-fill-color: transparent;
 }
 
 .setup-kicker b::after {
@@ -1356,7 +1289,7 @@
   height: 2px;
   margin-left: 10px;
   border-radius: 1px;
-  background: var(--su-grad);
+  background: var(--accent);
   vertical-align: middle;
 }
 
@@ -1394,10 +1327,7 @@
 
 .setup-shine,
 .setup-shine > span {
-  background: var(--su-grad);
-  background-clip: text;
-  color: transparent;
-  -webkit-text-fill-color: transparent;
+  color: var(--accent);
 }
 
 .setup-lead {
@@ -1454,12 +1384,8 @@
   min-height: 52px;
   padding: 0 28px;
   border: 0;
-  background: var(--su-ink);
-  box-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.5),
-    0 12px 44px -12px rgba(97, 142, 248, 0.95),
-    0 0 60px -18px rgba(198, 121, 253, 0.9);
-  color: #070b18;
+  background: var(--accent);
+  color: var(--accent-ink);
   font-size: 16px;
 }
 
@@ -1471,11 +1397,7 @@
 
 .setup-primary:hover:not(:disabled),
 .setup-next:hover:not(:disabled) {
-  background: #fff;
-  box-shadow:
-    0 0 0 1px #fff,
-    0 16px 54px -10px rgba(97, 142, 248, 1),
-    0 0 80px -14px rgba(198, 121, 253, 1);
+  background: var(--accent-hover);
   transform: translateY(-2px);
 }
 
@@ -1749,10 +1671,7 @@
 .setup-choice.is-selected,
 .setup-team-card.is-selected {
   border-color: var(--su-ring);
-  background: linear-gradient(135deg, rgba(69, 190, 252, 0.2), rgba(198, 121, 253, 0.2));
-  box-shadow:
-    0 0 0 1px var(--su-ring),
-    0 10px 40px -14px rgba(97, 142, 248, 0.9);
+  background: var(--bg-selected);
 }
 
 .setup-choice:has(input:focus-visible),
@@ -1893,11 +1812,11 @@
 
 .setup-mini.is-animated .setup-mini-line {
   stroke-dasharray: 1;
-  animation: su-mini-draw 3.2s var(--ease-ui) calc(var(--k) * 90ms) infinite;
+  animation: su-mini-draw 3.2s var(--ease-ui) calc(var(--k) * 90ms) both;
 }
 
 .setup-mini.is-animated .setup-mini-dot {
-  animation: su-mini-ride 3.2s var(--ease-ui) calc(var(--k) * 90ms) infinite;
+  animation: su-mini-ride 3.2s var(--ease-ui) calc(var(--k) * 90ms) both;
 }
 
 .setup-mini.is-animated .is-join .setup-mini-line,
@@ -1910,8 +1829,8 @@
   margin-left: 10px;
   padding: 2px 9px;
   border-radius: 999px;
-  background: var(--su-grad);
-  color: #06101f;
+  background: var(--accent);
+  color: var(--accent-ink);
   font-size: 11px;
   font-weight: 700;
   vertical-align: 2px;
@@ -2083,7 +2002,7 @@
 .setup-folder.is-selected {
   border-style: solid;
   border-color: var(--su-ring);
-  background: linear-gradient(135deg, rgba(69, 190, 252, 0.2), rgba(198, 121, 253, 0.2));
+  background: var(--bg-selected);
 }
 
 .setup-folder > span {
@@ -2262,7 +2181,7 @@
   inset: 0;
   overflow: hidden;
   /* Dark from the very first paint, before the film has drawn anything. */
-  background: var(--setup-bg);
+  background: var(--bg-app);
 }
 
 .setup-logo-intro[data-handoff='true'] {
@@ -2727,9 +2646,6 @@
     stroke: CanvasText;
   }
 
-  .setup-content::before {
-    display: none;
-  }
 }
 
 /* ---------- Keyframes ---------- */
@@ -2855,17 +2771,6 @@
   }
 }
 
-@keyframes su-blink {
-  0%,
-  49% {
-    opacity: 1;
-  }
-  50%,
-  100% {
-    opacity: 0;
-  }
-}
-
 @keyframes su-glint {
   from {
     stroke-dashoffset: 0.14;
@@ -2905,30 +2810,13 @@
 }
 
 @keyframes su-mark-in {
-  0% {
+  from {
     opacity: 0;
     transform: scale(0.82);
-    filter: drop-shadow(0 0 0 rgba(110, 150, 255, 0)) brightness(2.2);
-  }
-  60% {
-    opacity: 1;
-    filter: drop-shadow(0 0 60px rgba(200, 220, 255, 1)) brightness(1.5);
-  }
-  100% {
-    opacity: 1;
-    transform: none;
-    filter: drop-shadow(0 0 26px rgba(110, 150, 255, 0.65)) brightness(1);
-  }
-}
-
-@keyframes su-halo {
-  from {
-    opacity: 0.7;
-    transform: scale(0.94);
   }
   to {
     opacity: 1;
-    transform: scale(1.04);
+    transform: none;
   }
 }
 
@@ -2943,15 +2831,6 @@
   100% {
     opacity: 0;
     transform: rotate(var(--a)) translate3d(var(--len), 0, 0) scaleX(0.5);
-  }
-}
-
-@keyframes su-sound {
-  from {
-    transform: scaleY(0.3);
-  }
-  to {
-    transform: scaleY(1);
   }
 }
 

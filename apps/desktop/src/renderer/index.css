@@ -281,28 +281,31 @@ samp,
    the left, then the working surface resolves a beat later. Scoped to the one-shot class App adds
    after setup so ordinary Task switches and app launches never replay the ceremony. */
 .app-shell.setup-reveal .sidebar {
-  animation: setup-sidebar-enter 980ms both;
+  animation: setup-sidebar-enter var(--t-cinematic) var(--ease-spatial) both;
 }
 
 .app-shell.setup-reveal .main {
-  animation: setup-chat-enter 780ms var(--ease-spatial) 150ms both;
+  animation: setup-chat-enter var(--t-cinematic) var(--ease-spatial) var(--t-instant) both;
 }
 
 /* Under a theme other than 黒, this is also the moment the window goes from the Setup's dark stage
    to the theme's own colours. A veil in the stage's colour (setup.css) lifts off the whole window
    over the same beat, so the colours cross over instead of cutting. 黒 keeps the handoff it always
    had: no veil. */
-:root[data-theme]:not([data-theme='black']) .app-frame:has(> .app-shell.setup-reveal) {
+:root[data-theme]:not([data-theme='black']) .app-frame:has(> .setup-reveal-veil) {
   position: relative;
 }
-:root[data-theme]:not([data-theme='black']) .app-frame:has(> .app-shell.setup-reveal)::after {
+.setup-reveal-veil {
+  display: none;
+}
+:root[data-theme]:not([data-theme='black']) .setup-reveal-veil {
+  display: block;
   position: absolute;
   inset: 0;
   z-index: 30;
-  background: #070b14;
-  content: '';
+  background: var(--bg-app);
   pointer-events: none;
-  animation: setup-veil-lift 720ms cubic-bezier(0.45, 0, 0.55, 1) both;
+  animation: setup-veil-lift var(--t-spatial) var(--ease-ui) both;
 }
 
 @keyframes setup-veil-lift {
@@ -314,24 +317,21 @@ samp,
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .app-shell.setup-reveal .sidebar,
+  .app-shell.setup-reveal .main {
+    animation: none;
+  }
+
+  :root[data-theme]:not([data-theme='black']) .setup-reveal-veil {
+    display: none;
+  }
+}
+
 @keyframes setup-sidebar-enter {
   from {
     opacity: 0;
-    transform: translate3d(-72px, 0, 0);
-    animation-timing-function: cubic-bezier(0.18, 0.82, 0.24, 1);
-  }
-  54% {
-    opacity: 1;
-    transform: translate3d(8px, 0, 0);
-    animation-timing-function: cubic-bezier(0.22, 0.72, 0.28, 1);
-  }
-  74% {
-    transform: translate3d(-3px, 0, 0);
-    animation-timing-function: cubic-bezier(0.22, 0.72, 0.28, 1);
-  }
-  89% {
-    transform: translate3d(1px, 0, 0);
-    animation-timing-function: cubic-bezier(0.22, 0.72, 0.28, 1);
+    transform: translate3d(-32px, 0, 0);
   }
   to {
     opacity: 1;

@@ -543,6 +543,7 @@ export function SetupWizard({
   const rootRef = useRef<HTMLElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const skyRef = useRef<SetupSky | null>(null);
+  const animateSky = animate && step === 'team';
   const lastPress = useRef<{ x: number; y: number; at: number } | null>(null);
   // The logo film plays once per Setup, before the welcome: the full one until this person has
   // seen it — in the first run's Setup and in the one laid over the app at launch alike — a short
@@ -574,14 +575,14 @@ export function SetupWizard({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (canvas === null) return;
-    const sky = new SetupSky(canvas, { animate });
+    const sky = new SetupSky(canvas, { animate: animateSky });
     sky.setTeamPalette(SKY_TEAM);
     skyRef.current = sky;
     return () => {
       sky.destroy();
       skyRef.current = null;
     };
-  }, [animate]);
+  }, [animateSky]);
 
   // The stage's colour, pace and crowd follow the step — and, on "返事の仕方", the choices.
   useEffect(() => {
@@ -592,11 +593,9 @@ export function SetupWizard({
     sky.setDensity(look.density);
     // On the Team step the racing cursors keep to the band under the scene, where nothing covers them.
     if (step === 'team') sky.setTeam(teamMode, 0.86, 0.045);
-    // On the welcome, the swarm crosses the whole window, one lane in each band.
-    else if (step === 'welcome') sky.setTeam('proactive', 0.5, 0.19);
     else sky.setTeam(null);
     // A sky made again (motion switched on or off) must get the current look too.
-  }, [animate, preferences, step, teamMode]);
+  }, [animateSky, preferences, step, teamMode]);
 
   /** Where a choice was made: the last press if it was just now, else the focused control. */
   const choicePoint = useCallback((): { x: number; y: number } => {
@@ -1096,7 +1095,7 @@ export function SetupWizard({
         };
       }}
       onPointerMove={(event) => {
-        if (!animate) return;
+        if (!animateSky) return;
         const box = event.currentTarget.getBoundingClientRect();
         skyRef.current?.setPointer(event.clientX - box.left, event.clientY - box.top);
       }}
