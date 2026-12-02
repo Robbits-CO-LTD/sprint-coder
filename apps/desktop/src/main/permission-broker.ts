@@ -18,6 +18,7 @@ import {
   type ProjectPermissionSettings,
   type ProjectPermissionTarget,
 } from './project-permission-settings';
+import type { ProjectPermissionTrust } from './project-permission-trust';
 import type { PermissionPolicyRecord, PersistenceClient } from './persistence';
 import { LocalGithubPushError, readLocalGithubPush } from './local-github-push';
 import {
@@ -28,6 +29,7 @@ import {
   protectedWorkspaceRootLabel,
   protectedWorkspaceRootLocationUnknown,
   workspacePermissionResourceFromGuard,
+  referencePermissionResourceFromGuard,
   type PathGuard,
 } from './path-guard';
 
@@ -57,6 +59,7 @@ type PermissionEvaluationInput = {
   basePolicy: PermissionPolicyBase;
   now: string;
   pathGuard?: PathGuard;
+  referenceRead?: { referenceId: string; guard: PathGuard };
   projectGuards?: readonly PathGuard[];
   projectReadTree?: boolean;
   projectCommand?: { guard: PathGuard; target: Extract<ProjectPermissionTarget, { tool: 'Bash' }> };
@@ -110,9 +113,14 @@ export class PermissionBroker {
   constructor(
     private readonly persistence: PermissionPersistence,
     private readonly coordinator: PolicyRevocationCoordinator = new NoActivePolicySubjects(),
-    private readonly projectPermissions?: {
-      snapshot(workspacePath: string, expectedRootIdentity?: string): ProjectPermissionSettings;
-    },
+    private readonly projectPermissions?: Pick<
+      ProjectPermissionTrust,
+      'snapshot' | 'snapshotGlobal'
+    >,
+    private readonly referenceFolderRoot?: (
+      taskId: string,
+      referenceId: string,
+    ) => { path: string; identityDigest: string } | null,
   ) {}
 
   getPolicy(taskId: string): PermissionPolicyRecord {
@@ -357,7 +365,46 @@ export class PermissionBroker {
     return (path) => fileRuleDecision(restrictions, 'Read', guard.workspacePath, path) !== 'deny';
   }
 
+  referenceReadFilter(taskId: string, turnId: string, guard: PathGuard): (path: string) => boolean {
+    const workspace = this.policyWorkspace(taskId, turnId);
+    const global = this.projectPermissions?.snapshotGlobal();
+    if (!workspace || !global?.valid || !this.projectPermissions) return () => false;
+    const globalRestrictions = { ...global, allow: [] };
+    const restrictions: { root: string; settings: ProjectPermissionSettings }[] = [];
+    const identities = this.persistence.getTurnWorkspaceRootIdentities(turnId);
+    for (const root of workspace.roots) {
+      const identity = identities.get(root.rootId);
+      if (identity === undefined) return () => false;
+      const settings = this.projectPermissions.snapshot(root.path, identity);
+      if (!settings.valid) return () => false;
+      restrictions.push({ root: root.path, settings: { ...settings, allow: [] } });
+    }
+    // Preserve denies in the reference view and check containing workspaces at their original paths.
+    return (path) =>
+      fileRuleDecision(globalRestrictions, 'Read', guard.workspacePath, path) !== 'deny' &&
+      restrictions.every(({ root, settings }) => {
+        if (fileRuleDecision(settings, 'Read', guard.workspacePath, path) === 'deny') return false;
+        const fold = (value: string) =>
+          process.platform === 'linux' ? value : value.normalize('NFC').toLowerCase();
+        const name = relative(fold(root), fold(path));
+        return (
+          isAbsolute(name) ||
+          name === '..' ||
+          name.startsWith('..' + sep) ||
+          matchProjectPermissionRules(settings, { tool: 'Read', relativePath: name }) !== 'deny'
+        );
+      });
+  }
+
   projectDecision(input: PermissionEvaluationInput): 'deny' | 'allow' | null {
+    if (input.referenceRead !== undefined && input.turnId !== undefined) {
+      const { guard } = input.referenceRead;
+      const allows = this.referenceReadFilter(input.taskId, input.turnId, guard);
+      return allows(guard.resolvedPath) &&
+        allows(resolve(guard.workspacePath, guard.originalTargetPath))
+        ? 'allow'
+        : 'deny';
+    }
     if (!this.projectPermissions) return null;
     const { request, projectCommand, projectStdin } = input;
     const guards = input.projectGuards ?? (input.pathGuard ? [input.pathGuard] : []);
@@ -530,13 +577,40 @@ export class PermissionBroker {
     turnId?: string;
     request: PermissionRequest;
     pathGuard?: PathGuard;
+    referenceRead?: PermissionEvaluationInput['referenceRead'];
     workspace?: EffectiveWorkspaceSet;
     workspaceAuthority?: 'sealed-team-isolation';
   }): void {
     if (input.taskId !== input.request.taskId) throw new Error('Permission Task binding mismatch');
     const resource = input.request.resource;
-    if (resource.kind === 'external-path')
-      throw new Error('External path execution boundary is not available');
+    if (resource.kind === 'external-path') {
+      const reference = input.referenceRead;
+      if (
+        reference === undefined ||
+        input.turnId === undefined ||
+        input.request.capability !== 'filesystem.external.read' ||
+        input.request.operation !== 'read' ||
+        input.request.risk !== 'high'
+      )
+        throw new Error('External path execution boundary is not available');
+      const { guard, referenceId } = reference;
+      const root = this.referenceFolderRoot?.(input.taskId, referenceId);
+      const trusted = referencePermissionResourceFromGuard(guard);
+      if (
+        !root ||
+        guard.rootId !== referenceId ||
+        guard.operation !== 'read' ||
+        guard.workspacePath !== root.path ||
+        guard.rootIdentityDigest !== root.identityDigest ||
+        trusted.canonicalPath !== resource.canonicalPath ||
+        trusted.identityDigest !== resource.identityDigest ||
+        trusted.classification !== resource.classification
+      )
+        throw new Error('Reference read does not match the current Project folder');
+      return;
+    }
+    if (input.referenceRead !== undefined)
+      throw new Error('Reference reads require an external path');
     if (resource.kind !== 'workspace-path') return;
     const guard = input.pathGuard;
     const workspace =

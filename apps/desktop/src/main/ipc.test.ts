@@ -67,6 +67,8 @@ import {
   projectReferencePickInputSchema,
   projectReferenceRemoveInputSchema,
   projectReferencesListInputSchema,
+  projectReferenceFolderRemoveInputSchema,
+  projectReferenceFolderAvailabilityInputSchema,
   projectReferenceUpdateInputSchema,
   projectUnassignTaskInputSchema,
   projectUpdateInputSchema,
@@ -793,6 +795,43 @@ describe('Project home-directory confirmation', () => {
   it('does not warn for a child or path-component sibling of home', () => {
     expect(requiresHomeDirectoryConfirmation(join(home, 'project'), home)).toBe(false);
     expect(requiresHomeDirectoryConfirmation(`${home}-other`, home)).toBe(false);
+  });
+});
+
+describe('Project reference folder availability', () => {
+  it('uses the live Task association and selected model without asking a Provider', () => {
+    const task = { archived: false, projectId: 'project-1' as string | null };
+    const connection = { enabled: true, id: 'provider-1' };
+    const model = { toolCalling: { value: false } };
+    let referenceValid = true;
+    const router = Object.assign(Object.create(IpcRouter.prototype) as object, {
+      persistence: {
+        getTask: () => task,
+        listProjects: () => [{ id: 'project-1', archived: false }],
+        getProjectReferenceFolderRoot: () =>
+          referenceValid ? { path: '/not-disclosed', identityDigest: 'identity' } : null,
+        getTaskModelSelection: () => ({
+          connectionId: connection.id,
+          requestedModel: 'example',
+          requestedProvider: 'example',
+        }),
+        getProviderConnection: () => connection,
+      },
+      modelCatalog: { find: () => model },
+    }) as unknown as {
+      referenceFolderAvailable(taskId: string, referenceIds?: readonly string[]): boolean;
+    };
+    expect(router.referenceFolderAvailable('task')).toBe(false);
+    model.toolCalling.value = true;
+    expect(router.referenceFolderAvailable('task')).toBe(true);
+    expect(router.referenceFolderAvailable('task', ['ref-1'])).toBe(true);
+    referenceValid = false;
+    expect(router.referenceFolderAvailable('task', ['ref-1'])).toBe(false);
+    connection.enabled = false;
+    expect(router.referenceFolderAvailable('task')).toBe(false);
+    connection.enabled = true;
+    task.projectId = null;
+    expect(router.referenceFolderAvailable('task')).toBe(false);
   });
 });
 
@@ -9063,6 +9102,10 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.projectsGetContextManifest]: projectContextManifestGetInputSchema,
   [IPC_CHANNELS.projectsReferencesList]: projectReferencesListInputSchema,
   [IPC_CHANNELS.projectsReferencesPick]: projectReferencePickInputSchema,
+  [IPC_CHANNELS.projectsReferenceFoldersList]: projectReferencesListInputSchema,
+  [IPC_CHANNELS.projectsReferenceFoldersAvailable]: projectReferenceFolderAvailabilityInputSchema,
+  [IPC_CHANNELS.projectsReferenceFoldersPick]: projectReferencesListInputSchema,
+  [IPC_CHANNELS.projectsReferenceFoldersRemove]: projectReferenceFolderRemoveInputSchema,
   [IPC_CHANNELS.projectsReferencesAdd]: projectReferenceAddInputSchema,
   [IPC_CHANNELS.projectsReferencesUpdate]: projectReferenceUpdateInputSchema,
   [IPC_CHANNELS.projectsReferencesRemove]: projectReferenceRemoveInputSchema,

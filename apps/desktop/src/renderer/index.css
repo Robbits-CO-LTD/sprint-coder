@@ -832,11 +832,39 @@ body.is-resizing-sidebar iframe {
 }
 .project-folders-heading button,
 .project-folder-list button,
+.project-reference-folder-list button,
 .project-folders-clear {
   padding: 6px 9px;
   border: 1px solid var(--hairline);
   border-radius: var(--r-xs);
   color: var(--text-primary);
+}
+.project-reference-folders {
+  display: grid;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+}
+.project-reference-folder-list {
+  display: grid;
+  max-height: 220px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  gap: 4px;
+  list-style: none;
+}
+.project-reference-folder-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.project-reference-folder-list li span {
+  overflow-wrap: anywhere;
+}
+.project-reference-folder-list button {
+  flex-shrink: 0;
 }
 .project-folder-list {
   display: grid;

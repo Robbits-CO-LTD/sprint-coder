@@ -55,6 +55,13 @@ export class ProjectPermissionTrust {
     private readonly globalHome?: string,
   ) {}
 
+  snapshotGlobal(): ProjectPermissionSettings {
+    const global = this.globalSource();
+    if (global === null) return invalidRules;
+    if (global === undefined) return { valid: true, allow: [], deny: [], digest: '' };
+    return this.readTrusted(global);
+  }
+
   snapshot(root: string, expectedRootIdentity?: string): ProjectPermissionSettings {
     const global = this.globalSource();
     if (global === null) return invalidRules;

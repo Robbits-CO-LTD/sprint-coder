@@ -118,6 +118,25 @@ it('shares only confirmed global allows across projects, with deny taking preced
   expect(confirm).not.toHaveBeenCalled();
 });
 
+it('reads global restrictions without a workspace and retains confirmed denials', async () => {
+  expect(trust.snapshotGlobal()).toMatchObject({ valid: true, allow: [], deny: [] });
+  const withGlobal = new ProjectPermissionTrust(store, root);
+  configure(['Read(src/**)'], ['Read(restricted/**)']);
+  expect(withGlobal.snapshotGlobal()).toMatchObject({ allow: [], deny: ['Read(restricted/**)'] });
+  await withGlobal.review(
+    [],
+    async () => true,
+    () => true,
+  );
+  configure([], []);
+  expect(withGlobal.snapshotGlobal()).toMatchObject({ valid: true, deny: ['Read(restricted/**)'] });
+  writeFileSync(join(root, '.sprint-coder', 'settings.json'), '{');
+  expect(withGlobal.snapshotGlobal().valid).toBe(false);
+  expect(new ProjectPermissionTrust(store, join(root, 'missing')).snapshotGlobal().valid).toBe(
+    false,
+  );
+});
+
 it('cannot gain global allows by replacing settings from a workspace that contains home', async () => {
   const home = join(root, 'home');
   const homeConfig = join(home, '.sprint-coder');

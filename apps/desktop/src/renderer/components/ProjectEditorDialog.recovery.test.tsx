@@ -198,6 +198,7 @@ async function openEditor(project: ProjectSummary | null = summary()) {
     onSaved,
     dialogOpenAtSave,
     rerender: render,
+    references: () => container.querySelector<HTMLElement>('.project-reference-folders')!,
     alert: () => container.querySelector('[role="alert"]')?.textContent ?? null,
     name: () => nameInput().value,
     paths: () =>
@@ -241,6 +242,40 @@ const replaceRevisions = () =>
   boundary.replaceRequests.map(({ expectedRevision }) => expectedRevision);
 const updateRevisions = () =>
   boundary.updateRequests.map(({ expectedRevision }) => expectedRevision);
+
+it('lists, adds and revokes read-only references without changing the working roots', async () => {
+  const list = vi.fn().mockResolvedValue([{ id: 'old-ref', label: 'Saved reference' }]);
+  const pick = vi.fn().mockResolvedValue({
+    added: [{ id: 'new-ref', label: 'New reference' }],
+    alreadyRegistered: 1,
+    skipped: 1,
+    canceled: false,
+  });
+  const remove = vi.fn().mockResolvedValue(undefined);
+  Object.assign(boundary.api, { referenceFolders: { list, pick, remove } });
+  const editor = await openEditor();
+  const section = editor.references();
+  expect(list).toHaveBeenCalledExactlyOnceWith('project-1');
+  expect(section.textContent).toContain('読み取り専用');
+  expect(section.textContent).toContain('Saved reference');
+  const choose = [...section.querySelectorAll('button')].find(
+    (button) => button.textContent === '参照フォルダーを選ぶ',
+  )!;
+  await act(async () => choose.click());
+  expect(pick).toHaveBeenCalledExactlyOnceWith('project-1');
+  expect(section.textContent).toContain('New reference');
+  expect(section.querySelector('[role="status"]')?.textContent).toContain('1件は登録済み');
+  await act(async () =>
+    section.querySelector<HTMLButtonElement>('[aria-label="Saved referenceの参照を解除"]')!.click(),
+  );
+  expect(remove).toHaveBeenCalledExactlyOnceWith('project-1', 'old-ref');
+  expect(section.querySelector('[aria-label="Saved referenceの参照を解除"]')).toBeNull();
+  expect(editor.paths()).toEqual(['/workspace/one']);
+  expect(editor.primaryPath()).toBe('/workspace/one');
+  expect(boundary.replaceRequests).toEqual([]);
+  expect(boundary.updateRequests).toEqual([]);
+  expect(editor.onSaved).not.toHaveBeenCalled();
+});
 
 describe('ProjectEditorDialog partial save recovery (#959)', () => {
   it('retries only the rename from the saved folder revision after the rename fails', async () => {

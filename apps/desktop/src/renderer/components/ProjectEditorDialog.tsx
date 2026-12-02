@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ProjectFolder, ProjectFolderInput, ProjectSummary } from '../types/sprint-coder';
 import { useAppStore } from '../store/appStore';
+import { ProjectReferenceFolders } from './ProjectReferenceFolders';
 
 export type DraftProjectFolder = Omit<
   Pick<ProjectFolder, 'id' | 'path' | 'label' | 'role' | 'status'>,
@@ -284,6 +285,7 @@ function ProjectEditorDialogOpen({
         >
           0件へ変更
         </button>
+        {projectId !== null && <ProjectReferenceFolders projectId={projectId} />}
         {error !== null && <p role="alert">{error}</p>}
         <div className="project-dialog-actions">
           <button type="button" disabled={pending} onClick={onClose}>

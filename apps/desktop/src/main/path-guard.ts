@@ -322,6 +322,19 @@ export function workspacePermissionResourceFromGuard(
   });
 }
 
+export function referencePermissionResourceFromGuard(
+  guard: PathGuard,
+): Extract<PermissionResource, { kind: 'external-path' }> {
+  const { canonicalPath, identityDigest, classification } =
+    workspacePermissionResourceFromGuard(guard);
+  return {
+    kind: 'external-path',
+    canonicalPath,
+    identityDigest,
+    classification: classification === 'workspace' ? 'external' : classification,
+  };
+}
+
 /**
  * The protected classification a Workspace root itself carries, or null for an ordinary folder.
  * The home folder and a drive root stay null here: they have their own confirmation.

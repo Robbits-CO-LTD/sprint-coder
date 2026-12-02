@@ -4560,6 +4560,34 @@ export const projectReferenceRemoveInputSchema = z
   .object({ referenceId: idSchema, expectedRevision: z.number().int().positive() })
   .strict();
 export type ProjectReference = z.infer<typeof projectReferenceSchema>;
+export const PROJECT_REFERENCE_FOLDER_LIMIT = 16;
+export const projectReferenceFolderSchema = z
+  .object({ id: idSchema, label: z.string().min(1).max(255) })
+  .strict();
+export const projectReferenceFolderListSchema = z
+  .array(projectReferenceFolderSchema)
+  .max(PROJECT_REFERENCE_FOLDER_LIMIT);
+export const projectReferenceFolderPickResultSchema = z
+  .object({
+    added: projectReferenceFolderListSchema,
+    alreadyRegistered: z.number().int().nonnegative(),
+    skipped: z.number().int().nonnegative(),
+    canceled: z.boolean(),
+  })
+  .strict();
+export const projectReferenceFolderRemoveInputSchema = z
+  .object({ projectId: idSchema, referenceId: idSchema })
+  .strict();
+export const projectReferenceFolderAvailabilityInputSchema = z
+  .object({
+    taskId: idSchema,
+    referenceIds: z.array(idSchema).min(1).max(PROJECT_REFERENCE_FOLDER_LIMIT).optional(),
+  })
+  .strict();
+export type ProjectReferenceFolder = z.infer<typeof projectReferenceFolderSchema>;
+export type ProjectReferenceFolderPickResult = z.infer<
+  typeof projectReferenceFolderPickResultSchema
+>;
 export const projectMemorySchema = z
   .object({
     id: idSchema,
@@ -4923,6 +4951,12 @@ export interface SprintCoderApi {
       }): Promise<ProjectReference>;
       remove(input: { referenceId: string; expectedRevision: number }): Promise<void>;
     };
+    referenceFolders: {
+      available(taskId: string, referenceIds?: readonly string[]): Promise<boolean>;
+      list(projectId: string): Promise<ProjectReferenceFolder[]>;
+      pick(projectId: string): Promise<ProjectReferenceFolderPickResult>;
+      remove(projectId: string, referenceId: string): Promise<void>;
+    };
     memories: {
       list(input: { projectId: string }): Promise<ProjectMemory[]>;
       createFromTurn(input: {
@@ -5225,6 +5259,10 @@ export const IPC_CHANNELS = {
   projectsGetContextManifest: 'sprint-coder:projects:get-context-manifest',
   projectsReferencesList: 'sprint-coder:projects:references:list',
   projectsReferencesPick: 'sprint-coder:projects:references:pick',
+  projectsReferenceFoldersList: 'sprint-coder:projects:reference-folders:list',
+  projectsReferenceFoldersAvailable: 'sprint-coder:projects:reference-folders:available',
+  projectsReferenceFoldersPick: 'sprint-coder:projects:reference-folders:pick',
+  projectsReferenceFoldersRemove: 'sprint-coder:projects:reference-folders:remove',
   projectsReferencesAdd: 'sprint-coder:projects:references:add',
   projectsReferencesUpdate: 'sprint-coder:projects:references:update',
   projectsReferencesRemove: 'sprint-coder:projects:references:remove',

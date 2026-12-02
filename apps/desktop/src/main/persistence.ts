@@ -139,6 +139,8 @@ import {
   type NormalizedProviderUsage,
   type ProviderConnection,
   type ProjectReference,
+  type ProjectReferenceFolder,
+  PROJECT_REFERENCE_FOLDER_LIMIT,
   type ProjectFolder,
   type ProjectFolderInput,
   type EffectiveWorkspaceSet,
@@ -353,7 +355,10 @@ import {
   type TurnDiffEntry,
 } from './edit-saga';
 import { assertStableSingleLinkFile } from './stable-file-snapshot';
-import { currentWorkspaceRootIdentityDigest } from './path-guard';
+import {
+  currentWorkspaceRootIdentityDigest,
+  protectedWorkspaceRootClassification,
+} from './path-guard';
 import { isShippedDesktopControlPath } from './desktop-control';
 import { desktopControlApprovalAction } from './desktop-control-display';
 import {
@@ -617,6 +622,14 @@ type ProjectReferenceRow = {
   last_sealed_digest: string | null;
   created_at: string;
   updated_at: string;
+};
+
+type ProjectReferenceFolderRow = {
+  id: string;
+  label: string;
+  canonical_path: string;
+  path_key: string;
+  identity_digest: string;
 };
 type ProjectWorkspaceRootRow = {
   id: string;
@@ -4843,6 +4856,21 @@ const migrations = [
           'not_required', 'bypass', NULL);
     `,
   },
+  {
+    version: 111,
+    checksum: 'project-read-only-reference-folders-v111',
+    sql: `
+      CREATE TABLE project_reference_folders (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        canonical_path TEXT NOT NULL CHECK (length(canonical_path) > 0),
+        path_key TEXT NOT NULL CHECK (length(path_key) > 0),
+        label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 255),
+        identity_digest TEXT NOT NULL CHECK (length(identity_digest) = 64),
+        UNIQUE (project_id, path_key)
+      );
+    `,
+  },
 ];
 
 /**
@@ -5604,6 +5632,16 @@ export interface PersistenceClient {
     instruction: string;
   }): { instruction: string; revision: number; contextEpoch: number };
   listProjectReferences(projectId: string): ProjectReference[];
+  listProjectReferenceFolders(projectId: string): ProjectReferenceFolder[];
+  addProjectReferenceFolders(
+    projectId: string,
+    paths: readonly string[],
+  ): { added: ProjectReferenceFolder[]; alreadyRegistered: number; skipped: number };
+  removeProjectReferenceFolder(projectId: string, referenceId: string): void;
+  getProjectReferenceFolderRoot(
+    projectId: string,
+    referenceId: string,
+  ): { path: string; identityDigest: string } | null;
   addProjectReference(input: {
     projectId: string;
     sourceTaskId?: string;
@@ -9430,6 +9468,94 @@ export class SqlitePersistenceClient implements PersistenceClient {
     })();
   }
 
+  listProjectReferenceFolders(projectId: string): ProjectReferenceFolder[] {
+    this.getProjectRow(projectId);
+    const rows = this.db
+      .prepare(
+        'SELECT id, label FROM project_reference_folders WHERE project_id = ? ORDER BY rowid',
+      )
+      .all(projectId) as ProjectReferenceFolder[];
+    return rows;
+  }
+
+  addProjectReferenceFolders(
+    projectId: string,
+    paths: readonly string[],
+  ): { added: ProjectReferenceFolder[]; alreadyRegistered: number; skipped: number } {
+    return this.db
+      .transaction(() => {
+        if (this.getProjectRow(projectId).archived === 1) throw new ProjectArchivedError();
+        const registered = this.db
+          .prepare('SELECT * FROM project_reference_folders WHERE project_id = ?')
+          .all(projectId) as ProjectReferenceFolderRow[];
+        const byPath = new Map(registered.map((row) => [row.path_key, row.identity_digest]));
+        const insert = this.db.prepare(
+          `INSERT INTO project_reference_folders (
+             id, project_id, canonical_path, path_key, label, identity_digest
+           ) VALUES (?, ?, ?, ?, ?, ?)`,
+        );
+        const added: ProjectReferenceFolder[] = [];
+        let alreadyRegistered = 0;
+        let skipped = 0;
+        for (const path of paths) {
+          const folder = readProjectReferenceFolderRoot(path);
+          if (folder === null) {
+            skipped += 1;
+            continue;
+          }
+          const pathKey = pathComparisonKey(folder.path);
+          const previous = byPath.get(pathKey);
+          if (previous === folder.identityDigest) {
+            alreadyRegistered += 1;
+            continue;
+          }
+          // Never transfer a prior receipt to a replacement directory at the same path.
+          if (previous !== undefined || byPath.size >= PROJECT_REFERENCE_FOLDER_LIMIT) {
+            skipped += 1;
+            continue;
+          }
+          const id = randomUUID();
+          const label = basename(folder.path)
+            .replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, '�')
+            .slice(0, 255);
+          insert.run(id, projectId, folder.path, pathKey, label, folder.identityDigest);
+          byPath.set(pathKey, folder.identityDigest);
+          added.push({ id, label });
+        }
+        if (added.length > 0)
+          this.bumpProjectReferenceFolderContextInTransaction(projectId, new Date().toISOString());
+        return { added, alreadyRegistered, skipped };
+      })
+      .immediate();
+  }
+
+  removeProjectReferenceFolder(projectId: string, referenceId: string): void {
+    this.db.transaction(() => {
+      this.getProjectRow(projectId);
+      const removed = this.db
+        .prepare('DELETE FROM project_reference_folders WHERE project_id = ? AND id = ?')
+        .run(projectId, referenceId);
+      if (removed.changes !== 1) throw new NotFoundError('Reference folder not found');
+      this.bumpProjectReferenceFolderContextInTransaction(projectId, new Date().toISOString());
+    })();
+  }
+
+  getProjectReferenceFolderRoot(
+    projectId: string,
+    referenceId: string,
+  ): { path: string; identityDigest: string } | null {
+    const row = this.db
+      .prepare(
+        `SELECT r.canonical_path, r.identity_digest
+         FROM project_reference_folders r JOIN projects p ON p.id = r.project_id
+         WHERE r.project_id = ? AND r.id = ? AND p.archived = 0`,
+      )
+      .get(projectId, referenceId) as ProjectReferenceFolderRow | undefined;
+    if (row === undefined) return null;
+    const folder = readProjectReferenceFolderRoot(row.canonical_path);
+    return folder?.identityDigest === row.identity_digest ? folder : null;
+  }
+
   listProjectReferences(projectId: string): ProjectReference[] {
     this.getProjectRow(projectId);
     return (
@@ -9616,6 +9742,13 @@ export class SqlitePersistenceClient implements PersistenceClient {
     if (row.source_task_id === null) throw new InvalidProjectError('Reference root is missing');
     const task = this.getTaskRow(row.source_task_id);
     return { path: task.workspace_path, localOnly: task.local_only };
+  }
+
+  private bumpProjectReferenceFolderContextInTransaction(projectId: string, now: string): void {
+    this.db
+      .prepare('UPDATE projects SET context_epoch = context_epoch + 1 WHERE id = ?')
+      .run(projectId);
+    this.quarantineBackgroundForProjectContextInTransaction(projectId, now);
   }
 
   private bumpProjectContextInTransaction(projectId: string, now: string): void {
@@ -23624,6 +23757,31 @@ function toProject(row: ProjectRow): ProjectSummary {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
+}
+
+function readProjectReferenceFolderRoot(path: string): {
+  path: string;
+  identityDigest: string;
+} | null {
+  if (!isAbsolute(path)) return null;
+  try {
+    const canonicalPath = realpathSync.native(path);
+    if (
+      !pathsEquivalent(path, canonicalPath) ||
+      basename(canonicalPath).length === 0 ||
+      protectedWorkspaceRootClassification(canonicalPath) !== null
+    )
+      return null;
+    const identityDigest = currentWorkspaceRootIdentityDigest(canonicalPath);
+    if (
+      identityDigest === null ||
+      !pathsEquivalent(canonicalPath, realpathSync.native(canonicalPath))
+    )
+      return null;
+    return { path: canonicalPath, identityDigest };
+  } catch {
+    return null;
+  }
 }
 
 function toProjectFolder(row: ProjectWorkspaceRootRow): ProjectFolder {

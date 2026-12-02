@@ -73,6 +73,10 @@ import {
   projectMemorySchema,
   projectMemoryUpdateInputSchema,
   projectReferenceAddInputSchema,
+  projectReferenceFolderListSchema,
+  projectReferenceFolderAvailabilityInputSchema,
+  projectReferenceFolderPickResultSchema,
+  projectReferenceFolderRemoveInputSchema,
   projectReferencePickInputSchema,
   projectReferenceRemoveInputSchema,
   projectReferenceSchema,
@@ -640,6 +644,39 @@ const api: SprintCoderApi = {
           projectReferenceRemoveInputSchema,
           z.undefined(),
           input,
+        ),
+    },
+    referenceFolders: {
+      available: (taskId, referenceIds) =>
+        invoke(
+          IPC_CHANNELS.projectsReferenceFoldersAvailable,
+          projectReferenceFolderAvailabilityInputSchema,
+          z.boolean(),
+          {
+            taskId,
+            ...(referenceIds === undefined ? {} : { referenceIds: [...referenceIds] }),
+          },
+        ),
+      list: (projectId) =>
+        invoke(
+          IPC_CHANNELS.projectsReferenceFoldersList,
+          projectReferencesListInputSchema,
+          projectReferenceFolderListSchema,
+          { projectId },
+        ),
+      pick: (projectId) =>
+        invoke(
+          IPC_CHANNELS.projectsReferenceFoldersPick,
+          projectReferencesListInputSchema,
+          projectReferenceFolderPickResultSchema,
+          { projectId },
+        ),
+      remove: (projectId, referenceId) =>
+        invoke(
+          IPC_CHANNELS.projectsReferenceFoldersRemove,
+          projectReferenceFolderRemoveInputSchema,
+          z.undefined(),
+          { projectId, referenceId },
         ),
     },
     memories: {

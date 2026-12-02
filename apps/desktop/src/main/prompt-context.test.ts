@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import type { ToolCatalogSnapshot } from '@sprint-coder/domain';
 import type { RuntimeWorkspaceSet } from '../runtime-host/protocol';
 import { GITHUB_INPUT_EXAMPLES } from '../github-issue-request';
+import { FOLDER_ADD_REQUEST } from '../chat-continuation';
 import {
   compilePromptGuidance,
   capturePromptWorkspace,
@@ -351,6 +352,20 @@ describe('prompt context compiler', () => {
     expect(compiled.content).toContain('このTurnで明示的に選択されたSkill:');
     expect(compiled.content).toContain('このTurnで接続済みの統合:');
     expect(compiled.context.environment.currentDate).toBe('2026-08-11');
+  });
+
+  it('explains how to request a reference folder when the runtime offers its tool', () => {
+    const marker = FOLDER_ADD_REQUEST;
+    const base = { workspace, workspaceRules: [], vcs: [] };
+    const withTools = compilePromptGuidance({
+      ...base,
+      toolCatalog: catalog([tool('list_reference_folders', 'workspace.read', 'workspace', 'read')]),
+    });
+    expect(withTools.content).toContain(`回答の最後の行に「${marker}」とだけ書く`);
+    expect(withTools.content).toContain('追加される前に中身を推測しない');
+    const withoutTools = compilePromptGuidance({ ...base, toolCatalog: catalog([]) });
+    expect(withoutTools.content).not.toContain(marker);
+    expect(withoutTools.content).toContain('このタスクをプロジェクトに割り当て');
   });
 
   it('tells the primary agent how the user hands a GitHub write to the app, subagents not', () => {
