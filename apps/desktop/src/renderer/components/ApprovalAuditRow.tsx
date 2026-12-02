@@ -4,7 +4,7 @@ import { desktopActionSummary } from '../lib/desktop-action';
 
 const DECISION_LABEL = {
   allow_once: '今回のみ許可しました',
-  allow_task: 'このTask中は許可しました',
+  allow_task: 'このタスク中は許可しました',
   deny: '拒否しました — Runは代替案を続行しました',
 } as const;
 

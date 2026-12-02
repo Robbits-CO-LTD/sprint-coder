@@ -98,7 +98,7 @@ export function SidebarResizer({
     <div
       role="separator"
       aria-orientation="vertical"
-      aria-label="Task履歴の幅"
+      aria-label="タスク履歴の幅"
       aria-valuemin={SIDEBAR_MIN_WIDTH}
       aria-valuemax={maxSidebarWidth(availableWidth)}
       aria-valuenow={width}

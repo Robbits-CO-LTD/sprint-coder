@@ -230,12 +230,12 @@ export function taskRunningWorkArchiveRefusal(work: TaskRunningWork): string {
     // clears a Worker whose exit is still being confirmed as well.
     parts.push('停止を確認できなかったAIの作業');
     const unconfirmed = unconfirmedWorkers > 0 ? '停止や終了' : '停止';
-    return `このTaskは、まだ動いています（${parts.join('／')}）。${first}${unconfirmed}を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。`;
+    return `このタスクは、まだ動いています（${parts.join('／')}）。${first}${unconfirmed}を確認できなかった作業はアプリを再起動して片付けてから、アーカイブしてください。`;
   }
   if (unconfirmedWorkers > 0)
     // Nothing to stop: the background check clears it once the Worker's exit is confirmed.
-    return `このTaskは、まだ動いています（${parts.join('／')}）。${first}Workerの終了を確かめ終わるまで少し待ってから、アーカイブしてください。待っても続く時は、アプリを再起動してください。`;
-  return `このTaskは、まだ動いています（${parts.join('／')}）。${stops.join('、')}で止めてから、アーカイブしてください。`;
+    return `このタスクは、まだ動いています（${parts.join('／')}）。${first}Workerの終了を確かめ終わるまで少し待ってから、アーカイブしてください。待っても続く時は、アプリを再起動してください。`;
+  return `このタスクは、まだ動いています（${parts.join('／')}）。${stops.join('、')}で止めてから、アーカイブしてください。`;
 }
 
 export const taskSummarySchema = z

@@ -557,7 +557,7 @@
   color: var(--text-primary);
   font-size: 13px;
   text-align: left;
-  transition: background var(--t-instant) linear;
+  transition: background var(--t-instant) var(--ease-ui);
 }
 .sb-menu-popover button .icon {
   color: var(--text-secondary);

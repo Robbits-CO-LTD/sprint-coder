@@ -179,7 +179,7 @@ export const WORKER_CANNOT_WRITE_NOTICE =
  * 変わっていない同じファイルへの書き込み）は確認なしで反映される（issue #848）。
  */
 export const WORKER_WRITE_APPROVAL_NOTICE =
-  'ファイルの書き込みは、反映の前に利用者の承認を待ちます（利用者が「Task中許可」を選ぶと、このTaskでは同じ操作は確認なしで反映されます）。拒否された書き込みは同じ内容で繰り返さず、必要な変更内容を報告してください。';
+  'ファイルの書き込みは、反映の前に利用者の承認を待ちます（利用者が「タスク中許可」を選ぶと、このTaskでは同じ操作は確認なしで反映されます）。拒否された書き込みは同じ内容で繰り返さず、必要な変更内容を報告してください。';
 
 /**
  * How much text the Turn has produced, and how much of it came before its last tool call. The

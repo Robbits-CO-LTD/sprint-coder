@@ -23456,7 +23456,7 @@ export function teamRehireBlockedMessage(blockers: readonly TeamRehireBlocker[])
     );
   if (blockers.some(({ kind }) => kind === 'unsettled_workers'))
     steps.push('Worker の AI が終わったと確かめられるまで待つか、アプリを再起動してください。');
-  return `この Task の Team は失敗で終わりましたが、失敗した Team の残りが片付いていないため、新しい Worker を雇えません（Team は失敗のままです）。残っているもの: ${items}。${steps.join('')}片付いてから、もう一度 Worker を雇ってください。`;
+  return `このタスクの Team は失敗で終わりましたが、失敗した Team の残りが片付いていないため、新しい Worker を雇えません（Team は失敗のままです）。残っているもの: ${items}。${steps.join('')}片付いてから、もう一度 Worker を雇ってください。`;
 }
 
 /** A failed Team was asked to hire while its failed run left something unsettled (issue #1269). */

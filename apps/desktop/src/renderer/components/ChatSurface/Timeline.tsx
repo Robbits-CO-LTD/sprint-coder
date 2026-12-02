@@ -367,7 +367,7 @@ export function Timeline({
                 </div>
                 <div className="timeline-welcome-copy">
                   <p className="timeline-welcome-kicker">Sprint Coder</p>
-                  <h2 id="timeline-welcome-title">なんでも相談してください</h2>
+                  <h2 id="timeline-welcome-title">コードの調査や編集を依頼する</h2>
                   <p>
                     {hasWorkspace
                       ? '相談のほか、作業フォルダーのファイルを調べたり編集したりできます。操作の確認は権限の設定に従います。'

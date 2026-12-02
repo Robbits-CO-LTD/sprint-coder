@@ -436,7 +436,6 @@ function DoneScene() {
           ))}
         </svg>
         <span className="setup-sk-beam" />
-        <span className="setup-sk-halo" />
         {glyph !== null && <img className="setup-sk-glyph" src={glyph} alt="" />}
       </span>
     </div>

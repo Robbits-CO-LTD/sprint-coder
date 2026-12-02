@@ -93,7 +93,7 @@ describe('the sidebar with nothing to list', () => {
   it('says there is no Task yet and points at the key that starts one', async () => {
     const createTask = await renderSidebar();
     const empty = container.querySelector('.sb-empty')!;
-    expect(empty.textContent).toBe('Taskはまだありません「新規タスク」から始められます。');
+    expect(empty.textContent).toBe('タスクはまだありません「新規タスク」から始められます。');
     // No second button for it: the key the hint names is the one in the panel.
     expect(empty.querySelector('button')).toBeNull();
     const key = container.querySelector<HTMLButtonElement>(
@@ -116,8 +116,8 @@ describe('the sidebar with nothing to list', () => {
     expect(container.querySelector('[data-task-id="task-1"]')).toBeNull();
     const empty = container.querySelector('.sb-empty')!;
     expect(empty.getAttribute('role')).toBe('status');
-    expect(empty.textContent).toContain('一致するProject・Taskはありません');
-    expect(empty.textContent).not.toContain('Taskはまだありません');
+    expect(empty.textContent).toContain('一致するプロジェクト・タスクはありません');
+    expect(empty.textContent).not.toContain('タスクはまだありません');
 
     const clear = [...empty.querySelectorAll('button')].find(
       (button) => button.textContent === '検索をクリア',
@@ -194,7 +194,11 @@ describe('creating a Task from the sidebar', () => {
 
 describe('the Project menu', () => {
   it.each([
-    { projectMultiFolderUx: true, archived: false, label: 'Projectを編集（名前・フォルダ）' },
+    {
+      projectMultiFolderUx: true,
+      archived: false,
+      label: 'プロジェクトを編集（名前・フォルダー）',
+    },
     { projectMultiFolderUx: false, archived: false, label: '名前を変更' },
     { projectMultiFolderUx: true, archived: true, label: '名前を変更' },
   ])(

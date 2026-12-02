@@ -309,7 +309,7 @@ export function Sidebar({
     <nav
       className="sidebar"
       data-testid="sidebar"
-      aria-label="Task履歴"
+      aria-label="タスク履歴"
       aria-hidden={collapsed || undefined}
       inert={inert}
     >
@@ -335,20 +335,22 @@ export function Sidebar({
           type="search"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="Project・Taskを検索…"
-          aria-label="Project・Taskを検索"
+          placeholder="プロジェクト・タスクを検索…"
+          aria-label="プロジェクト・タスクを検索"
         />
       </div>
       <div className="sb-scroll">
-        {projectLoadState === 'refreshing' && <div className="sb-status">Projectを更新中…</div>}
+        {projectLoadState === 'refreshing' && (
+          <div className="sb-status">プロジェクトを更新中…</div>
+        )}
         {projectLoadState === 'unavailable' && (
           <div className="sb-status" role="status">
-            Project機能はこの環境では利用できません。
+            プロジェクト機能はこの環境では利用できません。
           </div>
         )}
         {projectLoadState === 'stale' && (
           <div className="sb-status sb-status--warning" role="status">
-            Projectの更新に失敗しました。前回の結果を表示しています。
+            プロジェクトの更新に失敗しました。前回の結果を表示しています。
             <button type="button" onClick={() => void refreshProjects()}>
               再試行
             </button>
@@ -359,10 +361,10 @@ export function Sidebar({
             {initialProjectFailure && (
               <div className="sb-status" role={projectLoadState === 'error' ? 'alert' : 'status'}>
                 {projectLoadState === 'loading' ? (
-                  'Projectを読み込み中…'
+                  'プロジェクトを読み込み中…'
                 ) : (
                   <>
-                    Projectを読み込めませんでした。
+                    プロジェクトを読み込めませんでした。
                     {projectLoadError && <span className="sr-only">{projectLoadError}</span>}
                     <button type="button" onClick={() => void refreshProjects()}>
                       再試行
@@ -402,14 +404,14 @@ export function Sidebar({
           query.trim() !== '' ? (
             // A search that finds nothing is not an empty history: say so, and offer the way back.
             <div className="sb-empty" role="status">
-              <p className="sb-empty-title">一致するProject・Taskはありません</p>
+              <p className="sb-empty-title">一致するプロジェクト・タスクはありません</p>
               <button type="button" className="sb-empty-link" onClick={() => setQuery('')}>
                 検索をクリア
               </button>
             </div>
           ) : (
             <div className="sb-empty">
-              <p className="sb-empty-title">Taskはまだありません</p>
+              <p className="sb-empty-title">タスクはまだありません</p>
               {/* Points at the key right above it; a second button here would be the window's
                   third way to do the same thing. */}
               <p className="sb-empty-hint">「新規タスク」から始められます。</p>
@@ -441,7 +443,9 @@ export function Sidebar({
                     if (created !== null) focusLater(`[data-task-id="${created.id}"]`);
                   });
                 }}
-                editLabel={projectMultiFolderUx ? 'Projectを編集（名前・フォルダ）' : undefined}
+                editLabel={
+                  projectMultiFolderUx ? 'プロジェクトを編集（名前・フォルダー）' : undefined
+                }
                 onEdit={() =>
                   projectMultiFolderUx
                     ? setEditorProject(group.project)
@@ -455,7 +459,7 @@ export function Sidebar({
               projection.unassignedArchivedTasks.length > 0) && (
               <section aria-labelledby="unassigned-heading">
                 <div className="sb-section" id="unassigned-heading">
-                  Projectなし
+                  プロジェクトなし
                 </div>
                 {projection.unassignedTasks.map((task) => (
                   <TaskRow key={task.id} task={task} {...rowProps} />
@@ -552,7 +556,7 @@ export function Sidebar({
             <h2>{dialogTitle(dialog)}</h2>
             {dialog.kind === 'create-project' || dialog.kind === 'rename-project' ? (
               <label>
-                Project名
+                プロジェクト名
                 <input
                   autoFocus
                   required
@@ -570,7 +574,7 @@ export function Sidebar({
                   value={moveTarget}
                   onChange={(event) => setMoveTarget(event.target.value)}
                 >
-                  <option value="">Projectなし</option>
+                  <option value="">プロジェクトなし</option>
                   {projects
                     .filter((project) => !project.archived)
                     .map((project) => (
@@ -690,15 +694,15 @@ function ProjectGroup({
             <button
               type="button"
               className="sb-project-new-task"
-              aria-label={`${project.name}にTaskを作成`}
-              title={`${project.name}にTaskを作成`}
+              aria-label={`${project.name}にタスクを作成`}
+              title={`${project.name}にタスクを作成`}
               onClick={onCreateTask}
             >
               <Plus size={14} />
             </button>
           )}
           <details className="sb-menu">
-            <summary aria-label={`${project.name}のメニュー`} title="Projectメニュー">
+            <summary aria-label={`${project.name}のメニュー`} title="プロジェクトメニュー">
               <MoreHorizontal size={14} />
             </summary>
             <div className="sb-menu-popover">
@@ -727,7 +731,7 @@ function ProjectGroup({
       {expanded && (
         <div className="sb-project-tasks">
           {tasks.length === 0 && archivedTasks.length === 0 ? (
-            <div className="sb-project-empty">Taskはありません</div>
+            <div className="sb-project-empty">タスクはありません</div>
           ) : (
             tasks.map((task) => <TaskRow key={task.id} task={task} {...rowProps} />)
           )}
@@ -802,7 +806,7 @@ export function TaskRow({
         onClick={() => onSelect(task.id)}
         title={task.title}
       >
-        <span className="sb-item-title">{task.title || '無題のTask'}</span>
+        <span className="sb-item-title">{task.title || '無題のタスク'}</span>
         {/* One column at the row's end for everything the Task is, besides its title. The Task's
             menu takes this place while the row is pointed at or holds the focus. */}
         <span className="sb-item-meta">
@@ -820,7 +824,7 @@ export function TaskRow({
             if (event.currentTarget.open && !task.archived) void refreshTaskRunningWork(task.id);
           }}
         >
-          <summary aria-label={`${task.title || '無題のTask'}のメニュー`}>
+          <summary aria-label={`${task.title || '無題のタスク'}のメニュー`}>
             <MoreHorizontal size={14} />
           </summary>
           <div className="sb-menu-popover">
@@ -849,7 +853,7 @@ export function TaskRow({
             {canMove && (task.projectId !== null || activeProjects.length > 0) && (
               <button onClick={() => onMove(task)}>
                 <ArrowRightLeft size={16} />
-                Projectを移動
+                プロジェクトを移動
               </button>
             )}
           </div>
@@ -964,19 +968,19 @@ export function TaskActivityIndicator({ activity }: { activity: TaskActivityStat
 function dialogTitle(dialog: Exclude<DialogState, null>): string {
   switch (dialog.kind) {
     case 'create-project':
-      return 'Projectを作成';
+      return 'プロジェクトを作成';
     case 'rename-project':
-      return 'Project名を変更';
+      return 'プロジェクト名を変更';
     case 'archive-project':
-      return 'Projectをアーカイブ';
+      return 'プロジェクトをアーカイブ';
     case 'move-task':
-      return 'Taskを移動';
+      return 'タスクを移動';
   }
 }
 
 function dialogDescription(dialog: Exclude<DialogState, null>): string {
   if (dialog.kind === 'archive-project')
-    return `「${dialog.project.name}」をアーカイブします。配下のTaskと設定は維持されます。`;
+    return `「${dialog.project.name}」をアーカイブします。配下のタスクと設定は維持されます。`;
   return '';
 }
 

@@ -52,7 +52,7 @@ afterEach(() => {
 describe.each(['list', 'canvas'] as const)('%s recovery controls', (view) => {
   it.each([
     ['loading', undefined, false, 'Teamを準備しています'],
-    ['absent', null, false, 'このTaskにはTeamがありません'],
+    ['absent', null, false, 'このタスクにはTeamがありません'],
     ['failed', undefined, true, 'Teamを取得できませんでした'],
   ] as const)(
     'distinguishes %s and keeps Chat and view switching available',

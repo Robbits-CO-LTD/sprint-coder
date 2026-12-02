@@ -318,7 +318,7 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
     try {
       await api.openRetainedWorktree(worktreeRef(taskId, worktree));
     } catch (err) {
-      setError(`フォルダを開けませんでした: ${describeError(err)}`);
+      setError(`フォルダーを開けませんでした: ${describeError(err)}`);
     }
   }
 
@@ -461,8 +461,8 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
                             discard deletes too (issue #580). */}
                         {!worktree.existsOnDisk &&
                           (worktree.submodules
-                            ? '（フォルダはもうありません。破棄すると、Gitの記録に残っているsubmoduleのコミットも削除されます）'
-                            : '（フォルダはもうありません。破棄すると記録だけを片付けます）')}
+                            ? '（フォルダーはもうありません。破棄すると、Gitの記録に残っているsubmoduleのコミットも削除されます）'
+                            : '（フォルダーはもうありません。破棄すると記録だけを片付けます）')}
                       </dd>
                     </div>
                   </dl>
@@ -494,7 +494,7 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
                       disabled={!worktree.existsOnDisk || busy}
                       onClick={() => void openFolder(worktree)}
                     >
-                      <Folder size={14} /> フォルダを開く
+                      <Folder size={14} /> フォルダーを開く
                     </button>
                     <button
                       type="button"

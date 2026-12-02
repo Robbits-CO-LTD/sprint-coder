@@ -211,7 +211,7 @@ describe('the Setup at launch', () => {
     await press('setup-start');
     for (let n = 0; n < 6 && q('[data-testid="setup-next"]'); n++) await press('setup-next');
     expect(q('[data-testid="setup-wizard"]')?.dataset.step).toBe('done');
-    expect(container.textContent).not.toContain('最初の Task を始める');
+    expect(container.textContent).not.toContain('最初のタスクを始める');
     await press('setup-finish');
     expect(q('[data-testid="setup-replay-dialog"]')).toBeNull();
     expect(localStorage.getItem(SETUP_COMPLETE_KEY)).toBe('1');

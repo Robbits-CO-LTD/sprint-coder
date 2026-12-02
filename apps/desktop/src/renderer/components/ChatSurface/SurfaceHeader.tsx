@@ -14,7 +14,7 @@ export function SurfaceHeader({
   return (
     <div className="surface-header">
       <div className="avatar" aria-hidden="true">
-        V
+        L
       </div>
       <div className="role-line">
         <span className="role-name">Assistant</span>

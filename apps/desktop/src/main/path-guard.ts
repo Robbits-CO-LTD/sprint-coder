@@ -378,8 +378,8 @@ export function protectedWorkspaceRootLocationUnknown(
 export function protectedWorkspaceRootLabel(
   classification: Exclude<PathClassification, 'workspace' | 'unclassified'>,
 ): string {
-  if (classification === 'os-protected') return 'OS のシステムフォルダ';
-  if (classification === 'credential') return '認証情報を置くフォルダ';
+  if (classification === 'os-protected') return 'OS のシステムフォルダー';
+  if (classification === 'credential') return '認証情報を置くフォルダー';
   if (classification === 'app-private') return 'アプリの内部データの場所（AppData など）';
   return '鍵などを置く保護された場所';
 }

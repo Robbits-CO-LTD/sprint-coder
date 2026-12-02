@@ -841,7 +841,7 @@ export function DiagnosticsGroup() {
       });
       if (!diagnosticsMounted.current || generation !== diagnosticRequestGeneration.current) return;
       if (diagnostic === null) {
-        setCopyResult({ key: selectionKey, text: 'このTaskに失敗診断はありません' });
+        setCopyResult({ key: selectionKey, text: 'このタスクに失敗診断はありません' });
         return;
       }
       await navigator.clipboard.writeText(diagnostic);
@@ -993,7 +993,7 @@ function SoundEffectsGroup() {
           onChange={(event) => setEnabled(event.target.checked)}
         />
         <span>
-          <strong>Taskの重要な状態を音で知らせる</strong>
+          <strong>タスクの重要な状態を音で知らせる</strong>
           <small>完了、失敗、承認待ちだけをMinimalサウンドで知らせます。</small>
         </span>
       </label>

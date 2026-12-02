@@ -982,7 +982,7 @@ export function Composer({ taskId }: { taskId: string }) {
           {selectedSkills.length > 0 && (
             <p className="composer-skill-hint">
               {creatingSkill
-                ? 'Skill作成は下書きができるまで、このTaskで続けられます。ほかのSkillはこの送信だけで使います。'
+                ? 'Skill作成は下書きができるまで、このタスクで続けられます。ほかのSkillはこの送信だけで使います。'
                 : '選択したSkillはこの送信だけで使います。'}
             </p>
           )}
@@ -1049,7 +1049,7 @@ export function Composer({ taskId }: { taskId: string }) {
               </div>
             )}
             {activatedSkills.length > 0 && (
-              <div className="composer-auto-skill-status" aria-label="このTaskで発火したSkill">
+              <div className="composer-auto-skill-status" aria-label="このタスクで発火したSkill">
                 Activated {activatedSkills.map(({ name }) => name).join(', ')}
               </div>
             )}
@@ -1149,8 +1149,8 @@ export function Composer({ taskId }: { taskId: string }) {
                   goalRequested
                     ? 'Goalを入力（Enterで開始 / Escでキャンセル）'
                     : turnActive
-                      ? 'Turn実行中です。既定ではキューに追加されます (Enter)'
-                      : 'メッセージを送信 (Enterで送信 / Shift+Enterで改行)。/ で Skill を選べます。'
+                      ? '実行中（Enter は既定でキューに追加）'
+                      : '作業を依頼（/ で Skill）'
                 }
                 value={draft}
                 disabled={sending}
@@ -1433,8 +1433,7 @@ function formatGoalDuration(totalSeconds: number): string {
   return rest === 0 ? `${hours}時間` : `${hours}時間${rest}分`;
 }
 
-// Runtime selector chip (FR-SET-03). Falls back to the legacy dummy "GPT-6.2 mini" chip when
-// the backend hasn't wired the `settings` API yet — graceful degrade per the sprint-coder.d.ts contract.
+// Legacy runtime selector for environments that expose the runtime settings bridge.
 function RuntimeChip() {
   const runtimeSupported =
     typeof window !== 'undefined' && typeof window.sprintCoder?.settings?.getRuntime === 'function';
@@ -1452,13 +1451,7 @@ function RuntimeChip() {
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, [open]);
 
-  if (!runtimeSupported) {
-    return (
-      <button type="button" className="cmp-chip" disabled title="モデル選択は今回のスコープ外です">
-        GPT-6.2 mini
-      </button>
-    );
-  }
+  if (!runtimeSupported) return null;
 
   function choose(kind: RuntimeKind) {
     if (runtimeReadinessOf(kind, runtime) !== 'ready') return;
