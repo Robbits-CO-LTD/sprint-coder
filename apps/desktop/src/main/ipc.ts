@@ -2841,6 +2841,24 @@ export class IpcRouter {
         .listDrafts()
         .catch((error) => Promise.reject(skillSettingsPublicError(error))),
     );
+    this.handleMutation(
+      IPC_CHANNELS.skillsImportFolder,
+      emptyPayloadSchema,
+      skillDraftSchema.nullable(),
+      async () => {
+        try {
+          const result = await dialog.showOpenDialog(this.window, {
+            title: 'SKILL.mdのあるフォルダーを選択',
+            properties: ['openDirectory'],
+          });
+          const folder = result.filePaths[0];
+          if (result.canceled || folder === undefined) return null;
+          return await this.skillSettings.importDraftFromFolder(folder);
+        } catch (error) {
+          throw skillSettingsPublicError(error);
+        }
+      },
+    );
     this.handle(
       IPC_CHANNELS.skillsCreateDraft,
       skillDraftCreateInputSchema,
@@ -2850,7 +2868,7 @@ export class IpcRouter {
           .createDraft(input)
           .catch((error) => Promise.reject(skillSettingsPublicError(error))),
     );
-    this.handle(
+    this.handleMutation(
       IPC_CHANNELS.skillsInstallDraft,
       skillDraftInstallInputSchema,
       skillCatalogItemSchema,
@@ -2859,10 +2877,14 @@ export class IpcRouter {
           .installDraft(input.draftId, input.expectedDigest)
           .catch((error) => Promise.reject(skillSettingsPublicError(error))),
     );
-    this.handle(IPC_CHANNELS.skillsDiscardDraft, skillDraftIdInputSchema, z.undefined(), (input) =>
-      this.skillSettings
-        .discardDraft(input.draftId)
-        .catch((error) => Promise.reject(skillSettingsPublicError(error))),
+    this.handleMutation(
+      IPC_CHANNELS.skillsDiscardDraft,
+      skillDraftIdInputSchema,
+      z.undefined(),
+      (input) =>
+        this.skillSettings
+          .discardDraft(input.draftId)
+          .catch((error) => Promise.reject(skillSettingsPublicError(error))),
     );
     this.handle(
       IPC_CHANNELS.skillsRemoveCreated,

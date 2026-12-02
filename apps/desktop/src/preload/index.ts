@@ -1070,6 +1070,8 @@ const api: SprintCoderApi = {
       }),
     listDrafts: () =>
       invoke(IPC_CHANNELS.skillsListDrafts, emptyPayloadSchema, z.array(skillDraftSchema), {}),
+    importFolder: () =>
+      invoke(IPC_CHANNELS.skillsImportFolder, emptyPayloadSchema, skillDraftSchema.nullable(), {}),
     createDraft: (input) =>
       invoke(IPC_CHANNELS.skillsCreateDraft, skillDraftCreateInputSchema, skillDraftSchema, input),
     installDraft: (draftId, expectedDigest, confirmed) =>

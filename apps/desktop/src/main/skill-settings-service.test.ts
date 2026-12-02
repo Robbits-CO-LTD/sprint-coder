@@ -1,7 +1,17 @@
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSkillDraftWithPublicError, SkillSettingsService } from './skill-settings-service';
 
 const roots: string[] = [];
@@ -80,6 +90,178 @@ it('enforces the persisted draft limit before listing and across simultaneous cr
   await atLimit.discardDraft(drafts[0]!.id);
   await atLimit.createDraft(input);
   expect(await atLimit.listDrafts()).toHaveLength(64);
+});
+
+describe('local folder Skill import', () => {
+  const skill = '---\nname: Review\ndescription: Review files\n---\nReview.';
+
+  it('saves a reviewable snapshot and installs only its confirmed contents once', async () => {
+    const root = await home();
+    const folder = join(root, 'review');
+    await mkdir(join(folder, 'references'), { recursive: true });
+    await writeFile(join(folder, 'SKILL.md'), skill);
+    await writeFile(join(folder, 'references', 'guide.md'), 'Original guide');
+    await writeFile(join(root, 'outside.md'), 'Outside the selected folder');
+    const service = new SkillSettingsService({ homePath: root });
+    const draft = await service.importDraftFromFolder(folder);
+
+    expect(draft.compatibility?.requiresConversion).toBe(false);
+    expect(draft.files).toEqual([
+      { path: 'references/guide.md', content: 'Original guide' },
+      { path: 'SKILL.md', content: skill },
+    ]);
+    expect((await service.listCatalog()).items).toEqual([]);
+    const reopened = new SkillSettingsService({ homePath: root });
+    expect(await reopened.listDrafts()).toEqual([draft]);
+    await expect(reopened.installDraft(draft.id, 'a'.repeat(64))).rejects.toMatchObject({
+      code: 'SOURCE_CHANGED',
+    });
+    await writeFile(join(folder, 'references', 'guide.md'), 'Unconfirmed change');
+    const installed = await reopened.installDraft(draft.id, draft.digest);
+    expect(installed.ref.digest).toBe(draft.digest);
+    expect(
+      await readFile(
+        join(root, '.sprintcoder', 'skills', 'created', 'review', 'references', 'guide.md'),
+        'utf8',
+      ),
+    ).toBe('Original guide');
+    expect((await reopened.listCatalog()).items).toHaveLength(1);
+    await expect(reopened.installDraft(draft.id, draft.digest)).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
+    await expect(reopened.importDraftFromFolder(folder)).rejects.toMatchObject({
+      code: 'NAME_EXISTS',
+    });
+  });
+
+  it('keeps a native Claude folder as a review-only draft that can be discarded', async () => {
+    const root = await home();
+    const folder = join(root, 'claude-review');
+    await mkdir(folder);
+    await writeFile(join(folder, 'guide.md'), 'Review guide');
+    await writeFile(join(folder, 'SKILL.md'), `${skill}\nRead @guide.md.`);
+    const service = new SkillSettingsService({ homePath: root });
+    const draft = await service.importDraftFromFolder(folder);
+
+    const reopened = new SkillSettingsService({ homePath: root });
+    expect((await reopened.listDrafts())[0]?.compatibility).toMatchObject({
+      requiresConversion: true,
+      features: expect.arrayContaining(['claude:file-reference']),
+      warnings: expect.arrayContaining([expect.stringContaining('@によるファイル参照')]),
+    });
+    await expect(reopened.installDraft(draft.id, draft.digest)).rejects.toMatchObject({
+      code: 'INVALID_SKILL',
+    });
+    expect((await reopened.listCatalog()).items).toEqual([]);
+    await reopened.discardDraft(draft.id);
+    expect(await reopened.listDrafts()).toEqual([]);
+  });
+
+  it('rejects a missing manifest, an oversized file, credentials and links without creating drafts', async () => {
+    const root = await home();
+    const folder = join(root, 'review');
+    await mkdir(folder);
+    const service = new SkillSettingsService({ homePath: root });
+    await expect(service.importDraftFromFolder(folder)).rejects.toMatchObject({
+      code: 'INVALID_SKILL',
+    });
+    await writeFile(join(folder, 'SKILL.md'), skill);
+    const reference = join(folder, 'guide.md');
+    await writeFile(reference, Buffer.alloc(1024 * 1024 + 1, 'a'));
+    await expect(service.importDraftFromFolder(folder)).rejects.toMatchObject({
+      code: 'INVALID_SKILL',
+    });
+    await writeFile(
+      reference,
+      '-----BEGIN PRIVATE KEY-----\nsynthetic fixture\n-----END PRIVATE KEY-----',
+    );
+    await expect(service.importDraftFromFolder(folder)).rejects.toMatchObject({
+      code: 'INVALID_SKILL',
+    });
+    await rm(reference);
+    const outside = join(root, 'outside');
+    await mkdir(outside);
+    await writeFile(join(outside, 'outside.md'), 'Outside the selected folder');
+    await symlink(
+      outside,
+      join(folder, 'linked'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    await expect(service.importDraftFromFolder(folder)).rejects.toMatchObject({
+      code: 'UNSAFE_SOURCE',
+    });
+    expect(await service.listDrafts()).toEqual([]);
+  });
+
+  it('refuses to install a stored draft whose file contents changed after review', async () => {
+    const root = await home();
+    const folder = join(root, 'review');
+    await mkdir(folder);
+    await writeFile(join(folder, 'SKILL.md'), skill);
+    const service = new SkillSettingsService({ homePath: root });
+    const draft = await service.importDraftFromFolder(folder);
+    await writeFile(
+      join(root, '.sprintcoder', 'skills', 'drafts', draft.id, 'draft.json'),
+      JSON.stringify({ ...draft, files: [{ path: 'SKILL.md', content: `${skill}\nChanged.` }] }),
+    );
+    await expect(service.installDraft(draft.id, draft.digest)).rejects.toMatchObject({
+      code: 'SOURCE_CHANGED',
+    });
+    expect((await service.listCatalog()).items).toEqual([]);
+  });
+
+  it('refuses to install through redirected draft storage or a linked file', async () => {
+    const root = await home();
+    const folder = join(root, 'review');
+    await mkdir(folder);
+    await writeFile(join(folder, 'SKILL.md'), skill);
+    const service = new SkillSettingsService({ homePath: root });
+    const draft = await service.importDraftFromFolder(folder);
+    const draftsRoot = join(root, '.sprintcoder', 'skills', 'drafts');
+    const outside = join(root, 'outside');
+    await rename(draftsRoot, outside);
+    await symlink(outside, draftsRoot, process.platform === 'win32' ? 'junction' : 'dir');
+    await expect(service.installDraft(draft.id, draft.digest)).rejects.toMatchObject({
+      code: 'UNSAFE_SOURCE',
+    });
+    await rm(draftsRoot);
+    await rename(outside, draftsRoot);
+    const json = join(draftsRoot, draft.id, 'draft.json');
+    const externalFile = join(root, 'external-draft.json');
+    await rename(json, externalFile);
+    await link(externalFile, json);
+    await expect(service.installDraft(draft.id, draft.digest)).rejects.toMatchObject({
+      code: 'UNSAFE_SOURCE',
+    });
+    expect((await service.listCatalog()).items).toEqual([]);
+  });
+
+  it('allows the same confirmed install to finish cleanup after an interrupted attempt', async () => {
+    const root = await home();
+    const folder = join(root, 'review');
+    await mkdir(folder);
+    await writeFile(join(folder, 'SKILL.md'), skill);
+    const service = new SkillSettingsService({ homePath: root });
+    const draft = await service.importDraftFromFolder(folder);
+    const store = await service.getStore();
+    const remove = vi
+      .spyOn(store, 'removeCreatedDraft')
+      .mockRejectedValueOnce(new Error('Temporary cleanup failure'));
+    try {
+      await expect(service.installDraft(draft.id, draft.digest)).rejects.toThrow(
+        'Temporary cleanup failure',
+      );
+      expect((await service.listCatalog()).items).toHaveLength(1);
+      expect(await service.listDrafts()).toEqual([draft]);
+      await expect(service.installDraft(draft.id, draft.digest)).resolves.toMatchObject({
+        ref: { digest: draft.digest },
+      });
+      expect(await service.listDrafts()).toEqual([]);
+      expect((await service.listCatalog()).items).toHaveLength(1);
+    } finally {
+      remove.mockRestore();
+    }
+  });
 });
 
 describe('Skill activation source boundary', () => {

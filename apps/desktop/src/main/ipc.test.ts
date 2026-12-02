@@ -8551,6 +8551,7 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.skillsSetDraftSelection]: taskSkillSelectionInputSchema,
   [IPC_CHANNELS.skillsListDrafts]: emptyPayloadSchema,
   [IPC_CHANNELS.skillsCreateDraft]: skillDraftCreateInputSchema,
+  [IPC_CHANNELS.skillsImportFolder]: emptyPayloadSchema,
   [IPC_CHANNELS.skillsInstallDraft]: skillDraftInstallInputSchema,
   [IPC_CHANNELS.skillsDiscardDraft]: skillDraftIdInputSchema,
   [IPC_CHANNELS.skillsRemoveCreated]: createdSkillMutationInputSchema,

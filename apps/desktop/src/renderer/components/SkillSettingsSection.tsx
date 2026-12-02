@@ -31,6 +31,7 @@ export function SkillSettingsSection({
   const [status, setStatus] = useState('');
   const [loading, setLoading] = useState(false);
   const [creatingWithAi, setCreatingWithAi] = useState(false);
+  const [importingFolder, setImportingFolder] = useState(false);
   const opened = useRef(false);
   const readVersion = useRef(0);
   const pendingRead = useRef<{ version: number; promise: Promise<void> } | null>(null);
@@ -106,6 +107,31 @@ export function SkillSettingsSection({
       );
     } finally {
       setCreatingWithAi(false);
+    }
+  }
+
+  async function importFolder() {
+    const api = window.sprintCoder?.skills;
+    if (typeof api?.importFolder !== 'function') return;
+    setImportingFolder(true);
+    clearFeedback();
+    try {
+      const draft = await api.importFolder();
+      if (draft === null) return;
+      setDrafts((current) => [draft, ...current.filter(({ id }) => id !== draft.id)]);
+      readVersion.current++;
+      await refresh();
+      setStatus(`${draft.name}を確認待ちの下書きに追加しました。`);
+    } catch (error) {
+      setError(
+        skillActionFailure(
+          'フォルダーからSkillを取り込めませんでした',
+          error,
+          'SKILL.mdがあるフォルダーを選び直してください。',
+        ),
+      );
+    } finally {
+      setImportingFolder(false);
     }
   }
   async function toggleCreated(item: SkillCatalogItem) {
@@ -225,7 +251,7 @@ export function SkillSettingsSection({
     <section
       className="settings-skills"
       aria-labelledby="settings-skills-title"
-      aria-busy={loading}
+      aria-busy={loading || importingFolder}
     >
       <div className="settings-section-heading">
         <div>
@@ -233,6 +259,16 @@ export function SkillSettingsSection({
           <p>Skillは、AIに繰り返し使わせたい手順をまとめたものです。</p>
         </div>
         <div className="settings-skill-heading-actions">
+          {typeof window.sprintCoder?.skills?.importFolder === 'function' && (
+            <button
+              type="button"
+              className="settings-secondary-button"
+              disabled={loading || importingFolder || pendingDrafts.size > 0}
+              onClick={() => void importFolder()}
+            >
+              フォルダーから取り込む
+            </button>
+          )}
           {onCreateWithAi && (
             <button
               type="button"
@@ -246,7 +282,7 @@ export function SkillSettingsSection({
           <button
             type="button"
             className="settings-secondary-button"
-            disabled={loading || pendingDrafts.size > 0}
+            disabled={loading || importingFolder || pendingDrafts.size > 0}
             onClick={() => void reload()}
           >
             再読み込み
@@ -389,6 +425,27 @@ export function SkillSettingsSection({
               <div>
                 <strong>{draft.name}</strong>
                 <p>{draft.description}</p>
+                {draft.compatibility !== undefined && (
+                  <div>
+                    <p>
+                      {draft.compatibility.requiresConversion
+                        ? 'インストールするには書き方の変換が必要です。'
+                        : '変換せずにインストールできます。'}
+                    </p>
+                    {draft.compatibility.requiresConversion && (
+                      <ul>
+                        {[
+                          ...new Set([
+                            ...draft.compatibility.blockers,
+                            ...draft.compatibility.warnings,
+                          ]),
+                        ].map((reason) => (
+                          <li key={reason}>{reason}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
                 <details
                   className="settings-skill-draft-files"
                   onToggle={(e) => {
@@ -414,7 +471,7 @@ export function SkillSettingsSection({
                 <button
                   type="button"
                   className="settings-secondary-button"
-                  disabled={loading || pendingDrafts.has(draft.id)}
+                  disabled={loading || importingFolder || pendingDrafts.has(draft.id)}
                   onClick={() => void discardDraft(draft)}
                 >
                   破棄
@@ -422,7 +479,13 @@ export function SkillSettingsSection({
                 <button
                   type="button"
                   className="settings-primary-button"
-                  disabled={loading || pendingDrafts.has(draft.id) || !reviewed.has(draft.id)}
+                  disabled={
+                    loading ||
+                    importingFolder ||
+                    pendingDrafts.has(draft.id) ||
+                    !reviewed.has(draft.id) ||
+                    draft.compatibility?.requiresConversion === true
+                  }
                   onClick={() => void installDraft(draft)}
                 >
                   内容を確認してインストール
