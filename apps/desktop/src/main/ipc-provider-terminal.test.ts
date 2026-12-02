@@ -2,6 +2,7 @@ import { TurnStreamingResources } from './turn-streaming-resources';
 import { expect, it, vi } from 'vitest';
 import { IpcRouter } from './ipc';
 import { ProviderVerificationRequiredError } from './provider-verification';
+import { ExternalAcpError } from './external-acp-runtime';
 import { LIST_WORKSPACE_TOOL, SKILL_DRAFT_TOOL } from './provider-workspace-tools';
 import { ToolRegistry } from '@sprint-coder/domain';
 import { IPC_CHANNELS, type ProviderExecutionRequest } from '@sprint-coder/contracts';
@@ -56,16 +57,21 @@ it.each([
   { reasoning: false, antigravityTimeout: true },
   { reasoning: false, antigravityStop: 'stop_unconfirmed' },
   { reasoning: false, antigravityStop: 'runtime_quarantined' },
+  { reasoning: false, antigravityQuarantinedImage: true },
   { reasoning: false, githubIssueDraft: true },
 ] as const)(
-  'settles the Provider Turn ($reasoning, $verificationFailure, $rejectTools, $slowAntigravityLeader, $antigravityTimeout, $antigravityStop, $githubIssueDraft)',
+  'settles the Provider Turn ($reasoning, $verificationFailure, $rejectTools, $slowAntigravityLeader, $antigravityTimeout, $antigravityStop, $antigravityQuarantinedImage, $githubIssueDraft)',
   async ({ reasoning, ...options }) => {
     const slowAntigravityLeader = 'slowAntigravityLeader' in options;
     const antigravityTimeout = 'antigravityTimeout' in options;
     const antigravityStop = 'antigravityStop' in options ? options.antigravityStop : undefined;
+    const antigravityQuarantinedImage = 'antigravityQuarantinedImage' in options;
     const githubIssueDraft = 'githubIssueDraft' in options;
     const antigravity =
-      slowAntigravityLeader || antigravityTimeout || antigravityStop !== undefined;
+      slowAntigravityLeader ||
+      antigravityTimeout ||
+      antigravityStop !== undefined ||
+      antigravityQuarantinedImage;
     const verificationFailure =
       'verificationFailure' in options ? options.verificationFailure : undefined;
     const rejectTools = 'rejectTools' in options ? options.rejectTools : undefined;
@@ -265,8 +271,27 @@ it.each([
         projectSnapshotDigest: null,
       })),
       acknowledgeRuntimeContext: vi.fn(),
-      prepareProviderTurnImageAttachments: vi.fn(() => undefined),
-      providerImageAttachmentStillValid: vi.fn().mockResolvedValue(true),
+      prepareProviderTurnImageAttachments: vi.fn(() =>
+        antigravityQuarantinedImage
+          ? {
+              binding: {},
+              inlineImages: [{ mimeType: 'image/png', base64: 'QUJD' }],
+              auditImages: [
+                {
+                  id: 'fixture-image',
+                  mimeType: 'image/png',
+                  byteLength: 3,
+                  sha256: 'a'.repeat(64),
+                },
+              ],
+              manifestDigest: 'b'.repeat(64),
+              byteCount: 3,
+            }
+          : undefined,
+      ),
+      providerImageAttachmentStillValid: antigravityQuarantinedImage
+        ? vi.fn().mockRejectedValue(new ExternalAcpError('runtime_quarantined'))
+        : vi.fn().mockResolvedValue(true),
       providerEgressTrustForConnection: () => 'trusted-local',
       teamCoordinator: { hasUnfinishedTeamWork: () => false },
       applyProviderTurnEvent: vi.fn(),
@@ -417,6 +442,19 @@ it.each([
       );
       expect(quarantinedRuntimeTasks.has(taskId)).toBe(antigravityStop === 'stop_unconfirmed');
       expect(execute).toHaveBeenCalledOnce();
+      return;
+    }
+    if (antigravityQuarantinedImage) {
+      expect(fakeRouter.providerImageAttachmentStillValid).toHaveBeenCalledOnce();
+      expect(fakeRouter.finishAndAdvance).toHaveBeenCalledExactlyOnceWith(
+        taskId,
+        turnId,
+        'failed',
+        undefined,
+        'cli_stop_unconfirmed',
+      );
+      expect(quarantinedRuntimeTasks.has(taskId)).toBe(false);
+      expect(execute).not.toHaveBeenCalled();
       return;
     }
     if (verificationFailure !== undefined) {

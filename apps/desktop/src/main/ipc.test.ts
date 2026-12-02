@@ -187,8 +187,13 @@ import {
   type ImageAttachmentRuntimeSnapshot,
 } from './image-attachment-capability';
 import { BUILTIN_CODEX_CONNECTION_ID } from './connection-identity';
-import { ProviderVerificationRequiredError } from './provider-verification';
-import { ExternalAcpError } from './external-acp-runtime';
+import {
+  ProviderVerificationRequiredError,
+  ProviderVerificationService,
+} from './provider-verification';
+import { ExternalAcpError, ExternalAcpRuntime } from './external-acp-runtime';
+import { EXTERNAL_ACP_AGENTS } from './external-acp-profile';
+import { MainProviderRegistry } from './provider-runtime';
 import { requiresTeamWorkersInput } from './team-tools';
 import {
   TeamWorkspaceRepositoryError,
@@ -956,6 +961,17 @@ describe('image attachment public errors', () => {
       retryable: false,
     });
   });
+
+  it.each(['stop_unconfirmed', 'runtime_quarantined'])(
+    'keeps restart guidance at the public image send boundary for %s',
+    (code) => {
+      expect(toPublicError(new ExternalAcpError(code))).toMatchObject({
+        code: 'RUNTIME_STOP_UNCONFIRMED',
+        userMessage: expect.stringContaining('アプリを再起動'),
+        retryable: false,
+      });
+    },
+  );
 });
 
 it('preserves the fixed workspace Git guidance at the public IPC boundary', () => {
@@ -1486,8 +1502,10 @@ describe('Main image attachment dispatch boundary', () => {
         }),
       );
       const ensureProviderEndpointConsent = vi.fn().mockResolvedValue(connection);
+      const resolveProviderRuntime = vi.fn<() => unknown>(() => ({ captureImageInputCapability }));
       const router = Object.create(IpcRouter.prototype) as IpcRouter;
       let handler: ((input: { taskId: string }) => Promise<ImageAttachmentCapability>) | undefined;
+      let verifyConnection: ((input: { connectionId: string }) => Promise<unknown>) | undefined;
       type DropInput = z.infer<typeof imageAttachmentDropInputSchema>;
       let handleDrop:
         | ((
@@ -1498,6 +1516,7 @@ describe('Main image attachment dispatch boundary', () => {
         | undefined;
       const taskRunningWork = vi.fn().mockReturnValue(null);
       const getProviderConnection = vi.fn().mockReturnValue(connection);
+      const updateProviderConnectionVerification = vi.fn();
       const addFromPath = vi.fn(
         async (_taskId: string, _path: string, assertAllowed: () => void) => {
           assertAllowed();
@@ -1508,6 +1527,8 @@ describe('Main image attachment dispatch boundary', () => {
         handle: (channel: string, _input: unknown, _output: unknown, callback: unknown) => {
           if (channel === IPC_CHANNELS.attachmentsCapability) handler = callback as typeof handler;
           if (channel === IPC_CHANNELS.attachmentsDrop) handleDrop = callback as typeof handleDrop;
+          if (channel === IPC_CHANNELS.providersVerifyConnection)
+            verifyConnection = callback as typeof verifyConnection;
         },
         handleMutation: vi.fn(),
         attachmentDropObservations: new Map(),
@@ -1526,14 +1547,16 @@ describe('Main image attachment dispatch boundary', () => {
           getImageAttachmentAcceptanceSelection: getSelection,
           listDraftImageAttachments: vi.fn(),
           getProviderConnection,
+          updateProviderConnectionVerification,
         },
         ensureProviderEndpointConsent,
         providerVerification: { requireVerifiedForExecution },
-        providerRegistry: { resolve: () => ({ captureImageInputCapability }) },
+        providerRegistry: { resolve: resolveProviderRuntime },
       });
       router.register();
       return {
         read: () => handler!({ taskId: selection.taskId }),
+        verify: () => verifyConnection!({ connectionId: connection.id }),
         drop: (
           selectionIdentity: string,
           paths: string[],
@@ -1554,12 +1577,14 @@ describe('Main image attachment dispatch boundary', () => {
         addFromPath,
         taskRunningWork,
         getProviderConnection,
+        updateProviderConnectionVerification,
         codexCurrent,
         currentImageAttachmentCapability,
         captureImageAttachmentCapability,
         getSelection,
         requireVerifiedForExecution,
         captureImageInputCapability,
+        resolveProviderRuntime,
         ensureProviderEndpointConsent,
         connection,
       };
@@ -1826,6 +1851,96 @@ describe('Main image attachment dispatch boundary', () => {
         selectionIdentity: null,
         retryable: false,
       });
+    });
+
+    it('reports live ACP quarantine before the stored connection-check failure', async () => {
+      const fixture = capabilityHandler();
+      const unavailable = {
+        ...fixture.connection,
+        runtimeKind: 'builtin_cli',
+        verification: { status: 'unavailable', verifiedAt: null, expiresAt: null, message: null },
+      };
+      fixture.getProviderConnection.mockReturnValue(unavailable);
+      const verification = new ProviderVerificationService(
+        {
+          getProviderConnection: fixture.getProviderConnection,
+          updateProviderConnectionVerification: vi.fn(),
+        },
+        new MainProviderRegistry(),
+      );
+      fixture.requireVerifiedForExecution.mockImplementation(
+        verification.requireVerifiedForExecution.bind(verification),
+      );
+      const agent = EXTERNAL_ACP_AGENTS.find(
+        ({ connectionId }) => connectionId === unavailable.id,
+      )!;
+      const runtime = new ExternalAcpRuntime(agent, tmpdir());
+      fixture.resolveProviderRuntime.mockReturnValue(runtime);
+      Object.assign(runtime, { quarantined: true });
+      const probe = vi.spyOn(runtime, 'captureImageInputCapability');
+
+      await expect(fixture.read()).resolves.toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining('アプリを再起動'),
+        selectionIdentity: null,
+        retryable: false,
+      });
+      expect(fixture.requireVerifiedForExecution).not.toHaveBeenCalled();
+      expect(probe).not.toHaveBeenCalled();
+
+      const restarted = new ExternalAcpRuntime(agent, tmpdir());
+      fixture.resolveProviderRuntime.mockReturnValue(restarted);
+      const restartedProbe = vi.spyOn(restarted, 'captureImageInputCapability');
+      await expect(fixture.read()).resolves.toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining('ネットワークとプロバイダー接続'),
+        selectionIdentity: null,
+        retryable: true,
+      });
+      expect(fixture.requireVerifiedForExecution).toHaveBeenCalledOnce();
+      expect(restartedProbe).not.toHaveBeenCalled();
+    });
+
+    it('reports quarantine in Settings without persisting a new connection failure', async () => {
+      const fixture = capabilityHandler();
+      const stored = {
+        ...fixture.connection,
+        runtimeKind: 'builtin_cli',
+        verification: { status: 'not_required', verifiedAt: null, expiresAt: null, message: null },
+      };
+      fixture.getProviderConnection.mockReturnValue(stored);
+      fixture.ensureProviderEndpointConsent.mockResolvedValue(stored);
+      const agent = EXTERNAL_ACP_AGENTS.find(({ connectionId }) => connectionId === stored.id)!;
+      const runtime = new ExternalAcpRuntime(agent, tmpdir());
+      Object.assign(runtime, { quarantined: true });
+      fixture.resolveProviderRuntime.mockReturnValue(runtime);
+      await expect(fixture.verify()).resolves.toMatchObject({
+        verification: {
+          status: 'unavailable',
+          message: expect.stringContaining('アプリを再起動'),
+        },
+      });
+      expect(fixture.updateProviderConnectionVerification).not.toHaveBeenCalled();
+
+      const restarted = new ExternalAcpRuntime(agent, tmpdir());
+      fixture.resolveProviderRuntime.mockReturnValue(restarted);
+      vi.spyOn(restarted, 'captureImageInputCapability').mockResolvedValue({
+        value: true,
+        revision: 'image-after-restart',
+        capturedAtMs: Date.now(),
+      });
+      const verification = new ProviderVerificationService(
+        {
+          getProviderConnection: fixture.getProviderConnection,
+          updateProviderConnectionVerification: fixture.updateProviderConnectionVerification,
+        },
+        new MainProviderRegistry(),
+      );
+      fixture.requireVerifiedForExecution.mockImplementation(
+        verification.requireVerifiedForExecution.bind(verification),
+      );
+      await expect(fixture.read()).resolves.toMatchObject({ status: 'supported' });
+      expect(fixture.requireVerifiedForExecution).toHaveBeenCalledOnce();
     });
 
     it('reports a disabled connection without probing or requesting consent', async () => {

@@ -102,19 +102,26 @@ export class ExternalAcpRuntime implements ProviderRuntime {
     private readonly profileHome: string,
   ) {}
 
+  assertNotQuarantined(): void {
+    // This request did not launch a process. Only the original request has an unconfirmed stop.
+    if (this.quarantined) throw new ExternalAcpError('runtime_quarantined');
+  }
+
   async verify(
     connection: ProviderConnection,
     signal: AbortSignal,
     signIn = false,
-  ): Promise<ProviderVerificationResult> {
+  ): Promise<ProviderVerificationResult & { restartRequired: boolean }> {
     let message: string | null = null;
     let status: ProviderVerificationResult['status'] = 'unavailable';
+    let restartRequired = false;
     try {
       const models = await this.listModels(connection, signal, signIn);
       if (models.length > 0) status = 'verified';
       else message = `${this.agent.name} CLI の利用可能なモデルがありません。`;
     } catch (error) {
       const code = error instanceof ExternalAcpError ? error.code : 'unavailable';
+      restartRequired = externalAcpRestartRequired(code);
       if (code === 'authentication_required') status = 'invalid_credentials';
       message =
         code === 'cli_missing'
@@ -123,7 +130,7 @@ export class ExternalAcpRuntime implements ProviderRuntime {
             ? 'OpenCode CLI 2.2.3 以上のバージョン 2 が必要です。'
             : code === 'authentication_required'
               ? `${this.agent.name} CLI にログインしてください。`
-              : externalAcpRestartRequired(code)
+              : restartRequired
                 ? STOP_UNCONFIRMED_MESSAGE
                 : `${this.agent.name} CLI の接続を確認できませんでした。`;
     }
@@ -132,6 +139,7 @@ export class ExternalAcpRuntime implements ProviderRuntime {
       verifiedAt: new Date().toISOString(),
       expiresAt: new Date(Date.now() + 300_000).toISOString(),
       message,
+      restartRequired,
     };
   }
 
@@ -445,8 +453,7 @@ export class ExternalAcpRuntime implements ProviderRuntime {
   ) {
     signal.throwIfAborted();
     if (this.disposed) throw new ExternalAcpError('unavailable');
-    // This request did not launch a process. Only the original request has an unconfirmed stop.
-    if (this.quarantined) throw new ExternalAcpError('runtime_quarantined');
+    this.assertNotQuarantined();
     const executable = resolveExternalAcpCli(this.agent);
     if (executable === undefined) throw new ExternalAcpError('cli_missing');
     const profile = prepareExternalAcpProfile(this.agent, this.profileHome);

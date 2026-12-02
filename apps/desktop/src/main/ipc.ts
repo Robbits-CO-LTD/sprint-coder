@@ -3331,12 +3331,16 @@ export class IpcRouter {
         if (!(runtime instanceof ExternalAcpRuntime))
           throw new Error('External CLI runtime is unavailable');
         const result = await runtime.verify(connection, AbortSignal.timeout(150_000), true);
-        return this.persistence.updateProviderConnectionVerification(connection.id, {
+        const verification: ProviderConnection['verification'] = {
           status: result.status,
           verifiedAt: result.verifiedAt,
           expiresAt: null,
           message: result.message,
-        });
+        };
+        // A runtime quarantine lasts until restart and does not change the stored connection.
+        if (result.restartRequired)
+          return { ...this.persistence.getProviderConnection(connection.id), verification };
+        return this.persistence.updateProviderConnectionVerification(connection.id, verification);
       },
     );
     this.handleMutation(
@@ -8987,6 +8991,11 @@ export class IpcRouter {
       if (!connection.enabled) throw new ProviderImageProbeError('connection_disabled');
       await this.ensureProviderEndpointConsent(connection, false);
       controller.signal.throwIfAborted();
+      if (isExternalAcpConnection(connection.id)) {
+        // A stored unsuccessful verification does not explain a live runtime quarantine.
+        const runtime = this.providerRegistry.resolve(connection);
+        if (runtime instanceof ExternalAcpRuntime) runtime.assertNotQuarantined();
+      }
       const verified = await this.providerVerification.requireVerifiedForExecution(
         connection.id,
         controller.signal,
@@ -10599,6 +10608,18 @@ export class IpcRouter {
         if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
         if (error instanceof ProviderVerificationRequiredError)
           this.finishAndAdvance(taskId, started.turnId, 'failed', undefined, error.failureReason);
+        else if (
+          externalCli &&
+          error instanceof ExternalAcpError &&
+          externalAcpRestartRequired(error.code)
+        )
+          this.finishAndAdvance(
+            taskId,
+            started.turnId,
+            'failed',
+            undefined,
+            'cli_stop_unconfirmed',
+          );
         else if (externalCli)
           this.finishAndAdvance(taskId, started.turnId, 'failed', undefined, 'cli_failed');
         else this.finishAndAdvance(taskId, started.turnId, 'failed');
@@ -12154,6 +12175,13 @@ export function toPublicError(error: unknown): PublicError {
     return { code: 'INVALID_REQUEST', userMessage: error.message, retryable: false };
   if (error instanceof RetiredManagedLocalError)
     return { code: 'RUNTIME_UNAVAILABLE', userMessage: error.message, retryable: false };
+  if (error instanceof ExternalAcpError && externalAcpRestartRequired(error.code))
+    return {
+      code: 'RUNTIME_STOP_UNCONFIRMED',
+      userMessage:
+        'CLIの停止を確認できませんでした。アプリを再起動してからもう一度お試しください。',
+      retryable: false,
+    };
   if (error instanceof ImageAttachmentValidationError || error instanceof GithubIssueError)
     return { code: 'INVALID_REQUEST', userMessage: error.message, retryable: false };
   if (error instanceof ImageAttachmentLimitError)
