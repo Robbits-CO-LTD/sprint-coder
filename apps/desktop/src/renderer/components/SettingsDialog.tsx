@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useAppStore } from '../store/appStore';
+import type { TurnRuntimeState } from '../store/task-turn-projection';
 import { Check, X } from './icons';
 import {
   CLI_CHECKING_LABEL,
@@ -821,21 +822,61 @@ export function UpdateHealthGroup() {
   );
 }
 
-/** Read-only facts the renderer already holds. No new backend call: application info and Runtime
- * liveness are loaded at launch, and the settings page only presents that canonical snapshot. */
+function activeDiagnosticTurnId(turn: TurnRuntimeState | undefined): string | undefined {
+  return turn?.status === 'running' || turn?.status === 'canceling' ? turn.turnId : undefined;
+}
+
+function failureDiagnosticTarget(
+  taskId: string | null,
+  latestFailedTurnId: string | null | undefined,
+  activeTurnId: string | undefined,
+  runtimeStatus: RuntimeStatus | null,
+) {
+  const matchingNativeFailure =
+    runtimeStatus?.state === 'failed' &&
+    runtimeStatus.taskId === taskId &&
+    runtimeStatus.turnId !== null &&
+    (runtimeStatus.turnId === latestFailedTurnId ||
+      (latestFailedTurnId !== undefined && runtimeStatus.turnId === activeTurnId))
+      ? runtimeStatus
+      : null;
+  // Native status can arrive just before the terminal Turn event updates the Task snapshot.
+  const turnId = matchingNativeFailure?.turnId ?? latestFailedTurnId ?? undefined;
+  const workerOnly = latestFailedTurnId === null && matchingNativeFailure === null;
+  return {
+    turnId,
+    workerOnly,
+    diagnosticId: matchingNativeFailure?.diagnosticId ?? undefined,
+    unavailable:
+      (!workerOnly && turnId === undefined) || matchingNativeFailure?.diagnosticId === null,
+  };
+}
+
+/** Displays application and Runtime status and copies a safe diagnostic for the selected Task. */
 export function DiagnosticsGroup() {
   const runtimeStatus = useAppStore((s) => s.runtimeStatus);
   const recovery = useAppStore((s) => s.recovery);
   const appVersion = useAppStore((s) => s.appVersion);
   const selectedTaskId = useAppStore((s) => s.selectedTaskId);
-  const currentDiagnosticId =
-    runtimeStatus?.state === 'failed' && runtimeStatus.taskId === selectedTaskId
-      ? (runtimeStatus.diagnosticId ?? undefined)
-      : undefined;
-  const currentFailureCannotBeCopied =
-    runtimeStatus?.state === 'failed' &&
-    (runtimeStatus.taskId !== selectedTaskId || runtimeStatus.diagnosticId === null);
-  const diagnosticSelectionKey = `${selectedTaskId ?? 'none'}:${currentDiagnosticId ?? 'latest'}`;
+  const loadingMessages = useAppStore((s) => s.loadingMessages);
+  const latestFailedTurnId = useAppStore((s) =>
+    selectedTaskId === null ? undefined : s.latestFailedTurnIdByTask[selectedTaskId],
+  );
+  const activeTurnId = useAppStore((s) =>
+    selectedTaskId === null ? undefined : activeDiagnosticTurnId(s.turnByTask[selectedTaskId]),
+  );
+  const target = failureDiagnosticTarget(
+    selectedTaskId,
+    latestFailedTurnId,
+    activeTurnId,
+    runtimeStatus,
+  );
+  const diagnosticSelectionKey = JSON.stringify([
+    selectedTaskId,
+    target.turnId,
+    target.diagnosticId,
+    target.workerOnly,
+  ]);
   const [copyResult, setCopyResult] = useState<{ key: string; text: string } | null>(null);
   const [copyPending, setCopyPending] = useState<{ key: string; generation: number } | null>(null);
   const diagnosticRequestGeneration = useRef(0);
@@ -843,7 +884,15 @@ export function DiagnosticsGroup() {
 
   useEffect(() => {
     diagnosticsMounted.current = true;
+    const unsubscribe = useAppStore.subscribe((state, previous) => {
+      if (
+        state.selectedTaskId !== previous.selectedTaskId ||
+        (state.loadingMessages && !previous.loadingMessages)
+      )
+        diagnosticRequestGeneration.current += 1;
+    });
     return () => {
+      unsubscribe();
       diagnosticsMounted.current = false;
       diagnosticRequestGeneration.current += 1;
     };
@@ -854,9 +903,22 @@ export function DiagnosticsGroup() {
   }, [diagnosticSelectionKey]);
 
   async function copyFailureDiagnostic(): Promise<void> {
-    if (selectedTaskId === null || window.sprintCoder?.runtime?.getFailureDiagnostic === undefined)
+    if (
+      selectedTaskId === null ||
+      loadingMessages ||
+      window.sprintCoder?.runtime?.getFailureDiagnostic === undefined
+    )
       return;
-    if (currentFailureCannotBeCopied) {
+    const query = target.workerOnly
+      ? { taskId: selectedTaskId, workerOnly: true as const }
+      : target.turnId === undefined
+        ? undefined
+        : {
+            taskId: selectedTaskId,
+            turnId: target.turnId,
+            ...(target.diagnosticId === undefined ? {} : { diagnosticId: target.diagnosticId }),
+          };
+    if (query === undefined || target.unavailable) {
       setCopyResult({
         key: diagnosticSelectionKey,
         text: '現在の失敗にはコピー可能な診断がありません',
@@ -864,25 +926,45 @@ export function DiagnosticsGroup() {
       return;
     }
     const taskId = selectedTaskId;
-    const diagnosticId = currentDiagnosticId;
     const selectionKey = diagnosticSelectionKey;
     const generation = ++diagnosticRequestGeneration.current;
+    const selectionStillCurrent = () => {
+      if (!diagnosticsMounted.current || generation !== diagnosticRequestGeneration.current)
+        return false;
+      const current = useAppStore.getState();
+      const currentTarget = failureDiagnosticTarget(
+        current.selectedTaskId,
+        current.latestFailedTurnIdByTask[taskId],
+        activeDiagnosticTurnId(current.turnByTask[taskId]),
+        current.runtimeStatus,
+      );
+      return (
+        current.selectedTaskId === taskId &&
+        !current.loadingMessages &&
+        !currentTarget.unavailable &&
+        currentTarget.workerOnly === target.workerOnly &&
+        currentTarget.turnId === target.turnId &&
+        currentTarget.diagnosticId === target.diagnosticId
+      );
+    };
     setCopyPending({ key: selectionKey, generation });
     try {
-      const diagnostic = await window.sprintCoder.runtime.getFailureDiagnostic({
-        taskId,
-        ...(diagnosticId === undefined ? {} : { diagnosticId }),
-      });
-      if (!diagnosticsMounted.current || generation !== diagnosticRequestGeneration.current) return;
+      const diagnostic = await window.sprintCoder.runtime.getFailureDiagnostic(query);
+      if (!selectionStillCurrent()) return;
       if (diagnostic === null) {
-        setCopyResult({ key: selectionKey, text: 'このタスクに失敗診断はありません' });
+        setCopyResult({
+          key: selectionKey,
+          text: target.workerOnly
+            ? 'このタスクに Team の失敗診断はありません'
+            : 'この実行に失敗診断はありません',
+        });
         return;
       }
       await navigator.clipboard.writeText(diagnostic);
-      if (!diagnosticsMounted.current || generation !== diagnosticRequestGeneration.current) return;
+      if (!selectionStillCurrent()) return;
       setCopyResult({ key: selectionKey, text: '失敗診断をコピーしました' });
     } catch {
-      if (diagnosticsMounted.current && generation === diagnosticRequestGeneration.current)
+      if (selectionStillCurrent())
         setCopyResult({ key: selectionKey, text: '失敗診断をコピーできませんでした' });
     } finally {
       if (diagnosticsMounted.current)
@@ -913,13 +995,14 @@ export function DiagnosticsGroup() {
           className="settings-secondary-button"
           disabled={
             selectedTaskId === null ||
-            currentFailureCannotBeCopied ||
+            loadingMessages ||
+            target.unavailable ||
             copyPending?.key === diagnosticSelectionKey
           }
           onClick={() => void copyFailureDiagnostic()}
           data-testid="settings-copy-runtime-diagnostic"
         >
-          最新の失敗診断をコピー
+          {target.workerOnly ? 'Team の失敗診断をコピー' : '最新の失敗診断をコピー'}
         </button>
         {copyResult?.key === diagnosticSelectionKey && (
           <span className="settings-hint" role="status">

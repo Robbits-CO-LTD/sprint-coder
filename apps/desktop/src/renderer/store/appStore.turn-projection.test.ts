@@ -68,6 +68,7 @@ describe('Task Turn subscription projection boundary', () => {
     useAppStore.setState({
       selectedTaskId: null,
       turnByTask: {},
+      latestFailedTurnIdByTask: {},
       queuedByTask: {},
       lastSeqByTask: {},
       messagesByTask: {},
@@ -257,12 +258,14 @@ describe('Task Turn subscription projection boundary', () => {
       Promise.resolve({
         ...snapshot(2),
         turnFailures: [{ turnId: 'old-turn', reason: 'api_timeout' }],
+        latestFailedTurnId: 'old-turn',
       }),
     ]);
     await useAppStore.getState().selectTask('task-a');
     expect(useAppStore.getState().turnFailuresByTask['task-a']).toEqual({
       'old-turn': 'api_timeout',
     });
+    expect(useAppStore.getState().latestFailedTurnIdByTask['task-a']).toBe('old-turn');
     h.subscriptions[0]!.listener({
       type: 'turn.completed',
       taskId: 'task-a',
@@ -276,6 +279,23 @@ describe('Task Turn subscription projection boundary', () => {
       'old-turn': 'api_timeout',
       'turn-a': 'cli_credentials',
     });
+    expect(useAppStore.getState().latestFailedTurnIdByTask['task-a']).toBe('turn-a');
+  });
+
+  it('keeps a cached failure identity unavailable when the replacement snapshot fails', async () => {
+    const replacement = deferred<TurnSnapshot>();
+    harness([
+      Promise.resolve({ ...snapshot(2), latestFailedTurnId: 'cached-failure' }),
+      replacement.promise,
+    ]);
+    await useAppStore.getState().selectTask('task-a');
+    expect(useAppStore.getState().latestFailedTurnIdByTask['task-a']).toBe('cached-failure');
+    const reselected = useAppStore.getState().selectTask('task-a');
+    expect(useAppStore.getState().latestFailedTurnIdByTask['task-a']).toBeUndefined();
+    replacement.reject(new Error('synthetic snapshot failure'));
+    await reselected;
+    expect(useAppStore.getState().loadingMessages).toBe(false);
+    expect(useAppStore.getState().latestFailedTurnIdByTask['task-a']).toBeUndefined();
   });
 
   it('keeps a card withdrawn unanswered in the history, and records a stopped Turn (issue #1285)', async () => {

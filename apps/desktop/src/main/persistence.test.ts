@@ -3466,7 +3466,7 @@ if (runsWithElectronAbi)
       reopened.close();
     });
 
-    it('persists one safe Provider diagnostic per Turn and reads the same row by Task or id', () => {
+    it('persists one safe Provider diagnostic per Turn and scopes exact reads to the Task', () => {
       const { persistence, path } = createPersistence();
       const task = persistence.createTask('provider diagnostic');
       const turn = persistence.startTurn(task.id, 'private prompt canary');
@@ -3521,6 +3521,49 @@ if (runsWithElectronAbi)
         turnId: turn.turnId,
       });
       expect(JSON.stringify(byTask)).not.toContain('private prompt canary');
+      expect(
+        reopened.getRuntimeFailureDiagnostic({ taskId: task.id, workerOnly: true }),
+      ).toBeNull();
+
+      reopened.completeTurn(task.id, turn.turnId, 'failed');
+      const newer = reopened.startTurn(task.id, 'second synthetic request');
+      const newerDiagnostic = reopened.recordRuntimeFailureDiagnostic(task.id, newer.turnId, {
+        ...diagnostic,
+        diagnosticId: randomUUID(),
+      });
+      reopened.completeTurn(task.id, newer.turnId, 'failed');
+      const next = reopened.startTurn(task.id, 'third synthetic request');
+      expect(reopened.snapshot(task.id).latestFailedTurnId).toBe(newer.turnId);
+      expect(
+        reopened.getRuntimeFailureDiagnostic({ taskId: task.id, turnId: turn.turnId }),
+      ).toEqual(byId);
+      expect(
+        reopened.getRuntimeFailureDiagnostic({
+          taskId: task.id,
+          turnId: newer.turnId,
+          diagnosticId: newerDiagnostic.diagnosticId,
+        }),
+      ).toMatchObject({ diagnosticId: newerDiagnostic.diagnosticId });
+      expect(
+        reopened.getRuntimeFailureDiagnostic({
+          taskId: task.id,
+          turnId: newer.turnId,
+          diagnosticId: persisted.diagnosticId,
+        }),
+      ).toBeNull();
+      const otherTask = reopened.createTask('unrelated diagnostic task');
+      expect(
+        reopened.getRuntimeFailureDiagnostic({
+          taskId: otherTask.id,
+          turnId: newer.turnId,
+          diagnosticId: newerDiagnostic.diagnosticId,
+        }),
+      ).toBeNull();
+      reopened.completeTurn(task.id, next.turnId, 'failed');
+      expect(reopened.snapshot(task.id).latestFailedTurnId).toBe(next.turnId);
+      expect(
+        reopened.getRuntimeFailureDiagnostic({ taskId: task.id, turnId: next.turnId }),
+      ).toBeNull();
       reopened.close();
     });
 

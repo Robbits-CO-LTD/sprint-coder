@@ -2603,7 +2603,12 @@ export class IpcRouter {
         const diagnostic = this.persistence.getRuntimeFailureDiagnostic(input);
         if (
           diagnostic === null ||
-          (input.taskId !== undefined && diagnostic.taskId !== input.taskId)
+          diagnostic.taskId !== input.taskId ||
+          (input.turnId !== undefined && diagnostic.turnId !== input.turnId) ||
+          (input.diagnosticId !== undefined && diagnostic.diagnosticId !== input.diagnosticId) ||
+          (input.workerOnly === true
+            ? diagnostic.attemptId === undefined
+            : input.turnId !== undefined && diagnostic.attemptId !== undefined)
         )
           return null;
         return JSON.stringify(diagnostic, null, 2);

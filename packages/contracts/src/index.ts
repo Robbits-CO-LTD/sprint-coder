@@ -2864,6 +2864,8 @@ export const turnSnapshotSchema = z
       .array(z.object({ turnId: idSchema, reason: turnFailureReasonSchema }).strict())
       .max(4_096)
       .optional(),
+    /** Latest failed foreground Turn by completion sequence, including failures without a reason. */
+    latestFailedTurnId: idSchema.nullable().optional(),
     /**
      * The Task's kept Auto decision rows — the newest 200 denials and the newest 200 others, oldest
      * first — up to `lastSeq` (issue #863). Read in the same call as the counts below and
@@ -4877,7 +4879,9 @@ export type RuntimeStatus = z.infer<typeof runtimeStatusSchema>;
 export const runtimeFailureDiagnosticQuerySchema = z
   .object({
     taskId: idSchema,
+    turnId: idSchema.optional(),
     diagnosticId: idSchema.optional(),
+    workerOnly: z.literal(true).optional(),
   })
   .strict();
 export const runtimeFailureDiagnosticExportSchema = z.string().max(20_000).nullable();
@@ -5101,7 +5105,9 @@ export interface SprintCoderApi {
     /** Subscribes to Runtime process liveness. Returns an unsubscribe function. */
     subscribeStatus(listener: (status: RuntimeStatus) => void): () => void;
     /** Returns a redacted JSON diagnostic for the latest failed Turn or a diagnostic id. */
-    getFailureDiagnostic(input: { taskId: string; diagnosticId?: string }): Promise<string | null>;
+    getFailureDiagnostic(
+      input: z.input<typeof runtimeFailureDiagnosticQuerySchema>,
+    ): Promise<string | null>;
   };
   updates: {
     subscribeHealth(listener: (health: UpdateHealth) => void): () => void;
