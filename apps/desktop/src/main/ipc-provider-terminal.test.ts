@@ -5,7 +5,7 @@ import { ProviderVerificationRequiredError } from './provider-verification';
 import { LIST_WORKSPACE_TOOL, SKILL_DRAFT_TOOL } from './provider-workspace-tools';
 import { ToolRegistry } from '@sprint-coder/domain';
 import type { ProviderExecutionRequest } from '@sprint-coder/contracts';
-import { GITHUB_WRITE_GUIDANCE } from '../github-issue-request';
+import { GITHUB_WRITE_GUIDANCE, parseGithubActionInput } from '../github-issue-request';
 
 vi.mock('electron', () => ({
   app: { isPackaged: false },
@@ -33,11 +33,13 @@ it.each([
   { reasoning: false, rejectTools: 'ordinary' },
   { reasoning: false, slowAntigravityLeader: true },
   { reasoning: false, antigravityTimeout: true },
+  { reasoning: false, githubIssueDraft: true },
 ] as const)(
-  'settles the Provider Turn ($reasoning, $verificationFailure, $rejectTools, $slowAntigravityLeader, $antigravityTimeout)',
+  'settles the Provider Turn ($reasoning, $verificationFailure, $rejectTools, $slowAntigravityLeader, $antigravityTimeout, $githubIssueDraft)',
   async ({ reasoning, ...options }) => {
     const slowAntigravityLeader = 'slowAntigravityLeader' in options;
     const antigravityTimeout = 'antigravityTimeout' in options;
+    const githubIssueDraft = 'githubIssueDraft' in options;
     const antigravity = slowAntigravityLeader || antigravityTimeout;
     const verificationFailure =
       'verificationFailure' in options ? options.verificationFailure : undefined;
@@ -53,6 +55,13 @@ it.each([
     const taskId = 'task-658';
     const turnId = 'turn-658';
     const userMessageId = 'message-658';
+    const earlierReport = 'Windowsで設定を開くと画面が応答しなくなります。';
+    const draftRequest = 'https://github.com/team/repo/issues?q=is%3Aissue\nに起票して';
+    const draftText = [
+      'https://github.com/team/repo に Issue を起票して',
+      'タイトル: 設定を開くと応答しない',
+      `本文: ${earlierReport}`,
+    ].join('\n');
     const emit = vi.fn();
     const resources = new TurnStreamingResources(emit);
     if (reasoning) resources.begin(taskId, turnId);
@@ -116,7 +125,12 @@ it.each([
             resources.release(turnId);
             yield { type: 'reasoning_delta' as const, text: 'late after release\n' };
           }
-          yield { type: 'output_delta' as const, text: 'done' };
+          yield {
+            type: 'output_delta' as const,
+            text: githubIssueDraft
+              ? `\`\`\`text\n${draftText}\n\`\`\`\nこの文面だけを送ると承認したうえで起票できます。`
+              : 'done',
+          };
           yield { type: 'completed' as const, stopReason: 'completed' };
           // Only reached when the caller asks for another event after the terminal one.
           readAfterCompleted = true;
@@ -126,7 +140,11 @@ it.each([
         }
       })(),
     );
-    const appendDelta = vi.fn(() => ({ type: 'message.delta' }));
+    const appendDelta = vi.fn(
+      (_taskId: string, _turnId: string, _messageId: string, _text: string) => ({
+        type: 'message.delta',
+      }),
+    );
     const fakeRouter = Object.create(IpcRouter.prototype) as Record<string, unknown>;
     Object.assign(fakeRouter, {
       turnStreamingResources: resources,
@@ -178,13 +196,27 @@ it.each([
       ensureProviderEndpointConsent: vi.fn().mockResolvedValue(undefined),
       prepareContext: vi.fn(() => ({
         fragments: [
+          ...(githubIssueDraft
+            ? [
+                {
+                  id: 'earlier',
+                  taskId,
+                  source: 'history',
+                  trust: 'user',
+                  tokenEstimate: 10,
+                  content: earlierReport,
+                  createdAt: new Date(0).toISOString(),
+                  messageId: 'previous-message',
+                },
+              ]
+            : []),
           {
             id: 'current',
             taskId,
             source: 'history',
             trust: 'user',
             tokenEstimate: 1,
-            content: 'hello',
+            content: githubIssueDraft ? draftRequest : 'hello',
             createdAt: new Date(0).toISOString(),
             messageId: userMessageId,
           },
@@ -206,7 +238,7 @@ it.each([
     });
     const started = {
       turnId,
-      text: 'hello',
+      text: githubIssueDraft ? draftRequest : 'hello',
       skills:
         rejectTools === 'draft'
           ? [{ selection: { ref: { source: 'builtin', skillId: 'skill-creator' } } }]
@@ -317,6 +349,28 @@ it.each([
       role: 'system',
       content: GITHUB_WRITE_GUIDANCE,
     });
+    if (githubIssueDraft) {
+      const messages = execute.mock.calls[0]?.[1].messages;
+      expect(messages).toEqual(
+        expect.arrayContaining([
+          { role: 'user', content: earlierReport },
+          { role: 'user', content: draftRequest },
+        ]),
+      );
+      expect(appendDelta).toHaveBeenCalledOnce();
+      const output = appendDelta.mock.calls[0]?.[3];
+      const copiedDraft = /^```text\n([\s\S]*?)\n```/u.exec(output ?? '')?.[1];
+      expect(copiedDraft).toBe(draftText);
+      expect(parseGithubActionInput(copiedDraft ?? '')).toEqual({
+        kind: 'create',
+        request: {
+          action: 'issue',
+          repository: 'team/repo',
+          title: '設定を開くと応答しない',
+          body: earlierReport,
+        },
+      });
+    }
     expect(readAfterCompleted).toBe(false);
     expect(streamClosed).toBe(true);
     expect(resources.size).toBe(0);

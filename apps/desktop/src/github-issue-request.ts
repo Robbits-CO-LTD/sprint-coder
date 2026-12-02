@@ -56,7 +56,7 @@ const issueLine =
   /^(?:(.*?)\s*(?:に|へ)\s*)?(?:(?:GitHub(?:\s+CLI)?|gh)\s*(?:の|で)?\s*)?Issue\s*を\s*(?:起票|作成)して(?:ください)?[。！!]?$/iu;
 const issueDraftFollowup =
   /^(?:(?:に|へ)\s*)?(?:Issue\s*を\s*(?:起票|作成)|起票)して(?:ください)?[。！!]?$/iu;
-const shortGithubIssueDraft = /^GitHub\s*(?:に|へ)\s*起票して(?:ください)?[。！!]?$/iu;
+const shortGithubIssueDraft = /^(\S+)\s*(?:に|へ)\s*起票して(?:ください)?[。！!]?$/iu;
 const repositoryName =
   /^(?:https:\/\/github\.com\/)?([a-z\d][a-z\d-]{0,38})\/([a-z\d_.-]{1,100})\/?$/iu;
 const fields = /^タイトル[ \t]*[:：][ \t]*([^\n]+)\n本文[ \t]*[:：][ \t]*([\s\S]*)$/u;
@@ -158,28 +158,32 @@ export function parseGithubChatInput(text: string) {
   return write === null ? null : { operation: 'write' as const, input: write };
 }
 
+function isGithubIssueDraftTarget(value: string): boolean {
+  if (parseGithubIssueRepository(value) !== null) return true;
+  if (!/^https:\/\/github\.com\//iu.test(value)) return false;
+  const [path = ''] = value.split(/[?#]/u, 1);
+  // An issue-list link is useful context for drafting, even with filters attached.
+  return parseGithubIssueRepository(path.replace(/\/issues\/?$/iu, '')) !== null;
+}
+
 export function isGithubIssueDraftRequest(text: string): boolean {
   const [first = '', second, ...rest] = text
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .filter(Boolean);
   if (second === undefined) {
-    if (shortGithubIssueDraft.test(first)) return true;
+    const shortTarget = shortGithubIssueDraft.exec(first)?.[1];
+    if (shortTarget !== undefined)
+      return /^GitHub$/iu.test(shortTarget) || isGithubIssueDraftTarget(shortTarget);
     const issue = issueLine.exec(first);
     const target = issue?.[1]?.trim();
     return (
       issue !== null &&
-      (target === undefined ||
-        /^GitHub$/iu.test(target) ||
-        parseGithubIssueRepository(target) !== null)
+      (target === undefined || /^GitHub$/iu.test(target) || isGithubIssueDraftTarget(target))
     );
   }
   if (rest.length > 0 || !issueDraftFollowup.test(second)) return false;
-  return (
-    /^https:\/\/github\.com\//iu.test(first) &&
-    (parseGithubIssueRepository(first) !== null ||
-      parseGithubIssueRepository(first.replace(/\/issues\/?$/iu, '')) !== null)
-  );
+  return /^https:\/\/github\.com\//iu.test(first) && isGithubIssueDraftTarget(first);
 }
 
 export function parseGithubActionInput(

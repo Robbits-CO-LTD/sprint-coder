@@ -4486,13 +4486,14 @@ export class IpcRouter {
       async (input, event, envelope) => {
         const githubAction = parseGithubChatInput(input.text);
         const hasExtras = input.skills.length > 0 || input.attachmentIds.length > 0;
-        const draftWithExtras =
-          hasExtras &&
-          isGithubIssueDraftRequest(input.text) &&
-          !this.persistence.getTask(input.taskId).localOnly;
+        const draftWithExtras = hasExtras && isGithubIssueDraftRequest(input.text);
         let skills: PersistedTurnSkill[] = [];
         if (githubAction === null || draftWithExtras) {
           const selection = this.persistence.getTaskModelSelection(input.taskId);
+          if (draftWithExtras && !(await this.canDraftGithubIssueWithAi(input.taskId, selection)))
+            throw new GithubIssueError(
+              `AIによる起票文の作成を利用できません。\n${githubInputHelp('issue')}`,
+            );
           if (selection !== null)
             assertNotRetiredManagedLocal(selection.connectionId, selection.requestedProvider);
           await this.assertChatAiConnected(selection);
@@ -6644,7 +6645,7 @@ export class IpcRouter {
         githubIssue.kind === 'incomplete' &&
         githubIssue.action === 'issue' &&
         isGithubIssueDraftRequest(started.text) &&
-        (!textOnly || (await this.canDraftGithubIssueWithAi(started)));
+        (await this.canDraftGithubIssueWithAi(taskId, started.modelSelection, started.runtimeKind));
       if (
         this.canceledRuntimeTurns.has(started.turnId) ||
         this.persistence.getActiveTurnId(taskId) !== started.turnId
@@ -8468,14 +8469,21 @@ export class IpcRouter {
     );
   }
 
-  private async canDraftGithubIssueWithAi(started: StartedTurn): Promise<boolean> {
-    if (this.persistence.getTask(started.event.taskId).localOnly) return false;
-    const { modelSelection } = started;
+  private async canDraftGithubIssueWithAi(
+    taskId: string,
+    modelSelection: ModelSelection | null,
+    fallbackRuntime?: RuntimeKind,
+  ): Promise<boolean> {
+    if (this.persistence.getTask(taskId).localOnly) return false;
     try {
-      if (isRetiredManagedLocal(modelSelection.connectionId, modelSelection.requestedProvider))
+      if (
+        modelSelection !== null &&
+        isRetiredManagedLocal(modelSelection.connectionId, modelSelection.requestedProvider)
+      )
         return false;
-      const builtin = builtinRuntimeForModelSelection(modelSelection);
-      if (builtin === null && modelSelection.connectionId !== null) {
+      const builtin =
+        modelSelection === null ? null : builtinRuntimeForModelSelection(modelSelection);
+      if (builtin === null && modelSelection?.connectionId != null) {
         const connection = this.persistence.getProviderConnection(modelSelection.connectionId);
         return (
           connection.enabled &&
@@ -8483,7 +8491,7 @@ export class IpcRouter {
           connection.verification.status !== 'invalid_credentials'
         );
       }
-      const kind = builtin?.runtimeKind ?? started.runtimeKind;
+      const kind = builtin?.runtimeKind ?? fallbackRuntime ?? this.persistence.getRuntime();
       return kind !== 'mock' && (await this.runtimeFor(kind).probe()).readiness === 'ready';
     } catch {
       return false;
