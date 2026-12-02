@@ -11,8 +11,20 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
+import { IPC_CHANNELS } from '@sprint-coder/contracts';
+import type { Capability } from '@sprint-coder/domain';
+import type { RuntimeToolRequest } from '../runtime-host/protocol';
+import { ApprovalCoordinator } from './approval-coordinator';
+import { IpcRouter, TaskMailbox } from './ipc';
+import { PermissionBroker } from './permission-broker';
+import { ProjectPermissionTrust } from './project-permission-trust';
+import { ManagedCodingHarness } from './provider-workspace-tools';
+import type { RuntimeHostClient } from './runtime-host';
+import type { ToolAuthorizationRequest } from './tool-broker';
+import { TurnStreamingResources } from './turn-streaming-resources';
+import { UpdateInstallMutationGate } from './update-install-mutation-gate';
 import {
   OperationConflictError,
   ProjectArchivedError,
@@ -27,6 +39,23 @@ import { electronTestExecutablePath } from './electron-test-runtime';
 import { workspaceMutationBinding } from './path-guard';
 import { lstatSync } from 'node:fs';
 import { projectFolderIdentity } from './project-folder-identity';
+
+const ipc = vi.hoisted(() => ({ handle: vi.fn(), pickFolder: vi.fn() }));
+vi.mock('electron', () => ({
+  app: { isPackaged: false },
+  clipboard: {},
+  dialog: { showOpenDialog: ipc.pickFolder },
+  ipcMain: { handle: ipc.handle, on: vi.fn() },
+  MessageChannelMain: class {},
+  BrowserWindow: class {},
+  nativeImage: {},
+  shell: {},
+  utilityProcess: {},
+  session: {},
+  safeStorage: {},
+  screen: {},
+  globalShortcut: {},
+}));
 
 const directories: string[] = [];
 const runsWithElectronAbi = process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1';
@@ -65,8 +94,196 @@ function referenceFixtureDirectory(): string {
   return realpathSync.native(root);
 }
 
+function referenceTurnRouter(persistence: SqlitePersistenceClient) {
+  type Evaluate = ConstructorParameters<typeof ApprovalCoordinator>[0]['evaluatePermission'];
+  type RouterProbe = Pick<IpcRouter, 'register'> & {
+    resolveReferenceFolder(
+      taskId: string,
+      referenceId: string,
+    ): ReturnType<SqlitePersistenceClient['getProjectReferenceFolderRoot']>;
+    evaluateToolPermission(
+      request: ToolAuthorizationRequest,
+      capability: Capability,
+      signal?: AbortSignal,
+    ): ReturnType<Evaluate>;
+    dispatchManagedRuntimeTool(
+      taskId: string,
+      turnId: string,
+      request: RuntimeToolRequest,
+      signal: AbortSignal,
+    ): Promise<unknown>;
+  };
+  const router = Object.create(IpcRouter.prototype) as RouterProbe;
+  const projectPermissions = new ProjectPermissionTrust(
+    persistence,
+    persistence.permissionRulesHome,
+  );
+  const broker = new PermissionBroker(
+    persistence,
+    undefined,
+    projectPermissions,
+    (taskId, referenceId) => router.resolveReferenceFolder(taskId, referenceId),
+  );
+  const approvals = new ApprovalCoordinator({
+    persistence,
+    now: () => new Date().toISOString(),
+    expiresAt: () => new Date(Date.now() + 60_000).toISOString(),
+    getCurrentPolicyEpoch: (taskId) => broker.getPolicy(taskId).policyEpoch,
+    isTurnActive: (taskId, turnId) => persistence.getActiveTurnId(taskId) === turnId,
+    evaluatePermission: ({ request, capability, signal }) =>
+      router.evaluateToolPermission(request, capability, signal),
+    publish: vi.fn(),
+  });
+  const managed = new ManagedCodingHarness({
+    workspaceFor: (taskId, turnId) => persistence.readTurnWorkspaceSetForTask(taskId, turnId),
+    rootIdentityFor: (turnId, rootId) =>
+      persistence.getTurnWorkspaceRootIdentities(turnId).get(rootId),
+    referenceFolderRoot: ({ taskId }, id) => router.resolveReferenceFolder(taskId, id),
+    referenceReadFilter: ({ taskId, turnId }, guard) =>
+      broker.referenceReadFilter(taskId, turnId, guard),
+    policyEpochFor: (taskId) => broker.getPolicy(taskId).policyEpoch,
+    authorizer: approvals.authorizeTool.bind(approvals),
+  });
+  const origin = 'http://localhost:5173';
+  const webContents = { id: 9, once: vi.fn() };
+  const frame = {
+    url: origin,
+    get top() {
+      return this;
+    },
+  };
+  const launched = vi.fn<RuntimeHostClient['start']>(() => true);
+  const onFailure = vi.fn();
+  const resources = new TurnStreamingResources(vi.fn());
+  Object.assign(router, {
+    persistence,
+    window: { webContents },
+    trustedRendererOrigin: origin,
+    mailbox: new TaskMailbox(),
+    updateInstallMutationGate: new UpdateInstallMutationGate(),
+    managedCodingHarness: managed,
+    projectPermissionTrust: projectPermissions,
+    permissionBroker: broker,
+    turnStreamingResources: resources,
+    codexRuntime: { start: launched },
+    assertChatAiConnected: async () => undefined,
+    resolveTurnSkills: async () => [],
+    pushRuntimeStatus: vi.fn(),
+    rememberTaskTitleRequest: vi.fn(),
+    publish: vi.fn(),
+    handleRuntimeFailure: onFailure,
+    pendingPermissionChanges: new Set(),
+    canceledRuntimeTurns: new Set(),
+    quarantinedRuntimeTasks: new Set(),
+    quarantinedRuntimeKinds: new Set(),
+    turnLogCategoryByTurn: new Map(),
+    turnLogStartedAtByTurn: new Map(),
+    turnLogRuntimeByTurn: new Map(),
+    turnRuntimes: new Map(),
+    turnWorkspaceByTurn: new Map(),
+    runtimeDiagnosticContextByTurn: new Map(),
+    attachmentCapabilityByTurn: new Map(),
+    managedWorkerCall: new Map(),
+    managedWorkerTurn: new Map(),
+    teamMcpBridge: { unregister: vi.fn() },
+  });
+  ipc.handle.mockClear();
+  router.register();
+  const invoke = (channel: string, payload: object, taskId?: string) => {
+    const handler = ipc.handle.mock.calls.find(([name]) => name === channel)?.[1];
+    if (!handler) throw new Error(`Missing IPC handler for ${channel}`);
+    return handler(
+      { sender: webContents, senderFrame: frame },
+      { requestId: randomUUID(), operationId: randomUUID(), taskId, payload },
+    );
+  };
+  return { router, invoke, launched, onFailure, resources };
+}
+
 if (runsWithElectronAbi)
   describe('Project persistence', () => {
+    it('lets the next ordinary Turn read the selected reference without using it as a workspace', async () => {
+      const { persistence } = createPersistence();
+      const reference = referenceFixtureDirectory();
+      const notes = 'The test build starts on Monday.';
+      writeFileSync(join(reference, 'notes.md'), notes);
+      const project = persistence.createProject('Reference project');
+      const task = persistence.createTask('Reference reader', false, project.id);
+      persistence.setRuntime('codex');
+      const h = referenceTurnRouter(persistence);
+      vi.stubEnv('SPRINT_CODER_LEADER_MCP', '0');
+      ipc.pickFolder.mockResolvedValueOnce({ canceled: false, filePaths: [reference] });
+      try {
+        const selected = await h.invoke(IPC_CHANNELS.projectsReferenceFoldersPick, {
+          projectId: project.id,
+        });
+        expect(selected).toMatchObject({
+          ok: true,
+          value: { added: [{ id: expect.any(String) }], canceled: false },
+        });
+        const [registered] = persistence.listProjectReferenceFolders(project.id);
+        expect(selected.value.added).toEqual([registered]);
+        expect(persistence.getEffectiveWorkspaceSet(task.id).roots).toEqual([]);
+        const started = await h.invoke(
+          IPC_CHANNELS.turnsStart,
+          {
+            taskId: task.id,
+            text: 'Read the selected notes.',
+            attachmentIds: [],
+            attachmentSelectionIdentity: null,
+          },
+          task.id,
+        );
+        expect(started.ok, JSON.stringify(started.error)).toBe(true);
+        expect(started.value.turnId).toEqual(expect.any(String));
+        await vi.waitFor(() => expect(h.launched).toHaveBeenCalledOnce());
+        expect(h.onFailure).not.toHaveBeenCalled();
+        const [, turnId, , workspace, , catalog] = h.launched.mock.calls[0]!;
+        expect(turnId).toBe(started.value.turnId);
+        expect(workspace).toMatchObject({ roots: [], primaryRootId: null });
+        const names = catalog.entries.map(({ providerName }) => providerName);
+        expect(names).toContain('read_reference_file');
+        for (const outsideWorkspaceTool of [
+          'read_file',
+          'create_file',
+          'apply_patch',
+          'exec_command',
+        ])
+          expect(names).not.toContain(outsideWorkspaceTool);
+        const call = (toolName: string, args: object) =>
+          h.router.dispatchManagedRuntimeTool(
+            task.id,
+            turnId,
+            {
+              toolName,
+              arguments: args,
+              callId: randomUUID(),
+              catalogDigest: catalog.digest,
+            },
+            AbortSignal.timeout(3_000),
+          );
+        await expect(call('list_reference_folders', {})).resolves.toEqual({
+          folders: [registered],
+        });
+        await expect(
+          call('read_reference_file', { referenceId: registered!.id, path: 'notes.md' }),
+        ).resolves.toEqual({
+          referenceId: registered!.id,
+          path: 'notes.md',
+          encoding: 'utf-8',
+          content: notes,
+          truncated: false,
+        });
+        await expect(
+          call('read_reference_file', { referenceId: randomUUID(), path: 'notes.md' }),
+        ).rejects.toThrow();
+      } finally {
+        vi.unstubAllEnvs();
+        h.resources.dispose();
+        persistence.close();
+      }
+    });
+
     it('migrates v110 to empty reference-folder receipts without changing existing Projects', () => {
       const { persistence, path } = createPersistence();
       const existing = persistence.createProject('Old Project');
