@@ -1876,6 +1876,7 @@ export const skillDraftSchema = z
     description: z.string().min(1).max(2_000),
     digest: skillDigestSchema,
     files: z.array(skillDraftFileSchema).min(1).max(256),
+    compatibility: skillCompatibilityReportSchema.optional(),
     createdAt: timestampSchema,
     updatedAt: timestampSchema,
   })
@@ -5050,6 +5051,7 @@ export interface SprintCoderApi {
     getDraftSelection(taskId: string): Promise<TurnSkillSelection[]>;
     setDraftSelection(taskId: string, skills: TurnSkillSelection[]): Promise<void>;
     listDrafts(): Promise<SkillDraft[]>;
+    importFolder(): Promise<SkillDraft | null>;
     createDraft(input: SkillDraftCreateInput): Promise<SkillDraft>;
     installDraft(
       draftId: string,
@@ -5236,6 +5238,7 @@ export const IPC_CHANNELS = {
   skillsGetDraftSelection: 'sprint-coder:skills:get-draft-selection',
   skillsSetDraftSelection: 'sprint-coder:skills:set-draft-selection',
   skillsListDrafts: 'sprint-coder:skills:list-drafts',
+  skillsImportFolder: 'sprint-coder:skills:import-folder',
   skillsCreateDraft: 'sprint-coder:skills:create-draft',
   skillsInstallDraft: 'sprint-coder:skills:install-draft',
   skillsDiscardDraft: 'sprint-coder:skills:discard-draft',
