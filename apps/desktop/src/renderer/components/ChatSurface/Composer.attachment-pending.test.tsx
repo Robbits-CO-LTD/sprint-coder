@@ -80,13 +80,17 @@ afterEach(async () => {
 const send = () =>
   container.querySelector<HTMLButtonElement>('[data-testid="composer-send-button"]')!;
 
-it('lets the user recheck an unknown image capability for the current task', async () => {
+it.each([
+  '選択中のモデルは画像入力対応を確認できません',
+  '接続の認証を確認できません。ログインやAPIキーの設定を確認してください。',
+  '接続の確認が時間内に終わりませんでした。接続状態を確認して再確認してください。',
+])('shows the reason and lets the user recheck the current task: %s', async (reason) => {
   await act(async () =>
     useAppStore.setState({
       attachmentCapabilityByTask: {
         [taskId]: {
           status: 'unsupported',
-          reason: '選択中のモデルは画像入力対応を確認できません',
+          reason,
           selectionIdentity: null,
           retryable: true,
         },
@@ -100,7 +104,7 @@ it('lets the user recheck an unknown image capability for the current task', asy
     (button) => button.textContent?.includes('画像添付の対応を再確認'),
   );
   expect(retry).toBeDefined();
-  expect(container.textContent).toContain('選択中のモデルは画像入力対応を確認できません');
+  expect(container.textContent).toContain(reason);
   await act(async () => retry!.click());
   expect(window.sprintCoder?.attachments.capability).toHaveBeenCalledWith(taskId);
   expect(useAppStore.getState().attachmentCapabilityByTask[taskId]?.status).toBe('supported');

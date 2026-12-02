@@ -12,6 +12,8 @@ import type { ImageAttachmentAcceptanceSelection } from './persistence';
 import type { RuntimeKind } from '../runtime-host/protocol';
 
 export const IMAGE_ATTACHMENT_CAPABILITY_MAX_AGE_MS = 5_000;
+export const PROVIDER_IMAGE_ATTACHMENT_SELECTION_CHANGED_MESSAGE =
+  '画像を添付するモデルや接続が変わりました。もう一度確認してください。';
 
 export type ImageAttachmentRuntimeSnapshot = Readonly<{
   runtimeKind: RuntimeKind;
@@ -188,28 +190,31 @@ export function toPublicProviderImageAttachmentCapability(
   nowMs: number,
 ): ImageAttachmentCapability {
   const identity = buildProviderImageAttachmentSelectionIdentity(selection, snapshot);
-  const selectionIdentity =
-    identity === null ? '' : imageAttachmentSelectionIdentityDigest(identity);
-  if (
-    !validateProviderImageAttachmentCapabilitySnapshot({
-      selection,
-      snapshot,
-      expectedSelectionIdentity: selectionIdentity,
-      nowMs,
-    })
-  )
+  if (identity === null || !freshProviderCapability(snapshot, nowMs))
+    return {
+      status: 'unsupported',
+      reason:
+        identity === null
+          ? PROVIDER_IMAGE_ATTACHMENT_SELECTION_CHANGED_MESSAGE
+          : '画像入力の準備状況が変わりました。もう一度確認してください',
+      selectionIdentity: null,
+      retryable: true,
+    };
+  if (snapshot.value !== true)
     return {
       status: 'unsupported',
       reason:
         snapshot.value === false
           ? '選択中のモデルは画像入力に対応していません'
-          : snapshot.value === null
-            ? '選択中のモデルは画像入力対応を確認できません'
-            : '画像入力の準備状況が変わりました。もう一度確認してください',
+          : '選択中のモデルは画像入力対応を確認できません',
       selectionIdentity: null,
       retryable: snapshot.value !== false,
     };
-  return { status: 'supported', reason: null, selectionIdentity };
+  return {
+    status: 'supported',
+    reason: null,
+    selectionIdentity: imageAttachmentSelectionIdentityDigest(identity),
+  };
 }
 
 function freshProviderCapability(

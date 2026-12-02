@@ -241,6 +241,21 @@ describe('provider image attachment capability identity', () => {
       ).toBe(false);
   });
 
+  it.each([false, null])('does not attribute an old %s capability to a new model', (value) => {
+    const selection = {
+      ...providerSelection,
+      modelSelection: { ...providerSelection.modelSelection, requestedModel: 'other-model' },
+    };
+    expect(
+      toPublicProviderImageAttachmentCapability(selection, { ...providerSnapshot, value }, 10_000),
+    ).toMatchObject({
+      status: 'unsupported',
+      reason: expect.stringContaining('モデルや接続が変わりました'),
+      selectionIdentity: null,
+      retryable: true,
+    });
+  });
+
   it('revalidates a fresh matching capability before provider send', () => {
     const selectionIdentity = imageAttachmentSelectionIdentityDigest(
       buildProviderImageAttachmentSelectionIdentity(providerSelection, providerSnapshot)!,

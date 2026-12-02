@@ -179,6 +179,8 @@ import {
   type ImageAttachmentRuntimeSnapshot,
 } from './image-attachment-capability';
 import { BUILTIN_CODEX_CONNECTION_ID } from './connection-identity';
+import { ProviderVerificationRequiredError } from './provider-verification';
+import { ExternalAcpError } from './external-acp-runtime';
 import { requiresTeamWorkersInput } from './team-tools';
 import {
   TeamWorkspaceRepositoryError,
@@ -1384,6 +1386,163 @@ describe('Main image attachment dispatch boundary', () => {
         startedSelection.requestedModel,
       ),
     ).toBeNull();
+  });
+
+  describe('Provider attachment capability response', () => {
+    const selection = {
+      taskId: 'task-image-capability',
+      runtimeKind: 'codex',
+      model: 'gpt-test',
+      modelSelection: {
+        connectionId: 'builtin:antigravity-cli',
+        requestedProvider: 'antigravity',
+        requestedModel: 'gemini-4-neon',
+      },
+    };
+
+    function capabilityHandler() {
+      const connection = {
+        id: 'builtin:antigravity-cli',
+        providerId: 'antigravity',
+        enabled: true,
+      };
+      const getSelection = vi.fn().mockReturnValue(selection);
+      const requireVerifiedForExecution = vi.fn().mockResolvedValue(connection);
+      const captureImageInputCapability = vi.fn(
+        async (_connection: unknown, _model: string, _signal: AbortSignal) => ({
+          value: true,
+          revision: 'test-revision',
+          capturedAtMs: Date.now(),
+        }),
+      );
+      const ensureProviderEndpointConsent = vi.fn().mockResolvedValue(connection);
+      const router = Object.create(IpcRouter.prototype) as IpcRouter;
+      let handler: ((input: { taskId: string }) => Promise<unknown>) | undefined;
+      Object.assign(router, {
+        window: { webContents: { once: vi.fn() } },
+        handle: (channel: string, _input: unknown, _output: unknown, callback: typeof handler) => {
+          if (channel === IPC_CHANNELS.attachmentsCapability) handler = callback;
+        },
+        handleMutation: vi.fn(),
+        persistence: {
+          getImageAttachmentAcceptanceSelection: getSelection,
+          listDraftImageAttachments: vi.fn(),
+          getProviderConnection: () => connection,
+        },
+        ensureProviderEndpointConsent,
+        providerVerification: { requireVerifiedForExecution },
+        providerRegistry: { resolve: () => ({ captureImageInputCapability }) },
+      });
+      router.register();
+      return {
+        read: () => handler!({ taskId: selection.taskId }),
+        getSelection,
+        requireVerifiedForExecution,
+        captureImageInputCapability,
+        ensureProviderEndpointConsent,
+        connection,
+      };
+    }
+
+    it.each([
+      ['api_credentials', 'ログインやAPIキー'],
+      ['api_network', 'ネットワークとプロバイダー接続'],
+      ['api_timeout', '接続の確認が時間内に終わりませんでした'],
+    ] as const)('reports %s without exposing verification details', async (code, expected) => {
+      const fixture = capabilityHandler();
+      fixture.requireVerifiedForExecution.mockRejectedValueOnce(
+        new ProviderVerificationRequiredError('private provider detail', code),
+      );
+      const result = await fixture.read();
+      expect(result).toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining(expected),
+        selectionIdentity: null,
+        retryable: true,
+      });
+      expect(JSON.stringify(result)).not.toContain('private provider detail');
+      expect(fixture.ensureProviderEndpointConsent).toHaveBeenCalledWith(fixture.connection, false);
+      expect(fixture.captureImageInputCapability).not.toHaveBeenCalled();
+    });
+
+    it('refuses a positive ACP capability that arrived after the Task model changed', async () => {
+      const fixture = capabilityHandler();
+      fixture.getSelection.mockReturnValueOnce(selection).mockReturnValue({
+        ...selection,
+        modelSelection: { ...selection.modelSelection, requestedModel: 'new-model' },
+      });
+      await expect(fixture.read()).resolves.toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining('モデルや接続が変わりました'),
+        selectionIdentity: null,
+        retryable: true,
+      });
+    });
+
+    it('preserves the ACP login failure after connection verification succeeds', async () => {
+      const fixture = capabilityHandler();
+      fixture.captureImageInputCapability.mockRejectedValueOnce(
+        new ExternalAcpError('authentication_required'),
+      );
+      await expect(fixture.read()).resolves.toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining('選択中の接続にログイン'),
+        selectionIdentity: null,
+        retryable: true,
+      });
+    });
+
+    it('reports a disabled connection without probing or requesting consent', async () => {
+      const fixture = capabilityHandler();
+      fixture.connection.enabled = false;
+      await expect(fixture.read()).resolves.toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining('接続は無効'),
+        selectionIdentity: null,
+      });
+      expect(fixture.ensureProviderEndpointConsent).not.toHaveBeenCalled();
+      expect(fixture.requireVerifiedForExecution).not.toHaveBeenCalled();
+      expect(fixture.captureImageInputCapability).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])(
+      'reports the probe time limit unless ACP shutdown could not be confirmed (%s)',
+      async (stopUnconfirmed) => {
+        vi.useFakeTimers();
+        try {
+          const fixture = capabilityHandler();
+          fixture.captureImageInputCapability.mockImplementationOnce(
+            (_connection, _model, signal) =>
+              new Promise((_resolve, reject) => {
+                signal.addEventListener(
+                  'abort',
+                  () =>
+                    reject(
+                      stopUnconfirmed
+                        ? new ExternalAcpError('stop_unconfirmed')
+                        : new Error('private adapter detail'),
+                    ),
+                  { once: true },
+                );
+              }),
+          );
+          const pending = fixture.read();
+          await vi.advanceTimersByTimeAsync(5_000);
+          const result = await pending;
+          expect(result).toMatchObject({
+            status: 'unsupported',
+            reason: expect.stringContaining(
+              stopUnconfirmed ? 'アプリを再起動' : '接続の確認が時間内に終わりませんでした',
+            ),
+            selectionIdentity: null,
+            retryable: !stopUnconfirmed,
+          });
+          expect(JSON.stringify(result)).not.toContain('private adapter detail');
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
   });
 
   it('rejects a pre-aborted Provider image capability probe before touching runtime state', async () => {

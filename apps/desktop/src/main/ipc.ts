@@ -1,7 +1,7 @@
 import { matchProjectPermissionRules } from './project-permission-settings';
 import { APPROVAL_POLICY_CHANGED_MESSAGE } from '../approval-feedback';
 import { runtimeWorkspaceSetFromLegacyPath } from '../runtime-host/protocol';
-import { ExternalAcpRuntime } from './external-acp-runtime';
+import { ExternalAcpError, ExternalAcpRuntime } from './external-acp-runtime';
 import { EXTERNAL_ACP_AGENTS, isExternalAcpConnection } from './external-acp-profile';
 import {
   downloadGithubSkill,
@@ -208,6 +208,7 @@ import {
   goalRunResultSchema,
   goalStartInputSchema,
   imageAttachmentCapabilitySchema,
+  type ImageAttachmentCapability,
   imageAttachmentMetadataListSchema,
   imageAttachmentMetadataSchema,
   imageAttachmentPreviewInputSchema,
@@ -298,6 +299,7 @@ import { windowsNoReparseImageReaderAvailable } from './native-file-publication'
 import {
   toPublicProviderImageAttachmentCapability,
   toPublicImageAttachmentCapability,
+  PROVIDER_IMAGE_ATTACHMENT_SELECTION_CHANGED_MESSAGE,
   validateImageAttachmentCapabilitySnapshot,
   validateProviderImageAttachmentCapabilitySnapshot,
   validateProviderImageAttachmentCurrent,
@@ -520,6 +522,72 @@ class ProviderImageAttachmentError extends Error {
     super('Provider image attachment binding is stale');
     this.name = 'ProviderImageAttachmentError';
   }
+}
+
+class ProviderImageProbeError extends Error {
+  constructor(readonly code: 'probe_timeout' | 'connection_disabled' | 'selection_changed') {
+    super(code);
+  }
+}
+
+class ProviderEndpointConsentRequiredError extends Error {
+  constructor() {
+    super('Local Provider endpoint requires explicit consent');
+  }
+}
+
+function providerImageProbeFailure(error: unknown): ImageAttachmentCapability {
+  const code =
+    error instanceof ProviderVerificationRequiredError
+      ? error.failureReason
+      : error instanceof ProviderEndpointConsentRequiredError
+        ? 'consent_required'
+        : error instanceof ProviderImageProbeError || error instanceof ExternalAcpError
+          ? error.code
+          : null;
+  let reason: string;
+  switch (code) {
+    case 'api_credentials':
+      reason = '接続の認証を確認できません。ログインやAPIキーの設定を確認してください。';
+      break;
+    case 'authentication_required':
+      reason = '選択中の接続にログインしてください。ログイン後に画像添付の対応を再確認できます。';
+      break;
+    case 'api_network':
+      reason = '接続を確認できません。ネットワークとプロバイダー接続の設定を確認してください。';
+      break;
+    case 'api_timeout':
+    case 'request_timeout':
+    case 'probe_timeout':
+      reason = '接続の確認が時間内に終わりませんでした。接続状態を確認して再確認してください。';
+      break;
+    case 'connection_disabled':
+      reason = '現在の接続は無効です。設定で接続を有効にするか、別のモデルを選んでください。';
+      break;
+    case 'consent_required':
+      reason = '接続先の許可が必要です。「設定」の「モデルと接続」で接続先を確認してください。';
+      break;
+    case 'selection_changed':
+      reason = PROVIDER_IMAGE_ATTACHMENT_SELECTION_CHANGED_MESSAGE;
+      break;
+    case 'cli_missing':
+      reason = '選択中の接続に必要なCLIが見つかりません。CLIをインストールして再確認してください。';
+      break;
+    case 'unsupported_cli_version':
+      reason = '選択中の接続で使えるCLIのバージョンを確認し、CLIを更新してください。';
+      break;
+    case 'stop_unconfirmed':
+      reason = 'CLIの停止を確認できませんでした。アプリを再起動してから再確認してください。';
+      break;
+    default:
+      reason = '選択中の接続では画像入力対応を確認できません。接続設定を確認してください。';
+  }
+  return {
+    status: 'unsupported',
+    reason,
+    selectionIdentity: null,
+    retryable: code !== 'stop_unconfirmed',
+  };
 }
 
 class ProviderTurnFailureError extends Error {
@@ -2462,14 +2530,10 @@ export class IpcRouter {
         if (builtin === null && selection.modelSelection.connectionId !== null)
           try {
             const snapshot = await this.captureProviderImageAttachmentCapability(selection);
-            return toPublicProviderImageAttachmentCapability(selection, snapshot, Date.now());
-          } catch {
-            return {
-              status: 'unsupported' as const,
-              reason: '選択中の接続では画像入力対応を確認できません',
-              selectionIdentity: null,
-              retryable: true,
-            };
+            const current = this.persistence.getImageAttachmentAcceptanceSelection(input.taskId);
+            return toPublicProviderImageAttachmentCapability(current, snapshot, Date.now());
+          } catch (error) {
+            return providerImageProbeFailure(error);
           }
         if (builtin?.runtimeKind === 'claude' || builtin?.runtimeKind === 'grok')
           return {
@@ -8183,7 +8247,7 @@ export class IpcRouter {
     const prepared = await this.providerEndpointChallenges.prepare(baseUrl);
     try {
       if (prepared.endpoint.trust === 'trusted-local') {
-        if (!allowLocalPrompt) throw new Error('Local Provider endpoint requires explicit consent');
+        if (!allowLocalPrompt) throw new ProviderEndpointConsentRequiredError();
         const confirmation = await dialog.showMessageBox(this.window, {
           type: 'warning',
           title: 'ローカルProviderへの再同意',
@@ -8327,9 +8391,10 @@ export class IpcRouter {
   ): Promise<ProviderImageAttachmentCapabilitySnapshot> {
     signal.throwIfAborted();
     const controller = new AbortController();
-    const abort = (): void => controller.abort();
+    const abort = (): void => controller.abort(signal.reason);
     signal.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(() => controller.abort(), PROVIDER_IMAGE_CAPABILITY_TIMEOUT_MS);
+    const timeout = new ProviderImageProbeError('probe_timeout');
+    const timer = setTimeout(() => controller.abort(timeout), PROVIDER_IMAGE_CAPABILITY_TIMEOUT_MS);
     try {
       const modelSelection = selection.modelSelection;
       if (
@@ -8338,20 +8403,22 @@ export class IpcRouter {
         modelSelection.requestedModel === null ||
         builtinRuntimeForModelSelection(modelSelection) !== null
       )
-        throw new Error('Provider image capability requires an external Provider selection');
+        throw new ProviderImageProbeError('selection_changed');
       const connection = this.persistence.getProviderConnection(modelSelection.connectionId);
+      if (!connection.enabled) throw new ProviderImageProbeError('connection_disabled');
       await this.ensureProviderEndpointConsent(connection, false);
+      controller.signal.throwIfAborted();
       const verified = await this.providerVerification.requireVerifiedForExecution(
         connection.id,
         controller.signal,
       );
       controller.signal.throwIfAborted();
+      if (!verified.enabled) throw new ProviderImageProbeError('connection_disabled');
       if (
-        !verified.enabled ||
         verified.providerId !== modelSelection.requestedProvider ||
         verified.id !== modelSelection.connectionId
       )
-        throw new Error('Provider image capability selection changed');
+        throw new ProviderImageProbeError('selection_changed');
       const capability = await captureProviderImageInputCapability(
         this.providerRegistry.resolve(verified),
         verified,
@@ -8366,6 +8433,14 @@ export class IpcRouter {
         modelId: modelSelection.requestedModel,
         ...capability,
       });
+    } catch (error) {
+      // If the CLI could not be stopped, its quarantine and restart advice take precedence.
+      if (
+        controller.signal.reason === timeout &&
+        !(error instanceof ExternalAcpError && error.code === 'stop_unconfirmed')
+      )
+        throw timeout;
+      throw error;
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);
