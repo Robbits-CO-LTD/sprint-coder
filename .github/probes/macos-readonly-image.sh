@@ -18,13 +18,16 @@ cleanup() {
   local status=$?
   trap - EXIT
   set +e
-  if [[ -n $build_dir ]]; then /bin/rm -f "$build_dir/fixture"; /bin/rmdir "$build_dir" || status=1; fi
+  if [[ -n $build_dir ]]; then
+    /bin/rm -f "$build_dir/fixture" "$build_dir/formula.json" "$build_dir/gh" "$build_dir/dyld.log"
+    /bin/rmdir "$build_dir" || status=1
+  fi
   if [[ $attach_attempted == 1 ]] && ! sudo -n /usr/bin/hdiutil detach "$root_dir/volume" >/dev/null; then
     # Only the disposable runner can now reclaim this area. Do not force a detach or delete its backing file.
     echo 'SC1404 result=unsupported reason=fixture-volume-not-detached' >&2
     exit 1
   fi
-  sudo -n /bin/rm -f "$root_dir/fixture.dmg" "$root_dir/stage/fixture" "$root_dir/fixture" \
+  sudo -n /bin/rm -f "$root_dir/fixture.dmg" "$root_dir/stage/fixture" "$root_dir/stage/gh" "$root_dir/fixture" \
     "$root_dir/sandbox-runner" "$root_dir/workspace/marker" "$root_dir/outside/marker" || status=1
   for child in volume stage workspace outside home; do
     if [[ -d $root_dir/$child ]]; then sudo -n /bin/rmdir "$root_dir/$child" || status=1; fi
@@ -43,11 +46,38 @@ uuid=$(/usr/bin/xcrun dwarfdump --uuid "$build_dir/fixture" | /usr/bin/awk '{pri
 sha256() { /usr/bin/shasum -a 256 "$1" | /usr/bin/awk '{print $1}'; }
 expected_sha=$(sha256 "$build_dir/fixture")
 
+brew=/opt/homebrew/bin/brew
+export HOMEBREW_NO_AUTO_UPDATE=1
+"$brew" info --json=v2 gh > "$build_dir/formula.json"
+tag=$("$brew" ruby -e 'puts Utils::Bottles.tag')
+bottle_sha=$(jq -er --arg tag "$tag" '.formulae[0].bottle.stable.files[$tag].sha256' "$build_dir/formula.json")
+gh_version=$(jq -er '.formulae[0].versions.stable' "$build_dir/formula.json")
+[[ $bottle_sha =~ ^[a-f0-9]{64}$ && $gh_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+"$brew" fetch --force --bottle-tag="$tag" gh
+archive=$("$brew" --cache --bottle-tag="$tag" gh)
+[[ $(sha256 "$archive") == "$bottle_sha" ]]
+member=$(/usr/bin/tar -tf "$archive" | /usr/bin/awk -F/ 'NF==4 && $1=="gh" && $3=="bin" && $4=="gh" { print; count++ } END { exit(count!=1) }')
+/usr/bin/tar -tvf "$archive" "$member" | /usr/bin/awk 'NR==1 { regular=($1 ~ /^-/) } END { exit(!regular || NR!=1) }'
+/usr/bin/tar -xOf "$archive" "$member" > "$build_dir/gh"
+/usr/bin/codesign --verify --strict "$build_dir/gh"
+[[ $(/usr/bin/xcrun lipo -archs "$build_dir/gh") == arm64 ]]
+gh_sha=$(sha256 "$build_dir/gh")
+if /usr/bin/xcrun otool -l "$build_dir/gh" | /usr/bin/grep -E 'cmd LC_RPATH$' >/dev/null; then
+  echo 'SC1404 result=unsupported reason=gh-relative-library-search' >&2
+  exit 1
+fi
+gh_direct_libraries=$(/usr/bin/xcrun otool -L "$build_dir/gh" | /usr/bin/awk 'NR>1 { print $1 }')
+[[ -n $gh_direct_libraries ]]
+while IFS= read -r library; do
+  case "$library" in /usr/lib/* | /System/Library/*) ;; *) exit 1 ;; esac
+done <<< "$gh_direct_libraries"
+
 sudo -n /bin/chmod 0755 "$root_dir"
 sudo -n /usr/bin/install -d -o root -g wheel -m 0755 "$root_dir/stage" "$root_dir/volume"
 sudo -n /usr/bin/install -d -o nobody -g "$(id -gn nobody)" -m 0700 \
   "$root_dir/workspace" "$root_dir/outside" "$root_dir/home"
 sudo -n /usr/bin/install -o root -g wheel -m 0555 "$build_dir/fixture" "$root_dir/stage/fixture"
+sudo -n /usr/bin/install -o root -g wheel -m 0555 "$build_dir/gh" "$root_dir/stage/gh"
 sudo -n /usr/bin/install -o root -g wheel -m 0555 "$build_dir/fixture" "$root_dir/fixture"
 sudo -n /usr/bin/install -o root -g wheel -m 0555 "$runner" "$root_dir/sandbox-runner"
 [[ $(sha256 "$runner") == "$(sha256 "$root_dir/sandbox-runner")" ]]
@@ -98,3 +128,38 @@ run_as_fixture_user /bin/test -f "$root_dir/workspace/marker"
 run_as_fixture_user /bin/test ! -e "$outside"
 /usr/bin/printf '%s\n' "$output"
 printf 'SC1404 fixture_sha256=%s image_sha256=%s result=synthetic-mounted-execution-confirmed\n' "$expected_sha" "$image_sha"
+
+mounted_gh="$mount_dir/gh"
+[[ $(sha256 "$mounted_gh") == "$gh_sha" ]]
+/usr/bin/codesign --verify --strict "$mounted_gh"
+gh_before=$(run_as_fixture_user "$root_dir/fixture" "$image" "$mount_dir" "$mounted_gh")
+[[ $gh_before == *" source=$device_before "* ]]
+observed_version=$(run_as_fixture_user "$root_dir/sandbox-runner" --exec workspace-write "$root_dir/workspace" \
+  --protected-home "$root_dir/home" -- "$mounted_gh" --version)
+[[ ${observed_version%%$'\n'*} == "gh version $gh_version "* ]]
+printf 'SC1404 gh_version=%s official_bottle_sha256=%s gh_sha256=%s result=mounted-gh-version-confirmed\n' "$gh_version" "$bottle_sha" "$gh_sha"
+
+# Set an observation-only flag after the sandbox wrapper's exec of a system binary.
+diagnostic_version=$(run_as_fixture_user "$root_dir/sandbox-runner" --exec workspace-write "$root_dir/workspace" \
+  --protected-home "$root_dir/home" -- /usr/bin/env DYLD_PRINT_LIBRARIES=1 "$mounted_gh" --version \
+  2> "$build_dir/dyld.log")
+[[ $diagnostic_version == "$observed_version" ]]
+observed_libraries=$(/usr/bin/awk -v executable="$mounted_gh" '
+    /^dyld\[[0-9]+\]: / {
+      path=$NF
+      if (path == executable) next
+      if (path !~ /^\/(usr\/lib|System\/Library)\//) exit 2
+      print path
+    }
+  ' "$build_dir/dyld.log" | /usr/bin/sort -u)
+[[ -n $observed_libraries ]]
+while IFS= read -r library; do
+  /usr/bin/grep -Fx "$library" <<< "$observed_libraries" >/dev/null
+done <<< "$gh_direct_libraries"
+gh_after=$(run_as_fixture_user "$root_dir/fixture" "$image" "$mount_dir" "$mounted_gh")
+[[ $gh_before == "$gh_after" && $device_before == "$(mounted_device)" ]]
+[[ $(sha256 "$mounted_gh") == "$gh_sha" && $(sha256 "$image") == "$image_sha" ]]
+while IFS= read -r library; do
+  printf 'SC1404 gh_loaded_library=%s\n' "$library"
+done <<< "$observed_libraries"
+echo 'SC1404 result=mounted-gh-system-library-observation-confirmed'

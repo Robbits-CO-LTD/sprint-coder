@@ -19,6 +19,6 @@ jobs:
         run: >-
           cargo build --locked --release --manifest-path apps/desktop/sandbox-runner/Cargo.toml
           --target-dir apps/desktop/sandbox-runner/target
-      - name: Check the mounted synthetic execution image
+      - name: Check the mounted fixture and Homebrew gh version
         shell: bash
         run: bash .github/probes/macos-readonly-image.sh
