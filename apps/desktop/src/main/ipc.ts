@@ -2533,6 +2533,16 @@ export class IpcRouter {
             const current = this.persistence.getImageAttachmentAcceptanceSelection(input.taskId);
             return toPublicProviderImageAttachmentCapability(current, snapshot, Date.now());
           } catch (error) {
+            const previous = selection.modelSelection;
+            const current = this.persistence.getImageAttachmentAcceptanceSelection(
+              input.taskId,
+            ).modelSelection;
+            if (
+              previous.connectionId !== current.connectionId ||
+              previous.requestedProvider !== current.requestedProvider ||
+              previous.requestedModel !== current.requestedModel
+            )
+              return providerImageProbeFailure(new ProviderImageProbeError('selection_changed'));
             return providerImageProbeFailure(error);
           }
         if (builtin?.runtimeKind === 'claude' || builtin?.runtimeKind === 'grok')

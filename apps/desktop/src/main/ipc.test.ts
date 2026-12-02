@@ -1479,6 +1479,30 @@ describe('Main image attachment dispatch boundary', () => {
       });
     });
 
+    it.each([
+      ['connectionId', 'other-connection'],
+      ['requestedProvider', 'other-provider'],
+      ['requestedModel', 'other-model'],
+    ] as const)(
+      'ignores the old authentication failure when Main changes %s',
+      async (key, next) => {
+        const fixture = capabilityHandler();
+        fixture.getSelection.mockReturnValueOnce(selection).mockReturnValue({
+          ...selection,
+          modelSelection: { ...selection.modelSelection, [key]: next },
+        });
+        fixture.requireVerifiedForExecution.mockRejectedValueOnce(
+          new ProviderVerificationRequiredError('old authentication detail', 'api_credentials'),
+        );
+        await expect(fixture.read()).resolves.toMatchObject({
+          status: 'unsupported',
+          reason: expect.stringContaining('モデルや接続が変わりました'),
+          selectionIdentity: null,
+          retryable: true,
+        });
+      },
+    );
+
     it('preserves the ACP login failure after connection verification succeeds', async () => {
       const fixture = capabilityHandler();
       fixture.captureImageInputCapability.mockRejectedValueOnce(
