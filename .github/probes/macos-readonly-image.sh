@@ -94,7 +94,7 @@ mount_after=$(run_as_fixture_user "$root_dir/fixture" "$image" "$mount_dir" "$ex
 [[ $mount_before == "$mount_after" && $mount_before == "${output%%$'\n'*}" ]]
 [[ $device_before == "$(mounted_device)" && $(sha256 "$image") == "$image_sha" ]]
 [[ $(sha256 "$executable") == "$expected_sha" ]]
-run_as_fixture_user /usr/bin/test -f "$root_dir/workspace/marker"
-run_as_fixture_user /usr/bin/test ! -e "$outside"
+run_as_fixture_user /bin/test -f "$root_dir/workspace/marker"
+run_as_fixture_user /bin/test ! -e "$outside"
 /usr/bin/printf '%s\n' "$output"
 printf 'SC1404 fixture_sha256=%s image_sha256=%s result=synthetic-mounted-execution-confirmed\n' "$expected_sha" "$image_sha"
