@@ -62,6 +62,8 @@ member=$(/usr/bin/tar -tf "$archive" | /usr/bin/awk -F/ 'NF==4 && $1=="gh" && $3
 /usr/bin/codesign --verify --strict "$build_dir/gh"
 [[ $(/usr/bin/xcrun lipo -archs "$build_dir/gh") == arm64 ]]
 gh_sha=$(sha256 "$build_dir/gh")
+gh_uuid=$(/usr/bin/xcrun dwarfdump --uuid "$build_dir/gh" | /usr/bin/awk '{print toupper($2)}')
+[[ ${gh_uuid//-/} =~ ^[A-F0-9]{32}$ ]]
 if /usr/bin/xcrun otool -l "$build_dir/gh" | /usr/bin/grep -E 'cmd LC_RPATH$' >/dev/null; then
   echo 'SC1404 result=unsupported reason=gh-relative-library-search' >&2
   exit 1
@@ -144,13 +146,21 @@ diagnostic_version=$(run_as_fixture_user "$root_dir/sandbox-runner" --exec works
   --protected-home "$root_dir/home" -- /usr/bin/env DYLD_PRINT_LIBRARIES=1 "$mounted_gh" --version \
   2> "$build_dir/dyld.log")
 [[ $diagnostic_version == "$observed_version" ]]
-observed_libraries=$(/usr/bin/awk -v executable="$mounted_gh" '
-    /^dyld\[[0-9]+\]: / {
+observed_libraries=$(/usr/bin/awk -v executable="$mounted_gh" -v expected_uuid="<$gh_uuid>" '
+    /^dyld\[[0-9]+\]: <[^>]+> / {
       path=$NF
-      if (path == executable) next
-      if (path !~ /^\/(usr\/lib|System\/Library)\//) exit 2
+      if (path == executable) {
+        if (toupper($2) != expected_uuid) exit 2
+        matched_executable=1
+        next
+      }
+      if (path !~ /^\/(usr\/lib|System\/Library)\//) {
+        print "SC1404 result=unsupported reason=non-system-library-observed" > "/dev/stderr"
+        exit 2
+      }
       print path
     }
+    END { if (!matched_executable) exit 2 }
   ' "$build_dir/dyld.log" | /usr/bin/sort -u)
 [[ -n $observed_libraries ]]
 while IFS= read -r library; do
@@ -162,4 +172,4 @@ gh_after=$(run_as_fixture_user "$root_dir/fixture" "$image" "$mount_dir" "$mount
 while IFS= read -r library; do
   printf 'SC1404 gh_loaded_library=%s\n' "$library"
 done <<< "$observed_libraries"
-echo 'SC1404 result=mounted-gh-system-library-observation-confirmed'
+printf 'SC1404 gh_live_executable_uuid=%s result=mounted-gh-system-library-observation-confirmed\n' "$gh_uuid"
