@@ -520,6 +520,8 @@ describe('GitHub Issue request in chat', () => {
   it.each([
     'GitHubにIssueを起票して',
     'GitHub に起票して',
+    'このリポジトリにIssueを起票して',
+    'このリポジトリに起票して',
     'https://github.com/team/repo/issues\nに起票して',
     'https://github.com/team/repo/issues\n\nIssueを起票して',
     'https://github.com/team/repo/issues に Issue を起票して',
@@ -555,6 +557,17 @@ describe('GitHub Issue request in chat', () => {
       expect(request).not.toHaveBeenCalled();
     },
   );
+
+  it('never treats a conversational repository reference as a write destination', async () => {
+    const contextual = input.replace('https://github.com/team/repo', 'このリポジトリ');
+    expect(parseGithubActionInput(contextual)).toEqual({ kind: 'incomplete', action: 'issue' });
+    const h = harness(contextual, true);
+    await h.registerIpc().start();
+    expect(h.startProviderTurn).not.toHaveBeenCalled();
+    expect(showMessageBox).not.toHaveBeenCalled();
+    expect(login).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
 
   it('allows a Skill while preparing an issue draft and rejects it on the write itself', async () => {
     const draft = harness('https://github.com/team/repo/issues\nに起票して', true, true);
