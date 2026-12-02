@@ -70,6 +70,8 @@ describe('ChatContinuation folder-add request', () => {
       '追加したフォルダーで、先ほどの依頼を続けてください。',
       [],
     );
+    act(() => button('フォルダーを追加する')!.click());
+    expect(button('追加したフォルダーで続ける')).toBeUndefined();
   });
 
   it('explains that a Project is needed when the Task has none', () => {

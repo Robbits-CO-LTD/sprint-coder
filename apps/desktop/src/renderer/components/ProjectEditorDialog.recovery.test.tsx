@@ -175,7 +175,10 @@ afterEach(async () => {
 
 // Sidebar keeps the ProjectSummary from when editing started, so the prop stays at the opening
 // revision even after the store has absorbed newer summaries.
-async function openEditor(project: ProjectSummary | null = summary()) {
+async function openEditor(
+  project: ProjectSummary | null = summary(),
+  folderPick: 'replace' | 'append' = 'replace',
+) {
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
@@ -186,7 +189,15 @@ async function openEditor(project: ProjectSummary | null = summary()) {
   });
   const render = (next: ProjectSummary | null) =>
     act(async () =>
-      root.render(<ProjectEditorDialog open project={next} onClose={() => {}} onSaved={onSaved} />),
+      root.render(
+        <ProjectEditorDialog
+          open
+          project={next}
+          onClose={() => {}}
+          onSaved={onSaved}
+          folderPick={folderPick}
+        />,
+      ),
     );
   await render(project);
   const nameInput = () => container.querySelector<HTMLInputElement>('input[maxlength="120"]')!;
@@ -241,6 +252,60 @@ const replaceRevisions = () =>
   boundary.replaceRequests.map(({ expectedRevision }) => expectedRevision);
 const updateRevisions = () =>
   boundary.updateRequests.map(({ expectedRevision }) => expectedRevision);
+
+describe('ProjectEditorDialog append picker', () => {
+  it.each([15, 16])(
+    'rejects the selection when %i existing folders leave too little space',
+    async (count) => {
+      boundary.api.folders.list.mockResolvedValueOnce(
+        Array.from({ length: count }, (_, ordinal): ProjectFolder => ({
+          id: `root-${ordinal}`,
+          projectId: 'project-1',
+          path: `/workspace/${ordinal}`,
+          label: String(ordinal),
+          role: ordinal === 0 ? 'primary' : 'secondary',
+          ordinal,
+          status: 'available',
+        })),
+      );
+      const editor = await openEditor(summary({ folderCount: count }), 'append');
+      const existing = editor.paths();
+      await editor.pick('/workspace/new-one', '/workspace/new-two');
+      await editor.save();
+
+      expect(editor.alert()).toContain('16件');
+      expect(editor.paths()).toEqual(existing);
+      expect(editor.primaryPath()).toBe('/workspace/0');
+      expect(boundary.replaceRequests).toEqual([]);
+      expect(editor.onSaved).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps the editor open when only an already registered folder is picked', async () => {
+    const editor = await openEditor(summary(), 'append');
+    await editor.pick('/workspace/one');
+    await editor.save();
+
+    expect(editor.alert()).toContain('登録済み');
+    expect(boundary.replaceRequests).toEqual([]);
+    expect(editor.onSaved).not.toHaveBeenCalled();
+  });
+
+  it('only reports a save after a non-duplicate folder is appended', async () => {
+    const editor = await openEditor(summary(), 'append');
+    await editor.save();
+    expect(editor.onSaved).not.toHaveBeenCalled();
+
+    await editor.pick('/workspace/one', '/workspace/two');
+    await editor.save();
+
+    expect(boundary.replaceRequests[0]?.folders).toEqual([
+      { id: 'root-1', path: '/workspace/one', label: 'one', role: 'primary' },
+      { path: '/workspace/two', label: 'two', role: 'secondary' },
+    ]);
+    expect(editor.onSaved).toHaveBeenCalledOnce();
+  });
+});
 
 describe('ProjectEditorDialog partial save recovery (#959)', () => {
   it('retries only the rename from the saved folder revision after the rename fails', async () => {

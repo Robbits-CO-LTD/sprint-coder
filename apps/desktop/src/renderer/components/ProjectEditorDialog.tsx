@@ -65,6 +65,8 @@ function ProjectEditorDialogOpen({
   const [loadFailed, setLoadFailed] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [folderPickError, setFolderPickError] = useState<string | null>(null);
+  const addingFolders = folderPick === 'append';
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -105,6 +107,12 @@ function ProjectEditorDialogOpen({
     [folderRelinked, folders, originalFolders],
   );
   const validName = name.trim().length > 0 && name.trim().length <= 120;
+  const canSave =
+    validName &&
+    !loading &&
+    !loadFailed &&
+    !pending &&
+    (!addingFolders || (folderPickError === null && folders.some(({ id }) => id === undefined)));
 
   function finishSave(saved: ProjectSummary): void {
     // Close the native dialog before the parent schedules focus for the saved Project. Otherwise
@@ -117,11 +125,27 @@ function ProjectEditorDialogOpen({
   async function chooseFolders(): Promise<void> {
     const picked = await pickProjectFolders();
     if (picked.canceled) return;
-    setFolders(
-      folderPick === 'append'
-        ? appendFoldersFromPicker(folders, picked.folders)
-        : draftFoldersFromPicker(folders, picked.folders),
-    );
+    if (!addingFolders) {
+      setFolders(draftFoldersFromPicker(folders, picked.folders));
+      return;
+    }
+    setError(null);
+    const next = appendFoldersFromPicker(folders, picked.folders);
+    if (next === null) {
+      setFolderPickError(
+        `登録できるフォルダーは最大${MAX_PROJECT_FOLDERS}件です。今回選んだフォルダーは追加されませんでした。選び直すか、Project編集で空きを作ってください。`,
+      );
+      return;
+    }
+    const selectedPaths = new Set(picked.folders.map(({ path }) => path));
+    if (!next.some(({ id, path }) => id === undefined && selectedPaths.has(path))) {
+      setFolderPickError(
+        '選んだフォルダーは登録済みです。追加するフォルダーを選び直してください。',
+      );
+      return;
+    }
+    setFolderPickError(null);
+    setFolders(next);
   }
 
   async function relinkFolder(index: number): Promise<void> {
@@ -139,7 +163,7 @@ function ProjectEditorDialogOpen({
   }
 
   async function save(): Promise<void> {
-    if (!validName || loading || loadFailed || pending) return;
+    if (!canSave) return;
     if (
       savedProject !== null &&
       foldersChanged &&
@@ -210,7 +234,13 @@ function ProjectEditorDialogOpen({
           void save();
         }}
       >
-        <h2>{project === null ? '新しいProject' : 'Projectを編集'}</h2>
+        <h2>
+          {addingFolders
+            ? 'フォルダーを追加'
+            : project === null
+              ? '新しいProject'
+              : 'Projectを編集'}
+        </h2>
         <label>
           Project名
           <input
@@ -218,15 +248,22 @@ function ProjectEditorDialogOpen({
             required
             maxLength={120}
             value={name}
+            readOnly={addingFolders}
             onChange={(event) => setName(event.target.value)}
           />
         </label>
         <div className="project-folders-heading">
           <div>
             <strong>フォルダ</strong>
-            <span>{folders.length}/16</span>
+            <span>
+              {folders.length}/{MAX_PROJECT_FOLDERS}
+            </span>
           </div>
-          <button type="button" onClick={() => void chooseFolders()} disabled={pending}>
+          <button
+            type="button"
+            onClick={() => void chooseFolders()}
+            disabled={pending || loading || loadFailed}
+          >
             フォルダを選択
           </button>
         </div>
@@ -247,6 +284,7 @@ function ProjectEditorDialogOpen({
                     type="radio"
                     name="primary-folder"
                     checked={folder.role === 'primary'}
+                    disabled={addingFolders}
                     onChange={() =>
                       setFolders((current) =>
                         current.map((candidate, candidateIndex) => ({
@@ -267,39 +305,49 @@ function ProjectEditorDialogOpen({
                     {folderStatusLabel(folder.status)}
                   </span>
                 )}
-                <button type="button" onClick={() => void relinkFolder(index)} disabled={pending}>
-                  再リンク
-                </button>
-                <button
-                  type="button"
-                  aria-label={`${folder.label}を削除`}
-                  disabled={pending}
-                  onClick={() => {
-                    setFolders((current) =>
-                      normalizePrimary(current.filter((_, i) => i !== index)),
-                    );
-                  }}
-                >
-                  削除
-                </button>
+                {!addingFolders && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void relinkFolder(index)}
+                      disabled={pending}
+                    >
+                      再リンク
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`${folder.label}を削除`}
+                      disabled={pending}
+                      onClick={() => {
+                        setFolders((current) =>
+                          normalizePrimary(current.filter((_, i) => i !== index)),
+                        );
+                      }}
+                    >
+                      削除
+                    </button>
+                  </>
+                )}
               </li>
             ))}
           </ol>
         )}
-        <button
-          type="button"
-          className="project-folders-clear"
-          disabled={pending || folders.length === 0}
-          onClick={() => setFolders([])}
-        >
-          0件へ変更
-        </button>
-        {error !== null && <p role="alert">{error}</p>}
+        {!addingFolders && (
+          <button
+            type="button"
+            className="project-folders-clear"
+            disabled={pending || folders.length === 0}
+            onClick={() => setFolders([])}
+          >
+            0件へ変更
+          </button>
+        )}
+        {(error ?? folderPickError) !== null && <p role="alert">{error ?? folderPickError}</p>}
         <div className="project-dialog-actions">
           <button type="button" disabled={pending} onClick={onClose}>
             キャンセル
           </button>
-          <button type="submit" disabled={pending || loading || loadFailed || !validName}>
+          <button type="submit" disabled={!canSave}>
             {pending ? '保存中…' : project === null ? '作成' : '保存'}
           </button>
         </div>
@@ -348,11 +396,11 @@ export function draftFoldersFromPicker(
 
 export const MAX_PROJECT_FOLDERS = 16;
 
-/** Adds newly picked folders after the current ones without changing ids, order or Primary. */
+/** Adds the whole selection, or returns null if any new folder would exceed the limit. */
 export function appendFoldersFromPicker(
   current: readonly DraftProjectFolder[],
   picked: readonly { path: string; label: string }[],
-): DraftProjectFolder[] {
+): DraftProjectFolder[] | null {
   const known = new Set(current.map(({ path }) => path));
   const added: DraftProjectFolder[] = [];
   for (const folder of picked) {
@@ -365,7 +413,7 @@ export function appendFoldersFromPicker(
       status: 'available',
     });
   }
-  return [...current, ...added.slice(0, Math.max(0, MAX_PROJECT_FOLDERS - current.length))];
+  return current.length + added.length > MAX_PROJECT_FOLDERS ? null : [...current, ...added];
 }
 
 function folderStatusLabel(status: ProjectFolder['status']): string {

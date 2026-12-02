@@ -19,7 +19,14 @@ export function FolderAddRequest({ taskId, onResume }: { taskId: string; onResum
 
   return (
     <div>
-      <button type="button" className="turn-diff-action" onClick={() => setEditing(true)}>
+      <button
+        type="button"
+        className="turn-diff-action"
+        onClick={() => {
+          setAdded(false);
+          setEditing(true);
+        }}
+      >
         フォルダーを追加する
       </button>
       {added && (

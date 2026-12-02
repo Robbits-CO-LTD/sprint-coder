@@ -51,8 +51,8 @@ describe('Project folder editor projection', () => {
     const full = Array.from({ length: 16 }, (_, i) =>
       draft(`/w/${i}`, i === 0 ? 'primary' : 'secondary'),
     );
-    expect(appendFoldersFromPicker(full, [{ path: '/w/extra', label: 'extra' }])).toEqual(full);
-    expect(appendFoldersFromPicker([], [{ path: '/w/a', label: 'a' }])[0]?.role).toBe('primary');
+    expect(appendFoldersFromPicker(full, [{ path: '/w/extra', label: 'extra' }])).toBeNull();
+    expect(appendFoldersFromPicker([], [{ path: '/w/a', label: 'a' }])?.[0]?.role).toBe('primary');
   });
 
   it('promotes the first remaining folder when Primary is removed', () => {
