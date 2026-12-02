@@ -119,8 +119,10 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
   const scope = { taskId, id: proposal.id, revision: proposal.revision };
   const skillInstall = proposal.action === 'install_skill_draft';
   const choices = skillInstall && selection ? (proposal.choices ?? []) : [];
+  const hasConversionDraft = choices.some(({ requiresConversion }) => requiresConversion);
   const choiceId = matchesProposal(proposal, skillChoice)
-    ? choices.find((choice) => choice.id === skillChoice?.choiceId)?.id
+    ? choices.find((choice) => choice.id === skillChoice?.choiceId && !choice.requiresConversion)
+        ?.id
     : undefined;
   const files = skillInstall && showTarget ? (proposal.files ?? []) : [];
   const canSelect = !skillInstall || choiceId !== undefined;
@@ -230,8 +232,9 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
                 >
                   <option value="">下書きを選択</option>
                   {choices.map((choice) => (
-                    <option key={choice.id} value={choice.id}>
+                    <option key={choice.id} value={choice.id} disabled={choice.requiresConversion}>
                       {choice.label}
+                      {choice.requiresConversion && '（変換が必要）'}
                     </option>
                   ))}
                 </select>
@@ -239,6 +242,11 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
             ) : (
               <p className="settings-proposal-status">選べるSkillの下書きがありません。</p>
             ))}
+          {hasConversionDraft && (
+            <p className="settings-proposal-status">
+              変換が必要な下書きは、設定のSkillで理由を確認できます。
+            </p>
+          )}
           {files.length > 0 && (
             <details
               key={`${proposal.id}:${proposal.revision}`}

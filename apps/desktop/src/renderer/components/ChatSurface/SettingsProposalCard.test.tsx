@@ -185,6 +185,7 @@ it('requires an explicit Skill choice and a separate review of the current draft
     choices: [
       { id: 'choice-1', label: 'Imported draft' },
       { id: 'choice-2', label: 'Other draft' },
+      { id: 'choice-3', label: 'Legacy draft', requiresConversion: true },
     ],
   };
   current.set(selection.taskId, skillSelection);
@@ -195,7 +196,18 @@ it('requires an explicit Skill choice and a separate review of the current draft
     '下書きを選択',
     'Imported draft',
     'Other draft',
+    'Legacy draft（変換が必要）',
   ]);
+  expect(host.querySelector<HTMLOptionElement>('option[value="choice-3"]')?.disabled).toBe(true);
+  expect(host.textContent).toContain('設定のSkillで理由を確認できます');
+  await act(async () => {
+    const select = host.querySelector('select')!;
+    select.value = 'choice-3';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect(button(chooseButton)?.disabled).toBe(true);
+  expect(decide).not.toHaveBeenCalled();
+
   await act(async () => {
     const select = host.querySelector('select')!;
     select.value = 'choice-1';
