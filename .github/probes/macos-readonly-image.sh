@@ -144,16 +144,11 @@ mounted_gh="$mount_dir/gh"
 /usr/bin/codesign --verify --strict "$mounted_gh"
 gh_before=$(run_as_fixture_user "$root_dir/fixture" "$image" "$mount_dir" "$mounted_gh")
 [[ $gh_before == *" source=$device_before "* ]]
-observed_version=$(run_as_fixture_user "$root_dir/sandbox-runner" --exec workspace-write "$root_dir/workspace" \
-  --protected-home "$root_dir/home" -- "$mounted_gh" --version)
+observed_version=$(/usr/bin/python3 .github/probes/macos-mount-lifecycle.py --gh-version \
+  "$root_dir" "$image" "$mount_dir" "$mounted_gh" "$gh_before" "$build_dir/dyld.log")
 [[ ${observed_version%%$'\n'*} == "gh version $gh_version "* ]]
 printf 'SC1404 gh_version=%s official_bottle_sha256=%s gh_sha256=%s result=mounted-gh-version-confirmed\n' "$gh_version" "$bottle_sha" "$gh_sha"
 
-# Set an observation-only flag after the sandbox wrapper's exec of a system binary.
-diagnostic_version=$(run_as_fixture_user "$root_dir/sandbox-runner" --exec workspace-write "$root_dir/workspace" \
-  --protected-home "$root_dir/home" -- /usr/bin/env DYLD_PRINT_LIBRARIES=1 "$mounted_gh" --version \
-  2> "$build_dir/dyld.log")
-[[ $diagnostic_version == "$observed_version" ]]
 observed_libraries=$(/usr/bin/awk -v executable="$mounted_gh" -v expected_uuid="<$gh_uuid>" '
     /^dyld\[[0-9]+\]: <[^>]+> / {
       path=$NF
@@ -177,6 +172,7 @@ done <<< "$gh_direct_libraries"
 gh_after=$(run_as_fixture_user "$root_dir/fixture" "$image" "$mount_dir" "$mounted_gh")
 [[ $gh_before == "$gh_after" && $device_before == "$(mounted_device)" ]]
 [[ $(sha256 "$mounted_gh") == "$gh_sha" && $(sha256 "$image") == "$image_sha" ]]
+printf 'SC1404 gh_held_witness=unchanged direct_and_dyld_launches=confirmed\n'
 while IFS= read -r library; do
   printf 'SC1404 gh_loaded_library=%s\n' "$library"
 done <<< "$observed_libraries"
