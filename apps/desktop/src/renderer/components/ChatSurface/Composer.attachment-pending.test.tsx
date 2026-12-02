@@ -296,10 +296,15 @@ it('does not require rechecking a new model because the previous drop lost capab
   );
 });
 
-it.each<{ summary: TaskSummary | null; reason: string }>([
-  { summary: null, reason: 'タスクを確認できません' },
-  { summary: { ...task, archived: true }, reason: 'アーカイブ済みのタスク' },
+it.each<{ state: string; summary: TaskSummary | null; reason: string }>([
+  { state: 'the task is missing', summary: null, reason: 'タスクを確認できません' },
   {
+    state: 'the task is archived',
+    summary: { ...task, archived: true },
+    reason: 'アーカイブ済みのタスク',
+  },
+  {
+    state: 'a Goal is active',
     summary: {
       ...task,
       goalState: {
@@ -315,14 +320,16 @@ it.each<{ summary: TaskSummary | null; reason: string }>([
     reason: 'Goal実行中',
   },
   {
+    state: 'a Turn is active',
     summary: { ...task, activeTurnId: 'turn-in-progress' },
     reason: 'タスクの実行が完了してから',
   },
   {
+    state: 'a background command is running',
     summary: { ...task, runningWork: { turn: false, team: false, workers: 0, commands: 1 } },
     reason: 'タスクの実行が完了してから',
   },
-])('defers an image drop when $reason', async ({ summary, reason }) => {
+])('defers an image drop when $state', async ({ summary, reason }) => {
   await act(async () => useAppStore.setState({ tasks: summary === null ? [] : [summary] }));
   expect(editor().dataset.imageDropSelection).toBeUndefined();
   await act(async () => dragEvent('dragenter', editor(), { files: true }));

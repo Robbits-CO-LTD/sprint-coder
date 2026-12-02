@@ -12952,7 +12952,7 @@ if (runsWithElectronAbi)
         );
         expect(refusal).toBeInstanceOf(TeamRehireBlockedError);
         expect((refusal as Error).message).toBe(
-          'この Task の Team は失敗で終わりましたが、失敗した Team の残りが片付いていないため、新しい Worker を雇えません（Team は失敗のままです）。残っているもの: 止まっていない Worker 1 人、終わっていない Worker の作業 1 件（再開待ちを含む）。Team の画面で、再開待ちの作業を再開して終わらせるか、「すべて停止」で止めてください。片付いてから、もう一度 Worker を雇ってください。',
+          'このタスクの Team は失敗で終わりましたが、失敗した Team の残りが片付いていないため、新しい Worker を雇えません（Team は失敗のままです）。残っているもの: 止まっていない Worker 1 人、終わっていない Worker の作業 1 件（再開待ちを含む）。Team の画面で、再開待ちの作業を再開して終わらせるか、「すべて停止」で止めてください。片付いてから、もう一度 Worker を雇ってください。',
         );
         const detail = coordinator.get(task.id);
         expect(detail?.team.state).toBe('failed');
@@ -12977,7 +12977,7 @@ if (runsWithElectronAbi)
         const { persistence, task, coordinator, previous } = await failedTeam(runtime);
         runtime.unsettled.add(previous.id);
         await expect(hire(coordinator, task.id, 'new worker')).rejects.toThrow(
-          'この Task の Team は失敗で終わりましたが、失敗した Team の残りが片付いていないため、新しい Worker を雇えません（Team は失敗のままです）。残っているもの: 終了を確かめられていない Worker の AI 1 人。Worker の AI が終わったと確かめられるまで待つか、アプリを再起動してください。片付いてから、もう一度 Worker を雇ってください。',
+          'このタスクの Team は失敗で終わりましたが、失敗した Team の残りが片付いていないため、新しい Worker を雇えません（Team は失敗のままです）。残っているもの: 終了を確かめられていない Worker の AI 1 人。Worker の AI が終わったと確かめられるまで待つか、アプリを再起動してください。片付いてから、もう一度 Worker を雇ってください。',
         );
         expect(coordinator.get(task.id)?.team.state).toBe('failed');
         expect(coordinator.get(task.id)?.workers.map(({ role }) => role)).not.toContain(
