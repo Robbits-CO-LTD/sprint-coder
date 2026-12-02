@@ -7367,7 +7367,7 @@ export class IpcRouter {
         : kind === 'claude'
           ? dispatchAfterClaudeProviderEgress
           : dispatchAfterCodexProviderEgress;
-    const runtimeSkills = [...started.skills, ...autoSkills].map((skill) => {
+    const runtimeSkills = [...started.skills, ...autoSkills].map((skill, index) => {
       const compatibility = skill.compatibility ?? portableSkillCompatibility();
       return {
         name:
@@ -7378,7 +7378,8 @@ export class IpcRouter {
         activationPolicy: skill.activationPolicy ?? 'manual',
         profile: compatibility.profile,
         runtimeSupport: compatibility.runtimeSupport[kind],
-        selected: skill.activationPolicy !== 'auto-allowed',
+        // The sealed choices come first. An auto-allowed Skill may also be explicitly selected.
+        selected: index < started.skills.length,
         ...(skill.selection.arguments === undefined
           ? {}
           : { arguments: skill.selection.arguments }),

@@ -6,6 +6,7 @@ import { IpcRouter, teamUsageOfferAvailable } from './ipc';
 import { createEmptyToolCatalogSnapshot, MANAGED_EXEC_COMMAND_TOOL } from './default-tools';
 import type { StartedTurn } from './persistence';
 import type { RuntimeHostClient } from './runtime-host';
+import { buildCodexTurnInput } from '../runtime-host/codex-adapter';
 import { BUILTIN_TEAM_SKILL_CONTENT } from './team-skill';
 import { teamUsageGuidance } from './team-usage-mode';
 import { ManagedCodingHarness } from './provider-workspace-tools';
@@ -513,6 +514,39 @@ describe('which Leader Turns are given the Team tools', () => {
       skillCreatorTurn: false,
       memoryTurn: false,
     });
+  });
+
+  it('sends an explicitly selected Skill to Codex even when its catalog permits automatic activation', async () => {
+    const h = createHarness();
+    const skill = (skillId: string, digest: string): StartedTurn['skills'][number] => ({
+      selection: { kind: 'chat', ref: { source: 'created', skillId, digest } },
+      name: skillId,
+      description: 'Fixture Skill',
+      content: 'Review the selected changes.',
+      packagePath: `/skills/${skillId}`,
+      activationPolicy: 'auto-allowed',
+    });
+    const explicit = skill('explicit-review', 'a'.repeat(64));
+    const candidate = skill('candidate-review', 'b'.repeat(64));
+    const turn = startedTurn({
+      ...cli('codex'),
+      skills: [explicit],
+      autoSkills: [candidate],
+    });
+
+    await h.router.startSelectedRuntime(turn);
+
+    expect(h.handleRuntimeFailure).not.toHaveBeenCalled();
+    expect(h.codex.start).toHaveBeenCalledOnce();
+    const sentSkills = h.codex.start.mock.calls[0]?.[10] ?? [];
+    expect(sentSkills).toMatchObject([
+      { name: explicit.name, activationPolicy: 'auto-allowed', selected: true },
+      { name: candidate.name, activationPolicy: 'auto-allowed', selected: false },
+    ]);
+    expect(buildCodexTurnInput(turn.text, sentSkills, [])).toEqual([
+      { type: 'text', text: turn.text },
+      { type: 'skill', name: explicit.name, path: explicit.packagePath },
+    ]);
   });
 
   it('gives an offered Turn no Team tool when its Team MCP could not be registered', async () => {
