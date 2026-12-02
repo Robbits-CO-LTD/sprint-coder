@@ -424,18 +424,26 @@ export class SkillSettingsService {
   ): Promise<SkillCatalogItem> {
     const store = await this.getStore();
     return store.withCreatedDraftMutation(draftId, async () => {
+      const readBeforePublication = async (skillId: string | undefined) => {
+        try {
+          return await this.readInstallableDraft(store, draftId, expectedDigest, skillId);
+        } catch (error) {
+          const publicError = skillSettingsPublicError(error);
+          if (publicError.code === 'NOT_FOUND' || publicError.code === 'SOURCE_CHANGED')
+            throw new SkillDraftChangedBeforePublicationError(
+              publicError.code,
+              publicError.message,
+            );
+          throw error;
+        }
+      };
       beforeCommit?.();
-      const draft = await this.readInstallableDraft(
-        store,
-        draftId,
-        expectedDigest,
-        expectedSkillId,
-      );
+      const draft = await readBeforePublication(expectedSkillId);
       const verifyCommit =
         beforeCommit === undefined
           ? undefined
           : async () => {
-              await this.readInstallableDraft(store, draftId, expectedDigest, draft.skillId);
+              await readBeforePublication(draft.skillId);
               beforeCommit();
             };
       const installed = await store
@@ -448,7 +456,11 @@ export class SkillSettingsService {
               source === 'created' && skillId === draft.skillId && digest === expectedDigest,
           );
           if (existing === undefined) throw error;
-          await verifyCommit?.();
+          if (beforeCommit !== undefined) {
+            // The Skill is already published in this recovery path. A failed reread is uncertain.
+            await this.readInstallableDraft(store, draftId, expectedDigest, draft.skillId);
+            beforeCommit();
+          }
           return existing;
         });
       await store.removeCreatedDraft(draftId);
@@ -609,6 +621,13 @@ export class SkillSettingsError extends Error {
   ) {
     super(message);
     this.name = 'SkillSettingsError';
+  }
+}
+
+export class SkillDraftChangedBeforePublicationError extends SkillSettingsError {
+  constructor(code: 'NOT_FOUND' | 'SOURCE_CHANGED', message: string) {
+    super(code, message);
+    this.name = 'SkillDraftChangedBeforePublicationError';
   }
 }
 
