@@ -25,6 +25,8 @@
 
 Homebrew は配布物の置換記号をインストール時のパスに置き換える。従来の Apple Silicon 試験でも、インストール済み Git は `/opt/homebrew/opt` 配下の同じ2ファイルを絶対パスで参照した。Git の実行ファイルを今回の `/Library` 配下の試験イメージに移すだけでは、この2つの参照先を保護できない。表はこの版の静的なロードコマンドに基づく。Git 実行時の読み込みや、Git が別プロセスとして呼ぶプログラムは未確認。[Homebrew のパス置換](https://docs.brew.sh/Reproducible-Builds) · [Git](https://formulae.brew.sh/api/formula/git.json) · [pcre2](https://formulae.brew.sh/api/formula/pcre2.json) · [gettext](https://formulae.brew.sh/api/formula/gettext.json) · [インストール済み Git の実測](https://github.com/Robbits-CO-LTD/sprint-coder/actions/runs/45560752276/job/139023609502)
 
+Apple Silicon CI でも、インストール済みの Git と2つのライブラリーの UUID が表と一致することを確認した。`/opt/homebrew/opt` の参照先は対応する `/opt/homebrew/Cellar` 内のファイルだった。Git 本体の `LC_RPATH` は `/opt/homebrew/opt/pcre2/lib` を指していたため、起動時の検索範囲を保護済みと判定せず、実行検証は保留と記録した。[Git を起動せずに依存を調べた処理](https://github.com/Robbits-CO-LTD/sprint-coder/actions/runs/46927770725/job/143627346558)
+
 ## 受入条件の判定
 
 - **AC-1 は保留。** 隔離環境で `gh` のバージョン表示と実行時識別情報を確認した。Sprint Coder の通常のコマンド承認経路へ接続するには、利用者の権限からマウントや配布物を交換できないことを製品環境で確認し、承認した実体との一致を実行のたびに検査する必要がある。
