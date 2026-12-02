@@ -762,7 +762,7 @@ if (runsWithElectronAbi)
       expect(dispatches).toBe(0);
       const message = describeProviderEgressDenial(decision.disclosureReasons);
       expect(message).toContain('API key・鍵や token');
-      expect(message).toContain('新しい Task');
+      expect(message).toContain('新しいタスク');
       expect(message).not.toContain('abcdefghij');
       fixture.persistence.close();
     });
