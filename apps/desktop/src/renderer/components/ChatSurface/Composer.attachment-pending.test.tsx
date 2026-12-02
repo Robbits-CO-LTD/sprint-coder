@@ -120,6 +120,26 @@ function dragEvent(
   return event;
 }
 
+function capturedFileDrag(
+  capture: ReturnType<typeof createImageDropCapture>,
+  type: 'dragenter' | 'dragover' | 'drop',
+  target: HTMLElement,
+) {
+  const event = dragEvent(type, target, { files: true });
+  // JSDOM cannot mark a dispatched event as trusted. Feed the same target and cancellation to
+  // the isolated consumer after React, matching the document-bubble ordering in Preload.
+  capture[type]({
+    target,
+    isTrusted: true,
+    defaultPrevented: event.defaultPrevented,
+    dataTransfer: {
+      types: ['Files'],
+      items: [],
+      files: { length: 1, item: () => new File([], 'example.png') },
+    },
+  } as unknown as DragEvent);
+}
+
 it('highlights file drags in the editor, preserves text drops and lets a file drop bubble', async () => {
   const highlighted = () => editor().hasAttribute('data-image-drop-highlighted');
   expect(editor().dataset.imageDropTask).toBe(taskId);
@@ -171,21 +191,8 @@ it('requires a fresh drag when a replacement Task editor receives an old gesture
     importDrop,
   });
   capture.updateActivity({ active: false, generation: 0 });
-  const drag = (type: 'dragenter' | 'drop', target: HTMLElement) => {
-    const event = dragEvent(type, target, { files: true });
-    // JSDOM cannot mark a dispatched event as trusted. Feed the same target and cancellation to
-    // the isolated consumer after React, matching the document-bubble ordering in Preload.
-    capture[type]({
-      target,
-      isTrusted: true,
-      defaultPrevented: event.defaultPrevented,
-      dataTransfer: {
-        types: ['Files'],
-        items: [],
-        files: { length: 1, item: () => new File([], 'example.png') },
-      },
-    } as unknown as DragEvent);
-  };
+  const drag = (type: 'dragenter' | 'drop', target: HTMLElement) =>
+    capturedFileDrag(capture, type, target);
   const canHighlight = (target: Element) =>
     target.matches('[data-image-drop-highlighted]:not([data-image-drop-rearm-required])');
   const original = editor();
@@ -220,6 +227,52 @@ it('requires a fresh drag when a replacement Task editor receives an old gesture
     'drop-test',
   );
 });
+
+it.each([false, true])(
+  'requires a drag started during sending to restart (nested enter: %s)',
+  async (nestedEnter) => {
+    const importDrop = vi.fn().mockResolvedValue({ taskId, added: 1, rejected: [] });
+    const pathForFile = vi.fn((file: File) => file.name);
+    const capture = createImageDropCapture(document, {
+      pathForFile,
+      newOperationId: () => 'drop-test',
+      importDrop,
+    });
+    capture.updateActivity({ active: false, generation: 0 });
+
+    await act(async () => useAppStore.setState({ sendingByTask: { [taskId]: true } }));
+    const target = editor();
+    expect(target.dataset.imageDropSelection).toBeUndefined();
+    await act(async () => capturedFileDrag(capture, 'dragenter', target));
+    await act(async () => useAppStore.setState({ sendingByTask: { [taskId]: false } }));
+    expect(editor()).toBe(target);
+    expect(target.dataset.imageDropSelection).toBe('selection-one');
+
+    await act(async () => capturedFileDrag(capture, 'dragover', target));
+    if (nestedEnter)
+      await act(async () =>
+        capturedFileDrag(capture, 'dragenter', target.querySelector('textarea')!),
+      );
+    expect(
+      target.matches('[data-image-drop-highlighted]:not([data-image-drop-rearm-required])'),
+    ).toBe(false);
+    await act(async () => capturedFileDrag(capture, 'drop', target));
+    expect(importDrop).not.toHaveBeenCalled();
+    expect(pathForFile).not.toHaveBeenCalled();
+    expect(container.querySelector('.composer-attachment-error')?.textContent ?? '').toContain(
+      'もう一度ドラッグしてください',
+    );
+
+    await act(async () => {
+      capturedFileDrag(capture, 'dragenter', target);
+      capturedFileDrag(capture, 'drop', target);
+    });
+    expect(importDrop).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ taskId, selectionIdentity: 'selection-one' }),
+      'drop-test',
+    );
+  },
+);
 
 it('clears the highlight when the guard turns on and shows a reason for rejected file drops', async () => {
   await act(async () => dragEvent('dragenter', editor(), { files: true }));

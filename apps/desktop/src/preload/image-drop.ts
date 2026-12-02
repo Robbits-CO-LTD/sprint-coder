@@ -51,9 +51,7 @@ export function createImageDropCapture(
   let activity: DesktopControlActivity | undefined;
   let gesture: {
     editor: Element;
-    ancestry: Set<Node>;
-    binding: DropBinding;
-    invalidated: boolean;
+    active: { ancestry: Set<Node>; binding: DropBinding } | null;
   } | null = null;
   let rearmRequiredEditor: Element | null = null;
   const pendingTasks = new Set<string>();
@@ -63,18 +61,20 @@ export function createImageDropCapture(
     // A nested dragenter can still follow (for example, over a replacement Composer after a
     // Task switch). Keep the invalidated gesture until an actual exit or drop.
     if (gesture === null) return;
-    gesture.invalidated = true;
+    gesture.active = null;
     observer.disconnect();
   }
 
   function checkMutations(records: MutationRecord[]): void {
     const current = gesture;
+    const active = current?.active;
     if (
       current !== null &&
+      active != null &&
       records.some((record) =>
         record.type === 'attributes'
           ? record.target === current.editor
-          : Array.from(record.removedNodes).some((node) => current.ancestry.has(node)),
+          : Array.from(record.removedNodes).some((node) => active.ancestry.has(node)),
       )
     )
       invalidate();
@@ -148,7 +148,7 @@ export function createImageDropCapture(
     if (editor !== gesture.editor) invalidate();
     // A replacement Composer has no state from the old gesture. This DOM marker only informs
     // its highlight and retry text; it is never consulted when granting a file read.
-    showRearmRequired(gesture.invalidated ? editor : null);
+    showRearmRequired(gesture.active === null ? editor : null);
   }
 
   return {
@@ -169,7 +169,13 @@ export function createImageDropCapture(
       const editor = editorFor(event.target);
       const taskId = editor?.getAttribute(TASK_ATTRIBUTE);
       const selectionIdentity = editor?.getAttribute(SELECTION_ATTRIBUTE);
-      if (editor === null || !taskId || !selectionIdentity || pendingTasks.has(taskId)) return;
+      if (editor === null || !taskId) return;
+      if (!selectionIdentity || pendingTasks.has(taskId)) {
+        // The current hover cannot obtain a binding by waiting for the editor to become ready.
+        gesture = { editor, active: null };
+        showRearmRequired(editor);
+        return;
+      }
 
       // The editor itself may survive while SurfaceLayer physically reparents its portal host.
       const ancestry = new Set<Node>();
@@ -177,9 +183,10 @@ export function createImageDropCapture(
         ancestry.add(node);
       gesture = {
         editor,
-        ancestry,
-        binding: { taskId, selectionIdentity, generation: activity.generation },
-        invalidated: false,
+        active: {
+          ancestry,
+          binding: { taskId, selectionIdentity, generation: activity.generation },
+        },
       };
       observer.observe(document, {
         subtree: true,
@@ -217,13 +224,16 @@ export function createImageDropCapture(
       if (
         !event.defaultPrevented ||
         captured === null ||
-        captured.invalidated ||
+        captured.active === null ||
         activity === undefined ||
         activity.active ||
-        activity.generation !== captured.binding.generation
+        activity.generation !== captured.active.binding.generation
       )
         return;
-      const { editor, binding } = captured;
+      const {
+        editor,
+        active: { binding },
+      } = captured;
       if (
         !editor.isConnected ||
         editorFor(event.target) !== editor ||
