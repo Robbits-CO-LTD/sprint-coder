@@ -82,6 +82,8 @@ function harness(text = input, connected = false, withSkill = false) {
     return { started: { turnId: activeTurn }, canceledEvent: null };
   });
   const persistence = {
+    getRuntime: () => 'mock',
+    getStoredRuntime: () => null,
     getActiveTurnId: () => activeTurn,
     getOperationResult: () => ({ found: false }),
     replaceActiveTurn,
@@ -320,6 +322,19 @@ describe('GitHub Issue request in chat', () => {
     });
   });
 
+  it('uses copied list links only as drafting context and never as write destinations', () => {
+    const copied = 'https://github.com/team/repo/issues?q=is%3Aissue#results';
+    const request = `${copied} に Issue を起票して`;
+    expect(parseGithubActionInput(request)).toEqual({ kind: 'incomplete', action: 'issue' });
+    expect(parseGithubActionInput(`${request}\nタイトル: 設定\n本文: 開かない`)).toEqual({
+      kind: 'incomplete',
+      action: 'issue',
+    });
+    expect(
+      parseGithubActionInput(`${copied.replace('github.com', 'github.com.example')}\nに起票して`),
+    ).toBeNull();
+  });
+
   it('shows the exact request, and performs one fixed POST after explicit approval', async () => {
     let approve!: (result: { response: number }) => void;
     showMessageBox.mockImplementation(
@@ -507,6 +522,12 @@ describe('GitHub Issue request in chat', () => {
     'GitHub に起票して',
     'https://github.com/team/repo/issues\nに起票して',
     'https://github.com/team/repo/issues\n\nIssueを起票して',
+    'https://github.com/team/repo/issues に Issue を起票して',
+    'https://github.com/team/repo/issues?q=is%3Aissue\r\nに起票して',
+    'https://github.com/team/repo/issues?q=is%3Aissue#results に Issue を起票して',
+    'team/repo に起票して',
+    'https://github.com/team/repo/issues に起票して',
+    'https://github.com/team/repo/issues?q=is%3Aissue に起票して',
   ])(
     'drafts a short issue request through the selected AI without GitHub egress (%s)',
     async (text) => {
@@ -550,6 +571,18 @@ describe('GitHub Issue request in chat', () => {
     expect(showMessageBox).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    'keeps the issue format available with a selected Skill and no usable AI (localOnly=%s)',
+    async (isLocal) => {
+      const draft = harness('GitHub に起票して', false, true);
+      draft.localOnly.mockReturnValue(isLocal);
+      await expect(draft.registerIpc().start()).rejects.toThrow(GITHUB_ISSUE_INPUT_EXAMPLE);
+      expect(draft.startProviderTurn).not.toHaveBeenCalled();
+      expect(showMessageBox).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
 
   it('blocks a local-only Task and rechecks authority after reading the login', async () => {
     const local = harness();
