@@ -1165,14 +1165,14 @@ body.is-resizing-sidebar iframe {
   color: var(--text-primary);
   border: 1px solid var(--border-strong);
   border-radius: var(--r-sm);
-  padding: 4px 6px;
+  padding: 4px 8px;
   font: inherit;
 }
 .model-effort-label select:disabled {
   color: var(--text-disabled);
 }
 .model-effort-settings p {
-  margin: 5px 0 0;
+  margin: 4px 0 0;
   color: var(--text-muted);
   font-size: 12px;
 }
@@ -3264,7 +3264,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   width: 20px;
   height: 20px;
   border: 1px solid var(--border-subtle);
-  border-radius: 50%;
+  border-radius: var(--r-xs);
   /* The tile underneath is arbitrary image content, so the control carries its own opaque ground
      rather than relying on contrast with whatever was pasted. */
   background: var(--bg-elevated);
