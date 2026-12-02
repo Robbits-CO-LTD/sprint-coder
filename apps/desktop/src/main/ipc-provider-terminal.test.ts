@@ -5,6 +5,7 @@ import { ProviderVerificationRequiredError } from './provider-verification';
 import { LIST_WORKSPACE_TOOL, SKILL_DRAFT_TOOL } from './provider-workspace-tools';
 import { ToolRegistry } from '@sprint-coder/domain';
 import type { ProviderExecutionRequest } from '@sprint-coder/contracts';
+import { GITHUB_WRITE_GUIDANCE } from '../github-issue-request';
 
 vi.mock('electron', () => ({
   app: { isPackaged: false },
@@ -267,6 +268,10 @@ it.each([
       return;
     }
     expect(execute).toHaveBeenCalledOnce();
+    expect(execute.mock.calls[0]?.[1].messages).toContainEqual({
+      role: 'system',
+      content: GITHUB_WRITE_GUIDANCE,
+    });
     expect(readAfterCompleted).toBe(false);
     expect(streamClosed).toBe(true);
     expect(resources.size).toBe(0);

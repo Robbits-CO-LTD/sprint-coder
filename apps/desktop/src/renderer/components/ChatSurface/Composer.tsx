@@ -31,6 +31,7 @@ import { IMAGEGEN_PREFIX } from './imagegen';
 import {
   GITHUB_INPUT_EXAMPLES,
   GITHUB_PUSH_INPUT_EXAMPLE,
+  isGithubIssueDraftRequest,
   parseGithubChatInput,
 } from '../../../github-issue-request';
 import type { ComposerMenuItem } from './ComposerMenu';
@@ -534,8 +535,11 @@ export function Composer({ taskId }: { taskId: string }) {
   }, [sending]);
 
   const githubAction = !goalRequested && !imageRequested ? parseGithubChatInput(sendText) : null;
+  const githubDraft = githubAction !== null && isGithubIssueDraftRequest(sendText);
   const githubActionHasExtras =
-    githubAction !== null && (draftAttachments.length > 0 || selectedSkills.length > 0);
+    githubAction !== null &&
+    !githubDraft &&
+    (draftAttachments.length > 0 || selectedSkills.length > 0);
   const githubExample =
     githubAction?.input.kind === 'incomplete'
       ? githubAction.operation === 'push'
@@ -1014,7 +1018,11 @@ export function Composer({ taskId }: { taskId: string }) {
               <p role="status">
                 {githubActionHasExtras
                   ? 'GitHubに送るときは、画像やSkillを外してください。'
-                  : '送信先と内容を確認し、承認した場合にだけGitHubに送ります。'}
+                  : githubAction.operation === 'write' &&
+                      githubAction.input.kind === 'incomplete' &&
+                      githubAction.input.action === 'issue'
+                    ? '起票案または入力例を表示します。'
+                    : '送信先と内容を確認し、承認した場合にだけGitHubに送ります。'}
               </p>
               {githubExample !== null && (
                 <button

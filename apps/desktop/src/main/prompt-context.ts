@@ -15,6 +15,7 @@ import { resolveDesktopControlCommand } from './desktop-control';
 import { digestCanonical } from './context-compiler';
 import { gitExecFile, safeGitExec, safeGitExecFile } from './safe-git';
 import { SKILL_REQUEST_GUIDANCE, WORKSPACE_REQUEST_GUIDANCE } from '../chat-continuation';
+import { GITHUB_WRITE_GUIDANCE } from '../github-issue-request';
 
 export const PROMPT_CONTEXT_VERSION = 1;
 const MAX_WORKSPACE_RULE_BYTES = 24 * 1024;
@@ -485,7 +486,9 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
       );
     if (context.tools.some(({ name }) => name === 'exec_command' || name === 'sprint_exec_command'))
       lines.push(
-        '作業フォルダーのコマンドはフルアクセスでも外部と通信できない。GitHub CLIでの起票、リモートとのgit clone・push、パッケージ取得が必要で専用ツールもないときは、最初に制限を説明し、利用者の端末で実行する手順を示す。',
+        context.agent.role === 'primary'
+          ? '作業フォルダーのコマンドはフルアクセスでも外部と通信できない。GitHubのIssue起票・コメント・PR作成は下の「GitHubへの書き込み」の書式で案内する。リモートとのgit clone、パッケージ取得が必要で専用ツールもないときは、最初に制限を説明し、利用者の端末で実行する手順を示す。'
+          : '作業フォルダーのコマンドはフルアクセスでも外部と通信できない。GitHub CLIでの起票、リモートとのgit clone・push、パッケージ取得が必要で専用ツールもないときは、最初に制限を説明し、利用者の端末で実行する手順を示す。',
       );
     lines.push('一覧にないツールを利用可能だと仮定しない。');
   }
@@ -494,6 +497,8 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
     for (const skill of context.skills) lines.push(`- ${skill}`);
     lines.push('未選択のSkillを利用可能だと仮定しない。');
   }
+  if (context.agent.role === 'primary')
+    lines.push('', 'GitHubへの書き込み:', `- ${GITHUB_WRITE_GUIDANCE}`);
   if (context.integrations.length > 0) {
     lines.push('', 'このTurnで接続済みの統合:');
     for (const integration of context.integrations) lines.push(`- ${integration}`);
