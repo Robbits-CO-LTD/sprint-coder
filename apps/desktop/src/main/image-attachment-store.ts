@@ -266,7 +266,11 @@ export async function readSelectedRegularFile(
 ): Promise<Buffer> {
   let handle: FileHandle | null = null;
   try {
-    handle = await open(selectedPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    // Opening a FIFO can wait before we reach fstat and reject the non-regular file.
+    handle = await open(
+      selectedPath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
     const before = await handle.stat({ bigint: true });
     if (!before.isFile() || before.nlink !== 1n)
       throw new ImageAttachmentValidationError('unsafe_file');

@@ -1407,9 +1407,11 @@ export const useAppStore = create<AppState>((set, get) => {
   };
 
   const pendingAttachmentSelectionChanges = new Map<string, number>();
+  const attachmentCapabilityRequests = new Map<string, symbol>();
 
   function beginAttachmentSelectionChange(taskId: string | null): () => Promise<void> {
     if (taskId === null) return async () => {};
+    attachmentCapabilityRequests.delete(taskId);
     pendingAttachmentSelectionChanges.set(
       taskId,
       (pendingAttachmentSelectionChanges.get(taskId) ?? 0) + 1,
@@ -2921,12 +2923,32 @@ export const useAppStore = create<AppState>((set, get) => {
         };
       });
       try {
-        const [capability, attachments] = await Promise.all([
-          !readCapability || pendingAttachmentSelectionChanges.has(taskId)
-            ? undefined
-            : api.capability(taskId),
-          api.listDraft(taskId),
-        ]);
+        let capabilityRead: Promise<void> | undefined;
+        if (readCapability && !pendingAttachmentSelectionChanges.has(taskId)) {
+          // A drop result can refresh the draft list while this model check is in flight.
+          const request = Symbol();
+          attachmentCapabilityRequests.set(taskId, request);
+          capabilityRead = Promise.resolve(api.capability(taskId))
+            .then((capability) => {
+              if (capability === undefined || attachmentCapabilityRequests.get(taskId) !== request)
+                return;
+              set((state) => ({
+                attachmentCapabilityByTask: {
+                  ...state.attachmentCapabilityByTask,
+                  [taskId]: capability,
+                },
+                attachmentDropRetryByTask: {
+                  ...state.attachmentDropRetryByTask,
+                  [taskId]: undefined,
+                },
+              }));
+            })
+            .finally(() => {
+              if (attachmentCapabilityRequests.get(taskId) === request)
+                attachmentCapabilityRequests.delete(taskId);
+            });
+        }
+        const [, attachments] = await Promise.all([capabilityRead, api.listDraft(taskId)]);
         if (get().attachmentRequestRevisionByTask[taskId] !== revision) return;
         // A read can have captured drafts before Main moved them to the accepted message.
         // Re-read rather than adopting that snapshot or dropping unsent concurrent attachments.
@@ -2939,18 +2961,6 @@ export const useAppStore = create<AppState>((set, get) => {
             recovery.minimumRequestRevision === mutationRevision &&
             revision >= recovery.minimumRequestRevision;
           return {
-            ...(capability === undefined
-              ? {}
-              : {
-                  attachmentCapabilityByTask: {
-                    ...state.attachmentCapabilityByTask,
-                    [taskId]: capability,
-                  },
-                  attachmentDropRetryByTask: {
-                    ...state.attachmentDropRetryByTask,
-                    [taskId]: undefined,
-                  },
-                }),
             draftAttachmentsByTask: { ...state.draftAttachmentsByTask, [taskId]: attachments },
             attachmentReconciliationByTask: reconciled
               ? { ...state.attachmentReconciliationByTask, [taskId]: undefined }

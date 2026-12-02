@@ -5,6 +5,7 @@ import type { GoalSummary, SkillCatalogItem, TurnSkillSelection } from '@sprint-
 import {
   IMAGE_ATTACHMENT_MAX_COUNT,
   IMAGE_ATTACHMENT_MAX_TOTAL_BYTES,
+  taskHasRunningWork,
 } from '@sprint-coder/contracts';
 import {
   attachmentDraftIsUnresolved,
@@ -403,7 +404,13 @@ export function Composer({ taskId }: { taskId: string }) {
   const attachmentErrorId = attachmentError ? `composer-attachment-error-${taskId}` : undefined;
   const imageDropAvailable = typeof window.sprintCoder?.attachments?.subscribeDrop === 'function';
   const imageDropUnavailableReason =
+    (currentTask === undefined ? 'タスクを確認できません。' : null) ??
+    (currentTask?.archived ? 'アーカイブ済みのタスクには画像を追加できません。' : null) ??
+    (goal?.status === 'active' ? 'Goal実行中は画像を追加できません。' : null) ??
     attachmentPolicy.attachUnavailableReason ??
+    (currentTask?.activeTurnId != null || taskHasRunningWork(currentTask?.runningWork)
+      ? 'タスクの実行が完了してから画像を追加してください。'
+      : null) ??
     (attachmentBlocked ? '画像の準備が完了してから追加してください' : null) ??
     (permissionChanging || projectSwitching || sending || goalControlPending
       ? '現在の操作が完了してから画像を追加してください'

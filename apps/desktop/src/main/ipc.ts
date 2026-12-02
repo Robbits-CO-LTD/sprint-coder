@@ -8540,7 +8540,9 @@ export class IpcRouter {
     if (task.archived)
       throw new ImageAttachmentDropError('アーカイブ済みのタスクには画像を追加できません。');
     if (task.goalState?.status === 'active' || this.taskRunningWork(input.taskId) !== null)
-      throw new ImageAttachmentDropError('Turn実行中は画像を追加できません');
+      throw new ImageAttachmentDropError(
+        'このタスクの作業を実行中です。完了後に画像を追加してください。',
+      );
     const binding = observation?.binding;
     if (
       this.attachmentDropObservations.get(input.taskId) !== observation ||

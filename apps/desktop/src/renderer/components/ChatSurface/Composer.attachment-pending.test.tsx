@@ -2,11 +2,25 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { TaskSummary } from '@sprint-coder/contracts';
 import { Composer } from './Composer';
 import { attachmentDraftIsUnresolved, useAppStore } from '../../store/appStore';
 import type { ImageAttachmentMetadata } from '../../types/sprint-coder';
 
 const taskId = 'attachment-pending';
+const task: TaskSummary = {
+  id: taskId,
+  title: 'Attachment test',
+  projectId: null,
+  pinned: false,
+  archived: false,
+  goal: null,
+  goalState: null,
+  workspacePath: null,
+  localOnly: false,
+  createdAt: '2026-10-27T00:00:00.000Z',
+  updatedAt: '2026-10-27T00:00:00.000Z',
+};
 const image: ImageAttachmentMetadata = {
   id: 'image-one',
   fileName: 'one.png',
@@ -57,6 +71,7 @@ beforeEach(async () => {
   useAppStore.setState(
     {
       ...useAppStore.getInitialState(),
+      tasks: [task],
       selectedTaskId: taskId,
       desktopControlDropActivity: { active: false, generation: 0 },
       draftByTask: { [taskId]: 'describe image' },
@@ -279,6 +294,43 @@ it('does not require rechecking a new model because the previous drop lost capab
   expect(container.querySelector('.composer-attachment-error')?.textContent).toContain(
     'モデルの選択が変わりました',
   );
+});
+
+it.each<{ summary: TaskSummary | null; reason: string }>([
+  { summary: null, reason: 'タスクを確認できません' },
+  { summary: { ...task, archived: true }, reason: 'アーカイブ済みのタスク' },
+  {
+    summary: {
+      ...task,
+      goalState: {
+        status: 'active',
+        objective: 'Inspect the draft',
+        tokenBudget: null,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        startedAt: task.createdAt,
+        updatedAt: task.updatedAt,
+      },
+    },
+    reason: 'Goal実行中',
+  },
+  {
+    summary: { ...task, activeTurnId: 'turn-in-progress' },
+    reason: 'タスクの実行が完了してから',
+  },
+  {
+    summary: { ...task, runningWork: { turn: false, team: false, workers: 0, commands: 1 } },
+    reason: 'タスクの実行が完了してから',
+  },
+])('defers an image drop when $reason', async ({ summary, reason }) => {
+  await act(async () => useAppStore.setState({ tasks: summary === null ? [] : [summary] }));
+  expect(editor().dataset.imageDropSelection).toBeUndefined();
+  await act(async () => dragEvent('dragenter', editor(), { files: true }));
+  expect(editor().hasAttribute('data-image-drop-highlighted')).toBe(false);
+  await act(async () => dragEvent('drop', editor(), { files: true }));
+  expect(container.querySelector('.composer-attachment-error')?.textContent).toContain(reason);
+  await act(async () => useAppStore.setState({ tasks: [task] }));
+  expect(editor().dataset.imageDropSelection).toBe('selection-one');
 });
 
 it.each([
