@@ -1734,6 +1734,7 @@ export const imageAttachmentCapabilitySchema = z
     status: z.enum(['pending', 'supported', 'unsupported']),
     reason: z.string().min(1).max(500).nullable(),
     selectionIdentity: z.string().min(1).max(512).nullable(),
+    retryable: z.boolean().optional(),
   })
   .strict();
 export type ImageAttachmentCapability = z.infer<typeof imageAttachmentCapabilitySchema>;
