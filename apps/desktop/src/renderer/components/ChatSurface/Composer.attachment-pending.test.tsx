@@ -177,6 +177,32 @@ it('does not let superseded hydration release protection and permits an explicit
   expect(start).not.toHaveBeenCalled();
 });
 
+it('describes only the available input actions while a task is running or stopping', async () => {
+  const placeholder = () => container.querySelector('textarea')?.placeholder;
+  expect(placeholder()).toBe('作業を依頼（/ で Skill）');
+  const runningTurn = {
+    turnId: 'running-turn',
+    stage: 'executing',
+    reachedStageIndex: 2,
+    status: 'running',
+    startedAt: 1,
+    streamingMessageId: null,
+    streamingContent: '',
+    runtimeStarting: false,
+  } as const;
+  await act(async () => useAppStore.setState({ turnByTask: { [taskId]: runningTurn } }));
+  expect(placeholder()).toBe('実行中（完了後に送信できます）');
+
+  Object.assign(window.sprintCoder!.turns, { queue: vi.fn() });
+  await act(async () => useAppStore.setState({ turnByTask: { [taskId]: { ...runningTurn } } }));
+  expect(placeholder()).toBe('実行中（Enterでキューに追加）');
+
+  await act(async () =>
+    useAppStore.setState({ turnByTask: { [taskId]: { ...runningTurn, status: 'canceling' } } }),
+  );
+  expect(placeholder()).toBe('停止中（完了後に送信できます）');
+});
+
 it('allows pure Stop while image processing is pending and leaves other Tasks independent', async () => {
   await act(async () =>
     useAppStore.setState({

@@ -565,6 +565,15 @@ export function Composer({ taskId }: { taskId: string }) {
     actionPending: sending || turnActionPending !== null,
     sendBlocked,
   });
+  let inputPlaceholder = '作業を依頼（/ で Skill）';
+  if (turn?.status === 'canceling') {
+    inputPlaceholder = '停止中（完了後に送信できます）';
+  } else if (turnActive) {
+    inputPlaceholder =
+      canQueue && !sendBlocked ? '実行中（Enterでキューに追加）' : '実行中（完了後に送信できます）';
+  } else if (goalRequested) {
+    inputPlaceholder = 'Goalを入力（Enterで開始 / Escでキャンセル）';
+  }
 
   function updateImageRequested(next: boolean): void {
     imageRequestRevisionRef.current += 1;
@@ -1165,13 +1174,7 @@ export function Composer({ taskId }: { taskId: string }) {
                 onScroll={(event) => syncMirrorScroll(event.currentTarget)}
                 data-testid="composer-textarea"
                 rows={1}
-                placeholder={
-                  goalRequested
-                    ? 'Goalを入力（Enterで開始 / Escでキャンセル）'
-                    : turnActive
-                      ? '実行中（Enter は既定でキューに追加）'
-                      : '作業を依頼（/ で Skill）'
-                }
+                placeholder={inputPlaceholder}
                 value={draft}
                 disabled={sending}
                 onChange={(e) => {
