@@ -1073,7 +1073,7 @@ body.is-resizing-sidebar iframe {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 14px 0 12px;
+  padding: 0 12px;
   background: transparent;
   border-bottom: 1px solid var(--hairline);
   transition:
@@ -1104,11 +1104,11 @@ body.is-resizing-sidebar iframe {
   display: inline-flex;
   align-items: center;
   flex: none;
-  gap: 6px;
-  min-height: 25px;
+  gap: 4px;
+  min-height: 24px;
   padding: 0 8px;
   border: 1px solid color-mix(in srgb, var(--status-tone) 32%, transparent);
-  border-radius: 999px;
+  border-radius: var(--r-xs);
   color: var(--status-tone);
   background: color-mix(in srgb, var(--status-tone) 9%, transparent);
   font-size: 11px;
@@ -1146,8 +1146,8 @@ body.is-resizing-sidebar iframe {
 .model-effort-settings {
   flex: none;
   border-top: 1px solid var(--hairline-strong);
-  margin-top: 6px;
-  padding: 9px 8px 6px;
+  margin-top: 8px;
+  padding: 8px;
 }
 .model-effort-label {
   display: flex;
@@ -2303,6 +2303,7 @@ body.is-resizing-sidebar iframe {
    frame. They now share a single matte face, a single edge and a single shadow; the only line
    inside is the hairline that separates the strip from the field. */
 .composer-panel {
+  --composer-inset: 12px;
   position: relative;
   border-radius: var(--r-composer);
   background: var(--bg-elevated);
@@ -2446,10 +2447,10 @@ body.is-resizing-sidebar iframe {
   z-index: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: 34px;
+  gap: 4px;
+  min-height: 32px;
   margin: 0;
-  padding: 6px 10px 0;
+  padding: 4px var(--composer-inset) 0;
   border: none;
   border-radius: 0;
   background: transparent;
@@ -2460,14 +2461,13 @@ body.is-resizing-sidebar iframe {
 .ctx-chip {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
+  gap: 4px;
+  padding: 4px 8px;
   border-radius: var(--r-xs);
   border: 1px solid var(--hairline);
   background: color-mix(in srgb, var(--bg-panel) 88%, transparent);
 }
 .context-bar .ctx-chip {
-  padding-inline: 7px;
   border-color: transparent;
   background: transparent;
 }
@@ -2905,11 +2905,11 @@ body.is-resizing-sidebar iframe {
 .composer-permission-chip {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
-  padding: 4px 7px;
+  padding: 4px 8px;
   border: none;
-  border-radius: var(--r-xs);
+  border-radius: var(--r-md);
   color: var(--text-secondary);
   background: transparent;
   font-size: 11.5px;
@@ -3096,7 +3096,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   background: transparent;
   border: none;
   border-radius: 0;
-  padding: 8px 12px 10px 16px;
+  padding: 8px var(--composer-inset) var(--composer-inset);
 }
 .slash-command-menu {
   position: absolute;
@@ -3234,8 +3234,8 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .composer-attachments {
   display: grid;
-  gap: 6px;
-  margin: -1px 0 7px;
+  gap: 8px;
+  margin: 0 0 8px;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--hairline);
 }
@@ -3246,10 +3246,10 @@ button.composer-permission-chip[aria-expanded='true'] {
   line-height: 1.4;
 }
 .composer-attachment-error {
-  margin-bottom: 7px;
-  padding: 7px 9px;
+  margin-bottom: 8px;
+  padding: 8px;
   border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border-subtle));
-  border-radius: 7px;
+  border-radius: var(--r-md);
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 8%, transparent);
   font-size: 11.5px;
@@ -3258,7 +3258,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .composer-attachment-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
   /* Room for the remove control, which sits on the tile's top-right corner. */
   padding: 8px 8px 0 0;
@@ -3268,14 +3268,14 @@ button.composer-permission-chip[aria-expanded='true'] {
   width: 72px;
   height: 72px;
   border: 1px solid var(--accent-line);
-  border-radius: 10px;
+  border-radius: var(--r-lg);
   background: var(--accent-wash);
 }
 .composer-attachment-thumb {
   display: block;
   width: 100%;
   height: 100%;
-  border-radius: 9px;
+  border-radius: inherit;
   object-fit: cover;
 }
 .composer-attachment-thumb.placeholder {
@@ -3317,19 +3317,19 @@ button.composer-permission-chip[aria-expanded='true'] {
 .composer-row {
   display: flex;
   align-items: center;
-  gap: 2px;
-  margin-top: 10px;
-  margin-left: -6px;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 8px;
 }
 .composer-run-controls {
   display: flex;
   align-items: center;
-  gap: 0;
+  gap: 4px;
   min-width: 0;
   margin-left: auto;
 }
 .composer-run-controls .cmp-chip {
-  padding-inline: 5px;
+  padding-inline: 4px;
 }
 .composer-run-controls .model-chip {
   color: var(--text-primary);
@@ -3345,8 +3345,8 @@ button.composer-permission-chip[aria-expanded='true'] {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 6px;
-  margin-left: 6px;
+  gap: 4px;
+  margin-left: auto;
 }
 .composer-action-unavailable {
   max-width: 220px;
@@ -3358,15 +3358,15 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .composer-interrupt-btn {
   min-width: 24px;
-  min-height: 30px;
+  min-height: 32px;
   display: inline-flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  padding: 4px 9px;
+  gap: 4px;
+  padding: 4px 8px;
   border: 1px solid color-mix(in srgb, var(--danger) 32%, transparent);
-  border-radius: var(--r-sm);
+  border-radius: var(--r-md);
   background: var(--bg-elevated);
   color: var(--danger);
   font-size: 11.5px;
@@ -3398,7 +3398,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   font-size: 12.5px;
   font-weight: 500;
   color: var(--text-secondary);
-  padding: 0 9px;
+  padding: 0 8px;
   border-radius: var(--r-md);
   border: 1px solid transparent;
   transition:
@@ -3511,7 +3511,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .mpv2-search {
   width: 100%;
-  padding: 6px 9px;
+  padding: 8px;
   font-size: 12.5px;
   color: var(--text-primary);
   background: var(--bg-app);
@@ -3524,9 +3524,9 @@ button.composer-permission-chip[aria-expanded='true'] {
 /* API / サブスク toggle: a two-up track, the on segment carrying the selected wash. */
 .mpv2-access {
   display: flex;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--r-sm);
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--r-md);
   background: var(--bg-app);
   border: 1px solid var(--hairline);
 }
@@ -3534,8 +3534,8 @@ button.composer-permission-chip[aria-expanded='true'] {
   flex: 1;
   font-size: 11px;
   color: var(--text-secondary);
-  padding: 4px 9px;
-  border-radius: var(--r-sm);
+  padding: 4px 8px;
+  border-radius: var(--r-xs);
   transition: all var(--t-quick) var(--ease-ui);
 }
 .mpv2-access-btn:hover {
@@ -3555,7 +3555,7 @@ button.composer-permission-chip[aria-expanded='true'] {
    the two together. */
 .mpv2-group-cue {
   min-height: 1lh;
-  padding: 0 10px;
+  padding: 0 8px;
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.06em;
@@ -3583,10 +3583,10 @@ button.composer-permission-chip[aria-expanded='true'] {
   display: grid;
   grid-template-columns: 68px minmax(0, 1fr);
   align-items: center;
-  column-gap: 9px;
+  column-gap: 8px;
   /* No vertical padding: the rail stretches the row's full height, and a padded row would break
      its line into dashes between neighbours instead of one column down the band. */
-  padding: 0 10px;
+  padding: 0 8px;
   border-radius: var(--r-sm);
   cursor: pointer;
 }
@@ -3615,7 +3615,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   display: flex;
   align-items: center;
   min-width: 0;
-  padding-right: 9px;
+  padding-right: 8px;
   border-right: 1px solid var(--hairline);
 }
 /* Catalog text, only cased by CSS: the label is whatever the connection or the model author is
@@ -3643,7 +3643,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .mpv2-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 .mpv2-author-icon {
   flex: 0 0 16px;
@@ -3662,9 +3662,9 @@ button.composer-permission-chip[aria-expanded='true'] {
 .mpv2-provider-badge {
   flex: 0 1 auto;
   max-width: 42%;
-  padding: 1px 5px;
+  padding: 0 4px;
   border: 1px solid var(--hairline);
-  border-radius: 999px;
+  border-radius: var(--r-xs);
   background: var(--bg-app);
   font-size: 10.5px;
   font-weight: 600;
@@ -3675,7 +3675,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .mpv2-meta-line {
   display: flex;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
 }
 .mpv2-conn {
@@ -3780,8 +3780,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   flex: none;
   width: 32px;
   height: 32px;
-  /* The one round control in the app: the send key is the point every turn ends on. */
-  border-radius: 50%;
+  border-radius: var(--r-md);
   background: var(--accent);
   color: var(--accent-ink);
   display: grid;
@@ -3804,10 +3803,9 @@ button.composer-permission-chip[aria-expanded='true'] {
   width: auto;
   min-width: 32px;
   grid-auto-flow: column;
-  gap: 5px;
-  padding-inline: 11px;
+  gap: 4px;
+  padding-inline: 12px;
   border: none;
-  border-radius: 16px;
 }
 .send-btn-label {
   font-size: 11px;
@@ -3843,7 +3841,6 @@ button.composer-permission-chip[aria-expanded='true'] {
 @media (max-width: 560px) {
   .composer-row {
     align-items: flex-start;
-    flex-wrap: wrap;
   }
   .composer-action-buttons {
     width: 100%;
@@ -6120,8 +6117,8 @@ button.composer-permission-chip[aria-expanded='true'] {
 .settings-body {
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  padding: 18px 20px 22px;
+  gap: 20px;
+  padding: 20px;
   overflow-y: auto;
   max-height: inherit;
 }
@@ -6180,7 +6177,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .settings-workspace > .settings-header {
   grid-area: header;
-  padding: 16px 18px;
+  padding: 16px 20px;
   border-bottom: 1px solid var(--hairline);
   background: color-mix(in srgb, var(--bg-panel) 92%, var(--bg-app));
 }
@@ -6189,7 +6186,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   flex: 1;
 }
 .settings-workspace > .settings-header p {
-  margin: 3px 0 0;
+  margin: 4px 0 0;
   color: var(--text-secondary);
   font-size: 12px;
 }
@@ -6200,7 +6197,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   gap: 4px;
   min-height: 0;
   overflow-y: auto;
-  padding: 13px 12px;
+  padding: 12px;
   border-right: 1px solid var(--hairline);
   background: var(--bg-sidebar);
 }
@@ -6209,9 +6206,9 @@ button.composer-permission-chip[aria-expanded='true'] {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
+  gap: 4px;
   width: 100%;
-  padding: 9px 11px;
+  padding: 8px 12px;
   border: 1px solid transparent;
   border-radius: var(--r-sm);
   color: var(--text-secondary);
@@ -6260,8 +6257,8 @@ button.composer-permission-chip[aria-expanded='true'] {
 .settings-page {
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  padding: 26px 28px 34px;
+  gap: 20px;
+  padding: 24px 28px 32px;
   min-height: 100%;
   animation: settings-page-in 140ms var(--ease-ui);
 }
@@ -6358,7 +6355,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .settings-count-badge {
   flex: none;
-  padding: 3px 8px;
+  padding: 4px 8px;
   border-radius: var(--r-xs);
   color: var(--text-secondary);
   background: var(--neutral-wash);
@@ -6579,8 +6576,8 @@ button.composer-permission-chip[aria-expanded='true'] {
   }
   .settings-nav {
     flex-direction: row;
-    gap: 6px;
-    padding: 9px 12px;
+    gap: 8px;
+    padding: 8px 12px;
     overflow-x: auto;
     border-right: none;
     border-bottom: 1px solid var(--hairline);
@@ -6588,13 +6585,13 @@ button.composer-permission-chip[aria-expanded='true'] {
   .settings-nav button {
     flex: none;
     width: auto;
-    padding: 7px 10px;
+    padding: 8px 12px;
   }
   .settings-nav button > small {
     display: none;
   }
   .settings-page {
-    padding: 20px 18px 28px;
+    padding: 20px 16px 28px;
   }
   .team-model-list {
     min-width: 0;
@@ -7462,9 +7459,9 @@ button.composer-permission-chip[aria-expanded='true'] {
   display: grid;
   grid-template-columns: 36px minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 10px;
-  min-height: 58px;
-  padding: 9px 11px;
+  gap: 8px;
+  min-height: 60px;
+  padding: 8px 12px;
 }
 .settings-connection-icon {
   display: grid;
@@ -7502,7 +7499,7 @@ button.composer-permission-chip[aria-expanded='true'] {
    beside it, which made 「確認不要」look like something a user could press. */
 .settings-connection-badge {
   flex: none;
-  padding: 3px 7px;
+  padding: 4px 8px;
   border: none;
   border-radius: var(--r-xs);
   background: none;
