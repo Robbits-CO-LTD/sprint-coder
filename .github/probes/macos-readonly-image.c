@@ -21,9 +21,15 @@ static void require(bool condition, const char *reason) {
 
 static void verify_protected_path(const char *path, bool directory, struct stat *entry) {
     require(lstat(path, entry) == 0, "protected-entry-unavailable");
-    require((directory ? S_ISDIR(entry->st_mode) : S_ISREG(entry->st_mode)) &&
-            entry->st_uid == 0 && (entry->st_mode & 0022) == 0 &&
-            (directory || entry->st_nlink == 1), "protected-entry-permissions");
+    const bool protected_entry = (directory ? S_ISDIR(entry->st_mode) : S_ISREG(entry->st_mode)) &&
+        entry->st_uid == 0 && (entry->st_mode & 0022) == 0 &&
+        (directory || entry->st_nlink == 1);
+    if (!protected_entry) {
+        fprintf(stderr, "SC1404 protected_entry=%s owner=%ju mode=%04jo links=%ju\n",
+                path, (uintmax_t)entry->st_uid, (uintmax_t)(entry->st_mode & 07777),
+                (uintmax_t)entry->st_nlink);
+        require(false, "protected-entry-permissions");
+    }
     acl_t acl = acl_get_link_np(path, ACL_TYPE_EXTENDED);
     if (acl == NULL) {
         require(errno == ENOENT, "acl-unavailable");
