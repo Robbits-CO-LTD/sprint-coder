@@ -276,8 +276,9 @@ samp,
 
 /* The first normal shell reveal is one coordinated handoff: navigation establishes itself from
    the left, then the working surface resolves a beat later. Scoped to the one-shot class App adds
-   after setup so ordinary Task switches and app launches never replay the ceremony. */
-.app-shell.setup-reveal .sidebar {
+   after setup so ordinary Task switches and app launches never replay the ceremony.
+   A collapsed sidebar keeps its own transform so the overlay stays offscreen. */
+.app-shell.setup-reveal:not(.sidebar-collapsed) .sidebar {
   animation: setup-sidebar-enter var(--t-cinematic) var(--ease-spatial) both;
 }
 
@@ -315,7 +316,7 @@ samp,
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .app-shell.setup-reveal .sidebar,
+  .app-shell.setup-reveal:not(.sidebar-collapsed) .sidebar,
   .app-shell.setup-reveal .main {
     animation: none;
   }
