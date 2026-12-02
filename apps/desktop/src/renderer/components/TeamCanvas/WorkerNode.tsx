@@ -215,12 +215,15 @@ function WorkerNodeCard({
           />
         </div>
       )}
-      {/* Zoomed out (LOD 1/2) the thread is too small to read, so CSS swaps it for this: the role,
-          its state in words and the newest line, set large enough to read at that scale. Hidden at
-          LOD 0, and hidden from assistive tech always, since it repeats the head and the thread. */}
-      <div className="w-glance" aria-hidden="true" data-testid="team-worker-glance">
-        <span className="w-glance-role">{worker.role}</span>
-        <span className={`w-glance-state ${dotClass}`}>{glance.state}</span>
+      {/* CSS shows the latest line in place of the history at reduced scale. The header already
+          exposes the role and state. */}
+      <div className="w-glance" data-testid="team-worker-glance">
+        <span className="w-glance-role" aria-hidden="true">
+          {worker.role}
+        </span>
+        <span className={`w-glance-state ${dotClass}`} aria-hidden="true">
+          {glance.state}
+        </span>
         {glance.line !== '' && <p className="w-glance-line">{glance.line}</p>}
       </div>
       <div
