@@ -55,21 +55,24 @@ it.each([
   { reasoning: false, rejectTools: 'ordinary' },
   { reasoning: false, slowAntigravityLeader: true },
   { reasoning: false, antigravityTimeout: true },
+  { reasoning: false, antigravityIncomplete: true },
   { reasoning: false, antigravityStop: 'stop_unconfirmed' },
   { reasoning: false, antigravityStop: 'runtime_quarantined' },
   { reasoning: false, antigravityQuarantinedImage: true },
   { reasoning: false, githubIssueDraft: true },
 ] as const)(
-  'settles the Provider Turn ($reasoning, $verificationFailure, $rejectTools, $slowAntigravityLeader, $antigravityTimeout, $antigravityStop, $antigravityQuarantinedImage, $githubIssueDraft)',
+  'settles the Provider Turn ($reasoning, $verificationFailure, $rejectTools, $slowAntigravityLeader, $antigravityTimeout, $antigravityIncomplete, $antigravityStop, $antigravityQuarantinedImage, $githubIssueDraft)',
   async ({ reasoning, ...options }) => {
     const slowAntigravityLeader = 'slowAntigravityLeader' in options;
     const antigravityTimeout = 'antigravityTimeout' in options;
+    const antigravityIncomplete = 'antigravityIncomplete' in options;
     const antigravityStop = 'antigravityStop' in options ? options.antigravityStop : undefined;
     const antigravityQuarantinedImage = 'antigravityQuarantinedImage' in options;
     const githubIssueDraft = 'githubIssueDraft' in options;
     const antigravity =
       slowAntigravityLeader ||
       antigravityTimeout ||
+      antigravityIncomplete ||
       antigravityStop !== undefined ||
       antigravityQuarantinedImage;
     const verificationFailure =
@@ -86,6 +89,9 @@ it.each([
     const taskId = 'task-658';
     const turnId = 'turn-658';
     const userMessageId = 'message-658';
+    const continuationTurnId = 'turn-manual-continuation';
+    const continuationMessageId = 'message-manual-continuation';
+    const continuationText = '残りの手順だけを説明してください。';
     const earlierReport = 'Windowsで設定を開くと画面が応答しなくなります。';
     const draftRequest = 'https://github.com/team/repo/issues?q=is%3Aissue\nに起票して';
     const draftText = [
@@ -125,7 +131,8 @@ it.each([
       (async function* () {
         try {
           if (slowAntigravityLeader) await new Promise((resolve) => setTimeout(resolve, 100_000));
-          if (antigravityTimeout || antigravityStop !== undefined) {
+          const incomplete = antigravityIncomplete && activeTurn === turnId;
+          if (antigravityTimeout || antigravityStop !== undefined || incomplete) {
             yield {
               type: 'error' as const,
               error: {
@@ -135,7 +142,9 @@ it.each([
                 message: 'raw CLI detail must not be shown',
                 retryable: false,
                 retryAfterMs: null,
-                providerCode: antigravityStop ?? 'request_timeout',
+                providerCode: incomplete
+                  ? 'incomplete_response'
+                  : (antigravityStop ?? 'request_timeout'),
               },
             };
             return;
@@ -179,6 +188,7 @@ it.each([
       }),
     );
     let activeTurn: string | null = githubIssueDraft ? null : turnId;
+    const turnRuntimes = new Map([[turnId, 'provider']]);
     const fakeRouter = Object.create(IpcRouter.prototype) as Record<string, unknown> & {
       register(): void;
       startSelectedRuntime(turn: StartedTurn, userChatInput: boolean): Promise<void>;
@@ -205,7 +215,7 @@ it.each([
       turnStreamingResources: resources,
       canceledRuntimeTurns: new Set<string>(),
       quarantinedRuntimeTasks,
-      turnRuntimes: new Map([[turnId, 'provider']]),
+      turnRuntimes,
       providerAbortByTurn: new Map(),
       providerExecutionIdByTurn: new Map(),
       turnMessageIds: new Map(),
@@ -240,7 +250,7 @@ it.each([
       mailbox: { run: async (_taskId: string, action: () => unknown) => action() },
       publish: vi.fn(),
       ensureProviderEndpointConsent: vi.fn().mockResolvedValue(undefined),
-      prepareContext: vi.fn(() => ({
+      prepareContext: vi.fn((_taskId: string, contextTurnId: string) => ({
         fragments: [
           ...(githubIssueDraft
             ? [
@@ -262,9 +272,14 @@ it.each([
             source: 'history',
             trust: 'user',
             tokenEstimate: 1,
-            content: githubIssueDraft ? draftRequest : 'hello',
+            content:
+              contextTurnId === continuationTurnId
+                ? continuationText
+                : githubIssueDraft
+                  ? draftRequest
+                  : 'hello',
             createdAt: new Date(0).toISOString(),
-            messageId: userMessageId,
+            messageId: contextTurnId === continuationTurnId ? continuationMessageId : userMessageId,
           },
         ],
         projectItems: [],
@@ -302,7 +317,10 @@ it.each([
         return 'completed';
       }),
       finishAndAdvance: vi.fn((_taskId: string, completedTurnId: string) => {
-        if (githubIssueDraft && activeTurn === completedTurnId) activeTurn = null;
+        if ((githubIssueDraft || antigravityIncomplete) && activeTurn === completedTurnId) {
+          activeTurn = null;
+          if (antigravityIncomplete) turnRuntimes.delete(completedTurnId);
+        }
       }),
       cancelProviderExecution: vi.fn().mockResolvedValue(undefined),
     });
@@ -406,6 +424,60 @@ it.each([
       ]);
       if (slowAntigravityLeader) await vi.advanceTimersByTimeAsync(100_000);
       await settled;
+      if (antigravityIncomplete) {
+        expect(appendDelta).toHaveBeenCalledExactlyOnceWith(
+          taskId,
+          turnId,
+          expect.any(String),
+          expect.stringContaining('直前の操作結果を確認し、残りだけを短く依頼'),
+        );
+        expect(persistence.recordRuntimeFailureDiagnostic).toHaveBeenCalledExactlyOnceWith(
+          taskId,
+          turnId,
+          expect.objectContaining({ providerCode: 'incomplete_response', retryable: false }),
+        );
+        expect(JSON.stringify(persistence.recordRuntimeFailureDiagnostic.mock.calls)).not.toContain(
+          'raw CLI detail',
+        );
+        expect(JSON.stringify(appendDelta.mock.calls)).not.toContain('raw CLI detail');
+        expect(fakeRouter.finishAndAdvance).toHaveBeenCalledExactlyOnceWith(
+          taskId,
+          turnId,
+          'failed',
+          undefined,
+          'cli_failed',
+        );
+        expect(activeTurn).toBeNull();
+        expect(execute).toHaveBeenCalledOnce();
+
+        activeTurn = continuationTurnId;
+        turnRuntimes.set(continuationTurnId, 'provider');
+        await startProviderTurn.call(
+          fakeRouter,
+          {
+            ...started,
+            turnId: continuationTurnId,
+            text: continuationText,
+            event: { ...started.event, userMessage: { id: continuationMessageId } },
+          },
+          connection.id,
+          false,
+          [],
+        );
+        expect(execute).toHaveBeenCalledTimes(2);
+        const [first, manual] = execute.mock.calls.map(([, request]) => request);
+        expect(manual?.executionId).not.toBe(first?.executionId);
+        expect(manual?.messages).toContainEqual({ role: 'user', content: continuationText });
+        expect(fakeRouter.completeProviderTeamTurn).toHaveBeenCalledExactlyOnceWith(
+          taskId,
+          continuationTurnId,
+          continuationText,
+          expect.any(String),
+          true,
+          undefined,
+        );
+        expect(persistence.recordRuntimeFailureDiagnostic).toHaveBeenCalledOnce();
+      }
     } finally {
       clearTimeout(timer);
       resources.dispose();
@@ -432,6 +504,7 @@ it.each([
       expect(execute).toHaveBeenCalledOnce();
       return;
     }
+    if (antigravityIncomplete) return;
     if (antigravityStop !== undefined) {
       expect(fakeRouter.finishAndAdvance).toHaveBeenCalledExactlyOnceWith(
         taskId,
