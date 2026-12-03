@@ -149,6 +149,7 @@ export function SkillSettingsSection({
             : x,
         ),
       );
+      await useAppStore.getState().loadSkills();
       setStatus(`${item.name}を${item.enabled ? '無効' : '有効'}にしました。`);
     } catch (error) {
       setError(
@@ -170,6 +171,7 @@ export function SkillSettingsSection({
             : x,
         ),
       );
+      await useAppStore.getState().loadSkills();
       setStatus(`${item.name}の自動選択を${next === 'auto-allowed' ? '有効' : '無効'}にしました。`);
     } catch (error) {
       setError(
@@ -190,6 +192,7 @@ export function SkillSettingsSection({
       await api.removeCreated(item.ref.skillId, item.ref.digest);
       setCatalog((xs) => xs.filter((x) => x.ref.skillId !== item.ref.skillId));
       setPendingRemoval(null);
+      await useAppStore.getState().loadSkills();
       setStatus(`${item.name}を削除しました。`);
     } catch (error) {
       setError(skillActionFailure('Skillを削除できませんでした', error, '再試行してください。'));

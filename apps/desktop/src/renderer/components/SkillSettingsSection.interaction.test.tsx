@@ -8,6 +8,53 @@ import { useAppStore } from '../store/appStore';
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('refreshes the active task catalog when automatic selection changes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const initial = useAppStore.getState();
+  useAppStore.setState({ selectedTaskId: 'task-review' });
+  let policy = 'manual';
+  const list = vi.fn(async () => ({
+    revision: policy,
+    items: [
+      {
+        ref: { source: 'created', skillId: 'review', digest: 'a'.repeat(64) },
+        name: 'Review',
+        enabled: true,
+        activationPolicy: policy,
+      },
+    ],
+  }));
+  Object.defineProperty(window, 'sprintCoder', {
+    configurable: true,
+    value: {
+      skills: {
+        list,
+        listDrafts: async () => [],
+        setActivationPolicy: async (_ref: unknown, next: string) => {
+          policy = next;
+        },
+      },
+    },
+  });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<SkillSettingsSection active />));
+    const toggle = [...container.querySelectorAll('button')].find(
+      (button) => button.textContent === '自動選択 OFF',
+    )!;
+    await act(async () => toggle.click());
+    expect(list).toHaveBeenCalledWith('task-review');
+    expect(useAppStore.getState().skillCatalog[0]?.activationPolicy).toBe('auto-allowed');
+    await act(async () => toggle.click());
+    expect(useAppStore.getState().skillCatalog[0]?.activationPolicy).toBe('manual');
+  } finally {
+    await act(async () => root.unmount());
+    Reflect.deleteProperty(window, 'sprintCoder');
+    useAppStore.setState(initial, true);
+  }
+});
+
 it('shows export success, cancellation and failure without exposing the destination', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const item = {
