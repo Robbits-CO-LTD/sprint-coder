@@ -270,6 +270,16 @@ describe('External ACP text chat', () => {
 
     scenario.behavior = 'neon-unknown';
     expect((await capture()).value).toBeNull();
+    expect(await sendImage()).toMatchObject([
+      {
+        type: 'error',
+        error: {
+          category: 'invalid_request',
+          providerCode: 'image_capability_unconfirmed',
+          message: expect.stringContaining('再確認'),
+        },
+      },
+    ]);
 
     scenario.behavior = 'neon-unconfirmed';
     expect(await sendImage()).toMatchObject([

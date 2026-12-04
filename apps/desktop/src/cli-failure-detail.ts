@@ -6,6 +6,8 @@ export function externalCliFailureDetail(code: string | null): string | undefine
       return 'CLIの回答が途中で終わりました。直前の操作結果を確認し、残りだけを短く依頼してください。';
     case 'images_unsupported':
       return 'この接続は画像入力に対応していません。';
+    case 'image_capability_unconfirmed':
+      return 'CLIから画像入力の対応状況を確認できませんでした。画像添付の対応を再確認してください。';
     case 'free_limit':
       return 'OpenCode の無料利用上限に達しました。別の無料モデルを選ぶか、上限が回復してから再試行してください。';
     case 'model_not_available':

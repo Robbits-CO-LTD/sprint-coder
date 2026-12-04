@@ -11,6 +11,7 @@ import {
   type ProviderModel,
 } from '@sprint-coder/contracts';
 import { AcpClient, acpRecord } from '../runtime-host/acp-client';
+import { externalCliFailureDetail } from '../cli-failure-detail';
 import { spawnOwnedCliProcess, stopOwnedCliProcess } from '../runtime-host/owned-cli-process';
 import { terminateRuntimeProcessTree } from '../runtime-host/process-tree';
 import type {
@@ -328,7 +329,10 @@ export class ExternalAcpRuntime implements ProviderRuntime {
         onStopUnconfirmed,
       );
       const { sessionId, models, rpc } = session;
-      if (images.length && !session.acceptsImages) throw new ExternalAcpError('images_unsupported');
+      if (images.length && session.acceptsImages !== true)
+        throw new ExternalAcpError(
+          session.acceptsImages === false ? 'images_unsupported' : 'image_capability_unconfirmed',
+        );
       if (!models.choices.some(({ id }) => id === request.modelId))
         throw new ExternalAcpError('model_not_available');
       if (models.current !== request.modelId) {
@@ -402,8 +406,12 @@ export class ExternalAcpRuntime implements ProviderRuntime {
       const auth = code === 'authentication_required';
       const rateLimited = code === 'free_limit';
       const timedOut = code === 'request_timeout';
+      const imageFailureMessage =
+        code === 'images_unsupported' || code === 'image_capability_unconfirmed'
+          ? externalCliFailureDetail(code)
+          : undefined;
       const invalid =
-        code === 'images_unsupported' ||
+        imageFailureMessage !== undefined ||
         code === 'model_not_available' ||
         code === 'model_not_confirmed';
       emit({
@@ -424,8 +432,8 @@ export class ExternalAcpRuntime implements ProviderRuntime {
             ? 'チャットを停止しました。'
             : restartRequired
               ? STOP_UNCONFIRMED_MESSAGE
-              : code === 'images_unsupported'
-                ? 'この接続は画像入力に対応していません。'
+              : imageFailureMessage !== undefined
+                ? imageFailureMessage
                 : auth
                   ? `${this.agent.name} CLI でログインしてください。`
                   : rateLimited
