@@ -37,7 +37,12 @@ import {
   assessProviderDisclosure,
   type ProviderDisclosureAssessment,
 } from './provider-disclosure-classifier';
-import { ToolBroker, type ManagedToolLifecycleEvent, type ToolAuthorizer } from './tool-broker';
+import {
+  ToolBroker,
+  ToolInputSchemaMismatchError,
+  type ManagedToolLifecycleEvent,
+  type ToolAuthorizer,
+} from './tool-broker';
 import { CommandRunner } from './command-runner';
 import {
   APPROVAL_PROBE_TOOL,
@@ -256,8 +261,6 @@ const PROPOSE_SETTINGS_CHANGE_TOOL = createToolDefinition({
     },
     required: ['action'],
     additionalProperties: false,
-    if: { properties: { action: { enum: ['add_reference_folder', 'check_github_login'] } } },
-    then: { not: { required: ['draftId'] } },
   },
   outputSchema: { type: 'object' },
   // The model only opens a proposal. A distinct trusted UI request owns any effect.
@@ -763,9 +766,15 @@ export class ManagedCodingHarness {
       this.broker.registerImplementation({
         toolId: PROPOSE_SETTINGS_CHANGE_TOOL.toolId,
         implementationKind: 'built-in',
-        execute: async (input, context, control) => ({
-          outcome: await propose(settingsProposalInputSchema.parse(input), context, control),
-        }),
+        execute: async (input, context, control) => {
+          const result = settingsProposalInputSchema.safeParse(input);
+          if (!result.success) {
+            throw new ToolInputSchemaMismatchError(
+              'Only install_skill_draft accepts draftId. For folder or login requests, pass only action.',
+            );
+          }
+          return { outcome: await propose(result.data, context, control) };
+        },
       });
     }
     this.broker.registerImplementation({

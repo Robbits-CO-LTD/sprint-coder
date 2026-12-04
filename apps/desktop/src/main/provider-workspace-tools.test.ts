@@ -327,9 +327,21 @@ it.each(['codex', 'claude', 'grok', 'ollama'])(
       tools.finishTurn(context.taskId, context.turnId);
 
       const withProposal = tools.startTurn(context, runtime, { settingsProposals: true });
-      expect(providerToolsFromSnapshot(withProposal).map(({ name }) => name)).toContain(
-        call.providerName,
+      const proposalTool = providerToolsFromSnapshot(withProposal).find(
+        ({ name }) => name === call.providerName,
       );
+      expect(proposalTool?.inputSchema).toEqual({
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['add_reference_folder', 'install_skill_draft', 'check_github_login'],
+          },
+          draftId: { type: 'string', minLength: 1, maxLength: 128 },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      });
       for (const action of ['add_reference_folder', 'check_github_login']) {
         await expect(
           tools.broker.dispatch({
@@ -337,7 +349,10 @@ it.each(['codex', 'claude', 'grok', 'ollama'])(
             callId: `invalid-${action}`,
             input: { action, draftId: 'unrelated-qa-draft' },
           }),
-        ).rejects.toMatchObject({ name: 'ToolInputSchemaMismatchError' });
+        ).rejects.toMatchObject({
+          name: 'ToolInputSchemaMismatchError',
+          hint: expect.stringContaining('Only install_skill_draft accepts draftId'),
+        });
       }
       expect(propose).not.toHaveBeenCalled();
       await expect(tools.broker.dispatch(call)).resolves.toEqual({ outcome: 'declined' });
