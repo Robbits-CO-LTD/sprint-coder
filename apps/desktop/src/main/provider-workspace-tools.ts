@@ -242,17 +242,22 @@ const PROPOSE_SETTINGS_CHANGE_TOOL = createToolDefinition({
   }),
   providerName: 'propose_settings_change',
   description:
-    'When asked by the user, offer a confirmation for adding a read-only reference folder, installing a Skill draft, or checking the local GitHub CLI login. Supply draftId only for a draft created in this task. Otherwise the user selects a draft. Never claim the change was applied unless the tool reports that outcome.',
+    'Offer a confirmation when the user requests a settings change. To add a read-only folder, pass exactly {"action":"add_reference_folder"}; the user picks the folder in the app. To check GitHub login, pass exactly {"action":"check_github_login"}. To install a Skill, pass {"action":"install_skill_draft"} and the user selects a draft, or include draftId for a draft created in this task. Report the outcome returned by the tool.',
   kind: 'search',
   schemaVersion: 1,
   inputSchema: {
     type: 'object',
     properties: {
-      action: { enum: ['add_reference_folder', 'install_skill_draft', 'check_github_login'] },
+      action: {
+        type: 'string',
+        enum: ['add_reference_folder', 'install_skill_draft', 'check_github_login'],
+      },
       draftId: { type: 'string', minLength: 1, maxLength: 128 },
     },
     required: ['action'],
     additionalProperties: false,
+    if: { properties: { action: { enum: ['add_reference_folder', 'check_github_login'] } } },
+    then: { not: { required: ['draftId'] } },
   },
   outputSchema: { type: 'object' },
   // The model only opens a proposal. A distinct trusted UI request owns any effect.

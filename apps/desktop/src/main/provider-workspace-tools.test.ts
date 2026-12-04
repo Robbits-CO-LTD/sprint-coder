@@ -330,8 +330,32 @@ it.each(['codex', 'claude', 'grok', 'ollama'])(
       expect(providerToolsFromSnapshot(withProposal).map(({ name }) => name)).toContain(
         call.providerName,
       );
+      for (const action of ['add_reference_folder', 'check_github_login']) {
+        await expect(
+          tools.broker.dispatch({
+            ...call,
+            callId: `invalid-${action}`,
+            input: { action, draftId: 'unrelated-qa-draft' },
+          }),
+        ).rejects.toMatchObject({ name: 'ToolInputSchemaMismatchError' });
+      }
+      expect(propose).not.toHaveBeenCalled();
       await expect(tools.broker.dispatch(call)).resolves.toEqual({ outcome: 'declined' });
       expect(propose).toHaveBeenCalledTimes(1);
+      await expect(
+        tools.broker.dispatch({
+          ...call,
+          callId: 'select-folder',
+          input: { action: 'add_reference_folder' },
+        }),
+      ).resolves.toEqual({ outcome: 'declined' });
+      await expect(
+        tools.broker.dispatch({
+          ...call,
+          callId: 'install-reviewed-draft',
+          input: { action: 'install_skill_draft', draftId: 'reviewed-qa-draft' },
+        }),
+      ).resolves.toEqual({ outcome: 'declined' });
     } finally {
       await tools.dispose();
     }
