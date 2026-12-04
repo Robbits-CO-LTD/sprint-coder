@@ -127,6 +127,11 @@ export function Timeline({
   const commandsAvailable = useAppStore((state) => state.commandSandbox?.available === true);
   const turn = useAppStore((s) => s.turnByTask[taskId]);
   const setDraft = useAppStore((s) => s.setDraft);
+  const draftIsEmpty = useAppStore((s) => !s.draftByTask[taskId]);
+  function handleUseIssueDraft(text: string): void {
+    const current = useAppStore.getState();
+    if (current.selectedTaskId === taskId && !current.draftByTask[taskId]) setDraft(taskId, text);
+  }
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn);
   const approvals = useAppStore((s) => s.approvalsByTask[taskId]) ?? NO_APPROVALS;
   const commands = useAppStore((s) => s.commandsByTask[taskId]) ?? NO_COMMANDS;
@@ -543,6 +548,8 @@ export function Timeline({
                   author={message.author}
                   content={message.content}
                   attachments={message.attachments}
+                  {...(variant === 'main' &&
+                    draftIsEmpty && { onUseIssueDraft: handleUseIssueDraft })}
                 />
                 {message.author === 'user' &&
                   message.turnId !== null &&

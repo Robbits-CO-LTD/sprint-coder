@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ToolCatalogSnapshot } from '@sprint-coder/domain';
 import type { RuntimeWorkspaceSet } from '../runtime-host/protocol';
-import { GITHUB_INPUT_EXAMPLES } from '../github-issue-request';
+import { GITHUB_INPUT_EXAMPLES, GITHUB_PUSH_INPUT_EXAMPLE } from '../github-issue-request';
 import { FOLDER_ADD_REQUEST } from '../chat-continuation';
 import {
   compilePromptGuidance,
@@ -376,7 +376,9 @@ describe('prompt context compiler', () => {
       'Sprint Coderアプリが利用者のGitHub CLIのログインで承認つきで実行する',
     );
     expect(primary.content).toContain('この文面だけをそのまま送ると');
-    expect(primary.content).toContain(JSON.stringify(GITHUB_INPUT_EXAMPLES.issue));
+    for (const example of [...Object.values(GITHUB_INPUT_EXAMPLES), GITHUB_PUSH_INPUT_EXAMPLE]) {
+      expect(primary.content).toContain(`\`\`\`text\n${example}\n\`\`\``);
+    }
     const subagent = compilePromptGuidance({
       ...base,
       agent: { role: 'subagent', mode: 'read-only', parentToolNames: [] },

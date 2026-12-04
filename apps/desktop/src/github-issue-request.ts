@@ -23,18 +23,26 @@ const MAX_TITLE_LENGTH = 120;
 const MAX_BODY_LENGTH = 500;
 const MAX_BODY_LINES = 8;
 
+export const GITHUB_PUSH_INPUT_EXAMPLE = [
+  'https://github.com/<所有者>/<リポジトリ> に push して',
+  'ブランチ: main',
+  'コミット: <40文字のコミットSHA>',
+].join('\n');
+
 // The app, not the model, performs GitHub writes: only a user message in this exact shape reaches
 // the approval-gated path. Tell the model so it hands the user a ready-to-send message instead of
 // claiming GitHub is unreachable or sending them to a terminal.
 export const GITHUB_WRITE_GUIDANCE = [
-  'GitHubのIssue起票・Issueへのコメント・PR作成は、Sprint Coderアプリが利用者のGitHub CLIのログインで承認つきで実行する。あなたが実行するのではない。',
-  '依頼されたら「できない」「端末で実行して」と言わず、次の書式の文面を1つのコードブロックで返し、「Skillや画像を付けずに、この文面だけをそのまま送ると、承認したうえで起票されます」と案内する。',
+  'GitHubのIssue起票・Issueへのコメント・PR作成・既存ブランチへのpushは、Sprint Coderアプリが利用者のGitHub CLIのログインで承認つきで実行する。',
+  '依頼に合う書式を1つ選び、実際に改行した文面を1つのコードブロックで返す。「Skillや画像を付けずに、この文面だけをそのまま送ると、送信先と内容を確認して承認できます」と案内する。',
+  '今回の返信では下書きを作る。以前の投稿結果が履歴にあっても、新しい依頼の送信結果として報告しない。実際の送信結果は承認後にアプリが表示する。',
   '起票案はそれまでの会話に沿って書く。会話から送信先を特定できないときは、リポジトリを確認してから案を作る。',
   `書式は1行目が送信先と操作、2行目以降が各項目。タイトルは${MAX_TITLE_LENGTH}文字以内、本文は${MAX_BODY_LINES}行・${MAX_BODY_LENGTH}文字以内に要約する。`,
-  `Issue起票の例: ${JSON.stringify(GITHUB_INPUT_EXAMPLES.issue)}`,
-  `コメントの例: ${JSON.stringify(GITHUB_INPUT_EXAMPLES.comment)}`,
-  `PR作成の例: ${JSON.stringify(GITHUB_INPUT_EXAMPLES.pull)}`,
-].join(' ');
+  'pushは選択中の作業フォルダーの未署名の単一親コミット1件が対象。送信先・既存ブランチ・40文字のコミットSHAが不明なら利用者に確認する。',
+  ...[...Object.values(GITHUB_INPUT_EXAMPLES), GITHUB_PUSH_INPUT_EXAMPLE].map((example) =>
+    ['```text', example, '```'].join('\n'),
+  ),
+].join('\n');
 
 export function githubInputTemplate(action: GithubAction, input: string): string {
   if (action !== 'issue') return GITHUB_INPUT_EXAMPLES[action];
@@ -69,7 +77,8 @@ const issueDraftFollowup =
 const shortGithubIssueDraft = /^(\S+)\s*(?:に|へ)\s*起票して(?:ください)?[。！!]?$/iu;
 const repositoryName =
   /^(?:https:\/\/github\.com\/)?([a-z\d][a-z\d-]{0,38})\/([a-z\d_.-]{1,100})\/?$/iu;
-const fields = /^タイトル[ \t]*[:：][ \t]*([^\n]+)\n本文[ \t]*[:：][ \t]*([\s\S]*)$/u;
+const fields =
+  /^(?:[ \t]*\n)*タイトル[ \t]*[:：][ \t]*([^\n]+)\n(?:[ \t]*\n)*本文[ \t]*[:：][ \t]*([\s\S]*)$/u;
 const commentLine =
   /^(?:(.+?)\s*(?:に|へ)\s*)?(?:GitHub\s*(?:の|で)?\s*)?(?:Issue\s*に\s*)?コメント\s*(?:を\s*投稿)?して(?:ください)?[。！!]?$/iu;
 const explicitCommentLine =
@@ -113,12 +122,6 @@ export function isGithubBranchName(value: string): boolean {
       )
   );
 }
-
-export const GITHUB_PUSH_INPUT_EXAMPLE = [
-  'https://github.com/<所有者>/<リポジトリ> に push して',
-  'ブランチ: main',
-  'コミット: <40文字のコミットSHA>',
-].join('\n');
 
 export function isGithubPushDestination(repository: string, branch: string): boolean {
   return (
