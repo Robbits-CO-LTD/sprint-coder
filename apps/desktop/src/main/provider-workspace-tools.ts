@@ -37,7 +37,12 @@ import {
   assessProviderDisclosure,
   type ProviderDisclosureAssessment,
 } from './provider-disclosure-classifier';
-import { ToolBroker, type ManagedToolLifecycleEvent, type ToolAuthorizer } from './tool-broker';
+import {
+  ToolBroker,
+  ToolInputSchemaMismatchError,
+  type ManagedToolLifecycleEvent,
+  type ToolAuthorizer,
+} from './tool-broker';
 import { CommandRunner } from './command-runner';
 import {
   APPROVAL_PROBE_TOOL,
@@ -242,13 +247,16 @@ const PROPOSE_SETTINGS_CHANGE_TOOL = createToolDefinition({
   }),
   providerName: 'propose_settings_change',
   description:
-    'When asked by the user, offer a confirmation for adding a read-only reference folder, installing a Skill draft, or checking the local GitHub CLI login. Supply draftId only for a draft created in this task. Otherwise the user selects a draft. Never claim the change was applied unless the tool reports that outcome.',
+    'Offer a confirmation when the user requests a settings change. To add a read-only folder, pass exactly {"action":"add_reference_folder"}; the user picks the folder in the app. To check GitHub login, pass exactly {"action":"check_github_login"}. To install a Skill, pass {"action":"install_skill_draft"} and the user selects a draft, or include draftId for a draft created in this task. Report the outcome returned by the tool.',
   kind: 'search',
   schemaVersion: 1,
   inputSchema: {
     type: 'object',
     properties: {
-      action: { enum: ['add_reference_folder', 'install_skill_draft', 'check_github_login'] },
+      action: {
+        type: 'string',
+        enum: ['add_reference_folder', 'install_skill_draft', 'check_github_login'],
+      },
       draftId: { type: 'string', minLength: 1, maxLength: 128 },
     },
     required: ['action'],
@@ -758,9 +766,15 @@ export class ManagedCodingHarness {
       this.broker.registerImplementation({
         toolId: PROPOSE_SETTINGS_CHANGE_TOOL.toolId,
         implementationKind: 'built-in',
-        execute: async (input, context, control) => ({
-          outcome: await propose(settingsProposalInputSchema.parse(input), context, control),
-        }),
+        execute: async (input, context, control) => {
+          const result = settingsProposalInputSchema.safeParse(input);
+          if (!result.success) {
+            throw new ToolInputSchemaMismatchError(
+              'Only install_skill_draft accepts draftId. For folder or login requests, pass only action.',
+            );
+          }
+          return { outcome: await propose(result.data, context, control) };
+        },
       });
     }
     this.broker.registerImplementation({

@@ -327,11 +327,50 @@ it.each(['codex', 'claude', 'grok', 'ollama'])(
       tools.finishTurn(context.taskId, context.turnId);
 
       const withProposal = tools.startTurn(context, runtime, { settingsProposals: true });
-      expect(providerToolsFromSnapshot(withProposal).map(({ name }) => name)).toContain(
-        call.providerName,
+      const proposalTool = providerToolsFromSnapshot(withProposal).find(
+        ({ name }) => name === call.providerName,
       );
+      expect(proposalTool?.inputSchema).toEqual({
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['add_reference_folder', 'install_skill_draft', 'check_github_login'],
+          },
+          draftId: { type: 'string', minLength: 1, maxLength: 128 },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      });
+      for (const action of ['add_reference_folder', 'check_github_login']) {
+        await expect(
+          tools.broker.dispatch({
+            ...call,
+            callId: `invalid-${action}`,
+            input: { action, draftId: 'unrelated-qa-draft' },
+          }),
+        ).rejects.toMatchObject({
+          name: 'ToolInputSchemaMismatchError',
+          hint: expect.stringContaining('Only install_skill_draft accepts draftId'),
+        });
+      }
+      expect(propose).not.toHaveBeenCalled();
       await expect(tools.broker.dispatch(call)).resolves.toEqual({ outcome: 'declined' });
       expect(propose).toHaveBeenCalledTimes(1);
+      await expect(
+        tools.broker.dispatch({
+          ...call,
+          callId: 'select-folder',
+          input: { action: 'add_reference_folder' },
+        }),
+      ).resolves.toEqual({ outcome: 'declined' });
+      await expect(
+        tools.broker.dispatch({
+          ...call,
+          callId: 'install-reviewed-draft',
+          input: { action: 'install_skill_draft', draftId: 'reviewed-qa-draft' },
+        }),
+      ).resolves.toEqual({ outcome: 'declined' });
     } finally {
       await tools.dispose();
     }
