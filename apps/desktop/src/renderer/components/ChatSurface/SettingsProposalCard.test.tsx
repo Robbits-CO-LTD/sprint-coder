@@ -4,7 +4,12 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { SettingsProposalView } from '@sprint-coder/contracts';
 import { useAppStore } from '../../store/appStore';
-import { SettingsProposalCard } from './SettingsProposalCard';
+import { ChatSurface } from './ChatSurface';
+
+vi.mock('./SurfaceHeader', () => ({ SurfaceHeader: () => null }));
+vi.mock('./Timeline', () => ({ Timeline: () => null }));
+vi.mock('./Composer', () => ({ Composer: () => null }));
+vi.mock('./SurfaceFooter', () => ({ SurfaceFooter: () => null }));
 
 const initial = useAppStore.getInitialState();
 const selection: SettingsProposalView = {
@@ -73,7 +78,21 @@ afterEach(async () => {
 function mount(taskId = 'task-a') {
   return act(async () =>
     root.render(
-      <SettingsProposalCard key={taskId} taskId={taskId} taskTitle={`タスク名 ${taskId}`} />,
+      <ChatSurface
+        task={{
+          id: taskId,
+          title: `タスク名 ${taskId}`,
+          projectId: null,
+          pinned: false,
+          archived: false,
+          goal: null,
+          goalState: null,
+          workspacePath: null,
+          localOnly: true,
+          createdAt: '2026-10-27T00:00:00.000Z',
+          updatedAt: '2026-10-27T00:00:00.000Z',
+        }}
+      />,
     ),
   );
 }
@@ -82,6 +101,16 @@ function publish(proposal: SettingsProposalView): void {
   current.set(proposal.taskId, proposal);
   for (const listener of subscribers) listener(proposal);
 }
+
+it('removes the previous task’s completed proposal from the chat when switching tasks', async () => {
+  current.set(selection.taskId, { ...selection, phase: 'finished', outcome: 'reference_added' });
+  await mount();
+  expect(host.textContent).toContain('読み取り専用で追加しました');
+  await mount('task-b');
+  expect(host.querySelector('.settings-proposal-card')).toBeNull();
+  await mount();
+  expect(host.querySelectorAll('.settings-proposal-card')).toHaveLength(1);
+});
 
 function button(label: string) {
   return [...host.querySelectorAll('button')].find((candidate) => candidate.textContent === label);
