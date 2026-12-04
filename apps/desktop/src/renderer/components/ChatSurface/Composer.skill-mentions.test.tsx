@@ -73,32 +73,93 @@ const completedReply = {
 
 it('continues the same conversation with the enabled Skill the user approves', async () => {
   const creator = item('skill-creator', 'builtin');
-  await withComposer('', [first, creator], [firstSelection], async ({ container, send }) => {
-    const button = () =>
-      [...container.querySelectorAll('button')].find(
-        (element) => element.textContent === 'builtin/skill-creator を使って続ける',
+  await withComposer(
+    '',
+    [first, creator],
+    [firstSelection],
+    async ({ container, send, change, key }) => {
+      const button = () =>
+        [...container.querySelectorAll('button')].find(
+          (element) => element.textContent === 'builtin/skill-creator を使って続ける',
+        );
+      await act(async () =>
+        useAppStore.setState({
+          messagesByTask: {
+            [taskId]: [{ ...completedReply, content: '使用するSkill「builtin/skill-creator」' }],
+          },
+          skillCatalog: [first, { ...creator, enabled: false }],
+        }),
       );
-    await act(async () =>
-      useAppStore.setState({
-        messagesByTask: {
-          [taskId]: [{ ...completedReply, content: '使用するSkill「builtin/skill-creator」' }],
-        },
-        skillCatalog: [first, { ...creator, enabled: false }],
-      }),
-    );
-    expect(button()).toBeUndefined();
-    await act(async () => useAppStore.setState({ skillCatalog: [first, creator] }));
-    expect(send).not.toHaveBeenCalled();
-    await act(async () => button()!.click());
-    expect(send).toHaveBeenCalledWith(
-      expect.objectContaining({
+      expect(button()).toBeUndefined();
+      await act(async () => useAppStore.setState({ skillCatalog: [first, creator] }));
+      expect(send).not.toHaveBeenCalled();
+      await act(async () => button()!.click());
+      expect(send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          taskId,
+          skills: [firstSelection, { kind: creator.kind, ref: creator.ref }],
+        }),
+      );
+      const retained = [firstSelection, { kind: creator.kind, ref: creator.ref }];
+      expect(window.sprintCoder!.skills.setDraftSelection).toHaveBeenCalledExactlyOnceWith(
         taskId,
-        skills: [firstSelection, { kind: creator.kind, ref: creator.ref }],
-      }),
-    );
-    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([firstSelection]);
-  });
+        retained,
+      );
+      expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual(retained);
+      await change('続きの作業', 5);
+      await key('Enter');
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenLastCalledWith(
+        expect.objectContaining({ text: '続きの作業', skills: retained }),
+      );
+    },
+  );
 });
+
+it.each(['save failure', 'deselection'])(
+  'does not send after a continuation %s',
+  async (scenario) => {
+    const creator = item('skill-creator', 'builtin');
+    await withComposer('', [creator], [], async ({ container, send }) => {
+      let finish!: () => void;
+      let fail!: (reason: Error) => void;
+      const save = vi.fn().mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            finish = resolve;
+            fail = reject;
+          }),
+      );
+      Object.assign(window.sprintCoder!.skills, { setDraftSelection: save });
+      await act(async () =>
+        useAppStore.setState({
+          messagesByTask: {
+            [taskId]: [{ ...completedReply, content: '使用するSkill「builtin/skill-creator」' }],
+          },
+        }),
+      );
+      const button = [...container.querySelectorAll('button')].find(
+        (element) => element.textContent === 'builtin/skill-creator を使って続ける',
+      )!;
+      await act(async () => {
+        button.click();
+        button.click();
+      });
+      expect(save).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+      await act(async () => {
+        if (scenario === 'save failure') fail(new Error('保存失敗'));
+        else {
+          const removed = useAppStore.getState().setSkillSelection(taskId, []);
+          finish();
+          await removed;
+        }
+      });
+      expect(send).not.toHaveBeenCalled();
+      expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([]);
+    });
+  },
+);
 
 it('uses recovered Task selections when a continuation retries a failed initial read', async () => {
   const creator = item('skill-creator', 'builtin');

@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useRef } from 'react';
 import { skillRuntimeForConnection } from './skill-runtime';
 import { FOLDER_ADD_REQUEST, requestedSkill, WORKSPACE_REQUEST } from '../../../chat-continuation';
 import { ReferenceFolderRequest } from './ReferenceFolderRequest';
@@ -31,6 +31,7 @@ export function ChatContinuation({
   const runtime = useAppStore((s) => s.runtime);
   const picker = useAppStore((s) => s.modelPicker);
   const modelScope = useMemo(() => ({ runtime, picker }), [runtime, picker]);
+  const resuming = useRef(false);
   const teamStarted = useAppStore((s) =>
     s.teamByTask[taskId]?.workers.some((w) => w.kind === 'worker'),
   );
@@ -113,11 +114,25 @@ export function ChatContinuation({
         : item
           ? `「${item.ref.skillId}」を使って、先ほどの依頼を続けてください。`
           : '選んだ作業フォルダーで、先ほどの依頼を続けてください。';
-    const skills =
-      item && !selected.some((binding) => matchesSkillSelection(binding, item))
-        ? [...selected, { kind: item.kind, ref: item.ref }]
-        : selected;
-    onResume(text, skills);
+    if (item && !selected.some((binding) => matchesSkillSelection(binding, item))) {
+      const nextRevision = (state.skillSelectionRevisionByTask[taskId] ?? 0) + 1;
+      await state.setSkillSelection(taskId, [...selected, { kind: item.kind, ref: item.ref }]);
+      state = useAppStore.getState();
+      if (
+        !canResume(state) ||
+        state.skillSelectionRevisionByTask[taskId] !== nextRevision ||
+        state.runtime !== runtime ||
+        state.modelPicker !== picker
+      )
+        return false;
+      if (
+        !state.skillSelectionByTask[taskId]?.some((binding) => matchesSkillSelection(binding, item))
+      ) {
+        state.showToast('Skillの選択を保存できませんでした。もう一度お試しください。');
+        return false;
+      }
+    }
+    onResume(text, state.skillSelectionByTask[taskId] ?? EMPTY_SKILLS);
     return true;
   }
   if (referenceRequested)
@@ -136,7 +151,15 @@ export function ChatContinuation({
         type="button"
         className="turn-diff-action"
         disabled={unavailable !== undefined}
-        onClick={() => void resume(skill)}
+        onClick={async () => {
+          if (resuming.current) return;
+          resuming.current = true;
+          try {
+            await resume(skill);
+          } finally {
+            resuming.current = false;
+          }
+        }}
       >
         {skill
           ? `${skill.ref.source}/${skill.ref.skillId} を使って続ける`
