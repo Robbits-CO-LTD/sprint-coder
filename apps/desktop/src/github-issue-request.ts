@@ -36,7 +36,17 @@ export const GITHUB_WRITE_GUIDANCE = [
   `PR作成の例: ${JSON.stringify(GITHUB_INPUT_EXAMPLES.pull)}`,
 ].join(' ');
 
-export function githubInputHelp(action: GithubAction): string {
+export function githubInputTemplate(action: GithubAction, input: string): string {
+  if (action !== 'issue') return GITHUB_INPUT_EXAMPLES[action];
+  const target = githubIssueDraftTarget(input);
+  if (!target) return GITHUB_ISSUE_INPUT_EXAMPLE;
+  const repository = draftRepository(target);
+  return repository === null
+    ? GITHUB_ISSUE_INPUT_EXAMPLE
+    : `https://github.com/${repository} に Issue を起票して\nタイトル: \n本文: `;
+}
+
+export function githubInputHelp(action: GithubAction, input = ''): string {
   return [
     action === 'comment'
       ? 'コメント先のGitHub IssueのURLと本文を入力してください。'
@@ -47,7 +57,7 @@ export function githubInputHelp(action: GithubAction): string {
       : []),
     '',
     '```text',
-    GITHUB_INPUT_EXAMPLES[action],
+    githubInputTemplate(action, input),
     '```',
   ].join('\n');
 }
@@ -158,32 +168,39 @@ export function parseGithubChatInput(text: string) {
   return write === null ? null : { operation: 'write' as const, input: write };
 }
 
-function isGithubIssueDraftTarget(value: string): boolean {
-  if (value === 'このリポジトリ' || parseGithubIssueRepository(value) !== null) return true;
-  if (!/^https:\/\/github\.com\//iu.test(value)) return false;
+function draftRepository(value: string): string | null {
+  if (!/^https:\/\/github\.com\//iu.test(value)) return parseGithubIssueRepository(value);
   const [path = ''] = value.split(/[?#]/u, 1);
-  // An issue-list link is useful context for drafting, even with filters attached.
-  return parseGithubIssueRepository(path.replace(/\/issues\/?$/iu, '')) !== null;
+  // Prefer the literal repository: a repository can itself be named "issues".
+  return (
+    parseGithubIssueRepository(path) ??
+    parseGithubIssueRepository(path.replace(/\/issues\/?$/iu, ''))
+  );
 }
 
-export function isGithubIssueDraftRequest(text: string): boolean {
+function githubIssueDraftTarget(text: string): string | null {
   const [first = '', second, ...rest] = text
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .filter(Boolean);
   if (second === undefined) {
     const shortTarget = shortGithubIssueDraft.exec(first)?.[1];
-    if (shortTarget !== undefined)
-      return /^GitHub$/iu.test(shortTarget) || isGithubIssueDraftTarget(shortTarget);
     const issue = issueLine.exec(first);
-    const target = issue?.[1]?.trim();
-    return (
-      issue !== null &&
-      (target === undefined || /^GitHub$/iu.test(target) || isGithubIssueDraftTarget(target))
-    );
+    if (shortTarget === undefined && issue === null) return null;
+    const target = shortTarget ?? issue?.[1]?.trim() ?? '';
+    return target === '' ||
+      /^GitHub$/iu.test(target) ||
+      target === 'このリポジトリ' ||
+      draftRepository(target) !== null
+      ? target
+      : null;
   }
-  if (rest.length > 0 || !issueDraftFollowup.test(second)) return false;
-  return /^https:\/\/github\.com\//iu.test(first) && isGithubIssueDraftTarget(first);
+  if (rest.length > 0 || !issueDraftFollowup.test(second)) return null;
+  return /^https:\/\/github\.com\//iu.test(first) && draftRepository(first) !== null ? first : null;
+}
+
+export function isGithubIssueDraftRequest(text: string): boolean {
+  return githubIssueDraftTarget(text) !== null;
 }
 
 export function parseGithubActionInput(

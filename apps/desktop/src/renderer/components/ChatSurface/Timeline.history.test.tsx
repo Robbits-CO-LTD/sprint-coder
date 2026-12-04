@@ -32,13 +32,15 @@ afterEach(() => {
 
 // The store is read through useSyncExternalStore, whose server snapshot is the initial state, so
 // the Timeline is mounted in jsdom rather than rendered to static markup.
-async function render(interact?: (container: HTMLElement) => void): Promise<string> {
+async function render(
+  interact?: (container: HTMLElement) => void | Promise<void>,
+): Promise<string> {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const container = document.createElement('div');
   const root = createRoot(container);
   await act(async () => root.render(<Timeline taskId="task-1" />));
   try {
-    interact?.(container);
+    await interact?.(container);
     return container.innerHTML;
   } finally {
     await act(async () => root.unmount());
@@ -76,6 +78,36 @@ it('places fixed API and CLI failure guidance on the matching historical Turns',
   expect(html.indexOf('途中の回答')).toBeLessThan(html.indexOf('APIキーを確認できませんでした'));
   expect(html.match(/接続設定を開く/gu)).toHaveLength(1);
   expect(html).toContain('CLIをインストールして');
+});
+
+it('loads the diagnostic for each failed CLI turn only when its details are opened', async () => {
+  const getFailureDiagnostic = vi.fn(async ({ turnId }: { turnId: string }) =>
+    turnId === 'first' ? JSON.stringify({ providerCode: 'request_timeout' }) : null,
+  );
+  vi.stubGlobal('sprintCoder', { runtime: { getFailureDiagnostic } });
+  useAppStore.setState({
+    messagesByTask: {
+      'task-1': [message({ id: 'a', turnId: 'first' }), message({ id: 'b', turnId: 'retry' })],
+    },
+    turnFailuresByTask: { 'task-1': { first: 'cli_failed', retry: 'cli_failed' } },
+  });
+  await render(async (container) => {
+    const details = container.querySelectorAll('details.turn-failure-diagnostic');
+    expect(details).toHaveLength(2);
+    expect(getFailureDiagnostic).not.toHaveBeenCalled();
+    for (const [index, item] of Array.from(details).entries()) {
+      await act(async () => {
+        item.setAttribute('open', '');
+        await vi.waitFor(() => expect(getFailureDiagnostic).toHaveBeenCalledTimes(index + 1));
+      });
+    }
+    expect(getFailureDiagnostic.mock.calls).toEqual([
+      [{ taskId: 'task-1', turnId: 'first' }],
+      [{ taskId: 'task-1', turnId: 'retry' }],
+    ]);
+    expect(details[0]!.textContent).toContain('CLIが制限時間内に応答しませんでした');
+    expect(details[1]!.textContent).toContain('この実行には保存された失敗診断がありません');
+  });
 });
 
 describe('Timeline history (issue #842)', () => {

@@ -46,6 +46,7 @@ import { requestOpenProviderSettings } from '../../lib/settings-navigation';
 import { hasKnownGraphAnchor } from '../../lib/graph-anchor';
 import { taskHasEffectiveWorkspaceRoot } from '../../lib/effective-workspace-root';
 import { WorkspaceFolderButton } from './WorkspaceFolderButton';
+import { externalCliFailureDetail } from '../../../cli-failure-detail';
 
 const TURN_FAILURE_TEXT: Record<TurnFailureReason, string> = {
   api_credentials: 'APIキーを確認できませんでした。接続設定からAPIキーを見直してください。',
@@ -75,6 +76,44 @@ const NO_FILE_CHANGES: ReturnType<typeof useAppStore.getState>['fileChangesByTas
 const NO_ACTIVITIES: TeamActivitySummary[] = [];
 const NO_SKILL_DRAFTS: ReturnType<typeof useAppStore.getState>['skillDraftsByTask'][string] = [];
 const NO_INTERRUPTED_TURNS: readonly string[] = [];
+
+function CliFailureDiagnostic({ taskId, turnId }: { taskId: string; turnId: string }) {
+  const [result, setResult] = useState<{ text: string; detail?: string | undefined } | null>(null);
+  const request = useRef(0);
+  const getDiagnostic = window.sprintCoder?.runtime?.getFailureDiagnostic;
+  if (!getDiagnostic) return null;
+
+  return (
+    <details
+      className="turn-failure-diagnostic"
+      onToggle={async (event) => {
+        const current = ++request.current;
+        if (!event.currentTarget.open) return;
+        setResult(null);
+        try {
+          const diagnostic = await getDiagnostic({ taskId, turnId });
+          if (current !== request.current) return;
+          if (diagnostic === null) {
+            setResult({ text: 'この実行には保存された失敗診断がありません。' });
+            return;
+          }
+          const data = JSON.parse(diagnostic) as { providerCode?: string };
+          setResult({
+            text: diagnostic,
+            detail: externalCliFailureDetail(data?.providerCode ?? null),
+          });
+        } catch {
+          if (current === request.current)
+            setResult({ text: '失敗診断を取得できませんでした。閉じて開くと再試行できます。' });
+        }
+      }}
+    >
+      <summary>この実行の失敗診断を表示</summary>
+      {result?.detail && <p>{result.detail}</p>}
+      <pre>{result?.text ?? '診断を読み込んでいます。'}</pre>
+    </details>
+  );
+}
 
 export function Timeline({
   taskId,
@@ -520,6 +559,13 @@ export function Timeline({
                   >
                     <strong>失敗</strong>
                     <span>{TURN_FAILURE_TEXT[failure]}</span>
+                    {failure === 'cli_failed' && message.turnId !== null && (
+                      <CliFailureDiagnostic
+                        key={JSON.stringify([taskId, message.turnId])}
+                        taskId={taskId}
+                        turnId={message.turnId}
+                      />
+                    )}
                     {failure === 'api_credentials' && (
                       <button
                         type="button"
