@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { Fragment, useEffect } from 'react';
 import type { Ref } from 'react';
 import { useAppStore } from '../../store/appStore';
 import { SurfaceHeader } from './SurfaceHeader';
@@ -64,8 +64,10 @@ export function ChatSurface({
         {stageAnnouncement}
       </div>
       <Timeline taskId={task.id} variant={variant} />
-      <SettingsProposalCard key={task.id} taskId={task.id} taskTitle={task.title} />
-      <Composer key={task.id} taskId={task.id} />
+      <Fragment key={task.id}>
+        <SettingsProposalCard taskId={task.id} taskTitle={task.title} />
+        <Composer taskId={task.id} />
+      </Fragment>
       <SurfaceFooter variant={variant} />
     </div>
   );
