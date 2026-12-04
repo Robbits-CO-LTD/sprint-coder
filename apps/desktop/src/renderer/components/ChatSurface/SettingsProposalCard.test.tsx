@@ -188,6 +188,8 @@ it('requires an explicit Skill choice and a separate review of the current draft
       { id: 'choice-3', label: 'Legacy draft', requiresConversion: true },
     ],
   };
+  const loadSkills = vi.fn().mockResolvedValue(undefined);
+  useAppStore.setState({ loadSkills });
   current.set(selection.taskId, skillSelection);
   await mount();
   const chooseButton = 'Skillの下書きを選ぶ';
@@ -269,9 +271,11 @@ it('requires an explicit Skill choice and a separate review of the current draft
   });
   expect(host.querySelector('pre')?.textContent).toContain('<b>literal</b>');
   expect(button('インストール')).toBeUndefined();
+  expect(loadSkills).not.toHaveBeenCalled();
   await act(async () => {
     publish({ ...preview, revision: 6, phase: 'finished', outcome: 'skill_installed' });
   });
+  expect(loadSkills).toHaveBeenCalledOnce();
   expect(host.textContent).toContain('Skillをインストールしました');
   expect(host.querySelector('details')).toBeNull();
   expect(host.textContent).not.toContain('Other draft');

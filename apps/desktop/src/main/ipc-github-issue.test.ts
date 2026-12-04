@@ -546,12 +546,16 @@ describe('GitHub Issue request in chat', () => {
       local.localOnly.mockReturnValue(true);
       await local.registerIpc().start();
       expect(local.startProviderTurn).not.toHaveBeenCalled();
+      const expectedTemplate = text.includes('team/repo')
+        ? 'https://github.com/team/repo に Issue を起票して\nタイトル: \n本文: '
+        : GITHUB_ISSUE_INPUT_EXAMPLE;
       expect(local.finish).toHaveBeenCalledWith(
         'task-1',
         'turn-1',
         'completed',
-        expect.stringContaining(GITHUB_ISSUE_INPUT_EXAMPLE),
+        expect.stringContaining(expectedTemplate),
       );
+      expect(parseGithubActionInput(expectedTemplate)?.kind).toBe('incomplete');
       expect(showMessageBox).not.toHaveBeenCalled();
       expect(login).not.toHaveBeenCalled();
       expect(request).not.toHaveBeenCalled();
@@ -567,6 +571,14 @@ describe('GitHub Issue request in chat', () => {
     expect(showMessageBox).not.toHaveBeenCalled();
     expect(login).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();
+  });
+
+  it('preserves a repository named issues and drops its URL filter from the editable template', () => {
+    const help = githubInputHelp('issue', 'https://github.com/team/issues?q=bug\nに起票して');
+    expect(help).toContain(
+      'https://github.com/team/issues に Issue を起票して\nタイトル: \n本文: ',
+    );
+    expect(help).not.toContain('?q=');
   });
 
   it('allows a Skill while preparing an issue draft and rejects it on the write itself', async () => {

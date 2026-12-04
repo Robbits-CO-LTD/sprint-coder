@@ -104,6 +104,7 @@ function dragEvent(
   target: Element,
   options: {
     files?: boolean;
+    emptyFiles?: boolean;
     relatedTarget?: Element;
   } = {},
 ): Event {
@@ -111,6 +112,7 @@ function dragEvent(
   Object.assign(event, {
     dataTransfer: {
       types: options.files ? ['Files'] : ['text/plain'],
+      files: options.files && !options.emptyFiles ? [new File([], 'example.png')] : [],
       items: [],
       dropEffect: 'none',
     },
@@ -165,6 +167,14 @@ it('highlights file drags in the editor, preserves text drops and lets a file dr
   });
   expect(observed).toHaveBeenCalledOnce();
   expect(highlighted()).toBe(false);
+  expect(start).not.toHaveBeenCalled();
+});
+
+it('explains when a file drag ends without a readable file', async () => {
+  await act(async () => dragEvent('dragenter', editor(), { files: true }));
+  await act(async () => dragEvent('drop', editor(), { files: true, emptyFiles: true }));
+  expect(container.textContent).toContain('端末に保存した画像を選び直してください');
+  expect(editor().hasAttribute('data-image-drop-highlighted')).toBe(false);
   expect(start).not.toHaveBeenCalled();
 });
 

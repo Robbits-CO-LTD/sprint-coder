@@ -34,7 +34,7 @@ import { isModelPickerV2Active } from '../../lib/model-picker-parity';
 import { requestOpenProviderSettings } from '../../lib/settings-navigation';
 import { IMAGEGEN_PREFIX } from './imagegen';
 import {
-  GITHUB_INPUT_EXAMPLES,
+  githubInputTemplate,
   GITHUB_PUSH_INPUT_EXAMPLE,
   isGithubIssueDraftRequest,
   parseGithubChatInput,
@@ -662,7 +662,7 @@ export function Composer({ taskId }: { taskId: string }) {
     githubAction?.input.kind === 'incomplete'
       ? githubAction.operation === 'push'
         ? GITHUB_PUSH_INPUT_EXAMPLE
-        : GITHUB_INPUT_EXAMPLES[githubAction.input.action]
+        : githubInputTemplate(githubAction.input.action, sendText)
       : null;
   const sendBlockedByState =
     (aiConnectionRequired && githubAction === null) ||
@@ -767,6 +767,11 @@ export function Composer({ taskId }: { taskId: string }) {
       setAttachmentError(
         taskId,
         '画像をドロップできる状態が変わりました。もう一度ドラッグしてください。',
+      );
+    else if (event.dataTransfer.files.length === 0)
+      setAttachmentError(
+        taskId,
+        '画像ファイルを取得できませんでした。端末に保存した画像を選び直してください。',
       );
   }
 

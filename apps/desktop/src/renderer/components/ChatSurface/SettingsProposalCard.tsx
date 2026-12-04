@@ -65,6 +65,11 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
   const card = useRef<HTMLElement>(null);
   const titleId = useId();
   const proposalId = proposal?.taskId === taskId ? proposal.id : undefined;
+  const installedProposalId = proposal?.outcome === 'skill_installed' ? proposalId : undefined;
+
+  useEffect(() => {
+    if (installedProposalId !== undefined) void useAppStore.getState().loadSkills();
+  }, [installedProposalId]);
 
   useEffect(() => {
     if (!api) return;

@@ -2939,6 +2939,17 @@ body.is-resizing-sidebar iframe {
   align-items: center;
   flex-wrap: wrap;
 }
+.turn-failure-diagnostic {
+  flex-basis: 100%;
+  min-width: 0;
+}
+.turn-failure-diagnostic summary {
+  cursor: pointer;
+}
+.turn-failure-diagnostic pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .turn-failure-marker strong,
 .turn-interrupted-marker strong {
   color: var(--text-primary);
