@@ -335,6 +335,16 @@ describe('GitHub Issue request in chat', () => {
     ).toBeNull();
   });
 
+  it('accepts paragraph spacing in a copied AI draft and preserves the body', () => {
+    const canonical = input.replace('Windowsで再現。', '\nWindowsで再現。');
+    const spaced = canonical.replace('\nタイトル', '\n\nタイトル').replace('\n本文', '\n \t\n本文');
+    expect(parseGithubActionInput(canonical)?.kind).toBe('create');
+    expect(parseGithubActionInput(spaced)).toEqual(parseGithubActionInput(canonical));
+    expect(parseGithubActionInput(spaced.replace('\nタイトル', '\n補足\nタイトル'))?.kind).toBe(
+      'incomplete',
+    );
+  });
+
   it('shows the exact request, and performs one fixed POST after explicit approval', async () => {
     let approve!: (result: { response: number }) => void;
     showMessageBox.mockImplementation(
