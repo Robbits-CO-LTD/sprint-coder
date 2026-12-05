@@ -957,14 +957,25 @@ export class SkillStore {
       if (builtin !== null) items.push(builtin);
     }
     const createdRoot = join(this.rootPath, 'created');
-    for (const skillId of (await readdir(createdRoot)).sort()) {
-      if (!SKILL_ID.test(skillId) || skillId.startsWith('.')) continue;
-      const item = await this.readSelectableAt(
-        'created',
-        skillId,
-        !(await pathExists(join(createdRoot, skillId, '.disabled'))),
-      );
-      if (item !== null) items.push(item);
+    for (const directory of await readdir(createdRoot, { withFileTypes: true })) {
+      if (!directory.isDirectory() || !SKILL_ID.test(directory.name)) continue;
+      try {
+        const item = await this.readSelectableAt(
+          'created',
+          directory.name,
+          !(await pathExists(join(createdRoot, directory.name, '.disabled'))),
+        );
+        if (item !== null) items.push(item);
+      } catch (error) {
+        // A malformed folder placed directly in the store must not hide the other Skills.
+        if (
+          !(error instanceof SkillStoreError) ||
+          (error.code !== 'INVALID_SKILL' &&
+            error.code !== 'UNSAFE_SOURCE' &&
+            error.code !== 'CONFLICT')
+        )
+          throw error;
+      }
     }
     return items.sort(
       (left, right) =>
@@ -1191,11 +1202,12 @@ export class SkillStore {
   ): Promise<SelectableSkill | null> {
     const path = this.currentPath(source, skillId);
     try {
+      assertSkillIdForSource(source, skillId);
       const item = await lstat(path);
       if (!item.isDirectory() || item.isSymbolicLink())
         throw new SkillStoreError('CONFLICT', 'Skill destination is unsafe');
-      const skillBytes = await readFile(join(path, 'SKILL.md'));
       const packageFiles = await readCompatibilityFiles(path);
+      const skillBytes = await readFile(join(path, 'SKILL.md'));
       const { name, description, compatibility } = analyzeSkill(skillBytes, packageFiles);
       const manifest =
         source === 'claude' || source === 'agents' ? await readExistingManifest(path) : null;

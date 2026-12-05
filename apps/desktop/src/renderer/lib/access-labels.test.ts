@@ -14,6 +14,10 @@ describe('managed access labels', () => {
     expect(commandSandboxDescription(capability)).toBe(
       '作業フォルダーで実行するコマンドは外部と通信できません。',
     );
+    expect(commandSandboxDescription(capability, 'full')).toContain('コマンドによる外部接続');
+    expect(
+      commandSandboxDescription({ ...capability, backend: 'windows-appcontainer' }, 'full'),
+    ).toContain('指定した作業フォルダー外への書き込み');
   });
 
   it('describes Auto as auto-allowing Workspace file edits and reviewing the rest (issue #526)', () => {

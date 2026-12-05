@@ -495,6 +495,13 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
       lines.push(
         `- ${tool.name} [id=${tool.id}; kind=${tool.kind}; sideEffect=${tool.sideEffect}]`,
       );
+    const skillActivationTool = context.tools.find(
+      ({ name }) => name === 'skill_activate' || name === 'sprint_skill_activate',
+    );
+    if (skillActivationTool !== undefined)
+      lines.push(
+        `作業を始める前に、Skillカタログで依頼に合う自動選択候補を確認する。Skill名の指定がなくても、合う候補があれば ${skillActivationTool.name} にカタログのid（skillIdとして）とdigestを渡して読み込む。`,
+      );
     if (context.tools.some(({ name }) => name === 'exec_command' || name === 'sprint_exec_command'))
       lines.push(
         context.agent.role === 'primary'

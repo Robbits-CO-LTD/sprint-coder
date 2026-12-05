@@ -247,6 +247,7 @@ export class SkillSettingsService {
       description: string;
       compatibility?: SkillCompatibilityReport | undefined;
     }[] = [],
+    autoCandidates: readonly TurnSkillSelection[] = [],
   ): string {
     if (this.contextCatalogEntries.length === 0)
       throw new SkillSettingsError('NOT_FOUND', 'SkillカタログをTurn開始前に取得できません');
@@ -284,6 +285,7 @@ export class SkillSettingsService {
       return buildSkillCatalogContext(
         [...this.contextCatalogEntries, ...nativeEntries],
         effectiveSelections,
+        autoCandidates,
       );
     } catch (error) {
       if (error instanceof SkillCatalogContextError)

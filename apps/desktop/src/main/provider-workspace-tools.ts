@@ -467,7 +467,8 @@ export const SKILL_ACTIVATE_TOOL = createToolDefinition({
   priority: 10,
   workspaceBinding: { kind: 'none' },
   providerCompatibility: ['*'],
-  description: 'Load one user-approved Skill candidate pinned to this Turn.',
+  description:
+    'Before starting work, load a user-approved Skill whose description matches the request, even if the user did not name it. Pass the exact id as skillId and the matching digest from this Turn’s Skill catalog.',
   parallelism: 'serial',
 });
 
