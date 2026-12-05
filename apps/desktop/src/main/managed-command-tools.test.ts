@@ -2,7 +2,7 @@ import { symlinkSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ToolBroker, type ManagedToolLifecycleEvent } from './tool-broker';
 import {
@@ -231,10 +231,18 @@ describe('managed command policy changes (issue #885)', () => {
       const protectedDirectory = join(fixture, '.codex');
       await Promise.all([mkdir(workspace), mkdir(external), mkdir(protectedDirectory)]);
       await writeFile(join(workspace, 'source.txt'), 'Skill fixture');
-      const credentialFixtures = ['.ENV.local', '.npmrc', '.config/gcloud/adc.json'];
-      await mkdir(join(external, '.config', 'gcloud'), { recursive: true });
-      for (const path of credentialFixtures)
-        await writeFile(join(external, path), 'Synthetic protected file');
+      const credentialFixtures = [
+        join(external, '.ENV.local'),
+        join(external, '.npmrc'),
+        join(external, '.config', 'gcloud', 'adc.json'),
+        join(fixture, 'protected', 'token'),
+        join(fixture, 'protected', 'service-account.example.json'),
+        join(fixture, 'protected', 'Library', 'Keychains', 'login.keychain-db'),
+      ];
+      for (const path of credentialFixtures) {
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, 'Synthetic protected file');
+      }
       await mkdir(join(external, 'node_modules', 'js-tokens'), { recursive: true });
       await writeFile(
         join(external, 'node_modules', 'js-tokens', 'index.js'),
