@@ -248,6 +248,8 @@ describe('managed command policy changes (issue #885)', () => {
         join(external, 'node_modules', 'js-tokens', 'index.js'),
         'Dependency fixture',
       );
+      await mkdir(join(external, 'src', 'token'), { recursive: true });
+      await writeFile(join(external, 'src', 'token', 'lexer.rs'), 'Source fixture');
       const server = createServer((_request, response) => response.end('network-ok'));
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
       const address = server.address();
@@ -307,6 +309,15 @@ describe('managed command policy changes (issue #885)', () => {
         await expect(
           execute('dependency-allowed', external, '/bin/cat', ['node_modules/js-tokens/index.js']),
         ).resolves.toMatchObject({ exitCode: 0, stdout: 'Dependency fixture' });
+        await expect(
+          execute('token-directory-allowed', external, '/bin/cat', ['src/token/lexer.rs']),
+        ).resolves.toMatchObject({ exitCode: 0, stdout: 'Source fixture' });
+        await expect(
+          execute('token-directory-writable', external, '/bin/cp', [
+            'src/token/lexer.rs',
+            'src/token/second.rs',
+          ]),
+        ).resolves.toMatchObject({ exitCode: 0 });
         await expect(
           execute('protected-denied', protectedDirectory, '/bin/cp', copyArgs),
         ).rejects.toThrow();
