@@ -235,6 +235,11 @@ describe('managed command policy changes (issue #885)', () => {
       await mkdir(join(external, '.config', 'gcloud'), { recursive: true });
       for (const path of credentialFixtures)
         await writeFile(join(external, path), 'Synthetic protected file');
+      await mkdir(join(external, 'node_modules', 'js-tokens'), { recursive: true });
+      await writeFile(
+        join(external, 'node_modules', 'js-tokens', 'index.js'),
+        'Dependency fixture',
+      );
       const server = createServer((_request, response) => response.end('network-ok'));
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
       const address = server.address();
@@ -291,6 +296,9 @@ describe('managed command policy changes (issue #885)', () => {
           expect(blocked).not.toMatchObject({ exitCode: 0 });
           expect(blocked).toMatchObject({ stdout: '' });
         }
+        await expect(
+          execute('dependency-allowed', external, '/bin/cat', ['node_modules/js-tokens/index.js']),
+        ).resolves.toMatchObject({ exitCode: 0, stdout: 'Dependency fixture' });
         await expect(
           execute('protected-denied', protectedDirectory, '/bin/cp', copyArgs),
         ).rejects.toThrow();

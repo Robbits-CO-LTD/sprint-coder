@@ -154,9 +154,11 @@ fn execute_macos_workspace_command(
         // Seatbelt regex filters do not honor inline ignore-case flags. Spell out ASCII case
         // variants for the credential names, including on case-insensitive filesystems.
         let protected_names = concat!(
-            "(^|/)([.]ssh|[.]aws|[.]gnupg|[.]kube|[.]codex|[.]claude|[.]vite-user-data|gcloud|keychains|[.]config/gh|",
-            "[.]env([.][^/]*)?|[.]npmrc|[.]pypirc|[.]netrc|[.]git-credentials|credentials|id_rsa|id_ed25519|",
-            "[^/]*(credential|secret|token|private[-_]?key|service[-_]?account)[^/]*|[^/]*[.](pem|key|p12|pfx))(/|$)"
+            "(^|/)([.]ssh|[.]aws|[.]gnupg|[.]kube|[.]codex|[.]claude|[.]vite-user-data|[.]config/(gcloud|gh)|",
+            "[.]env([.][^/]*)?|[.]npmrc|[.]pypirc|[.]netrc|[.]git-credentials|",
+            "credentials([.](json|yaml|yml|toml))?|application_default_credentials[.]json|",
+            "secrets[.](json|yaml|yml|toml)|access_token([.]json)?|refresh_token([.]json)?|",
+            "id_rsa|id_ed25519|[^/]*[.](pem|key|p12|pfx))(/|$)"
         );
         let pattern: String = protected_names
             .chars()
