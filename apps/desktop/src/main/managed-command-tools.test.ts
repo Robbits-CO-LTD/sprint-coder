@@ -1,7 +1,8 @@
 import { symlinkSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ToolBroker, type ManagedToolLifecycleEvent } from './tool-broker';
 import {
@@ -159,6 +160,182 @@ function createCommandBoundary(workspace: string) {
 }
 
 describe('managed command policy changes (issue #885)', () => {
+  it.skipIf(process.platform !== 'win32')(
+    'writes to the selected external directory in the Windows Full Access AppContainer',
+    async () => {
+      expect((await probeSandboxRunner()).available).toBe(true);
+      // On Windows the OS temporary directory is normally inside protected AppData.
+      const fixture = await mkdtemp(join(process.cwd(), '.sprint-coder-full-command-'));
+      roots.push(fixture);
+      const workspace = join(fixture, 'workspace');
+      const external = join(fixture, 'external');
+      await Promise.all([mkdir(workspace), mkdir(external)]);
+      const { boundary } = createCommandBoundary(workspace);
+      let fullAccess = false;
+      const tools = new ProviderWorkspaceTools({
+        workspaceFor: () => boundary.persistence.readTurnWorkspaceSet('turn-full-command'),
+        rootIdentityFor: () => undefined,
+        policyEpochFor: () => 1,
+        authorizer: () => ({ decision: 'allow', reason: 'test', beforeExecute: () => true }),
+        command: { ...boundary, canUseFullAccessCommand: () => fullAccess },
+      });
+      tools.setCommandSandboxAvailable(true);
+      const owner = {
+        taskId: 'task-full-command',
+        turnId: 'turn-full-command',
+        workspaceId: 'a'.repeat(64),
+        policyEpoch: 1,
+      };
+      tools.startTurn(owner, 'claude');
+      const execute = (callId: string, destination: string) =>
+        tools.broker.dispatch({
+          ...owner,
+          callId,
+          providerName: 'exec_command',
+          input: {
+            cwd: external,
+            executable: process.execPath,
+            argv: [
+              '-e',
+              'require("node:fs").writeFileSync(process.argv[1], "scope-ok");',
+              destination,
+            ],
+            purpose: 'Verify external command directory on Windows',
+          },
+        });
+      try {
+        await expect(execute('outside-denied', 'scoped.txt')).rejects.toThrow();
+        fullAccess = true;
+        await expect(execute('outside-allowed', 'scoped.txt')).resolves.toMatchObject({
+          exitCode: 0,
+        });
+        expect(await readFile(join(external, 'scoped.txt'), 'utf8')).toBe('scope-ok');
+        const sibling = join(workspace, 'unscoped.txt');
+        const blocked = await execute('sibling-denied', sibling);
+        expect(blocked).not.toMatchObject({ exitCode: 0 });
+        await expect(readFile(sibling)).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        await tools.dispose();
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== 'darwin')(
+    'allows external directory writes and outbound requests only in Full Access',
+    async () => {
+      expect((await probeSandboxRunner()).available).toBe(true);
+      const fixture = await mkdtemp(join(tmpdir(), 'sprint-coder-full-command-'));
+      roots.push(fixture);
+      const workspace = join(fixture, 'workspace');
+      const external = join(fixture, 'external');
+      const protectedDirectory = join(fixture, '.codex');
+      await Promise.all([mkdir(workspace), mkdir(external), mkdir(protectedDirectory)]);
+      await writeFile(join(workspace, 'source.txt'), 'Skill fixture');
+      const credentialFixtures = [
+        join(external, '.ENV.local'),
+        join(external, '.npmrc'),
+        join(external, '.config', 'gcloud', 'adc.json'),
+        join(fixture, 'protected', 'token'),
+        join(fixture, 'protected', 'service-account.example.json'),
+        join(fixture, 'protected', 'Library', 'Keychains', 'login.keychain-db'),
+      ];
+      for (const path of credentialFixtures) {
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, 'Synthetic protected file');
+      }
+      await mkdir(join(external, 'node_modules', 'js-tokens'), { recursive: true });
+      await writeFile(
+        join(external, 'node_modules', 'js-tokens', 'index.js'),
+        'Dependency fixture',
+      );
+      await mkdir(join(external, 'src', 'token'), { recursive: true });
+      await writeFile(join(external, 'src', 'token', 'lexer.rs'), 'Source fixture');
+      const server = createServer((_request, response) => response.end('network-ok'));
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      if (address === null || typeof address === 'string') throw new Error('Expected a test port');
+      const url = `http://127.0.0.1:${address.port}/`;
+      const { boundary } = createCommandBoundary(workspace);
+      let fullAccess = false;
+      const tools = new ProviderWorkspaceTools({
+        workspaceFor: () => boundary.persistence.readTurnWorkspaceSet('turn-full-command'),
+        rootIdentityFor: () => undefined,
+        policyEpochFor: () => 1,
+        authorizer: () => ({ decision: 'allow', reason: 'test', beforeExecute: () => true }),
+        command: { ...boundary, canUseFullAccessCommand: () => fullAccess },
+      });
+      tools.setCommandSandboxAvailable(true);
+      const owner = {
+        taskId: 'task-full-command',
+        turnId: 'turn-full-command',
+        workspaceId: 'a'.repeat(64),
+        policyEpoch: 1,
+      };
+      tools.startTurn(owner, 'claude');
+      const execute = (callId: string, cwd: string, executable: string, argv: string[]) =>
+        tools.broker.dispatch({
+          ...owner,
+          callId,
+          providerName: 'exec_command',
+          input: { cwd, executable, argv, purpose: 'Verify command scope' },
+        });
+      const copyArgs = [join(workspace, 'source.txt'), 'copied.txt'];
+      const curlArgs = ['--silent', '--show-error', '--max-time', '3', url];
+      try {
+        await expect(execute('outside-denied', external, '/bin/cp', copyArgs)).rejects.toThrow();
+        const blockedNetwork = await execute(
+          'network-denied',
+          workspace,
+          '/usr/bin/curl',
+          curlArgs,
+        );
+        expect(blockedNetwork).not.toMatchObject({ exitCode: 0 });
+        fullAccess = true;
+        await expect(
+          execute('outside-allowed', external, '/bin/cp', copyArgs),
+        ).resolves.toMatchObject({ exitCode: 0 });
+        expect(await readFile(join(external, 'copied.txt'), 'utf8')).toBe('Skill fixture');
+        await expect(
+          execute('network-allowed', external, '/usr/bin/curl', curlArgs),
+        ).resolves.toMatchObject({
+          exitCode: 0,
+          stdout: 'network-ok',
+        });
+        for (const [index, path] of credentialFixtures.entries()) {
+          const blocked = await execute(`credential-denied-${index}`, external, '/bin/cat', [path]);
+          expect(blocked).not.toMatchObject({ exitCode: 0 });
+          expect(blocked).toMatchObject({ stdout: '' });
+        }
+        await expect(
+          execute('dependency-allowed', external, '/bin/cat', ['node_modules/js-tokens/index.js']),
+        ).resolves.toMatchObject({ exitCode: 0, stdout: 'Dependency fixture' });
+        await expect(
+          execute('token-directory-allowed', external, '/bin/cat', ['src/token/lexer.rs']),
+        ).resolves.toMatchObject({ exitCode: 0, stdout: 'Source fixture' });
+        await expect(
+          execute('token-directory-writable', external, '/bin/cp', [
+            'src/token/lexer.rs',
+            'src/token/second.rs',
+          ]),
+        ).resolves.toMatchObject({ exitCode: 0 });
+        await expect(
+          execute('protected-denied', protectedDirectory, '/bin/cp', copyArgs),
+        ).rejects.toThrow();
+        const siblingWrite = await execute('sibling-denied', external, '/bin/cp', [
+          'copied.txt',
+          join(workspace, 'unscoped.txt'),
+        ]);
+        expect(siblingWrite).not.toMatchObject({ exitCode: 0 });
+        await expect(readFile(join(workspace, 'unscoped.txt'))).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+      } finally {
+        await tools.dispose();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
+
   it('executes a real command with output and exit status after changing policy during the Turn', async ({
     skip,
   }) => {

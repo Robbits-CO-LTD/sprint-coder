@@ -16,7 +16,7 @@ const githubRepo =
   /https:\/\/github\.com\/([a-z\d][a-z\d-]{0,38})\/([a-z\d_.-]{1,100})(?:\/(?![a-z\d._/%?#-]))?(?![a-z\d._/%?#@:-])/giu;
 const skillName = '[a-z0-9][a-z0-9._-]{0,127}';
 const requestPattern = new RegExp(
-  '^(?:(?:この|指定の|こちらの)?(?:GitHubの)?リポジトリ(?:から|内の|の))?' +
+  '^(?:(?:この|指定の|こちらの)?(?:GitHubの)?(?:Skillの)?(?:リポジトリ|repository)(?:から|内の|の))?' +
     '(?:から)?(?:Sprint\\s*Coderに)?(実装(?:系|用|向け)?(?:の)?|フロントエンド(?:実装)?(?:用|系|の)?|' +
     skillName +
     '(?:の)?)?' +
@@ -40,9 +40,21 @@ function repositoryIn(text: string) {
 export function githubSkillRequest(
   text: string,
   previousUserMessage?: () => string | undefined,
+  immediatelyPreviousUserMessage?: () => string | undefined,
 ): GithubSkillRequest | null {
   const direct = repositoryIn(text);
   const rest = (direct?.rest ?? text).replace(/\s+/gu, '');
+  if (direct === null && /^入れて(?:ください|下さい|ほしい|欲しい)?[。！!]?$/u.test(rest)) {
+    const previous = repositoryIn(immediatelyPreviousUserMessage?.() ?? '');
+    if (!previous) return null;
+    const action = previous.rest
+      .replace(/\s+/gu, '')
+      .replace(/入れ(?:られ|れ)ますか[？?。]?$/u, '入れて');
+    const precedingRequest = requestPattern.exec(action);
+    return precedingRequest
+      ? { repo: previous.repo, selector: (precedingRequest[1] ?? '').replace(/の$/u, '') }
+      : null;
+  }
   const another = /^(?:(?:このリポジトリ)?から)?(?:ほか|他|別)の/u.test(rest);
   const intent = requestPattern.exec(another ? rest.replace(/(?:ほか|他|別)の/u, '') : rest);
   if (!intent) return null;

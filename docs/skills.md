@@ -20,7 +20,7 @@ Portable版を作成して内容を確認するまで実行できません。
 
 ## 発火と権限
 
-手動選択は送信1回だけ有効です。Settingsで「自動選択 ON」にしたSkillだけが、次のTurnから
+手動選択は送信1回だけ有効です。自分で追加したSkillは、Settingsで「自動選択 ON」にすると次のTurnから
 AIの候補になります。候補はTurn開始時にdigest固定され、最大32件です。候補として表示された
 だけでは「使用済み」にならず、`skill_activate`が成功した場合だけ履歴に発火が記録されます。
 
@@ -48,7 +48,13 @@ https://github.com/OWNER/REPO このリポジトリから実装系skillを入れ
 
 対象は原文のUTF-8ファイルで利用できるChat Skillです。既存の同名Skillの内容が異なる場合や、変換が必要な場合は理由を表示して停止します。
 
+### 取得済みのSkillをフォルダーに置く
+
+`SKILL.md` が直下にあるSkillフォルダーを `~/.sprintcoder/skills/created/<skill-id>/` にコピーし、SettingsのSkillsを再読み込みします。Windowsでは `~` はユーザープロファイルです。付属の参照資料やスクリプトも一緒に配置できます。既存Skillのフォルダー配置に `/skill-creator` やDraftは不要です。
+
 ### Skill Draftを作成する
+
+通常チャットでSkillの作成やSprint Coder向けの変換を依頼すると、内蔵のSkill Creatorが自動で選ばれます。
 
 `skill_draft_create`は、インストール前の確認用Draftを作ります。入力には次の3項目が必要です。
 

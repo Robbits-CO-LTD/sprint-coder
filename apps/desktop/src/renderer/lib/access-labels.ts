@@ -24,7 +24,7 @@ export function accessDescription(
   hasWorkspace = true,
 ): string {
   if (!hasWorkspace) return NO_WORKSPACE_ACCESS;
-  const sandbox = commandSandboxDescription(capability);
+  const sandbox = commandSandboxDescription(capability, preset);
   if (preset === 'ask')
     return `作業フォルダー内のファイルの読み取り・一覧も含め、許可ルールにない操作は実行前に確認します（「タスク中許可」を選ぶと、このタスクでは同じ操作を確認なしで続けます）。 ${sandbox}`;
   if (preset === 'full')
@@ -33,7 +33,16 @@ export function accessDescription(
   return `禁止ルールを優先し、作業フォルダー内のファイルの作成・編集は自動で許可します。許可ルールにない読み取りは、選択中のAIが操作の種類とリスクを審査します。${commandApproval} ${sandbox}`;
 }
 
-export function commandSandboxDescription(capability: CommandSandboxCapability | null): string {
+export function commandSandboxDescription(
+  capability: CommandSandboxCapability | null,
+  preset?: AccessPreset,
+): string {
+  if (
+    preset === 'full' &&
+    capability?.available &&
+    (capability.backend === 'macos-seatbelt' || capability.backend === 'windows-appcontainer')
+  )
+    return '通常チャットでは、コマンドによる外部接続と指定した作業フォルダー外への書き込みも許可します。';
   if (capability?.available) return '作業フォルダーで実行するコマンドは外部と通信できません。';
   if (capability === null || capability.reason === 'not_probed')
     return '安全に実行できるか確認が済んでいないため、コマンドは使えません。';

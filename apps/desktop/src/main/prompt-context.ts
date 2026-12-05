@@ -495,11 +495,18 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
       lines.push(
         `- ${tool.name} [id=${tool.id}; kind=${tool.kind}; sideEffect=${tool.sideEffect}]`,
       );
+    const skillActivationTool = context.tools.find(
+      ({ name }) => name === 'skill_activate' || name === 'sprint_skill_activate',
+    );
+    if (skillActivationTool !== undefined)
+      lines.push(
+        `作業を始める前に、Skillカタログで依頼に合う自動選択候補を確認する。Skill名の指定がなくても、合う候補があれば ${skillActivationTool.name} にカタログのid（skillIdとして）とdigestを渡して読み込む。`,
+      );
     if (context.tools.some(({ name }) => name === 'exec_command' || name === 'sprint_exec_command'))
       lines.push(
         context.agent.role === 'primary'
-          ? '作業フォルダーのコマンドはフルアクセスでも外部と通信できない。GitHubのIssue起票・コメント・PR作成は下の「GitHubへの書き込み」の書式で案内する。リモートとのgit clone、パッケージ取得が必要で専用ツールもないときは、最初に制限を説明し、利用者の端末で実行する手順を示す。'
-          : '作業フォルダーのコマンドはフルアクセスでも外部と通信できない。GitHub CLIでの起票、リモートとのgit clone・push、パッケージ取得が必要で専用ツールもないときは、最初に制限を説明し、利用者の端末で実行する手順を示す。',
+          ? 'macOSとWindowsのフルアクセスでは、exec_commandで外部へ接続できる。作業フォルダー外に書き込む場合は、配置先の既存フォルダーを絶対パスのcwdに指定し、rootIdは省略する。それ以外の権限設定ではコマンドから外部通信できない。GitHubのIssue起票・コメント・PR作成には下の「GitHubへの書き込み」の書式を使う。'
+          : 'Workerのコマンドは外部と通信できない。外部操作が必要な場合は親へ伝える。',
       );
     lines.push('一覧にないツールを利用可能だと仮定しない。');
   }

@@ -873,6 +873,7 @@ import {
   type TeamSkillResolutionAudit,
 } from './team-skill';
 import {
+  bindBuiltinSkillCreatorForTurn,
   BUILTIN_SKILL_CREATOR_CONTENT,
   BUILTIN_SKILL_CREATOR_DIGEST,
   BUILTIN_SKILL_CREATOR_ID,
@@ -1650,8 +1651,13 @@ export class IpcRouter {
           }),
     });
     this.persistence.setSkillCatalogContextProvider?.(
-      (selections, includeBuiltinTeamSkill, skills) =>
-        this.skillSettings.contextCatalogForTurn(selections, includeBuiltinTeamSkill, skills),
+      (selections, includeBuiltinTeamSkill, skills, autoCandidates) =>
+        this.skillSettings.contextCatalogForTurn(
+          selections,
+          includeBuiltinTeamSkill,
+          skills,
+          autoCandidates,
+        ),
     );
     this.persistence.setAutoSkillProvider?.((runtime) =>
       this.skillSettings.pinnedAutoCandidates(runtime),
@@ -2158,6 +2164,15 @@ export class IpcRouter {
       command: {
         persistence: this.persistence,
         publish: (event) => this.publish(event),
+        canUseFullAccessCommand: ({ taskId, policyEpoch }) => {
+          const policy = this.persistence.getPermissionPolicy(taskId);
+          return (
+            policy.preset === 'full' &&
+            policy.policyEpoch === policyEpoch &&
+            !policy.revokedCapabilities.includes('network.fetch') &&
+            !policy.revokedCapabilities.includes('filesystem.external.write')
+          );
+        },
         workerFor: (turnId, callId) => this.managedWorkerOf(turnId, callId),
         workerSideEffect: (turnId, callId) => this.recordManagedWorkerSideEffect(turnId, callId),
       },
@@ -7219,19 +7234,18 @@ export class IpcRouter {
     )
       return;
     if (this.turnStreamingResources.begin(taskId, started.turnId) === undefined) return;
+    const precedingUserMessages = () =>
+      this.persistence
+        .listMessages(taskId)
+        .filter((message) => message.author === 'user' && message.turnId !== started.turnId);
     const importRequest = userChatInput
       ? githubSkillRequest(
           started.text,
           () =>
-            this.persistence
-              .listMessages(taskId)
-              .filter(
-                (message) =>
-                  message.author === 'user' &&
-                  message.turnId !== started.turnId &&
-                  /https:\/\/github\.com\//iu.test(message.content),
-              )
+            precedingUserMessages()
+              .filter(({ content }) => /https:\/\/github\.com\//iu.test(content))
               .at(-1)?.content,
+          () => precedingUserMessages().at(-1)?.content,
         )
       : null;
     if (
@@ -7671,15 +7685,22 @@ export class IpcRouter {
     selections: readonly TurnSkillSelection[],
   ): Promise<PersistedTurnSkill[]> {
     const skillRuntime = this.skillRuntimeForTask(taskId);
+    const requested =
+      text === undefined
+        ? [...selections]
+        : bindBuiltinSkillCreatorForTurn(
+            text,
+            skillRuntime === 'codex'
+              ? bindBuiltinImagegenSkillForTurn(text, skillRuntime, selections)
+              : selections,
+          );
     if (
-      selections.some(({ ref }) => ref.source === 'builtin' && ref.skillId === 'skill-creator') &&
+      requested.some(
+        ({ ref }) => ref.source === 'builtin' && ref.skillId === BUILTIN_SKILL_CREATOR_ID,
+      ) &&
       !this.skillDraftAvailable(taskId)
     )
       throw new SkillSettingsError('INVALID_SKILL', SKILL_DRAFT_UNAVAILABLE_MESSAGE);
-    const requested =
-      skillRuntime === 'codex' && text !== undefined
-        ? bindBuiltinImagegenSkillForTurn(text, skillRuntime, selections)
-        : [...selections];
     if (
       !(await this.ensureBuiltinSkills()) &&
       requested.some(({ ref }) => ref.source === 'builtin')

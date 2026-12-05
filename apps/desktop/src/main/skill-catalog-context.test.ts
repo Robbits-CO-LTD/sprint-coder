@@ -83,4 +83,28 @@ describe('Skill catalog context', () => {
       SkillCatalogContextError,
     );
   });
+
+  it('exposes the exact digest only for this Turn’s pinned activation candidates', () => {
+    const current = 'b'.repeat(64);
+    const entryRef = (skillId: string, digest: string) => ({
+      kind: 'chat' as const,
+      ref: { source: 'created' as const, skillId, digest },
+    });
+    const catalog = JSON.parse(
+      buildSkillCatalogContext(
+        [
+          entry({ ...entryRef('rapid-commander', current).ref, activationPolicy: 'auto-allowed' }),
+          entry({ ...entryRef('runtime-blocked', current).ref, activationPolicy: 'auto-allowed' }),
+          entry({ ...entryRef('changed', current).ref, activationPolicy: 'auto-allowed' }),
+        ],
+        [],
+        [entryRef('rapid-commander', current), entryRef('changed', 'c'.repeat(64))],
+      ),
+    ) as { items: Array<{ id: string; digest?: string }> };
+    expect(catalog.items.map(({ id, digest }) => ({ id, digest }))).toEqual([
+      { id: 'changed', digest: undefined },
+      { id: 'rapid-commander', digest: current },
+      { id: 'runtime-blocked', digest: undefined },
+    ]);
+  });
 });

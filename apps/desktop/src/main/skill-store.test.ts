@@ -63,6 +63,10 @@ describe.skipIf(process.platform === 'win32')('SkillStore', () => {
     }
     await mkdir(join(storeRoot, 'created', 'broken-skill'));
     await writeFile(join(storeRoot, 'created', 'broken-skill', 'SKILL.md'), 'not frontmatter');
+    await fixture(join(storeRoot, 'created'), 'placed-skill');
+    const selectableIds = (await store.listSelectable()).map(({ skillId }) => skillId);
+    expect(selectableIds).toContain('placed-skill');
+    expect(selectableIds).not.toContain('broken-skill');
 
     const catalog = await store.listCatalogSnapshotEntries();
     expect(catalog.slice(0, 4).map(({ skillId }) => skillId)).toEqual([

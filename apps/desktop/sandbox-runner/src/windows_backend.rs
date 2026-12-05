@@ -16,7 +16,10 @@ use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
-use windows_sys::Win32::Security::{FreeSid, PSID, SECURITY_CAPABILITIES};
+use windows_sys::Win32::Security::{
+    CreateWellKnownSid, FreeSid, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    WinCapabilityInternetClientSid,
+};
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
@@ -149,6 +152,7 @@ pub fn restricted_token_probe() -> Result<(), String> {
             outside_marker.to_string_lossy().into_owned(),
             port.to_string(),
         ],
+        None,
     );
     let result = match execution {
         Ok(_) if !inside_marker.is_file() => {
@@ -175,20 +179,39 @@ pub fn run_probe_child(inside_marker: &Path, outside_marker: &Path, port: u16) -
     0
 }
 
-pub fn execute(root: &Path, executable: &str, argv: &[String]) -> u8 {
+pub fn execute(root: &Path, executable: &str, argv: &[String], network_home: Option<&Path>) -> u8 {
     let Ok(cwd) = std::env::current_dir() else {
         return 70;
     };
-    execute_impl(root, &cwd, executable, argv).unwrap_or(70)
+    match execute_impl(root, &cwd, executable, argv, network_home) {
+        Ok(code) => code,
+        Err(reason) => {
+            eprintln!("Windows command sandbox: {reason}");
+            70
+        }
+    }
 }
 
-fn execute_impl(root: &Path, cwd: &Path, executable: &str, argv: &[String]) -> Result<u8, String> {
+fn execute_impl(
+    root: &Path,
+    cwd: &Path,
+    executable: &str,
+    argv: &[String],
+    network_home: Option<&Path>,
+) -> Result<u8, String> {
     // This optional compatibility preload is compiled into this runner for integrity comparison.
     // Holding a read-only-share handle prevents replacement until the command and ACL cleanup end.
     let preload = verified_node_preload()?;
     let Ok(root) = std::fs::canonicalize(root) else {
         return Err("appcontainer_workspace_resolution_failed".to_owned());
     };
+    if let Some(home) = network_home {
+        let home = std::fs::canonicalize(home)
+            .map_err(|_| "appcontainer_protected_home_resolution_failed".to_owned())?;
+        if network_root_overlaps_protected_home(&root, &home) {
+            return Err("appcontainer_network_scope_includes_protected_home_data".to_owned());
+        }
+    }
     // Preserve the host-sealed working directory independently of the access boundary.
     let cwd =
         std::fs::canonicalize(cwd).map_err(|_| "appcontainer_cwd_resolution_failed".to_owned())?;
@@ -232,7 +255,7 @@ fn execute_impl(root: &Path, cwd: &Path, executable: &str, argv: &[String]) -> R
         let _ = delete_appcontainer_profile(&profile);
         return Err("appcontainer_acl_failed".to_owned());
     }
-    let result = spawn_appcontainer(sid.0, &cwd, executable, argv);
+    let result = spawn_appcontainer(sid.0, &cwd, executable, argv, network_home.is_some());
     let workspace_acl_removed = remove_inherited_acl(&root, &sid_string);
     let executable_acl_removed =
         executable_directory.is_none_or(|path| remove_tree_acl(path, &sid_string));
@@ -246,6 +269,66 @@ fn execute_impl(root: &Path, cwd: &Path, executable: &str, argv: &[String]) -> R
         return Err("appcontainer_cleanup_failed".to_owned());
     }
     result.map_err(|code| format!("appcontainer_process_failed_{code}"))
+}
+
+fn network_root_overlaps_protected_home(root: &Path, home: &Path) -> bool {
+    // The AppContainer gets an inheritable ACL. Reject its ancestors as well as the roots
+    // themselves before changing any ACLs, including when a protected directory is relocated.
+    let created_skills = home.join(".sprintcoder/skills/created");
+    [
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".azure",
+        ".docker",
+        ".config/gcloud",
+        ".config/gh",
+        ".codex",
+        ".claude",
+        ".sprintcoder",
+        "AppData/Roaming/gcloud",
+        "AppData/Roaming/GitHub CLI",
+        "AppData/Roaming/Sprint Coder",
+    ]
+    .iter()
+    .filter(|relative| **relative != ".sprintcoder" || !is_path_inside(&created_skills, root))
+    .map(|relative| home.join(relative))
+    .any(|protected| {
+        let overlaps = |path: &Path| is_path_inside(root, path) || is_path_inside(path, root);
+        overlaps(&protected)
+            || std::fs::canonicalize(protected).is_ok_and(|resolved| overlaps(&resolved))
+    })
+}
+
+#[cfg(test)]
+mod network_scope_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_roots_that_would_inherit_acl_into_protected_home_data() {
+        let home = Path::new(r"C:\Users\fixture");
+        assert!(network_root_overlaps_protected_home(
+            &home.join(".config"),
+            home
+        ));
+        assert!(network_root_overlaps_protected_home(
+            &home.join(".config/gcloud"),
+            home
+        ));
+        assert!(network_root_overlaps_protected_home(
+            &home.join(".sprintcoder/skills"),
+            home
+        ));
+        assert!(!network_root_overlaps_protected_home(
+            &home.join(".sprintcoder/skills/created"),
+            home
+        ));
+        assert!(!network_root_overlaps_protected_home(
+            &home.join("Work"),
+            home
+        ));
+    }
 }
 
 fn verified_node_preload() -> Result<Option<(PathBuf, std::fs::File)>, String> {
@@ -505,7 +588,36 @@ fn trusted_system_executable(name: &str) -> Option<PathBuf> {
     Some(PathBuf::from(directory).join(name))
 }
 
-fn spawn_appcontainer(sid: PSID, cwd: &Path, executable: &str, argv: &[String]) -> Result<u8, u32> {
+fn spawn_appcontainer(
+    sid: PSID,
+    cwd: &Path,
+    executable: &str,
+    argv: &[String],
+    allow_network: bool,
+) -> Result<u8, u32> {
+    const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+    // SECURITY_MAX_SID_SIZE is 68 bytes. Use DWORD-aligned storage through CreateProcessW.
+    let mut internet_sid = [0u32; 17];
+    let mut internet_sid_size = std::mem::size_of_val(&internet_sid) as u32;
+    let mut internet_client = SID_AND_ATTRIBUTES {
+        Sid: internet_sid.as_mut_ptr().cast(),
+        Attributes: SE_GROUP_ENABLED,
+    };
+    if allow_network {
+        // SAFETY: The SID buffer is writable and aligned, and its exact byte size is supplied.
+        // Internet Client grants outbound Internet access, without server/private-network access.
+        let created = unsafe {
+            CreateWellKnownSid(
+                WinCapabilityInternetClientSid,
+                std::ptr::null_mut(),
+                internet_client.Sid,
+                &mut internet_sid_size,
+            )
+        };
+        if created == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+    }
     let std_handles = OwnedHandles::duplicate_standard_handles()?;
     let mut size = 0usize;
     // SAFETY: A null list is the documented size query. Two attributes are installed below.
@@ -526,8 +638,12 @@ fn spawn_appcontainer(sid: PSID, cwd: &Path, executable: &str, argv: &[String]) 
     }
     let mut capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: sid,
-        Capabilities: std::ptr::null_mut(),
-        CapabilityCount: 0,
+        Capabilities: if allow_network {
+            &mut internet_client
+        } else {
+            std::ptr::null_mut()
+        },
+        CapabilityCount: u32::from(allow_network),
         Reserved: 0,
     };
     let updated = unsafe {

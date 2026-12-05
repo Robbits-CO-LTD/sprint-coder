@@ -64,6 +64,35 @@ describe('explicit GitHub Skill install', () => {
       ),
     ).toBeNull();
   });
+  it('continues an immediately preceding GitHub Skill question when the user asks to install', () => {
+    const inquiry =
+      url + '\n\nこのskillのrepositoryから\n実装系のSkillをSprintCoderに入れれますか？';
+    expect(githubSkillRequest(inquiry)).toBeNull();
+    expect(
+      githubSkillRequest(
+        '入れてください',
+        () => url,
+        () => inquiry,
+      ),
+    ).toEqual({
+      repo,
+      selector: '実装系',
+    });
+    expect(
+      githubSkillRequest(
+        '入れてください',
+        () => inquiry,
+        () => '別件を確認して',
+      ),
+    ).toBeNull();
+    expect(
+      githubSkillRequest(
+        '入れてください',
+        () => inquiry,
+        () => url,
+      ),
+    ).toBeNull();
+  });
   it('reads descriptions before choosing and excludes an installed candidate from another request', async () => {
     const text =
       '---\nname: Workbench\ndescription: Implement and test components.\n---\nUse a working example.';

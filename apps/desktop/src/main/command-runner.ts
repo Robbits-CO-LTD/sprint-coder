@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { stat, realpath } from 'node:fs/promises';
@@ -95,7 +95,8 @@ export type PrepareExecutionSpecInput = Readonly<{
   expectedRootIdentityDigest?: string | undefined;
   executable: string;
   argv: readonly string[];
-  cwd?: string;
+  cwd?: string | undefined;
+  allowOutboundNetwork?: boolean;
 }>;
 
 type PreparedIdentity = {
@@ -103,6 +104,7 @@ type PreparedIdentity = {
   executable: SealedExecutableIdentity;
   workspaceRoots: readonly string[];
   trustedExecutableName?: string;
+  allowOutboundNetwork: boolean;
 };
 
 const issuedSpecs = new WeakMap<object, PreparedIdentity>();
@@ -209,9 +211,16 @@ export async function prepareExecutionSpec(
     executableCanonicalPath,
     allowSourceHardlinks,
   );
+  const identity: PreparedIdentity = {
+    pathGuard,
+    executable: executableIdentity,
+    workspaceRoots: [...(input.workspaceRoots ?? [input.workspacePath])],
+    ...(namedPath === executableCanonicalPath ? { trustedExecutableName: lookupName } : {}),
+    allowOutboundNetwork: input.allowOutboundNetwork === true,
+  };
   const spec = createExecutionSpec({
     absoluteExecutable: executableCanonicalPath,
-    executionIdentityDigest: sealedExecutableIdentityDigest(executableIdentity),
+    executionIdentityDigest: commandExecutionIdentityDigest(identity),
     argv: normalizeTrustedWindowsCmdArgv(
       executableCanonicalPath,
       trustedWindowsSystemDirectory,
@@ -229,13 +238,15 @@ export async function prepareExecutionSpec(
     stdinMode: 'approved-writes',
     shell: 'none',
   });
-  issuedSpecs.set(spec, {
-    pathGuard,
-    executable: executableIdentity,
-    workspaceRoots: [...(input.workspaceRoots ?? [input.workspacePath])],
-    ...(namedPath === executableCanonicalPath ? { trustedExecutableName: lookupName } : {}),
-  });
+  issuedSpecs.set(spec, identity);
   return spec;
+}
+
+function commandExecutionIdentityDigest(identity: PreparedIdentity): string {
+  const executableDigest = sealedExecutableIdentityDigest(identity.executable);
+  return identity.allowOutboundNetwork
+    ? createHash('sha256').update(`workspace-network:${executableDigest}`).digest('hex')
+    : executableDigest;
 }
 
 export async function resolveBareExecutable(
@@ -743,7 +754,7 @@ export function executionSpecContentDigest(spec: unknown): string | null {
   const identity = issuedSpecs.get(spec);
   if (identity === undefined || identity.executable.interpreter !== undefined) return null;
   const sealed = spec as ExecutionSpec;
-  return sealed.executionIdentityDigest === sealedExecutableIdentityDigest(identity.executable)
+  return sealed.executionIdentityDigest === commandExecutionIdentityDigest(identity)
     ? identity.executable.digest
     : null;
 }
@@ -1007,6 +1018,12 @@ export class CommandRunner {
       const launchCwd = desktopControl
         ? dirname(spec.absoluteExecutable)
         : spec.cwdIdentity.canonicalPath;
+      if (
+        preparedIdentity.allowOutboundNetwork &&
+        !desktopControl &&
+        (!['darwin', 'win32'].includes(process.platform) || sandboxExecutable === null)
+      )
+        throw new CommandRunnerError('SPAWN_FAILED', 'The outbound-network sandbox is unavailable');
       const launchImage =
         process.platform === 'linux' && sandboxExecutable !== null
           ? linuxSandboxExecutionImage(executionImage)
@@ -1050,7 +1067,9 @@ export class CommandRunner {
                     : [
                         sandboxExecutable,
                         '--exec',
-                        'workspace-write',
+                        preparedIdentity.allowOutboundNetwork
+                          ? 'workspace-write-network'
+                          : 'workspace-write',
                         preparedIdentity.pathGuard.workspacePath,
                         '--protected-home',
                         homedir(),
@@ -1108,7 +1127,9 @@ export class CommandRunner {
                   ? [...executionImage.argvPrefix, ...spec.argv]
                   : [
                       '--exec',
-                      'workspace-write',
+                      preparedIdentity.allowOutboundNetwork
+                        ? 'workspace-write-network'
+                        : 'workspace-write',
                       preparedIdentity.pathGuard.workspacePath,
                       '--protected-home',
                       homedir(),
@@ -1569,7 +1590,7 @@ export class CommandRunner {
       );
     try {
       await revalidatePathGuard(identity.pathGuard);
-      if (spec.executionIdentityDigest !== sealedExecutableIdentityDigest(identity.executable))
+      if (spec.executionIdentityDigest !== commandExecutionIdentityDigest(identity))
         throw new Error('Approved execution identity changed');
       return await prepareExecutionImage(identity.executable, true, {
         ...(desktopControlWorkspaceRoots === undefined ? {} : { desktopControlWorkspaceRoots }),

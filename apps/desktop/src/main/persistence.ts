@@ -5579,6 +5579,7 @@ export interface PersistenceClient {
       selections: readonly TurnSkillSelection[],
       includeBuiltinTeamSkill: boolean,
       skills: readonly PersistedTurnSkill[],
+      autoCandidates: readonly TurnSkillSelection[],
     ) => string,
   ): void;
   setAutoSkillProvider?(
@@ -7279,6 +7280,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
         selections: readonly TurnSkillSelection[],
         includeBuiltinTeamSkill: boolean,
         skills: readonly PersistedTurnSkill[],
+        autoCandidates: readonly TurnSkillSelection[],
       ) => string)
     | null = null;
   private autoSkillProvider:
@@ -7340,6 +7342,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
       selections: readonly TurnSkillSelection[],
       includeBuiltinTeamSkill: boolean,
       skills: readonly PersistedTurnSkill[],
+      autoCandidates: readonly TurnSkillSelection[],
     ) => string,
   ): void {
     this.skillCatalogContextProvider = provider;
@@ -22105,6 +22108,7 @@ ${stopNotice}`,
       parsedSkills.map(({ selection }) => selection),
       shouldSealBuiltinTeamSkill,
       parsedSkills,
+      autoSkills.map(({ selection }) => selection),
     );
     const userMessage = chatMessageSchema.parse({
       id: randomUUID(),
