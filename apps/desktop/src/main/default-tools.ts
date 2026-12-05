@@ -8,6 +8,9 @@ import {
   type JsonValue,
 } from '@sprint-coder/domain';
 import { randomUUID } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, relative, sep } from 'node:path';
 import { ToolBroker, type ToolAuthorizer, type BackgroundToolCompletionState } from './tool-broker';
 import {
   desktopControlArgvIsInert,
@@ -68,6 +71,7 @@ import {
 import { registerTeamTools, TEAM_TOOLS } from './team-tools';
 import { resolveWorkspaceToolRoot } from './workspace-root-resolution';
 import { secureLogger } from './secure-logger';
+import { protectedWorkspaceRootClassification } from './path-guard';
 
 export const MOCK_ECHO_TOOL = createToolDefinition({
   toolId: createToolId({ provider: 'builtin', namespace: 'mock', name: 'echo', version: '1' }),
@@ -129,7 +133,7 @@ export const MANAGED_EXEC_COMMAND_TOOL = createToolDefinition({
   }),
   providerName: 'exec_command',
   description:
-    "Execute one sealed executable and argv in the managed OS sandbox with no network access, including in Full Access mode. Remote GitHub CLI operations, git clone/push to a remote, and package downloads cannot run here. argv must contain arguments only and must not repeat executable. Command success is process evidence only and never creates Edit Saga assurance evidence; use trusted workspace reads for that. Long-running work may continue as an owned background session. On Windows, launch developer executables directly with an absolute .exe path: cmd.exe or PowerShell cannot start PATH child programs inside the AppContainer. When native write tools are unavailable, use an installed runtime with direct file I/O (for example Node fs) and absolute Workspace file paths. Windows PowerShell filesystem cmdlets may fall back to the drive root even when process cwd is correct; do not infer Workspace paths from those errors. Inside the Windows AppContainer, a Node.js process cannot give a child piped stdin/stdout/stderr: Node retries the pipe creation forever, so Node code that captures a child's output (execFileSync, execSync, spawn with piped stdio) never finishes, while children with inherited or ignored stdio work. Run Node tests in-process by putting the isolation flag first: node.exe --experimental-test-isolation=none --test on Node 22.8 to 23.5 or node.exe --test-isolation=none --test on Node 23.6 and later, or run one test file directly with node.exe <file>; the default process isolation is rejected before approval.",
+    "Execute one sealed executable and argv in the managed OS sandbox. In primary macOS and Windows Full Access turns, outbound network is available. Other managed command modes have no network access. To write outside the Workspace, use the existing destination directory as absolute cwd and omit rootId. The sandbox permits writes within that directory; verify external writes with a second command. argv must contain arguments only and must not repeat executable. Command success is process evidence only and never creates Edit Saga assurance evidence; use trusted workspace reads for that. Long-running work may continue as an owned background session. On Windows, launch developer executables directly with an absolute .exe path: cmd.exe or PowerShell cannot start PATH child programs inside the AppContainer. When native write tools are unavailable, use an installed runtime with direct file I/O (for example Node fs) and absolute Workspace file paths. Windows PowerShell filesystem cmdlets may fall back to the drive root even when process cwd is correct; do not infer Workspace paths from those errors. Inside the Windows AppContainer, a Node.js process cannot give a child piped stdin/stdout/stderr: Node retries the pipe creation forever, so Node code that captures a child's output (execFileSync, execSync, spawn with piped stdio) never finishes, while children with inherited or ignored stdio work. Run Node tests in-process by putting the isolation flag first: node.exe --experimental-test-isolation=none --test on Node 22.8 to 23.5 or node.exe --test-isolation=none --test on Node 23.6 and later, or run one test file directly with node.exe <file>; the default process isolation is rejected before approval.",
   parallelism: 'serial',
   maxOutputBytes: 2 * 1024 * 1024,
   supportsCancellation: true,
@@ -343,6 +347,7 @@ export function registerManagedControlTools(
 }
 
 export type CommandToolBoundary = Readonly<{
+  canUseFullAccessCommand?: (context: ToolExecutionContext, callId: string) => boolean;
   persistence: Pick<
     PersistenceClient,
     | 'readTurnWorkspaceSet'
@@ -379,6 +384,11 @@ export type CommandToolBoundary = Readonly<{
    */
   workerSideEffect?(turnId: string, callId: string): void;
 }>;
+
+function containsCommandPath(directory: string, path: string): boolean {
+  const relation = relative(directory, path);
+  return relation !== '..' && !relation.startsWith(`..${sep}`) && !isAbsolute(relation);
+}
 
 export const APPROVAL_PROBE_TOOL = createToolDefinition({
   toolId: createToolId({ provider: 'builtin', namespace: 'approval', name: 'probe', version: '1' }),
@@ -593,22 +603,52 @@ export function registerCommandRunnerTool(
       const workspace = command.persistence.readTurnWorkspaceSet(context.turnId);
       if (workspace === null)
         throw new Error('CommandRunner requires a sealed Turn Workspace snapshot');
-      const root = resolveWorkspaceToolRoot(workspace, request.rootId, [request.cwd]);
+      const caller = command.workerFor?.(context.turnId, control.callId);
+      const fullAccess =
+        caller === undefined &&
+        ['darwin', 'win32'].includes(process.platform) &&
+        definition.toolId === MANAGED_EXEC_COMMAND_TOOL.toolId &&
+        command.canUseFullAccessCommand?.(context, control.callId) === true;
+      const cwd = request.cwd;
+      let externalCwd: string | undefined;
+      if (
+        fullAccess &&
+        request.rootId === undefined &&
+        cwd !== undefined &&
+        isAbsolute(cwd) &&
+        !workspace.roots.some(({ path }) => containsCommandPath(path, cwd))
+      ) {
+        externalCwd = await realpath(cwd);
+        if (
+          protectedWorkspaceRootClassification(externalCwd) !== null ||
+          dirname(externalCwd) === externalCwd ||
+          containsCommandPath(externalCwd, await realpath(homedir()))
+        )
+          throw new Error('Full Access command cwd must be an ordinary directory');
+      }
+      const root =
+        externalCwd === undefined
+          ? resolveWorkspaceToolRoot(workspace, request.rootId, [cwd])
+          : { path: externalCwd, rootId: undefined };
       if (root === null) throw new Error('CommandRunner requires a valid Workspace rootId');
       const expectedRootIdentityDigest =
-        workspace.source === 'project'
+        workspace.source === 'project' && root.rootId !== undefined
           ? command.persistence.getTurnWorkspaceRootIdentities(context.turnId).get(root.rootId)
           : undefined;
-      if (workspace.source === 'project' && expectedRootIdentityDigest === undefined)
+      if (
+        externalCwd === undefined &&
+        workspace.source === 'project' &&
+        expectedRootIdentityDigest === undefined
+      )
         throw new Error('CommandRunner Turn Workspace identity is incomplete');
       // A Team Worker's call reaches this tool under its parent's Turn, whose Workspace is not all
       // the agent can write: the Worker's own roots (its isolated worktree) are too. Every check
       // that keeps desktop control away from files the agent wrote (a `launch` target, the Start
       // menu's target, the run's PATH, the executable itself) uses both, from here to the runner.
-      const caller = command.workerFor?.(context.turnId, control.callId);
       const roots = [
         ...new Set([
           ...workspace.roots.map(({ path }) => path),
+          ...(externalCwd === undefined ? [] : [externalCwd]),
           ...(caller === undefined ? [] : caller.roots),
         ]),
       ];
@@ -620,7 +660,8 @@ export function registerCommandRunnerTool(
           ...(expectedRootIdentityDigest === undefined ? {} : { expectedRootIdentityDigest }),
           executable: request.executable,
           argv: [...argv],
-          ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
+          cwd: externalCwd === undefined ? cwd : undefined,
+          allowOutboundNetwork: fullAccess,
         });
       let spec = await prepareSpec(request.argv);
       await rejectWindowsSandboxedNodeTestIsolationWithVersion(
@@ -634,6 +675,11 @@ export function registerCommandRunnerTool(
         spec.absoluteExecutable,
         executionSpecContentDigest(spec),
       );
+      if (desktopControl && externalCwd !== undefined)
+        throw new CommandRunnerError(
+          'EXECUTION_SPEC_INVALID',
+          'Desktop control requires a Workspace cwd',
+        );
       // A Team Worker runs only the shipped desktop-control executable, judged on the sealed bytes,
       // in the foreground of its call, and only when the Leader marked it for desktop control.
       let worker: DesktopControlWorker | undefined;

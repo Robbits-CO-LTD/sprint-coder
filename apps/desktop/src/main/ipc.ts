@@ -2158,6 +2158,10 @@ export class IpcRouter {
       command: {
         persistence: this.persistence,
         publish: (event) => this.publish(event),
+        canUseFullAccessCommand: ({ taskId, policyEpoch }) => {
+          const policy = this.persistence.getPermissionPolicy(taskId);
+          return policy.preset === 'full' && policy.policyEpoch === policyEpoch;
+        },
         workerFor: (turnId, callId) => this.managedWorkerOf(turnId, callId),
         workerSideEffect: (turnId, callId) => this.recordManagedWorkerSideEffect(turnId, callId),
       },

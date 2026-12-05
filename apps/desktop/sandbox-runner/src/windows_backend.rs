@@ -16,7 +16,10 @@ use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
-use windows_sys::Win32::Security::{FreeSid, PSID, SECURITY_CAPABILITIES};
+use windows_sys::Win32::Security::{
+    CreateWellKnownSid, FreeSid, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    WinCapabilityInternetClientSid,
+};
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
@@ -149,6 +152,7 @@ pub fn restricted_token_probe() -> Result<(), String> {
             outside_marker.to_string_lossy().into_owned(),
             port.to_string(),
         ],
+        false,
     );
     let result = match execution {
         Ok(_) if !inside_marker.is_file() => {
@@ -175,14 +179,20 @@ pub fn run_probe_child(inside_marker: &Path, outside_marker: &Path, port: u16) -
     0
 }
 
-pub fn execute(root: &Path, executable: &str, argv: &[String]) -> u8 {
+pub fn execute(root: &Path, executable: &str, argv: &[String], allow_network: bool) -> u8 {
     let Ok(cwd) = std::env::current_dir() else {
         return 70;
     };
-    execute_impl(root, &cwd, executable, argv).unwrap_or(70)
+    execute_impl(root, &cwd, executable, argv, allow_network).unwrap_or(70)
 }
 
-fn execute_impl(root: &Path, cwd: &Path, executable: &str, argv: &[String]) -> Result<u8, String> {
+fn execute_impl(
+    root: &Path,
+    cwd: &Path,
+    executable: &str,
+    argv: &[String],
+    allow_network: bool,
+) -> Result<u8, String> {
     // This optional compatibility preload is compiled into this runner for integrity comparison.
     // Holding a read-only-share handle prevents replacement until the command and ACL cleanup end.
     let preload = verified_node_preload()?;
@@ -232,7 +242,7 @@ fn execute_impl(root: &Path, cwd: &Path, executable: &str, argv: &[String]) -> R
         let _ = delete_appcontainer_profile(&profile);
         return Err("appcontainer_acl_failed".to_owned());
     }
-    let result = spawn_appcontainer(sid.0, &cwd, executable, argv);
+    let result = spawn_appcontainer(sid.0, &cwd, executable, argv, allow_network);
     let workspace_acl_removed = remove_inherited_acl(&root, &sid_string);
     let executable_acl_removed =
         executable_directory.is_none_or(|path| remove_tree_acl(path, &sid_string));
@@ -505,7 +515,36 @@ fn trusted_system_executable(name: &str) -> Option<PathBuf> {
     Some(PathBuf::from(directory).join(name))
 }
 
-fn spawn_appcontainer(sid: PSID, cwd: &Path, executable: &str, argv: &[String]) -> Result<u8, u32> {
+fn spawn_appcontainer(
+    sid: PSID,
+    cwd: &Path,
+    executable: &str,
+    argv: &[String],
+    allow_network: bool,
+) -> Result<u8, u32> {
+    const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+    // SECURITY_MAX_SID_SIZE is 68 bytes. Use DWORD-aligned storage through CreateProcessW.
+    let mut internet_sid = [0u32; 17];
+    let mut internet_sid_size = std::mem::size_of_val(&internet_sid) as u32;
+    let mut internet_client = SID_AND_ATTRIBUTES {
+        Sid: internet_sid.as_mut_ptr().cast(),
+        Attributes: SE_GROUP_ENABLED,
+    };
+    if allow_network {
+        // SAFETY: The SID buffer is writable and aligned, and its exact byte size is supplied.
+        // Internet Client grants outbound Internet access, without server/private-network access.
+        let created = unsafe {
+            CreateWellKnownSid(
+                WinCapabilityInternetClientSid,
+                std::ptr::null_mut(),
+                internet_client.Sid,
+                &mut internet_sid_size,
+            )
+        };
+        if created == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+    }
     let std_handles = OwnedHandles::duplicate_standard_handles()?;
     let mut size = 0usize;
     // SAFETY: A null list is the documented size query. Two attributes are installed below.
@@ -526,8 +565,12 @@ fn spawn_appcontainer(sid: PSID, cwd: &Path, executable: &str, argv: &[String]) 
     }
     let mut capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: sid,
-        Capabilities: std::ptr::null_mut(),
-        CapabilityCount: 0,
+        Capabilities: if allow_network {
+            &mut internet_client
+        } else {
+            std::ptr::null_mut()
+        },
+        CapabilityCount: u32::from(allow_network),
         Reserved: 0,
     };
     let updated = unsafe {

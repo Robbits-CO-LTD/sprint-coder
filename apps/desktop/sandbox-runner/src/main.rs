@@ -73,6 +73,20 @@ fn main() -> ExitCode {
             images,
         );
     }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if args.len() >= 8
+        && args[1] == "--exec"
+        && args[2] == "workspace-write-network"
+        && args[4] == "--protected-home"
+        && args[6] == "--"
+    {
+        return execute_network_workspace_command(
+            Path::new(&args[3]),
+            Path::new(&args[5]),
+            &args[7],
+            &args[8..],
+        );
+    }
     if args.len() >= 8
         && args[1] == "--exec"
         && args[2] == "workspace-write"
@@ -103,6 +117,27 @@ fn execute_workspace_command(
     executable: &str,
     argv: &[String],
 ) -> ExitCode {
+    execute_macos_workspace_command(root, protected_home, executable, argv, false)
+}
+
+#[cfg(target_os = "macos")]
+fn execute_network_workspace_command(
+    root: &Path,
+    protected_home: &Path,
+    executable: &str,
+    argv: &[String],
+) -> ExitCode {
+    execute_macos_workspace_command(root, protected_home, executable, argv, true)
+}
+
+#[cfg(target_os = "macos")]
+fn execute_macos_workspace_command(
+    root: &Path,
+    protected_home: &Path,
+    executable: &str,
+    argv: &[String],
+    allow_network: bool,
+) -> ExitCode {
     use std::os::unix::process::CommandExt;
     let Ok(root) = fs::canonicalize(root) else {
         return ExitCode::from(66);
@@ -111,9 +146,19 @@ fn execute_workspace_command(
         return ExitCode::from(66);
     };
     let mut policy = format!(
-        "(version 1) (allow default) (deny file-write* (require-all (require-not (subpath {:?})) (require-not (literal \"/dev/null\")) (require-not (literal \"/dev/tty\")))) (deny network*)",
+        "(version 1) (allow default) (deny file-write* (require-all (require-not (subpath {:?})) (require-not (literal \"/dev/null\")) (require-not (literal \"/dev/tty\"))))",
         root
     );
+    if allow_network {
+        policy.push_str(" (deny network-inbound)");
+        policy.push_str(&format!(
+            " (deny file-read* file-write* (require-all (subpath {:?}) (require-not (subpath {:?}))))",
+            protected_home.join(".sprintcoder"),
+            protected_home.join(".sprintcoder/skills/created")
+        ));
+    } else {
+        policy.push_str(" (deny network*)");
+    }
     for protected in [
         ".ssh",
         ".aws",
@@ -624,7 +669,17 @@ fn execute_workspace_command(
     _executable: &str,
     _argv: &[String],
 ) -> ExitCode {
-    ExitCode::from(windows_backend::execute(_root, _executable, _argv))
+    ExitCode::from(windows_backend::execute(_root, _executable, _argv, false))
+}
+
+#[cfg(target_os = "windows")]
+fn execute_network_workspace_command(
+    root: &Path,
+    _protected_home: &Path,
+    executable: &str,
+    argv: &[String],
+) -> ExitCode {
+    ExitCode::from(windows_backend::execute(root, executable, argv, true))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

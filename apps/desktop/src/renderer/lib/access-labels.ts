@@ -27,8 +27,14 @@ export function accessDescription(
   const sandbox = commandSandboxDescription(capability);
   if (preset === 'ask')
     return `作業フォルダー内のファイルの読み取り・一覧も含め、許可ルールにない操作は実行前に確認します（「タスク中許可」を選ぶと、このタスクでは同じ操作を確認なしで続けます）。 ${sandbox}`;
-  if (preset === 'full')
+  if (preset === 'full') {
+    if (
+      capability?.available === true &&
+      (capability.backend === 'macos-seatbelt' || capability.backend === 'windows-appcontainer')
+    )
+      return '作業フォルダー内のファイルの読み書きやコマンドは都度確認なしで実行します。通常チャットでは、コマンドによる外部接続と指定した作業フォルダー外への書き込みも許可します。';
     return `作業フォルダー内のファイルの読み書きや、使えるコマンドは都度確認なしで実行します。 ${sandbox}`;
+  }
   const commandApproval = capability?.available ? '未許可のコマンドは実行前に確認します。' : '';
   return `禁止ルールを優先し、作業フォルダー内のファイルの作成・編集は自動で許可します。許可ルールにない読み取りは、選択中のAIが操作の種類とリスクを審査します。${commandApproval} ${sandbox}`;
 }
