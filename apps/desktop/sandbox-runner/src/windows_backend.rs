@@ -152,7 +152,7 @@ pub fn restricted_token_probe() -> Result<(), String> {
             outside_marker.to_string_lossy().into_owned(),
             port.to_string(),
         ],
-        false,
+        None,
     );
     let result = match execution {
         Ok(_) if !inside_marker.is_file() => {
@@ -179,11 +179,17 @@ pub fn run_probe_child(inside_marker: &Path, outside_marker: &Path, port: u16) -
     0
 }
 
-pub fn execute(root: &Path, executable: &str, argv: &[String], allow_network: bool) -> u8 {
+pub fn execute(root: &Path, executable: &str, argv: &[String], network_home: Option<&Path>) -> u8 {
     let Ok(cwd) = std::env::current_dir() else {
         return 70;
     };
-    execute_impl(root, &cwd, executable, argv, allow_network).unwrap_or(70)
+    match execute_impl(root, &cwd, executable, argv, network_home) {
+        Ok(code) => code,
+        Err(reason) => {
+            eprintln!("Windows command sandbox: {reason}");
+            70
+        }
+    }
 }
 
 fn execute_impl(
@@ -191,7 +197,7 @@ fn execute_impl(
     cwd: &Path,
     executable: &str,
     argv: &[String],
-    allow_network: bool,
+    network_home: Option<&Path>,
 ) -> Result<u8, String> {
     // This optional compatibility preload is compiled into this runner for integrity comparison.
     // Holding a read-only-share handle prevents replacement until the command and ACL cleanup end.
@@ -199,6 +205,13 @@ fn execute_impl(
     let Ok(root) = std::fs::canonicalize(root) else {
         return Err("appcontainer_workspace_resolution_failed".to_owned());
     };
+    if let Some(home) = network_home {
+        let home = std::fs::canonicalize(home)
+            .map_err(|_| "appcontainer_protected_home_resolution_failed".to_owned())?;
+        if network_root_overlaps_protected_home(&root, &home) {
+            return Err("appcontainer_network_scope_includes_protected_home_data".to_owned());
+        }
+    }
     // Preserve the host-sealed working directory independently of the access boundary.
     let cwd =
         std::fs::canonicalize(cwd).map_err(|_| "appcontainer_cwd_resolution_failed".to_owned())?;
@@ -242,7 +255,7 @@ fn execute_impl(
         let _ = delete_appcontainer_profile(&profile);
         return Err("appcontainer_acl_failed".to_owned());
     }
-    let result = spawn_appcontainer(sid.0, &cwd, executable, argv, allow_network);
+    let result = spawn_appcontainer(sid.0, &cwd, executable, argv, network_home.is_some());
     let workspace_acl_removed = remove_inherited_acl(&root, &sid_string);
     let executable_acl_removed =
         executable_directory.is_none_or(|path| remove_tree_acl(path, &sid_string));
@@ -256,6 +269,66 @@ fn execute_impl(
         return Err("appcontainer_cleanup_failed".to_owned());
     }
     result.map_err(|code| format!("appcontainer_process_failed_{code}"))
+}
+
+fn network_root_overlaps_protected_home(root: &Path, home: &Path) -> bool {
+    // The AppContainer gets an inheritable ACL. Reject its ancestors as well as the roots
+    // themselves before changing any ACLs, including when a protected directory is relocated.
+    let created_skills = home.join(".sprintcoder/skills/created");
+    [
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".azure",
+        ".docker",
+        ".config/gcloud",
+        ".config/gh",
+        ".codex",
+        ".claude",
+        ".sprintcoder",
+        "AppData/Roaming/gcloud",
+        "AppData/Roaming/GitHub CLI",
+        "AppData/Roaming/Sprint Coder",
+    ]
+    .iter()
+    .filter(|relative| **relative != ".sprintcoder" || !is_path_inside(&created_skills, root))
+    .map(|relative| home.join(relative))
+    .any(|protected| {
+        let overlaps = |path: &Path| is_path_inside(root, path) || is_path_inside(path, root);
+        overlaps(&protected)
+            || std::fs::canonicalize(protected).is_ok_and(|resolved| overlaps(&resolved))
+    })
+}
+
+#[cfg(test)]
+mod network_scope_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_roots_that_would_inherit_acl_into_protected_home_data() {
+        let home = Path::new(r"C:\Users\fixture");
+        assert!(network_root_overlaps_protected_home(
+            &home.join(".config"),
+            home
+        ));
+        assert!(network_root_overlaps_protected_home(
+            &home.join(".config/gcloud"),
+            home
+        ));
+        assert!(network_root_overlaps_protected_home(
+            &home.join(".sprintcoder/skills"),
+            home
+        ));
+        assert!(!network_root_overlaps_protected_home(
+            &home.join(".sprintcoder/skills/created"),
+            home
+        ));
+        assert!(!network_root_overlaps_protected_home(
+            &home.join("Work"),
+            home
+        ));
+    }
 }
 
 fn verified_node_preload() -> Result<Option<(PathBuf, std::fs::File)>, String> {

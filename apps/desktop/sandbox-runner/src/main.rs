@@ -151,6 +151,26 @@ fn execute_macos_workspace_command(
     );
     if allow_network {
         policy.push_str(" (deny network-inbound)");
+        // Seatbelt regex filters do not honor inline ignore-case flags. Spell out ASCII case
+        // variants for the credential names, including on case-insensitive filesystems.
+        let protected_names = concat!(
+            "(^|/)([.]ssh|[.]aws|[.]gnupg|[.]kube|[.]codex|[.]claude|[.]vite-user-data|gcloud|keychains|[.]config/gh|",
+            "[.]env([.][^/]*)?|[.]npmrc|[.]pypirc|[.]netrc|[.]git-credentials|credentials|id_rsa|id_ed25519|",
+            "[^/]*(credential|secret|token|private[-_]?key|service[-_]?account)[^/]*|[^/]*[.](pem|key|p12|pfx))(/|$)"
+        );
+        let pattern: String = protected_names
+            .chars()
+            .map(|character| {
+                if character.is_ascii_lowercase() {
+                    format!("[{character}{}]", character.to_ascii_uppercase())
+                } else {
+                    character.to_string()
+                }
+            })
+            .collect();
+        policy.push_str(&format!(
+            " (deny file-read* file-write* (regex #\"{pattern}\"))"
+        ));
         policy.push_str(&format!(
             " (deny file-read* file-write* (require-all (subpath {:?}) (require-not (subpath {:?}))))",
             protected_home.join(".sprintcoder"),
@@ -669,17 +689,22 @@ fn execute_workspace_command(
     _executable: &str,
     _argv: &[String],
 ) -> ExitCode {
-    ExitCode::from(windows_backend::execute(_root, _executable, _argv, false))
+    ExitCode::from(windows_backend::execute(_root, _executable, _argv, None))
 }
 
 #[cfg(target_os = "windows")]
 fn execute_network_workspace_command(
     root: &Path,
-    _protected_home: &Path,
+    protected_home: &Path,
     executable: &str,
     argv: &[String],
 ) -> ExitCode {
-    ExitCode::from(windows_backend::execute(root, executable, argv, true))
+    ExitCode::from(windows_backend::execute(
+        root,
+        executable,
+        argv,
+        Some(protected_home),
+    ))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

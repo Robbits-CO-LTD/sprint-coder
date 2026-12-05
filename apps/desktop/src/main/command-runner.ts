@@ -754,7 +754,7 @@ export function executionSpecContentDigest(spec: unknown): string | null {
   const identity = issuedSpecs.get(spec);
   if (identity === undefined || identity.executable.interpreter !== undefined) return null;
   const sealed = spec as ExecutionSpec;
-  return sealed.executionIdentityDigest === sealedExecutableIdentityDigest(identity.executable)
+  return sealed.executionIdentityDigest === commandExecutionIdentityDigest(identity)
     ? identity.executable.digest
     : null;
 }

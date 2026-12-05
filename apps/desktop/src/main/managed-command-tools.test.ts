@@ -164,7 +164,8 @@ describe('managed command policy changes (issue #885)', () => {
     'writes to the selected external directory in the Windows Full Access AppContainer',
     async () => {
       expect((await probeSandboxRunner()).available).toBe(true);
-      const fixture = await mkdtemp(join(tmpdir(), 'sprint-coder-full-command-'));
+      // On Windows the OS temporary directory is normally inside protected AppData.
+      const fixture = await mkdtemp(join(process.cwd(), '.sprint-coder-full-command-'));
       roots.push(fixture);
       const workspace = join(fixture, 'workspace');
       const external = join(fixture, 'external');
@@ -230,6 +231,10 @@ describe('managed command policy changes (issue #885)', () => {
       const protectedDirectory = join(fixture, '.codex');
       await Promise.all([mkdir(workspace), mkdir(external), mkdir(protectedDirectory)]);
       await writeFile(join(workspace, 'source.txt'), 'Skill fixture');
+      const credentialFixtures = ['.ENV.local', '.npmrc', '.config/gcloud/adc.json'];
+      await mkdir(join(external, '.config', 'gcloud'), { recursive: true });
+      for (const path of credentialFixtures)
+        await writeFile(join(external, path), 'Synthetic protected file');
       const server = createServer((_request, response) => response.end('network-ok'));
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
       const address = server.address();
@@ -281,6 +286,11 @@ describe('managed command policy changes (issue #885)', () => {
           exitCode: 0,
           stdout: 'network-ok',
         });
+        for (const [index, path] of credentialFixtures.entries()) {
+          const blocked = await execute(`credential-denied-${index}`, external, '/bin/cat', [path]);
+          expect(blocked).not.toMatchObject({ exitCode: 0 });
+          expect(blocked).toMatchObject({ stdout: '' });
+        }
         await expect(
           execute('protected-denied', protectedDirectory, '/bin/cp', copyArgs),
         ).rejects.toThrow();
