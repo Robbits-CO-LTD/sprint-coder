@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
-import { delimiter } from 'node:path';
+import { delimiter, parse } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
@@ -90,6 +90,65 @@ export async function githubLoginToken(signal: AbortSignal): Promise<string> {
   return token;
 }
 
+export async function githubRestCredential(signal: AbortSignal): Promise<string> {
+  try {
+    return await githubLoginToken(signal);
+  } catch (cliError) {
+    signal.throwIfAborted();
+    // Credentials never enter a model tool result or a command argument.
+    const configured = process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim();
+    if (configured && /^[a-z\d_.-]{1,1024}$/iu.test(configured)) return configured;
+    const path = environmentValue(process.env, 'PATH') ?? '';
+    try {
+      const git = await resolveBareExecutable(process.platform === 'win32' ? 'git.exe' : 'git', {
+        PATH: path,
+      });
+      signal.throwIfAborted();
+      // Run outside the workspace so its .git/config cannot supply a credential helper.
+      return await new Promise<string>((resolve, reject) => {
+        const child = execFile(
+          git,
+          ['-c', 'credential.interactive=false', '-c', 'core.askPass=', 'credential', 'fill'],
+          {
+            cwd: parse(homedir()).root,
+            env: {
+              ...githubLoginEnvironment(),
+              PATH: path,
+              GCM_INTERACTIVE: 'Never',
+              GIT_TERMINAL_PROMPT: '0',
+            },
+            signal,
+            windowsHide: true,
+            timeout: 8_000,
+            maxBuffer: 8192,
+            encoding: 'utf8',
+          },
+          (error, stdout) => {
+            const fields = stdout.split(/\r?\n/u);
+            const password = fields
+              .find((field) => field.startsWith('password='))
+              ?.slice('password='.length);
+            if (
+              error ||
+              !fields.includes('protocol=https') ||
+              !fields.includes('host=github.com') ||
+              !password ||
+              !/^[a-z\d_.-]{1,1024}$/iu.test(password)
+            )
+              reject(new GithubIssueError('Gitの認証情報を確認できませんでした。'));
+            else resolve(password);
+          },
+        );
+        child.stdin?.on('error', reject);
+        child.stdin?.end('protocol=https\nhost=github.com\n\n');
+      });
+    } catch {
+      signal.throwIfAborted();
+      throw cliError;
+    }
+  }
+}
+
 export async function githubLocalLoginStatus(
   signal: AbortSignal,
   readToken: typeof githubLoginToken = githubLoginToken,
@@ -114,13 +173,13 @@ export async function writeGithubContent(
     onPostStarted?: (stopNotice: string) => void;
   } = {},
 ): Promise<string> {
-  const { readToken = githubLoginToken, fetch: fetchRequest = fetch, onPostStarted } = options;
+  const { readToken = githubRestCredential, fetch: fetchRequest = fetch, onPostStarted } = options;
   if (parseGithubIssueRepository(request.repository) !== request.repository)
     throw new GithubIssueError(
       'GitHubのリポジトリ名を確認してください。GitHubには送信していません。',
     );
   if (
-    (request.action === 'comment' &&
+    ((request.action === 'comment' || request.action === 'close') &&
       (!Number.isSafeInteger(request.issueNumber) || request.issueNumber < 1)) ||
     (request.action === 'pull' &&
       (request.head === request.base ||
@@ -150,29 +209,63 @@ export async function writeGithubContent(
     'User-Agent': 'Sprint-Coder',
   };
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
-  const issueUrl =
-    request.action === 'comment' ? `${repository}/issues/${request.issueNumber}` : null;
-  if (issueUrl !== null && request.action === 'comment') {
-    const issueResponse = await fetchRequest(issueUrl, {
-      method: 'GET',
-      redirect: 'error',
-      headers,
-      signal: requestSignal,
-    }).catch(() => null);
-    const issue = z
-      .object({
-        number: z.number(),
-        repository_url: z.string(),
-        pull_request: z.unknown().optional(),
-      })
-      .safeParse(await issueResponse?.json().catch(() => null));
-    if (
-      !issueResponse?.ok ||
-      !issue.success ||
-      issue.data.number !== request.issueNumber ||
-      issue.data.repository_url.toLowerCase() !== repository.toLowerCase() ||
-      issue.data.pull_request !== undefined
-    )
+  let issueUrl: string | null = null;
+  if (request.action === 'comment' || request.action === 'close') {
+    const target = repository + '/issues/' + request.issueNumber;
+    issueUrl = target;
+    const readIssue = async () => {
+      const response = await fetchRequest(target, {
+        method: 'GET',
+        redirect: 'error',
+        headers,
+        cache: 'no-store',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+      }).catch(() => null);
+      const issue = issueResult
+        .extend({
+          pull_request: z.unknown().optional(),
+          state: z.enum(['open', 'closed']).optional(),
+          title: z.string().optional(),
+        })
+        .safeParse(await response?.json().catch(() => null));
+      if (
+        !response?.ok ||
+        !issue.success ||
+        issue.data.number !== request.issueNumber ||
+        issue.data.repository_url.toLowerCase() !== repository.toLowerCase() ||
+        issue.data.pull_request !== undefined
+      )
+        return null;
+      return issue.data;
+    };
+    const issue = await readIssue();
+    if (request.action === 'close') {
+      if (!issue?.state || (request.testIssue && !/(?:test|テスト)/iu.test(issue.title ?? '')))
+        throw new GithubIssueError('閉じる対象のIssueを確認できませんでした。');
+      const resultUrl = webRepository + '/issues/' + request.issueNumber;
+      if (issue.state === 'closed') return resultUrl;
+      signal.throwIfAborted();
+      if (!canPost()) throw new GithubIssueError('タスクの状態や権限が変わりました。');
+      const unknown = 'GitHubでIssueが閉じたことを確認できませんでした。';
+      onPostStarted?.(unknown);
+      // A response can be lost after GitHub applies the change. Reconcile with GET.
+      const patch = await fetchRequest(target, {
+        method: 'PATCH',
+        redirect: 'error',
+        headers,
+        body: JSON.stringify({ state: 'closed' }),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+      }).catch(() => null);
+      await patch?.body?.cancel().catch(() => undefined);
+      signal.throwIfAborted();
+      if (!canPost()) throw new GithubIssueError(unknown);
+      const verified = await readIssue();
+      if (verified?.state === 'closed') return resultUrl;
+      throw new GithubIssueError(
+        verified?.state === 'open' ? 'GitHubで確認したところ、Issueはまだ開いています。' : unknown,
+      );
+    }
+    if (!issue)
       throw new GithubIssueError(
         '送信先のIssueを確認できませんでした。コメントは投稿していません。',
       );

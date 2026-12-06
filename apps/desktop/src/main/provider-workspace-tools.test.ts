@@ -608,6 +608,46 @@ describe('Provider workspace read tools', () => {
     await tools.dispose();
   });
 
+  it('reads references only for explicitly selected created Skill revisions', async () => {
+    const readSkillReference = vi.fn(async () => ({ content: 'test reference' }));
+    const tools = new ProviderWorkspaceTools({
+      workspaceFor: () => null,
+      rootIdentityFor: () => undefined,
+      policyEpochFor: () => 1,
+      authorizer: () => ({ decision: 'allow', reason: 'test', beforeExecute: () => true }),
+      auxiliary: {
+        projectMemoryTarget: () => ({ projectId: 'project', projectName: 'test' }),
+        queueProjectMemory: vi.fn(),
+        createSkillDraft: vi.fn(),
+        activateSkill: vi.fn(),
+        readSkillReference,
+      },
+    });
+    const context = {
+      taskId: 'task',
+      turnId: 'selected',
+      workspaceId: null,
+      policyEpoch: 1,
+    } as const;
+    const ref = { source: 'created', skillId: 'example', digest: 'a'.repeat(64) } as const;
+    expect(
+      tools.startTurn({ ...context, turnId: 'empty' }, 'codex').entries.map((e) => e.providerName),
+    ).not.toContain('read_skill_reference');
+    tools.startTurn(context, 'codex', { selectedSkillRefs: [ref] });
+    const read = (skillId: string) =>
+      tools.broker.dispatch({
+        ...context,
+        callId: skillId,
+        providerName: 'read_skill_reference',
+        input: { skillId, path: 'references/a.md' },
+      });
+    await expect(read('other')).rejects.toThrow();
+    expect(readSkillReference).not.toHaveBeenCalled();
+    await expect(read('example')).resolves.toEqual({ content: 'test reference' });
+    expect(readSkillReference).toHaveBeenCalledWith(ref, 'references/a.md', 0);
+    await tools.dispose();
+  });
+
   it('exposes Project Memory and Skill activation but rejects removed import tools', async () => {
     const calls: string[] = [];
     const tools = new ProviderWorkspaceTools({
@@ -671,6 +711,13 @@ describe('Provider workspace read tools', () => {
   it.each([
     { name: 'project_memory_remember', input: { content: 'synthetic fact' } },
     {
+      name: 'github_submit',
+      input: {
+        command: 'https://github.com/example/repo に Issue を起票して\nタイトル: Test\n本文: Test',
+      },
+    },
+    { name: 'github_skill_install', input: { repo: 'example/skills', path: 'writer/SKILL.md' } },
+    {
       name: 'skill_draft_create',
       input: { kind: 'chat', skillId: 'synthetic', files: [{ path: 'SKILL.md', content: 'x' }] },
     },
@@ -695,6 +742,8 @@ describe('Provider workspace read tools', () => {
           projectMemoryTarget: () => ({ projectId: 'project-aux', projectName: 'Synthetic' }),
           queueProjectMemory: effect,
           createSkillDraft: effect,
+          installGithubSkill: effect,
+          submitGithub: effect,
           activateSkill: effect,
         },
       });
@@ -707,6 +756,8 @@ describe('Provider workspace read tools', () => {
       const snapshot = tools.startTurn(context, 'codex', {
         projectMemory: true,
         skillDrafts: true,
+        githubSkillInstall: true,
+        githubSubmit: true,
       });
       expect(snapshot.entries.map(({ providerName }) => providerName)).toContain(name);
       const call = (callId: string) =>
@@ -716,6 +767,10 @@ describe('Provider workspace read tools', () => {
       decision = 'allow';
       await expect(call('allowed')).resolves.toEqual({ accepted: true });
       expect(effect).toHaveBeenCalledTimes(1);
+      if (name === 'github_submit') {
+        await expect(call('provider-replay')).resolves.toEqual({ accepted: true });
+        expect(effect).toHaveBeenCalledTimes(1);
+      }
       executionValid = false;
       await expect(call('revalidated-deny')).rejects.toThrow();
       expect(effect).toHaveBeenCalledTimes(1);
@@ -723,7 +778,7 @@ describe('Provider workspace read tools', () => {
       policyEpoch = 2;
       await expect(call('stale-policy')).rejects.toThrow('policy epoch changed');
       expect(effect).toHaveBeenCalledTimes(1);
-      expect(authorizer).toHaveBeenCalledTimes(3);
+      expect(authorizer).toHaveBeenCalledTimes(name === 'github_submit' ? 4 : 3);
       await tools.dispose();
     },
   );

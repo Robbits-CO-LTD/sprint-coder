@@ -1,7 +1,7 @@
 import type * as ChildProcess from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { githubLoginToken, writeGithubContent } from './github-issue';
 import type * as CommandRunner from './command-runner';
@@ -25,6 +25,7 @@ vi.mock('node:child_process', async (importOriginal) => ({
 
 const cleanup: string[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   vi.resetAllMocks();
   await Promise.all(
     cleanup.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
@@ -32,6 +33,8 @@ afterEach(async () => {
 });
 
 async function fixture() {
+  vi.stubEnv('GH_TOKEN', undefined);
+  vi.stubEnv('GITHUB_TOKEN', undefined);
   const lookupDirectory = await mkdtemp(join(tmpdir(), 'sc-github-cli-lookup-'));
   cleanup.push(lookupDirectory);
   search.mockReturnValue(lookupDirectory);
@@ -92,3 +95,65 @@ it.each([1, 'ENOENT'])(
     expect(f.request).not.toHaveBeenCalled();
   },
 );
+
+it('uses GitHub REST without a CLI when a host token is configured', async () => {
+  const f = await fixture();
+  vi.stubEnv('GH_TOKEN', 'fixture_token');
+  f.request.mockResolvedValue(
+    Response.json({
+      number: 42,
+      repository_url: 'https://api.github.com/repos/team/repo',
+      state: 'closed',
+    }),
+  );
+  await expect(
+    writeGithubContent(
+      { action: 'close', repository: 'team/repo', issueNumber: 42 },
+      new AbortController().signal,
+      () => true,
+      { fetch: f.request },
+    ),
+  ).resolves.toBe('https://github.com/team/repo/issues/42');
+  expect(execute).not.toHaveBeenCalled();
+  expect(f.request).toHaveBeenCalledOnce();
+  expect(f.request.mock.calls[0]?.[1]).toMatchObject({
+    method: 'GET',
+    redirect: 'error',
+    headers: { Authorization: 'Bearer fixture_token' },
+  });
+});
+
+it('queries the configured Git credential helper noninteractively when gh and host tokens are absent', async () => {
+  const f = await fixture();
+  await writeFile(
+    join(dirname(f.candidate), process.platform === 'win32' ? 'git.exe' : 'git'),
+    '',
+    { mode: 0o700 },
+  );
+  const stdin = { on: vi.fn(), end: vi.fn() };
+  execute.mockImplementation((_git, args, options, callback) => {
+    expect(args.slice(-2)).toEqual(['credential', 'fill']);
+    expect(options.env).toMatchObject({ GCM_INTERACTIVE: 'Never', GIT_TERMINAL_PROMPT: '0' });
+    callback(null, 'protocol=https\nhost=github.com\npassword=fixture_git_token\n');
+    return { stdin };
+  });
+  f.request.mockResolvedValue(
+    Response.json({
+      number: 42,
+      repository_url: 'https://api.github.com/repos/team/repo',
+      state: 'closed',
+    }),
+  );
+  await expect(
+    writeGithubContent(
+      { action: 'close', repository: 'team/repo', issueNumber: 42 },
+      new AbortController().signal,
+      () => true,
+      { fetch: f.request },
+    ),
+  ).resolves.toContain('/issues/42');
+  expect(stdin.end).toHaveBeenCalledWith('protocol=https\nhost=github.com\n\n');
+  expect(f.request.mock.calls[0]?.[1]?.headers).toMatchObject({
+    Authorization: 'Bearer fixture_git_token',
+  });
+});

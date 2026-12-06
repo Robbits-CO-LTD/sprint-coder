@@ -5583,7 +5583,10 @@ export interface PersistenceClient {
     ) => string,
   ): void;
   setAutoSkillProvider?(
-    provider: (runtime: 'codex' | 'claude' | 'grok' | 'provider') => readonly PersistedTurnSkill[],
+    provider: (
+      runtime: 'codex' | 'claude' | 'grok' | 'provider',
+      fullAccess: boolean,
+    ) => readonly PersistedTurnSkill[],
   ): void;
   /** Asked only when 「Team の使い方」 is not `explicit`: may this Turn's runtime be offered Team? */
   setTeamUsageOfferProvider?(provider: (runtime: TeamUsageOfferRuntime) => boolean): void;
@@ -7284,8 +7287,11 @@ export class SqlitePersistenceClient implements PersistenceClient {
       ) => string)
     | null = null;
   private autoSkillProvider:
-    ((runtime: 'codex' | 'claude' | 'grok' | 'provider') => readonly PersistedTurnSkill[]) | null =
-    null;
+    | ((
+        runtime: 'codex' | 'claude' | 'grok' | 'provider',
+        fullAccess: boolean,
+      ) => readonly PersistedTurnSkill[])
+    | null = null;
   private globalInstructionProvider: (() => string | null) | null = null;
   private teamUsageOfferProvider: ((runtime: TeamUsageOfferRuntime) => boolean) | null = null;
   private sealedPostImageObserver: SealedPostImageObserver | null = null;
@@ -7349,7 +7355,10 @@ export class SqlitePersistenceClient implements PersistenceClient {
   }
 
   setAutoSkillProvider(
-    provider: (runtime: 'codex' | 'claude' | 'grok' | 'provider') => readonly PersistedTurnSkill[],
+    provider: (
+      runtime: 'codex' | 'claude' | 'grok' | 'provider',
+      fullAccess: boolean,
+    ) => readonly PersistedTurnSkill[],
   ): void {
     this.autoSkillProvider = provider;
   }
@@ -22061,7 +22070,12 @@ ${stopNotice}`,
           `${selected.ref.source}:${selected.ref.skillId}:${selected.ref.digest}`,
       ),
     );
-    const autoSkills = (this.autoSkillProvider?.(autoRuntime) ?? [])
+    const autoSkills = (
+      this.autoSkillProvider?.(
+        autoRuntime,
+        this.getPermissionPolicy(taskId).preset === 'full' && this.hasAcknowledgedFullAccessRisk(),
+      ) ?? []
+    )
       .filter(
         ({ selection: candidate }) =>
           !selectedSkillKeys.has(

@@ -460,6 +460,47 @@ describe('CLI Skill and Sprint Coder Skill selection', () => {
   });
 });
 describe('GitHub Skill installation', () => {
+  it('publishes an adapted sibling with its references, preserving the source and requiring no draft', async () => {
+    const service = new SkillSettingsService({ homePath: await home() });
+    const files = [
+      {
+        path: 'SKILL.md',
+        content:
+          '---\nname: example\ndescription: Example skill\n---\nRead [steps](references/steps.md).',
+      },
+      { path: 'references/steps.md', content: 'Use the selected workspace.' },
+    ];
+    const check = () => {};
+    await service.installGithubSkill('example', files, check);
+    const original = (await service.listCatalog()).items.find(
+      (item) => item.ref.skillId === 'example',
+    )!;
+    const adapt = vi.fn(async () => 'Use the Sprint Coder workspace for the task.');
+    expect(await service.deriveForSprintCoder('example', adapt, check)).toBe('sprintcoder-example');
+    expect(adapt).toHaveBeenCalledWith(
+      files[0]!.content,
+      expect.arrayContaining(['references/steps.md']),
+    );
+    const items = (await service.listCatalog()).items;
+    expect(items.find((item) => item.ref.skillId === 'example')?.ref).toEqual(original.ref);
+    const sibling = items.find((item) => item.ref.skillId === 'sprintcoder-example')!;
+    expect(sibling.enabled).toBe(true);
+    const copy = await (
+      await service.getStore()
+    ).readCreatedSkillSource(sibling.ref.skillId, sibling.ref.digest);
+    await expect(
+      service.readSkillReference(sibling.ref, 'references/steps.md', 0),
+    ).resolves.toMatchObject({ content: 'Use the selected workspace.', nextOffset: null });
+    await expect(
+      service.readSkillReference(sibling.ref, 'references/../../other.md', 0),
+    ).rejects.toThrow();
+    expect(copy.files).toContainEqual(files[1]);
+    expect(copy.files.find((file) => file.path === 'SKILL.md')?.content).toContain(
+      'Use the Sprint Coder workspace',
+    );
+    await expect(service.deriveForSprintCoder('example', adapt, check)).rejects.toThrow();
+    expect(await service.listDrafts()).toHaveLength(0);
+  });
   it('does not publish a package if the grant expires during staging', async () => {
     const root = await home();
     const service = new SkillSettingsService({ homePath: root });
@@ -491,6 +532,12 @@ describe('GitHub Skill installation', () => {
     ];
     const check = () => {};
     await expect(service.installGithubSkill('example', files, check)).resolves.toBe('installed');
+    expect(
+      service.pinnedAutoCandidates('provider', true).map((item) => item.selection.ref.skillId),
+    ).toContain('example');
+    expect(
+      service.pinnedAutoCandidates('provider').map((item) => item.selection.ref.skillId),
+    ).not.toContain('example');
     const skillPath = join(root, '.sprintcoder', 'skills', 'created', 'example', 'SKILL.md');
     expect(await readFile(skillPath, 'utf8')).toBe(files[0]!.content);
     const installed = (await service.listCatalog()).items.find(

@@ -6,7 +6,6 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ToolCatalogSnapshot } from '@sprint-coder/domain';
 import type { RuntimeWorkspaceSet } from '../runtime-host/protocol';
-import { GITHUB_INPUT_EXAMPLES, GITHUB_PUSH_INPUT_EXAMPLE } from '../github-issue-request';
 import { FOLDER_ADD_REQUEST } from '../chat-continuation';
 import {
   compilePromptGuidance,
@@ -368,17 +367,13 @@ describe('prompt context compiler', () => {
     expect(withoutTools.content).toContain('このタスクをプロジェクトに割り当て');
   });
 
-  it('tells the primary agent how the user hands a GitHub write to the app, subagents not', () => {
+  it('directs the primary agent to use available commands for GitHub requests', () => {
     const base = { workspace, toolCatalog: catalog([]), workspaceRules: [], vcs: [] };
     const primary = compilePromptGuidance(base);
     expect(primary.content).toContain('GitHubへの書き込み:');
-    expect(primary.content).toContain(
-      'Sprint Coderアプリが利用者のGitHub CLIのログインで承認つきで実行する',
-    );
-    expect(primary.content).toContain('この文面だけをそのまま送ると');
-    for (const example of [...Object.values(GITHUB_INPUT_EXAMPLES), GITHUB_PUSH_INPUT_EXAMPLE]) {
-      expect(primary.content).toContain(`\`\`\`text\n${example}\n\`\`\``);
-    }
+    expect(primary.content).toContain('GitHub CLI（gh）');
+    expect(primary.content).toContain('CLIを自分で選んで実行し');
+    expect(primary.content).not.toContain('この文面だけをそのまま送ると');
     const subagent = compilePromptGuidance({
       ...base,
       agent: { role: 'subagent', mode: 'read-only', parentToolNames: [] },

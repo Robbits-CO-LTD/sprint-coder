@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  createGithubSkillReader,
+  previousGithubSkillBatch,
   downloadGithubSkill,
+  githubSkillLocationSchema,
   githubSkillImportAllowed,
   githubSkillRequest,
 } from './github-skill-import';
@@ -24,6 +27,113 @@ const entry = {
 };
 const signal = new AbortController().signal;
 describe('explicit GitHub Skill install', () => {
+  it('recovers a numbered list from its user-specified repository across unrelated turns', () => {
+    const text = 'さっきの実装系Skillを3つとも入れて';
+    const user = { author: 'user', turnId: 'one', content: url + '\n実装系Skillを入れて' };
+    const list = {
+      author: 'assistant',
+      turnId: 'one',
+      content:
+        'Codex向けの実装系Skill\n- **\x60alpha\x60** — [定義](' +
+        url +
+        '/blob/main/codex/alpha/SKILL.md)\n- \x60beta\x60 — two\n- \x60gamma\x60 — three',
+    };
+    const history = [
+      user,
+      list,
+      { author: 'user', turnId: 'two', content: 'https://github.com/other/repo にIssueを作成して' },
+    ];
+    expect(previousGithubSkillBatch(text, () => history)).toEqual([
+      { repo, selector: 'alpha', path: 'codex/alpha/SKILL.md', ref: 'main' },
+      { repo, selector: 'beta', exactName: { platform: 'codex' } },
+      { repo, selector: 'gamma', exactName: { platform: 'codex' } },
+    ]);
+    expect(previousGithubSkillBatch(text, () => [{ ...user, turnId: 'other' }, list])).toEqual([]);
+    for (const content of [
+      list.content.replace('gamma', 'beta'),
+      list.content.replace('/blob', '/tree'),
+      list.content.replace(url, 'https://github.com/other/source'),
+    ])
+      expect(previousGithubSkillBatch(text, () => [user, { ...list, content }])).toEqual([]);
+    expect(previousGithubSkillBatch(text.replace('3つ', '2つ'), () => history)).toEqual([]);
+    expect(previousGithubSkillBatch(text + 'という文を説明して', () => history)).toBeNull();
+  });
+
+  it('requires an unambiguous named package and downloads the variant discussed in the list', async () => {
+    const read = vi.fn(async (url: string) => {
+      if (url.endsWith('/commits/HEAD')) return { sha: revision };
+      if (url.includes('/git/trees/'))
+        return {
+          truncated: false,
+          tree: [
+            { ...entry, path: 'codex/builder/SKILL.md' },
+            { ...entry, path: 'other/builder/SKILL.md' },
+          ],
+        };
+      return { encoding: 'base64', content: bytes.toString('base64') };
+    });
+    const named = { repo, selector: 'builder' };
+    await expect(
+      downloadGithubSkill({ ...named, exactName: {} }, signal, { read }),
+    ).rejects.toThrow('一意に特定');
+    const pkg = await downloadGithubSkill({ ...named, exactName: { platform: 'codex' } }, signal, {
+      read,
+    });
+    expect(pkg.dir).toBe('codex/builder/');
+  });
+
+  it('resolves host credentials and a branch once per install session', async () => {
+    const token = vi.fn(async () => 'fixture_token');
+    const transport = vi.fn<typeof fetch>(async () => Response.json({ sha: revision }));
+    const read = createGithubSkillReader(token, transport);
+    const path = 'repos/example/skills/commits/main';
+    await read(path, signal);
+    await read(path, signal);
+    await read('repos/example/skills/git/blobs/' + revision, signal);
+    expect(token).toHaveBeenCalledOnce();
+    expect(transport).toHaveBeenCalledTimes(2);
+    expect(transport.mock.calls[0]?.[0].toString()).toBe('https://api.github.com/' + path);
+    expect(transport.mock.calls[0]?.[1]).toMatchObject({
+      redirect: 'error',
+      headers: { Authorization: 'Bearer fixture_token' },
+    });
+    await expect(read('//untrusted.invalid/repos/example/skills', signal)).rejects.toThrow();
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
+  it('imports the exact manifest and bundles shared relative references from the same revision', async () => {
+    const contents = new Map<string, string>();
+    const tree = [
+      ['codex/writer/SKILL.md', 'Use [shared](../common/SKILL.md#steps)'],
+      ['other/writer/SKILL.md', 'Wrong package'],
+      ['codex/common/SKILL.md', 'See [notes](notes.md)'],
+      ['codex/common/notes.md', 'Return to [writer](../writer/SKILL.md)'],
+    ].map(([path, content]) => {
+      const data = Buffer.from(content!);
+      const sha = createHash('sha1')
+        .update('blob ' + data.length + '\0')
+        .update(data)
+        .digest('hex');
+      contents.set(sha, data.toString('base64'));
+      return { ...entry, path, sha, size: data.length };
+    });
+    const read = async (url: string) => {
+      if (url.endsWith('/commits/main')) return { sha: revision };
+      if (url.endsWith('/trees/' + revision + '?recursive=1')) return { truncated: false, tree };
+      return { encoding: 'base64', content: contents.get(url.split('/').pop()!) };
+    };
+    const result = await downloadGithubSkill(
+      { repo, selector: '', ref: 'main', path: 'codex/writer/SKILL.md' },
+      signal,
+      { read },
+    );
+    const [root, shared, notes] = result.files;
+    expect(result.files).toHaveLength(3);
+    expect(root?.content).toBe('Use [shared](' + shared?.path + '#steps)');
+    expect(shared?.content).toBe('See [notes](' + notes?.path.split('/').pop() + ')');
+    expect(notes?.content).toBe('Return to [writer](../../SKILL.md)');
+    expect(githubSkillLocationSchema.safeParse({ repo, path: '../SKILL.md' }).success).toBe(false);
+  });
   it('requires current acknowledged full access and honors revoked capabilities', () => {
     const full = { preset: 'full' as const, policyEpoch: 3, revokedCapabilities: [] };
     expect(githubSkillImportAllowed(full, 3, true)).toBe(true);

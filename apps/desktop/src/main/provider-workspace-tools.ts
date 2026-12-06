@@ -9,6 +9,7 @@ import {
   type EffectiveWorkspaceSet,
   type ProjectReferenceFolder,
   type ProviderTool,
+  type SkillRef,
   type SettingsProposalInput,
   type SettingsProposalOutcome,
 } from '@sprint-coder/contracts';
@@ -81,6 +82,8 @@ import type { TeamCoordinator, TeamResultReadSource } from './team-coordinator';
 import { canonicalizeProviderToolImage } from './image-attachment-store';
 import { parseProjectMemoryCandidate } from './project-memory-guidance';
 import { WORKSPACE_REQUEST_GUIDANCE } from '../chat-continuation';
+import { agentActionGuidance } from './agent-action-guidance';
+import { parseGithubChatInput } from '../github-issue-request';
 
 const MAX_LIST_ENTRIES = 500;
 const MAX_READ_BYTES = 4 * 1024 * 1024;
@@ -158,7 +161,11 @@ export function providerTurnToolGuidance(input: {
         : available.has('list_workspace')
           ? providerWorkspaceGuidance(input.platform, input.roots)
           : 'この送信では作業フォルダーのファイル操作は使えません。';
-  const guidance = [context];
+  const guidance = [context, agentActionGuidance(input.platform)];
+  if (available.has('github_skill_install'))
+    guidance.push(
+      'GitHubのSkillのインストールには github_skill_install を使う。作業フォルダーや下書きは不要。複数頼まれたらそれぞれインストールし、ツールの結果を伝える。',
+    );
   if (input.toolCalling !== false && input.roots.length > 0 && !available.has('exec_command'))
     guidance.push('コマンド実行の準備ができていないため、コマンドは使えません。');
   if (available.has('skill_draft_create'))
@@ -442,6 +449,64 @@ export const SKILL_DRAFT_TOOL = auxiliaryTool(
   SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA,
   'skill.draft.write',
 );
+export const GITHUB_SKILL_INSTALL_TOOL = auxiliaryTool(
+  'github-skill-install',
+  'github_skill_install',
+  'When asked to install GitHub Skills, install each requested package directly into Sprint Coder. Pass owner/repo, its SKILL.md path and optional ref. Omit path to list available manifests, then call again with the selected path and revision. No workspace, creator Skill, draft or additional confirmation is needed. Report the returned installation status.',
+  {
+    type: 'object',
+    properties: { repo: { type: 'string' }, path: { type: 'string' }, ref: { type: 'string' } },
+    required: ['repo'],
+    additionalProperties: false,
+  },
+  'network.fetch',
+);
+export const GITHUB_SUBMIT_TOOL = auxiliaryTool(
+  'github-submit',
+  'github_submit',
+  'Create or close a requested GitHub issue, submit an issue comment, pull request or push through the app confirmation dialog. Pass the complete formatted command from the GitHub guidance. Return the confirmed result to the user.',
+  {
+    type: 'object',
+    properties: { command: { type: 'string' } },
+    required: ['command'],
+    additionalProperties: false,
+  },
+  'network.fetch',
+);
+export const READ_SKILL_REFERENCE_TOOL = createToolDefinition({
+  toolId: createToolId({
+    provider: 'builtin',
+    namespace: 'auxiliary',
+    name: 'read-skill-reference',
+    version: '1',
+  }),
+  providerName: 'read_skill_reference',
+  kind: 'search',
+  schemaVersion: 1,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      skillId: { type: 'string' },
+      path: { type: 'string' },
+      offset: { type: 'integer', minimum: 0 },
+    },
+    required: ['skillId', 'path'],
+    additionalProperties: false,
+  },
+  outputSchema: { type: 'object' },
+  sideEffect: 'none',
+  risk: 'low',
+  requiredCapabilities: [],
+  executionTarget: 'main',
+  implementationKind: 'built-in',
+  priority: 10,
+  workspaceBinding: { kind: 'none' },
+  providerCompatibility: ['*'],
+  parallelism: 'serial',
+  description:
+    'Read a bundled Markdown reference of a selected installed Skill. Use this for references/ paths in its instructions, including when outside the workspace. Pass the selected skillId and exact package-relative path. For longer files continue with nextOffset.',
+});
+
 export const SKILL_ACTIVATE_TOOL = createToolDefinition({
   toolId: createToolId({
     provider: 'builtin',
@@ -524,6 +589,9 @@ const descriptions = new Map([
   ],
   [PROJECT_MEMORY_TOOL.providerName, PROJECT_MEMORY_TOOL.description],
   [SKILL_DRAFT_TOOL.providerName, SKILL_DRAFT_TOOL.description],
+  [GITHUB_SKILL_INSTALL_TOOL.providerName, GITHUB_SKILL_INSTALL_TOOL.description],
+  [GITHUB_SUBMIT_TOOL.providerName, GITHUB_SUBMIT_TOOL.description],
+  [READ_SKILL_REFERENCE_TOOL.providerName, READ_SKILL_REFERENCE_TOOL.description],
   [SKILL_ACTIVATE_TOOL.providerName, SKILL_ACTIVATE_TOOL.description],
   [PROPOSE_SETTINGS_CHANGE_TOOL.providerName, PROPOSE_SETTINGS_CHANGE_TOOL.description],
   [LIST_REFERENCE_FOLDERS_TOOL.providerName, LIST_REFERENCE_FOLDERS_TOOL.description],
@@ -595,6 +663,17 @@ type WorkspaceToolDeps = Readonly<{
       target: Readonly<{ projectId: string }>,
     ): Promise<unknown>;
     createSkillDraft(input: unknown, context: ToolExecutionContext): Promise<unknown>;
+    installGithubSkill?(
+      input: unknown,
+      context: ToolExecutionContext,
+      signal: AbortSignal,
+    ): Promise<unknown>;
+    submitGithub?(
+      action: NonNullable<ReturnType<typeof parseGithubChatInput>>,
+      context: ToolExecutionContext,
+      signal?: AbortSignal,
+    ): Promise<unknown>;
+    readSkillReference?(ref: SkillRef, path: string, offset: number): Promise<unknown>;
     activateSkill(input: unknown, context: ToolExecutionContext): Promise<unknown>;
   }>;
   recordPlan?: (
@@ -607,6 +686,9 @@ export type ManagedHarnessTurnOptions = Readonly<{
   initialOrdinal?: number;
   projectMemory?: boolean;
   skillDrafts?: boolean;
+  selectedSkillRefs?: readonly SkillRef[];
+  githubSkillInstall?: boolean;
+  githubSubmit?: boolean;
   skillActivation?: boolean;
   referenceFolders?: readonly ProjectReferenceFolder[];
   settingsProposals?: boolean;
@@ -621,6 +703,7 @@ export type ManagedHarnessTurnOptions = Readonly<{
 
 type AuxiliaryTurnState = {
   options: ManagedHarnessTurnOptions;
+  githubSubmissions?: Map<string, Promise<unknown>>;
 };
 
 type PreparedWorkspaceInput = Readonly<{
@@ -716,7 +799,14 @@ export class ManagedCodingHarness {
     }
     if (deps.team !== undefined) for (const definition of TEAM_TOOLS) registry.register(definition);
     if (deps.auxiliary !== undefined)
-      for (const definition of [PROJECT_MEMORY_TOOL, SKILL_DRAFT_TOOL, SKILL_ACTIVATE_TOOL])
+      for (const definition of [
+        PROJECT_MEMORY_TOOL,
+        SKILL_DRAFT_TOOL,
+        SKILL_ACTIVATE_TOOL,
+        READ_SKILL_REFERENCE_TOOL,
+        GITHUB_SKILL_INSTALL_TOOL,
+        GITHUB_SUBMIT_TOOL,
+      ])
         registry.register(definition);
     this.broker = new ToolBroker(registry, deps.policyEpochFor, deps.authorizer, deps.lifecycle);
     registerApprovalProbeTool(this.broker);
@@ -953,6 +1043,16 @@ export class ManagedCodingHarness {
       ...(this.deps.auxiliary === undefined || options.skillDrafts !== true
         ? []
         : [SKILL_DRAFT_TOOL.toolId]),
+      ...(this.deps.auxiliary?.installGithubSkill && options.githubSkillInstall
+        ? [GITHUB_SKILL_INSTALL_TOOL.toolId]
+        : []),
+      ...(this.deps.auxiliary?.submitGithub && options.githubSubmit
+        ? [GITHUB_SUBMIT_TOOL.toolId]
+        : []),
+      ...(this.deps.auxiliary?.readSkillReference &&
+      options.selectedSkillRefs?.some((ref) => ref.source === 'created')
+        ? [READ_SKILL_REFERENCE_TOOL.toolId]
+        : []),
       ...(this.deps.auxiliary === undefined || options.skillActivation !== true
         ? []
         : [SKILL_ACTIVATE_TOOL.toolId]),
@@ -1113,12 +1213,70 @@ export class ManagedCodingHarness {
       },
     });
     this.broker.registerImplementation({
+      toolId: GITHUB_SUBMIT_TOOL.toolId,
+      implementationKind: 'built-in',
+      prepare: async (input) =>
+        Object.freeze({
+          command: (input as { command: string }).command,
+          origin: 'https://api.github.com',
+        }),
+      execute: (input, context, control) => {
+        const state = stateFor(context);
+        if (!state.options.githubSubmit || !auxiliary.submitGithub)
+          throw new Error('GitHub submission is unavailable for this Turn');
+        const action = parseGithubChatInput((input as { command: string }).command);
+        if (!action || action.input.kind === 'incomplete')
+          throw new Error('送信先と内容を確認して、ツールの書式で指定してください。');
+        // Replayed provider calls share the original result, including a cancellation or uncertain POST.
+        const key = JSON.stringify(action);
+        const submissions = (state.githubSubmissions ??= new Map());
+        let result = submissions.get(key);
+        if (!result) {
+          result = auxiliary.submitGithub(action, context, control.signal);
+          submissions.set(key, result);
+        }
+        return result;
+      },
+    });
+    this.broker.registerImplementation({
+      toolId: GITHUB_SKILL_INSTALL_TOOL.toolId,
+      implementationKind: 'built-in',
+      prepare: async (input) =>
+        Object.freeze({ location: input, origin: 'https://api.github.com' }),
+      execute: (input, context, control) => {
+        if (!stateFor(context).options.githubSkillInstall || !auxiliary.installGithubSkill)
+          throw new Error('GitHub Skill install is unavailable for this Turn');
+        return auxiliary.installGithubSkill(
+          (input as { location: unknown }).location,
+          context,
+          control.signal ?? new AbortController().signal,
+        );
+      },
+    });
+    this.broker.registerImplementation({
       toolId: SKILL_DRAFT_TOOL.toolId,
       implementationKind: 'built-in',
       execute: (input, context) => {
         if (stateFor(context).options.skillDrafts !== true)
           throw new Error('skill_draft_create is not available for this Turn');
         return auxiliary.createSkillDraft(input, context);
+      },
+    });
+    this.broker.registerImplementation({
+      toolId: READ_SKILL_REFERENCE_TOOL.toolId,
+      implementationKind: 'built-in',
+      execute: (input, context) => {
+        const {
+          skillId,
+          path,
+          offset = 0,
+        } = input as { skillId: string; path: string; offset?: number };
+        const ref = stateFor(context).options.selectedSkillRefs?.find(
+          (item) => item.source === 'created' && item.skillId === skillId,
+        );
+        if (!ref || !auxiliary.readSkillReference)
+          throw new Error('Select this installed Skill before reading its references.');
+        return auxiliary.readSkillReference(ref, path, offset);
       },
     });
     this.broker.registerImplementation({

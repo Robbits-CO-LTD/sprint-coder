@@ -21,7 +21,8 @@ import {
   SKILL_REQUEST_GUIDANCE,
   WORKSPACE_REQUEST_GUIDANCE,
 } from '../chat-continuation';
-import { GITHUB_WRITE_GUIDANCE } from '../github-issue-request';
+import { agentActionGuidance } from './agent-action-guidance';
+import { GITHUB_WRITE_GUIDANCE, githubToolGuidance } from '../github-issue-request';
 
 export const PROMPT_CONTEXT_VERSION = 1;
 const MAX_WORKSPACE_RULE_BYTES = 24 * 1024;
@@ -452,7 +453,7 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
     '- 未知のファイル、未commitの変更、利用者の作業を保持する。',
     '- 作業中は短い進捗を伝え、最終回答は結果・検証・残課題を簡潔に示す。',
     '- 利用者に説明するときは、内部の役割名や設定名をそのまま読み上げず、「作業フォルダーが選ばれていません」「ファイルは読み取り専用です」など、実際にできることを利用者の言葉で伝える。',
-    '- 依頼された操作ができないときは、理由に続けて、その状態で利用者が取れる次の手順を具体的に示す。',
+    agentActionGuidance(context.environment.os),
     '',
     `実行主体: ${context.agent.role === 'primary' ? 'primary agent' : 'subagent'} / ${context.agent.mode}`,
   ];
@@ -465,8 +466,16 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
     lines.push('- 親にない能力やツールを子が持つものとして扱わない。');
   }
   lines.push('', '実行環境:', JSON.stringify(context.environment));
-  if (context.agent.role === 'primary' && context.tools.length > 0)
-    lines.push(`- ${SKILL_REQUEST_GUIDANCE}`);
+  if (context.agent.role === 'primary' && context.tools.length > 0) {
+    const install = context.tools.find(
+      ({ name }) => name === 'github_skill_install' || name === 'sprint_github_skill_install',
+    );
+    lines.push(
+      install
+        ? `- GitHubのSkillのインストールを頼まれたら、対象ごとに ${install.name} を使う。作業フォルダー、下書き、追加の承認は不要。依頼に合う自動選択候補のSkillはそのまま使う。`
+        : `- ${SKILL_REQUEST_GUIDANCE}`,
+    );
+  }
   if (
     context.agent.role === 'primary' &&
     context.environment.workspaceRoots.length === 0 &&
@@ -495,6 +504,15 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
       lines.push(
         `- ${tool.name} [id=${tool.id}; kind=${tool.kind}; sideEffect=${tool.sideEffect}]`,
       );
+    const skillReferenceTool = context.tools.find(
+      ({ name }) => name === 'read_skill_reference' || name === 'sprint_read_skill_reference',
+    );
+    if (skillReferenceTool)
+      lines.push(
+        '選択したSkillの references/ の資料を読むには、' +
+          skillReferenceTool.name +
+          ' に skillId とパッケージ内の相対パスを渡す。',
+      );
     const skillActivationTool = context.tools.find(
       ({ name }) => name === 'skill_activate' || name === 'sprint_skill_activate',
     );
@@ -505,7 +523,7 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
     if (context.tools.some(({ name }) => name === 'exec_command' || name === 'sprint_exec_command'))
       lines.push(
         context.agent.role === 'primary'
-          ? 'macOSとWindowsのフルアクセスでは、exec_commandで外部へ接続できる。作業フォルダー外に書き込む場合は、配置先の既存フォルダーを絶対パスのcwdに指定し、rootIdは省略する。それ以外の権限設定ではコマンドから外部通信できない。GitHubのIssue起票・コメント・PR作成には下の「GitHubへの書き込み」の書式を使う。'
+          ? 'macOSとWindowsのフルアクセスでは、exec_commandで外部へ接続できる。作業フォルダー外に書き込む場合は、配置先の既存フォルダーを絶対パスのcwdに指定し、rootIdは省略する。それ以外の権限設定ではコマンドから外部通信できない。'
           : 'Workerのコマンドは外部と通信できない。外部操作が必要な場合は親へ伝える。',
       );
     lines.push('一覧にないツールを利用可能だと仮定しない。');
@@ -515,8 +533,16 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
     for (const skill of context.skills) lines.push(`- ${skill}`);
     lines.push('未選択のSkillを利用可能だと仮定しない。');
   }
-  if (context.agent.role === 'primary')
-    lines.push('', 'GitHubへの書き込み:', `- ${GITHUB_WRITE_GUIDANCE}`);
+  if (context.agent.role === 'primary') {
+    const submit = context.tools.find(
+      ({ name }) => name === 'github_submit' || name === 'sprint_github_submit',
+    );
+    lines.push(
+      '',
+      'GitHubへの書き込み:',
+      submit ? githubToolGuidance(submit.name) : GITHUB_WRITE_GUIDANCE,
+    );
+  }
   if (context.integrations.length > 0) {
     lines.push('', 'このTurnで接続済みの統合:');
     for (const integration of context.integrations) lines.push(`- ${integration}`);

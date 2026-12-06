@@ -1,9 +1,10 @@
-export type GithubAction = 'issue' | 'comment' | 'pull';
-export type GithubWriteRequest = Readonly<{ repository: string; body: string }> &
+export type GithubAction = 'issue' | 'comment' | 'pull' | 'close';
+export type GithubWriteRequest = Readonly<{ repository: string }> &
   (
-    | Readonly<{ action: 'issue'; title: string }>
-    | Readonly<{ action: 'comment'; issueNumber: number }>
-    | Readonly<{ action: 'pull'; title: string; head: string; base: string }>
+    | Readonly<{ action: 'issue'; body: string; title: string }>
+    | Readonly<{ action: 'close'; issueNumber: number; testIssue?: boolean }>
+    | Readonly<{ action: 'comment'; body: string; issueNumber: number }>
+    | Readonly<{ action: 'pull'; body: string; title: string; head: string; base: string }>
   );
 
 export const GITHUB_ISSUE_INPUT_EXAMPLE = [
@@ -14,6 +15,7 @@ export const GITHUB_ISSUE_INPUT_EXAMPLE = [
 
 export const GITHUB_INPUT_EXAMPLES: Record<GithubAction, string> = {
   issue: GITHUB_ISSUE_INPUT_EXAMPLE,
+  close: 'https://github.com/<所有者>/<リポジトリ>/issues/42 を閉じて',
   comment:
     'https://github.com/<所有者>/<リポジトリ>/issues/42 にコメントして\n本文: Windowsでも再現しました。',
   pull: 'https://github.com/<所有者>/<リポジトリ> に PR を作成して\n元ブランチ: fix-settings\n先ブランチ: main\nタイトル: 設定画面の修正\n本文: 設定を開くと固まる不具合を直しました。',
@@ -29,20 +31,17 @@ export const GITHUB_PUSH_INPUT_EXAMPLE = [
   'コミット: <40文字のコミットSHA>',
 ].join('\n');
 
-// The app, not the model, performs GitHub writes: only a user message in this exact shape reaches
-// the approval-gated path. Tell the model so it hands the user a ready-to-send message instead of
-// claiming GitHub is unreachable or sending them to a terminal.
-export const GITHUB_WRITE_GUIDANCE = [
-  'GitHubのIssue起票・Issueへのコメント・PR作成・既存ブランチへのpushは、Sprint Coderアプリが利用者のGitHub CLIのログインで承認つきで実行する。',
-  '利用者がこの4操作のいずれかを明示的に依頼したときだけ、依頼に合う下書きを実際に改行した1つのコードブロックで返す。「Skillや画像を付けずに、この文面だけをそのまま送ると、送信先と内容を確認して承認できます」と案内する。ログイン状態の確認や設定変更の依頼にはこの書式を付けない。',
-  '下書きを作るとき、以前の投稿結果が履歴にあっても、新しい依頼の送信結果として報告しない。実際の送信結果は承認後にアプリが表示する。',
-  '起票案はそれまでの会話に沿って書く。会話から送信先を特定できないときは、リポジトリを確認してから案を作る。',
-  `書式は1行目が送信先と操作、2行目以降が各項目。タイトルは${MAX_TITLE_LENGTH}文字以内、本文は${MAX_BODY_LINES}行・${MAX_BODY_LENGTH}文字以内に要約する。`,
-  'pushは選択中の作業フォルダーの未署名の単一親コミット1件が対象。送信先・既存ブランチ・40文字のコミットSHAが不明なら利用者に確認する。',
-  ...[...Object.values(GITHUB_INPUT_EXAMPLES), GITHUB_PUSH_INPUT_EXAMPLE].map((example) =>
-    ['```text', example, '```'].join('\n'),
-  ),
-].join('\n');
+export const GITHUB_WRITE_GUIDANCE =
+  'GitHubへの投稿やpushを依頼されたら、対象と内容を確認し、現在の権限で実行できる方法を使う。フルアクセスでネットワーク対応のコマンドが使える場合は、インストール済みのGitHub CLI（gh）やgitを使う。認証情報を表示せず、投稿後はURLやリモートの状態を確認する。下書きだけを頼まれた場合は投稿しない。必要な情報が不足している場合は、その項目だけ尋ねる。結果が不明な場合は送信先を確認して二重投稿を防ぐ。';
+
+export function githubToolGuidance(toolName: string): string {
+  return [
+    GITHUB_WRITE_GUIDANCE,
+    `ghが見つからないか実行できない場合は、Issueのクローズ・起票・コメント投稿・PR作成・pushの内容を組み立て、同じTurnで ${toolName} に command として渡す。このツールは送信先と内容を確認画面に表示する。以下はツールの入力例。利用者への再入力の案内は不要。IssueのクローズはGitHubでclosedを確認してから完了とする。`,
+    ...Object.values(GITHUB_INPUT_EXAMPLES),
+    GITHUB_PUSH_INPUT_EXAMPLE,
+  ].join('\n\n');
+}
 
 export function githubInputTemplate(action: GithubAction, input: string): string {
   if (action !== 'issue') return GITHUB_INPUT_EXAMPLES[action];
@@ -55,6 +54,8 @@ export function githubInputTemplate(action: GithubAction, input: string): string
 }
 
 export function githubInputHelp(action: GithubAction, input = ''): string {
+  if (action === 'close')
+    return '閉じるIssueを特定できませんでした。GitHubのIssue URLを指定してください。';
   return [
     action === 'comment'
       ? 'コメント先のGitHub IssueのURLと本文を入力してください。'
@@ -206,14 +207,73 @@ export function isGithubIssueDraftRequest(text: string): boolean {
   return githubIssueDraftTarget(text) !== null;
 }
 
+const previousIssueClose =
+  /^(?:さっきの|先ほどの|直前の|その)\s*(テスト\s*)?Issue\s*(?:を\s*)?(?:閉じて|クローズして)(?:ください)?[。！!]?$/iu;
+const explicitIssueClose =
+  /^(https:\/\/github\.com\/[^\s]+\/issues\/[1-9]\d{0,9}\/?)\s*(?:を\s*)?(?:閉じて|クローズして)(?:ください)?[。！!]?$/iu;
+
+type CloseRequest = Extract<GithubWriteRequest, { action: 'close' }>;
+
+export function previousIssueToClose(
+  text: string,
+  messages: ReadonlyArray<{ author: string; content: string }>,
+): CloseRequest | null {
+  const followup = previousIssueClose.exec(text.trim());
+  if (!followup) return null;
+  for (const message of [...messages].reverse()) {
+    const nativeResult =
+      message.author === 'assistant' &&
+      /^GitHubにIssueを投稿しました。\n\n\[投稿結果\]\((https:\/\/github\.com\/[^\s)]+\/issues\/\d+)\)$/u.exec(
+        message.content,
+      );
+    const content = nativeResult ? (nativeResult[1] ?? '') : message.content;
+    if ((!nativeResult && message.author !== 'user') || previousIssueClose.test(content.trim()))
+      continue;
+    if (!/issue|#\d/iu.test(content)) continue;
+    // Stop at the latest Issue discussion, including an ambiguous one.
+    const refs = [
+      ...content.matchAll(
+        /(?:^|[\s[(])(?:https:\/\/github\.com\/)?([a-z\d-]+\/[a-z\d_.-]+)(?:\/issues\/|\s*(?:の\s*)?(?:Issue\s*)?#)([1-9]\d{0,9})(?!\d)/giu,
+      ),
+    ];
+    const first = refs[0];
+    if (refs.length !== 1 || !first) return null;
+    const [, repo, number] = first;
+    if ([...content.matchAll(/#(\d+)/gu)].some((m) => m[1] !== number)) return null;
+    const repository = parseGithubIssueRepository(repo ?? '');
+    return repository
+      ? {
+          action: 'close',
+          repository,
+          issueNumber: Number(number),
+          ...(followup[1] ? { testIssue: true } : {}),
+        }
+      : null;
+  }
+  return null;
+}
+
 export function parseGithubActionInput(
   text: string,
 ):
   | { kind: 'incomplete'; action: GithubAction }
   | { kind: 'create'; request: GithubWriteRequest }
   | null {
-  const [first = '', ...other] = text.replace(/\r\n/g, '\n').trim().split('\n');
+  // Chat editors can send a pasted URL as a Markdown autolink. Only unwrap identical targets.
+  const normalized = text.trim().replace(/^\[(https:\/\/github\.com\/[^\s\]]+)\]\(\1\)/iu, '$1');
+  const [first = '', ...other] = normalized.replace(/\r\n/g, '\n').split('\n');
   const namedLine = first.trim();
+  if (other.length === 0) {
+    const close = explicitIssueClose.exec(namedLine);
+    const target = close && issueTargetPattern.exec(close[1] ?? '');
+    const repository = target && parseGithubIssueRepository(target[1] ?? '');
+    if (target && repository)
+      return {
+        kind: 'create',
+        request: { action: 'close', repository, issueNumber: Number(target[2]) },
+      };
+    if (previousIssueClose.test(namedLine)) return { kind: 'incomplete', action: 'close' };
+  }
   const issue = issueLine.exec(namedLine);
   const pull = pullLine.exec(namedLine);
   const comment = commentLine.exec(namedLine);
