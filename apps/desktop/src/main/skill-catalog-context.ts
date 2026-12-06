@@ -52,7 +52,7 @@ export function buildSkillCatalogContext(
       activationPolicy: entry.activationPolicy,
       ...(entry.digest !== null &&
       activatable.has(`${entry.source}\u0000${entry.skillId}\u0000${entry.digest}`)
-        ? { digest: entry.digest }
+        ? { digest: entry.digest, activationPolicy: 'auto-allowed' }
         : {}),
       profile: entry.compatibility.profile,
       runtimeSupport: entry.compatibility.runtimeSupport,

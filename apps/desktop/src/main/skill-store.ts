@@ -411,6 +411,14 @@ export class SkillStore {
     }
   }
 
+  async readCreatedSkillSource(skillId: string, digest: string) {
+    await this.resolveSelectable('created', skillId, digest);
+    const snapshot = await this.readSelectedDraftSource(this.currentPath('created', skillId));
+    if (snapshot.digest !== digest)
+      throw new SkillStoreError('SOURCE_CHANGED', 'Skill changed while reading its files');
+    return snapshot;
+  }
+
   async assertCreatedSkillNameAvailable(skillId: string): Promise<void> {
     assertSkillId(skillId);
     if (await pathExists(join(this.rootPath, 'created', skillId)))
@@ -1615,6 +1623,17 @@ function normalizeDraftFilePath(path: string): string {
 }
 
 export function containsSkillCredential(content: string): boolean {
+  // A PowerShell assignment that only reads a named environment variable has no embedded value.
+  const assignments = content.replace(
+    /^[ \t]*\$\w+[ \t]*=[ \t]*\[(?:System\.)?Environment\]::GetEnvironmentVariable\([ \t]*(['"])[a-z_][\w]*\1(?:,[ \t]*(['"])(?:Process|User|Machine)\2)?[ \t]*\)[ \t]*;?[ \t]*\r?$/gimu,
+    '',
+  );
+  if (
+    /["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|client[_-]?secret|private[_-]?key|secret[_-]?key)["']?\s*[:=]\s*["']?[^\s"']{8,}/iu.test(
+      assignments,
+    )
+  )
+    return true;
   for (const [, scheme, value] of content.matchAll(
     /\bAuthorization\s*:\s*(Bearer|Basic)\s+(\S+)/giu,
   )) {
@@ -1632,7 +1651,6 @@ export function containsSkillCredential(content: string): boolean {
     /\bxox[baprs]-[A-Za-z0-9-]{20,}\b/u,
     /\bAIza[A-Za-z0-9_-]{35}\b/u,
     /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis):\/\/[^\s/:@]+:[^\s/@]+@/iu,
-    /["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|client[_-]?secret|private[_-]?key|secret[_-]?key)["']?\s*[:=]\s*["']?[^\s"']{8,}/iu,
     /\bsk-[A-Za-z0-9_-]{16,}\b/u,
   ].some((pattern) => pattern.test(content));
 }

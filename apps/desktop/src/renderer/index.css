@@ -3444,6 +3444,8 @@ button.composer-permission-chip[aria-expanded='true'] {
 .composer-run-controls {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 4px;
   min-width: 0;
   margin-left: auto;
@@ -3462,7 +3464,6 @@ button.composer-permission-chip[aria-expanded='true'] {
   flex: none;
   align-items: center;
   gap: 4px;
-  margin-left: auto;
 }
 .composer-action-unavailable {
   max-width: 220px;
@@ -3959,11 +3960,6 @@ button.composer-permission-chip[aria-expanded='true'] {
 @media (max-width: 560px) {
   .composer-row {
     align-items: flex-start;
-  }
-  .composer-action-buttons {
-    width: 100%;
-    justify-content: flex-end;
-    margin-left: 0;
   }
   .composer-interrupt-btn {
     white-space: normal;

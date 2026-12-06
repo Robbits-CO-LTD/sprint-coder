@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { stringify } from 'yaml';
 import {
   skillDraftCreateInputSchema,
   type SkillActivationPolicy,
@@ -14,6 +15,7 @@ import {
 } from '@sprint-coder/contracts';
 import {
   BUILTIN_SKILL_IDS,
+  MAX_EXECUTABLE_SKILL_CHARACTERS,
   SkillStore,
   SkillStoreError,
   type CreatedSkillFile,
@@ -22,7 +24,7 @@ import {
   type SkillCatalogSnapshotEntry,
 } from './skill-store';
 import { buildSkillCatalogContext, SkillCatalogContextError } from './skill-catalog-context';
-import { createPortableSkillFile } from './skill-compatibility';
+import { analyzeSkillPackage, createPortableSkillFile } from './skill-compatibility';
 import { expandSkillArguments } from '../runtime-host/skill-arguments';
 import { clipPublicMessage, formatZodIssues } from './zod-issue-message';
 import { SKILL_CONFLICT_REASONS, SKILL_DRAFT_SOURCE_CHANGED } from '../skill-feedback';
@@ -53,6 +55,9 @@ export class SkillSettingsService {
     Record<'codex' | 'claude' | 'grok' | 'provider', readonly ResolvedTurnSkill[]>
   > = { codex: [], claude: [], grok: [], provider: [] };
   private activationPolicyMutation: Promise<void> = Promise.resolve();
+  private fullAccessCandidatesByRuntime: Readonly<
+    Record<SkillRuntime, readonly ResolvedTurnSkill[]>
+  > = { codex: [], claude: [], grok: [], provider: [] };
 
   constructor(
     private readonly input: {
@@ -178,25 +183,37 @@ export class SkillSettingsService {
     );
     if (approved.length > 32)
       throw new SkillSettingsError('INVALID_SKILL', '自動選択候補は最大32件です');
+    const additional = selectable.filter(
+      (item) => item.enabled && item.kind === 'chat' && item.activationPolicy === 'manual',
+    );
     const resolved = await Promise.all(
-      approved.map((item) =>
-        store.resolveSelectable(item.source, item.skillId, item.digest).then((skill) => ({
-          selection: {
-            kind: skill.kind,
-            ref: { source: skill.source, skillId: skill.skillId, digest: skill.digest },
-          },
-          name: skill.name,
-          description: skill.description,
-          content: skill.content,
-          packagePath: skill.packagePath,
-          activationPolicy: skill.activationPolicy,
-          compatibility: skill.compatibility,
-        })),
+      [...approved, ...additional].map((item) =>
+        store
+          .resolveSelectable(item.source, item.skillId, item.digest)
+          .then((skill) => ({
+            selection: {
+              kind: skill.kind,
+              ref: { source: skill.source, skillId: skill.skillId, digest: skill.digest },
+            },
+            name: skill.name,
+            description: skill.description,
+            content: skill.content,
+            packagePath: skill.packagePath,
+            activationPolicy: skill.activationPolicy,
+            compatibility: skill.compatibility,
+          }))
+          .catch((error: unknown) => {
+            // An unusable manual package must not prevent other Skills from being listed or used.
+            if (item.activationPolicy === 'manual' && error instanceof SkillStoreError) return null;
+            throw error;
+          }),
       ),
     );
-    const forRuntime = (runtime: 'codex' | 'claude' | 'grok' | 'provider') =>
+    const forRuntime = (runtime: SkillRuntime) =>
       resolved
+        .filter((skill) => skill !== null)
         .filter(({ compatibility }) => compatibility.runtimeSupport[runtime] !== 'blocked')
+        .slice(0, 32)
         .map((skill) => projectResolvedSkillForRuntime(skill, runtime));
     const byRuntime = {
       codex: forRuntime('codex'),
@@ -205,11 +222,20 @@ export class SkillSettingsService {
       provider: forRuntime('provider'),
     };
     this.contextCatalogEntries = entries;
-    this.autoCandidatesByRuntime = byRuntime;
+    this.fullAccessCandidatesByRuntime = byRuntime;
+    const approvedFor = (runtime: SkillRuntime) =>
+      byRuntime[runtime].filter((item) => item.activationPolicy === 'auto-allowed');
+    this.autoCandidatesByRuntime = {
+      codex: approvedFor('codex'),
+      claude: approvedFor('claude'),
+      grok: approvedFor('grok'),
+      provider: approvedFor('provider'),
+    };
   }
 
   markContextCatalogUnavailable(): void {
     this.autoCandidatesByRuntime = { codex: [], claude: [], grok: [], provider: [] };
+    this.fullAccessCandidatesByRuntime = this.autoCandidatesByRuntime;
     this.contextCatalogEntries = BUILTIN_SKILL_IDS.map((skillId) => ({
       source: 'builtin' as const,
       skillId,
@@ -295,6 +321,106 @@ export class SkillSettingsService {
         );
       throw error;
     }
+  }
+
+  async readSkillReference(ref: SkillRef, path: string, offset: number) {
+    if (
+      ref.source !== 'created' ||
+      !path.startsWith('references/') ||
+      !path.endsWith('.md') ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0
+    )
+      throw new SkillSettingsError(
+        'INVALID_SKILL',
+        'Skillの参照パスまたは読み取り位置が無効です。',
+      );
+    const snapshot = await (await this.getStore()).readCreatedSkillSource(ref.skillId, ref.digest);
+    // Select by exact package membership. Never resolve a model-supplied path on disk.
+    const file = snapshot.files.find((item) => item.path === path);
+    if (!file || offset > file.content.length)
+      throw new SkillSettingsError(
+        'NOT_FOUND',
+        '指定された参照資料または読み取り位置が見つかりません。',
+      );
+    const content = file.content.slice(offset, offset + 12000);
+    const end = offset + content.length;
+    return {
+      skillId: ref.skillId,
+      path,
+      content,
+      nextOffset: end < file.content.length ? end : null,
+    };
+  }
+
+  async deriveForSprintCoder(
+    sourceId: string,
+    adapt: (manifest: string, paths: string[]) => Promise<string | null>,
+    checkPermission: () => void,
+  ): Promise<string> {
+    const store = await this.getStore();
+    const source = (await store.listSelectable()).find(
+      (item) =>
+        item.source === 'created' &&
+        item.skillId === sourceId &&
+        item.enabled &&
+        item.kind === 'chat',
+    );
+    if (!source)
+      throw new SkillSettingsError('NOT_FOUND', '指定した有効なChat Skillが見つかりません。');
+    const targetId = 'sprintcoder-' + source.skillId;
+    await store.assertCreatedSkillNameAvailable(targetId);
+    const snapshot = await store.readCreatedSkillSource(source.skillId, source.digest);
+    const manifest = snapshot.files.find((file) => file.path === 'SKILL.md')!;
+    const metadata = analyzeSkillPackage(Buffer.from(manifest.content));
+    checkPermission();
+    const output = await adapt(
+      manifest.content,
+      snapshot.files.map((file) => file.path),
+    );
+    checkPermission();
+    const instructions = output?.trim();
+    if (!instructions || instructions.length >= 8192)
+      throw new SkillSettingsError(
+        'INVALID_SKILL',
+        'モデルから派生Skillの完全な手順を取得できませんでした。',
+      );
+    const frontmatter = {
+      ...metadata.frontmatter,
+      name: targetId,
+      description: 'Sprint Coder向け。' + metadata.description,
+    };
+    const content = [
+      '---',
+      stringify(frontmatter, { lineWidth: 0 }).trimEnd(),
+      '---',
+      '',
+      '# ' + targetId,
+      '',
+      instructions,
+      '',
+      '## 元Skillの手順',
+      '',
+      metadata.body.trimStart(),
+    ].join('\n');
+    if (content.length > MAX_EXECUTABLE_SKILL_CHARACTERS)
+      throw new SkillSettingsError(
+        'INVALID_SKILL',
+        '派生Skillの定義が実行可能な長さを超えています。',
+      );
+    const files = snapshot.files.map((file) =>
+      file.path === 'SKILL.md' ? { path: file.path, content } : file,
+    );
+    const validation = store.validateCreatedSkill(targetId, files);
+    if (validation.compatibility.requiresConversion)
+      throw new SkillSettingsError('INVALID_SKILL', '派生SkillをChat Skillとして読み込めません。');
+    const installed = await store.installCreatedSkill(targetId, files, async () => {
+      await store.resolveSelectable('created', source.skillId, source.digest);
+      checkPermission();
+    });
+    await this.refreshContextCatalog();
+    await store.resolveSelectable('created', targetId, installed.digest);
+    return targetId;
   }
 
   async acceptsGithubSkillPackage(skillId: string, files: readonly CreatedSkillFile[]) {
@@ -562,7 +688,12 @@ export class SkillSettingsService {
     return [...this.autoCandidatesByRuntime[runtime]];
   }
 
-  pinnedAutoCandidates(runtime: 'codex' | 'claude' | 'grok' | 'provider'): ResolvedTurnSkill[] {
+  pinnedAutoCandidates(runtime: SkillRuntime, fullAccess = false): ResolvedTurnSkill[] {
+    if (fullAccess)
+      return this.fullAccessCandidatesByRuntime[runtime].map((item) => ({
+        ...item,
+        activationPolicy: 'auto-allowed',
+      }));
     return [...this.autoCandidatesByRuntime[runtime]];
   }
 

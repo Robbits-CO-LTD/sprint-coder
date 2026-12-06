@@ -87,7 +87,12 @@ function harness(text = input, connected = false, withSkill = false) {
     getActiveTurnId: () => activeTurn,
     getOperationResult: () => ({ found: false }),
     replaceActiveTurn,
-    getPermissionPolicy: () => ({ policyEpoch, revokedCapabilities: [] }),
+    getPermissionPolicy: () => ({ preset: 'full', policyEpoch, revokedCapabilities: [] }),
+    hasAcknowledgedFullAccessRisk: () => true,
+    listMessages: vi.fn(() => [
+      { author: 'user', content: 'team/repo の Issue #42 を確認して', turnId: 'earlier' },
+      { author: 'user', content: text, turnId: 'turn-1' },
+    ]),
     getTask: () => ({ localOnly: localOnly() }),
     getProviderConnection: () => ({
       enabled: connected,
@@ -262,6 +267,53 @@ beforeEach(() => {
 });
 
 describe('GitHub Issue request in chat', () => {
+  it.each(['closed', 'open'] as const)(
+    'finishes a contextual close only after a fresh GET (%s)',
+    async (state) => {
+      const issue = (value: string) =>
+        Response.json({ number: 42, repository_url: endpoint, title: 'Test', state: value });
+      request
+        .mockResolvedValueOnce(issue('open'))
+        .mockResolvedValueOnce(issue('closed'))
+        .mockResolvedValueOnce(issue(state));
+      const h = harness('さっきのテストIssue閉じて', true);
+      await h.start();
+      expect(showMessageBox).not.toHaveBeenCalled();
+      expect(request.mock.calls.map(([url, init]) => [url, init?.method])).toEqual(
+        ['GET', 'PATCH', 'GET'].map((method) => [endpoint + '/issues/42', method]),
+      );
+      expect(request.mock.calls[1]?.[1]?.body).toBe(JSON.stringify({ state: 'closed' }));
+      expect(h.finish).toHaveBeenCalledWith(
+        'task-1',
+        'turn-1',
+        state === 'closed' ? 'completed' : 'failed',
+        expect.any(String),
+      );
+    },
+  );
+
+  it('does not close a PR or an unrelated Issue with the same number', async () => {
+    for (const fields of [
+      { pull_request: {} },
+      { repository_url: endpoint + '2' },
+      { title: 'Billing' },
+    ]) {
+      request.mockResolvedValueOnce(
+        Response.json({
+          number: 42,
+          repository_url: endpoint,
+          title: 'Test',
+          state: 'open',
+          ...fields,
+        }),
+      );
+      const h = harness('さっきのテストIssue閉じて');
+      await h.start();
+      expect(h.finish).toHaveBeenCalledWith('task-1', 'turn-1', 'failed', expect.any(String));
+    }
+    expect(request.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+  });
+
   it('rejects missing or whitespace-only issue bodies', async () => {
     for (const body of ['', ' \t\n　']) {
       const text = input.replace(/本文:[\s\S]*$/u, `本文:${body}`);
@@ -591,7 +643,7 @@ describe('GitHub Issue request in chat', () => {
     expect(help).not.toContain('?q=');
   });
 
-  it('allows a Skill while preparing an issue draft and rejects it on the write itself', async () => {
+  it('keeps selected Skills on both conversational and formatted requests handled by the agent', async () => {
     const draft = harness('https://github.com/team/repo/issues\nに起票して', true, true);
     await draft.registerIpc().start();
     expect(draft.startProviderTurn).toHaveBeenCalledWith(
@@ -602,7 +654,8 @@ describe('GitHub Issue request in chat', () => {
     );
 
     const write = harness(input, true, true);
-    await expect(write.registerIpc().start()).rejects.toThrow('画像やSkillを外して');
+    await write.registerIpc().start();
+    expect(write.startProviderTurn).toHaveBeenCalledOnce();
     expect(showMessageBox).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();
   });

@@ -658,6 +658,11 @@ export function Composer({ taskId }: { taskId: string }) {
     selectedSkills.length > 0 &&
     draftAttachments.length === 0 &&
     !turnActive;
+  const closingIssue =
+    githubAction?.operation === 'write' &&
+    (githubAction.input.kind === 'create'
+      ? githubAction.input.request.action
+      : githubAction.input.action) === 'close';
   const githubExample =
     githubAction?.input.kind === 'incomplete'
       ? githubAction.operation === 'push'
@@ -1274,7 +1279,7 @@ export function Composer({ taskId }: { taskId: string }) {
               </button>
             </div>
           )}
-          {githubAction !== null && (
+          {githubAction !== null && (!closingIssue || githubActionHasExtras) && (
             <div className="composer-ai-connection">
               <p role="status">
                 {canOmitSkillsForIssue
@@ -1573,23 +1578,23 @@ export function Composer({ taskId }: { taskId: string }) {
                     <ModelChip />
                   </>
                 )}
+                <ComposerActionButtons
+                  policy={
+                    goalRequested && actionPolicy.primary.kind === 'send'
+                      ? {
+                          ...actionPolicy,
+                          primary: {
+                            ...actionPolicy.primary,
+                            label: 'Goalを開始',
+                            title: 'Goalを開始',
+                          },
+                        }
+                      : actionPolicy
+                  }
+                  onPrimary={handlePrimaryAction}
+                  onInterrupt={handleInterrupt}
+                />
               </div>
-              <ComposerActionButtons
-                policy={
-                  goalRequested && actionPolicy.primary.kind === 'send'
-                    ? {
-                        ...actionPolicy,
-                        primary: {
-                          ...actionPolicy.primary,
-                          label: 'Goalを開始',
-                          title: 'Goalを開始',
-                        },
-                      }
-                    : actionPolicy
-                }
-                onPrimary={handlePrimaryAction}
-                onInterrupt={handleInterrupt}
-              />
             </div>
           </div>
         </div>

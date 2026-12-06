@@ -124,6 +124,9 @@ export function Timeline({
 }) {
   const messages = useAppStore((s) => s.messagesByTask[taskId]) ?? NO_MESSAGES;
   const hasWorkspace = useAppStore((state) => taskHasEffectiveWorkspaceRoot(taskId, state));
+  const hasProject = useAppStore(
+    (s) => s.tasks.find((task) => task.id === taskId)?.projectId != null,
+  );
   const commandsAvailable = useAppStore((state) => state.commandSandbox?.available === true);
   const turn = useAppStore((s) => s.turnByTask[taskId]);
   const setDraft = useAppStore((s) => s.setDraft);
@@ -424,7 +427,7 @@ export function Timeline({
                           ? '作業フォルダーを選ぶと、ファイルとコマンドを使えます。'
                           : '作業フォルダーを選ぶと、ファイルを使えます。'}
                       </p>
-                      <WorkspaceFolderButton taskId={taskId} />
+                      {hasProject && <WorkspaceFolderButton taskId={taskId} />}
                     </>
                   )}
                 </div>
