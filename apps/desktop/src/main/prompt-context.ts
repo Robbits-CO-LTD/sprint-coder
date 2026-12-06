@@ -531,7 +531,7 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
   if (context.skills.length > 0) {
     lines.push('', 'このTurnで明示的に選択されたSkill:');
     for (const skill of context.skills) lines.push(`- ${skill}`);
-    lines.push('未選択のSkillを利用可能だと仮定しない。');
+    lines.push('この一覧以外にも、Turnに読み込まれたSkillや自動選択できる候補は依頼に応じて使う。');
   }
   if (context.agent.role === 'primary') {
     const submit = context.tools.find(

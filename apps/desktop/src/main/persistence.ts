@@ -22348,9 +22348,9 @@ ${stopNotice}`,
   /** The 「Team の使い方」 level to offer on a Turn the user did not ask Team for, or null. */
   private teamUsageOfferFor(runtime: TeamUsageOfferRuntime): OfferedTeamUsageMode | null {
     const mode = this.getTeamUsageMode();
-    if (mode === 'explicit') return null;
     try {
-      return this.teamUsageOfferProvider?.(runtime) === true ? mode : null;
+      if (mode !== 'explicit' && this.teamUsageOfferProvider?.(runtime)) return mode;
+      return this.teamUsageOfferProvider?.({ ...runtime, requestedOnly: true }) ? 'explicit' : null;
     } catch {
       // Offering is optional: a failed check leaves the Turn an ordinary one, never a failed start.
       return null;

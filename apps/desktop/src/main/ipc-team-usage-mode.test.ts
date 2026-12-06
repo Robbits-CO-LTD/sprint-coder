@@ -206,7 +206,7 @@ function startedTurn(overrides: Partial<StartedTurn>): StartedTurn {
 /** A Turn the user asked Team for (unchanged by the setting). */
 const requested = (text = 'チームで進めて') => startedTurn({ text, teamTurn: true });
 /** A Turn only offered Team by 「Team の使い方」. */
-const offered = (mode: 'auto' | 'proactive', text?: string) =>
+const offered = (mode: 'explicit' | 'auto' | 'proactive', text?: string) =>
   startedTurn({ ...(text === undefined ? {} : { text }), teamTurn: true, teamUsageOffer: mode });
 
 afterEach(() => {
@@ -216,7 +216,7 @@ afterEach(() => {
 });
 
 describe('Team usage mode in dispatch', () => {
-  it.each(['auto', 'proactive'] as const)(
+  it.each(['explicit', 'auto', 'proactive'] as const)(
     'gives the %s-offered Leader the Team tools and the sealed Skill, without requiring Workers',
     async (mode) => {
       const h = createHarness();
@@ -488,6 +488,11 @@ describe('which Leader Turns are given the Team tools', () => {
   it.each([
     ['claude', 'a requested Team Turn', requested],
     ['grok', 'a requested Team Turn', requested],
+    [
+      'claude',
+      'a user-directed offer without manual selection',
+      () => offered('explicit', '担当を分けたい'),
+    ],
     ['claude', 'an auto-offered Turn', () => offered('auto')],
     ['grok', 'a proactive-offered Turn', () => offered('proactive')],
   ] as const)('keeps the Team tools on %s for %s', async (kind, _label, turn) => {
@@ -612,7 +617,7 @@ describe('teamUsageOfferAvailable', () => {
     ).toBe(false);
   });
 
-  it('never offers the mock runtime or an API Leader', () => {
+  it('never offers unsolicited delegation to the mock runtime or an API Leader', () => {
     expect(teamUsageOfferAvailable({ ...ready, ...cli('mock', 'builtin:mock') })).toBe(false);
     expect(
       teamUsageOfferAvailable({
@@ -624,6 +629,23 @@ describe('teamUsageOfferAvailable', () => {
           requestedModel: 'some-model',
         },
       }),
+    ).toBe(false);
+  });
+
+  it('makes user-directed Team operations available without a Git workspace', () => {
+    const request = { ...ready, workspaceRepositoryReady: false, requestedOnly: true };
+    expect(teamUsageOfferAvailable({ ...request, ...cli('codex', 'builtin:codex-cli') })).toBe(
+      true,
+    );
+    const api = {
+      ...request,
+      ...cli('mock', 'profile:openrouter', 'openrouter'),
+      teamMcpBridgeReady: false,
+    };
+    expect(teamUsageOfferAvailable({ ...api, providerToolsAvailable: true })).toBe(true);
+    expect(teamUsageOfferAvailable({ ...api, providerToolsAvailable: false })).toBe(false);
+    expect(
+      teamUsageOfferAvailable({ ...api, providerToolsAvailable: true, teamSkillReady: false }),
     ).toBe(false);
   });
 

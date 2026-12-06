@@ -3937,20 +3937,26 @@ if (runsWithElectronAbi)
         fragments: readonly { id: string; content: string }[];
       }) => prepared.fragments.filter(({ id }) => id.startsWith(TEAM_USAGE_OFFER_FRAGMENT_PREFIX));
 
-      it('changes nothing at explicit, and never asks Main whether Team could be offered', () => {
-        const { persistence } = createPersistence();
-        const offer = vi.fn(() => true);
-        persistence.setTeamUsageOfferProvider(offer);
-        const task = persistence.createTask('explicit');
-        const started = persistence.startTurn(task.id, 'このファイルを直して');
-        expect(started.teamTurn).toBe(false);
-        expect(started).not.toHaveProperty('teamUsageOffer');
-        const prepared = persistence.prepareContext(task.id, started.turnId);
-        expect(teamSkillCount(prepared)).toBe(0);
-        expect(offerFragments(prepared)).toEqual([]);
-        expect(offer).not.toHaveBeenCalled();
-        persistence.close();
-      });
+      it.each(['チーム作ってみて', '調査役と実装役を一人ずつ用意できる？', 'このファイルを直して'])(
+        'lets the Leader interpret the request without manually selected Skills: %s',
+        (text) => {
+          const { persistence } = createPersistence();
+          const offer = vi.fn(() => true);
+          persistence.setTeamUsageOfferProvider(offer);
+          const task = persistence.createTask('explicit');
+          const started = persistence.startTurn(task.id, text);
+          expect(started.skills).toEqual([]);
+          expect(started.teamTurn).toBe(true);
+          expect(started.teamUsageOffer).toBe('explicit');
+          const prepared = persistence.prepareContext(task.id, started.turnId);
+          expect(teamSkillCount(prepared)).toBe(1);
+          expect(offerFragments(prepared).map(({ content }) => content)).toEqual([
+            teamUsageGuidance('explicit'),
+          ]);
+          expect(offer).toHaveBeenCalledWith(expect.objectContaining({ requestedOnly: true }));
+          persistence.close();
+        },
+      );
 
       it.each(['auto', 'proactive'] as const)(
         'offers the Team Skill and the %s guidance once, sealed with the Turn',
@@ -3992,6 +3998,20 @@ if (runsWithElectronAbi)
         expect(teamUsageOfferFragmentId('auto')).not.toBe(teamUsageOfferFragmentId('proactive'));
         expect(teamUsageGuidance('auto')).toContain('迷ったら使わない');
         expect(teamUsageGuidance('proactive')).toContain('積極的に');
+      });
+
+      it('lets the Leader answer Team requests when unsolicited delegation is unavailable', () => {
+        const { persistence } = createPersistence();
+        try {
+          persistence.setTeamUsageMode('proactive');
+          persistence.setTeamUsageOfferProvider(({ requestedOnly }) => requestedOnly === true);
+          const task = persistence.createTask('no Git workspace');
+          const started = persistence.startTurn(task.id, '今ここにはどんな担当者がいる？');
+          expect(started.teamUsageOffer).toBe('explicit');
+          expect(teamSkillCount(persistence.prepareContext(task.id, started.turnId))).toBe(1);
+        } finally {
+          persistence.close();
+        }
       });
 
       it('leaves the Turn ordinary when Main says this runtime cannot carry Team', () => {
@@ -4065,16 +4085,18 @@ if (runsWithElectronAbi)
         persistence.setTeamUsageOfferProvider(() => true);
         const task = persistence.createTask('next turn');
         const before = persistence.startTurn(task.id, '画面を作り直して');
-        expect(before.teamTurn).toBe(false);
+        expect(before.teamUsageOffer).toBe('explicit');
         persistence.setTeamUsageMode('proactive');
         // The running Turn's seal does not change.
-        expect(teamSkillCount(persistence.prepareContext(task.id, before.turnId))).toBe(0);
+        expect(offerFragments(persistence.prepareContext(task.id, before.turnId))[0]?.id).toBe(
+          teamUsageOfferFragmentId('explicit'),
+        );
         persistence.completeTurn(task.id, before.turnId, 'failed');
         const after = persistence.startTurn(task.id, '画面を作り直して');
         expect(after.teamUsageOffer).toBe('proactive');
         persistence.completeTurn(task.id, after.turnId, 'failed');
         persistence.setTeamUsageMode('explicit');
-        expect(persistence.startTurn(task.id, '画面を作り直して').teamTurn).toBe(false);
+        expect(persistence.startTurn(task.id, '画面を作り直して').teamUsageOffer).toBe('explicit');
         persistence.close();
       });
 
