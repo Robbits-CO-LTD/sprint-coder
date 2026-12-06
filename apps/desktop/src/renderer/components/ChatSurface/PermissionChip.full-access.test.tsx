@@ -106,7 +106,7 @@ it('distinguishes unavailable commands from available file operations in a works
   expect(text).not.toContain('実行中のコマンドへの入力');
 });
 
-it('keeps the network restriction when commands are available', async () => {
+it('discloses network and filesystem access for Windows full-access chat commands', async () => {
   useAppStore.setState({
     workspaceByTask: { [taskId]: { path: '/workspace', name: 'workspace' } },
     commandSandbox: {
@@ -117,5 +117,7 @@ it('keeps the network restriction when commands are available', async () => {
     },
   });
   await renderWith('win32');
-  expect(await openFullAccessImpact()).toContain('コマンドは外部と通信できない');
+  expect(await openFullAccessImpact()).toContain(
+    '通常チャットでは、コマンドによる外部接続と指定した作業フォルダー外への書き込みも許可します。',
+  );
 });
