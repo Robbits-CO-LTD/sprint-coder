@@ -1044,12 +1044,8 @@ export function teamGuidance(
 }
 
 /**
- * Whether a Turn the user did not ask Team for may still be offered Team because of the
- * 「Team の使い方」 setting. Only a real CLI Leader (codex・claude・grok) qualifies, and only when
- * everything an offered Turn needs is in place: the Leader MCP, its bridge, and the verified
- * built-in Team Skill. Anything missing leaves the Turn an ordinary one instead of failing it.
- * The API Leader is never offered: its Team tools come from its own tool loop, not the Leader MCP
- * checked here, and only on a Team Turn it was given otherwise (`leaderTurnTeamTools`).
+ * The Leader can interpret Team requests wherever its verified Skill and tools can run.
+ * Unsolicited delegation additionally requires a suitable workspace and a CLI Leader.
  */
 export function teamUsageOfferAvailable(
   input: Readonly<{
@@ -1058,6 +1054,8 @@ export function teamUsageOfferAvailable(
     leaderMcpEnabled: boolean;
     teamSkillReady: boolean;
     teamMcpBridgeReady: boolean;
+    requestedOnly?: boolean;
+    providerToolsAvailable?: boolean;
     /**
      * The Workspace can ever run a writing Worker (a Git repository with a commit), as checked
      * before the Turn started (issue #1241). Without it, hiring would leave idle Workers whose
@@ -1066,12 +1064,7 @@ export function teamUsageOfferAvailable(
     workspaceRepositoryReady: boolean;
   }>,
 ): boolean {
-  if (
-    !input.leaderMcpEnabled ||
-    !input.teamSkillReady ||
-    !input.teamMcpBridgeReady ||
-    !input.workspaceRepositoryReady
-  )
+  if (!input.teamSkillReady || (!input.requestedOnly && !input.workspaceRepositoryReady))
     return false;
   // Mirrors startSelectedRuntime: a non-built-in Connection runs as the API Leader. Asked inside the
   // Turn's start transaction, so a selection this cannot read is answered "no", never thrown.
@@ -1081,18 +1074,25 @@ export function teamUsageOfferAvailable(
   } catch {
     return false;
   }
-  if (builtin === null && input.modelSelection.connectionId !== null)
-    return EXTERNAL_ACP_AGENTS.some(
-      (agent) =>
-        agent.connectionId === input.modelSelection.connectionId &&
-        agent.providerId === input.modelSelection.requestedProvider,
-    );
   if (
     isRetiredManagedLocal(input.modelSelection.connectionId, input.modelSelection.requestedProvider)
   )
     return false;
+  if (builtin === null && input.modelSelection.connectionId !== null) {
+    const acp = EXTERNAL_ACP_AGENTS.some(
+      (agent) =>
+        agent.connectionId === input.modelSelection.connectionId &&
+        agent.providerId === input.modelSelection.requestedProvider,
+    );
+    if (!acp) return input.requestedOnly === true && input.providerToolsAvailable === true;
+    return input.leaderMcpEnabled && input.teamMcpBridgeReady;
+  }
   return (
-    input.runtimeKind === 'codex' || input.runtimeKind === 'claude' || input.runtimeKind === 'grok'
+    input.leaderMcpEnabled &&
+    input.teamMcpBridgeReady &&
+    (input.runtimeKind === 'codex' ||
+      input.runtimeKind === 'claude' ||
+      input.runtimeKind === 'grok')
   );
 }
 
@@ -1676,15 +1676,22 @@ export class IpcRouter {
     this.persistence.setAutoSkillProvider?.((runtime, fullAccess) =>
       this.skillSettings.pinnedAutoCandidates(runtime, fullAccess),
     );
-    this.persistence.setTeamUsageOfferProvider?.((runtime) =>
-      teamUsageOfferAvailable({
+    this.persistence.setTeamUsageOfferProvider?.((runtime) => {
+      const { connectionId, requestedModel } = runtime.modelSelection;
+      return teamUsageOfferAvailable({
         ...runtime,
+        providerToolsAvailable:
+          runtime.requestedOnly === true &&
+          connectionId !== null &&
+          !connectionId.startsWith('builtin:') &&
+          requestedModel !== null &&
+          this.modelCatalog.find(connectionId, requestedModel)?.toolCalling.value !== false,
         leaderMcpEnabled: process.env['SPRINT_CODER_LEADER_MCP'] !== '0',
         teamSkillReady: this.teamSkillReady,
         teamMcpBridgeReady: this.teamMcpBridge.socketPath !== null,
         workspaceRepositoryReady: this.teamOfferWorkspace.isReady(runtime.taskId),
-      }),
-    );
+      });
+    });
     const genericManagedRuntimeTools = this.createGenericManagedRuntimeToolHandlers();
     // 「確認する」では Worker の書き込みも反映の前に、親の Turn（Leader の Turn、Graph Mission では
     // そのセッション Turn）の承認カードで確認する（issue #525）。「Task中許可」を選んだ同じ操作は、
@@ -7521,8 +7528,8 @@ export class IpcRouter {
     // Leader MCP is enabled by default: a real Codex/Claude/Grok Leader drives team_* tools itself
     // over the MCP bridge instead of the deterministic mock scenario. Team tools reach the Leader
     // only on a Team Turn (`started.teamTurn`, sealed with the context): one the user asked Team
-    // for, or — with 「Team の使い方」 set to おまかせ／積極的に — one merely offered Team
-    // (`started.teamUsageOffer`), where the Leader decides itself whether to hire. Hiring
+    // for, or one offered Team so the Leader can interpret the request and apply 「Team の使い方」
+    // (`started.teamUsageOffer`). Hiring
     // auto-promotes the task and the renderer auto-opens the canvas.
     //
     // Only a requested Team Turn is *required* to use Team: it fails closed without the Skill or
@@ -7675,7 +7682,7 @@ export class IpcRouter {
         `${blockedSkill.name}は選択中のRuntimeで実行できません。Portable版へ変換してください。`,
       );
     const referenceFolders = this.referenceFoldersForTask(taskId);
-    const settingsProposals = !teamTurn && this.settingsProposalTurnAvailable(taskId);
+    const settingsProposals = !teamRequested && this.settingsProposalTurnAvailable(taskId);
     const toolCatalogSnapshot = this.managedCodingHarness.startTurn(
       {
         taskId,
@@ -7760,7 +7767,7 @@ export class IpcRouter {
           // What the agent may do through the managed tools, which under Ask is more than the
           // CLI's own read-only scope: each write and command waits on its card (issue #826).
           ...promptWriteAccess(accessPreset, workspacePath),
-          skills: runtimeSkills,
+          skills: runtimeSkills.filter(({ selected }) => selected),
           teamMcpEnabled: teamMcp !== undefined,
           desktopControlProjectGuidance: true,
         }),
@@ -10219,7 +10226,8 @@ export class IpcRouter {
       );
       const referenceFolders =
         toolCalling === false ? undefined : this.referenceFoldersForTask(taskId);
-      const settingsProposals = !teamTurn && this.settingsProposalTurnAvailable(taskId);
+      const teamRequested = teamTurn && started.teamUsageOffer === undefined;
+      const settingsProposals = !teamRequested && this.settingsProposalTurnAvailable(taskId);
       const githubSkillInstall = this.githubSkillInstallAvailable(taskId);
       const githubSubmit = !this.persistence.getTask(taskId).localOnly;
       const managedToolsEligible =
@@ -10257,7 +10265,7 @@ export class IpcRouter {
             },
           )
         : undefined;
-      if (!teamTurn && toolCalling !== false && !githubSkillInstall)
+      if (!teamRequested && toolCalling !== false && !githubSkillInstall)
         messages.unshift({ role: 'system', content: SKILL_REQUEST_GUIDANCE });
       if (toolCalling !== false && autoSkills.length > 0)
         messages.unshift({
