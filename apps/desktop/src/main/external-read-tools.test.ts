@@ -95,6 +95,8 @@ describe('external read tools', () => {
     try {
       const home = join(f.root, 'home');
       vi.stubEnv('HOME', home);
+      // os.homedir() reads USERPROFILE on Windows.
+      vi.stubEnv('USERPROFILE', home);
       await mkdir(join(home, '.ssh'), { recursive: true });
       const protectedFile = join(home, '.ssh', 'config');
       await writeFile(protectedFile, 'not a secret, but a protected location');
