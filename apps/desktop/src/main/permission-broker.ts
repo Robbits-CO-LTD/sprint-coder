@@ -12,7 +12,7 @@ import {
   type PermissionOperation,
 } from '@sprint-coder/domain';
 import type { EffectiveWorkspaceSet } from '@sprint-coder/contracts';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   matchProjectPermissionRules,
   projectRuleAllowsReadTree,
@@ -421,11 +421,19 @@ export class PermissionBroker {
       )
     )
       return () => false;
-    // External reads apply restrictions without granting authority from allow rules.
+    // External reads apply restrictions without granting authority from allow rules. The caller's
+    // path can sit outside the resolved guard's folder (/tmp vs /private/tmp); such a path is
+    // matched from its own folder instead of being refused for lying outside the guard's folder.
+    const baseFor = (path: string) => {
+      const name = relative(guard.workspacePath, path);
+      return isAbsolute(name) || name === '..' || name.startsWith('..' + sep)
+        ? dirname(path)
+        : guard.workspacePath;
+    };
     return (path) =>
-      fileRuleDecision(globalRestrictions, 'Read', guard.workspacePath, path) !== 'deny' &&
+      fileRuleDecision(globalRestrictions, 'Read', baseFor(path), path) !== 'deny' &&
       restrictions.every(({ root, settings }) => {
-        if (fileRuleDecision(settings, 'Read', guard.workspacePath, path) === 'deny') return false;
+        if (fileRuleDecision(settings, 'Read', baseFor(path), path) === 'deny') return false;
         const fold = (value: string) =>
           process.platform === 'linux' ? value : value.normalize('NFC').toLowerCase();
         const name = relative(fold(root), fold(path));

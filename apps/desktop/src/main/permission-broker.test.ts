@@ -269,19 +269,26 @@ const emptySettings = { valid: true, allow: [], deny: [], digest: '' };
 describe('Main PermissionBroker', () => {
   it.each(
     (['full', 'ask', 'auto'] as const).flatMap((preset) =>
-      (['none', 'global', 'workspace', 'resolved-link', 'original-link'] as const).map(
+      (['none', 'other-folder-link', 'global', 'workspace', 'resolved-link', 'original-link'] as const).map(
         (denial) => ({ preset, denial }),
       ),
     ),
   )(
     'applies $denial Read rules to primary external tools in $preset mode',
     async ({ preset, denial }) => {
-      const denied = denial !== 'none';
+      const denied = denial !== 'none' && denial !== 'other-folder-link';
       const path = join(selectedWorkspacePath, 'src', `outside-${preset}-${denial}.txt`);
       await writeFile(path, 'ordinary notes');
       let requestedPath = path;
       if (denial === 'resolved-link' || denial === 'original-link') {
         requestedPath = join(selectedWorkspacePath, 'src', `alias-${preset}-${denial}.txt`);
+        await symlink(path, requestedPath);
+      }
+      if (denial === 'other-folder-link') {
+        // A link in another folder (like /tmp -> /private/tmp) must not be refused without a rule.
+        const other = join(selectedWorkspacePath, `other-${preset}`);
+        await mkdir(other, { recursive: true });
+        requestedPath = join(other, `alias-${preset}.txt`);
         await symlink(path, requestedPath);
       }
       const rule = `Read(${denial === 'workspace' ? 'src/**' : basename(denial === 'original-link' ? requestedPath : path)})`;
