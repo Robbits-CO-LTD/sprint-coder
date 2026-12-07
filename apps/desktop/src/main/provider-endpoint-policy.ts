@@ -17,6 +17,7 @@ export type PreparedProviderEndpoint = Readonly<{
   canonicalUrl: string;
   origin: string;
   trust: 'trusted-local' | 'trusted-remote';
+  network: 'loopback' | 'lan' | 'public';
   addresses: readonly ProviderEndpointAddress[];
   digest: string;
   [preparedEndpointBrand]: true;
@@ -53,8 +54,8 @@ export class ProviderEndpointPolicy {
     if (input.includes('?') || input.includes('#'))
       throw new Error('Provider base URL must not include query or fragment');
     const parsed = canonicalUrl(input, false);
-    if (parsed.protocol !== 'https:' && !isExplicitLocalHostname(parsed.hostname))
-      throw new Error('Custom Provider base URL must use HTTPS or loopback HTTP');
+    if (parsed.protocol !== 'https:' && endpointNetwork(parsed.hostname) === 'public')
+      throw new Error('Custom Provider base URL must use HTTPS or loopback/LAN HTTP');
     return parsed.toString().replace(/\/+$/u, '');
   }
 
@@ -65,7 +66,7 @@ export class ProviderEndpointPolicy {
   digestForBaseUrl(input: string): string {
     const canonical = this.canonicalizeBaseUrl(input);
     const trust = this.trustForBaseUrl(canonical);
-    return endpointDigest(canonical, trust);
+    return endpointDigest(canonical, trust, endpointNetwork(new URL(canonical).hostname));
   }
 
   trustForBaseUrl(input: string): PreparedProviderEndpoint['trust'] {
@@ -84,24 +85,36 @@ export class ProviderEndpointPolicy {
     allowQuery: boolean,
   ): Promise<PreparedProviderEndpoint> {
     const parsed = canonicalUrl(input, allowQuery);
-    const local = isExplicitLocalHostname(parsed.hostname);
+    const network = endpointNetwork(parsed.hostname);
+    const local = network === 'loopback';
     if (local && parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
       throw new Error('Local Provider endpoint must use HTTP or HTTPS');
-    if (!local && parsed.protocol !== 'https:')
+    if (network === 'public' && parsed.protocol !== 'https:')
       throw new Error('Remote Provider endpoint must use HTTPS');
 
     const family = isIP(unbracket(parsed.hostname));
-    const addresses: readonly ProviderEndpointAddress[] =
+    const answers: readonly ProviderEndpointAddress[] =
       family === 0
         ? await this.lookup(parsed.hostname)
         : [{ address: unbracket(parsed.hostname), family: family as 4 | 6 }];
-    if (addresses.length === 0) throw new Error('Provider endpoint did not resolve');
-    for (const answer of addresses) {
+    if (answers.length === 0) throw new Error('Provider endpoint did not resolve');
+    const addresses: ProviderEndpointAddress[] = [];
+    for (const answer of answers) {
       if (answer.family !== isIP(answer.address))
         throw new Error('Provider endpoint returned an invalid DNS answer');
-      if (local ? !isLoopbackAddress(answer.address) : !isPublicAddress(answer.address))
-        throw new Error('Provider endpoint resolved to a forbidden network address');
+      const allowed =
+        network === 'loopback'
+          ? isLoopbackAddress(answer.address)
+          : network === 'lan'
+            ? isLanAddress(answer.address)
+            : isPublicAddress(answer.address);
+      // mDNS names usually also answer link-local or global IPv6; pin only the private ones.
+      if (!allowed && network === 'lan' && answer.family === 6) continue;
+      if (!allowed) throw new Error('Provider endpoint resolved to a forbidden network address');
+      addresses.push(answer);
     }
+    if (addresses.length === 0)
+      throw new Error('Provider endpoint resolved to a forbidden network address');
     const unique = Object.freeze([
       ...new Map(
         addresses.map((answer) => [`${answer.family}:${answer.address}`, answer]),
@@ -113,8 +126,9 @@ export class ProviderEndpointPolicy {
       canonicalUrl: canonical,
       origin: parsed.origin,
       trust,
+      network,
       addresses: unique,
-      digest: endpointDigest(canonical.replace(/\/+$/u, ''), trust),
+      digest: endpointDigest(canonical.replace(/\/+$/u, ''), trust, network),
       [preparedEndpointBrand]: true as const,
     });
   }
@@ -176,10 +190,12 @@ export class ProviderEndpointConsentChallenges {
 function endpointDigest(
   canonicalBaseUrl: string,
   trust: PreparedProviderEndpoint['trust'],
+  network: PreparedProviderEndpoint['network'],
 ): string {
-  return createHash('sha256')
-    .update(JSON.stringify(['provider-endpoint-v1', canonicalBaseUrl, trust]))
-    .digest('hex');
+  // Preserve existing consent digests for loopback and public endpoints.
+  const parts = ['provider-endpoint-v1', canonicalBaseUrl, trust];
+  if (network === 'lan') parts.push(network);
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
 export type ProviderEndpointTransport = (
@@ -202,11 +218,15 @@ export async function fetchWithProviderEndpointPolicy(
   let headers = new Headers(init.headers);
   const method = (init.method ?? 'GET').toUpperCase();
   let initialTrust: PreparedProviderEndpoint['trust'] | undefined;
+  let initialNetwork: PreparedProviderEndpoint['network'] | undefined;
   for (let redirectCount = 0; ; redirectCount += 1) {
     const prepared = await policy.prepareRequestUrl(url);
     initialTrust ??= prepared.trust;
     if (prepared.trust !== initialTrust)
       throw new Error('Provider redirect changed endpoint trust boundary');
+    initialNetwork ??= prepared.network;
+    if (prepared.network !== initialNetwork)
+      throw new Error('Provider redirect changed endpoint network boundary');
     const response = await transport(prepared, { ...init, headers, redirect: 'manual' });
     if (!REDIRECT_STATUSES.has(response.status)) return response;
     const location = response.headers.get('location');
@@ -280,6 +300,40 @@ function canonicalUrl(input: string | URL, allowQuery: boolean): URL {
 function isExplicitLocalHostname(hostname: string): boolean {
   const normalized = unbracket(hostname).toLowerCase().replace(/\.$/u, '');
   return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1';
+}
+
+function endpointNetwork(hostname: string): PreparedProviderEndpoint['network'] {
+  if (isExplicitLocalHostname(hostname)) return 'loopback';
+  const normalized = unbracket(hostname).toLowerCase();
+  const family = isIP(normalized);
+  if (
+    normalized.endsWith('.local') ||
+    normalized.endsWith('.home.arpa') ||
+    (family === 4 && isPrivateIpv4(normalized)) ||
+    (family === 6 && isUniqueLocalIpv6(normalized))
+  )
+    return 'lan';
+  return 'public';
+}
+
+function isPrivateIpv4(address: string): boolean {
+  const [a, b] = address.split('.').map(Number);
+  return a === 10 || (a === 172 && b! >= 16 && b! <= 31) || (a === 192 && b === 168);
+}
+
+function isUniqueLocalIpv6(address: string): boolean {
+  const bytes = ipv6Bytes(address);
+  return bytes !== null && (bytes[0]! & 0xfe) === 0xfc;
+}
+
+function isLanAddress(address: string): boolean {
+  const family = isIP(address);
+  if (family === 4) return isPrivateIpv4(address);
+  if (family !== 6) return false;
+  const bytes = ipv6Bytes(address);
+  if (bytes === null) return false;
+  const mapped = mappedIpv4(bytes);
+  return mapped === null ? isUniqueLocalIpv6(address) : isPrivateIpv4(mapped);
 }
 
 function unbracket(hostname: string): string {

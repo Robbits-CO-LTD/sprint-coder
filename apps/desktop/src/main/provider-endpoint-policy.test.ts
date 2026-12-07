@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import {
@@ -21,6 +22,163 @@ describe('ProviderEndpointPolicy', () => {
     'https://example.com/v1#fragment',
   ])('rejects authority or URL components that can change base URL meaning: %s', async (input) => {
     await expect(policy({}).prepareBaseUrl(input)).rejects.toThrow();
+  });
+
+  it.each([
+    'http://192.168.1.10:11434/v1',
+    'http://10.0.0.5/v1',
+    'http://172.16.0.1/v1',
+    'http://172.31.255.255/v1',
+    'http://[fd00::1]:11434/v1',
+    'https://[fc00::1]/v1',
+    'https://192.168.1.10/v1',
+    'http://ollama.local:11434/v1',
+    'http://OLLAMA.HOME.ARPA.:11434/v1',
+  ])('accepts LAN endpoints as trusted remote: %s', async (input) => {
+    const endpointPolicy = policy({
+      'ollama.local': [{ address: '192.168.1.10', family: 4 }],
+      'ollama.home.arpa': [{ address: 'fd00::1', family: 6 }],
+    });
+    const prepared = await endpointPolicy.prepareBaseUrl(input);
+    expect(prepared).toMatchObject({ trust: 'trusted-remote', network: 'lan' });
+    expect(endpointPolicy.trustForBaseUrl(input)).toBe('trusted-remote');
+    expect(endpointPolicy.digestForBaseUrl(input)).toBe(prepared.digest);
+    expect(prepared.digest).toBe(
+      createHash('sha256')
+        .update(
+          JSON.stringify([
+            'provider-endpoint-v1',
+            endpointPolicy.canonicalizeBaseUrl(input),
+            'trusted-remote',
+            'lan',
+          ]),
+        )
+        .digest('hex'),
+    );
+  });
+
+  it.each([
+    ['127.0.0.1', 4],
+    ['169.254.1.1', 4],
+    ['100.64.0.1', 4],
+    ['8.8.8.8', 4],
+    ['::1', 6],
+    ['fe80::1', 6],
+    ['2001:4860:4860::8888', 6],
+    ['::ffff:127.0.0.1', 6],
+    ['::ffff:169.254.1.1', 6],
+    ['::ffff:100.64.0.1', 6],
+    ['::ffff:8.8.8.8', 6],
+  ] as const)('rejects a LAN hostname resolving to %s', async (address, family) => {
+    await expect(
+      policy({
+        'ollama.local': [{ address, family }],
+      }).prepareBaseUrl('http://ollama.local'),
+    ).rejects.toThrow('forbidden network address');
+  });
+
+  it('requires every LAN DNS answer to be private and validates answer families', async () => {
+    await expect(
+      policy({
+        'ollama.local': [
+          { address: '192.168.1.10', family: 4 },
+          { address: '8.8.8.8', family: 4 },
+        ],
+      }).prepareBaseUrl('https://ollama.local'),
+    ).rejects.toThrow('forbidden network address');
+    await expect(
+      policy({ 'ollama.local': [{ address: '192.168.1.10', family: 6 }] }).prepareBaseUrl(
+        'https://ollama.local',
+      ),
+    ).rejects.toThrow('invalid DNS answer');
+    await expect(
+      policy({
+        'ollama.local': [
+          { address: '::ffff:192.168.1.10', family: 6 },
+          { address: 'fc00::1', family: 6 },
+        ],
+      }).prepareBaseUrl('http://ollama.local'),
+    ).resolves.toMatchObject({ network: 'lan' });
+  });
+
+  it('drops link-local and global IPv6 answers of a LAN name and pins the private ones', async () => {
+    const prepared = await policy({
+      'foo.local': [
+        { address: '192.168.1.10', family: 4 },
+        { address: 'fe80::1', family: 6 },
+        { address: '2001:4860:4860::8888', family: 6 },
+      ],
+    }).prepareRequestUrl('http://foo.local:11434/v1/models');
+    expect(prepared.addresses).toEqual([{ address: '192.168.1.10', family: 4 }]);
+    await expect(
+      policy({
+        'foo.local': [
+          { address: 'fe80::1', family: 6 },
+          { address: '2001:4860:4860::8888', family: 6 },
+        ],
+      }).prepareBaseUrl('http://foo.local'),
+    ).rejects.toThrow('forbidden network address');
+  });
+
+  it.each([
+    'http://example.com/v1',
+    'http://169.254.169.254/',
+    'http://100.64.0.1/',
+    'http://172.32.0.1/',
+    'http://[fe80::1]/',
+    'http://[::ffff:192.168.1.10]/',
+    'http://notlocal/',
+    'http://ollama.local.example.com/',
+  ])('rejects HTTP endpoints outside loopback and LAN: %s', async (input) => {
+    await expect(policy({}).prepareBaseUrl(input)).rejects.toThrow(
+      'must use HTTPS or loopback/LAN HTTP',
+    );
+  });
+
+  it('rejects a public hostname resolving to LAN', async () => {
+    await expect(
+      policy({ 'example.com': [{ address: '192.168.1.10', family: 4 }] }).prepareBaseUrl(
+        'https://example.com',
+      ),
+    ).rejects.toThrow('forbidden network address');
+  });
+
+  it.each([
+    [
+      'http://localhost:11434/v1',
+      'loopback',
+      '37bd078cbdac0ec5e949fbb0ce05be5609cd403c119e051d9adf786f57f17871',
+    ],
+    [
+      'https://example.com/v1',
+      'public',
+      'bc7a45ab2f774bf357cc5654eb6bc4ea0333ff3eb4605e3bc09bce5fc645d7bb',
+    ],
+  ])('preserves the existing digest for %s', async (input, network, digest) => {
+    const endpointPolicy = policy({
+      localhost: [{ address: '127.0.0.1', family: 4 }],
+      'example.com': [{ address: '8.8.8.8', family: 4 }],
+    });
+    expect(await endpointPolicy.prepareBaseUrl(input)).toMatchObject({ network, digest });
+    expect(endpointPolicy.digestForBaseUrl(input)).toBe(digest);
+  });
+
+  it.each([
+    ['https://example.com/v1', 'http://192.168.1.10/v1'],
+    ['http://192.168.1.10/v1', 'https://example.com/v1'],
+  ])('rejects redirects across public/LAN boundaries: %s -> %s', async (input, location) => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location } }));
+    await expect(
+      fetchWithProviderEndpointPolicy(
+        policy({ 'example.com': [{ address: '8.8.8.8', family: 4 }] }),
+        input,
+        {},
+        transport,
+      ),
+    ).rejects.toThrow('network boundary');
+    expect(transport).toHaveBeenCalledTimes(1);
   });
 
   it('canonicalizes scheme, punycode host, effective port, path, and trailing slash', async () => {
