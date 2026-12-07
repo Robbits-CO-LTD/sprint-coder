@@ -126,6 +126,97 @@ def test_facade_details(targets):
     session.close()
 
 
+def test_sloped_facade_details():
+    from mathutils import Vector
+    from sprint_coder_team.details import add_face_detail
+    from sprint_coder_team.picking import MeshPick
+
+    normal = Vector((0, -(1 - .05 ** 2) ** .5, .05))
+    across = Vector((1, 0, 0))
+    up = normal.cross(across).normalized()
+    origin = normal * 2
+    points = [origin + across * x + up * z for x, z in ((-2, 0), (2, 0), (2, 4), (-2, 4))]
+    for kind in ("window_bank", "entrance"):
+        mesh = bpy.data.meshes.new("Sloped wall " + kind)
+        mesh.from_pydata(points, [], [(0, 1, 2, 3)])
+        mesh.update()
+        target = bpy.data.objects.new(mesh.name, mesh)
+        bpy.context.scene.collection.objects.link(target)
+        bpy.context.view_layer.update()
+        session = TeamSceneSession(bpy.context.scene, [target])
+        session.bind("sloped-worker", 0)
+        view = addon.agents["sloped-worker"]
+        assert abs(mesh.polygons[0].normal.z - .05) < 1e-6
+        selection = MeshPick("face", 0, addon.face_vertices(target, 0))
+        add_face_detail(view, selection, kind)
+        # Each box has eight vertices, with its first four forming the base.
+        # Glazing/door inserts intentionally start at the frame's outer surface.
+        offsets = ([0, .069] * 6 if kind == "window_bank" else [0, .11, 0])
+        assert len(mesh.vertices) == 4 + 8 * len(offsets)
+        for box, offset in enumerate(offsets):
+            for vertex in mesh.vertices[4 + box * 8:8 + box * 8]:
+                assert abs(normal.dot(vertex.co - origin) - offset) < 1e-5, (kind, box, tuple(vertex.co))
+        session.close()
+
+
+def test_human_mesh_changes():
+    for scenario in ("extrude-pointer", "extrude-edit", "coordinate-pointer", "topology-pointer"):
+        change, first_action = scenario.split("-")
+        # Keep the fixture clear of the demo slots that would occlude the pointer ray.
+        bpy.ops.mesh.primitive_cube_add(location=(60, 60, 0))
+        target = bpy.context.object
+        session = TeamSceneSession(bpy.context.scene, [target])
+        session.bind("human-edit-worker", 0)
+        view = addon.agents["human-edit-worker"]
+
+        def observe():
+            token = session.begin_observation("human-edit-worker", 0, 25)
+            camera, projection = addon.camera_matrices(view, *addon.VIEW_SIZE)
+            view.capture_matrix = projection @ camera
+            view.captured_revision = view.revision
+            view.png = b"fixture only"
+            return token
+
+        token = observe()
+        assert session.pointer("human-edit-worker", token, .5, .5, "face", "select")["hit"]
+        if change == "extrude":
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.mesh.select_all(action="SELECT")
+            bpy.ops.mesh.extrude_region_move(TRANSFORM_OT_translate={"value": (0, 0, .3)})
+            bpy.ops.object.mode_set(mode="OBJECT")
+        elif change == "coordinate":
+            target.data.vertices[0].co.x += .2
+            target.data.update()
+        else:
+            # Same counts and coordinates, different face connectivity.
+            loops = target.data.polygons[0].loop_indices
+            first, second = (target.data.loops[i] for i in loops[:2])
+            first.vertex_index, second.vertex_index = second.vertex_index, first.vertex_index
+            target.data.update()
+        bpy.context.view_layer.update()
+        actions = {
+            "pointer": lambda: session.pointer("human-edit-worker", token, .5, .5, "face", "select"),
+            "edit": lambda: session.edit("human-edit-worker", token, "move", (1, 0, 0)),
+        }
+        order = ("pointer", "edit") if first_action == "pointer" else ("edit", "pointer")
+        for name in order:
+            action = actions[name]
+            try:
+                action()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Human mesh change accepted an old observation: " + change)
+        assert view.selected is None
+        assert "human-edit-worker" not in session.observations
+        token = observe()
+        if change != "topology":
+            assert session.pointer("human-edit-worker", token, .5, .5, "face", "select")["hit"]
+        session.edit("human-edit-worker", token, "move", (.1, 0, 0))
+        session.close()
+        bpy.data.objects.remove(target)
+
+
 def test_vertex_pointer(targets):
     session = TeamSceneSession(bpy.context.scene, targets)
     session.bind("vertex-worker", 3)
@@ -257,6 +348,8 @@ def test():
         raise AssertionError("A late bind restored a released Worker")
     session.bind("replacement", 0)
     session.close()
+    test_sloped_facade_details()
+    test_human_mesh_changes()
     test_empty_base()
     test_vertex_pointer(targets)
     test_facade_details(targets)

@@ -56,8 +56,9 @@ def _roof(bm, mesh, points, kind):
 
 def _facade(bm, mesh, points, normal, kind):
     horizontal = UP.cross(normal).normalized()
+    vertical = normal.cross(horizontal).normalized()
     low, high = min(horizontal.dot(p) for p in points), max(horizontal.dot(p) for p in points)
-    bottom, top = min(p.z for p in points), max(p.z for p in points)
+    bottom, top = min(vertical.dot(p) for p in points), max(vertical.dot(p) for p in points)
     width, height = high - low, top - bottom
     distance = normal.dot(points[0])
     if min(width, height) < 1:
@@ -66,7 +67,7 @@ def _facade(bm, mesh, points, normal, kind):
     glass = _surface(mesh, "Blue glazing", (.30, .52, .65, 1))
 
     def at(u, v):
-        return horizontal * (low + width * u) + UP * (bottom + height * v) + normal * distance
+        return horizontal * (low + width * u) + vertical * (bottom + height * v) + normal * distance
 
     if kind == "window_bank":
         rows = (.46, .76) if height >= 3.4 else (.66,)
@@ -74,15 +75,15 @@ def _facade(bm, mesh, points, normal, kind):
             for column in (.22, .5, .78):
                 center = at(column, row)
                 w, h = width * .17, height * .19
-                _box(bm, center, horizontal, UP, normal, w, h, .07, frame)
-                _box(bm, center + normal * .069, horizontal, UP, normal, w * .79, h * .76,
+                _box(bm, center, horizontal, vertical, normal, w, h, .07, frame)
+                _box(bm, center + normal * .069, horizontal, vertical, normal, w * .79, h * .76,
                      .015, glass)
         return
     door = _surface(mesh, "Entry oak", (.42, .23, .13, 1))
-    _box(bm, at(.5, .17), horizontal, UP, normal, width * .3, height * .32, .11, frame)
-    _box(bm, at(.5, .17) + normal * .11, horizontal, UP, normal, width * .23,
+    _box(bm, at(.5, .17), horizontal, vertical, normal, width * .3, height * .32, .11, frame)
+    _box(bm, at(.5, .17) + normal * .11, horizontal, vertical, normal, width * .23,
          height * .28, .025, door)
-    _box(bm, at(.5, .36), horizontal, UP, normal, width * .53, .13, .52,
+    _box(bm, at(.5, .36), horizontal, vertical, normal, width * .53, .13, .52,
          _surface(mesh, "Canopies", (.58, .25, .20, 1)))
 
 

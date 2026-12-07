@@ -5099,7 +5099,17 @@ export class TeamCoordinator {
         .agents.find(({ id, kind }) => id === agentId && kind === 'worker');
       if (worker === undefined) throw new Error('Worker not found');
       await this.cancelWorkerExecutions(team.id, worker.id);
-      await this.releaseBlenderWorker?.(taskId, worker.id);
+      try {
+        await this.releaseBlenderWorker?.(taskId, worker.id);
+      } catch {
+        this.diagnostic?.({
+          event: 'team.blender.release_failed',
+          taskId,
+          teamId: team.id,
+          workerId: worker.id,
+          status: 'failed',
+        });
+      }
       const stopped = ['done', 'failed', 'stopped'].includes(worker.state)
         ? worker
         : this.persistence.transitionWorkerState(worker.id, 'stopped');
@@ -5120,8 +5130,21 @@ export class TeamCoordinator {
         .agents.filter(({ kind }) => kind === 'worker');
       for (const worker of workers) await this.cancelWorkerExecutions(team.id, worker.id);
       const releaseBlenderWorker = this.releaseBlenderWorker;
-      if (releaseBlenderWorker !== undefined)
-        await Promise.all(workers.map(({ id }) => releaseBlenderWorker(taskId, id)));
+      if (releaseBlenderWorker !== undefined) {
+        const releases = await Promise.allSettled(
+          workers.map(async ({ id }) => releaseBlenderWorker(taskId, id)),
+        );
+        releases.forEach((result, index) => {
+          if (result.status === 'rejected')
+            this.diagnostic?.({
+              event: 'team.blender.release_failed',
+              taskId,
+              teamId: team.id,
+              workerId: workers[index]!.id,
+              status: 'failed',
+            });
+        });
+      }
       const graphMissions = this.persistence
         .listTeamMissions(team.id)
         .filter(

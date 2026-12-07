@@ -12761,6 +12761,98 @@ if (runsWithElectronAbi)
       persistence.close();
     });
 
+    it.each(['worker', 'all'] as const)(
+      'finishes %s stop when a Blender release fails',
+      async (mode) => {
+        const persistence = createPersistence();
+        try {
+          const task = persistence.createTask('Blender release failure');
+          const runtime = new TestWorkerRuntime();
+          const diagnostic = vi.fn();
+          const release = vi.fn(async (_taskId: string, workerId: string) => {
+            if (workerId === failingWorkerId) throw new Error('release timed out: private payload');
+          });
+          const coordinator = new TeamCoordinator(
+            persistence,
+            runtime,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            diagnostic,
+            null,
+            release,
+          );
+          const workers = [];
+          for (const role of ['one', 'two'])
+            workers.push(
+              await coordinator.hireWorker({
+                taskId: task.id,
+                role,
+                objective: role,
+                contextInheritancePolicy: 'none',
+                writeCapable: false,
+              }),
+            );
+          const failingWorkerId = workers[0]!.id;
+          const team = persistence.getTeamByTask(task.id)!;
+          const mission = persistence.createTeamMission({
+            teamId: team.id,
+            createdByAgentId: team.leaderAgentId,
+            objective: 'stop mission',
+            doneCriteria: ['stopped'],
+            steps: workers.map(({ id }) => ({
+              workerId: id,
+              objective: 'wait',
+              doneCriteria: ['stopped'],
+              access: 'read-only' as const,
+            })),
+            now: new Date().toISOString(),
+          });
+          if (mode === 'worker') {
+            await expect(coordinator.stopWorker(task.id, workers[0]!.id)).resolves.toMatchObject({
+              state: 'stopped',
+            });
+          } else {
+            const detail = await coordinator.stopAll(task.id);
+            expect(detail.team.state).toBe('completed');
+            expect(
+              detail.workers.filter(({ kind }) => kind === 'worker').map(({ state }) => state),
+            ).toEqual(['stopped', 'stopped']);
+          }
+          expect(persistence.getTeamMission(mission.id).state).toBe('canceled');
+          expect(
+            mission.steps.map(({ executionId }) => persistence.getTeamExecution(executionId).state),
+          ).toEqual(['canceled', 'canceled']);
+          expect(release.mock.calls.map(([, id]) => id)).toEqual(
+            (mode === 'worker' ? workers.slice(0, 1) : workers).map(({ id }) => id),
+          );
+          expect(
+            diagnostic.mock.calls.filter(
+              ([event]) => event.event === 'team.blender.release_failed',
+            ),
+          ).toEqual([
+            [
+              {
+                event: 'team.blender.release_failed',
+                taskId: task.id,
+                teamId: team.id,
+                workerId: workers[0]!.id,
+                status: 'failed',
+              },
+            ],
+          ]);
+        } finally {
+          persistence.close();
+        }
+      },
+    );
+
     it('stops every owned Worker through the runtime and completes the Team', async () => {
       const persistence = createPersistence();
       const task = persistence.createTask();

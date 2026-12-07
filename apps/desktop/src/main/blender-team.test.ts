@@ -179,10 +179,11 @@ it('confirms stop once the paired Blender listener has closed', async () => {
 });
 
 it.each(['done', 'failed'])(
-  'waits for Blender release when stopping a %s Worker',
+  'continues stop after Blender release fails for a %s Worker',
   async (state) => {
     const worker = { id: 'worker', kind: 'worker', state };
     const publish = vi.fn();
+    const diagnostic = vi.fn();
     const release = vi
       .fn()
       .mockRejectedValueOnce(new Error('Blender Worker stop is unconfirmed'))
@@ -195,20 +196,27 @@ it.each(['done', 'failed'])(
       workerSummary: () => worker,
       now: () => new Date(0),
       emit: publish,
+      diagnostic,
       persistence: {
         getTeamByTask: () => ({ id: 'team' }),
         getTeamSnapshot: () => ({ agents: [worker] }),
         setWorkerCurrentActivity: () => undefined,
       },
     });
-    await expect(coordinator.stopWorker('task', worker.id)).rejects.toThrow(
-      'Blender Worker stop is unconfirmed',
-    );
-    expect(publish).not.toHaveBeenCalled();
+    await expect(coordinator.stopWorker('task', worker.id)).resolves.toMatchObject({ state });
+    expect(publish).toHaveBeenCalledOnce();
+    expect(diagnostic).toHaveBeenCalledExactlyOnceWith({
+      event: 'team.blender.release_failed',
+      taskId: 'task',
+      teamId: 'team',
+      workerId: worker.id,
+      status: 'failed',
+    });
     await expect(coordinator.stopWorker('task', worker.id)).resolves.toMatchObject({ state });
     expect(release).toHaveBeenCalledTimes(2);
     expect(release).toHaveBeenLastCalledWith('task', worker.id);
-    expect(publish).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(diagnostic).toHaveBeenCalledOnce();
   },
 );
 

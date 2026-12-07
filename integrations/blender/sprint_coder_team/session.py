@@ -22,8 +22,17 @@ class Observation:
     location: tuple
     matrix: tuple
     mesh: bpy.types.Mesh
+    geometry: tuple
     face_index: int | None
     vertices: tuple | None
+
+
+def _geometry(mesh):
+    return (
+        tuple(tuple(vertex.co) for vertex in mesh.vertices),
+        tuple(tuple(edge.vertices) for edge in mesh.edges),
+        tuple(tuple(face.vertices) for face in mesh.polygons),
+    )
 
 
 class TeamSceneSession:
@@ -101,7 +110,7 @@ class TeamSceneSession:
         observation = Observation(
             token_urlsafe(24), view.revision, tuple(view.target.location),
             tuple(tuple(row) for row in view.target.matrix_world), view.target.data,
-            face_index, vertices,
+            _geometry(view.target.data), face_index, vertices,
         )
         self.observations[worker_id] = observation
         return observation.token
@@ -115,7 +124,10 @@ class TeamSceneSession:
         if (target.mode != "OBJECT" or not target.is_editable
                 or tuple(target.location) != observation.location
                 or tuple(tuple(row) for row in target.matrix_world) != observation.matrix
-                or target.data != observation.mesh):
+                or target.data != observation.mesh
+                or _geometry(target.data) != observation.geometry):
+            self.observations.pop(worker_id, None)
+            view.selected = None
             raise ValueError("Target changed since observation")
         index = observation.face_index
         if index is not None and (
