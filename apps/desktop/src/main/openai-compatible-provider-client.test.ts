@@ -553,6 +553,57 @@ describe('OpenAICompatibleProviderClient', () => {
       ),
     ).resolves.toMatchObject({ value: false });
   });
+  it('discovers models and chats with LAN Ollama without loopback native lifecycle calls', async () => {
+    const lanProfile: ProviderProfile = {
+      ...profile,
+      id: 'ollama',
+      baseUrl: 'http://192.168.1.10:11434/v1',
+      nativeModelLifecycle: 'ollama',
+      requiredCredentialFields: [],
+    };
+    const profiles = new MainProviderProfileRegistry();
+    profiles.register(lanProfile);
+    const lanConnection = { ...connection, providerId: 'ollama' };
+    const transport = vi.fn(async (prepared) => {
+      expect(prepared).toMatchObject({ trust: 'trusted-remote', network: 'lan' });
+      return prepared.canonicalUrl.endsWith('/models')
+        ? Response.json({ data: [{ id: 'model-a' }] })
+        : new Response(
+            sse([{ choices: [{ delta: { content: 'hello' }, finish_reason: 'stop' }] }]),
+          );
+    });
+    const client = new OpenAICompatibleProviderClient(
+      profiles,
+      () => approvedCredential(lanProfile),
+      (input, init) => fetchWithProviderEndpointPolicy(endpointPolicy, input, init, transport),
+    );
+    const signal = new AbortController().signal;
+    const lease = await client.acquireModelLease(lanConnection, 'model-a', signal);
+    await lease.prepare(signal);
+    await expect(client.listModels(lanConnection, signal)).resolves.toMatchObject([
+      { modelId: 'model-a' },
+    ]);
+    const events = await collect(
+      client.execute(
+        lanConnection,
+        {
+          executionId: 'lan-chat',
+          connectionId: lanConnection.id,
+          modelId: 'model-a',
+          messages: [{ role: 'user', content: 'hello' }],
+        },
+        signal,
+      ),
+    );
+    expect(events).toContainEqual({ type: 'completed', stopReason: 'stop' });
+    await lease.release();
+    await client.dispose();
+    expect(transport.mock.calls.map(([prepared]) => prepared.canonicalUrl)).toEqual([
+      'http://192.168.1.10:11434/v1/models',
+      'http://192.168.1.10:11434/v1/chat/completions',
+    ]);
+  });
+
   it('classifies only resolved loopback endpoints as trusted local', () => {
     const configurable = { ...profile, baseUrlConfigurable: true };
     expect(
@@ -567,9 +618,9 @@ describe('OpenAICompatibleProviderClient', () => {
     expect(
       resolvedProfileEndpointTrust(configurable, { baseUrl: 'https://local.example.test/v1' }),
     ).toBe('trusted-remote');
-    expect(() =>
+    expect(
       resolvedProfileEndpointTrust(configurable, { baseUrl: 'http://192.168.1.20:8080/v1' }),
-    ).toThrow('must use HTTPS or loopback HTTP');
+    ).toBe('trusted-remote');
   });
 
   it('uses one Profile for authentication and model discovery without inventing capabilities', async () => {

@@ -295,7 +295,6 @@ export class ProviderConnectionService {
         : {}),
     };
     // Validate the effective endpoint before writing either the credential envelope or Connection.
-    // This prevents an insecure LAN HTTP URL from surviving as a permanently unavailable record.
     const canonicalBaseUrl = resolveProfileBaseUrl(profile, credential);
     if (endpointApproval === undefined)
       throw new Error('Provider endpoint requires a confirmed endpoint approval');
