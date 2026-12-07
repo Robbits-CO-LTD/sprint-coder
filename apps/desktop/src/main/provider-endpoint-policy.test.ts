@@ -101,6 +101,25 @@ describe('ProviderEndpointPolicy', () => {
     ).resolves.toMatchObject({ network: 'lan' });
   });
 
+  it('drops link-local and global IPv6 answers of a LAN name and pins the private ones', async () => {
+    const prepared = await policy({
+      'foo.local': [
+        { address: '192.168.1.10', family: 4 },
+        { address: 'fe80::1', family: 6 },
+        { address: '2001:4860:4860::8888', family: 6 },
+      ],
+    }).prepareRequestUrl('http://foo.local:11434/v1/models');
+    expect(prepared.addresses).toEqual([{ address: '192.168.1.10', family: 4 }]);
+    await expect(
+      policy({
+        'foo.local': [
+          { address: 'fe80::1', family: 6 },
+          { address: '2001:4860:4860::8888', family: 6 },
+        ],
+      }).prepareBaseUrl('http://foo.local'),
+    ).rejects.toThrow('forbidden network address');
+  });
+
   it.each([
     'http://example.com/v1',
     'http://169.254.169.254/',

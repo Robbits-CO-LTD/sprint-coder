@@ -93,12 +93,13 @@ export class ProviderEndpointPolicy {
       throw new Error('Remote Provider endpoint must use HTTPS');
 
     const family = isIP(unbracket(parsed.hostname));
-    const addresses: readonly ProviderEndpointAddress[] =
+    const answers: readonly ProviderEndpointAddress[] =
       family === 0
         ? await this.lookup(parsed.hostname)
         : [{ address: unbracket(parsed.hostname), family: family as 4 | 6 }];
-    if (addresses.length === 0) throw new Error('Provider endpoint did not resolve');
-    for (const answer of addresses) {
+    if (answers.length === 0) throw new Error('Provider endpoint did not resolve');
+    const addresses: ProviderEndpointAddress[] = [];
+    for (const answer of answers) {
       if (answer.family !== isIP(answer.address))
         throw new Error('Provider endpoint returned an invalid DNS answer');
       const allowed =
@@ -107,8 +108,13 @@ export class ProviderEndpointPolicy {
           : network === 'lan'
             ? isLanAddress(answer.address)
             : isPublicAddress(answer.address);
+      // mDNS names usually also answer link-local or global IPv6; pin only the private ones.
+      if (!allowed && network === 'lan' && answer.family === 6) continue;
       if (!allowed) throw new Error('Provider endpoint resolved to a forbidden network address');
+      addresses.push(answer);
     }
+    if (addresses.length === 0)
+      throw new Error('Provider endpoint resolved to a forbidden network address');
     const unique = Object.freeze([
       ...new Map(
         addresses.map((answer) => [`${answer.family}:${answer.address}`, answer]),
