@@ -269,9 +269,16 @@ const emptySettings = { valid: true, allow: [], deny: [], digest: '' };
 describe('Main PermissionBroker', () => {
   it.each(
     (['full', 'ask', 'auto'] as const).flatMap((preset) =>
-      (['none', 'other-folder-link', 'global', 'workspace', 'resolved-link', 'original-link'] as const).map(
-        (denial) => ({ preset, denial }),
-      ),
+      (
+        [
+          'none',
+          'other-folder-link',
+          'global',
+          'workspace',
+          'resolved-link',
+          'original-link',
+        ] as const
+      ).map((denial) => ({ preset, denial })),
     ),
   )(
     'applies $denial Read rules to primary external tools in $preset mode',

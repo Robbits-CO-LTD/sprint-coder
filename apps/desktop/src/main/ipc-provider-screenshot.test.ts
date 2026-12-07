@@ -135,7 +135,7 @@ it.each([
       getTask: () => ({ id: taskId, localOnly: variant === 'local-only', projectId: null }),
       getProviderConnection: () => connection,
       getTaskModelSelection: () => activeSelection,
-      getPermissionPolicy: () => ({ policyEpoch: 1 }),
+      getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
       getActiveTurnId: () => turnId,
       readTurnWorkspaceSetForTask: () => null,
       changeStage: () => ({ type: 'stage.changed' }),
