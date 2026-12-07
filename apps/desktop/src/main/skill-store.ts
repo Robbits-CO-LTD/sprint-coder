@@ -195,6 +195,7 @@ function shouldPreserveContestedPath(error: unknown): boolean {
 
 const issuedCandidates = new WeakSet<object>();
 const issuedPreviews = new WeakSet<object>();
+const createdDraftMutations = new Map<string, Promise<void>>();
 
 export class SkillStore {
   private draftSave: Promise<void> = Promise.resolve();
@@ -265,9 +266,63 @@ export class SkillStore {
   }
 
   async readRepairSource(candidate: SkillCandidate): Promise<SkillRepairSource> {
+    return this.readTextSource(candidate, 700 * 1024);
+  }
+
+  async readSelectedDraftSource(folder: string): Promise<SkillRepairSource> {
+    const before = await lstat(folder, { bigint: true });
+    if (!before.isDirectory() || before.isSymbolicLink())
+      throw new SkillStoreError('UNSAFE_SOURCE', 'Skill source must be a real directory');
+    const sourcePath = await realpath(folder);
+    const canonical = await lstat(sourcePath, { bigint: true });
+    if (!canonical.isDirectory() || canonical.isSymbolicLink())
+      throw new SkillStoreError('UNSAFE_SOURCE', 'Skill source must be a real directory');
+    assertSkillDirectoryIdentity(before, canonical);
+    const folderName = basename(sourcePath);
+    if (folderName === '' || RESERVED_NAMES.has(folderName.toLowerCase()))
+      throw new SkillStoreError('INVALID_SKILL', 'Skill folder is invalid');
+    const manifestStat = await lstat(join(sourcePath, 'SKILL.md')).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (manifestStat === null)
+      throw invalidCreatedSkill('選んだフォルダーにSKILL.mdが見つかりません。');
+    if (!manifestStat.isFile() || manifestStat.isSymbolicLink())
+      throw new SkillStoreError('UNSAFE_SOURCE', 'Skill manifest must be a real file');
+    const candidate: SkillCandidate = Object.freeze({
+      provider: 'agents',
+      sourceRoot: dirname(sourcePath),
+      sourcePath,
+      skillId: folderName,
+      valid: true,
+      problems: Object.freeze([]),
+    });
+    issuedCandidates.add(candidate);
+    const snapshot = await this.readTextSource(candidate, MAX_TOTAL_BYTES, canonical);
+    const after = await lstat(folder, { bigint: true });
+    if (!after.isDirectory() || after.isSymbolicLink())
+      throw new SkillStoreError('SOURCE_CHANGED', 'Skill source changed identity');
+    assertSkillDirectoryIdentity(before, after);
+    const skillFile = snapshot.files.find(({ path }) => path === 'SKILL.md');
+    if (skillFile === undefined)
+      throw invalidCreatedSkill('選んだフォルダーにSKILL.mdが見つかりません。');
+    if (isCreatedSkillId(folderName)) return snapshot;
+    // Folder names are filesystem labels. Only the installed Skill ID must be portable.
+    const { name } = analyzeSkill(Buffer.from(skillFile.content, 'utf8'));
+    return {
+      ...snapshot,
+      skillId: isCreatedSkillId(name) ? name : `skill-${snapshot.digest.slice(0, 12)}`,
+    };
+  }
+
+  private async readTextSource(
+    candidate: SkillCandidate,
+    maxTotalBytes: number,
+    expectedDirectory?: { dev: bigint; ino: bigint },
+  ): Promise<SkillRepairSource> {
     if (!issuedCandidates.has(candidate) || !candidate.valid)
       throw new SkillStoreError('INVALID_SKILL', 'Skill candidate is invalid or was not scanned');
-    const snapshot = await readRawSnapshot(candidate);
+    const snapshot = await readRawSnapshot(candidate, expectedDirectory);
     const files: CreatedSkillFile[] = [];
     let totalBytes = 0;
     for (const file of snapshot.files) {
@@ -277,8 +332,10 @@ export class SkillStore {
       if (containsSkillCredential(content))
         throw new SkillStoreError('INVALID_SKILL', `認証情報を含む可能性があります: ${file.path}`);
       totalBytes += file.bytes.byteLength;
-      if (totalBytes > 700 * 1024)
-        throw new SkillStoreError('INVALID_SKILL', 'AI import用Skillは700 KiBを超えています');
+      if (totalBytes > maxTotalBytes)
+        throw invalidCreatedSkill(
+          `Skillのファイルの合計を${maxTotalBytes / 1024} KiB以下にしてください。`,
+        );
       files.push({ path: file.path, content });
     }
     return {
@@ -354,6 +411,14 @@ export class SkillStore {
     }
   }
 
+  async readCreatedSkillSource(skillId: string, digest: string) {
+    await this.resolveSelectable('created', skillId, digest);
+    const snapshot = await this.readSelectedDraftSource(this.currentPath('created', skillId));
+    if (snapshot.digest !== digest)
+      throw new SkillStoreError('SOURCE_CHANGED', 'Skill changed while reading its files');
+    return snapshot;
+  }
+
   async assertCreatedSkillNameAvailable(skillId: string): Promise<void> {
     assertSkillId(skillId);
     if (await pathExists(join(this.rootPath, 'created', skillId)))
@@ -363,7 +428,7 @@ export class SkillStore {
   async installCreatedSkill(
     skillId: string,
     files: readonly CreatedSkillFile[],
-    beforeCommit?: () => void,
+    beforeCommit?: () => void | Promise<void>,
   ): Promise<SelectableSkill> {
     const validated = this.validateCreatedSkill(skillId, files);
     await this.assertCreatedSkillNameAvailable(skillId);
@@ -373,6 +438,15 @@ export class SkillStore {
     const staging = join(createdRoot, `.staging-${randomUUID()}`);
     const paths = new Set<string>();
     let totalBytes = 0;
+    let commitCheckFailed = false;
+    const checkCommit = async () => {
+      try {
+        await beforeCommit?.();
+      } catch (error) {
+        commitCheckFailed = true;
+        throw error;
+      }
+    };
     try {
       await ensurePrivateDirectory(staging);
       for (const file of files) {
@@ -401,9 +475,9 @@ export class SkillStore {
         teamBlueprintSchema.parse(JSON.parse(raw));
       }
       await syncDirectoryTree(staging);
-      beforeCommit?.();
+      if (beforeCommit !== undefined) await checkCommit();
       await this.ensureRevisionFromDirectory('created', skillId, validated.digest, staging);
-      beforeCommit?.();
+      if (beforeCommit !== undefined) await checkCommit();
       await rename(staging, destination);
       await syncDirectory(createdRoot);
       const installed = await this.readSelectableAt('created', skillId, true);
@@ -412,7 +486,7 @@ export class SkillStore {
       return installed;
     } catch (error) {
       await rm(staging, { recursive: true, force: true }).catch(() => undefined);
-      if (error instanceof SkillStoreError) throw error;
+      if (commitCheckFailed || error instanceof SkillStoreError) throw error;
       throw new SkillStoreError('INVALID_SKILL', 'Skill Draftの検証に失敗しました');
     }
   }
@@ -514,7 +588,7 @@ export class SkillStore {
     const validation = this.validateCreatedSkill(parsed.skillId, parsed.files);
     if (validation.kind !== parsed.kind || validation.digest !== parsed.digest)
       throw new SkillStoreError('SOURCE_CHANGED', 'Skill Draft identity does not match its files');
-    const draftsRoot = join(this.rootPath, 'drafts');
+    const draftsRoot = await this.requireRealDraftsRoot();
     const published = (await readdir(draftsRoot)).filter((name) => !name.startsWith('.'));
     if (published.length >= 64)
       throw new SkillStoreError('PREVIEW_LIMIT', 'Skill Draft数の上限に達しました');
@@ -539,27 +613,62 @@ export class SkillStore {
   }
 
   async listCreatedDrafts(): Promise<SkillDraft[]> {
-    const draftsRoot = join(this.rootPath, 'drafts');
+    const draftsRoot = await this.requireRealDraftsRoot();
     const drafts: SkillDraft[] = [];
     for (const id of (await readdir(draftsRoot)).sort()) {
       if (id.startsWith('.')) continue;
-      const path = safeDraftPath(draftsRoot, id);
-      const item = await lstat(path);
-      if (!item.isDirectory() || item.isSymbolicLink())
-        throw new SkillStoreError('UNSAFE_SOURCE', 'Skill Draft storage is unsafe');
-      const parsed = skillDraftSchema.parse(
-        JSON.parse(await readFile(join(path, 'draft.json'), 'utf8')),
-      );
-      const validation = this.validateCreatedSkill(parsed.skillId, parsed.files);
-      if (validation.digest !== parsed.digest || validation.kind !== parsed.kind)
-        throw new SkillStoreError('SOURCE_CHANGED', 'Stored Skill Draft changed identity');
-      drafts.push(parsed);
+      const draft = await this.readCreatedDraft(id);
+      if (draft !== null) drafts.push(draft);
     }
     return drafts.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
   }
 
+  async readCreatedDraft(id: string): Promise<SkillDraft | null> {
+    const path = safeDraftPath(await this.requireRealDraftsRoot(), id);
+    let parsed: SkillDraft;
+    try {
+      const item = await lstat(path);
+      if (!item.isDirectory() || item.isSymbolicLink() || (await realpath(path)) !== path)
+        throw new SkillStoreError('UNSAFE_SOURCE', 'Skill Draft storage is unsafe');
+      parsed = skillDraftSchema.parse(
+        JSON.parse(await readStableDraftJson(join(path, 'draft.json'))),
+      );
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
+      throw error;
+    }
+    const validation = this.validateCreatedSkill(parsed.skillId, parsed.files);
+    if (validation.digest !== parsed.digest || validation.kind !== parsed.kind || parsed.id !== id)
+      throw new SkillStoreError('SOURCE_CHANGED', 'Stored Skill Draft changed identity');
+    return parsed.compatibility === undefined
+      ? parsed
+      : { ...parsed, compatibility: validation.compatibility };
+  }
+
+  withCreatedDraftMutation<T>(draftId: string, effect: () => Promise<T>): Promise<T> {
+    const key = safeDraftPath(join(this.rootPath, 'drafts'), draftId);
+    const current = createdDraftMutations.get(key) ?? Promise.resolve();
+    const result = current.then(effect);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    createdDraftMutations.set(key, tail);
+    return result.finally(() => {
+      if (createdDraftMutations.get(key) === tail) createdDraftMutations.delete(key);
+    });
+  }
+
+  private async requireRealDraftsRoot(): Promise<string> {
+    const path = join(this.rootPath, 'drafts');
+    const item = await lstat(path);
+    if (!item.isDirectory() || item.isSymbolicLink() || (await realpath(path)) !== path)
+      throw new SkillStoreError('UNSAFE_SOURCE', 'Skill Draft storage is unsafe');
+    return path;
+  }
+
   async removeCreatedDraft(draftId: string): Promise<void> {
-    const draftsRoot = join(this.rootPath, 'drafts');
+    const draftsRoot = await this.requireRealDraftsRoot();
     const destination = safeDraftPath(draftsRoot, draftId);
     if (!(await pathExists(destination)))
       throw new SkillStoreError('CONFLICT', 'Skill Draft does not exist');
@@ -856,14 +965,25 @@ export class SkillStore {
       if (builtin !== null) items.push(builtin);
     }
     const createdRoot = join(this.rootPath, 'created');
-    for (const skillId of (await readdir(createdRoot)).sort()) {
-      if (!SKILL_ID.test(skillId) || skillId.startsWith('.')) continue;
-      const item = await this.readSelectableAt(
-        'created',
-        skillId,
-        !(await pathExists(join(createdRoot, skillId, '.disabled'))),
-      );
-      if (item !== null) items.push(item);
+    for (const directory of await readdir(createdRoot, { withFileTypes: true })) {
+      if (!directory.isDirectory() || !SKILL_ID.test(directory.name)) continue;
+      try {
+        const item = await this.readSelectableAt(
+          'created',
+          directory.name,
+          !(await pathExists(join(createdRoot, directory.name, '.disabled'))),
+        );
+        if (item !== null) items.push(item);
+      } catch (error) {
+        // A malformed folder placed directly in the store must not hide the other Skills.
+        if (
+          !(error instanceof SkillStoreError) ||
+          (error.code !== 'INVALID_SKILL' &&
+            error.code !== 'UNSAFE_SOURCE' &&
+            error.code !== 'CONFLICT')
+        )
+          throw error;
+      }
     }
     return items.sort(
       (left, right) =>
@@ -1090,11 +1210,12 @@ export class SkillStore {
   ): Promise<SelectableSkill | null> {
     const path = this.currentPath(source, skillId);
     try {
+      assertSkillIdForSource(source, skillId);
       const item = await lstat(path);
       if (!item.isDirectory() || item.isSymbolicLink())
         throw new SkillStoreError('CONFLICT', 'Skill destination is unsafe');
-      const skillBytes = await readFile(join(path, 'SKILL.md'));
       const packageFiles = await readCompatibilityFiles(path);
+      const skillBytes = await readFile(join(path, 'SKILL.md'));
       const { name, description, compatibility } = analyzeSkill(skillBytes, packageFiles);
       const manifest =
         source === 'claude' || source === 'agents' ? await readExistingManifest(path) : null;
@@ -1277,6 +1398,7 @@ async function readSnapshot(candidate: SkillCandidate): Promise<Snapshot> {
 
 async function readRawSnapshot(
   candidate: SkillCandidate,
+  expectedDirectory?: { dev: bigint; ino: bigint },
 ): Promise<Omit<Snapshot, 'name' | 'description' | 'compatibility'>> {
   const canonicalRoot = await realpath(candidate.sourceRoot).catch(() => '');
   const canonicalSource = await realpath(candidate.sourcePath).catch(() => '');
@@ -1291,10 +1413,11 @@ async function readRawSnapshot(
       (candidate.openCodeFormat === 'markdown' ? candidate.skillId + '.md' : candidate.skillId)
   )
     throw new SkillStoreError('UNSAFE_SOURCE', 'Skill source escaped or changed identity');
-  const sourceStats = await lstat(canonicalSource);
+  const sourceStats = await lstat(canonicalSource, { bigint: true });
   const flat = candidate.openCodeFormat === 'markdown';
   if ((flat ? !sourceStats.isFile() : !sourceStats.isDirectory()) || sourceStats.isSymbolicLink())
     throw new SkillStoreError('UNSAFE_SOURCE', 'Skill source must be a real directory');
+  if (expectedDirectory !== undefined) assertSkillDirectoryIdentity(expectedDirectory, sourceStats);
 
   const files: { path: string; bytes: Buffer }[] = [];
   const warnings: string[] = [];
@@ -1314,6 +1437,8 @@ async function readRawSnapshot(
     const directoryBefore = await lstat(directory, { bigint: true });
     if (!directoryBefore.isDirectory() || directoryBefore.isSymbolicLink())
       throw new SkillStoreError('UNSAFE_SOURCE', 'Skill directory changed identity');
+    if (depth === 0 && expectedDirectory !== undefined)
+      assertSkillDirectoryIdentity(expectedDirectory, directoryBefore);
     for (const name of (await readdir(directory)).sort()) {
       const relativePath = relativeDirectory === '' ? name : `${relativeDirectory}/${name}`;
       if (name.startsWith('.') || SECRET_FILE_NAMES.has(name.toLowerCase())) {
@@ -1377,6 +1502,50 @@ async function readRawSnapshot(
     if (totalBytes > MAX_TOTAL_BYTES)
       throw new SkillStoreError('INVALID_SKILL', 'Skill exceeds the total size limit');
     files.push({ path: relativePath, bytes });
+  }
+}
+
+function assertSkillDirectoryIdentity(
+  expected: { dev: bigint; ino: bigint },
+  observed: { dev: bigint; ino: bigint },
+): void {
+  try {
+    assertStableDirectoryIdentity(expected, expected, observed);
+  } catch {
+    throw new SkillStoreError('SOURCE_CHANGED', 'Skill source changed identity');
+  }
+}
+
+async function readStableDraftJson(path: string): Promise<string> {
+  const before = await lstat(path, { bigint: true });
+  if (
+    !before.isFile() ||
+    before.isSymbolicLink() ||
+    before.nlink !== 1n ||
+    (await realpath(path)) !== path
+  )
+    throw new SkillStoreError('UNSAFE_SOURCE', 'Skill Draft file is unsafe');
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const opened = await handle.stat({ bigint: true });
+    if (
+      !opened.isFile() ||
+      opened.nlink !== 1n ||
+      opened.dev !== before.dev ||
+      opened.ino !== before.ino
+    )
+      throw new SkillStoreError('SOURCE_CHANGED', 'Skill Draft file changed identity');
+    const bytes = await handle.readFile();
+    const after = await handle.stat({ bigint: true });
+    const pathAfter = await lstat(path, { bigint: true });
+    try {
+      assertStableSingleLinkFile(before, opened, after, pathAfter, bytes);
+    } catch {
+      throw new SkillStoreError('SOURCE_CHANGED', 'Skill Draft file changed identity');
+    }
+    return bytes.toString('utf8');
+  } finally {
+    await handle.close();
   }
 }
 
@@ -1454,6 +1623,17 @@ function normalizeDraftFilePath(path: string): string {
 }
 
 export function containsSkillCredential(content: string): boolean {
+  // A PowerShell assignment that only reads a named environment variable has no embedded value.
+  const assignments = content.replace(
+    /^[ \t]*\$\w+[ \t]*=[ \t]*\[(?:System\.)?Environment\]::GetEnvironmentVariable\([ \t]*(['"])[a-z_][\w]*\1(?:,[ \t]*(['"])(?:Process|User|Machine)\2)?[ \t]*\)[ \t]*;?[ \t]*\r?$/gimu,
+    '',
+  );
+  if (
+    /["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|client[_-]?secret|private[_-]?key|secret[_-]?key)["']?\s*[:=]\s*["']?[^\s"']{8,}/iu.test(
+      assignments,
+    )
+  )
+    return true;
   for (const [, scheme, value] of content.matchAll(
     /\bAuthorization\s*:\s*(Bearer|Basic)\s+(\S+)/giu,
   )) {
@@ -1471,7 +1651,6 @@ export function containsSkillCredential(content: string): boolean {
     /\bxox[baprs]-[A-Za-z0-9-]{20,}\b/u,
     /\bAIza[A-Za-z0-9_-]{35}\b/u,
     /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis):\/\/[^\s/:@]+:[^\s/@]+@/iu,
-    /["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|client[_-]?secret|private[_-]?key|secret[_-]?key)["']?\s*[:=]\s*["']?[^\s"']{8,}/iu,
     /\bsk-[A-Za-z0-9_-]{16,}\b/u,
   ].some((pattern) => pattern.test(content));
 }
@@ -1699,12 +1878,15 @@ async function normalizeManifest(path: string, value: unknown): Promise<SkillMan
 }
 
 function assertSkillId(skillId: string): void {
-  if (
-    !SKILL_ID.test(skillId) ||
-    !isWindowsSafePathSegment(skillId) ||
-    RESERVED_NAMES.has(skillId.toLowerCase())
-  )
-    throw new SkillStoreError('INVALID_SKILL', 'Skill id is invalid');
+  if (!isCreatedSkillId(skillId)) throw new SkillStoreError('INVALID_SKILL', 'Skill id is invalid');
+}
+
+function isCreatedSkillId(skillId: string): boolean {
+  return (
+    SKILL_ID.test(skillId) &&
+    isWindowsSafePathSegment(skillId) &&
+    !RESERVED_NAMES.has(skillId.toLowerCase())
+  );
 }
 
 function assertSkillIdForSource(source: SkillSource, skillId: string): void {

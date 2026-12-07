@@ -2392,14 +2392,19 @@ describe('desktop control outside the command sandbox', () => {
       const executable = join(await realpath(folder), 'sprint-coder-desktop-control');
       await copyFile('/bin/echo', executable);
       execFileSync('/usr/bin/codesign', ['-s', '-', '-f', executable], { stdio: 'ignore' });
-      const prepare = () =>
-        prepareExecutionSpec({ workspacePath: root, executable, argv: ['status'] });
+      const prepare = (allowOutboundNetwork = false) =>
+        prepareExecutionSpec({
+          workspacePath: root,
+          executable,
+          argv: ['status'],
+          allowOutboundNetwork,
+        });
       const judge = vi
         .spyOn(desktopControlModule, 'runsOutsideCommandSandbox')
         .mockReturnValue(true);
       const runnerPath = vi.spyOn(sandboxRunnerModule, 'sandboxRunnerPath');
       try {
-        const spec = await prepare();
+        const spec = await prepare(true);
         const chunks: CommandOutputChunk[] = [];
         await expect(
           new CommandRunner({ sandboxed: true }).run(spec, {
@@ -2861,6 +2866,7 @@ describe.skipIf(shippedDesktopControl === null)('desktop control bound to the se
       workspacePath: root,
       executable: shippedDesktopControl!,
       argv: ['status'],
+      allowOutboundNetwork: true,
     });
     expect(executionSpecContentDigest(spec)).toBe(
       readFileSync(`${shippedDesktopControl!}.sha256`, 'utf8').trim(),

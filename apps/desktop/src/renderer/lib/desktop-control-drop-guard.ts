@@ -18,6 +18,7 @@ const DRAG_EVENTS = ['dragenter', 'dragover', 'drop'] as const;
 export function installDesktopControlDropGuard(
   target: Pick<Window, 'addEventListener' | 'removeEventListener'>,
   subscribeActivity: SubscribeActivity | undefined,
+  onActivity?: (activity: DesktopControlActivity) => void,
 ): () => void {
   let refusing = false;
   const refuse = (event: Event): void => {
@@ -37,6 +38,7 @@ export function installDesktopControlDropGuard(
   const unsubscribe =
     subscribeActivity?.((activity) => {
       refusing = activity.active;
+      onActivity?.(activity);
     }) ?? (() => undefined);
   return () => {
     unsubscribe();

@@ -204,6 +204,7 @@ describe('provider image attachment capability identity', () => {
     ).toMatchObject({
       status: 'unsupported',
       reason: '選択中のモデルは画像入力に対応していません',
+      retryable: false,
     });
     expect(
       toPublicProviderImageAttachmentCapability(
@@ -214,6 +215,7 @@ describe('provider image attachment capability identity', () => {
     ).toMatchObject({
       status: 'unsupported',
       reason: '選択中のモデルは画像入力対応を確認できません',
+      retryable: true,
     });
     const selectionIdentity = imageAttachmentSelectionIdentityDigest(
       buildProviderImageAttachmentSelectionIdentity(providerSelection, providerSnapshot)!,
@@ -237,6 +239,21 @@ describe('provider image attachment capability identity', () => {
           ...changes,
         }),
       ).toBe(false);
+  });
+
+  it.each([false, null])('does not attribute an old %s capability to a new model', (value) => {
+    const selection = {
+      ...providerSelection,
+      modelSelection: { ...providerSelection.modelSelection, requestedModel: 'other-model' },
+    };
+    expect(
+      toPublicProviderImageAttachmentCapability(selection, { ...providerSnapshot, value }, 10_000),
+    ).toMatchObject({
+      status: 'unsupported',
+      reason: expect.stringContaining('モデルや接続が変わりました'),
+      selectionIdentity: null,
+      retryable: true,
+    });
   });
 
   it('revalidates a fresh matching capability before provider send', () => {

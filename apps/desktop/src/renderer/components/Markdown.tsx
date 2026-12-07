@@ -45,7 +45,7 @@ type MarkdownElementProps<Tag extends 'pre' | 'table'> = ComponentPropsWithoutRe
   node?: unknown;
 };
 
-function StandardPreBlock({ children, node, ...rest }: MarkdownElementProps<'pre'>) {
+export function StandardPreBlock({ children, node, ...rest }: MarkdownElementProps<'pre'>) {
   void node;
   const preRef = useRef<HTMLPreElement>(null);
   const [copied, setCopied] = useState(false);

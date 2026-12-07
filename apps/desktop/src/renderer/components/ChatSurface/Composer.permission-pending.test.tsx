@@ -2,12 +2,13 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { PermissionSettings } from '@sprint-coder/contracts';
+import type { PermissionSettings, TurnSkillSelection } from '@sprint-coder/contracts';
 import { Composer } from './Composer';
 import { PERMISSION_CHANGE_PENDING_MESSAGE, useAppStore } from '../../store/appStore';
 import { OPEN_PROVIDER_SETTINGS_EVENT } from '../../lib/settings-navigation';
 import {
   GITHUB_ISSUE_INPUT_EXAMPLE,
+  GITHUB_INPUT_EXAMPLES,
   GITHUB_PUSH_INPUT_EXAMPLE,
 } from '../../../github-issue-request';
 
@@ -131,6 +132,133 @@ it.each([
     }
   },
 );
+
+it('opens approval for a complete GitHub issue without using or clearing the pinned Skill', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const taskId = 'issue-with-skill';
+  const selectedSkill: TurnSkillSelection = {
+    kind: 'chat',
+    ref: { source: 'builtin', skillId: 'skill-creator', digest: 'a'.repeat(64) },
+  };
+  const start = vi.fn().mockResolvedValue({ turnId: 'turn-issue' });
+  const setDraftSelection = vi.fn();
+  Object.defineProperty(window, 'sprintCoder', {
+    configurable: true,
+    value: { tasks: {}, turns: { start }, skills: { setDraftSelection } },
+  });
+  const initial = useAppStore.getInitialState();
+  useAppStore.setState({
+    ...initial,
+    selectedTaskId: taskId,
+    skillSelectionByTask: { [taskId]: [selectedSkill] },
+  });
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const approvalButton = () =>
+    [...container.querySelectorAll('button')].find(
+      (button) => button.textContent === '起票の承認へ',
+    );
+  const updateText = (text: string) => useAppStore.setState({ draftByTask: { [taskId]: text } });
+  const issue = GITHUB_ISSUE_INPUT_EXAMPLE.replace('<所有者>/<リポジトリ>', 'team/repo');
+
+  try {
+    await act(async () => root.render(<Composer taskId={taskId} />));
+    for (const other of [
+      'GitHubにIssueを起票して',
+      GITHUB_ISSUE_INPUT_EXAMPLE,
+      GITHUB_INPUT_EXAMPLES.comment.replace('<所有者>/<リポジトリ>', 'team/repo'),
+      GITHUB_INPUT_EXAMPLES.pull.replace('<所有者>/<リポジトリ>', 'team/repo'),
+      GITHUB_PUSH_INPUT_EXAMPLE.replace('<所有者>/<リポジトリ>', 'team/repo').replace(
+        '<40文字のコミットSHA>',
+        'a'.repeat(40),
+      ),
+    ]) {
+      await act(async () => updateText(other));
+      expect(approvalButton()).toBeUndefined();
+    }
+    await act(async () => updateText(issue));
+    expect(approvalButton()?.disabled).toBe(false);
+    expect(container.querySelector('.composer-ai-connection')?.textContent).toContain(
+      '選択したSkillはこのタスクに残ります。',
+    );
+    const send = container.querySelector<HTMLButtonElement>(
+      '[data-testid="composer-send-button"]',
+    )!;
+    expect(send.disabled).toBe(true);
+    await act(async () => {
+      const textarea = container.querySelector('textarea')!;
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+      );
+    });
+    expect(start).not.toHaveBeenCalled();
+
+    await act(async () => {
+      useAppStore.setState({
+        draftAttachmentsByTask: {
+          [taskId]: [
+            {
+              id: 'image-one',
+              fileName: 'one.png',
+              mimeType: 'image/png',
+              byteLength: 100,
+              createdAt: '2026-10-27T00:00:00.000Z',
+            },
+          ],
+        },
+      });
+      approvalButton()?.click();
+    });
+    expect(approvalButton()).toBeUndefined();
+    expect(start).not.toHaveBeenCalled();
+    await act(async () =>
+      useAppStore.setState({
+        draftAttachmentsByTask: {},
+        permissionChangeByTask: { [taskId]: 'full' },
+      }),
+    );
+    expect(approvalButton()?.disabled).toBe(true);
+    await act(async () => useAppStore.setState({ permissionChangeByTask: {} }));
+
+    await act(async () => {
+      const previous = approvalButton()!;
+      updateText(issue.replace('設定を開くと画面が固まる', '修正後のタイトル'));
+      previous.click();
+    });
+    expect(start).not.toHaveBeenCalled();
+    await act(async () => updateText(issue));
+    await act(async () => approvalButton()!.click());
+    expect(start).toHaveBeenCalledExactlyOnceWith({
+      taskId,
+      text: issue,
+      skills: [],
+      attachmentIds: [],
+      attachmentSelectionIdentity: null,
+    });
+    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([selectedSkill]);
+    expect(setDraftSelection).not.toHaveBeenCalled();
+
+    await act(async () =>
+      useAppStore.setState({
+        draftByTask: { [taskId]: 'この作業を続けてください。' },
+        sendingByTask: {},
+      }),
+    );
+    expect(send.disabled).toBe(false);
+    await act(async () => send.click());
+    expect(start).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        text: 'この作業を続けてください。',
+        skills: [selectedSkill],
+      }),
+    );
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    useAppStore.setState(initial, true);
+  }
+});
 
 it('shows confirmation pending with the actual preset, preserves input, blocks Enter, and restores controls on cancel', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

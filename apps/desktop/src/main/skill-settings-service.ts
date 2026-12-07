@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { stringify } from 'yaml';
 import {
   skillDraftCreateInputSchema,
   type SkillActivationPolicy,
@@ -14,14 +15,16 @@ import {
 } from '@sprint-coder/contracts';
 import {
   BUILTIN_SKILL_IDS,
+  MAX_EXECUTABLE_SKILL_CHARACTERS,
   SkillStore,
   SkillStoreError,
   type CreatedSkillFile,
+  type CreatedSkillValidation,
   type ResolvedSkillPackage,
   type SkillCatalogSnapshotEntry,
 } from './skill-store';
 import { buildSkillCatalogContext, SkillCatalogContextError } from './skill-catalog-context';
-import { createPortableSkillFile } from './skill-compatibility';
+import { analyzeSkillPackage, createPortableSkillFile } from './skill-compatibility';
 import { expandSkillArguments } from '../runtime-host/skill-arguments';
 import { clipPublicMessage, formatZodIssues } from './zod-issue-message';
 import { SKILL_CONFLICT_REASONS, SKILL_DRAFT_SOURCE_CHANGED } from '../skill-feedback';
@@ -46,13 +49,15 @@ export type ResolvedTurnSkill = Readonly<{
 }>;
 
 export class SkillSettingsService {
-  private readonly drafts = new Map<string, SkillDraft>();
   private store: Promise<SkillStore> | null = null;
   private contextCatalogEntries: readonly SkillCatalogSnapshotEntry[] = [];
   private autoCandidatesByRuntime: Readonly<
     Record<'codex' | 'claude' | 'grok' | 'provider', readonly ResolvedTurnSkill[]>
   > = { codex: [], claude: [], grok: [], provider: [] };
   private activationPolicyMutation: Promise<void> = Promise.resolve();
+  private fullAccessCandidatesByRuntime: Readonly<
+    Record<SkillRuntime, readonly ResolvedTurnSkill[]>
+  > = { codex: [], claude: [], grok: [], provider: [] };
 
   constructor(
     private readonly input: {
@@ -178,25 +183,37 @@ export class SkillSettingsService {
     );
     if (approved.length > 32)
       throw new SkillSettingsError('INVALID_SKILL', '自動選択候補は最大32件です');
+    const additional = selectable.filter(
+      (item) => item.enabled && item.kind === 'chat' && item.activationPolicy === 'manual',
+    );
     const resolved = await Promise.all(
-      approved.map((item) =>
-        store.resolveSelectable(item.source, item.skillId, item.digest).then((skill) => ({
-          selection: {
-            kind: skill.kind,
-            ref: { source: skill.source, skillId: skill.skillId, digest: skill.digest },
-          },
-          name: skill.name,
-          description: skill.description,
-          content: skill.content,
-          packagePath: skill.packagePath,
-          activationPolicy: skill.activationPolicy,
-          compatibility: skill.compatibility,
-        })),
+      [...approved, ...additional].map((item) =>
+        store
+          .resolveSelectable(item.source, item.skillId, item.digest)
+          .then((skill) => ({
+            selection: {
+              kind: skill.kind,
+              ref: { source: skill.source, skillId: skill.skillId, digest: skill.digest },
+            },
+            name: skill.name,
+            description: skill.description,
+            content: skill.content,
+            packagePath: skill.packagePath,
+            activationPolicy: skill.activationPolicy,
+            compatibility: skill.compatibility,
+          }))
+          .catch((error: unknown) => {
+            // An unusable manual package must not prevent other Skills from being listed or used.
+            if (item.activationPolicy === 'manual' && error instanceof SkillStoreError) return null;
+            throw error;
+          }),
       ),
     );
-    const forRuntime = (runtime: 'codex' | 'claude' | 'grok' | 'provider') =>
+    const forRuntime = (runtime: SkillRuntime) =>
       resolved
+        .filter((skill) => skill !== null)
         .filter(({ compatibility }) => compatibility.runtimeSupport[runtime] !== 'blocked')
+        .slice(0, 32)
         .map((skill) => projectResolvedSkillForRuntime(skill, runtime));
     const byRuntime = {
       codex: forRuntime('codex'),
@@ -205,11 +222,20 @@ export class SkillSettingsService {
       provider: forRuntime('provider'),
     };
     this.contextCatalogEntries = entries;
-    this.autoCandidatesByRuntime = byRuntime;
+    this.fullAccessCandidatesByRuntime = byRuntime;
+    const approvedFor = (runtime: SkillRuntime) =>
+      byRuntime[runtime].filter((item) => item.activationPolicy === 'auto-allowed');
+    this.autoCandidatesByRuntime = {
+      codex: approvedFor('codex'),
+      claude: approvedFor('claude'),
+      grok: approvedFor('grok'),
+      provider: approvedFor('provider'),
+    };
   }
 
   markContextCatalogUnavailable(): void {
     this.autoCandidatesByRuntime = { codex: [], claude: [], grok: [], provider: [] };
+    this.fullAccessCandidatesByRuntime = this.autoCandidatesByRuntime;
     this.contextCatalogEntries = BUILTIN_SKILL_IDS.map((skillId) => ({
       source: 'builtin' as const,
       skillId,
@@ -247,6 +273,7 @@ export class SkillSettingsService {
       description: string;
       compatibility?: SkillCompatibilityReport | undefined;
     }[] = [],
+    autoCandidates: readonly TurnSkillSelection[] = [],
   ): string {
     if (this.contextCatalogEntries.length === 0)
       throw new SkillSettingsError('NOT_FOUND', 'SkillカタログをTurn開始前に取得できません');
@@ -284,6 +311,7 @@ export class SkillSettingsService {
       return buildSkillCatalogContext(
         [...this.contextCatalogEntries, ...nativeEntries],
         effectiveSelections,
+        autoCandidates,
       );
     } catch (error) {
       if (error instanceof SkillCatalogContextError)
@@ -293,6 +321,106 @@ export class SkillSettingsService {
         );
       throw error;
     }
+  }
+
+  async readSkillReference(ref: SkillRef, path: string, offset: number) {
+    if (
+      ref.source !== 'created' ||
+      !path.startsWith('references/') ||
+      !path.endsWith('.md') ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0
+    )
+      throw new SkillSettingsError(
+        'INVALID_SKILL',
+        'Skillの参照パスまたは読み取り位置が無効です。',
+      );
+    const snapshot = await (await this.getStore()).readCreatedSkillSource(ref.skillId, ref.digest);
+    // Select by exact package membership. Never resolve a model-supplied path on disk.
+    const file = snapshot.files.find((item) => item.path === path);
+    if (!file || offset > file.content.length)
+      throw new SkillSettingsError(
+        'NOT_FOUND',
+        '指定された参照資料または読み取り位置が見つかりません。',
+      );
+    const content = file.content.slice(offset, offset + 12000);
+    const end = offset + content.length;
+    return {
+      skillId: ref.skillId,
+      path,
+      content,
+      nextOffset: end < file.content.length ? end : null,
+    };
+  }
+
+  async deriveForSprintCoder(
+    sourceId: string,
+    adapt: (manifest: string, paths: string[]) => Promise<string | null>,
+    checkPermission: () => void,
+  ): Promise<string> {
+    const store = await this.getStore();
+    const source = (await store.listSelectable()).find(
+      (item) =>
+        item.source === 'created' &&
+        item.skillId === sourceId &&
+        item.enabled &&
+        item.kind === 'chat',
+    );
+    if (!source)
+      throw new SkillSettingsError('NOT_FOUND', '指定した有効なChat Skillが見つかりません。');
+    const targetId = 'sprintcoder-' + source.skillId;
+    await store.assertCreatedSkillNameAvailable(targetId);
+    const snapshot = await store.readCreatedSkillSource(source.skillId, source.digest);
+    const manifest = snapshot.files.find((file) => file.path === 'SKILL.md')!;
+    const metadata = analyzeSkillPackage(Buffer.from(manifest.content));
+    checkPermission();
+    const output = await adapt(
+      manifest.content,
+      snapshot.files.map((file) => file.path),
+    );
+    checkPermission();
+    const instructions = output?.trim();
+    if (!instructions || instructions.length >= 8192)
+      throw new SkillSettingsError(
+        'INVALID_SKILL',
+        'モデルから派生Skillの完全な手順を取得できませんでした。',
+      );
+    const frontmatter = {
+      ...metadata.frontmatter,
+      name: targetId,
+      description: 'Sprint Coder向け。' + metadata.description,
+    };
+    const content = [
+      '---',
+      stringify(frontmatter, { lineWidth: 0 }).trimEnd(),
+      '---',
+      '',
+      '# ' + targetId,
+      '',
+      instructions,
+      '',
+      '## 元Skillの手順',
+      '',
+      metadata.body.trimStart(),
+    ].join('\n');
+    if (content.length > MAX_EXECUTABLE_SKILL_CHARACTERS)
+      throw new SkillSettingsError(
+        'INVALID_SKILL',
+        '派生Skillの定義が実行可能な長さを超えています。',
+      );
+    const files = snapshot.files.map((file) =>
+      file.path === 'SKILL.md' ? { path: file.path, content } : file,
+    );
+    const validation = store.validateCreatedSkill(targetId, files);
+    if (validation.compatibility.requiresConversion)
+      throw new SkillSettingsError('INVALID_SKILL', '派生SkillをChat Skillとして読み込めません。');
+    const installed = await store.installCreatedSkill(targetId, files, async () => {
+      await store.resolveSelectable('created', source.skillId, source.digest);
+      checkPermission();
+    });
+    await this.refreshContextCatalog();
+    await store.resolveSelectable('created', targetId, installed.digest);
+    return targetId;
   }
 
   async acceptsGithubSkillPackage(skillId: string, files: readonly CreatedSkillFile[]) {
@@ -340,10 +468,7 @@ export class SkillSettingsService {
   }
 
   async listDrafts(): Promise<SkillDraft[]> {
-    const stored = await (await this.getStore()).listCreatedDrafts();
-    this.drafts.clear();
-    for (const draft of stored) this.drafts.set(draft.id, draft);
-    return stored;
+    return (await this.getStore()).listCreatedDrafts();
   }
 
   async createDraft(input: SkillDraftCreateInput): Promise<SkillDraft> {
@@ -357,6 +482,22 @@ export class SkillSettingsService {
           : 'Chat SkillへTeam Blueprintを含めることはできません',
       );
     assertDraftCompatibility(validation.compatibility);
+    return this.saveDraft(store, validation, input.files);
+  }
+
+  async importDraftFromFolder(folder: string): Promise<SkillDraft> {
+    const store = await this.getStore();
+    const { skillId, files } = await store.readSelectedDraftSource(folder);
+    const validation = store.validateCreatedSkill(skillId, files);
+    return this.saveDraft(store, validation, files, validation.compatibility);
+  }
+
+  private async saveDraft(
+    store: SkillStore,
+    validation: CreatedSkillValidation,
+    files: readonly CreatedSkillFile[],
+    compatibility?: SkillCompatibilityReport,
+  ): Promise<SkillDraft> {
     await store.assertCreatedSkillNameAvailable(validation.skillId);
     const now = new Date(this.now()).toISOString();
     const draft: SkillDraft = {
@@ -366,51 +507,117 @@ export class SkillSettingsService {
       name: validation.name,
       description: validation.description,
       digest: validation.digest,
-      files: input.files.map((file) => ({ ...file })),
+      files: files.map((file) => ({ ...file })),
+      ...(compatibility === undefined ? {} : { compatibility }),
       createdAt: now,
       updatedAt: now,
     };
     await store.saveCreatedDraft(draft);
-    this.drafts.set(draft.id, draft);
     return draft;
   }
 
-  async installDraft(draftId: string, expectedDigest: string): Promise<SkillCatalogItem> {
-    const draft =
-      this.drafts.get(draftId) ?? (await this.listDrafts()).find(({ id }) => id === draftId);
-    if (draft === undefined)
-      throw new SkillSettingsError('NOT_FOUND', 'Skill Draftが見つかりません');
-    if (draft.digest !== expectedDigest)
+  /** Read the exact persisted draft the Main proposal can display for review. */
+  async loadDraftForInstall(draftId: string, expectedDigest?: string): Promise<SkillDraft> {
+    return this.readInstallableDraft(await this.getStore(), draftId, expectedDigest);
+  }
+
+  private async readInstallableDraft(
+    store: SkillStore,
+    draftId: string,
+    expectedDigest?: string,
+    expectedSkillId?: string,
+  ): Promise<SkillDraft> {
+    const draft = await store.readCreatedDraft(draftId);
+    if (draft === null) throw new SkillSettingsError('NOT_FOUND', 'Skill Draftが見つかりません');
+    if (
+      (expectedDigest !== undefined && draft.digest !== expectedDigest) ||
+      (expectedSkillId !== undefined && draft.skillId !== expectedSkillId)
+    )
       throw new SkillSettingsError('SOURCE_CHANGED', SKILL_DRAFT_SOURCE_CHANGED);
-    const validation = (await this.getStore()).validateCreatedSkill(draft.skillId, draft.files);
+    const validation = store.validateCreatedSkill(draft.skillId, draft.files);
     assertDraftCompatibility(validation.compatibility);
-    const installed = await (await this.getStore()).installCreatedSkill(draft.skillId, draft.files);
-    await (await this.getStore()).removeCreatedDraft(draftId);
-    this.drafts.delete(draftId);
-    await this.refreshContextCatalog();
     return {
-      ref: {
-        skillId: installed.skillId,
-        source: installed.source,
-        digest: installed.digest,
-      },
-      kind: installed.kind,
-      name: installed.name,
-      description: installed.description,
-      enabled: installed.enabled,
-      activationPolicy: installed.activationPolicy,
-      compatibility: installed.compatibility,
-      removable: installed.removable,
-      exportable: installed.exportable,
+      ...draft,
+      name: validation.name,
+      description: validation.description,
+      compatibility: validation.compatibility,
     };
   }
 
+  async installDraft(
+    draftId: string,
+    expectedDigest: string,
+    beforeCommit?: () => void,
+    expectedSkillId?: string,
+  ): Promise<SkillCatalogItem> {
+    const store = await this.getStore();
+    return store.withCreatedDraftMutation(draftId, async () => {
+      const readBeforePublication = async (skillId: string | undefined) => {
+        try {
+          return await this.readInstallableDraft(store, draftId, expectedDigest, skillId);
+        } catch (error) {
+          const publicError = skillSettingsPublicError(error);
+          if (publicError.code === 'NOT_FOUND' || publicError.code === 'SOURCE_CHANGED')
+            throw new SkillDraftChangedBeforePublicationError(
+              publicError.code,
+              publicError.message,
+            );
+          throw error;
+        }
+      };
+      beforeCommit?.();
+      const draft = await readBeforePublication(expectedSkillId);
+      const verifyCommit =
+        beforeCommit === undefined
+          ? undefined
+          : async () => {
+              await readBeforePublication(draft.skillId);
+              beforeCommit();
+            };
+      const installed = await store
+        .installCreatedSkill(draft.skillId, draft.files, verifyCommit)
+        .catch(async (error: unknown) => {
+          if (!(error instanceof SkillStoreError && error.code === 'NAME_EXISTS')) throw error;
+          // An interrupted install can leave the same Skill published with its draft still present.
+          const existing = (await store.listSelectable()).find(
+            ({ source, skillId, digest }) =>
+              source === 'created' && skillId === draft.skillId && digest === expectedDigest,
+          );
+          if (existing === undefined) throw error;
+          if (beforeCommit !== undefined) {
+            // The Skill is already published in this recovery path. A failed reread is uncertain.
+            await this.readInstallableDraft(store, draftId, expectedDigest, draft.skillId);
+            beforeCommit();
+          }
+          return existing;
+        });
+      await store.removeCreatedDraft(draftId);
+      await this.refreshContextCatalog();
+      return {
+        ref: {
+          skillId: installed.skillId,
+          source: installed.source,
+          digest: installed.digest,
+        },
+        kind: installed.kind,
+        name: installed.name,
+        description: installed.description,
+        enabled: installed.enabled,
+        activationPolicy: installed.activationPolicy,
+        compatibility: installed.compatibility,
+        removable: installed.removable,
+        exportable: installed.exportable,
+      };
+    });
+  }
+
   async discardDraft(draftId: string): Promise<void> {
-    const exists =
-      this.drafts.has(draftId) || (await this.listDrafts()).some(({ id }) => id === draftId);
-    if (!exists) throw new SkillSettingsError('NOT_FOUND', 'Skill Draftが見つかりません');
-    await (await this.getStore()).removeCreatedDraft(draftId);
-    this.drafts.delete(draftId);
+    const store = await this.getStore();
+    await store.withCreatedDraftMutation(draftId, async () => {
+      if ((await store.readCreatedDraft(draftId)) === null)
+        throw new SkillSettingsError('NOT_FOUND', 'Skill Draftが見つかりません');
+      await store.removeCreatedDraft(draftId);
+    });
   }
 
   async resolveSelections(
@@ -481,7 +688,12 @@ export class SkillSettingsService {
     return [...this.autoCandidatesByRuntime[runtime]];
   }
 
-  pinnedAutoCandidates(runtime: 'codex' | 'claude' | 'grok' | 'provider'): ResolvedTurnSkill[] {
+  pinnedAutoCandidates(runtime: SkillRuntime, fullAccess = false): ResolvedTurnSkill[] {
+    if (fullAccess)
+      return this.fullAccessCandidatesByRuntime[runtime].map((item) => ({
+        ...item,
+        activationPolicy: 'auto-allowed',
+      }));
     return [...this.autoCandidatesByRuntime[runtime]];
   }
 
@@ -542,6 +754,13 @@ export class SkillSettingsError extends Error {
   ) {
     super(message);
     this.name = 'SkillSettingsError';
+  }
+}
+
+export class SkillDraftChangedBeforePublicationError extends SkillSettingsError {
+  constructor(code: 'NOT_FOUND' | 'SOURCE_CHANGED', message: string) {
+    super(code, message);
+    this.name = 'SkillDraftChangedBeforePublicationError';
   }
 }
 

@@ -68,6 +68,7 @@ describe('Task Turn subscription projection boundary', () => {
     useAppStore.setState({
       selectedTaskId: null,
       turnByTask: {},
+      latestFailedTurnIdByTask: {},
       queuedByTask: {},
       lastSeqByTask: {},
       messagesByTask: {},
@@ -80,7 +81,7 @@ describe('Task Turn subscription projection boundary', () => {
     }),
   );
 
-  it('keeps only Skill creator on follow-up messages and clears it when the draft arrives', async () => {
+  it('keeps explicit Skills on follow-up messages and after the draft arrives', async () => {
     const creator = {
       kind: 'chat' as const,
       ref: { source: 'builtin' as const, skillId: 'skill-creator', digest: 'a'.repeat(64) },
@@ -100,8 +101,11 @@ describe('Task Turn subscription projection boundary', () => {
     });
     await useAppStore.getState().startTurn('task-a', 'Skill作成を始める');
     await useAppStore.getState().startTurn('task-a', 'レビューに使います');
-    expect(start.mock.calls.map(([call]) => call.skills)).toEqual([[creator, ordinary], [creator]]);
-    expect(selection).toHaveBeenLastCalledWith('task-a', [creator]);
+    expect(start.mock.calls.map(([call]) => call.skills)).toEqual([
+      [creator, ordinary],
+      [creator, ordinary],
+    ]);
+    expect(selection).not.toHaveBeenCalled();
     useAppStore.setState({ draftByTask: { 'task-a': '次の質問 $skill-creator' } });
     handleTurnEvent(
       'task-a',
@@ -124,8 +128,8 @@ describe('Task Turn subscription projection boundary', () => {
       },
       useAppStore.setState,
     );
-    expect(useAppStore.getState().skillSelectionByTask['task-a']).toEqual([]);
-    expect(useAppStore.getState().draftByTask['task-a']).toBe('次の質問 ');
+    expect(useAppStore.getState().skillSelectionByTask['task-a']).toEqual([creator, ordinary]);
+    expect(useAppStore.getState().draftByTask['task-a']).toBe('次の質問 $skill-creator');
     expect(useAppStore.getState().skillDraftsByTask['task-a']).toHaveLength(1);
   });
   afterEach(() => {
@@ -254,12 +258,14 @@ describe('Task Turn subscription projection boundary', () => {
       Promise.resolve({
         ...snapshot(2),
         turnFailures: [{ turnId: 'old-turn', reason: 'api_timeout' }],
+        latestFailedTurnId: 'old-turn',
       }),
     ]);
     await useAppStore.getState().selectTask('task-a');
     expect(useAppStore.getState().turnFailuresByTask['task-a']).toEqual({
       'old-turn': 'api_timeout',
     });
+    expect(useAppStore.getState().latestFailedTurnIdByTask['task-a']).toBe('old-turn');
     h.subscriptions[0]!.listener({
       type: 'turn.completed',
       taskId: 'task-a',
@@ -273,6 +279,23 @@ describe('Task Turn subscription projection boundary', () => {
       'old-turn': 'api_timeout',
       'turn-a': 'cli_credentials',
     });
+    expect(useAppStore.getState().latestFailedTurnIdByTask['task-a']).toBe('turn-a');
+  });
+
+  it('keeps a cached failure identity unavailable when the replacement snapshot fails', async () => {
+    const replacement = deferred<TurnSnapshot>();
+    harness([
+      Promise.resolve({ ...snapshot(2), latestFailedTurnId: 'cached-failure' }),
+      replacement.promise,
+    ]);
+    await useAppStore.getState().selectTask('task-a');
+    expect(useAppStore.getState().latestFailedTurnIdByTask['task-a']).toBe('cached-failure');
+    const reselected = useAppStore.getState().selectTask('task-a');
+    expect(useAppStore.getState().latestFailedTurnIdByTask['task-a']).toBeUndefined();
+    replacement.reject(new Error('synthetic snapshot failure'));
+    await reselected;
+    expect(useAppStore.getState().loadingMessages).toBe(false);
+    expect(useAppStore.getState().latestFailedTurnIdByTask['task-a']).toBeUndefined();
   });
 
   it('keeps a card withdrawn unanswered in the history, and records a stopped Turn (issue #1285)', async () => {

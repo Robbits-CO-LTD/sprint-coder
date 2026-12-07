@@ -82,8 +82,6 @@ describe('colours written outside the themes', () => {
     '#fff': '--on-color-light / the close button on its red',
     // Windows' own close-button red, the same in every theme.
     '#c42b1c': '.window-control--close:hover',
-    // The Setup's dark stage, which the veil continues for a moment (setup.css owns that colour).
-    '#070b14': 'the veil as the Setup lets go of the window',
   };
 
   function literalsOutsideThemes(css: string): string[] {

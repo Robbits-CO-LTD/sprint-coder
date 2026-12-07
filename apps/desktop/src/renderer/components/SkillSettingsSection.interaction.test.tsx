@@ -8,6 +8,53 @@ import { useAppStore } from '../store/appStore';
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('refreshes the active task catalog when automatic selection changes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const initial = useAppStore.getState();
+  useAppStore.setState({ selectedTaskId: 'task-review' });
+  let policy = 'manual';
+  const list = vi.fn(async () => ({
+    revision: policy,
+    items: [
+      {
+        ref: { source: 'created', skillId: 'review', digest: 'a'.repeat(64) },
+        name: 'Review',
+        enabled: true,
+        activationPolicy: policy,
+      },
+    ],
+  }));
+  Object.defineProperty(window, 'sprintCoder', {
+    configurable: true,
+    value: {
+      skills: {
+        list,
+        listDrafts: async () => [],
+        setActivationPolicy: async (_ref: unknown, next: string) => {
+          policy = next;
+        },
+      },
+    },
+  });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<SkillSettingsSection active />));
+    const toggle = [...container.querySelectorAll('button')].find(
+      (button) => button.textContent === '自動選択 OFF',
+    )!;
+    await act(async () => toggle.click());
+    expect(list).toHaveBeenCalledWith('task-review');
+    expect(useAppStore.getState().skillCatalog[0]?.activationPolicy).toBe('auto-allowed');
+    await act(async () => toggle.click());
+    expect(useAppStore.getState().skillCatalog[0]?.activationPolicy).toBe('manual');
+  } finally {
+    await act(async () => root.unmount());
+    Reflect.deleteProperty(window, 'sprintCoder');
+    useAppStore.setState(initial, true);
+  }
+});
+
 it('shows export success, cancellation and failure without exposing the destination', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const item = {
@@ -94,6 +141,79 @@ it('explains a failed AI-assisted Skill creation and lets the user retry', async
     expect(container.querySelector('[role="alert"]')).toBeNull();
   } finally {
     await act(async () => root.unmount());
+  }
+});
+
+it('imports a folder as a draft, handles cancellation and prevents installing a draft that needs conversion', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const draft: SkillDraft = {
+    id: 'draft-local',
+    kind: 'chat',
+    skillId: 'review',
+    name: 'Review',
+    description: 'Review files',
+    digest: 'a'.repeat(64),
+    files: [{ path: 'SKILL.md', content: 'Read @guide.md.' }],
+    compatibility: {
+      profile: 'claude-native',
+      runtimeSupport: { codex: 'blocked', claude: 'full', grok: 'blocked', provider: 'blocked' },
+      features: ['claude:file-reference'],
+      requestedTools: [],
+      warnings: [],
+      blockers: ['@によるファイル参照は変換が必要です。'],
+      requiresConversion: true,
+      nativeModeConsentRequired: true,
+    },
+    createdAt: '2026-10-27T00:00:00.000Z',
+    updatedAt: '2026-10-27T00:00:00.000Z',
+  };
+  const listDrafts = vi.fn<() => Promise<SkillDraft[]>>().mockResolvedValue([]);
+  const importFolder = vi
+    .fn<() => Promise<SkillDraft | null>>()
+    .mockResolvedValueOnce(null)
+    .mockImplementationOnce(async () => {
+      listDrafts.mockResolvedValue([draft]);
+      return draft;
+    });
+  const installDraft = vi.fn();
+  const discardDraft = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(window, 'sprintCoder', {
+    configurable: true,
+    value: {
+      skills: {
+        list: vi.fn().mockResolvedValue({ items: [] }),
+        listDrafts,
+        importFolder,
+        installDraft,
+        discardDraft,
+      },
+    },
+  });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const button = (label: string) =>
+    [...container.querySelectorAll('button')].find(({ textContent }) => textContent === label)!;
+  try {
+    await act(async () => root.render(<SkillSettingsSection active />));
+    await act(async () => button('フォルダーから取り込む').click());
+    expect(container.querySelector('.settings-skill-draft-card')).toBeNull();
+    await act(async () => button('フォルダーから取り込む').click());
+    const card = container.querySelector('.settings-skill-draft-card')!;
+    expect(card.textContent).toContain('変換が必要です');
+    expect(card.textContent).toContain('@によるファイル参照');
+    await act(async () => {
+      card.querySelector('details')!.open = true;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(card.querySelector('pre')?.textContent).toBe('Read @guide.md.');
+    expect(button('内容を確認してインストール').disabled).toBe(true);
+    expect(installDraft).not.toHaveBeenCalled();
+    await act(async () => button('破棄').click());
+    expect(discardDraft).toHaveBeenCalledExactlyOnceWith('draft-local');
+    expect(container.querySelector('.settings-skill-draft-card')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    Reflect.deleteProperty(window, 'sprintCoder');
   }
 });
 

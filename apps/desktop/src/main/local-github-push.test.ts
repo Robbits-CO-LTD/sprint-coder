@@ -64,6 +64,7 @@ async function fixture() {
     undefined,
     {
       snapshot: loadProjectPermissionSettings,
+      snapshotGlobal: () => ({ valid: true, allow: [], deny: [], digest: '' }),
     },
   );
   const pathFor = (oid: string) => join(root, '.git', 'objects', oid.slice(0, 2), oid.slice(2));

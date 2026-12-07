@@ -415,8 +415,8 @@ describe('ProviderConnectionService', () => {
     expect(stored).toBe(false);
   });
 
-  it('rejects LAN HTTP before storing a local Profile Connection', () => {
-    let stored = false;
+  it('requires confirmed endpoint approval before storing a LAN Profile Connection', async () => {
+    const stored: string[] = [];
     const profiles = new MainProviderProfileRegistry();
     profiles.register(LOCAL_PROVIDER_PROFILES[0]!);
     const service = new ProviderConnectionService(
@@ -425,8 +425,8 @@ describe('ProviderConnectionService', () => {
         createProviderConnection: (connection) => connection,
       },
       {
-        put: () => {
-          stored = true;
+        put: (secret) => {
+          stored.push(secret);
           return 'provider-secret:00000000-0000-4000-8000-000000000007';
         },
         delete: () => undefined,
@@ -442,7 +442,22 @@ describe('ProviderConnectionService', () => {
         displayName: 'LAN LocalAI',
         baseUrl: 'http://192.168.1.20:8080/v1',
       }),
-    ).toThrow('must use HTTPS or loopback HTTP');
-    expect(stored).toBe(false);
+    ).toThrow('requires a confirmed endpoint approval');
+    expect(stored).toEqual([]);
+    const baseUrl = 'http://192.168.1.20:8080/v1';
+    const endpoint = await endpointPolicy.prepareBaseUrl(baseUrl);
+    service.createProfile(
+      {
+        profileId: LOCAL_PROVIDER_PROFILES[0]!.id,
+        displayName: 'LAN LocalAI',
+        baseUrl,
+      },
+      endpoint,
+    );
+    expect(endpoint.trust).toBe('trusted-remote');
+    expect(parseOpenAICompatibleCredential(stored[0]!)).toEqual({
+      baseUrl,
+      endpointDigest: endpoint.digest,
+    });
   });
 });

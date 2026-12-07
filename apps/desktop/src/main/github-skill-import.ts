@@ -1,7 +1,5 @@
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { homedir } from 'node:os';
-import { promisify } from 'node:util';
+import { posix } from 'node:path';
 import { z } from 'zod';
 import type { PermissionPolicyRecord } from './persistence';
 import {
@@ -9,14 +7,14 @@ import {
   MAX_EXECUTABLE_SKILL_CHARACTERS,
   type CreatedSkillFile,
 } from './skill-store';
+import { githubRestCredential } from './github-issue';
 import { analyzeSkillPackage } from './skill-compatibility';
 
-const run = promisify(execFile);
 const githubRepo =
   /https:\/\/github\.com\/([a-z\d][a-z\d-]{0,38})\/([a-z\d_.-]{1,100})(?:\/(?![a-z\d._/%?#-]))?(?![a-z\d._/%?#@:-])/giu;
 const skillName = '[a-z0-9][a-z0-9._-]{0,127}';
 const requestPattern = new RegExp(
-  '^(?:(?:この|指定の|こちらの)?(?:GitHubの)?リポジトリ(?:から|内の|の))?' +
+  '^(?:(?:この|指定の|こちらの)?(?:GitHubの)?(?:Skillの)?(?:リポジトリ|repository)(?:から|内の|の))?' +
     '(?:から)?(?:Sprint\\s*Coderに)?(実装(?:系|用|向け)?(?:の)?|フロントエンド(?:実装)?(?:用|系|の)?|' +
     skillName +
     '(?:の)?)?' +
@@ -25,7 +23,35 @@ const requestPattern = new RegExp(
   'iu',
 );
 
-export type GithubSkillRequest = { repo: string; selector: string; another?: boolean };
+export type GithubSkillRequest = {
+  repo: string;
+  selector: string;
+  another?: boolean;
+  exactName?: { platform?: string };
+  path?: string;
+  ref?: string;
+};
+
+export const githubSkillLocationSchema = z
+  .object({
+    repo: z
+      .string()
+      .regex(/^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/iu)
+      .refine((repo) => !['.', '..'].includes(repo.split('/')[1]!)),
+    path: z
+      .string()
+      .max(1024)
+      .regex(/^(?:[^\\/\p{C}]+\/)*SKILL\.md$/u)
+      .refine((path) => !path.split('/').some((part) => part === '.' || part === '..'))
+      .optional(),
+    ref: z
+      .string()
+      .max(255)
+      .regex(/^[\w.-]+(?:\/[\w.-]+)*$/u)
+      .refine((ref) => !ref.includes('..') && ref !== '.')
+      .optional(),
+  })
+  .strict();
 
 function repositoryIn(text: string) {
   const normalized = text.trim().replace(/\[(https:\/\/github\.com\/[^\s\]]+)\]\(\1\)/giu, '$1');
@@ -40,9 +66,21 @@ function repositoryIn(text: string) {
 export function githubSkillRequest(
   text: string,
   previousUserMessage?: () => string | undefined,
+  immediatelyPreviousUserMessage?: () => string | undefined,
 ): GithubSkillRequest | null {
   const direct = repositoryIn(text);
   const rest = (direct?.rest ?? text).replace(/\s+/gu, '');
+  if (direct === null && /^入れて(?:ください|下さい|ほしい|欲しい)?[。！!]?$/u.test(rest)) {
+    const previous = repositoryIn(immediatelyPreviousUserMessage?.() ?? '');
+    if (!previous) return null;
+    const action = previous.rest
+      .replace(/\s+/gu, '')
+      .replace(/入れ(?:られ|れ)ますか[？?。]?$/u, '入れて');
+    const precedingRequest = requestPattern.exec(action);
+    return precedingRequest
+      ? { repo: previous.repo, selector: (precedingRequest[1] ?? '').replace(/の$/u, '') }
+      : null;
+  }
   const another = /^(?:(?:このリポジトリ)?から)?(?:ほか|他|別)の/u.test(rest);
   const intent = requestPattern.exec(another ? rest.replace(/(?:ほか|他|別)の/u, '') : rest);
   if (!intent) return null;
@@ -58,6 +96,82 @@ export function githubSkillRequest(
     selector: (intent[1] ?? '').replace(/の$/u, ''),
     ...(another ? { another: true } : {}),
   };
+}
+
+const batchIntent =
+  /^(?:さっき|先ほど|直前|前述)の(?:実装系の?)?(?:skills?|スキル)(?:を)?([1-9]\d?)(?:つ|件|個)(?:とも|全部|すべて)(?:入れて|導入して|インストールして|取り込んで)(?:ください)?[。！!]?$/iu;
+
+// Only use a list from this conversation and the repository named by its user.
+// An unanswered follow-up or an unrelated subsequent discussion adds no candidates.
+export function previousGithubSkillBatch(
+  text: string,
+  history: () => ReadonlyArray<{ author: string; content: string; turnId: string | null }>,
+): GithubSkillRequest[] | null {
+  const intent = batchIntent.exec(text.trim().replace(/\s+/gu, ''));
+  if (!intent) return null;
+  const messages = history();
+  const count = Number(intent[1]);
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    if (message.author !== 'assistant' || !/(?:skill|スキル)/iu.test(message.content)) continue;
+    const rows = [
+      ...message.content.matchAll(
+        /^\s*[-*]\s+(?:\*\*)?\x60([a-z0-9][a-z0-9._-]{0,127})\x60(?:\*\*)?(.*)$/gimu,
+      ),
+    ];
+    if (!rows.length) continue;
+    const source = messages
+      .slice(0, i)
+      .reverse()
+      .find((m) => m.author === 'user' && m.turnId === message.turnId);
+    const repo = source && repositoryIn(source.content)?.repo;
+    if (
+      !source ||
+      !repo ||
+      !/(?:skill|スキル)/iu.test(source.content) ||
+      rows.length !== count ||
+      new Set(rows.map((row) => row[1]?.toLowerCase())).size !== count
+    )
+      return [];
+    const platform = /\b([a-z][a-z\d_-]+)\s*(?:向け|用)の?/iu
+      .exec(message.content)?.[1]
+      ?.toLowerCase();
+    const requests: GithubSkillRequest[] = [];
+    for (const row of rows) {
+      const name = row[1]!;
+      const links = [
+        ...row[2]!.matchAll(
+          /https:\/\/github\.com\/([^/\s)]+\/[^/\s)]+)\/blob\/([^/\s)]+)\/([^\s)]+)/giu,
+        ),
+      ];
+      if (links.length) {
+        const link = links[0]!;
+        const location = githubSkillLocationSchema.safeParse({
+          repo: link[1],
+          ref: link[2],
+          path: link[3],
+        });
+        if (
+          links.length !== 1 ||
+          !location.success ||
+          location.data.repo.toLowerCase() !== repo.toLowerCase() ||
+          location.data.path?.split('/').at(-2) !== name
+        )
+          return [];
+        requests.push({
+          repo,
+          selector: name,
+          ...(location.data.ref ? { ref: location.data.ref } : {}),
+          path: link[3]!,
+        });
+      } else {
+        if (/https?:\/\//iu.test(row[2]!)) return [];
+        requests.push({ repo, selector: name, exactName: platform ? { platform } : {} });
+      }
+    }
+    return requests;
+  }
+  return [];
 }
 
 export class GithubSkillImportError extends Error {}
@@ -92,29 +206,47 @@ const treeSchema = z.object({
 });
 type ApiRead = (path: string, signal: AbortSignal) => Promise<unknown>;
 
-const githubApi: ApiRead = async (path, signal) => {
-  try {
-    // Fixed API host and argument vector. The CLI authenticates locally; credentials and repository files
-    // are never passed on a subprocess command line.
-    const { stdout } = await run(
-      process.platform === 'win32' ? 'gh.exe' : 'gh',
-      ['api', '--hostname', 'github.com', path],
-      {
-        cwd: homedir(),
-        windowsHide: true,
-        signal,
-        timeout: 30_000,
-        maxBuffer: 16 * 1024 * 1024,
-        env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' },
-      },
-    );
-    return JSON.parse(stdout) as unknown;
-  } catch {
-    throw new GithubSkillImportError(
-      'GitHubから取得できません。GitHub CLI（gh）のインストールと、このリポジトリを読めるアカウントでのログインを確認してください。',
-    );
-  }
-};
+export function createGithubSkillReader(
+  readToken = githubRestCredential,
+  fetchRequest = fetch,
+): ApiRead {
+  let credential: Promise<string | undefined> | undefined;
+  // A single installation resolves a mutable branch once, even for a batch.
+  const metadata = new Map<string, unknown>();
+  return async (path, signal) => {
+    signal.throwIfAborted();
+    const url = new URL('https://api.github.com/' + path);
+    if (url.origin !== 'https://api.github.com' || !url.pathname.startsWith('/repos/'))
+      throw new GithubSkillImportError('GitHubの取得先を確認できません。');
+    if (metadata.has(path)) return metadata.get(path);
+    credential ??= readToken(signal).catch(() => undefined);
+    const token = await credential;
+    signal.throwIfAborted();
+    try {
+      const response = await fetchRequest(url, {
+        signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+        redirect: 'error',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          ...(token ? { Authorization: 'Bearer ' + token } : {}),
+        },
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new GithubSkillImportError(
+          'GitHubから取得できませんでした（HTTP ' + response.status + '）。',
+        );
+      }
+      const result: unknown = await response.json();
+      if (!path.includes('/git/blobs/')) metadata.set(path, result);
+      return result;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof GithubSkillImportError) throw error;
+      throw new GithubSkillImportError('GitHubからSkillを読み込めませんでした。');
+    }
+  };
+}
 
 type TreeEntry = z.infer<typeof treeSchema>['tree'][number];
 export type SkillCandidate = { name: string; description: string };
@@ -161,6 +293,40 @@ async function readOriginal(base: string, entry: TreeEntry, signal: AbortSignal,
     throw new UnsupportedPackageError('バイナリファイルを含むSkillを原文のまま登録できません。');
   return content;
 }
+async function githubSkillTree(
+  repo: string,
+  ref: string | undefined,
+  signal: AbortSignal,
+  read: ApiRead,
+) {
+  const base = 'repos/' + repo;
+  const revision = z
+    .object({ sha: hash })
+    .parse(await read(base + '/commits/' + encodeURIComponent(ref ?? 'HEAD'), signal)).sha;
+  const tree = treeSchema.safeParse(
+    await read(base + '/git/trees/' + revision + '?recursive=1', signal),
+  );
+  if (!tree.success)
+    throw new GithubSkillImportError('GitHubのファイル一覧を完全に取得できません。');
+  const entries = tree.data.tree;
+  const manifests = entries.filter((e) => /(?:^|\/)SKILL\.md$/u.test(e.path) && e.type === 'blob');
+  return { base, revision, entries, manifests };
+}
+
+export async function listGithubSkillPaths(
+  repo: string,
+  ref: string | undefined,
+  signal: AbortSignal,
+) {
+  const { revision, manifests } = await githubSkillTree(
+    repo,
+    ref,
+    signal,
+    createGithubSkillReader(),
+  );
+  return { revision, paths: manifests.map((entry) => entry.path) };
+}
+
 export async function downloadGithubSkill(
   request: GithubSkillRequest,
   signal: AbortSignal,
@@ -169,25 +335,24 @@ export async function downloadGithubSkill(
     review?: SkillReviewer;
     progress?: (text: string) => void;
     acceptsPackage?: (skillId: string, files: readonly CreatedSkillFile[]) => Promise<boolean>;
+    includeSharedReferences?: boolean;
     installed?: readonly string[];
     checkPermission?: () => void;
   } = {},
 ) {
   const { review, progress, installed = [] } = options;
+  const sessionRead = options.read ?? createGithubSkillReader();
   const read: ApiRead = (path, signal) => {
     signal.throwIfAborted();
     options.checkPermission?.();
-    return (options.read ?? githubApi)(path, signal);
+    return sessionRead(path, signal);
   };
-  const base = 'repos/' + request.repo;
-  const revision = z.object({ sha: hash }).parse(await read(base + '/commits/HEAD', signal)).sha;
-  const tree = treeSchema.safeParse(
-    await read(base + '/git/trees/' + revision + '?recursive=1', signal),
+  const { base, revision, entries, manifests } = await githubSkillTree(
+    request.repo,
+    request.ref,
+    signal,
+    read,
   );
-  if (!tree.success)
-    throw new GithubSkillImportError('GitHubのファイル一覧を完全に取得できません。');
-  const entries = tree.data.tree;
-  const manifests = entries.filter((e) => /(?:^|\/)SKILL\.md$/u.test(e.path) && e.type === 'blob');
   const directory = (entry: TreeEntry) => entry.path.slice(0, -'SKILL.md'.length);
   const folderName = (entry: TreeEntry) =>
     directory(entry).split('/').at(-2) || request.repo.split('/')[1]!;
@@ -210,17 +375,77 @@ export async function downloadGithubSkill(
       );
     const skillId = folderName(chosen);
     progress?.('「' + skillId + '」の全ファイルを原本と照合します。');
+    const byPath = new Map(entries.map((entry) => [entry.path, entry]));
+    const locations = new Map(selected.map((entry) => [entry.path, entry.path.slice(dir.length)]));
+    const queue = [...selected];
     const files: CreatedSkillFile[] = [];
-    for (const e of selected)
-      files.push({
-        path: e.path.slice(dir.length),
-        content: materials.get(e.sha) ?? (await readOriginal(base, e, signal, read)),
-      });
+    let totalBytes = selected.reduce((total, file) => total + (file.size ?? 0), 0);
+    for (const entry of queue) {
+      const local = locations.get(entry.path)!;
+      let content = materials.get(entry.sha) ?? (await readOriginal(base, entry, signal, read));
+      materials.set(entry.sha, content);
+      if (
+        (options.includeSharedReferences ?? request.path !== undefined) &&
+        entry.path.endsWith('.md')
+      ) {
+        // Keep relative links to shared instructions usable after moving a package out of its repository.
+        content = content.replace(
+          /(\]\()([^\s():#?]+)(#[^\s)]*)?(\))/gu,
+          (link, start: string, target: string, anchor: string | undefined, end: string) => {
+            if (target.startsWith('/') || target.startsWith('~')) return link;
+            const source = posix.join(posix.dirname(entry.path), target);
+            const dependency = byPath.get(source);
+            if (!dependency || dependency.type !== 'blob') return link;
+            let destination = locations.get(source);
+            if (destination === undefined) {
+              if (
+                !supported([dependency], posix.dirname(source) + '/') ||
+                source.split('/').some((segment) => segment.startsWith('.'))
+              )
+                throw new UnsupportedPackageError('参照ファイルを読み込めません。');
+              totalBytes += dependency.size ?? 0;
+              if (queue.length >= 256 || totalBytes > 8 * 1024 * 1024)
+                throw new UnsupportedPackageError(
+                  '関連ファイルを含めたSkillが上限を超えています。',
+                );
+              destination =
+                'references/github/' +
+                createHash('sha256').update(source).digest('hex').slice(0, 16) +
+                '-' +
+                posix.basename(source);
+              locations.set(source, destination);
+              queue.push(dependency);
+            }
+            if (source.startsWith(dir) && entry.path.startsWith(dir)) return link;
+            return start + posix.relative(posix.dirname(local), destination) + (anchor ?? '') + end;
+          },
+        );
+      }
+      files.push({ path: local, content });
+    }
     if (
       files.some((f) => f.path === 'SKILL.md' && f.content.length > MAX_EXECUTABLE_SKILL_CHARACTERS)
     )
       throw new UnsupportedPackageError('SKILL.mdがSprint Coderで実行できる文字数を超えています。');
     return { skillId, files, revision, dir, reason, compared };
+  }
+  if (request.path !== undefined) {
+    const manifest = manifests.find((entry) => entry.path === request.path);
+    if (!manifest) throw new GithubSkillImportError('指定された場所にSKILL.mdが見つかりません。');
+    return downloadPackage(manifest, '', 0);
+  }
+  if (request.exactName) {
+    const matches = manifests.filter((entry) => folderName(entry) === request.selector);
+    const platform = request.exactName.platform;
+    const variants =
+      platform && matches.length > 1
+        ? matches.filter((entry) => entry.path.split('/').includes(platform))
+        : matches;
+    if (variants.length !== 1 || !variants[0])
+      throw new GithubSkillImportError(
+        '「' + request.selector + '」の取得元を一意に特定できません。',
+      );
+    return downloadPackage(variants[0], '', 0);
   }
   if (/^(?:実装|フロントエンド)/u.test(request.selector)) {
     if (!review) throw new GithubSkillImportError('候補の説明を比較するモデルを利用できません。');

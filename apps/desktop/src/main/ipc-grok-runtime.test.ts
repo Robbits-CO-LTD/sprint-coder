@@ -92,12 +92,12 @@ function createHarness() {
   const register = (channel: string, _input: unknown, _output: unknown, handler: Handler) =>
     handlers.set(channel, handler);
   const host = (model: string) => ({
-    probe: vi.fn(async () => ({
+    probe: vi.fn(async (): ReturnType<RuntimeHostClient['probe']> => ({
       available: true,
       readiness: 'ready',
       models: [
-        { id: 'auto', displayName: 'Auto' },
-        { id: model, displayName: model },
+        { id: 'auto', displayName: 'Auto', description: '' },
+        { id: model, displayName: model, description: '' },
       ],
     })),
     refreshCapabilityProbe: vi.fn(async (): Promise<unknown> => undefined),
@@ -111,9 +111,9 @@ function createHarness() {
     getStoredRuntime: vi.fn((): RuntimeKind | null => null),
     getRuntime: vi.fn((): RuntimeKind => 'grok'),
     setRuntime: vi.fn(),
-    getModel: () => 'grok-test',
+    getModel: vi.fn(() => 'grok-test'),
     setModel: vi.fn(),
-    getTaskModelSelection: () => null,
+    getTaskModelSelection: vi.fn((_taskId: string): StartedTurn['modelSelection'] | null => null),
     getEffort: vi.fn(() => 'high'),
     getCodexEffort: vi.fn(() => 'ultra'),
     setCodexEffort: vi.fn(),
@@ -155,6 +155,7 @@ function createHarness() {
     providerConnections: { list: () => [] },
     teamRuntimeAvailability: { isAvailable: () => true },
     modelCatalog: new ModelCatalogService(),
+    attachmentDropObservations: new Map(),
     canceledRuntimeTurns: new Set(),
     quarantinedRuntimeTasks: new Set(),
     quarantinedRuntimeKinds: new Set(),
@@ -191,6 +192,50 @@ function createHarness() {
     resources,
   };
 }
+
+it('validates Codex effort against the task model rather than the global model', async () => {
+  const { router, handlers, codex, persistence } = createHarness();
+  persistence.getRuntime.mockReturnValue('codex');
+  persistence.getModel.mockReturnValue('gpt-basic');
+  persistence.getTaskModelSelection.mockImplementation((taskId) => ({
+    connectionId: 'builtin:codex-cli',
+    requestedProvider: 'openai',
+    requestedModel: taskId === 'task-a' ? 'gpt-advanced' : 'gpt-basic',
+  }));
+  codex.probe.mockResolvedValue({
+    available: true,
+    readiness: 'ready',
+    models: [
+      {
+        id: 'gpt-basic',
+        displayName: 'Basic',
+        description: '',
+        efforts: [{ id: 'high', description: '' }],
+      },
+      {
+        id: 'gpt-advanced',
+        displayName: 'Advanced',
+        description: '',
+        efforts: [
+          { id: 'high', description: '' },
+          { id: 'ultra', description: '' },
+        ],
+      },
+    ],
+  });
+  router.register();
+  const getRuntime = handlers.get(IPC_CHANNELS.settingsGetRuntime)!;
+  const setEffort = handlers.get(IPC_CHANNELS.settingsSetCodexEffort)!;
+  await expect(getRuntime({ taskId: 'task-a' })).resolves.toMatchObject({
+    model: 'gpt-advanced',
+    codexEffort: 'ultra',
+  });
+  await expect(setEffort({ taskId: 'task-a', effort: 'ultra' })).resolves.toBeUndefined();
+  expect(persistence.setCodexEffort).toHaveBeenCalledExactlyOnceWith('ultra');
+  await expect(setEffort({ taskId: 'task-b', effort: 'ultra' })).rejects.toThrow();
+  await expect(setEffort({ effort: 'ultra' })).rejects.toThrow();
+  await expect(setEffort({ effort: 'high' })).resolves.toBeUndefined();
+});
 
 const started: StartedTurn = {
   turnId: 'turn-grok',
@@ -529,8 +574,8 @@ describe('Grok CLI Main routing', () => {
         available: true,
         readiness: 'ready',
         models: [
-          { id: 'auto', displayName: 'Auto' },
-          { id: 'grok-test', displayName: 'grok-test' },
+          { id: 'auto', displayName: 'Auto', description: '' },
+          { id: 'grok-test', displayName: 'grok-test', description: '' },
         ],
       });
       return grok.probe();
@@ -570,7 +615,7 @@ describe('Grok CLI Main routing', () => {
   it('starts using the newly ready CLI for an existing unconnected Task after rechecking', async () => {
     vi.stubEnv('SPRINT_CODER_RUNTIME_ADOPT', '1');
     const { router, handlers, codex, claude, grok, persistence } = createHarness();
-    const missing = { available: false, readiness: 'unavailable', models: [] };
+    const missing = { available: false, readiness: 'unavailable' as const, models: [] };
     codex.probe.mockResolvedValue(missing);
     claude.probe.mockResolvedValue(missing);
     grok.probe.mockResolvedValue(missing);
@@ -589,7 +634,7 @@ describe('Grok CLI Main routing', () => {
       grok.probe.mockResolvedValue({
         available: true,
         readiness: 'ready',
-        models: [{ id: 'grok-test', displayName: 'grok-test' }],
+        models: [{ id: 'grok-test', displayName: 'grok-test', description: '' }],
       });
     });
     await handlers.get(IPC_CHANNELS.settingsRefreshRuntimeDetection)!({});

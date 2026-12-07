@@ -652,7 +652,7 @@ export class TeamCoordinator {
       existing.selection.ref.digest !== candidate.selection.ref.digest
     )
       throw new Error(
-        'このTaskのTeamには別のBlueprint revisionが固定されています。新規Taskを作成してください',
+        'このタスクのTeamには別のBlueprint revisionが固定されています。新規タスクを作成してください',
       );
     if (existing !== null) return existing;
     if (candidate === null) return null;
@@ -3359,7 +3359,7 @@ export class TeamCoordinator {
       );
       if (result.outcome !== 'removed')
         throw new RetainedWorktreeError(
-          'worktreeのファイルが使用中のため破棄できませんでした。このフォルダを開いているエディタやターミナルを閉じてから、もう一度お試しください。',
+          'worktreeのファイルが使用中のため破棄できませんでした。このフォルダーを開いているエディタやターミナルを閉じてから、もう一度お試しください。',
           true,
         );
       // Re-read after the Git await, so a concurrent update to this isolation is not reverted. An
@@ -3553,7 +3553,7 @@ export class TeamCoordinator {
       }),
     );
     if (folder === null)
-      throw new RetainedWorktreeError('このworktreeのフォルダはもうディスクにありません。');
+      throw new RetainedWorktreeError('このworktreeのフォルダーはもうディスクにありません。');
     return { manager, folder };
   }
 
@@ -8059,7 +8059,7 @@ async function retainedWorktreeGit<T>(failure: string, run: () => Promise<T>): P
       );
     if (error instanceof WorktreeError && error.code === 'too_large')
       throw new RetainedWorktreeError(
-        '変更が多すぎて一覧を表示できません。「フォルダを開く」から直接確認してください。',
+        '変更が多すぎて一覧を表示できません。「フォルダーを開く」から直接確認してください。',
         false,
         { cause: error },
       );

@@ -1,7 +1,12 @@
 import { providerSkillGroups, skillRuntimeForConnection } from './skill-runtime';
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { ClipboardEvent, KeyboardEvent, RefObject } from 'react';
+import type { ClipboardEvent, DragEvent, KeyboardEvent, RefObject } from 'react';
 import type { GoalSummary, SkillCatalogItem, TurnSkillSelection } from '@sprint-coder/contracts';
+import {
+  IMAGE_ATTACHMENT_MAX_COUNT,
+  IMAGE_ATTACHMENT_MAX_TOTAL_BYTES,
+  taskHasRunningWork,
+} from '@sprint-coder/contracts';
 import {
   attachmentDraftIsUnresolved,
   PERMISSION_CHANGE_PENDING_MESSAGE,
@@ -10,15 +15,28 @@ import {
 import type { RuntimeState } from '../../store/appStore';
 import { ContextBar, PermissionChip } from './ContextBar';
 import { ChatContinuation } from './ChatContinuation';
-import { ArrowUp, Paperclip, Pause, Pencil, Play, Plus, Square, Target, Trash, X } from '../icons';
+import {
+  ArrowUp,
+  Paperclip,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Square,
+  Target,
+  Trash,
+  X,
+} from '../icons';
 import { ComposerMenu } from './ComposerMenu';
 import { ModelPickerV2 } from '../ModelPickerV2';
 import { isModelPickerV2Active } from '../../lib/model-picker-parity';
 import { requestOpenProviderSettings } from '../../lib/settings-navigation';
 import { IMAGEGEN_PREFIX } from './imagegen';
 import {
-  GITHUB_INPUT_EXAMPLES,
+  githubInputTemplate,
   GITHUB_PUSH_INPUT_EXAMPLE,
+  isGithubIssueDraftRequest,
   parseGithubChatInput,
 } from '../../../github-issue-request';
 import type { ComposerMenuItem } from './ComposerMenu';
@@ -35,13 +53,17 @@ import {
 } from './slash-commands';
 import {
   hasUnselectedSkillMention,
-  isSkillCreator,
   mentionText,
-  presentSkillDraft,
   skillMentions,
   typedSkillAlias,
 } from './skill-mentions';
-import { buildSkillSearchIndex, filterSkillSearchIndex, skillUnavailable } from './skill-picker';
+import {
+  buildSkillSearchIndex,
+  filterSkillSearchIndex,
+  matchesSkillSelection,
+  skillAdditionUnavailable,
+  skillUnavailable,
+} from './skill-picker';
 import { useTaskBoundary } from '../TaskBoundary';
 // Shared with the preload bridge, which arms the clipboard read from the same predicate — the two
 // must agree on what an image paste is.
@@ -66,6 +88,8 @@ import type {
 } from '../../types/sprint-coder';
 
 const EMPTY_SKILL_SELECTION: readonly TurnSkillSelection[] = [];
+const EMPTY_SKILL_CATALOG: readonly SkillCatalogItem[] = [];
+const SKILL_SELECTION_LOADING_MESSAGE = '選択済みのSkillを読み込み中です';
 const EMPTY_ACTIVATED_SKILLS: readonly {
   turnId: string;
   ref: TurnSkillSelection['ref'];
@@ -223,7 +247,7 @@ export function ComposerActionButtons({
           aria-label={policy.interrupt.label}
           title={policy.interrupt.title}
         >
-          <Square size={11} />
+          <Square size={14} />
           <span>{policy.interrupt.label}</span>
         </button>
       )}
@@ -238,11 +262,11 @@ export function ComposerActionButtons({
         title={policy.primary.title}
       >
         {policy.primary.kind === 'cancel' ? (
-          <Square size={13} />
+          <Square size={14} />
         ) : (
           <>
             {policy.primary.kind === 'queue' && <span className="send-btn-label">キュー</span>}
-            <ArrowUp size={15} />
+            <ArrowUp size={16} />
           </>
         )}
       </button>
@@ -280,8 +304,13 @@ export function Composer({ taskId }: { taskId: string }) {
   const draftAttachments = useAppStore((s) => s.draftAttachmentsByTask[taskId]) ?? [];
   const attachmentCapability = useAppStore((s) => s.attachmentCapabilityByTask[taskId]);
   const attachmentBusy = useAppStore((s) => s.attachmentBusyByTask[taskId]) ?? false;
+  const attachmentDropPending = useAppStore((s) => s.attachmentDropByTask[taskId]) !== undefined;
+  const attachmentDropRetry = useAppStore((s) => s.attachmentDropRetryByTask[taskId]) === true;
+  const desktopControlDropActivity = useAppStore((s) => s.desktopControlDropActivity);
+  const desktopControlDropActive = desktopControlDropActivity?.active !== false;
   const attachmentReconciliation = useAppStore((s) => s.attachmentReconciliationByTask[taskId]);
-  const attachmentBlocked = attachmentBusy || attachmentReconciliation !== undefined;
+  const attachmentBlocked =
+    attachmentBusy || attachmentDropPending || attachmentReconciliation !== undefined;
   const refreshDraftAttachments = useAppStore((s) => s.refreshDraftAttachments);
   const attachmentError = useAppStore((s) => s.attachmentErrorByTask[taskId]);
   const attachmentAnnouncement = useAppStore((s) => s.attachmentAnnouncementByTask[taskId]);
@@ -294,13 +323,16 @@ export function Composer({ taskId }: { taskId: string }) {
   const runtime = useAppStore((s) => s.runtime);
   const aiConnectionRequired = runtime.aiConnectionRequired === true;
   const currentTeam = useAppStore((s) => s.teamByTask[taskId]);
-  const skillCatalog = useAppStore((s) => s.skillCatalog);
+  const skillCatalog = useAppStore((s) =>
+    s.skillCatalogTaskId === taskId ? s.skillCatalog : EMPTY_SKILL_CATALOG,
+  );
+  const skillCatalogTaskId = useAppStore((s) => s.skillCatalogTaskId);
   const skillCatalogRevision = useAppStore((s) => s.skillCatalogRevision);
   const selectedSkills =
     useAppStore((s) => s.skillSelectionByTask[taskId]) ?? EMPTY_SKILL_SELECTION;
-  const creatingSkill = selectedSkills.some(isSkillCreator);
-  const { text: presentedDraft, mentions } = useMemo(
-    () => presentSkillDraft(storedDraft, selectedSkills),
+  const skillSelectionLoading = useAppStore((s) => s.skillSelectionLoadingByTask[taskId] === true);
+  const mentions = useMemo(
+    () => skillMentions(storedDraft, selectedSkills),
     [storedDraft, selectedSkills],
   );
   const aliasCaretRef = useRef<number | null>(null);
@@ -308,13 +340,8 @@ export function Composer({ taskId }: { taskId: string }) {
   const mirrorRef = useRef<HTMLDivElement>(null);
   const [compositionDraft, setCompositionDraft] = useState<string | null>(null);
   const composing = compositionDraft !== null;
-  const draft = compositionDraft ?? presentedDraft;
-  // An untouched legacy draft carries its selections separately and may contain a standalone command.
-  const sendText = storedDraft.trim()
-    ? storedDraft
-    : selectedSkills.length === 1 && creatingSkill
-      ? ''
-      : presentedDraft;
+  const draft = compositionDraft ?? storedDraft;
+  const sendText = storedDraft;
   const activatedSkills =
     useAppStore((s) => s.activatedSkillsByTask[taskId]) ?? EMPTY_ACTIVATED_SKILLS;
   const loadSkills = useAppStore((s) => s.loadSkills);
@@ -325,6 +352,13 @@ export function Composer({ taskId }: { taskId: string }) {
   // being off — or the query never arriving — is indistinguishable from today's UI.
   const modelPickerV2 = useAppStore((s) => isModelPickerV2Active(s.modelPicker, taskId));
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const editorRef = useRef<HTMLDivElement>(null);
+  const [imageDropTarget, setImageDropTarget] = useState<{
+    taskId: string;
+    selectionIdentity: string;
+    activityGeneration: number | undefined;
+    invalidated: boolean;
+  } | null>(null);
   const plusTriggerRef = useRef<HTMLButtonElement>(null);
   const attachmentRemoveRefs = useRef(new Map<string, HTMLButtonElement>());
   // `/goal` changes the meaning of this same Composer for one send. It deliberately does not open
@@ -372,6 +406,79 @@ export function Composer({ taskId }: { taskId: string }) {
     capabilityReason: attachmentCapability?.reason ?? '画像添付の準備状況を確認中です',
   });
   const attachmentErrorId = attachmentError ? `composer-attachment-error-${taskId}` : undefined;
+  const imageDropAvailable = typeof window.sprintCoder?.attachments?.subscribeDrop === 'function';
+  const imageDropUnavailableReason =
+    (currentTask === undefined ? 'タスクを確認できません。' : null) ??
+    (currentTask?.archived ? 'アーカイブ済みのタスクには画像を追加できません。' : null) ??
+    (goal?.status === 'active' ? 'Goal実行中は画像を追加できません。' : null) ??
+    attachmentPolicy.attachUnavailableReason ??
+    (currentTask?.activeTurnId != null || taskHasRunningWork(currentTask?.runningWork)
+      ? 'タスクの実行が完了してから画像を追加してください。'
+      : null) ??
+    (attachmentBlocked ? '画像の準備が完了してから追加してください' : null) ??
+    (permissionChanging || projectSwitching || sending || goalControlPending
+      ? '現在の操作が完了してから画像を追加してください'
+      : null) ??
+    (attachmentDropRetry ? '画像添付の対応を再確認してから追加してください' : null) ??
+    (draftAttachments.length >= IMAGE_ATTACHMENT_MAX_COUNT
+      ? '画像は1回の送信につき4枚まで添付できます'
+      : null) ??
+    (draftAttachments.reduce((total, image) => total + image.byteLength, 0) >=
+    IMAGE_ATTACHMENT_MAX_TOTAL_BYTES
+      ? '画像の合計サイズは16MB以下にしてください'
+      : null);
+  const imageDropSelection =
+    imageDropAvailable && !desktopControlDropActive && imageDropUnavailableReason === null
+      ? (attachmentCapability?.selectionIdentity ?? undefined)
+      : undefined;
+  const imageDropHighlighted =
+    imageDropTarget !== null &&
+    !imageDropTarget.invalidated &&
+    imageDropTarget.taskId === taskId &&
+    imageDropTarget.activityGeneration === desktopControlDropActivity?.generation &&
+    imageDropTarget.selectionIdentity === imageDropSelection;
+  if (imageDropTarget !== null && !imageDropTarget.invalidated && !imageDropHighlighted)
+    setImageDropTarget({ ...imageDropTarget, invalidated: true });
+  useEffect(() => {
+    if (!imageDropAvailable) return;
+    function clearImageDropTarget(): void {
+      setImageDropTarget(null);
+    }
+    function invalidateImageDropTarget(): void {
+      setImageDropTarget((target) => (target === null ? null : { ...target, invalidated: true }));
+    }
+    function clearOutsideEditor(event: Event): void {
+      if (!(event.target instanceof Node) || !editorRef.current?.contains(event.target))
+        clearImageDropTarget();
+    }
+    window.addEventListener('dragenter', clearOutsideEditor);
+    window.addEventListener('dragover', clearOutsideEditor);
+    window.addEventListener('dragend', clearImageDropTarget);
+    window.addEventListener('blur', invalidateImageDropTarget);
+    return () => {
+      window.removeEventListener('dragenter', clearOutsideEditor);
+      window.removeEventListener('dragover', clearOutsideEditor);
+      window.removeEventListener('dragend', clearImageDropTarget);
+      window.removeEventListener('blur', invalidateImageDropTarget);
+    };
+  }, [imageDropAvailable]);
+  useLayoutEffect(() => {
+    if (!imageDropHighlighted) return;
+    const ancestry = new Set<Node>();
+    for (let node: Node | null = editorRef.current; node !== null; node = node.parentNode)
+      ancestry.add(node);
+    const observer = new MutationObserver((changes) => {
+      if (
+        changes.some(({ removedNodes }) =>
+          Array.from(removedNodes).some((node) => ancestry.has(node)),
+        )
+      )
+        setImageDropTarget((target) => (target === null ? null : { ...target, invalidated: true }));
+    });
+    // SurfaceLayer can move an existing Composer without unmounting it.
+    for (const node of ancestry) observer.observe(node, { childList: true });
+    return () => observer.disconnect();
+  }, [imageDropHighlighted]);
 
   const canQueue = typeof window.sprintCoder?.turns?.queue === 'function';
   const canStopAndSend = typeof window.sprintCoder?.turns?.stopAndSend === 'function';
@@ -384,7 +491,7 @@ export function Composer({ taskId }: { taskId: string }) {
     () => buildSkillSearchIndex(skillCatalog),
     // Main returns a stable revision. Avoid rebuilding the index when unrelated store state changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [skillCatalogRevision],
+    [skillCatalogRevision, skillCatalogTaskId],
   );
   const slashCommands = useMemo(
     () => (slashQuery === null || skillOnly ? [] : filterSlashCommands(SLASH_COMMANDS, slashQuery)),
@@ -399,6 +506,20 @@ export function Composer({ taskId }: { taskId: string }) {
     s.modelPicker.taskId === taskId ? s.modelPicker.selection?.connectionId : null,
   );
   const skillRuntime = skillRuntimeForConnection(connection, runtime.kind);
+  const selectedSkillChips = selectedSkills.map((selection) => {
+    const catalogItem =
+      skillCatalogTaskId === taskId && skillCatalogRevision !== null
+        ? skillCatalog.find((item) => matchesSkillSelection(selection, item))
+        : undefined;
+    const unavailable =
+      skillCatalogTaskId !== taskId || skillCatalogRevision === null
+        ? undefined
+        : catalogItem === undefined
+          ? '選択した内容のSkillが見つかりません'
+          : skillUnavailable(catalogItem, skillRuntime, selectedSkills, teamStarted, true);
+    return { selection, catalogItem, unavailable };
+  });
+  const unavailableSkill = selectedSkillChips.some(({ unavailable }) => unavailable !== undefined);
   const autoSkillCount = skillCatalog.filter(
     (item) =>
       item.enabled &&
@@ -450,7 +571,9 @@ export function Composer({ taskId }: { taskId: string }) {
       })),
       ...slashSkills.map((skill) => {
         const skillKey = `${skill.ref.source}:${skill.ref.skillId}:${skill.ref.digest}`;
-        const unavailable = skillUnavailable(skill, skillRuntime, selectedSkills, teamStarted);
+        const unavailable = skillSelectionLoading
+          ? SKILL_SELECTION_LOADING_MESSAGE
+          : skillUnavailable(skill, skillRuntime, selectedSkills, teamStarted);
         return {
           key: `skill:${skillKey}`,
           group:
@@ -475,6 +598,7 @@ export function Composer({ taskId }: { taskId: string }) {
     [
       teamStarted,
       selectedSkills,
+      skillSelectionLoading,
       skillRuntime,
       skillOnly,
       slashCommands,
@@ -522,17 +646,32 @@ export function Composer({ taskId }: { taskId: string }) {
   }, [sending]);
 
   const githubAction = !goalRequested && !imageRequested ? parseGithubChatInput(sendText) : null;
+  const githubDraft = githubAction !== null && isGithubIssueDraftRequest(sendText);
   const githubActionHasExtras =
-    githubAction !== null && (draftAttachments.length > 0 || selectedSkills.length > 0);
+    githubAction !== null &&
+    !githubDraft &&
+    (draftAttachments.length > 0 || selectedSkills.length > 0);
+  const canOmitSkillsForIssue =
+    githubAction?.operation === 'write' &&
+    githubAction.input.kind === 'create' &&
+    githubAction.input.request.action === 'issue' &&
+    selectedSkills.length > 0 &&
+    draftAttachments.length === 0 &&
+    !turnActive;
+  const closingIssue =
+    githubAction?.operation === 'write' &&
+    (githubAction.input.kind === 'create'
+      ? githubAction.input.request.action
+      : githubAction.input.action) === 'close';
   const githubExample =
     githubAction?.input.kind === 'incomplete'
       ? githubAction.operation === 'push'
         ? GITHUB_PUSH_INPUT_EXAMPLE
-        : GITHUB_INPUT_EXAMPLES[githubAction.input.action]
+        : githubInputTemplate(githubAction.input.action, sendText)
       : null;
-  const sendBlocked =
+  const sendBlockedByState =
     (aiConnectionRequired && githubAction === null) ||
-    githubActionHasExtras ||
+    skillSelectionLoading ||
     composing ||
     permissionChanging ||
     attachmentBlocked ||
@@ -540,6 +679,8 @@ export function Composer({ taskId }: { taskId: string }) {
     projectSwitching ||
     attachmentPolicy.sendBlocked ||
     (turnActive && goalRequested);
+  const sendBlocked = sendBlockedByState || unavailableSkill || githubActionHasExtras;
+  const issueApprovalDisabled = sendBlockedByState || sending || turnActionPending !== null;
   const actionPolicy = composerActionPolicy({
     turnStatus: turn?.status === 'canceling' ? 'canceling' : turnActive ? 'running' : 'idle',
     hasDraft: sendText.trim().length > 0,
@@ -549,6 +690,15 @@ export function Composer({ taskId }: { taskId: string }) {
     actionPending: sending || turnActionPending !== null,
     sendBlocked,
   });
+  let inputPlaceholder = '作業を依頼（/ で Skill）';
+  if (turn?.status === 'canceling') {
+    inputPlaceholder = '停止中（完了後に送信できます）';
+  } else if (turnActive) {
+    inputPlaceholder =
+      canQueue && !sendBlocked ? '実行中（Enterでキューに追加）' : '実行中（完了後に送信できます）';
+  } else if (goalRequested) {
+    inputPlaceholder = 'Goalを入力（Enterで開始 / Escでキャンセル）';
+  }
 
   function updateImageRequested(next: boolean): void {
     imageRequestRevisionRef.current += 1;
@@ -571,6 +721,65 @@ export function Composer({ taskId }: { taskId: string }) {
     void pasteDraftAttachment(taskId);
   }
 
+  function handleImageDragOver(event: DragEvent<HTMLDivElement>): void {
+    if (
+      !imageDropAvailable ||
+      desktopControlDropActive ||
+      !(event.target instanceof Node) ||
+      !event.currentTarget.contains(event.target) ||
+      !carriesDroppedFiles(event.dataTransfer)
+    )
+      return;
+    // Cancelling dragover lets even rejected file drops reach the editor to show their reason.
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    if (imageDropSelection === undefined || !mayCarryDroppedImage(event.dataTransfer)) return;
+    if (event.type === 'dragenter' && imageDropTarget === null)
+      setImageDropTarget({
+        taskId,
+        selectionIdentity: imageDropSelection,
+        activityGeneration: desktopControlDropActivity?.generation,
+        invalidated: false,
+      });
+  }
+
+  function handleImageDragLeave(event: DragEvent<HTMLDivElement>): void {
+    const next =
+      event.relatedTarget ??
+      event.currentTarget.ownerDocument.elementFromPoint?.(event.clientX, event.clientY);
+    if (next instanceof Node && event.currentTarget.contains(next)) return;
+    setImageDropTarget(null);
+  }
+
+  function handleImageDrop(event: DragEvent<HTMLDivElement>): void {
+    setImageDropTarget(null);
+    if (
+      !imageDropAvailable ||
+      desktopControlDropActive ||
+      !(event.target instanceof Node) ||
+      !event.currentTarget.contains(event.target) ||
+      !carriesDroppedFiles(event.dataTransfer)
+    )
+      return;
+    // Prevent a default file navigation. The isolated listener receives the original drop.
+    event.preventDefault();
+    if (imageDropSelection === undefined)
+      setAttachmentError(taskId, imageDropUnavailableReason ?? '画像添付の準備状況を確認中です');
+    else if (
+      event.currentTarget.hasAttribute('data-image-drop-rearm-required') ||
+      (imageDropTarget?.invalidated && imageDropTarget.taskId === taskId)
+    )
+      setAttachmentError(
+        taskId,
+        '画像をドロップできる状態が変わりました。もう一度ドラッグしてください。',
+      );
+    else if (event.dataTransfer.files.length === 0)
+      setAttachmentError(
+        taskId,
+        '画像ファイルを取得できませんでした。端末に保存した画像を選び直してください。',
+      );
+  }
+
   async function handleRemoveAttachment(attachmentId: string): Promise<void> {
     const index = draftAttachments.findIndex(({ id }) => id === attachmentId);
     const nextId = draftAttachments[index + 1]?.id;
@@ -588,7 +797,12 @@ export function Composer({ taskId }: { taskId: string }) {
   }
 
   function handleSend() {
-    if (goalStartPendingRef.current || attachmentDraftIsUnresolved(useAppStore.getState(), taskId))
+    const state = useAppStore.getState();
+    if (
+      goalStartPendingRef.current ||
+      state.skillSelectionLoadingByTask[taskId] ||
+      attachmentDraftIsUnresolved(state, taskId)
+    )
       return;
     const raw = sendText;
     if (!raw.trim() || actionPolicy.primary.disabled || actionPolicy.primary.kind === 'cancel')
@@ -642,7 +856,7 @@ export function Composer({ taskId }: { taskId: string }) {
       return;
     }
     if (actionPolicy.primary.kind === 'queue') {
-      runTurnAction('queue', () => queueMessage(taskId, text, selectedSkills));
+      runTurnAction('queue', () => queueMessage(taskId, text));
     }
   }
 
@@ -663,6 +877,24 @@ export function Composer({ taskId }: { taskId: string }) {
     warnedSkillDraft.current = null;
     if (warned?.taskId === taskId) setTurnStartError(null);
     return false;
+  }
+
+  function requestIssueApproval(): void {
+    const state = useAppStore.getState();
+    if (
+      !canOmitSkillsForIssue ||
+      issueApprovalDisabled ||
+      state.selectedTaskId !== taskId ||
+      state.draftByTask[taskId] !== sendText ||
+      state.sendingByTask[taskId] ||
+      state.projectSwitchingByTask[taskId] ||
+      state.skillSelectionLoadingByTask[taskId] ||
+      !state.skillSelectionByTask[taskId]?.length ||
+      state.draftAttachmentsByTask[taskId]?.length ||
+      attachmentDraftIsUnresolved(state, taskId)
+    )
+      return;
+    startMessage(sendText, [], []);
   }
 
   function startMessage(
@@ -725,7 +957,7 @@ export function Composer({ taskId }: { taskId: string }) {
     updateImageRequested(false);
     const imageRequestRevision = imageRequestRevisionRef.current;
     runTurnAction('interrupt', async () => {
-      const result = await stopAndSend(taskId, text, selectedSkills);
+      const result = await stopAndSend(taskId, text);
       if (!result.completed) {
         const recovery = imageRequestFailureRecovery({
           currentDraft: useAppStore.getState().draftByTask[taskId] ?? '',
@@ -812,6 +1044,7 @@ export function Composer({ taskId }: { taskId: string }) {
   }
 
   function selectSkill(skill: SkillCatalogItem): void {
+    if (useAppStore.getState().skillSelectionLoadingByTask[taskId]) return;
     const selection: TurnSkillSelection = { kind: skill.kind, ref: skill.ref };
     if (!slashMatch) return;
     const token = mentionText(
@@ -832,6 +1065,26 @@ export function Composer({ taskId }: { taskId: string }) {
     });
   }
 
+  function removeSelectedSkill(selection: TurnSkillSelection): void {
+    const state = useAppStore.getState();
+    if (state.skillSelectionLoadingByTask[taskId]) return;
+    const current = state.skillSelectionByTask[taskId] ?? EMPTY_SKILL_SELECTION;
+    const selected = current.find((item) => matchesSkillSelection(item, selection));
+    if (selected === undefined) return;
+    const raw = state.draftByTask[taskId] ?? '';
+    let text = raw;
+    for (const mention of skillMentions(raw, current).reverse()) {
+      if (mention.selection === selected)
+        text = text.slice(0, mention.start) + text.slice(mention.end);
+    }
+    void setSkillSelection(
+      taskId,
+      current.filter((item) => item !== selected),
+    );
+    if (text !== raw) setDraft(taskId, text);
+    textareaRef.current?.focus({ preventScroll: true });
+  }
+
   function selectSlashItem(item: SlashMenuItem): void {
     if (item.key.startsWith('command:')) {
       const command = SLASH_COMMANDS.find(({ id }) => `command:${id}` === item.key);
@@ -849,11 +1102,14 @@ export function Composer({ taskId }: { taskId: string }) {
     caret: number,
     mode: 'edit' | 'typed' | 'space-key' = 'edit',
   ): boolean {
-    const existing = new Set(skillMentions(next, selectedSkills).map((m) => m.selection));
-    const retained = selectedSkills.filter((skill) => existing.has(skill));
-    const alias = mode === 'edit' ? null : typedSkillAlias(next, caret, skillCatalog);
+    const alias =
+      mode === 'edit' || useAppStore.getState().skillSelectionLoadingByTask[taskId]
+        ? null
+        : typedSkillAlias(next, caret, skillCatalog);
     const available =
-      alias !== null && !skillUnavailable(alias.skill, skillRuntime, retained, teamStarted, true);
+      alias !== null &&
+      skillAdditionUnavailable(alias.skill, skillRuntime, selectedSkills, teamStarted) ===
+        undefined;
     if (mode === 'space-key' && (!available || next[alias.trigger] !== '$')) return false;
     if (warnedSkillDraft.current?.taskId === taskId && warnedSkillDraft.current.text !== next) {
       warnedSkillDraft.current = null;
@@ -861,23 +1117,15 @@ export function Composer({ taskId }: { taskId: string }) {
     }
     if (available) {
       const { ref, kind } = alias.skill;
-      // A draft can still have a pinned, same-name Skill from an earlier catalog.
       const spelling = mentionText(
         ref,
-        retained.map((selection) => selection.ref),
+        selectedSkills.map((selection) => selection.ref),
       );
       next = next.slice(0, alias.trigger) + spelling + next.slice(alias.trigger + alias.length);
       caret += spelling.length - alias.length;
-      if (!retained.some((s) => s.ref.source === ref.source && s.ref.skillId === ref.skillId)) {
-        retained.push({ ref, kind });
-      }
+      if (!selectedSkills.some((selection) => matchesSkillSelection(selection, alias.skill)))
+        void setSkillSelection(taskId, [...selectedSkills, { ref, kind }]);
       aliasCaretRef.current = caret;
-    }
-    if (
-      retained.length !== selectedSkills.length ||
-      retained.some((skill, i) => skill !== selectedSkills[i])
-    ) {
-      void setSkillSelection(taskId, retained);
     }
     if (slashTokenAtCursor(next, caret)?.query !== slashQuery) setSlashSelection(0);
     setComposerCursor(caret);
@@ -969,6 +1217,13 @@ export function Composer({ taskId }: { taskId: string }) {
           <GoalProgress
             goal={goal}
             controlsPending={goalControlPending}
+            resumeUnavailableReason={
+              skillSelectionLoading
+                ? SKILL_SELECTION_LOADING_MESSAGE
+                : unavailableSkill
+                  ? '使えないSkillの選択を解除してから再開してください'
+                  : undefined
+            }
             onPause={() => runGoalControl(() => pauseGoal(taskId))}
             onResume={() => runGoalControl(() => resumeGoal(taskId))}
             onEdit={editGoal}
@@ -979,12 +1234,39 @@ export function Composer({ taskId }: { taskId: string }) {
             shadow rather than stacking two framed boxes on top of each other. */}
         <div className="composer-panel">
           <ContextBar taskId={taskId} />
-          {selectedSkills.length > 0 && (
-            <p className="composer-skill-hint">
-              {creatingSkill
-                ? 'Skill作成は下書きができるまで、このTaskで続けられます。ほかのSkillはこの送信だけで使います。'
-                : '選択したSkillはこの送信だけで使います。'}
+          {skillSelectionLoading && (
+            <p className="composer-skill-loading" role="status">
+              {SKILL_SELECTION_LOADING_MESSAGE}
             </p>
+          )}
+          {selectedSkillChips.length > 0 && (
+            <ul className="composer-skill-list" aria-label="このタスクで使うSkill">
+              {selectedSkillChips.map(({ selection, catalogItem, unavailable }) => {
+                const { source, skillId, digest } = selection.ref;
+                const name = catalogItem?.name ?? skillId;
+                return (
+                  <li
+                    key={`${source}:${skillId}:${digest}`}
+                    className="composer-skill-chip"
+                    title={`${source}/${skillId}`}
+                  >
+                    <span className="composer-skill-chip-label">{name}</span>
+                    {unavailable && (
+                      <span className="composer-skill-chip-error">{unavailable}</span>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`Skill ${source}/${skillId} の選択を解除`}
+                      className="composer-skill-remove"
+                      disabled={skillSelectionLoading}
+                      onClick={() => removeSelectedSkill(selection)}
+                    >
+                      <X size={14} aria-hidden="true" />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
           )}
           {aiConnectionRequired && githubAction === null && (
             <div className="composer-ai-connection">
@@ -997,13 +1279,29 @@ export function Composer({ taskId }: { taskId: string }) {
               </button>
             </div>
           )}
-          {githubAction !== null && (
+          {githubAction !== null && (!closingIssue || githubActionHasExtras) && (
             <div className="composer-ai-connection">
               <p role="status">
-                {githubActionHasExtras
-                  ? 'GitHubに送るときは、画像やSkillを外してください。'
-                  : '送信先と内容を確認し、承認した場合にだけGitHubに送ります。'}
+                {canOmitSkillsForIssue
+                  ? '選択したSkillはこのタスクに残ります。起票文だけを承認画面に送ります。'
+                  : githubActionHasExtras
+                    ? 'GitHubに送るときは、画像やSkillを外してください。'
+                    : githubAction.operation === 'write' &&
+                        githubAction.input.kind === 'incomplete' &&
+                        githubAction.input.action === 'issue'
+                      ? '起票案または入力例を表示します。'
+                      : '送信先と内容を確認し、承認した場合にだけGitHubに送ります。'}
               </p>
+              {canOmitSkillsForIssue && (
+                <button
+                  type="button"
+                  className="cmp-chip"
+                  disabled={issueApprovalDisabled}
+                  onClick={requestIssueApproval}
+                >
+                  起票の承認へ
+                </button>
+              )}
               {githubExample !== null && (
                 <button
                   type="button"
@@ -1027,9 +1325,8 @@ export function Composer({ taskId }: { taskId: string }) {
             {!turnActive &&
               !sending &&
               !sendBlocked &&
-              !draft &&
+              !draft.trim() &&
               !draftAttachments.length &&
-              !selectedSkills.length &&
               !imageRequested &&
               !goalRequested &&
               turnActionPending === null && (
@@ -1049,7 +1346,7 @@ export function Composer({ taskId }: { taskId: string }) {
               </div>
             )}
             {activatedSkills.length > 0 && (
-              <div className="composer-auto-skill-status" aria-label="このTaskで発火したSkill">
+              <div className="composer-auto-skill-status" aria-label="このタスクで発火したSkill">
                 Activated {activatedSkills.map(({ name }) => name).join(', ')}
               </div>
             )}
@@ -1109,7 +1406,17 @@ export function Composer({ taskId }: { taskId: string }) {
                     ? '実行を停止しています'
                     : ''}
             </div>
-            <div className="composer-editor">
+            <div
+              ref={editorRef}
+              className="composer-editor"
+              data-image-drop-task={imageDropAvailable ? taskId : undefined}
+              data-image-drop-selection={imageDropSelection}
+              data-image-drop-highlighted={imageDropHighlighted ? '' : undefined}
+              onDragEnter={handleImageDragOver}
+              onDragOver={handleImageDragOver}
+              onDragLeave={handleImageDragLeave}
+              onDrop={handleImageDrop}
+            >
               {mentions.length > 0 && !composing && (
                 <div
                   ref={mirrorRef}
@@ -1139,19 +1446,13 @@ export function Composer({ taskId }: { taskId: string }) {
                   editSkillDraft(
                     event.currentTarget.value,
                     event.currentTarget.selectionStart,
-                    event.data && event.currentTarget.value !== presentedDraft ? 'typed' : 'edit',
+                    event.data && event.currentTarget.value !== storedDraft ? 'typed' : 'edit',
                   );
                 }}
                 onScroll={(event) => syncMirrorScroll(event.currentTarget)}
                 data-testid="composer-textarea"
                 rows={1}
-                placeholder={
-                  goalRequested
-                    ? 'Goalを入力（Enterで開始 / Escでキャンセル）'
-                    : turnActive
-                      ? 'Turn実行中です。既定ではキューに追加されます (Enter)'
-                      : 'メッセージを送信 (Enterで送信 / Shift+Enterで改行)。/ で Skill を選べます。'
-                }
+                placeholder={inputPlaceholder}
                 value={draft}
                 disabled={sending}
                 onChange={(e) => {
@@ -1200,6 +1501,13 @@ export function Composer({ taskId }: { taskId: string }) {
                 errorId={attachmentErrorId}
                 triggerRef={plusTriggerRef}
                 onRequestAttachment={() => void pickDraftAttachment(taskId)}
+                onRetryAttachmentCapability={
+                  (attachmentCapability?.retryable || attachmentDropRetry) &&
+                  !turnActive &&
+                  !attachmentBlocked
+                    ? () => void refreshDraftAttachments(taskId)
+                    : undefined
+                }
                 onRequestImage={() => {
                   cancelGoalRequest();
                   updateImageRequested(true);
@@ -1214,7 +1522,7 @@ export function Composer({ taskId }: { taskId: string }) {
                   title="次の送信内容でGoalを開始します。クリックで取り消し"
                   onClick={cancelGoalRequest}
                 >
-                  <Target size={13} /> Goal <X size={12} />
+                  <Target size={14} /> Goal <X size={14} />
                 </button>
               )}
               {!goalRequested && goalDraftRecovered && (
@@ -1249,7 +1557,7 @@ export function Composer({ taskId }: { taskId: string }) {
                   title="この送信で画像生成を呼び出します。クリックで取り消し"
                   onClick={() => updateImageRequested(false)}
                 >
-                  画像生成 <X size={12} />
+                  画像生成 <X size={14} />
                 </button>
               )}
               <div className="composer-run-controls" data-testid="composer-run-controls">
@@ -1270,23 +1578,23 @@ export function Composer({ taskId }: { taskId: string }) {
                     <ModelChip />
                   </>
                 )}
+                <ComposerActionButtons
+                  policy={
+                    goalRequested && actionPolicy.primary.kind === 'send'
+                      ? {
+                          ...actionPolicy,
+                          primary: {
+                            ...actionPolicy.primary,
+                            label: 'Goalを開始',
+                            title: 'Goalを開始',
+                          },
+                        }
+                      : actionPolicy
+                  }
+                  onPrimary={handlePrimaryAction}
+                  onInterrupt={handleInterrupt}
+                />
               </div>
-              <ComposerActionButtons
-                policy={
-                  goalRequested && actionPolicy.primary.kind === 'send'
-                    ? {
-                        ...actionPolicy,
-                        primary: {
-                          ...actionPolicy.primary,
-                          label: 'Goalを開始',
-                          title: 'Goalを開始',
-                        },
-                      }
-                    : actionPolicy
-                }
-                onPrimary={handlePrimaryAction}
-                onInterrupt={handleInterrupt}
-              />
             </div>
           </div>
         </div>
@@ -1303,6 +1611,7 @@ export function Composer({ taskId }: { taskId: string }) {
 function GoalProgress({
   goal,
   controlsPending,
+  resumeUnavailableReason,
   onPause,
   onResume,
   onEdit,
@@ -1310,6 +1619,7 @@ function GoalProgress({
 }: {
   goal: GoalSummary;
   controlsPending: boolean;
+  resumeUnavailableReason: string | undefined;
   onPause: () => void;
   onResume: () => void;
   onEdit: () => void;
@@ -1345,7 +1655,7 @@ function GoalProgress({
       aria-busy={controlsPending}
     >
       <div className="goal-progress-mark" aria-hidden="true">
-        <Target size={15} />
+        <Target size={16} />
       </div>
       <div className="goal-progress-copy">
         <div className="goal-progress-title-row">
@@ -1394,9 +1704,9 @@ function GoalProgress({
           <button
             type="button"
             onClick={onResume}
-            disabled={controlsPending}
+            disabled={controlsPending || resumeUnavailableReason !== undefined}
             aria-label="Goalを再開"
-            title="再開"
+            title={resumeUnavailableReason ?? '再開'}
           >
             <Play size={14} />
           </button>
@@ -1433,8 +1743,7 @@ function formatGoalDuration(totalSeconds: number): string {
   return rest === 0 ? `${hours}時間` : `${hours}時間${rest}分`;
 }
 
-// Runtime selector chip (FR-SET-03). Falls back to the legacy dummy "GPT-6.2 mini" chip when
-// the backend hasn't wired the `settings` API yet — graceful degrade per the sprint-coder.d.ts contract.
+// Legacy runtime selector for environments that expose the runtime settings bridge.
 function RuntimeChip() {
   const runtimeSupported =
     typeof window !== 'undefined' && typeof window.sprintCoder?.settings?.getRuntime === 'function';
@@ -1452,13 +1761,7 @@ function RuntimeChip() {
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, [open]);
 
-  if (!runtimeSupported) {
-    return (
-      <button type="button" className="cmp-chip" disabled title="モデル選択は今回のスコープ外です">
-        GPT-6.2 mini
-      </button>
-    );
-  }
+  if (!runtimeSupported) return null;
 
   function choose(kind: RuntimeKind) {
     if (runtimeReadinessOf(kind, runtime) !== 'ready') return;
@@ -1747,6 +2050,7 @@ function PlusMenu({
   errorId,
   triggerRef,
   onRequestAttachment,
+  onRetryAttachmentCapability,
   onRequestImage,
 }: {
   attachmentSupported: boolean;
@@ -1754,6 +2058,7 @@ function PlusMenu({
   errorId?: string | undefined;
   triggerRef: RefObject<HTMLButtonElement | null>;
   onRequestAttachment: () => void;
+  onRetryAttachmentCapability?: (() => void) | undefined;
   onRequestImage: () => void;
 }) {
   const runtime = useAppStore((s) => s.runtime);
@@ -1785,13 +2090,23 @@ function PlusMenu({
     },
   ];
 
+  if (onRetryAttachmentCapability !== undefined) {
+    items.splice(1, 0, {
+      id: 'retry-attachment-capability',
+      label: '画像添付の対応を再確認',
+      description: '選択中のモデルが画像入力に対応しているか確認する',
+      icon: <RefreshCw size={14} />,
+      onSelect: onRetryAttachmentCapability,
+    });
+  }
+
   return (
     <ComposerMenu
       items={items}
       triggerTestId="composer-plus"
       triggerLabel="操作を追加"
       menuLabel="Composerの操作"
-      triggerIcon={<Plus size={15} />}
+      triggerIcon={<Plus size={16} />}
       externalTriggerRef={triggerRef}
       triggerAriaDescribedBy={errorId}
     />
@@ -1827,6 +2142,18 @@ export function attachmentDraftStatus(input: {
   if (input.capabilityStatus !== 'supported')
     return `${input.capabilityReason}。画像を削除すると通常のメッセージを送信できます`;
   return '送信するとこの画像が参照されます';
+}
+
+function carriesDroppedFiles(transfer: DataTransfer): boolean {
+  return (
+    transfer.types.includes('Files') ||
+    Array.from(transfer.items).some((item) => item.kind === 'file')
+  );
+}
+
+function mayCarryDroppedImage(transfer: DataTransfer): boolean {
+  const files = Array.from(transfer.items).filter((item) => item.kind === 'file');
+  return files.length === 0 || files.some(({ type }) => type === '' || type.startsWith('image/'));
 }
 
 export function attachmentInteractionPolicy(input: {
@@ -1972,7 +2299,7 @@ export function AttachmentDraftList({
                 if (!busy) onRemove(attachment.id);
               }}
             >
-              <X size={13} />
+              <X size={14} />
             </button>
           </div>
         ))}

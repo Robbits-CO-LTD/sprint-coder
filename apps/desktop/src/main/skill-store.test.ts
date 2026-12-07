@@ -14,10 +14,25 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
-import { SkillStore, SkillStoreError, type SkillProvider } from './skill-store';
+import {
+  containsSkillCredential,
+  SkillStore,
+  SkillStoreError,
+  type SkillProvider,
+} from './skill-store';
 import { verifyWindowsPathAcl, verifyWindowsPaths } from './windows-acl';
 
 const roots: string[] = [];
+
+it('accepts PowerShell environment lookups while rejecting literal credentials in the same file', () => {
+  const lookup =
+    "$originalAnthropicApiKey = [Environment]::GetEnvironmentVariable('ANTHROPIC_API_KEY', 'Process')";
+  expect(containsSkillCredential(lookup)).toBe(false);
+  expect(containsSkillCredential(lookup + '\n$originalAnthropicApiKey = "synthetic-value"')).toBe(
+    true,
+  );
+  expect(containsSkillCredential(lookup + '; $password = "synthetic-value"')).toBe(true);
+});
 
 async function tempRoot(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'sprint-coder-skills-'));
@@ -63,6 +78,10 @@ describe.skipIf(process.platform === 'win32')('SkillStore', () => {
     }
     await mkdir(join(storeRoot, 'created', 'broken-skill'));
     await writeFile(join(storeRoot, 'created', 'broken-skill', 'SKILL.md'), 'not frontmatter');
+    await fixture(join(storeRoot, 'created'), 'placed-skill');
+    const selectableIds = (await store.listSelectable()).map(({ skillId }) => skillId);
+    expect(selectableIds).toContain('placed-skill');
+    expect(selectableIds).not.toContain('broken-skill');
 
     const catalog = await store.listCatalogSnapshotEntries();
     expect(catalog.slice(0, 4).map(({ skillId }) => skillId)).toEqual([

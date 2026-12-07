@@ -11,14 +11,23 @@ import {
   type ProviderModel,
 } from '@sprint-coder/contracts';
 import { AcpClient, acpRecord } from '../runtime-host/acp-client';
+import { externalCliFailureDetail } from '../cli-failure-detail';
 import { spawnOwnedCliProcess, stopOwnedCliProcess } from '../runtime-host/owned-cli-process';
 import { terminateRuntimeProcessTree } from '../runtime-host/process-tree';
-import type { ProviderRuntime, ProviderVerificationResult } from './provider-runtime';
+import type {
+  ProviderImageInputCapabilitySnapshot,
+  ProviderRuntime,
+  ProviderVerificationResult,
+} from './provider-runtime';
+import { digestCanonical } from './context-compiler';
 import {
   prepareExternalAcpProfile,
   resolveExternalAcpCli,
   type ExternalAcpAgent,
 } from './external-acp-profile';
+
+const STOP_UNCONFIRMED_MESSAGE =
+  'CLI の停止を確認できませんでした。アプリを再起動してから再試行してください。';
 
 type ModelChoice = { id: string; name: string };
 type ModelSelection = {
@@ -69,10 +78,14 @@ function sessionModels(session: JsonRecord): ModelSelection {
   };
 }
 
-class ExternalAcpError extends Error {
+export class ExternalAcpError extends Error {
   constructor(readonly code: string) {
     super('External agent connection failed');
   }
+}
+
+export function externalAcpRestartRequired(code: string | null): boolean {
+  return code === 'stop_unconfirmed' || code === 'runtime_quarantined';
 }
 
 export class ExternalAcpRuntime implements ProviderRuntime {
@@ -90,19 +103,26 @@ export class ExternalAcpRuntime implements ProviderRuntime {
     private readonly profileHome: string,
   ) {}
 
+  assertNotQuarantined(): void {
+    // This request did not launch a process. Only the original request has an unconfirmed stop.
+    if (this.quarantined) throw new ExternalAcpError('runtime_quarantined');
+  }
+
   async verify(
     connection: ProviderConnection,
     signal: AbortSignal,
     signIn = false,
-  ): Promise<ProviderVerificationResult> {
+  ): Promise<ProviderVerificationResult & { restartRequired: boolean }> {
     let message: string | null = null;
     let status: ProviderVerificationResult['status'] = 'unavailable';
+    let restartRequired = false;
     try {
       const models = await this.listModels(connection, signal, signIn);
       if (models.length > 0) status = 'verified';
       else message = `${this.agent.name} CLI の利用可能なモデルがありません。`;
     } catch (error) {
       const code = error instanceof ExternalAcpError ? error.code : 'unavailable';
+      restartRequired = externalAcpRestartRequired(code);
       if (code === 'authentication_required') status = 'invalid_credentials';
       message =
         code === 'cli_missing'
@@ -111,13 +131,16 @@ export class ExternalAcpRuntime implements ProviderRuntime {
             ? 'OpenCode CLI 2.2.3 以上のバージョン 2 が必要です。'
             : code === 'authentication_required'
               ? `${this.agent.name} CLI にログインしてください。`
-              : `${this.agent.name} CLI の接続を確認できませんでした。`;
+              : restartRequired
+                ? STOP_UNCONFIRMED_MESSAGE
+                : `${this.agent.name} CLI の接続を確認できませんでした。`;
     }
     return {
       status,
       verifiedAt: new Date().toISOString(),
       expiresAt: new Date(Date.now() + 300_000).toISOString(),
       message,
+      restartRequired,
     };
   }
 
@@ -134,6 +157,26 @@ export class ExternalAcpRuntime implements ProviderRuntime {
     );
     this.probes.set(controller, probe);
     return probe.finally(() => this.probes.delete(controller));
+  }
+
+  async captureImageInputCapability(
+    connection: ProviderConnection,
+    modelId: string,
+    signal: AbortSignal,
+  ): Promise<ProviderImageInputCapabilitySnapshot> {
+    const models = await this.listModels(connection, signal);
+    const value = models.find((model) => model.modelId === modelId)?.multimodalInput.value ?? null;
+    return {
+      value,
+      revision: digestCanonical({
+        connectionId: connection.id,
+        providerId: connection.providerId,
+        connectionUpdatedAt: connection.updatedAt,
+        modelId,
+        value,
+      }),
+      capturedAtMs: Date.now(),
+    };
   }
 
   private async discoverModels(
@@ -159,7 +202,10 @@ export class ExternalAcpRuntime implements ProviderRuntime {
         maxOutputTokens: unknown,
         toolCalling: { value: true, source: 'runtime_metadata' },
         structuredOutput: { value: false, source: 'unknown' },
-        multimodalInput: { value: session.acceptsImages, source: 'runtime_metadata' },
+        multimodalInput:
+          session.acceptsImages === null
+            ? unknown
+            : { value: session.acceptsImages, source: 'runtime_metadata' },
         reasoning: unknown,
       }));
     } finally {
@@ -283,7 +329,10 @@ export class ExternalAcpRuntime implements ProviderRuntime {
         onStopUnconfirmed,
       );
       const { sessionId, models, rpc } = session;
-      if (images.length && !session.acceptsImages) throw new ExternalAcpError('images_unsupported');
+      if (images.length && session.acceptsImages !== true)
+        throw new ExternalAcpError(
+          session.acceptsImages === false ? 'images_unsupported' : 'image_capability_unconfirmed',
+        );
       if (!models.choices.some(({ id }) => id === request.modelId))
         throw new ExternalAcpError('model_not_available');
       if (models.current !== request.modelId) {
@@ -352,12 +401,17 @@ export class ExternalAcpRuntime implements ProviderRuntime {
       );
       const failure = cleanupError ?? error;
       const code = failure instanceof ExternalAcpError ? failure.code : 'unavailable';
-      const stopUnconfirmed = code === 'stop_unconfirmed';
-      const canceled = signal.aborted && !stopUnconfirmed;
+      const restartRequired = externalAcpRestartRequired(code);
+      const canceled = signal.aborted && !restartRequired;
       const auth = code === 'authentication_required';
       const rateLimited = code === 'free_limit';
+      const timedOut = code === 'request_timeout';
+      const imageFailureMessage =
+        code === 'images_unsupported' || code === 'image_capability_unconfirmed'
+          ? externalCliFailureDetail(code)
+          : undefined;
       const invalid =
-        code === 'images_unsupported' ||
+        imageFailureMessage !== undefined ||
         code === 'model_not_available' ||
         code === 'model_not_confirmed';
       emit({
@@ -369,24 +423,28 @@ export class ExternalAcpRuntime implements ProviderRuntime {
               ? 'credentials'
               : rateLimited
                 ? 'rate_limited'
-                : invalid
-                  ? 'invalid_request'
-                  : 'provider_unavailable',
+                : timedOut
+                  ? 'timeout'
+                  : invalid
+                    ? 'invalid_request'
+                    : 'provider_unavailable',
           message: canceled
             ? 'チャットを停止しました。'
-            : stopUnconfirmed
-              ? 'CLI の停止を確認できませんでした。アプリを再起動してから再試行してください。'
-              : code === 'images_unsupported'
-                ? 'この接続は画像入力に対応していません。'
+            : restartRequired
+              ? STOP_UNCONFIRMED_MESSAGE
+              : imageFailureMessage !== undefined
+                ? imageFailureMessage
                 : auth
                   ? `${this.agent.name} CLI でログインしてください。`
                   : rateLimited
                     ? 'OpenCode の無料利用上限に達しました。別の無料モデルを選ぶか、上限が回復してから再試行してください。'
-                    : invalid
-                      ? `${this.agent.name} で選択モデルを確認できませんでした。`
-                      : code === 'unexpected_native_tool'
-                        ? `${this.agent.name} が CLI 独自のツールを使用したため、処理を停止しました。`
-                        : `${this.agent.name} CLI との接続を完了できませんでした。`,
+                    : timedOut
+                      ? `${this.agent.name} CLIが制限時間内に応答しませんでした。`
+                      : invalid
+                        ? `${this.agent.name} で選択モデルを確認できませんでした。`
+                        : code === 'unexpected_native_tool'
+                          ? `${this.agent.name} が CLI 独自のツールを使用したため、処理を停止しました。`
+                          : `${this.agent.name} CLI との接続を完了できませんでした。`,
           retryable: false,
           retryAfterMs: null,
           providerCode: code,
@@ -402,7 +460,8 @@ export class ExternalAcpRuntime implements ProviderRuntime {
     onStopUnconfirmed?: () => void,
   ) {
     signal.throwIfAborted();
-    if (this.disposed || this.quarantined) throw new ExternalAcpError('unavailable');
+    if (this.disposed) throw new ExternalAcpError('unavailable');
+    this.assertNotQuarantined();
     const executable = resolveExternalAcpCli(this.agent);
     if (executable === undefined) throw new ExternalAcpError('cli_missing');
     const profile = prepareExternalAcpProfile(this.agent, this.profileHome);
@@ -546,9 +605,10 @@ export class ExternalAcpRuntime implements ProviderRuntime {
         models.choices = models.choices.filter(
           ({ id }) => id.startsWith('gemini-') && !id.includes('orchestrator'),
         );
-      const acceptsImages =
-        record(record(initialized['agentCapabilities'])?.['promptCapabilities'])?.['image'] ===
-        true;
+      const imageCapability = record(
+        record(initialized['agentCapabilities'])?.['promptCapabilities'],
+      )?.['image'];
+      const acceptsImages = typeof imageCapability === 'boolean' ? imageCapability : null;
       return { rpc, sessionId, models, acceptsImages, close };
     } catch (error) {
       await close();

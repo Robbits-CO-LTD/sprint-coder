@@ -39,3 +39,24 @@ describe('MessageBubble image attachment history', () => {
     expect(html).not.toContain('message-attachment-list');
   });
 });
+
+it('offers the exact unfenced issue draft for copying only after the assistant finishes', () => {
+  const content =
+    'https://github.com/team/repo に Issue を起票して\n\nタイトル: 配色ボタン\n\n本文: 色が変わりません。';
+  const html = renderToStaticMarkup(<MessageBubble author="assistant" content={content} />);
+  expect(html).toContain('承認');
+  expect(html).toContain('コピー');
+  expect(html).toContain(content);
+  const fenced = ['この文面を送ってください。', '```text', content, '```'].join('\n');
+  const renderDraft = (text: string) =>
+    renderToStaticMarkup(
+      <MessageBubble author="assistant" content={text} onUseIssueDraft={() => {}} />,
+    );
+  expect(renderDraft(content)).toContain('起票案を入力欄に入れる');
+  expect(renderDraft(fenced)).toContain('起票案を入力欄に入れる');
+  expect(renderDraft(fenced + '\n' + fenced)).not.toContain('起票案を入力欄に入れる');
+  for (const props of [{ author: 'user' }, { author: 'assistant', isStreaming: true }] as const)
+    expect(renderToStaticMarkup(<MessageBubble {...props} content={content} />)).not.toContain(
+      'md-copy-btn',
+    );
+});

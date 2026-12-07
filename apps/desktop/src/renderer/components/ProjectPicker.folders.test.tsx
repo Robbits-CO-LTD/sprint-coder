@@ -80,25 +80,25 @@ it.each(['create', 'task', 'list'] as const)(
         await act(async () => findButton(currentProject.name)?.click());
       }
       if (entry === 'create') {
-        await act(async () => findButton('新しいProject')?.click());
-        expect(container.querySelector('dialog[open] h2')?.textContent).toBe('新しいProject');
+        await act(async () => findButton('新しいプロジェクト')?.click());
+        expect(container.querySelector('dialog[open] h2')?.textContent).toBe('新しいプロジェクト');
         expect(
           container.querySelector('dialog[open] .project-folders-empty')?.textContent,
-        ).toContain('ファイルの読み書きやコマンドの実行はできません');
+        ).toContain('ファイルの編集やコマンドの実行には作業フォルダーが必要です');
       } else {
         const action =
           entry === 'task'
-            ? findButton('フォルダー未設定・追加')
+            ? findButton('作業フォルダー未設定・追加')
             : container.querySelector<HTMLButtonElement>(
                 '[aria-label="Empty Projectにフォルダーを追加"]',
               );
         if (entry === 'list')
-          expect(container.querySelector('[aria-label="Project一覧"] small')?.textContent).toBe(
-            'フォルダー未設定',
-          );
+          expect(
+            container.querySelector('[aria-label="プロジェクト一覧"] small')?.textContent,
+          ).toBe('作業フォルダー未設定');
         expect(action).toBeTruthy();
         await act(async () => action?.click());
-        expect(container.querySelector('dialog[open] h2')?.textContent).toBe('Projectを編集');
+        expect(container.querySelector('dialog[open] h2')?.textContent).toBe('プロジェクトを編集');
         expect(container.querySelector<HTMLInputElement>('dialog[open] input')?.value).toBe(
           project.name,
         );

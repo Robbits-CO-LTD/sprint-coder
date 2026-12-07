@@ -42,6 +42,96 @@ const request: PermissionRequest = {
 const reviewBinding = { turnId: 'turn-1', callId: 'call-1' } as const;
 
 describe('AutoReviewer', () => {
+  it.each(['ALLOW_ONCE', 'ASK', null] as const)(
+    'reviews ordinary external reads with classification-only facts (%s)',
+    async (answer) => {
+      const external = {
+        ...requestBase,
+        capability: 'filesystem.external.read' as const,
+        resource: {
+          kind: 'external-path' as const,
+          canonicalPath: '/outside/notes.txt',
+          identityDigest: 'e'.repeat(64),
+          classification: 'external' as const,
+        },
+      };
+      const generate = vi.fn(async (_facts: string) => answer);
+      const result = await AutoReviewer.createProduction(() => ({
+        name: 'review-model',
+        generate,
+      })).review({
+        reviewRequestId: 'external',
+        ...reviewBinding,
+        policyEpoch: 3,
+        tool: lowTool,
+        request: {
+          ...external,
+          reviewerInputDigest: autoReviewerInputDigest({
+            request: external,
+            tool: lowTool,
+            policyEpoch: 3,
+          }),
+        },
+      });
+      expect(result.decision).toBe(
+        answer === 'ALLOW_ONCE' ? 'allow_once' : answer === 'ASK' ? 'deny' : 'model_failure',
+      );
+      expect(generate).toHaveBeenCalledOnce();
+      const facts = JSON.parse(generate.mock.calls[0]![0]!);
+      expect(facts).toMatchObject({
+        capability: 'filesystem.external.read',
+        operation: 'read',
+        resource: 'external',
+        risk: 'low',
+        tool: lowTool,
+      });
+      expect(JSON.stringify(facts)).not.toContain('/outside');
+    },
+  );
+
+  it.each([
+    ['filesystem.external.write', 'external', 'write'],
+    ['filesystem.external.read', 'credential', 'read'],
+    ['filesystem.external.read', 'app-private', 'read'],
+    ['filesystem.external.read', 'os-protected', 'read'],
+    ['filesystem.external.read', 'signing-key', 'read'],
+    ['filesystem.external.read', 'update-key', 'read'],
+    ['filesystem.external.read', 'unclassified', 'read'],
+  ] as const)(
+    'refuses unsupported external requests before invoking a model: %s %s',
+    async (capability, classification, operation) => {
+      const external = {
+        ...requestBase,
+        capability,
+        operation,
+        resource: {
+          kind: 'external-path' as const,
+          canonicalPath: '/outside/notes.txt',
+          identityDigest: 'e'.repeat(64),
+          classification,
+        },
+      };
+      const generate = vi.fn(async () => 'ALLOW_ONCE');
+      await expect(
+        AutoReviewer.createProduction(() => ({ name: 'review-model', generate })).review({
+          reviewRequestId: 'external-denied',
+          ...reviewBinding,
+          policyEpoch: 3,
+          tool: lowTool,
+          request: {
+            ...external,
+            reviewerInputDigest: autoReviewerInputDigest({
+              request: external,
+              tool: lowTool,
+              policyEpoch: 3,
+            }),
+          },
+        }),
+      ).resolves.toMatchObject({ decision: 'deny', reason: 'unsupported_operation' });
+      expect(generate).not.toHaveBeenCalled();
+    },
+  );
+
   it('aborts the selected model, discards a late reply, and never caches a canceled decision', async () => {
     const stop = new AbortController();
     let finish!: (value: string) => void;

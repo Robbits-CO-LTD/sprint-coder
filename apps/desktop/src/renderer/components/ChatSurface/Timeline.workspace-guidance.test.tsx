@@ -57,9 +57,7 @@ function button(text: string): HTMLButtonElement | undefined {
   );
 }
 
-it('offers conversation starters and lets the Task choose its own folder', async () => {
-  const select = vi.fn().mockResolvedValue({ path: '/workspace', name: 'workspace' });
-  vi.stubGlobal('sprintCoder', { tasks: {}, workspace: { select } });
+it('offers conversation starters without a separate folder button when no Project is selected', async () => {
   useAppStore.setState({
     tasks: [task],
     commandSandbox: { available: true, backend: 'sandbox', reason: null, probedAt: now },
@@ -71,9 +69,6 @@ it('offers conversation starters and lets the Task choose its own folder', async
   await act(async () => button('仕事の優先順位を整理する方法を教えて')?.click());
   expect(useAppStore.getState().draftByTask[task.id]).toBe('仕事の優先順位を整理する方法を教えて');
 
-  await act(async () => button('作業フォルダーを選ぶ')?.click());
-  expect(select).toHaveBeenCalledExactlyOnceWith(task.id);
-  expect(container.textContent).toContain('このリポジトリの構成を教えて');
   expect(button('作業フォルダーを選ぶ')).toBeUndefined();
 });
 
@@ -96,7 +91,7 @@ it('opens the current Project editor when its Task needs a folder', async () => 
   try {
     await act(async () => root.render(<Timeline taskId={task.id} />));
     await act(async () => button('作業フォルダーを選ぶ')?.click());
-    expect(container.querySelector('dialog[open] h2')?.textContent).toBe('Projectを編集');
+    expect(container.querySelector('dialog[open] h2')?.textContent).toBe('プロジェクトを編集');
     expect(listProjectFolders).toHaveBeenCalledExactlyOnceWith(project.id);
     expect(select).not.toHaveBeenCalled();
   } finally {

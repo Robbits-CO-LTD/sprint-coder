@@ -762,7 +762,7 @@ if (runsWithElectronAbi)
       expect(dispatches).toBe(0);
       const message = describeProviderEgressDenial(decision.disclosureReasons);
       expect(message).toContain('API key・鍵や token');
-      expect(message).toContain('新しい Task');
+      expect(message).toContain('新しいタスク');
       expect(message).not.toContain('abcdefghij');
       fixture.persistence.close();
     });
@@ -771,7 +771,7 @@ if (runsWithElectronAbi)
       expect(describeProviderEgressDenial(undefined)).toBeNull();
       expect(describeProviderEgressDenial([])).toBeNull();
       expect(describeProviderEgressDenial(['webhook-url', 'credential-field'])).toBe(
-        '送る内容（依頼の文や、この Task のこれまでの会話）にWebhook の URL・パスワードや鍵の値（password= など）が入っているため、AI に送りませんでした。この Task からは送れないままなので、その部分を外して、新しい Task で依頼してください。',
+        '送る内容（依頼の文や、このタスクのこれまでの会話）にWebhook の URL・パスワードや鍵の値（password= など）が入っているため、AI に送りませんでした。このタスクからは送れないままなので、その部分を外して、新しいタスクで依頼してください。',
       );
       // An unknown code still gets a sentence, and a code that maps to the same words is said once.
       expect(describeProviderEgressDenial(['future-code', 'another-code'])).toContain(

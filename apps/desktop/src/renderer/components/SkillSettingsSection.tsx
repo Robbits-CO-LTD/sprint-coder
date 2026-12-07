@@ -4,13 +4,15 @@ import { useAppStore } from '../store/appStore';
 import { skillActionFailure } from '../../skill-feedback';
 
 export type SkillCreationFailure =
-  'catalog-unavailable' | 'builtin-unavailable' | 'task-unavailable';
+  'catalog-unavailable' | 'builtin-unavailable' | 'task-unavailable' | 'selection-unavailable';
 
 const creationFailureMessages: Record<SkillCreationFailure, string> = {
   'catalog-unavailable': 'Skill一覧を取得できませんでした。もう一度試してください。',
   'builtin-unavailable':
     'Skill作成に必要な組み込みSkillを読み込めませんでした。もう一度試し、解消しない場合はアプリを再起動してください。',
-  'task-unavailable': '新しいTaskを作れませんでした。もう一度試してください。',
+  'task-unavailable': '新しいタスクを作れませんでした。もう一度試してください。',
+  'selection-unavailable':
+    'Skillを追加できませんでした。タスクの選択済みSkillを確認してから、もう一度試してください。',
 };
 
 export function SkillSettingsSection({
@@ -31,6 +33,7 @@ export function SkillSettingsSection({
   const [status, setStatus] = useState('');
   const [loading, setLoading] = useState(false);
   const [creatingWithAi, setCreatingWithAi] = useState(false);
+  const [importingFolder, setImportingFolder] = useState(false);
   const opened = useRef(false);
   const readVersion = useRef(0);
   const pendingRead = useRef<{ version: number; promise: Promise<void> } | null>(null);
@@ -108,6 +111,31 @@ export function SkillSettingsSection({
       setCreatingWithAi(false);
     }
   }
+
+  async function importFolder() {
+    const api = window.sprintCoder?.skills;
+    if (typeof api?.importFolder !== 'function') return;
+    setImportingFolder(true);
+    clearFeedback();
+    try {
+      const draft = await api.importFolder();
+      if (draft === null) return;
+      setDrafts((current) => [draft, ...current.filter(({ id }) => id !== draft.id)]);
+      readVersion.current++;
+      await refresh();
+      setStatus(`${draft.name}を確認待ちの下書きに追加しました。`);
+    } catch (error) {
+      setError(
+        skillActionFailure(
+          'フォルダーからSkillを取り込めませんでした',
+          error,
+          'SKILL.mdがあるフォルダーを選び直してください。',
+        ),
+      );
+    } finally {
+      setImportingFolder(false);
+    }
+  }
   async function toggleCreated(item: SkillCatalogItem) {
     clearFeedback();
     try {
@@ -121,6 +149,7 @@ export function SkillSettingsSection({
             : x,
         ),
       );
+      await useAppStore.getState().loadSkills();
       setStatus(`${item.name}を${item.enabled ? '無効' : '有効'}にしました。`);
     } catch (error) {
       setError(
@@ -142,6 +171,7 @@ export function SkillSettingsSection({
             : x,
         ),
       );
+      await useAppStore.getState().loadSkills();
       setStatus(`${item.name}の自動選択を${next === 'auto-allowed' ? '有効' : '無効'}にしました。`);
     } catch (error) {
       setError(
@@ -162,6 +192,7 @@ export function SkillSettingsSection({
       await api.removeCreated(item.ref.skillId, item.ref.digest);
       setCatalog((xs) => xs.filter((x) => x.ref.skillId !== item.ref.skillId));
       setPendingRemoval(null);
+      await useAppStore.getState().loadSkills();
       setStatus(`${item.name}を削除しました。`);
     } catch (error) {
       setError(skillActionFailure('Skillを削除できませんでした', error, '再試行してください。'));
@@ -225,7 +256,7 @@ export function SkillSettingsSection({
     <section
       className="settings-skills"
       aria-labelledby="settings-skills-title"
-      aria-busy={loading}
+      aria-busy={loading || importingFolder}
     >
       <div className="settings-section-heading">
         <div>
@@ -233,6 +264,17 @@ export function SkillSettingsSection({
           <p>Skillは、AIに繰り返し使わせたい手順をまとめたものです。</p>
         </div>
         <div className="settings-skill-heading-actions">
+          {typeof window !== 'undefined' &&
+            typeof window.sprintCoder?.skills?.importFolder === 'function' && (
+              <button
+                type="button"
+                className="settings-secondary-button"
+                disabled={loading || importingFolder || pendingDrafts.size > 0}
+                onClick={() => void importFolder()}
+              >
+                フォルダーから取り込む
+              </button>
+            )}
           {onCreateWithAi && (
             <button
               type="button"
@@ -246,7 +288,7 @@ export function SkillSettingsSection({
           <button
             type="button"
             className="settings-secondary-button"
-            disabled={loading || pendingDrafts.size > 0}
+            disabled={loading || importingFolder || pendingDrafts.size > 0}
             onClick={() => void reload()}
           >
             再読み込み
@@ -290,7 +332,7 @@ export function SkillSettingsSection({
             に置きます。モデルの接続先を変えるとCLI用の候補も切り替わります。選んだ内容は送信時に固定されます。
           </p>
           <p>
-            「AIでSkillを作成」では、下書きの内容を確認してからインストールします。作成済みSkillの「自動選択」をONにすると、AIが必要なときに使えます。CLI用Skillは送信ごとに手動で選びます。
+            「AIでSkillを作成」では、下書きの内容を確認してからインストールします。作成済みSkillの「自動選択」をONにすると、AIが必要なときに使えます。手動で選んだSkillは、外すまで同じタスクの次の送信にも使われます。
           </p>
         </details>
       </div>
@@ -389,6 +431,27 @@ export function SkillSettingsSection({
               <div>
                 <strong>{draft.name}</strong>
                 <p>{draft.description}</p>
+                {draft.compatibility !== undefined && (
+                  <div>
+                    <p>
+                      {draft.compatibility.requiresConversion
+                        ? 'インストールするには書き方の変換が必要です。'
+                        : '変換せずにインストールできます。'}
+                    </p>
+                    {draft.compatibility.requiresConversion && (
+                      <ul>
+                        {[
+                          ...new Set([
+                            ...draft.compatibility.blockers,
+                            ...draft.compatibility.warnings,
+                          ]),
+                        ].map((reason) => (
+                          <li key={reason}>{reason}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
                 <details
                   className="settings-skill-draft-files"
                   onToggle={(e) => {
@@ -414,7 +477,7 @@ export function SkillSettingsSection({
                 <button
                   type="button"
                   className="settings-secondary-button"
-                  disabled={loading || pendingDrafts.has(draft.id)}
+                  disabled={loading || importingFolder || pendingDrafts.has(draft.id)}
                   onClick={() => void discardDraft(draft)}
                 >
                   破棄
@@ -422,7 +485,13 @@ export function SkillSettingsSection({
                 <button
                   type="button"
                   className="settings-primary-button"
-                  disabled={loading || pendingDrafts.has(draft.id) || !reviewed.has(draft.id)}
+                  disabled={
+                    loading ||
+                    importingFolder ||
+                    pendingDrafts.has(draft.id) ||
+                    !reviewed.has(draft.id) ||
+                    draft.compatibility?.requiresConversion === true
+                  }
                   onClick={() => void installDraft(draft)}
                 >
                   内容を確認してインストール

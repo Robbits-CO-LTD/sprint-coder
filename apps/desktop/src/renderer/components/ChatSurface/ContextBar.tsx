@@ -61,11 +61,11 @@ export function PermissionChip({ taskId }: { taskId: string }) {
   const hasWorkspace = useAppStore((state) => taskHasEffectiveWorkspaceRoot(taskId, state));
   const enforcement = accessEnforcement(hasWorkspace ? commandSandbox : null);
   const restrictionId = useId();
-  const commandDescription = commandSandboxDescription(commandSandbox);
+  const commandDescription = commandSandboxDescription(commandSandbox, permission.preset);
   const accessStatus = hasWorkspace ? commandDescription : NO_WORKSPACE_ACCESS;
   const restriction = enforcement === 'command-unavailable' && (
     <span id={restrictionId} className="composer-access-status" title={accessStatus}>
-      {hasWorkspace ? commandDescription : 'ファイル・コマンド不可（フォルダー未設定）'}
+      {hasWorkspace ? commandDescription : 'コマンド不可（作業フォルダー未設定）'}
     </span>
   );
   const [open, setOpen] = useState(false);
@@ -163,7 +163,7 @@ export function PermissionChip({ taskId }: { taskId: string }) {
                 {hasWorkspace &&
                   '作業フォルダー内のファイルの読み書きは確認なしで行います。読み取った内容は、秘密情報を伏せる処理を経て接続先のAIに送ります。'}
                 {enforcement === 'os-sandbox' &&
-                  'コマンドの実行と、実行中のコマンドへの入力も確認なしで行います。コマンドは外部と通信できないため、GitHubへの起票やpush、パッケージのダウンロードには使えません。'}
+                  `コマンドの実行と、実行中のコマンドへの入力も確認なしで行います。${commandSandboxDescription(commandSandbox, 'full')}`}
                 ほかのアプリの画面を読み、クリックや入力を行い、アプリを開く操作も確認なしで行います。
                 ファイルやコマンドに適用する秘密情報の保護や禁止ルールは、開いている画面（端末、
                 {fileManagerName}
@@ -302,7 +302,7 @@ function ContextUsageChip({ taskId }: { taskId: string }) {
               </li>
             ))}
             <li className="ctx-usage-row" data-testid="context-project-tokens">
-              <span className="ctx-usage-label">Project</span>
+              <span className="ctx-usage-label">プロジェクト</span>
               <span className="ctx-usage-tokens">{usage.projectTokens.toLocaleString()}</span>
             </li>
           </ul>

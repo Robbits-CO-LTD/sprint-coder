@@ -6,6 +6,7 @@ import { IpcRouter, teamUsageOfferAvailable } from './ipc';
 import { createEmptyToolCatalogSnapshot, MANAGED_EXEC_COMMAND_TOOL } from './default-tools';
 import type { StartedTurn } from './persistence';
 import type { RuntimeHostClient } from './runtime-host';
+import { buildCodexTurnInput } from '../runtime-host/codex-adapter';
 import { BUILTIN_TEAM_SKILL_CONTENT } from './team-skill';
 import { teamUsageGuidance } from './team-usage-mode';
 import { ManagedCodingHarness } from './provider-workspace-tools';
@@ -84,6 +85,7 @@ function createHarness(
     getActiveTurnId: () => 'turn-1',
     getStoredRuntime: () => 'mock',
     getTask: () => ({ id: 'task-1', projectId: options.projectId ?? null }),
+    listProjectReferenceFolders: () => [],
     getPermissionPolicy: () => ({ preset: 'ask', policyEpoch: 1 }),
     getEffort: () => 'high',
     getCodexEffort: () => '',
@@ -204,7 +206,7 @@ function startedTurn(overrides: Partial<StartedTurn>): StartedTurn {
 /** A Turn the user asked Team for (unchanged by the setting). */
 const requested = (text = 'チームで進めて') => startedTurn({ text, teamTurn: true });
 /** A Turn only offered Team by 「Team の使い方」. */
-const offered = (mode: 'auto' | 'proactive', text?: string) =>
+const offered = (mode: 'explicit' | 'auto' | 'proactive', text?: string) =>
   startedTurn({ ...(text === undefined ? {} : { text }), teamTurn: true, teamUsageOffer: mode });
 
 afterEach(() => {
@@ -214,7 +216,7 @@ afterEach(() => {
 });
 
 describe('Team usage mode in dispatch', () => {
-  it.each(['auto', 'proactive'] as const)(
+  it.each(['explicit', 'auto', 'proactive'] as const)(
     'gives the %s-offered Leader the Team tools and the sealed Skill, without requiring Workers',
     async (mode) => {
       const h = createHarness();
@@ -486,6 +488,11 @@ describe('which Leader Turns are given the Team tools', () => {
   it.each([
     ['claude', 'a requested Team Turn', requested],
     ['grok', 'a requested Team Turn', requested],
+    [
+      'claude',
+      'a user-directed offer without manual selection',
+      () => offered('explicit', '担当を分けたい'),
+    ],
     ['claude', 'an auto-offered Turn', () => offered('auto')],
     ['grok', 'a proactive-offered Turn', () => offered('proactive')],
   ] as const)('keeps the Team tools on %s for %s', async (kind, _label, turn) => {
@@ -512,6 +519,39 @@ describe('which Leader Turns are given the Team tools', () => {
       skillCreatorTurn: false,
       memoryTurn: false,
     });
+  });
+
+  it('sends an explicitly selected Skill to Codex even when its catalog permits automatic activation', async () => {
+    const h = createHarness();
+    const skill = (skillId: string, digest: string): StartedTurn['skills'][number] => ({
+      selection: { kind: 'chat', ref: { source: 'created', skillId, digest } },
+      name: skillId,
+      description: 'Fixture Skill',
+      content: 'Review the selected changes.',
+      packagePath: `/skills/${skillId}`,
+      activationPolicy: 'auto-allowed',
+    });
+    const explicit = skill('explicit-review', 'a'.repeat(64));
+    const candidate = skill('candidate-review', 'b'.repeat(64));
+    const turn = startedTurn({
+      ...cli('codex'),
+      skills: [explicit],
+      autoSkills: [candidate],
+    });
+
+    await h.router.startSelectedRuntime(turn);
+
+    expect(h.handleRuntimeFailure).not.toHaveBeenCalled();
+    expect(h.codex.start).toHaveBeenCalledOnce();
+    const sentSkills = h.codex.start.mock.calls[0]?.[10] ?? [];
+    expect(sentSkills).toMatchObject([
+      { name: explicit.name, activationPolicy: 'auto-allowed', selected: true },
+      { name: candidate.name, activationPolicy: 'auto-allowed', selected: false },
+    ]);
+    expect(buildCodexTurnInput(turn.text, sentSkills, [])).toEqual([
+      { type: 'text', text: turn.text },
+      { type: 'skill', name: explicit.name, path: explicit.packagePath },
+    ]);
   });
 
   it('gives an offered Turn no Team tool when its Team MCP could not be registered', async () => {
@@ -577,7 +617,7 @@ describe('teamUsageOfferAvailable', () => {
     ).toBe(false);
   });
 
-  it('never offers the mock runtime or an API Leader', () => {
+  it('never offers unsolicited delegation to the mock runtime or an API Leader', () => {
     expect(teamUsageOfferAvailable({ ...ready, ...cli('mock', 'builtin:mock') })).toBe(false);
     expect(
       teamUsageOfferAvailable({
@@ -589,6 +629,23 @@ describe('teamUsageOfferAvailable', () => {
           requestedModel: 'some-model',
         },
       }),
+    ).toBe(false);
+  });
+
+  it('makes user-directed Team operations available without a Git workspace', () => {
+    const request = { ...ready, workspaceRepositoryReady: false, requestedOnly: true };
+    expect(teamUsageOfferAvailable({ ...request, ...cli('codex', 'builtin:codex-cli') })).toBe(
+      true,
+    );
+    const api = {
+      ...request,
+      ...cli('mock', 'profile:openrouter', 'openrouter'),
+      teamMcpBridgeReady: false,
+    };
+    expect(teamUsageOfferAvailable({ ...api, providerToolsAvailable: true })).toBe(true);
+    expect(teamUsageOfferAvailable({ ...api, providerToolsAvailable: false })).toBe(false);
+    expect(
+      teamUsageOfferAvailable({ ...api, providerToolsAvailable: true, teamSkillReady: false }),
     ).toBe(false);
   });
 
@@ -721,8 +778,15 @@ describe('the Workspace check before a Turn may be offered Team (issue #1241)', 
   function entryRouter() {
     const router = Object.create(IpcRouter.prototype) as EntryProbe;
     const handlers = new Map<string, Handler>();
-    const register = (channel: string, _input: unknown, _output: unknown, handler: Handler) =>
-      handlers.set(channel, handler);
+    const register = (
+      channel: string,
+      inputSchema: { parse(input: unknown): Record<string, unknown> },
+      _output: unknown,
+      handler: Handler,
+    ) =>
+      handlers.set(channel, (input, event, envelope) =>
+        handler(inputSchema.parse(input), event, envelope),
+      );
     const order: string[] = [];
     const runMutation = vi.fn(() => {
       order.push('start-transaction');
@@ -752,7 +816,15 @@ describe('the Workspace check before a Turn may be offered Team (issue #1241)', 
   }
 
   it.each([
-    [IPC_CHANNELS.turnsStart, { taskId: 'task-1', text: 'Write three pages', attachmentIds: [] }],
+    [
+      IPC_CHANNELS.turnsStart,
+      {
+        taskId: 'task-1',
+        text: 'Write three pages',
+        attachmentIds: [],
+        attachmentSelectionIdentity: null,
+      },
+    ],
     [IPC_CHANNELS.turnsQueue, { taskId: 'task-1', text: 'Write three pages' }],
     [IPC_CHANNELS.turnsStopAndSend, { taskId: 'task-1', text: 'Write three pages' }],
     [IPC_CHANNELS.goalsStart, { taskId: 'task-1', objective: 'Write three pages' }],

@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useAppStore } from '../store/appStore';
+import type { TurnRuntimeState } from '../store/task-turn-projection';
 import { Check, X } from './icons';
 import {
   CLI_CHECKING_LABEL,
@@ -22,6 +23,8 @@ import { ThemeSetting } from './ThemeSetting';
 import { useTheme } from '../lib/theme';
 import { THEME_ATTRIBUTE } from '../../window-theme';
 import { useTaskBoundary } from './TaskBoundary';
+import { matchesSkillSelection, skillAdditionUnavailable } from './ChatSurface/skill-picker';
+import { skillRuntimeForConnection } from './ChatSurface/skill-runtime';
 import {
   TEAM_CONCURRENCY_DEFAULT,
   TEAM_CONCURRENCY_RANGE,
@@ -89,36 +92,32 @@ type SkillCreationHandler = (
 ) => Promise<SkillCreationFailure | undefined>;
 
 /** The left-hand list, in order. It is the nav and the page switcher's source of truth, so a section
- * can never exist in one and not the other. `label` is both the nav row and the section's heading;
- * `eyebrow` is the Latin line above it. "Skill" is singular on purpose — SkillSettingsSection
+ * can never exist in one and not the other. `label` is both the nav row and the section's heading.
+ * "Skill" is singular on purpose — SkillSettingsSection
  * already contributes a heading called "Skills", and two headings with one name is something a
  * screen-reader rotor and a by-name locator both trip over. */
 export const SETTINGS_SECTIONS: readonly {
   id: SettingsSection;
   label: string;
   description: string;
-  eyebrow: string;
 }[] = [
   {
     id: 'models',
     label: 'モデルと接続',
     description: 'モデル・Effort・API',
-    eyebrow: 'Models & Connections',
   },
   {
     id: 'replies',
     label: '返事の仕方',
     description: '言葉づかい・長さ・進め方',
-    eyebrow: 'Replies',
   },
-  { id: 'team', label: 'Team', description: '新しいTeamの既定値', eyebrow: 'Team' },
-  { id: 'skills', label: 'Skill', description: '読み込みと有効化', eyebrow: 'Skills' },
-  { id: 'appearance', label: '見た目', description: 'テーマ', eyebrow: 'Appearance' },
+  { id: 'team', label: 'Team', description: '新しいTeamの既定値' },
+  { id: 'skills', label: 'Skill', description: '読み込みと有効化' },
+  { id: 'appearance', label: '見た目', description: 'テーマ' },
   {
     id: 'advanced',
     label: '詳細',
     description: '事前プロンプト・CLI検出・診断',
-    eyebrow: 'Advanced',
   },
 ];
 
@@ -169,26 +168,58 @@ export function SettingsDialog({
   const beginSkillCreation: SkillCreationHandler = async (request) => {
     const api = window.sprintCoder?.skills;
     if (typeof api?.list !== 'function') return 'catalog-unavailable';
-    const catalog = await api.list().catch(() => null);
+    let taskId = request === undefined ? null : useAppStore.getState().selectedTaskId;
+    const catalog = await api.list(taskId ?? undefined).catch(() => null);
     if (catalog === null) return 'catalog-unavailable';
     const builtinSkillId = request?.builtinSkillId ?? 'skill-creator';
     const creator = catalog.items.find(
       ({ ref, enabled }) => ref.source === 'builtin' && ref.skillId === builtinSkillId && enabled,
     );
     if (creator === undefined) return 'builtin-unavailable';
-    let state = useAppStore.getState();
-    if (request === undefined || state.selectedTaskId === null) {
+    if (taskId === null) {
       // Always a new Task: the skill selection and the prompt below are written into it, and an
       // unstarted Task may already hold the user's own draft.
       const created = await createTask(undefined, { reuseUnstarted: false }).catch(() => null);
       if (created === null) return 'task-unavailable';
-      state = useAppStore.getState();
+      taskId = created.id;
     }
-    const taskId = state.selectedTaskId;
-    if (taskId === null) return 'task-unavailable';
-    await state.setSkillSelection(taskId, [{ kind: creator.kind, ref: creator.ref }]);
+    const selectedTaskId = taskId;
+    const before = useAppStore.getState();
+    if (before.selectedTaskId !== selectedTaskId) return 'task-unavailable';
+    if (
+      before.skillSelectionByTask[selectedTaskId] === undefined &&
+      !(await before.refreshSkillSelection(selectedTaskId))
+    )
+      return 'selection-unavailable';
+    const state = useAppStore.getState();
+    if (state.selectedTaskId !== selectedTaskId) return 'task-unavailable';
+    const pins = state.skillSelectionByTask[selectedTaskId] ?? [];
+    const connection =
+      state.modelPicker.taskId === selectedTaskId
+        ? state.modelPicker.selection?.connectionId
+        : null;
+    if (
+      skillAdditionUnavailable(
+        creator,
+        skillRuntimeForConnection(connection, state.runtime.kind),
+        pins,
+        false,
+      ) !== undefined
+    )
+      return 'selection-unavailable';
+    const selection = { kind: creator.kind, ref: creator.ref };
+    if (!pins.some((pin) => matchesSkillSelection(pin, selection)))
+      await state.setSkillSelection(selectedTaskId, [...pins, selection]);
+    const after = useAppStore.getState();
+    if (after.selectedTaskId !== selectedTaskId) return 'task-unavailable';
+    if (
+      !(after.skillSelectionByTask[selectedTaskId] ?? pins).some((pin) =>
+        matchesSkillSelection(pin, selection),
+      )
+    )
+      return 'selection-unavailable';
     state.setDraft(
-      taskId,
+      selectedTaskId,
       request?.prompt ??
         '作りたいSkillを説明してください。Chat SkillかTeam Skillかも指定できます。',
     );
@@ -443,7 +474,6 @@ function WorkspacePage({
       tabIndex={-1}
     >
       <div className="settings-page-heading">
-        <p className="settings-eyebrow">{meta.eyebrow}</p>
         <h3 id={`${uid}-${meta.id}-title`}>{meta.label}</h3>
         <p>{meta.description}</p>
       </div>
@@ -792,21 +822,61 @@ export function UpdateHealthGroup() {
   );
 }
 
-/** Read-only facts the renderer already holds. No new backend call: application info and Runtime
- * liveness are loaded at launch, and the settings page only presents that canonical snapshot. */
+function activeDiagnosticTurnId(turn: TurnRuntimeState | undefined): string | undefined {
+  return turn?.status === 'running' || turn?.status === 'canceling' ? turn.turnId : undefined;
+}
+
+function failureDiagnosticTarget(
+  taskId: string | null,
+  latestFailedTurnId: string | null | undefined,
+  activeTurnId: string | undefined,
+  runtimeStatus: RuntimeStatus | null,
+) {
+  const matchingNativeFailure =
+    runtimeStatus?.state === 'failed' &&
+    runtimeStatus.taskId === taskId &&
+    runtimeStatus.turnId !== null &&
+    (runtimeStatus.turnId === latestFailedTurnId ||
+      (latestFailedTurnId !== undefined && runtimeStatus.turnId === activeTurnId))
+      ? runtimeStatus
+      : null;
+  // Native status can arrive just before the terminal Turn event updates the Task snapshot.
+  const turnId = matchingNativeFailure?.turnId ?? latestFailedTurnId ?? undefined;
+  const workerOnly = latestFailedTurnId === null && matchingNativeFailure === null;
+  return {
+    turnId,
+    workerOnly,
+    diagnosticId: matchingNativeFailure?.diagnosticId ?? undefined,
+    unavailable:
+      (!workerOnly && turnId === undefined) || matchingNativeFailure?.diagnosticId === null,
+  };
+}
+
+/** Displays application and Runtime status and copies a safe diagnostic for the selected Task. */
 export function DiagnosticsGroup() {
   const runtimeStatus = useAppStore((s) => s.runtimeStatus);
   const recovery = useAppStore((s) => s.recovery);
   const appVersion = useAppStore((s) => s.appVersion);
   const selectedTaskId = useAppStore((s) => s.selectedTaskId);
-  const currentDiagnosticId =
-    runtimeStatus?.state === 'failed' && runtimeStatus.taskId === selectedTaskId
-      ? (runtimeStatus.diagnosticId ?? undefined)
-      : undefined;
-  const currentFailureCannotBeCopied =
-    runtimeStatus?.state === 'failed' &&
-    (runtimeStatus.taskId !== selectedTaskId || runtimeStatus.diagnosticId === null);
-  const diagnosticSelectionKey = `${selectedTaskId ?? 'none'}:${currentDiagnosticId ?? 'latest'}`;
+  const loadingMessages = useAppStore((s) => s.loadingMessages);
+  const latestFailedTurnId = useAppStore((s) =>
+    selectedTaskId === null ? undefined : s.latestFailedTurnIdByTask[selectedTaskId],
+  );
+  const activeTurnId = useAppStore((s) =>
+    selectedTaskId === null ? undefined : activeDiagnosticTurnId(s.turnByTask[selectedTaskId]),
+  );
+  const target = failureDiagnosticTarget(
+    selectedTaskId,
+    latestFailedTurnId,
+    activeTurnId,
+    runtimeStatus,
+  );
+  const diagnosticSelectionKey = JSON.stringify([
+    selectedTaskId,
+    target.turnId,
+    target.diagnosticId,
+    target.workerOnly,
+  ]);
   const [copyResult, setCopyResult] = useState<{ key: string; text: string } | null>(null);
   const [copyPending, setCopyPending] = useState<{ key: string; generation: number } | null>(null);
   const diagnosticRequestGeneration = useRef(0);
@@ -814,7 +884,15 @@ export function DiagnosticsGroup() {
 
   useEffect(() => {
     diagnosticsMounted.current = true;
+    const unsubscribe = useAppStore.subscribe((state, previous) => {
+      if (
+        state.selectedTaskId !== previous.selectedTaskId ||
+        (state.loadingMessages && !previous.loadingMessages)
+      )
+        diagnosticRequestGeneration.current += 1;
+    });
     return () => {
+      unsubscribe();
       diagnosticsMounted.current = false;
       diagnosticRequestGeneration.current += 1;
     };
@@ -825,9 +903,22 @@ export function DiagnosticsGroup() {
   }, [diagnosticSelectionKey]);
 
   async function copyFailureDiagnostic(): Promise<void> {
-    if (selectedTaskId === null || window.sprintCoder?.runtime?.getFailureDiagnostic === undefined)
+    if (
+      selectedTaskId === null ||
+      loadingMessages ||
+      window.sprintCoder?.runtime?.getFailureDiagnostic === undefined
+    )
       return;
-    if (currentFailureCannotBeCopied) {
+    const query = target.workerOnly
+      ? { taskId: selectedTaskId, workerOnly: true as const }
+      : target.turnId === undefined
+        ? undefined
+        : {
+            taskId: selectedTaskId,
+            turnId: target.turnId,
+            ...(target.diagnosticId === undefined ? {} : { diagnosticId: target.diagnosticId }),
+          };
+    if (query === undefined || target.unavailable) {
       setCopyResult({
         key: diagnosticSelectionKey,
         text: '現在の失敗にはコピー可能な診断がありません',
@@ -835,25 +926,45 @@ export function DiagnosticsGroup() {
       return;
     }
     const taskId = selectedTaskId;
-    const diagnosticId = currentDiagnosticId;
     const selectionKey = diagnosticSelectionKey;
     const generation = ++diagnosticRequestGeneration.current;
+    const selectionStillCurrent = () => {
+      if (!diagnosticsMounted.current || generation !== diagnosticRequestGeneration.current)
+        return false;
+      const current = useAppStore.getState();
+      const currentTarget = failureDiagnosticTarget(
+        current.selectedTaskId,
+        current.latestFailedTurnIdByTask[taskId],
+        activeDiagnosticTurnId(current.turnByTask[taskId]),
+        current.runtimeStatus,
+      );
+      return (
+        current.selectedTaskId === taskId &&
+        !current.loadingMessages &&
+        !currentTarget.unavailable &&
+        currentTarget.workerOnly === target.workerOnly &&
+        currentTarget.turnId === target.turnId &&
+        currentTarget.diagnosticId === target.diagnosticId
+      );
+    };
     setCopyPending({ key: selectionKey, generation });
     try {
-      const diagnostic = await window.sprintCoder.runtime.getFailureDiagnostic({
-        taskId,
-        ...(diagnosticId === undefined ? {} : { diagnosticId }),
-      });
-      if (!diagnosticsMounted.current || generation !== diagnosticRequestGeneration.current) return;
+      const diagnostic = await window.sprintCoder.runtime.getFailureDiagnostic(query);
+      if (!selectionStillCurrent()) return;
       if (diagnostic === null) {
-        setCopyResult({ key: selectionKey, text: 'このTaskに失敗診断はありません' });
+        setCopyResult({
+          key: selectionKey,
+          text: target.workerOnly
+            ? 'このタスクに Team の失敗診断はありません'
+            : 'この実行に失敗診断はありません',
+        });
         return;
       }
       await navigator.clipboard.writeText(diagnostic);
-      if (!diagnosticsMounted.current || generation !== diagnosticRequestGeneration.current) return;
+      if (!selectionStillCurrent()) return;
       setCopyResult({ key: selectionKey, text: '失敗診断をコピーしました' });
     } catch {
-      if (diagnosticsMounted.current && generation === diagnosticRequestGeneration.current)
+      if (selectionStillCurrent())
         setCopyResult({ key: selectionKey, text: '失敗診断をコピーできませんでした' });
     } finally {
       if (diagnosticsMounted.current)
@@ -884,13 +995,14 @@ export function DiagnosticsGroup() {
           className="settings-secondary-button"
           disabled={
             selectedTaskId === null ||
-            currentFailureCannotBeCopied ||
+            loadingMessages ||
+            target.unavailable ||
             copyPending?.key === diagnosticSelectionKey
           }
           onClick={() => void copyFailureDiagnostic()}
           data-testid="settings-copy-runtime-diagnostic"
         >
-          最新の失敗診断をコピー
+          {target.workerOnly ? 'Team の失敗診断をコピー' : '最新の失敗診断をコピー'}
         </button>
         {copyResult?.key === diagnosticSelectionKey && (
           <span className="settings-hint" role="status">
@@ -998,7 +1110,7 @@ function SoundEffectsGroup() {
           onChange={(event) => setEnabled(event.target.checked)}
         />
         <span>
-          <strong>Taskの重要な状態を音で知らせる</strong>
+          <strong>タスクの重要な状態を音で知らせる</strong>
           <small>完了、失敗、承認待ちだけをMinimalサウンドで知らせます。</small>
         </span>
       </label>

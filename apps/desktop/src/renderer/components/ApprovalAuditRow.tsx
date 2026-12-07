@@ -1,10 +1,11 @@
+import { accessToolLabel } from '../lib/access-labels';
 import { Check, X } from './icons';
 import type { ApprovalSummary } from '../types/sprint-coder';
 import { desktopActionSummary } from '../lib/desktop-action';
 
 const DECISION_LABEL = {
   allow_once: '今回のみ許可しました',
-  allow_task: 'このTask中は許可しました',
+  allow_task: 'このタスク中は許可しました',
   deny: '拒否しました — Runは代替案を続行しました',
 } as const;
 
@@ -19,9 +20,9 @@ export function ApprovalAuditRow({ approval }: { approval: ApprovalSummary }) {
     >
       <span>
         {selectedChoice === null && approval.decision === 'deny' ? (
-          <X size={13} />
+          <X size={14} />
         ) : (
-          <Check size={13} />
+          <Check size={14} />
         )}
       </span>
       <span>{selectedChoice ?? DECISION_LABEL[approval.decision]}</span>
@@ -33,6 +34,9 @@ export function ApprovalAuditRow({ approval }: { approval: ApprovalSummary }) {
       )}
       {approval.desktopAction === undefined ? (
         <span className="approval-audit__scope">
+          {accessToolLabel(approval.toolName) !== approval.toolName
+            ? `${accessToolLabel(approval.toolName)} · `
+            : ''}
           {approval.capability} · {approval.risk}
         </span>
       ) : (
@@ -60,7 +64,7 @@ export function ApprovalCanceledRow({ approval }: { approval: ApprovalSummary })
         {' — '}
         <span data-testid="approval-canceled-subject">
           {approval.desktopAction === undefined
-            ? `${approval.toolName} · ${approval.target}`
+            ? `${accessToolLabel(approval.toolName)} · ${approval.target}`
             : `デスクトップ操作 · ${desktopActionSummary(approval.desktopAction)}`}
         </span>
       </span>

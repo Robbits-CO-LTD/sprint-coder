@@ -46,6 +46,7 @@ import { requestOpenProviderSettings } from '../../lib/settings-navigation';
 import { hasKnownGraphAnchor } from '../../lib/graph-anchor';
 import { taskHasEffectiveWorkspaceRoot } from '../../lib/effective-workspace-root';
 import { WorkspaceFolderButton } from './WorkspaceFolderButton';
+import { externalCliFailureDetail } from '../../../cli-failure-detail';
 
 const TURN_FAILURE_TEXT: Record<TurnFailureReason, string> = {
   api_credentials: 'APIキーを確認できませんでした。接続設定からAPIキーを見直してください。',
@@ -76,6 +77,44 @@ const NO_ACTIVITIES: TeamActivitySummary[] = [];
 const NO_SKILL_DRAFTS: ReturnType<typeof useAppStore.getState>['skillDraftsByTask'][string] = [];
 const NO_INTERRUPTED_TURNS: readonly string[] = [];
 
+function CliFailureDiagnostic({ taskId, turnId }: { taskId: string; turnId: string }) {
+  const [result, setResult] = useState<{ text: string; detail?: string | undefined } | null>(null);
+  const request = useRef(0);
+  const getDiagnostic = window.sprintCoder?.runtime?.getFailureDiagnostic;
+  if (!getDiagnostic) return null;
+
+  return (
+    <details
+      className="turn-failure-diagnostic"
+      onToggle={async (event) => {
+        const current = ++request.current;
+        if (!event.currentTarget.open) return;
+        setResult(null);
+        try {
+          const diagnostic = await getDiagnostic({ taskId, turnId });
+          if (current !== request.current) return;
+          if (diagnostic === null) {
+            setResult({ text: 'この実行には保存された失敗診断がありません。' });
+            return;
+          }
+          const data = JSON.parse(diagnostic) as { providerCode?: string };
+          setResult({
+            text: diagnostic,
+            detail: externalCliFailureDetail(data?.providerCode ?? null),
+          });
+        } catch {
+          if (current === request.current)
+            setResult({ text: '失敗診断を取得できませんでした。閉じて開くと再試行できます。' });
+        }
+      }}
+    >
+      <summary>この実行の失敗診断を表示</summary>
+      {result?.detail && <p>{result.detail}</p>}
+      <pre>{result?.text ?? '診断を読み込んでいます。'}</pre>
+    </details>
+  );
+}
+
 export function Timeline({
   taskId,
   variant = 'main',
@@ -85,9 +124,17 @@ export function Timeline({
 }) {
   const messages = useAppStore((s) => s.messagesByTask[taskId]) ?? NO_MESSAGES;
   const hasWorkspace = useAppStore((state) => taskHasEffectiveWorkspaceRoot(taskId, state));
+  const hasProject = useAppStore(
+    (s) => s.tasks.find((task) => task.id === taskId)?.projectId != null,
+  );
   const commandsAvailable = useAppStore((state) => state.commandSandbox?.available === true);
   const turn = useAppStore((s) => s.turnByTask[taskId]);
   const setDraft = useAppStore((s) => s.setDraft);
+  const draftIsEmpty = useAppStore((s) => !s.draftByTask[taskId]);
+  function handleUseIssueDraft(text: string): void {
+    const current = useAppStore.getState();
+    if (current.selectedTaskId === taskId && !current.draftByTask[taskId]) setDraft(taskId, text);
+  }
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn);
   const approvals = useAppStore((s) => s.approvalsByTask[taskId]) ?? NO_APPROVALS;
   const commands = useAppStore((s) => s.commandsByTask[taskId]) ?? NO_COMMANDS;
@@ -366,8 +413,8 @@ export function Timeline({
                   <img src={sprintCoderIcon} alt="" draggable={false} />
                 </div>
                 <div className="timeline-welcome-copy">
-                  <p className="timeline-welcome-kicker">SPRINT CODER</p>
-                  <h2 id="timeline-welcome-title">なんでも相談してください</h2>
+                  <p className="timeline-welcome-kicker">Sprint Coder</p>
+                  <h2 id="timeline-welcome-title">コードの調査や編集を依頼する</h2>
                   <p>
                     {hasWorkspace
                       ? '相談のほか、作業フォルダーのファイルを調べたり編集したりできます。操作の確認は権限の設定に従います。'
@@ -380,7 +427,7 @@ export function Timeline({
                           ? '作業フォルダーを選ぶと、ファイルとコマンドを使えます。'
                           : '作業フォルダーを選ぶと、ファイルを使えます。'}
                       </p>
-                      <WorkspaceFolderButton taskId={taskId} />
+                      {hasProject && <WorkspaceFolderButton taskId={taskId} />}
                     </>
                   )}
                 </div>
@@ -395,7 +442,7 @@ export function Timeline({
                         onClick={() => setDraft(taskId, s)}
                       >
                         <span>{s}</span>
-                        <ArrowUp size={15} className="timeline-welcome-suggestion-arrow" />
+                        <ArrowUp size={16} className="timeline-welcome-suggestion-arrow" />
                       </button>
                     ))}
                   </div>
@@ -504,6 +551,8 @@ export function Timeline({
                   author={message.author}
                   content={message.content}
                   attachments={message.attachments}
+                  {...(variant === 'main' &&
+                    draftIsEmpty && { onUseIssueDraft: handleUseIssueDraft })}
                 />
                 {message.author === 'user' &&
                   message.turnId !== null &&
@@ -520,6 +569,13 @@ export function Timeline({
                   >
                     <strong>失敗</strong>
                     <span>{TURN_FAILURE_TEXT[failure]}</span>
+                    {failure === 'cli_failed' && message.turnId !== null && (
+                      <CliFailureDiagnostic
+                        key={JSON.stringify([taskId, message.turnId])}
+                        taskId={taskId}
+                        turnId={message.turnId}
+                      />
+                    )}
                     {failure === 'api_credentials' && (
                       <button
                         type="button"

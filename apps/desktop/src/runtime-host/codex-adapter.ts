@@ -828,7 +828,7 @@ export class CodexRuntimeAdapter {
           multiRoot && isUnsupportedMultiRootError(error)
             ? publicError(
                 'RUNTIME_FAILED',
-                'このCodex CLIは複数フォルダに対応していません。Codexを更新してから再試行してください。',
+                'このCodex CLIは複数フォルダーに対応していません。Codexを更新してから再試行してください。',
                 false,
               )
             : publicError(

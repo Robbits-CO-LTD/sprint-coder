@@ -139,6 +139,8 @@ import {
   type NormalizedProviderUsage,
   type ProviderConnection,
   type ProjectReference,
+  type ProjectReferenceFolder,
+  PROJECT_REFERENCE_FOLDER_LIMIT,
   type ProjectFolder,
   type ProjectFolderInput,
   type EffectiveWorkspaceSet,
@@ -151,6 +153,8 @@ import {
   type QueuedInput,
   type RuntimeKind,
   type SkillDraft,
+  skillDigestSchema,
+  skillIdSchema,
   type SkillActivationPolicy,
   type SkillCompatibilityReport,
   type DatabaseRecovery,
@@ -353,7 +357,10 @@ import {
   type TurnDiffEntry,
 } from './edit-saga';
 import { assertStableSingleLinkFile } from './stable-file-snapshot';
-import { currentWorkspaceRootIdentityDigest } from './path-guard';
+import {
+  currentWorkspaceRootIdentityDigest,
+  protectedWorkspaceRootClassification,
+} from './path-guard';
 import { isShippedDesktopControlPath } from './desktop-control';
 import { desktopControlApprovalAction } from './desktop-control-display';
 import {
@@ -618,6 +625,14 @@ type ProjectReferenceRow = {
   created_at: string;
   updated_at: string;
 };
+
+type ProjectReferenceFolderRow = {
+  id: string;
+  label: string;
+  canonical_path: string;
+  path_key: string;
+  identity_digest: string;
+};
 type ProjectWorkspaceRootRow = {
   id: string;
   project_id: string;
@@ -630,6 +645,31 @@ type ProjectWorkspaceRootRow = {
   persistent_identity_digest: string | null;
   created_at: string;
   updated_at: string;
+};
+
+export type PreparedProjectReferenceFolder = Readonly<{
+  path: string;
+  identityDigest: string;
+  label: string;
+}>;
+
+export type PreparedProjectReferenceFolderSelection = Readonly<{
+  folders: readonly PreparedProjectReferenceFolder[];
+  skipped: number;
+}>;
+
+export type ProjectReferenceFolderSelectionBinding = Readonly<{
+  taskId: string;
+  turnId: string;
+  projectId: string;
+  expectedProjectRevision: number;
+  expectedPolicyEpoch: number;
+}>;
+
+type ProjectReferenceFolderAddResult = {
+  added: ProjectReferenceFolder[];
+  alreadyRegistered: number;
+  skipped: number;
 };
 
 export type ProjectFolderBinding = Omit<ProjectFolderInput, 'path' | 'label'> & {
@@ -4843,6 +4883,21 @@ const migrations = [
           'not_required', 'bypass', NULL);
     `,
   },
+  {
+    version: 111,
+    checksum: 'project-read-only-reference-folders-v111',
+    sql: `
+      CREATE TABLE project_reference_folders (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        canonical_path TEXT NOT NULL CHECK (length(canonical_path) > 0),
+        path_key TEXT NOT NULL CHECK (length(path_key) > 0),
+        label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 255),
+        identity_digest TEXT NOT NULL CHECK (length(identity_digest) = 64),
+        UNIQUE (project_id, path_key)
+      );
+    `,
+  },
 ];
 
 /**
@@ -5524,10 +5579,14 @@ export interface PersistenceClient {
       selections: readonly TurnSkillSelection[],
       includeBuiltinTeamSkill: boolean,
       skills: readonly PersistedTurnSkill[],
+      autoCandidates: readonly TurnSkillSelection[],
     ) => string,
   ): void;
   setAutoSkillProvider?(
-    provider: (runtime: 'codex' | 'claude' | 'grok' | 'provider') => readonly PersistedTurnSkill[],
+    provider: (
+      runtime: 'codex' | 'claude' | 'grok' | 'provider',
+      fullAccess: boolean,
+    ) => readonly PersistedTurnSkill[],
   ): void;
   /** Asked only when 「Team の使い方」 is not `explicit`: may this Turn's runtime be offered Team? */
   setTeamUsageOfferProvider?(provider: (runtime: TeamUsageOfferRuntime) => boolean): void;
@@ -5604,6 +5663,25 @@ export interface PersistenceClient {
     instruction: string;
   }): { instruction: string; revision: number; contextEpoch: number };
   listProjectReferences(projectId: string): ProjectReference[];
+  listProjectReferenceFolders(projectId: string): ProjectReferenceFolder[];
+  addProjectReferenceFolders(
+    projectId: string,
+    paths: readonly string[],
+  ): ProjectReferenceFolderAddResult;
+  prepareProjectReferenceFolderSelection(
+    paths: readonly string[],
+    binding: ProjectReferenceFolderSelectionBinding,
+  ): PreparedProjectReferenceFolderSelection;
+  addApprovedProjectReferenceFolders(
+    input: ProjectReferenceFolderSelectionBinding & {
+      selection: PreparedProjectReferenceFolderSelection;
+    },
+  ): ProjectReferenceFolderAddResult;
+  removeProjectReferenceFolder(projectId: string, referenceId: string): void;
+  getProjectReferenceFolderRoot(
+    projectId: string,
+    referenceId: string,
+  ): { path: string; identityDigest: string } | null;
   addProjectReference(input: {
     projectId: string;
     sourceTaskId?: string;
@@ -6007,7 +6085,9 @@ export interface PersistenceClient {
   ): PersistedRuntimeFailureDiagnostic;
   getRuntimeFailureDiagnostic(input: {
     taskId?: string | undefined;
+    turnId?: string | undefined;
     diagnosticId?: string | undefined;
+    workerOnly?: true | undefined;
   }): PersistedRuntimeFailureDiagnostic | null;
   recordTeamAttemptFailureDiagnostic(input: {
     attemptId: string;
@@ -6390,6 +6470,10 @@ export interface PersistenceClient {
     event: TurnEvent;
   }>;
   recordSkillDraft(taskId: string, turnId: string, draft: SkillDraft): TurnEvent;
+  getTaskSkillDraftReceipt(
+    taskId: string,
+    draftId: string,
+  ): { digest: string; skillId: string } | null;
   recordTurnToolsDisabled(taskId: string, turnId: string): TurnEvent;
   getTurnModelIdentity(taskId: string, turnId: string): TurnModelIdentity;
   recordTurnResolution(
@@ -6416,6 +6500,7 @@ export interface PersistenceClient {
   steerTurn(taskId: string, text: string, expectedTurnId: string): void;
   startNextQueued(taskId: string): QueueTransition;
   getActiveTurnId(taskId: string): string | null;
+  isTurnAwaitingSettingsProposal(taskId: string, turnId: string): boolean;
   changeStage(taskId: string, turnId: string, stage: TurnStage): TurnEvent;
   appendDelta(taskId: string, turnId: string, messageId: string, delta: string): TurnEvent;
   assistantMessageIdFor(taskId: string, turnId: string): string | null;
@@ -7187,6 +7272,10 @@ function readStoredFailureDiagnostic(serialized: string | null): PersistedFailur
 
 export class SqlitePersistenceClient implements PersistenceClient {
   private readonly db: Database.Database;
+  private readonly preparedProjectReferenceFolderSelections = new WeakMap<
+    PreparedProjectReferenceFolderSelection,
+    ProjectReferenceFolderSelectionBinding
+  >();
   private readonly contextLedger: ContextLedger;
   private nativeMutationAuthorityDisabled = false;
   private skillCatalogContextProvider:
@@ -7194,11 +7283,15 @@ export class SqlitePersistenceClient implements PersistenceClient {
         selections: readonly TurnSkillSelection[],
         includeBuiltinTeamSkill: boolean,
         skills: readonly PersistedTurnSkill[],
+        autoCandidates: readonly TurnSkillSelection[],
       ) => string)
     | null = null;
   private autoSkillProvider:
-    ((runtime: 'codex' | 'claude' | 'grok' | 'provider') => readonly PersistedTurnSkill[]) | null =
-    null;
+    | ((
+        runtime: 'codex' | 'claude' | 'grok' | 'provider',
+        fullAccess: boolean,
+      ) => readonly PersistedTurnSkill[])
+    | null = null;
   private globalInstructionProvider: (() => string | null) | null = null;
   private teamUsageOfferProvider: ((runtime: TeamUsageOfferRuntime) => boolean) | null = null;
   private sealedPostImageObserver: SealedPostImageObserver | null = null;
@@ -7255,13 +7348,17 @@ export class SqlitePersistenceClient implements PersistenceClient {
       selections: readonly TurnSkillSelection[],
       includeBuiltinTeamSkill: boolean,
       skills: readonly PersistedTurnSkill[],
+      autoCandidates: readonly TurnSkillSelection[],
     ) => string,
   ): void {
     this.skillCatalogContextProvider = provider;
   }
 
   setAutoSkillProvider(
-    provider: (runtime: 'codex' | 'claude' | 'grok' | 'provider') => readonly PersistedTurnSkill[],
+    provider: (
+      runtime: 'codex' | 'claude' | 'grok' | 'provider',
+      fullAccess: boolean,
+    ) => readonly PersistedTurnSkill[],
   ): void {
     this.autoSkillProvider = provider;
   }
@@ -9430,6 +9527,167 @@ export class SqlitePersistenceClient implements PersistenceClient {
     })();
   }
 
+  listProjectReferenceFolders(projectId: string): ProjectReferenceFolder[] {
+    this.getProjectRow(projectId);
+    const rows = this.db
+      .prepare(
+        'SELECT id, label FROM project_reference_folders WHERE project_id = ? ORDER BY rowid',
+      )
+      .all(projectId) as ProjectReferenceFolder[];
+    return rows;
+  }
+
+  addProjectReferenceFolders(
+    projectId: string,
+    paths: readonly string[],
+  ): ProjectReferenceFolderAddResult {
+    return this.db
+      .transaction(() => {
+        if (this.getProjectRow(projectId).archived === 1) throw new ProjectArchivedError();
+        return this.insertProjectReferenceFolders(
+          projectId,
+          paths.map(prepareProjectReferenceFolder),
+        );
+      })
+      .immediate();
+  }
+
+  prepareProjectReferenceFolderSelection(
+    paths: readonly string[],
+    binding: ProjectReferenceFolderSelectionBinding,
+  ): PreparedProjectReferenceFolderSelection {
+    this.assertProjectReferenceFolderSelectionCurrent(binding);
+    const folders = paths.map(prepareProjectReferenceFolder).filter((folder) => folder !== null);
+    const selection = Object.freeze({
+      folders: Object.freeze(folders),
+      skipped: paths.length - folders.length,
+    });
+    this.preparedProjectReferenceFolderSelections.set(selection, Object.freeze({ ...binding }));
+    return selection;
+  }
+
+  addApprovedProjectReferenceFolders(
+    input: ProjectReferenceFolderSelectionBinding & {
+      selection: PreparedProjectReferenceFolderSelection;
+    },
+  ): ProjectReferenceFolderAddResult {
+    const { selection } = input;
+    const binding = this.preparedProjectReferenceFolderSelections.get(selection);
+    if (
+      !binding ||
+      binding.taskId !== input.taskId ||
+      binding.turnId !== input.turnId ||
+      binding.projectId !== input.projectId ||
+      binding.expectedProjectRevision !== input.expectedProjectRevision ||
+      binding.expectedPolicyEpoch !== input.expectedPolicyEpoch
+    )
+      throw new ProjectConflictError('Reference folder selection changed');
+    this.preparedProjectReferenceFolderSelections.delete(selection);
+    return this.db
+      .transaction(() => {
+        this.assertProjectReferenceFolderSelectionCurrent(binding);
+        if (
+          selection.folders.some(
+            ({ path, identityDigest }) =>
+              readProjectReferenceFolderRoot(path)?.identityDigest !== identityDigest,
+          )
+        )
+          throw new ProjectConflictError('Reference folder selection changed');
+        const result = this.insertProjectReferenceFolders(binding.projectId, selection.folders);
+        return { ...result, skipped: result.skipped + selection.skipped };
+      })
+      .immediate();
+  }
+
+  private assertProjectReferenceFolderSelectionCurrent({
+    taskId,
+    turnId,
+    projectId,
+    expectedProjectRevision,
+    expectedPolicyEpoch,
+  }: ProjectReferenceFolderSelectionBinding): void {
+    const task = this.getTaskRow(taskId);
+    const project = this.getProjectRow(projectId);
+    if (
+      task.archived === 1 ||
+      task.project_id !== projectId ||
+      project.archived === 1 ||
+      project.revision !== expectedProjectRevision ||
+      this.getPermissionPolicy(taskId).policyEpoch !== expectedPolicyEpoch ||
+      !this.isTurnAwaitingSettingsProposal(taskId, turnId)
+    )
+      throw new ProjectConflictError('Reference folder selection changed');
+  }
+
+  private insertProjectReferenceFolders(
+    projectId: string,
+    folders: readonly (PreparedProjectReferenceFolder | null)[],
+  ): ProjectReferenceFolderAddResult {
+    const registered = this.db
+      .prepare('SELECT * FROM project_reference_folders WHERE project_id = ?')
+      .all(projectId) as ProjectReferenceFolderRow[];
+    const byPath = new Map(registered.map((row) => [row.path_key, row.identity_digest]));
+    const insert = this.db.prepare(
+      `INSERT INTO project_reference_folders (
+         id, project_id, canonical_path, path_key, label, identity_digest
+       ) VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    const added: ProjectReferenceFolder[] = [];
+    let alreadyRegistered = 0;
+    let skipped = 0;
+    for (const folder of folders) {
+      if (folder === null) {
+        skipped += 1;
+        continue;
+      }
+      const pathKey = pathComparisonKey(folder.path);
+      const previous = byPath.get(pathKey);
+      if (previous === folder.identityDigest) {
+        alreadyRegistered += 1;
+        continue;
+      }
+      // Never transfer a prior receipt to a replacement directory at the same path.
+      if (previous !== undefined || byPath.size >= PROJECT_REFERENCE_FOLDER_LIMIT) {
+        skipped += 1;
+        continue;
+      }
+      const id = randomUUID();
+      insert.run(id, projectId, folder.path, pathKey, folder.label, folder.identityDigest);
+      byPath.set(pathKey, folder.identityDigest);
+      added.push({ id, label: folder.label });
+    }
+    if (added.length > 0)
+      this.bumpProjectReferenceFolderContextInTransaction(projectId, new Date().toISOString());
+    return { added, alreadyRegistered, skipped };
+  }
+
+  removeProjectReferenceFolder(projectId: string, referenceId: string): void {
+    this.db.transaction(() => {
+      this.getProjectRow(projectId);
+      const removed = this.db
+        .prepare('DELETE FROM project_reference_folders WHERE project_id = ? AND id = ?')
+        .run(projectId, referenceId);
+      if (removed.changes !== 1) throw new NotFoundError('Reference folder not found');
+      this.bumpProjectReferenceFolderContextInTransaction(projectId, new Date().toISOString());
+    })();
+  }
+
+  getProjectReferenceFolderRoot(
+    projectId: string,
+    referenceId: string,
+  ): { path: string; identityDigest: string } | null {
+    const row = this.db
+      .prepare(
+        `SELECT r.canonical_path, r.identity_digest
+         FROM project_reference_folders r JOIN projects p ON p.id = r.project_id
+         WHERE r.project_id = ? AND r.id = ? AND p.archived = 0`,
+      )
+      .get(projectId, referenceId) as ProjectReferenceFolderRow | undefined;
+    if (row === undefined) return null;
+    const folder = readProjectReferenceFolderRoot(row.canonical_path);
+    return folder?.identityDigest === row.identity_digest ? folder : null;
+  }
+
   listProjectReferences(projectId: string): ProjectReference[] {
     this.getProjectRow(projectId);
     return (
@@ -9616,6 +9874,13 @@ export class SqlitePersistenceClient implements PersistenceClient {
     if (row.source_task_id === null) throw new InvalidProjectError('Reference root is missing');
     const task = this.getTaskRow(row.source_task_id);
     return { path: task.workspace_path, localOnly: task.local_only };
+  }
+
+  private bumpProjectReferenceFolderContextInTransaction(projectId: string, now: string): void {
+    this.db
+      .prepare('UPDATE projects SET context_epoch = context_epoch + 1 WHERE id = ?')
+      .run(projectId);
+    this.quarantineBackgroundForProjectContextInTransaction(projectId, now);
   }
 
   private bumpProjectContextInTransaction(projectId: string, now: string): void {
@@ -15614,7 +15879,9 @@ ${stopNotice}`,
 
   getRuntimeFailureDiagnostic(input: {
     taskId?: string | undefined;
+    turnId?: string | undefined;
     diagnosticId?: string | undefined;
+    workerOnly?: true | undefined;
   }): PersistedRuntimeFailureDiagnostic | null {
     if (input.taskId === undefined && input.diagnosticId === undefined)
       throw new Error('Task id or diagnostic id is required');
@@ -15630,23 +15897,25 @@ ${stopNotice}`,
         FROM team_attempt_failure_diagnostics
         WHERE diagnostic_json IS NOT NULL
       ) AS failure_diagnostics`;
-    const row = (
-      input.diagnosticId !== undefined
-        ? this.db
-            .prepare(
-              `${source}
-               WHERE id = ? AND length(CAST(diagnostic_json AS BLOB)) <= ?
-               ORDER BY created_at DESC, id DESC LIMIT 1`,
-            )
-            .get(input.diagnosticId, RUNTIME_DIAGNOSTIC_MAX_BYTES)
-        : this.db
-            .prepare(
-              `${source}
-               WHERE task_id = ? AND length(CAST(diagnostic_json AS BLOB)) <= ?
-               ORDER BY created_at DESC, id DESC LIMIT 1`,
-            )
-            .get(input.taskId, RUNTIME_DIAGNOSTIC_MAX_BYTES)
-    ) as
+    const fields = [
+      ['id', input.diagnosticId],
+      ['task_id', input.taskId],
+      ['turn_id', input.turnId],
+    ].filter(([, value]) => value !== undefined);
+    const attemptFilter = input.workerOnly
+      ? 'AND attempt_id IS NOT NULL'
+      : input.turnId !== undefined
+        ? 'AND attempt_id IS NULL'
+        : '';
+    const row = this.db
+      .prepare(
+        `${source}
+         WHERE ${fields.map(([column]) => `${column} = ?`).join(' AND ')}
+           AND length(CAST(diagnostic_json AS BLOB)) <= ?
+           ${attemptFilter}
+         ORDER BY created_at DESC, id DESC LIMIT 1`,
+      )
+      .get(...fields.map(([, value]) => value), RUNTIME_DIAGNOSTIC_MAX_BYTES) as
       | {
           task_id: string;
           turn_id: string;
@@ -19936,13 +20205,30 @@ ${stopNotice}`,
   recordSkillDraft(taskId: string, turnId: string, draft: SkillDraft): TurnEvent {
     return this.db.transaction(() => {
       this.getTurn(taskId, turnId);
-      this.db
-        .prepare(
-          "DELETE FROM task_draft_skill_bindings WHERE task_id = ? AND source = 'builtin' AND skill_id = 'skill-creator'",
-        )
-        .run(taskId);
       return this.appendEvent({ type: 'skill.draft.created', taskId, turnId, draft });
     })();
+  }
+
+  getTaskSkillDraftReceipt(
+    taskId: string,
+    draftId: string,
+  ): { digest: string; skillId: string } | null {
+    const row = this.db
+      .prepare(
+        `SELECT json_extract(payload_json, '$.draft.digest') AS digest,
+              json_extract(payload_json, '$.draft.skillId') AS skillId
+       FROM turn_events
+       WHERE task_id = ? AND type = 'skill.draft.created' AND turn_id IS NOT NULL
+         AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.draft.id') END = ?
+       ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(taskId, draftId) as { digest: unknown; skillId: unknown } | undefined;
+    if (row === undefined) return null;
+    const digest = skillDigestSchema.safeParse(row.digest);
+    const skillId = skillIdSchema.safeParse(row.skillId);
+    return digest.success && skillId.success
+      ? { digest: digest.data, skillId: skillId.data }
+      : null;
   }
 
   recordTurnToolsDisabled(taskId: string, turnId: string): TurnEvent {
@@ -20100,6 +20386,12 @@ ${stopNotice}`,
     return row?.id ?? null;
   }
 
+  isTurnAwaitingSettingsProposal(taskId: string, turnId: string): boolean {
+    if (this.getActiveTurnId(taskId) !== turnId) return false;
+    const { state } = this.getTurn(taskId, turnId);
+    return state !== 'synthesizing' && state !== 'canceling' && state !== 'blocked';
+  }
+
   changeStage(taskId: string, turnId: string, stage: TurnStage): TurnEvent {
     return this.db.transaction(() => {
       const turn = this.getTurn(taskId, turnId);
@@ -20251,6 +20543,14 @@ ${stopNotice}`,
          ORDER BY seq DESC LIMIT 4096`,
       )
       .all(taskId) as Array<{ turn_id: string; reason: unknown }>;
+    const latestFailedTurn = this.db
+      .prepare(
+        `SELECT turn_id FROM turn_events
+         WHERE task_id = ? AND type = 'turn.completed'
+           AND json_extract(payload_json, '$.state') = 'failed'
+         ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(taskId) as { turn_id: string } | undefined;
     const turnFailures = failureRows.flatMap(({ turn_id, reason }) => {
       const parsed = turnFailureReasonSchema.safeParse(reason);
       return parsed.success ? [{ turnId: turn_id, reason: parsed.data }] : [];
@@ -20300,6 +20600,7 @@ ${stopNotice}`,
       interruptedTurnIds: interruptedTurns.map(({ id }) => id),
       canceledTurnIds: canceledTurns.map(({ id }) => id),
       turnFailures,
+      latestFailedTurnId: latestFailedTurn?.turn_id ?? null,
       // Read in the same call as lastSeq, so the rows and counts cover exactly the decisions up
       // to it and a subscription that resumes after lastSeq neither misses nor repeats one
       // (issue #863).
@@ -21769,7 +22070,12 @@ ${stopNotice}`,
           `${selected.ref.source}:${selected.ref.skillId}:${selected.ref.digest}`,
       ),
     );
-    const autoSkills = (this.autoSkillProvider?.(autoRuntime) ?? [])
+    const autoSkills = (
+      this.autoSkillProvider?.(
+        autoRuntime,
+        this.getPermissionPolicy(taskId).preset === 'full' && this.hasAcknowledgedFullAccessRisk(),
+      ) ?? []
+    )
       .filter(
         ({ selection: candidate }) =>
           !selectedSkillKeys.has(
@@ -21816,6 +22122,7 @@ ${stopNotice}`,
       parsedSkills.map(({ selection }) => selection),
       shouldSealBuiltinTeamSkill,
       parsedSkills,
+      autoSkills.map(({ selection }) => selection),
     );
     const userMessage = chatMessageSchema.parse({
       id: randomUUID(),
@@ -22041,9 +22348,9 @@ ${stopNotice}`,
   /** The 「Team の使い方」 level to offer on a Turn the user did not ask Team for, or null. */
   private teamUsageOfferFor(runtime: TeamUsageOfferRuntime): OfferedTeamUsageMode | null {
     const mode = this.getTeamUsageMode();
-    if (mode === 'explicit') return null;
     try {
-      return this.teamUsageOfferProvider?.(runtime) === true ? mode : null;
+      if (mode !== 'explicit' && this.teamUsageOfferProvider?.(runtime)) return mode;
+      return this.teamUsageOfferProvider?.({ ...runtime, requestedOnly: true }) ? 'explicit' : null;
     } catch {
       // Offering is optional: a failed check leaves the Turn an ordinary one, never a failed start.
       return null;
@@ -23456,7 +23763,7 @@ export function teamRehireBlockedMessage(blockers: readonly TeamRehireBlocker[])
     );
   if (blockers.some(({ kind }) => kind === 'unsettled_workers'))
     steps.push('Worker の AI が終わったと確かめられるまで待つか、アプリを再起動してください。');
-  return `この Task の Team は失敗で終わりましたが、失敗した Team の残りが片付いていないため、新しい Worker を雇えません（Team は失敗のままです）。残っているもの: ${items}。${steps.join('')}片付いてから、もう一度 Worker を雇ってください。`;
+  return `このタスクの Team は失敗で終わりましたが、失敗した Team の残りが片付いていないため、新しい Worker を雇えません（Team は失敗のままです）。残っているもの: ${items}。${steps.join('')}片付いてから、もう一度 Worker を雇ってください。`;
 }
 
 /** A failed Team was asked to hire while its failed run left something unsettled (issue #1269). */
@@ -23629,6 +23936,40 @@ function toProject(row: ProjectRow): ProjectSummary {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
+}
+
+function prepareProjectReferenceFolder(path: string): PreparedProjectReferenceFolder | null {
+  const folder = readProjectReferenceFolderRoot(path);
+  if (folder === null) return null;
+  const label = basename(folder.path)
+    .replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, '�')
+    .slice(0, 255);
+  return Object.freeze({ ...folder, label });
+}
+
+function readProjectReferenceFolderRoot(path: string): {
+  path: string;
+  identityDigest: string;
+} | null {
+  if (!isAbsolute(path)) return null;
+  try {
+    const canonicalPath = realpathSync.native(path);
+    if (
+      !pathsEquivalent(path, canonicalPath) ||
+      basename(canonicalPath).length === 0 ||
+      protectedWorkspaceRootClassification(canonicalPath) !== null
+    )
+      return null;
+    const identityDigest = currentWorkspaceRootIdentityDigest(canonicalPath);
+    if (
+      identityDigest === null ||
+      !pathsEquivalent(canonicalPath, realpathSync.native(canonicalPath))
+    )
+      return null;
+    return { path: canonicalPath, identityDigest };
+  } catch {
+    return null;
+  }
 }
 
 function toProjectFolder(row: ProjectWorkspaceRootRow): ProjectFolder {

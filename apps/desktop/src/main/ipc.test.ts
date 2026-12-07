@@ -2,7 +2,9 @@ import { TurnStreamingResources } from './turn-streaming-resources';
 import { SKILL_REQUEST_GUIDANCE } from '../chat-continuation';
 import { RetryableActionRegistry } from './retryable-action';
 import * as desktopControlModule from './desktop-control';
+import { desktopControlActivity } from './desktop-control-activity';
 import { describe, expect, it, vi } from 'vitest';
+import { clampCodexEffort } from './codex-effort';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,6 +12,9 @@ import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import {
   IPC_CHANNELS,
+  imageAttachmentDropInputSchema,
+  type ImageAttachmentCapability,
+  type ImageAttachmentDropResult,
   graphRenderInputSchema,
   graphGetInputSchema,
   graphSourcesInputSchema,
@@ -62,6 +67,8 @@ import {
   projectReferencePickInputSchema,
   projectReferenceRemoveInputSchema,
   projectReferencesListInputSchema,
+  projectReferenceFolderRemoveInputSchema,
+  projectReferenceFolderAvailabilityInputSchema,
   projectReferenceUpdateInputSchema,
   projectUnassignTaskInputSchema,
   projectUpdateInputSchema,
@@ -74,6 +81,7 @@ import {
   assistantPreferencesSetInputSchema,
   skillDraftCreateInputSchema,
   skillDraftIdInputSchema,
+  settingsProposalDecisionSchema,
   skillDraftInstallInputSchema,
   createdSkillEnabledInputSchema,
   skillActivationPolicyInputSchema,
@@ -119,7 +127,6 @@ import {
 } from '@sprint-coder/contracts';
 import { assistantPreferencesPromptContent } from './assistant-preferences-prompt';
 import {
-  clampCodexEffort,
   confirmFullAccessOnce,
   contextFragmentsForRuntime,
   cancelRuntimeWithFinalCleanup,
@@ -176,9 +183,17 @@ import {
   buildImageAttachmentSelectionIdentity,
   buildProviderImageAttachmentSelectionIdentity,
   imageAttachmentSelectionIdentityDigest,
+  validateProviderImageAttachmentCapabilitySnapshot,
   type ImageAttachmentRuntimeSnapshot,
 } from './image-attachment-capability';
 import { BUILTIN_CODEX_CONNECTION_ID } from './connection-identity';
+import {
+  ProviderVerificationRequiredError,
+  ProviderVerificationService,
+} from './provider-verification';
+import { ExternalAcpError, ExternalAcpRuntime } from './external-acp-runtime';
+import { EXTERNAL_ACP_AGENTS } from './external-acp-profile';
+import { MainProviderRegistry } from './provider-runtime';
 import { requiresTeamWorkersInput } from './team-tools';
 import {
   TeamWorkspaceRepositoryError,
@@ -789,6 +804,43 @@ describe('Project home-directory confirmation', () => {
   });
 });
 
+describe('Project reference folder availability', () => {
+  it('uses the live Task association and selected model without asking a Provider', () => {
+    const task = { archived: false, projectId: 'project-1' as string | null };
+    const connection = { enabled: true, id: 'provider-1' };
+    const model = { toolCalling: { value: false } };
+    let referenceValid = true;
+    const router = Object.assign(Object.create(IpcRouter.prototype) as object, {
+      persistence: {
+        getTask: () => task,
+        listProjects: () => [{ id: 'project-1', archived: false }],
+        getProjectReferenceFolderRoot: () =>
+          referenceValid ? { path: '/not-disclosed', identityDigest: 'identity' } : null,
+        getTaskModelSelection: () => ({
+          connectionId: connection.id,
+          requestedModel: 'example',
+          requestedProvider: 'example',
+        }),
+        getProviderConnection: () => connection,
+      },
+      modelCatalog: { find: () => model },
+    }) as unknown as {
+      referenceFolderAvailable(taskId: string, referenceIds?: readonly string[]): boolean;
+    };
+    expect(router.referenceFolderAvailable('task')).toBe(false);
+    model.toolCalling.value = true;
+    expect(router.referenceFolderAvailable('task')).toBe(true);
+    expect(router.referenceFolderAvailable('task', ['ref-1'])).toBe(true);
+    referenceValid = false;
+    expect(router.referenceFolderAvailable('task', ['ref-1'])).toBe(false);
+    connection.enabled = false;
+    expect(router.referenceFolderAvailable('task')).toBe(false);
+    connection.enabled = true;
+    task.projectId = null;
+    expect(router.referenceFolderAvailable('task')).toBe(false);
+  });
+});
+
 describe('Project protected-folder warning (issue #830)', () => {
   it('says in Japanese that the AI cannot work in a folder under AppData', () => {
     const appDataFolder = join(dirname(process.cwd()), 'AppData', 'Local', 'Temp', 'my-app');
@@ -828,13 +880,14 @@ describe('Project protected-folder warning (issue #830)', () => {
       const ordinaryCredential = join(root, 'elsewhere', 'keys', '.ssh');
       await mkdir(ordinaryCredential, { recursive: true });
       process.env[homeVariable] = home;
-      const sentence = '保護フォルダの実際の場所を特定できず、同じ名前のフォルダを保護しています';
+      const sentence =
+        '保護フォルダーの実際の場所を特定できず、同じ名前のフォルダーを保護しています';
       expect(protectedProjectFolderWarning([lookalike])?.detail).toContain(
-        `・${lookalike}（認証情報を置くフォルダ。${sentence}）`,
+        `・${lookalike}（認証情報を置くフォルダー。${sentence}）`,
       );
       // A folder protected by its own name, not by a guess, does not carry the sentence.
       const located = protectedProjectFolderWarning([ordinaryCredential])?.detail;
-      expect(located).toContain(`・${ordinaryCredential}（認証情報を置くフォルダ）`);
+      expect(located).toContain(`・${ordinaryCredential}（認証情報を置くフォルダー）`);
       expect(located).not.toContain(sentence);
     } finally {
       if (previousHome === undefined) delete process.env[homeVariable];
@@ -908,6 +961,17 @@ describe('image attachment public errors', () => {
       retryable: false,
     });
   });
+
+  it.each(['stop_unconfirmed', 'runtime_quarantined'])(
+    'keeps restart guidance at the public image send boundary for %s',
+    (code) => {
+      expect(toPublicError(new ExternalAcpError(code))).toMatchObject({
+        code: 'RUNTIME_STOP_UNCONFIRMED',
+        userMessage: expect.stringContaining('アプリを再起動'),
+        retryable: false,
+      });
+    },
+  );
 });
 
 it('preserves the fixed workspace Git guidance at the public IPC boundary', () => {
@@ -1383,6 +1447,553 @@ describe('Main image attachment dispatch boundary', () => {
         startedSelection.requestedModel,
       ),
     ).toBeNull();
+  });
+
+  describe('Provider attachment capability response', () => {
+    const selection = {
+      taskId: 'task-image-capability',
+      runtimeKind: 'codex',
+      model: 'gpt-test',
+      modelSelection: {
+        connectionId: 'builtin:antigravity-cli',
+        requestedProvider: 'antigravity',
+        requestedModel: 'gemini-4-neon',
+      },
+    };
+
+    function capabilityHandler(kind: 'provider' | 'codex' = 'provider') {
+      const connection = {
+        id: 'builtin:antigravity-cli',
+        providerId: 'antigravity',
+        enabled: true,
+      };
+      const getSelection = vi.fn().mockReturnValue(
+        kind === 'provider'
+          ? selection
+          : {
+              ...selection,
+              modelSelection: {
+                connectionId: BUILTIN_CODEX_CONNECTION_ID,
+                requestedProvider: 'openai',
+                requestedModel: selection.model,
+              },
+            },
+      );
+      const codexCurrent = {
+        runtimeKind: 'codex',
+        runtimeInstanceId: 'image-drop-codex',
+        readinessRevision: 1,
+        catalogRevision: 'model-catalog',
+      };
+      const currentImageAttachmentCapability = vi.fn().mockReturnValue(codexCurrent);
+      const captureImageAttachmentCapability = vi.fn(async () => ({
+        ...codexCurrent,
+        available: true,
+        readiness: 'ready',
+        modelIds: [selection.model],
+        capturedAtMs: Date.now(),
+      }));
+      const requireVerifiedForExecution = vi.fn().mockResolvedValue(connection);
+      const captureImageInputCapability = vi.fn(
+        async (_connection: unknown, _model: string, _signal: AbortSignal) => ({
+          value: true,
+          revision: 'test-revision',
+          capturedAtMs: Date.now(),
+        }),
+      );
+      const ensureProviderEndpointConsent = vi.fn().mockResolvedValue(connection);
+      const resolveProviderRuntime = vi.fn<() => unknown>(() => ({ captureImageInputCapability }));
+      const router = Object.create(IpcRouter.prototype) as IpcRouter;
+      let handler: ((input: { taskId: string }) => Promise<ImageAttachmentCapability>) | undefined;
+      let verifyConnection: ((input: { connectionId: string }) => Promise<unknown>) | undefined;
+      type DropInput = z.infer<typeof imageAttachmentDropInputSchema>;
+      let handleDrop:
+        | ((
+            input: DropInput,
+            event: object,
+            request: { operationId: string },
+          ) => Promise<ImageAttachmentDropResult>)
+        | undefined;
+      const taskRunningWork = vi.fn().mockReturnValue(null);
+      const getProviderConnection = vi.fn().mockReturnValue(connection);
+      const updateProviderConnectionVerification = vi.fn();
+      const addFromPath = vi.fn(
+        async (_taskId: string, _path: string, assertAllowed: () => void) => {
+          assertAllowed();
+        },
+      );
+      Object.assign(router, {
+        window: { webContents: { once: vi.fn() } },
+        handle: (channel: string, _input: unknown, _output: unknown, callback: unknown) => {
+          if (channel === IPC_CHANNELS.attachmentsCapability) handler = callback as typeof handler;
+          if (channel === IPC_CHANNELS.attachmentsDrop) handleDrop = callback as typeof handleDrop;
+          if (channel === IPC_CHANNELS.providersVerifyConnection)
+            verifyConnection = callback as typeof verifyConnection;
+        },
+        handleMutation: vi.fn(),
+        attachmentDropObservations: new Map(),
+        attachmentDropOperations: new Map(),
+        attachmentDropTasks: new Set(),
+        attachmentDraftStore: { addFromPath },
+        attachmentCustodyReady: true,
+        codexRuntime: {
+          currentImageAttachmentCapability,
+          captureImageAttachmentCapability,
+        },
+        taskRunningWork,
+        updateInstallMutationGate: { isAccepting: () => true },
+        persistence: {
+          getTask: () => ({ updatedAt: new Date(0).toISOString() }),
+          getImageAttachmentAcceptanceSelection: getSelection,
+          listDraftImageAttachments: vi.fn(),
+          getProviderConnection,
+          updateProviderConnectionVerification,
+        },
+        ensureProviderEndpointConsent,
+        providerVerification: { requireVerifiedForExecution },
+        providerRegistry: { resolve: resolveProviderRuntime },
+      });
+      router.register();
+      return {
+        read: () => handler!({ taskId: selection.taskId }),
+        verify: () => verifyConnection!({ connectionId: connection.id }),
+        drop: (
+          selectionIdentity: string,
+          paths: string[],
+          options: Partial<Pick<DropInput, 'taskId' | 'generation'>> & {
+            operationId?: string;
+          } = {},
+        ) =>
+          handleDrop!(
+            {
+              taskId: options.taskId ?? selection.taskId,
+              selectionIdentity,
+              generation: options.generation ?? desktopControlActivity.current.generation,
+              paths,
+            },
+            {},
+            { operationId: options.operationId ?? 'image-drop-1' },
+          ),
+        addFromPath,
+        taskRunningWork,
+        getProviderConnection,
+        updateProviderConnectionVerification,
+        codexCurrent,
+        currentImageAttachmentCapability,
+        captureImageAttachmentCapability,
+        getSelection,
+        requireVerifiedForExecution,
+        captureImageInputCapability,
+        resolveProviderRuntime,
+        ensureProviderEndpointConsent,
+        connection,
+      };
+    }
+
+    it('partially saves trusted paths, hides their location and handles each operation once without a new probe', async () => {
+      const fixture = capabilityHandler();
+      const capability = await fixture.read();
+      const good = join(tmpdir(), 'drop-one.png');
+      const invalid = join(tmpdir(), 'drop-invalid.png');
+      const other = join(tmpdir(), 'drop-two.png');
+      fixture.addFromPath.mockRejectedValueOnce(
+        new ImageAttachmentValidationError('invalid_image'),
+      );
+      await expect(
+        fixture.drop(capability.selectionIdentity!, [invalid, good, other]),
+      ).resolves.toEqual({
+        taskId: selection.taskId,
+        added: 2,
+        rejected: [expect.stringContaining('静止画像')],
+      });
+      await expect(
+        fixture.drop(capability.selectionIdentity!, [invalid, good]),
+      ).resolves.toMatchObject({
+        added: 0,
+        rejected: [expect.stringContaining('すでに')],
+      });
+      expect(fixture.addFromPath.mock.calls.map(([, path]) => path)).toEqual([
+        invalid,
+        good,
+        other,
+      ]);
+      expect(fixture.captureImageInputCapability).toHaveBeenCalledOnce();
+      expect(fixture.ensureProviderEndpointConsent).toHaveBeenCalledOnce();
+    });
+
+    it('refuses stale or mismatched selection, failed confirmation and a running Task before reading', async () => {
+      const fixture = capabilityHandler();
+      const capability = await fixture.read();
+      const paths = [join(tmpdir(), 'drop-one.png')];
+      const identity = capability.selectionIdentity!;
+      await expect(
+        fixture.drop(identity, paths, { taskId: 'different-task' }),
+      ).resolves.toMatchObject({
+        added: 0,
+        refreshCapability: true,
+      });
+      fixture.getProviderConnection.mockReturnValueOnce({ ...fixture.connection, enabled: false });
+      await expect(
+        fixture.drop(identity, paths, { operationId: 'connection-change' }),
+      ).resolves.toMatchObject({
+        added: 0,
+        refreshCapability: true,
+      });
+      fixture.taskRunningWork.mockReturnValueOnce({ turn: true });
+      await expect(fixture.drop(identity, paths, { operationId: 'active' })).resolves.toMatchObject(
+        {
+          added: 0,
+          rejected: [expect.stringContaining('実行中')],
+        },
+      );
+      fixture.requireVerifiedForExecution.mockRejectedValueOnce(
+        new ProviderVerificationRequiredError('private provider detail', 'api_credentials'),
+      );
+      await expect(fixture.read()).resolves.toMatchObject({ status: 'unsupported' });
+      await expect(
+        fixture.drop(identity, paths, { operationId: 'failed-probe' }),
+      ).resolves.toMatchObject({
+        added: 0,
+        refreshCapability: true,
+      });
+      expect(fixture.addFromPath).not.toHaveBeenCalled();
+    });
+
+    it('invalidates a drop when the desktop-control generation changes during decode', async () => {
+      const fixture = capabilityHandler();
+      const { selectionIdentity } = await fixture.read();
+      const activity = vi.spyOn(desktopControlActivity, 'current', 'get').mockReturnValue({
+        active: true,
+        generation: 7,
+      });
+      try {
+        const path = join(tmpdir(), 'drop.png');
+        await expect(
+          fixture.drop(selectionIdentity!, [path], { generation: 7 }),
+        ).resolves.toMatchObject({
+          added: 0,
+          rejected: [expect.stringContaining('デスクトップ操作')],
+        });
+        expect(fixture.addFromPath).not.toHaveBeenCalled();
+        activity.mockReturnValue({ active: false, generation: 7 });
+        fixture.addFromPath.mockImplementationOnce(async (_taskId, _path, checkBeforeInsert) => {
+          activity.mockReturnValue({ active: false, generation: 8 });
+          checkBeforeInsert();
+        });
+        await expect(
+          fixture.drop(selectionIdentity!, [path], { operationId: 'after-guard', generation: 7 }),
+        ).resolves.toMatchObject({
+          added: 0,
+          rejected: [expect.stringContaining('デスクトップ操作')],
+        });
+        expect(fixture.addFromPath).toHaveBeenCalledOnce();
+        await expect(
+          fixture.drop(selectionIdentity!, [path], { operationId: 'fresh', generation: 8 }),
+        ).resolves.toMatchObject({ added: 1, rejected: [] });
+      } finally {
+        activity.mockRestore();
+      }
+    });
+
+    it('uses a bounded local-draft observation without relaxing or refreshing the send binding', async () => {
+      const fixture = capabilityHandler();
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      try {
+        const { selectionIdentity } = await fixture.read();
+        const paths = [join(tmpdir(), 'drop.png')];
+        clock.mockReturnValue(now + 30_000);
+        expect(
+          validateProviderImageAttachmentCapabilitySnapshot({
+            selection: { ...selection, runtimeKind: 'codex' },
+            snapshot: {
+              runtimeKind: 'provider',
+              connectionId: selection.modelSelection.connectionId,
+              providerId: selection.modelSelection.requestedProvider,
+              modelId: selection.modelSelection.requestedModel,
+              value: true,
+              revision: 'test-revision',
+              capturedAtMs: now,
+            },
+            expectedSelectionIdentity: selectionIdentity!,
+            nowMs: Date.now(),
+          }),
+        ).toBe(false);
+        await expect(fixture.drop(selectionIdentity!, paths)).resolves.toMatchObject({ added: 1 });
+        clock.mockReturnValue(now + 5 * 60_000 + 1);
+        await expect(
+          fixture.drop(selectionIdentity!, paths, { operationId: 'expired' }),
+        ).resolves.toMatchObject({ added: 0, refreshCapability: true });
+        expect(fixture.captureImageInputCapability).toHaveBeenCalledOnce();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('stops processing later files when selection changes before commit', async () => {
+      const fixture = capabilityHandler();
+      const { selectionIdentity } = await fixture.read();
+      const first = join(tmpdir(), 'a.png');
+      const second = join(tmpdir(), 'b.png');
+      const third = join(tmpdir(), 'c.png');
+      fixture.addFromPath
+        .mockImplementationOnce(async (_taskId, _path, allow) => allow())
+        .mockImplementationOnce(async (_taskId, _path, allow) => {
+          fixture.getSelection.mockReturnValue({
+            ...selection,
+            modelSelection: { ...selection.modelSelection, requestedModel: 'other-model' },
+          });
+          allow();
+        });
+      await expect(fixture.drop(selectionIdentity!, [first, second, third])).resolves.toMatchObject(
+        { added: 1, refreshCapability: true },
+      );
+      expect(fixture.addFromPath.mock.calls.map(([, path]) => path)).toEqual([first, second]);
+    });
+
+    it('stops a Codex drop before commit when the observed runtime is replaced', async () => {
+      const fixture = capabilityHandler('codex');
+      const capability = await fixture.read();
+      expect(capability.status).toBe('supported');
+      fixture.addFromPath.mockImplementationOnce(async (_taskId, _path, allow) => {
+        fixture.currentImageAttachmentCapability.mockReturnValue({
+          ...fixture.codexCurrent,
+          readinessRevision: 2,
+        });
+        allow();
+      });
+      await expect(
+        fixture.drop(capability.selectionIdentity!, [join(tmpdir(), 'drop.png')]),
+      ).resolves.toMatchObject({ added: 0, refreshCapability: true });
+      expect(fixture.captureImageAttachmentCapability).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ['api_credentials', 'ログインやAPIキー'],
+      ['api_network', 'ネットワークとプロバイダー接続'],
+      ['api_timeout', '接続の確認が時間内に終わりませんでした'],
+    ] as const)('reports %s without exposing verification details', async (code, expected) => {
+      const fixture = capabilityHandler();
+      fixture.requireVerifiedForExecution.mockRejectedValueOnce(
+        new ProviderVerificationRequiredError('private provider detail', code),
+      );
+      const result = await fixture.read();
+      expect(result).toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining(expected),
+        selectionIdentity: null,
+        retryable: true,
+      });
+      expect(JSON.stringify(result)).not.toContain('private provider detail');
+      expect(fixture.ensureProviderEndpointConsent).toHaveBeenCalledWith(fixture.connection, false);
+      expect(fixture.captureImageInputCapability).not.toHaveBeenCalled();
+    });
+
+    it('refuses a positive ACP capability that arrived after the Task model changed', async () => {
+      const fixture = capabilityHandler();
+      fixture.getSelection.mockReturnValueOnce(selection).mockReturnValue({
+        ...selection,
+        modelSelection: { ...selection.modelSelection, requestedModel: 'new-model' },
+      });
+      await expect(fixture.read()).resolves.toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining('モデルや接続が変わりました'),
+        selectionIdentity: null,
+        retryable: true,
+      });
+    });
+
+    it.each([
+      ['connectionId', 'other-connection'],
+      ['requestedProvider', 'other-provider'],
+      ['requestedModel', 'other-model'],
+    ] as const)(
+      'ignores the old authentication failure when Main changes %s',
+      async (key, next) => {
+        const fixture = capabilityHandler();
+        fixture.getSelection.mockReturnValueOnce(selection).mockReturnValue({
+          ...selection,
+          modelSelection: { ...selection.modelSelection, [key]: next },
+        });
+        fixture.requireVerifiedForExecution.mockRejectedValueOnce(
+          new ProviderVerificationRequiredError('old authentication detail', 'api_credentials'),
+        );
+        await expect(fixture.read()).resolves.toMatchObject({
+          status: 'unsupported',
+          reason: expect.stringContaining('モデルや接続が変わりました'),
+          selectionIdentity: null,
+          retryable: true,
+        });
+      },
+    );
+
+    it('preserves the ACP login failure after connection verification succeeds', async () => {
+      const fixture = capabilityHandler();
+      fixture.captureImageInputCapability.mockRejectedValueOnce(
+        new ExternalAcpError('authentication_required'),
+      );
+      await expect(fixture.read()).resolves.toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining('選択中の接続にログイン'),
+        selectionIdentity: null,
+        retryable: true,
+      });
+    });
+
+    it('keeps restart guidance on an image recheck after an earlier ACP shutdown failure', async () => {
+      const fixture = capabilityHandler();
+      fixture.captureImageInputCapability.mockRejectedValueOnce(
+        new ExternalAcpError('runtime_quarantined'),
+      );
+      await expect(fixture.read()).resolves.toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining('アプリを再起動'),
+        selectionIdentity: null,
+        retryable: false,
+      });
+    });
+
+    it('reports live ACP quarantine before the stored connection-check failure', async () => {
+      const fixture = capabilityHandler();
+      const unavailable = {
+        ...fixture.connection,
+        runtimeKind: 'builtin_cli',
+        verification: { status: 'unavailable', verifiedAt: null, expiresAt: null, message: null },
+      };
+      fixture.getProviderConnection.mockReturnValue(unavailable);
+      const verification = new ProviderVerificationService(
+        {
+          getProviderConnection: fixture.getProviderConnection,
+          updateProviderConnectionVerification: vi.fn(),
+        },
+        new MainProviderRegistry(),
+      );
+      fixture.requireVerifiedForExecution.mockImplementation(
+        verification.requireVerifiedForExecution.bind(verification),
+      );
+      const agent = EXTERNAL_ACP_AGENTS.find(
+        ({ connectionId }) => connectionId === unavailable.id,
+      )!;
+      const runtime = new ExternalAcpRuntime(agent, tmpdir());
+      fixture.resolveProviderRuntime.mockReturnValue(runtime);
+      Object.assign(runtime, { quarantined: true });
+      const probe = vi.spyOn(runtime, 'captureImageInputCapability');
+
+      await expect(fixture.read()).resolves.toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining('アプリを再起動'),
+        selectionIdentity: null,
+        retryable: false,
+      });
+      expect(fixture.requireVerifiedForExecution).not.toHaveBeenCalled();
+      expect(probe).not.toHaveBeenCalled();
+
+      const restarted = new ExternalAcpRuntime(agent, tmpdir());
+      fixture.resolveProviderRuntime.mockReturnValue(restarted);
+      const restartedProbe = vi.spyOn(restarted, 'captureImageInputCapability');
+      await expect(fixture.read()).resolves.toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining('ネットワークとプロバイダー接続'),
+        selectionIdentity: null,
+        retryable: true,
+      });
+      expect(fixture.requireVerifiedForExecution).toHaveBeenCalledOnce();
+      expect(restartedProbe).not.toHaveBeenCalled();
+    });
+
+    it('reports quarantine in Settings without persisting a new connection failure', async () => {
+      const fixture = capabilityHandler();
+      const stored = {
+        ...fixture.connection,
+        runtimeKind: 'builtin_cli',
+        verification: { status: 'not_required', verifiedAt: null, expiresAt: null, message: null },
+      };
+      fixture.getProviderConnection.mockReturnValue(stored);
+      fixture.ensureProviderEndpointConsent.mockResolvedValue(stored);
+      const agent = EXTERNAL_ACP_AGENTS.find(({ connectionId }) => connectionId === stored.id)!;
+      const runtime = new ExternalAcpRuntime(agent, tmpdir());
+      Object.assign(runtime, { quarantined: true });
+      fixture.resolveProviderRuntime.mockReturnValue(runtime);
+      await expect(fixture.verify()).resolves.toMatchObject({
+        verification: {
+          status: 'unavailable',
+          message: expect.stringContaining('アプリを再起動'),
+        },
+      });
+      expect(fixture.updateProviderConnectionVerification).not.toHaveBeenCalled();
+
+      const restarted = new ExternalAcpRuntime(agent, tmpdir());
+      fixture.resolveProviderRuntime.mockReturnValue(restarted);
+      vi.spyOn(restarted, 'captureImageInputCapability').mockResolvedValue({
+        value: true,
+        revision: 'image-after-restart',
+        capturedAtMs: Date.now(),
+      });
+      const verification = new ProviderVerificationService(
+        {
+          getProviderConnection: fixture.getProviderConnection,
+          updateProviderConnectionVerification: fixture.updateProviderConnectionVerification,
+        },
+        new MainProviderRegistry(),
+      );
+      fixture.requireVerifiedForExecution.mockImplementation(
+        verification.requireVerifiedForExecution.bind(verification),
+      );
+      await expect(fixture.read()).resolves.toMatchObject({ status: 'supported' });
+      expect(fixture.requireVerifiedForExecution).toHaveBeenCalledOnce();
+    });
+
+    it('reports a disabled connection without probing or requesting consent', async () => {
+      const fixture = capabilityHandler();
+      fixture.connection.enabled = false;
+      await expect(fixture.read()).resolves.toMatchObject({
+        status: 'unsupported',
+        reason: expect.stringContaining('接続は無効'),
+        selectionIdentity: null,
+      });
+      expect(fixture.ensureProviderEndpointConsent).not.toHaveBeenCalled();
+      expect(fixture.requireVerifiedForExecution).not.toHaveBeenCalled();
+      expect(fixture.captureImageInputCapability).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])(
+      'reports the probe time limit unless ACP shutdown could not be confirmed (%s)',
+      async (stopUnconfirmed) => {
+        vi.useFakeTimers();
+        try {
+          const fixture = capabilityHandler();
+          fixture.captureImageInputCapability.mockImplementationOnce(
+            (_connection, _model, signal) =>
+              new Promise((_resolve, reject) => {
+                signal.addEventListener(
+                  'abort',
+                  () =>
+                    reject(
+                      stopUnconfirmed
+                        ? new ExternalAcpError('stop_unconfirmed')
+                        : new Error('private adapter detail'),
+                    ),
+                  { once: true },
+                );
+              }),
+          );
+          const pending = fixture.read();
+          await vi.advanceTimersByTimeAsync(5_000);
+          const result = await pending;
+          expect(result).toMatchObject({
+            status: 'unsupported',
+            reason: expect.stringContaining(
+              stopUnconfirmed ? 'アプリを再起動' : '接続の確認が時間内に終わりませんでした',
+            ),
+            selectionIdentity: null,
+            retryable: !stopUnconfirmed,
+          });
+          expect(JSON.stringify(result)).not.toContain('private adapter detail');
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
   });
 
   it('rejects a pre-aborted Provider image capability probe before touching runtime state', async () => {
@@ -5148,7 +5759,7 @@ describe('Provider Team completion and model errors', () => {
       persistence: {
         getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
         getProviderConnection: () => connection,
-        getPermissionPolicy: () => ({ policyEpoch: 1 }),
+        getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
         getActiveTurnId: () => turnId,
         readTurnWorkspaceSetForTask: () => null,
         changeStage: vi.fn(() => ({ type: 'stage.changed' })),
@@ -5440,7 +6051,7 @@ describe('Provider Team completion and model errors', () => {
       persistence: {
         getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
         getProviderConnection: () => connection,
-        getPermissionPolicy: () => ({ policyEpoch: 1 }),
+        getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
         getActiveTurnId: () => turnId,
         readTurnWorkspaceSetForTask: () => null,
         recordWorkspaceReadVerification: recordReadVerification,
@@ -5716,7 +6327,7 @@ describe('Provider Team completion and model errors', () => {
       persistence: {
         getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
         getProviderConnection: () => connection,
-        getPermissionPolicy: () => ({ policyEpoch: 1 }),
+        getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
         getActiveTurnId: () => turnId,
         readTurnWorkspaceSetForTask: () => null,
         changeStage: vi.fn(() => ({ type: 'stage.changed' })),
@@ -5979,7 +6590,7 @@ describe('Provider Team completion and model errors', () => {
         persistence: {
           getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
           getProviderConnection: () => connection,
-          getPermissionPolicy: () => ({ policyEpoch: 1 }),
+          getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
           getActiveTurnId: () => turnId,
           readTurnWorkspaceSetForTask: () => null,
           changeStage: vi.fn(() => ({ type: 'stage.changed' })),
@@ -6793,7 +7404,7 @@ describe('Provider Team completion and model errors', () => {
             model: selection.requestedModel,
             modelSelection: selection,
           }),
-          getPermissionPolicy: () => ({ policyEpoch: 1 }),
+          getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
           getActiveTurnId: () => turnId,
           changeStage: vi.fn(() => ({ type: 'stage.changed' })),
           appendDelta,
@@ -8261,7 +8872,7 @@ describe('toolPermissionFacts over every path an Edit Saga call touches (issue #
 // managed harness, ApprovalCoordinator, IpcRouter.evaluateToolPermission and a real PermissionBroker.
 describe('a high-risk call in a Workspace under a protected location (issue #836)', () => {
   const protectedReason =
-    'このWorkspaceは保護された場所（アプリの内部データの場所（AppData など））にあるため、AIはここでファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダへ移動してから、Projectのフォルダに設定し直してください。';
+    'このWorkspaceは保護された場所（アプリの内部データの場所（AppData など））にあるため、AIはここでファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダーへ移動してから、プロジェクトのフォルダーに設定し直してください。';
 
   async function dispatchCreateFile(
     root: string,
@@ -8545,11 +9156,14 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.settingsSetRuntime]: runtimeSetInputSchema,
   [IPC_CHANNELS.settingsSetModel]: runtimeModelSetInputSchema,
   [IPC_CHANNELS.settingsSetEffort]: runtimeEffortSetInputSchema,
+  [IPC_CHANNELS.settingsProposalsGet]: taskIdPayloadSchema,
+  [IPC_CHANNELS.settingsProposalsDecide]: settingsProposalDecisionSchema,
   [IPC_CHANNELS.skillsList]: skillCatalogRequestSchema,
   [IPC_CHANNELS.skillsGetDraftSelection]: taskIdPayloadSchema,
   [IPC_CHANNELS.skillsSetDraftSelection]: taskSkillSelectionInputSchema,
   [IPC_CHANNELS.skillsListDrafts]: emptyPayloadSchema,
   [IPC_CHANNELS.skillsCreateDraft]: skillDraftCreateInputSchema,
+  [IPC_CHANNELS.skillsImportFolder]: emptyPayloadSchema,
   [IPC_CHANNELS.skillsInstallDraft]: skillDraftInstallInputSchema,
   [IPC_CHANNELS.skillsDiscardDraft]: skillDraftIdInputSchema,
   [IPC_CHANNELS.skillsRemoveCreated]: createdSkillMutationInputSchema,
@@ -8564,6 +9178,7 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.imagesList]: taskIdPayloadSchema,
   [IPC_CHANNELS.imagesRead]: generatedImageRefSchema,
   [IPC_CHANNELS.attachmentsCapability]: taskIdPayloadSchema,
+  [IPC_CHANNELS.attachmentsDrop]: imageAttachmentDropInputSchema,
   [IPC_CHANNELS.attachmentsPick]: taskIdPayloadSchema,
   [IPC_CHANNELS.attachmentsPaste]: taskIdPayloadSchema,
   [IPC_CHANNELS.attachmentsListDraft]: taskIdPayloadSchema,
@@ -8618,6 +9233,10 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.projectsGetContextManifest]: projectContextManifestGetInputSchema,
   [IPC_CHANNELS.projectsReferencesList]: projectReferencesListInputSchema,
   [IPC_CHANNELS.projectsReferencesPick]: projectReferencePickInputSchema,
+  [IPC_CHANNELS.projectsReferenceFoldersList]: projectReferencesListInputSchema,
+  [IPC_CHANNELS.projectsReferenceFoldersAvailable]: projectReferenceFolderAvailabilityInputSchema,
+  [IPC_CHANNELS.projectsReferenceFoldersPick]: projectReferencesListInputSchema,
+  [IPC_CHANNELS.projectsReferenceFoldersRemove]: projectReferenceFolderRemoveInputSchema,
   [IPC_CHANNELS.projectsReferencesAdd]: projectReferenceAddInputSchema,
   [IPC_CHANNELS.projectsReferencesUpdate]: projectReferenceUpdateInputSchema,
   [IPC_CHANNELS.projectsReferencesRemove]: projectReferenceRemoveInputSchema,
@@ -8686,6 +9305,7 @@ const NON_ROUTER_CHANNELS = new Set<string>([
   IPC_CHANNELS.runtimeStatusEvent,
   IPC_CHANNELS.updateHealthEvent,
   IPC_CHANNELS.updateInstallStateEvent,
+  IPC_CHANNELS.settingsProposalsUpdated,
   IPC_CHANNELS.updateGetInstallState,
   IPC_CHANNELS.updateRestartToInstall,
   IPC_CHANNELS.updateCheckNow,
@@ -9124,7 +9744,7 @@ describe('Ollama empty-round integration', () => {
         persistence: {
           getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
           getProviderConnection: () => connection,
-          getPermissionPolicy: () => ({ policyEpoch: 1 }),
+          getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
           getActiveTurnId: () => turnId,
           readTurnWorkspaceSetForTask: () => null,
           changeStage: vi.fn(() => ({ type: 'stage.changed' })),

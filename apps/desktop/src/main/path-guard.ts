@@ -322,6 +322,39 @@ export function workspacePermissionResourceFromGuard(
   });
 }
 
+export function referencePermissionResourceFromGuard(
+  guard: PathGuard,
+): Extract<PermissionResource, { kind: 'external-path' }> {
+  const { canonicalPath, identityDigest, classification } =
+    workspacePermissionResourceFromGuard(guard);
+  return {
+    kind: 'external-path',
+    canonicalPath,
+    identityDigest,
+    classification: classification === 'workspace' ? 'external' : classification,
+  };
+}
+
+/** Classifies a disk-wide read without treating the volume root as a Workspace grant. */
+export function externalPermissionResourceFromGuard(
+  guard: PathGuard,
+): Extract<PermissionResource, { kind: 'external-path' }> {
+  const { canonicalPath, identityDigest } = workspacePermissionResourceFromGuard(guard);
+  const classification = classifyWorkspacePath(
+    parse(guard.resolvedPath).root,
+    guard.resolvedPath,
+    undefined,
+    true,
+    true,
+  );
+  return {
+    kind: 'external-path',
+    canonicalPath,
+    identityDigest,
+    classification: classification === 'workspace' ? 'external' : classification,
+  };
+}
+
 /**
  * The protected classification a Workspace root itself carries, or null for an ordinary folder.
  * The home folder and a drive root stay null here: they have their own confirmation.
@@ -378,8 +411,8 @@ export function protectedWorkspaceRootLocationUnknown(
 export function protectedWorkspaceRootLabel(
   classification: Exclude<PathClassification, 'workspace' | 'unclassified'>,
 ): string {
-  if (classification === 'os-protected') return 'OS のシステムフォルダ';
-  if (classification === 'credential') return '認証情報を置くフォルダ';
+  if (classification === 'os-protected') return 'OS のシステムフォルダー';
+  if (classification === 'credential') return '認証情報を置くフォルダー';
   if (classification === 'app-private') return 'アプリの内部データの場所（AppData など）';
   return '鍵などを置く保護された場所';
 }
@@ -391,6 +424,7 @@ function classifyWorkspacePath(
   resolvedPath: string,
   workspaceAuthority?: 'sealed-team-isolation',
   guessUnlocatedRoots = true,
+  externalRead = false,
 ): PathClassification {
   const parts = relative(workspacePath, resolvedPath)
     .split(/[\\/]+/)
@@ -503,6 +537,21 @@ function classifyWorkspacePath(
     /\.(?:pem|key)$/.test(name)
   )
     return 'credential';
+  if (externalRead) {
+    // Disk-wide reads also skip the token stores the command sandbox denies (sandbox-runner).
+    if (
+      name === '.netrc' ||
+      isAtOrBelowAnyRoot(
+        [['.azure'], ['.docker'], ['.claude'], ['.config', 'gh']].map((segments) =>
+          join(home, ...segments),
+        ),
+        resolvedPath,
+        guessUnlocatedRoots,
+      )
+    )
+      return 'credential';
+    return 'external';
+  }
   if (
     pathsEquivalent(workspacePath, parse(workspacePath).root) ||
     pathsEquivalent(workspacePath, canonicalizeExistingPath(homedir()))

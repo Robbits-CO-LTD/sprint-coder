@@ -96,6 +96,7 @@ import { structuredPatchDigest, type PreparedStructuredPatch } from './structure
 import { nextGraphDocument } from './graph-document';
 import { GraphRenderService } from './graph-render';
 import { BUILTIN_TEAM_SKILL_FRAGMENT_ID } from './team-skill';
+import { SkillSettingsService } from './skill-settings-service';
 import {
   TEAM_USAGE_OFFER_FRAGMENT_PREFIX,
   teamUsageGuidance,
@@ -1865,9 +1866,10 @@ if (runsWithElectronAbi)
       },
     );
 
-    it('clears only the built-in Skill creator selection when its draft is recorded', () => {
-      const { persistence } = createPersistence();
+    it('retains the Skill creator selection after a draft and preserves explicit removal across reopens', () => {
+      const { persistence, path } = createPersistence();
       const task = persistence.createTask('Skill creation');
+      const unrelated = persistence.createTask('Independent Skill selection');
       const creator = {
         kind: 'chat' as const,
         ref: { source: 'builtin' as const, skillId: 'skill-creator', digest: 'a'.repeat(64) },
@@ -1876,25 +1878,109 @@ if (runsWithElectronAbi)
         kind: 'chat' as const,
         ref: { source: 'created' as const, skillId: 'review', digest: 'b'.repeat(64) },
       };
+      const at = '2026-10-18T00:00:00.000Z';
+      const draft = {
+        id: 'draft-1',
+        skillId: 'review',
+        name: 'Review',
+        description: 'Review code',
+        kind: 'chat' as const,
+        digest: 'c'.repeat(64),
+        files: [{ path: 'SKILL.md', content: '# Review' }],
+        createdAt: at,
+        updatedAt: at,
+      };
+      let turnId: string;
       try {
         const turn = persistence.startTurn(task.id, 'Create a Skill');
+        turnId = turn.turnId;
         persistence.setDraftSkillSelections(task.id, [creator, other]);
-        const at = '2026-10-18T00:00:00.000Z';
-        const event = persistence.recordSkillDraft(task.id, turn.turnId, {
-          id: 'draft-1',
-          skillId: 'review',
-          name: 'Review',
-          description: 'Review',
-          kind: 'chat',
-          digest: 'c'.repeat(64),
-          files: [{ path: 'SKILL.md', content: '# Review' }],
-          createdAt: at,
-          updatedAt: at,
+        persistence.setDraftSkillSelections(unrelated.id, [creator]);
+        expect(persistence.getTaskSkillDraftReceipt(task.id, draft.id)).toBeNull();
+        const event = persistence.recordSkillDraft(task.id, turnId, draft);
+        expect(event).toMatchObject({
+          type: 'skill.draft.created',
+          taskId: task.id,
+          turnId,
+          draft,
         });
-        expect(event.type).toBe('skill.draft.created');
-        expect(persistence.getDraftSkillSelections(task.id)).toEqual([other]);
+        expect(persistence.getDraftSkillSelections(task.id)).toEqual([creator, other]);
       } finally {
         persistence.close();
+      }
+
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.getDraftSkillSelections(task.id)).toEqual([creator, other]);
+        reopened.setDraftSkillSelections(task.id, [other]);
+        expect(reopened.getTaskSkillDraftReceipt(task.id, draft.id)).toEqual({
+          digest: draft.digest,
+          skillId: draft.skillId,
+        });
+        expect(reopened.getTaskSkillDraftReceipt(unrelated.id, draft.id)).toBeNull();
+        expect(reopened.getTaskSkillDraftReceipt(task.id, 'unknown')).toBeNull();
+        reopened.recordSkillDraft(task.id, turnId, { ...draft, id: 'draft-2' });
+        expect(reopened.getDraftSkillSelections(task.id)).toEqual([other]);
+      } finally {
+        reopened.close();
+      }
+
+      const afterRemoval = new SqlitePersistenceClient(path);
+      try {
+        expect(afterRemoval.getDraftSkillSelections(task.id)).toEqual([other]);
+        expect(afterRemoval.getDraftSkillSelections(unrelated.id)).toEqual([creator]);
+      } finally {
+        afterRemoval.close();
+      }
+    });
+
+    it('does not execute a restored Task Skill when disabled or replaced by another digest', async () => {
+      const { persistence, path } = createPersistence();
+      const task = persistence.createTask('Review Skills');
+      const skillId = 'review-local';
+      const skills = new SkillSettingsService({ homePath: dirname(path) });
+      const install = async (body: string) => {
+        const draft = await skills.createDraft({
+          kind: 'chat',
+          skillId,
+          files: [
+            {
+              path: 'SKILL.md',
+              content: `---\nname: Review\ndescription: Review files\n---\n\n${body}`,
+            },
+          ],
+        });
+        return skills.installDraft(draft.id, draft.digest);
+      };
+      let selection: ReturnType<SqlitePersistenceClient['getDraftSkillSelections']>[number];
+      try {
+        const installed = await install('Review the selected files.');
+        selection = { kind: 'chat', ref: installed.ref };
+        persistence.setDraftSkillSelections(task.id, [selection]);
+      } finally {
+        persistence.close();
+      }
+
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        const restored = reopened.getDraftSkillSelections(task.id);
+        expect(restored).toEqual([selection]);
+        await expect(skills.resolveSelections(restored)).resolves.toMatchObject([{ selection }]);
+
+        await skills.setCreatedEnabled(skillId, selection.ref.digest, false);
+        await expect(skills.resolveSelections(restored)).rejects.toMatchObject({
+          code: 'INVALID_SKILL',
+        });
+        await skills.setCreatedEnabled(skillId, selection.ref.digest, true);
+        await skills.removeCreated(skillId, selection.ref.digest);
+        const replacement = await install('Review only the selected TypeScript files.');
+        expect(replacement.ref.digest).not.toBe(selection.ref.digest);
+        await expect(skills.resolveSelections(restored)).rejects.toMatchObject({
+          code: 'SOURCE_CHANGED',
+        });
+        expect(reopened.getDraftSkillSelections(task.id)).toEqual([selection]);
+      } finally {
+        reopened.close();
       }
     });
 
@@ -3380,7 +3466,7 @@ if (runsWithElectronAbi)
       reopened.close();
     });
 
-    it('persists one safe Provider diagnostic per Turn and reads the same row by Task or id', () => {
+    it('persists one safe Provider diagnostic per Turn and scopes exact reads to the Task', () => {
       const { persistence, path } = createPersistence();
       const task = persistence.createTask('provider diagnostic');
       const turn = persistence.startTurn(task.id, 'private prompt canary');
@@ -3435,6 +3521,49 @@ if (runsWithElectronAbi)
         turnId: turn.turnId,
       });
       expect(JSON.stringify(byTask)).not.toContain('private prompt canary');
+      expect(
+        reopened.getRuntimeFailureDiagnostic({ taskId: task.id, workerOnly: true }),
+      ).toBeNull();
+
+      reopened.completeTurn(task.id, turn.turnId, 'failed');
+      const newer = reopened.startTurn(task.id, 'second synthetic request');
+      const newerDiagnostic = reopened.recordRuntimeFailureDiagnostic(task.id, newer.turnId, {
+        ...diagnostic,
+        diagnosticId: randomUUID(),
+      });
+      reopened.completeTurn(task.id, newer.turnId, 'failed');
+      const next = reopened.startTurn(task.id, 'third synthetic request');
+      expect(reopened.snapshot(task.id).latestFailedTurnId).toBe(newer.turnId);
+      expect(
+        reopened.getRuntimeFailureDiagnostic({ taskId: task.id, turnId: turn.turnId }),
+      ).toEqual(byId);
+      expect(
+        reopened.getRuntimeFailureDiagnostic({
+          taskId: task.id,
+          turnId: newer.turnId,
+          diagnosticId: newerDiagnostic.diagnosticId,
+        }),
+      ).toMatchObject({ diagnosticId: newerDiagnostic.diagnosticId });
+      expect(
+        reopened.getRuntimeFailureDiagnostic({
+          taskId: task.id,
+          turnId: newer.turnId,
+          diagnosticId: persisted.diagnosticId,
+        }),
+      ).toBeNull();
+      const otherTask = reopened.createTask('unrelated diagnostic task');
+      expect(
+        reopened.getRuntimeFailureDiagnostic({
+          taskId: otherTask.id,
+          turnId: newer.turnId,
+          diagnosticId: newerDiagnostic.diagnosticId,
+        }),
+      ).toBeNull();
+      reopened.completeTurn(task.id, next.turnId, 'failed');
+      expect(reopened.snapshot(task.id).latestFailedTurnId).toBe(next.turnId);
+      expect(
+        reopened.getRuntimeFailureDiagnostic({ taskId: task.id, turnId: next.turnId }),
+      ).toBeNull();
       reopened.close();
     });
 
@@ -3808,20 +3937,26 @@ if (runsWithElectronAbi)
         fragments: readonly { id: string; content: string }[];
       }) => prepared.fragments.filter(({ id }) => id.startsWith(TEAM_USAGE_OFFER_FRAGMENT_PREFIX));
 
-      it('changes nothing at explicit, and never asks Main whether Team could be offered', () => {
-        const { persistence } = createPersistence();
-        const offer = vi.fn(() => true);
-        persistence.setTeamUsageOfferProvider(offer);
-        const task = persistence.createTask('explicit');
-        const started = persistence.startTurn(task.id, 'このファイルを直して');
-        expect(started.teamTurn).toBe(false);
-        expect(started).not.toHaveProperty('teamUsageOffer');
-        const prepared = persistence.prepareContext(task.id, started.turnId);
-        expect(teamSkillCount(prepared)).toBe(0);
-        expect(offerFragments(prepared)).toEqual([]);
-        expect(offer).not.toHaveBeenCalled();
-        persistence.close();
-      });
+      it.each(['チーム作ってみて', '調査役と実装役を一人ずつ用意できる？', 'このファイルを直して'])(
+        'lets the Leader interpret the request without manually selected Skills: %s',
+        (text) => {
+          const { persistence } = createPersistence();
+          const offer = vi.fn(() => true);
+          persistence.setTeamUsageOfferProvider(offer);
+          const task = persistence.createTask('explicit');
+          const started = persistence.startTurn(task.id, text);
+          expect(started.skills).toEqual([]);
+          expect(started.teamTurn).toBe(true);
+          expect(started.teamUsageOffer).toBe('explicit');
+          const prepared = persistence.prepareContext(task.id, started.turnId);
+          expect(teamSkillCount(prepared)).toBe(1);
+          expect(offerFragments(prepared).map(({ content }) => content)).toEqual([
+            teamUsageGuidance('explicit'),
+          ]);
+          expect(offer).toHaveBeenCalledWith(expect.objectContaining({ requestedOnly: true }));
+          persistence.close();
+        },
+      );
 
       it.each(['auto', 'proactive'] as const)(
         'offers the Team Skill and the %s guidance once, sealed with the Turn',
@@ -3863,6 +3998,20 @@ if (runsWithElectronAbi)
         expect(teamUsageOfferFragmentId('auto')).not.toBe(teamUsageOfferFragmentId('proactive'));
         expect(teamUsageGuidance('auto')).toContain('迷ったら使わない');
         expect(teamUsageGuidance('proactive')).toContain('積極的に');
+      });
+
+      it('lets the Leader answer Team requests when unsolicited delegation is unavailable', () => {
+        const { persistence } = createPersistence();
+        try {
+          persistence.setTeamUsageMode('proactive');
+          persistence.setTeamUsageOfferProvider(({ requestedOnly }) => requestedOnly === true);
+          const task = persistence.createTask('no Git workspace');
+          const started = persistence.startTurn(task.id, '今ここにはどんな担当者がいる？');
+          expect(started.teamUsageOffer).toBe('explicit');
+          expect(teamSkillCount(persistence.prepareContext(task.id, started.turnId))).toBe(1);
+        } finally {
+          persistence.close();
+        }
       });
 
       it('leaves the Turn ordinary when Main says this runtime cannot carry Team', () => {
@@ -3936,16 +4085,18 @@ if (runsWithElectronAbi)
         persistence.setTeamUsageOfferProvider(() => true);
         const task = persistence.createTask('next turn');
         const before = persistence.startTurn(task.id, '画面を作り直して');
-        expect(before.teamTurn).toBe(false);
+        expect(before.teamUsageOffer).toBe('explicit');
         persistence.setTeamUsageMode('proactive');
         // The running Turn's seal does not change.
-        expect(teamSkillCount(persistence.prepareContext(task.id, before.turnId))).toBe(0);
+        expect(offerFragments(persistence.prepareContext(task.id, before.turnId))[0]?.id).toBe(
+          teamUsageOfferFragmentId('explicit'),
+        );
         persistence.completeTurn(task.id, before.turnId, 'failed');
         const after = persistence.startTurn(task.id, '画面を作り直して');
         expect(after.teamUsageOffer).toBe('proactive');
         persistence.completeTurn(task.id, after.turnId, 'failed');
         persistence.setTeamUsageMode('explicit');
-        expect(persistence.startTurn(task.id, '画面を作り直して').teamTurn).toBe(false);
+        expect(persistence.startTurn(task.id, '画面を作り直して').teamUsageOffer).toBe('explicit');
         persistence.close();
       });
 
@@ -12403,6 +12554,7 @@ if (runsWithElectronAbi)
         { version: 108 },
         { version: 109 },
         { version: 110 },
+        { version: 111 },
       ]);
       for (const [table, columns] of [
         ['team_graph_resource_reservations', ['write_claims_json', 'write_claims_digest']],
@@ -13126,7 +13278,7 @@ if (runsWithElectronAbi)
       }
       expect(refusal).toBeInstanceOf(TeamRehireBlockedError);
       expect((refusal as Error).message).toBe(
-        'この Task の Team は失敗で終わりましたが、失敗した Team の残りが片付いていないため、新しい Worker を雇えません（Team は失敗のままです）。残っているもの: 止まっていない Worker 1 人。Team の画面で、再開待ちの作業を再開して終わらせるか、「すべて停止」で止めてください。片付いてから、もう一度 Worker を雇ってください。',
+        'このタスクの Team は失敗で終わりましたが、失敗した Team の残りが片付いていないため、新しい Worker を雇えません（Team は失敗のままです）。残っているもの: 止まっていない Worker 1 人。Team の画面で、再開待ちの作業を再開して終わらせるか、「すべて停止」で止めてください。片付いてから、もう一度 Worker を雇ってください。',
       );
       expect(persistence.getTeamSnapshot(team.id).agents.map(({ role }) => role)).not.toContain(
         'new',

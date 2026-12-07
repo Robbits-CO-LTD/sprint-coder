@@ -1,3 +1,4 @@
+import { accessToolLabel } from '../lib/access-labels';
 import { APPROVAL_DECISION_FAILED_MESSAGE } from '../../approval-feedback';
 import { useEffect, useId, useRef, useState } from 'react';
 import { Monitor, TriangleAlert } from './icons';
@@ -192,7 +193,7 @@ function CommandApprovalCard({
                 : userInput.question}
           </strong>
           <div className="approval-card__tool">
-            {approval.toolName} · {approval.capability}
+            {accessToolLabel(approval.toolName)} · {approval.capability}
           </div>
         </div>
         <span className={`approval-card__risk risk-${approval.risk}`}>{approval.risk}</span>
@@ -275,7 +276,7 @@ function CommandApprovalCard({
             disabled={allowDisabled}
             onClick={() => onDecision('allow_task', userInput === null ? undefined : 1)}
           >
-            {userInput?.choices[1] ?? 'Task中許可'}
+            {userInput?.choices[1] ?? 'タスク中許可'}
           </button>
         ) : null}
         {userInput === null || userInput.choices.length === 3 ? (
@@ -422,7 +423,7 @@ function DesktopControlApprovalCard({
           <div>
             <dt>道具</dt>
             <dd>
-              {approval.toolName} · {approval.capability}
+              {accessToolLabel(approval.toolName)} · {approval.capability}
             </dd>
           </div>
           <div>
@@ -462,7 +463,7 @@ function DesktopControlApprovalCard({
             disabled={busy || expired}
             onClick={() => onDecision('allow_task')}
           >
-            Task中許可
+            タスク中許可
           </button>
         ) : null}
         {appGrant === undefined ? null : (
@@ -475,7 +476,7 @@ function DesktopControlApprovalCard({
             disabled={busy || expired}
             onClick={() => onDecision('allow_task', undefined, 'app')}
           >
-            このアプリは Task 中許可
+            このアプリはタスク中許可
           </button>
         )}
         <button
@@ -501,7 +502,7 @@ function DesktopControlApprovalCard({
 
 /** What 「このアプリは Task 中許可」 allows, and what it leaves on its own card. */
 function desktopAppGrantNote(app: string): string {
-  return `この Task の間、「${app}」のすべての窓（前から開いていた窓も含む）で、読み取りと、裏での操作（押す・値を入れる・選ぶ・窓の移動や大きさの変更など）を確認なしで進めます。キー入力、窓を前に出す操作、アプリの起動と終了、画面全体を読む操作は、毎回確認します。読み取りには窓の画像を撮ることも含み、撮った画像はこの Task の AI（接続先のサービス）に送ります。クラウドAPIには、画像を送るたびに接続先とモデルを表示し、承認を求めます。`;
+  return `このタスクの間、「${app}」のすべての窓（前から開いていた窓も含む）で、読み取りと、裏での操作（押す・値を入れる・選ぶ・窓の移動や大きさの変更など）を確認なしで進めます。キー入力、窓を前に出す操作、アプリの起動と終了、画面全体を読む操作は、毎回確認します。読み取りには窓の画像を撮ることも含み、撮った画像はこのタスクの AI（接続先のサービス）に送ります。クラウドAPIには、画像を送るたびに接続先とモデルを表示し、承認を求めます。`;
 }
 
 function badgeFor(step: Pick<DesktopAction, 'mode' | 'kind'>) {
@@ -602,7 +603,7 @@ function perCallApproval(approval: ApprovalSummary): {
 } | null {
   if (approval.capability === 'project.memory.write')
     return {
-      title: 'Project メモリに追加',
+      title: 'プロジェクトメモリに追加',
       impact: 'この Turn が成功すると追加され、以後の Turn の文脈に入ります',
       contentLabel: '保存する内容',
       content: projectMemoryContent(approval.execution),

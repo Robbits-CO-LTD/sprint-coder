@@ -728,7 +728,7 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
       : `${page.total}件中${page.items.length}件を読み込み済み`;
 
   return (
-    <div className="runtime-chip-wrap" ref={wrapRef}>
+    <div ref={wrapRef}>
       <button
         ref={triggerRef}
         data-testid="model-picker-v2-trigger"

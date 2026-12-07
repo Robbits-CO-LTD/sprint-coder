@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import type { TurnSkillSelection } from '@sprint-coder/contracts';
 import { SkillStore } from './skill-store';
 
 export const BUILTIN_SKILL_CREATOR_ID = 'skill-creator';
@@ -33,6 +34,32 @@ scripts/の実行許可、Provider設定、Access preset、TeamCoordinator、DB 
 export const BUILTIN_SKILL_CREATOR_DIGEST = createHash('sha256')
   .update(BUILTIN_SKILL_CREATOR_CONTENT)
   .digest('hex');
+
+export function bindBuiltinSkillCreatorForTurn(
+  text: string,
+  selections: readonly TurnSkillSelection[],
+): TurnSkillSelection[] {
+  if (selections.length > 0) return [...selections];
+  const request = text.trim();
+  const skillCreation =
+    /^[^\n。！？?]{0,100}(?:skill|スキル)(?:を(?:新規に)?(?:作成して|作って|作り直して|変換して|更新して)|にして)(?:入れて)?(?:ください)?[。！!]?$/iu;
+  const namedConversion =
+    /^`?[a-z0-9][a-z0-9._-]*`?\s*を\s*Sprint\s*Coder用に(?:作って|作り直して|変換して)(?:入れて)?(?:ください)?[。！!]?$/iu;
+  const englishCreation =
+    /^(?:please\s+)?(?:create|update|convert|rewrite)\s+(?:(?:a|an|the)\s+)?[^\n.!?]{0,100}\bskill(?:\s+for\s+Sprint\s*Coder)?[.!]?$/iu;
+  if (![skillCreation, namedConversion, englishCreation].some((pattern) => pattern.test(request)))
+    return [];
+  return [
+    {
+      kind: 'chat',
+      ref: {
+        source: 'builtin',
+        skillId: BUILTIN_SKILL_CREATOR_ID,
+        digest: BUILTIN_SKILL_CREATOR_DIGEST,
+      },
+    },
+  ];
+}
 
 export async function installBuiltinSkillCreator(homePath: string): Promise<void> {
   const store = await SkillStore.open({ rootPath: join(homePath, '.sprintcoder', 'skills') });

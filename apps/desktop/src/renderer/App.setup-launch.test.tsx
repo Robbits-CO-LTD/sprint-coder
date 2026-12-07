@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -6,7 +8,10 @@ import { DEFAULT_ASSISTANT_PREFERENCES } from '@sprint-coder/contracts';
 import { useAppStore } from './store/appStore';
 import { LOGO_INTRO_SEEN_KEY } from './lib/setup-logo-intro';
 import { SETUP_COMPLETE_KEY, SETUP_REPLAY_EVENT, isSetupShowing } from './lib/setup-preference';
+import { NARROW_VIEWPORT_QUERY } from './lib/sidebar-preference';
 import type * as UiSound from './lib/ui-sound';
+
+const observeSidebarMount = vi.hoisted(() => vi.fn());
 
 // The app shell around the Setup is stubbed: these tests are about which Setup the launch shows.
 vi.mock('./lib/ui-sound', async (importOriginal) => ({
@@ -14,7 +19,17 @@ vi.mock('./lib/ui-sound', async (importOriginal) => ({
   playInterfaceCue: vi.fn(),
   unlockSoundEffects: vi.fn().mockResolvedValue(false),
 }));
-vi.mock('./components/Sidebar', () => ({ Sidebar: () => <nav data-testid="stub-sidebar" /> }));
+vi.mock('./components/Sidebar', async () => {
+  const { useLayoutEffect } = await import('react');
+  return {
+    Sidebar: () => {
+      useLayoutEffect(() => {
+        observeSidebarMount();
+      }, []);
+      return <nav className="sidebar" data-testid="stub-sidebar" />;
+    },
+  };
+});
 vi.mock('./components/TaskHeader', () => ({ TaskHeader: () => null }));
 vi.mock('./components/GraphPanel', () => ({ GraphPanel: () => null }));
 vi.mock('./components/ChatSurface/SurfaceLayer', () => ({
@@ -118,6 +133,7 @@ async function press(testId: string) {
 }
 
 beforeEach(() => {
+  observeSidebarMount.mockReset();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal(
     'matchMedia',
@@ -165,6 +181,65 @@ describe('the Setup at launch', () => {
     expect(isSetupShowing()).toBe(true);
   });
 
+  it('mounts the first Task with the handoff veil in the same commit', async () => {
+    bridge();
+    launchWith({ initialized: true, tasks: [] });
+    await mount();
+    const firstCommit = () => ({
+      setupTheme: q('.app-frame')?.getAttribute('data-theme'),
+      reveal: q('.app-shell')?.classList.contains('setup-reveal'),
+      veilTheme: q('.setup-reveal-veil')?.getAttribute('data-theme'),
+    });
+    observeSidebarMount.mockImplementation(firstCommit);
+
+    expect(firstCommit()).toEqual({ setupTheme: 'black', reveal: false, veilTheme: undefined });
+    await act(async () => {
+      launchWith({ initialized: true, tasks: [task('task-1')] });
+    });
+
+    expect(observeSidebarMount.mock.results[0]?.value).toEqual({
+      setupTheme: null,
+      reveal: true,
+      veilTheme: 'black',
+    });
+  });
+
+  it.each([true, false])(
+    'only applies the sidebar entrance to an open sidebar (narrow=%s)',
+    async (narrow) => {
+      vi.mocked(window.matchMedia).mockImplementation((query) => ({
+        matches: narrow && query === NARROW_VIEWPORT_QUERY,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      }));
+      localStorage.setItem(LOGO_INTRO_SEEN_KEY, '1');
+      bridge();
+      launchWith({ initialized: true, tasks: [] });
+      const stylesheet = document.createElement('style');
+      stylesheet.textContent = readFileSync(join(__dirname, 'index.css'), 'utf8');
+      document.head.append(stylesheet);
+      try {
+        await mount();
+        expect(q('[data-testid="stub-sidebar"]')).toBeNull();
+        await act(async () => launchWith({ initialized: true, tasks: [task('task-1')] }));
+
+        const shell = q('.app-shell.setup-reveal')!;
+        const sidebar = q('[data-testid="stub-sidebar"]')!;
+        expect(shell.classList.contains('sidebar-collapsed')).toBe(narrow);
+        expect(getComputedStyle(sidebar).animation.includes('setup-sidebar-enter')).toBe(!narrow);
+        if (narrow) expect(getComputedStyle(sidebar).transform).toBe('translateX(-100%)');
+        expect(getComputedStyle(q('.main')!).animation).toContain('setup-chat-enter');
+      } finally {
+        stylesheet.remove();
+      }
+    },
+  );
+
   it('the first run also comes when only the older Setup’s mark is there', async () => {
     bridge();
     localStorage.setItem(OLD_MARK, '1');
@@ -211,7 +286,7 @@ describe('the Setup at launch', () => {
     await press('setup-start');
     for (let n = 0; n < 6 && q('[data-testid="setup-next"]'); n++) await press('setup-next');
     expect(q('[data-testid="setup-wizard"]')?.dataset.step).toBe('done');
-    expect(container.textContent).not.toContain('最初の Task を始める');
+    expect(container.textContent).not.toContain('最初のタスクを始める');
     await press('setup-finish');
     expect(q('[data-testid="setup-replay-dialog"]')).toBeNull();
     expect(localStorage.getItem(SETUP_COMPLETE_KEY)).toBe('1');

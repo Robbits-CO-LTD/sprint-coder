@@ -24,7 +24,7 @@ export type TeamWorkspaceRepositoryProblem =
 
 const PROBLEM_MESSAGES: Readonly<Record<TeamWorkspaceRepositoryProblem, string>> = Object.freeze({
   workspace_missing:
-    'この Task には作業フォルダーが選ばれていないので、ファイルを書く Worker を雇えず、Team で作業を分担できません。作業フォルダーを選んでから、もう一度頼んでください。',
+    'このタスクには作業フォルダーが選ばれていないので、ファイルを書く Worker を雇えず、Team で作業を分担できません。作業フォルダーを選んでから、もう一度頼んでください。',
   workspace_not_git:
     'この作業フォルダーは Git の管理下にないので、Team で作業を分担できません。Git の管理を始めて最初の commit をしてから、もう一度頼んでください。',
   workspace_no_commit:
