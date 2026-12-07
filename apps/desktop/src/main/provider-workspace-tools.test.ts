@@ -115,6 +115,52 @@ async function classifiablePathFixtureRoot(prefix: string): Promise<string> {
   return root;
 }
 
+describe('external Read restrictions at execution', () => {
+  it('rechecks approved reads and directory access and filters denied entry names', async () => {
+    const root = await classifiablePathFixtureRoot('sprint-external-rules-');
+    await writeFile(join(root, 'notes.txt'), 'ordinary notes');
+    await writeFile(join(root, 'denied.txt'), 'ordinary hidden notes');
+    let denyAll = false;
+    const beforeExecute = vi.fn(() => true);
+    const tools = new ProviderWorkspaceTools({
+      workspaceFor: () => null,
+      rootIdentityFor: () => undefined,
+      policyEpochFor: () => 1,
+      externalReadFilter: () => (path) => !denyAll && !path.endsWith('denied.txt'),
+      authorizer: () => ({ decision: 'allow', reason: 'test approval', beforeExecute }),
+    });
+    const context = {
+      taskId: 'external',
+      turnId: 'external-turn',
+      workspaceId: null,
+      policyEpoch: 1,
+    };
+    const dispatch = (providerName: string, path: string, callId: string) =>
+      tools.broker.dispatch({ ...context, providerName, input: { path }, callId });
+    tools.startTurn(context, 'codex', { externalRead: true });
+    try {
+      await expect(
+        dispatch('read_external_file', join(root, 'notes.txt'), 'allowed'),
+      ).resolves.toMatchObject({ content: 'ordinary notes' });
+      await expect(dispatch('list_external_directory', root, 'listed')).resolves.toMatchObject({
+        entries: [{ name: 'notes.txt', type: 'file' }],
+      });
+      beforeExecute.mockImplementationOnce(() => {
+        denyAll = true;
+        return true;
+      });
+      await expect(
+        dispatch('read_external_file', join(root, 'notes.txt'), 'changed'),
+      ).rejects.toThrow('Project settings');
+      await expect(dispatch('list_external_directory', root, 'denied-directory')).rejects.toThrow(
+        'Project settings',
+      );
+    } finally {
+      await tools.dispose();
+    }
+  });
+});
+
 describe('read-only Project reference folders', () => {
   async function referenceHarness() {
     const root = await classifiablePathFixtureRoot('sprint-coder-reference-');

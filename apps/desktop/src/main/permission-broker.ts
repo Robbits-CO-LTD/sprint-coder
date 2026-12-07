@@ -399,7 +399,52 @@ export class PermissionBroker {
       });
   }
 
+  externalReadFilter(taskId: string, turnId: string, guard: PathGuard): (path: string) => boolean {
+    const workspace = this.policyWorkspace(taskId, turnId);
+    const global = this.projectPermissions?.snapshotGlobal();
+    if (!global?.valid || !this.projectPermissions) return () => false;
+    const globalRestrictions = { ...global, allow: [] };
+    const restrictions: { root: string; settings: ProjectPermissionSettings }[] = [];
+    const identities = this.persistence.getTurnWorkspaceRootIdentities(turnId);
+    for (const root of workspace?.roots ?? []) {
+      const identity = identities.get(root.rootId);
+      if (identity === undefined) return () => false;
+      const settings = this.projectPermissions.snapshot(root.path, identity);
+      if (!settings.valid) return () => false;
+      restrictions.push({ root: root.path, settings: { ...settings, allow: [] } });
+    }
+    if (
+      guard.targetIdentity?.kind === 'file' &&
+      guard.targetIdentity.nlink > 1 &&
+      [globalRestrictions, ...restrictions.map(({ settings }) => settings)].some(({ deny }) =>
+        deny.some((rule) => rule === 'Read' || rule.startsWith('Read(')),
+      )
+    )
+      return () => false;
+    // External reads apply restrictions without granting authority from allow rules.
+    return (path) =>
+      fileRuleDecision(globalRestrictions, 'Read', guard.workspacePath, path) !== 'deny' &&
+      restrictions.every(({ root, settings }) => {
+        if (fileRuleDecision(settings, 'Read', guard.workspacePath, path) === 'deny') return false;
+        const fold = (value: string) =>
+          process.platform === 'linux' ? value : value.normalize('NFC').toLowerCase();
+        const name = relative(fold(root), fold(path));
+        return (
+          isAbsolute(name) ||
+          name === '..' ||
+          name.startsWith('..' + sep) ||
+          matchProjectPermissionRules(settings, { tool: 'Read', relativePath: name }) !== 'deny'
+        );
+      });
+  }
+
   projectDecision(input: PermissionEvaluationInput): 'deny' | 'allow' | null {
+    if (input.externalRead !== undefined) {
+      const prepared = externalReadAuthorizationFacts(input.externalRead);
+      if (!prepared || input.turnId === undefined) return 'deny';
+      const allows = this.externalReadFilter(input.taskId, input.turnId, prepared.guard);
+      return allows(prepared.guard.resolvedPath) && allows(prepared.request.path) ? null : 'deny';
+    }
     if (input.referenceRead !== undefined && input.turnId !== undefined) {
       const { guard } = input.referenceRead;
       const allows = this.referenceReadFilter(input.taskId, input.turnId, guard);

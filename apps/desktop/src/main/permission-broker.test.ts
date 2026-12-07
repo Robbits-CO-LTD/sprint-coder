@@ -1,8 +1,8 @@
 import { ManagedCodingHarness } from './provider-workspace-tools';
 import { approvalFactsForTool } from './approval-coordinator';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   expandAccessPreset,
@@ -90,7 +90,7 @@ function fixture(
   },
   secondaryRoot?: string,
   referenceFolderRoot?: ConstructorParameters<typeof PermissionBroker>[3],
-  rootless = false,
+  rootless: boolean | 'null' | 'missing-identity' = false,
 ) {
   const events: string[] = [];
   let policy: PermissionPolicyRecord = {
@@ -144,7 +144,8 @@ function fixture(
     }),
     readTurnWorkspaceSetForTask: (taskId: string, turnId: string) => {
       if (taskId !== 'task-1' || turnId !== 'turn-1') throw new Error('Turn not found for Task');
-      if (rootless)
+      if (rootless === 'null') return null;
+      if (rootless === true)
         return {
           source: 'project' as const,
           projectId: 'project-1',
@@ -179,7 +180,8 @@ function fixture(
         digest: 'd'.repeat(64),
       };
     },
-    getTurnWorkspaceRootIdentities: () => new Map([['root-a', pathGuard.rootIdentityDigest]]),
+    getTurnWorkspaceRootIdentities: () =>
+      new Map(rootless === 'missing-identity' ? [] : [['root-a', pathGuard.rootIdentityDigest]]),
     registerPermissionOneTimeToken: (_taskId: string, token: string) => {
       oneTimeTokens.add(token);
     },
@@ -265,14 +267,40 @@ function referenceInput(guard: PathGuard) {
 const emptySettings = { valid: true, allow: [], deny: [], digest: '' };
 
 describe('Main PermissionBroker', () => {
-  it.each(['full', 'ask', 'auto'] as const)(
-    'authorizes primary external tools through the %s policy without a Workspace',
-    async (preset) => {
-      const { broker } = fixture(undefined, [], undefined, undefined, undefined, true);
+  it.each(
+    (['full', 'ask', 'auto'] as const).flatMap((preset) =>
+      (['none', 'global', 'workspace', 'resolved-link', 'original-link'] as const).map(
+        (denial) => ({ preset, denial }),
+      ),
+    ),
+  )(
+    'applies $denial Read rules to primary external tools in $preset mode',
+    async ({ preset, denial }) => {
+      const denied = denial !== 'none';
+      const path = join(selectedWorkspacePath, 'src', `outside-${preset}-${denial}.txt`);
+      await writeFile(path, 'ordinary notes');
+      let requestedPath = path;
+      if (denial === 'resolved-link' || denial === 'original-link') {
+        requestedPath = join(selectedWorkspacePath, 'src', `alias-${preset}-${denial}.txt`);
+        await symlink(path, requestedPath);
+      }
+      const rule = `Read(${denial === 'workspace' ? 'src/**' : basename(denial === 'original-link' ? requestedPath : path)})`;
+      const { broker } = fixture(
+        undefined,
+        [],
+        {
+          snapshot: () => ({ ...emptySettings, deny: denial === 'workspace' ? [rule] : [] }),
+          snapshotGlobal: () => ({
+            ...emptySettings,
+            deny: denied && denial !== 'workspace' ? [rule] : [],
+          }),
+        },
+        undefined,
+        undefined,
+        denial !== 'workspace',
+      );
       if (preset !== 'auto') await broker.setAccessPreset('task-1', preset, 2);
       const policyEpoch = broker.getPolicy('task-1').policyEpoch;
-      const path = join(testRoot, `outside-${preset}.txt`);
-      await writeFile(path, 'ordinary notes');
       const generate = vi.fn(async () => 'ALLOW_ONCE');
       const reviewer = AutoReviewer.createProduction(() => ({ name: 'test-reviewer', generate }));
       let decision: PermissionEvaluation | undefined;
@@ -341,16 +369,19 @@ describe('Main PermissionBroker', () => {
           ...context,
           callId: 'external-call',
           providerName: 'read_external_file',
-          input: { path },
+          input: { path: requestedPath },
         });
-        if (preset === 'ask') {
+        if (denied) {
+          await expect(call).rejects.toThrow();
+          expect(decision?.decision).toBe('deny');
+        } else if (preset === 'ask') {
           await expect(call).rejects.toThrow();
           expect(decision?.decision).toBe('approval_required');
         } else {
           await expect(call).resolves.toMatchObject({ content: 'ordinary notes' });
           expect(decision?.decision).toBe(preset === 'full' ? 'allow' : 'allow_once');
         }
-        expect(generate).toHaveBeenCalledTimes(preset === 'auto' ? 1 : 0);
+        expect(generate).toHaveBeenCalledTimes(preset === 'auto' && !denied ? 1 : 0);
         const home = join(testRoot, `home-${preset}`);
         await mkdir(join(home, '.ssh'), { recursive: true });
         vi.stubEnv('HOME', home);
@@ -371,6 +402,53 @@ describe('Main PermissionBroker', () => {
         vi.unstubAllEnvs();
         await harness.dispose();
       }
+    },
+  );
+
+  it.each([true, 'null'] as const)(
+    'applies only global denials without a Workspace (%s)',
+    (rootless) => {
+      let global: ProjectPermissionSettings = emptySettings;
+      const { broker } = fixture(
+        undefined,
+        [],
+        {
+          snapshot: () => {
+            throw new Error('No Workspace settings should be loaded');
+          },
+          snapshotGlobal: () => global,
+        },
+        undefined,
+        undefined,
+        rootless,
+      );
+      expect(broker.externalReadFilter('task-1', 'turn-1', pathGuard)(pathGuard.resolvedPath)).toBe(
+        true,
+      );
+      global = { ...emptySettings, deny: ['Read(src/app.ts)'] };
+      expect(broker.externalReadFilter('task-1', 'turn-1', pathGuard)(pathGuard.resolvedPath)).toBe(
+        false,
+      );
+    },
+  );
+
+  it.each(['global', 'workspace', 'identity'] as const)(
+    'fails closed for invalid %s external Read settings',
+    (invalid) => {
+      const { broker } = fixture(
+        undefined,
+        [],
+        {
+          snapshot: () => ({ ...emptySettings, valid: invalid !== 'workspace' }),
+          snapshotGlobal: () => ({ ...emptySettings, valid: invalid !== 'global' }),
+        },
+        undefined,
+        undefined,
+        invalid === 'identity' ? 'missing-identity' : false,
+      );
+      expect(broker.externalReadFilter('task-1', 'turn-1', pathGuard)(pathGuard.resolvedPath)).toBe(
+        false,
+      );
     },
   );
 

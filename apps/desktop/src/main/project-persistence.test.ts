@@ -67,11 +67,17 @@ afterEach(() => {
     rmSync(directory, { recursive: true, force: true });
 });
 
-function createPersistence(): { persistence: SqlitePersistenceClient; path: string } {
+function createPersistence(permissionRulesHome?: string): {
+  persistence: SqlitePersistenceClient;
+  path: string;
+} {
   const directory = mkdtempSync(join(tmpdir(), 'sprint-coder-projects-'));
   directories.push(directory);
   const path = join(directory, 'sprint-coder.sqlite3');
-  return { persistence: new SqlitePersistenceClient(path), path };
+  return {
+    persistence: new SqlitePersistenceClient(path, undefined, undefined, permissionRulesHome),
+    path,
+  };
 }
 
 function folderBinding(path: string, role: 'primary' | 'secondary', identity: string, id?: string) {
@@ -140,6 +146,8 @@ function referenceTurnRouter(persistence: SqlitePersistenceClient) {
     rootIdentityFor: (turnId, rootId) =>
       persistence.getTurnWorkspaceRootIdentities(turnId).get(rootId),
     referenceFolderRoot: ({ taskId }, id) => router.resolveReferenceFolder(taskId, id),
+    externalReadFilter: ({ taskId, turnId }, guard) =>
+      broker.externalReadFilter(taskId, turnId, guard),
     referenceReadFilter: ({ taskId, turnId }, guard) =>
       broker.referenceReadFilter(taskId, turnId, guard),
     policyEpochFor: (taskId) => broker.getPolicy(taskId).policyEpoch,
@@ -187,6 +195,7 @@ function referenceTurnRouter(persistence: SqlitePersistenceClient) {
     turnLogRuntimeByTurn: new Map(),
     turnRuntimes: new Map(),
     turnWorkspaceByTurn: new Map(),
+    baselinesByTurn: new Map(),
     runtimeDiagnosticContextByTurn: new Map(),
     attachmentCapabilityByTurn: new Map(),
     managedWorkerCall: new Map(),
@@ -268,6 +277,81 @@ if (runsWithElectronAbi)
             expect(persistence.listPendingApprovals(task.id)).toEqual([]);
           }
           expect(h.reviewModel).toHaveBeenCalledTimes(preset === 'auto' ? 1 : 0);
+        } finally {
+          vi.unstubAllEnvs();
+          h.approvals.dispose();
+          h.resources.dispose();
+          persistence.close();
+        }
+      },
+    );
+
+    it.each(
+      (['full', 'auto'] as const).flatMap((preset) =>
+        (['global', 'workspace'] as const).map((scope) => ({ preset, scope })),
+      ),
+    )(
+      'denies external documents through $preset IPC with $scope Read rules',
+      async ({ preset, scope }) => {
+        const globalHome = referenceFixtureDirectory();
+        const { persistence } = createPersistence(globalHome);
+        const root = referenceFixtureDirectory();
+        mkdirSync(join(root, 'src'));
+        const path = join(root, 'src', 'notes.txt');
+        writeFileSync(path, 'ordinary external notes');
+        const binding = await workspaceMutationBinding(root);
+        const project = persistence.createProject({
+          name: 'External rules',
+          folders: [{ ...binding, path: binding.canonicalPath, label: 'root', role: 'primary' }],
+        });
+        const settingsRoot = join(scope === 'global' ? globalHome : root, '.sprint-coder');
+        mkdirSync(settingsRoot, { recursive: true });
+        writeFileSync(
+          join(settingsRoot, 'settings.json'),
+          JSON.stringify({
+            permissions: { deny: [scope === 'global' ? 'Read(notes.txt)' : 'Read(src/**)'] },
+          }),
+        );
+        const task = persistence.createTask(
+          'External denial',
+          false,
+          scope === 'workspace' ? project.id : undefined,
+        );
+        persistence.setRuntime('codex');
+        persistence.setAccessPreset(task.id, preset);
+        const h = referenceTurnRouter(persistence);
+        vi.stubEnv('SPRINT_CODER_LEADER_MCP', '0');
+        try {
+          const started = await h.invoke(
+            IPC_CHANNELS.turnsStart,
+            {
+              taskId: task.id,
+              text: 'Read notes.',
+              attachmentIds: [],
+              attachmentSelectionIdentity: null,
+            },
+            task.id,
+          );
+          expect(started.ok, JSON.stringify(started.error)).toBe(true);
+          await vi.waitFor(() => expect(h.launched).toHaveBeenCalledOnce());
+          const [, turnId, , , , catalog] = h.launched.mock.calls[0]!;
+          for (const stage of ['understanding', 'planning', 'executing'] as const)
+            persistence.changeStage(task.id, turnId, stage);
+          await expect(
+            h.router.dispatchManagedRuntimeTool(
+              task.id,
+              turnId,
+              {
+                toolName: 'read_external_file',
+                arguments: { path },
+                callId: randomUUID(),
+                catalogDigest: catalog.digest,
+              },
+              AbortSignal.timeout(3_000),
+            ),
+          ).rejects.toThrow();
+          expect(h.reviewModel).not.toHaveBeenCalled();
+          expect(persistence.listPendingApprovals(task.id)).toEqual([]);
         } finally {
           vi.unstubAllEnvs();
           h.approvals.dispose();

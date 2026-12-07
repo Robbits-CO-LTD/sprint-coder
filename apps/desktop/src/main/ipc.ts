@@ -2160,6 +2160,8 @@ export class IpcRouter {
         callId !== undefined && this.managedWorkerCall.has(JSON.stringify([context.turnId, callId]))
           ? null
           : this.resolveReferenceFolder(context.taskId, referenceId),
+      externalReadFilter: (context, guard) =>
+        this.permissionBroker.externalReadFilter(context.taskId, context.turnId, guard),
       referenceReadFilter: (context, guard) =>
         this.permissionBroker.referenceReadFilter(context.taskId, context.turnId, guard),
       proposeSettingsChange: (input, context, control) =>

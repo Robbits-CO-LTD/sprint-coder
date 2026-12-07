@@ -679,6 +679,10 @@ type WorkspaceToolDeps = Readonly<{
     referenceId: string,
     callId?: string,
   ): Readonly<{ path: string; identityDigest: string }> | null;
+  externalReadFilter?(
+    context: ToolExecutionContext,
+    guard: PathGuard,
+  ): (absolutePath: string) => boolean;
   referenceReadFilter?(
     context: ToolExecutionContext,
     guard: PathGuard,
@@ -1441,6 +1445,7 @@ export class ManagedCodingHarness {
           if (externalPermissionResourceFromGuard(prepared.guard).classification !== 'external')
             throw new Error('External path is protected');
           this.assertExternalKind(prepared);
+          this.assertExternalStillAllowed(prepared, context);
           if (kind === 'read') {
             const assessed = await this.assessExternalFile(prepared, context);
             if (assessed.sourceDigest !== prepared.sourceDigest)
@@ -1448,6 +1453,7 @@ export class ManagedCodingHarness {
             if ((await realpath(prepared.request.path)) !== prepared.guard.resolvedPath)
               throw new Error('External path changed after authorization');
             control.signal?.throwIfAborted();
+            this.assertExternalStillAllowed(prepared, context);
             return {
               path: prepared.request.path,
               encoding: 'utf-8',
@@ -1460,7 +1466,14 @@ export class ManagedCodingHarness {
           if ((await realpath(prepared.request.path)) !== prepared.guard.resolvedPath)
             throw new Error('External path changed after authorization');
           await revalidatePathGuard(prepared.guard);
-          const listed = entries.slice(0, MAX_LIST_ENTRIES).map((entry) => ({
+          const mayRead = this.assertExternalStillAllowed(prepared, context);
+          const visible = entries.filter(
+            (entry) =>
+              !mayRead ||
+              (mayRead(join(prepared.guard.resolvedPath, entry.name)) &&
+                mayRead(join(prepared.request.path, entry.name))),
+          );
+          const listed = visible.slice(0, MAX_LIST_ENTRIES).map((entry) => ({
             name: entry.name,
             type: entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : 'other',
           }));
@@ -1474,11 +1487,21 @@ export class ManagedCodingHarness {
           return {
             path: prepared.request.path,
             entries: listed,
-            truncated: entries.length > MAX_LIST_ENTRIES,
+            truncated: visible.length > MAX_LIST_ENTRIES,
           };
         },
       });
     }
+  }
+
+  private assertExternalStillAllowed(prepared: ExternalPath, context: ToolExecutionContext) {
+    const mayRead = this.deps.externalReadFilter?.(context, prepared.guard);
+    if (mayRead && (!mayRead(prepared.guard.resolvedPath) || !mayRead(prepared.request.path)))
+      throw new WorkspaceToolRejection(
+        'PROJECT_SETTINGS_DENY',
+        'Project settings block this external path',
+      );
+    return mayRead;
   }
 
   private assertExternalKind(input: ExternalPath): void {
