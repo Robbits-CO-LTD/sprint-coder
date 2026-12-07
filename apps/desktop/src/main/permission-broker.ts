@@ -1,3 +1,4 @@
+import { externalReadAuthorizationFacts } from './provider-workspace-tools';
 import {
   evaluatePermissionPolicy,
   evaluateShellSegments,
@@ -30,6 +31,7 @@ import {
   protectedWorkspaceRootLocationUnknown,
   workspacePermissionResourceFromGuard,
   referencePermissionResourceFromGuard,
+  externalPermissionResourceFromGuard,
   type PathGuard,
 } from './path-guard';
 
@@ -60,6 +62,7 @@ type PermissionEvaluationInput = {
   now: string;
   pathGuard?: PathGuard;
   referenceRead?: { referenceId: string; guard: PathGuard };
+  externalRead?: unknown;
   projectGuards?: readonly PathGuard[];
   projectReadTree?: boolean;
   projectCommand?: { guard: PathGuard; target: Extract<ProjectPermissionTarget, { tool: 'Bash' }> };
@@ -578,12 +581,33 @@ export class PermissionBroker {
     request: PermissionRequest;
     pathGuard?: PathGuard;
     referenceRead?: PermissionEvaluationInput['referenceRead'];
+    externalRead?: unknown;
     workspace?: EffectiveWorkspaceSet;
     workspaceAuthority?: 'sealed-team-isolation';
   }): void {
     if (input.taskId !== input.request.taskId) throw new Error('Permission Task binding mismatch');
     const resource = input.request.resource;
     if (resource.kind === 'external-path') {
+      if (input.externalRead !== undefined) {
+        const external = externalReadAuthorizationFacts(input.externalRead);
+        if (
+          !external ||
+          input.turnId === undefined ||
+          input.referenceRead !== undefined ||
+          input.request.capability !== 'filesystem.external.read' ||
+          input.request.operation !== 'read'
+        )
+          throw new Error('External read execution boundary is not available');
+        const trusted = externalPermissionResourceFromGuard(external.guard);
+        if (
+          trusted.canonicalPath !== resource.canonicalPath ||
+          trusted.identityDigest !== resource.identityDigest ||
+          trusted.classification !== resource.classification
+        )
+          throw new Error('External read facts do not match the prepared path');
+        return;
+      }
+
       const reference = input.referenceRead;
       if (
         reference === undefined ||
@@ -609,6 +633,8 @@ export class PermissionBroker {
         throw new Error('Reference read does not match the current Project folder');
       return;
     }
+    if (input.externalRead !== undefined)
+      throw new Error('External reads require an external path');
     if (input.referenceRead !== undefined)
       throw new Error('Reference reads require an external path');
     if (resource.kind !== 'workspace-path') return;

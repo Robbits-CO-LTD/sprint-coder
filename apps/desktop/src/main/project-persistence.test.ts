@@ -1,3 +1,4 @@
+import { AutoReviewer } from './auto-reviewer';
 import {
   mkdtempSync,
   mkdirSync,
@@ -155,6 +156,7 @@ function referenceTurnRouter(persistence: SqlitePersistenceClient) {
   const launched = vi.fn<RuntimeHostClient['start']>(() => true);
   const onFailure = vi.fn();
   const resources = new TurnStreamingResources(vi.fn());
+  const reviewModel = vi.fn(async () => 'ALLOW_ONCE');
   Object.assign(router, {
     persistence,
     window: { webContents },
@@ -164,6 +166,10 @@ function referenceTurnRouter(persistence: SqlitePersistenceClient) {
     managedCodingHarness: managed,
     projectPermissionTrust: projectPermissions,
     permissionBroker: broker,
+    autoReviewer: AutoReviewer.createProduction(() => ({
+      name: 'test-reviewer',
+      generate: reviewModel,
+    })),
     turnStreamingResources: resources,
     codexRuntime: { start: launched },
     assertChatAiConnected: async () => undefined,
@@ -197,11 +203,80 @@ function referenceTurnRouter(persistence: SqlitePersistenceClient) {
       { requestId: randomUUID(), operationId: randomUUID(), taskId, payload },
     );
   };
-  return { router, invoke, launched, onFailure, resources };
+  return { router, invoke, launched, onFailure, resources, approvals, reviewModel };
 }
 
 if (runsWithElectronAbi)
   describe('Project persistence', () => {
+    it.each(['full', 'ask', 'auto'] as const)(
+      'reads outside a Project through the real %s IPC permission path',
+      async (preset) => {
+        const { persistence } = createPersistence();
+        const outside = referenceFixtureDirectory();
+        const path = join(outside, 'notes.txt');
+        writeFileSync(path, 'ordinary external notes');
+        const task = persistence.createTask('External reader', false);
+        persistence.setRuntime('codex');
+        persistence.setAccessPreset(task.id, preset);
+        const h = referenceTurnRouter(persistence);
+        vi.stubEnv('SPRINT_CODER_LEADER_MCP', '0');
+        try {
+          const started = await h.invoke(
+            IPC_CHANNELS.turnsStart,
+            {
+              taskId: task.id,
+              text: 'Read external notes.',
+              attachmentIds: [],
+              attachmentSelectionIdentity: null,
+            },
+            task.id,
+          );
+          expect(started.ok, JSON.stringify(started.error)).toBe(true);
+          await vi.waitFor(() => expect(h.launched).toHaveBeenCalledOnce());
+          const [, turnId, , workspace, , catalog] = h.launched.mock.calls[0]!;
+          expect(workspace).toMatchObject({ roots: [] });
+          for (const stage of ['understanding', 'planning', 'executing'] as const)
+            persistence.changeStage(task.id, turnId, stage);
+          expect(catalog.entries.map(({ providerName }) => providerName)).toEqual(
+            expect.arrayContaining(['read_external_file', 'list_external_directory']),
+          );
+          const pending = h.router.dispatchManagedRuntimeTool(
+            task.id,
+            turnId,
+            {
+              toolName: 'read_external_file',
+              arguments: { path },
+              callId: randomUUID(),
+              catalogDigest: catalog.digest,
+            },
+            AbortSignal.timeout(3_000),
+          );
+          if (preset === 'ask') {
+            await vi.waitFor(() =>
+              expect(persistence.listPendingApprovals(task.id)).toHaveLength(1),
+            );
+            const [card] = persistence.listPendingApprovals(task.id);
+            expect(card).toMatchObject({
+              toolName: 'read_external_file',
+              capability: 'filesystem.external.read',
+              target: path,
+            });
+            h.approvals.dispose();
+            await expect(pending).rejects.toThrow();
+          } else {
+            await expect(pending).resolves.toMatchObject({ content: 'ordinary external notes' });
+            expect(persistence.listPendingApprovals(task.id)).toEqual([]);
+          }
+          expect(h.reviewModel).toHaveBeenCalledTimes(preset === 'auto' ? 1 : 0);
+        } finally {
+          vi.unstubAllEnvs();
+          h.approvals.dispose();
+          h.resources.dispose();
+          persistence.close();
+        }
+      },
+    );
+
     it('lets the next ordinary Turn read the selected reference without using it as a workspace', async () => {
       const { persistence } = createPersistence();
       const reference = referenceFixtureDirectory();

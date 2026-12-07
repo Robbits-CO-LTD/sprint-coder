@@ -1,3 +1,4 @@
+import { accessToolLabel } from '../lib/access-labels';
 import { APPROVAL_DECISION_FAILED_MESSAGE } from '../../approval-feedback';
 import { useEffect, useId, useRef, useState } from 'react';
 import { Monitor, TriangleAlert } from './icons';
@@ -192,7 +193,7 @@ function CommandApprovalCard({
                 : userInput.question}
           </strong>
           <div className="approval-card__tool">
-            {approval.toolName} · {approval.capability}
+            {accessToolLabel(approval.toolName)} · {approval.capability}
           </div>
         </div>
         <span className={`approval-card__risk risk-${approval.risk}`}>{approval.risk}</span>
@@ -422,7 +423,7 @@ function DesktopControlApprovalCard({
           <div>
             <dt>道具</dt>
             <dd>
-              {approval.toolName} · {approval.capability}
+              {accessToolLabel(approval.toolName)} · {approval.capability}
             </dd>
           </div>
           <div>

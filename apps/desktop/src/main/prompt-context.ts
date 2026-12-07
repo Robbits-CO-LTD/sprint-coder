@@ -15,9 +15,7 @@ import { resolveDesktopControlCommand } from './desktop-control';
 import { digestCanonical } from './context-compiler';
 import { gitExecFile, safeGitExec, safeGitExecFile } from './safe-git';
 import {
-  FOLDER_ADD_REQUEST_GUIDANCE,
-  REFERENCE_FOLDER_PROJECT_GUIDANCE,
-  REFERENCE_FOLDER_TOOL_GUIDANCE,
+  referenceFolderGuidance,
   SKILL_REQUEST_GUIDANCE,
   WORKSPACE_REQUEST_GUIDANCE,
 } from '../chat-continuation';
@@ -483,9 +481,11 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
   )
     lines.push(`- ${WORKSPACE_REQUEST_GUIDANCE}`);
   if (context.agent.role === 'primary') {
-    if (context.tools.some(({ name }) => name === 'list_reference_folders'))
-      lines.push(`- ${FOLDER_ADD_REQUEST_GUIDANCE}`, `- ${REFERENCE_FOLDER_TOOL_GUIDANCE}`);
-    else lines.push(`- ${REFERENCE_FOLDER_PROJECT_GUIDANCE}`);
+    lines.push(
+      ...referenceFolderGuidance(context.tools)
+        .split('\n')
+        .map((line) => `- ${line}`),
+    );
   }
   if (context.environment.workspaceRoots.length > 1)
     lines.push(

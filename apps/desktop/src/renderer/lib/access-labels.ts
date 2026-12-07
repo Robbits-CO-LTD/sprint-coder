@@ -50,3 +50,9 @@ export function commandSandboxDescription(
     return 'このOSでは、コマンドの実行に対応していません。';
   return '安全に実行できることを確認できなかったため、コマンドは使えません。';
 }
+
+export function accessToolLabel(name: string): string {
+  if (name === 'read_external_file') return 'Project外のファイルを読む';
+  if (name === 'list_external_directory') return 'Project外のフォルダーを一覧表示';
+  return name;
+}
