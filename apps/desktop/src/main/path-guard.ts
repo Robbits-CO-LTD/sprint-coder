@@ -335,6 +335,26 @@ export function referencePermissionResourceFromGuard(
   };
 }
 
+/** Classifies a disk-wide read without treating the volume root as a Workspace grant. */
+export function externalPermissionResourceFromGuard(
+  guard: PathGuard,
+): Extract<PermissionResource, { kind: 'external-path' }> {
+  const { canonicalPath, identityDigest } = workspacePermissionResourceFromGuard(guard);
+  const classification = classifyWorkspacePath(
+    parse(guard.resolvedPath).root,
+    guard.resolvedPath,
+    undefined,
+    true,
+    true,
+  );
+  return {
+    kind: 'external-path',
+    canonicalPath,
+    identityDigest,
+    classification: classification === 'workspace' ? 'external' : classification,
+  };
+}
+
 /**
  * The protected classification a Workspace root itself carries, or null for an ordinary folder.
  * The home folder and a drive root stay null here: they have their own confirmation.
@@ -404,6 +424,7 @@ function classifyWorkspacePath(
   resolvedPath: string,
   workspaceAuthority?: 'sealed-team-isolation',
   guessUnlocatedRoots = true,
+  externalRead = false,
 ): PathClassification {
   const parts = relative(workspacePath, resolvedPath)
     .split(/[\\/]+/)
@@ -516,6 +537,21 @@ function classifyWorkspacePath(
     /\.(?:pem|key)$/.test(name)
   )
     return 'credential';
+  if (externalRead) {
+    // Disk-wide reads also skip the token stores the command sandbox denies (sandbox-runner).
+    if (
+      name === '.netrc' ||
+      isAtOrBelowAnyRoot(
+        [['.azure'], ['.docker'], ['.claude'], ['.config', 'gh']].map((segments) =>
+          join(home, ...segments),
+        ),
+        resolvedPath,
+        guessUnlocatedRoots,
+      )
+    )
+      return 'credential';
+    return 'external';
+  }
   if (
     pathsEquivalent(workspacePath, parse(workspacePath).root) ||
     pathsEquivalent(workspacePath, canonicalizeExistingPath(homedir()))

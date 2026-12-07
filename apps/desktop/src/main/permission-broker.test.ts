@@ -1,6 +1,8 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { ManagedCodingHarness } from './provider-workspace-tools';
+import { approvalFactsForTool } from './approval-coordinator';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   expandAccessPreset,
@@ -88,7 +90,7 @@ function fixture(
   },
   secondaryRoot?: string,
   referenceFolderRoot?: ConstructorParameters<typeof PermissionBroker>[3],
-  rootless = false,
+  rootless: boolean | 'null' | 'missing-identity' = false,
 ) {
   const events: string[] = [];
   let policy: PermissionPolicyRecord = {
@@ -142,7 +144,8 @@ function fixture(
     }),
     readTurnWorkspaceSetForTask: (taskId: string, turnId: string) => {
       if (taskId !== 'task-1' || turnId !== 'turn-1') throw new Error('Turn not found for Task');
-      if (rootless)
+      if (rootless === 'null') return null;
+      if (rootless === true)
         return {
           source: 'project' as const,
           projectId: 'project-1',
@@ -177,7 +180,8 @@ function fixture(
         digest: 'd'.repeat(64),
       };
     },
-    getTurnWorkspaceRootIdentities: () => new Map([['root-a', pathGuard.rootIdentityDigest]]),
+    getTurnWorkspaceRootIdentities: () =>
+      new Map(rootless === 'missing-identity' ? [] : [['root-a', pathGuard.rootIdentityDigest]]),
     registerPermissionOneTimeToken: (_taskId: string, token: string) => {
       oneTimeTokens.add(token);
     },
@@ -263,6 +267,205 @@ function referenceInput(guard: PathGuard) {
 const emptySettings = { valid: true, allow: [], deny: [], digest: '' };
 
 describe('Main PermissionBroker', () => {
+  it.each(
+    (['full', 'ask', 'auto'] as const).flatMap((preset) =>
+      (
+        [
+          'none',
+          'other-folder-link',
+          'global',
+          'workspace',
+          'resolved-link',
+          'original-link',
+        ] as const
+      ).map((denial) => ({ preset, denial })),
+    ),
+  )(
+    'applies $denial Read rules to primary external tools in $preset mode',
+    async ({ preset, denial }) => {
+      const denied = denial !== 'none' && denial !== 'other-folder-link';
+      const path = join(selectedWorkspacePath, 'src', `outside-${preset}-${denial}.txt`);
+      await writeFile(path, 'ordinary notes');
+      let requestedPath = path;
+      if (denial === 'resolved-link' || denial === 'original-link') {
+        requestedPath = join(selectedWorkspacePath, 'src', `alias-${preset}-${denial}.txt`);
+        await symlink(path, requestedPath);
+      }
+      if (denial === 'other-folder-link') {
+        // A link in another folder (like /tmp -> /private/tmp) must not be refused without a rule.
+        const other = join(selectedWorkspacePath, `other-${preset}`);
+        await mkdir(other, { recursive: true });
+        requestedPath = join(other, `alias-${preset}.txt`);
+        await symlink(path, requestedPath);
+      }
+      const rule = `Read(${denial === 'workspace' ? 'src/**' : basename(denial === 'original-link' ? requestedPath : path)})`;
+      const { broker } = fixture(
+        undefined,
+        [],
+        {
+          snapshot: () => ({ ...emptySettings, deny: denial === 'workspace' ? [rule] : [] }),
+          snapshotGlobal: () => ({
+            ...emptySettings,
+            deny: denied && denial !== 'workspace' ? [rule] : [],
+          }),
+        },
+        undefined,
+        undefined,
+        denial !== 'workspace',
+      );
+      if (preset !== 'auto') await broker.setAccessPreset('task-1', preset, 2);
+      const policyEpoch = broker.getPolicy('task-1').policyEpoch;
+      const generate = vi.fn(async () => 'ALLOW_ONCE');
+      const reviewer = AutoReviewer.createProduction(() => ({ name: 'test-reviewer', generate }));
+      let decision: PermissionEvaluation | undefined;
+      const harness = new ManagedCodingHarness({
+        workspaceFor: () => null,
+        rootIdentityFor: () => undefined,
+        policyEpochFor: () => policyEpoch,
+        authorizer: async (toolRequest) => {
+          const facts = approvalFactsForTool(toolRequest, 'filesystem.external.read');
+          const external = {
+            taskId: 'task-1',
+            turnId: 'turn-1',
+            now: NOW,
+            basePolicy: referenceInput(pathGuard).basePolicy,
+            externalRead: toolRequest.input,
+            request: {
+              ...request,
+              capability: 'filesystem.external.read' as const,
+              resource: facts.resource,
+              operation: facts.operation,
+              risk: toolRequest.entry.risk,
+              subjectId: facts.subjectId,
+              executionSpecDigest: facts.specDigest,
+            },
+          };
+          external.basePolicy.parentCeiling = {
+            ...ceiling,
+            entries: [
+              {
+                ...ceiling.entries[0]!,
+                capability: 'filesystem.external.read',
+                resourceSet: facts.resourceSet,
+              },
+            ],
+          };
+          external.basePolicy.modeCeiling = external.basePolicy.parentCeiling;
+          external.request.reviewerInputDigest = autoReviewerInputDigest({
+            request: external.request,
+            tool: toolRequest.entry,
+            policyEpoch,
+          });
+          decision = broker.preview(external);
+          if (decision.decision === 'approval_required' && preset === 'auto') {
+            const reviewerDecision = await reviewer.review({
+              reviewRequestId: 'external-review',
+              turnId: 'turn-1',
+              callId: 'external-call',
+              request: external.request,
+              tool: toolRequest.entry,
+              policyEpoch,
+            });
+            decision = broker.preview({
+              ...external,
+              basePolicy: { ...external.basePolicy, reviewerDecision },
+            });
+          }
+          return decision.decision === 'allow' || decision.decision === 'allow_once'
+            ? { decision: 'allow', reason: decision.reason, beforeExecute: () => true }
+            : { decision: 'deny', reason: decision.reason };
+        },
+      });
+      const context = { taskId: 'task-1', turnId: 'turn-1', workspaceId: null, policyEpoch };
+      harness.startTurn(context, 'codex', { externalRead: true });
+      try {
+        const call = harness.broker.dispatch({
+          ...context,
+          callId: 'external-call',
+          providerName: 'read_external_file',
+          input: { path: requestedPath },
+        });
+        if (denied) {
+          await expect(call).rejects.toThrow();
+          expect(decision?.decision).toBe('deny');
+        } else if (preset === 'ask') {
+          await expect(call).rejects.toThrow();
+          expect(decision?.decision).toBe('approval_required');
+        } else {
+          await expect(call).resolves.toMatchObject({ content: 'ordinary notes' });
+          expect(decision?.decision).toBe(preset === 'full' ? 'allow' : 'allow_once');
+        }
+        expect(generate).toHaveBeenCalledTimes(preset === 'auto' && !denied ? 1 : 0);
+        const home = join(testRoot, `home-${preset}`);
+        await mkdir(join(home, '.ssh'), { recursive: true });
+        vi.stubEnv('HOME', home);
+        const protectedPath = join(home, '.ssh', 'config');
+        await writeFile(protectedPath, 'ordinary text in a protected location');
+        generate.mockClear();
+        await expect(
+          harness.broker.dispatch({
+            ...context,
+            callId: 'protected-call',
+            providerName: 'read_external_file',
+            input: { path: protectedPath },
+          }),
+        ).rejects.toThrow();
+        expect(decision?.decision).toBe('deny');
+        expect(generate).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+        await harness.dispose();
+      }
+    },
+  );
+
+  it.each([true, 'null'] as const)(
+    'applies only global denials without a Workspace (%s)',
+    (rootless) => {
+      let global: ProjectPermissionSettings = emptySettings;
+      const { broker } = fixture(
+        undefined,
+        [],
+        {
+          snapshot: () => {
+            throw new Error('No Workspace settings should be loaded');
+          },
+          snapshotGlobal: () => global,
+        },
+        undefined,
+        undefined,
+        rootless,
+      );
+      expect(broker.externalReadFilter('task-1', 'turn-1', pathGuard)(pathGuard.resolvedPath)).toBe(
+        true,
+      );
+      global = { ...emptySettings, deny: ['Read(src/app.ts)'] };
+      expect(broker.externalReadFilter('task-1', 'turn-1', pathGuard)(pathGuard.resolvedPath)).toBe(
+        false,
+      );
+    },
+  );
+
+  it.each(['global', 'workspace', 'identity'] as const)(
+    'fails closed for invalid %s external Read settings',
+    (invalid) => {
+      const { broker } = fixture(
+        undefined,
+        [],
+        {
+          snapshot: () => ({ ...emptySettings, valid: invalid !== 'workspace' }),
+          snapshotGlobal: () => ({ ...emptySettings, valid: invalid !== 'global' }),
+        },
+        undefined,
+        undefined,
+        invalid === 'identity' ? 'missing-identity' : false,
+      );
+      expect(broker.externalReadFilter('task-1', 'turn-1', pathGuard)(pathGuard.resolvedPath)).toBe(
+        false,
+      );
+    },
+  );
+
   it.each(['ask', 'auto'] as const)(
     'honors only the live reference read in %s mode',
     async (preset) => {

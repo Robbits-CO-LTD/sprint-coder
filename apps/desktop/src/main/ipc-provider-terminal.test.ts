@@ -3,7 +3,12 @@ import { expect, it, vi } from 'vitest';
 import { IpcRouter } from './ipc';
 import { ProviderVerificationRequiredError } from './provider-verification';
 import { ExternalAcpError } from './external-acp-runtime';
-import { LIST_WORKSPACE_TOOL, SKILL_DRAFT_TOOL } from './provider-workspace-tools';
+import {
+  LIST_WORKSPACE_TOOL,
+  SKILL_DRAFT_TOOL,
+  READ_EXTERNAL_FILE_TOOL,
+  LIST_EXTERNAL_DIRECTORY_TOOL,
+} from './provider-workspace-tools';
 import { ToolRegistry } from '@sprint-coder/domain';
 import { IPC_CHANNELS, type ProviderExecutionRequest } from '@sprint-coder/contracts';
 import { GITHUB_WRITE_GUIDANCE, parseGithubActionInput } from '../github-issue-request';
@@ -53,6 +58,7 @@ it.each([
   { reasoning: false, verificationFailure: 'api_timeout' },
   { reasoning: false, rejectTools: 'draft' },
   { reasoning: false, rejectTools: 'ordinary' },
+  { reasoning: false, rejectTools: 'external' },
   { reasoning: false, slowAntigravityLeader: true },
   { reasoning: false, antigravityTimeout: true },
   { reasoning: false, antigravityIncomplete: true },
@@ -79,7 +85,10 @@ it.each([
       'verificationFailure' in options ? options.verificationFailure : undefined;
     const rejectTools = 'rejectTools' in options ? options.rejectTools : undefined;
     const registry = new ToolRegistry();
-    if (rejectTools !== undefined)
+    if (rejectTools === 'external') {
+      registry.register(READ_EXTERNAL_FILE_TOOL);
+      registry.register(LIST_EXTERNAL_DIRECTORY_TOOL);
+    } else if (rejectTools !== undefined)
       registry.register(rejectTools === 'draft' ? SKILL_DRAFT_TOOL : LIST_WORKSPACE_TOOL);
     const toolSnapshot = registry.createSnapshot({
       providerId: 'ollama',
@@ -560,6 +569,18 @@ it.each([
         turnId,
         expect.any(String),
         expect.stringContaining('この接続ではSkillを作れません'),
+      );
+      return;
+    }
+    if (rejectTools === 'external') {
+      const first = execute.mock.calls[0]![1].messages.map(({ content }) => content).join('\n');
+      expect(first).toContain('Project外のファイルは read_external_file / list_external_directory');
+      expect(first).not.toContain('参照フォルダーを追加してください。');
+      expect(first).not.toContain('参照フォルダーを登録する手順');
+      const retried = execute.mock.calls[1]![1];
+      expect(retried.tools).toBeUndefined();
+      expect(retried.messages.map(({ content }) => content).join('\n')).not.toContain(
+        'Project外のファイルは read_external_file',
       );
       return;
     }

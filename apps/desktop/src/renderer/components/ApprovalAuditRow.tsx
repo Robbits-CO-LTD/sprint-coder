@@ -1,3 +1,4 @@
+import { accessToolLabel } from '../lib/access-labels';
 import { Check, X } from './icons';
 import type { ApprovalSummary } from '../types/sprint-coder';
 import { desktopActionSummary } from '../lib/desktop-action';
@@ -33,6 +34,9 @@ export function ApprovalAuditRow({ approval }: { approval: ApprovalSummary }) {
       )}
       {approval.desktopAction === undefined ? (
         <span className="approval-audit__scope">
+          {accessToolLabel(approval.toolName) !== approval.toolName
+            ? `${accessToolLabel(approval.toolName)} · `
+            : ''}
           {approval.capability} · {approval.risk}
         </span>
       ) : (
@@ -60,7 +64,7 @@ export function ApprovalCanceledRow({ approval }: { approval: ApprovalSummary })
         {' — '}
         <span data-testid="approval-canceled-subject">
           {approval.desktopAction === undefined
-            ? `${approval.toolName} · ${approval.target}`
+            ? `${accessToolLabel(approval.toolName)} · ${approval.target}`
             : `デスクトップ操作 · ${desktopActionSummary(approval.desktopAction)}`}
         </span>
       </span>

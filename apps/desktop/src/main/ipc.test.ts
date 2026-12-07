@@ -5759,7 +5759,7 @@ describe('Provider Team completion and model errors', () => {
       persistence: {
         getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
         getProviderConnection: () => connection,
-        getPermissionPolicy: () => ({ policyEpoch: 1 }),
+        getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
         getActiveTurnId: () => turnId,
         readTurnWorkspaceSetForTask: () => null,
         changeStage: vi.fn(() => ({ type: 'stage.changed' })),
@@ -6051,7 +6051,7 @@ describe('Provider Team completion and model errors', () => {
       persistence: {
         getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
         getProviderConnection: () => connection,
-        getPermissionPolicy: () => ({ policyEpoch: 1 }),
+        getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
         getActiveTurnId: () => turnId,
         readTurnWorkspaceSetForTask: () => null,
         recordWorkspaceReadVerification: recordReadVerification,
@@ -6327,7 +6327,7 @@ describe('Provider Team completion and model errors', () => {
       persistence: {
         getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
         getProviderConnection: () => connection,
-        getPermissionPolicy: () => ({ policyEpoch: 1 }),
+        getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
         getActiveTurnId: () => turnId,
         readTurnWorkspaceSetForTask: () => null,
         changeStage: vi.fn(() => ({ type: 'stage.changed' })),
@@ -6590,7 +6590,7 @@ describe('Provider Team completion and model errors', () => {
         persistence: {
           getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
           getProviderConnection: () => connection,
-          getPermissionPolicy: () => ({ policyEpoch: 1 }),
+          getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
           getActiveTurnId: () => turnId,
           readTurnWorkspaceSetForTask: () => null,
           changeStage: vi.fn(() => ({ type: 'stage.changed' })),
@@ -7404,7 +7404,7 @@ describe('Provider Team completion and model errors', () => {
             model: selection.requestedModel,
             modelSelection: selection,
           }),
-          getPermissionPolicy: () => ({ policyEpoch: 1 }),
+          getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
           getActiveTurnId: () => turnId,
           changeStage: vi.fn(() => ({ type: 'stage.changed' })),
           appendDelta,
@@ -9744,7 +9744,7 @@ describe('Ollama empty-round integration', () => {
         persistence: {
           getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
           getProviderConnection: () => connection,
-          getPermissionPolicy: () => ({ policyEpoch: 1 }),
+          getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
           getActiveTurnId: () => turnId,
           readTurnWorkspaceSetForTask: () => null,
           changeStage: vi.fn(() => ({ type: 'stage.changed' })),

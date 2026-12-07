@@ -37,6 +37,8 @@ import {
 } from '../github-issue-request';
 import {
   FOLDER_ADD_REQUEST_GUIDANCE,
+  EXTERNAL_READ_GUIDANCE,
+  referenceFolderGuidance,
   REFERENCE_FOLDER_PROJECT_GUIDANCE,
   REFERENCE_FOLDER_TOOL_GUIDANCE,
   SKILL_REQUEST_GUIDANCE,
@@ -924,6 +926,7 @@ import {
   ManagedCodingHarness,
   providerDisclosureAuthorizationFacts,
   projectReferenceAuthorizationFacts,
+  externalReadAuthorizationFacts,
   teamResultReadAuthorizationFacts,
   type ManagedTeamResultReadRequest,
   providerToolsFromSnapshot,
@@ -2128,6 +2131,8 @@ export class IpcRouter {
       (taskId, referenceId) => this.resolveReferenceFolder(taskId, referenceId),
     );
     this.managedCodingHarness = new ManagedCodingHarness({
+      revokedCapabilitiesFor: (taskId) =>
+        this.persistence.getPermissionPolicy(taskId).revokedCapabilities,
       workspaceFor: (taskId, turnId, callId) =>
         (callId === undefined
           ? undefined
@@ -2155,6 +2160,8 @@ export class IpcRouter {
         callId !== undefined && this.managedWorkerCall.has(JSON.stringify([context.turnId, callId]))
           ? null
           : this.resolveReferenceFolder(context.taskId, referenceId),
+      externalReadFilter: (context, guard) =>
+        this.permissionBroker.externalReadFilter(context.taskId, context.turnId, guard),
       referenceReadFilter: (context, guard) =>
         this.permissionBroker.referenceReadFilter(context.taskId, context.turnId, guard),
       proposeSettingsChange: (input, context, control) =>
@@ -6480,6 +6487,9 @@ export class IpcRouter {
       now: new Date().toISOString(),
       ...(projectCommand === undefined ? {} : { projectCommand }),
       ...(referenceRead === undefined ? {} : { referenceRead }),
+      ...(externalReadAuthorizationFacts(request.input) === undefined
+        ? {}
+        : { externalRead: request.input }),
       ...(stdin === undefined
         ? {}
         : {
@@ -7699,6 +7709,7 @@ export class IpcRouter {
         githubSkillInstall: this.githubSkillInstallAvailable(taskId),
         githubSubmit: !this.persistence.getTask(taskId).localOnly,
         settingsProposals,
+        externalRead: true,
         ...(referenceFolders === undefined ? {} : { referenceFolders }),
         // The same answer the Leader MCP registration was given (`allowTeamTools: teamTurn`).
         teamTools: leaderTurnTeamTools(teamTurn, teamMcp !== undefined),
@@ -10230,9 +10241,15 @@ export class IpcRouter {
       const settingsProposals = !teamRequested && this.settingsProposalTurnAvailable(taskId);
       const githubSkillInstall = this.githubSkillInstallAvailable(taskId);
       const githubSubmit = !this.persistence.getTask(taskId).localOnly;
+      const externalRead =
+        toolCalling !== false &&
+        !this.persistence
+          .getPermissionPolicy(taskId)
+          .revokedCapabilities.includes('filesystem.external.read');
       const managedToolsEligible =
         toolCalling !== false &&
-        (workspaceToolsEligible ||
+        (externalRead ||
+          workspaceToolsEligible ||
           teamTurn ||
           memoryTurn ||
           referenceFolders !== undefined ||
@@ -10260,6 +10277,7 @@ export class IpcRouter {
               skillActivation: autoSkills.length > 0,
               selectedSkillRefs: started.skills.map((skill) => skill.selection.ref),
               settingsProposals,
+              externalRead,
               ...(referenceFolders === undefined ? {} : { referenceFolders }),
               teamTools: leaderTurnTeamTools(teamTurn, true),
             },
@@ -10282,9 +10300,7 @@ export class IpcRouter {
         messages.unshift({ role: 'system', content: PROJECT_MEMORY_MCP_GUIDANCE });
       messages.unshift({
         role: 'system',
-        content: roundTools.some((tool) => tool.name === 'list_reference_folders')
-          ? REFERENCE_FOLDER_PROVIDER_GUIDANCE
-          : REFERENCE_FOLDER_PROJECT_GUIDANCE,
+        content: referenceFolderGuidance(roundTools),
       });
       const workspaceGuidance = providerTurnToolGuidance({
         platform: process.platform,
@@ -10626,7 +10642,10 @@ export class IpcRouter {
                 messages[index]?.content === SKILL_REQUEST_GUIDANCE
               )
                 messages.splice(index, 1);
-              else if (messages[index]?.content === REFERENCE_FOLDER_PROVIDER_GUIDANCE)
+              else if (
+                messages[index]?.content === REFERENCE_FOLDER_PROVIDER_GUIDANCE ||
+                messages[index]?.content === EXTERNAL_READ_GUIDANCE
+              )
                 messages[index] = { role: 'system', content: REFERENCE_FOLDER_PROJECT_GUIDANCE };
             continue;
           }

@@ -175,11 +175,14 @@ export class AutoReviewer {
       if (envelope.decision === 'deny')
         return this.boundDecision(review, { decision: 'deny', reason: envelope.reasonCode });
       const resource = review.request.resource;
-      if (
-        input.capability !== 'workspace.read' ||
-        resource.kind !== 'workspace-path' ||
-        resource.classification !== 'workspace'
-      )
+      if (!(
+        (input.capability === 'workspace.read' &&
+          resource.kind === 'workspace-path' &&
+          resource.classification === 'workspace') ||
+        (input.capability === 'filesystem.external.read' &&
+          resource.kind === 'external-path' &&
+          resource.classification === 'external')
+      ))
         return this.boundDecision(review, { decision: 'deny', reason: 'unsupported_operation' });
       const selected = this.selectModel?.(review);
       let response: unknown;

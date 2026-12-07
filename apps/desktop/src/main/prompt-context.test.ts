@@ -353,6 +353,22 @@ describe('prompt context compiler', () => {
     expect(compiled.context.environment.currentDate).toBe('2026-08-11');
   });
 
+  it('directs the primary CLI agent to external tools only when both are in the catalog', () => {
+    const base = { workspace, workspaceRules: [], vcs: [] };
+    const tools = ['read_external_file', 'list_external_directory', 'list_reference_folders'].map(
+      (name) => tool(name, 'filesystem.external.read', 'workspace', 'read'),
+    );
+    const primary = compilePromptGuidance({ ...base, toolCatalog: catalog(tools) });
+    expect(primary.content).toContain(
+      'Project外のファイルは read_external_file / list_external_directory',
+    );
+    expect(primary.content).not.toContain(FOLDER_ADD_REQUEST);
+    expect(primary.content).not.toContain('参照フォルダーを登録する手順');
+    const unavailable = compilePromptGuidance({ ...base, toolCatalog: catalog([]) });
+    expect(unavailable.content).not.toContain('Project外のファイルは read_external_file');
+    expect(unavailable.content).toContain('参照フォルダーを登録する手順');
+  });
+
   it('explains how to request a reference folder when the runtime offers its tool', () => {
     const marker = FOLDER_ADD_REQUEST;
     const base = { workspace, workspaceRules: [], vcs: [] };

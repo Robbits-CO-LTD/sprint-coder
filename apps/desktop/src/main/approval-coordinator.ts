@@ -45,12 +45,14 @@ import { executionSpecContentDigest } from './command-runner';
 import {
   pathGuardIdentityDigest,
   referencePermissionResourceFromGuard,
+  externalPermissionResourceFromGuard,
   workspacePermissionResourceFromGuard,
 } from './path-guard';
 import { secureLogger } from './secure-logger';
 import {
   projectMemoryAuthorizationFacts,
   projectReferenceAuthorizationFacts,
+  externalReadAuthorizationFacts,
   providerDisclosureAuthorizationFacts,
   teamResultReadAuthorizationFacts,
   workspaceToolAuthorizationGuard,
@@ -1168,6 +1170,25 @@ export function approvalFactsForTool(
     capability === 'filesystem.external.read'
       ? projectReferenceAuthorizationFacts(request.input)
       : undefined;
+  const external =
+    capability === 'filesystem.external.read'
+      ? externalReadAuthorizationFacts(request.input)
+      : undefined;
+  if (external !== undefined) {
+    const resource = externalPermissionResourceFromGuard(external.guard);
+    return {
+      subjectId: `tool:${request.entry.toolId}`,
+      specDigest: digest({
+        toolId: request.entry.toolId,
+        path: resource.identityDigest,
+        input: request.input,
+        operation,
+      }),
+      resourceSet: { kind: 'path-exact', canonicalPath: resource.canonicalPath },
+      resource,
+      operation,
+    };
+  }
   if (reference !== undefined) {
     const resource = referencePermissionResourceFromGuard(reference.guard);
     return {

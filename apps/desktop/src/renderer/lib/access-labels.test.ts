@@ -1,7 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { accessDescription, accessEnforcement, commandSandboxDescription } from './access-labels';
+import {
+  accessDescription,
+  accessEnforcement,
+  commandSandboxDescription,
+  accessToolLabel,
+} from './access-labels';
 
 describe('managed access labels', () => {
+  it('labels external read tools in Japanese and preserves other names', () => {
+    expect(accessToolLabel('read_external_file')).toBe('Project外のファイルを読む');
+    expect(accessToolLabel('list_external_directory')).toBe('Project外のフォルダーを一覧表示');
+    expect(accessToolLabel('read_file')).toBe('read_file');
+  });
   it('uses a plain command availability message', () => {
     const capability = {
       available: true,
