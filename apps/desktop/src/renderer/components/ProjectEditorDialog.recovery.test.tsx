@@ -222,7 +222,7 @@ async function openEditor(project: ProjectSummary | null = summary()) {
         canceled: false,
         folders: paths.map((path) => ({ path, label: path.split('/').at(-1)! })),
       });
-      await act(async () => button('フォルダーを選択').click());
+      await act(async () => button('フォルダーを追加').click());
     },
     async makePrimary(path: string) {
       const row = [...container.querySelectorAll('li')].find(
@@ -290,7 +290,7 @@ describe('ProjectEditorDialog partial save recovery (#959)', () => {
     expect(updateRevisions()).toEqual([2]);
     expect(editor.alert()).toBe(PARTIAL_ERROR);
     expect(editor.name()).toBe('Renamed');
-    expect(editor.paths()).toEqual(['/workspace/two']);
+    expect(editor.paths()).toEqual(['/workspace/one', '/workspace/two']);
     expect(editor.onSaved).not.toHaveBeenCalled();
     expect(useAppStore.getState().projects[0]?.revision).toBe(2);
 
@@ -353,6 +353,8 @@ describe('ProjectEditorDialog partial save recovery (#959)', () => {
 
     expect(replaceRevisions()).toEqual([1, 2]);
     expect(boundary.replaceRequests[1]!.folders.map(({ path }) => path)).toEqual([
+      '/workspace/one',
+      '/workspace/two',
       '/workspace/three',
     ]);
     expect(updateRevisions()).toEqual([2, 3]);
@@ -380,6 +382,7 @@ describe('ProjectEditorDialog partial save recovery (#959)', () => {
 
     expect(replaceRevisions()).toEqual([1, 2]);
     expect(boundary.replaceRequests[1]!.folders).toMatchObject([
+      { path: '/workspace/one', role: 'secondary' },
       { path: '/workspace/two', role: 'secondary' },
       { path: '/workspace/three', role: 'primary' },
     ]);
@@ -402,7 +405,7 @@ describe('ProjectEditorDialog partial save recovery (#959)', () => {
     expect(boundary.updateRequests).toEqual([]);
     expect(editor.alert()).toBe(FOLDER_ERROR);
     expect(editor.name()).toBe('Renamed');
-    expect(editor.paths()).toEqual(['/workspace/two']);
+    expect(editor.paths()).toEqual(['/workspace/one', '/workspace/two']);
 
     await editor.save();
 
@@ -480,7 +483,7 @@ describe('ProjectEditorDialog partial save recovery (#959)', () => {
     expect(boundary.updateRequests).toEqual([]);
     expect(editor.alert()).toBe(FOLDER_ERROR);
     expect(editor.name()).toBe('Renamed here');
-    expect(editor.paths()).toEqual(['/workspace/two']);
+    expect(editor.paths()).toEqual(['/workspace/one', '/workspace/two']);
     expect(editor.onSaved).not.toHaveBeenCalled();
     expect(boundary.current()).toMatchObject({ name: 'Renamed elsewhere', revision: 2 });
   });
@@ -529,7 +532,7 @@ describe('ProjectEditorDialog partial save recovery (#959)', () => {
     expect(updateRevisions()).toEqual([2, 2]);
     expect(editor.alert()).toBe(PARTIAL_ERROR);
     expect(editor.name()).toBe('Renamed');
-    expect(editor.paths()).toEqual(['/workspace/two']);
+    expect(editor.paths()).toEqual(['/workspace/one', '/workspace/two']);
 
     await editor.save();
 

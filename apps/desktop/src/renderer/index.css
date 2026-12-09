@@ -801,54 +801,277 @@ body.is-resizing-sidebar iframe {
   gap: 8px;
 }
 .project-dialog-actions button {
-  padding: 7px 12px;
-  border: 1px solid var(--hairline);
+  padding: 7px 14px;
   border-radius: var(--r-sm);
-  background: var(--bg-app);
+  color: var(--text-secondary);
+  font-weight: 500;
+  transition:
+    background var(--t-quick) var(--ease-ui),
+    color var(--t-quick) var(--ease-ui);
+}
+.project-dialog-actions button:hover:not(:disabled) {
+  background: var(--neutral-wash);
   color: var(--text-primary);
 }
+/* The one solid button: what the dialog is for. */
 .project-dialog-actions button[type='submit'] {
-  border-color: var(--accent-line);
-  background: var(--accent-wash);
-  color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.project-dialog-actions button[type='submit']:hover:not(:disabled) {
+  background: var(--accent-hover);
+  color: var(--accent-ink);
 }
 .project-dialog-actions button:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
+  cursor: default;
 }
+/* The Project editor reads like a Notion page: the name is a large borderless title, the folders
+   are plain rows that wash on hover, and the one way to add more is the last row of the list. */
 .project-editor-dialog {
-  width: min(680px, calc(100vw - 32px));
+  width: min(600px, calc(100vw - 32px));
 }
-.project-folders-heading,
-.project-folders-heading > div {
+.project-editor-dialog form {
+  gap: 18px;
+  padding: 24px 24px 20px;
+}
+.project-editor-dialog h2 {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.project-dialog .project-name-input {
+  margin: -6px 0 0;
+  padding: 2px 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-primary);
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+.project-dialog .project-name-input::placeholder {
+  color: var(--text-disabled);
+}
+.project-dialog .project-name-input:focus {
+  box-shadow: none;
+}
+.project-folders {
+  display: grid;
+  gap: 6px;
+}
+.project-folders-heading {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
   gap: 10px;
+  padding: 0 8px;
 }
-.project-folders-heading span {
+.project-folders-heading h3 {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.project-folders-count {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.project-folder-list {
+  display: grid;
+  max-height: 320px;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+.project-folder-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 4px 6px 4px 8px;
+  border-radius: var(--r-sm);
+  transition: background var(--t-quick) var(--ease-ui);
+}
+.project-folder-list li:not(.project-folder-add-row):hover,
+.project-folder-list li:not(.project-folder-add-row):focus-within {
+  background: var(--neutral-wash);
+}
+.project-folder-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-sm);
+  background: var(--neutral-wash);
+  color: var(--text-secondary);
+}
+.project-folder-list li[data-primary] .project-folder-icon {
+  color: var(--text-primary);
+}
+.project-folder-list
+  li[data-folder-status]:not([data-folder-status='available'])
+  .project-folder-icon {
+  color: var(--warning);
+}
+.project-folder-text {
+  display: grid;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.project-folder-label,
+.project-folder-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-folder-label {
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.35;
+}
+.project-folder-path {
+  color: var(--text-muted);
+  font: 12px/1.4 var(--font-mono);
+}
+.project-folder-health {
+  flex: none;
+  color: var(--warning);
+  font-size: 12px;
+}
+/* The main-folder radio, drawn as a tag. The input stays in the tree (keyboard and screen readers
+   reach it as a radio group); only its circle is hidden. */
+.project-dialog .project-folder-primary {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--r-xs);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.project-dialog .project-folder-primary input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.project-dialog .project-folder-primary:has(input:checked) {
+  background: var(--neutral-wash-strong);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+.project-dialog .project-folder-primary:not(:has(input:checked)) {
+  opacity: 0;
+}
+.project-folder-list li:hover .project-folder-primary,
+.project-folder-list li:focus-within .project-folder-primary {
+  opacity: 1;
+}
+.project-dialog .project-folder-primary:not(:has(input:checked)):hover {
+  background: var(--neutral-wash);
+  color: var(--text-primary);
+}
+.project-dialog .project-folder-primary:has(input:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.project-folder-action,
+.project-folder-remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  border-radius: var(--r-xs);
   color: var(--text-secondary);
   font-size: 12px;
 }
-.project-folders-heading button,
-.project-folder-list button,
-.project-reference-folder-list button,
-.project-folders-clear {
-  padding: 6px 9px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--r-xs);
+.project-folder-action {
+  padding: 3px 8px;
+}
+.project-folder-remove {
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  opacity: 0;
+}
+.project-folder-list li:hover .project-folder-remove,
+.project-folder-remove:focus-visible {
+  opacity: 1;
+}
+.project-folder-action:hover:not(:disabled),
+.project-folder-remove:hover:not(:disabled) {
+  background: var(--neutral-wash-strong);
   color: var(--text-primary);
+}
+.project-folder-add-row {
+  padding: 0;
+}
+.project-folder-add {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 4px 8px;
+  border-radius: var(--r-sm);
+  color: var(--text-secondary);
+  font-size: 14px;
+  text-align: left;
+}
+.project-folder-add svg {
+  box-sizing: content-box;
+  padding: 6px;
+}
+.project-folder-add:hover:not(:disabled) {
+  background: var(--neutral-wash);
+  color: var(--text-primary);
+}
+.project-folder-add:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.project-folders-hint {
+  padding: 0 8px;
+}
+@media (hover: none), (forced-colors: active) {
+  .project-dialog .project-folder-primary:not(:has(input:checked)),
+  .project-folder-remove {
+    opacity: 1;
+  }
 }
 .project-reference-folders {
   display: grid;
   gap: 8px;
-  padding-top: 12px;
-  border-top: 1px solid var(--hairline);
+  padding-top: 4px;
+}
+.project-reference-folders .project-folders-heading {
+  align-items: center;
+}
+.project-folders-heading strong {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.project-reference-folders > p,
+.project-reference-folder-list {
+  padding: 0 8px;
 }
 .project-reference-folder-list {
   display: grid;
   max-height: 220px;
   margin: 0;
-  padding: 0;
   overflow: auto;
   gap: 4px;
   list-style: none;
@@ -862,57 +1085,16 @@ body.is-resizing-sidebar iframe {
 .project-reference-folder-list li span {
   overflow-wrap: anywhere;
 }
-.project-reference-folder-list button {
+.project-reference-folders button {
   flex-shrink: 0;
-}
-.project-folder-list {
-  display: grid;
-  max-height: 310px;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  overflow: auto;
-  list-style: none;
-}
-.project-folder-list li {
-  display: grid;
-  grid-template-columns: auto minmax(90px, 0.7fr) minmax(140px, 1.5fr) auto auto;
-  align-items: center;
-  gap: 8px;
-  padding: 8px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--r-sm);
-  background: var(--bg-app);
-}
-.project-folder-list li[data-folder-status]:not([data-folder-status='available']) {
-  border-color: color-mix(in srgb, var(--warning) 38%, transparent);
-}
-.project-dialog .project-folder-primary {
-  display: flex;
-  align-items: center;
-  gap: 5px;
+  padding: 4px 9px;
+  border-radius: var(--r-xs);
+  background: var(--neutral-wash);
   color: var(--text-primary);
-}
-.project-dialog .project-folder-primary input {
-  width: auto;
-}
-.project-folder-label,
-.project-folder-path {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.project-folder-path {
-  color: var(--text-secondary);
-  font: 12px/1.4 var(--font-mono);
-}
-.project-folder-health {
-  color: var(--warning);
   font-size: 12px;
 }
-.project-folders-clear {
-  justify-self: start;
-  color: var(--text-secondary);
+.project-reference-folders button:hover:not(:disabled) {
+  background: var(--neutral-wash-strong);
 }
 
 /* ---------- Main / Task header ---------- */

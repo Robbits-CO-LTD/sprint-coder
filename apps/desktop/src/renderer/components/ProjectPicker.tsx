@@ -1,3 +1,4 @@
+import { abbreviateHomePath } from '../lib/home-path';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ProjectFolder, ProjectSummary, TaskSummary } from '../types/sprint-coder';
 import { useAppStore } from '../store/appStore';
@@ -261,11 +262,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
   );
 }
 
-export function abbreviateHomePath(path: string): string {
-  return path
-    .replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~')
-    .replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, '~');
-}
+export { abbreviateHomePath } from '../lib/home-path';
 
 export function nextProjectPickerIndex(current: number, length: number, key: string): number {
   if (length <= 0) return -1;
