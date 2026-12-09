@@ -313,7 +313,14 @@ export function Timeline({
   // store updates can land in one frame (issue #863), so they share one scroll on the next frame.
   // The scroll handler asks the follower synchronously whether the reader left the tail, so a
   // scroll already scheduled for this frame does not pull a reader who scrolled up back down.
-  const [tailFollower] = useState(() => createTailFollower());
+  // Streaming text glides down rather than jumping a chunk at a time, unless the reader asked the
+  // system for less motion.
+  const [tailFollower] = useState(() =>
+    createTailFollower(
+      undefined,
+      () => !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+    ),
+  );
   useEffect(() => () => tailFollower.cancel(), [tailFollower]);
 
   const handleScroll = useCallback(() => {

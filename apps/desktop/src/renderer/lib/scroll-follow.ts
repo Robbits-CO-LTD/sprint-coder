@@ -43,7 +43,35 @@ export function isPinnedToBottom(metrics: ScrollMetrics, threshold = FOLLOW_THRE
 }
 
 /** The part of the scrollport the tail follower writes to. */
-export type TailScrollTarget = { scrollTop: number; readonly scrollHeight: number };
+export type TailScrollTarget = {
+  scrollTop: number;
+  readonly scrollHeight: number;
+  /** Needed only for gliding: where the bottom is. Without it a glide falls back to a jump. */
+  readonly clientHeight?: number;
+};
+
+/**
+ * How quickly a glide closes the gap to the bottom: each frame covers `1 - e^(-dt/τ)` of what is
+ * left, so a chunk of new text is mostly caught up within ~3τ and the motion slows as it arrives
+ * instead of stopping dead. Short enough that the newest line never trails far below the edge.
+ */
+export const GLIDE_TIME_CONSTANT_MS = 110;
+
+/** One glide step: the new scrollTop after `dtMs`, never past `maxTop`, and always some progress. */
+export function glideStep(
+  scrollTop: number,
+  maxTop: number,
+  dtMs: number,
+  clientHeight: number,
+): number {
+  const gap = maxTop - scrollTop;
+  if (gap <= 0.5) return maxTop;
+  // A gap taller than the scrollport (a large block arrived at once) is closed to half a screen in
+  // one go, so following never falls a screen behind.
+  if (clientHeight > 0 && gap > clientHeight) return maxTop - clientHeight / 2;
+  const step = gap * (1 - Math.exp(-Math.max(0, dtMs) / GLIDE_TIME_CONSTANT_MS));
+  return Math.min(maxTop, scrollTop + Math.max(step, Math.min(gap, 1)));
+}
 
 export type TailFollower = {
   /** Scrolls `target` to the tail on the next frame, once however many updates ask before it. */
@@ -76,33 +104,62 @@ export type TailFollower = {
  * bottom is the reader leaving the tail, which takes effect at once — the frame callback checks it
  * — even though React has not committed the "not following" render yet.
  */
+/**
+ * With `smooth` returning true, a scheduled follow glides to the tail over several frames (see
+ * `glideStep`) instead of jumping there, so streaming text flows down rather than lurching one
+ * chunk at a time. Each frame's write is recorded like a jump's, so the reader's own scroll still
+ * stops the glide at once. `scrollNow` (task switch, 最新へ) always jumps.
+ */
 export function createTailFollower(
   frames: {
-    request: (callback: () => void) => number;
+    request: (callback: (time?: number) => void) => number;
     cancel: (handle: number) => void;
   } = {
     request: (callback) => requestAnimationFrame(callback),
     cancel: (handle) => cancelAnimationFrame(handle),
   },
+  smooth: () => boolean = () => false,
 ): TailFollower {
   let following = true;
   let pending: number | null = null;
   let writtenTop: number | null = null;
+  let lastFrame: number | null = null;
   const cancel = (): void => {
     if (pending !== null) frames.cancel(pending);
     pending = null;
+    lastFrame = null;
   };
-  const write = (target: TailScrollTarget): void => {
-    target.scrollTop = target.scrollHeight;
+  const writeTop = (target: TailScrollTarget, top: number): void => {
+    target.scrollTop = top;
     writtenTop = target.scrollTop;
+  };
+  const write = (target: TailScrollTarget): void => writeTop(target, target.scrollHeight);
+  const glide = (target: TailScrollTarget): void => {
+    pending = frames.request((time = performance.now()) => {
+      pending = null;
+      if (!following) return;
+      const clientHeight = target.clientHeight;
+      if (clientHeight === undefined || !smooth()) {
+        lastFrame = null;
+        write(target);
+        return;
+      }
+      const maxTop = Math.max(0, target.scrollHeight - clientHeight);
+      const dt = lastFrame === null ? 16 : Math.min(64, time - lastFrame);
+      const next = glideStep(target.scrollTop, maxTop, dt, clientHeight);
+      writeTop(target, next);
+      if (next >= maxTop) {
+        lastFrame = null;
+        return;
+      }
+      lastFrame = time;
+      glide(target);
+    });
   };
   return {
     schedule(target) {
       if (target === null || !following || pending !== null) return;
-      pending = frames.request(() => {
-        pending = null;
-        if (following) write(target);
-      });
+      glide(target);
     },
     scrollNow(target) {
       following = true;
