@@ -2,15 +2,15 @@ import { useEffect, useId, useState } from 'react';
 import { STAGE_LABEL, useAppStore, type TurnRuntimeState } from '../store/appStore';
 import { formatWorkElapsed } from '../lib/format';
 import { teamRunProgress } from '../lib/team-progress';
-import { ChevronDown } from './icons';
+import { ChevronDown, Sparkles } from './icons';
 import { ReasoningPanel } from './ReasoningPanel';
 
 // A single quiet status line above the answer, read left to right the way Codex prints it:
 // `思考中  方針を組み立て中 · 12s · 停止`. The status word carries the motion (a light band sweeping
 // through grey while the model works); everything after it is muted. Once the Turn settles the line
 // becomes a fold — `完了 · 12s ›` followed by a hairline that runs to the edge of the column — so a
-// finished Turn reads as a closed section rather than as a header. No icon or progress rail — the
-// words already say what is happening. Terminal turns keep the same DOM, so streaming content can
+// finished Turn reads as a closed section rather than as a header. A small still AI mark leads the
+// line (decoration, aria-hidden); there is no progress rail — the words say what is happening. Terminal turns keep the same DOM, so streaming content can
 // begin below without replacing the status line.
 //
 // `data-testid="run-card"`, `data-run-status` (same six values) and
@@ -94,6 +94,9 @@ export function RunCard({
       data-expanded={expanded ? 'true' : 'false'}
     >
       <div className="run-head">
+        {/* The AI's mark: a still glyph, so the sheen stays the only moving thing on the line. It is
+            tinted while the Turn works and greys once it settles. */}
+        <Sparkles className="run-mark" size={14} />
         <div className="run-copy">
           {hasReasoning ? (
             <button

@@ -1460,8 +1460,8 @@ body.is-resizing-sidebar iframe {
   font-size: 13px;
   color: var(--text-primary);
   background: var(--bg-elevated);
-  border: 1px solid var(--accent-line);
-  border-radius: var(--r-sm);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
   padding: 6px 14px;
   cursor: pointer;
   box-shadow: var(--shadow-2);
@@ -1471,8 +1471,7 @@ body.is-resizing-sidebar iframe {
     border-color var(--t-quick) var(--ease-ui);
 }
 .timeline-jump-button:hover {
-  background: var(--accent-wash-strong);
-  border-color: var(--accent);
+  background: var(--bg-hover);
 }
 @keyframes jumpIn {
   from {
@@ -1737,13 +1736,12 @@ body.is-resizing-sidebar iframe {
 .msg-user {
   align-items: flex-end;
 }
-/* The user's turn is the only thing in the timeline drawn as a bubble: a flat, right-aligned pill.
-   The answer is plain text on the page, so the bubble alone is enough to tell the two apart. */
+/* The user's turn is the only thing in the timeline drawn as a bubble: a flat, right-aligned wash
+   with no outline. The answer is plain text on the page, so the wash alone tells the two apart. */
 .msg-user .bubble {
   background: var(--neutral-wash-strong);
-  box-shadow: inset 0 0 0 1px var(--hairline);
-  padding: 10px 15px;
-  border-radius: 18px;
+  padding: 9px 15px;
+  border-radius: 16px;
   max-width: 80%;
   font-size: 14px;
   line-height: 1.65;
@@ -1767,9 +1765,8 @@ body.is-resizing-sidebar iframe {
   min-width: 0;
   max-width: 100%;
   padding: 4px 8px;
-  border: 1px solid var(--accent-line);
-  border-radius: 8px;
-  background: var(--accent-wash);
+  border-radius: var(--r-sm);
+  background: var(--neutral-wash-strong);
   font-size: 12px;
 }
 .message-attachment-name {
@@ -1812,7 +1809,7 @@ body.is-resizing-sidebar iframe {
 .run-head {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   min-height: 28px;
   padding: 0 0 6px;
 }
@@ -1852,6 +1849,16 @@ body.is-resizing-sidebar iframe {
 .run-stop:disabled {
   opacity: 0.55;
   cursor: default;
+}
+/* The AI's mark at the head of the line: tinted with the AI colour while the Turn works, grey once
+   it settles. It never moves — the sheen on the label is the line's one animation. */
+.run-mark {
+  flex: none;
+  color: var(--text-disabled);
+  transition: color var(--t-standard) var(--ease-ui);
+}
+.run-card.running .run-mark {
+  color: var(--ai-accent);
 }
 /* The fold rule of a settled Turn. */
 .run-rule {
@@ -3916,18 +3923,22 @@ button.composer-permission-chip[aria-expanded='true'] {
   white-space: normal;
 }
 .md-body p {
-  margin: 0 0 10px;
+  margin: 0 0 12px;
 }
 .md-body p:last-child {
   margin-bottom: 0;
 }
 .md-body ul,
 .md-body ol {
-  margin: 4px 0 10px 22px;
+  margin: 4px 0 12px 22px;
   padding: 0;
 }
 .md-body li {
-  margin-bottom: 3px;
+  margin-bottom: 4px;
+  padding-left: 2px;
+}
+.md-body li::marker {
+  color: var(--text-muted);
 }
 .md-body li > p {
   margin: 0;
@@ -3938,15 +3949,15 @@ button.composer-permission-chip[aria-expanded='true'] {
 .md-body h4 {
   font-weight: 600;
   line-height: 1.4;
-  margin: 14px 0 8px;
+  margin: 24px 0 8px;
   color: var(--text-primary);
 }
 .md-body h1 {
-  font-size: 20px;
+  font-size: 22px;
   letter-spacing: -0.02em;
 }
 .md-body h2 {
-  font-size: 17px;
+  font-size: 18px;
   letter-spacing: -0.01em;
 }
 .md-body h3 {
@@ -3974,11 +3985,12 @@ button.composer-permission-chip[aria-expanded='true'] {
 .md-link-plain {
   color: inherit;
 }
+/* Notion's quote: a solid bar in the text colour itself, not a faint rule. */
 .md-body blockquote {
-  margin: 6px 0 10px;
+  margin: 6px 0 12px;
   padding: 2px 14px;
-  border-left: 3px solid var(--border-subtle);
-  color: var(--text-secondary);
+  border-left: 3px solid currentColor;
+  color: var(--text-primary);
 }
 .md-body blockquote p {
   margin: 0 0 4px;
@@ -3997,12 +4009,12 @@ button.composer-permission-chip[aria-expanded='true'] {
   position: relative;
   margin: 4px 0 12px;
 }
+/* A code block is a quiet wash on the page, as in Notion: no outline. */
 .md-pre-wrap pre {
   margin: 0;
-  padding: 14px 16px;
+  padding: 16px 18px;
   border-radius: var(--r-md);
-  background: var(--bg-elevated);
-  border: 1px solid var(--hairline);
+  background: var(--neutral-wash);
   overflow-x: auto;
   font-family: var(--font-mono);
   font-size: 13px;
@@ -4018,16 +4030,63 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--text-primary);
   font-weight: 600;
 }
+
+/* Where the answer is being written: a small AI-coloured dot rides at the end of the streaming text.
+   Markdown re-renders on every chunk, so the dot is pure CSS on whatever block is last — inline after
+   a paragraph, heading, quote or list item, and on its own line under a code block or table. */
+.msg-assistant[data-testid='streaming-assistant-message']
+  .md-body
+  > :is(p, h1, h2, h3, h4):last-child::after,
+.msg-assistant[data-testid='streaming-assistant-message']
+  .md-body
+  > blockquote:last-child
+  > :last-child::after,
+.msg-assistant[data-testid='streaming-assistant-message']
+  .md-body
+  > :is(ul, ol):last-child
+  > li:last-child:not(:has(> :is(p, ul, ol)))::after,
+.msg-assistant[data-testid='streaming-assistant-message']
+  .md-body
+  > :is(ul, ol):last-child
+  > li:last-child
+  > p:last-child::after,
+.msg-assistant[data-testid='streaming-assistant-message']
+  .md-body
+  > :is(.md-pre-wrap, .md-table-wrap, .md-mermaid):last-child::after {
+  content: '';
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-left: 6px;
+  border-radius: 50%;
+  background: var(--ai-accent);
+  vertical-align: 0.05em;
+  animation: streamTail 900ms linear infinite alternate;
+}
+.msg-assistant[data-testid='streaming-assistant-message']
+  .md-body
+  > :is(.md-pre-wrap, .md-table-wrap, .md-mermaid):last-child::after {
+  display: block;
+  margin: 10px 0 0;
+}
+@keyframes streamTail {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0.35;
+  }
+}
+/* Reduced motion and forced colours: see the blocks after `.run-title.sheen`. */
 .md-copy-btn {
   position: absolute;
   top: 8px;
   right: 8px;
   font-size: 12px;
   color: var(--text-secondary);
-  border: 1px solid var(--hairline);
   padding: 3px 9px;
   border-radius: var(--r-sm);
-  background: var(--bg-panel);
+  background: var(--bg-elevated);
   opacity: 0;
   transition:
     opacity var(--t-quick) var(--ease-ui),
@@ -4039,7 +4098,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .md-copy-btn:hover {
   color: var(--text-primary);
-  border-color: var(--accent-line);
+  background: var(--bg-hover);
 }
 .md-mermaid {
   width: 100%;
@@ -5857,6 +5916,10 @@ button.composer-permission-chip[aria-expanded='true'] {
   .run-reasoning {
     animation: none;
   }
+  /* The streaming dot stays, solid. */
+  .msg-assistant[data-testid='streaming-assistant-message'] .md-body *::after {
+    animation: none;
+  }
 }
 
 /* Forced colours strip the gradient but keep `-webkit-text-fill-color: transparent`, which would
@@ -5872,6 +5935,9 @@ button.composer-permission-chip[aria-expanded='true'] {
     background: none;
     -webkit-text-fill-color: CanvasText;
     color: CanvasText;
+  }
+  .msg-assistant[data-testid='streaming-assistant-message'] .md-body *::after {
+    background: CanvasText;
   }
   /* A Worker's face (`.w-avatar`): forced colours would repaint every face alike. The color is
      the point, and its ink is chosen to read on it, so it is kept; the neutral face gets an edge. */

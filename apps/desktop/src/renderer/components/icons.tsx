@@ -215,6 +215,17 @@ export function ChevronDown(props: IconProps) {
   );
 }
 
+// The AI's own mark at the head of its status line (Lucide "sparkles"): one large four-point star
+// with two small ones, filled so it reads at 14px.
+export function Sparkles(props: IconProps) {
+  return (
+    <Icon {...props} fill="currentColor" strokeWidth={1}>
+      <path d="M11.02 2.84a1 1 0 0 1 1.96 0l1.05 5.55a2 2 0 0 0 1.59 1.59l5.54 1.04a1 1 0 0 1 0 1.96l-5.54 1.05a2 2 0 0 0-1.59 1.59l-1.05 5.54a1 1 0 0 1-1.96 0l-1.05-5.54a2 2 0 0 0-1.59-1.59l-5.54-1.05a1 1 0 0 1 0-1.96l5.54-1.04a2 2 0 0 0 1.59-1.59z" />
+      <path d="M20 2v4M22 4h-4" fill="none" strokeWidth={1.5} />
+    </Icon>
+  );
+}
+
 export function RefreshCw(props: IconProps) {
   return (
     <Icon {...props}>
