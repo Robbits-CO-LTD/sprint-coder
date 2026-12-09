@@ -9,8 +9,8 @@
      at or focused, so nothing in a row moves when the pointer crosses it;
    - selected Tasks and Project names use primary text at medium weight; other Tasks use
      secondary text at regular weight.
-   Colour is spent on four small marks only: the selected Task's rail, the running ring, the
-   waiting triangle and the done check. The shell's rules for the panel as a whole (width, collapse,
+   Selection is a soft neutral wash, as in a notebook's page list. Colour is spent on three small
+   marks only: the running ring, the waiting triangle and the done check. The shell's rules for the panel as a whole (width, collapse,
    overlay, resizer) are in index.css. */
 
 .sidebar {
@@ -34,7 +34,7 @@
   line-height: 1.6;
 }
 /* The panel's one raised control: a matte key with a hairline edge. Neutral on purpose — the
-   selected row's rail is the only brand mark in the column. */
+   column stays free of brand colour. */
 .sb-new {
   display: flex;
   align-items: center;
@@ -357,7 +357,6 @@
 
 /* ---------- Task rows ---------- */
 
-/* The accent rail identifies selection independently of hover and keyboard focus. */
 .sb-row {
   position: relative;
   display: flex;
@@ -371,19 +370,13 @@
 .sb-task-archive > button + .sb-row {
   margin-top: 2px;
 }
-.sb-row:hover,
-.sb-row.active {
+.sb-row:hover {
   background: var(--neutral-wash);
 }
-.sb-row.active::before {
-  position: absolute;
-  top: 8px;
-  left: 0;
-  width: 2px;
-  height: calc(var(--sb-row) - 16px);
-  border-radius: 1px;
-  background: var(--accent);
-  content: '';
+/* Selection is a soft wash a step deeper than hover, as in a notebook's page list: no rail, no
+   colour. Its title also turns primary and medium (below), so it is not told by tone alone. */
+.sb-row.active {
+  background: var(--neutral-wash-strong);
 }
 
 .sb-item {
@@ -787,9 +780,6 @@
     border-radius: inherit;
     pointer-events: none;
     content: '';
-  }
-  .sb-row.active::before {
-    background: Highlight;
   }
   .sb-row:focus-visible,
   .sb-item:focus-visible {

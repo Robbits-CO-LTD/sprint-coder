@@ -1,8 +1,8 @@
 /* Sprint Coder renderer
-   Visual direction: a quiet, near-black developer workspace in the lineage of T3 Code, Linear and
-   Vercel — neutral zinc surfaces, edges drawn by faint white hairlines rather than by heavy shadow,
-   one restrained blue spent only where it carries meaning (send, focus, in-progress), and type
-   that does the ordering. The working column is the brightest plane; navigation recedes. */
+   Visual direction: a calm writing-desk workspace in the lineage of Notion — soft neutral surfaces
+   with a faint warmth, edges drawn by whisper-thin hairlines rather than by heavy shadow, one
+   restrained blue spent only where it carries meaning (send, focus, in-progress), and type that
+   does the ordering. Navigation sits on its own slightly different plane beside the page. */
 
 /* Themes. The colours in this first block are the theme 黒: the look described above, and the
    default. Every other theme is one block in themes.css that gives the same variables other
@@ -13,62 +13,60 @@
    and what is worked out from these colours is in the block after that. */
 :root,
 [data-theme='black'] {
-  /* Surfaces. A six-step matte charcoal ladder, neutral with only a trace of cool cast so it reads
-     as anodised metal rather than as blue-black. Steps are deliberately small (~4-7 units of
-     relative luminance apart): panels are told apart by tone, not by a border between them, which
-     is what keeps the shell quiet when many of them are on screen at once. The sidebar sits *below*
-     the canvas so navigation recedes and the working surface is the brightest plane. */
-  --bg-app: #131315;
-  --bg-sidebar: #0e0e10;
-  --bg-panel: #18181b;
-  --bg-elevated: #1c1c1f;
-  --bg-hover: #232327;
-  --bg-selected: #2a2a2f;
+  /* Surfaces. Notion's dark page: a soft neutral #191919, never blue-black, with a six-step ladder
+     of small tone steps so panels are told apart by tone rather than by a border between them. The
+     sidebar is one step *lighter* than the page, its own quiet plane beside it, as in Notion. */
+  --bg-app: #191919;
+  --bg-sidebar: #202020;
+  --bg-panel: #1e1e1e;
+  --bg-elevated: #252525;
+  --bg-hover: #2c2c2c;
+  --bg-selected: #323232;
   /* The plane under everything: the Team canvas, which the Worker cards float over. */
-  --bg-deep: #070a0e;
+  --bg-deep: #141414;
 
   /* Text */
-  --text-primary: #ededf0;
-  --text-secondary: #a1a1aa;
-  --text-muted: #94949e;
+  --text-primary: #e3e2e0;
+  --text-secondary: #a3a29e;
+  --text-muted: #9b9a97;
   /* Disabled text is exempt from WCAG 1.4.3, so this one keeps the specified value. Its use is
      confined to genuinely inactive controls; anything a user is expected to read uses
      --text-muted or above. */
-  --text-disabled: #6f6f78;
+  --text-disabled: #6e6d6a;
 
   /* Borders. Lines are now the exception rather than the structure: most separation is carried by
      --hairline (below) or by a tone step. --border-subtle is decorative separation only (1.36:1,
      nowhere near 3:1) and must never be the sole indicator of a control's bounds; --border-strong
      is the one to reach for when the boundary carries meaning. */
-  --border-subtle: #2a2a30;
-  --border-strong: #8a8a95;
+  --border-subtle: #2f2f2f;
+  --border-strong: #8c8b88;
 
   /* Brand / interaction. The accent is softened and desaturated from the old signal blue — it is a
      material highlight, not a light source. Its budget is deliberately small: the send button, the
-     focus ring, in-progress indicators, and the "you are here" rail. Everything that used to be
+     focus ring and in-progress indicators. Everything that used to be
      blue merely to look active is now neutral and earns emphasis from tone instead. */
-  --accent: #8ab0f0;
-  --accent-hover: #a8c6f7;
+  --accent: #5ea3ec;
+  --accent-hover: #7cb5f0;
   /* The only foreground sanctioned on an --accent (or --accent-hover) *fill*. The accent is a light
      tone, so white on it lands at 2.19:1 — far under WCAG AA. This ink reaches 8.75:1 instead. */
-  --accent-ink: #061019;
+  --accent-ink: #0b1726;
   /* An accent-tinted *fill*, not a foreground. Use --text-primary for copy placed on this surface;
      --accent remains an interaction/state colour rather than body text on its own tint. */
-  --accent-muted: #1f2d44;
-  --focus-ring: #8ab0f0;
+  --accent-muted: #1d2c3d;
+  --focus-ring: #5ea3ec;
 
   /* State */
-  --success: #7bd89c;
-  --warning: #f2c46d;
-  --danger: #ff938a;
-  --info: #9dc0f5;
+  --success: #6fc28f;
+  --warning: #e2b25c;
+  --danger: #f08a80;
+  --info: #79b3ef;
 
   /* AI */
-  --ai-accent: #d4a7ff;
-  --ai-surface: #1f1c27;
+  --ai-accent: #c9a2f2;
+  --ai-surface: #1e1c24;
 
   /* The logo's three colours, for the few marks that are the product's own signature: so far only
-     the 2px rail beside the selected Task. Never a fill, a text colour or a glow; anything that
+     the Setup's stage. Never a fill, a text colour or a glow; anything that
      means "interactive" or "in progress" uses --accent instead. */
   --brand-cyan: #45befc;
   --brand-blue: #618ef8;
@@ -78,8 +76,8 @@
      as the edge where one matte plane meets another rather than as a drawn line. --hairline-strong
      is for edges that also have to survive on top of a raised surface; -hover and -active are the
      same edge as a control is pointed at and as it takes the focus. */
-  --hairline: rgba(255, 255, 255, 0.065);
-  --hairline-strong: rgba(255, 255, 255, 0.1);
+  --hairline: rgba(255, 255, 255, 0.07);
+  --hairline-strong: rgba(255, 255, 255, 0.094);
   --hairline-hover: rgba(255, 255, 255, 0.14);
   --hairline-active: rgba(255, 255, 255, 0.16);
 
@@ -92,7 +90,7 @@
   --shade-rgb: 0, 0, 0;
   --shadow-k: 1;
   --scrim-k: 1;
-  --backdrop-rgb: 7, 8, 10;
+  --backdrop-rgb: 10, 10, 10;
   --well-tint: rgba(0, 0, 0, 0.2);
 }
 
