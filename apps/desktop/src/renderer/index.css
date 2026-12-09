@@ -3823,6 +3823,11 @@ button.composer-permission-chip[aria-expanded='true'] {
   gap: 4px;
   min-height: 32px;
 }
+/* With models listed the row carries only the count read to screen readers, so it folds away
+   rather than leaving an empty band under the list. */
+.mpv2-status:not(:has(.mpv2-empty, .mpv2-more, .mpv2-count:not(:has(> .sr-only)))) {
+  min-height: 0;
+}
 .mpv2-empty,
 .mpv2-more {
   padding: 0 2px;
