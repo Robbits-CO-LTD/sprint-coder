@@ -22,21 +22,23 @@ afterEach(() => {
   container = null;
 });
 
-function render(items: SlashMenuItem[], selectedIndex: number) {
+function render(items: SlashMenuItem[], selectedIndex: number, onSelect = vi.fn()) {
   container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
-  act(() =>
-    root.render(
-      <SlashCommandMenu
-        items={items}
-        selectedIndex={selectedIndex}
-        onSelect={vi.fn()}
-        onHover={vi.fn()}
-      />,
-    ),
-  );
-  return container;
+  const draw = (next: SlashMenuItem[], index: number) =>
+    act(() =>
+      root.render(
+        <SlashCommandMenu
+          items={next}
+          selectedIndex={index}
+          onSelect={onSelect}
+          onHover={vi.fn()}
+        />,
+      ),
+    );
+  draw(items, selectedIndex);
+  return Object.assign(container, { draw });
 }
 
 describe('slashMenuRows', () => {
@@ -86,5 +88,34 @@ describe('SlashCommandMenu', () => {
     expect(
       el.querySelector('[data-testid="slash-command-image"]')?.getAttribute('aria-disabled'),
     ).toBe('true');
+  });
+
+  it('shows a short result again after scrolling far down a long list and searching to 0', () => {
+    const many = Array.from({ length: 200 }, (_, i) => item(`skill:s${i}`, 'Built-in Skills'));
+    const onSelect = vi.fn();
+    const el = render(many, -1, onSelect);
+    const viewport = el.querySelector<HTMLDivElement>('.slash-command-viewport')!;
+    act(() => {
+      viewport.scrollTop = 9000;
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    el.draw([], -1);
+    el.draw([item('skill:only', 'Built-in Skills')], 0);
+    const option = el.querySelector<HTMLButtonElement>('[data-testid="slash-item-skill:only"]');
+    expect(option).not.toBeNull();
+    act(() => option!.click());
+    expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ key: 'skill:only' }));
+  });
+
+  it('keeps rows visible when the list shrinks under a stale scroll position', () => {
+    const many = Array.from({ length: 200 }, (_, i) => item(`skill:s${i}`, 'Built-in Skills'));
+    const el = render(many, -1);
+    const viewport = el.querySelector<HTMLDivElement>('.slash-command-viewport')!;
+    act(() => {
+      viewport.scrollTop = 9000;
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    el.draw(many.slice(0, 2), 0);
+    expect(el.querySelectorAll('[role="option"]')).toHaveLength(2);
   });
 });

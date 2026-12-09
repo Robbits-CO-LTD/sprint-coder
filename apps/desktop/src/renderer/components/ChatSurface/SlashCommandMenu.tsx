@@ -100,8 +100,16 @@ export function SlashCommandMenu({
   const viewportRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const layout = useMemo(() => slashMenuRows(items), [items]);
-  const start = firstRowBelow(layout.rows, scrollTop - OVERSCAN_PX);
-  const end = firstRowBelow(layout.rows, scrollTop + VIEWPORT_HEIGHT + OVERSCAN_PX) + 1;
+  // An empty result unmounts the viewport; the next list starts at the top.
+  if (items.length === 0 && scrollTop !== 0) setScrollTop(0);
+  // The list can shrink under a stale scroll position (a search narrows it, or empties it and
+  // the viewport is remounted), so window from a position that still lies inside the list.
+  const top = Math.min(scrollTop, Math.max(0, layout.height - VIEWPORT_HEIGHT));
+  const start = Math.min(
+    Math.max(0, layout.rows.length - 1),
+    firstRowBelow(layout.rows, top - OVERSCAN_PX),
+  );
+  const end = firstRowBelow(layout.rows, top + VIEWPORT_HEIGHT + OVERSCAN_PX) + 1;
   const visible = layout.rows.slice(start, end);
   const paddingTop = visible[0]?.top ?? 0;
   const last = visible[visible.length - 1];
