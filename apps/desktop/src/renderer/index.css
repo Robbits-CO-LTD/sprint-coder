@@ -4064,9 +4064,11 @@ button.composer-permission-chip[aria-expanded='true'] {
   height: 8px;
   margin-left: 6px;
   border-radius: 50%;
-  background: var(--ai-accent);
+  /* Read through variables so the reduced-motion and forced-colours blocks can change them from
+     the message itself: these selectors are too specific to be overridden rule against rule. */
+  background: var(--stream-tail-color, var(--ai-accent));
   vertical-align: 0.05em;
-  animation: streamTail 900ms linear infinite alternate;
+  animation: var(--stream-tail-animation, streamTail 900ms linear infinite alternate);
 }
 .msg-assistant[data-testid='streaming-assistant-message']
   .md-body
@@ -5922,8 +5924,8 @@ button.composer-permission-chip[aria-expanded='true'] {
     animation: none;
   }
   /* The streaming dot stays, solid. */
-  .msg-assistant[data-testid='streaming-assistant-message'] .md-body *::after {
-    animation: none;
+  .msg-assistant[data-testid='streaming-assistant-message'] {
+    --stream-tail-animation: none;
   }
 }
 
@@ -5941,8 +5943,8 @@ button.composer-permission-chip[aria-expanded='true'] {
     -webkit-text-fill-color: CanvasText;
     color: CanvasText;
   }
-  .msg-assistant[data-testid='streaming-assistant-message'] .md-body *::after {
-    background: CanvasText;
+  .msg-assistant[data-testid='streaming-assistant-message'] {
+    --stream-tail-color: CanvasText;
   }
   /* A Worker's face (`.w-avatar`): forced colours would repaint every face alike. The color is
      the point, and its ink is chosen to read on it, so it is kept; the neutral face gets an edge. */
