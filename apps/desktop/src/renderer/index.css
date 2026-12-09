@@ -1099,7 +1099,7 @@ body.is-resizing-sidebar iframe {
   gap: 8px;
   padding: 0 12px;
   background: transparent;
-  border-bottom: 1px solid var(--hairline);
+  /* No rule under the header: the page and its title bar are one plane, as in Notion. */
   transition:
     transform var(--t-standard) var(--ease-ui),
     opacity var(--t-standard) var(--ease-ui);
@@ -1131,12 +1131,12 @@ body.is-resizing-sidebar iframe {
   gap: 4px;
   min-height: 24px;
   padding: 0 8px;
-  border: 1px solid color-mix(in srgb, var(--status-tone) 32%, transparent);
+  /* A tinted tag with no outline, like a Notion property value. */
   border-radius: var(--r-xs);
   color: var(--status-tone);
-  background: color-mix(in srgb, var(--status-tone) 9%, transparent);
+  background: color-mix(in srgb, var(--status-tone) 12%, transparent);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
 }
 .task-header-status--waiting {
@@ -1276,7 +1276,7 @@ body.is-resizing-sidebar iframe {
   font-size: 13px;
   font-weight: 500;
   letter-spacing: 0.005em;
-  box-shadow: inset 0 0 0 1px var(--hairline-strong);
+  /* Nothing outlined at rest; pointing at it lays a wash under it. */
   transition:
     color var(--t-quick) var(--ease-ui),
     background var(--t-quick) var(--ease-ui),
@@ -1284,8 +1284,7 @@ body.is-resizing-sidebar iframe {
 }
 .team-btn:hover:not(:disabled) {
   color: var(--text-primary);
-  background: var(--neutral-wash);
-  box-shadow: inset 0 0 0 1px var(--hairline-hover);
+  background: var(--neutral-wash-strong);
 }
 .team-btn:active:not(:disabled) {
   background: var(--neutral-wash);
@@ -1665,9 +1664,8 @@ body.is-resizing-sidebar iframe {
   align-items: center;
   justify-content: space-between;
   gap: 18px;
-  padding: 0 14px;
-  border: 1px solid var(--hairline-strong);
-  border-radius: var(--r-lg);
+  padding: 0 12px;
+  border-radius: var(--r-sm);
   color: var(--text-secondary);
   font-size: 13px;
   line-height: 1.5;
@@ -6281,22 +6279,18 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--text-primary);
   background: var(--neutral-wash);
 }
-/* The accent appears once here, as the 2px rail below. Everything else stays neutral on purpose, so
-   "where am I" is the only thing the colour is ever saying. */
+/* The current section is a soft wash with primary text, as in the sidebar: no rail, no colour. With forced
+   colours the wash is gone, so an outline marks it instead. */
 .settings-nav button.active {
   color: var(--text-primary);
   border-color: transparent;
   background: var(--bg-selected);
 }
-.settings-nav button.active::before {
-  position: absolute;
-  top: 8px;
-  bottom: 8px;
-  left: -1px;
-  width: 2px;
-  border-radius: 2px;
-  background: var(--accent);
-  content: '';
+@media (forced-colors: active) {
+  .settings-nav button.active {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
 }
 .settings-nav button > span {
   font-size: 13px;
@@ -6791,7 +6785,6 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .theme-preview-side i.is-current {
   background: var(--bg-selected);
-  box-shadow: inset 2px 0 0 var(--accent);
 }
 .theme-preview-side i.is-current::after {
   background: var(--text-primary);
