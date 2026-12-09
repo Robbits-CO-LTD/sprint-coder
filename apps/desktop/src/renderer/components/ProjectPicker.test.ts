@@ -1,11 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import type { ProjectFolder, ProjectSummary } from '../types/sprint-coder';
 import {
+  abbreviateHomePath,
   filterProjectsByQuery,
   isProjectPickerNavigationKey,
   nextProjectPickerIndex,
   projectSelectionAction,
 } from './ProjectPicker';
+
+describe('abbreviateHomePath', () => {
+  it.each([
+    ['/Users/alice/proj', '~/proj'],
+    ['/Users/alice', '~'],
+    ['/home/bob/x', '~/x'],
+    ['C:\\Users\\carol\\x', '~\\x'],
+    ['/Users/aliceX', '~'],
+    ['/Usersfoo/a', '/Usersfoo/a'],
+    ['/opt/app', '/opt/app'],
+  ])('converts %s to %s', (path, expected) => {
+    expect(abbreviateHomePath(path)).toBe(expected);
+  });
+});
 
 const now = '2026-08-02T00:00:00.000Z';
 const project = (id: string, name: string): ProjectSummary => ({

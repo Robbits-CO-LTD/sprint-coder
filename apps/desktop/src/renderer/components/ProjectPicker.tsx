@@ -133,20 +133,13 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
         )}
         {open && (
           <div className="project-picker-popover" role="dialog" aria-label="プロジェクトを選択">
-            <div className="project-picker-header">
-              <div>
-                <strong>プロジェクトを切り替え</strong>
-                <span>このタスクの作業場所を選択</span>
-              </div>
-              <kbd>Esc</kbd>
-            </div>
             <div className="project-picker-search">
               <Search size={16} />
               <input
                 autoFocus
                 type="search"
                 value={query}
-                placeholder="プロジェクトを検索"
+                placeholder="プロジェクトを検索…"
                 aria-label="プロジェクトを検索"
                 onChange={(event) => setQuery(event.target.value)}
               />
@@ -163,8 +156,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
             </div>
             <div className="project-picker-results">
               <div className="project-picker-section-label" aria-hidden="true">
-                <span>プロジェクト</span>
-                <span>{filtered.length}</span>
+                プロジェクト
               </div>
               <div
                 className="project-picker-options"
@@ -176,6 +168,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
                     <button
                       type="button"
                       aria-current={task?.projectId === project.id}
+                      title={project.primaryFolder?.path}
                       disabled={pending}
                       onClick={() => void choose(project)}
                     >
@@ -188,7 +181,7 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
                           <small>作業フォルダー未設定</small>
                         ) : (
                           project.primaryFolder != null && (
-                            <small>{project.primaryFolder.path}</small>
+                            <small>{abbreviateHomePath(project.primaryFolder.path)}</small>
                           )
                         )}
                       </span>
@@ -232,10 +225,10 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
             </div>
             <div className="project-picker-actions">
               <button type="button" disabled={pending} onClick={() => openEditor(null)}>
-                <span className="project-picker-action-icon project-picker-action-icon-accent">
+                <span className="project-picker-action-icon">
                   <Plus size={16} />
                 </span>
-                <span>新しいプロジェクト</span>
+                <span>新しいプロジェクト…</span>
               </button>
               <button type="button" disabled={pending} onClick={() => void choose(null)}>
                 <span className="project-picker-action-icon">
@@ -266,6 +259,12 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
       />
     </>
   );
+}
+
+export function abbreviateHomePath(path: string): string {
+  return path
+    .replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~')
+    .replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, '~');
 }
 
 export function nextProjectPickerIndex(current: number, length: number, key: string): number {
