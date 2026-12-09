@@ -747,6 +747,8 @@ it('explains unavailable subscriptions and blocks both mouse and keyboard select
   expect(
     container.querySelector('[data-testid="model-picker-v2-count"] > .sr-only')?.textContent,
   ).toBe('1件中1件を読み込み済み');
+  // With nothing else to show, the status row is marked quiet so it folds away.
+  expect(container.querySelector('.mpv2-status')?.getAttribute('data-quiet')).toBe('true');
   await act(async () => option.click());
   await act(async () =>
     container
@@ -776,6 +778,7 @@ it('names a subscription whose CLI is missing, with the way to settings, when no
   await flush();
   expect(container.textContent).toContain('Grok CLI — CLI を検出できませんでした');
   expect(container.textContent).toContain('接続設定を開く');
+  expect(container.querySelector('.mpv2-status')?.hasAttribute('data-quiet')).toBe(false);
 });
 
 describe('local catalog Provider-settings destination', () => {

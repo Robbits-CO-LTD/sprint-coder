@@ -4007,7 +4007,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 /* With models listed the row carries only the count read to screen readers, so it folds away
    rather than leaving an empty band under the list. */
-.mpv2-status:not(:has(.mpv2-empty, .mpv2-more, .mpv2-count:not(:has(> .sr-only)))) {
+.mpv2-status[data-quiet] {
   min-height: 0;
 }
 .mpv2-empty,

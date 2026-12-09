@@ -891,7 +891,16 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
               </div>
             )}
           </div>
-          <div className="mpv2-status">
+          <div
+            className="mpv2-status"
+            // Nothing to show on screen (the count is read to screen readers only, and no row
+            // below it applies), so the row folds away instead of leaving an empty band.
+            data-quiet={
+              !failed && !loading && !searching && page.items.length > 0 && nextPageFailure === null
+                ? 'true'
+                : undefined
+            }
+          >
             <div
               className="mpv2-count"
               role="status"
