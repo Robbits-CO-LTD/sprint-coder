@@ -5,7 +5,7 @@
    - one left line: every label, Project name and Task title starts 16px from the window's edge,
      under the product name in the titlebar; Tasks of a Project start under the Project's name;
    - one right column: what a row *is* besides its title (count, pin, 未開始, running, waiting,
-     done) sits at the row's end, and the row's actions take that same place while it is pointed
+     done, age) sits at the row's end, and the row's actions take that same place while it is pointed
      at or focused, so nothing in a row moves when the pointer crosses it;
    - selected Tasks and Project names use primary text at medium weight; other Tasks use
      secondary text at regular weight.
@@ -265,7 +265,6 @@
   min-width: 16px;
   height: 100%;
   color: var(--text-secondary);
-  font-family: var(--font-mono);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   font-weight: 400;
@@ -470,15 +469,16 @@
     border-color: var(--accent);
   }
 }
-.sb-unstarted {
+.sb-unstarted,
+.sb-item-age {
   flex: none;
-  padding: 1px 5px;
-  border-radius: var(--r-xs);
-  box-shadow: inset 0 0 0 1px var(--hairline-strong);
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 400;
   line-height: 1.4;
+}
+.sb-item-age {
+  font-variant-numeric: tabular-nums;
 }
 
 /* ---------- Menus ---------- */
@@ -798,7 +798,6 @@
   }
   .sb-new,
   .sb-search,
-  .sb-unstarted,
   .sb-task-notice,
   .sb-status,
   .sb-menu-popover {

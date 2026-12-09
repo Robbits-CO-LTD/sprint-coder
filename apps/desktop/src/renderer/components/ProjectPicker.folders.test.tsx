@@ -80,7 +80,7 @@ it.each(['create', 'task', 'list'] as const)(
         await act(async () => findButton(currentProject.name)?.click());
       }
       if (entry === 'create') {
-        await act(async () => findButton('新しいプロジェクト')?.click());
+        await act(async () => findButton('新しいプロジェクト…')?.click());
         expect(container.querySelector('dialog[open] h2')?.textContent).toBe('新しいプロジェクト');
         expect(
           container.querySelector('dialog[open] .project-folders-empty')?.textContent,

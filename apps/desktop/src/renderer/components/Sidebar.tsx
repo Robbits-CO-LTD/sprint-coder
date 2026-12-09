@@ -6,6 +6,7 @@ import {
   taskFallbackProjection,
   type ProjectSidebarGroup,
 } from '../lib/project-sidebar';
+import { formatRelativeAge } from '../lib/relative-age';
 import {
   Archive,
   ArchiveRestore,
@@ -29,6 +30,15 @@ import type { TurnStatus } from '../store/appStore';
 import { ProjectEditorDialog } from './ProjectEditorDialog';
 
 const COLLAPSED_PROJECTS_KEY = 'sprint-coder:collapsed-projects';
+
+function useNow(intervalMs: number): number {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const interval = window.setInterval(() => setNow(Date.now()), intervalMs);
+    return () => window.clearInterval(interval);
+  }, [intervalMs]);
+  return now;
+}
 
 function readCollapsedProjects(): Set<string> {
   try {
@@ -86,6 +96,7 @@ export function Sidebar({
   const setArchived = useAppStore((s) => s.setArchived);
   const refreshTaskRunningWork = useAppStore((s) => s.refreshTaskRunningWork);
   const { selectTask, createTask } = useTaskBoundary();
+  const now = useNow(60_000);
   const newTaskWorkspaceNoteId = useId();
   const [query, setQuery] = useState('');
   const [collapsedProjects, setCollapsedProjects] = useState(readCollapsedProjects);
@@ -284,6 +295,7 @@ export function Sidebar({
     projection.unassignedArchivedTasks.length > 0 ||
     projection.archivedProjects.length > 0;
   const rowProps = {
+    now,
     selectedTaskId,
     onSelect: (taskId: string) => void selectTask(taskId),
     canManage: typeof window.sprintCoder?.tasks?.setPinned === 'function',
@@ -618,6 +630,7 @@ export function Sidebar({
 }
 
 type RowProps = {
+  now?: number;
   selectedTaskId: string | null;
   onSelect: (taskId: string) => void;
   canManage: boolean;
@@ -767,6 +780,7 @@ function ArchivedTasks({
 
 export function TaskRow({
   task,
+  now,
   selectedTaskId,
   onSelect,
   canManage,
@@ -789,6 +803,10 @@ export function TaskRow({
   const running = taskActivityState(turnStatus);
   const activity: TaskActivityState =
     running === 'running' && awaitingApproval ? 'waiting' : running;
+  const age =
+    now !== undefined && !task.pinned && task.hasConversation !== false && activity === null
+      ? formatRelativeAge(task.updatedAt ?? '', now)
+      : '';
   // Only an archive is held back while the Task moves; a restore never is.
   const blockingWork = task.archived ? null : taskArchiveBlockingWork(task, turnStatus);
   const archiveBlockedReason =
@@ -813,6 +831,16 @@ export function TaskRow({
           {task.pinned && <Pin size={14} />}
           {task.hasConversation === false && <span className="sb-unstarted">未開始</span>}
           <TaskActivityIndicator activity={activity} />
+          {age !== '' && (
+            <time
+              dateTime={task.updatedAt}
+              className="sb-item-age"
+              title={new Date(task.updatedAt).toLocaleString('ja-JP')}
+              aria-hidden="true"
+            >
+              {age}
+            </time>
+          )}
         </span>
       </button>
       {canManage && (
