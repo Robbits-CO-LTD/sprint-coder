@@ -249,9 +249,10 @@ export default function App() {
   const teamViewOpenRef = useRef(teamViewOpen);
   useEffect(() => {
     if (teamViewOpenRef.current && !teamViewOpen && document.activeElement === document.body) {
-      document
-        .querySelector<HTMLElement>('[data-testid="team-toggle"]')
-        ?.focus({ preventScroll: true });
+      (
+        document.querySelector<HTMLElement>('[data-testid="team-toggle"]') ??
+        document.querySelector<HTMLElement>('[data-testid="composer-textarea"]')
+      )?.focus({ preventScroll: true });
     }
     teamViewOpenRef.current = teamViewOpen;
   }, [teamViewOpen]);
