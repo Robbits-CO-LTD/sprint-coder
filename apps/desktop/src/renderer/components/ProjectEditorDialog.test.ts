@@ -15,20 +15,37 @@ const draft = (path: string, role: 'primary' | 'secondary', id?: string): DraftP
 });
 
 describe('Project folder editor projection', () => {
-  it('makes the first picked folder Primary and retains IDs only for matching paths', () => {
+  it('adds picked folders after the listed ones, keeping the main folder and existing IDs', () => {
     const result = draftFoldersFromPicker(
       [draft('/workspace/one', 'primary', 'root-1')],
       [
         { path: '/workspace/two', label: 'two' },
         { path: '/workspace/one', label: 'one' },
+        { path: '/workspace/three', label: 'three' },
       ],
     );
 
     expect(result).toMatchObject([
-      { path: '/workspace/two', role: 'primary' },
-      { id: 'root-1', path: '/workspace/one', role: 'secondary' },
+      { id: 'root-1', path: '/workspace/one', role: 'primary' },
+      { path: '/workspace/two', role: 'secondary' },
+      { path: '/workspace/three', role: 'secondary' },
     ]);
-    expect(result[0]).not.toHaveProperty('id');
+    expect(result[1]).not.toHaveProperty('id');
+  });
+
+  it('makes the first picked folder the main one when nothing is listed yet', () => {
+    expect(
+      draftFoldersFromPicker(
+        [],
+        [
+          { path: '/workspace/two', label: 'two' },
+          { path: '/workspace/three', label: 'three' },
+        ],
+      ).map(({ path, role }) => [path, role]),
+    ).toEqual([
+      ['/workspace/two', 'primary'],
+      ['/workspace/three', 'secondary'],
+    ]);
   });
 
   it('promotes the first remaining folder when Primary is removed', () => {

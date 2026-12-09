@@ -741,8 +741,14 @@ it('explains unavailable subscriptions and blocks both mouse and keyboard select
   const option = container.querySelector<HTMLElement>('[role="option"]')!;
   expect(option.getAttribute('aria-disabled')).toBe('true');
   expect(option.textContent).toContain('ログインが必要です');
-  expect(container.textContent).toContain('Grok CLI — CLI を検出できませんでした');
-  expect(container.textContent).toContain('接続設定を開く');
+  // Beside a list that has models, a missing CLI is noise: it is named only when nothing is listed.
+  expect(container.textContent).not.toContain('Grok CLI — CLI を検出できませんでした');
+  // The count is read to screen readers only.
+  expect(
+    container.querySelector('[data-testid="model-picker-v2-count"] > .sr-only')?.textContent,
+  ).toBe('1件中1件を読み込み済み');
+  // With nothing else to show, the status row is marked quiet so it folds away.
+  expect(container.querySelector('.mpv2-status')?.getAttribute('data-quiet')).toBe('true');
   await act(async () => option.click());
   await act(async () =>
     container
@@ -751,6 +757,28 @@ it('explains unavailable subscriptions and blocks both mouse and keyboard select
   );
   expect(setModelSelection).not.toHaveBeenCalled();
   expect(container.contains(option)).toBe(true);
+});
+
+it('names a subscription whose CLI is missing, with the way to settings, when nothing is listed', async () => {
+  query.mockResolvedValue({
+    ...catalogResult([]),
+    unavailableSubscriptions: [
+      {
+        connectionId: 'builtin:grok-cli',
+        displayName: 'Grok CLI',
+        reason: 'cli_not_found',
+        hasModels: false,
+      },
+    ],
+  });
+  await renderPicker('unavailable-empty');
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-testid="model-picker-v2-trigger"]')!.click(),
+  );
+  await flush();
+  expect(container.textContent).toContain('Grok CLI — CLI を検出できませんでした');
+  expect(container.textContent).toContain('接続設定を開く');
+  expect(container.querySelector('.mpv2-status')?.hasAttribute('data-quiet')).toBe(false);
 });
 
 describe('local catalog Provider-settings destination', () => {

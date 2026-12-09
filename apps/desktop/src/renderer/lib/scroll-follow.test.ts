@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   FOLLOW_THRESHOLD_PX,
   createTailFollower,
+  glideStep,
   distanceFromBottom,
   isPinnedToBottom,
 } from './scroll-follow';
@@ -174,5 +175,90 @@ describe('createTailFollower.stopFollowing (issue #863)', () => {
     follower.schedule(node);
     for (const frame of frames.splice(0)) frame();
     expect(node.scrollTop).toBe(5_200);
+  });
+});
+
+describe('glideStep (smooth streaming scroll)', () => {
+  it('covers part of the gap each frame and slows as it arrives', () => {
+    const first = glideStep(0, 100, 16, 600);
+    expect(first).toBeGreaterThan(0);
+    expect(first).toBeLessThan(100);
+    const second = glideStep(first, 100, 16, 600);
+    expect(second - first).toBeLessThan(first);
+  });
+
+  it('lands exactly on the bottom once the gap is under half a pixel', () => {
+    expect(glideStep(99.6, 100, 16, 600)).toBe(100);
+  });
+
+  it('never overshoots the bottom', () => {
+    expect(glideStep(0, 100, 10_000, 600)).toBe(100);
+  });
+
+  it('closes a gap taller than the scrollport to half a screen at once', () => {
+    expect(glideStep(0, 2_000, 16, 600)).toBe(1_700);
+  });
+});
+
+describe('createTailFollower with smooth gliding', () => {
+  function setup() {
+    const frames: ((time: number) => void)[] = [];
+    const node = { scrollTop: 0, scrollHeight: 1_000, clientHeight: 400 };
+    const target = {
+      get scrollTop() {
+        return node.scrollTop;
+      },
+      set scrollTop(value: number) {
+        node.scrollTop = Math.min(value, node.scrollHeight - node.clientHeight);
+      },
+      get scrollHeight() {
+        return node.scrollHeight;
+      },
+      get clientHeight() {
+        return node.clientHeight;
+      },
+    };
+    const follower = createTailFollower(
+      { request: (callback) => frames.push(callback), cancel: () => undefined },
+      () => true,
+    );
+    let time = 0;
+    const tick = () => {
+      time += 16;
+      frames.shift()?.(time);
+    };
+    return { frames, node, target, follower, tick };
+  }
+
+  it('reaches the tail over several frames instead of in one jump', () => {
+    const { frames, node, target, follower, tick } = setup();
+    node.scrollTop = 500;
+    follower.schedule(target);
+    tick();
+    expect(node.scrollTop).toBeGreaterThan(500);
+    expect(node.scrollTop).toBeLessThan(600);
+    for (let i = 0; i < 200 && frames.length > 0; i += 1) tick();
+    expect(node.scrollTop).toBe(600);
+    expect(frames).toHaveLength(0);
+  });
+
+  it('stops gliding the moment the reader scrolls away', () => {
+    const { frames, node, target, follower, tick } = setup();
+    node.scrollTop = 500;
+    follower.schedule(target);
+    tick();
+    node.scrollTop = 100;
+    expect(follower.observeScroll(target, false)).toBe(false);
+    tick();
+    expect(node.scrollTop).toBe(100);
+    expect(frames).toHaveLength(0);
+  });
+
+  it('keeps following through its own mid-glide writes', () => {
+    const { node, target, follower, tick } = setup();
+    node.scrollTop = 500;
+    follower.schedule(target);
+    tick();
+    expect(follower.observeScroll(target, false)).toBe(true);
   });
 });

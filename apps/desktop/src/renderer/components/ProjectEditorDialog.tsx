@@ -3,6 +3,11 @@ import { NO_WORKSPACE_ACCESS } from '../lib/access-labels';
 import type { ProjectFolder, ProjectFolderInput, ProjectSummary } from '../types/sprint-coder';
 import { useAppStore } from '../store/appStore';
 import { ProjectReferenceFolders } from './ProjectReferenceFolders';
+import { abbreviateHomePath } from '../lib/home-path';
+import { Folder, Plus, RefreshCw, TriangleAlert, X } from './icons';
+
+/** How many working folders one Project can hold (the Main side and the IPC schemas enforce it). */
+export const MAX_PROJECT_FOLDERS = 16;
 
 export type DraftProjectFolder = Omit<
   Pick<ProjectFolder, 'id' | 'path' | 'label' | 'role' | 'status'>,
@@ -110,10 +115,19 @@ function ProjectEditorDialogOpen({
     onSaved(saved);
   }
 
+  // Picking adds to the list rather than replacing it, so folders can be gathered one at a time
+  // (Windows' folder dialog is easiest used that way) as well as several at once.
   async function chooseFolders(): Promise<void> {
     const picked = await pickProjectFolders();
     if (picked.canceled) return;
-    setFolders(draftFoldersFromPicker(folders, picked.folders));
+    const next = draftFoldersFromPicker(folders, picked.folders);
+    if (next.length > MAX_PROJECT_FOLDERS) {
+      setError(`フォルダーは${MAX_PROJECT_FOLDERS}個までです。`);
+      setFolders(next.slice(0, MAX_PROJECT_FOLDERS));
+      return;
+    }
+    setError(null);
+    setFolders(next);
   }
 
   async function relinkFolder(index: number): Promise<void> {
@@ -203,89 +217,126 @@ function ProjectEditorDialogOpen({
         }}
       >
         <h2>{project === null ? '新しいプロジェクト' : 'プロジェクトを編集'}</h2>
-        <label>
-          プロジェクト名
-          <input
-            autoFocus
-            required
-            maxLength={120}
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-          />
-        </label>
-        <div className="project-folders-heading">
-          <div>
-            <strong>フォルダー</strong>
-            <span>{folders.length}/16</span>
+        {/* The name is the page title, as in Notion: a large borderless field, not a boxed input. */}
+        <input
+          className="project-name-input"
+          aria-label="プロジェクト名"
+          placeholder="プロジェクト名"
+          autoFocus
+          required
+          maxLength={120}
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+        />
+        <section className="project-folders" aria-labelledby="project-folders-title">
+          <div className="project-folders-heading">
+            <h3 id="project-folders-title">作業フォルダー</h3>
+            {folders.length >= MAX_PROJECT_FOLDERS - 4 && (
+              <span className="project-folders-count">
+                {folders.length}/{MAX_PROJECT_FOLDERS}
+              </span>
+            )}
           </div>
-          <button type="button" onClick={() => void chooseFolders()} disabled={pending}>
-            フォルダーを選択
-          </button>
-        </div>
-        {loading ? (
-          <p role="status">フォルダーを読み込み中…</p>
-        ) : loadFailed ? null : folders.length === 0 ? (
-          <p className="project-folders-empty">
-            {project === null || project.folderCount > 0
-              ? NO_WORKSPACE_ACCESS
-              : '作業フォルダー未設定です。'}
-          </p>
-        ) : (
-          <ol className="project-folder-list">
-            {folders.map((folder, index) => (
-              <li key={folder.id ?? folder.path} data-folder-status={folder.status}>
-                <label className="project-folder-primary">
-                  <input
-                    type="radio"
-                    name="primary-folder"
-                    checked={folder.role === 'primary'}
-                    onChange={() =>
-                      setFolders((current) =>
-                        current.map((candidate, candidateIndex) => ({
-                          ...candidate,
-                          role: candidateIndex === index ? 'primary' : 'secondary',
-                        })),
-                      )
-                    }
-                  />
-                  Primary
-                </label>
-                <span className="project-folder-label">{folder.label}</span>
-                <span className="project-folder-path" title={folder.path}>
-                  {folder.path}
-                </span>
-                {folder.status !== 'available' && (
-                  <span className="project-folder-health" role="status">
-                    {folderStatusLabel(folder.status)}
-                  </span>
-                )}
-                <button type="button" onClick={() => void relinkFolder(index)} disabled={pending}>
-                  再リンク
-                </button>
+          {loading ? (
+            <p role="status">フォルダーを読み込み中…</p>
+          ) : loadFailed ? null : (
+            <ol className="project-folder-list">
+              {folders.map((folder, index) => {
+                const primary = folder.role === 'primary';
+                return (
+                  <li
+                    key={folder.id ?? folder.path}
+                    data-folder-status={folder.status}
+                    data-primary={primary ? 'true' : undefined}
+                  >
+                    <span className="project-folder-icon" aria-hidden="true">
+                      {folder.status === 'available' ? <Folder /> : <TriangleAlert />}
+                    </span>
+                    <span className="project-folder-text">
+                      <span className="project-folder-label">{folder.label}</span>
+                      <span className="project-folder-path" title={folder.path}>
+                        {abbreviateHomePath(folder.path)}
+                      </span>
+                    </span>
+                    {folder.status !== 'available' && (
+                      <span className="project-folder-health" role="status">
+                        {folderStatusLabel(folder.status)}
+                      </span>
+                    )}
+                    {/* A radio for the one main folder, drawn as a tag: 「メイン」 on the main
+                        folder, 「メインにする」 on the others when the row is hovered or focused. */}
+                    <label className="project-folder-primary">
+                      <input
+                        type="radio"
+                        name="primary-folder"
+                        checked={primary}
+                        onChange={() =>
+                          setFolders((current) =>
+                            current.map((candidate, candidateIndex) => ({
+                              ...candidate,
+                              role: candidateIndex === index ? 'primary' : 'secondary',
+                            })),
+                          )
+                        }
+                      />
+                      <span>{primary ? 'メイン' : 'メインにする'}</span>
+                    </label>
+                    {folder.status !== 'available' && (
+                      <button
+                        type="button"
+                        className="project-folder-action"
+                        onClick={() => void relinkFolder(index)}
+                        disabled={pending}
+                      >
+                        <RefreshCw size={14} />
+                        再リンク
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="project-folder-remove"
+                      aria-label={`${folder.label}を削除`}
+                      title="削除"
+                      disabled={pending}
+                      onClick={() => {
+                        setError(null);
+                        setFolders((current) =>
+                          normalizePrimary(current.filter((_, i) => i !== index)),
+                        );
+                      }}
+                    >
+                      <X size={14} />
+                    </button>
+                  </li>
+                );
+              })}
+              <li className="project-folder-add-row">
                 <button
                   type="button"
-                  aria-label={`${folder.label}を削除`}
-                  disabled={pending}
-                  onClick={() => {
-                    setFolders((current) =>
-                      normalizePrimary(current.filter((_, i) => i !== index)),
-                    );
-                  }}
+                  className="project-folder-add"
+                  onClick={() => void chooseFolders()}
+                  disabled={pending || folders.length >= MAX_PROJECT_FOLDERS}
                 >
-                  削除
+                  <Plus size={16} />
+                  フォルダーを追加
                 </button>
               </li>
-            ))}
-          </ol>
-        )}
-        <button
-          type="button"
-          className="project-folders-clear"
-          disabled={pending || folders.length === 0}
-          onClick={() => setFolders([])}
-        >
-          0件へ変更
-        </button>
+            </ol>
+          )}
+          {!loading && !loadFailed && (
+            <p
+              className={`project-folders-hint${folders.length === 0 ? ' project-folders-empty' : ''}`}
+            >
+              {folders.length === 0
+                ? project === null || project.folderCount > 0
+                  ? `${NO_WORKSPACE_ACCESS}あとから追加することもできます。`
+                  : '作業フォルダー未設定です。'
+                : folders.length === 1
+                  ? 'AIはこのフォルダーで作業します。'
+                  : 'AIはメインのフォルダーから作業を始めます。ほかのフォルダーも作業に使えます。'}
+            </p>
+          )}
+        </section>
         {projectId !== null && <ProjectReferenceFolders projectId={projectId} />}
         {error !== null && <p role="alert">{error}</p>}
         <div className="project-dialog-actions">
@@ -322,21 +373,23 @@ export function folderInputs(folders: DraftProjectFolder[]): ProjectFolderInput[
   }));
 }
 
+/**
+ * Adds the picked folders to the draft: folders already listed stay where they are (keeping their
+ * IDs and the main folder), new paths are appended in picking order. With nothing listed yet, the
+ * first picked folder becomes the main one.
+ */
 export function draftFoldersFromPicker(
   current: readonly DraftProjectFolder[],
   picked: readonly { path: string; label: string }[],
 ): DraftProjectFolder[] {
-  const existingByPath = new Map(current.map((folder) => [folder.path, folder]));
-  return picked.map((folder, index) => {
-    const existing = existingByPath.get(folder.path);
-    return {
-      ...(existing?.id === undefined ? {} : { id: existing.id }),
-      path: folder.path,
-      label: folder.label,
-      role: index === 0 ? 'primary' : 'secondary',
-      status: existing?.status ?? 'available',
-    };
-  });
+  const listed = new Set(current.map(({ path }) => path));
+  const added: DraftProjectFolder[] = [];
+  for (const folder of picked) {
+    if (listed.has(folder.path)) continue;
+    listed.add(folder.path);
+    added.push({ path: folder.path, label: folder.label, role: 'secondary', status: 'available' });
+  }
+  return normalizePrimary([...current, ...added]);
 }
 
 function folderStatusLabel(status: ProjectFolder['status']): string {

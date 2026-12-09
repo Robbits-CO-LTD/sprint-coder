@@ -801,54 +801,277 @@ body.is-resizing-sidebar iframe {
   gap: 8px;
 }
 .project-dialog-actions button {
-  padding: 7px 12px;
-  border: 1px solid var(--hairline);
+  padding: 7px 14px;
   border-radius: var(--r-sm);
-  background: var(--bg-app);
+  color: var(--text-secondary);
+  font-weight: 500;
+  transition:
+    background var(--t-quick) var(--ease-ui),
+    color var(--t-quick) var(--ease-ui);
+}
+.project-dialog-actions button:hover:not(:disabled) {
+  background: var(--neutral-wash);
   color: var(--text-primary);
 }
+/* The one solid button: what the dialog is for. */
 .project-dialog-actions button[type='submit'] {
-  border-color: var(--accent-line);
-  background: var(--accent-wash);
-  color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.project-dialog-actions button[type='submit']:hover:not(:disabled) {
+  background: var(--accent-hover);
+  color: var(--accent-ink);
 }
 .project-dialog-actions button:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
+  cursor: default;
 }
+/* The Project editor reads like a Notion page: the name is a large borderless title, the folders
+   are plain rows that wash on hover, and the one way to add more is the last row of the list. */
 .project-editor-dialog {
-  width: min(680px, calc(100vw - 32px));
+  width: min(600px, calc(100vw - 32px));
 }
-.project-folders-heading,
-.project-folders-heading > div {
+.project-editor-dialog form {
+  gap: 18px;
+  padding: 24px 24px 20px;
+}
+.project-editor-dialog h2 {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.project-dialog .project-name-input {
+  margin: -6px 0 0;
+  padding: 2px 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-primary);
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+.project-dialog .project-name-input::placeholder {
+  color: var(--text-disabled);
+}
+.project-dialog .project-name-input:focus {
+  box-shadow: none;
+}
+.project-folders {
+  display: grid;
+  gap: 6px;
+}
+.project-folders-heading {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
   gap: 10px;
+  padding: 0 8px;
 }
-.project-folders-heading span {
+.project-folders-heading h3 {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.project-folders-count {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.project-folder-list {
+  display: grid;
+  max-height: 320px;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+.project-folder-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 4px 6px 4px 8px;
+  border-radius: var(--r-sm);
+  transition: background var(--t-quick) var(--ease-ui);
+}
+.project-folder-list li:not(.project-folder-add-row):hover,
+.project-folder-list li:not(.project-folder-add-row):focus-within {
+  background: var(--neutral-wash);
+}
+.project-folder-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-sm);
+  background: var(--neutral-wash);
+  color: var(--text-secondary);
+}
+.project-folder-list li[data-primary] .project-folder-icon {
+  color: var(--text-primary);
+}
+.project-folder-list
+  li[data-folder-status]:not([data-folder-status='available'])
+  .project-folder-icon {
+  color: var(--warning);
+}
+.project-folder-text {
+  display: grid;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.project-folder-label,
+.project-folder-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-folder-label {
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.35;
+}
+.project-folder-path {
+  color: var(--text-muted);
+  font: 12px/1.4 var(--font-mono);
+}
+.project-folder-health {
+  flex: none;
+  color: var(--warning);
+  font-size: 12px;
+}
+/* The main-folder radio, drawn as a tag. The input stays in the tree (keyboard and screen readers
+   reach it as a radio group); only its circle is hidden. */
+.project-dialog .project-folder-primary {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--r-xs);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.project-dialog .project-folder-primary input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.project-dialog .project-folder-primary:has(input:checked) {
+  background: var(--neutral-wash-strong);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+.project-dialog .project-folder-primary:not(:has(input:checked)) {
+  opacity: 0;
+}
+.project-folder-list li:hover .project-folder-primary,
+.project-folder-list li:focus-within .project-folder-primary {
+  opacity: 1;
+}
+.project-dialog .project-folder-primary:not(:has(input:checked)):hover {
+  background: var(--neutral-wash);
+  color: var(--text-primary);
+}
+.project-dialog .project-folder-primary:has(input:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.project-folder-action,
+.project-folder-remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  border-radius: var(--r-xs);
   color: var(--text-secondary);
   font-size: 12px;
 }
-.project-folders-heading button,
-.project-folder-list button,
-.project-reference-folder-list button,
-.project-folders-clear {
-  padding: 6px 9px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--r-xs);
+.project-folder-action {
+  padding: 3px 8px;
+}
+.project-folder-remove {
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  opacity: 0;
+}
+.project-folder-list li:hover .project-folder-remove,
+.project-folder-remove:focus-visible {
+  opacity: 1;
+}
+.project-folder-action:hover:not(:disabled),
+.project-folder-remove:hover:not(:disabled) {
+  background: var(--neutral-wash-strong);
   color: var(--text-primary);
+}
+.project-folder-add-row {
+  padding: 0;
+}
+.project-folder-add {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 4px 8px;
+  border-radius: var(--r-sm);
+  color: var(--text-secondary);
+  font-size: 14px;
+  text-align: left;
+}
+.project-folder-add svg {
+  box-sizing: content-box;
+  padding: 6px;
+}
+.project-folder-add:hover:not(:disabled) {
+  background: var(--neutral-wash);
+  color: var(--text-primary);
+}
+.project-folder-add:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.project-folders-hint {
+  padding: 0 8px;
+}
+@media (hover: none), (forced-colors: active) {
+  .project-dialog .project-folder-primary:not(:has(input:checked)),
+  .project-folder-remove {
+    opacity: 1;
+  }
 }
 .project-reference-folders {
   display: grid;
   gap: 8px;
-  padding-top: 12px;
-  border-top: 1px solid var(--hairline);
+  padding-top: 4px;
+}
+.project-reference-folders .project-folders-heading {
+  align-items: center;
+}
+.project-folders-heading strong {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.project-reference-folders > p,
+.project-reference-folder-list {
+  padding: 0 8px;
 }
 .project-reference-folder-list {
   display: grid;
   max-height: 220px;
   margin: 0;
-  padding: 0;
   overflow: auto;
   gap: 4px;
   list-style: none;
@@ -862,57 +1085,16 @@ body.is-resizing-sidebar iframe {
 .project-reference-folder-list li span {
   overflow-wrap: anywhere;
 }
-.project-reference-folder-list button {
+.project-reference-folders button {
   flex-shrink: 0;
-}
-.project-folder-list {
-  display: grid;
-  max-height: 310px;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  overflow: auto;
-  list-style: none;
-}
-.project-folder-list li {
-  display: grid;
-  grid-template-columns: auto minmax(90px, 0.7fr) minmax(140px, 1.5fr) auto auto;
-  align-items: center;
-  gap: 8px;
-  padding: 8px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--r-sm);
-  background: var(--bg-app);
-}
-.project-folder-list li[data-folder-status]:not([data-folder-status='available']) {
-  border-color: color-mix(in srgb, var(--warning) 38%, transparent);
-}
-.project-dialog .project-folder-primary {
-  display: flex;
-  align-items: center;
-  gap: 5px;
+  padding: 4px 9px;
+  border-radius: var(--r-xs);
+  background: var(--neutral-wash);
   color: var(--text-primary);
-}
-.project-dialog .project-folder-primary input {
-  width: auto;
-}
-.project-folder-label,
-.project-folder-path {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.project-folder-path {
-  color: var(--text-secondary);
-  font: 12px/1.4 var(--font-mono);
-}
-.project-folder-health {
-  color: var(--warning);
   font-size: 12px;
 }
-.project-folders-clear {
-  justify-self: start;
-  color: var(--text-secondary);
+.project-reference-folders button:hover:not(:disabled) {
+  background: var(--neutral-wash-strong);
 }
 
 /* ---------- Main / Task header ---------- */
@@ -1460,8 +1642,8 @@ body.is-resizing-sidebar iframe {
   font-size: 13px;
   color: var(--text-primary);
   background: var(--bg-elevated);
-  border: 1px solid var(--accent-line);
-  border-radius: var(--r-sm);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
   padding: 6px 14px;
   cursor: pointer;
   box-shadow: var(--shadow-2);
@@ -1471,8 +1653,7 @@ body.is-resizing-sidebar iframe {
     border-color var(--t-quick) var(--ease-ui);
 }
 .timeline-jump-button:hover {
-  background: var(--accent-wash-strong);
-  border-color: var(--accent);
+  background: var(--bg-hover);
 }
 @keyframes jumpIn {
   from {
@@ -1737,13 +1918,12 @@ body.is-resizing-sidebar iframe {
 .msg-user {
   align-items: flex-end;
 }
-/* The user's turn is the only thing in the timeline drawn as a bubble: a flat, right-aligned pill.
-   The answer is plain text on the page, so the bubble alone is enough to tell the two apart. */
+/* The user's turn is the only thing in the timeline drawn as a bubble: a flat, right-aligned wash
+   with no outline. The answer is plain text on the page, so the wash alone tells the two apart. */
 .msg-user .bubble {
   background: var(--neutral-wash-strong);
-  box-shadow: inset 0 0 0 1px var(--hairline);
-  padding: 10px 15px;
-  border-radius: 18px;
+  padding: 9px 15px;
+  border-radius: 16px;
   max-width: 80%;
   font-size: 14px;
   line-height: 1.65;
@@ -1767,9 +1947,8 @@ body.is-resizing-sidebar iframe {
   min-width: 0;
   max-width: 100%;
   padding: 4px 8px;
-  border: 1px solid var(--accent-line);
-  border-radius: 8px;
-  background: var(--accent-wash);
+  border-radius: var(--r-sm);
+  background: var(--neutral-wash-strong);
   font-size: 12px;
 }
 .message-attachment-name {
@@ -1812,7 +1991,7 @@ body.is-resizing-sidebar iframe {
 .run-head {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   min-height: 28px;
   padding: 0 0 6px;
 }
@@ -1852,6 +2031,16 @@ body.is-resizing-sidebar iframe {
 .run-stop:disabled {
   opacity: 0.55;
   cursor: default;
+}
+/* The AI's mark at the head of the line: tinted with the AI colour while the Turn works, grey once
+   it settles. It never moves — the sheen on the label is the line's one animation. */
+.run-mark {
+  flex: none;
+  color: var(--text-disabled);
+  transition: color var(--t-standard) var(--ease-ui);
+}
+.run-card.running .run-mark {
+  color: var(--ai-accent);
 }
 /* The fold rule of a settled Turn. */
 .run-rule {
@@ -3816,6 +4005,11 @@ button.composer-permission-chip[aria-expanded='true'] {
   gap: 4px;
   min-height: 32px;
 }
+/* With models listed the row carries only the count read to screen readers, so it folds away
+   rather than leaving an empty band under the list. */
+.mpv2-status[data-quiet] {
+  min-height: 0;
+}
 .mpv2-empty,
 .mpv2-more {
   padding: 0 2px;
@@ -3916,18 +4110,22 @@ button.composer-permission-chip[aria-expanded='true'] {
   white-space: normal;
 }
 .md-body p {
-  margin: 0 0 10px;
+  margin: 0 0 12px;
 }
 .md-body p:last-child {
   margin-bottom: 0;
 }
 .md-body ul,
 .md-body ol {
-  margin: 4px 0 10px 22px;
+  margin: 4px 0 12px 22px;
   padding: 0;
 }
 .md-body li {
-  margin-bottom: 3px;
+  margin-bottom: 4px;
+  padding-left: 2px;
+}
+.md-body li::marker {
+  color: var(--text-muted);
 }
 .md-body li > p {
   margin: 0;
@@ -3938,15 +4136,15 @@ button.composer-permission-chip[aria-expanded='true'] {
 .md-body h4 {
   font-weight: 600;
   line-height: 1.4;
-  margin: 14px 0 8px;
+  margin: 24px 0 8px;
   color: var(--text-primary);
 }
 .md-body h1 {
-  font-size: 20px;
+  font-size: 22px;
   letter-spacing: -0.02em;
 }
 .md-body h2 {
-  font-size: 17px;
+  font-size: 18px;
   letter-spacing: -0.01em;
 }
 .md-body h3 {
@@ -3974,11 +4172,12 @@ button.composer-permission-chip[aria-expanded='true'] {
 .md-link-plain {
   color: inherit;
 }
+/* Notion's quote: a solid bar in the text colour itself, not a faint rule. */
 .md-body blockquote {
-  margin: 6px 0 10px;
+  margin: 6px 0 12px;
   padding: 2px 14px;
-  border-left: 3px solid var(--border-subtle);
-  color: var(--text-secondary);
+  border-left: 3px solid currentColor;
+  color: var(--text-primary);
 }
 .md-body blockquote p {
   margin: 0 0 4px;
@@ -3997,12 +4196,12 @@ button.composer-permission-chip[aria-expanded='true'] {
   position: relative;
   margin: 4px 0 12px;
 }
+/* A code block is a quiet wash on the page, as in Notion: no outline. */
 .md-pre-wrap pre {
   margin: 0;
-  padding: 14px 16px;
+  padding: 16px 18px;
   border-radius: var(--r-md);
-  background: var(--bg-elevated);
-  border: 1px solid var(--hairline);
+  background: var(--neutral-wash);
   overflow-x: auto;
   font-family: var(--font-mono);
   font-size: 13px;
@@ -4018,16 +4217,65 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--text-primary);
   font-weight: 600;
 }
+
+/* Where the answer is being written: a small AI-coloured dot rides at the end of the streaming text.
+   Markdown re-renders on every chunk, so the dot is pure CSS on whatever block is last — inline after
+   a paragraph, heading, quote or list item, and on its own line under a code block or table. */
+.msg-assistant[data-testid='streaming-assistant-message']
+  .md-body
+  > :is(p, h1, h2, h3, h4):last-child::after,
+.msg-assistant[data-testid='streaming-assistant-message']
+  .md-body
+  > blockquote:last-child
+  > :last-child::after,
+.msg-assistant[data-testid='streaming-assistant-message']
+  .md-body
+  > :is(ul, ol):last-child
+  > li:last-child:not(:has(> :is(p, ul, ol)))::after,
+.msg-assistant[data-testid='streaming-assistant-message']
+  .md-body
+  > :is(ul, ol):last-child
+  > li:last-child
+  > p:last-child::after,
+.msg-assistant[data-testid='streaming-assistant-message']
+  .md-body
+  > :is(.md-pre-wrap, .md-table-wrap, .md-mermaid):last-child::after {
+  content: '';
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-left: 6px;
+  border-radius: 50%;
+  /* Read through variables so the reduced-motion and forced-colours blocks can change them from
+     the message itself: these selectors are too specific to be overridden rule against rule. */
+  background: var(--stream-tail-color, var(--ai-accent));
+  vertical-align: 0.05em;
+  animation: var(--stream-tail-animation, streamTail 900ms linear infinite alternate);
+}
+.msg-assistant[data-testid='streaming-assistant-message']
+  .md-body
+  > :is(.md-pre-wrap, .md-table-wrap, .md-mermaid):last-child::after {
+  display: block;
+  margin: 10px 0 0;
+}
+@keyframes streamTail {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0.35;
+  }
+}
+/* Reduced motion and forced colours: see the blocks after `.run-title.sheen`. */
 .md-copy-btn {
   position: absolute;
   top: 8px;
   right: 8px;
   font-size: 12px;
   color: var(--text-secondary);
-  border: 1px solid var(--hairline);
   padding: 3px 9px;
   border-radius: var(--r-sm);
-  background: var(--bg-panel);
+  background: var(--bg-elevated);
   opacity: 0;
   transition:
     opacity var(--t-quick) var(--ease-ui),
@@ -4039,7 +4287,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .md-copy-btn:hover {
   color: var(--text-primary);
-  border-color: var(--accent-line);
+  background: var(--bg-hover);
 }
 .md-mermaid {
   width: 100%;
@@ -5857,6 +6105,10 @@ button.composer-permission-chip[aria-expanded='true'] {
   .run-reasoning {
     animation: none;
   }
+  /* The streaming dot stays, solid. */
+  .msg-assistant[data-testid='streaming-assistant-message'] {
+    --stream-tail-animation: none;
+  }
 }
 
 /* Forced colours strip the gradient but keep `-webkit-text-fill-color: transparent`, which would
@@ -5872,6 +6124,9 @@ button.composer-permission-chip[aria-expanded='true'] {
     background: none;
     -webkit-text-fill-color: CanvasText;
     color: CanvasText;
+  }
+  .msg-assistant[data-testid='streaming-assistant-message'] {
+    --stream-tail-color: CanvasText;
   }
   /* A Worker's face (`.w-avatar`): forced colours would repaint every face alike. The color is
      the point, and its ink is chosen to read on it, so it is kept; the neutral face gets an edge. */

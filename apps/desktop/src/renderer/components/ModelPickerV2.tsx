@@ -718,8 +718,9 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
   // takes the local name with it instead of leaving the trigger asserting the old choice.
   const triggerLabel = resolveTriggerLabel(selection, listed ?? chosen);
   // The first page of a search (typing, or switching API/サブスク/ローカル) has nothing to show
-  // yet, so the wait is drawn as a spinner in the middle of the empty list. The count line keeps
-  // saying 検索中 for screen readers only — on screen the spinner already says it.
+  // yet, so the wait is drawn as a spinner in the middle of the empty list. The count line speaks
+  // to screen readers only — the list itself shows what loaded, so on screen only a failure is
+  // printed.
   const searching = (loading || text !== query) && page.items.length === 0;
   const countMessage = searching
     ? '検索中'
@@ -890,19 +891,31 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
               </div>
             )}
           </div>
-          <div className="mpv2-status">
+          <div
+            className="mpv2-status"
+            // Nothing to show on screen (the count is read to screen readers only, and no row
+            // below it applies), so the row folds away instead of leaving an empty band.
+            data-quiet={
+              !failed && !loading && !searching && page.items.length > 0 && nextPageFailure === null
+                ? 'true'
+                : undefined
+            }
+          >
             <div
               className="mpv2-count"
               role="status"
               aria-live="polite"
               data-testid="model-picker-v2-count"
             >
-              {searching ? <span className="sr-only">{countMessage}</span> : countMessage}
+              {failed ? countMessage : <span className="sr-only">{countMessage}</span>}
             </div>
+            {/* A subscription whose CLI is missing is named only when nothing at all is listed:
+                beside a working list it is noise. */}
             {!loading &&
               text === query &&
               !failed &&
               query === '' &&
+              page.items.length === 0 &&
               page.unavailableSubscriptions
                 ?.filter(({ hasModels }) => !hasModels)
                 .map(({ connectionId, displayName, reason }) => (
@@ -910,31 +923,29 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
                     {displayName} — {unavailableLabels[reason]}
                   </div>
                 ))}
-            {!loading &&
-              text === query &&
-              (page.items.length === 0 || Boolean(page.unavailableSubscriptions?.length)) && (
-                <div className="mpv2-empty">
-                  {failed ? (
-                    'モデル一覧を取得できませんでした'
-                  ) : (
-                    <>
-                      {page.items.length === 0 &&
-                        (query !== '' || !page.unavailableSubscriptions?.length) &&
-                        '一致するモデルがありません '}
-                      <button
-                        type="button"
-                        className="settings-secondary-button"
-                        onClick={() => {
-                          close(true);
-                          requestOpenProviderSettings();
-                        }}
-                      >
-                        {accessType === 'local' ? 'プロバイダー接続を追加' : '接続設定を開く'}
-                      </button>
-                    </>
-                  )}
-                </div>
-              )}
+            {!loading && text === query && page.items.length === 0 && (
+              <div className="mpv2-empty">
+                {failed ? (
+                  'モデル一覧を取得できませんでした'
+                ) : (
+                  <>
+                    {page.items.length === 0 &&
+                      (query !== '' || !page.unavailableSubscriptions?.length) &&
+                      '一致するモデルがありません '}
+                    <button
+                      type="button"
+                      className="settings-secondary-button"
+                      onClick={() => {
+                        close(true);
+                        requestOpenProviderSettings();
+                      }}
+                    >
+                      {accessType === 'local' ? 'プロバイダー接続を追加' : '接続設定を開く'}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
             {nextPageFailure !== null && (
               <div className="mpv2-more">
                 <span role="status">続きを読み込めませんでした</span>{' '}
