@@ -13,6 +13,7 @@ import {
   ArrowRightLeft,
   Check,
   ChevronDown,
+  Folder,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -697,7 +698,10 @@ function ProjectGroup({
           onClick={onToggle}
           title={project.name}
         >
-          <Chevron />
+          <span className="sb-project-glyph" aria-hidden="true">
+            <Folder size={16} />
+            <Chevron />
+          </span>
           <span className="sb-project-name">{project.name}</span>
           <span className="sb-count">{project.taskCount}</span>
         </button>

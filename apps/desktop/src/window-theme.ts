@@ -26,7 +26,7 @@ export type ThemeDefinition = Readonly<{
 }>;
 
 export const THEMES = [
-  { id: 'black', label: '黒', scheme: 'dark', windowBackground: '#131315' },
+  { id: 'black', label: '黒', scheme: 'dark', windowBackground: '#191919' },
   { id: 'gray', label: '灰色', scheme: 'dark', windowBackground: '#2f2f33' },
   { id: 'white', label: '白', scheme: 'light', windowBackground: '#ffffff' },
 ] as const satisfies readonly ThemeDefinition[];
