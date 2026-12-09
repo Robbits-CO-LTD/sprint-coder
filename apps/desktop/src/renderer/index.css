@@ -3820,6 +3820,9 @@ button.composer-permission-chip[aria-expanded='true'] {
      of wrapped controls cannot move its right edge. Even the minimum width must fit that row. */
   min-width: min(380px, 100%);
   max-width: min(420px, 100%);
+  /* A fixed width: sized by its content, the popup narrowed whenever a search emptied the list
+     and the search field slid sideways as you typed. */
+  width: min(420px, 100%);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -4059,19 +4062,34 @@ button.composer-permission-chip[aria-expanded='true'] {
     }
   }
 }
-/* The popup opens upwards. Keep a line of feedback (including its action button) in place
-   while the query changes so neither the search field nor the scrollport moves. */
+/* The popup opens upwards, so anything that changes its height moves the search field. The
+   feedback line therefore takes no layout space: it is laid over the bottom of the fixed-height
+   list (or, when nothing is listed, centred in the empty list). */
 .mpv2-status {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 4px;
-  min-height: 32px;
+  padding: 6px 2px;
+  background: var(--bg-elevated);
 }
-/* With models listed the row carries only the count read to screen readers, so it folds away
-   rather than leaving an empty band under the list. */
 .mpv2-status[data-quiet] {
-  min-height: 0;
+  padding: 0;
+  background: none;
+  pointer-events: none;
+}
+.mpv2-status[data-empty] {
+  top: 0;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  text-align: center;
+  background: none;
 }
 .mpv2-empty,
 .mpv2-more {
