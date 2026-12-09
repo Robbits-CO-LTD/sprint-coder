@@ -168,6 +168,16 @@ describe('ModelPickerV2 next-page recovery', () => {
     container.querySelector<HTMLButtonElement>('[data-testid="model-picker-v2-next-retry"]');
   const count = () => container.querySelector('[data-testid="model-picker-v2-count"]')?.textContent;
 
+  it('leaves room under the list for the retry line, so it covers no model', async () => {
+    await failNext();
+    const list = container.querySelector<HTMLElement>('[role="listbox"]')!;
+    const wrap = container.querySelector<HTMLElement>('.mpv2-list-wrap')!;
+    // The box keeps its height (the popup does not move); the scrollport gives up the strip.
+    expect(wrap.style.height).toBe('276px');
+    expect(list.style.height).toBe('236px');
+    expect(retry()).not.toBeNull();
+  });
+
   it('keeps loaded rows, reports the failed page and retries the same cursor only once', async () => {
     await failNext();
     expect(count()).toBe('100件中50件を読み込み済み');

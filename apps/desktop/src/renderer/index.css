@@ -4078,6 +4078,12 @@ button.composer-permission-chip[aria-expanded='true'] {
   padding: 6px 2px;
   background: var(--bg-elevated);
 }
+/* Under listed models the line fills the strip the scrollport leaves free (STATUS_STRIP_PX). */
+.mpv2-status:not([data-quiet], [data-empty]) {
+  box-sizing: border-box;
+  height: 40px;
+  flex-wrap: nowrap;
+}
 .mpv2-status[data-quiet] {
   padding: 0;
   background: none;
