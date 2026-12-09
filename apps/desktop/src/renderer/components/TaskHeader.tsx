@@ -46,6 +46,13 @@ export function TaskHeader({
   const renameTask = useAppStore((s) => s.renameTask);
   const teamViewOpen = useAppStore((s) => s.teamViewOpen);
   const teamBusy = useAppStore((s) => s.teamBusy);
+  // A Team starts from the conversation and opens its view by itself, so the button is only the
+  // way back to a Team this task already has (after its view was closed).
+  // A failed Team subscription leaves it unknown whether one exists; the button stays then, since
+  // opening the view is also what re-establishes the subscription.
+  const hasTeam = useAppStore(
+    (s) => s.teamByTask[task.id] != null || s.teamLoadFailedByTask[task.id] === true,
+  );
   const turnStatus = useAppStore((s) => s.turnByTask[task.id]?.status);
   const approvalCount = useAppStore((s) => s.approvalsByTask[task.id]?.length ?? 0);
   const activity = turnStatus ?? (task.activeTurnId ? 'running' : 'idle');
@@ -150,18 +157,20 @@ export function TaskHeader({
           {statusLabels[status]}
         </span>
       )}
-      <button
-        type="button"
-        className="team-btn"
-        data-testid="team-toggle"
-        disabled={teamBusy}
-        aria-pressed={teamViewOpen}
-        aria-label="Teamを開く"
-        title="Teamを開く"
-        onClick={onToggleTeam}
-      >
-        Team
-      </button>
+      {hasTeam && (
+        <button
+          type="button"
+          className="team-btn"
+          data-testid="team-toggle"
+          disabled={teamBusy}
+          aria-pressed={teamViewOpen}
+          aria-label="Teamを開く"
+          title="Teamを開く"
+          onClick={onToggleTeam}
+        >
+          Team
+        </button>
+      )}
     </header>
   );
 }

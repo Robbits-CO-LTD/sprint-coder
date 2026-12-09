@@ -1,6 +1,9 @@
-import { renderToStaticMarkup } from 'react-dom/server';
+// @vitest-environment jsdom
+import { act, type ReactElement } from 'react';
+import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
 import type { TaskSummary } from '../types/sprint-coder';
+import { useAppStore } from '../store/appStore';
 import { TaskHeader } from './TaskHeader';
 
 const task: TaskSummary = {
@@ -17,8 +20,40 @@ const task: TaskSummary = {
   updatedAt: '2026-08-17T00:00:00.000Z',
 };
 
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+// Client rendering: a server render would read the store's initial state, not the Team set below.
+function renderToStaticMarkup(element: ReactElement): string {
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  act(() => root.render(element));
+  const html = host.innerHTML;
+  act(() => root.unmount());
+  return html;
+}
+
+function withTeam(present: boolean, loadFailed = false) {
+  useAppStore.setState({
+    teamByTask: present ? ({ [task.id]: {} } as never) : {},
+    teamLoadFailedByTask: loadFailed ? { [task.id]: true } : {},
+  });
+}
+
 describe('TaskHeader Team button', () => {
+  it('is not shown while the task has no Team (a Team starts from the conversation)', () => {
+    withTeam(false);
+    const html = renderToStaticMarkup(<TaskHeader task={task} onToggleTeam={() => {}} />);
+    expect(html).not.toContain('team-toggle');
+  });
+
+  it('stays shown when loading the Team failed, so opening it can reconnect', () => {
+    withTeam(false, true);
+    const html = renderToStaticMarkup(<TaskHeader task={task} onToggleTeam={() => {}} />);
+    expect(html).toContain('team-toggle');
+  });
+
   it('shows only the Team label without an icon or Canvas subtitle', () => {
+    withTeam(true);
     const html = renderToStaticMarkup(<TaskHeader task={task} onToggleTeam={() => {}} />);
     const button = html.match(/<button[^>]*data-testid="team-toggle"[^>]*>[\s\S]*?<\/button>/)?.[0];
 

@@ -316,6 +316,9 @@ export function AccessTypeToggle({
   );
 }
 
+/** Height of the status line laid under listed models (loading more / retry a failed page). */
+const STATUS_STRIP_PX = 40;
+
 export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: ReactNode }) {
   // Scoped to this Task, not just read off the slot: the store holds one canonical selection at a
   // time, so between a Task switch and that Task's answer arriving the slot still describes the
@@ -364,10 +367,15 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
   const listboxId = `${baseId}-listbox`;
   const optionId = (index: number) => `${baseId}-option-${index}`;
 
+  // While a status line (loading more, or a failed page with its retry) is shown under listed
+  // models, the scrollport gives up that strip so the line never covers the last model; the box
+  // around both keeps its height, so the popup (and its search field) does not move.
+  const statusOverItems = page.items.length > 0 && (failed || loading || nextPageFailure !== null);
+  const listViewportPx = MODEL_LIST_VIEWPORT_PX - (statusOverItems ? STATUS_STRIP_PX : 0);
   const range = virtualRange({
     itemCount: page.items.length,
     scrollTop,
-    viewportHeightPx: MODEL_LIST_VIEWPORT_PX,
+    viewportHeightPx: listViewportPx,
     rowHeightPx: MODEL_ROW_HEIGHT_PX,
     overscanRows: MODEL_LIST_OVERSCAN_ROWS,
   });
@@ -375,16 +383,13 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
   // highlighting, ARIA and keyboard actions, without moving the user's scroll position.
   const visibleOffset = Math.max(
     0,
-    Math.min(
-      Math.round(scrollTop),
-      page.items.length * MODEL_ROW_HEIGHT_PX - MODEL_LIST_VIEWPORT_PX,
-    ),
+    Math.min(Math.round(scrollTop), page.items.length * MODEL_ROW_HEIGHT_PX - listViewportPx),
   );
   const firstVisible = Math.ceil(visibleOffset / MODEL_ROW_HEIGHT_PX);
   const lastVisible =
     Math.min(
       page.items.length,
-      Math.floor((visibleOffset + MODEL_LIST_VIEWPORT_PX) / MODEL_ROW_HEIGHT_PX),
+      Math.floor((visibleOffset + listViewportPx) / MODEL_ROW_HEIGHT_PX),
     ) - 1;
   const activeIndex = Math.max(firstVisible, Math.min(preferredActiveIndex, lastVisible));
   const active = page.items[activeIndex];
@@ -572,7 +577,7 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
     const next = scrollTopForIndex({
       index,
       scrollTop,
-      viewportHeightPx: MODEL_LIST_VIEWPORT_PX,
+      viewportHeightPx: listViewportPx,
       rowHeightPx: MODEL_ROW_HEIGHT_PX,
     });
     if (next !== scrollTop) {
@@ -598,7 +603,7 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
     const at = virtualRange({
       itemCount: page.items.length,
       scrollTop: atScrollTop,
-      viewportHeightPx: MODEL_LIST_VIEWPORT_PX,
+      viewportHeightPx: listViewportPx,
       rowHeightPx: MODEL_ROW_HEIGHT_PX,
       overscanRows: MODEL_LIST_OVERSCAN_ROWS,
     });
@@ -797,14 +802,14 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
           >
             {topGroup?.label}
           </div>
-          <div className="mpv2-list-wrap">
+          <div className="mpv2-list-wrap" style={{ height: `${MODEL_LIST_VIEWPORT_PX}px` }}>
             <div
               ref={listRef}
               id={listboxId}
               role="listbox"
               aria-label="モデル候補"
               className="mpv2-list"
-              style={{ height: `${MODEL_LIST_VIEWPORT_PX}px` }}
+              style={{ height: `${listViewportPx}px` }}
               onScroll={(e) => {
                 const top = e.currentTarget.scrollTop;
                 setScrollTop(top);
@@ -890,86 +895,92 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
                 <span>検索中</span>
               </div>
             )}
-          </div>
-          <div
-            className="mpv2-status"
-            // Nothing to show on screen (the count is read to screen readers only, and no row
-            // below it applies), so the row folds away instead of leaving an empty band.
-            data-quiet={
-              !failed && !loading && !searching && page.items.length > 0 && nextPageFailure === null
-                ? 'true'
-                : undefined
-            }
-          >
             <div
-              className="mpv2-count"
-              role="status"
-              aria-live="polite"
-              data-testid="model-picker-v2-count"
+              className="mpv2-status"
+              // Drawn over the bottom of the fixed-height list, so what it says (or that it says
+              // nothing) never changes the picker's height: the picker opens upwards, and a growing
+              // or folding line here used to move the search field on every keystroke.
+              data-empty={page.items.length === 0 ? 'true' : undefined}
+              data-quiet={
+                !failed &&
+                !loading &&
+                !searching &&
+                page.items.length > 0 &&
+                nextPageFailure === null
+                  ? 'true'
+                  : undefined
+              }
             >
-              {failed ? countMessage : <span className="sr-only">{countMessage}</span>}
-            </div>
-            {/* A subscription whose CLI is missing is named only when nothing at all is listed:
+              <div
+                className="mpv2-count"
+                role="status"
+                aria-live="polite"
+                data-testid="model-picker-v2-count"
+              >
+                {failed ? countMessage : <span className="sr-only">{countMessage}</span>}
+              </div>
+              {/* A subscription whose CLI is missing is named only when nothing at all is listed:
                 beside a working list it is noise. */}
-            {!loading &&
-              text === query &&
-              !failed &&
-              query === '' &&
-              page.items.length === 0 &&
-              page.unavailableSubscriptions
-                ?.filter(({ hasModels }) => !hasModels)
-                .map(({ connectionId, displayName, reason }) => (
-                  <div className="mpv2-empty" key={connectionId}>
-                    {displayName} — {unavailableLabels[reason]}
-                  </div>
-                ))}
-            {!loading && text === query && page.items.length === 0 && (
-              <div className="mpv2-empty">
-                {failed ? (
-                  'モデル一覧を取得できませんでした'
-                ) : (
-                  <>
-                    {page.items.length === 0 &&
-                      (query !== '' || !page.unavailableSubscriptions?.length) &&
-                      '一致するモデルがありません '}
-                    <button
-                      type="button"
-                      className="settings-secondary-button"
-                      onClick={() => {
+              {!loading &&
+                text === query &&
+                !failed &&
+                query === '' &&
+                page.items.length === 0 &&
+                page.unavailableSubscriptions
+                  ?.filter(({ hasModels }) => !hasModels)
+                  .map(({ connectionId, displayName, reason }) => (
+                    <div className="mpv2-empty" key={connectionId}>
+                      {displayName} — {unavailableLabels[reason]}
+                    </div>
+                  ))}
+              {!loading && text === query && page.items.length === 0 && (
+                <div className="mpv2-empty">
+                  {failed ? (
+                    'モデル一覧を取得できませんでした'
+                  ) : (
+                    <>
+                      {page.items.length === 0 &&
+                        (query !== '' || !page.unavailableSubscriptions?.length) &&
+                        '一致するモデルがありません '}
+                      <button
+                        type="button"
+                        className="settings-secondary-button"
+                        onClick={() => {
+                          close(true);
+                          requestOpenProviderSettings();
+                        }}
+                      >
+                        {accessType === 'local' ? 'プロバイダー接続を追加' : '接続設定を開く'}
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+              {nextPageFailure !== null && (
+                <div className="mpv2-more">
+                  <span role="status">続きを読み込めませんでした</span>{' '}
+                  <button
+                    ref={retryRef}
+                    type="button"
+                    className="settings-secondary-button"
+                    data-testid="model-picker-v2-next-retry"
+                    aria-disabled={loading}
+                    onClick={retryNextPage}
+                    onKeyDown={(e) => {
+                      if (!e.nativeEvent.isComposing && e.key === 'Escape') {
+                        e.preventDefault();
                         close(true);
-                        requestOpenProviderSettings();
-                      }}
-                    >
-                      {accessType === 'local' ? 'プロバイダー接続を追加' : '接続設定を開く'}
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
-            {nextPageFailure !== null && (
-              <div className="mpv2-more">
-                <span role="status">続きを読み込めませんでした</span>{' '}
-                <button
-                  ref={retryRef}
-                  type="button"
-                  className="settings-secondary-button"
-                  data-testid="model-picker-v2-next-retry"
-                  aria-disabled={loading}
-                  onClick={retryNextPage}
-                  onKeyDown={(e) => {
-                    if (!e.nativeEvent.isComposing && e.key === 'Escape') {
-                      e.preventDefault();
-                      close(true);
-                    }
-                  }}
-                >
-                  {loading ? '再読み込み中…' : '続きを再読み込み'}
-                </button>
-              </div>
-            )}
-            {loading && page.items.length > 0 && nextPageFailure === null && (
-              <div className="mpv2-more">読み込み中…</div>
-            )}
+                      }
+                    }}
+                  >
+                    {loading ? '再読み込み中…' : '続きを再読み込み'}
+                  </button>
+                </div>
+              )}
+              {loading && page.items.length > 0 && nextPageFailure === null && (
+                <div className="mpv2-more">読み込み中…</div>
+              )}
+            </div>
           </div>
           {footer}
         </div>
