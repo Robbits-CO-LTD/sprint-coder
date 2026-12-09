@@ -32,9 +32,10 @@ function renderToStaticMarkup(element: ReactElement): string {
   return html;
 }
 
-function withTeam(present: boolean) {
+function withTeam(present: boolean, loadFailed = false) {
   useAppStore.setState({
     teamByTask: present ? ({ [task.id]: {} } as never) : {},
+    teamLoadFailedByTask: loadFailed ? { [task.id]: true } : {},
   });
 }
 
@@ -43,6 +44,12 @@ describe('TaskHeader Team button', () => {
     withTeam(false);
     const html = renderToStaticMarkup(<TaskHeader task={task} onToggleTeam={() => {}} />);
     expect(html).not.toContain('team-toggle');
+  });
+
+  it('stays shown when loading the Team failed, so opening it can reconnect', () => {
+    withTeam(false, true);
+    const html = renderToStaticMarkup(<TaskHeader task={task} onToggleTeam={() => {}} />);
+    expect(html).toContain('team-toggle');
   });
 
   it('shows only the Team label without an icon or Canvas subtitle', () => {
