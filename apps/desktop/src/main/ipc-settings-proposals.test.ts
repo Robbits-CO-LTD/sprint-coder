@@ -597,9 +597,9 @@ it.each(['runtime stop', 'synthesis'] as const)(
   },
 );
 
-it('clears the finished result through dispatchStarted, the one path every Turn start shares', () => {
-  // Sent, queued, sent-after-Stop and next-Goal Turns all start through dispatchStarted, so the
-  // clear lives there rather than in the turnsStart handler alone.
+it('clears the finished result through dispatchStarted for directly started Turns', () => {
+  // Sent, sent-after-Stop and next-Goal Turns start through dispatchStarted, so the clear lives
+  // there rather than in the turnsStart handler alone.
   const clearFinished = vi.fn();
   const router = Object.create(IpcRouter.prototype) as IpcRouter;
   Object.assign(router, { settingsProposals: { clearFinished } });
@@ -610,6 +610,22 @@ it('clears the finished result through dispatchStarted, the one path every Turn 
   // The rest of the start work needs a full router; only the clear, which runs first, matters here.
   expect(() =>
     dispatchStarted.call(router, { turnId: 'turn-queued', event: { taskId: owner } }),
+  ).toThrow();
+  expect(clearFinished).toHaveBeenCalledExactlyOnceWith(owner);
+});
+
+it('clears the finished result when a queued message starts the next Turn', () => {
+  const clearFinished = vi.fn();
+  const router = Object.create(IpcRouter.prototype) as IpcRouter;
+  Object.assign(router, { settingsProposals: { clearFinished } });
+  const dispatchQueueTransition = Reflect.get(IpcRouter.prototype, 'dispatchQueueTransition') as (
+    this: IpcRouter,
+    transition: unknown,
+  ) => void;
+  expect(() =>
+    dispatchQueueTransition.call(router, {
+      started: { turnId: 'turn-queued', event: { taskId: owner } },
+    }),
   ).toThrow();
   expect(clearFinished).toHaveBeenCalledExactlyOnceWith(owner);
 });

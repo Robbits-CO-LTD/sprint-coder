@@ -6587,8 +6587,9 @@ export class IpcRouter {
   }
 
   private dispatchStarted(started: StartedTurn, userChatInput = false): void {
-    // Every way a Turn starts (sent, queued, sent after Stop, the next Goal Turn) makes the last
-    // finished settings result old news. An open proposal is left alone.
+    // A Turn starting (sent, sent after Stop, the next Goal Turn; queued ones clear in
+    // dispatchQueueTransition) makes the last finished settings result old news. An open
+    // proposal is left alone.
     this.settingsProposals?.clearFinished(started.event.taskId);
     // Keeps the answer fresh for Turns that start without a user's action (a queued message, the
     // next Goal Turn), which read it from the cache while it lasts.
@@ -6609,6 +6610,8 @@ export class IpcRouter {
 
   private dispatchQueueTransition(transition: QueueTransition): void {
     if (transition === null) return;
+    // A queued message starts its Turn here, not through dispatchStarted.
+    this.settingsProposals?.clearFinished(transition.started.event.taskId);
     this.turnLogCategoryByTurn.set(transition.started.turnId, turnLogCategory(transition.started));
     this.turnLogStartedAtByTurn.set(transition.started.turnId, Date.now());
     this.turnLogRuntimeByTurn.set(transition.started.turnId, {
