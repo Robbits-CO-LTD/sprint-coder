@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type {
   SettingsProposalChoice,
+  SettingsProposalCleared,
+  SettingsProposalDismiss,
   SettingsProposalDecision,
   SettingsProposalInput,
   SettingsProposalOutcome,
@@ -63,7 +65,22 @@ export class SettingsProposalService {
     { view: SettingsProposalView; timer: NodeJS.Timeout }
   >();
 
-  constructor(private readonly publish: (view: SettingsProposalView) => void) {}
+  constructor(
+    private readonly publish: (view: SettingsProposalView) => void,
+    private readonly cleared: (cleared: SettingsProposalCleared) => void = () => undefined,
+  ) {}
+
+  /** The user closed a finished result. Only the exact revision they saw is removed. */
+  dismiss(input: SettingsProposalDismiss): void {
+    const result = this.finished.get(input.taskId)?.view;
+    if (result?.id !== input.id || result.revision !== input.revision) return;
+    this.clearResult(input.taskId);
+  }
+
+  /** A new Turn makes the previous result old news; an open proposal is left alone. */
+  clearFinished(taskId: string): void {
+    this.clearResult(taskId);
+  }
 
   view(taskId: string): SettingsProposalView | null {
     return this.active.get(taskId)?.view ?? this.finished.get(taskId)?.view ?? null;
@@ -144,7 +161,7 @@ export class SettingsProposalService {
 
   dispose(): void {
     for (const taskId of this.active.keys()) this.endWaiting(taskId, 'canceled');
-    for (const taskId of this.finished.keys()) this.clearResult(taskId);
+    for (const taskId of this.finished.keys()) this.clearResult(taskId, false);
   }
 
   private isCurrent(proposal: ActiveProposal): boolean {
@@ -220,7 +237,7 @@ export class SettingsProposalService {
     this.active.delete(taskId);
     clearTimeout(proposal.expire);
     proposal.removeAbort();
-    const timer = setTimeout(() => this.finished.delete(taskId), retainedResultMs);
+    const timer = setTimeout(() => this.clearResult(taskId), retainedResultMs);
     timer.unref();
     const { details: _details, choices: _choices, files: _files, ...publicView } = proposal.view;
     const view: SettingsProposalView = {
@@ -235,9 +252,11 @@ export class SettingsProposalService {
     this.publish(view);
   }
 
-  private clearResult(taskId: string): void {
+  private clearResult(taskId: string, notify = true): void {
     const previous = this.finished.get(taskId);
-    if (previous) clearTimeout(previous.timer);
+    if (!previous) return;
+    clearTimeout(previous.timer);
     this.finished.delete(taskId);
+    if (notify) this.cleared({ taskId, id: previous.view.id });
   }
 }

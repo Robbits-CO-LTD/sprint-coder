@@ -1051,52 +1051,6 @@ body.is-resizing-sidebar iframe {
     opacity: 1;
   }
 }
-.project-reference-folders {
-  display: grid;
-  gap: 8px;
-  padding-top: 4px;
-}
-.project-reference-folders .project-folders-heading {
-  align-items: center;
-}
-.project-folders-heading strong {
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-}
-.project-reference-folders > p,
-.project-reference-folder-list {
-  padding: 0 8px;
-}
-.project-reference-folder-list {
-  display: grid;
-  max-height: 220px;
-  margin: 0;
-  overflow: auto;
-  gap: 4px;
-  list-style: none;
-}
-.project-reference-folder-list li {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.project-reference-folder-list li span {
-  overflow-wrap: anywhere;
-}
-.project-reference-folders button {
-  flex-shrink: 0;
-  padding: 4px 9px;
-  border-radius: var(--r-xs);
-  background: var(--neutral-wash);
-  color: var(--text-primary);
-  font-size: 12px;
-}
-.project-reference-folders button:hover:not(:disabled) {
-  background: var(--neutral-wash-strong);
-}
-
 /* ---------- Main / Task header ---------- */
 .graph-panel {
   display: flex;
@@ -2403,6 +2357,48 @@ body.is-resizing-sidebar iframe {
 .settings-proposal-card .approval-card__actions {
   flex-wrap: wrap;
 }
+/* A finished result is a note, not a request: neutral surface, one line, closable. Only the icon
+   says whether it needs another look. */
+.settings-proposal-card[data-phase='finished'] {
+  padding: 8px 8px 8px 12px;
+  border-color: var(--hairline-strong);
+  background: var(--bg-panel);
+}
+.settings-proposal-result {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.settings-proposal-result__icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-muted);
+}
+.settings-proposal-card[data-tone='attention'] .settings-proposal-result__icon {
+  color: var(--warning);
+}
+.settings-proposal-result__body {
+  flex: 1;
+  min-width: 0;
+}
+.settings-proposal-result h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+}
+.settings-proposal-result .settings-proposal-status {
+  margin: 0;
+}
+.settings-proposal-result .settings-proposal-status + .settings-proposal-status {
+  margin-top: 4px;
+}
+.settings-proposal-dismiss {
+  color: var(--text-muted);
+}
+.settings-proposal-dismiss:hover {
+  color: var(--text-primary);
+}
 .settings-proposal-status {
   margin: 8px 0 0;
   color: var(--text-secondary);
@@ -2532,7 +2528,7 @@ body.is-resizing-sidebar iframe {
 /* ---------- ContextBar + Composer ---------- */
 .composer-zone {
   flex: none;
-  padding: 8px var(--gutter) 18px;
+  padding: 8px var(--gutter) 16px;
 }
 .composer-inner {
   max-width: var(--measure);
@@ -3540,12 +3536,39 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--accent);
 }
 
-.composer-auto-skill-status {
-  align-self: center;
+/* Which Skills this Task used, on one quiet line that starts at the same left edge as the input. */
+.composer-skill-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  margin: 0 0 4px;
   color: var(--text-muted);
   font-size: 12px;
-  letter-spacing: 0.02em;
-  padding: 2px 6px;
+  line-height: 16px;
+}
+.composer-skill-status > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* What the AI asked for next (a folder, a Skill): its own strip above the input, not mixed into it. */
+.chat-continuation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 0 0 8px;
+  border-bottom: 1px solid var(--hairline);
+}
+.chat-continuation .composer-action-unavailable,
+.chat-continuation [role='alert'] {
+  max-width: none;
+  margin: 0;
+  text-align: left;
+}
+.chat-continuation [role='alert'] {
+  color: var(--danger);
+  font-size: 12px;
 }
 .composer-attachments {
   display: grid;

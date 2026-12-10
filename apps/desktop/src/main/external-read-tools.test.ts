@@ -9,11 +9,7 @@ import {
   providerTurnToolGuidance,
 } from './provider-workspace-tools';
 import { approvalFactsForTool } from './approval-coordinator';
-import {
-  referenceFolderGuidance,
-  EXTERNAL_READ_GUIDANCE,
-  FOLDER_ADD_REQUEST,
-} from '../chat-continuation';
+import { externalReadGuidance, EXTERNAL_READ_GUIDANCE } from '../chat-continuation';
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -212,18 +208,13 @@ describe('external read tools', () => {
     }
   });
 
-  it('bases Provider guidance on the actual catalog, retaining reference instructions without external tools', () => {
-    const tools = ['read_external_file', 'list_external_directory', 'list_reference_folders'].map(
-      (name) => ({ name }),
-    );
-    expect(referenceFolderGuidance(tools)).toBe(EXTERNAL_READ_GUIDANCE);
-    expect(referenceFolderGuidance(tools)).not.toContain(FOLDER_ADD_REQUEST);
+  it('bases Provider guidance on the actual catalog', () => {
+    const tools = ['read_external_file', 'list_external_directory'].map((name) => ({ name }));
+    expect(externalReadGuidance(tools)).toBe(EXTERNAL_READ_GUIDANCE);
     expect(
       providerTurnToolGuidance({ platform: process.platform, roots: [], toolCalling: true, tools }),
     ).toContain(EXTERNAL_READ_GUIDANCE);
-    expect(referenceFolderGuidance([{ name: 'list_reference_folders' }])).toContain(
-      FOLDER_ADD_REQUEST,
-    );
-    expect(referenceFolderGuidance([])).not.toContain(EXTERNAL_READ_GUIDANCE);
+    expect(externalReadGuidance([{ name: 'read_external_file' }])).toBeNull();
+    expect(externalReadGuidance([])).toBeNull();
   });
 });

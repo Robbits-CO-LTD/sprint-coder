@@ -1,16 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { SettingsProposalDecision, SettingsProposalView } from '@sprint-coder/contracts';
 import { SKILL_CONFLICT_REASONS } from '../../../skill-feedback';
-import { ShieldAlert } from '../icons';
+import { Check, ShieldAlert, TriangleAlert, X } from '../icons';
 import { useAppStore } from '../../store/appStore';
 
 const ACTIONS = {
-  add_reference_folder: {
-    title: '参照フォルダーの追加',
-    scope: '選んだフォルダーをこのプロジェクトに読み取り専用で登録します。',
-    select: '参照フォルダーを選ぶ',
-    approve: '読み取り専用で追加',
-  },
   install_skill_draft: {
     title: 'Skillのインストール',
     scope: '確認したSkillの下書きをカタログに追加します。',
@@ -29,9 +23,6 @@ const ACTIONS = {
 >;
 
 const OUTCOMES = {
-  reference_added: '参照フォルダーを読み取り専用で追加しました。',
-  reference_already_registered: 'この参照フォルダーは登録済みです。',
-  reference_unchanged: '参照フォルダーは追加されませんでした。',
   skill_installed: 'Skillをインストールしました。',
   skill_name_conflict: `Skillをインストールできませんでした。${SKILL_CONFLICT_REASONS.nameExists}`,
   github_login_present: 'github.comのローカル認証情報があります。',
@@ -45,6 +36,14 @@ const OUTCOMES = {
   failed: '操作を完了できませんでした。',
   unknown: '反映結果を確認できませんでした。設定画面で確認してください。',
 } satisfies Record<NonNullable<SettingsProposalView['outcome']>, string>;
+
+/** Finished results that need nothing more from the user; the rest ask them to look again. */
+const SETTLED_OUTCOMES: ReadonlySet<SettingsProposalView['outcome']> = new Set([
+  'skill_installed',
+  'github_login_present',
+  'declined',
+  'canceled',
+]);
 
 type Decision = SettingsProposalDecision['decision'];
 type ProposalRevision = Pick<SettingsProposalDecision, 'taskId' | 'id' | 'revision'>;
@@ -88,6 +87,13 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
       sequence += 1;
       accept(next);
     });
+    // Main forgets a finished result when it expires, is dismissed or the next Turn starts. Only
+    // that same proposal goes away; a newer one for this Task stays.
+    const unsubscribeCleared = api.subscribeCleared((cleared) => {
+      if (!live || cleared.taskId !== taskId) return;
+      sequence += 1;
+      setProposal((previous) => (previous?.id === cleared.id ? null : previous));
+    });
     const load = async () => {
       const owner = ++sequence;
       try {
@@ -109,6 +115,7 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
       refresh.current = null;
       decisionInFlight.current = null;
       unsubscribe();
+      unsubscribeCleared();
     };
   }, [api, taskId]);
 
@@ -179,6 +186,67 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
       setUnconfirmed((current) => (current === checked ? null : current));
   }
 
+  function dismiss(): void {
+    if (!api || proposal?.phase !== 'finished') return;
+    const closed = { taskId, id: proposal.id, revision: proposal.revision };
+    setProposal((previous) =>
+      previous?.id === closed.id && previous.revision === closed.revision ? null : previous,
+    );
+    void api.dismiss(closed).catch(() => undefined);
+  }
+
+  if (proposal.phase === 'finished') {
+    const settled = SETTLED_OUTCOMES.has(proposal.outcome);
+    const Icon = settled ? Check : TriangleAlert;
+    return (
+      <section
+        ref={card}
+        className="approval-card settings-proposal-card"
+        data-phase="finished"
+        data-tone={settled ? 'settled' : 'attention'}
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        onKeyDown={(event) => {
+          if (event.key !== 'Escape') return;
+          event.stopPropagation();
+          dismiss();
+        }}
+      >
+        <div className="settings-proposal-result">
+          <Icon size={16} aria-hidden="true" className="settings-proposal-result__icon" />
+          <div className="settings-proposal-result__body">
+            <h3 id={titleId}>{action.title}</h3>
+            <p className="settings-proposal-status" role="status">
+              {proposal.outcome === undefined ? OUTCOMES.unknown : OUTCOMES[proposal.outcome]}
+            </p>
+            {proposal.outcome === 'github_cli_missing' && (
+              <p className="settings-proposal-status">
+                公式サイト（<code>https://cli.github.com/</code>）の手順で GitHub CLI を入れたら、
+                ターミナルで <code>gh auth login --hostname github.com</code> を実行してください。
+                その後、Sprint Coder を開き直すと、チャットでログイン状態を再確認できます。
+              </p>
+            )}
+            {proposal.outcome === 'github_login_unavailable' && (
+              <p className="settings-proposal-status">
+                ターミナルで <code>gh auth status --hostname github.com</code> を実行すると、
+                ターミナル側のログイン状態を確認できます。ログインが必要なら、
+                <code>gh auth login --hostname github.com</code> を実行してください。
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            className="sf-dismiss settings-proposal-dismiss"
+            aria-label="この結果を閉じる"
+            onClick={dismiss}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section
       ref={card}
@@ -192,140 +260,116 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
         <ShieldAlert size={16} aria-hidden="true" />
         {action.title}
       </h3>
-      {proposal.phase === 'finished' ? (
-        <>
-          <p className="settings-proposal-status" role="status">
-            {proposal.outcome === undefined ? OUTCOMES.unknown : OUTCOMES[proposal.outcome]}
-          </p>
-          {proposal.outcome === 'github_cli_missing' && (
-            <p className="settings-proposal-status">
-              公式サイト（<code>https://cli.github.com/</code>）の手順で GitHub CLI を入れたら、
-              ターミナルで <code>gh auth login --hostname github.com</code> を実行してください。
-              その後、Sprint Coder を開き直すと、チャットでログイン状態を再確認できます。
-            </p>
-          )}
-          {proposal.outcome === 'github_login_unavailable' && (
-            <p className="settings-proposal-status">
-              ターミナルで <code>gh auth status --hostname github.com</code> を実行すると、
-              ターミナル側のログイン状態を確認できます。ログインが必要なら、
-              <code>gh auth login --hostname github.com</code> を実行してください。
-            </p>
-          )}
-        </>
-      ) : (
-        <>
-          <p className="settings-proposal-status">{action.scope}</p>
-          <dl className="approval-card__facts">
-            <div>
-              <dt>タスク</dt>
-              <dd>{taskTitle}</dd>
-            </div>
-            {proposal.projectLabel && (
-              <div>
-                <dt>プロジェクト</dt>
-                <dd>{proposal.projectLabel}</dd>
-              </div>
-            )}
-            {showTarget && proposal.target && (
-              <div>
-                <dt>対象</dt>
-                <dd>
-                  <code>{proposal.target}</code>
-                </dd>
-              </div>
-            )}
-            {showTarget && proposal.details && (
-              <div>
-                <dt>確認内容</dt>
-                <dd>
-                  <code>{proposal.details}</code>
-                </dd>
-              </div>
-            )}
-          </dl>
-          {skillInstall &&
-            selection &&
-            (choices.length > 0 ? (
-              <label className="settings-proposal-choice">
-                インストールするSkillの下書き
-                <select
-                  value={choiceId ?? ''}
-                  disabled={busy || uncertain}
-                  onChange={(event) => setSkillChoice({ ...scope, choiceId: event.target.value })}
-                >
-                  <option value="">下書きを選択</option>
-                  {choices.map((choice) => (
-                    <option key={choice.id} value={choice.id} disabled={choice.requiresConversion}>
-                      {choice.label}
-                      {choice.requiresConversion && '（変換が必要）'}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : (
-              <p className="settings-proposal-status">選べるSkillの下書きがありません。</p>
-            ))}
-          {hasConversionDraft && (
-            <p className="settings-proposal-status">
-              変換が必要な下書きは、設定のSkillで理由を確認できます。
-            </p>
-          )}
-          {files.length > 0 && (
-            <details
-              key={`${proposal.id}:${proposal.revision}`}
-              className="settings-proposal-files"
-              onToggle={(event) => setReviewedSkill(event.currentTarget.open ? scope : null)}
+      <p className="settings-proposal-status">{action.scope}</p>
+      <dl className="approval-card__facts">
+        <div>
+          <dt>タスク</dt>
+          <dd>{taskTitle}</dd>
+        </div>
+        {proposal.projectLabel && (
+          <div>
+            <dt>プロジェクト</dt>
+            <dd>{proposal.projectLabel}</dd>
+          </div>
+        )}
+        {showTarget && proposal.target && (
+          <div>
+            <dt>対象</dt>
+            <dd>
+              <code>{proposal.target}</code>
+            </dd>
+          </div>
+        )}
+        {showTarget && proposal.details && (
+          <div>
+            <dt>確認内容</dt>
+            <dd>
+              <code>{proposal.details}</code>
+            </dd>
+          </div>
+        )}
+      </dl>
+      {skillInstall &&
+        selection &&
+        (choices.length > 0 ? (
+          <label className="settings-proposal-choice">
+            インストールするSkillの下書き
+            <select
+              value={choiceId ?? ''}
+              disabled={busy || uncertain}
+              onChange={(event) => setSkillChoice({ ...scope, choiceId: event.target.value })}
             >
-              <summary>インストールするファイルを確認</summary>
-              <ul>
-                {files.map((file) => (
-                  <li key={file.path}>
-                    <code>{showDirectionalControls(file.path)}</code>
-                    <pre>{showDirectionalControls(file.content)}</pre>
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-          {skillInstall && approval && files.length === 0 && (
-            <p className="settings-proposal-status">確認できるSkillのファイルがありません。</p>
-          )}
-          {proposal.phase === 'picking' && (
-            <p className="settings-proposal-status" role="status">
-              対象の選択を待っています。
-            </p>
-          )}
-          {proposal.phase === 'applying' && (
-            <p className="settings-proposal-status" role="status">
-              承認した操作を処理中です。
-            </p>
-          )}
-          {uncertain && (
-            <div className="settings-proposal-status">
-              <p role="alert">操作結果を確認できませんでした。現在の状態を再確認してください。</p>
-              <div className="approval-card__actions">
-                <button type="button" disabled={busy} onClick={() => void recheck()}>
-                  状態を再確認
-                </button>
-              </div>
-            </div>
-          )}
-          {actionable && !uncertain && (
-            <div className="approval-card__actions">
-              <button type="button" disabled={busy} onClick={() => void decide('decline')}>
-                拒否
-              </button>
-              <button
-                type="button"
-                className="primary"
-                disabled={busy || (selection ? !canSelect : !canApprove)}
-                onClick={() => void decide(selection ? 'select' : 'approve')}
-              >
-                {selection ? action.select : action.approve}
-              </button>
-            </div>
-          )}
-        </>
+              <option value="">下書きを選択</option>
+              {choices.map((choice) => (
+                <option key={choice.id} value={choice.id} disabled={choice.requiresConversion}>
+                  {choice.label}
+                  {choice.requiresConversion && '（変換が必要）'}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : (
+          <p className="settings-proposal-status">選べるSkillの下書きがありません。</p>
+        ))}
+      {hasConversionDraft && (
+        <p className="settings-proposal-status">
+          変換が必要な下書きは、設定のSkillで理由を確認できます。
+        </p>
+      )}
+      {files.length > 0 && (
+        <details
+          key={`${proposal.id}:${proposal.revision}`}
+          className="settings-proposal-files"
+          onToggle={(event) => setReviewedSkill(event.currentTarget.open ? scope : null)}
+        >
+          <summary>インストールするファイルを確認</summary>
+          <ul>
+            {files.map((file) => (
+              <li key={file.path}>
+                <code>{showDirectionalControls(file.path)}</code>
+                <pre>{showDirectionalControls(file.content)}</pre>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {skillInstall && approval && files.length === 0 && (
+        <p className="settings-proposal-status">確認できるSkillのファイルがありません。</p>
+      )}
+      {proposal.phase === 'picking' && (
+        <p className="settings-proposal-status" role="status">
+          対象の選択を待っています。
+        </p>
+      )}
+      {proposal.phase === 'applying' && (
+        <p className="settings-proposal-status" role="status">
+          承認した操作を処理中です。
+        </p>
+      )}
+      {uncertain && (
+        <div className="settings-proposal-status">
+          <p role="alert">操作結果を確認できませんでした。現在の状態を再確認してください。</p>
+          <div className="approval-card__actions">
+            <button type="button" disabled={busy} onClick={() => void recheck()}>
+              状態を再確認
+            </button>
+          </div>
+        </div>
+      )}
+      {actionable && !uncertain && (
+        <div className="approval-card__actions">
+          <button type="button" disabled={busy} onClick={() => void decide('decline')}>
+            拒否
+          </button>
+          <button
+            type="button"
+            className="primary"
+            disabled={busy || (selection ? !canSelect : !canApprove)}
+            onClick={() => void decide(selection ? 'select' : 'approve')}
+          >
+            {selection ? action.select : action.approve}
+          </button>
+        </div>
       )}
     </section>
   );

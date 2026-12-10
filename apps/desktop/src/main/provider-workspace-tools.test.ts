@@ -28,7 +28,6 @@ import {
   providerTurnToolGuidance,
   ProviderWorkspaceTools,
   projectMemoryAuthorizationFacts,
-  projectReferenceAuthorizationFacts,
   providerDisclosureAuthorizationFacts,
   providerToolsFromSnapshot,
   workspaceToolAuthorizationGuard,
@@ -161,189 +160,6 @@ describe('external Read restrictions at execution', () => {
   });
 });
 
-describe('read-only Project reference folders', () => {
-  async function referenceHarness() {
-    const root = await classifiablePathFixtureRoot('sprint-coder-reference-');
-    const binding = await workspaceMutationBinding(root);
-    const context = {
-      taskId: 'task-reference',
-      turnId: 'turn-reference',
-      workspaceId: null,
-      policyEpoch: 1,
-    };
-    const referenceId = 'authorized-reference';
-    const folder = { id: referenceId, label: 'Reference notes' };
-    let current: { path: string; identityDigest: string } | null = {
-      path: binding.canonicalPath,
-      identityDigest: binding.rootIdentityDigest,
-    };
-    const beforeExecute = vi.fn(() => true);
-    const authorizer = vi.fn<ConstructorParameters<typeof ProviderWorkspaceTools>[0]['authorizer']>(
-      (request) => ({
-        decision: 'allow',
-        reason: 'synthetic-reference-approval',
-        ...(request.entry.requiredCapabilities.length === 0 ? {} : { beforeExecute }),
-      }),
-    );
-    const tools = new ProviderWorkspaceTools({
-      workspaceFor: () => null,
-      rootIdentityFor: () => undefined,
-      policyEpochFor: () => 1,
-      authorizer,
-      referenceFolderRoot: (_context, id) => (id === referenceId ? current : null),
-      referenceReadFilter: () => (path) => !path.endsWith('denied.md'),
-    });
-    const dispatch = (providerName: string, input: unknown, callId: string) =>
-      tools.broker.dispatch({
-        taskId: context.taskId,
-        turnId: context.turnId,
-        providerName,
-        input,
-        callId,
-      });
-    return {
-      root,
-      context,
-      referenceId,
-      folder,
-      tools,
-      authorizer,
-      beforeExecute,
-      dispatch,
-      revoke: () => {
-        current = null;
-      },
-    };
-  }
-
-  it.each(['codex', 'claude', 'grok', 'ollama'])(
-    'offers reference metadata and read-only authority without a Workspace for %s',
-    async (runtime) => {
-      const { root, context, referenceId, folder, tools, authorizer, dispatch } =
-        await referenceHarness();
-      try {
-        await writeFile(join(root, 'notes.md'), 'Build starts on Monday.');
-        const snapshot = tools.startTurn(context, runtime, { referenceFolders: [folder] });
-        const names = providerToolsFromSnapshot(snapshot).map(({ name }) => name);
-        expect(names).toContain('list_reference_folders');
-        expect(names).not.toContain('list_reference_directory');
-        expect(names).toContain('read_reference_file');
-        expect(names).not.toContain('read_file');
-        expect(names).not.toContain('create_file');
-        expect(names).not.toContain('exec_command');
-        await expect(dispatch('list_reference_folders', {}, 'folders')).resolves.toEqual({
-          folders: [folder],
-        });
-        expect(authorizer.mock.calls[0]![0].entry.requiredCapabilities).toEqual([]);
-        await expect(
-          dispatch('read_reference_file', { referenceId, path: 'notes.md' }, 'notes'),
-        ).resolves.toEqual({
-          referenceId,
-          path: 'notes.md',
-          encoding: 'utf-8',
-          content: 'Build starts on Monday.',
-          truncated: false,
-        });
-        const readAuthorization = authorizer.mock.calls[1]![0];
-        expect(readAuthorization.entry.requiredCapabilities).toEqual(['filesystem.external.read']);
-        expect(approvalFactsForTool(readAuthorization, 'filesystem.external.read')).toMatchObject({
-          operation: 'read',
-          resource: { kind: 'external-path', classification: 'external' },
-          resourceSet: { kind: 'path-exact' },
-        });
-        expect(readAuthorization.input).toEqual({ referenceId, path: 'notes.md' });
-        expect(projectReferenceAuthorizationFacts(readAuthorization.input)).toMatchObject({
-          kind: 'read',
-          referenceId,
-          relativePath: 'notes.md',
-          guard: { rootId: referenceId, operation: 'read' },
-        });
-        expect(
-          projectReferenceAuthorizationFacts({ referenceId, path: 'notes.md' }),
-        ).toBeUndefined();
-        expect(workspaceToolAuthorizationGuard(readAuthorization.input)).toBeUndefined();
-      } finally {
-        await tools.dispose();
-      }
-    },
-  );
-
-  it('refuses unsealed IDs, traversals, sensitive text, hard links and directory links', async () => {
-    const { root, context, referenceId, folder, tools, authorizer, dispatch } =
-      await referenceHarness();
-    const outside = await classifiablePathFixtureRoot('sprint-coder-reference-outside-');
-    try {
-      await writeFile(join(root, '.env'), 'SECRET=hidden');
-      await writeFile(join(root, 'denied.md'), 'Hidden by Project settings.');
-      await writeFile(join(root, 'sensitive.md'), 'password: synthetic-example-password');
-      await writeFile(join(outside, 'outside.md'), 'Unregistered file.');
-      await link(join(outside, 'outside.md'), join(root, 'hard-link.md'));
-      await symlink(outside, join(root, 'shortcut'), 'junction');
-      tools.startTurn(context, 'codex', { referenceFolders: [folder] });
-      const attempts = [
-        [{ referenceId: 'unknown', path: 'outside.md' }, /Reference folder is unavailable/],
-        [{ referenceId, path: join(outside, 'outside.md') }, /relative path/],
-        [{ referenceId, path: '..\\outside.md' }, /relative path/],
-        [{ referenceId, path: '.' }, /relative path/],
-        [{ referenceId, path: 'notes\u0085.md' }, /relative path/],
-        [{ referenceId, path: 'notes.md:private' }, /relative path/],
-        [{ referenceId, path: 'shortcut/outside.md' }, /outside|contain|escape/i],
-        [{ referenceId, path: 'hard-link.md' }, /single-link regular file/],
-        [{ referenceId, path: '.env' }, /protected/],
-        [{ referenceId, path: 'denied.md' }, /Project settings/],
-        [{ referenceId, path: 'sensitive.md' }, /Sensitive or uncertain/],
-      ] as const;
-      for (const [index, [input, reason]] of attempts.entries())
-        await expect(dispatch('read_reference_file', input, `rejected-${index}`)).rejects.toThrow(
-          reason,
-        );
-      expect(authorizer).not.toHaveBeenCalled();
-    } finally {
-      await tools.dispose();
-    }
-  });
-
-  it('rechecks live removal after a read is authorized and omits revoked reference grants', async () => {
-    const { root, context, referenceId, folder, tools, beforeExecute, dispatch, revoke } =
-      await referenceHarness();
-    try {
-      await writeFile(join(root, 'notes.md'), 'Build starts on Monday.');
-      tools.startTurn(context, 'codex', { referenceFolders: [folder] });
-      beforeExecute.mockImplementationOnce(() => {
-        revoke();
-        return true;
-      });
-      await expect(
-        dispatch('read_reference_file', { referenceId, path: 'notes.md' }, 'revoked-read'),
-      ).rejects.toThrow('Reference access expired');
-      await expect(dispatch('list_reference_folders', {}, 'revoked-folders')).resolves.toEqual({
-        folders: [],
-      });
-    } finally {
-      await tools.dispose();
-    }
-    expect(beforeExecute).toHaveBeenCalledTimes(1);
-  });
-
-  it('offers only metadata for an empty list and no reference tools without a Project snapshot', async () => {
-    const { context, tools, dispatch } = await referenceHarness();
-    try {
-      const toolsFor = (options?: Parameters<typeof tools.startTurn>[2]) =>
-        providerToolsFromSnapshot(tools.startTurn(context, 'codex', options))
-          .map(({ name }) => name)
-          .filter((name) => name.includes('reference'));
-      expect(toolsFor()).toEqual([]);
-      tools.finishTurn(context.taskId, context.turnId);
-      expect(toolsFor({ referenceFolders: [] })).toEqual(['list_reference_folders']);
-      await expect(dispatch('list_reference_folders', {}, 'empty')).resolves.toEqual({
-        folders: [],
-      });
-    } finally {
-      await tools.dispose();
-    }
-  });
-});
-
 it.each(['codex', 'claude', 'grok', 'ollama'])(
   'dispatches a settings proposal only from the authorized catalog for %s',
   async (runtime) => {
@@ -381,35 +197,26 @@ it.each(['codex', 'claude', 'grok', 'ollama'])(
         properties: {
           action: {
             type: 'string',
-            enum: ['add_reference_folder', 'install_skill_draft', 'check_github_login'],
+            enum: ['install_skill_draft', 'check_github_login'],
           },
           draftId: { type: 'string', minLength: 1, maxLength: 128 },
         },
         required: ['action'],
         additionalProperties: false,
       });
-      for (const action of ['add_reference_folder', 'check_github_login']) {
-        await expect(
-          tools.broker.dispatch({
-            ...call,
-            callId: `invalid-${action}`,
-            input: { action, draftId: 'unrelated-qa-draft' },
-          }),
-        ).rejects.toMatchObject({
-          name: 'ToolInputSchemaMismatchError',
-          hint: expect.stringContaining('Only install_skill_draft accepts draftId'),
-        });
-      }
-      expect(propose).not.toHaveBeenCalled();
-      await expect(tools.broker.dispatch(call)).resolves.toEqual({ outcome: 'declined' });
-      expect(propose).toHaveBeenCalledTimes(1);
       await expect(
         tools.broker.dispatch({
           ...call,
-          callId: 'select-folder',
-          input: { action: 'add_reference_folder' },
+          callId: 'invalid-check_github_login',
+          input: { action: 'check_github_login', draftId: 'unrelated-qa-draft' },
         }),
-      ).resolves.toEqual({ outcome: 'declined' });
+      ).rejects.toMatchObject({
+        name: 'ToolInputSchemaMismatchError',
+        hint: expect.stringContaining('Only install_skill_draft accepts draftId'),
+      });
+      expect(propose).not.toHaveBeenCalled();
+      await expect(tools.broker.dispatch(call)).resolves.toEqual({ outcome: 'declined' });
+      expect(propose).toHaveBeenCalledTimes(1);
       await expect(
         tools.broker.dispatch({
           ...call,

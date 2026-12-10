@@ -1,3 +1,4 @@
+import { uniqueActivatedSkillNames } from '../../lib/activated-skill-names';
 import { providerSkillGroups, skillRuntimeForConnection } from './skill-runtime';
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ClipboardEvent, DragEvent, KeyboardEvent, RefObject } from 'react';
@@ -344,6 +345,10 @@ export function Composer({ taskId }: { taskId: string }) {
   const sendText = storedDraft;
   const activatedSkills =
     useAppStore((s) => s.activatedSkillsByTask[taskId]) ?? EMPTY_ACTIVATED_SKILLS;
+  const activatedSkillNames = useMemo(
+    () => uniqueActivatedSkillNames(activatedSkills),
+    [activatedSkills],
+  );
   const loadSkills = useAppStore((s) => s.loadSkills);
   const setSkillSelection = useAppStore((s) => s.setSkillSelection);
   // The V2 Model Picker replaces the legacy chip only once Main has answered `true` for *this*
@@ -1340,14 +1345,16 @@ export function Composer({ taskId }: { taskId: string }) {
                 onSelect={selectSlashItem}
               />
             )}
-            {autoSkillCount > 0 && (
-              <div className="composer-auto-skill-status" aria-label="AI自動選択候補">
-                Auto Skills {autoSkillCount}
-              </div>
-            )}
-            {activatedSkills.length > 0 && (
-              <div className="composer-auto-skill-status" aria-label="このタスクで発火したSkill">
-                Activated {activatedSkills.map(({ name }) => name).join(', ')}
+            {(autoSkillCount > 0 || activatedSkillNames.length > 0) && (
+              <div className="composer-skill-status">
+                {activatedSkillNames.length > 0 && (
+                  <span aria-label="このタスクで発火したSkill">
+                    使ったSkill：{activatedSkillNames.join('、')}
+                  </span>
+                )}
+                {autoSkillCount > 0 && (
+                  <span aria-label="AI自動選択候補">自動選択の候補 {autoSkillCount}件</span>
+                )}
               </div>
             )}
             {draftAttachments.length > 0 && (

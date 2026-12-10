@@ -22,7 +22,7 @@ import { prepareExecutionSpec, projectCommandFacts } from './command-runner';
 import type { ProjectPermissionSettings } from './project-permission-settings';
 import {
   createPathGuard,
-  referencePermissionResourceFromGuard,
+  externalPermissionResourceFromGuard,
   workspacePermissionResourceFromGuard,
   type PathGuard,
 } from './path-guard';
@@ -89,7 +89,6 @@ function fixture(
     snapshotGlobal?(): ProjectPermissionSettings;
   },
   secondaryRoot?: string,
-  referenceFolderRoot?: ConstructorParameters<typeof PermissionBroker>[3],
   rootless: boolean | 'null' | 'missing-identity' = false,
 ) {
   const events: string[] = [];
@@ -227,16 +226,15 @@ function fixture(
               digest: '',
             },
         },
-    referenceFolderRoot,
   );
   return { broker, events, audits, pending };
 }
 
-function referenceInput(guard: PathGuard) {
+function externalReadInput(guard: PathGuard) {
   const external: PermissionRequest = {
     ...request,
     capability: 'filesystem.external.read',
-    resource: referencePermissionResourceFromGuard(guard),
+    resource: externalPermissionResourceFromGuard(guard),
   };
   const externalCeiling: CapabilityCeiling = {
     ...ceiling,
@@ -252,7 +250,6 @@ function referenceInput(guard: PathGuard) {
     taskId: request.taskId,
     turnId: 'turn-1',
     request: external,
-    referenceRead: { referenceId: guard.rootId, guard },
     now: NOW,
     basePolicy: {
       managedDeny: [],
@@ -310,7 +307,6 @@ describe('Main PermissionBroker', () => {
           }),
         },
         undefined,
-        undefined,
         denial !== 'workspace',
       );
       if (preset !== 'auto') await broker.setAccessPreset('task-1', preset, 2);
@@ -328,7 +324,7 @@ describe('Main PermissionBroker', () => {
             taskId: 'task-1',
             turnId: 'turn-1',
             now: NOW,
-            basePolicy: referenceInput(pathGuard).basePolicy,
+            basePolicy: externalReadInput(pathGuard).basePolicy,
             externalRead: toolRequest.input,
             request: {
               ...request,
@@ -433,7 +429,6 @@ describe('Main PermissionBroker', () => {
           snapshotGlobal: () => global,
         },
         undefined,
-        undefined,
         rootless,
       );
       expect(broker.externalReadFilter('task-1', 'turn-1', pathGuard)(pathGuard.resolvedPath)).toBe(
@@ -457,7 +452,6 @@ describe('Main PermissionBroker', () => {
           snapshotGlobal: () => ({ ...emptySettings, valid: invalid !== 'global' }),
         },
         undefined,
-        undefined,
         invalid === 'identity' ? 'missing-identity' : false,
       );
       expect(broker.externalReadFilter('task-1', 'turn-1', pathGuard)(pathGuard.resolvedPath)).toBe(
@@ -466,109 +460,22 @@ describe('Main PermissionBroker', () => {
     },
   );
 
-  it.each(['ask', 'auto'] as const)(
-    'honors only the live reference read in %s mode',
-    async (preset) => {
-      const referenceId = 'selected-reference';
-      const guard = await createPathGuard({
-        rootId: referenceId,
-        workspacePath: selectedWorkspacePath,
-        targetPath: 'src/app.ts',
-        operation: 'read',
-      });
-      let selected = true;
-      const { broker } = fixture(
-        undefined,
-        [],
-        { snapshot: () => emptySettings },
-        undefined,
-        (_taskId, id) =>
-          selected && id === referenceId
-            ? { path: guard.workspacePath, identityDigest: guard.rootIdentityDigest }
-            : null,
-      );
-      if (preset === 'ask') await broker.setAccessPreset(request.taskId, preset, 2);
-      const input = referenceInput(guard);
-      expect(broker.preview(input).decision).toBe('allow');
-      expect(() =>
-        broker.preview({
-          ...input,
-          request: {
-            ...input.request,
-            capability: 'filesystem.external.write',
-            operation: 'write',
-          },
-        }),
-      ).toThrow();
-      expect(() =>
-        broker.preview({ ...input, referenceRead: { referenceId: 'not-selected', guard } }),
-      ).toThrow();
-      selected = false;
-      expect(() => broker.preview(input)).toThrow();
-    },
-  );
-
-  it.each(['ask', 'auto'] as const)(
-    'blocks a global read restriction with zero work roots in %s mode',
-    async (preset) => {
-      const guard = await createPathGuard({
-        rootId: 'reference-only',
-        workspacePath: selectedWorkspacePath,
-        targetPath: 'src/app.ts',
-        operation: 'read',
-      });
-      let global = { ...emptySettings, deny: ['Read(src/**)'] };
-      const { broker } = fixture(
-        undefined,
-        [],
-        { snapshot: () => emptySettings, snapshotGlobal: () => global },
-        undefined,
-        () => ({ path: guard.workspacePath, identityDigest: guard.rootIdentityDigest }),
-        true,
-      );
-      if (preset === 'ask') await broker.setAccessPreset(request.taskId, preset, 2);
-      const input = referenceInput(guard);
-      const decision = () => broker.preview(input).decision;
-      expect(decision()).toBe('deny');
-      expect(
-        broker.referenceReadFilter(input.taskId, input.turnId, guard)(guard.resolvedPath),
-      ).toBe(false);
-      global = { ...emptySettings, valid: false };
-      expect(decision()).toBe('deny');
-      global = emptySettings;
-      expect(decision()).toBe('allow');
-    },
-  );
-
-  it.each(['ask', 'auto'] as const)(
-    'preserves workspace-relative read restrictions through parent and child references in %s mode',
-    async (preset) => {
-      const targets = [
-        { workspacePath: testRoot, targetPath: 'workspace/src/app.ts' },
-        { workspacePath: join(selectedWorkspacePath, 'src'), targetPath: 'app.ts' },
-      ];
-      for (const target of targets) {
-        const guard = await createPathGuard({
-          ...target,
-          rootId: 'nested-reference',
-          operation: 'read',
-        });
-        const { broker } = fixture(
-          undefined,
-          [],
-          { snapshot: () => ({ ...emptySettings, deny: ['Read(src/**)'] }) },
-          undefined,
-          () => ({ path: guard.workspacePath, identityDigest: guard.rootIdentityDigest }),
-        );
-        if (preset === 'ask') await broker.setAccessPreset(request.taskId, preset, 2);
-        const input = referenceInput(guard);
-        expect(broker.preview(input).decision).toBe('deny');
-        expect(
-          broker.referenceReadFilter(input.taskId, input.turnId, guard)(guard.resolvedPath),
-        ).toBe(false);
-      }
-    },
-  );
+  it('rejects an external path that was not prepared by the external read tools', async () => {
+    const guard = await createPathGuard({
+      rootId: 'unprepared-external',
+      workspacePath: selectedWorkspacePath,
+      targetPath: 'src/app.ts',
+      operation: 'read',
+    });
+    const { broker } = fixture(undefined, [], { snapshot: () => emptySettings });
+    const input = externalReadInput(guard);
+    expect(() => broker.preview(input)).toThrow(
+      'External path execution boundary is not available',
+    );
+    expect(() => broker.preview({ ...input, externalRead: { path: guard.resolvedPath } })).toThrow(
+      'External read execution boundary is not available',
+    );
+  });
 
   it('admits an Auto workspace read once after the selected model approves its bound facts', async () => {
     const { broker } = fixture();
