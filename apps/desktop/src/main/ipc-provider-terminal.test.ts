@@ -575,8 +575,6 @@ it.each([
     if (rejectTools === 'external') {
       const first = execute.mock.calls[0]![1].messages.map(({ content }) => content).join('\n');
       expect(first).toContain('Project外のファイルは read_external_file / list_external_directory');
-      expect(first).not.toContain('参照フォルダーを追加してください。');
-      expect(first).not.toContain('参照フォルダーを登録する手順');
       const retried = execute.mock.calls[1]![1];
       expect(retried.tools).toBeUndefined();
       expect(retried.messages.map(({ content }) => content).join('\n')).not.toContain(

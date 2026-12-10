@@ -17,7 +17,7 @@ const selection: SettingsProposalView = {
   turnId: 'turn-a',
   id: 'proposal-a',
   revision: 1,
-  action: 'add_reference_folder',
+  action: 'check_github_login',
   phase: 'selection',
   projectLabel: '確認用プロジェクト',
   target: '',
@@ -34,6 +34,8 @@ let host: HTMLDivElement;
 let root: Root;
 let current: Map<string, SettingsProposalView>;
 let subscribers: Set<(view: SettingsProposalView) => void>;
+let clearedSubscribers: Set<(cleared: { taskId: string; id: string }) => void>;
+let dismiss: ReturnType<typeof vi.fn>;
 let get: ReturnType<typeof vi.fn>;
 let decide: ReturnType<typeof vi.fn>;
 let unsubscribed: ReturnType<typeof vi.fn>;
@@ -43,6 +45,8 @@ beforeEach(() => {
   useAppStore.setState({ selectedTaskId: 'task-a' });
   current = new Map();
   subscribers = new Set();
+  clearedSubscribers = new Set();
+  dismiss = vi.fn().mockResolvedValue(undefined);
   get = vi.fn(async (taskId: string) => current.get(taskId) ?? null);
   decide = vi.fn().mockResolvedValue(undefined);
   unsubscribed = vi.fn();
@@ -52,6 +56,11 @@ beforeEach(() => {
       settingsProposals: {
         get,
         decide,
+        dismiss,
+        subscribeCleared(listener: (cleared: { taskId: string; id: string }) => void) {
+          clearedSubscribers.add(listener);
+          return () => clearedSubscribers.delete(listener);
+        },
         subscribe(listener: (view: SettingsProposalView) => void) {
           subscribers.add(listener);
           return () => {
@@ -103,9 +112,13 @@ function publish(proposal: SettingsProposalView): void {
 }
 
 it('removes the previous task’s completed proposal from the chat when switching tasks', async () => {
-  current.set(selection.taskId, { ...selection, phase: 'finished', outcome: 'reference_added' });
+  current.set(selection.taskId, {
+    ...selection,
+    phase: 'finished',
+    outcome: 'github_login_present',
+  });
   await mount();
-  expect(host.textContent).toContain('読み取り専用で追加しました');
+  expect(host.textContent).toContain('github.comのローカル認証情報があります');
   await mount('task-b');
   expect(host.querySelector('.settings-proposal-card')).toBeNull();
   await mount();
@@ -136,24 +149,24 @@ it('preserves an update received before get finishes and ignores other tasks or 
   });
   expect(host.textContent).toContain('Selected directory');
   expect(host.textContent).not.toContain('Other Project');
-  expect(button('読み取り専用で追加')).toBeDefined();
-  expect(button('参照フォルダーを選ぶ')).toBeUndefined();
+  expect(button('ログイン状態を確認')).toBeDefined();
+  expect(button('対象を選ぶ')).toBeUndefined();
   expect(document.activeElement).toBe(host.querySelector('section'));
   expect(decide).not.toHaveBeenCalled();
 });
 
-it('selects a folder once, requests separate approval and removes target details on completion', async () => {
+it('selects a target once, requests separate approval and removes target details on completion', async () => {
   current.set(selection.taskId, selection);
   await mount();
-  expect(host.textContent).toContain('読み取り専用');
+  expect(host.textContent).toContain('github.comのローカル認証状態を確認します');
   expect(host.textContent).toContain('タスク名 task-a');
   expect(host.textContent).toContain(selection.projectLabel);
   expect(decide).not.toHaveBeenCalled();
   const picking = deferred<void>();
   decide.mockReturnValueOnce(picking.promise);
   await act(async () => {
-    button('参照フォルダーを選ぶ')!.click();
-    button('参照フォルダーを選ぶ')!.click();
+    button('対象を選ぶ')!.click();
+    button('対象を選ぶ')!.click();
     publish({ ...selection, revision: 2, phase: 'picking' });
   });
   expect(decide).toHaveBeenCalledExactlyOnceWith({
@@ -163,7 +176,7 @@ it('selects a folder once, requests separate approval and removes target details
     decision: 'select',
   });
   expect(host.textContent).toContain('対象の選択を待っています');
-  expect(button('読み取り専用で追加')).toBeUndefined();
+  expect(button('ログイン状態を確認')).toBeUndefined();
   await act(async () => {
     publish({
       ...selection,
@@ -179,7 +192,7 @@ it('selects a folder once, requests separate approval and removes target details
   const applying = deferred<void>();
   decide.mockReturnValueOnce(applying.promise);
   await act(async () => {
-    button('読み取り専用で追加')!.click();
+    button('ログイン状態を確認')!.click();
     publish({ ...selection, revision: 4, phase: 'applying', target: 'Selected directory' });
   });
   expect(decide).toHaveBeenLastCalledWith({
@@ -189,22 +202,22 @@ it('selects a folder once, requests separate approval and removes target details
     decision: 'approve',
   });
   expect(host.textContent).toContain('承認した操作を処理中');
-  expect(host.textContent).not.toContain('追加しました');
+  expect(host.textContent).not.toContain('認証情報があります');
   await act(async () => {
     publish({
       ...selection,
       revision: 5,
       phase: 'finished',
-      outcome: 'reference_added',
+      outcome: 'github_login_present',
       target: 'Selected directory',
       details: 'Physical location shown for confirmation',
     });
     applying.resolve(undefined);
   });
-  expect(host.textContent).toContain('参照フォルダーを読み取り専用で追加しました');
+  expect(host.textContent).toContain('github.comのローカル認証情報があります');
   expect(host.textContent).not.toContain('Selected directory');
   expect(host.textContent).not.toContain('Physical location shown for confirmation');
-  expect(button('読み取り専用で追加')).toBeUndefined();
+  expect(button('ログイン状態を確認')).toBeUndefined();
 });
 
 it('requires an explicit Skill choice and a separate review of the current draft before installing', async () => {
@@ -343,10 +356,10 @@ it('does not replay a decision whose response was lost and can recheck before de
   current.set(selection.taskId, selection);
   await mount();
   decide.mockRejectedValueOnce(new Error('Synthetic transport detail'));
-  await act(async () => button('参照フォルダーを選ぶ')!.click());
+  await act(async () => button('対象を選ぶ')!.click());
   expect(host.textContent).toContain('操作結果を確認できませんでした');
   expect(host.textContent).not.toContain('Synthetic transport detail');
-  expect(button('参照フォルダーを選ぶ')).toBeUndefined();
+  expect(button('対象を選ぶ')).toBeUndefined();
   await act(async () => button('状態を再確認')!.click());
   expect(decide).toHaveBeenCalledOnce();
   await act(async () => {
@@ -408,4 +421,57 @@ it.each([
   expect(host.textContent).toContain(firstStep);
   expect(host.textContent).toContain('gh auth login --hostname github.com');
   expect(decide).not.toHaveBeenCalled();
+});
+
+it('closes a finished result with its button or Escape and tells Main which revision closed', async () => {
+  current.set(selection.taskId, {
+    ...selection,
+    revision: 4,
+    phase: 'finished',
+    outcome: 'github_login_present',
+  });
+  await mount();
+  const card = host.querySelector<HTMLElement>('.settings-proposal-card')!;
+  expect(card.dataset.tone).toBe('settled');
+  expect(host.textContent).not.toContain('拒否');
+  await act(async () =>
+    host.querySelector<HTMLButtonElement>('[aria-label="この結果を閉じる"]')!.click(),
+  );
+  expect(dismiss).toHaveBeenCalledExactlyOnceWith({
+    taskId: 'task-a',
+    id: 'proposal-a',
+    revision: 4,
+  });
+  expect(host.querySelector('.settings-proposal-card')).toBeNull();
+
+  await act(async () =>
+    publish({ ...selection, id: 'proposal-b', revision: 1, phase: 'finished', outcome: 'failed' }),
+  );
+  const next = host.querySelector<HTMLElement>('.settings-proposal-card')!;
+  expect(next.dataset.tone).toBe('attention');
+  await act(async () =>
+    next.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+  );
+  expect(dismiss).toHaveBeenLastCalledWith({ taskId: 'task-a', id: 'proposal-b', revision: 1 });
+  expect(host.querySelector('.settings-proposal-card')).toBeNull();
+});
+
+it('drops a result Main cleared but keeps a newer proposal for the same Task', async () => {
+  current.set(selection.taskId, { ...selection, phase: 'finished', outcome: 'declined' });
+  await mount();
+  expect(host.querySelector('.settings-proposal-card')).not.toBeNull();
+  await act(async () => {
+    for (const listener of clearedSubscribers) listener({ taskId: 'other-task', id: 'proposal-a' });
+  });
+  expect(host.querySelector('.settings-proposal-card')).not.toBeNull();
+  await act(async () => {
+    for (const listener of clearedSubscribers) listener({ taskId: 'task-a', id: 'proposal-a' });
+  });
+  expect(host.querySelector('.settings-proposal-card')).toBeNull();
+
+  await act(async () => publish({ ...selection, id: 'proposal-c' }));
+  await act(async () => {
+    for (const listener of clearedSubscribers) listener({ taskId: 'task-a', id: 'proposal-a' });
+  });
+  expect(button('対象を選ぶ')).toBeDefined();
 });

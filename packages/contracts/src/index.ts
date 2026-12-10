@@ -12,22 +12,14 @@ const idSchema = z.string().min(1).max(128);
 const timestampSchema = z.string().datetime();
 const taskTextSchema = z.string().max(100_000);
 
-export const settingsProposalActionSchema = z.enum([
-  'add_reference_folder',
-  'install_skill_draft',
-  'check_github_login',
-]);
+export const settingsProposalActionSchema = z.enum(['install_skill_draft', 'check_github_login']);
 export const settingsProposalInputSchema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('add_reference_folder') }).strict(),
   z.object({ action: z.literal('install_skill_draft'), draftId: idSchema.optional() }).strict(),
   z.object({ action: z.literal('check_github_login') }).strict(),
 ]);
 export type SettingsProposalInput = z.infer<typeof settingsProposalInputSchema>;
 
 export const settingsProposalOutcomeSchema = z.enum([
-  'reference_added',
-  'reference_already_registered',
-  'reference_unchanged',
   'skill_installed',
   'skill_name_conflict',
   'github_login_present',
@@ -80,6 +72,14 @@ export const settingsProposalDecisionSchema = z
   })
   .strict();
 export type SettingsProposalDecision = z.infer<typeof settingsProposalDecisionSchema>;
+/** Closes a finished result; it names the revision shown so a newer proposal is never closed. */
+export const settingsProposalDismissSchema = z
+  .object({ taskId: idSchema, id: idSchema, revision: z.number().int().positive() })
+  .strict();
+export type SettingsProposalDismiss = z.infer<typeof settingsProposalDismissSchema>;
+/** Main forgot a finished result (closed, expired, or the next Turn started). */
+export const settingsProposalClearedSchema = z.object({ taskId: idSchema, id: idSchema }).strict();
+export type SettingsProposalCleared = z.infer<typeof settingsProposalClearedSchema>;
 
 function isSafeSkillDraftPath(value: string): boolean {
   if (value.startsWith('/') || value.includes('\\')) return false;
@@ -4639,34 +4639,6 @@ export const projectReferenceRemoveInputSchema = z
   .object({ referenceId: idSchema, expectedRevision: z.number().int().positive() })
   .strict();
 export type ProjectReference = z.infer<typeof projectReferenceSchema>;
-export const PROJECT_REFERENCE_FOLDER_LIMIT = 16;
-export const projectReferenceFolderSchema = z
-  .object({ id: idSchema, label: z.string().min(1).max(255) })
-  .strict();
-export const projectReferenceFolderListSchema = z
-  .array(projectReferenceFolderSchema)
-  .max(PROJECT_REFERENCE_FOLDER_LIMIT);
-export const projectReferenceFolderPickResultSchema = z
-  .object({
-    added: projectReferenceFolderListSchema,
-    alreadyRegistered: z.number().int().nonnegative(),
-    skipped: z.number().int().nonnegative(),
-    canceled: z.boolean(),
-  })
-  .strict();
-export const projectReferenceFolderRemoveInputSchema = z
-  .object({ projectId: idSchema, referenceId: idSchema })
-  .strict();
-export const projectReferenceFolderAvailabilityInputSchema = z
-  .object({
-    taskId: idSchema,
-    referenceIds: z.array(idSchema).min(1).max(PROJECT_REFERENCE_FOLDER_LIMIT).optional(),
-  })
-  .strict();
-export type ProjectReferenceFolder = z.infer<typeof projectReferenceFolderSchema>;
-export type ProjectReferenceFolderPickResult = z.infer<
-  typeof projectReferenceFolderPickResultSchema
->;
 export const projectMemorySchema = z
   .object({
     id: idSchema,
@@ -5032,12 +5004,6 @@ export interface SprintCoderApi {
       }): Promise<ProjectReference>;
       remove(input: { referenceId: string; expectedRevision: number }): Promise<void>;
     };
-    referenceFolders: {
-      available(taskId: string, referenceIds?: readonly string[]): Promise<boolean>;
-      list(projectId: string): Promise<ProjectReferenceFolder[]>;
-      pick(projectId: string): Promise<ProjectReferenceFolderPickResult>;
-      remove(projectId: string, referenceId: string): Promise<void>;
-    };
     memories: {
       list(input: { projectId: string }): Promise<ProjectMemory[]>;
       createFromTurn(input: {
@@ -5192,7 +5158,9 @@ export interface SprintCoderApi {
   settingsProposals: {
     get(taskId: string): Promise<SettingsProposalView | null>;
     decide(input: SettingsProposalDecision): Promise<void>;
+    dismiss(input: SettingsProposalDismiss): Promise<void>;
     subscribe(listener: (view: SettingsProposalView) => void): () => void;
+    subscribeCleared(listener: (cleared: SettingsProposalCleared) => void): () => void;
   };
   skills: {
     list(taskId?: string): Promise<SkillCatalog>;
@@ -5347,10 +5315,6 @@ export const IPC_CHANNELS = {
   projectsGetContextManifest: 'sprint-coder:projects:get-context-manifest',
   projectsReferencesList: 'sprint-coder:projects:references:list',
   projectsReferencesPick: 'sprint-coder:projects:references:pick',
-  projectsReferenceFoldersList: 'sprint-coder:projects:reference-folders:list',
-  projectsReferenceFoldersAvailable: 'sprint-coder:projects:reference-folders:available',
-  projectsReferenceFoldersPick: 'sprint-coder:projects:reference-folders:pick',
-  projectsReferenceFoldersRemove: 'sprint-coder:projects:reference-folders:remove',
   projectsReferencesAdd: 'sprint-coder:projects:references:add',
   projectsReferencesUpdate: 'sprint-coder:projects:references:update',
   projectsReferencesRemove: 'sprint-coder:projects:references:remove',
@@ -5390,6 +5354,8 @@ export const IPC_CHANNELS = {
   settingsProposalsGet: 'sprint-coder:settings-proposals:get',
   settingsProposalsDecide: 'sprint-coder:settings-proposals:decide',
   settingsProposalsUpdated: 'sprint-coder:settings-proposals:updated',
+  settingsProposalsDismiss: 'sprint-coder:settings-proposals:dismiss',
+  settingsProposalsCleared: 'sprint-coder:settings-proposals:cleared',
   skillsList: 'sprint-coder:skills:list',
   skillsGetDraftSelection: 'sprint-coder:skills:get-draft-selection',
   skillsSetDraftSelection: 'sprint-coder:skills:set-draft-selection',

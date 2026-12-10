@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { NO_WORKSPACE_ACCESS } from '../lib/access-labels';
 import type { ProjectFolder, ProjectFolderInput, ProjectSummary } from '../types/sprint-coder';
 import { useAppStore } from '../store/appStore';
-import { ProjectReferenceFolders } from './ProjectReferenceFolders';
 import { abbreviateHomePath } from '../lib/home-path';
 import { Folder, Plus, RefreshCw, TriangleAlert, X } from './icons';
 
@@ -338,7 +337,6 @@ function ProjectEditorDialogOpen({
             </p>
           )}
         </section>
-        {projectId !== null && <ProjectReferenceFolders projectId={projectId} />}
         {error !== null && <p role="alert">{error}</p>}
         <div className="project-dialog-actions">
           <button type="button" disabled={pending} onClick={onClose}>

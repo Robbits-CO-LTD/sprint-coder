@@ -15,7 +15,7 @@ import { resolveDesktopControlCommand } from './desktop-control';
 import { digestCanonical } from './context-compiler';
 import { gitExecFile, safeGitExec, safeGitExecFile } from './safe-git';
 import {
-  referenceFolderGuidance,
+  externalReadGuidance,
   SKILL_REQUEST_GUIDANCE,
   WORKSPACE_REQUEST_GUIDANCE,
 } from '../chat-continuation';
@@ -511,11 +511,8 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
   )
     lines.push(`- ${WORKSPACE_REQUEST_GUIDANCE}`);
   if (context.agent.role === 'primary') {
-    lines.push(
-      ...referenceFolderGuidance(context.tools)
-        .split('\n')
-        .map((line) => `- ${line}`),
-    );
+    const externalRead = externalReadGuidance(context.tools);
+    if (externalRead !== null) lines.push(`- ${externalRead}`);
   }
   if (context.environment.workspaceRoots.length > 1)
     lines.push(

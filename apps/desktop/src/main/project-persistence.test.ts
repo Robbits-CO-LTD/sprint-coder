@@ -1,13 +1,5 @@
 import { AutoReviewer } from './auto-reviewer';
-import {
-  mkdtempSync,
-  mkdirSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -92,8 +84,8 @@ function folderBinding(path: string, role: 'primary' | 'secondary', identity: st
   };
 }
 
-function referenceFixtureDirectory(): string {
-  // The normal Windows temp location is AppData, which reference registration must reject.
+function externalFixtureDirectory(): string {
+  // The normal Windows temp location is AppData, which external reads treat as protected.
   const root = mkdtempSync(
     join(process.platform === 'win32' ? homedir() : tmpdir(), 'sprint-ref-'),
   );
@@ -101,13 +93,9 @@ function referenceFixtureDirectory(): string {
   return realpathSync.native(root);
 }
 
-function referenceTurnRouter(persistence: SqlitePersistenceClient) {
+function externalReadTurnRouter(persistence: SqlitePersistenceClient) {
   type Evaluate = ConstructorParameters<typeof ApprovalCoordinator>[0]['evaluatePermission'];
   type RouterProbe = Pick<IpcRouter, 'register'> & {
-    resolveReferenceFolder(
-      taskId: string,
-      referenceId: string,
-    ): ReturnType<SqlitePersistenceClient['getProjectReferenceFolderRoot']>;
     evaluateToolPermission(
       request: ToolAuthorizationRequest,
       capability: Capability,
@@ -125,12 +113,7 @@ function referenceTurnRouter(persistence: SqlitePersistenceClient) {
     persistence,
     persistence.permissionRulesHome,
   );
-  const broker = new PermissionBroker(
-    persistence,
-    undefined,
-    projectPermissions,
-    (taskId, referenceId) => router.resolveReferenceFolder(taskId, referenceId),
-  );
+  const broker = new PermissionBroker(persistence, undefined, projectPermissions);
   const approvals = new ApprovalCoordinator({
     persistence,
     now: () => new Date().toISOString(),
@@ -145,11 +128,8 @@ function referenceTurnRouter(persistence: SqlitePersistenceClient) {
     workspaceFor: (taskId, turnId) => persistence.readTurnWorkspaceSetForTask(taskId, turnId),
     rootIdentityFor: (turnId, rootId) =>
       persistence.getTurnWorkspaceRootIdentities(turnId).get(rootId),
-    referenceFolderRoot: ({ taskId }, id) => router.resolveReferenceFolder(taskId, id),
     externalReadFilter: ({ taskId, turnId }, guard) =>
       broker.externalReadFilter(taskId, turnId, guard),
-    referenceReadFilter: ({ taskId, turnId }, guard) =>
-      broker.referenceReadFilter(taskId, turnId, guard),
     policyEpochFor: (taskId) => broker.getPolicy(taskId).policyEpoch,
     authorizer: approvals.authorizeTool.bind(approvals),
   });
@@ -221,13 +201,13 @@ if (runsWithElectronAbi)
       'reads outside a Project through the real %s IPC permission path',
       async (preset) => {
         const { persistence } = createPersistence();
-        const outside = referenceFixtureDirectory();
+        const outside = externalFixtureDirectory();
         const path = join(outside, 'notes.txt');
         writeFileSync(path, 'ordinary external notes');
         const task = persistence.createTask('External reader', false);
         persistence.setRuntime('codex');
         persistence.setAccessPreset(task.id, preset);
-        const h = referenceTurnRouter(persistence);
+        const h = externalReadTurnRouter(persistence);
         vi.stubEnv('SPRINT_CODER_LEADER_MCP', '0');
         try {
           const started = await h.invoke(
@@ -293,9 +273,9 @@ if (runsWithElectronAbi)
     )(
       'denies external documents through $preset IPC with $scope Read rules',
       async ({ preset, scope }) => {
-        const globalHome = referenceFixtureDirectory();
+        const globalHome = externalFixtureDirectory();
         const { persistence } = createPersistence(globalHome);
-        const root = referenceFixtureDirectory();
+        const root = externalFixtureDirectory();
         mkdirSync(join(root, 'src'));
         const path = join(root, 'src', 'notes.txt');
         writeFileSync(path, 'ordinary external notes');
@@ -319,7 +299,7 @@ if (runsWithElectronAbi)
         );
         persistence.setRuntime('codex');
         persistence.setAccessPreset(task.id, preset);
-        const h = referenceTurnRouter(persistence);
+        const h = externalReadTurnRouter(persistence);
         vi.stubEnv('SPRINT_CODER_LEADER_MCP', '0');
         try {
           const started = await h.invoke(
@@ -361,329 +341,52 @@ if (runsWithElectronAbi)
       },
     );
 
-    it('lets the next ordinary Turn read the selected reference without using it as a workspace', async () => {
-      const { persistence } = createPersistence();
-      const reference = referenceFixtureDirectory();
-      const notes = 'The test build starts on Monday.';
-      writeFileSync(join(reference, 'notes.md'), notes);
-      const project = persistence.createProject('Reference project');
-      const task = persistence.createTask('Reference reader', false, project.id);
-      persistence.setRuntime('codex');
-      const h = referenceTurnRouter(persistence);
-      vi.stubEnv('SPRINT_CODER_LEADER_MCP', '0');
-      ipc.pickFolder.mockResolvedValueOnce({ canceled: false, filePaths: [reference] });
-      try {
-        const selected = await h.invoke(IPC_CHANNELS.projectsReferenceFoldersPick, {
-          projectId: project.id,
-        });
-        expect(selected).toMatchObject({
-          ok: true,
-          value: { added: [{ id: expect.any(String) }], canceled: false },
-        });
-        const [registered] = persistence.listProjectReferenceFolders(project.id);
-        expect(selected.value.added).toEqual([registered]);
-        expect(persistence.getEffectiveWorkspaceSet(task.id).roots).toEqual([]);
-        const started = await h.invoke(
-          IPC_CHANNELS.turnsStart,
-          {
-            taskId: task.id,
-            text: 'Read the selected notes.',
-            attachmentIds: [],
-            attachmentSelectionIdentity: null,
-          },
-          task.id,
-        );
-        expect(started.ok, JSON.stringify(started.error)).toBe(true);
-        expect(started.value.turnId).toEqual(expect.any(String));
-        await vi.waitFor(() => expect(h.launched).toHaveBeenCalledOnce());
-        expect(h.onFailure).not.toHaveBeenCalled();
-        const [, turnId, , workspace, , catalog] = h.launched.mock.calls[0]!;
-        expect(turnId).toBe(started.value.turnId);
-        expect(workspace).toMatchObject({ roots: [], primaryRootId: null });
-        const names = catalog.entries.map(({ providerName }) => providerName);
-        expect(names).toContain('read_reference_file');
-        for (const outsideWorkspaceTool of [
-          'read_file',
-          'create_file',
-          'apply_patch',
-          'exec_command',
-        ])
-          expect(names).not.toContain(outsideWorkspaceTool);
-        const call = (toolName: string, args: object) =>
-          h.router.dispatchManagedRuntimeTool(
-            task.id,
-            turnId,
-            {
-              toolName,
-              arguments: args,
-              callId: randomUUID(),
-              catalogDigest: catalog.digest,
-            },
-            AbortSignal.timeout(3_000),
-          );
-        await expect(call('list_reference_folders', {})).resolves.toEqual({
-          folders: [registered],
-        });
-        await expect(
-          call('read_reference_file', { referenceId: registered!.id, path: 'notes.md' }),
-        ).resolves.toEqual({
-          referenceId: registered!.id,
-          path: 'notes.md',
-          encoding: 'utf-8',
-          content: notes,
-          truncated: false,
-        });
-        await expect(
-          call('read_reference_file', { referenceId: randomUUID(), path: 'notes.md' }),
-        ).rejects.toThrow();
-      } finally {
-        vi.unstubAllEnvs();
-        h.resources.dispose();
-        persistence.close();
-      }
-    });
-
-    it('migrates v110 to empty reference-folder receipts without changing existing Projects', () => {
+    it('migrates v112 to v113 by dropping the retired reference-folder table', () => {
       const { persistence, path } = createPersistence();
       const existing = persistence.createProject('Old Project');
       persistence.close();
       const legacy = new Database(path);
       try {
-        legacy.exec(
-          'DROP TABLE project_reference_folders; DELETE FROM schema_migrations WHERE version = 111;',
-        );
+        legacy.exec(`
+          CREATE TABLE project_reference_folders (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            canonical_path TEXT NOT NULL CHECK (length(canonical_path) > 0),
+            path_key TEXT NOT NULL CHECK (length(path_key) > 0),
+            label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 255),
+            identity_digest TEXT NOT NULL CHECK (length(identity_digest) = 64),
+            UNIQUE (project_id, path_key)
+          );
+          DELETE FROM schema_migrations WHERE version = 113;
+        `);
+        legacy
+          .prepare(
+            `INSERT INTO project_reference_folders
+               (id, project_id, canonical_path, path_key, label, identity_digest)
+             VALUES ('ref', ?, '/legacy', '/legacy', 'legacy', ?)`,
+          )
+          .run(existing.id, 'a'.repeat(64));
       } finally {
         legacy.close();
       }
       const migrated = new SqlitePersistenceClient(path);
       try {
         expect(migrated.listProjects()).toEqual([existing]);
-        expect(migrated.listProjectReferenceFolders(existing.id)).toEqual([]);
       } finally {
         migrated.close();
       }
-    });
-
-    it('persists only project-scoped read-only reference folders and revokes their old receipt', async () => {
-      const { persistence, path } = createPersistence();
-      const directory = referenceFixtureDirectory();
-      const external = join(directory, 'external');
-      const work = join(directory, 'work');
-      mkdirSync(external);
-      mkdirSync(work);
-      const project = persistence.createProject({
-        name: 'A',
-        folders: [
-          {
-            ...(await projectFolderIdentity(work)),
-            path: work,
-            role: 'primary',
-            label: 'work',
-          },
-        ],
-      });
-      const other = persistence.createProject('B');
-      const task = persistence.createTask('Scoped', false, project.id);
-      const projectsWithTask = persistence.listProjects();
-      let grantedId: string;
+      const upgraded = new Database(path, { readonly: true });
       try {
-        const original = persistence.getEffectiveWorkspaceSet(task.id);
-        const originalInstruction = persistence.getProjectInstruction(project.id);
-        const result = persistence.addProjectReferenceFolders(project.id, [external, external]);
-        expect(result).toEqual({
-          added: [{ id: expect.any(String), label: 'external' }],
-          alreadyRegistered: 1,
-          skipped: 0,
-        });
-        grantedId = result.added[0]!.id;
-        expect(persistence.getProjectInstruction(project.id)).toEqual({
-          ...originalInstruction,
-          contextEpoch: originalInstruction.contextEpoch + 1,
-        });
-        expect(persistence.listProjects()).toEqual(projectsWithTask);
-        expect(persistence.getEffectiveWorkspaceSet(task.id)).toEqual(original);
-        expect(persistence.getProjectReferenceFolderRoot(other.id, grantedId)).toBeNull();
-        expect(() => persistence.removeProjectReferenceFolder(other.id, grantedId)).toThrow(
-          'Reference folder not found',
-        );
+        expect(
+          upgraded
+            .prepare("SELECT name FROM sqlite_master WHERE name = 'project_reference_folders'")
+            .get(),
+        ).toBeUndefined();
+        expect(
+          upgraded.prepare('SELECT version FROM schema_migrations WHERE version = 113').get(),
+        ).toEqual({ version: 113 });
       } finally {
-        persistence.close();
-      }
-      const reopened = new SqlitePersistenceClient(path);
-      try {
-        expect(reopened.listProjectReferenceFolders(project.id)).toEqual([
-          { id: grantedId, label: 'external' },
-        ]);
-        expect(reopened.getProjectReferenceFolderRoot(project.id, grantedId)).toEqual({
-          path: external,
-          identityDigest: expect.stringMatching(/^[a-f0-9]{64}$/u),
-        });
-        renameSync(external, join(directory, 'old-external'));
-        mkdirSync(external);
-        expect(reopened.getProjectReferenceFolderRoot(project.id, grantedId)).toBeNull();
-        expect(reopened.addProjectReferenceFolders(project.id, [external])).toEqual({
-          added: [],
-          alreadyRegistered: 0,
-          skipped: 1,
-        });
-        const beforeRemoval = reopened.getProjectInstruction(project.id);
-        reopened.removeProjectReferenceFolder(project.id, grantedId);
-        expect(reopened.getProjectInstruction(project.id)).toEqual({
-          ...beforeRemoval,
-          contextEpoch: beforeRemoval.contextEpoch + 1,
-        });
-        expect(reopened.listProjects()).toEqual(projectsWithTask);
-        const next = reopened.addProjectReferenceFolders(project.id, [external]).added[0]!;
-        expect(next.id).not.toBe(grantedId);
-        expect(reopened.getProjectReferenceFolderRoot(project.id, grantedId)).toBeNull();
-        expect(reopened.getProjectReferenceFolderRoot(project.id, next.id)?.path).toBe(external);
-      } finally {
-        reopened.close();
-      }
-    });
-
-    it('binds a prepared reference selection to its active Task and uses it once', () => {
-      const { persistence } = createPersistence();
-      try {
-        const folder = referenceFixtureDirectory();
-        const project = persistence.createProject('Approved reference');
-        const task = persistence.createTask('Approval task', false, project.id);
-        const other = persistence.createTask('Other task', false, project.id);
-        const turn = persistence.startTurn(task.id, 'Add a reference');
-        const otherTurn = persistence.startTurn(other.id, 'Read another reference');
-        const binding = {
-          taskId: task.id,
-          turnId: turn.turnId,
-          projectId: project.id,
-          expectedProjectRevision: project.revision,
-          expectedPolicyEpoch: persistence.getPermissionPolicy(task.id).policyEpoch,
-        };
-        const selection = persistence.prepareProjectReferenceFolderSelection(
-          [folder, folder, 'relative-path'],
-          binding,
-        );
-        expect(selection.folders).toHaveLength(2);
-        expect(selection.skipped).toBe(1);
-        expect(persistence.listProjectReferenceFolders(project.id)).toEqual([]);
-        expect(() =>
-          persistence.addApprovedProjectReferenceFolders({
-            ...binding,
-            taskId: other.id,
-            turnId: otherTurn.turnId,
-            selection,
-          }),
-        ).toThrow(ProjectConflictError);
-        expect(() =>
-          persistence.addApprovedProjectReferenceFolders({
-            ...binding,
-            selection: { ...selection },
-          }),
-        ).toThrow(ProjectConflictError);
-        const approved = { ...binding, selection };
-        const result = persistence.addApprovedProjectReferenceFolders(approved);
-        expect(result).toMatchObject({ alreadyRegistered: 1, skipped: 1 });
-        expect(result.added).toHaveLength(1);
-        expect(persistence.listProjectReferenceFolders(project.id)).toEqual(result.added);
-        expect(() => persistence.addApprovedProjectReferenceFolders(approved)).toThrow(
-          ProjectConflictError,
-        );
-      } finally {
-        persistence.close();
-      }
-    });
-
-    it.each([
-      'folder replacement',
-      'policy change',
-      'Project change',
-      'Turn cancellation',
-    ] as const)('leaves no saved references when the selection is stale after %s', (change) => {
-      const { persistence } = createPersistence();
-      try {
-        const directory = referenceFixtureDirectory();
-        const first = join(directory, 'first');
-        const second = join(directory, 'second');
-        mkdirSync(first);
-        mkdirSync(second);
-        const project = persistence.createProject('Reference selection');
-        const task = persistence.createTask('Approval task', false, project.id);
-        const turn = persistence.startTurn(task.id, 'Add references');
-        const binding = {
-          taskId: task.id,
-          turnId: turn.turnId,
-          projectId: project.id,
-          expectedProjectRevision: project.revision,
-          expectedPolicyEpoch: persistence.getPermissionPolicy(task.id).policyEpoch,
-        };
-        const selection = persistence.prepareProjectReferenceFolderSelection(
-          [first, second],
-          binding,
-        );
-        if (change === 'folder replacement') {
-          renameSync(second, join(directory, 'original'));
-          mkdirSync(second);
-        } else if (change === 'policy change') {
-          const current = persistence.getPermissionPolicy(task.id);
-          persistence.setAccessPreset(
-            task.id,
-            current.preset === 'ask' ? 'auto' : 'ask',
-            current.policyEpoch,
-          );
-        } else if (change === 'Project change') {
-          persistence.updateProject({
-            projectId: project.id,
-            expectedRevision: project.revision,
-            name: 'Changed Project',
-          });
-        } else {
-          persistence.cancelTurn(task.id, turn.turnId);
-        }
-        expect(() =>
-          persistence.addApprovedProjectReferenceFolders({ ...binding, selection }),
-        ).toThrow(ProjectConflictError);
-        expect(persistence.listProjectReferenceFolders(project.id)).toEqual([]);
-      } finally {
-        persistence.close();
-      }
-    });
-
-    it('limits reference folders and skips protected, aliased, non-directory and relative selections', () => {
-      const { persistence } = createPersistence();
-      const directory = referenceFixtureDirectory();
-      const project = persistence.createProject('Bounded references');
-      const choices = Array.from({ length: 17 }, (_, index) => join(directory, `folder-${index}`));
-      for (const path of choices) mkdirSync(path);
-      const protectedPath = join(directory, '.ssh');
-      mkdirSync(protectedPath);
-      const file = join(directory, 'file.txt');
-      writeFileSync(file, 'test');
-      const link = join(directory, 'alias');
-      symlinkSync(choices[0]!, link, process.platform === 'win32' ? 'junction' : 'dir');
-      try {
-        const first = persistence.addProjectReferenceFolders(project.id, [
-          ...choices.slice(0, 15),
-          protectedPath,
-          file,
-          link,
-          'relative-folder',
-        ]);
-        expect(first).toMatchObject({ alreadyRegistered: 0, skipped: 4 });
-        expect(first.added).toHaveLength(15);
-        const partial = persistence.addProjectReferenceFolders(project.id, [
-          choices[0]!,
-          ...choices.slice(15),
-        ]);
-        expect(partial).toMatchObject({
-          alreadyRegistered: 1,
-          skipped: 1,
-          added: [{ label: 'folder-15' }],
-        });
-        expect(persistence.listProjectReferenceFolders(project.id)).toEqual([
-          ...first.added,
-          ...partial.added,
-        ]);
-      } finally {
-        persistence.close();
+        upgraded.close();
       }
     });
 

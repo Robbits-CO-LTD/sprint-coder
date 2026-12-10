@@ -322,19 +322,6 @@ export function workspacePermissionResourceFromGuard(
   });
 }
 
-export function referencePermissionResourceFromGuard(
-  guard: PathGuard,
-): Extract<PermissionResource, { kind: 'external-path' }> {
-  const { canonicalPath, identityDigest, classification } =
-    workspacePermissionResourceFromGuard(guard);
-  return {
-    kind: 'external-path',
-    canonicalPath,
-    identityDigest,
-    classification: classification === 'workspace' ? 'external' : classification,
-  };
-}
-
 /** Classifies a disk-wide read without treating the volume root as a Workspace grant. */
 export function externalPermissionResourceFromGuard(
   guard: PathGuard,

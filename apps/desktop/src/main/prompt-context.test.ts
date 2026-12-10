@@ -6,7 +6,6 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ToolCatalogSnapshot } from '@sprint-coder/domain';
 import type { RuntimeWorkspaceSet } from '../runtime-host/protocol';
-import { FOLDER_ADD_REQUEST } from '../chat-continuation';
 import {
   compilePromptGuidance,
   capturePromptWorkspace,
@@ -355,32 +354,15 @@ describe('prompt context compiler', () => {
 
   it('directs the primary CLI agent to external tools only when both are in the catalog', () => {
     const base = { workspace, workspaceRules: [], vcs: [] };
-    const tools = ['read_external_file', 'list_external_directory', 'list_reference_folders'].map(
-      (name) => tool(name, 'filesystem.external.read', 'workspace', 'read'),
+    const tools = ['read_external_file', 'list_external_directory'].map((name) =>
+      tool(name, 'filesystem.external.read', 'workspace', 'read'),
     );
     const primary = compilePromptGuidance({ ...base, toolCatalog: catalog(tools) });
     expect(primary.content).toContain(
       'Project外のファイルは read_external_file / list_external_directory',
     );
-    expect(primary.content).not.toContain(FOLDER_ADD_REQUEST);
-    expect(primary.content).not.toContain('参照フォルダーを登録する手順');
     const unavailable = compilePromptGuidance({ ...base, toolCatalog: catalog([]) });
     expect(unavailable.content).not.toContain('Project外のファイルは read_external_file');
-    expect(unavailable.content).toContain('参照フォルダーを登録する手順');
-  });
-
-  it('explains how to request a reference folder when the runtime offers its tool', () => {
-    const marker = FOLDER_ADD_REQUEST;
-    const base = { workspace, workspaceRules: [], vcs: [] };
-    const withTools = compilePromptGuidance({
-      ...base,
-      toolCatalog: catalog([tool('list_reference_folders', 'workspace.read', 'workspace', 'read')]),
-    });
-    expect(withTools.content).toContain(`回答の最後の行に「${marker}」とだけ書く`);
-    expect(withTools.content).toContain('追加される前に中身を推測しない');
-    const withoutTools = compilePromptGuidance({ ...base, toolCatalog: catalog([]) });
-    expect(withoutTools.content).not.toContain(marker);
-    expect(withoutTools.content).toContain('このタスクをプロジェクトに割り当て');
   });
 
   it('directs the primary agent to use available commands for GitHub requests', () => {

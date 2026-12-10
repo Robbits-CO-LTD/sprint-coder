@@ -12556,6 +12556,7 @@ if (runsWithElectronAbi)
         { version: 110 },
         { version: 111 },
         { version: 112 },
+        { version: 113 },
       ]);
       for (const [table, columns] of [
         ['team_graph_resource_reservations', ['write_claims_json', 'write_claims_digest']],

@@ -85,7 +85,6 @@ function createHarness(
     getActiveTurnId: () => 'turn-1',
     getStoredRuntime: () => 'mock',
     getTask: () => ({ id: 'task-1', projectId: options.projectId ?? null }),
-    listProjectReferenceFolders: () => [],
     getPermissionPolicy: () => ({ preset: 'ask', policyEpoch: 1 }),
     getEffort: () => 'high',
     getCodexEffort: () => '',

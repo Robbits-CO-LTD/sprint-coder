@@ -139,8 +139,6 @@ import {
   type NormalizedProviderUsage,
   type ProviderConnection,
   type ProjectReference,
-  type ProjectReferenceFolder,
-  PROJECT_REFERENCE_FOLDER_LIMIT,
   type ProjectFolder,
   type ProjectFolderInput,
   type EffectiveWorkspaceSet,
@@ -357,10 +355,7 @@ import {
   type TurnDiffEntry,
 } from './edit-saga';
 import { assertStableSingleLinkFile } from './stable-file-snapshot';
-import {
-  currentWorkspaceRootIdentityDigest,
-  protectedWorkspaceRootClassification,
-} from './path-guard';
+import { currentWorkspaceRootIdentityDigest } from './path-guard';
 import { isShippedDesktopControlPath } from './desktop-control';
 import { desktopControlApprovalAction } from './desktop-control-display';
 import {
@@ -626,13 +621,6 @@ type ProjectReferenceRow = {
   updated_at: string;
 };
 
-type ProjectReferenceFolderRow = {
-  id: string;
-  label: string;
-  canonical_path: string;
-  path_key: string;
-  identity_digest: string;
-};
 type ProjectWorkspaceRootRow = {
   id: string;
   project_id: string;
@@ -645,31 +633,6 @@ type ProjectWorkspaceRootRow = {
   persistent_identity_digest: string | null;
   created_at: string;
   updated_at: string;
-};
-
-export type PreparedProjectReferenceFolder = Readonly<{
-  path: string;
-  identityDigest: string;
-  label: string;
-}>;
-
-export type PreparedProjectReferenceFolderSelection = Readonly<{
-  folders: readonly PreparedProjectReferenceFolder[];
-  skipped: number;
-}>;
-
-export type ProjectReferenceFolderSelectionBinding = Readonly<{
-  taskId: string;
-  turnId: string;
-  projectId: string;
-  expectedProjectRevision: number;
-  expectedPolicyEpoch: number;
-}>;
-
-type ProjectReferenceFolderAddResult = {
-  added: ProjectReferenceFolder[];
-  alreadyRegistered: number;
-  skipped: number;
 };
 
 export type ProjectFolderBinding = Omit<ProjectFolderInput, 'path' | 'label'> & {
@@ -4962,6 +4925,15 @@ const migrations = [
     `,
     requiresForeignKeysOff: true,
   },
+  {
+    // The read-only reference folders from v111 were replaced by direct external reads
+    // (read_external_file / list_external_directory), so their table is no longer used.
+    version: 113,
+    checksum: 'drop-project-reference-folders-v113',
+    sql: `
+      DROP TABLE IF EXISTS project_reference_folders;
+    `,
+  },
 ];
 
 /**
@@ -5727,25 +5699,6 @@ export interface PersistenceClient {
     instruction: string;
   }): { instruction: string; revision: number; contextEpoch: number };
   listProjectReferences(projectId: string): ProjectReference[];
-  listProjectReferenceFolders(projectId: string): ProjectReferenceFolder[];
-  addProjectReferenceFolders(
-    projectId: string,
-    paths: readonly string[],
-  ): ProjectReferenceFolderAddResult;
-  prepareProjectReferenceFolderSelection(
-    paths: readonly string[],
-    binding: ProjectReferenceFolderSelectionBinding,
-  ): PreparedProjectReferenceFolderSelection;
-  addApprovedProjectReferenceFolders(
-    input: ProjectReferenceFolderSelectionBinding & {
-      selection: PreparedProjectReferenceFolderSelection;
-    },
-  ): ProjectReferenceFolderAddResult;
-  removeProjectReferenceFolder(projectId: string, referenceId: string): void;
-  getProjectReferenceFolderRoot(
-    projectId: string,
-    referenceId: string,
-  ): { path: string; identityDigest: string } | null;
   addProjectReference(input: {
     projectId: string;
     sourceTaskId?: string;
@@ -7336,10 +7289,6 @@ function readStoredFailureDiagnostic(serialized: string | null): PersistedFailur
 
 export class SqlitePersistenceClient implements PersistenceClient {
   private readonly db: Database.Database;
-  private readonly preparedProjectReferenceFolderSelections = new WeakMap<
-    PreparedProjectReferenceFolderSelection,
-    ProjectReferenceFolderSelectionBinding
-  >();
   private readonly contextLedger: ContextLedger;
   private nativeMutationAuthorityDisabled = false;
   private skillCatalogContextProvider:
@@ -9591,167 +9540,6 @@ export class SqlitePersistenceClient implements PersistenceClient {
     })();
   }
 
-  listProjectReferenceFolders(projectId: string): ProjectReferenceFolder[] {
-    this.getProjectRow(projectId);
-    const rows = this.db
-      .prepare(
-        'SELECT id, label FROM project_reference_folders WHERE project_id = ? ORDER BY rowid',
-      )
-      .all(projectId) as ProjectReferenceFolder[];
-    return rows;
-  }
-
-  addProjectReferenceFolders(
-    projectId: string,
-    paths: readonly string[],
-  ): ProjectReferenceFolderAddResult {
-    return this.db
-      .transaction(() => {
-        if (this.getProjectRow(projectId).archived === 1) throw new ProjectArchivedError();
-        return this.insertProjectReferenceFolders(
-          projectId,
-          paths.map(prepareProjectReferenceFolder),
-        );
-      })
-      .immediate();
-  }
-
-  prepareProjectReferenceFolderSelection(
-    paths: readonly string[],
-    binding: ProjectReferenceFolderSelectionBinding,
-  ): PreparedProjectReferenceFolderSelection {
-    this.assertProjectReferenceFolderSelectionCurrent(binding);
-    const folders = paths.map(prepareProjectReferenceFolder).filter((folder) => folder !== null);
-    const selection = Object.freeze({
-      folders: Object.freeze(folders),
-      skipped: paths.length - folders.length,
-    });
-    this.preparedProjectReferenceFolderSelections.set(selection, Object.freeze({ ...binding }));
-    return selection;
-  }
-
-  addApprovedProjectReferenceFolders(
-    input: ProjectReferenceFolderSelectionBinding & {
-      selection: PreparedProjectReferenceFolderSelection;
-    },
-  ): ProjectReferenceFolderAddResult {
-    const { selection } = input;
-    const binding = this.preparedProjectReferenceFolderSelections.get(selection);
-    if (
-      !binding ||
-      binding.taskId !== input.taskId ||
-      binding.turnId !== input.turnId ||
-      binding.projectId !== input.projectId ||
-      binding.expectedProjectRevision !== input.expectedProjectRevision ||
-      binding.expectedPolicyEpoch !== input.expectedPolicyEpoch
-    )
-      throw new ProjectConflictError('Reference folder selection changed');
-    this.preparedProjectReferenceFolderSelections.delete(selection);
-    return this.db
-      .transaction(() => {
-        this.assertProjectReferenceFolderSelectionCurrent(binding);
-        if (
-          selection.folders.some(
-            ({ path, identityDigest }) =>
-              readProjectReferenceFolderRoot(path)?.identityDigest !== identityDigest,
-          )
-        )
-          throw new ProjectConflictError('Reference folder selection changed');
-        const result = this.insertProjectReferenceFolders(binding.projectId, selection.folders);
-        return { ...result, skipped: result.skipped + selection.skipped };
-      })
-      .immediate();
-  }
-
-  private assertProjectReferenceFolderSelectionCurrent({
-    taskId,
-    turnId,
-    projectId,
-    expectedProjectRevision,
-    expectedPolicyEpoch,
-  }: ProjectReferenceFolderSelectionBinding): void {
-    const task = this.getTaskRow(taskId);
-    const project = this.getProjectRow(projectId);
-    if (
-      task.archived === 1 ||
-      task.project_id !== projectId ||
-      project.archived === 1 ||
-      project.revision !== expectedProjectRevision ||
-      this.getPermissionPolicy(taskId).policyEpoch !== expectedPolicyEpoch ||
-      !this.isTurnAwaitingSettingsProposal(taskId, turnId)
-    )
-      throw new ProjectConflictError('Reference folder selection changed');
-  }
-
-  private insertProjectReferenceFolders(
-    projectId: string,
-    folders: readonly (PreparedProjectReferenceFolder | null)[],
-  ): ProjectReferenceFolderAddResult {
-    const registered = this.db
-      .prepare('SELECT * FROM project_reference_folders WHERE project_id = ?')
-      .all(projectId) as ProjectReferenceFolderRow[];
-    const byPath = new Map(registered.map((row) => [row.path_key, row.identity_digest]));
-    const insert = this.db.prepare(
-      `INSERT INTO project_reference_folders (
-         id, project_id, canonical_path, path_key, label, identity_digest
-       ) VALUES (?, ?, ?, ?, ?, ?)`,
-    );
-    const added: ProjectReferenceFolder[] = [];
-    let alreadyRegistered = 0;
-    let skipped = 0;
-    for (const folder of folders) {
-      if (folder === null) {
-        skipped += 1;
-        continue;
-      }
-      const pathKey = pathComparisonKey(folder.path);
-      const previous = byPath.get(pathKey);
-      if (previous === folder.identityDigest) {
-        alreadyRegistered += 1;
-        continue;
-      }
-      // Never transfer a prior receipt to a replacement directory at the same path.
-      if (previous !== undefined || byPath.size >= PROJECT_REFERENCE_FOLDER_LIMIT) {
-        skipped += 1;
-        continue;
-      }
-      const id = randomUUID();
-      insert.run(id, projectId, folder.path, pathKey, folder.label, folder.identityDigest);
-      byPath.set(pathKey, folder.identityDigest);
-      added.push({ id, label: folder.label });
-    }
-    if (added.length > 0)
-      this.bumpProjectReferenceFolderContextInTransaction(projectId, new Date().toISOString());
-    return { added, alreadyRegistered, skipped };
-  }
-
-  removeProjectReferenceFolder(projectId: string, referenceId: string): void {
-    this.db.transaction(() => {
-      this.getProjectRow(projectId);
-      const removed = this.db
-        .prepare('DELETE FROM project_reference_folders WHERE project_id = ? AND id = ?')
-        .run(projectId, referenceId);
-      if (removed.changes !== 1) throw new NotFoundError('Reference folder not found');
-      this.bumpProjectReferenceFolderContextInTransaction(projectId, new Date().toISOString());
-    })();
-  }
-
-  getProjectReferenceFolderRoot(
-    projectId: string,
-    referenceId: string,
-  ): { path: string; identityDigest: string } | null {
-    const row = this.db
-      .prepare(
-        `SELECT r.canonical_path, r.identity_digest
-         FROM project_reference_folders r JOIN projects p ON p.id = r.project_id
-         WHERE r.project_id = ? AND r.id = ? AND p.archived = 0`,
-      )
-      .get(projectId, referenceId) as ProjectReferenceFolderRow | undefined;
-    if (row === undefined) return null;
-    const folder = readProjectReferenceFolderRoot(row.canonical_path);
-    return folder?.identityDigest === row.identity_digest ? folder : null;
-  }
-
   listProjectReferences(projectId: string): ProjectReference[] {
     this.getProjectRow(projectId);
     return (
@@ -9938,13 +9726,6 @@ export class SqlitePersistenceClient implements PersistenceClient {
     if (row.source_task_id === null) throw new InvalidProjectError('Reference root is missing');
     const task = this.getTaskRow(row.source_task_id);
     return { path: task.workspace_path, localOnly: task.local_only };
-  }
-
-  private bumpProjectReferenceFolderContextInTransaction(projectId: string, now: string): void {
-    this.db
-      .prepare('UPDATE projects SET context_epoch = context_epoch + 1 WHERE id = ?')
-      .run(projectId);
-    this.quarantineBackgroundForProjectContextInTransaction(projectId, now);
   }
 
   private bumpProjectContextInTransaction(projectId: string, now: string): void {
@@ -24000,40 +23781,6 @@ function toProject(row: ProjectRow): ProjectSummary {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
-}
-
-function prepareProjectReferenceFolder(path: string): PreparedProjectReferenceFolder | null {
-  const folder = readProjectReferenceFolderRoot(path);
-  if (folder === null) return null;
-  const label = basename(folder.path)
-    .replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, '�')
-    .slice(0, 255);
-  return Object.freeze({ ...folder, label });
-}
-
-function readProjectReferenceFolderRoot(path: string): {
-  path: string;
-  identityDigest: string;
-} | null {
-  if (!isAbsolute(path)) return null;
-  try {
-    const canonicalPath = realpathSync.native(path);
-    if (
-      !pathsEquivalent(path, canonicalPath) ||
-      basename(canonicalPath).length === 0 ||
-      protectedWorkspaceRootClassification(canonicalPath) !== null
-    )
-      return null;
-    const identityDigest = currentWorkspaceRootIdentityDigest(canonicalPath);
-    if (
-      identityDigest === null ||
-      !pathsEquivalent(canonicalPath, realpathSync.native(canonicalPath))
-    )
-      return null;
-    return { path: canonicalPath, identityDigest };
-  } catch {
-    return null;
-  }
 }
 
 function toProjectFolder(row: ProjectWorkspaceRootRow): ProjectFolder {

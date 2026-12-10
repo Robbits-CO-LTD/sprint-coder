@@ -73,10 +73,6 @@ import {
   projectMemorySchema,
   projectMemoryUpdateInputSchema,
   projectReferenceAddInputSchema,
-  projectReferenceFolderListSchema,
-  projectReferenceFolderAvailabilityInputSchema,
-  projectReferenceFolderPickResultSchema,
-  projectReferenceFolderRemoveInputSchema,
   projectReferencePickInputSchema,
   projectReferenceRemoveInputSchema,
   projectReferenceSchema,
@@ -99,7 +95,9 @@ import {
   assistantPreferencesStateSchema,
   assistantPreferencesSetInputSchema,
   assistantPreferencesSetResultSchema,
+  settingsProposalClearedSchema,
   settingsProposalDecisionSchema,
+  settingsProposalDismissSchema,
   settingsProposalViewSchema,
   skillActivationPolicyInputSchema,
   skillCatalogSchema,
@@ -648,39 +646,6 @@ const api: SprintCoderApi = {
           input,
         ),
     },
-    referenceFolders: {
-      available: (taskId, referenceIds) =>
-        invoke(
-          IPC_CHANNELS.projectsReferenceFoldersAvailable,
-          projectReferenceFolderAvailabilityInputSchema,
-          z.boolean(),
-          {
-            taskId,
-            ...(referenceIds === undefined ? {} : { referenceIds: [...referenceIds] }),
-          },
-        ),
-      list: (projectId) =>
-        invoke(
-          IPC_CHANNELS.projectsReferenceFoldersList,
-          projectReferencesListInputSchema,
-          projectReferenceFolderListSchema,
-          { projectId },
-        ),
-      pick: (projectId) =>
-        invoke(
-          IPC_CHANNELS.projectsReferenceFoldersPick,
-          projectReferencesListInputSchema,
-          projectReferenceFolderPickResultSchema,
-          { projectId },
-        ),
-      remove: (projectId, referenceId) =>
-        invoke(
-          IPC_CHANNELS.projectsReferenceFoldersRemove,
-          projectReferenceFolderRemoveInputSchema,
-          z.undefined(),
-          { projectId, referenceId },
-        ),
-    },
     memories: {
       list: (input) =>
         invoke(
@@ -1137,6 +1102,13 @@ const api: SprintCoderApi = {
         z.undefined(),
         input,
       ),
+    dismiss: (input) =>
+      invoke(
+        IPC_CHANNELS.settingsProposalsDismiss,
+        settingsProposalDismissSchema,
+        z.undefined(),
+        input,
+      ),
     subscribe: (listener) => {
       const handler = (_event: Electron.IpcRendererEvent, raw: unknown) => {
         const view = settingsProposalViewSchema.safeParse(raw);
@@ -1144,6 +1116,14 @@ const api: SprintCoderApi = {
       };
       ipcRenderer.on(IPC_CHANNELS.settingsProposalsUpdated, handler);
       return () => ipcRenderer.removeListener(IPC_CHANNELS.settingsProposalsUpdated, handler);
+    },
+    subscribeCleared: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, raw: unknown) => {
+        const cleared = settingsProposalClearedSchema.safeParse(raw);
+        if (cleared.success) listener(cleared.data);
+      };
+      ipcRenderer.on(IPC_CHANNELS.settingsProposalsCleared, handler);
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.settingsProposalsCleared, handler);
     },
   },
   skills: {

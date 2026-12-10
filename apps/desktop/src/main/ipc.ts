@@ -36,11 +36,8 @@ import {
   type parseGithubPushInput,
 } from '../github-issue-request';
 import {
-  FOLDER_ADD_REQUEST_GUIDANCE,
   EXTERNAL_READ_GUIDANCE,
-  referenceFolderGuidance,
-  REFERENCE_FOLDER_PROJECT_GUIDANCE,
-  REFERENCE_FOLDER_TOOL_GUIDANCE,
+  externalReadGuidance,
   SKILL_REQUEST_GUIDANCE,
 } from '../chat-continuation';
 import { projectFolderIdentity } from './project-folder-identity';
@@ -178,11 +175,6 @@ import {
   projectReferenceRemoveInputSchema,
   projectReferenceSchema,
   projectReferencesListInputSchema,
-  projectReferenceFolderListSchema,
-  projectReferenceFolderAvailabilityInputSchema,
-  projectReferenceFolderPickResultSchema,
-  projectReferenceFolderRemoveInputSchema,
-  type ProjectReferenceFolderPickResult,
   projectReferenceUpdateInputSchema,
   projectSummarySchema,
   projectUnassignTaskInputSchema,
@@ -219,7 +211,9 @@ import {
   skillDraftCreateInputSchema,
   skillDraftInstallInputSchema,
   skillDraftIdInputSchema,
+  settingsProposalClearedSchema,
   settingsProposalDecisionSchema,
+  settingsProposalDismissSchema,
   settingsProposalViewSchema,
   type SettingsProposalInput,
   type SettingsProposalOutcome,
@@ -438,7 +432,6 @@ import {
 
 /** sha256 of nothing, used when a refusal has no file to hash. */
 const EMPTY_FILE_DIGEST = createHash('sha256').update('').digest('hex');
-const REFERENCE_FOLDER_PROVIDER_GUIDANCE = `${FOLDER_ADD_REQUEST_GUIDANCE}\n${REFERENCE_FOLDER_TOOL_GUIDANCE}`;
 const MAX_PROVIDER_LEADER_ROUNDS = 32;
 const PROVIDER_IMAGE_CAPABILITY_TIMEOUT_MS = 5_000;
 // Local draft ingestion can reuse a recent capability observation without probing the Provider.
@@ -926,7 +919,6 @@ import {
   PROVIDER_WORKSPACE_GUIDANCE,
   ManagedCodingHarness,
   providerDisclosureAuthorizationFacts,
-  projectReferenceAuthorizationFacts,
   externalReadAuthorizationFacts,
   teamResultReadAuthorizationFacts,
   type ManagedTeamResultReadRequest,
@@ -1277,13 +1269,22 @@ export class IpcRouter {
   private disposed = false;
   private readonly updateInstallMutationGate = new UpdateInstallMutationGate();
   private settingsProposalWindowEpoch = 0;
-  private readonly settingsProposals = new SettingsProposalService((view) => {
-    if (!this.window.isDestroyed() && !this.window.webContents.isDestroyed())
-      this.window.webContents.send(
-        IPC_CHANNELS.settingsProposalsUpdated,
-        settingsProposalViewSchema.parse(view),
-      );
-  });
+  private readonly settingsProposals = new SettingsProposalService(
+    (view) => {
+      if (!this.window.isDestroyed() && !this.window.webContents.isDestroyed())
+        this.window.webContents.send(
+          IPC_CHANNELS.settingsProposalsUpdated,
+          settingsProposalViewSchema.parse(view),
+        );
+    },
+    (cleared) => {
+      if (!this.window.isDestroyed() && !this.window.webContents.isDestroyed())
+        this.window.webContents.send(
+          IPC_CHANNELS.settingsProposalsCleared,
+          settingsProposalClearedSchema.parse(cleared),
+        );
+    },
+  );
   private readonly turnRuntimes = new Map<string, ActiveRuntimeKind>();
   /**
    * Whether a Turn the user did not ask Team for may be offered Team in this Task's Workspace
@@ -2129,7 +2130,6 @@ export class IpcRouter {
         policyEpochChanged: (taskId, policyEpoch) => this.policyEpochChanged(taskId, policyEpoch),
       },
       this.projectPermissionTrust,
-      (taskId, referenceId) => this.resolveReferenceFolder(taskId, referenceId),
     );
     this.managedCodingHarness = new ManagedCodingHarness({
       revokedCapabilitiesFor: (taskId) =>
@@ -2157,14 +2157,8 @@ export class IpcRouter {
       readTeamResult: (request, read) => this.readManagedTeamResult(request, read),
       workspaceReadFilter: (context, guard) =>
         this.permissionBroker.workspaceReadFilter(context.taskId, context.turnId, guard),
-      referenceFolderRoot: (context, referenceId, callId) =>
-        callId !== undefined && this.managedWorkerCall.has(JSON.stringify([context.turnId, callId]))
-          ? null
-          : this.resolveReferenceFolder(context.taskId, referenceId),
       externalReadFilter: (context, guard) =>
         this.permissionBroker.externalReadFilter(context.taskId, context.turnId, guard),
-      referenceReadFilter: (context, guard) =>
-        this.permissionBroker.referenceReadFilter(context.taskId, context.turnId, guard),
       proposeSettingsChange: (input, context, control) =>
         this.proposeSettingsChange(input, context, control),
       policyEpochFor: (taskId) => this.persistence.getPermissionPolicy(taskId).policyEpoch,
@@ -3155,6 +3149,12 @@ export class IpcRouter {
       settingsProposalDecisionSchema,
       z.undefined(),
       (input) => this.settingsProposals.decide(input),
+    );
+    this.handle(
+      IPC_CHANNELS.settingsProposalsDismiss,
+      settingsProposalDismissSchema,
+      z.undefined(),
+      (input) => this.settingsProposals.dismiss(input),
     );
     this.handle(IPC_CHANNELS.skillsListDrafts, emptyPayloadSchema, z.array(skillDraftSchema), () =>
       this.skillSettings
@@ -4405,61 +4405,6 @@ export class IpcRouter {
         ).value;
       },
     );
-    this.handle(
-      IPC_CHANNELS.projectsReferenceFoldersAvailable,
-      projectReferenceFolderAvailabilityInputSchema,
-      z.boolean(),
-      ({ taskId, referenceIds }) => this.referenceFolderAvailable(taskId, referenceIds),
-    );
-    this.handle(
-      IPC_CHANNELS.projectsReferenceFoldersList,
-      projectReferencesListInputSchema,
-      projectReferenceFolderListSchema,
-      ({ projectId }) => this.persistence.listProjectReferenceFolders(projectId),
-    );
-    this.handleMutation(
-      IPC_CHANNELS.projectsReferenceFoldersPick,
-      projectReferencesListInputSchema,
-      projectReferenceFolderPickResultSchema,
-      async ({ projectId }, event, envelope) => {
-        const scope = `project:${projectId}`;
-        const channel = IPC_CHANNELS.projectsReferenceFoldersPick;
-        const cached = this.persistence.getOperationResult<ProjectReferenceFolderPickResult>(
-          principalFor(event),
-          scope,
-          channel,
-          envelope.operationId,
-          requestHash(envelope.payload),
-        );
-        if (cached.found && cached.value !== undefined) return cached.value;
-        this.persistence.listProjectReferenceFolders(projectId);
-        const selected = await dialog.showOpenDialog(this.window, {
-          title: '読み取り専用の参照フォルダーを選ぶ',
-          properties: ['openDirectory', 'multiSelections', 'dontAddToRecent'],
-        });
-        return this.runMutation(event, envelope, scope, channel, () => {
-          if (selected.canceled || selected.filePaths.length === 0)
-            return { added: [], alreadyRegistered: 0, skipped: 0, canceled: true };
-          return {
-            ...this.persistence.addProjectReferenceFolders(projectId, selected.filePaths),
-            canceled: false,
-          };
-        }).value;
-      },
-    );
-    this.handleMutation(
-      IPC_CHANNELS.projectsReferenceFoldersRemove,
-      projectReferenceFolderRemoveInputSchema,
-      z.undefined(),
-      ({ projectId, referenceId }, event, envelope) =>
-        this.runMutation(
-          event,
-          envelope,
-          `project:${projectId}`,
-          IPC_CHANNELS.projectsReferenceFoldersRemove,
-          () => this.persistence.removeProjectReferenceFolder(projectId, referenceId),
-        ).value,
-    );
     this.handleMutation(
       IPC_CHANNELS.projectsReferencesUpdate,
       projectReferenceUpdateInputSchema,
@@ -4894,6 +4839,7 @@ export class IpcRouter {
           },
         );
         if (result.executed && started !== undefined) {
+          this.settingsProposals?.clearFinished(input.taskId);
           if (attachmentCapability !== undefined)
             this.attachmentCapabilityByTurn.set(started.turnId, attachmentCapability);
           this.dispatchStarted(started, true);
@@ -6144,13 +6090,6 @@ export class IpcRouter {
     }
   }
 
-  private resolveReferenceFolder(taskId: string, referenceId: string) {
-    const task = this.persistence.getTask(taskId);
-    return task.archived || typeof task.projectId !== 'string'
-      ? null
-      : this.persistence.getProjectReferenceFolderRoot(task.projectId, referenceId);
-  }
-
   private settingsProposalTurnAvailable(taskId: string): boolean {
     const task = this.persistence.getTask(taskId);
     return (
@@ -6253,149 +6192,51 @@ export class IpcRouter {
         },
       });
     }
-    if (input.action === 'install_skill_draft') {
-      const draftId = input.draftId;
-      const receipt =
-        draftId === undefined ? null : this.persistence.getTaskSkillDraftReceipt(taskId, draftId);
-      if (draftId !== undefined && receipt !== null) {
-        try {
-          const prepared = await this.prepareSettingsSkillDraft(draftId, receipt);
-          return this.settingsProposals.offer({ ...proposal, initialTarget: '', prepared });
-        } catch {
-          return 'stale';
-        }
-      }
-      let drafts;
+    const draftId = input.draftId;
+    const receipt =
+      draftId === undefined ? null : this.persistence.getTaskSkillDraftReceipt(taskId, draftId);
+    if (draftId !== undefined && receipt !== null) {
       try {
-        drafts = await this.skillSettings.listDrafts();
+        const prepared = await this.prepareSettingsSkillDraft(draftId, receipt);
+        return this.settingsProposals.offer({ ...proposal, initialTarget: '', prepared });
       } catch {
-        return 'failed';
+        return 'stale';
       }
-      const choices = new Map(
-        drafts.map((draft) => [
-          String(randomUUID()),
-          {
-            draftId: draft.id,
-            digest: draft.digest,
-            skillId: draft.skillId,
-            label: `${settingsApprovalLabel(draft.name).slice(0, 120)} (${draft.skillId})`,
-            requiresConversion: draft.compatibility?.requiresConversion === true,
-          },
-        ]),
-      );
-      if (choices.size === 0) return 'stale';
-      return this.settingsProposals.offer({
-        ...proposal,
-        initialTarget: '',
-        choices: [...choices].map(([id, { label, requiresConversion }]) => ({
-          id,
-          label,
-          ...(requiresConversion ? { requiresConversion: true } : {}),
-        })),
-        select: async ({ assertCurrent }, choiceId) => {
-          assertCurrent();
-          const selected = choiceId === undefined ? undefined : choices.get(choiceId);
-          if (selected === undefined) throw new SettingsProposalStaleError();
-          return this.prepareSettingsSkillDraft(selected.draftId, selected);
-        },
-      });
     }
-    if (project === undefined || project.archived) return 'stale';
-    const binding = {
-      taskId,
-      turnId,
-      projectId: project.id,
-      expectedProjectRevision: project.revision,
-      expectedPolicyEpoch: policyEpoch,
-    };
+    let drafts;
+    try {
+      drafts = await this.skillSettings.listDrafts();
+    } catch {
+      return 'failed';
+    }
+    const choices = new Map(
+      drafts.map((draft) => [
+        String(randomUUID()),
+        {
+          draftId: draft.id,
+          digest: draft.digest,
+          skillId: draft.skillId,
+          label: `${settingsApprovalLabel(draft.name).slice(0, 120)} (${draft.skillId})`,
+          requiresConversion: draft.compatibility?.requiresConversion === true,
+        },
+      ]),
+    );
+    if (choices.size === 0) return 'stale';
     return this.settingsProposals.offer({
       ...proposal,
       initialTarget: '',
-      select: async ({ assertCurrent }) => {
-        const selected = await dialog.showOpenDialog(this.window, {
-          title: '読み取り専用の参照フォルダーを選ぶ',
-          properties: ['openDirectory', 'dontAddToRecent'],
-        });
+      choices: [...choices].map(([id, { label, requiresConversion }]) => ({
+        id,
+        label,
+        ...(requiresConversion ? { requiresConversion: true } : {}),
+      })),
+      select: async ({ assertCurrent }, choiceId) => {
         assertCurrent();
-        if (selected.canceled || selected.filePaths.length === 0) return null;
-        if (selected.filePaths.length !== 1) throw new Error('Invalid reference selection');
-        const selection = this.persistence.prepareProjectReferenceFolderSelection(
-          selected.filePaths,
-          binding,
-        );
-        const folder = selection.folders[0];
-        if (
-          folder === undefined ||
-          folder.path.length > 2048 ||
-          /\p{Cc}/u.test(folder.path) ||
-          APPROVAL_DISPLAY_UNDISPLAYABLE_CHARACTERS.test(folder.path)
-        )
-          throw new Error('Reference selection cannot be displayed safely');
-        return {
-          target: folder.path,
-          apply: ({ assertCurrent }) =>
-            this.mailbox.run('__global__', () =>
-              this.updateInstallMutationGate.run(() => {
-                assertCurrent();
-                try {
-                  const result = this.persistence.addApprovedProjectReferenceFolders({
-                    ...binding,
-                    selection,
-                  });
-                  if (result.added.length > 0) return 'reference_added';
-                  return result.alreadyRegistered > 0
-                    ? 'reference_already_registered'
-                    : 'reference_unchanged';
-                } catch (error) {
-                  if (error instanceof ProjectConflictError) throw new SettingsProposalStaleError();
-                  throw error;
-                }
-              }),
-            ),
-        };
+        const selected = choiceId === undefined ? undefined : choices.get(choiceId);
+        if (selected === undefined) throw new SettingsProposalStaleError();
+        return this.prepareSettingsSkillDraft(selected.draftId, selected);
       },
     });
-  }
-
-  private referenceFolderAvailable(taskId: string, referenceIds?: readonly string[]): boolean {
-    const task = this.persistence.getTask(taskId);
-    const projectId = task.projectId;
-    if (
-      task.archived ||
-      projectId === null ||
-      !this.persistence.listProjects().some(({ id, archived }) => id === projectId && !archived) ||
-      referenceIds?.some(
-        (id) => this.persistence.getProjectReferenceFolderRoot(projectId, id) === null,
-      )
-    )
-      return false;
-    const selection = this.persistence.getTaskModelSelection(taskId);
-    if (selection === null || selection.connectionId === null || selection.requestedModel === null)
-      return this.persistence.getRuntime() !== 'mock';
-    if (builtinRuntimeForModelSelection(selection) !== null) return true;
-    try {
-      const connection = this.persistence.getProviderConnection(selection.connectionId);
-      return (
-        connection.enabled &&
-        (isExternalAcpConnection(connection.id) ||
-          this.modelCatalog.find(connection.id, selection.requestedModel)?.toolCalling.value !==
-            false)
-      );
-    } catch {
-      return false;
-    }
-  }
-
-  private referenceFoldersForTask(taskId: string) {
-    const task = this.persistence.getTask(taskId);
-    return task.archived || typeof task.projectId !== 'string'
-      ? undefined
-      : this.persistence
-          .listProjectReferenceFolders(task.projectId)
-          .filter(
-            ({ id }) =>
-              this.persistence.getProjectReferenceFolderRoot(task.projectId!, id) !== null,
-          );
   }
 
   private async evaluateToolPermission(
@@ -6425,10 +6266,6 @@ export class IpcRouter {
     const stdin =
       capability === 'shell.execute' ? managedStdinAuthorizationFacts(request.input) : undefined;
     const disclosure = providerDisclosureAuthorizationFacts(request.input);
-    const referenceRead =
-      capability === 'filesystem.external.read'
-        ? projectReferenceAuthorizationFacts(request.input)
-        : undefined;
     // Provider-issued process authority covers both starting a command and feeding one that is
     // already running: `write_stdin` carries `shell.execute` without being a command-runner Tool
     // (Issue #473). Outside the Full preset a preset-wide allow must not cover it silently either.
@@ -6487,7 +6324,6 @@ export class IpcRouter {
       },
       now: new Date().toISOString(),
       ...(projectCommand === undefined ? {} : { projectCommand }),
-      ...(referenceRead === undefined ? {} : { referenceRead }),
       ...(externalReadAuthorizationFacts(request.input) === undefined
         ? {}
         : { externalRead: request.input }),
@@ -7692,7 +7528,6 @@ export class IpcRouter {
         'INVALID_SKILL',
         `${blockedSkill.name}は選択中のRuntimeで実行できません。Portable版へ変換してください。`,
       );
-    const referenceFolders = this.referenceFoldersForTask(taskId);
     const settingsProposals = !teamRequested && this.settingsProposalTurnAvailable(taskId);
     const toolCatalogSnapshot = this.managedCodingHarness.startTurn(
       {
@@ -7711,7 +7546,6 @@ export class IpcRouter {
         githubSubmit: !this.persistence.getTask(taskId).localOnly,
         settingsProposals,
         externalRead: true,
-        ...(referenceFolders === undefined ? {} : { referenceFolders }),
         // The same answer the Leader MCP registration was given (`allowTeamTools: teamTurn`).
         teamTools: leaderTurnTeamTools(teamTurn, teamMcp !== undefined),
       },
@@ -10236,8 +10070,6 @@ export class IpcRouter {
         started.workspaceSet.roots.length,
         toolCalling,
       );
-      const referenceFolders =
-        toolCalling === false ? undefined : this.referenceFoldersForTask(taskId);
       const teamRequested = teamTurn && started.teamUsageOffer === undefined;
       const settingsProposals = !teamRequested && this.settingsProposalTurnAvailable(taskId);
       const githubSkillInstall = this.githubSkillInstallAvailable(taskId);
@@ -10253,7 +10085,6 @@ export class IpcRouter {
           workspaceToolsEligible ||
           teamTurn ||
           memoryTurn ||
-          referenceFolders !== undefined ||
           settingsProposals ||
           githubSkillInstall ||
           githubSubmit ||
@@ -10279,7 +10110,6 @@ export class IpcRouter {
               selectedSkillRefs: started.skills.map((skill) => skill.selection.ref),
               settingsProposals,
               externalRead,
-              ...(referenceFolders === undefined ? {} : { referenceFolders }),
               teamTools: leaderTurnTeamTools(teamTurn, true),
             },
           )
@@ -10299,10 +10129,9 @@ export class IpcRouter {
       ]);
       if (roundTools.some((tool) => tool.name === 'project_memory_remember'))
         messages.unshift({ role: 'system', content: PROJECT_MEMORY_MCP_GUIDANCE });
-      messages.unshift({
-        role: 'system',
-        content: referenceFolderGuidance(roundTools),
-      });
+      const externalReadText = externalReadGuidance(roundTools);
+      if (externalReadText !== null)
+        messages.unshift({ role: 'system', content: externalReadText });
       const workspaceGuidance = providerTurnToolGuidance({
         platform: process.platform,
         roots: started.workspaceSet.roots,
@@ -10640,14 +10469,10 @@ export class IpcRouter {
               if (
                 messages[index]?.content === githubGuidance ||
                 messages[index]?.content === PROJECT_MEMORY_MCP_GUIDANCE ||
-                messages[index]?.content === SKILL_REQUEST_GUIDANCE
-              )
-                messages.splice(index, 1);
-              else if (
-                messages[index]?.content === REFERENCE_FOLDER_PROVIDER_GUIDANCE ||
+                messages[index]?.content === SKILL_REQUEST_GUIDANCE ||
                 messages[index]?.content === EXTERNAL_READ_GUIDANCE
               )
-                messages[index] = { role: 'system', content: REFERENCE_FOLDER_PROJECT_GUIDANCE };
+                messages.splice(index, 1);
             continue;
           }
           const cause = providerCauseFromNormalizedError(
