@@ -8,6 +8,7 @@ import {
   type PublicError,
   type CodexModelOption,
   type TurnStage,
+  PROJECT_FOLDER_LIMIT,
 } from '@sprint-coder/contracts';
 import { verifyToolCatalogSnapshot, type ToolCatalogSnapshot } from '@sprint-coder/domain';
 import { basename, dirname, isAbsolute, normalize, sep } from 'node:path';
@@ -717,7 +718,11 @@ function isRuntimeImagePreparation(value: Record<string, unknown>): boolean {
 function isRuntimeWorkspaceSet(value: unknown): value is RuntimeWorkspaceSet {
   if (typeof value !== 'object' || value === null) return false;
   const record = value as Record<string, unknown>;
-  if (!isSha256(record['digest']) || !Array.isArray(record['roots']) || record['roots'].length > 16)
+  if (
+    !isSha256(record['digest']) ||
+    !Array.isArray(record['roots']) ||
+    record['roots'].length > PROJECT_FOLDER_LIMIT
+  )
     return false;
   const roots = record['roots'];
   const primaryRootId = record['primaryRootId'];

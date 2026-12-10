@@ -1,5 +1,13 @@
 import { z } from 'zod';
 
+/**
+ * How many working folders a Project (and so a Turn's workspace set) can have. A Team isolates each
+ * folder's repository on its own, so repository counts and ordinals share this bound. The SQLite
+ * CHECKs on `project_workspace_roots.ordinal` and `turn_workspace_roots.ordinal` hold the same
+ * number as a literal (migration v112).
+ */
+export const PROJECT_FOLDER_LIMIT = 64;
+
 const idSchema = z.string().min(1).max(128);
 const timestampSchema = z.string().datetime();
 const taskTextSchema = z.string().max(100_000);
@@ -338,7 +346,7 @@ export const projectSummarySchema = z
     archived: z.boolean(),
     revision: z.number().int().positive(),
     taskCount: z.number().int().nonnegative(),
-    folderCount: z.number().int().min(0).max(16).default(0),
+    folderCount: z.number().int().min(0).max(PROJECT_FOLDER_LIMIT).default(0),
     primaryFolder: z
       .object({ id: idSchema, path: z.string().min(1), label: z.string().min(1).max(255) })
       .strict()
@@ -383,7 +391,7 @@ export type ProjectFolderInput = z.infer<typeof projectFolderInputSchema>;
 
 const projectFolderInputsSchema = z
   .array(projectFolderInputSchema)
-  .max(16)
+  .max(PROJECT_FOLDER_LIMIT)
   .superRefine((folders, context) => {
     const primaryCount = folders.filter(({ role }) => role === 'primary').length;
     if ((folders.length === 0 && primaryCount !== 0) || (folders.length > 0 && primaryCount !== 1))
@@ -404,7 +412,7 @@ export const effectiveWorkspaceSetSchema = z
     source: z.enum(['project', 'task', 'none']),
     projectId: idSchema.nullable(),
     primaryRootId: idSchema.nullable(),
-    roots: z.array(effectiveWorkspaceRootSchema).max(16),
+    roots: z.array(effectiveWorkspaceRootSchema).max(PROJECT_FOLDER_LIMIT),
     digest: z.string().regex(/^[a-f0-9]{64}$/),
   })
   .strict()
@@ -432,7 +440,7 @@ export const projectFolderPickerResultSchema = z.discriminatedUnion('canceled', 
       canceled: z.literal(false),
       folders: z
         .array(z.object({ path: z.string().min(1), label: z.string().min(1).max(255) }).strict())
-        .max(16),
+        .max(PROJECT_FOLDER_LIMIT),
     })
     .strict(),
 ]);
@@ -762,7 +770,7 @@ export const teamExecutionIsolationSchema = z
       .array(
         z
           .object({
-            ordinal: z.number().int().min(1).max(16),
+            ordinal: z.number().int().min(1).max(PROJECT_FOLDER_LIMIT),
             repoPath: z.string().min(1).max(4_096),
             worktreePath: z.string().min(1).max(4_096),
             baseHead: z.string().regex(/^[0-9a-f]{40,64}$/i),
@@ -780,7 +788,7 @@ export const teamExecutionIsolationSchema = z
           .strict(),
       )
       .min(1)
-      .max(16),
+      .max(PROJECT_FOLDER_LIMIT),
     roots: z
       .array(
         z
@@ -788,7 +796,7 @@ export const teamExecutionIsolationSchema = z
             rootId: idSchema,
             rootLabel: z.string().min(1).max(255),
             role: z.enum(['primary', 'secondary']),
-            repositoryOrdinal: z.number().int().min(1).max(16),
+            repositoryOrdinal: z.number().int().min(1).max(PROJECT_FOLDER_LIMIT),
             sourcePath: z.string().min(1).max(4_096),
             isolatedPath: z.string().min(1).max(4_096),
             identity: z.string().length(64),
@@ -799,7 +807,7 @@ export const teamExecutionIsolationSchema = z
           .strict(),
       )
       .min(1)
-      .max(16),
+      .max(PROJECT_FOLDER_LIMIT),
     reason: z.string().min(1).max(2_000).nullable(),
   })
   .strict()
@@ -910,12 +918,12 @@ export const teamExecutionSummarySchema = z
       .array(
         z
           .object({
-            repositoryOrdinal: z.number().int().min(1).max(16),
+            repositoryOrdinal: z.number().int().min(1).max(PROJECT_FOLDER_LIMIT),
             integration: z.enum(['confirmed', 'unconfirmed']),
           })
           .strict(),
       )
-      .max(16)
+      .max(PROJECT_FOLDER_LIMIT)
       .optional(),
     assignedAt: timestampSchema,
     queuedAt: timestampSchema.nullable(),
@@ -1097,7 +1105,7 @@ export const TEAM_RETAINED_WORKTREE_LIST_LIMIT = 200;
 /** The most file entries one inspection returns per list; the rest are only flagged as truncated. */
 export const TEAM_RETAINED_WORKTREE_INSPECTION_LIMIT = 500;
 const retainedWorktreeGitHeadSchema = z.string().regex(/^[0-9a-f]{40,64}$/i);
-const retainedWorktreeOrdinalSchema = z.number().int().min(1).max(16);
+const retainedWorktreeOrdinalSchema = z.number().int().min(1).max(PROJECT_FOLDER_LIMIT);
 /** One repository worktree of a Team execution isolation, named for a read or a discard. */
 export const teamRetainedWorktreeRefSchema = z
   .object({
@@ -3997,7 +4005,7 @@ export const graphWorkspaceReviewSchema = z
       .array(
         z
           .object({
-            repository: z.number().int().min(1).max(16),
+            repository: z.number().int().min(1).max(PROJECT_FOLDER_LIMIT),
             path: z.string().min(1).max(4096),
           })
           .strict(),

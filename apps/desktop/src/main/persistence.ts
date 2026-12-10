@@ -2,7 +2,7 @@ import { isExternalAcpConnection } from './external-acp-profile';
 import Database from 'better-sqlite3';
 import { goalTurnGuidance, parseGoalConclusion, goalDecision } from './goal-outcome';
 import { goalResumeText } from './goal-resume';
-import { goalReportSchema, type GoalReport } from '@sprint-coder/contracts';
+import { goalReportSchema, type GoalReport, PROJECT_FOLDER_LIMIT } from '@sprint-coder/contracts';
 import { secureLogger } from './secure-logger';
 import { graphMissionConstraintUpdate } from '@sprint-coder/domain';
 import { graphMissionRecordSchema } from './graph-mission-record';
@@ -4897,6 +4897,70 @@ const migrations = [
         UNIQUE (project_id, path_key)
       );
     `,
+  },
+  {
+    // A Project can have up to PROJECT_FOLDER_LIMIT (64) working folders, up from 16. SQLite cannot
+    // ALTER a CHECK, so both root tables are rebuilt with the new ordinal bound in the v30 order:
+    // build the new table, copy, DROP the original, RENAME the new one into its name — so
+    // project_references.project_root_id keeps resolving to project_workspace_roots. The DROP
+    // also drops the indexes, which are recreated. Columns are the v60 set plus v106's
+    // persistent_identity_digest.
+    version: 112,
+    checksum: 'project-folder-limit-64-v112',
+    sql: `
+      CREATE TABLE project_workspace_roots_v112 (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        canonical_path TEXT NOT NULL,
+        label TEXT NOT NULL CHECK (length(label) >= 1 AND length(label) <= 255),
+        role TEXT NOT NULL CHECK (role IN ('primary', 'secondary')),
+        ordinal INTEGER NOT NULL CHECK (ordinal >= 0 AND ordinal < 64),
+        workspace_key TEXT NOT NULL CHECK (length(workspace_key) = 64),
+        root_identity_digest TEXT NOT NULL CHECK (length(root_identity_digest) = 64),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        persistent_identity_digest TEXT
+          CHECK (persistent_identity_digest IS NULL OR
+            (length(persistent_identity_digest) = 64 AND persistent_identity_digest NOT GLOB '*[^a-f0-9]*')),
+        UNIQUE(project_id, root_identity_digest)
+      );
+      INSERT INTO project_workspace_roots_v112 (
+        id, project_id, canonical_path, label, role, ordinal, workspace_key,
+        root_identity_digest, created_at, updated_at, persistent_identity_digest
+      )
+        SELECT id, project_id, canonical_path, label, role, ordinal, workspace_key,
+          root_identity_digest, created_at, updated_at, persistent_identity_digest
+        FROM project_workspace_roots;
+      DROP TABLE project_workspace_roots;
+      ALTER TABLE project_workspace_roots_v112 RENAME TO project_workspace_roots;
+      CREATE UNIQUE INDEX project_workspace_roots_primary_idx
+        ON project_workspace_roots(project_id) WHERE role = 'primary';
+      CREATE INDEX project_workspace_roots_project_order_idx
+        ON project_workspace_roots(project_id, ordinal, id);
+      CREATE INDEX project_workspace_roots_project_path_idx
+        ON project_workspace_roots(project_id, canonical_path, id);
+
+      CREATE TABLE turn_workspace_roots_v112 (
+        turn_id TEXT NOT NULL REFERENCES turn_workspace_sets(turn_id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL CHECK (ordinal >= 0 AND ordinal < 64),
+        root_id TEXT NOT NULL,
+        canonical_path TEXT NOT NULL,
+        label TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('primary', 'secondary')),
+        workspace_key TEXT NOT NULL CHECK (length(workspace_key) = 64),
+        root_identity_digest TEXT NOT NULL CHECK (length(root_identity_digest) = 64),
+        PRIMARY KEY(turn_id, ordinal),
+        UNIQUE(turn_id, root_id)
+      );
+      INSERT INTO turn_workspace_roots_v112 (
+        turn_id, ordinal, root_id, canonical_path, label, role, workspace_key, root_identity_digest
+      )
+        SELECT turn_id, ordinal, root_id, canonical_path, label, role, workspace_key, root_identity_digest
+        FROM turn_workspace_roots;
+      DROP TABLE turn_workspace_roots;
+      ALTER TABLE turn_workspace_roots_v112 RENAME TO turn_workspace_roots;
+    `,
+    requiresForeignKeysOff: true,
   },
 ];
 
@@ -23989,7 +24053,8 @@ function folderLabel(path: string): string {
 }
 
 function validateProjectFolderBindings(folders: readonly ProjectFolderBinding[]): void {
-  if (folders.length > 16) throw new InvalidProjectError('Project folder limit reached');
+  if (folders.length > PROJECT_FOLDER_LIMIT)
+    throw new InvalidProjectError('Project folder limit reached');
   const primaryCount = folders.filter(({ role }) => role === 'primary').length;
   if ((folders.length === 0 && primaryCount !== 0) || (folders.length > 0 && primaryCount !== 1))
     throw new InvalidProjectError('A non-empty Project must have exactly one Primary folder');

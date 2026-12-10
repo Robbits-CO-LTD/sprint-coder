@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { graphMissionKeySchema, workerReportSchema } from '@sprint-coder/contracts';
+import {
+  graphMissionKeySchema,
+  workerReportSchema,
+  PROJECT_FOLDER_LIMIT,
+} from '@sprint-coder/contracts';
 import type { GraphStepCompletion } from './graph-resource';
 
 const id = z.string().min(1).max(128);
@@ -26,7 +30,7 @@ export const graphIntegrationPayloadSchema = z
           .strict(),
       )
       .min(1)
-      .max(16),
+      .max(PROJECT_FOLDER_LIMIT),
     doneEvidence: z
       .array(
         z
