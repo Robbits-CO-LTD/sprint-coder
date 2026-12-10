@@ -318,7 +318,8 @@ export function Timeline({
   const [tailFollower] = useState(() =>
     createTailFollower(
       undefined,
-      () => !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+      // jsdom and some embedded hosts have no matchMedia; treat that as "motion allowed".
+      () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches !== true,
     ),
   );
   useEffect(() => () => tailFollower.cancel(), [tailFollower]);

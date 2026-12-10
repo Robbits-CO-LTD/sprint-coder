@@ -4839,7 +4839,6 @@ export class IpcRouter {
           },
         );
         if (result.executed && started !== undefined) {
-          this.settingsProposals?.clearFinished(input.taskId);
           if (attachmentCapability !== undefined)
             this.attachmentCapabilityByTurn.set(started.turnId, attachmentCapability);
           this.dispatchStarted(started, true);
@@ -6588,6 +6587,9 @@ export class IpcRouter {
   }
 
   private dispatchStarted(started: StartedTurn, userChatInput = false): void {
+    // Every way a Turn starts (sent, queued, sent after Stop, the next Goal Turn) makes the last
+    // finished settings result old news. An open proposal is left alone.
+    this.settingsProposals?.clearFinished(started.event.taskId);
     // Keeps the answer fresh for Turns that start without a user's action (a queued message, the
     // next Goal Turn), which read it from the cache while it lasts.
     void this.refreshTeamOfferWorkspace(started.event.taskId);

@@ -596,3 +596,46 @@ it.each(['runtime stop', 'synthesis'] as const)(
     }
   },
 );
+
+it('clears the finished result through dispatchStarted, the one path every Turn start shares', () => {
+  // Sent, queued, sent-after-Stop and next-Goal Turns all start through dispatchStarted, so the
+  // clear lives there rather than in the turnsStart handler alone.
+  const clearFinished = vi.fn();
+  const router = Object.create(IpcRouter.prototype) as IpcRouter;
+  Object.assign(router, { settingsProposals: { clearFinished } });
+  const dispatchStarted = Reflect.get(IpcRouter.prototype, 'dispatchStarted') as (
+    this: IpcRouter,
+    started: unknown,
+  ) => void;
+  // The rest of the start work needs a full router; only the clear, which runs first, matters here.
+  expect(() =>
+    dispatchStarted.call(router, { turnId: 'turn-queued', event: { taskId: owner } }),
+  ).toThrow();
+  expect(clearFinished).toHaveBeenCalledExactlyOnceWith(owner);
+});
+
+it('forgets a finished result when the window closes it and tells the window which one', async () => {
+  const cleared = vi.fn();
+  const service = new SettingsProposalService(vi.fn(), cleared);
+  const outcome = service.offer({
+    taskId: owner,
+    turnId: `turn-${owner}`,
+    action: 'check_github_login',
+    initialTarget: 'github.com',
+    isCurrent: () => true,
+    prepared: { target: 'github.com', apply: () => 'github_login_present' },
+  });
+  const pending = service.view(owner)!;
+  await service.decide({
+    taskId: owner,
+    id: pending.id,
+    revision: pending.revision,
+    decision: 'approve',
+  });
+  await expect(outcome).resolves.toBe('github_login_present');
+  const finished = service.view(owner)!;
+  service.dismiss({ taskId: owner, id: finished.id, revision: finished.revision });
+  expect(service.view(owner)).toBeNull();
+  expect(cleared).toHaveBeenCalledExactlyOnceWith({ taskId: owner, id: finished.id });
+  service.dispose();
+});

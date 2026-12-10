@@ -15,11 +15,13 @@ it('lists a Skill activated in several Turns once, in first-activation order', (
   ).toEqual(['skill-creator', 'review']);
 });
 
-it('keeps two Skills that share a name but come from different sources', () => {
-  expect(
-    uniqueActivatedSkillNames([
-      { ref: ref('builtin', 'review'), name: 'review' },
-      { ref: ref('user', 'review'), name: 'review' },
-    ]),
-  ).toEqual(['review', 'review']);
+it('labels two Skills that share a name with their source so they can be told apart', () => {
+  const names = uniqueActivatedSkillNames([
+    { ref: ref('builtin', 'review'), name: 'review' },
+    { ref: ref('user', 'review'), name: 'review' },
+    { ref: ref('builtin', 'review'), name: 'review' },
+    { ref: ref('user', 'lint'), name: 'lint' },
+  ]);
+  expect(names).toEqual(['review（builtin）', 'review（user）', 'lint']);
+  expect(new Set(names).size).toBe(names.length);
 });
