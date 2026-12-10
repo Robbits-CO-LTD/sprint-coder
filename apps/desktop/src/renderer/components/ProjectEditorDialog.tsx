@@ -7,7 +7,8 @@ import { abbreviateHomePath } from '../lib/home-path';
 import { Folder, Plus, RefreshCw, TriangleAlert, X } from './icons';
 
 /** How many working folders one Project can hold (the Main side and the IPC schemas enforce it). */
-export const MAX_PROJECT_FOLDERS = 16;
+/** Same number as PROJECT_FOLDER_LIMIT in @sprint-coder/contracts (a test keeps them equal). */
+export const MAX_PROJECT_FOLDERS = 64;
 
 export type DraftProjectFolder = Omit<
   Pick<ProjectFolder, 'id' | 'path' | 'label' | 'role' | 'status'>,
@@ -231,7 +232,7 @@ function ProjectEditorDialogOpen({
         <section className="project-folders" aria-labelledby="project-folders-title">
           <div className="project-folders-heading">
             <h3 id="project-folders-title">作業フォルダー</h3>
-            {folders.length >= MAX_PROJECT_FOLDERS - 4 && (
+            {folders.length >= MAX_PROJECT_FOLDERS - 8 && (
               <span className="project-folders-count">
                 {folders.length}/{MAX_PROJECT_FOLDERS}
               </span>

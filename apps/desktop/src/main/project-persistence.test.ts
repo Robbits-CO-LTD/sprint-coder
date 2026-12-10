@@ -931,7 +931,70 @@ if (runsWithElectronAbi)
       persistence.close();
     });
 
-    it('stores up to sixteen ordered folders with one Primary and resolves them for Project Tasks', () => {
+    it('stores up to 64 folders (migration v112), seals them into a Turn, and rejects a 65th', () => {
+      const { persistence, path } = createPersistence();
+      const folders = (count: number) =>
+        Array.from({ length: count }, (_, index) => {
+          const folder = `/tmp/limit-root-${index}`;
+          const digest = createHash('sha256').update(folder).digest('hex');
+          return {
+            path: folder,
+            canonicalPath: folder,
+            label: `root-${index}`,
+            role: index === 0 ? ('primary' as const) : ('secondary' as const),
+            workspaceKey: digest,
+            rootIdentityDigest: digest,
+          };
+        });
+      expect(() => persistence.createProject({ name: 'Too many', folders: folders(65) })).toThrow(
+        'Project folder limit reached',
+      );
+      const project = persistence.createProject({ name: 'Many roots', folders: folders(64) });
+      expect(project.folderCount).toBe(64);
+      const task = persistence.createTask('Project Task', false, project.id);
+      const started = persistence.startTurn(task.id, 'use all folders');
+      expect(started.workspaceSet?.roots).toHaveLength(64);
+      persistence.close();
+
+      // Run v112 again over the stored rows: they survive the rebuild and every key still resolves.
+      const db = new Database(path);
+      try {
+        db.exec('DELETE FROM schema_migrations WHERE version = 112;');
+      } finally {
+        db.close();
+      }
+      const migrated = new SqlitePersistenceClient(path);
+      try {
+        expect(migrated.listProjectFolders(project.id)).toHaveLength(64);
+        expect(migrated.listProjectFolders(project.id).at(-1)).toMatchObject({ ordinal: 63 });
+      } finally {
+        migrated.close();
+      }
+      const check = new Database(path, { readonly: true });
+      try {
+        expect(check.pragma('foreign_key_check')).toEqual([]);
+        expect(check.pragma('integrity_check', { simple: true })).toBe('ok');
+        expect(
+          check.prepare('SELECT COUNT(*) AS n FROM turn_workspace_roots').get() as { n: number },
+        ).toEqual({ n: 64 });
+        const indexes = (
+          check
+            .prepare(
+              "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'project_workspace_roots' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .all() as { name: string }[]
+        ).map(({ name }) => name);
+        expect(indexes).toEqual([
+          'project_workspace_roots_primary_idx',
+          'project_workspace_roots_project_order_idx',
+          'project_workspace_roots_project_path_idx',
+        ]);
+      } finally {
+        check.close();
+      }
+    });
+
+    it('stores ordered folders with one Primary and resolves them for Project Tasks', () => {
       const { persistence } = createPersistence();
       const primaryId = randomUUID();
       const secondaryId = randomUUID();

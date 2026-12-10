@@ -26,6 +26,26 @@ export const PROMPT_CONTEXT_VERSION = 1;
 const MAX_WORKSPACE_RULE_BYTES = 24 * 1024;
 const MAX_WORKSPACE_RULE_TOTAL_BYTES = 32 * 1024;
 const PROMPT_GIT_OPTIONS = { timeout: 2_000, maxBuffer: 64 * 1024 };
+/** How many folders' git probes run at once when a Turn's prompt context is captured. */
+const PROMPT_GIT_CONCURRENCY = 8;
+
+/** `items.map(fn)` with at most `limit` calls in flight; results keep the items' order. */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const lane = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+  return results;
+}
 
 type VcsFailure = 'not_git_repository' | 'git_not_found' | 'git_unavailable';
 
@@ -377,11 +397,17 @@ export async function discoverWorkspaceRules(
   workspace: RuntimeWorkspaceSet,
   canRead?: WorkspaceRuleReadPolicy,
 ): Promise<PromptWorkspaceRule[]> {
-  const candidates = new Map<string, readonly string[]>();
-  for (const { path } of workspace.roots) {
-    if (currentWorkspaceRootIdentityDigest(path) !== null)
-      candidates.set(path, await workspaceRuleCandidates(path));
-  }
+  const found = await mapWithConcurrency(
+    workspace.roots,
+    PROMPT_GIT_CONCURRENCY,
+    async ({ path }) =>
+      currentWorkspaceRootIdentityDigest(path) === null
+        ? null
+        : ([path, await workspaceRuleCandidates(path)] as const),
+  );
+  const candidates = new Map<string, readonly string[]>(
+    found.filter((entry): entry is readonly [string, string[]] => entry !== null),
+  );
   return readWorkspaceRules(workspace, candidates, canRead);
 }
 
@@ -416,31 +442,35 @@ function classifyVcsFailure(error: unknown): VcsFailure {
 export async function captureVcsSnapshot(
   workspace: RuntimeWorkspaceSet,
 ): Promise<PromptEnvironment['vcs']> {
-  const snapshots: PromptEnvironment['vcs'][number][] = [];
-  for (const root of workspace.roots) {
-    try {
-      const { stdout: branch } = await safeGitExec(
-        gitExecFile,
-        root.path,
-        ['branch', '--show-current'],
-        PROMPT_GIT_OPTIONS,
-      );
-      const { stdout: status } = await safeGitExec(
-        gitExecFile,
-        root.path,
-        ['status', '--short', '--untracked-files=normal'],
-        PROMPT_GIT_OPTIONS,
-      );
-      snapshots.push({
-        root: root.path,
-        branch: branch.trim() || null,
-        changes: status.split(/\r?\n/u).filter(Boolean).slice(0, 100),
-      });
-    } catch (error) {
-      snapshots.push(unavailableVcs(root.path, classifyVcsFailure(error)));
-    }
-  }
-  return snapshots;
+  // Up to PROJECT_FOLDER_LIMIT folders: probe a few at a time (in folder order) so a large
+  // Project does not wait on every folder's git one after another.
+  return mapWithConcurrency(
+    workspace.roots,
+    PROMPT_GIT_CONCURRENCY,
+    async (root): Promise<PromptEnvironment['vcs'][number]> => {
+      try {
+        const { stdout: branch } = await safeGitExec(
+          gitExecFile,
+          root.path,
+          ['branch', '--show-current'],
+          PROMPT_GIT_OPTIONS,
+        );
+        const { stdout: status } = await safeGitExec(
+          gitExecFile,
+          root.path,
+          ['status', '--short', '--untracked-files=normal'],
+          PROMPT_GIT_OPTIONS,
+        );
+        return {
+          root: root.path,
+          branch: branch.trim() || null,
+          changes: status.split(/\r?\n/u).filter(Boolean).slice(0, 100),
+        };
+      } catch (error) {
+        return unavailableVcs(root.path, classifyVcsFailure(error));
+      }
+    },
+  );
 }
 
 function renderPromptGuidance(context: CanonicalPromptContext): string {

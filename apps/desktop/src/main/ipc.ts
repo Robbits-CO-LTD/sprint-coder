@@ -84,6 +84,7 @@ import {
   graphInlineReference,
   graphViewSchema,
   type GraphView,
+  PROJECT_FOLDER_LIMIT,
 } from '@sprint-coder/contracts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { GraphRenderService } from './graph-render';
@@ -4223,7 +4224,7 @@ export class IpcRouter {
           properties: ['openDirectory', 'multiSelections'],
         });
         if (selected.canceled) return { canceled: true as const };
-        if (selected.filePaths.length > 16)
+        if (selected.filePaths.length > PROJECT_FOLDER_LIMIT)
           throw new InvalidProjectError('Project folder limit reached');
         const bindings = await canonicalProjectFolderBindings(
           selected.filePaths.map((path, ordinal) => ({
@@ -12349,7 +12350,8 @@ export async function verifyTurnWorkspaceIdentities(
 async function canonicalProjectFolderBindings(
   folders: readonly ProjectFolderInput[],
 ): Promise<ProjectFolderBinding[]> {
-  if (folders.length > 16) throw new InvalidProjectError('Project folder limit reached');
+  if (folders.length > PROJECT_FOLDER_LIMIT)
+    throw new InvalidProjectError('Project folder limit reached');
   return Promise.all(
     folders.map(async (folder) => {
       const binding = await projectFolderIdentity(folder.path);

@@ -61,6 +61,7 @@ import {
   workerSummarySchema,
   SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA,
   skillDraftCreateInputSchema,
+  PROJECT_FOLDER_LIMIT,
 } from './index';
 
 type Parser = { parse(value: unknown): unknown };
@@ -1021,7 +1022,7 @@ describe('public contracts', () => {
   it('names a retained worktree and states why it cannot be discarded (issue #544)', () => {
     const ref = { taskId: 'task-1', executionId: 'execution-1', repositoryOrdinal: 2 };
     expect(teamRetainedWorktreeRefSchema.parse(ref)).toEqual(ref);
-    for (const repositoryOrdinal of [0, 17, 1.5])
+    for (const repositoryOrdinal of [0, PROJECT_FOLDER_LIMIT + 1, 1.5])
       expect(teamRetainedWorktreeRefSchema.safeParse({ ...ref, repositoryOrdinal }).success).toBe(
         false,
       );

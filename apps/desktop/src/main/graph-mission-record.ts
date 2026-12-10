@@ -3,13 +3,14 @@ import {
   effectiveWorkspaceSetSchema,
   graphMissionPlanSchema,
   type GraphMissionPlan,
+  PROJECT_FOLDER_LIMIT,
 } from '@sprint-coder/contracts';
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
 export const graphMissionStoredContextSchema = z
   .object({
     workspace: effectiveWorkspaceSetSchema,
-    roots: z.array(z.tuple([z.string().min(1), digest])).max(16),
+    roots: z.array(z.tuple([z.string().min(1), digest])).max(PROJECT_FOLDER_LIMIT),
     policyEpoch: z.number().int().nonnegative(),
     team: z
       .object({

@@ -1,5 +1,7 @@
+import { PROJECT_FOLDER_LIMIT } from '@sprint-coder/contracts';
 import { describe, expect, it } from 'vitest';
 import {
+  MAX_PROJECT_FOLDERS,
   draftFoldersFromPicker,
   folderInputs,
   normalizePrimary,
@@ -62,5 +64,11 @@ describe('Project folder editor projection', () => {
     const inputs = folderInputs([draft('/workspace/one', 'primary')]);
     expect(inputs).toEqual([{ path: '/workspace/one', label: 'one', role: 'primary' }]);
     expect(inputs[0]).not.toHaveProperty('id');
+  });
+});
+
+describe('MAX_PROJECT_FOLDERS', () => {
+  it('matches the shared Project folder limit', () => {
+    expect(MAX_PROJECT_FOLDERS).toBe(PROJECT_FOLDER_LIMIT);
   });
 });
