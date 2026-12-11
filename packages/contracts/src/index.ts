@@ -2501,6 +2501,11 @@ export const approvalSummarySchema = z
      * on older rows). A Worker's calls are raised in the Leader's Task, so the card says whose.
      */
     requester: approvalRequesterSchema.optional(),
+    /**
+     * The protected place a read outside the Workspace lands in (app data, OS folders). Such a
+     * read is allowed one read at a time, so its card offers no 「タスク中許可」. Absent otherwise.
+     */
+    protectedPlace: z.string().min(1).max(100).optional(),
     risk: toolRiskSchema,
     capability: toolCapabilitySchema,
     challenge: z.string().min(8).max(256),

@@ -793,6 +793,7 @@ import {
   describeToolSchemaMismatches,
   digestToolCatalogValue,
   permissionRequestFingerprint,
+  isProtectedExternalReadAsk,
   requiresPerCallHumanApproval,
   sessionGrantMatchesPermissionRequest,
   toolValueMatchesSchema,
@@ -6379,9 +6380,11 @@ export class IpcRouter {
     // reviewer is never consulted and no Auto decision is recorded for it (Issue #546).
     // A desktop-control run that only prints its guides, help, version or status needs no card,
     // so there is nothing for the reviewer to decide either (the ApprovalCoordinator allows it).
+    // So is a read of a protected place outside the Workspace, one read at a time.
     const autoPreset =
       preset === 'auto' &&
       !requiresPerCallHumanApproval(capability) &&
+      !isProtectedExternalReadAsk(capability, facts.resource) &&
       !isInertDesktopControlCall(request);
     const reviewRequestId = randomUUID();
     if (evaluation.decision === 'approval_required' && autoPreset) {

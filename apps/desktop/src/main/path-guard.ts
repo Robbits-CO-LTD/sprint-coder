@@ -406,7 +406,100 @@ export function protectedWorkspaceRootLabel(
 
 const CREDENTIAL_DIRECTORY_NAMES = ['.ssh', '.aws', '.gnupg', '.kube', 'gcloud', 'keychains'];
 
+function isCredentialFileName(name: string): boolean {
+  return (
+    name === '.env' ||
+    name.startsWith('.env.') ||
+    [
+      '.npmrc',
+      '.pypirc',
+      'credentials',
+      'credentials.json',
+      'application_default_credentials.json',
+      'id_rsa',
+      'id_ed25519',
+    ].includes(name) ||
+    /(?:credential|secret|token|private[-_]?key|service[-_]?account)/.test(name) ||
+    /^(?:service-account|service_account).+\.json$/.test(name) ||
+    /\.(?:pem|key)$/.test(name)
+  );
+}
+
+/** Token stores a read outside the Workspace never reaches: the ones the command sandbox denies. */
+function isExternalTokenStore(
+  name: string,
+  home: string,
+  resolvedPath: string,
+  guessUnlocatedRoots: boolean,
+): boolean {
+  return (
+    name === '.netrc' ||
+    isAtOrBelowAnyRoot(
+      [['.azure'], ['.docker'], ['.claude'], ['.config', 'gh']].map((segments) =>
+        join(home, ...segments),
+      ),
+      resolvedPath,
+      guessUnlocatedRoots,
+    )
+  );
+}
+
+/**
+ * Sign-in files apps keep in their own data folders. A read outside the Workspace may be allowed on
+ * a card in app data and OS folders, so these, and files named like credentials, stay refused
+ * there; an ordinary folder's `auth.json` is judged as before.
+ */
+function isAppSignInFileName(name: string): boolean {
+  return (
+    name === 'auth.json' ||
+    name === 'cookies' ||
+    name === 'cookies.sqlite' ||
+    name === 'login data' ||
+    /\.keychain(?:-db)?$/.test(name)
+  );
+}
+
+/**
+ * Sprint Coder's own state: the project folders it keeps (`.sprint-coder`, `.sprint-coder-team`)
+ * and its data folder. A read outside the Workspace never reaches them, even on a card.
+ */
+export function isSprintCoderStatePath(resolvedPath: string): boolean {
+  const parts = resolvedPath
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .map((part) => part.toLowerCase());
+  if (
+    parts.includes('.sprint-coder') ||
+    parts.includes('.sprint-coder-team') ||
+    parts.includes('sprint coder')
+  )
+    return true;
+  const userData = process.env['SPRINT_CODER_USER_DATA_DIR'];
+  return userData !== undefined && userData.length > 0 && isAtOrBelow(userData, resolvedPath);
+}
+
 function classifyWorkspacePath(
+  workspacePath: string,
+  resolvedPath: string,
+  workspaceAuthority?: 'sealed-team-isolation',
+  guessUnlocatedRoots = true,
+  externalRead = false,
+): PathClassification {
+  const classification = classifyPathByPlace(
+    workspacePath,
+    resolvedPath,
+    workspaceAuthority,
+    guessUnlocatedRoots,
+    externalRead,
+  );
+  if (externalRead && (classification === 'app-private' || classification === 'os-protected')) {
+    const name = basename(resolvedPath).toLowerCase();
+    if (isCredentialFileName(name) || isAppSignInFileName(name)) return 'credential';
+  }
+  return classification;
+}
+
+function classifyPathByPlace(
   workspacePath: string,
   resolvedPath: string,
   workspaceAuthority?: 'sealed-team-isolation',
@@ -507,36 +600,9 @@ function classifyWorkspacePath(
   if (/^(?:update|auto-update).*(?:key|pem)$/.test(name)) return 'update-key';
   if (/\.(?:p12|pfx)$/.test(name) || /^(?:signing|release).*(?:key|pem)$/.test(name))
     return 'signing-key';
-  if (
-    name === '.env' ||
-    name.startsWith('.env.') ||
-    [
-      '.npmrc',
-      '.pypirc',
-      'credentials',
-      'credentials.json',
-      'application_default_credentials.json',
-      'id_rsa',
-      'id_ed25519',
-    ].includes(name) ||
-    /(?:credential|secret|token|private[-_]?key|service[-_]?account)/.test(name) ||
-    /^(?:service-account|service_account).+\.json$/.test(name) ||
-    /\.(?:pem|key)$/.test(name)
-  )
-    return 'credential';
+  if (isCredentialFileName(name)) return 'credential';
   if (externalRead) {
-    // Disk-wide reads also skip the token stores the command sandbox denies (sandbox-runner).
-    if (
-      name === '.netrc' ||
-      isAtOrBelowAnyRoot(
-        [['.azure'], ['.docker'], ['.claude'], ['.config', 'gh']].map((segments) =>
-          join(home, ...segments),
-        ),
-        resolvedPath,
-        guessUnlocatedRoots,
-      )
-    )
-      return 'credential';
+    if (isExternalTokenStore(name, home, resolvedPath, guessUnlocatedRoots)) return 'credential';
     return 'external';
   }
   if (

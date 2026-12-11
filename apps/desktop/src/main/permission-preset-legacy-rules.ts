@@ -259,6 +259,379 @@ export function legacyExpandAccessPresetBefore526(
   };
 }
 
+/*
+ * 3つ目の凍結スナップショット。外部読み取りの保護された場所（アプリの内部データ・OS のフォルダー）を
+ * 拒否から確認へ変える直前の `expandAccessPreset`（v0.9.0、commit f57ec2f5）を、その版の
+ * 展開を JSON に書き出してそのまま写したもの。上の2つと同じく、今の展開に合わせて直してはいけない。
+ */
+const BEFORE_PROTECTED_EXTERNAL_READ_ASK: Readonly<
+  Record<AccessPreset, LegacyExpandedAccessPolicy>
+> = {
+  ask: {
+    approvalPolicy: 'ask',
+    approvalReason: 'approval_policy_ask',
+    allowRules: [],
+    immutableDeny: [
+      {
+        capability: 'workspace.read',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+        },
+        operations: ['read'],
+        auditReason: 'immutable_protected_resource',
+      },
+      {
+        capability: 'filesystem.external.read',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+        },
+        operations: ['read'],
+        auditReason: 'immutable_protected_resource',
+      },
+      {
+        capability: 'workspace.write',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+        },
+        operations: ['write'],
+        auditReason: 'immutable_protected_resource',
+      },
+      {
+        capability: 'filesystem.external.write',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+        },
+        operations: ['write'],
+        auditReason: 'immutable_protected_resource',
+      },
+      {
+        capability: 'workspace.read',
+        resourceSet: {
+          kind: 'provider-disclosure',
+          pathClassifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+          classifications: ['sensitive', 'uncertain'],
+        },
+        operations: ['read'],
+        auditReason: 'immutable_protected_resource',
+      },
+    ],
+  },
+  auto: {
+    approvalPolicy: 'auto',
+    approvalReason: 'preset_auto_unknown',
+    allowRules: [
+      {
+        capability: 'workspace.read',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: ['workspace'],
+        },
+        operations: ['read'],
+        auditReason: 'preset_auto_safe',
+      },
+      {
+        capability: 'workspace.write',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: ['workspace'],
+        },
+        operations: ['write'],
+        auditReason: 'preset_auto_safe_edit',
+      },
+    ],
+    immutableDeny: [
+      {
+        capability: 'workspace.read',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+        },
+        operations: ['read'],
+        auditReason: 'immutable_protected_resource',
+      },
+      {
+        capability: 'filesystem.external.read',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+        },
+        operations: ['read'],
+        auditReason: 'immutable_protected_resource',
+      },
+      {
+        capability: 'workspace.write',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+        },
+        operations: ['write'],
+        auditReason: 'immutable_protected_resource',
+      },
+      {
+        capability: 'filesystem.external.write',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+        },
+        operations: ['write'],
+        auditReason: 'immutable_protected_resource',
+      },
+      {
+        capability: 'workspace.read',
+        resourceSet: {
+          kind: 'provider-disclosure',
+          pathClassifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+          classifications: ['sensitive', 'uncertain'],
+        },
+        operations: ['read'],
+        auditReason: 'immutable_protected_resource',
+      },
+    ],
+  },
+  full: {
+    approvalPolicy: 'ask',
+    approvalReason: 'preset_full_unknown',
+    allowRules: [
+      {
+        capability: 'workspace.read',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: ['workspace'],
+        },
+        operations: ['read'],
+        auditReason: 'preset_auto_safe',
+      },
+      {
+        capability: 'workspace.read',
+        resourceSet: {
+          kind: 'provider-disclosure',
+          pathClassifications: ['workspace'],
+          classifications: ['sensitive', 'uncertain'],
+        },
+        operations: ['read'],
+        auditReason: 'preset_full_disclosure',
+      },
+      {
+        capability: 'workspace.write',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: ['workspace'],
+        },
+        operations: ['write'],
+        auditReason: 'preset_full',
+      },
+      {
+        capability: 'filesystem.external.read',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: ['external'],
+        },
+        operations: ['read'],
+        auditReason: 'preset_full',
+      },
+      {
+        capability: 'filesystem.external.write',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: ['external'],
+        },
+        operations: ['write'],
+        auditReason: 'preset_full',
+      },
+      {
+        capability: 'shell.execute',
+        resourceSet: {
+          kind: 'all',
+        },
+        operations: ['execute'],
+        auditReason: 'preset_full',
+      },
+      {
+        capability: 'network.fetch',
+        resourceSet: {
+          kind: 'all',
+        },
+        operations: ['fetch'],
+        auditReason: 'preset_full',
+      },
+      {
+        capability: 'external.open',
+        resourceSet: {
+          kind: 'all',
+        },
+        operations: ['open'],
+        auditReason: 'preset_full',
+      },
+    ],
+    immutableDeny: [
+      {
+        capability: 'workspace.read',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+        },
+        operations: ['read'],
+        auditReason: 'immutable_protected_resource',
+      },
+      {
+        capability: 'filesystem.external.read',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+        },
+        operations: ['read'],
+        auditReason: 'immutable_protected_resource',
+      },
+      {
+        capability: 'workspace.write',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+        },
+        operations: ['write'],
+        auditReason: 'immutable_protected_resource',
+      },
+      {
+        capability: 'filesystem.external.write',
+        resourceSet: {
+          kind: 'path-classification',
+          classifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+        },
+        operations: ['write'],
+        auditReason: 'immutable_protected_resource',
+      },
+      {
+        capability: 'workspace.read',
+        resourceSet: {
+          kind: 'provider-disclosure',
+          pathClassifications: [
+            'app-private',
+            'os-protected',
+            'credential',
+            'signing-key',
+            'update-key',
+            'unclassified',
+          ],
+          classifications: ['sensitive', 'uncertain'],
+        },
+        operations: ['read'],
+        auditReason: 'immutable_protected_resource',
+      },
+    ],
+  },
+} as const satisfies Record<AccessPreset, LegacyExpandedAccessPolicy>;
+
+/** 保護された場所の外部読み取りを確認に変える直前（v0.9.0）の `expandAccessPreset`。 */
+export function legacyExpandAccessPresetBeforeProtectedExternalReadAsk(
+  preset: AccessPreset,
+): LegacyExpandedAccessPolicy {
+  return BEFORE_PROTECTED_EXTERNAL_READ_ASK[
+    preset === 'ask' || preset === 'auto' ? preset : 'full'
+  ];
+}
+
 /**
  * 前の版が DB に書いた可能性のある展開の一覧（古い順）。保存済みの行がこのどれかと完全に一致する
  * Task だけを、開いたときに今の展開へ書き直す。展開を変えるときは、変える直前の展開の
@@ -266,4 +639,8 @@ export function legacyExpandAccessPresetBefore526(
  */
 export const LEGACY_ACCESS_PRESET_EXPANSIONS: readonly ((
   preset: AccessPreset,
-) => LegacyExpandedAccessPolicy)[] = [legacyExpandAccessPreset, legacyExpandAccessPresetBefore526];
+) => LegacyExpandedAccessPolicy)[] = [
+  legacyExpandAccessPreset,
+  legacyExpandAccessPresetBefore526,
+  legacyExpandAccessPresetBeforeProtectedExternalReadAsk,
+];

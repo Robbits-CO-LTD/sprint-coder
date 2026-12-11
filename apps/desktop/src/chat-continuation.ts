@@ -1,7 +1,7 @@
 export const WORKSPACE_REQUEST = '作業フォルダーを選んでください。';
 export const WORKSPACE_REQUEST_GUIDANCE = `依頼に作業フォルダーが必要なら、理由を説明し、回答の最後の行に「${WORKSPACE_REQUEST}」とだけ書く。このチャットにフォルダー選択ボタンが表示される。`;
 export const EXTERNAL_READ_GUIDANCE =
-  'Project外のファイルは read_external_file / list_external_directory に絶対パスを渡して直接読む。利用者にフォルダーの追加を求めない。パスが分からなければ list_external_directory で探す。保護された場所や秘密情報は読めない。書き込みは従来の範囲に限る。';
+  'Project外のファイルは read_external_file / list_external_directory に絶対パスを渡して直接読む。利用者にフォルダーの追加を求めない。パスが分からなければ list_external_directory で探す。アプリの内部データ（~/.codex など）やOSのフォルダーは、読むたびに利用者の確認が出る。認証情報・鍵・秘密情報は読めない。書き込みは従来の範囲に限る。';
 
 /** The external-read guidance, when this Turn has the tools for it; otherwise nothing to say. */
 export function externalReadGuidance(tools: readonly { name: string }[]): string | null {

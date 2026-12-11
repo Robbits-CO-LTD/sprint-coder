@@ -439,16 +439,62 @@ const PROTECTED_PATH_CLASSIFICATIONS: readonly PathClassification[] = [
   'unclassified',
 ];
 
+/**
+ * Protected places a read outside the Workspace asks about instead of refusing: app data such as
+ * `~/.codex` or `.git`, and OS folders such as `/etc`. Each read is decided by the person on its
+ * own card under every preset — no preset allow, remembered or Task grant, or Auto reviewer
+ * answers for them. Credential folders and files, signing and update keys, and paths that cannot
+ * be classified stay refused, and so does every write to a protected place.
+ */
+export const EXTERNAL_READ_ASK_CLASSIFICATIONS = [
+  'app-private',
+  'os-protected',
+] as const satisfies readonly PathClassification[];
+
+/** Evaluation reason for a read of a protected place outside the Workspace (always asked). */
+export const PROTECTED_EXTERNAL_READ_APPROVAL_REASON = 'protected_external_read_approval';
+
+/** True for a read outside the Workspace that lands in a protected place a person may allow. */
+export function isProtectedExternalReadAsk(
+  capability: Capability,
+  resource: PermissionResource,
+): boolean {
+  return (
+    capability === 'filesystem.external.read' &&
+    resource.kind === 'external-path' &&
+    (EXTERNAL_READ_ASK_CLASSIFICATIONS as readonly PathClassification[]).includes(
+      resource.classification,
+    )
+  );
+}
+
+const EXTERNAL_READ_DENIED_CLASSIFICATIONS: readonly PathClassification[] =
+  PROTECTED_PATH_CLASSIFICATIONS.filter(
+    (classification) =>
+      !(EXTERNAL_READ_ASK_CLASSIFICATIONS as readonly PathClassification[]).includes(
+        classification,
+      ),
+  );
+
 const IMMUTABLE_DENY_RULES: readonly PermissionRule[] = [
-  ...(['workspace.read', 'filesystem.external.read'] as const).map((capability) => ({
-    capability,
+  {
+    capability: 'workspace.read',
     resourceSet: {
-      kind: 'path-classification' as const,
+      kind: 'path-classification',
       classifications: PROTECTED_PATH_CLASSIFICATIONS,
     },
-    operations: ['read'] as const,
+    operations: ['read'],
     auditReason: 'immutable_protected_resource',
-  })),
+  },
+  {
+    capability: 'filesystem.external.read',
+    resourceSet: {
+      kind: 'path-classification',
+      classifications: EXTERNAL_READ_DENIED_CLASSIFICATIONS,
+    },
+    operations: ['read'],
+    auditReason: 'immutable_protected_resource',
+  },
   ...(['workspace.write', 'filesystem.external.write'] as const).map((capability) => ({
     capability,
     resourceSet: {
@@ -596,6 +642,15 @@ export function evaluatePermissionPolicy(input: {
     return evaluation('deny', 'sandbox_infeasible', policy.policyEpoch, trace);
 
   // Every deny stage has passed; nothing after this point may stand in for the person (Issue #546).
+  if (isProtectedExternalReadAsk(request.capability, request.resource)) {
+    trace.push('approval-policy');
+    return evaluation(
+      'approval_required',
+      PROTECTED_EXTERNAL_READ_APPROVAL_REASON,
+      policy.policyEpoch,
+      trace,
+    );
+  }
   if (requiresPerCallHumanApproval(request.capability)) {
     trace.push('approval-policy');
     return evaluation(

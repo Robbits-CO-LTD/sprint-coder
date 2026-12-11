@@ -266,6 +266,89 @@ if (runsWithElectronAbi)
       },
     );
 
+    it.each(['full', 'ask', 'auto'] as const)(
+      'asks about app data outside a Project on every read through the real %s IPC permission path',
+      async (preset) => {
+        const { persistence } = createPersistence();
+        const outside = externalFixtureDirectory();
+        const skillDir = join(outside, '.codex', 'skills', 'review');
+        mkdirSync(skillDir, { recursive: true });
+        const skill = join(skillDir, 'SKILL.md');
+        writeFileSync(skill, '# Review skill');
+        writeFileSync(join(outside, '.codex', 'auth.json'), '{"note":"plain looking"}');
+        const task = persistence.createTask('Protected reader', false);
+        persistence.setRuntime('codex');
+        persistence.setAccessPreset(task.id, preset);
+        const h = externalReadTurnRouter(persistence);
+        vi.stubEnv('SPRINT_CODER_LEADER_MCP', '0');
+        try {
+          const started = await h.invoke(
+            IPC_CHANNELS.turnsStart,
+            {
+              taskId: task.id,
+              text: 'Read my Codex skill.',
+              attachmentIds: [],
+              attachmentSelectionIdentity: null,
+            },
+            task.id,
+          );
+          expect(started.ok, JSON.stringify(started.error)).toBe(true);
+          await vi.waitFor(() => expect(h.launched).toHaveBeenCalledOnce());
+          const [, turnId, , , , catalog] = h.launched.mock.calls[0]!;
+          for (const stage of ['understanding', 'planning', 'executing'] as const)
+            persistence.changeStage(task.id, turnId, stage);
+          const read = (path: string) =>
+            h.router.dispatchManagedRuntimeTool(
+              task.id,
+              turnId,
+              {
+                toolName: 'read_external_file',
+                arguments: { path },
+                callId: randomUUID(),
+                catalogDigest: catalog.digest,
+              },
+              AbortSignal.timeout(5_000),
+            );
+          const resolve = (decision: 'allow_once' | 'allow_task') => {
+            const [card] = persistence.listPendingApprovals(task.id);
+            return h.approvals.resolve({
+              taskId: task.id,
+              turnId,
+              approvalId: card!.id,
+              decision,
+              expectedRevision: card!.revision,
+              challenge: card!.challenge,
+              operationId: randomUUID(),
+            });
+          };
+
+          for (const _read of [0, 1]) {
+            const pending = read(skill);
+            await vi.waitFor(() =>
+              expect(persistence.listPendingApprovals(task.id)).toHaveLength(1),
+            );
+            expect(persistence.listPendingApprovals(task.id)[0]).toMatchObject({
+              toolName: 'read_external_file',
+              capability: 'filesystem.external.read',
+              protectedPlace: 'アプリの内部データの場所',
+            });
+            expect(() => resolve('allow_task')).toThrow('APPROVAL_DECISION_NOT_ALLOWED');
+            resolve('allow_once');
+            await expect(pending).resolves.toMatchObject({ content: '# Review skill' });
+            expect(persistence.listPendingApprovals(task.id)).toEqual([]);
+          }
+          await expect(read(join(outside, '.codex', 'auth.json'))).rejects.toThrow();
+          expect(persistence.listPendingApprovals(task.id)).toEqual([]);
+          expect(h.reviewModel).not.toHaveBeenCalled();
+        } finally {
+          vi.unstubAllEnvs();
+          h.approvals.dispose();
+          h.resources.dispose();
+          persistence.close();
+        }
+      },
+    );
+
     it.each(
       (['full', 'auto'] as const).flatMap((preset) =>
         (['global', 'workspace'] as const).map((scope) => ({ preset, scope })),
