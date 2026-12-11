@@ -5102,6 +5102,8 @@ export type ApprovalRequestInput = {
     desktopAction?: DesktopApprovalAction;
     /** The Team Worker whose call this is. Display only; kept in `display_json`. */
     requester?: ApprovalRequester;
+    /** The protected place a read outside the Workspace lands in. Kept in `display_json`. */
+    protectedPlace?: string;
   };
   /**
    * Live-only card detail. It is attached to the returned approval and event after both have been
@@ -22450,6 +22452,7 @@ ${stopNotice}`,
       execution: display.execution,
       ...(display.desktopAction === undefined ? {} : { desktopAction: display.desktopAction }),
       ...(display.requester === undefined ? {} : { requester: display.requester }),
+      ...(display.protectedPlace === undefined ? {} : { protectedPlace: display.protectedPlace }),
       risk: row.risk,
       capability: row.capability,
       challenge,
@@ -24419,6 +24422,7 @@ export function toApprovalSummary(approval: PersistedApproval): ApprovalSummary 
     execution: approval.execution,
     ...(approval.desktopAction === undefined ? {} : { desktopAction: approval.desktopAction }),
     ...(approval.requester === undefined ? {} : { requester: approval.requester }),
+    ...(approval.protectedPlace === undefined ? {} : { protectedPlace: approval.protectedPlace }),
     risk: approval.risk,
     capability: approval.capability,
     challenge: approval.challenge,
@@ -24540,6 +24544,7 @@ function parseApprovalDisplay(value: string): ApprovalDisplay {
       ? {}
       : { desktopAction: parsed.desktopAction as DesktopApprovalAction }),
     ...(parsed.requester === undefined ? {} : { requester: parsed.requester as ApprovalRequester }),
+    ...(typeof parsed.protectedPlace === 'string' ? { protectedPlace: parsed.protectedPlace } : {}),
   });
 }
 
@@ -24562,6 +24567,9 @@ function sanitizedApprovalDisplay(display: ApprovalDisplay): ApprovalDisplay {
     execution: sanitizeApprovalText(display.execution, 100_000),
     ...(desktopAction?.success === true ? { desktopAction: desktopAction.data } : {}),
     ...(requester?.success === true ? { requester: requester.data } : {}),
+    ...(display.protectedPlace === undefined || display.protectedPlace.trim().length === 0
+      ? {}
+      : { protectedPlace: sanitizeApprovalText(display.protectedPlace, 100) }),
   };
 }
 
@@ -24654,6 +24662,9 @@ function persistedApprovalRequestDigest(approval: PersistedApproval): string {
         execution: approval.execution,
         ...(approval.desktopAction === undefined ? {} : { desktopAction: approval.desktopAction }),
         ...(approval.requester === undefined ? {} : { requester: approval.requester }),
+        ...(approval.protectedPlace === undefined
+          ? {}
+          : { protectedPlace: approval.protectedPlace }),
       },
     }),
   );

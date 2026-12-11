@@ -101,6 +101,7 @@ type StoredApproval = {
     impact: string;
     execution: string;
     requester?: { label: string; colorIndex?: number };
+    protectedPlace?: string;
   };
   /** Live-only card detail. The real client drops this before writing anything durable. */
   ephemeralExecution?: string;
@@ -706,6 +707,42 @@ describe('ApprovalCoordinator', () => {
       await expect(pending).rejects.toThrow();
     } finally {
       await rm(workspacePath, { recursive: true, force: true });
+    }
+  });
+
+  it('asks about a read of app data outside the Workspace one read at a time', async () => {
+    const harness = createHarness();
+    const root = await mkdtemp(join(tmpdir(), 'sprint-protected-read-'));
+    try {
+      const skill = join(root, '.codex', 'skills', 'review', 'SKILL.md');
+      await mkdir(join(root, '.codex', 'skills', 'review'), { recursive: true });
+      await writeFile(skill, '# Review');
+      const tools = new ProviderWorkspaceTools({
+        workspaceFor: () => null,
+        rootIdentityFor: () => undefined,
+        policyEpochFor: () => 7,
+        authorizer: harness.coordinator.authorizeTool.bind(harness.coordinator),
+      });
+      tools.startTurn(toolContext, 'codex', { externalRead: true });
+      const read = () =>
+        tools.broker.dispatch({
+          ...toolContext,
+          callId: `protected-read-${harness.published.length}`,
+          providerName: 'read_external_file',
+          input: { path: skill },
+        });
+
+      const first = read();
+      const approval = await waitForPublished(harness);
+      expect(approval.display).toMatchObject({ protectedPlace: 'アプリの内部データの場所' });
+      expect(() => harness.coordinator.resolve(resolveCommand(approval, 'allow_task'))).toThrow(
+        'APPROVAL_DECISION_NOT_ALLOWED',
+      );
+      expect(harness.persistence.grants).toEqual([]);
+      harness.coordinator.resolve(resolveCommand(approval, 'allow_once'));
+      await expect(first).resolves.toMatchObject({ content: '# Review' });
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 

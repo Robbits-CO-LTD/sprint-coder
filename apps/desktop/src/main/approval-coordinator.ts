@@ -13,6 +13,7 @@ import {
   PROJECT_MEMORY_RESOURCE_PREFIX,
   SKILL_DRAFT_RESOURCE_PREFIX,
   executionSpecDigest,
+  isProtectedExternalReadAsk,
   requiresPerCallHumanApproval,
   validateExecutionSpec,
 } from '@sprint-coder/domain';
@@ -71,6 +72,8 @@ type ApprovalLike = {
   callId: string;
   policyEpoch: number;
   capability?: Capability;
+  /** Set on a protected-place read outside the Workspace, which is allowed one read at a time. */
+  protectedPlace?: string | undefined;
   challenge: string;
   revision: number;
   state: string;
@@ -496,6 +499,8 @@ export class ApprovalCoordinator {
       policyEpoch: request.context.policyEpoch,
     });
     const perCall = requiresPerCallHumanApproval(capability);
+    // A read of a protected place outside the Workspace is allowed one read at a time.
+    const protectedPlace = protectedExternalReadPlace(request, capability);
     const perCallSubject = perCall ? perCallApprovalSubject(request, capability) : undefined;
     if (perCallSubject === null)
       return { decision: 'deny', reason: 'per_call_approval_subject_unbound' };
@@ -527,6 +532,7 @@ export class ApprovalCoordinator {
     // and neither does a desktop-control run that uses the foreground.
     if (
       !perCall &&
+      protectedPlace === undefined &&
       !desktopForeground &&
       // A desktop-control run is judged again: one naming a standard menu item, or a part Main
       // cannot tell, never runs on a Task grant, whatever card left one.
@@ -656,6 +662,7 @@ export class ApprovalCoordinator {
         target: perCallSubject?.label ?? displayTarget(request.input),
         impact: request.entry.sideEffect,
         execution: perCallSubject?.execution ?? safeApprovalExecution(request),
+        ...(protectedPlace === undefined ? {} : { protectedPlace }),
         // What the run does, for the card only. Nothing decides on it: it is built after the
         // decisions above, and a part it cannot name is shown as not confirmed.
         ...(desktopAction === undefined
@@ -822,7 +829,10 @@ export class ApprovalCoordinator {
     // this process still holds the waiter, so no Task grant can come out of such a card.
     if (
       command.decision === 'allow_task' &&
-      ((waiter !== undefined && requiresPerCallHumanApproval(waiter.capability)) ||
+      (current.protectedPlace !== undefined ||
+        (waiter !== undefined &&
+          protectedExternalReadPlace(waiter.request, waiter.capability) !== undefined) ||
+        (waiter !== undefined && requiresPerCallHumanApproval(waiter.capability)) ||
         (current.capability !== undefined && requiresPerCallHumanApproval(current.capability)) ||
         // A desktop-control run that uses the foreground is allowed one run at a time.
         (waiter !== undefined &&
@@ -1150,6 +1160,21 @@ function operationFor(capability: Capability): PermissionOperation {
   if (capability === 'secret.use') return 'use';
   if (capability === 'provider.egress') return 'egress';
   return capability.endsWith('.write') ? 'write' : 'read';
+}
+
+/** The protected place a read outside the Workspace lands in, when a person may allow it. */
+function protectedExternalReadPlace(
+  request: ToolAuthorizationRequest,
+  capability: Capability,
+): string | undefined {
+  if (capability !== 'filesystem.external.read') return undefined;
+  const external = externalReadAuthorizationFacts(request.input);
+  if (external === undefined) return undefined;
+  const resource = externalPermissionResourceFromGuard(external.guard);
+  if (!isProtectedExternalReadAsk(capability, resource)) return undefined;
+  return resource.classification === 'os-protected'
+    ? 'OS のシステムフォルダー'
+    : 'アプリの内部データの場所';
 }
 
 export function approvalFactsForTool(

@@ -17,7 +17,11 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
-async function fixture(revoked = false, externalRead = true) {
+async function fixture(
+  revoked = false,
+  externalRead = true,
+  allowed: readonly string[] = ['external'],
+) {
   const root = await mkdtemp(
     join(process.platform === 'win32' ? process.cwd() : tmpdir(), 'sprint-external-'),
   );
@@ -25,7 +29,8 @@ async function fixture(revoked = false, externalRead = true) {
   const authorizer = vi.fn<ConstructorParameters<typeof ManagedCodingHarness>[0]['authorizer']>(
     (request) => {
       const facts = approvalFactsForTool(request, 'filesystem.external.read');
-      return facts.resource.kind === 'external-path' && facts.resource.classification === 'external'
+      return facts.resource.kind === 'external-path' &&
+        allowed.includes(facts.resource.classification)
         ? { decision: 'allow', reason: 'test', beforeExecute: () => true }
         : { decision: 'deny', reason: 'protected' };
     },
@@ -127,6 +132,58 @@ describe('external read tools', () => {
       }
       await writeFile(join(home, '.netrc'), 'ordinary looking text');
       await expect(f.call('read_external_file', { path: join(home, '.netrc') })).rejects.toThrow();
+    } finally {
+      await f.harness.dispose();
+    }
+  });
+
+  it('reads app data such as ~/.codex once a person allows it, but never its sign-in file', async () => {
+    // Stands in for the person allowing the card: the policy asks about app data (domain tests).
+    const f = await fixture(false, true, ['external', 'app-private']);
+    try {
+      const skill = join(f.root, '.codex', 'skills', 'review');
+      await mkdir(skill, { recursive: true });
+      await writeFile(join(skill, 'SKILL.md'), '# Review\nCheck the diff.');
+      await writeFile(join(f.root, '.codex', 'auth.json'), '{"note":"plain looking"}');
+      await expect(
+        f.call('read_external_file', { path: join(skill, 'SKILL.md') }),
+      ).resolves.toMatchObject({ content: '# Review\nCheck the diff.' });
+      expect(
+        approvalFactsForTool(f.authorizer.mock.calls.at(-1)![0], 'filesystem.external.read')
+          .resource,
+      ).toMatchObject({ classification: 'app-private' });
+      await expect(
+        f.call('list_external_directory', { path: join(f.root, '.codex', 'skills') }),
+      ).resolves.toMatchObject({ entries: [{ name: 'review', type: 'directory' }] });
+      await expect(
+        f.call('read_external_file', { path: join(f.root, '.codex', 'auth.json') }),
+      ).rejects.toThrow();
+      expect(
+        approvalFactsForTool(f.authorizer.mock.calls.at(-1)![0], 'filesystem.external.read')
+          .resource,
+      ).toMatchObject({ classification: 'credential' });
+
+      // Names judged as sign-in files only inside protected places: an ordinary folder's is read.
+      const plain = join(f.root, 'fixtures');
+      await mkdir(plain, { recursive: true });
+      await writeFile(join(plain, 'auth.json'), '{"fixture":true}');
+      await expect(
+        f.call('read_external_file', { path: join(plain, 'auth.json') }),
+      ).resolves.toMatchObject({ content: '{"fixture":true}' });
+      expect(
+        approvalFactsForTool(f.authorizer.mock.calls.at(-1)![0], 'filesystem.external.read')
+          .resource,
+      ).toMatchObject({ classification: 'external' });
+
+      // Sprint Coder's own state is refused before any card, even where app data may be asked.
+      const own = join(f.root, '.sprint-coder', 'state.json');
+      await mkdir(join(f.root, '.sprint-coder'), { recursive: true });
+      await writeFile(own, '{}');
+      const calls = f.authorizer.mock.calls.length;
+      await expect(f.call('read_external_file', { path: own })).rejects.toThrow(
+        'Sprint Coder の内部データは読めません',
+      );
+      expect(f.authorizer.mock.calls.length).toBe(calls);
     } finally {
       await f.harness.dispose();
     }

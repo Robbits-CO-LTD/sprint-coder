@@ -199,6 +199,12 @@ function CommandApprovalCard({
         <span className={`approval-card__risk risk-${approval.risk}`}>{approval.risk}</span>
       </div>
       {userInput === null && perCall === null ? <p>{approval.reason}</p> : null}
+      {approval.protectedPlace === undefined ? null : (
+        <p className="approval-card__warning" role="note" data-testid="approval-protected-place">
+          保護された場所（{approval.protectedPlace}
+          ）のファイルです。許可すると内容がAIに送られます。読むたびに確認します。
+        </p>
+      )}
       {approval.capability === 'shell.execute' ? (
         <p className="approval-card__warning" role="note">
           コマンドの実行または実行中プロセスへの入力を許可します。対象と実行内容を確認してください。
@@ -267,7 +273,7 @@ function CommandApprovalCard({
         >
           {userInput?.choices[0] ?? '今回のみ許可'}
         </button>
-        {perCall === null ? (
+        {perCall === null && approval.protectedPlace === undefined ? (
           <button
             data-testid="approval-allow-task"
             type="button"

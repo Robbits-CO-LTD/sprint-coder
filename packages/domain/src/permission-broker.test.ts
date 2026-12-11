@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AUTO_PRESET_WORKSPACE_EDIT_AUDIT_REASON,
   FULL_PRESET_AUDIT_REASON,
+  PROTECTED_EXTERNAL_READ_APPROVAL_REASON,
   PermissionBroker,
   createSessionGrant,
   evaluatePermissionPolicy,
@@ -811,6 +812,22 @@ describe('access preset expansion', () => {
         auditReason: 'immutable_protected_resource',
       },
     ];
+    // Since then the only change to the deny set: a read outside the Workspace asks about app data
+    // and OS folders instead of refusing them (protected external read ask).
+    const CURRENT_IMMUTABLE_DENY = PRE_526_IMMUTABLE_DENY.map((rule) =>
+      rule.capability === 'filesystem.external.read'
+        ? {
+            ...rule,
+            resourceSet: {
+              kind: 'path-classification',
+              classifications: PROTECTED.filter(
+                (classification) =>
+                  classification !== 'app-private' && classification !== 'os-protected',
+              ),
+            },
+          }
+        : rule,
+    );
     const PRE_526_AUTO_READ = {
       capability: 'workspace.read',
       resourceSet: { kind: 'path-classification', classifications: ['workspace'] },
@@ -883,9 +900,13 @@ describe('access preset expansion', () => {
       ...expandAccessPreset(preset),
     });
 
-    it('leaves the Ask and Full expansions byte-identical to the ones before #526', () => {
-      expect(JSON.stringify(expandAccessPreset('ask'))).toBe(JSON.stringify(PRE_526_ASK));
-      expect(JSON.stringify(expandAccessPreset('full'))).toBe(JSON.stringify(PRE_526_FULL));
+    it('leaves the Ask and Full expansions as before #526 apart from the external-read deny', () => {
+      expect(JSON.stringify(expandAccessPreset('ask'))).toBe(
+        JSON.stringify({ ...PRE_526_ASK, immutableDeny: CURRENT_IMMUTABLE_DENY }),
+      );
+      expect(JSON.stringify(expandAccessPreset('full'))).toBe(
+        JSON.stringify({ ...PRE_526_FULL, immutableDeny: CURRENT_IMMUTABLE_DENY }),
+      );
     });
 
     it('only adds the Workspace edit allow to the Auto expansion', () => {
@@ -902,7 +923,7 @@ describe('access preset expansion', () => {
               auditReason: 'preset_auto_safe_edit',
             },
           ],
-          immutableDeny: PRE_526_IMMUTABLE_DENY,
+          immutableDeny: CURRENT_IMMUTABLE_DENY,
         }),
       );
       expect(AUTO_PRESET_WORKSPACE_EDIT_AUDIT_REASON).toBe('preset_auto_safe_edit');
@@ -1296,6 +1317,135 @@ describe('access preset expansion', () => {
           now: NOW,
         }),
       ).toMatchObject({ decision: 'allow', reason: 'preset_full' });
+    });
+  });
+
+  describe('protected places outside the Workspace', () => {
+    const externalReadCeiling = {
+      entries: [
+        {
+          capability: 'filesystem.external.read',
+          resourceSet: { kind: 'all' },
+          operations: ['read'],
+          expiresAt: '2026-07-22T13:00:00.000Z',
+          providerEgress: ['none'],
+          sandboxProfiles: ['workspace-write'],
+        },
+      ],
+      maxWorkerDepth: 0,
+      maxConcurrentWorkers: 0,
+    } as const satisfies CapabilityCeiling;
+    const protectedRead = (classification: 'app-private' | 'os-protected' | 'credential') =>
+      ({
+        ...workspaceWriteRequest,
+        capability: 'filesystem.external.read',
+        operation: 'read',
+        resource: {
+          kind: 'external-path',
+          canonicalPath: '/Users/example/.codex/skills/review/SKILL.md',
+          identityDigest: PATH_DIGEST,
+          classification,
+        },
+      }) as const satisfies PermissionRequest;
+
+    it.each(['ask', 'auto', 'full'] as const)(
+      'asks the person about app data and OS folders under %s',
+      (preset) => {
+        for (const classification of ['app-private', 'os-protected'] as const)
+          expect(
+            evaluatePermissionPolicy({
+              request: protectedRead(classification),
+              policy: {
+                ...basePolicy(),
+                parentCeiling: externalReadCeiling,
+                modeCeiling: externalReadCeiling,
+                ...expandAccessPreset(preset),
+              },
+              now: NOW,
+            }),
+          ).toMatchObject({
+            decision: 'approval_required',
+            reason: PROTECTED_EXTERNAL_READ_APPROVAL_REASON,
+          });
+      },
+    );
+
+    it('is not answered by a remembered grant, an allow rule or the Auto reviewer', () => {
+      const request = protectedRead('app-private');
+      const resourceSet = { kind: 'all' } as const;
+      const grant = createSessionGrant({
+        id: 'grant-protected',
+        subjectId: request.subjectId,
+        capability: 'filesystem.external.read',
+        resourceSet,
+        operations: ['read'],
+        scope: 'task',
+        expiresAt: '2026-07-22T13:00:00.000Z',
+        policyEpoch: 4,
+        providerEgress: ['none'],
+        sandboxProfiles: ['workspace-write'],
+      });
+      expect(
+        evaluatePermissionPolicy({
+          request,
+          policy: {
+            ...basePolicy(),
+            parentCeiling: externalReadCeiling,
+            modeCeiling: externalReadCeiling,
+            rememberedGrants: [grant],
+            allowRules: [
+              { capability: 'filesystem.external.read', resourceSet, operations: ['read'] },
+            ],
+            approvalPolicy: 'auto',
+            reviewerDecision: reviewerAllow(request),
+          },
+          now: NOW,
+        }),
+      ).toMatchObject({
+        decision: 'approval_required',
+        reason: PROTECTED_EXTERNAL_READ_APPROVAL_REASON,
+      });
+    });
+
+    it.each(['ask', 'auto', 'full'] as const)(
+      'still refuses a credential read under %s',
+      (preset) => {
+        expect(
+          evaluatePermissionPolicy({
+            request: protectedRead('credential'),
+            policy: {
+              ...basePolicy(),
+              parentCeiling: externalReadCeiling,
+              modeCeiling: externalReadCeiling,
+              ...expandAccessPreset(preset),
+            },
+            now: NOW,
+          }),
+        ).toMatchObject({ decision: 'deny', reason: 'immutable_protected_resource' });
+      },
+    );
+
+    it('still refuses reading app data inside the Workspace and writing it outside', () => {
+      for (const request of [
+        {
+          ...workspaceWriteRequest,
+          capability: 'workspace.read',
+          operation: 'read',
+          resource: { ...workspaceWriteRequest.resource, classification: 'app-private' },
+        },
+        {
+          ...protectedRead('app-private'),
+          capability: 'filesystem.external.write',
+          operation: 'write',
+        },
+      ] as const satisfies readonly PermissionRequest[])
+        expect(
+          evaluatePermissionPolicy({
+            request,
+            policy: { ...basePolicy(), ...expandAccessPreset('full') },
+            now: NOW,
+          }),
+        ).toMatchObject({ decision: 'deny', reason: 'immutable_protected_resource' });
     });
   });
 

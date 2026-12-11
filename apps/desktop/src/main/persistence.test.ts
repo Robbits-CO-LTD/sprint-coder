@@ -48,6 +48,7 @@ import {
 import {
   legacyExpandAccessPreset,
   legacyExpandAccessPresetBefore526,
+  legacyExpandAccessPresetBeforeProtectedExternalReadAsk,
   type LegacyExpandedAccessPolicy,
 } from './permission-preset-legacy-rules';
 import { createHash, randomUUID } from 'node:crypto';
@@ -9413,6 +9414,44 @@ if (runsWithElectronAbi)
         reopened.close();
       });
 
+      // v0.9.0 refused every read of a protected place outside the Workspace; now app data and OS
+      // folders are asked about instead, so a database written by v0.9.0 is rewritten on open.
+      describe('rules written by v0.9.0, before the protected external read ask', () => {
+        it.each(['ask', 'auto', 'full'] as const)(
+          're-materializes a %s Task once and moves its epoch',
+          (preset) => {
+            const { persistence, path } = createPersistence();
+            const task = persistence.createTask();
+            persistence.setAccessPreset(task.id, preset);
+            const epoch = persistence.getPermissionPolicy(task.id).policyEpoch;
+            persistence.close();
+            writeLegacyRules(
+              path,
+              task.id,
+              preset,
+              legacyExpandAccessPresetBeforeProtectedExternalReadAsk,
+            );
+
+            for (const _attempt of [0, 1]) {
+              const reopened = new SqlitePersistenceClient(path);
+              const policy = reopened.getPermissionPolicy(task.id);
+              expect(policy).toMatchObject({ preset, policyEpoch: epoch + 1 });
+              expect(policy.expandedPolicy.immutableDeny).toContainEqual(
+                expect.objectContaining({
+                  capability: 'filesystem.external.read',
+                  resourceSet: {
+                    kind: 'path-classification',
+                    classifications: ['credential', 'signing-key', 'update-key', 'unclassified'],
+                  },
+                }),
+              );
+              expect(storedRuleKeys(path, task.id)).toEqual(expectedRuleKeys(preset));
+              reopened.close();
+            }
+          },
+        );
+      });
+
       // issue #526 added the Workspace edit allow to Auto only, so a database written between
       // #487 and #526 (the e0fa25c snapshot) needs rewriting for its Auto Tasks and nothing else.
       describe('rules written before #526', () => {
@@ -9440,8 +9479,10 @@ if (runsWithElectronAbi)
           reopened.close();
         });
 
+        // #526 left Ask and Full alone, but the later protected external read ask changed every
+        // preset's deny set, so these rows are rewritten too (once).
         it.each(['ask', 'full'] as const)(
-          'leaves a %s Task alone because its expansion did not change',
+          're-materializes a %s Task once, for the later external-read change',
           (preset) => {
             const { persistence, path } = createPersistence();
             const task = persistence.createTask();
@@ -9454,7 +9495,7 @@ if (runsWithElectronAbi)
               const reopened = new SqlitePersistenceClient(path);
               expect(reopened.getPermissionPolicy(task.id)).toMatchObject({
                 preset,
-                policyEpoch: epoch,
+                policyEpoch: epoch + 1,
               });
               expect(storedRuleKeys(path, task.id)).toEqual(expectedRuleKeys(preset));
               reopened.close();

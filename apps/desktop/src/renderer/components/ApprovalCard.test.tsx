@@ -131,6 +131,26 @@ describe('ApprovalCard of a Team Worker’s call', () => {
     expect(withoutBand).toBe(plain);
   });
 
+  it('offers a protected-place read once only and says where it reads', () => {
+    const read: ApprovalSummary = {
+      ...write,
+      toolName: 'read_external_file',
+      reason: 'Tool read_external_file requests filesystem.external.read',
+      target: '/Users/example/.codex/skills/review/SKILL.md',
+      impact: 'read',
+      execution: '{"path":"/Users/example/.codex/skills/review/SKILL.md"}',
+      risk: 'low',
+      capability: 'filesystem.external.read',
+    };
+    expect(render(read)).toContain('data-testid="approval-allow-task"');
+    const html = render({ ...read, protectedPlace: 'アプリの内部データの場所' });
+    expect(html).toContain('data-testid="approval-allow-once"');
+    expect(html).not.toContain('data-testid="approval-allow-task"');
+    expect(html).toContain('data-testid="approval-deny"');
+    expect(html).toContain('保護された場所（アプリの内部データの場所）のファイルです');
+    expect(html).toContain('読むたびに確認します');
+  });
+
   it('gives every color of the palette an initial that reads on it', () => {
     const contrast = (first: number, second: number) =>
       (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
