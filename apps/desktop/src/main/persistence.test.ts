@@ -1754,6 +1754,32 @@ if (runsWithElectronAbi)
       persistence.close();
     });
 
+    it('stops streaming at the chat message limit and still reads back an oversized message', () => {
+      const { persistence } = createPersistence();
+      const task = persistence.createTask();
+      const turn = persistence.startTurn(task.id, 'very long answer');
+      const messageId = randomUUID();
+      for (const stage of ['understanding', 'planning', 'executing', 'synthesizing'] as const)
+        persistence.changeStage(task.id, turn.turnId, stage);
+      persistence.appendDelta(task.id, turn.turnId, messageId, 'a');
+      const rawDb = Reflect.get(persistence, 'db') as Database.Database;
+      rawDb
+        .prepare('UPDATE messages SET content = ? WHERE id = ?')
+        .run('a'.repeat(1_000_000), messageId);
+      expect(() => persistence.appendDelta(task.id, turn.turnId, messageId, 'b')).toThrowError(
+        ProviderQuotaExceededError,
+      );
+
+      // A message stored past the contract limit (older builds) must not break reads or completion.
+      rawDb
+        .prepare('UPDATE messages SET content = ? WHERE id = ?')
+        .run('a'.repeat(1_000_001), messageId);
+      expect(() => persistence.listMessages(task.id)).not.toThrow();
+      expect(() => persistence.interruptActiveTurns()).not.toThrow();
+      expect(persistence.listMessages(task.id).at(-1)?.content).toHaveLength(1_000_000);
+      persistence.close();
+    });
+
     it('rejects a second active turn and dequeues queued input in ordinal order', () => {
       const { persistence } = createPersistence();
       const task = persistence.createTask();
