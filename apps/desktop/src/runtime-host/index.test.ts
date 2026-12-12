@@ -56,7 +56,7 @@ vi.mock('./image-attachment-preparer', () => ({
   }),
 }));
 vi.mock('./codex-adapter', () => ({
-  probeCodex: vi.fn(async () => ({ available: true, readiness: 'ready', models: [] })),
+  probeManagedCodex: vi.fn(async () => ({ available: true, readiness: 'ready', models: [] })),
   CodexRuntimeAdapter: class {
     setCliVersion(): void {}
     setCliResolution(): void {}
@@ -102,9 +102,9 @@ afterAll(() => {
 describe('Runtime Host image two-phase state machine', () => {
   it('does not publish an older probe after a newer hello owns the adapter', async () => {
     await import('./index');
-    const { probeCodex } = await import('./codex-adapter');
-    let resolveOld!: (value: Awaited<ReturnType<typeof probeCodex>>) => void;
-    vi.mocked(probeCodex).mockImplementationOnce(
+    const { probeManagedCodex } = await import('./codex-adapter');
+    let resolveOld!: (value: Awaited<ReturnType<typeof probeManagedCodex>>) => void;
+    vi.mocked(probeManagedCodex).mockImplementationOnce(
       () =>
         new Promise((resolve) => {
           resolveOld = resolve;
