@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAppStore } from '../store/appStore';
 import { PanelLeft } from './icons';
+import { TeamGraphButton } from './TeamGraphPanel';
 import { SIDEBAR_SHORTCUT_ARIA, SIDEBAR_SHORTCUT_LABEL } from '../lib/sidebar-preference';
 import type { TurnStatus } from '../store/appStore';
 import type { TaskSummary } from '../types/sprint-coder';
@@ -172,6 +173,7 @@ export function TaskHeader({
           Team
         </button>
       )}
+      {hasTeam && !inert && <TeamGraphButton key={task.id} taskId={task.id} />}
     </header>
   );
 }
