@@ -514,6 +514,19 @@ const DESKTOP_MARK_ENDED_STATES: ReadonlySet<string> = new Set(['done', 'failed'
  */
 export const TEAM_PROGRESS_PUBLISH_INTERVAL_MS = 250;
 
+/** A direct message a Worker is running. */
+type DirectOwner = {
+  taskId: string;
+  messageId: string;
+  cancelled: boolean;
+  canceled: Promise<void>;
+  cancel: () => void;
+  settled: boolean;
+  finishCancelled: () => void;
+  /** Set while a timed-out message waits for its CLI's exit before it is recorded as failed. */
+  settleAfterExit?: () => Promise<void>;
+};
+
 export class TeamCoordinator {
   /** Moved by every stop, so a hire that waited outside the queue can tell it was overtaken. */
   private readonly hireRevisions = new Map<string, number>();
@@ -530,17 +543,7 @@ export class TeamCoordinator {
     'dependencies' | 'resources' | 'write-conflicts' | 'owner-active'
   >();
   private readonly directQueues = new Map<string, Promise<unknown>>();
-  private readonly directOwners = new Map<
-    string,
-    {
-      messageId: string;
-      cancelled: boolean;
-      canceled: Promise<void>;
-      cancel: () => void;
-      settled: boolean;
-      finishCancelled: () => void;
-    }
-  >();
+  private readonly directOwners = new Map<string, DirectOwner>();
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly executionInterruptions = new Map<string, ExecutionInterruptionControl>();
   /**
@@ -3908,7 +3911,8 @@ export class TeamCoordinator {
       const canceled = new Promise<void>((resolve) => {
         cancel = resolve;
       });
-      const owner = {
+      const owner: DirectOwner = {
+        taskId: input.taskId,
         messageId: message.id,
         canceled,
         cancel,
@@ -4009,8 +4013,15 @@ export class TeamCoordinator {
         return this.messageSummary(team.id, message.id);
       });
     } catch (error) {
-      await this.enqueue(input.taskId, async () => {
+      const settleFailure = async (): Promise<void> => {
         if (owner.settled || owner.cancelled || !directRuntimeStopConfirmed(error)) return;
+        // A returned stop only means the cancel request was accepted. While the CLI may still be
+        // running, the Worker keeps its budget; `settleExitedDirectMessages` comes back here.
+        if (this.runtime.hasUnsettledTurn?.(worker.id, message.id) === true) {
+          owner.settleAfterExit = settleFailure;
+          return;
+        }
+        delete owner.settleAfterExit;
         owner.settled = true;
         this.persistence.transitionTeamTask(teamTask.id, 'failed', this.isoNow());
         budget.release();
@@ -4028,13 +4039,28 @@ export class TeamCoordinator {
             now: this.isoNow(),
             error: error instanceof Error ? error.message : 'worker failure',
           });
+        if (this.directOwners.get(worker.id) === owner) this.directOwners.delete(worker.id);
         this.emit(input.taskId, team.id);
-      });
+      };
+      await this.enqueue(input.taskId, settleFailure);
       throw error;
     } finally {
       if (owner.settled && this.directOwners.get(worker.id) === owner)
         this.directOwners.delete(worker.id);
     }
+  }
+
+  /**
+   * Ends the direct messages that failed while their CLI might still have been running, once the
+   * runtime reports that its unsettled Turns changed. One still running stays held.
+   */
+  async settleExitedDirectMessages(taskId: string): Promise<void> {
+    if (![...this.directOwners.values()].some((owner) => owner.settleAfterExit !== undefined))
+      return;
+    await this.enqueue(taskId, async () => {
+      for (const owner of [...this.directOwners.values()])
+        if (owner.taskId === taskId) await owner.settleAfterExit?.();
+    });
   }
 
   private async runScheduledExecution(input: {
@@ -7678,8 +7704,9 @@ export function runtimeStopConfirmed(error: unknown): boolean {
 /**
  * Whether a direct message's runtime stop is settled (issue #1587). A direct message has no
  * worktree to protect, and the watchdog rejects with a deadline code only after `stop()` finished,
- * so those codes count as confirmed here. Only `stop_unconfirmed` and an unconfirmed
- * process-tree exit keep the Worker held.
+ * so those codes count as stopped here once the caller has also seen that the runtime no longer
+ * counts the Turn as possibly running. `stop_unconfirmed` and an unconfirmed process-tree exit keep
+ * the Worker held.
  */
 export function directRuntimeStopConfirmed(error: unknown): boolean {
   if (

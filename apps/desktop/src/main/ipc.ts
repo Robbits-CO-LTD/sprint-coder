@@ -1828,7 +1828,13 @@ export class IpcRouter {
       allowSimulation: process.env['SPRINT_CODER_ALLOW_SIMULATED_TEAM_WORKERS'] === '1',
       // A Worker whose exit is confirmed only later no longer holds the Task's archive back
       // (issue #1263).
-      onUnsettledTurnsChanged: (taskId) => this.refreshTaskRunningWork(taskId),
+      onUnsettledTurnsChanged: (taskId) => {
+        this.refreshTaskRunningWork(taskId);
+        // A direct message that timed out is recorded as failed only once its CLI has exited.
+        void this.teamCoordinator.settleExitedDirectMessages(taskId).catch((error: unknown) => {
+          secureLogger.warn('Timed-out direct message could not be settled', { taskId, error });
+        });
+      },
     });
     this.teamWorkerRuntime = new ProviderAwareTeamWorkerRuntime({
       workspaceRuleReadPolicy: (taskId, turnId) => this.workspaceRuleReadPolicy(taskId, turnId),

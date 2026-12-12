@@ -3311,6 +3311,51 @@ if (runsWithElectronAbi)
       },
     );
 
+    it('holds a timed-out direct Worker until its process exit is confirmed', async () => {
+      const persistence = createPersistence();
+      const task = persistence.createTask('Direct timeout, exit pending');
+      let running = true;
+      const runtime: TeamWorkerRuntime = {
+        start: async () => ({ pid: null }),
+        stop: vi.fn(async () => undefined),
+        execute: async () => {
+          throw new WorkerRuntimeControlError('idle_timeout', 'deadline after the runtime stopped');
+        },
+        hasUnsettledTurn: () => running,
+      };
+      const coordinator = new TeamCoordinator(persistence, runtime);
+      try {
+        const worker = await coordinator.hireWorker({
+          taskId: task.id,
+          role: 'reader',
+          objective: 'read',
+          contextInheritancePolicy: 'none',
+          writeCapable: false,
+        });
+        const state = () =>
+          persistence.getTeamSnapshot(worker.teamId!).agents.find(({ id }) => id === worker.id)!
+            .state;
+        const released = () =>
+          persistence.getTeamBudgetStatus(worker.teamId!).every(({ reserved }) => reserved === 0);
+        await expect(
+          coordinator.sendToWorker({ taskId: task.id, targetAgentId: worker.id, content: 'read' }),
+        ).rejects.toMatchObject({ code: 'idle_timeout' });
+        expect(state()).toBe('busy');
+        expect(released()).toBe(false);
+
+        await coordinator.settleExitedDirectMessages(task.id);
+        expect(state()).toBe('busy');
+
+        running = false;
+        await coordinator.settleExitedDirectMessages(task.id);
+        expect(state()).toBe('failed');
+        expect(released()).toBe(true);
+        expect(coordinator.hasBusyWorkers(task.id)).toBe(false);
+      } finally {
+        persistence.close();
+      }
+    });
+
     it('refuses direct dispatch while the ready Worker owns an unfinished durable execution', async () => {
       const persistence = createPersistence();
       const task = persistence.createTask('Durable ownership');
