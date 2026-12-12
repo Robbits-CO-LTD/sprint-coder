@@ -20283,6 +20283,23 @@ ${stopNotice}`,
             )?.bytes ?? 0);
       if (addedBytes > PROVIDER_STREAM_LIMITS.persistedTurnBytes - persistedBytes)
         throw new ProviderQuotaExceededError('persisted_turn_bytes');
+      // chatMessageSchema caps a message at CHAT_MESSAGE_MAX_CHARS, so stop before a message that
+      // toMessage could no longer parse is written; the Turn then fails like any other quota hit.
+      // The limit counts UTF-16 units, which SQLite cannot count (length() counts code points). Text
+      // never has more UTF-16 units than UTF-8 bytes, so only measure it in JS once bytes get close.
+      let persistedChars = persistedBytes;
+      if (
+        turn.assistant_message_id !== null &&
+        delta.length > CHAT_MESSAGE_MAX_CHARS - persistedBytes
+      )
+        persistedChars =
+          (
+            this.db
+              .prepare('SELECT content FROM messages WHERE id = ?')
+              .get(turn.assistant_message_id) as { content: string } | undefined
+          )?.content.length ?? 0;
+      if (delta.length > CHAT_MESSAGE_MAX_CHARS - persistedChars)
+        throw new ProviderQuotaExceededError('persisted_turn_bytes');
       const now = new Date().toISOString();
       if (turn.assistant_message_id === null) {
         this.db
@@ -24360,6 +24377,17 @@ function toTeamV2Activity(row: TeamV2ActivityRow): TeamV2ActivityRecord {
   };
 }
 
+const CHAT_MESSAGE_MAX_CHARS = 1_000_000;
+
+/** Clamp text already stored past the contract limit so reading it back cannot throw. */
+function clampMessageText(text: string): string {
+  if (text.length <= CHAT_MESSAGE_MAX_CHARS) return text;
+  let end = CHAT_MESSAGE_MAX_CHARS;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+}
+
 function toMessage(
   row: MessageRow,
   attachments: readonly ImageAttachmentMetadata[] = [],
@@ -24369,8 +24397,8 @@ function toMessage(
     taskId: row.task_id,
     turnId: row.turn_id,
     author: row.author,
-    content: row.content,
-    workContent: row.work_content,
+    content: clampMessageText(row.content),
+    workContent: row.work_content === null ? null : clampMessageText(row.work_content),
     attachments,
     createdAt: row.created_at,
   });
