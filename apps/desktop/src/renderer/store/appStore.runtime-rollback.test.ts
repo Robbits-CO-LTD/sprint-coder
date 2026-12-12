@@ -89,6 +89,56 @@ describe('runtime selection rollback across Task switches', () => {
     expect(useAppStore.getState().runtime).toBe(taskBRuntime);
   });
 
+  it('rolls back only the model when a Turn completed while the change was failing', async () => {
+    const pending = deferred();
+    const setModel = vi.fn(() => pending.promise);
+    install({ setModel });
+    useAppStore.setState({
+      selectedTaskId: 'task-a',
+      runtime: runtimeState({
+        model: 'm1',
+        models: [
+          { id: 'm1', displayName: 'm1', description: '' },
+          { id: 'm2', displayName: 'm2', description: '' },
+        ],
+      }),
+    });
+    const changing = useAppStore.getState().setModel('m2');
+
+    // What the turn.completed projection does with a resolved model.
+    useAppStore.setState((state) => ({
+      runtime: { ...state.runtime, resolvedModel: 'm1-resolved' },
+    }));
+    pending.reject(new Error('rejected'));
+    await changing;
+
+    expect(useAppStore.getState().runtime).toMatchObject({
+      model: 'm1',
+      resolvedModel: 'm1-resolved',
+    });
+    expect(useAppStore.getState().error).toContain('rejected');
+
+    // The same model can be chosen again.
+    void useAppStore.getState().setModel('m2');
+    expect(setModel).toHaveBeenCalledTimes(2);
+  });
+
+  it('a superseded change does not roll back the later one', async () => {
+    const first = deferred();
+    const second = deferred();
+    const third = deferred();
+    const calls = [first, second, third];
+    install({ setEffort: vi.fn(() => calls.shift()!.promise) });
+    useAppStore.setState({ selectedTaskId: 'task-a', runtime: runtimeState({ effort: 'low' }) });
+    const changing = useAppStore.getState().setEffort('high');
+    void useAppStore.getState().setEffort('medium');
+    void useAppStore.getState().setEffort('high');
+    first.reject(new Error('rejected'));
+    await changing;
+
+    expect(useAppStore.getState().runtime.effort).toBe('high');
+  });
+
   it('still rolls back and reports the error when the Task did not change', async () => {
     install({ setModel: vi.fn(async () => Promise.reject(new Error('rejected'))) });
     const before = runtimeState({
