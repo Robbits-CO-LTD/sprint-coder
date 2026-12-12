@@ -4014,14 +4014,30 @@ export class TeamCoordinator {
       });
     } catch (error) {
       const settleFailure = async (): Promise<void> => {
-        if (owner.settled || owner.cancelled || !directRuntimeStopConfirmed(error)) return;
+        if (owner.settled || !directRuntimeStopConfirmed(error)) return;
         // A returned stop only means the cancel request was accepted. While the CLI may still be
         // running, the Worker keeps its budget; `settleExitedDirectMessages` comes back here.
         if (this.runtime.hasUnsettledTurn?.(worker.id, message.id) === true) {
           owner.settleAfterExit = settleFailure;
           return;
         }
+        const exitAwaited = owner.settleAfterExit !== undefined;
         delete owner.settleAfterExit;
+        if (owner.cancelled) {
+          // Still unsettled, so that stop was not confirmed. The exit awaited here now confirms it;
+          // without one, only another stop can.
+          if (!exitAwaited) return;
+          owner.finishCancelled();
+          const stopped = this.persistence
+            .getTeamSnapshot(team.id)
+            .agents.find(({ id }) => id === worker.id);
+          if (stopped !== undefined && !['done', 'failed', 'stopped'].includes(stopped.state))
+            this.persistence.transitionWorkerState(worker.id, 'stopped');
+          this.persistence.setWorkerCurrentActivity(worker.id, null, this.isoNow());
+          if (this.directOwners.get(worker.id) === owner) this.directOwners.delete(worker.id);
+          this.emit(input.taskId, team.id);
+          return;
+        }
         owner.settled = true;
         this.persistence.transitionTeamTask(teamTask.id, 'failed', this.isoNow());
         budget.release();
