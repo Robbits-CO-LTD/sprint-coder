@@ -410,6 +410,10 @@ describe.skipIf(!gitAvailable)('WorkerWorktreeManager', () => {
     await mkdir(join(repoPath, '.git', 'info'), { recursive: true });
     await writeFile(join(repoPath, '.git', 'info', 'exclude'), '/project/local.txt\n');
     await writeFile(join(repoPath, '.gitignore'), '/project/private.txt\n');
+    const home = process.env['HOME']!;
+    await writeFile(join(home, 'private.ignore'), 'global.txt\n');
+    await writeFile(join(home, '.gitconfig'), '[core]\n excludesFile = ~/private.ignore\n');
+    await writeFile(join(project, 'global.txt'), 'example');
     for (const name of ['local.txt', 'private.txt', 'draft.txt', '[draft].txt', 'tracked.txt'])
       await writeFile(join(project, name), 'example');
     await git(['-C', project, 'add', 'tracked.txt']);

@@ -450,7 +450,11 @@ export class WorkerWorktreeManager {
         }),
       sourcePath,
       args,
-      { timeout: GIT_TIMEOUT_MS, ...(input === undefined ? {} : { input }) },
+      {
+        timeout: GIT_TIMEOUT_MS,
+        respectHostExcludes: args[0] === 'add' && args.includes('--all'),
+        ...(input === undefined ? {} : { input }),
+      },
     );
   }
 
@@ -1944,6 +1948,7 @@ export class WorkerWorktreeManager {
   ): Promise<ExecFileResult> {
     try {
       return await safeGitExec(this.execFileImpl, dirArg, subArgs, {
+        respectHostExcludes: subArgs[0] === 'ls-files' && subArgs.includes('--exclude-standard'),
         env: process.env,
         timeout: timeoutMs,
         ...(maxBuffer === undefined ? {} : { maxBuffer }),
