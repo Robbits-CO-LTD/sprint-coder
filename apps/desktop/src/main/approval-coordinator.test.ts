@@ -772,7 +772,10 @@ describe('ApprovalCoordinator', () => {
       const approval = await waitForPublished(harness);
       expect(approval.display?.target).toContain(realSkill);
       expect(approval.display?.target).toContain(link);
-      expect(approval.display?.execution).toContain(realSkill);
+      expect(JSON.parse(approval.display?.execution ?? '')).toMatchObject({
+        path: realSkill,
+        requestedPath: link,
+      });
       harness.coordinator.resolve(resolveCommand(approval, 'allow_once'));
       await expect(first).resolves.toMatchObject({ content: '# Review' });
     } finally {
