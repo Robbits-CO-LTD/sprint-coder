@@ -3311,6 +3311,33 @@ button.composer-permission-chip[aria-expanded='true'] {
   text-overflow: ellipsis;
 }
 
+.surface-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 8px var(--composer-inset) 0;
+  padding: 8px 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--danger-line);
+  border-radius: var(--r-md);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.surface-error-message {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.surface-error-dismiss {
+  flex: none;
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+}
+
 .surface-toast {
   position: absolute;
   left: 50%;
