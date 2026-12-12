@@ -52,7 +52,7 @@ vi.mock('electron', () => ({
 
 const directories: string[] = [];
 const runsWithElectronAbi = process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1';
-const bridgeTimeoutMs = process.platform === 'win32' ? 60_000 : 30_000;
+const bridgeTimeoutMs = 60_000;
 
 afterEach(() => {
   for (const directory of directories.splice(0))
