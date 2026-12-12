@@ -11,15 +11,41 @@ const PRIVATE_KEY_END = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/i;
 const PRIVATE_KEY_BLOCK =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/gi;
 
-// A `.netrc` entry may put `login`, its name and `password` on separate lines. Text that ends inside
-// one is held back, so the password on the next line is still redacted together with its label.
+// A `.netrc` entry may put `login`, its name, `password` and the value on separate lines, which are
+// emitted one by one. The first matches output that ends inside an entry, the second that entry
+// continued by the output after it.
 const OPEN_NETRC_ENTRY = /\blogin(?:\s+\S+(?:\s+password)?)?\s+$/i;
+const CONTINUED_NETRC_PASSWORD = /^(login\s+\S+\s+password\s+)(\S+)/i;
 
 class Redactor implements StreamingSecretRedactor {
   private pending = '';
   private discardingPrivateKey = false;
+  private openNetrcEntry = '';
 
   write(chunk: string): string {
+    return this.redactContinuedNetrcPassword(this.advance(chunk));
+  }
+
+  end(): string {
+    const output = this.redactContinuedNetrcPassword(this.finish());
+    this.openNetrcEntry = '';
+    return output;
+  }
+
+  /**
+   * Redacts the password of an entry that earlier output began. It only ever replaces text in
+   * output that is already redacted, so it cannot undo what the rules in `redactSecrets` hid.
+   */
+  private redactContinuedNetrcPassword(output: string): string {
+    if (output === '') return output;
+    let joined = this.openNetrcEntry + output;
+    const begun = this.openNetrcEntry.length;
+    if (begun > 0) joined = joined.replace(CONTINUED_NETRC_PASSWORD, '$1[REDACTED]');
+    this.openNetrcEntry = OPEN_NETRC_ENTRY.exec(joined.slice(-CARRY_CHARACTERS))?.[0] ?? '';
+    return joined.slice(begun);
+  }
+
+  private advance(chunk: string): string {
     this.pending += chunk;
     if (this.discardingPrivateKey) {
       const end = PRIVATE_KEY_END.exec(this.pending);
@@ -29,7 +55,7 @@ class Redactor implements StreamingSecretRedactor {
       }
       this.discardingPrivateKey = false;
       this.pending = this.pending.slice(end.index + end[0].length);
-      return `[REDACTED_PRIVATE_KEY]${this.write('')}`;
+      return `[REDACTED_PRIVATE_KEY]${this.advance('')}`;
     }
     const begin = PRIVATE_KEY_BEGIN.exec(this.pending);
     const privateKeyOpen = begin !== null;
@@ -43,12 +69,8 @@ class Redactor implements StreamingSecretRedactor {
     if (!privateKeyOpen || privateKeyClosed) {
       const newline = Math.max(this.pending.lastIndexOf('\n'), this.pending.lastIndexOf('\r'));
       if (newline >= 0) {
-        const lines = this.pending.slice(0, newline + 1);
-        const tail = lines.slice(-CARRY_CHARACTERS);
-        const open = OPEN_NETRC_ENTRY.exec(tail);
-        const emitEnd = open === null ? lines.length : lines.length - tail.length + open.index;
-        const output = redactSecrets(this.pending.slice(0, emitEnd));
-        this.pending = this.pending.slice(emitEnd);
+        const output = redactSecrets(this.pending.slice(0, newline + 1));
+        this.pending = this.pending.slice(newline + 1);
         return output;
       }
     }
@@ -60,7 +82,7 @@ class Redactor implements StreamingSecretRedactor {
     return output;
   }
 
-  end(): string {
+  private finish(): string {
     if (
       this.discardingPrivateKey ||
       (PRIVATE_KEY_BEGIN.test(this.pending) && !PRIVATE_KEY_END.test(this.pending))
@@ -97,7 +119,7 @@ export function redactSecrets(input: string): string {
       )
       // `.netrc` entries use `login <name> password <value>` with no `:`/`=` separator, so the
       // labelled rule above cannot see them.
-      .replace(/\b(login\s+\S+\s+password)\s+\S+/gi, '$1 [REDACTED]')
+      .replace(/\b(login\s+\S+\s+password\s+)\S+/gi, '$1[REDACTED]')
       // A bare JWT (three dot-separated base64url segments, header starting `eyJ`) can appear
       // without any `token=`/`Authorization:` label at all (e.g. a cookie value, a URL fragment).
       .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')

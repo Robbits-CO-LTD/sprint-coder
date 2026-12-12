@@ -27,11 +27,31 @@ describe('secret redactor', () => {
     }
   });
 
-  it('only holds back streamed lines that may be an open netrc entry', () => {
+  it('does not split a quoted value that looks like an open netrc entry', () => {
+    const input = 'password="login octo"\n';
+    for (let size = 1; size <= input.length; size += 1) {
+      const redactor = createStreamingSecretRedactor();
+      let out = '';
+      for (let at = 0; at < input.length; at += size)
+        out += redactor.write(input.slice(at, at + size));
+      out += redactor.end();
+      expect(out).toBe(redactSecrets(input));
+      expect(out).not.toContain('login octo');
+    }
+  });
+
+  it('does not split a label from its value on the line that looks like an open netrc entry', () => {
+    const input = 'password:\nlogin octo\n';
     const redactor = createStreamingSecretRedactor();
-    expect(redactor.write('login octo\n')).toBe('');
-    expect(redactor.write('done\n')).toBe('login octo\ndone\n');
-    expect(redactor.write('login is required\n')).toBe('login is required\n');
+    expect(redactor.write(input) + redactor.end()).toBe(redactSecrets(input));
+    expect(redactSecrets(input)).toContain('[REDACTED]');
+  });
+
+  it('does not delay streamed lines that may be an open netrc entry', () => {
+    const redactor = createStreamingSecretRedactor();
+    expect(redactor.write('login octo\n')).toBe('login octo\n');
+    expect(redactor.write('done\n')).toBe('done\n');
+    expect(redactor.write('password reset\n')).toBe('password reset\n');
   });
 
   it('redacts common credential forms before persistence', () => {
