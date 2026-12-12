@@ -3269,6 +3269,150 @@ if (runsWithElectronAbi)
       },
     );
 
+    it.each(['heartbeat_timeout', 'idle_timeout', 'hard_timeout'] as const)(
+      'releases a direct Worker after a %s deadline (issue #1587)',
+      async (code) => {
+        const persistence = createPersistence();
+        const task = persistence.createTask('Direct timeout');
+        const runtime: TeamWorkerRuntime = {
+          start: async () => ({ pid: null }),
+          stop: vi.fn(async () => undefined),
+          execute: async () => {
+            throw new WorkerRuntimeControlError(code, 'deadline after the runtime stopped');
+          },
+        };
+        const coordinator = new TeamCoordinator(persistence, runtime);
+        try {
+          const worker = await coordinator.hireWorker({
+            taskId: task.id,
+            role: 'reader',
+            objective: 'read',
+            contextInheritancePolicy: 'none',
+            writeCapable: false,
+          });
+          await expect(
+            coordinator.sendToWorker({
+              taskId: task.id,
+              targetAgentId: worker.id,
+              content: 'read',
+            }),
+          ).rejects.toMatchObject({ code });
+          const agent = persistence
+            .getTeamSnapshot(worker.teamId!)
+            .agents.find(({ id }) => id === worker.id)!;
+          expect(agent.state).toBe('failed');
+          expect(coordinator.hasBusyWorkers(task.id)).toBe(false);
+          expect(
+            persistence.getTeamBudgetStatus(worker.teamId!).every(({ reserved }) => reserved === 0),
+          ).toBe(true);
+        } finally {
+          persistence.close();
+        }
+      },
+    );
+
+    it.each(['worker', 'all'] as const)(
+      'releases a timed-out direct Worker on its exit after an unconfirmed stop (%s)',
+      async (mode) => {
+        const persistence = createPersistence();
+        const task = persistence.createTask('Direct timeout, stopped while exiting');
+        let running = true;
+        const runtime: TeamWorkerRuntime = {
+          start: async () => ({ pid: null }),
+          stop: vi.fn(async () => undefined),
+          execute: async () => {
+            throw new WorkerRuntimeControlError(
+              'idle_timeout',
+              'deadline after the runtime stopped',
+            );
+          },
+          hasUnsettledTurn: () => running,
+        };
+        const coordinator = new TeamCoordinator(persistence, runtime);
+        try {
+          const worker = await coordinator.hireWorker({
+            taskId: task.id,
+            role: 'reader',
+            objective: 'read',
+            contextInheritancePolicy: 'none',
+            writeCapable: false,
+          });
+          const agent = () =>
+            persistence.getTeamSnapshot(worker.teamId!).agents.find(({ id }) => id === worker.id)!;
+          const released = () =>
+            persistence.getTeamBudgetStatus(worker.teamId!).every(({ reserved }) => reserved === 0);
+          await expect(
+            coordinator.sendToWorker({
+              taskId: task.id,
+              targetAgentId: worker.id,
+              content: 'read',
+            }),
+          ).rejects.toMatchObject({ code: 'idle_timeout' });
+          await expect(
+            mode === 'all'
+              ? coordinator.stopAll(task.id)
+              : coordinator.stopWorker(task.id, worker.id),
+          ).rejects.toThrow('unconfirmed');
+          await coordinator.settleExitedDirectMessages(task.id);
+          expect(agent().state).toBe('busy');
+          expect(released()).toBe(false);
+
+          running = false;
+          await coordinator.settleExitedDirectMessages(task.id);
+          expect(agent()).toMatchObject({ state: 'stopped', currentActivity: null });
+          expect(released()).toBe(true);
+          expect(coordinator.hasBusyWorkers(task.id)).toBe(false);
+        } finally {
+          persistence.close();
+        }
+      },
+    );
+
+    it('holds a timed-out direct Worker until its process exit is confirmed', async () => {
+      const persistence = createPersistence();
+      const task = persistence.createTask('Direct timeout, exit pending');
+      let running = true;
+      const runtime: TeamWorkerRuntime = {
+        start: async () => ({ pid: null }),
+        stop: vi.fn(async () => undefined),
+        execute: async () => {
+          throw new WorkerRuntimeControlError('idle_timeout', 'deadline after the runtime stopped');
+        },
+        hasUnsettledTurn: () => running,
+      };
+      const coordinator = new TeamCoordinator(persistence, runtime);
+      try {
+        const worker = await coordinator.hireWorker({
+          taskId: task.id,
+          role: 'reader',
+          objective: 'read',
+          contextInheritancePolicy: 'none',
+          writeCapable: false,
+        });
+        const state = () =>
+          persistence.getTeamSnapshot(worker.teamId!).agents.find(({ id }) => id === worker.id)!
+            .state;
+        const released = () =>
+          persistence.getTeamBudgetStatus(worker.teamId!).every(({ reserved }) => reserved === 0);
+        await expect(
+          coordinator.sendToWorker({ taskId: task.id, targetAgentId: worker.id, content: 'read' }),
+        ).rejects.toMatchObject({ code: 'idle_timeout' });
+        expect(state()).toBe('busy');
+        expect(released()).toBe(false);
+
+        await coordinator.settleExitedDirectMessages(task.id);
+        expect(state()).toBe('busy');
+
+        running = false;
+        await coordinator.settleExitedDirectMessages(task.id);
+        expect(state()).toBe('failed');
+        expect(released()).toBe(true);
+        expect(coordinator.hasBusyWorkers(task.id)).toBe(false);
+      } finally {
+        persistence.close();
+      }
+    });
+
     it('refuses direct dispatch while the ready Worker owns an unfinished durable execution', async () => {
       const persistence = createPersistence();
       const task = persistence.createTask('Durable ownership');
