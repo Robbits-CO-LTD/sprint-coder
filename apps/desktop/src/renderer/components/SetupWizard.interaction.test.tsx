@@ -187,6 +187,17 @@ describe('SetupWizard', () => {
         ...absentRuntime,
         kind: 'codex',
         codexAvailable: true,
+        codexReadiness: 'authentication_required',
+        codexCli: { source: 'explicit', executable: 'C:\\Sprint Coder\\bin\\codex.exe' },
+      });
+      await act(async () => useAppStore.getState().loadRuntime());
+      expect(list.textContent).toContain("& 'C:\\Sprint Coder\\bin\\codex.exe' login");
+      expect(list.textContent).not.toContain('https://learn.chatgpt.com/docs/codex/cli');
+
+      getRuntime.mockResolvedValue({
+        ...absentRuntime,
+        kind: 'codex',
+        codexAvailable: true,
         codexReadiness: 'ready',
       });
       const check = [...container.querySelectorAll('button')].find(

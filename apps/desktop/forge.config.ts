@@ -19,6 +19,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createWindowsWizardInstaller } from './windows-wizard-installer';
 import { verifyWindowsSandboxArtifacts } from './windows-sandbox-artifacts';
+import { bundledCodexVersion, codexExecutable, codexTarget } from './src/codex-package';
 import { MAC_BUNDLED_NODE_SHA256 } from './src/main/macos-bundled-node';
 import {
   DESKTOP_CONTROL_MAC_HELPER,
@@ -65,6 +66,24 @@ const runtimeModuleFiles = [
 ] as const;
 export const NATIVE_ASAR_UNPACK_GLOB = '*.{node,dylib,dll,wasm,so,so.*}';
 const appIconPath = resolve(__dirname, 'assets', 'sprint-coder-icon');
+const codexVendor = resolve(
+  __dirname,
+  '../../node_modules/@openai',
+  'codex-' + codexTarget().suffix,
+  'vendor',
+);
+
+export function verifyBundledCodex(arch: string): void {
+  if (arch !== process.arch || !lstatSync(codexExecutable(codexVendor)).isFile())
+    throw new Error('Missing native Codex CLI for this architecture');
+  const version = execFileSync(codexExecutable(codexVendor), ['--version'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10_000,
+  }).trim();
+  if (version !== 'codex-cli ' + bundledCodexVersion)
+    throw new Error('Bundled Codex CLI version mismatch');
+}
 const bundledNodeEntitlements = join(__dirname, 'entitlements.node.plist');
 export const DMG_BACKGROUND_PATH = resolve(__dirname, 'assets', 'dmg-background.png');
 export const DMG_WINDOW_SIZE = { width: 658, height: 498 } as const;
@@ -486,6 +505,9 @@ const config: ForgeConfig = {
     // files that end in `.so` leaves Sharp's shared library trapped inside app.asar.
     asar: { unpack: NATIVE_ASAR_UNPACK_GLOB },
     extraResource: [
+      join(codexVendor, codexTarget().triple),
+      resolve(__dirname, '../../docs/licenses/codex-license.txt'),
+      resolve(__dirname, '../../docs/licenses/codex-notice.txt'),
       resolve(__dirname, '..', '..', 'docs', 'licenses', 'unicode-license.txt'),
       ...FONT_LICENSE_RESOURCES,
       ...bundledNodeResources(),
@@ -542,6 +564,7 @@ const config: ForgeConfig = {
     prePackage: async (_forgeConfig, platform, arch) => {
       assertNativePackagingHost(platform);
       verifyBundledNodeResources(arch);
+      verifyBundledCodex(arch);
       // The resources above were chosen for the build host's architecture.
       if (desktopControlPackaged(platform, arch)) {
         if (arch !== process.arch)

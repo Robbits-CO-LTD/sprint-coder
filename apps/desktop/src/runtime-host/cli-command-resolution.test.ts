@@ -93,6 +93,27 @@ describe('CLI command selection', () => {
     ]);
   });
 
+  it('uses the newer supported Desktop catalog even when an old direct copy still works', () => {
+    const old = candidate({
+      executable: 'C:\\OpenAI\\Codex\\bin\\codex.exe',
+      source: 'desktop-direct',
+      version: 'codex-cli 0.144.4',
+      compatibility: 'verified',
+    });
+    const current = candidate({
+      executable: 'C:\\WindowsApps\\OpenAI.Codex\\app\\resources\\codex.exe',
+      source: 'desktop-versioned',
+      version: 'codex-cli 0.177.1',
+    });
+    expect(selectResolvedCliCommand([old, current])).toBe(current);
+    expect(
+      selectResolvedCliCommand([
+        current,
+        { ...old, version: 'codex-cli 0.180.0', compatibility: 'compatible' },
+      ])?.version,
+    ).toBe('codex-cli 0.180.0');
+  });
+
   it('falls back after every Codex Desktop candidate fails a required capability probe', async () => {
     const attempted: string[] = [];
     const fallback = candidate({

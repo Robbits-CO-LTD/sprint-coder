@@ -1,5 +1,5 @@
 import { codexManagedToolName } from './managed-tool-names';
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   accessSync,
@@ -12,8 +12,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { promisify } from 'node:util';
 import type { PublicError } from '@sprint-coder/contracts';
 import desktopPackage from '../../package.json';
 import type {
@@ -183,9 +184,13 @@ export async function probeCodex(
     };
   }
   const selectionDeadline = Date.now() + RUNTIME_CLI_SELECTION_BUDGET_MS;
+  const candidates = resolveCodexCommandCandidates(command, environment);
+  if (process.platform === 'win32' && command === 'codex') {
+    candidates.unshift(...(await resolveStoreCodexCandidates(environment)));
+  }
   const cli = await probeCliCommandCandidates({
     kind: 'codex',
-    candidates: resolveCodexCommandCandidates(command, environment),
+    candidates,
     environment: minimalEnvironment(environment),
     timeoutMs: RUNTIME_VERSION_PROBE_TIMEOUT_MS,
     deadlineAt: selectionDeadline,
@@ -221,6 +226,24 @@ export async function probeCodex(
         ]
       : [],
   };
+}
+
+export async function probeManagedCodex(
+  bundled: string | undefined,
+  updated: string | undefined,
+  probe = probeCodex,
+): Promise<CodexProbe> {
+  if (updated) {
+    const candidate = await probe(updated).catch(() => null);
+    // An incompatible update can answer --version but fail to return a usable catalog.
+    if (candidate?.readiness === 'ready' && candidate.models.some(({ id }) => id !== 'auto'))
+      return candidate;
+  }
+  if (bundled) {
+    const baseline = await probe(bundled);
+    if (baseline.available) return baseline;
+  }
+  return probe();
 }
 
 export class CodexRuntimeAdapter {
@@ -1755,6 +1778,49 @@ export function resolveCodexCommandCandidates(
       } catch {
         // Continue searching Windows npm's native package locations.
       }
+    }
+  }
+  return candidates;
+}
+
+const STORE_PACKAGES_KEY =
+  'HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages';
+
+async function resolveStoreCodexCandidates(
+  environment: Readonly<NodeJS.ProcessEnv>,
+): Promise<CliCommandCandidate[]> {
+  const systemRoot = environmentValue(environment, 'SystemRoot');
+  const programFiles = environmentValue(environment, 'ProgramFiles');
+  if (!systemRoot || !programFiles || !isAbsolute(systemRoot) || !isAbsolute(programFiles))
+    return [];
+  try {
+    // WindowsApps cannot normally be enumerated. Only use the registered package name,
+    // never an executable path supplied by a per-user registry value.
+    const { stdout } = await promisify(execFile)(
+      join(systemRoot, 'System32', 'reg.exe'),
+      ['query', STORE_PACKAGES_KEY, '/f', 'OpenAI.Codex_*__2p2nqsd0c76g0', '/k'],
+      {
+        windowsHide: true,
+        timeout: 1500,
+        maxBuffer: 32 * 1024,
+        env: minimalEnvironment(environment),
+      },
+    );
+    return storeCodexCandidates(stdout, programFiles);
+  } catch {
+    return [];
+  }
+}
+
+export function storeCodexCandidates(output: string, programFiles: string): CliCommandCandidate[] {
+  const candidates: CliCommandCandidate[] = [];
+  for (const line of output.split(/\r?\n/u)) {
+    const name = line.split('\\').at(-1);
+    if (!name || !/^OpenAI\.Codex_\d+\.\d+\.\d+\.\d+_(?:x64|arm64)__2p2nqsd0c76g0$/u.test(name))
+      continue;
+    const executable = join(programFiles, 'WindowsApps', name, 'app', 'resources', 'codex.exe');
+    if (lstatSync(executable, { throwIfNoEntry: false })?.isFile()) {
+      candidates.push({ executable, source: 'desktop-versioned' });
     }
   }
   return candidates;

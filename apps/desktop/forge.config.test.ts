@@ -34,8 +34,10 @@ import config, {
   shouldIgnoreFromPackage,
   verifyDesktopControlBinary,
   verifyBundledNodeResources,
+  verifyBundledCodex,
 } from './forge.config';
 import viteMainConfig, { macAutoUpdateEligibleForIdentity } from './vite.main.config';
+import { codexTarget } from './src/codex-package';
 import { planWindowsWizardInstaller, SQUIRREL_SETUP_EXE } from './windows-wizard-installer';
 import {
   probeSandboxRunner,
@@ -46,7 +48,8 @@ import {
 // A test may answer execFileSync calls itself (the macOS postPackage test never runs codesign);
 // every call it does not answer reaches the real child_process.
 const childProcessMock = vi.hoisted(() => ({
-  answer: undefined as ((file: string, args: readonly string[]) => { result: unknown } | undefined) | undefined,
+  answer: undefined as
+    ((file: string, args: readonly string[]) => { result: unknown } | undefined) | undefined,
 }));
 vi.mock('node:child_process', async (importOriginal) => {
   const original = await importOriginal<typeof ChildProcessModule>();
@@ -120,6 +123,19 @@ describe('macOS DMG presentation', () => {
 });
 
 describe('native package target', () => {
+  it('includes the pinned native Codex package with its licenses', () => {
+    const files = config.packagerConfig?.extraResource;
+    expect(files).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining(codexTarget().triple),
+        expect.stringContaining('codex-license.txt'),
+        expect.stringContaining('codex-notice.txt'),
+      ]),
+    );
+    verifyBundledCodex(process.arch);
+    expect(() => verifyBundledCodex('wrong-architecture')).toThrow();
+  });
+
   it('unpacks versioned Linux shared libraries required by Sharp', () => {
     expect(NATIVE_ASAR_UNPACK_GLOB).toContain('so.*');
     expect(config.packagerConfig?.asar).toEqual({ unpack: NATIVE_ASAR_UNPACK_GLOB });

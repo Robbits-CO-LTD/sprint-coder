@@ -44,10 +44,12 @@
     "@electron/fuses": "^1.8.0",
     "@electron/rebuild": "^3.7.2",
     "@electron/windows-sign": "^1.2.2",
+    "@openai/codex": "0.177.3",
     "@types/better-sqlite3": "^7.6.13",
     "@types/electron-squirrel-startup": "^1.0.2",
     "electron": "43.5.0",
     "jsdom": "26.1.0",
+    "tar": "7.5.22",
     "typescript": "^5.9.2",
     "vite": "^7.1.3",
     "vitest": "^3.2.4"

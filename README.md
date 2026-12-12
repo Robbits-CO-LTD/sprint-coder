@@ -73,7 +73,9 @@ Sprint Coderは、一人のAIとの対話を入口に、仕事が大きくなっ
 | ローカルLLM   | Ollama、LM Studio、LocalAI                                                                 |
 | 開発・評価    | Mock Runtime                                                                               |
 
-組み込みCLIは端末にインストール済みのCLIと認証を使います。外部APIは「設定 → モデルと接続」から追加・検証します。利用可能なmodel / tool capabilityは接続先によって異なり、外部APIには各Providerの料金が発生する場合があります。
+Sprint CoderにはCodex CLIが付属しています。通常のタスク、タイトル生成、AIチームで同じ配布版を使い、端末のCodexログインを引き継ぎます。初めて使う場合はセットアップ画面に表示されるコマンドでログインしてください。Claude Codeなどは端末にインストール済みのCLIを使います。外部APIは「設定 → モデルと接続」から追加・検証します。利用可能なモデルや機能は接続先によって異なり、外部APIには各Providerの料金が発生する場合があります。
+
+配布版は起動時に `registry.npmjs.org` で `@openai/codex` の最新安定版を確認します。新しい版があればOSとCPUに合うファイルを取得し、npmの署名とSHA-512を確認してアプリのデータフォルダーに保存します。この確認で会話や認証情報を送ることはありません。次回の起動時に再検証し、更新版でモデル一覧を取得できない場合は同梱版を使います。端末に別途インストールしたCLIは更新しません。開発版は `npm ci` で取得した固定版を使います。
 
 ## 3分で起動
 
@@ -82,7 +84,7 @@ Sprint Coderは、一人のAIとの対話を入口に、仕事が大きくなっ
 - macOS、またはWindows
 - [Node.js 22](https://nodejs.org/) とnpm
 - Git
-- 実AIを使う場合は、認証済みのCodex CLI / Claude Code CLI、または対応ProviderのAPI key
+- 実AIを使う場合は、Codexへのログイン、認証済みのClaude Code CLI、または対応ProviderのAPI key
 
 ### ソースから起動
 

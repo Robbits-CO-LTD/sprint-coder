@@ -81,6 +81,11 @@ const CLI_SETUP = {
   claude: { install: 'https://code.claude.com/docs/en/quickstart', login: 'claude auth login' },
   grok: { install: 'https://docs.x.ai/build/overview', login: 'grok login' },
 } as const;
+
+function codexLoginCommand(path: string): string {
+  if (path.endsWith('.exe')) return "& '" + path.replaceAll("'", "''") + "' login";
+  return "'" + path.replaceAll("'", "'\\''") + "' login";
+}
 type PreferenceStep = 'reply' | 'team' | 'details';
 /** Whether a stored value has been read. Until it has, nothing stands in for it on screen. */
 type Known = 'loading' | 'ready' | 'failed' | 'unsupported';
@@ -1236,12 +1241,16 @@ export function SetupWizard({
               <>
                 {heading('使う AI を確認')}
                 <p className="setup-lead">
-                  このパソコンに入っているCLIを確認します。未検出のCLIは、公式サイトから入手できます。
+                  Codex CLIはSprint Coderに付属しています。各AIの接続状況を確認します。
                 </p>
                 <ul className="setup-runtime-list" aria-busy={detectionStatus === 'checking'}>
                   {(['codex', 'claude', 'grok'] as const).map((kind) => {
                     const readiness = runtimeStatus[kind];
                     const current = detectionStatus === 'ready';
+                    const managed =
+                      kind === 'codex' && current && runtime.codexCli?.source === 'explicit'
+                        ? runtime.codexCli
+                        : null;
                     return (
                       <li key={kind}>
                         <span
@@ -1256,15 +1265,28 @@ export function SetupWizard({
                               ? readinessLabel(readiness, runtimeCliFoundOf(kind, runtime))
                               : '確認できませんでした'}
                         </small>
-                        {detectionStatus !== 'checking' && (!current || readiness !== 'ready') && (
+                        {managed && readiness === 'authentication_required' ? (
                           <div className="setup-runtime-guide">
                             <span>
-                              公式の入手先 <code>{CLI_SETUP[kind].install}</code>
+                              {managed.executable.endsWith('.exe') ? 'PowerShell' : 'ターミナル'}
+                              でログインしてから、もう一度確認してください。
                             </span>
-                            <span>
-                              ターミナルでログイン <code>{CLI_SETUP[kind].login}</code>
-                            </span>
+                            <code style={{ overflowWrap: 'anywhere' }}>
+                              {codexLoginCommand(managed.executable)}
+                            </code>
                           </div>
+                        ) : (
+                          detectionStatus !== 'checking' &&
+                          (!current || readiness !== 'ready') && (
+                            <div className="setup-runtime-guide">
+                              <span>
+                                公式の入手先 <code>{CLI_SETUP[kind].install}</code>
+                              </span>
+                              <span>
+                                ターミナルでログイン <code>{CLI_SETUP[kind].login}</code>
+                              </span>
+                            </div>
+                          )
                         )}
                       </li>
                     );
