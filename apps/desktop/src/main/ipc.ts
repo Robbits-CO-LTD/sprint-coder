@@ -1364,6 +1364,8 @@ export class IpcRouter {
   /** A failed stop confirmation blocks new work until the app is relaunched. */
   private readonly quarantinedRuntimeKinds = new Set<'codex' | 'claude' | 'grok'>();
   private readonly quarantinedRuntimeTasks = new Set<string>();
+  /** The last Turn of a Task, when a command still running in its Workspace refused its completion. */
+  private readonly commandRefusedTurnByTask = new Map<string, string>();
   /** First-Turn requests awaiting successful completion before title generation begins. */
   private readonly pendingTaskTitles = new Map<string, TaskTitleRequest>();
   /** Synthetic CLI executions use isolated Runtime Hosts and never enter Turn persistence. */
@@ -5915,6 +5917,8 @@ export class IpcRouter {
         resolvedModel,
       });
     const settled = this.settleTurnCompletion(taskId, turnId, state, finalText, failureReason);
+    if (settled.refusal === 'active_command') this.commandRefusedTurnByTask?.set(taskId, turnId);
+    else this.commandRefusedTurnByTask?.delete(taskId);
     // Back to idle on a clean finish. A Runtime failure already pushed its own `failed` status with
     // the reason attached (see handleRuntimeFailure) and must not be overwritten by an idle here;
     // a completion the gate refused has pushed nothing yet, so it states its own reason.
@@ -6621,6 +6625,14 @@ export class IpcRouter {
       this.persistence.getActiveTurnId(taskId) !== null ||
       this.quarantinedRuntimeTasks.has(taskId) ||
       !this.updateInstallMutationGate.isAccepting()
+    )
+      return;
+    // As in finishAndAdvance: the command that refused the last Turn may still be writing to the
+    // Workspace. An ordinary background command refused nothing and holds nothing back.
+    const refusedTurnId = this.commandRefusedTurnByTask?.get(taskId);
+    if (
+      refusedTurnId !== undefined &&
+      this.managedCodingHarness.hasActiveCommandSessions(taskId, refusedTurnId)
     )
       return;
     this.dispatchQueueTransition(this.persistence.startNextQueued(taskId));

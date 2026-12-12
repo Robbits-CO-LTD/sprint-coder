@@ -10389,6 +10389,24 @@ describe('completed file edit frames', () => {
       expect(harness.startNextQueued).not.toHaveBeenCalled();
     });
 
+    it('leaves the queue alone while the command that refused the last Turn still runs', () => {
+      const harness = createQueueHarness(null);
+      let running = true;
+      const hasActiveCommandSessions = vi.fn(() => running);
+      Object.assign(harness.router, {
+        commandRefusedTurnByTask: new Map([['task-1584', 'turn-1584']]),
+        managedCodingHarness: { hasActiveCommandSessions },
+      });
+
+      startQueuedWhenIdle.call(harness.router, 'task-1584');
+      expect(hasActiveCommandSessions).toHaveBeenCalledWith('task-1584', 'turn-1584');
+      expect(harness.startNextQueued).not.toHaveBeenCalled();
+
+      running = false;
+      startQueuedWhenIdle.call(harness.router, 'task-1584');
+      expect(harness.startNextQueued).toHaveBeenCalledOnce();
+    });
+
     it('leaves the queue alone while the runtime stop is unconfirmed or an update installs', () => {
       const quarantined = createQueueHarness(null);
       (quarantined.router.quarantinedRuntimeTasks as Set<string>).add('task-1584');
