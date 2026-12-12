@@ -373,7 +373,11 @@ export const projectFolderSchema = z
     path: z.string().min(1),
     label: z.string().min(1).max(255),
     role: projectFolderRoleSchema,
-    ordinal: z.number().int().min(0).max(15),
+    ordinal: z
+      .number()
+      .int()
+      .min(0)
+      .max(PROJECT_FOLDER_LIMIT - 1),
     status: projectFolderStatusSchema,
   })
   .strict();
