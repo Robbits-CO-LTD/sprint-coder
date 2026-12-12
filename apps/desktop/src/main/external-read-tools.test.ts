@@ -8,6 +8,7 @@ import {
   providerToolsFromSnapshot,
   providerTurnToolGuidance,
 } from './provider-workspace-tools';
+import { setSprintCoderUserDataPath } from './path-guard';
 import { approvalFactsForTool } from './approval-coordinator';
 import { externalReadGuidance, EXTERNAL_READ_GUIDANCE } from '../chat-continuation';
 
@@ -175,6 +176,26 @@ describe('external read tools', () => {
       ).rejects.toThrow();
       await expect(f.call('list_external_directory', { path: userData })).rejects.toThrow();
     } finally {
+      await f.harness.dispose();
+    }
+  });
+
+  it("never reads the development build's data folder, which no environment variable names", async () => {
+    const f = await fixture();
+    try {
+      const userData = join(f.root, '.vite-user-data');
+      await mkdir(userData, { recursive: true });
+      await writeFile(join(userData, 'state.json'), 'plain looking text');
+      vi.stubEnv('SPRINT_CODER_USER_DATA_DIR', undefined);
+      setSprintCoderUserDataPath(userData);
+      const asked = f.authorizer.mock.calls.length;
+      await expect(
+        f.call('read_external_file', { path: join(userData, 'state.json') }),
+      ).rejects.toThrow();
+      await expect(f.call('list_external_directory', { path: userData })).rejects.toThrow();
+      expect(f.authorizer.mock.calls.length).toBe(asked);
+    } finally {
+      setSprintCoderUserDataPath(null);
       await f.harness.dispose();
     }
   });

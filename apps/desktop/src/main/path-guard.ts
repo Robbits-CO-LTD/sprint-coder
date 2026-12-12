@@ -467,6 +467,13 @@ function isAppSignInFileName(name: string): boolean {
   );
 }
 
+let sprintCoderUserDataPath: string | null = null;
+
+/** Main tells the guard where its data folder is, which a development build puts elsewhere. */
+export function setSprintCoderUserDataPath(path: string | null): void {
+  sprintCoderUserDataPath = path;
+}
+
 /**
  * Sprint Coder's own state: the project folders it keeps (`.sprint-coder`, `.sprint-coder-team`)
  * and its data folder. A read outside the Workspace never reaches them, even on a card.
@@ -482,7 +489,7 @@ export function isSprintCoderStatePath(resolvedPath: string): boolean {
     parts.includes('sprint coder')
   )
     return true;
-  const userData = process.env['SPRINT_CODER_USER_DATA_DIR'];
+  const userData = sprintCoderUserDataPath ?? process.env['SPRINT_CODER_USER_DATA_DIR'];
   return (
     userData !== undefined &&
     userData.length > 0 &&

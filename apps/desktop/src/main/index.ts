@@ -59,6 +59,7 @@ import {
   type NativeMutationPackagedLoadEvidence,
 } from './native-mutation-platform-gate';
 import { secureLogger, writeSecureLogEntry } from './secure-logger';
+import { setSprintCoderUserDataPath } from './path-guard';
 import { combineLogSinks, createPersistentLog, resolveDiagnosticLogRoot } from './persistent-log';
 import {
   installUpdateWithFallback,
@@ -205,6 +206,7 @@ if (userDataOverride !== undefined && userDataOverride.length > 0) {
 } else if (isDevelopment) {
   app.setPath('userData', resolve(process.cwd(), '.vite-user-data'));
 }
+setSprintCoderUserDataPath(app.getPath('userData'));
 
 const hasLock = !squirrelStartup && app.requestSingleInstanceLock();
 if (squirrelStartup || !hasLock) {

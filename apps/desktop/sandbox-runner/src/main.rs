@@ -159,7 +159,7 @@ fn execute_macos_workspace_command(
                 true,
             ),
             (
-                "[.]env([.][^/]*)?|[.]npmrc|[.]pypirc|[.]netrc|[.]git-credentials|id_rsa|id_ed25519|[^/]*[.](pem|key|p12|pfx)",
+                "[.]env([.][^/]*)?|[.]npmrc|[.]pypirc|[.]pgpass|[.]netrc|[.]git-credentials|id_rsa|id_ed25519|[^/]*[.](pem|key|p12|pfx)",
                 false,
             ),
             (
@@ -208,6 +208,10 @@ fn execute_macos_workspace_command(
         ".kube",
         ".docker",
         ".subversion/auth",
+        // Single files: `subpath` matches the path itself as well as what is below it.
+        ".pgpass",
+        ".m2/settings.xml",
+        ".m2/settings-security.xml",
         ".codex",
         ".claude",
         "Library/Keychains",
@@ -333,6 +337,9 @@ fn execute_linux_workspace_command(
     for protected in linux_protected_paths(&protected_home) {
         command.arg("--tmpfs").arg(protected);
     }
+    for protected in linux_protected_files(&protected_home) {
+        command.args(["--ro-bind", "/dev/null"]).arg(protected);
+    }
     command.args(["--proc", "/proc", "--dev", "/dev"]);
     if !images.is_empty() {
         command.args(["--tmpfs", "/dev/sprint-coder-execution"]);
@@ -398,6 +405,17 @@ fn linux_protected_paths(home: &Path) -> Vec<std::path::PathBuf> {
     .map(|path| home.join(path))
     .filter(|path| path.is_dir())
     .collect()
+}
+
+/// Single credential files, covered one by one because the folder around them stays readable.
+/// Resolved first: a mount cannot be placed on a symlink.
+#[cfg(target_os = "linux")]
+fn linux_protected_files(home: &Path) -> Vec<std::path::PathBuf> {
+    [".pgpass", ".m2/settings.xml", ".m2/settings-security.xml"]
+        .into_iter()
+        .filter_map(|path| fs::canonicalize(home.join(path)).ok())
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
