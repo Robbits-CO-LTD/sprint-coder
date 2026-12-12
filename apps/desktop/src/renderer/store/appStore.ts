@@ -883,6 +883,8 @@ function taskTurnEventUpdate(
   };
 }
 
+const latestTurnIdByTask = new Map<string, string>();
+
 export function handleTurnEvent(
   taskId: string,
   ev: TurnEvent,
@@ -895,7 +897,10 @@ export function handleTurnEvent(
       // Reasoning is not persisted, so this buffer is the only thing keeping old turns' text alive.
       // Pruned on each new turn rather than on every append: it must not grow for the lifetime of the
       // window, but the current turn's text has to survive the turn it belongs to.
-      pruneReasoning([ev.turnId]);
+      // The buffer is window-wide, so "keep the current turn" means the newest turn of every Task:
+      // another Task's running turn must keep its text (issue #1593).
+      latestTurnIdByTask.set(taskId, ev.turnId);
+      pruneReasoning([...latestTurnIdByTask.values()]);
       apply((state) => {
         const existing = state.messagesByTask[taskId] ?? [];
         const pendingId = state.pendingOptimisticIdByTask[taskId];
@@ -1655,7 +1660,8 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       if (typeof window.sprintCoder.fileEdits?.subscribe === 'function')
         fileEditUnsubscribe = window.sprintCoder.fileEdits.subscribe((frame) => {
-          applyFileEditFrame(frame);
+          // Frames of background Tasks are dropped: the buffer holds the selected Task only.
+          if (!applyFileEditFrame(frame, get().selectedTaskId)) return;
           // One boolean in the store, so the panel can mount the live view without subscribing to
           // the body itself. The text stays in the module buffer for the same reason reasoning does.
           set((state) =>
