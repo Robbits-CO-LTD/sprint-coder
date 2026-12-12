@@ -118,6 +118,24 @@ describe('返事の仕方', () => {
     expect(setAssistantPreferences).toHaveBeenCalledOnce();
   });
 
+  it('does not save a half-converted call name when Enter confirms the conversion', async () => {
+    await renderLoaded();
+    const field = container.querySelector<HTMLInputElement>(
+      '[data-testid="settings-assistant-call-name"]',
+    )!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(field, 'やまだ');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      field.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }),
+      );
+    });
+    expect(setAssistantPreferences).not.toHaveBeenCalled();
+  });
+
   it('keeps a call name typed while another save is pending, and saves it on blur', async () => {
     await renderLoaded();
     const field = callNameField();

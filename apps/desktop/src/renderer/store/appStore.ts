@@ -424,6 +424,7 @@ type AppState = {
   cancelActiveTurn(taskId: string, startNextQueued?: boolean): Promise<boolean>;
   showToast(message: string): void;
   dismissToast(): void;
+  dismissError(): void;
 };
 
 // Reasoning is subscribed once for the window's lifetime, guarded like the other subscriptions
@@ -883,6 +884,8 @@ function taskTurnEventUpdate(
   };
 }
 
+const latestTurnIdByTask = new Map<string, string>();
+
 export function handleTurnEvent(
   taskId: string,
   ev: TurnEvent,
@@ -895,7 +898,10 @@ export function handleTurnEvent(
       // Reasoning is not persisted, so this buffer is the only thing keeping old turns' text alive.
       // Pruned on each new turn rather than on every append: it must not grow for the lifetime of the
       // window, but the current turn's text has to survive the turn it belongs to.
-      pruneReasoning([ev.turnId]);
+      // The buffer is window-wide, so "keep the current turn" means the newest turn of every Task:
+      // another Task's running turn must keep its text (issue #1593).
+      latestTurnIdByTask.set(taskId, ev.turnId);
+      pruneReasoning([...latestTurnIdByTask.values()]);
       apply((state) => {
         const existing = state.messagesByTask[taskId] ?? [];
         const pendingId = state.pendingOptimisticIdByTask[taskId];
@@ -1256,6 +1262,34 @@ function withoutSkillDraft(
   }
   return updated;
 }
+type RuntimeSelectionField = 'kind' | 'model' | 'effort' | 'codexEffort';
+
+/** Counts the changes of each runtime selection, so only the latest one is rolled back. */
+const runtimeSelectionGeneration: Record<RuntimeSelectionField, number> = {
+  kind: 0,
+  model: 0,
+  effort: 0,
+  codexEffort: 0,
+};
+
+/**
+ * The runtime after a failed selection change. Something else (such as the resolved model of a
+ * finished Turn) may have updated the runtime while the change was pending; that is kept and only
+ * the failed selection goes back, unless a later change or a reload already replaced it.
+ */
+function rollbackRuntimeSelection<Field extends RuntimeSelectionField>(
+  current: RuntimeState,
+  optimistic: RuntimeState,
+  previous: RuntimeState,
+  field: Field,
+  generation: number,
+): RuntimeState {
+  if (current === optimistic) return previous;
+  if (runtimeSelectionGeneration[field] !== generation || current[field] !== optimistic[field])
+    return current;
+  return { ...current, [field]: previous[field] };
+}
+
 export const useAppStore = create<AppState>((set, get) => {
   async function mutateSkillDraft(draftId: string, action: () => Promise<unknown>): Promise<void> {
     if (get().pendingSkillDraftIds.has(draftId))
@@ -1655,7 +1689,8 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       if (typeof window.sprintCoder.fileEdits?.subscribe === 'function')
         fileEditUnsubscribe = window.sprintCoder.fileEdits.subscribe((frame) => {
-          applyFileEditFrame(frame);
+          // Frames of background Tasks are dropped: the buffer holds the selected Task only.
+          if (!applyFileEditFrame(frame, get().selectedTaskId)) return;
           // One boolean in the store, so the panel can mount the live view without subscribing to
           // the body itself. The text stays in the module buffer for the same reason reasoning does.
           set((state) =>
@@ -1895,14 +1930,27 @@ export const useAppStore = create<AppState>((set, get) => {
       const taskId = get().selectedTaskId;
       if (previous.kind === kind) return;
       const finishAttachmentSelectionChange = beginAttachmentSelectionChange(taskId);
-      set({ runtime: { ...previous, kind } });
+      const optimistic = { ...previous, kind };
+      set({ runtime: optimistic });
+      const generation = (runtimeSelectionGeneration.kind += 1);
       try {
         await window.sprintCoder.settings.setRuntime(kind, taskId ?? undefined);
         await get().loadRuntime();
         void get().loadSkills();
         await refreshModelPicker(get);
       } catch (err) {
-        set({ runtime: previous });
+        // A rejection that arrives after the user moved to another Task must not write this
+        // Task's snapshot (or its error) over the Task now on screen.
+        if (get().selectedTaskId !== taskId) return;
+        set((state) => ({
+          runtime: rollbackRuntimeSelection(
+            state.runtime,
+            optimistic,
+            previous,
+            'kind',
+            generation,
+          ),
+        }));
         const code = errorCode(err);
         if (code === 'RUNTIME_UNAVAILABLE') {
           get().showToast(
@@ -1927,14 +1975,25 @@ export const useAppStore = create<AppState>((set, get) => {
       const taskId = get().selectedTaskId;
       if (previous.model === model || !previous.models.some(({ id }) => id === model)) return;
       const finishAttachmentSelectionChange = beginAttachmentSelectionChange(taskId);
-      set({ runtime: { ...previous, model } });
+      const optimistic = { ...previous, model };
+      set({ runtime: optimistic });
+      const generation = (runtimeSelectionGeneration.model += 1);
       try {
         await window.sprintCoder.settings.setModel(model, taskId ?? undefined);
         await get().loadRuntime();
         await refreshModelPicker(get);
       } catch (err) {
-        set({ runtime: previous });
-        set({ error: describeError(err) });
+        if (get().selectedTaskId !== taskId) return;
+        set((state) => ({
+          runtime: rollbackRuntimeSelection(
+            state.runtime,
+            optimistic,
+            previous,
+            'model',
+            generation,
+          ),
+          error: describeError(err),
+        }));
       } finally {
         await finishAttachmentSelectionChange();
       }
@@ -1944,14 +2003,26 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!window.sprintCoder || typeof window.sprintCoder.settings?.setEffort !== 'function')
         return;
       const previous = get().runtime;
+      const taskId = get().selectedTaskId;
       if (previous.effort === effort) return;
-      set({ runtime: { ...previous, effort } });
+      const optimistic = { ...previous, effort };
+      set({ runtime: optimistic });
+      const generation = (runtimeSelectionGeneration.effort += 1);
       try {
         await window.sprintCoder.settings.setEffort(effort);
         await get().loadRuntime();
       } catch (err) {
-        set({ runtime: previous });
-        set({ error: describeError(err) });
+        if (get().selectedTaskId !== taskId) return;
+        set((state) => ({
+          runtime: rollbackRuntimeSelection(
+            state.runtime,
+            optimistic,
+            previous,
+            'effort',
+            generation,
+          ),
+          error: describeError(err),
+        }));
       }
     },
 
@@ -1963,13 +2034,20 @@ export const useAppStore = create<AppState>((set, get) => {
       if (previous.codexEffort === effort) return;
       const optimistic = { ...previous, codexEffort: effort };
       set({ runtime: optimistic });
+      const generation = (runtimeSelectionGeneration.codexEffort += 1);
       try {
         await window.sprintCoder.settings.setCodexEffort(effort, taskId ?? undefined);
         await get().loadRuntime();
       } catch (err) {
         if (get().selectedTaskId !== taskId) return;
         set((state) => ({
-          ...(state.runtime === optimistic ? { runtime: previous } : {}),
+          runtime: rollbackRuntimeSelection(
+            state.runtime,
+            optimistic,
+            previous,
+            'codexEffort',
+            generation,
+          ),
           error: describeError(err),
         }));
       }
@@ -3570,6 +3648,10 @@ export const useAppStore = create<AppState>((set, get) => {
 
     dismissToast() {
       set({ toast: null });
+    },
+
+    dismissError() {
+      set({ error: null });
     },
   };
 });

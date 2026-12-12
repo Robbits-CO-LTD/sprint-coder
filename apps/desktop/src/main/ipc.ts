@@ -962,6 +962,7 @@ import {
 } from './provider-stream-deadline';
 import { ProviderQuotaExceededError, ProviderStreamBudget } from './provider-stream-budget';
 import { providerFailureMessage } from './provider-output-limit';
+import { splitProviderOutputDelta } from './provider-output-delta';
 import {
   buildProviderFailureDiagnostic,
   providerCauseFromDeadline,
@@ -1364,6 +1365,8 @@ export class IpcRouter {
   /** A failed stop confirmation blocks new work until the app is relaunched. */
   private readonly quarantinedRuntimeKinds = new Set<'codex' | 'claude' | 'grok'>();
   private readonly quarantinedRuntimeTasks = new Set<string>();
+  /** The last Turn of a Task, when a command still running in its Workspace refused its completion. */
+  private readonly commandRefusedTurnByTask = new Map<string, string>();
   /** First-Turn requests awaiting successful completion before title generation begins. */
   private readonly pendingTaskTitles = new Map<string, TaskTitleRequest>();
   /** Synthetic CLI executions use isolated Runtime Hosts and never enter Turn persistence. */
@@ -1828,7 +1831,13 @@ export class IpcRouter {
       allowSimulation: process.env['SPRINT_CODER_ALLOW_SIMULATED_TEAM_WORKERS'] === '1',
       // A Worker whose exit is confirmed only later no longer holds the Task's archive back
       // (issue #1263).
-      onUnsettledTurnsChanged: (taskId) => this.refreshTaskRunningWork(taskId),
+      onUnsettledTurnsChanged: (taskId) => {
+        this.refreshTaskRunningWork(taskId);
+        // A direct message that timed out is recorded as failed only once its CLI has exited.
+        void this.teamCoordinator.settleExitedDirectMessages(taskId).catch((error: unknown) => {
+          secureLogger.warn('Timed-out direct message could not be settled', { taskId, error });
+        });
+      },
     });
     this.teamWorkerRuntime = new ProviderAwareTeamWorkerRuntime({
       workspaceRuleReadPolicy: (taskId, turnId) => this.workspaceRuleReadPolicy(taskId, turnId),
@@ -4875,7 +4884,12 @@ export class IpcRouter {
             return { ordinal: queued.ordinal };
           },
         );
-        if (result.executed && queueEvent !== undefined) this.publish(queueEvent);
+        if (result.executed && queueEvent !== undefined) {
+          this.publish(queueEvent);
+          // The Turn may have finished while this message was on its way (the Composer still
+          // showed it as running), and nothing else would start the queue after that.
+          this.startQueuedWhenIdle(input.taskId);
+        }
         return result.value;
       },
     );
@@ -5910,6 +5924,8 @@ export class IpcRouter {
         resolvedModel,
       });
     const settled = this.settleTurnCompletion(taskId, turnId, state, finalText, failureReason);
+    if (settled.refusal === 'active_command') this.commandRefusedTurnByTask?.set(taskId, turnId);
+    else this.commandRefusedTurnByTask?.delete(taskId);
     // Back to idle on a clean finish. A Runtime failure already pushed its own `failed` status with
     // the reason attached (see handleRuntimeFailure) and must not be overwritten by an idle here;
     // a completion the gate refused has pushed nothing yet, so it states its own reason.
@@ -6609,6 +6625,24 @@ export class IpcRouter {
     this.publish(started.event);
     for (const event of started.contextUsageEvents) this.publish(event);
     void this.startSelectedRuntime(started, userChatInput);
+  }
+
+  private startQueuedWhenIdle(taskId: string): void {
+    if (
+      this.persistence.getActiveTurnId(taskId) !== null ||
+      this.quarantinedRuntimeTasks.has(taskId) ||
+      !this.updateInstallMutationGate.isAccepting()
+    )
+      return;
+    // As in finishAndAdvance: the command that refused the last Turn may still be writing to the
+    // Workspace. An ordinary background command refused nothing and holds nothing back.
+    const refusedTurnId = this.commandRefusedTurnByTask?.get(taskId);
+    if (
+      refusedTurnId !== undefined &&
+      this.managedCodingHarness.hasActiveCommandSessions(taskId, refusedTurnId)
+    )
+      return;
+    this.dispatchQueueTransition(this.persistence.startNextQueued(taskId));
   }
 
   private dispatchQueueTransition(transition: QueueTransition): void {
@@ -10404,11 +10438,15 @@ export class IpcRouter {
               return;
             }
             if (providerEvent.type === 'output_delta') {
-              roundOutput.push(providerEvent.text);
-              synthesizing = true;
-              this.publish(
-                this.persistence.appendDelta(taskId, started.turnId, messageId, providerEvent.text),
-              );
+              // The Turn event contract rejects empty and over-long deltas, so an empty fragment is
+              // dropped and an oversized one is split instead of failing the whole Turn.
+              for (const piece of splitProviderOutputDelta(providerEvent.text)) {
+                roundOutput.push(piece);
+                synthesizing = true;
+                this.publish(
+                  this.persistence.appendDelta(taskId, started.turnId, messageId, piece),
+                );
+              }
               return;
             }
             if (providerEvent.type !== 'usage')

@@ -10351,4 +10351,71 @@ describe('completed file edit frames', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  describe('starting the queue after a message is queued', () => {
+    const startQueuedWhenIdle = Reflect.get(IpcRouter.prototype, 'startQueuedWhenIdle') as (
+      this: unknown,
+      taskId: string,
+    ) => void;
+
+    function createQueueHarness(activeTurnId: string | null, accepting = true) {
+      const transition = { started: { event: { taskId: 'task-1584' } } };
+      const startNextQueued = vi.fn(() => transition);
+      const dispatchQueueTransition = vi.fn();
+      const router = Object.create(IpcRouter.prototype) as Record<string, unknown>;
+      Object.assign(router, {
+        quarantinedRuntimeTasks: new Set<string>(),
+        updateInstallMutationGate: { isAccepting: () => accepting },
+        persistence: { getActiveTurnId: vi.fn(() => activeTurnId), startNextQueued },
+        dispatchQueueTransition,
+      });
+      return { router, startNextQueued, dispatchQueueTransition, transition };
+    }
+
+    it('starts the queued message when the Turn already finished', () => {
+      const harness = createQueueHarness(null);
+
+      startQueuedWhenIdle.call(harness.router, 'task-1584');
+
+      expect(harness.startNextQueued).toHaveBeenCalledWith('task-1584');
+      expect(harness.dispatchQueueTransition).toHaveBeenCalledWith(harness.transition);
+    });
+
+    it('leaves the queue alone while a Turn is still running', () => {
+      const harness = createQueueHarness('turn-1584');
+
+      startQueuedWhenIdle.call(harness.router, 'task-1584');
+
+      expect(harness.startNextQueued).not.toHaveBeenCalled();
+    });
+
+    it('leaves the queue alone while the command that refused the last Turn still runs', () => {
+      const harness = createQueueHarness(null);
+      let running = true;
+      const hasActiveCommandSessions = vi.fn(() => running);
+      Object.assign(harness.router, {
+        commandRefusedTurnByTask: new Map([['task-1584', 'turn-1584']]),
+        managedCodingHarness: { hasActiveCommandSessions },
+      });
+
+      startQueuedWhenIdle.call(harness.router, 'task-1584');
+      expect(hasActiveCommandSessions).toHaveBeenCalledWith('task-1584', 'turn-1584');
+      expect(harness.startNextQueued).not.toHaveBeenCalled();
+
+      running = false;
+      startQueuedWhenIdle.call(harness.router, 'task-1584');
+      expect(harness.startNextQueued).toHaveBeenCalledOnce();
+    });
+
+    it('leaves the queue alone while the runtime stop is unconfirmed or an update installs', () => {
+      const quarantined = createQueueHarness(null);
+      (quarantined.router.quarantinedRuntimeTasks as Set<string>).add('task-1584');
+      startQueuedWhenIdle.call(quarantined.router, 'task-1584');
+      const installing = createQueueHarness(null, false);
+      startQueuedWhenIdle.call(installing.router, 'task-1584');
+
+      expect(quarantined.startNextQueued).not.toHaveBeenCalled();
+      expect(installing.startNextQueued).not.toHaveBeenCalled();
+    });
+  });
 });

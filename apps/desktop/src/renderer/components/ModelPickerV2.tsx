@@ -665,6 +665,10 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
     if (e.key === 'Enter') {
       e.preventDefault();
       if (e.repeat) return;
+      // The rows still belong to the previous query while the debounce is pending or the first page
+      // of the new query is in flight (nextCursor is null only for a first page); choosing now would
+      // pick a row the user's typed text never matched.
+      if (text !== query || (loading && nextCursorRef.current === null)) return;
       if (active) choose(active);
       return;
     }
