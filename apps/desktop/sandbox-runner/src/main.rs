@@ -21,6 +21,21 @@ const PROTOCOL_VERSION: u32 = 1;
 #[cfg(target_os = "windows")]
 mod windows_backend;
 
+/// Single credential files in the home folder, covered one by one because the folder around them
+/// stays readable.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const CREDENTIAL_FILES: [&str; 3] = [".pgpass", ".m2/settings.xml", ".m2/settings-security.xml"];
+
+/// Where the credential files that exist really are: they may be links to files kept elsewhere.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn resolved_credential_files(home: &Path) -> Vec<std::path::PathBuf> {
+    CREDENTIAL_FILES
+        .iter()
+        .filter_map(|path| fs::canonicalize(home.join(path)).ok())
+        .filter(|path| path.is_file())
+        .collect()
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProbeResult {
@@ -141,7 +156,7 @@ fn macos_credential_deny_rules() -> String {
             true,
         ),
         (
-            "[.]env([.][^/]*)?|[.]npmrc|[.]pypirc|[.]netrc|[.]git-credentials|id_rsa|id_ed25519|[^/]*[.](pem|key|p12|pfx)",
+            "[.]env([.][^/]*)?|[.]npmrc|[.]pypirc|[.]pgpass|[.]netrc|[.]git-credentials|id_rsa|id_ed25519|[^/]*[.](pem|key|p12|pfx)",
             false,
         ),
         (
@@ -214,6 +229,7 @@ fn execute_macos_workspace_command(
         ".azure",
         ".kube",
         ".docker",
+        ".subversion/auth",
         ".codex",
         ".claude",
         "Library/Keychains",
@@ -222,6 +238,16 @@ fn execute_macos_workspace_command(
         policy.push_str(&format!(
             " (deny file-read* file-write* (subpath {:?}))",
             protected_home.join(protected)
+        ));
+    }
+    // Seatbelt judges the resolved path, so a file kept elsewhere behind a link is denied there too.
+    for protected in CREDENTIAL_FILES
+        .iter()
+        .map(|path| protected_home.join(path))
+        .chain(resolved_credential_files(&protected_home))
+    {
+        policy.push_str(&format!(
+            " (deny file-read* file-write* (literal {protected:?}))"
         ));
     }
     let error = Command::new("/usr/bin/sandbox-exec")
@@ -339,6 +365,9 @@ fn execute_linux_workspace_command(
     for protected in linux_protected_paths(&protected_home) {
         command.arg("--tmpfs").arg(protected);
     }
+    for protected in resolved_credential_files(&protected_home) {
+        command.args(["--ro-bind", "/dev/null"]).arg(protected);
+    }
     command.args(["--proc", "/proc", "--dev", "/dev"]);
     if !images.is_empty() {
         command.args(["--tmpfs", "/dev/sprint-coder-execution"]);
@@ -390,6 +419,7 @@ fn linux_protected_paths(home: &Path) -> Vec<std::path::PathBuf> {
         ".azure",
         ".kube",
         ".docker",
+        ".subversion/auth",
         ".codex",
         ".claude",
         ".config/gcloud",

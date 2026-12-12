@@ -42,6 +42,8 @@ export function ChatSurface({
   ref?: Ref<HTMLDivElement> | undefined;
 }) {
   const stageAnnouncement = useAppStore((s) => s.stageAnnouncement);
+  const error = useAppStore((s) => s.error);
+  const dismissError = useAppStore((s) => s.dismissError);
   const isNode = variant === 'node';
 
   useEffect(() => {
@@ -63,6 +65,19 @@ export function ChatSurface({
       <div aria-live="polite" className="visually-hidden">
         {stageAnnouncement}
       </div>
+      {error !== null && (
+        <div className="surface-error" role="alert" data-testid="surface-error">
+          <span className="surface-error-message">{error}</span>
+          <button
+            type="button"
+            className="surface-error-dismiss"
+            aria-label="エラーを閉じる"
+            onClick={dismissError}
+          >
+            ×
+          </button>
+        </div>
+      )}
       <Timeline taskId={task.id} variant={variant} />
       <Fragment key={task.id}>
         <SettingsProposalCard taskId={task.id} taskTitle={task.title} />

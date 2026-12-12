@@ -1931,3 +1931,26 @@ describe('graph inline anchor', () => {
     ).toEqual(reference);
   });
 });
+
+describe('projectFolderSchema ordinal bound', () => {
+  const folder = {
+    id: 'folder-1',
+    projectId: 'project-1',
+    path: '/work/folder',
+    label: 'folder',
+    role: 'primary',
+    ordinal: 0,
+    status: 'available',
+  };
+
+  it('accepts every ordinal up to the folder limit', () => {
+    const parsed = contracts.projectFolderSchema.safeParse({
+      ...folder,
+      ordinal: PROJECT_FOLDER_LIMIT - 1,
+    });
+    expect(parsed.success).toBe(true);
+    expect(
+      contracts.projectFolderSchema.safeParse({ ...folder, ordinal: PROJECT_FOLDER_LIMIT }).success,
+    ).toBe(false);
+  });
+});

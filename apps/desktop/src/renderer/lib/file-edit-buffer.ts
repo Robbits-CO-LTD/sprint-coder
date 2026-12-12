@@ -59,7 +59,12 @@ function bump(): void {
   for (const listener of listeners) listener();
 }
 
-export function applyFileEditFrame(frame: FileEditFrame): void {
+/** Applies `frame` when it belongs to the selected Task and returns whether it did. Main sends the
+ * frames of every Task, but the panel shows only the selected one: a frame from a background Task
+ * is dropped here, so it can neither show up in this view nor wipe the selected Task's bodies
+ * (issue #1593). */
+export function applyFileEditFrame(frame: FileEditFrame, selectedTaskId: string | null): boolean {
+  if (frame.taskId !== selectedTaskId) return false;
   // Frames are per-task and the panel only ever shows the selected one. Switching tasks clears
   // rather than filters, so a long-running Turn on another Task cannot leak its file body into the
   // view of the Task the user is actually looking at.
@@ -90,6 +95,7 @@ export function applyFileEditFrame(frame: FileEditFrame): void {
     if (oldest !== undefined) byKey.delete(oldest[0]);
   }
   bump();
+  return true;
 }
 
 /** Newest first: the file being written now is the one worth showing at the top. */

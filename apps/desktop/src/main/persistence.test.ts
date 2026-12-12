@@ -1754,6 +1754,47 @@ if (runsWithElectronAbi)
       persistence.close();
     });
 
+    it('stops streaming at the chat message limit and still reads back an oversized message', () => {
+      const { persistence } = createPersistence();
+      const task = persistence.createTask();
+      const turn = persistence.startTurn(task.id, 'very long answer');
+      const messageId = randomUUID();
+      for (const stage of ['understanding', 'planning', 'executing', 'synthesizing'] as const)
+        persistence.changeStage(task.id, turn.turnId, stage);
+      persistence.appendDelta(task.id, turn.turnId, messageId, 'a');
+      const rawDb = Reflect.get(persistence, 'db') as Database.Database;
+      rawDb
+        .prepare('UPDATE messages SET content = ? WHERE id = ?')
+        .run('a'.repeat(1_000_000), messageId);
+      expect(() => persistence.appendDelta(task.id, turn.turnId, messageId, 'b')).toThrowError(
+        ProviderQuotaExceededError,
+      );
+
+      // The limit counts UTF-16 units: an emoji is 2, though SQLite length() counts it as 1.
+      const setContent = rawDb.prepare('UPDATE messages SET content = ? WHERE id = ?');
+      setContent.run('😀'.repeat(499_999), messageId);
+      persistence.appendDelta(task.id, turn.turnId, messageId, '😀');
+      expect(() => persistence.appendDelta(task.id, turn.turnId, messageId, 'b')).toThrowError(
+        ProviderQuotaExceededError,
+      );
+      expect(persistence.listMessages(task.id).at(-1)?.content).toBe('😀'.repeat(500_000));
+      // Three bytes per character must not trip the limit early.
+      setContent.run('あ'.repeat(999_999), messageId);
+      persistence.appendDelta(task.id, turn.turnId, messageId, 'い');
+      expect(() => persistence.appendDelta(task.id, turn.turnId, messageId, 'う')).toThrowError(
+        ProviderQuotaExceededError,
+      );
+
+      // A message stored past the contract limit (older builds) must not break reads or completion.
+      rawDb
+        .prepare('UPDATE messages SET content = ? WHERE id = ?')
+        .run('a'.repeat(1_000_001), messageId);
+      expect(() => persistence.listMessages(task.id)).not.toThrow();
+      expect(() => persistence.interruptActiveTurns()).not.toThrow();
+      expect(persistence.listMessages(task.id).at(-1)?.content).toHaveLength(1_000_000);
+      persistence.close();
+    });
+
     it('rejects a second active turn and dequeues queued input in ordinal order', () => {
       const { persistence } = createPersistence();
       const task = persistence.createTask();
@@ -2217,6 +2258,78 @@ if (runsWithElectronAbi)
         expect(persistence.continueGoalAfterTurn(task.id, started.turnId)).toBeNull();
       } finally {
         persistence.close();
+      }
+    });
+
+    it('does not count the time the app stayed closed as Goal time after a restart (issue #1596)', () => {
+      const { persistence, path } = createPersistence();
+      const task = persistence.createTask('goal closed time');
+      const goal = persistence.startGoalTurn(task.id, '閉じていた時間を含めない');
+      persistence.close();
+
+      const tamper = new Database(path);
+      tamper
+        .prepare('UPDATE tasks SET goal_updated_at = ? WHERE id = ?')
+        .run('2026-01-01T00:00:00.000Z', task.id);
+      tamper
+        .prepare('UPDATE turns SET updated_at = ? WHERE id = ?')
+        .run('2026-01-01T00:00:30.000Z', goal.started.turnId);
+      tamper.close();
+
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.interruptActiveTurns()).toBe(1);
+        expect(reopened.getTask(task.id).goalState?.timeUsedSeconds).toBe(30);
+      } finally {
+        reopened.close();
+      }
+    });
+
+    it('counts the time the app stayed open while a Goal Turn recorded no activity', () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      let client: SqlitePersistenceClient | null = null;
+      try {
+        const at = (minutes: number) =>
+          vi.setSystemTime(Date.parse('2026-01-01T00:00:00.000Z') + minutes * 60_000);
+        at(0);
+        const { persistence, path } = createPersistence();
+        client = persistence;
+        const task = persistence.createTask('goal open time');
+        const goal = persistence.startGoalTurn(task.id, '承認待ちの時間を含める');
+        const turnUpdatedAt = () => {
+          const reader = new Database(path);
+          try {
+            return (
+              reader
+                .prepare('SELECT updated_at FROM turns WHERE id = ?')
+                .get(goal.started.turnId) as { updated_at: string }
+            ).updated_at;
+          } finally {
+            reader.close();
+          }
+        };
+
+        // The timer keeps the time current, so a crash loses at most one interval.
+        at(30);
+        persistence.recordActiveGoalTurnTime();
+        expect(turnUpdatedAt()).toBe('2026-01-01T00:30:00.000Z');
+
+        // A normal quit records the closing time.
+        at(60);
+        persistence.close();
+
+        // A launch that fails before interrupting the old Turn must not extend it.
+        at(600);
+        new SqlitePersistenceClient(path).close();
+        expect(turnUpdatedAt()).toBe('2026-01-01T01:00:00.000Z');
+
+        at(1_200);
+        client = new SqlitePersistenceClient(path);
+        expect(client.interruptActiveTurns()).toBe(1);
+        expect(client.getTask(task.id).goalState?.timeUsedSeconds).toBe(3_600);
+      } finally {
+        client?.close();
+        vi.useRealTimers();
       }
     });
 
@@ -4811,6 +4924,65 @@ if (runsWithElectronAbi)
         expect(() => persistence.startTurn(task.id, 'must not start')).toThrow(
           MutationQuarantinedError,
         );
+      } finally {
+        await guard.stop(lease, saga);
+        persistence.close();
+      }
+    });
+
+    it('keeps Stop and the Turn snapshot working while a Task is quarantined (issue #1583)', async () => {
+      const { persistence } = createPersistence();
+      const rootId = randomUUID();
+      const workspaceKey = 'b'.repeat(64);
+      const rootIdentityDigest = 'a'.repeat(64);
+      const project = persistence.createProject({
+        name: 'quarantine stop',
+        folders: [
+          {
+            id: rootId,
+            path: '/workspace',
+            canonicalPath: '/workspace',
+            label: 'workspace',
+            role: 'primary',
+            workspaceKey,
+            rootIdentityDigest,
+          },
+        ],
+      });
+      const task = persistence.createTask('owner', false, project.id);
+      const turn = persistence.startTurn(task.id, 'edit');
+      persistence.queueInput(task.id, 'queued while editing', 'queue-op-1583');
+      const saga = persistence.prepareEditSaga(
+        await stageEditSagaRequest({
+          id: 'project-quarantine-stop-saga',
+          taskId: task.id,
+          turnId: turn.turnId,
+          operationId: 'project-quarantine-stop-operation',
+          plan: persistedEditPlan(),
+          mutationBinding: {
+            rootId,
+            workspacePath: '/workspace',
+            workspaceKey,
+            rootIdentityDigest,
+          },
+          createdAt: '2026-07-23T00:00:00.000Z',
+        }),
+      );
+      const guard = new SqliteEditSagaLeaseGuard(
+        persistence,
+        'project-quarantine-stop-executor',
+        () => new Date('2026-07-23T00:00:01.000Z'),
+      );
+      const lease = await guard.acquire(saga, 'forward');
+      try {
+        persistence.setAccessPreset(task.id, 'auto');
+        // Stop must commit together with its queue advance instead of rolling back.
+        const stopped = persistence.cancelTurnAndFinishGoal(task.id, turn.turnId);
+        expect(stopped.event).not.toBeNull();
+        expect(persistence.getActiveTurnId(task.id)).toBeNull();
+        // Quarantine only holds back the next start; the queue stays intact and readable.
+        expect(persistence.startNextQueued(task.id)).toBeNull();
+        expect(persistence.snapshot(task.id).queued).toHaveLength(1);
       } finally {
         await guard.stop(lease, saga);
         persistence.close();
@@ -8045,7 +8217,7 @@ if (runsWithElectronAbi)
         MutationQuarantinedError,
       );
       persistence.queueInput(sibling.id, 'queued while recovering', 'queued-recovery-operation');
-      expect(() => persistence.startNextQueued(sibling.id)).toThrow(MutationQuarantinedError);
+      expect(persistence.startNextQueued(sibling.id)).toBeNull();
       expect(persistence.startTurn(unrelated.id, 'can proceed')).toBeDefined();
 
       const recovery = persistence.acquireMutationLease({

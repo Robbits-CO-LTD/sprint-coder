@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import type { PathClassification, PermissionResource } from '@sprint-coder/domain';
-import { canonicalizeExistingPath, pathsEquivalent } from '../path-comparison';
+import { canonicalizeExistingPath, foldDataVolumeAlias, pathsEquivalent } from '../path-comparison';
 
 export type PathOperation = 'read' | 'write' | 'rename' | 'delete';
 export type FileIdentity = {
@@ -413,6 +413,8 @@ function isCredentialFileName(name: string): boolean {
     [
       '.npmrc',
       '.pypirc',
+      '.pgpass',
+      'pgpass.conf',
       'credentials',
       'credentials.json',
       'application_default_credentials.json',
@@ -435,9 +437,15 @@ function isExternalTokenStore(
   return (
     name === '.netrc' ||
     isAtOrBelowAnyRoot(
-      [['.azure'], ['.docker'], ['.claude'], ['.config', 'gh']].map((segments) =>
-        join(home, ...segments),
-      ),
+      [
+        ['.azure'],
+        ['.docker'],
+        ['.claude'],
+        ['.config', 'gh'],
+        ['.m2', 'settings.xml'],
+        ['.m2', 'settings-security.xml'],
+        ['.subversion', 'auth'],
+      ].map((segments) => join(home, ...segments)),
       resolvedPath,
       guessUnlocatedRoots,
     )
@@ -459,6 +467,13 @@ function isAppSignInFileName(name: string): boolean {
   );
 }
 
+let sprintCoderUserDataPath: string | null = null;
+
+/** Main tells the guard where its data folder is, which a development build puts elsewhere. */
+export function setSprintCoderUserDataPath(path: string | null): void {
+  sprintCoderUserDataPath = path;
+}
+
 /**
  * Sprint Coder's own state: the project folders it keeps (`.sprint-coder`, `.sprint-coder-team`)
  * and its data folder. A read outside the Workspace never reaches them, even on a card.
@@ -474,17 +489,25 @@ export function isSprintCoderStatePath(resolvedPath: string): boolean {
     parts.includes('sprint coder')
   )
     return true;
-  const userData = process.env['SPRINT_CODER_USER_DATA_DIR'];
-  return userData !== undefined && userData.length > 0 && isAtOrBelow(userData, resolvedPath);
+  const userData = sprintCoderUserDataPath ?? process.env['SPRINT_CODER_USER_DATA_DIR'];
+  return (
+    userData !== undefined &&
+    userData.length > 0 &&
+    (isAtOrBelow(userData, resolvedPath) ||
+      isAtOrBelow(canonicalizeExistingPath(userData), resolvedPath))
+  );
 }
 
 function classifyWorkspacePath(
-  workspacePath: string,
-  resolvedPath: string,
+  workspacePathInput: string,
+  resolvedPathInput: string,
   workspaceAuthority?: 'sealed-team-isolation',
   guessUnlocatedRoots = true,
   externalRead = false,
 ): PathClassification {
+  // The macOS `/System/Volumes/Data` spelling must not hide a credential folder behind the OS one.
+  const workspacePath = foldDataVolumeAlias(workspacePathInput);
+  const resolvedPath = foldDataVolumeAlias(resolvedPathInput);
   const classification = classifyPathByPlace(
     workspacePath,
     resolvedPath,
@@ -776,9 +799,13 @@ function placeInParent(path: string): ProtectedRootPlace {
  * target written as `~/Profile/AWS` must still match the real `~/profile/aws`. On a volume that
  * does respect case this can only mark a path protected, never the other way. Windows paths are
  * already compared without case.
+ *
+ * The macOS Data volume spelling is folded on both sides: a root linked to
+ * `/System/Volumes/Data/...` keeps that spelling in its real path, while the guarded path was
+ * already folded to the plain one.
  */
 function protectedRootComparisonKey(path: string): string {
-  return process.platform === 'darwin' ? path.toLowerCase() : path;
+  return process.platform === 'darwin' ? foldDataVolumeAlias(path).toLowerCase() : path;
 }
 
 function hasAncestorAtPlace(resolvedPath: string, place: ProtectedRootPlace): boolean {

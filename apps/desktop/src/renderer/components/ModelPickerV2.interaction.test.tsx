@@ -273,6 +273,32 @@ describe('ModelPickerV2 next-page recovery', () => {
     expect(container.contains(input)).toBe(true);
   });
 
+  it('ignores Enter while the typed search has not reached the list yet', async () => {
+    vi.useFakeTimers();
+    showSelection(null);
+    query.mockResolvedValue(catalogResult([model()]));
+    const select = vi.fn().mockResolvedValue(undefined);
+    useAppStore.setState({ setModelSelection: select });
+    await renderPicker('enter-stale');
+    await act(async () =>
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="model-picker-v2-trigger"]')!
+        .click(),
+    );
+    const input = container.querySelector<HTMLInputElement>(
+      '[data-testid="model-picker-v2-search"]',
+    )!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'gpt');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () =>
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })),
+    );
+    expect(select).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="combobox"]')).not.toBeNull();
+  });
+
   it('does not append a successful automatic next page twice before React commits', async () => {
     showSelection(null);
     query.mockResolvedValueOnce(firstPage).mockResolvedValue(lastPage);

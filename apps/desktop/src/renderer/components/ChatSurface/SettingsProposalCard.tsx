@@ -124,6 +124,20 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
       card.current?.focus({ preventScroll: true });
   }, [proposalId]);
 
+  // The button that was pressed (インストール etc.) unmounts when the card turns into the result, so
+  // focus falls to <body> and the result card's own Escape handler never fires. Hand focus to the
+  // result card on that transition, but only when focus was lost — never steal it from elsewhere.
+  const phase = proposal?.taskId === taskId ? proposal.phase : undefined;
+  const previousPhase = useRef(phase);
+  useEffect(() => {
+    const was = previousPhase.current;
+    previousPhase.current = phase;
+    if (phase !== 'finished' || was === undefined || was === 'finished') return;
+    const active = document.activeElement;
+    if (active === null || active === document.body || !active.isConnected)
+      card.current?.focus({ preventScroll: true });
+  }, [phase]);
+
   if (proposal?.taskId !== taskId) return null;
   const action = ACTIONS[proposal.action];
   const showTarget = proposal.phase === 'approval' || proposal.phase === 'applying';

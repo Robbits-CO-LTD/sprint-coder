@@ -423,6 +423,32 @@ it.each([
   expect(decide).not.toHaveBeenCalled();
 });
 
+it('moves focus to the result card when the pressed button disappears, so Escape closes it', async () => {
+  current.set(selection.taskId, {
+    ...selection,
+    revision: 2,
+    phase: 'approval',
+    target: 'github.com',
+  });
+  await mount();
+  const approve = host.querySelector<HTMLButtonElement>('.settings-proposal-card button')!;
+  approve.focus();
+  expect(document.activeElement).toBe(approve);
+  await act(async () => {
+    publish({ ...selection, revision: 3, phase: 'finished', outcome: 'github_login_present' });
+  });
+  const result = host.querySelector<HTMLElement>('.settings-proposal-card[data-phase="finished"]')!;
+  expect(document.activeElement).toBe(result);
+  await act(async () =>
+    result.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+  );
+  expect(dismiss).toHaveBeenCalledExactlyOnceWith({
+    taskId: 'task-a',
+    id: 'proposal-a',
+    revision: 3,
+  });
+});
+
 it('closes a finished result with its button or Escape and tells Main which revision closed', async () => {
   current.set(selection.taskId, {
     ...selection,

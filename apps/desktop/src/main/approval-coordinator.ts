@@ -1421,7 +1421,22 @@ function perCallApprovalUndisplayableReason(subject: PerCallApprovalSubject): st
   return undefined;
 }
 
+/**
+ * What an outside-the-Workspace read lands on, for the card. The caller's path may be a symlink,
+ * so the file actually read (the resolved path the approval is bound to) is shown, and the
+ * caller's own spelling follows it when it differs.
+ */
+function externalReadDisplayTarget(input: unknown): string | undefined {
+  const external = externalReadAuthorizationFacts(input);
+  if (external === undefined) return undefined;
+  const resolved = external.guard.resolvedPath;
+  const requested = external.request.path;
+  return requested === resolved ? resolved : `${resolved}（指定されたパス: ${requested}）`;
+}
+
 function displayTarget(input: unknown): string {
+  const externalRead = externalReadDisplayTarget(input);
+  if (externalRead !== undefined) return externalRead;
   const stdin = managedStdinAuthorizationFacts(input);
   if (stdin !== undefined) return managedStdinApprovalTarget(stdin);
   const disclosure = providerDisclosureAuthorizationFacts(input);
@@ -1545,6 +1560,15 @@ function safeApprovalExecution(request: ToolAuthorizationRequest): string {
           integratedHead: resultSource.integratedHead,
           contents: 'current-workspace',
         };
+  const externalRead = externalReadAuthorizationFacts(request.input);
+  if (externalRead !== undefined)
+    return stableStringify({
+      tool: request.entry.providerName,
+      path: externalRead.guard.resolvedPath,
+      ...(externalRead.request.path === externalRead.guard.resolvedPath
+        ? {}
+        : { requestedPath: externalRead.request.path }),
+    });
   const disclosure = providerDisclosureAuthorizationFacts(request.input);
   if (disclosure !== undefined)
     return stableStringify({

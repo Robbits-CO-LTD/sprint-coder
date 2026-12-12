@@ -164,6 +164,8 @@ export function AssistantPreferencesSettings({ active }: { active: boolean }) {
           onBlur={commitCallName}
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
+              // Enter that confirms an IME conversion must not save the half-converted name.
+              if (event.nativeEvent.isComposing) return;
               event.preventDefault();
               commitCallName();
             }

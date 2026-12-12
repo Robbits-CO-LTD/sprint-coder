@@ -124,6 +124,7 @@ export function TaskHeader({
             }
           }}
           aria-label="タスク名を編集"
+          maxLength={200}
           className="task-title-input"
         />
       ) : (

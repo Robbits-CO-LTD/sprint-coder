@@ -434,3 +434,49 @@ describe('interrupted exit choreography', () => {
     },
   );
 });
+
+describe('Escape inside the canvas', () => {
+  function pressEscape(target: HTMLElement, init: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
+    act(() => {
+      target.dispatchEvent(event);
+    });
+    return event;
+  }
+  function addInput(attributes: Record<string, string> = {}) {
+    const input = document.createElement('textarea');
+    for (const [name, value] of Object.entries(attributes)) input.setAttribute(name, value);
+    canvas.append(input);
+    input.focus();
+    return input;
+  }
+
+  it('moves focus to the canvas on a plain Escape from a field', async () => {
+    await mount();
+    const input = addInput();
+    const event = pressEscape(input);
+    expect(event.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(canvas);
+  });
+
+  it('leaves Escape alone while text is being converted', async () => {
+    await mount();
+    const input = addInput();
+    const event = pressEscape(input, { isComposing: true });
+    expect(event.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(input);
+  });
+
+  it('leaves Escape to a field whose popup list is open', async () => {
+    await mount();
+    const input = addInput({ 'aria-autocomplete': 'list', 'aria-controls': 'open-list' });
+    const event = pressEscape(input);
+    expect(event.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(input);
+  });
+});

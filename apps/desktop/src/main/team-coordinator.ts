@@ -514,6 +514,19 @@ const DESKTOP_MARK_ENDED_STATES: ReadonlySet<string> = new Set(['done', 'failed'
  */
 export const TEAM_PROGRESS_PUBLISH_INTERVAL_MS = 250;
 
+/** A direct message a Worker is running. */
+type DirectOwner = {
+  taskId: string;
+  messageId: string;
+  cancelled: boolean;
+  canceled: Promise<void>;
+  cancel: () => void;
+  settled: boolean;
+  finishCancelled: () => void;
+  /** Set while a timed-out message waits for its CLI's exit before it is recorded as failed. */
+  settleAfterExit?: () => Promise<void>;
+};
+
 export class TeamCoordinator {
   /** Moved by every stop, so a hire that waited outside the queue can tell it was overtaken. */
   private readonly hireRevisions = new Map<string, number>();
@@ -530,17 +543,7 @@ export class TeamCoordinator {
     'dependencies' | 'resources' | 'write-conflicts' | 'owner-active'
   >();
   private readonly directQueues = new Map<string, Promise<unknown>>();
-  private readonly directOwners = new Map<
-    string,
-    {
-      messageId: string;
-      cancelled: boolean;
-      canceled: Promise<void>;
-      cancel: () => void;
-      settled: boolean;
-      finishCancelled: () => void;
-    }
-  >();
+  private readonly directOwners = new Map<string, DirectOwner>();
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly executionInterruptions = new Map<string, ExecutionInterruptionControl>();
   /**
@@ -3908,7 +3911,8 @@ export class TeamCoordinator {
       const canceled = new Promise<void>((resolve) => {
         cancel = resolve;
       });
-      const owner = {
+      const owner: DirectOwner = {
+        taskId: input.taskId,
         messageId: message.id,
         canceled,
         cancel,
@@ -4009,8 +4013,31 @@ export class TeamCoordinator {
         return this.messageSummary(team.id, message.id);
       });
     } catch (error) {
-      await this.enqueue(input.taskId, async () => {
-        if (owner.settled || owner.cancelled || !runtimeStopConfirmed(error)) return;
+      const settleFailure = async (): Promise<void> => {
+        if (owner.settled || !directRuntimeStopConfirmed(error)) return;
+        // A returned stop only means the cancel request was accepted. While the CLI may still be
+        // running, the Worker keeps its budget; `settleExitedDirectMessages` comes back here.
+        if (this.runtime.hasUnsettledTurn?.(worker.id, message.id) === true) {
+          owner.settleAfterExit = settleFailure;
+          return;
+        }
+        const exitAwaited = owner.settleAfterExit !== undefined;
+        delete owner.settleAfterExit;
+        if (owner.cancelled) {
+          // Still unsettled, so that stop was not confirmed. The exit awaited here now confirms it;
+          // without one, only another stop can.
+          if (!exitAwaited) return;
+          owner.finishCancelled();
+          const stopped = this.persistence
+            .getTeamSnapshot(team.id)
+            .agents.find(({ id }) => id === worker.id);
+          if (stopped !== undefined && !['done', 'failed', 'stopped'].includes(stopped.state))
+            this.persistence.transitionWorkerState(worker.id, 'stopped');
+          this.persistence.setWorkerCurrentActivity(worker.id, null, this.isoNow());
+          if (this.directOwners.get(worker.id) === owner) this.directOwners.delete(worker.id);
+          this.emit(input.taskId, team.id);
+          return;
+        }
         owner.settled = true;
         this.persistence.transitionTeamTask(teamTask.id, 'failed', this.isoNow());
         budget.release();
@@ -4028,13 +4055,28 @@ export class TeamCoordinator {
             now: this.isoNow(),
             error: error instanceof Error ? error.message : 'worker failure',
           });
+        if (this.directOwners.get(worker.id) === owner) this.directOwners.delete(worker.id);
         this.emit(input.taskId, team.id);
-      });
+      };
+      await this.enqueue(input.taskId, settleFailure);
       throw error;
     } finally {
       if (owner.settled && this.directOwners.get(worker.id) === owner)
         this.directOwners.delete(worker.id);
     }
+  }
+
+  /**
+   * Ends the direct messages that failed while their CLI might still have been running, once the
+   * runtime reports that its unsettled Turns changed. One still running stays held.
+   */
+  async settleExitedDirectMessages(taskId: string): Promise<void> {
+    if (![...this.directOwners.values()].some((owner) => owner.settleAfterExit !== undefined))
+      return;
+    await this.enqueue(taskId, async () => {
+      for (const owner of [...this.directOwners.values()])
+        if (owner.taskId === taskId) await owner.settleAfterExit?.();
+    });
   }
 
   private async runScheduledExecution(input: {
@@ -5116,7 +5158,39 @@ export class TeamCoordinator {
       const workers = this.persistence
         .getTeamSnapshot(team.id)
         .agents.filter(({ kind }) => kind === 'worker');
-      for (const worker of workers) await this.cancelWorkerExecutions(team.id, worker.id);
+      // One Worker whose stop cannot be confirmed must not leave the others running. Try every
+      // Worker, then report the failures together without claiming the unconfirmed ones stopped.
+      const stopFailures: unknown[] = [];
+      const unconfirmedWorkerIds = new Set<string>();
+      for (const worker of workers) {
+        try {
+          await this.cancelWorkerExecutions(team.id, worker.id);
+        } catch (error) {
+          stopFailures.push(error);
+          unconfirmedWorkerIds.add(worker.id);
+        }
+      }
+      if (stopFailures.length > 0) {
+        for (const worker of workers) {
+          if (unconfirmedWorkerIds.has(worker.id)) continue;
+          // An unconfirmed Graph stop does not throw: its execution is left waiting to resume.
+          if (this.hasUnfinishedGraphExecution(team.id, worker.id)) {
+            stopFailures.push(new Error('Graph Worker stop is unconfirmed'));
+            continue;
+          }
+          if (!['done', 'failed', 'stopped'].includes(worker.state))
+            this.persistence.transitionWorkerState(worker.id, 'stopped');
+          this.persistence.setWorkerCurrentActivity(worker.id, null, this.isoNow());
+        }
+        this.emit(taskId, team.id);
+        if (stopFailures.length === 1) throw stopFailures[0];
+        throw new AggregateError(
+          stopFailures,
+          stopFailures
+            .map((error) => (error instanceof Error ? error.message : String(error)))
+            .join(' / '),
+        );
+      }
       const graphMissions = this.persistence
         .listTeamMissions(team.id)
         .filter(
@@ -5161,6 +5235,17 @@ export class TeamCoordinator {
       this.emit(taskId, team.id);
       return this.detail(team.id);
     });
+  }
+
+  private hasUnfinishedGraphExecution(teamId: string, workerId: string): boolean {
+    return this.persistence
+      .listTeamExecutions(teamId)
+      .some(
+        (execution) =>
+          execution.assigneeAgentId === workerId &&
+          !['completed', 'failed', 'canceled'].includes(execution.state) &&
+          this.persistence.getTeamMissionForExecution(execution.id)?.mode === 'graph',
+      );
   }
 
   private async cancelWorkerExecutions(teamId: string, workerId: string): Promise<void> {
@@ -7673,6 +7758,24 @@ export function runtimeStopConfirmed(error: unknown): boolean {
       error.code === 'idle_timeout' ||
       error.code === 'hard_timeout')
   );
+}
+
+/**
+ * Whether a direct message's runtime stop is settled (issue #1587). A direct message has no
+ * worktree to protect, and the watchdog rejects with a deadline code only after `stop()` finished,
+ * so those codes count as stopped here once the caller has also seen that the runtime no longer
+ * counts the Turn as possibly running. `stop_unconfirmed` and an unconfirmed process-tree exit keep
+ * the Worker held.
+ */
+export function directRuntimeStopConfirmed(error: unknown): boolean {
+  if (
+    error instanceof WorkerRuntimeControlError &&
+    (error.code === 'heartbeat_timeout' ||
+      error.code === 'idle_timeout' ||
+      error.code === 'hard_timeout')
+  )
+    return true;
+  return runtimeStopConfirmed(error);
 }
 
 /**
