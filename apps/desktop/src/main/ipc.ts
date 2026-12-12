@@ -962,6 +962,7 @@ import {
 } from './provider-stream-deadline';
 import { ProviderQuotaExceededError, ProviderStreamBudget } from './provider-stream-budget';
 import { providerFailureMessage } from './provider-output-limit';
+import { splitProviderOutputDelta } from './provider-output-delta';
 import {
   buildProviderFailureDiagnostic,
   providerCauseFromDeadline,
@@ -10404,11 +10405,15 @@ export class IpcRouter {
               return;
             }
             if (providerEvent.type === 'output_delta') {
-              roundOutput.push(providerEvent.text);
-              synthesizing = true;
-              this.publish(
-                this.persistence.appendDelta(taskId, started.turnId, messageId, providerEvent.text),
-              );
+              // The Turn event contract rejects empty and over-long deltas, so an empty fragment is
+              // dropped and an oversized one is split instead of failing the whole Turn.
+              for (const piece of splitProviderOutputDelta(providerEvent.text)) {
+                roundOutput.push(piece);
+                synthesizing = true;
+                this.publish(
+                  this.persistence.appendDelta(taskId, started.turnId, messageId, piece),
+                );
+              }
               return;
             }
             if (providerEvent.type !== 'usage')
