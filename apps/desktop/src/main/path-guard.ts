@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import type { PathClassification, PermissionResource } from '@sprint-coder/domain';
-import { canonicalizeExistingPath, pathsEquivalent } from '../path-comparison';
+import { canonicalizeExistingPath, foldDataVolumeAlias, pathsEquivalent } from '../path-comparison';
 
 export type PathOperation = 'read' | 'write' | 'rename' | 'delete';
 export type FileIdentity = {
@@ -479,12 +479,15 @@ export function isSprintCoderStatePath(resolvedPath: string): boolean {
 }
 
 function classifyWorkspacePath(
-  workspacePath: string,
-  resolvedPath: string,
+  workspacePathInput: string,
+  resolvedPathInput: string,
   workspaceAuthority?: 'sealed-team-isolation',
   guessUnlocatedRoots = true,
   externalRead = false,
 ): PathClassification {
+  // The macOS `/System/Volumes/Data` spelling must not hide a credential folder behind the OS one.
+  const workspacePath = foldDataVolumeAlias(workspacePathInput);
+  const resolvedPath = foldDataVolumeAlias(resolvedPathInput);
   const classification = classifyPathByPlace(
     workspacePath,
     resolvedPath,
@@ -776,9 +779,13 @@ function placeInParent(path: string): ProtectedRootPlace {
  * target written as `~/Profile/AWS` must still match the real `~/profile/aws`. On a volume that
  * does respect case this can only mark a path protected, never the other way. Windows paths are
  * already compared without case.
+ *
+ * The macOS Data volume spelling is folded on both sides: a root linked to
+ * `/System/Volumes/Data/...` keeps that spelling in its real path, while the guarded path was
+ * already folded to the plain one.
  */
 function protectedRootComparisonKey(path: string): string {
-  return process.platform === 'darwin' ? path.toLowerCase() : path;
+  return process.platform === 'darwin' ? foldDataVolumeAlias(path).toLowerCase() : path;
 }
 
 function hasAncestorAtPlace(resolvedPath: string, place: ProtectedRootPlace): boolean {
