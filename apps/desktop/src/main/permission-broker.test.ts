@@ -395,6 +395,24 @@ describe('Main PermissionBroker', () => {
         const home = join(testRoot, `home-${preset}`);
         await mkdir(join(home, '.ssh'), { recursive: true });
         vi.stubEnv('HOME', home);
+        if (denial === 'none') {
+          const codex = join(home, '.codex', 'instructions.md');
+          await mkdir(join(home, '.codex'), { recursive: true });
+          await writeFile(codex, 'ordinary notes');
+          const read = harness.broker.dispatch({
+            ...context,
+            callId: 'read-codex',
+            providerName: 'read_external_file',
+            input: { path: codex },
+          });
+          if (preset === 'full') {
+            await expect(read).resolves.toMatchObject({ content: 'ordinary notes' });
+            expect(decision).toMatchObject({ decision: 'allow', reason: 'preset_full' });
+          } else {
+            await expect(read).rejects.toThrow();
+            expect(decision?.decision).toBe('approval_required');
+          }
+        }
         const protectedPath = join(home, '.ssh', 'config');
         await writeFile(protectedPath, 'ordinary text in a protected location');
         generate.mockClear();

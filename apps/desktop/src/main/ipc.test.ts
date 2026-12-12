@@ -804,14 +804,14 @@ describe('Project home-directory confirmation', () => {
 });
 
 describe('Project protected-folder warning (issue #830)', () => {
-  it('says in Japanese that the AI cannot work in a folder under AppData', () => {
+  it('explains Full access for an AppData folder', () => {
     const appDataFolder = join(dirname(process.cwd()), 'AppData', 'Local', 'Temp', 'my-app');
     const warning = protectedProjectFolderWarning([appDataFolder]);
     expect(warning?.message).toContain('保護された場所');
     expect(warning?.detail).toContain(appDataFolder);
     expect(warning?.detail).toContain('AppData');
     expect(warning?.detail).toContain(
-      'AIはこの場所のファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）',
+      'フルアクセスでは、アプリのデータやOSのフォルダーも確認なしで読み書きできます。認証情報や署名鍵などは引き続き保護されます',
     );
   });
 
@@ -8584,6 +8584,7 @@ describe('toolPermissionFacts over every path an Edit Saga call touches (issue #
     const base = process.platform === 'win32' ? process.cwd() : tmpdir();
     const root = await mkdtemp(join(base, '.sprint-coder-issue-526-'));
     await mkdir(join(root, '.git', 'hooks'), { recursive: true });
+    await mkdir(join(root, '.codex'));
     await mkdir(join(root, 'secrets'), { recursive: true });
     await mkdir(join(root, 'docs'), { recursive: true });
     await writeFile(join(root, 'notes.txt'), 'notes\n');
@@ -8710,6 +8711,15 @@ describe('toolPermissionFacts over every path an Edit Saga call touches (issue #
 
   const protectedCalls = [
     [
+      'a protected folder followed by a credential',
+      {
+        operations: [
+          { kind: 'add', path: '.codex/notes.txt', content: 'notes' },
+          { kind: 'add', path: '.codex/auth.json', content: '{}' },
+        ],
+      },
+    ],
+    [
       'a second add under .git/hooks',
       {
         operations: [
@@ -8753,6 +8763,20 @@ describe('toolPermissionFacts over every path an Edit Saga call touches (issue #
 
   for (const workspaceAuthority of [undefined, 'sealed-team-isolation'] as const) {
     const lane = workspaceAuthority === undefined ? 'Main Turn' : 'Team Worker';
+
+    it(lane + ': allows a .codex edit only under Full', async () => {
+      const root = await classifiableRoot();
+      try {
+        const { request, workspace } = await captureRequest(root, 'apply_patch', {
+          operations: [{ kind: 'add', path: '.codex/notes.txt', content: 'notes' }],
+        });
+        expect(decide(request, workspace, 'full', workspaceAuthority).decision).toBe('allow');
+        for (const preset of ['ask', 'auto'] as const)
+          expect(decide(request, workspace, preset, workspaceAuthority).decision).toBe('deny');
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
 
     it.each(protectedCalls)(
       `${lane}: denies a batch with %s under every preset`,
@@ -8925,7 +8949,7 @@ describe('a high-risk call in a Workspace under a protected location (issue #836
     return error;
   }
 
-  it.each(['auto', 'ask', 'full'] as const)(
+  it.each(['auto', 'ask'] as const)(
     'stays denied under %s and tells the model why, in the words #830 uses',
     async (preset) => {
       const base = process.platform === 'win32' ? process.cwd() : tmpdir();

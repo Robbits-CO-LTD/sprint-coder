@@ -156,9 +156,7 @@ it('opens approval for a complete GitHub issue without using or clearing the pin
   document.body.append(container);
   const root = createRoot(container);
   const approvalButton = () =>
-    [...container.querySelectorAll('button')].find(
-      (button) => button.textContent === '起票の承認へ',
-    );
+    [...container.querySelectorAll('button')].find((button) => button.textContent === '起票に進む');
   const updateText = (text: string) => useAppStore.setState({ draftByTask: { [taskId]: text } });
   const issue = GITHUB_ISSUE_INPUT_EXAMPLE.replace('<所有者>/<リポジトリ>', 'team/repo');
 

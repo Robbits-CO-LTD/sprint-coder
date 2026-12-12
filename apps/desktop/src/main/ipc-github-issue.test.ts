@@ -63,7 +63,12 @@ const commentInput =
 const pullInput =
   'https://github.com/team/repo にPRを作成して\n元ブランチ: fix/settings\n先ブランチ: main\nタイトル: 設定の修正\n本文: 設定画面を修正しました。';
 
-function harness(text = input, connected = false, withSkill = false) {
+function harness(
+  text = input,
+  connected = false,
+  withSkill = false,
+  preset: 'full' | 'ask' = 'ask',
+) {
   const localOnly = vi.fn(() => false);
   let activeTurn: string | null = 'turn-1';
   let policyEpoch = 1;
@@ -87,7 +92,7 @@ function harness(text = input, connected = false, withSkill = false) {
     getActiveTurnId: () => activeTurn,
     getOperationResult: () => ({ found: false }),
     replaceActiveTurn,
-    getPermissionPolicy: () => ({ preset: 'full', policyEpoch, revokedCapabilities: [] }),
+    getPermissionPolicy: () => ({ preset, policyEpoch, revokedCapabilities: [] }),
     hasAcknowledgedFullAccessRisk: () => true,
     listMessages: vi.fn(() => [
       { author: 'user', content: 'team/repo の Issue #42 を確認して', turnId: 'earlier' },
@@ -276,7 +281,7 @@ describe('GitHub Issue request in chat', () => {
         .mockResolvedValueOnce(issue('open'))
         .mockResolvedValueOnce(issue('closed'))
         .mockResolvedValueOnce(issue(state));
-      const h = harness('さっきのテストIssue閉じて', true);
+      const h = harness('さっきのテストIssue閉じて', true, false, 'full');
       await h.start();
       expect(showMessageBox).not.toHaveBeenCalled();
       expect(request.mock.calls.map(([url, init]) => [url, init?.method])).toEqual(
@@ -307,7 +312,7 @@ describe('GitHub Issue request in chat', () => {
           ...fields,
         }),
       );
-      const h = harness('さっきのテストIssue閉じて');
+      const h = harness('さっきのテストIssue閉じて', false, false, 'full');
       await h.start();
       expect(h.finish).toHaveBeenCalledWith('task-1', 'turn-1', 'failed', expect.any(String));
     }

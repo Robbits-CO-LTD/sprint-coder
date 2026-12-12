@@ -37,7 +37,7 @@ export const GITHUB_WRITE_GUIDANCE =
 export function githubToolGuidance(toolName: string): string {
   return [
     GITHUB_WRITE_GUIDANCE,
-    `ghが見つからないか実行できない場合は、Issueのクローズ・起票・コメント投稿・PR作成・pushの内容を組み立て、同じTurnで ${toolName} に command として渡す。このツールは送信先と内容を確認画面に表示する。以下はツールの入力例。利用者への再入力の案内は不要。IssueのクローズはGitHubでclosedを確認してから完了とする。`,
+    `ghが見つからないか実行できない場合は、Issueのクローズ・起票・コメント投稿・PR作成・pushの内容を組み立て、同じTurnで ${toolName} に command として渡す。このツールはフルアクセスでは確認なしで実行し、それ以外では送信先と内容を確認画面に表示する。以下はツールの入力例。利用者への再入力の案内は不要。IssueのクローズはGitHubでclosedを確認してから完了とする。`,
     ...Object.values(GITHUB_INPUT_EXAMPLES),
     GITHUB_PUSH_INPUT_EXAMPLE,
   ].join('\n\n');

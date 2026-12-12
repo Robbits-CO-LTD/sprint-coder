@@ -37,6 +37,7 @@ import {
 
 export type PermissionPolicyBase = Omit<
   PermissionPolicy,
+  | 'accessPreset'
   | 'rememberedGrants'
   | 'allowRules'
   | 'approvalPolicy'
@@ -505,6 +506,7 @@ export class PermissionBroker {
       now: input.now,
       policy: {
         ...input.basePolicy,
+        accessPreset: stored.preset,
         projectDeny: [
           ...input.basePolicy.projectDeny,
           ...(projectDecision === 'deny' ? [projectRule] : []),
@@ -651,7 +653,10 @@ export class PermissionBroker {
       (input.request.operation === 'write' && guard.operation !== 'write')
     )
       throw new Error('Permission path facts are not derived from the supplied guard');
-    if (resource.classification !== 'workspace' && input.request.risk !== 'high')
+    const fullProtected =
+      (resource.classification === 'app-private' || resource.classification === 'os-protected') &&
+      this.persistence.getPermissionPolicy(input.taskId).preset === 'full';
+    if (!fullProtected && resource.classification !== 'workspace' && input.request.risk !== 'high')
       throw new Error(
         protectedWorkspaceRootDenialReason(guard, input.workspaceAuthority) ??
           'Unclassified or protected paths must be treated as high risk',

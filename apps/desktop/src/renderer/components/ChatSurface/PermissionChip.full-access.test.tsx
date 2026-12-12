@@ -75,7 +75,7 @@ describe('full access impact text', () => {
       expect(text).toContain('エクスプローラー');
       expect(text).toContain('ログイン済みのブラウザーやメール');
       expect(text).toContain('撮影した画面の画像は接続先のAIに送ります');
-      expect(text).toContain('画像ごとに接続先とモデルを表示し、承認を求めます');
+      expect(text).toContain('GitHubへの投稿・プッシュも追加の確認なしで行います');
     },
   );
 });

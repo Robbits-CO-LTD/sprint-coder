@@ -14,7 +14,6 @@ import {
 } from '@sprint-coder/domain';
 import {
   ApprovalCoordinator,
-  FULL_ACCESS_RECONFIRM_NOTE,
   approvalFactsForTool,
   approvalWorkerRequester,
   sandboxProfileForToolAuthorization,
@@ -307,7 +306,6 @@ function createHarness(input?: {
    * Whether Full access was accepted on the confirmation that names desktop control. Defaults to
    * true wherever a preset is given.
    */
-  fullAccessAcknowledged?: boolean;
   /** The OS whose desktop-control rules apply; by default this one. */
   desktopControlPlatform?: NodeJS.Platform;
 }) {
@@ -315,7 +313,6 @@ function createHarness(input?: {
   const published: StoredApproval[] = [];
   let policyEpoch = 7;
   let accessPreset = input?.accessPreset;
-  let fullAccessAcknowledged = input?.fullAccessAcknowledged ?? true;
   const activeTurns = new Set(['task-1\0turn-1', 'task-1\0turn-2', 'task-1\0turn-3']);
   const coordinator = new ApprovalCoordinator({
     persistence,
@@ -340,7 +337,6 @@ function createHarness(input?: {
       ? {}
       : {
           accessPresetFor: () => accessPreset ?? ('ask' as const),
-          fullAccessDesktopControlAcknowledged: () => fullAccessAcknowledged,
         }),
     publish: (approval: StoredApproval) => {
       persistence.timeline.push(`published:${approval.id}`);
@@ -356,9 +352,6 @@ function createHarness(input?: {
     },
     setAccessPreset: (preset: AccessPreset) => {
       accessPreset = preset;
-    },
-    setFullAccessAcknowledged: (acknowledged: boolean) => {
-      fullAccessAcknowledged = acknowledged;
     },
     endTurn: (turnId: string) => activeTurns.delete(`task-1\0${turnId}`),
   };
@@ -1258,6 +1251,29 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
     });
     return consumed;
   }
+
+  it.each(['memory', 'draft'] as const)(
+    'executes %s without a card under Full access',
+    async (kind) => {
+      const harness = createHarness({
+        accessPreset: 'full',
+        evaluatePermission: () => ({
+          decision: 'allow',
+          reason: 'preset_full',
+          beforeExecute: () => true,
+        }),
+      });
+      const { tools, effects, call } = createAuxiliaryTools(
+        harness.coordinator.authorizeTool.bind(harness.coordinator),
+      );
+      await expect(call(kind, 'call-' + kind)).resolves.toEqual(
+        kind === 'memory' ? { queued: true } : { draft: true },
+      );
+      expect(effects).toHaveLength(1);
+      expect(harness.published).toHaveLength(0);
+      await tools.dispose();
+    },
+  );
 
   it.each(['memory', 'draft'] as const)(
     'asks about a %s on a card that shows its target and content, and never allows it for the Task',
@@ -2813,54 +2829,6 @@ describe('ApprovalCoordinator desktop control card', () => {
           const carded = await asked;
           expect(carded).not.toHaveProperty('desktopControlAuthority');
           expect(carded).not.toHaveProperty('desktopControlAuthorityValid');
-        });
-      } finally {
-        desktop.mockRestore();
-      }
-    });
-
-    it('asks on the card, saying how to skip it, until Full access is accepted with desktop control named', async () => {
-      // Full access accepted before its confirmation named desktop control (an older version).
-      const harness = createHarness({
-        evaluatePermission: policyAllow,
-        accessPreset: 'full',
-        fullAccessAcknowledged: false,
-      });
-      const desktop = vi
-        .spyOn(desktopControlModule, 'isDesktopControlExecutable')
-        .mockReturnValue(true);
-      try {
-        await withSpecs(async (prepare) => {
-          const spec = await prepare(['click', '@s1:e1']);
-          const asked = harness.coordinator.authorizeTool(request(spec, 'old-ack'));
-          const approval = await waitForPublished(harness);
-          const notes = (approval as unknown as { display: { desktopAction: { notes: string[] } } })
-            .display.desktopAction.notes;
-          expect(notes).toContain(FULL_ACCESS_RECONFIRM_NOTE);
-          // The card's contract still holds it.
-          expect(FULL_ACCESS_RECONFIRM_NOTE.length).toBeLessThanOrEqual(200);
-          harness.coordinator.resolve(resolveCommand(approval, 'deny'));
-          await expect(asked).resolves.toMatchObject({ decision: 'deny' });
-
-          // Accepted again on the current confirmation: the next run needs no card.
-          harness.setFullAccessAcknowledged(true);
-          harness.published.length = 0;
-          await expect(
-            harness.coordinator.authorizeTool(request(spec, 'new-ack')),
-          ).resolves.toMatchObject({ desktopControlAuthority: 'access_preset_full' });
-          expect(harness.published).toHaveLength(0);
-
-          // Outside Full access no card says so.
-          harness.setAccessPreset('ask');
-          harness.setFullAccessAcknowledged(false);
-          const plain = harness.coordinator.authorizeTool(request(spec, 'ask-card'));
-          const askCard = await waitForPublished(harness);
-          expect(
-            (askCard as unknown as { display: { desktopAction: { notes: string[] } } }).display
-              .desktopAction.notes,
-          ).not.toContain(FULL_ACCESS_RECONFIRM_NOTE);
-          harness.coordinator.resolve(resolveCommand(askCard, 'deny'));
-          await plain;
         });
       } finally {
         desktop.mockRestore();

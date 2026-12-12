@@ -632,6 +632,27 @@ export function legacyExpandAccessPresetBeforeProtectedExternalReadAsk(
   ];
 }
 
+// a0fd3972 changed only the external read deny relative to the frozen v0.9.0 rules.
+export function legacyExpandAccessPresetBeforeFullProtectedPlaces(
+  preset: AccessPreset,
+): LegacyExpandedAccessPolicy {
+  const previous = legacyExpandAccessPresetBeforeProtectedExternalReadAsk(preset);
+  return {
+    ...previous,
+    immutableDeny: previous.immutableDeny.map((rule) =>
+      rule.capability === 'filesystem.external.read'
+        ? {
+            ...rule,
+            resourceSet: {
+              kind: 'path-classification',
+              classifications: ['credential', 'signing-key', 'update-key', 'unclassified'],
+            },
+          }
+        : rule,
+    ),
+  };
+}
+
 /**
  * 前の版が DB に書いた可能性のある展開の一覧（古い順）。保存済みの行がこのどれかと完全に一致する
  * Task だけを、開いたときに今の展開へ書き直す。展開を変えるときは、変える直前の展開の
@@ -643,4 +664,5 @@ export const LEGACY_ACCESS_PRESET_EXPANSIONS: readonly ((
   legacyExpandAccessPreset,
   legacyExpandAccessPresetBefore526,
   legacyExpandAccessPresetBeforeProtectedExternalReadAsk,
+  legacyExpandAccessPresetBeforeFullProtectedPlaces,
 ];

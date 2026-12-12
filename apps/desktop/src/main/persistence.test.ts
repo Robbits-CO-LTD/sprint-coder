@@ -49,6 +49,7 @@ import {
   legacyExpandAccessPreset,
   legacyExpandAccessPresetBefore526,
   legacyExpandAccessPresetBeforeProtectedExternalReadAsk,
+  legacyExpandAccessPresetBeforeFullProtectedPlaces,
   type LegacyExpandedAccessPolicy,
 } from './permission-preset-legacy-rules';
 import { createHash, randomUUID } from 'node:crypto';
@@ -9584,6 +9585,23 @@ if (runsWithElectronAbi)
         const reopened = new SqlitePersistenceClient(path);
         expect(() => reopened.getPermissionPolicy(task.id)).toThrow();
         reopened.close();
+      });
+
+      it('keeps Full across the protected-place upgrade and refreshes its grants only once', () => {
+        const { persistence, path } = createPersistence();
+        const task = persistence.createTask();
+        const { policyEpoch } = persistence.setAccessPreset(task.id, 'full');
+        persistence.close();
+        writeLegacyRules(path, task.id, 'full', legacyExpandAccessPresetBeforeFullProtectedPlaces);
+        for (const _attempt of [0, 1]) {
+          const reopened = new SqlitePersistenceClient(path);
+          expect(reopened.getPermissionPolicy(task.id)).toMatchObject({
+            preset: 'full',
+            policyEpoch: policyEpoch + 1,
+          });
+          expect(storedRuleKeys(path, task.id)).toEqual(expectedRuleKeys('full'));
+          reopened.close();
+        }
       });
 
       // v0.9.0 refused every read of a protected place outside the Workspace; now app data and OS

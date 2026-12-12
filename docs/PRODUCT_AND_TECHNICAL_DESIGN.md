@@ -614,9 +614,9 @@ Codex／Claude CLIは推論transportだけを担当し、内蔵File／Shell tool
 | --- | --- |
 | 確認する | read/searchはpolicy評価し、edit・commandはdurable Approval CardでTurn内確認 |
 | 自動モード | Workspace内のreadと、NativeSafeFs/Edit Sagaによるファイルの作成・編集（`workspace.write`）だけを自動許可。複数パスに触れる編集（まとめた`apply_patch`、renameの書込み先）は全パスがWorkspace分類のときだけで、保護分類パスを1つでも含めばimmutable denyで全体を拒否する。Workspace外への書込みはEdit Sagaでは受け付けない（PathGuardが拒否）。command実行（probe済みsandboxを含む）とnetworkは自動reviewerが判定する |
-| フルアクセス | 広い操作を許可し、Provider発行プロセス（`exec_command`と実行中コマンドへの`write_stdin`）もWorkspace分類パスのProvider開示（redact済み本文）も都度確認なしで実行する。同梱のデスクトップ操作（sandboxの外で動き、ほかのアプリの窓を読む・押す・入力する・アプリを起動する）も、前面・マウス・キーボードを使う操作を含めて確認なしで実行する（2026-11-15のオーナーの決定。それまではフルアクセスでも毎回Approval Cardを出していた。確認する・自動モードでは従来どおりカードで確認する）。policyのdenyとデスクトップ操作の実行ファイル自身の拒否は維持。credential、app-private、signing/update key、provider egress denyは維持 |
+| フルアクセス | タスク内のコマンド実行、デスクトップ操作、画面画像の外部送信、GitHubへの投稿・プッシュ、プロジェクトメモリへの記録、Skillの下書き作成は都度確認しない。`.codex` などのアプリデータとOSフォルダーも、ファイル操作とマスキング済み本文のProvider開示を許可する。明示的な拒否や外部送信の制限は維持する。 |
 
-保護分類パス（credential、app-private、os-protected、signing/update key、unclassified）のProvider開示は、preset によらず承認要求ではなくimmutable denyで拒否する。開示resourceはpath classificationを持ち、`path-classification`にしかマッチしないimmutable denyを開示lane経由で迂回できないようにする。preset展開を変更したbuildは、DB openで「直前の展開と完全一致する保存済みルール」だけを新しい展開へ書き直しpresetを維持する（それ以外の不一致は従来どおりAskへ落とす）。
+保護分類パス（credential、signing/update key、unclassified）のProvider開示は、preset によらず承認要求ではなくimmutable denyで拒否する。開示resourceはpath classificationを持ち、`path-classification`にしかマッチしないimmutable denyを開示lane経由で迂回できないようにする。preset展開を変更したbuildは、DB openで「直前の展開と完全一致する保存済みルール」だけを新しい展開へ書き直しpresetを維持する（それ以外の不一致は従来どおりAskへ落とす）。
 
 Command sandboxはmacOS Seatbelt、Linux bubblewrap、Windows AppContainerを使い、Workspace外writeと未許可networkのnegative probeが成功した環境でだけ`exec_command`をcatalogへ載せる。probe不合格時にunsafe fallbackは行わない。
 
@@ -651,7 +651,7 @@ denyは常にallowより強く、allowやauto reviewerはsandbox ceilingを変�
 
 新規タスクの初期権限は Auto。明示的な既定値、前回選択の引き継ぎ、既存タスクの権限を保持する。Auto では明示許可のない通常の Workspace 読み取りを、そのターンで選択した AI に審査させる。Main が確定した操作の種類、対象の分類、リスクだけを既存の Provider 送信ポリシーに従って渡す。会話、ファイル内容、パス、コマンドの引数は審査入力に含めない。審査用の呼び出しは Workspace やツールを持たず、許可は対象の 1 回だけに結び付く。危険な操作や判断保留は人に確認する。形式不正、タイムアウト、モデル失敗は実行を拒否する。モデル、テンプレートの版、入力のダイジェストと判定を監査に残す。
 
-Full Accessでもadministrator deny、credential/secret保護、audit、Renderer非特権、provider egress policy、app-private data、OS protected resource、署名・update keyへのwrite禁止は解除しない。曖昧なdangerous blocklistではなく、この不変条件をpolicy testで固定する。
+Full Accessでもadministrator deny、credential/secret保護、audit、Renderer非特権、provider egress policy、署名・update keyへのwrite禁止は解除しない。曖昧なdangerous blocklistではなく、この不変条件をpolicy testで固定する。
 
 ### 12.2 Path安全性
 

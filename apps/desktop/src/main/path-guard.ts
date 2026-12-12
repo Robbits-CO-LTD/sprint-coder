@@ -307,6 +307,18 @@ export function workspacePermissionResourceFromGuard(
 ): Extract<PermissionResource, { kind: 'workspace-path' }> {
   if (!isIssuedPathGuard(guard))
     throw new PathGuardError('INVALID_PATH', 'PathGuard was not issued by canonical validation');
+  const parts = (
+    workspaceAuthority === 'sealed-team-isolation'
+      ? relative(guard.workspacePath, guard.resolvedPath)
+      : guard.resolvedPath
+  )
+    .toLowerCase()
+    .split(/[\\/]+/);
+  const internal =
+    (workspaceAuthority === 'sealed-team-isolation'
+      ? parts.includes('.sprint-coder') || parts.includes('.sprint-coder-team')
+      : isSprintCoderStatePath(guard.resolvedPath)) ||
+    (guard.operation === 'write' && parts.includes('.git'));
   return Object.freeze({
     kind: 'workspace-path',
     workspaceId: createHash('sha256')
@@ -314,11 +326,9 @@ export function workspacePermissionResourceFromGuard(
       .digest('hex'),
     canonicalPath: guard.resolvedPath,
     identityDigest: pathGuardIdentityDigest(guard),
-    classification: classifyWorkspacePath(
-      guard.workspacePath,
-      guard.resolvedPath,
-      workspaceAuthority,
-    ),
+    classification: internal
+      ? 'unclassified'
+      : classifyWorkspacePath(guard.workspacePath, guard.resolvedPath, workspaceAuthority),
   });
 }
 
@@ -515,9 +525,10 @@ function classifyWorkspacePath(
     guessUnlocatedRoots,
     externalRead,
   );
-  if (externalRead && (classification === 'app-private' || classification === 'os-protected')) {
+  if (classification === 'app-private' || classification === 'os-protected') {
     const name = basename(resolvedPath).toLowerCase();
     if (isCredentialFileName(name) || isAppSignInFileName(name)) return 'credential';
+    if (/\.(?:p12|pfx)$/.test(name)) return 'signing-key';
   }
   return classification;
 }

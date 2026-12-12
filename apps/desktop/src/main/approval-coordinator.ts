@@ -168,11 +168,6 @@ type DesktopAppGrant = Readonly<{
   expiresAt: string;
 }>;
 const DESKTOP_APP_GRANT_TASKS = 50;
-/** As many notes as a desktop-control card carries (`desktopApprovalActionSchema`). */
-const DESKTOP_APPROVAL_MAX_NOTES = 6;
-export const FULL_ACCESS_RECONFIRM_NOTE =
-  'フルアクセスでこの確認を省くには、権限でフルアクセスを選び直して、説明を確認してください。';
-
 /** Keep the sandbox profile recorded by an approval identical to the profile used by permission
  * evaluation and execution revalidation. A write recorded as read-only can be approved by the
  * user but will always fail closed before ToolBroker reaches its queued state. */
@@ -233,12 +228,6 @@ export class ApprovalCoordinator {
        * before it runs; without it, no desktop-control run is allowed by a preset.
        */
       accessPresetFor?: (taskId: string) => AccessPreset;
-      /**
-       * Whether the person accepted Full access on the confirmation that names desktop control
-       * (`FULL_ACCESS_RISK_ACKNOWLEDGEMENT_VERSION`). Until then a desktop-control run is asked on
-       * its card under Full access too, as before; without it, it always is.
-       */
-      fullAccessDesktopControlAcknowledged?: () => boolean;
       /**
        * The OS whose desktop-control rules apply to a run's mode and card (`desktopControlArgvMode`);
        * by default this one. Given only by tests.
@@ -326,17 +315,14 @@ export class ApprovalCoordinator {
     const desktopForeground =
       desktopControl && isForegroundDesktopControlCall(request, this.desktopControlPlatform);
     for (const evaluation of evaluations) {
-      // The policy engine never allows a per-call capability, and if it ever did, the person would
-      // still be asked: only their decision on this call's card covers this call.
+      // Only the current Full preset can cover a per-call capability without a card.
       // The bundled desktop-control binary runs outside the command sandbox, so a policy allow does
       // not cover it by itself. Two allows do, and nothing else:
       // - the person's 「Task中許可」: the Task grant they gave on such a card, which the policy
       //   engine matches only for the exact same ExecutionSpec (executable identity, argv, cwd,
       //   env), reported as `remembered_grant`;
       // - the Full preset (フルアクセス), reported as its own audit reason while the Task's stored
-      //   preset is `full` and the person accepted Full access on the confirmation that names
-      //   desktop control (an acceptance from before then does not count). The owner decided on 2026-11-15 that under Full access every desktop-
-      //   control run the person would have been asked about runs without a card: reads, background
+      //   preset is `full`. This covers desktop-control reads, background
       //   and foreground operations, menu items, browser windows and launches, the Leader's and the
       //   Team Workers' alike. A deny (above, or from the executable's own refusals) still refuses.
       const desktopTaskGrant =
@@ -377,9 +363,7 @@ export class ApprovalCoordinator {
         // process starts (`desktopControlAuthorityValid`, from the runner's `beforeSpawn`, after
         // the Task's session is prepared and the run's turn in the Task's order came): the policy's
         // own check (the preset's allow under the current policy and epoch), and that the Turn is
-        // live, the epoch is the one this call was judged under, the Task is still on Full access
-        // and that Full access was accepted with desktop control named. Back to ask or auto, even
-        // within the Turn and while the run waits, and its process does not start.
+        // live, the epoch is unchanged and the Task is still on Full access.
         const policyCheck = evaluation.decision.beforeExecute;
         const stillAllowed = (): boolean =>
           this.options.isTurnActive(request.context.taskId, request.context.turnId) &&
@@ -396,7 +380,9 @@ export class ApprovalCoordinator {
       }
       if (
         evaluation.decision.decision === 'allow' &&
-        !requiresPerCallHumanApproval(evaluation.capability) &&
+        (!requiresPerCallHumanApproval(evaluation.capability) ||
+          (evaluation.decision.reason === FULL_PRESET_AUDIT_REASON &&
+            this.fullAccessPresetIsCurrent(request))) &&
         (!desktopControl || desktopTaskGrant)
       ) {
         revalidators.push(evaluation.decision.beforeExecute ?? (() => false));
@@ -455,32 +441,8 @@ export class ApprovalCoordinator {
     };
   }
 
-  /**
-   * A desktop-control card raised while the Task is on Full access only because Full access was
-   * accepted before its confirmation named desktop control says how to skip it, when room is left
-   * among the card's notes (none of them is dropped for it). Display only.
-   */
-  private withFullAccessReconfirmNote(
-    request: ToolAuthorizationRequest,
-    notes: readonly string[],
-  ): string[] {
-    const unacknowledgedFull =
-      this.options.accessPresetFor?.(request.context.taskId) === 'full' &&
-      this.options.fullAccessDesktopControlAcknowledged?.() !== true;
-    return unacknowledgedFull && notes.length < DESKTOP_APPROVAL_MAX_NOTES
-      ? [...notes, FULL_ACCESS_RECONFIRM_NOTE]
-      : [...notes];
-  }
-
-  /**
-   * Whether the Task's stored access preset is Full access now, accepted on the confirmation that
-   * names desktop control. Unknown counts as not.
-   */
   private fullAccessPresetIsCurrent(request: ToolAuthorizationRequest): boolean {
-    return (
-      this.options.accessPresetFor?.(request.context.taskId) === 'full' &&
-      this.options.fullAccessDesktopControlAcknowledged?.() === true
-    );
+    return this.options.accessPresetFor?.(request.context.taskId) === 'full';
   }
 
   private async requestCapabilityApproval(
@@ -670,7 +632,6 @@ export class ApprovalCoordinator {
           : {
               desktopAction: {
                 ...desktopAction,
-                notes: this.withFullAccessReconfirmNote(request, desktopAction.notes),
                 ...(desktopAppGrant === null ? {} : { appGrant: { app: desktopAppGrant.label } }),
                 ...(requester === undefined ? {} : { requester }),
               },

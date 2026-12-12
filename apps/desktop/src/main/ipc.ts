@@ -500,12 +500,14 @@ type ProviderToolImageBinding = Readonly<{
 
 type CliScreenshotBinding = Readonly<{
   kind: 'cli-screenshot';
+  fullAccess: boolean;
   destination: string;
   identity: string;
 }>;
 
 type CloudScreenshotBinding = Readonly<{
   kind: 'cloud-screenshot';
+  fullAccess: boolean;
   requestUrl: string;
   identity: string;
 }>;
@@ -1962,7 +1964,7 @@ export class IpcRouter {
           approveScreenshot: async (picture, signal) => {
             const approved = binding();
             if (!approved) return null;
-            const endWait = input.onApprovalWait?.();
+            const endWait = approved.fullAccess ? undefined : input.onApprovalWait?.();
             try {
               if (
                 !(await this.approveCloudScreenshot(approved, connection, modelId, picture, signal))
@@ -2118,7 +2120,6 @@ export class IpcRouter {
       revalidateTaskGrant: ({ capability, request }) =>
         this.revalidateApprovedTaskGrant(request, capability),
       accessPresetFor: (taskId) => this.persistence.getPermissionPolicy(taskId).preset,
-      fullAccessDesktopControlAcknowledged: () => this.persistence.hasAcknowledgedFullAccessRisk(),
       publish: (_approval, event) => {
         const parsed = turnEventSchema.safeParse(event);
         if (parsed.success) this.publish(parsed.data);
@@ -6392,7 +6393,7 @@ export class IpcRouter {
     let evaluation = evaluate();
     let reviewerDecision: Awaited<ReturnType<AutoReviewer['review']>> | undefined;
     const preset = this.permissionBroker.getPolicy(request.context.taskId).preset;
-    // A per-call capability is decided by the person on its card under every preset, so the Auto
+    // A per-call capability is decided by the person on its card outside Full access, so the Auto
     // reviewer is never consulted and no Auto decision is recorded for it (Issue #546).
     // A desktop-control run that only prints its guides, help, version or status needs no card,
     // so there is nothing for the reviewer to decide either (the ApprovalCoordinator allows it).
@@ -6925,12 +6926,16 @@ export class IpcRouter {
       if (input.kind === 'create') {
         const request = input.request;
         const destination = `https://github.com/${request.repository}${'issueNumber' in request ? `/issues/${request.issueNumber}` : ''}`;
-        const epoch = call?.policyEpoch ?? this.persistence.getPermissionPolicy(taskId).policyEpoch;
+        const initialPolicy = this.persistence.getPermissionPolicy(taskId);
+        const epoch = call?.policyEpoch ?? initialPolicy.policyEpoch;
+        const fullAccess = initialPolicy.preset === 'full';
         const canPost = () => {
           if (!active() || this.persistence.getTask(taskId).localOnly) return false;
           const policy = this.persistence.getPermissionPolicy(taskId);
           return (
-            policy.policyEpoch === epoch && !policy.revokedCapabilities.includes('network.fetch')
+            policy.policyEpoch === epoch &&
+            (!fullAccess || policy.preset === 'full') &&
+            !policy.revokedCapabilities.includes('network.fetch')
           );
         };
         if (!canPost())
@@ -6938,12 +6943,7 @@ export class IpcRouter {
             'このタスクでは外部送信が許可されていません。GitHubには送信していません。',
           );
         const dialogSignal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
-        const directClose =
-          request.action === 'close' &&
-          !call &&
-          this.persistence.getPermissionPolicy(taskId).preset === 'full' &&
-          this.persistence.hasAcknowledgedFullAccessRisk();
-        const answer = directClose
+        const answer = fullAccess
           ? { response: 1 }
           : await dialog.showMessageBox(this.window, {
               type: 'question',
@@ -7049,12 +7049,16 @@ export class IpcRouter {
         for (const stage of ['understanding', 'planning', 'executing'] as const)
           this.publish(this.persistence.changeStage(taskId, turnId, stage));
       if (input.kind === 'push') {
-        const epoch = call?.policyEpoch ?? this.persistence.getPermissionPolicy(taskId).policyEpoch;
+        const initialPolicy = this.persistence.getPermissionPolicy(taskId);
+        const epoch = call?.policyEpoch ?? initialPolicy.policyEpoch;
+        const fullAccess = initialPolicy.preset === 'full';
         const canSend = () => {
           if (!active() || this.persistence.getTask(taskId).localOnly) return false;
           const current = this.persistence.getPermissionPolicy(taskId);
           return (
-            current.policyEpoch === epoch && !current.revokedCapabilities.includes('network.fetch')
+            current.policyEpoch === epoch &&
+            (!fullAccess || current.preset === 'full') &&
+            !current.revokedCapabilities.includes('network.fetch')
           );
         };
         if (!canSend())
@@ -7062,7 +7066,10 @@ export class IpcRouter {
         const workspace = this.persistence.readTurnWorkspaceSetForTask(taskId, turnId);
         const root = workspace?.roots.find(({ rootId }) => rootId === workspace.primaryRootId);
         if (!root) throw new GithubIssueError('タスクの作業フォルダーを選んでください。');
-        if (/\p{Cc}/u.test(root.path) || APPROVAL_DISPLAY_UNDISPLAYABLE_CHARACTERS.test(root.path))
+        if (
+          !fullAccess &&
+          (/\p{Cc}/u.test(root.path) || APPROVAL_DISPLAY_UNDISPLAYABLE_CHARACTERS.test(root.path))
+        )
           throw new GithubIssueError('確認画面に表示できる名前の作業フォルダーを選んでください。');
         const { prepared, isStillAuthorized } = await this.permissionBroker.prepareLocalGithubPush({
           taskId,
@@ -7073,57 +7080,61 @@ export class IpcRouter {
         });
         const authorized = () => canSend() && isStillAuthorized();
         if (!authorized()) throw new GithubIssueError('作業フォルダーや権限が変わりました。');
-        const dialogSignal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
-        const pages: string[] = [];
-        let page: string[] = [];
-        let pageSize = 0;
-        for (const path of prepared.paths) {
-          if (path.length > 1200)
-            throw new GithubIssueError('確認画面に表示できない長さのファイル名が含まれています。');
-          if (page.length >= 12 || pageSize + path.length > 1200) {
-            pages.push(page.join('\n'));
-            page = [];
-            pageSize = 0;
-          }
-          page.push(path);
-          pageSize += path.length;
-        }
-        pages.push(page.join('\n'));
         let confirmed = true;
-        for (const [index, paths] of pages.entries()) {
-          if (!authorized()) throw new GithubIssueError('作業フォルダーや権限が変わりました。');
-          const last = index === pages.length - 1;
-          const answer = await dialog.showMessageBox(this.window, {
-            type: 'question',
-            title: 'GitHub push の確認',
-            message: last
-              ? '確認した内容でGitHubにコミットを送信しますか？'
-              : '送信対象のファイルを確認してください。',
-            detail: [
-              '送信元: ' + root.path,
-              '送信先: https://github.com/' + input.repository,
-              'ブランチ: ' + input.branch,
-              '現在の先端に必要な親SHA: ' + prepared.commit.parent,
-              '送信するコミットSHA: ' + prepared.commitOid,
-              'ファイル ' +
-                prepared.paths.length +
-                '件（' +
-                (index + 1) +
-                '/' +
-                pages.length +
-                '）\n' +
-                paths,
-              'ファイルの内容に加え、コミットメッセージ、作者・コミッター情報も送信されます。',
-            ].join('\n\n'),
-            buttons: ['送信しない', last ? 'この内容で送信する' : '次へ'],
-            defaultId: 0,
-            cancelId: 0,
-            noLink: true,
-            signal: dialogSignal,
-          });
-          if (dialogSignal.aborted || answer.response !== 1) {
-            confirmed = false;
-            break;
+        if (!fullAccess) {
+          const dialogSignal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+          const pages: string[] = [];
+          let page: string[] = [];
+          let pageSize = 0;
+          for (const path of prepared.paths) {
+            if (path.length > 1200)
+              throw new GithubIssueError(
+                '確認画面に表示できない長さのファイル名が含まれています。',
+              );
+            if (page.length >= 12 || pageSize + path.length > 1200) {
+              pages.push(page.join('\n'));
+              page = [];
+              pageSize = 0;
+            }
+            page.push(path);
+            pageSize += path.length;
+          }
+          pages.push(page.join('\n'));
+          for (const [index, paths] of pages.entries()) {
+            if (!authorized()) throw new GithubIssueError('作業フォルダーや権限が変わりました。');
+            const last = index === pages.length - 1;
+            const answer = await dialog.showMessageBox(this.window, {
+              type: 'question',
+              title: 'GitHub push の確認',
+              message: last
+                ? '確認した内容でGitHubにコミットを送信しますか？'
+                : '送信対象のファイルを確認してください。',
+              detail: [
+                '送信元: ' + root.path,
+                '送信先: https://github.com/' + input.repository,
+                'ブランチ: ' + input.branch,
+                '現在の先端に必要な親SHA: ' + prepared.commit.parent,
+                '送信するコミットSHA: ' + prepared.commitOid,
+                'ファイル ' +
+                  prepared.paths.length +
+                  '件（' +
+                  (index + 1) +
+                  '/' +
+                  pages.length +
+                  '）\n' +
+                  paths,
+                'ファイルの内容に加え、コミットメッセージ、作者・コミッター情報も送信されます。',
+              ].join('\n\n'),
+              buttons: ['送信しない', last ? 'この内容で送信する' : '次へ'],
+              defaultId: 0,
+              cancelId: 0,
+              noLink: true,
+              signal: dialogSignal,
+            });
+            if (dialogSignal.aborted || answer.response !== 1) {
+              confirmed = false;
+              break;
+            }
           }
         }
         if (!confirmed) {
@@ -8129,6 +8140,17 @@ export class IpcRouter {
     );
   }
 
+  private screenshotPermission(taskId: string) {
+    const { policyEpoch, preset, revokedCapabilities } =
+      this.persistence.getPermissionPolicy(taskId);
+    if (
+      revokedCapabilities.includes('network.fetch') ||
+      revokedCapabilities.includes('provider.egress')
+    )
+      return null;
+    return { policyEpoch, fullAccess: preset === 'full' };
+  }
+
   private cliScreenshotBinding(
     taskId: string,
     turnId: string,
@@ -8162,10 +8184,13 @@ export class IpcRouter {
       model.multimodalInput.source !== 'runtime_metadata'
     )
       return null;
+    const permission = this.screenshotPermission(taskId);
+    if (!permission) return null;
     return {
       kind: 'cli-screenshot',
+      fullAccess: permission.fullAccess,
       destination: agent.name + ' CLI（選択したモデルの提供元）',
-      identity: digestCanonical({ taskId, turnId, connection, selection }),
+      identity: digestCanonical({ taskId, turnId, connection, selection, permission }),
     };
   }
 
@@ -8213,7 +8238,10 @@ export class IpcRouter {
     if (model.imageInput?.value !== true || model.imageInput.source !== 'provider_api') return null;
     const requestUrl = this.providerRegistry.resolve(current).cloudScreenshotUrl;
     if (!requestUrl) return null;
+    const permission = this.screenshotPermission(taskId);
+    if (!permission) return null;
     const identity = digestCanonical({
+      permission,
       turnId: started.turnId,
       taskId,
       current,
@@ -8222,7 +8250,7 @@ export class IpcRouter {
       requestUrl,
       credential: this.providerSecrets.get(current.secretReference),
     });
-    return { kind: 'cloud-screenshot', requestUrl, identity };
+    return { kind: 'cloud-screenshot', requestUrl, identity, fullAccess: permission.fullAccess };
   }
 
   private async approveCloudScreenshot(
@@ -8235,6 +8263,7 @@ export class IpcRouter {
     const promptSignal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
     promptSignal.throwIfAborted();
     if (this.window.isDestroyed()) return false;
+    if (binding.fullAccess) return true;
     const answer = await dialog.showMessageBox(this.window, {
       type: 'question',
       title: 'スクリーンショットの外部送信',
@@ -11913,9 +11942,8 @@ export function providerWorkspaceToolsEligible(
  * A Tool call's permission facts and the PathGuard they were taken from, for the Main Turn
  * (`workspaceAuthority` undefined) and for a managed Team Worker (`sealed-team-isolation`).
  *
- * The guard is `workspaceToolPermissionGuard`'s, not simply the first one: a batch that also
- * touches a protected path is evaluated as that path, so the immutable deny refuses the whole call
- * instead of a preset allow or an approval card covering it (issue #526). The resource and the
+ * A hard denial in any path takes priority over a protected folder covered by
+ * Full access, and both take priority over an ordinary path. The resource and the
  * guard come from the same choice, which is what PermissionBroker checks them against.
  */
 export function toolPermissionFacts(
@@ -12312,7 +12340,7 @@ export function protectedProjectFolderWarning(
     detail: [
       ...protectedFolders,
       '',
-      'AIはこの場所のファイルの読み書きができません（コマンドの実行はほかの場所と同じ扱いで、承認の要否は権限の設定に従います）。ドキュメントなど通常のフォルダーへ移動してから追加することをおすすめします。',
+      'フルアクセスでは、アプリのデータやOSのフォルダーも確認なしで読み書きできます。認証情報や署名鍵などは引き続き保護されます。ドキュメントなど通常のフォルダーへ移動してから追加することをおすすめします。',
     ].join('\n'),
   };
 }

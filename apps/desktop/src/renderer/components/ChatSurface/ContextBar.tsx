@@ -168,7 +168,8 @@ export function PermissionChip({ taskId }: { taskId: string }) {
                 ファイルやコマンドに適用する秘密情報の保護や禁止ルールは、開いている画面（端末、
                 {fileManagerName}
                 、パスワード管理アプリ、ログイン済みのブラウザーやメールなど）を操作する場合には適用されません。
-                撮影した画面の画像は接続先のAIに送ります。クラウドAPIに画像を送るときは、画像ごとに接続先とモデルを表示し、承認を求めます。
+                撮影した画面の画像は接続先のAIに送ります。画像の送信、保護された場所（.codex
+                など）のファイル操作、GitHubへの投稿・プッシュも追加の確認なしで行います。
               </span>
               <button
                 data-testid="access-full-confirm"
