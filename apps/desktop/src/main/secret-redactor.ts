@@ -11,6 +11,10 @@ const PRIVATE_KEY_END = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/i;
 const PRIVATE_KEY_BLOCK =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/gi;
 
+// A `.netrc` entry may put `login`, its name and `password` on separate lines. Text that ends inside
+// one is held back, so the password on the next line is still redacted together with its label.
+const OPEN_NETRC_ENTRY = /\blogin(?:\s+\S+(?:\s+password)?)?\s+$/i;
+
 class Redactor implements StreamingSecretRedactor {
   private pending = '';
   private discardingPrivateKey = false;
@@ -39,8 +43,12 @@ class Redactor implements StreamingSecretRedactor {
     if (!privateKeyOpen || privateKeyClosed) {
       const newline = Math.max(this.pending.lastIndexOf('\n'), this.pending.lastIndexOf('\r'));
       if (newline >= 0) {
-        const output = redactSecrets(this.pending.slice(0, newline + 1));
-        this.pending = this.pending.slice(newline + 1);
+        const lines = this.pending.slice(0, newline + 1);
+        const tail = lines.slice(-CARRY_CHARACTERS);
+        const open = OPEN_NETRC_ENTRY.exec(tail);
+        const emitEnd = open === null ? lines.length : lines.length - tail.length + open.index;
+        const output = redactSecrets(this.pending.slice(0, emitEnd));
+        this.pending = this.pending.slice(emitEnd);
         return output;
       }
     }

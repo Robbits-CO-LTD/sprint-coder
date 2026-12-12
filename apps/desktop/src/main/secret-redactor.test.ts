@@ -8,6 +8,32 @@ describe('secret redactor', () => {
     expect(out).toContain('login octo');
   });
 
+  it.each([
+    ['one line per field', 'machine github.com\nlogin octo\npassword hunter2-secret'],
+    [
+      'a value on its own line',
+      'machine github.com\r\nlogin\r\nocto\r\npassword\r\nhunter2-secret',
+    ],
+    ['a trailing newline', 'login octo\npassword hunter2-secret\nmachine example.com\n'],
+  ])('redacts a streamed netrc entry however it is split (%s)', (_shape, input) => {
+    for (let size = 1; size <= input.length; size += 1) {
+      const redactor = createStreamingSecretRedactor();
+      let out = '';
+      for (let at = 0; at < input.length; at += size)
+        out += redactor.write(input.slice(at, at + size));
+      out += redactor.end();
+      expect(out).toBe(redactSecrets(input));
+      expect(out).not.toContain('hunter2');
+    }
+  });
+
+  it('only holds back streamed lines that may be an open netrc entry', () => {
+    const redactor = createStreamingSecretRedactor();
+    expect(redactor.write('login octo\n')).toBe('');
+    expect(redactor.write('done\n')).toBe('login octo\ndone\n');
+    expect(redactor.write('login is required\n')).toBe('login is required\n');
+  });
+
   it('redacts common credential forms before persistence', () => {
     expect(redactSecrets('password=hunter2 Bearer abcdefghijklmnop sk_abcdefghijklmnop')).toBe(
       'password=[REDACTED] Bearer [REDACTED] [REDACTED_TOKEN]',
