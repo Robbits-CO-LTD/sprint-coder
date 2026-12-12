@@ -424,6 +424,7 @@ type AppState = {
   cancelActiveTurn(taskId: string, startNextQueued?: boolean): Promise<boolean>;
   showToast(message: string): void;
   dismissToast(): void;
+  dismissError(): void;
 };
 
 // Reasoning is subscribed once for the window's lifetime, guarded like the other subscriptions
@@ -1895,14 +1896,18 @@ export const useAppStore = create<AppState>((set, get) => {
       const taskId = get().selectedTaskId;
       if (previous.kind === kind) return;
       const finishAttachmentSelectionChange = beginAttachmentSelectionChange(taskId);
-      set({ runtime: { ...previous, kind } });
+      const optimistic = { ...previous, kind };
+      set({ runtime: optimistic });
       try {
         await window.sprintCoder.settings.setRuntime(kind, taskId ?? undefined);
         await get().loadRuntime();
         void get().loadSkills();
         await refreshModelPicker(get);
       } catch (err) {
-        set({ runtime: previous });
+        // A rejection that arrives after the user moved to another Task must not write this
+        // Task's snapshot (or its error) over the Task now on screen.
+        if (get().selectedTaskId !== taskId) return;
+        set((state) => (state.runtime === optimistic ? { runtime: previous } : {}));
         const code = errorCode(err);
         if (code === 'RUNTIME_UNAVAILABLE') {
           get().showToast(
@@ -1927,14 +1932,18 @@ export const useAppStore = create<AppState>((set, get) => {
       const taskId = get().selectedTaskId;
       if (previous.model === model || !previous.models.some(({ id }) => id === model)) return;
       const finishAttachmentSelectionChange = beginAttachmentSelectionChange(taskId);
-      set({ runtime: { ...previous, model } });
+      const optimistic = { ...previous, model };
+      set({ runtime: optimistic });
       try {
         await window.sprintCoder.settings.setModel(model, taskId ?? undefined);
         await get().loadRuntime();
         await refreshModelPicker(get);
       } catch (err) {
-        set({ runtime: previous });
-        set({ error: describeError(err) });
+        if (get().selectedTaskId !== taskId) return;
+        set((state) => ({
+          ...(state.runtime === optimistic ? { runtime: previous } : {}),
+          error: describeError(err),
+        }));
       } finally {
         await finishAttachmentSelectionChange();
       }
@@ -1944,14 +1953,19 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!window.sprintCoder || typeof window.sprintCoder.settings?.setEffort !== 'function')
         return;
       const previous = get().runtime;
+      const taskId = get().selectedTaskId;
       if (previous.effort === effort) return;
-      set({ runtime: { ...previous, effort } });
+      const optimistic = { ...previous, effort };
+      set({ runtime: optimistic });
       try {
         await window.sprintCoder.settings.setEffort(effort);
         await get().loadRuntime();
       } catch (err) {
-        set({ runtime: previous });
-        set({ error: describeError(err) });
+        if (get().selectedTaskId !== taskId) return;
+        set((state) => ({
+          ...(state.runtime === optimistic ? { runtime: previous } : {}),
+          error: describeError(err),
+        }));
       }
     },
 
@@ -3570,6 +3584,10 @@ export const useAppStore = create<AppState>((set, get) => {
 
     dismissToast() {
       set({ toast: null });
+    },
+
+    dismissError() {
+      set({ error: null });
     },
   };
 });
