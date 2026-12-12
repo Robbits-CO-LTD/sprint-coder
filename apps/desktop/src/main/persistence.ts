@@ -14873,6 +14873,8 @@ export class SqlitePersistenceClient implements PersistenceClient {
         current.goal !== null &&
         current.goal_status === 'active' &&
         current.goal_turn_id === turnId;
+      // Read before the Turn closes: closing rewrites updated_at to now.
+      const lastTurnActivityAt = ownsGoal ? this.getTurn(taskId, turnId).updated_at : null;
       const { event, goalReport } = this.completeTurnInTransaction(
         taskId,
         turnId,
@@ -14884,13 +14886,19 @@ export class SqlitePersistenceClient implements PersistenceClient {
       );
       if (!ownsGoal) return { event, task: null };
       const now = new Date();
+      // An interrupted Turn was closed by the next launch, so the time the app stayed closed is not
+      // Goal time: count only up to the Turn's last recorded activity.
+      const lastTurnActivityMs =
+        state === 'interrupted' && lastTurnActivityAt !== null
+          ? new Date(lastTurnActivityAt).getTime()
+          : Number.NaN;
+      const endMs = Number.isNaN(lastTurnActivityMs)
+        ? now.getTime()
+        : Math.min(now.getTime(), lastTurnActivityMs);
       const activeSeconds =
         current.goal_updated_at === null
           ? 0
-          : Math.max(
-              0,
-              Math.floor((now.getTime() - new Date(current.goal_updated_at).getTime()) / 1000),
-            );
+          : Math.max(0, Math.floor((endMs - new Date(current.goal_updated_at).getTime()) / 1000));
       const report =
         state === 'completed'
           ? goalDecision(goalReport, readGoalReport(current), current.goal_auto_turns)

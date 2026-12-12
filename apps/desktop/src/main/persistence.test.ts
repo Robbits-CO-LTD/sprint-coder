@@ -2220,6 +2220,30 @@ if (runsWithElectronAbi)
       }
     });
 
+    it('does not count the time the app stayed closed as Goal time after a restart (issue #1596)', () => {
+      const { persistence, path } = createPersistence();
+      const task = persistence.createTask('goal closed time');
+      const goal = persistence.startGoalTurn(task.id, '閉じていた時間を含めない');
+      persistence.close();
+
+      const tamper = new Database(path);
+      tamper
+        .prepare('UPDATE tasks SET goal_updated_at = ? WHERE id = ?')
+        .run('2026-01-01T00:00:00.000Z', task.id);
+      tamper
+        .prepare('UPDATE turns SET updated_at = ? WHERE id = ?')
+        .run('2026-01-01T00:00:30.000Z', goal.started.turnId);
+      tamper.close();
+
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.interruptActiveTurns()).toBe(1);
+        expect(reopened.getTask(task.id).goalState?.timeUsedSeconds).toBe(30);
+      } finally {
+        reopened.close();
+      }
+    });
+
     it('binds Goal lifecycle controls to its Turn and records terminal usage', () => {
       const { persistence, path } = createPersistence();
       const task = persistence.createTask('goal lifecycle');
