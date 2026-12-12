@@ -11,11 +11,49 @@ const PRIVATE_KEY_END = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/i;
 const PRIVATE_KEY_BLOCK =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/gi;
 
+// `.netrc` entries use `login <name> password <value>` with no `:`/`=` separator.
+const NETRC_PASSWORD = /\b(login\s+\S+\s+password\s+)\S+/gi;
+// The entry may be emitted in parts: its words may be on separate lines, and a long line is cut
+// anywhere. This matches output, with its whitespace collapsed, that ends inside an entry.
+const OPEN_NETRC_ENTRY =
+  /\bl(?:o(?:g(?:i(?:n(?: (?:\S+(?: (?:p(?:a(?:s(?:s(?:w(?:o(?:r(?:d ?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/i;
+
 class Redactor implements StreamingSecretRedactor {
   private pending = '';
   private discardingPrivateKey = false;
+  private openNetrcEntry = '';
 
   write(chunk: string): string {
+    return this.remember(this.advance(chunk));
+  }
+
+  end(): string {
+    const output = this.finish();
+    this.openNetrcEntry = '';
+    return output;
+  }
+
+  private remember(output: string): string {
+    if (output === '') return output;
+    // Collapsed first, so padding longer than the carry does not push the entry out of it.
+    const tail = (this.openNetrcEntry + output).replace(/\s+/g, ' ').slice(-CARRY_CHARACTERS);
+    this.openNetrcEntry = OPEN_NETRC_ENTRY.exec(tail)?.[0] ?? '';
+    return output;
+  }
+
+  /**
+   * Redacts `input`, and the password of an entry that earlier output began. The latter runs on
+   * text that is already redacted, so it cannot undo what the rules in `redactSecrets` hid.
+   */
+  private redact(input: string): string {
+    const redacted = redactSecrets(input);
+    if (this.openNetrcEntry === '') return redacted;
+    return (this.openNetrcEntry + redacted)
+      .replace(NETRC_PASSWORD, '$1[REDACTED]')
+      .slice(this.openNetrcEntry.length);
+  }
+
+  private advance(chunk: string): string {
     this.pending += chunk;
     if (this.discardingPrivateKey) {
       const end = PRIVATE_KEY_END.exec(this.pending);
@@ -25,13 +63,14 @@ class Redactor implements StreamingSecretRedactor {
       }
       this.discardingPrivateKey = false;
       this.pending = this.pending.slice(end.index + end[0].length);
-      return `[REDACTED_PRIVATE_KEY]${this.write('')}`;
+      this.openNetrcEntry = '';
+      return `[REDACTED_PRIVATE_KEY]${this.advance('')}`;
     }
     const begin = PRIVATE_KEY_BEGIN.exec(this.pending);
     const privateKeyOpen = begin !== null;
     const privateKeyClosed = PRIVATE_KEY_END.test(this.pending);
     if (privateKeyOpen && !privateKeyClosed && this.pending.length > CARRY_CHARACTERS) {
-      const safePrefix = redactSecrets(this.pending.slice(0, begin.index));
+      const safePrefix = this.redact(this.pending.slice(0, begin.index));
       this.pending = this.pending.slice(-128);
       this.discardingPrivateKey = true;
       return safePrefix;
@@ -39,20 +78,20 @@ class Redactor implements StreamingSecretRedactor {
     if (!privateKeyOpen || privateKeyClosed) {
       const newline = Math.max(this.pending.lastIndexOf('\n'), this.pending.lastIndexOf('\r'));
       if (newline >= 0) {
-        const output = redactSecrets(this.pending.slice(0, newline + 1));
+        const output = this.redact(this.pending.slice(0, newline + 1));
         this.pending = this.pending.slice(newline + 1);
         return output;
       }
     }
     if (this.pending.length <= CARRY_CHARACTERS) return '';
-    const redacted = redactSecrets(this.pending);
+    const redacted = this.redact(this.pending);
     const emitLength = Math.max(0, redacted.length - CARRY_CHARACTERS);
     const output = redacted.slice(0, emitLength);
     this.pending = redacted.slice(emitLength);
     return output;
   }
 
-  end(): string {
+  private finish(): string {
     if (
       this.discardingPrivateKey ||
       (PRIVATE_KEY_BEGIN.test(this.pending) && !PRIVATE_KEY_END.test(this.pending))
@@ -61,7 +100,7 @@ class Redactor implements StreamingSecretRedactor {
       this.discardingPrivateKey = false;
       return '[REDACTED_PRIVATE_KEY]';
     }
-    const output = redactSecrets(this.pending);
+    const output = this.redact(this.pending);
     this.pending = '';
     return output;
   }
@@ -87,6 +126,8 @@ export function redactSecrets(input: string): string {
         /(?<![a-z0-9])(api[_-]?key|access[_-]?token|auth[_-]?token|token|password|passwd|secret|aws[_-]?access[_-]?key[_-]?id|access[_-]?key[_-]?id|aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key)\s*([:=])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]{4,})/gi,
         '$1$2[REDACTED]',
       )
+      // The labelled rule above cannot see a `.netrc` entry.
+      .replace(NETRC_PASSWORD, '$1[REDACTED]')
       // A bare JWT (three dot-separated base64url segments, header starting `eyJ`) can appear
       // without any `token=`/`Authorization:` label at all (e.g. a cookie value, a URL fragment).
       .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
