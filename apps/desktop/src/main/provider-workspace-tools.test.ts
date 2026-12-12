@@ -235,6 +235,7 @@ async function harness(
     beforeExecute?: (root: string) => boolean;
     project?: boolean;
     mayRead?: (path: string) => boolean;
+    policyEpochFor?: () => number;
   } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), 'sprint-coder-provider-workspace-'));
@@ -263,7 +264,7 @@ async function harness(
     workspaceFor: () => workspace,
     ...(options.mayRead === undefined ? {} : { workspaceReadFilter: () => options.mayRead! }),
     rootIdentityFor: () => (options.project ? rootIdentity : undefined),
-    policyEpochFor: () => 1,
+    policyEpochFor: options.policyEpochFor ?? (() => 1),
     authorizer: (request) => {
       authorizationGuards.push(workspaceToolAuthorizationGuard(request.input));
       disclosureFacts.push(providerDisclosureAuthorizationFacts(request.input));
@@ -285,6 +286,29 @@ async function harness(
 }
 
 describe('Provider workspace read tools', () => {
+  it.each(['text', 'files'])(
+    'discards %s search results when authority changes while collecting files',
+    async (mode) => {
+      let epoch = 1;
+      const { root, tools, context } = await harness({
+        policyEpochFor: () => epoch,
+        mayRead: () => {
+          epoch = 2;
+          return true;
+        },
+      });
+      await mkdir(join(root, '.codex'));
+      await writeFile(join(root, '.codex', 'needle.txt'), 'needle');
+      await expect(
+        tools.broker.dispatch({
+          ...context,
+          callId: 'changed',
+          providerName: 'search_workspace',
+          input: { mode, query: 'needle', path: '.codex' },
+        }),
+      ).rejects.toThrow('Workspace read authority expired');
+    },
+  );
   it('withholds a denied file during preparation, directory listings, and both search modes', async () => {
     const { root, tools, context } = await harness({
       mayRead: (path) => !path.endsWith('hidden.txt'),

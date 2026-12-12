@@ -470,9 +470,11 @@ function isExternalTokenStore(
 function isAppSignInFileName(name: string): boolean {
   return (
     name === 'auth.json' ||
-    name === 'cookies' ||
-    name === 'cookies.sqlite' ||
-    name === 'login data' ||
+    /^(?:cookies(?:\.sqlite)?|login data(?: for account)?|web data|key[34]\.db|signons\.sqlite)(?:-journal|-wal|-shm)?$/.test(
+      name,
+    ) ||
+    /^logins(?:-backup)?\.json(?:\.bak)?$/.test(name) ||
+    name === 'local state' ||
     /\.keychain(?:-db)?$/.test(name)
   );
 }
