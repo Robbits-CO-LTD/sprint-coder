@@ -47,6 +47,24 @@ describe('secret redactor', () => {
     expect(redactSecrets(input)).toContain('[REDACTED]');
   });
 
+  it('redacts a netrc password on a long line that is cut before its newline', () => {
+    const pad = (length: number) => ' '.repeat(length);
+    for (let shift = 0; shift < 40; shift += 1) {
+      for (const chunks of [
+        ['login octo\n', `password hunter2${pad(4_070 + shift)}`],
+        [`login octo password hunter2${pad(4_070 + shift)}`],
+        [`login octo password${pad(4_070 + shift)}`, 'hunter2\n'],
+        [`login octo${pad(4_070 + shift)}`, `password${pad(9_000)}`, 'hunter2\n'],
+        ['login octo\n', `password hun`, `ter2${pad(4_070 + shift)}`],
+      ]) {
+        const redactor = createStreamingSecretRedactor();
+        const out = chunks.map((chunk) => redactor.write(chunk)).join('') + redactor.end();
+        expect(out).toBe(redactSecrets(chunks.join('')));
+        expect(out).not.toMatch(/hun|ter2/);
+      }
+    }
+  });
+
   it('does not delay streamed lines that may be an open netrc entry', () => {
     const redactor = createStreamingSecretRedactor();
     expect(redactor.write('login octo\n')).toBe('login octo\n');
