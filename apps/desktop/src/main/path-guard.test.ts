@@ -461,6 +461,23 @@ if ($size -eq 0 -or $size -ge 32768) { throw 'GetShortPathNameW failed' }
     },
   );
 
+  it.each(['sitemanager.xml', 'recentservers.xml'])(
+    'protects FileZilla %s inside and outside the Workspace',
+    async (name) => {
+      const { workspace } = await fixture();
+      const folder = join(workspace, 'AppData', 'Roaming', 'FileZilla');
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, name), '<example/>');
+      const guard = await createPathGuard({
+        workspacePath: folder,
+        targetPath: name,
+        operation: 'read',
+      });
+      expect(workspacePermissionResourceFromGuard(guard).classification).toBe('credential');
+      expect(externalPermissionResourceFromGuard(guard).classification).toBe('credential');
+    },
+  );
+
   it('classifies common credential directories independently of the file extension', async () => {
     const { workspace } = await fixture();
     await mkdir(join(workspace, '.config', 'gcloud'), { recursive: true });

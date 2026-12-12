@@ -530,6 +530,12 @@ function classifyWorkspacePath(
     guessUnlocatedRoots,
     externalRead,
   );
+  if (
+    /(?:^|[\\/])filezilla[\\/](?:sitemanager|recentservers|filezilla|queue)\.(?:xml|sqlite3)(?:~|\.bak)?$/i.test(
+      resolvedPath,
+    )
+  )
+    return 'credential';
   if (classification === 'app-private' || classification === 'os-protected') {
     const name = basename(resolvedPath).toLowerCase();
     if (isCredentialFileName(name) || isAppSignInFileName(name)) return 'credential';

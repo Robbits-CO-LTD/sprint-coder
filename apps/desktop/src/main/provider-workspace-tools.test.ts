@@ -121,11 +121,16 @@ describe('external Read restrictions at execution', () => {
     await writeFile(join(root, 'denied.txt'), 'ordinary hidden notes');
     let denyAll = false;
     const beforeExecute = vi.fn(() => true);
+    let epoch = 1;
+    let revokeWhileReading = false;
     const tools = new ProviderWorkspaceTools({
       workspaceFor: () => null,
       rootIdentityFor: () => undefined,
-      policyEpochFor: () => 1,
-      externalReadFilter: () => (path) => !denyAll && !path.endsWith('denied.txt'),
+      policyEpochFor: () => epoch,
+      externalReadFilter: () => (path) => {
+        if (revokeWhileReading) epoch = 2;
+        return !denyAll && !path.endsWith('denied.txt');
+      },
       authorizer: () => ({ decision: 'allow', reason: 'test approval', beforeExecute }),
     });
     const context = {
@@ -144,6 +149,20 @@ describe('external Read restrictions at execution', () => {
       await expect(dispatch('list_external_directory', root, 'listed')).resolves.toMatchObject({
         entries: [{ name: 'notes.txt', type: 'file' }],
       });
+      for (const [tool, path] of [
+        ['read_external_file', join(root, 'notes.txt')],
+        ['list_external_directory', root],
+      ] as const) {
+        beforeExecute.mockImplementationOnce(() => {
+          revokeWhileReading = true;
+          return true;
+        });
+        await expect(dispatch(tool, path, 'revoke-' + tool)).rejects.toThrow(
+          'External read authority expired',
+        );
+        revokeWhileReading = false;
+        epoch = 1;
+      }
       beforeExecute.mockImplementationOnce(() => {
         denyAll = true;
         return true;
@@ -236,6 +255,7 @@ async function harness(
     project?: boolean;
     mayRead?: (path: string) => boolean;
     policyEpochFor?: () => number;
+    onRunning?: () => void;
   } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), 'sprint-coder-provider-workspace-'));
@@ -265,6 +285,9 @@ async function harness(
     ...(options.mayRead === undefined ? {} : { workspaceReadFilter: () => options.mayRead! }),
     rootIdentityFor: () => (options.project ? rootIdentity : undefined),
     policyEpochFor: options.policyEpochFor ?? (() => 1),
+    lifecycle: ({ state }) => {
+      if (state === 'running') options.onRunning?.();
+    },
     authorizer: (request) => {
       authorizationGuards.push(workspaceToolAuthorizationGuard(request.input));
       disclosureFacts.push(providerDisclosureAuthorizationFacts(request.input));
@@ -286,6 +309,27 @@ async function harness(
 }
 
 describe('Provider workspace read tools', () => {
+  it.each(['read_file', 'list_workspace'])(
+    'discards %s when permissions change during the read',
+    async (providerName) => {
+      let epoch = 1;
+      const { root, tools, context } = await harness({
+        policyEpochFor: () => epoch,
+        onRunning: () => {
+          epoch = 2;
+        },
+      });
+      await writeFile(join(root, 'file.txt'), 'example');
+      await expect(
+        tools.broker.dispatch({
+          ...context,
+          callId: 'changed',
+          providerName,
+          input: { path: providerName === 'read_file' ? 'file.txt' : '.' },
+        }),
+      ).rejects.toThrow('Workspace read authority expired');
+    },
+  );
   it.each(['text', 'files'])(
     'discards %s search results when authority changes while collecting files',
     async (mode) => {

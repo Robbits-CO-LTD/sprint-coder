@@ -868,18 +868,8 @@ export class ManagedCodingHarness {
       implementationKind: 'built-in',
       prepare: (input, context, control) => this.prepareSearch(input, context, control.callId),
       resourceClaims: (input) => workspaceClaims(input as PreparedWorkspaceInput, 'read'),
-      execute: async (input, context, control) => {
-        const results = await this.search(input as PreparedWorkspaceInput, context, control.callId);
-        // A search can gather protected files across multiple asynchronous reads.
-        // Discard both names and matching lines if authority changed during the scan.
-        control.signal?.throwIfAborted();
-        if (
-          this.deps.policyEpochFor(context.taskId) !== context.policyEpoch ||
-          this.broker.getTurnSnapshot(context.taskId, context.turnId) === undefined
-        )
-          throw new Error('Workspace read authority expired');
-        return results;
-      },
+      execute: async (input, context, control) =>
+        this.search(input as PreparedWorkspaceInput, context, control.callId),
     });
     this.broker.registerImplementation({
       toolId: VIEW_IMAGE_TOOL.toolId,
