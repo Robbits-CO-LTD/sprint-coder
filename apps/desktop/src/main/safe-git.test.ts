@@ -57,6 +57,14 @@ describe('safe Git boundary', () => {
     expect(() => safeGitInvocationArgs('/workspace', ['fetch'], '')).toThrow(
       'Git command is not allowed',
     );
+    for (const args of [
+      ['init', '--bare'],
+      ['apply', '--unsafe-paths', '-'],
+      ['apply', '--index', 'file'],
+    ])
+      expect(() => safeGitInvocationArgs('/workspace', args, '')).toThrow(
+        'Git command is not allowed',
+      );
     expect(safeGitEnvironment({ PATH: '/bin', HOME: '/home/test' }, 'linux')).toMatchObject({
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_CONFIG_SYSTEM: '/dev/null',

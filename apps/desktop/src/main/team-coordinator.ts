@@ -1948,10 +1948,12 @@ export class TeamCoordinator {
         executionId: execution.id,
       });
       if (execution.accessMode === 'workspace-write') {
-        await this.requireWorkspaceWriteEligibility(graph.taskId);
+        const bases = await this.requireWorkspaceWriteEligibility(graph.taskId);
         if (
           this.persistence.getTeamMissionWorktree(execution.id) !== null ||
-          this.persistence.getEffectiveWorkspaceSet(graph.taskId).source === 'task'
+          (this.persistence.getEffectiveWorkspaceSet(graph.taskId).source === 'task' &&
+            bases.every(({ head }) => head !== null) &&
+            this.persistence.getTeamExecutionIsolation(execution.id) === null)
         )
           worktree = await this.prepareMissionWorktree(graph.taskId, execution.id, worker.id);
         else
@@ -4148,7 +4150,15 @@ export class TeamCoordinator {
         const legacyWorktree = this.persistence.getTeamMissionWorktree(input.executionId);
         const workspace = this.persistence.getEffectiveWorkspaceSet(input.taskId);
         // Preserve an existing legacy worktree on resume.
-        if (legacyWorktree !== null || (workspace.source === 'task' && missionStep !== null))
+        if (
+          legacyWorktree !== null ||
+          (workspace.source === 'task' &&
+            missionStep !== null &&
+            this.persistence.getTeamExecutionIsolation(input.executionId) === null &&
+            (await this.requireWorkspaceWriteEligibility(input.taskId)).every(
+              ({ head }) => head !== null,
+            ))
+        )
           missionWorktree = await this.prepareMissionWorktree(
             input.taskId,
             input.executionId,
@@ -6311,23 +6321,11 @@ export class TeamCoordinator {
     const repositories = await this.requireWorkspaceWriteEligibility(taskId);
     this.assertPreflightNotCanceled(executionId);
     const bindings = this.persistence.getEffectiveWorkspaceMutationBindings(taskId);
-    const repositoryRecords: TeamExecutionIsolation['repositories'] = repositories.map(
-      (repository, index) => {
-        const ordinal = index + 1;
-        return {
-          ordinal,
-          repoPath: repository.repoPath,
-          worktreePath: this.worktreeManager!.worktreePathFor(
-            isolationWorktreeId(executionId, ordinal),
-          ),
-          baseHead: repository.head,
-          workerHead: null,
-          integratedHead: null,
-          state: 'active',
-          changedFiles: [],
-        };
-      },
-    );
+    const manager = this.worktreeManager;
+    const targets = repositories.map((_, index) => ({
+      ordinal: index + 1,
+      worktreePath: manager.worktreePathFor(isolationWorktreeId(executionId, index + 1)),
+    }));
     const canonicalRootPaths = new Map(
       await Promise.all(
         workspace.roots.map(async (root) => [root.rootId, await fsRealpath(root.path)] as const),
@@ -6342,7 +6340,7 @@ export class TeamCoordinator {
         isPathInsideOrSame(candidate.repoPath, canonicalRootPath),
       );
       const repository = repositories[repositoryIndex];
-      const repositoryRecord = repositoryRecords[repositoryIndex];
+      const repositoryRecord = targets[repositoryIndex];
       if (repository === undefined || repositoryRecord === undefined)
         throw new Error(`Workspace root is not mapped to a repository: ${root.label}`);
       const binding = bindings.get(root.rootId);
@@ -6364,12 +6362,58 @@ export class TeamCoordinator {
         isolatedMutationKey: null,
       };
     });
-    const recorded = this.persistence.createTeamExecutionIsolation({
-      executionId,
-      repositories: repositoryRecords,
-      roots: rootRecords,
-      now: this.isoNow(),
-    });
+    // Snapshot roots are one-to-one with the selected folders. Take the copy under the
+    // integration lock and hand ownership to persistence only once every base exists.
+    const snapshots: string[] = [];
+    let recorded: TeamExecutionIsolationRecord;
+    try {
+      const repositoryRecords: TeamExecutionIsolation['repositories'] = [];
+      for (const [index, source] of repositories.entries()) {
+        const target = targets[index]!;
+        let { repoPath, head } = source;
+        if (head === null) {
+          const { ordinal } = target;
+          const id = isolationWorktreeId(executionId, ordinal);
+          const root = rootRecords.find(({ repositoryOrdinal }) => repositoryOrdinal === ordinal);
+          if (!root || root.sourcePath !== source.repoPath)
+            throw new Error('Snapshot root changed');
+          const snapshot = await this.integrationScheduler.runExclusive(
+            [teamRepositoryMutationKey(source.repoPath), root.mutationKey],
+            async () => {
+              this.assertPreflightNotCanceled(executionId);
+              if (
+                (await workspaceMutationBinding(root.sourcePath)).rootIdentityDigest !==
+                root.identity
+              )
+                throw new Error('Snapshot root identity changed');
+              return manager.createSnapshot(id, root.sourcePath);
+            },
+          );
+          snapshots.push(id);
+          this.assertPreflightNotCanceled(executionId);
+          repoPath = snapshot.repoPath;
+          head = snapshot.head;
+        }
+        repositoryRecords.push({
+          ...target,
+          repoPath,
+          baseHead: head,
+          workerHead: null,
+          integratedHead: null,
+          state: 'active',
+          changedFiles: [],
+        });
+      }
+      recorded = this.persistence.createTeamExecutionIsolation({
+        executionId,
+        repositories: repositoryRecords,
+        roots: rootRecords,
+        now: this.isoNow(),
+      });
+    } catch (error) {
+      for (const id of snapshots) await manager.removeUnusedSnapshot(id);
+      throw error;
+    }
     this.notifyExecutionIsolationChanged(executionId);
     for (const repository of recorded.repositories)
       await this.ensurePreflightWorktreeCreated(executionId, {
@@ -6461,7 +6505,7 @@ export class TeamCoordinator {
     const workspace = this.persistence.getEffectiveWorkspaceSet(taskId);
     if (workspace.roots.length === 0)
       throw new TeamWorkspaceRepositoryError('workspace_missing', {
-        cause: new Error('workspace-write execution requires a Git workspace'),
+        cause: new Error('workspace-write execution requires a workspace'),
       });
     const unhealthy = workspace.roots.find(({ status }) => status !== 'available');
     if (unhealthy !== undefined)
@@ -6471,7 +6515,18 @@ export class TeamCoordinator {
     try {
       return await this.outsideIntegration(rootPaths, () =>
         manager.requireCleanRepositorySet(rootPaths, options),
-      );
+      ).catch((error: unknown) => {
+        // Wait out an overlapping integration before deciding that the user's own draft
+        // needs a snapshot. No temporary repository is created until dispatch.
+        const problem = workspaceRepositoryProblemOf(error);
+        if (
+          problem === 'workspace_not_git' ||
+          problem === 'workspace_no_commit' ||
+          problem === 'workspace_dirty'
+        )
+          return manager.requireSnapshotRoots(rootPaths, options.timeoutMs);
+        throw error;
+      });
     } catch (error) {
       const problem = workspaceRepositoryProblemOf(error);
       if (problem === null) throw error;
@@ -6507,8 +6562,7 @@ export class TeamCoordinator {
 
   /**
    * Whether a workspace-write assignment would pass right now in this Task's Workspace (issue
-   * #1241): the very check assignment runs — a Workspace exists, every root is in a Git repository
-   * with a commit, not nested, with no uncommitted change and no Git operation in progress. Hiring a
+   * #1241): assignment needs either clean repository bases or roots safe to snapshot. Hiring a
    * writing Worker and offering Team on a Turn the user did not ask Team for both ask this, so
    * neither leaves the user with a Team whose every assignment fails. Rejects with a
    * `TeamWorkspaceRepositoryError` (a fixed message the Leader can pass on, one per cause) when the
@@ -6755,8 +6809,14 @@ export class TeamCoordinator {
         if (repository.state === 'integrated' && repository.integratedHead === null)
           throw new Error('Integrated repository is missing its sealed HEAD');
         const sealedIntegratedHead = repository.integratedHead;
-        const integrated =
-          repository.state === 'integrated'
+        const snapshot = this.snapshotRoot(isolation, repository);
+        const integrated = snapshot
+          ? await this.worktreeManager.integrateSnapshot(
+              { ...repository, workerHead: repository.workerHead },
+              snapshot,
+              repository.state === 'integrated',
+            )
+          : repository.state === 'integrated'
             ? await this.worktreeManager.revalidateIntegration({
                 repoPath: repository.repoPath,
                 baseHead: repository.baseHead,
@@ -6952,11 +7012,16 @@ export class TeamCoordinator {
         ...repository,
         workerHead: repository.workerHead,
       });
+      const isolation = this.persistence.getTeamExecutionIsolation(workExecutionId);
+      const record = isolation?.repositories.find(
+        ({ repoPath }) => repoPath === repository.repoPath,
+      );
+      const snapshot = isolation && record ? this.snapshotRoot(isolation, record) : null;
       await assertGraphWriteCoverage(
         initial.graph,
         initial.step.key,
         initial.owner.writeFootprints,
-        repository.repoPath,
+        snapshot?.sourcePath ?? repository.repoPath,
         changes,
       );
     }
@@ -6981,12 +7046,19 @@ export class TeamCoordinator {
       for (const repository of initial.repositories) {
         if (repository.workerHead === null || repository.integratedHead === null)
           throw new Error('Completed isolation repository is missing its sealed Git heads');
-        const verified = await this.worktreeManager.revalidateIntegration({
-          repoPath: repository.repoPath,
-          baseHead: repository.baseHead,
-          workerHead: repository.workerHead,
-          integratedHead: repository.integratedHead,
-        });
+        const snapshot = this.snapshotRoot(initial, repository);
+        const verified = snapshot
+          ? await this.worktreeManager.integrateSnapshot(
+              { ...repository, workerHead: repository.workerHead },
+              snapshot,
+              true,
+            )
+          : await this.worktreeManager.revalidateIntegration({
+              repoPath: repository.repoPath,
+              baseHead: repository.baseHead,
+              workerHead: repository.workerHead,
+              integratedHead: repository.integratedHead,
+            });
         if (verified.integratedHead !== repository.integratedHead)
           throw new Error(`Integrated repository HEAD changed: ${repository.repoPath}`);
       }
@@ -7004,6 +7076,19 @@ export class TeamCoordinator {
         waiting.reason ?? 'Integrated repository changed before resume',
       );
     }
+  }
+
+  private snapshotRoot(
+    isolation: TeamExecutionIsolationRecord,
+    repository: TeamExecutionIsolation['repositories'][number],
+  ) {
+    const id = isolationWorktreeId(isolation.executionId, repository.ordinal);
+    if (repository.repoPath !== this.worktreeManager?.snapshotPathFor(id)) return null;
+    const root = isolation.roots.find(
+      ({ repositoryOrdinal }) => repositoryOrdinal === repository.ordinal,
+    );
+    if (!root) throw new Error('Missing snapshot workspace root');
+    return root;
   }
 
   private isolationChangedFiles(isolation: TeamExecutionIsolationRecord): readonly string[] {
@@ -7036,6 +7121,8 @@ export class TeamCoordinator {
     const repository = isolation.repositories.find((candidate) => candidate.ordinal === ordinal);
     if (repository === undefined) return paths.map((path) => `repository-${ordinal} › ${path}`);
     const roots = isolation.roots.filter(({ repositoryOrdinal }) => repositoryOrdinal === ordinal);
+    const snapshot = this.snapshotRoot(isolation, repository);
+    if (snapshot) return paths.map((path) => `${snapshot.rootLabel} › ${path}`);
     return paths.map((path) => {
       const root = roots.find((candidate) => {
         const prefix = relative(repository.repoPath, candidate.sourcePath).split(sep).join('/');

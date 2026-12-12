@@ -27,6 +27,7 @@ import {
   safeGitSpawnSync,
 } from './safe-git';
 import { parseGitMergeTrees } from './git-merge-batch';
+import { workspaceMutationBinding } from './path-guard';
 import {
   WorkerWorktreeManager,
   removeTreeWithoutFollowingLinks,
@@ -401,6 +402,40 @@ describe.skipIf(!gitAvailable)('WorkerWorktreeManager', () => {
     await expect(manager.requireCleanBase(repoPath)).resolves.toEqual({ head });
     await expect(stat(marker)).rejects.toMatchObject({ code: 'ENOENT' });
   });
+
+  it('keeps concurrent edits and resumes a snapshot without changing the user index', async () => {
+    const { manager, repoPath, head } = await fixture();
+    const binding = await workspaceMutationBinding(repoPath);
+    const root = { sourcePath: binding.canonicalPath, identity: binding.rootIdentityDigest };
+    const file = join(repoPath, 'README.md');
+    await writeFile(file, 'draft\n');
+    const agentId = 'local-edit';
+    const snapshot = await manager.createSnapshot(agentId, root.sourcePath);
+    const input = { agentId, repoPath: snapshot.repoPath, baseHead: snapshot.head };
+    const { path } = await manager.create({ ...input, baseRef: snapshot.head });
+    await writeFile(join(path, 'README.md'), 'worker\n');
+    await writeFile(join(path, 'new.txt'), 'created\n');
+    const sealed = await manager.finalizeChanges({ ...input, commitMessage: 'edit' });
+    const integrate = (verify = false) =>
+      manager.integrateSnapshot({ ...input, ...sealed }, root, verify);
+    await writeFile(file, 'newer user edit\n');
+    await expect(integrate()).rejects.toMatchObject({ code: 'integration_failed' });
+    expect(await readFile(file, 'utf8')).toBe('newer user edit\n');
+    await expect(stat(join(repoPath, 'new.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await writeFile(file, 'draft\n');
+    await writeFile(join(repoPath, 'new.txt'), 'user file\n');
+    await expect(integrate()).rejects.toMatchObject({ code: 'integration_failed' });
+    expect(await readFile(join(repoPath, 'new.txt'), 'utf8')).toBe('user file\n');
+    await unlink(join(repoPath, 'new.txt'));
+    await expect(integrate()).resolves.toMatchObject({ outcome: 'integrated' });
+    await expect(integrate(true)).resolves.toMatchObject({ outcome: 'already_integrated' });
+    expect(await readFile(file, 'utf8')).toBe('worker\n');
+    expect((await git(['-C', repoPath, 'rev-parse', 'HEAD'])).trim()).toBe(head);
+    expect(await git(['-C', repoPath, 'diff', '--cached'])).toBe('');
+    await writeFile(file, 'changed after integration\n');
+    await expect(integrate(true)).rejects.toThrow();
+    expect(await readFile(file, 'utf8')).toBe('changed after integration\n');
+  }, 45_000);
 
   it('rejects dirty, non-Git, and in-progress repositories', async () => {
     const dirty = await fixture();

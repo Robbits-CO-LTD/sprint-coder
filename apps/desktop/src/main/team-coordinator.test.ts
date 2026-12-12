@@ -2116,7 +2116,7 @@ if (runsWithElectronAbi)
           writeCapable: true,
         });
       const [first, second, third] = [await hire('a'), await hire('b'), await hire('c')];
-      writeFileSync(join(workspace, 'README.md'), 'uncommitted\n');
+      writeFileSync(join(workspace, '.git', 'MERGE_HEAD'), 'in progress\n');
       const check = vi.spyOn(manager, 'requireCleanRepositorySet');
 
       const outcomes = await coordinator.assignTasks(task.id, [
@@ -5069,14 +5069,6 @@ if (runsWithElectronAbi)
         });
       const readme = join(workspace, 'README.md');
 
-      // A Workspace the user left dirty is still refused.
-      writeFileSync(readme, 'user edit\n');
-      await expect(assign()).rejects.toMatchObject({
-        code: 'workspace_dirty',
-        message: teamWorkspaceRepositoryMessage('workspace_dirty'),
-      });
-      writeFileSync(readme, 'base\n');
-
       // Another Worker's integration holds the parent checkout mid cherry-pick.
       let releaseIntegration!: () => void;
       const barrier = new Promise<void>((resolve) => {
@@ -5113,11 +5105,13 @@ if (runsWithElectronAbi)
       persistence.close();
     }, 55_000);
 
-    it('still refuses a user edit made beside an integration once the integration ends (issue #864)', async () => {
+    it('uses a snapshot for a user edit left after an integration (issue #864)', async () => {
       const persistence = createPersistence();
       const task = persistence.createTask('User edit beside an integration');
       const runtime = new BlockingSameFileRuntime();
       const { workspace, manager } = configureGitWorkspace(persistence, task.id);
+      const binding = await workspaceMutationBinding(workspace);
+      persistence.setWorkspaceBinding(task.id, { path: binding.canonicalPath, ...binding });
       const scheduler = new TeamIntegrationScheduler();
       const coordinator = coordinatorWithWorktrees(persistence, runtime, manager, scheduler);
       const worker = await coordinator.hireWorker({
@@ -5162,9 +5156,14 @@ if (runsWithElectronAbi)
       expect(settled).toBe(false);
       releaseIntegration();
       await integration;
-      await expect(assignment).rejects.toMatchObject({ code: 'workspace_dirty' });
-      const team = persistence.getTeamByTask(task.id)!;
-      expect(persistence.listTeamExecutions(team.id)).toEqual([]);
+      const submission = await assignment;
+      await waitFor(() => runtime.releases.length === 1, 15_000);
+      expect(readFileSync(readme, 'utf8')).toBe('user edit\n');
+      runtime.releases.shift()?.();
+      await waitFor(
+        () => persistence.getTeamExecution(submission.executionId).state === 'completed',
+        15_000,
+      );
       persistence.close();
     }, 55_000);
 
@@ -13444,13 +13443,14 @@ if (runsWithElectronAbi)
           writeCapable,
         });
 
-      it('refuses a plain folder with the fixed message, before any Team or Worker exists', async () => {
+      it('refuses a Git operation in progress before any Team or Worker exists', async () => {
         const persistence = createPersistence();
-        const task = persistence.createTask('not a repository');
+        const task = persistence.createTask('merge in progress');
         const folder = mkdtempSync(join(tmpdir(), 'sprint-coder-team-plain-'));
         const worktreesRoot = mkdtempSync(join(tmpdir(), 'sprint-coder-team-worktrees-'));
         cleanup.push(folder, worktreesRoot);
-        writeFileSync(join(folder, 'a.txt'), 'a\n');
+        expect(spawnSync('git', ['init', '-q', folder]).status).toBe(0);
+        writeFileSync(join(folder, '.git', 'MERGE_HEAD'), 'in progress\n');
         persistence.setWorkspace(task.id, folder);
         const coordinator = coordinatorWithWorktrees(
           persistence,
@@ -13460,8 +13460,8 @@ if (runsWithElectronAbi)
 
         const refused = await hire(coordinator, task.id, true).catch((error: unknown) => error);
         expect(refused).toBeInstanceOf(TeamWorkspaceRepositoryError);
-        expect(refused).toMatchObject({ code: 'workspace_not_git' });
-        expect((refused as Error).message).toContain('Git の管理下にない');
+        expect(refused).toMatchObject({ code: 'workspace_git_operation' });
+        expect((refused as Error).message).toContain('Git の操作');
         expect(persistence.getTeamByTask(task.id)).toBeNull();
         // Remembered, so a requested Team Turn that ends with no Worker reports this reason.
         expect(coordinator.workspaceRefusalSince(task.id, '1970-01-01T00:00:00.000Z')).toBe(
@@ -13471,8 +13471,8 @@ if (runsWithElectronAbi)
         // What the Leader receives from team_hire_worker: the same fixed message and its code.
         expect(teamToolError(refused)).toMatchObject({
           ok: false,
-          code: 'workspace_not_git',
-          message: teamWorkspaceRepositoryMessage('workspace_not_git'),
+          code: 'workspace_git_operation',
+          message: teamWorkspaceRepositoryMessage('workspace_git_operation'),
         });
 
         const stepKeys = ['write', 'review'];
@@ -13518,8 +13518,8 @@ if (runsWithElectronAbi)
           throw new Error('The workspace should have been refused');
         });
         await expect(coordinator.startGraphMission(task.id, prepare)).rejects.toMatchObject({
-          code: 'workspace_not_git',
-          message: teamWorkspaceRepositoryMessage('workspace_not_git'),
+          code: 'workspace_git_operation',
+          message: teamWorkspaceRepositoryMessage('workspace_git_operation'),
         });
         expect(prepare).not.toHaveBeenCalled();
 
@@ -13529,40 +13529,92 @@ if (runsWithElectronAbi)
         persistence.close();
       });
 
-      it('refuses uncommitted changes without touching them, and hires once they are committed', async () => {
-        const persistence = createPersistence();
-        const task = persistence.createTask('dirty repository');
-        const { workspace, manager } = configureGitWorkspace(persistence, task.id);
-        const coordinator = coordinatorWithWorktrees(persistence, new TestWorkerRuntime(), manager);
-        writeFileSync(join(workspace, 'README.md'), 'the user is editing\n');
-
-        await expect(hire(coordinator, task.id, true)).rejects.toMatchObject({
-          code: 'workspace_dirty',
-        });
-        expect(persistence.getTeamByTask(task.id)).toBeNull();
-        expect(readFileSync(join(workspace, 'README.md'), 'utf8')).toBe('the user is editing\n');
-        expect(
-          spawnSync('git', ['-C', workspace, 'status', '--porcelain'], { encoding: 'utf8' }).stdout,
-        ).toContain('README.md');
-
-        expect(
-          spawnSync('git', [
-            '-C',
-            workspace,
-            '-c',
-            'user.name=Test',
-            '-c',
-            'user.email=test@example.com',
-            'commit',
-            '-q',
-            '-am',
-            'save',
-          ]).status,
-        ).toBe(0);
-        const writer = await hire(coordinator, task.id, true);
-        expect(writer.writeCapable).toBe(true);
-        persistence.close();
-      });
+      it.each(['plain', 'unborn', 'dirty'])(
+        'hires and integrates an isolated edit in a %s folder',
+        async (kind) => {
+          const persistence = createPersistence();
+          const task = persistence.createTask('local edits');
+          const folder = mkdtempSync(join(tmpdir(), 'sprint-coder-edit-'));
+          const worktreesRoot = mkdtempSync(join(tmpdir(), 'sprint-coder-team-worktrees-'));
+          cleanup.push(folder, worktreesRoot);
+          const binding = await workspaceMutationBinding(folder);
+          persistence.setWorkspaceBinding(task.id, { path: binding.canonicalPath, ...binding });
+          const file = join(folder, 'README.md');
+          const git = (...args: string[]) => {
+            const result = spawnSync(
+              'git',
+              ['-C', folder, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args],
+              { encoding: 'utf8' },
+            );
+            expect(result.status).toBe(0);
+            return result.stdout;
+          };
+          if (kind !== 'plain') {
+            git('init', '-q');
+            if (kind === 'dirty') git('commit', '--allow-empty', '-qm', 'base');
+            writeFileSync(file, 'staged\n');
+            git('add', 'README.md');
+          }
+          const head = kind === 'dirty' ? git('rev-parse', 'HEAD') : null;
+          writeFileSync(file, 'user edit\n');
+          writeFileSync(join(folder, 'local.txt'), 'keep\n');
+          class LocalRuntime extends TestWorkerRuntime {
+            override async execute(input: Parameters<TeamWorkerRuntime['execute']>[0]) {
+              const path = input.workspacePath!;
+              expect(path).not.toBe(folder);
+              expect(readFileSync(join(path, 'local.txt'), 'utf8')).toBe('keep\n');
+              const before = readFileSync(join(path, 'README.md'), 'utf8');
+              writeFileSync(join(path, 'README.md'), before + 'worker\n');
+              mkdirSync(join(path, 'src'));
+              writeFileSync(join(path, 'src', 'new.txt'), 'new\n');
+              expect(readFileSync(file, 'utf8')).toBe('user edit\n');
+              return super.execute(input);
+            }
+          }
+          const coordinator = coordinatorWithWorktrees(
+            persistence,
+            new LocalRuntime(),
+            new WorkerWorktreeManager({ worktreesRoot }),
+          );
+          await coordinator.requireWorkspaceWriteReady(task.id);
+          const writer = await hire(coordinator, task.id, true);
+          expect(writer.writeCapable).toBe(true);
+          const submission = await coordinator.assignTask({
+            taskId: task.id,
+            targetAgentId: writer.id,
+            content: 'edit',
+            doneCriteria: ['written'],
+            accessMode: 'workspace-write',
+          });
+          const execution = () => persistence.getTeamExecution(submission.executionId);
+          await waitFor(
+            () => ['completed', 'failed', 'waiting_resume'].includes(execution().state),
+            25_000,
+          );
+          expect(
+            execution().state,
+            persistence.getTeamExecutionIsolation(submission.executionId)?.reason ?? undefined,
+          ).toBe('completed');
+          expect(readFileSync(file, 'utf8')).toBe('user edit\nworker\n');
+          expect(readFileSync(join(folder, 'src', 'new.txt'), 'utf8')).toBe('new\n');
+          expect(readFileSync(join(folder, 'local.txt'), 'utf8')).toBe('keep\n');
+          if (kind === 'plain') expect(existsSync(join(folder, '.git'))).toBe(false);
+          else {
+            expect(git('show', ':README.md')).toBe('staged\n');
+            if (head) expect(git('rev-parse', 'HEAD')).toBe(head);
+            else expect(git('rev-list', '--all')).toBe('');
+          }
+          await waitFor(
+            () =>
+              persistence.getTeamExecutionIsolation(submission.executionId)?.repositories[0]
+                ?.state === 'cleaned',
+            5_000,
+          );
+          expect(await readdir(worktreesRoot)).toEqual([]);
+          persistence.close();
+        },
+        40_000,
+      );
 
       /**
        * A Workspace check that does not answer until released, so a stop can land while a hire

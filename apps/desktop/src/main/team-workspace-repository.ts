@@ -2,12 +2,9 @@ import { WorktreeError } from './worker-worktree';
 import { GIT_INSTALL_GUIDANCE } from './git-install-guidance';
 
 /**
- * Team の Worker がファイルを書く作業（workspace-write）は、割り当ての時の確かめ
- * （`TeamCoordinator.requireWorkspaceWriteEligibility` → `WorkerWorktreeManager.requireCleanRepositorySet`）
- * を通る Workspace でしか始まらない: Git の repo で、commit が 1 つ以上あり、入れ子の repo が無く、
- * commit していない変更も、途中の Git の操作も無いこと（Worker の worktree を、その HEAD から作り、
- * 終わったら同じ checkout へ取り込むため）。割り当ての時に初めて確かめていたので、雇えてしまい、
- * 待機中の Worker だけが残った（issue #1241）。
+ * 編集する Worker の雇用と割り当てでは同じ確認を行う。通常の worktree を使えない場合も
+ * Git 未管理、初回 commit 前、未コミット変更は、選択したフォルダーから作業用コピーを作れる。
+ * Git の操作が途中の場合など、安全に隔離できない時は雇用前に断る。
  *
  * ここには、雇う前・Team を渡す前に同じ確かめを使う所が共有する、断る時の決まった文（理由ごと）と、
  * 渡すだけの Turn のための短い間の cache を置く。
@@ -26,11 +23,11 @@ const PROBLEM_MESSAGES: Readonly<Record<TeamWorkspaceRepositoryProblem, string>>
   workspace_missing:
     'このタスクには作業フォルダーが選ばれていないので、ファイルを書く Worker を雇えず、Team で作業を分担できません。作業フォルダーを選んでから、もう一度頼んでください。',
   workspace_not_git:
-    'この作業フォルダーは Git の管理下にないので、Team で作業を分担できません。Git の管理を始めて最初の commit をしてから、もう一度頼んでください。',
+    'この作業フォルダーは Git の管理下にないため、現在のファイルから作業用コピーを作ります。',
   workspace_no_commit:
-    'この作業フォルダーは Git の管理下にありますが、commit がまだ 1 つも無いので、Team で作業を分担できません。最初の commit をしてから、もう一度頼んでください。',
+    'この作業フォルダーは commit がまだ 1 つも無いため、現在のファイルから作業用コピーを作ります。',
   workspace_dirty:
-    'この作業フォルダーには commit していない変更があるので、Team で作業を分担できません（Worker は最後の commit から作業し、終わったら同じ場所へ取り込むため）。変更を commit するか片付けてから、もう一度頼んでください。',
+    'この作業フォルダーには commit していない変更があるため、現在のファイルから作業用コピーを作ります。',
   workspace_git_operation:
     'この作業フォルダーでは Git の操作（merge や rebase など）が途中なので、Team で作業を分担できません。その操作を終えてから、もう一度頼んでください。',
   workspace_nested_git:
@@ -123,7 +120,7 @@ export class TeamOfferWorkspaceGate {
 
   constructor(
     private readonly options: Readonly<{
-      /** 判定そのもの。Git の repo なら resolve、だめなら reject。 */
+      /** 判定そのもの。作業を隔離できれば resolve、だめなら reject。 */
       check: (taskId: string) => Promise<void>;
       /** 今の Workspace を表す鍵（root の並び）。Workspace が無ければ null。 */
       workspaceKey: (taskId: string) => string | null;

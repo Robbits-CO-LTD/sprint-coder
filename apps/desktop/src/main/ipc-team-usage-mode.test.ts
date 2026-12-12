@@ -648,8 +648,7 @@ describe('teamUsageOfferAvailable', () => {
     ).toBe(false);
   });
 
-  // workspaceRepositoryReady: a Workspace where a writing Worker's assignment would fail (not a Git
-  // repository, no commit, uncommitted changes) is never offered Team (issue #1241).
+  // An unavailable Workspace is never offered Team.
   it.each([
     'leaderMcpEnabled',
     'teamSkillReady',
@@ -744,10 +743,12 @@ describe('what an offered Leader is given', () => {
       expect(guidance).toContain('Team を使わない理由を利用者に 1 文で伝える');
       expect(guidance).toContain('この発言では、この案内を優先する');
       // An offered Team must not strand the request when the Workspace refuses a writing Worker
-      // (not Git, no commit, uncommitted changes): the Leader does it itself, and the user's
+      // (for example, during a merge): the Leader does it itself, and the user's
       // changes are never committed, stashed, or discarded to make room for Team (issue #1241).
       expect(guidance).toContain('Workspace の状態のために失敗した時');
-      expect(guidance).toContain('commit していない変更がある');
+      expect(guidance).toContain(
+        'commit していない変更がある場合も、Worker は現在のファイルの作業用コピーで編集できる',
+      );
       expect(guidance).toContain(
         '成果物を Worker に任せる、とした上の行より、この戻り方を優先する',
       );

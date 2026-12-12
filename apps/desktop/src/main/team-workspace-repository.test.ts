@@ -62,7 +62,7 @@ describe('TeamOfferWorkspaceGate (issue #1241)', () => {
   it('does not offer when the check is refused, throws, or outlasts its deadline', async () => {
     const refused = gate({
       check: async () => {
-        throw new TeamWorkspaceRepositoryError('workspace_dirty');
+        throw new TeamWorkspaceRepositoryError('workspace_git_operation');
       },
     });
     await expect(refused.instance.refresh('task-1')).resolves.toBe(false);
@@ -97,33 +97,33 @@ describe('TeamOfferWorkspaceGate (issue #1241)', () => {
   });
 
   it('turns "not ready" into "ready" on the next check once the folder is fixed', async () => {
-    let committed = false;
+    let ready = false;
     const g = gate({
       check: async () => {
-        if (!committed) throw new TeamWorkspaceRepositoryError('workspace_not_git');
+        if (!ready) throw new TeamWorkspaceRepositoryError('workspace_git_operation');
       },
     });
     await g.instance.refresh('task-1');
     expect(g.instance.isReady('task-1')).toBe(false);
-    committed = true;
+    ready = true;
     await g.instance.refresh('task-1');
     expect(g.instance.isReady('task-1')).toBe(true);
-    // And back: a later refusal (an uncommitted change) replaces the earlier pass at once.
-    committed = false;
+    // And back: a later refusal (a merge in progress) replaces the earlier pass at once.
+    ready = false;
     await g.instance.refresh('task-1');
     expect(g.instance.isReady('task-1')).toBe(false);
   });
 
   it('keeps the answer of the check that started last, whichever finishes last', async () => {
-    // Check A starts while the folder is clean and is slow; check B starts later, sees an
-    // uncommitted change, and finishes first. A's late "ready" must not replace B's refusal.
+    // Check A starts while the folder is clean and is slow; check B starts later, sees a
+    // merge in progress, and finishes first. A's late "ready" must not replace B's refusal.
     const finish: (() => void)[] = [];
     let call = 0;
     const g = gate({
       check: () => {
         call += 1;
         if (call === 1) return new Promise<void>((resolve) => finish.push(resolve));
-        return Promise.reject(new TeamWorkspaceRepositoryError('workspace_dirty'));
+        return Promise.reject(new TeamWorkspaceRepositoryError('workspace_git_operation'));
       },
     });
     const first = g.instance.refresh('task-1');
@@ -225,7 +225,7 @@ describe('workspaceRepositoryProblemOf', () => {
       'commit していない変更がある',
     );
     expect(teamWorkspaceRepositoryMessage('workspace_dirty')).toContain(
-      '変更を commit するか片付けてから、もう一度頼んでください',
+      '現在のファイルから作業用コピーを作ります',
     );
     const error = new TeamWorkspaceRepositoryError('workspace_dirty');
     expect(error.message).toBe(teamWorkspaceRepositoryMessage('workspace_dirty'));
@@ -284,7 +284,7 @@ describe.skipIf(!gitAvailable)('the assignment check on real folders (issue #124
     await git(path, ['commit', '-q', '-m', 'init']);
     expect(await problemOf(path)).toBeNull();
 
-    // The user's own change: Team is not offered, and nothing here commits or discards it.
+    // The clean-base check selects snapshot mode without committing or discarding the draft.
     await writeFile(join(path, 'a.txt'), 'the user is editing\n');
     expect(await problemOf(path)).toBe('workspace_dirty');
     const { stdout } = await execFileAsync('git', ['-C', path, 'status', '--porcelain']);

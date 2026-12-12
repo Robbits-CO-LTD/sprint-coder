@@ -403,6 +403,16 @@ function configProbeArgs(cwd: string, query: readonly string[] = CONFIG_LIST_ARG
 }
 
 function hardenGitCommand(command: readonly string[]): string[] {
+  // The only additional operations needed for Team's private workspace snapshots.
+  if (command.length === 2 && command[0] === 'init' && command[1] === '--template=')
+    return [...command];
+  if (
+    command.length === 3 &&
+    command[0] === 'apply' &&
+    command[1] === '--index' &&
+    command[2] === '-'
+  )
+    return [...command];
   const commandIndex = gitCommandIndex(command);
   const name = command[commandIndex];
   if (name === undefined) throw new Error('Git command is required');

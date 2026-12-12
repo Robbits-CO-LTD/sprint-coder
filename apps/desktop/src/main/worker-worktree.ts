@@ -13,6 +13,7 @@ import {
 } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { gitExecFile, safeGitExec } from './safe-git';
+import { createPathGuard, revalidatePathGuard } from './path-guard';
 import { parseGitCommitMetadata, parseGitMergeTrees } from './git-merge-batch';
 
 // Independent git-worktree isolation manager for write-capable Workers. Each agent gets
@@ -350,6 +351,7 @@ export class WorkerWorktreeManager {
   private async readRepositoryState(
     rootPath: string,
     timeoutMs?: number,
+    requireHead = true,
   ): Promise<RepositoryState> {
     // Git runs in, and its relative `--git-path` output is resolved against, the root's real path:
     // through a junction or symlink Git reports paths from the real directory, and resolving them
@@ -362,7 +364,7 @@ export class WorkerWorktreeManager {
       [
         'rev-parse',
         '--show-toplevel',
-        'HEAD',
+        ...(requireHead ? ['HEAD'] : []),
         ...REPOSITORY_OPERATION_MARKERS.flatMap((marker) => ['--git-path', marker]),
       ],
       'create_failed',
@@ -372,7 +374,9 @@ export class WorkerWorktreeManager {
     );
     const lines = stdout.split(/\r?\n/u);
     if (lines.at(-1) === '') lines.pop();
-    const [toplevel, head, ...markerPaths] = lines;
+    const toplevel = lines.shift();
+    const head = requireHead ? lines.shift() : '';
+    const markerPaths = lines;
     if (
       toplevel === undefined ||
       head === undefined ||
@@ -383,13 +387,186 @@ export class WorkerWorktreeManager {
     const repoPath = await realpath(resolve(toplevel.trim()));
     if (!isAbsolute(repoPath))
       throw new WorktreeError('create_failed', 'Git returned an invalid repository path');
-    validateGitHead(head.trim());
+    if (requireHead) validateGitHead(head.trim());
     return {
       repoPath,
       head: head.trim(),
       // `--git-path` prints a path relative to the (real) directory Git ran in.
       operationMarkerPaths: markerPaths.map((path) => resolve(cwd, path.trim())),
     };
+  }
+
+  /** Snapshot only selected roots. Even an unborn repository can have a merge in progress. */
+  async requireSnapshotRoots(rootPaths: readonly string[], timeoutMs?: number) {
+    const roots: string[] = [];
+    const repositories = new Set<string>();
+    for (const path of rootPaths) {
+      const root = await realpath(path);
+      const storage = resolve(this.worktreesRoot);
+      if (root === storage || isInside(root, storage) || isInside(storage, root))
+        throw new WorktreeError('invalid_input', 'Workspace overlaps Worker storage');
+      if (roots.some((other) => root === other || isInside(root, other) || isInside(other, root)))
+        throw new WorktreeError('create_failed', 'Nested Git repositories cannot share a snapshot');
+      roots.push(root);
+      try {
+        const state = await this.readRepositoryState(root, timeoutMs, false);
+        for (const marker of state.operationMarkerPaths)
+          if (await pathExists(marker))
+            throw new WorktreeError(
+              'base_changed',
+              'Git operation is already in progress in a workspace repository',
+            );
+        for (const other of repositories)
+          if (isInside(other, state.repoPath) || isInside(state.repoPath, other))
+            throw new WorktreeError(
+              'create_failed',
+              'Nested Git repositories cannot share a snapshot',
+            );
+        repositories.add(state.repoPath);
+      } catch (error) {
+        if (!(
+          error instanceof WorktreeError &&
+          error.code === 'create_failed' &&
+          /not a git repository/i.test(error.message)
+        ))
+          throw error;
+      }
+    }
+    return roots.map((repoPath) => ({ repoPath, head: null, rootPaths: [repoPath] }));
+  }
+
+  snapshotPathFor(worktreeId: string): string {
+    return this.worktreePathFor(worktreeId) + '.snapshot';
+  }
+
+  // All Git processes, including config probes, use the app-owned index and object store.
+  // Running in the source root makes git apply resolve paths relative to that root.
+  private snapshotGit(repoPath: string, sourcePath: string, args: string[], input?: string) {
+    return safeGitExec(
+      (file, command, options) =>
+        this.execFileImpl(file, command, {
+          ...options,
+          env: { ...options.env, GIT_DIR: join(repoPath, '.git'), GIT_WORK_TREE: sourcePath },
+        }),
+      sourcePath,
+      args,
+      { timeout: GIT_TIMEOUT_MS, ...(input === undefined ? {} : { input }) },
+    );
+  }
+
+  async createSnapshot(worktreeId: string, sourcePath: string): Promise<CleanRepository> {
+    const repoPath = this.snapshotPathFor(worktreeId);
+    await mkdir(this.worktreesRoot, { recursive: true });
+    await mkdir(repoPath, { mode: 0o700 });
+    try {
+      await this.runGit(repoPath, ['init', '--template='], 'create_failed');
+      await this.snapshotGit(repoPath, sourcePath, ['add', '--all']);
+      await this.runGit(
+        repoPath,
+        [...WORKER_GIT_IDENTITY, 'commit', '--allow-empty', '-m', 'Worker base'],
+        'create_failed',
+      );
+      const head = (
+        await this.runGit(repoPath, ['rev-parse', 'HEAD'], 'create_failed')
+      ).stdout.trim();
+      validateGitHead(head);
+      return { repoPath, head, rootPaths: [sourcePath] };
+    } catch (error) {
+      await this.removeWorktreeDirectory(repoPath);
+      throw error;
+    }
+  }
+
+  async removeUnusedSnapshot(worktreeId: string): Promise<void> {
+    await this.removeWorktreeDirectory(this.snapshotPathFor(worktreeId));
+  }
+
+  async integrateSnapshot(
+    input: IntegrateWorktreeInput,
+    root: { sourcePath: string; identity: string },
+    revalidate: boolean,
+  ): Promise<IntegrateWorktreeResult> {
+    const { repoPath, baseHead, workerHead } = input;
+    const { sourcePath } = root;
+    await this.requireSnapshotRoots([sourcePath]);
+    const changes = await this.readSealedChanges(input);
+    if (changes.length === 0) return { integratedHead: baseHead, outcome: 'no_changes' };
+    // Only the private index advances on apply. It survives an interruption between applying
+    // the patch and recording the result, so a resume can verify it without applying it twice.
+    const applied =
+      (
+        await this.runGit(
+          repoPath,
+          ['diff', '--cached', '--name-only', workerHead, '--'],
+          'integration_failed',
+        )
+      ).stdout === '';
+    if (revalidate && !applied)
+      throw new WorktreeError('integration_failed', 'Snapshot integration has not completed');
+    const guards = [];
+    for (const change of changes) {
+      const absent = change.status === (applied ? 'D' : 'A');
+      // For a new directory tree guard its first missing component. Git creates the
+      // descendants only when that component is still absent.
+      let targetPath = change.path;
+      if (absent) {
+        const parts = change.path.split('/');
+        for (let end = 1; end < parts.length; end++) {
+          const parent = parts.slice(0, end).join('/');
+          if (!(await entryPresent(join(sourcePath, parent)))) {
+            targetPath = parent;
+            break;
+          }
+        }
+      }
+      const guard = await createPathGuard({
+        workspacePath: sourcePath,
+        expectedRootIdentityDigest: root.identity,
+        targetPath,
+        operation: 'write',
+      });
+      if (
+        guard.chain.some((part) => part.linkTarget !== null) ||
+        (absent ? guard.targetIdentity !== null : guard.targetIdentity?.kind !== 'file')
+      )
+        throw new WorktreeIntegrationConflictError(
+          'Workspace file changed during Worker execution',
+          [change.path],
+        );
+      guards.push(guard);
+    }
+    if (applied) {
+      const paths = changes.map(({ path }) => ':(literal)' + path);
+      await this.snapshotGit(repoPath, sourcePath, ['diff', '--quiet', workerHead, '--', ...paths]);
+      return { integratedHead: workerHead, outcome: 'already_integrated' };
+    }
+    const patch = (
+      await this.runGit(
+        repoPath,
+        ['diff', '--binary', '--no-renames', baseHead, workerHead, '--'],
+        'integration_failed',
+      )
+    ).stdout;
+    if (patch.includes('\ufffd') || /^new (?:file )?mode (120000|160000)$/m.test(patch))
+      throw new WorktreeError('integration_failed', 'Unsupported Worker snapshot patch');
+    try {
+      // A restored draft has the same bytes but a new mtime. Refresh only the stat
+      // cache of existing entries, never stage new content from the source.
+      const existing = changes
+        .filter(({ status }) => status !== 'A')
+        .map(({ path }) => ':(literal)' + path);
+      if (existing.length > 0)
+        await this.snapshotGit(repoPath, sourcePath, ['add', '--refresh', '--', ...existing]);
+      for (const guard of guards) await revalidatePathGuard(guard);
+      await this.snapshotGit(repoPath, sourcePath, ['apply', '--index', '-'], patch);
+    } catch (cause) {
+      throw new WorktreeIntegrationConflictError(
+        'Worker の変更を反映できませんでした。作業中に変更されたファイルがないか確認してください。',
+        changes.map(({ path }) => path),
+        { cause },
+      );
+    }
+    return { integratedHead: workerHead, outcome: 'integrated' };
   }
 
   /** Resolve the lock namespace without rejecting another integration's temporary working state. */
@@ -1296,10 +1473,15 @@ export class WorkerWorktreeManager {
         await this.runGit(repoPath, ['worktree', 'remove', worktreePath], 'remove_failed');
       } catch (error) {
         // Nothing is registered at this path any more: there is nothing left to remove.
-        if (error instanceof WorktreeError && /is not a working tree/i.test(error.message))
-          return { outcome: 'removed' };
-        throw error;
+        if (!(error instanceof WorktreeError && /is not a working tree/i.test(error.message)))
+          throw error;
       }
+      if (
+        repoPath === worktreePath + '.snapshot' &&
+        dirname(worktreePath) === this.worktreesRoot &&
+        !(await this.removeWorktreeDirectory(repoPath))
+      )
+        return { outcome: 'quarantined' };
       return { outcome: 'removed' };
     };
     try {
