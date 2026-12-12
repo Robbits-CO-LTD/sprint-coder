@@ -27,17 +27,20 @@ async function runFrames() {
 }
 
 function write(path: string, text: string): void {
-  applyFileEditFrame({
-    taskId: 'task-1',
-    turnId: 'turn-1',
-    rootId: 'root-a',
-    rootLabel: 'a',
-    path,
-    text,
-    complete: false,
-    source: 'stream',
-    baseline: null,
-  });
+  applyFileEditFrame(
+    {
+      taskId: 'task-1',
+      turnId: 'turn-1',
+      rootId: 'root-a',
+      rootLabel: 'a',
+      path,
+      text,
+      complete: false,
+      source: 'stream',
+      baseline: null,
+    },
+    'task-1',
+  );
 }
 
 beforeEach(() => {
