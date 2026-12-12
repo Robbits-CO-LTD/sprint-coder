@@ -279,6 +279,9 @@ export class WorkerRuntimeExitUnconfirmedError extends Error {
 }
 
 export class WorkerRuntimeFailureError extends Error {
+  /** `false` when the runtime observed a side effect, so the execution must not run again. */
+  readonly safeToRetry?: boolean;
+
   constructor(
     readonly publicError: PublicError,
     readonly runtimeKind: 'claude' | 'codex' | 'grok',
@@ -4929,6 +4932,14 @@ export class TeamCoordinator {
   ): boolean {
     if (
       worker.writeCapable ||
+      // The runtime saw a side effect (a Team operation, a file change) before it failed.
+      workerRuntimeFailureOf(error)?.safeToRetry === false ||
+      // A Manager that already hired Workers may also have assigned work to them; running it
+      // again could hire or assign the same work twice while the first Workers keep running.
+      (worker.canDelegate &&
+        this.persistence
+          .getTeamSnapshot(input.teamId)
+          .agents.some(({ parentAgentId }) => parentAgentId === worker.id)) ||
       error instanceof ProviderRateLimitedError ||
       (error instanceof WorkerRuntimeFailureError &&
         error.publicError.code === 'RUNTIME_BILLING_REQUIRED') ||

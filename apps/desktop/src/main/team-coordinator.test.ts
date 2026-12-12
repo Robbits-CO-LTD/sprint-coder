@@ -11835,6 +11835,107 @@ if (runsWithElectronAbi)
       persistence.close();
     });
 
+    it('does not retry a read-only execution whose runtime observed a side effect before failing', async () => {
+      const persistence = createPersistence();
+      const task = persistence.createTask('Side effect then failure');
+      let executeCount = 0;
+      const runtime: TeamWorkerRuntime = {
+        async start() {
+          return { pid: null };
+        },
+        async execute() {
+          executeCount += 1;
+          const failure = new WorkerRuntimeFailureError(
+            {
+              code: 'RUNTIME_FAILED',
+              userMessage: 'failed after a Team operation',
+              retryable: true,
+            },
+            'claude',
+            'runtime-turn-1',
+            undefined,
+          );
+          Object.assign(failure, { safeToRetry: false });
+          throw failure;
+        },
+        async stop() {},
+      };
+      const coordinator = new TeamCoordinator(persistence, runtime);
+      const worker = await coordinator.hireWorker({
+        taskId: task.id,
+        role: 'side effect worker',
+        objective: 'prove no replay',
+        contextInheritancePolicy: 'none',
+        writeCapable: false,
+      });
+      const submission = await coordinator.assignTask({
+        taskId: task.id,
+        targetAgentId: worker.id,
+        content: 'act then fail',
+        doneCriteria: ['never satisfied'],
+      });
+
+      await waitFor(() => persistence.getTeamExecution(submission.executionId).state === 'failed');
+      expect(executeCount).toBe(1);
+      expect(persistence.listTeamAttempts(submission.executionId)).toHaveLength(1);
+      persistence.close();
+    });
+
+    it('does not retry a read-only Manager that already hired a Worker', async () => {
+      const persistence = createPersistence();
+      const task = persistence.createTask('Manager failure after hiring');
+      const team = persistence.promoteTaskToTeam(task.id);
+      let executeCount = 0;
+      const runtime: TeamWorkerRuntime = {
+        async start() {
+          return { pid: null };
+        },
+        async execute() {
+          executeCount += 1;
+          throw new WorkerRuntimeFailureError(
+            { code: 'RUNTIME_PROTOCOL_ERROR', userMessage: 'manager crashed', retryable: true },
+            'claude',
+            'runtime-turn-1',
+            undefined,
+          );
+        },
+        async stop() {},
+      };
+      const coordinator = new TeamCoordinator(persistence, runtime);
+      const manager = await coordinator.hireWorkerAs(
+        {
+          taskId: task.id,
+          role: 'Manager',
+          objective: 'delegate',
+          contextInheritancePolicy: 'none',
+          writeCapable: false,
+        },
+        team.leaderAgentId,
+        { maxDirectChildren: 2, maxDelegationLevels: 1, allowManagerChildren: false },
+      );
+      await coordinator.hireWorkerAs(
+        {
+          taskId: task.id,
+          role: 'Reader',
+          objective: 'read',
+          contextInheritancePolicy: 'none',
+          writeCapable: false,
+        },
+        manager.id,
+      );
+      const submission = await coordinator.assignTask({
+        taskId: task.id,
+        targetAgentId: manager.id,
+        content: 'delegate then crash',
+        doneCriteria: ['never satisfied'],
+      });
+
+      await waitFor(() => persistence.getTeamExecution(submission.executionId).state === 'failed');
+      expect(executeCount).toBe(1);
+      expect(persistence.listTeamAttempts(submission.executionId)).toHaveLength(1);
+      persistence.close();
+    });
+
     it('still retries a read-only Worker once after a non-billing runtime failure and records each attempt', async () => {
       const persistence = createPersistence();
       const task = persistence.createTask('Retryable runtime failure');
