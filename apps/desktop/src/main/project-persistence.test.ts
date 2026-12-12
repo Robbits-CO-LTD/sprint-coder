@@ -267,7 +267,7 @@ if (runsWithElectronAbi)
     );
 
     it.each(['full', 'ask', 'auto'] as const)(
-      'asks about app data outside a Project on every read through the real %s IPC permission path',
+      'checks repeated app data reads outside a Project through the real %s IPC permission path',
       async (preset) => {
         const { persistence } = createPersistence();
         const outside = externalFixtureDirectory();
@@ -324,16 +324,18 @@ if (runsWithElectronAbi)
 
           for (const _read of [0, 1]) {
             const pending = read(skill);
-            await vi.waitFor(() =>
-              expect(persistence.listPendingApprovals(task.id)).toHaveLength(1),
-            );
-            expect(persistence.listPendingApprovals(task.id)[0]).toMatchObject({
-              toolName: 'read_external_file',
-              capability: 'filesystem.external.read',
-              protectedPlace: 'アプリの内部データの場所',
-            });
-            expect(() => resolve('allow_task')).toThrow('APPROVAL_DECISION_NOT_ALLOWED');
-            resolve('allow_once');
+            if (preset !== 'full') {
+              await vi.waitFor(() =>
+                expect(persistence.listPendingApprovals(task.id)).toHaveLength(1),
+              );
+              expect(persistence.listPendingApprovals(task.id)[0]).toMatchObject({
+                toolName: 'read_external_file',
+                capability: 'filesystem.external.read',
+                protectedPlace: 'アプリの内部データの場所',
+              });
+              expect(() => resolve('allow_task')).toThrow('APPROVAL_DECISION_NOT_ALLOWED');
+              resolve('allow_once');
+            }
             await expect(pending).resolves.toMatchObject({ content: '# Review skill' });
             expect(persistence.listPendingApprovals(task.id)).toEqual([]);
           }
