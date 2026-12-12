@@ -2472,18 +2472,13 @@ function assertPreparedWorkspaceInput(
 function externalReadMayProceed(guard: PathGuard): boolean {
   const resource = externalPermissionResourceFromGuard(guard);
   return (
-    resource.classification === 'external' ||
-    (isProtectedExternalReadAsk('filesystem.external.read', resource) &&
-      !isSprintCoderStatePath(guard.resolvedPath))
+    !isSprintCoderStatePath(guard.resolvedPath) &&
+    (resource.classification === 'external' ||
+      isProtectedExternalReadAsk('filesystem.external.read', resource))
   );
 }
 
-/** Sprint Coder's own state in a protected place: refused before any card is raised. */
+/** Sprint Coder's own state, wherever it sits: refused before any card is raised. */
 function isSprintCoderOwnState(guard: PathGuard): boolean {
-  return (
-    isProtectedExternalReadAsk(
-      'filesystem.external.read',
-      externalPermissionResourceFromGuard(guard),
-    ) && isSprintCoderStatePath(guard.resolvedPath)
-  );
+  return isSprintCoderStatePath(guard.resolvedPath);
 }

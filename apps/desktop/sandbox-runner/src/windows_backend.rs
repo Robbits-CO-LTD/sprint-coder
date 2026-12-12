@@ -282,6 +282,7 @@ fn network_root_overlaps_protected_home(root: &Path, home: &Path) -> bool {
         ".kube",
         ".azure",
         ".docker",
+        ".subversion/auth",
         ".config/gcloud",
         ".config/gh",
         ".codex",

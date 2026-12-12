@@ -413,6 +413,8 @@ function isCredentialFileName(name: string): boolean {
     [
       '.npmrc',
       '.pypirc',
+      '.pgpass',
+      'pgpass.conf',
       'credentials',
       'credentials.json',
       'application_default_credentials.json',
@@ -435,9 +437,15 @@ function isExternalTokenStore(
   return (
     name === '.netrc' ||
     isAtOrBelowAnyRoot(
-      [['.azure'], ['.docker'], ['.claude'], ['.config', 'gh']].map((segments) =>
-        join(home, ...segments),
-      ),
+      [
+        ['.azure'],
+        ['.docker'],
+        ['.claude'],
+        ['.config', 'gh'],
+        ['.m2', 'settings.xml'],
+        ['.m2', 'settings-security.xml'],
+        ['.subversion', 'auth'],
+      ].map((segments) => join(home, ...segments)),
       resolvedPath,
       guessUnlocatedRoots,
     )
@@ -475,7 +483,12 @@ export function isSprintCoderStatePath(resolvedPath: string): boolean {
   )
     return true;
   const userData = process.env['SPRINT_CODER_USER_DATA_DIR'];
-  return userData !== undefined && userData.length > 0 && isAtOrBelow(userData, resolvedPath);
+  return (
+    userData !== undefined &&
+    userData.length > 0 &&
+    (isAtOrBelow(userData, resolvedPath) ||
+      isAtOrBelow(canonicalizeExistingPath(userData), resolvedPath))
+  );
 }
 
 function classifyWorkspacePath(
