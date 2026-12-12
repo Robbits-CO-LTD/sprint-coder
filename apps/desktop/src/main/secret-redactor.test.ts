@@ -2,6 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { createStreamingSecretRedactor, redactSecrets } from './secret-redactor';
 
 describe('secret redactor', () => {
+  it('redacts the netrc `login <name> password <value>` form', () => {
+    const out = redactSecrets('machine github.com\nlogin octo\npassword hunter2-secret');
+    expect(out).not.toContain('hunter2-secret');
+    expect(out).toContain('login octo');
+  });
+
   it('redacts common credential forms before persistence', () => {
     expect(redactSecrets('password=hunter2 Bearer abcdefghijklmnop sk_abcdefghijklmnop')).toBe(
       'password=[REDACTED] Bearer [REDACTED] [REDACTED_TOKEN]',

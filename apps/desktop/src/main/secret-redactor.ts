@@ -87,6 +87,9 @@ export function redactSecrets(input: string): string {
         /(?<![a-z0-9])(api[_-]?key|access[_-]?token|auth[_-]?token|token|password|passwd|secret|aws[_-]?access[_-]?key[_-]?id|access[_-]?key[_-]?id|aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key)\s*([:=])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]{4,})/gi,
         '$1$2[REDACTED]',
       )
+      // `.netrc` entries use `login <name> password <value>` with no `:`/`=` separator, so the
+      // labelled rule above cannot see them.
+      .replace(/\b(login\s+\S+\s+password)\s+\S+/gi, '$1 [REDACTED]')
       // A bare JWT (three dot-separated base64url segments, header starting `eyJ`) can appear
       // without any `token=`/`Authorization:` label at all (e.g. a cookie value, a URL fragment).
       .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')

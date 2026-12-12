@@ -131,6 +131,53 @@ fn execute_network_workspace_command(
 }
 
 #[cfg(target_os = "macos")]
+fn macos_credential_deny_rules() -> String {
+    let mut policy = String::new();
+    // Seatbelt regex filters do not honor inline ignore-case flags. Spell out ASCII case
+    // variants for the credential names, including on case-insensitive filesystems.
+    for (names, directory) in [
+        (
+            "[.]ssh|[.]aws|[.]gnupg|[.]kube|[.]codex|[.]claude|[.]vite-user-data|[.]config/(gcloud|gh)|library/keychains",
+            true,
+        ),
+        (
+            "[.]env([.][^/]*)?|[.]npmrc|[.]pypirc|[.]netrc|[.]git-credentials|id_rsa|id_ed25519|[^/]*[.](pem|key|p12|pfx)",
+            false,
+        ),
+        (
+            "credentials([.](json|yaml|yml|toml))?|application_default_credentials[.]json|secrets[.](json|yaml|yml|toml)",
+            false,
+        ),
+        (
+            "(token|access_token|refresh_token)([.]json)?|service[-_]account[^/]*[.]json",
+            false,
+        ),
+    ] {
+        let pattern: String = names
+            .chars()
+            .map(|character| {
+                if character.is_ascii_lowercase() {
+                    format!("[{character}{}]", character.to_ascii_uppercase())
+                } else {
+                    character.to_string()
+                }
+            })
+            .collect();
+        if directory {
+            policy.push_str(&format!(
+                " (deny file-read* file-write* (regex #\"(^|/)({pattern})(/|$)\"))"
+            ));
+        } else {
+            // Names like "token" can also be ordinary source directories.
+            policy.push_str(&format!(
+                " (deny file-read* file-write* (require-all (vnode-type REGULAR-FILE) (regex #\"(^|/)({pattern})$\")))"
+            ));
+        }
+    }
+    policy
+}
+
+#[cfg(target_os = "macos")]
 fn execute_macos_workspace_command(
     root: &Path,
     protected_home: &Path,
@@ -149,49 +196,9 @@ fn execute_macos_workspace_command(
         "(version 1) (allow default) (deny file-write* (require-all (require-not (subpath {:?})) (require-not (literal \"/dev/null\")) (require-not (literal \"/dev/tty\"))))",
         root
     );
+    policy.push_str(&macos_credential_deny_rules());
     if allow_network {
         policy.push_str(" (deny network-inbound)");
-        // Seatbelt regex filters do not honor inline ignore-case flags. Spell out ASCII case
-        // variants for the credential names, including on case-insensitive filesystems.
-        for (names, directory) in [
-            (
-                "[.]ssh|[.]aws|[.]gnupg|[.]kube|[.]codex|[.]claude|[.]vite-user-data|[.]config/(gcloud|gh)|library/keychains",
-                true,
-            ),
-            (
-                "[.]env([.][^/]*)?|[.]npmrc|[.]pypirc|[.]netrc|[.]git-credentials|id_rsa|id_ed25519|[^/]*[.](pem|key|p12|pfx)",
-                false,
-            ),
-            (
-                "credentials([.](json|yaml|yml|toml))?|application_default_credentials[.]json|secrets[.](json|yaml|yml|toml)",
-                false,
-            ),
-            (
-                "(token|access_token|refresh_token)([.]json)?|service[-_]account[^/]*[.]json",
-                false,
-            ),
-        ] {
-            let pattern: String = names
-                .chars()
-                .map(|character| {
-                    if character.is_ascii_lowercase() {
-                        format!("[{character}{}]", character.to_ascii_uppercase())
-                    } else {
-                        character.to_string()
-                    }
-                })
-                .collect();
-            if directory {
-                policy.push_str(&format!(
-                    " (deny file-read* file-write* (regex #\"(^|/)({pattern})(/|$)\"))"
-                ));
-            } else {
-                // Names like "token" can also be ordinary source directories.
-                policy.push_str(&format!(
-                    " (deny file-read* file-write* (require-all (vnode-type REGULAR-FILE) (regex #\"(^|/)({pattern})$\")))"
-                ));
-            }
-        }
         policy.push_str(&format!(
             " (deny file-read* file-write* (require-all (subpath {:?}) (require-not (subpath {:?}))))",
             protected_home.join(".sprintcoder"),
@@ -916,5 +923,46 @@ fn probe() -> ProbeResult {
         available: false,
         backend: "unsupported",
         reason: Some("unsupported_platform".to_owned()),
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    fn read_under_policy(policy: &str, file: &Path) -> bool {
+        Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", policy, "--", "/bin/cat"])
+            .arg(file)
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn credential_files_are_unreadable_without_network() {
+        let dir = std::env::temp_dir().join(format!("sprint-coder-cred-{}", std::process::id()));
+        fs::create_dir_all(dir.join(".config/gh")).unwrap();
+        let denied = [
+            dir.join(".netrc"),
+            dir.join(".git-credentials"),
+            dir.join(".npmrc"),
+            dir.join(".env"),
+            dir.join(".config/gh/hosts.yml"),
+        ];
+        let allowed = dir.join("notes.txt");
+        for file in denied.iter().chain(std::iter::once(&allowed)) {
+            fs::write(file, "secret").unwrap();
+        }
+        // Same shape as the no-network policy built in execute_macos_workspace_command.
+        let policy = format!(
+            "(version 1) (allow default) (deny network*){}",
+            macos_credential_deny_rules()
+        );
+        for file in &denied {
+            assert!(!read_under_policy(&policy, file), "{file:?} must be denied");
+        }
+        assert!(read_under_policy(&policy, &allowed));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
