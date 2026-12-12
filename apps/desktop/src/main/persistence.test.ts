@@ -1770,6 +1770,21 @@ if (runsWithElectronAbi)
         ProviderQuotaExceededError,
       );
 
+      // The limit counts UTF-16 units: an emoji is 2, though SQLite length() counts it as 1.
+      const setContent = rawDb.prepare('UPDATE messages SET content = ? WHERE id = ?');
+      setContent.run('😀'.repeat(499_999), messageId);
+      persistence.appendDelta(task.id, turn.turnId, messageId, '😀');
+      expect(() => persistence.appendDelta(task.id, turn.turnId, messageId, 'b')).toThrowError(
+        ProviderQuotaExceededError,
+      );
+      expect(persistence.listMessages(task.id).at(-1)?.content).toBe('😀'.repeat(500_000));
+      // Three bytes per character must not trip the limit early.
+      setContent.run('あ'.repeat(999_999), messageId);
+      persistence.appendDelta(task.id, turn.turnId, messageId, 'い');
+      expect(() => persistence.appendDelta(task.id, turn.turnId, messageId, 'う')).toThrowError(
+        ProviderQuotaExceededError,
+      );
+
       // A message stored past the contract limit (older builds) must not break reads or completion.
       rawDb
         .prepare('UPDATE messages SET content = ? WHERE id = ?')

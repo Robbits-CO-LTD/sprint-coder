@@ -20285,23 +20285,19 @@ ${stopNotice}`,
         throw new ProviderQuotaExceededError('persisted_turn_bytes');
       // chatMessageSchema caps a message at CHAT_MESSAGE_MAX_CHARS, so stop before a message that
       // toMessage could no longer parse is written; the Turn then fails like any other quota hit.
-      // SQLite length() counts code points while the schema counts UTF-16 units (an astral
-      // character is 2), so above half the limit measure the stored text in JS instead.
-      let persistedChars =
-        turn.assistant_message_id === null
-          ? 0
-          : ((
-              this.db
-                .prepare('SELECT length(content) AS chars FROM messages WHERE id = ?')
-                .get(turn.assistant_message_id) as { chars: number } | undefined
-            )?.chars ?? 0);
-      if (persistedChars > CHAT_MESSAGE_MAX_CHARS / 2 && turn.assistant_message_id !== null)
+      // The limit counts UTF-16 units, which SQLite cannot count (length() counts code points). Text
+      // never has more UTF-16 units than UTF-8 bytes, so only measure it in JS once bytes get close.
+      let persistedChars = persistedBytes;
+      if (
+        turn.assistant_message_id !== null &&
+        delta.length > CHAT_MESSAGE_MAX_CHARS - persistedBytes
+      )
         persistedChars =
           (
             this.db
               .prepare('SELECT content FROM messages WHERE id = ?')
               .get(turn.assistant_message_id) as { content: string } | undefined
-          )?.content.length ?? persistedChars;
+          )?.content.length ?? 0;
       if (delta.length > CHAT_MESSAGE_MAX_CHARS - persistedChars)
         throw new ProviderQuotaExceededError('persisted_turn_bytes');
       const now = new Date().toISOString();
