@@ -413,6 +413,8 @@ function isCredentialFileName(name: string): boolean {
     [
       '.npmrc',
       '.pypirc',
+      '.pgpass',
+      'pgpass.conf',
       'credentials',
       'credentials.json',
       'application_default_credentials.json',
@@ -435,9 +437,15 @@ function isExternalTokenStore(
   return (
     name === '.netrc' ||
     isAtOrBelowAnyRoot(
-      [['.azure'], ['.docker'], ['.claude'], ['.config', 'gh']].map((segments) =>
-        join(home, ...segments),
-      ),
+      [
+        ['.azure'],
+        ['.docker'],
+        ['.claude'],
+        ['.config', 'gh'],
+        ['.m2', 'settings.xml'],
+        ['.m2', 'settings-security.xml'],
+        ['.subversion', 'auth'],
+      ].map((segments) => join(home, ...segments)),
       resolvedPath,
       guessUnlocatedRoots,
     )
@@ -459,6 +467,13 @@ function isAppSignInFileName(name: string): boolean {
   );
 }
 
+let sprintCoderUserDataPath: string | null = null;
+
+/** Main tells the guard where its data folder is, which a development build puts elsewhere. */
+export function setSprintCoderUserDataPath(path: string | null): void {
+  sprintCoderUserDataPath = path;
+}
+
 /**
  * Sprint Coder's own state: the project folders it keeps (`.sprint-coder`, `.sprint-coder-team`)
  * and its data folder. A read outside the Workspace never reaches them, even on a card.
@@ -474,8 +489,13 @@ export function isSprintCoderStatePath(resolvedPath: string): boolean {
     parts.includes('sprint coder')
   )
     return true;
-  const userData = process.env['SPRINT_CODER_USER_DATA_DIR'];
-  return userData !== undefined && userData.length > 0 && isAtOrBelow(userData, resolvedPath);
+  const userData = sprintCoderUserDataPath ?? process.env['SPRINT_CODER_USER_DATA_DIR'];
+  return (
+    userData !== undefined &&
+    userData.length > 0 &&
+    (isAtOrBelow(userData, resolvedPath) ||
+      isAtOrBelow(canonicalizeExistingPath(userData), resolvedPath))
+  );
 }
 
 function classifyWorkspacePath(

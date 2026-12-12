@@ -8,6 +8,7 @@ import {
   providerToolsFromSnapshot,
   providerTurnToolGuidance,
 } from './provider-workspace-tools';
+import { setSprintCoderUserDataPath } from './path-guard';
 import { approvalFactsForTool } from './approval-coordinator';
 import { externalReadGuidance, EXTERNAL_READ_GUIDANCE } from '../chat-continuation';
 
@@ -133,6 +134,68 @@ describe('external read tools', () => {
       await writeFile(join(home, '.netrc'), 'ordinary looking text');
       await expect(f.call('read_external_file', { path: join(home, '.netrc') })).rejects.toThrow();
     } finally {
+      await f.harness.dispose();
+    }
+  });
+
+  it('refuses database, Maven and Subversion credential files in the home folder', async () => {
+    const f = await fixture();
+    try {
+      const home = join(f.root, 'home');
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('USERPROFILE', home);
+      await mkdir(join(home, '.m2'), { recursive: true });
+      await mkdir(join(home, '.subversion', 'auth', 'svn.simple'), { recursive: true });
+      const files = [
+        join(home, '.pgpass'),
+        join(home, '.m2', 'settings.xml'),
+        join(home, '.subversion', 'auth', 'svn.simple', 'abc123'),
+      ];
+      for (const path of files) {
+        await writeFile(path, 'host:5432:*:user:Hunter2pw');
+        await expect(f.call('read_external_file', { path })).rejects.toThrow();
+        const request = f.authorizer.mock.calls.at(-1)![0];
+        expect(approvalFactsForTool(request, 'filesystem.external.read').resource).toMatchObject({
+          classification: 'credential',
+        });
+      }
+    } finally {
+      await f.harness.dispose();
+    }
+  });
+
+  it("never reads Sprint Coder's own data folder even when it is an ordinary path", async () => {
+    const f = await fixture();
+    try {
+      const userData = join(f.root, 'user-data');
+      await mkdir(userData, { recursive: true });
+      await writeFile(join(userData, 'state.json'), 'plain looking text');
+      vi.stubEnv('SPRINT_CODER_USER_DATA_DIR', userData);
+      await expect(
+        f.call('read_external_file', { path: join(userData, 'state.json') }),
+      ).rejects.toThrow();
+      await expect(f.call('list_external_directory', { path: userData })).rejects.toThrow();
+    } finally {
+      await f.harness.dispose();
+    }
+  });
+
+  it("never reads the development build's data folder, which no environment variable names", async () => {
+    const f = await fixture();
+    try {
+      const userData = join(f.root, '.vite-user-data');
+      await mkdir(userData, { recursive: true });
+      await writeFile(join(userData, 'state.json'), 'plain looking text');
+      vi.stubEnv('SPRINT_CODER_USER_DATA_DIR', undefined);
+      setSprintCoderUserDataPath(userData);
+      const asked = f.authorizer.mock.calls.length;
+      await expect(
+        f.call('read_external_file', { path: join(userData, 'state.json') }),
+      ).rejects.toThrow();
+      await expect(f.call('list_external_directory', { path: userData })).rejects.toThrow();
+      expect(f.authorizer.mock.calls.length).toBe(asked);
+    } finally {
+      setSprintCoderUserDataPath(null);
       await f.harness.dispose();
     }
   });
