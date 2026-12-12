@@ -1015,6 +1015,7 @@ type TurnRow = {
   resolution_json: string | null;
   provider_usage_json: string | null;
   created_at: string;
+  updated_at: string;
 };
 type QueueRow = {
   ordinal: number;
@@ -7290,6 +7291,7 @@ function readStoredFailureDiagnostic(serialized: string | null): PersistedFailur
 }
 
 export class SqlitePersistenceClient implements PersistenceClient {
+  private readonly openedAt = new Date().toISOString();
   private readonly db: Database.Database;
   private readonly contextLedger: ContextLedger;
   private nativeMutationAuthorityDisabled = false;
@@ -14873,6 +14875,8 @@ export class SqlitePersistenceClient implements PersistenceClient {
         current.goal !== null &&
         current.goal_status === 'active' &&
         current.goal_turn_id === turnId;
+      // Read before the Turn closes: closing rewrites updated_at to now.
+      const lastTurnActivityAt = ownsGoal ? this.getTurn(taskId, turnId).updated_at : null;
       const { event, goalReport } = this.completeTurnInTransaction(
         taskId,
         turnId,
@@ -14884,13 +14888,20 @@ export class SqlitePersistenceClient implements PersistenceClient {
       );
       if (!ownsGoal) return { event, task: null };
       const now = new Date();
+      // An interrupted Turn was closed by the next launch, so the time the app stayed closed is not
+      // Goal time: count only up to the last time the app recorded the Turn as running
+      // (Turn activity, recordActiveGoalTurnTime, or close).
+      const lastTurnActivityMs =
+        state === 'interrupted' && lastTurnActivityAt !== null
+          ? new Date(lastTurnActivityAt).getTime()
+          : Number.NaN;
+      const endMs = Number.isNaN(lastTurnActivityMs)
+        ? now.getTime()
+        : Math.min(now.getTime(), lastTurnActivityMs);
       const activeSeconds =
         current.goal_updated_at === null
           ? 0
-          : Math.max(
-              0,
-              Math.floor((now.getTime() - new Date(current.goal_updated_at).getTime()) / 1000),
-            );
+          : Math.max(0, Math.floor((endMs - new Date(current.goal_updated_at).getTime()) / 1000));
       const report =
         state === 'completed'
           ? goalDecision(goalReport, readGoalReport(current), current.goal_auto_turns)
@@ -21208,8 +21219,35 @@ ${stopNotice}`,
     })();
   }
 
+  /**
+   * Marks running Goal Turns as still running now. A Turn waiting for approval or for a long step
+   * writes nothing by itself, so without this its last activity says nothing about when the app
+   * stopped. Called on a timer (covers a crash) and from close (covers a normal quit).
+   * Turns left over from an earlier launch are skipped: if startup fails before they are
+   * interrupted, marking them here would count the time the app stayed closed.
+   */
+  recordActiveGoalTurnTime(): void {
+    this.db
+      .prepare(
+        `UPDATE turns SET updated_at = ?
+          WHERE state IN ('queued', 'understanding', 'planning', 'executing', 'waiting_approval',
+                          'blocked', 'synthesizing', 'canceling')
+            AND updated_at >= ?
+            AND id IN (SELECT goal_turn_id FROM tasks
+                        WHERE goal IS NOT NULL AND goal_status = 'active'
+                          AND goal_turn_id IS NOT NULL)`,
+      )
+      .run(new Date().toISOString(), this.openedAt);
+  }
+
   close(): void {
-    this.db.close();
+    try {
+      if (this.db.open) this.recordActiveGoalTurnTime();
+    } catch {
+      // Best effort: the timer already recorded a recent time, and closing must not fail on this.
+    } finally {
+      this.db.close();
+    }
   }
 
   private assembleContextInTransaction(

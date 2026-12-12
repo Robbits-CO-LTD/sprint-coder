@@ -106,6 +106,8 @@ let persistence: SqlitePersistenceClient | null = null;
 let nativeSafeFs: NativeSafeFs | null = null;
 let router: IpcRouter | null = null;
 let autoUpdateController: AutoUpdateController | null = null;
+let goalTimeTimer: NodeJS.Timeout | null = null;
+const GOAL_TIME_RECORD_INTERVAL_MS = 60_000;
 let shutdownCommitted = false;
 let shutdownInFlight = false;
 // The profile's theme, read on first use (after the profile's folder is decided, below).
@@ -261,6 +263,13 @@ if (squirrelStartup || !hasLock) {
         return workspace.roots.find((root) => root.rootId === rootId) ?? null;
       });
       await persistence.reconcileProjectFolderIdentities(projectFolderIdentity);
+      goalTimeTimer = setInterval(() => {
+        try {
+          persistence?.recordActiveGoalTurnTime();
+        } catch (error) {
+          secureLogger.warn('Goal running time could not be recorded', error);
+        }
+      }, GOAL_TIME_RECORD_INTERVAL_MS);
       reportDesktopControlAvailability();
       mainWindow = createWindow();
       const trustedOrigin =
@@ -463,6 +472,8 @@ async function disposeApplicationResources(): Promise<void> {
   } catch (error) {
     secureLogger.error('CommandRunner shutdown did not fully drain', error);
   }
+  if (goalTimeTimer !== null) clearInterval(goalTimeTimer);
+  goalTimeTimer = null;
   try {
     persistence?.close();
   } catch (error) {

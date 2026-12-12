@@ -2261,6 +2261,78 @@ if (runsWithElectronAbi)
       }
     });
 
+    it('does not count the time the app stayed closed as Goal time after a restart (issue #1596)', () => {
+      const { persistence, path } = createPersistence();
+      const task = persistence.createTask('goal closed time');
+      const goal = persistence.startGoalTurn(task.id, '閉じていた時間を含めない');
+      persistence.close();
+
+      const tamper = new Database(path);
+      tamper
+        .prepare('UPDATE tasks SET goal_updated_at = ? WHERE id = ?')
+        .run('2026-01-01T00:00:00.000Z', task.id);
+      tamper
+        .prepare('UPDATE turns SET updated_at = ? WHERE id = ?')
+        .run('2026-01-01T00:00:30.000Z', goal.started.turnId);
+      tamper.close();
+
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.interruptActiveTurns()).toBe(1);
+        expect(reopened.getTask(task.id).goalState?.timeUsedSeconds).toBe(30);
+      } finally {
+        reopened.close();
+      }
+    });
+
+    it('counts the time the app stayed open while a Goal Turn recorded no activity', () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      let client: SqlitePersistenceClient | null = null;
+      try {
+        const at = (minutes: number) =>
+          vi.setSystemTime(Date.parse('2026-01-01T00:00:00.000Z') + minutes * 60_000);
+        at(0);
+        const { persistence, path } = createPersistence();
+        client = persistence;
+        const task = persistence.createTask('goal open time');
+        const goal = persistence.startGoalTurn(task.id, '承認待ちの時間を含める');
+        const turnUpdatedAt = () => {
+          const reader = new Database(path);
+          try {
+            return (
+              reader
+                .prepare('SELECT updated_at FROM turns WHERE id = ?')
+                .get(goal.started.turnId) as { updated_at: string }
+            ).updated_at;
+          } finally {
+            reader.close();
+          }
+        };
+
+        // The timer keeps the time current, so a crash loses at most one interval.
+        at(30);
+        persistence.recordActiveGoalTurnTime();
+        expect(turnUpdatedAt()).toBe('2026-01-01T00:30:00.000Z');
+
+        // A normal quit records the closing time.
+        at(60);
+        persistence.close();
+
+        // A launch that fails before interrupting the old Turn must not extend it.
+        at(600);
+        new SqlitePersistenceClient(path).close();
+        expect(turnUpdatedAt()).toBe('2026-01-01T01:00:00.000Z');
+
+        at(1_200);
+        client = new SqlitePersistenceClient(path);
+        expect(client.interruptActiveTurns()).toBe(1);
+        expect(client.getTask(task.id).goalState?.timeUsedSeconds).toBe(3_600);
+      } finally {
+        client?.close();
+        vi.useRealTimers();
+      }
+    });
+
     it('binds Goal lifecycle controls to its Turn and records terminal usage', () => {
       const { persistence, path } = createPersistence();
       const task = persistence.createTask('goal lifecycle');
