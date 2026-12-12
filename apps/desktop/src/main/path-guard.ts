@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import type { PathClassification, PermissionResource } from '@sprint-coder/domain';
-import { canonicalizeExistingPath, pathsEquivalent } from '../path-comparison';
+import { canonicalizeExistingPath, foldDataVolumeAlias, pathsEquivalent } from '../path-comparison';
 
 export type PathOperation = 'read' | 'write' | 'rename' | 'delete';
 export type FileIdentity = {
@@ -479,12 +479,15 @@ export function isSprintCoderStatePath(resolvedPath: string): boolean {
 }
 
 function classifyWorkspacePath(
-  workspacePath: string,
-  resolvedPath: string,
+  workspacePathInput: string,
+  resolvedPathInput: string,
   workspaceAuthority?: 'sealed-team-isolation',
   guessUnlocatedRoots = true,
   externalRead = false,
 ): PathClassification {
+  // The macOS `/System/Volumes/Data` spelling must not hide a credential folder behind the OS one.
+  const workspacePath = foldDataVolumeAlias(workspacePathInput);
+  const resolvedPath = foldDataVolumeAlias(resolvedPathInput);
   const classification = classifyPathByPlace(
     workspacePath,
     resolvedPath,

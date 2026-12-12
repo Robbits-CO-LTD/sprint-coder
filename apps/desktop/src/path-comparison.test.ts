@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { pathComparisonKey, pathsEquivalent } from './path-comparison';
+import { foldDataVolumeAlias, pathComparisonKey, pathsEquivalent } from './path-comparison';
 
 describe('path comparison', () => {
   it('folds Windows drive, separator, and tail casing into one identity', () => {
@@ -12,5 +12,22 @@ describe('path comparison', () => {
 
   it('preserves case-sensitive path identities on POSIX platforms', () => {
     expect(pathsEquivalent('/workspace/Src/App.ts', '/workspace/src/app.ts', 'linux')).toBe(false);
+  });
+});
+
+describe('foldDataVolumeAlias', () => {
+  it('folds the macOS Data volume spelling back to the plain path', () => {
+    expect(foldDataVolumeAlias('/System/Volumes/Data/Users/a/.ssh/config', 'darwin')).toBe(
+      '/Users/a/.ssh/config',
+    );
+    expect(foldDataVolumeAlias('/System/Volumes/Data', 'darwin')).toBe('/');
+  });
+
+  it('leaves other paths and other platforms unchanged', () => {
+    expect(foldDataVolumeAlias('/System/Library/x', 'darwin')).toBe('/System/Library/x');
+    expect(foldDataVolumeAlias('/System/Volumes/DataX/a', 'darwin')).toBe(
+      '/System/Volumes/DataX/a',
+    );
+    expect(foldDataVolumeAlias('/System/Volumes/Data/a', 'linux')).toBe('/System/Volumes/Data/a');
   });
 });

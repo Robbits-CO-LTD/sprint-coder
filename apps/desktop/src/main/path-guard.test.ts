@@ -24,6 +24,7 @@ import {
   protectedWorkspaceRootLocationUnknown,
   revalidatePathGuard,
   setProtectedRootRealpathForTesting,
+  externalPermissionResourceFromGuard,
   workspacePermissionResourceFromGuard,
   workspaceMutationBinding,
 } from './path-guard';
@@ -365,6 +366,30 @@ if ($size -eq 0 -or $size -ge 32768) { throw 'GetShortPathNameW failed' }
       code: 'UNSUPPORTED_RACE_SAFE_OPERATION',
     } satisfies Partial<PathGuardError>);
   });
+
+  it.runIf(process.platform === 'darwin')(
+    'keeps a credential folder refused when read through the macOS Data volume alias',
+    async () => {
+      const { root } = await fixture();
+      const home = await realpath(root);
+      await mkdir(join(home, '.ssh'));
+      await writeFile(join(home, '.ssh', 'config'), 'Host *');
+      const originalHome = process.env['HOME'];
+      process.env['HOME'] = home;
+      try {
+        const aliased = `/System/Volumes/Data${join(home, '.ssh', 'config')}`;
+        const guard = await createPathGuard({
+          workspacePath: parse(home).root,
+          targetPath: aliased,
+          operation: 'read',
+        });
+        expect(externalPermissionResourceFromGuard(guard).classification).toBe('credential');
+      } finally {
+        if (originalHome === undefined) delete process.env['HOME'];
+        else process.env['HOME'] = originalHome;
+      }
+    },
+  );
 
   it('derives protected classification and workspace identity from the guard', async () => {
     const { workspace } = await fixture();

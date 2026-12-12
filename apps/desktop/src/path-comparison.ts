@@ -24,3 +24,22 @@ export function canonicalizeExistingPath(path: string): string {
     return resolve(path);
   }
 }
+
+const DATA_VOLUME_ALIAS = '/System/Volumes/Data';
+
+/**
+ * macOS exposes the user volume a second time under `/System/Volumes/Data`, and `realpath` keeps
+ * that spelling. Folding it back to the plain path lets place and rule checks see the same
+ * `/Users/...` they were written for. Other platforms and other `/System` paths are unchanged.
+ */
+export function foldDataVolumeAlias(
+  path: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform !== 'darwin') return path;
+  const normalized = normalize(path);
+  if (normalized === DATA_VOLUME_ALIAS) return '/';
+  return normalized.startsWith(`${DATA_VOLUME_ALIAS}/`)
+    ? normalized.slice(DATA_VOLUME_ALIAS.length)
+    : path;
+}

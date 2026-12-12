@@ -13,6 +13,7 @@ import {
 } from '@sprint-coder/domain';
 import type { EffectiveWorkspaceSet } from '@sprint-coder/contracts';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { foldDataVolumeAlias } from '../path-comparison';
 import {
   matchProjectPermissionRules,
   projectRuleAllowsReadTree,
@@ -388,25 +389,30 @@ export class PermissionBroker {
     // path can sit outside the resolved guard's folder (/tmp vs /private/tmp); such a path is
     // matched from its own folder instead of being refused for lying outside the guard's folder.
     const baseFor = (path: string) => {
-      const name = relative(guard.workspacePath, path);
+      const workspacePath = foldDataVolumeAlias(guard.workspacePath);
+      const name = relative(workspacePath, path);
       return isAbsolute(name) || name === '..' || name.startsWith('..' + sep)
         ? dirname(path)
-        : guard.workspacePath;
+        : workspacePath;
     };
-    return (path) =>
-      fileRuleDecision(globalRestrictions, 'Read', baseFor(path), path) !== 'deny' &&
-      restrictions.every(({ root, settings }) => {
-        if (fileRuleDecision(settings, 'Read', baseFor(path), path) === 'deny') return false;
-        const fold = (value: string) =>
-          process.platform === 'linux' ? value : value.normalize('NFC').toLowerCase();
-        const name = relative(fold(root), fold(path));
-        return (
-          isAbsolute(name) ||
-          name === '..' ||
-          name.startsWith('..' + sep) ||
-          matchProjectPermissionRules(settings, { tool: 'Read', relativePath: name }) !== 'deny'
-        );
-      });
+    return (rawPath) => {
+      const path = foldDataVolumeAlias(rawPath);
+      return (
+        fileRuleDecision(globalRestrictions, 'Read', baseFor(path), path) !== 'deny' &&
+        restrictions.every(({ root, settings }) => {
+          if (fileRuleDecision(settings, 'Read', baseFor(path), path) === 'deny') return false;
+          const fold = (value: string) =>
+            process.platform === 'linux' ? value : value.normalize('NFC').toLowerCase();
+          const name = relative(fold(foldDataVolumeAlias(root)), fold(path));
+          return (
+            isAbsolute(name) ||
+            name === '..' ||
+            name.startsWith('..' + sep) ||
+            matchProjectPermissionRules(settings, { tool: 'Read', relativePath: name }) !== 'deny'
+          );
+        })
+      );
+    };
   }
 
   projectDecision(input: PermissionEvaluationInput): 'deny' | 'allow' | null {
