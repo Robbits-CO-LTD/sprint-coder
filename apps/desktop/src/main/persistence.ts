@@ -20190,7 +20190,9 @@ ${stopNotice}`,
   startNextQueued(taskId: string): QueueTransition {
     return this.db.transaction(() => {
       this.assertTask(taskId);
-      this.assertTaskNotMutationQuarantined(taskId);
+      // Quarantine only holds the next start back (the queue stays queued). Throwing here would
+      // roll back Stop and the Turn snapshot, which run this inside their own transaction.
+      if (this.isTaskMutationQuarantined(taskId)) return null;
       if (this.getActiveTurnId(taskId) !== null) return null;
       const row = this.db
         .prepare(
@@ -23165,14 +23167,19 @@ ${stopNotice}`,
     this.getTaskRow(taskId);
   }
 
-  private assertTaskNotMutationQuarantined(taskId: string): void {
-    const active = this.db
-      .prepare(
-        `SELECT 1 FROM task_mutation_quarantines
+  private isTaskMutationQuarantined(taskId: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM task_mutation_quarantines
          WHERE task_id = ? AND cleared_at IS NULL LIMIT 1`,
-      )
-      .get(taskId);
-    if (active !== undefined) throw new MutationQuarantinedError();
+        )
+        .get(taskId) !== undefined
+    );
+  }
+
+  private assertTaskNotMutationQuarantined(taskId: string): void {
+    if (this.isTaskMutationQuarantined(taskId)) throw new MutationQuarantinedError();
   }
 
   private getTurn(taskId: string, turnId: string): TurnRow {
