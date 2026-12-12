@@ -67,10 +67,17 @@ describe('TaskHeader Team button', () => {
     expect(button).not.toContain('<small');
   });
 
-  it('has no manual graph button; a graph opens from the reply that rendered it', () => {
+  it('keeps reply graphs out of the header and shows work history only for a Team', () => {
+    withTeam(false);
     const html = renderToStaticMarkup(<TaskHeader task={task} onToggleTeam={() => {}} />);
     expect(html).not.toContain('graph-toggle');
     expect(html).not.toContain('グラフ');
+    withTeam(true);
+    const team = renderToStaticMarkup(<TaskHeader task={task} onToggleTeam={() => {}} />);
+    expect(team).not.toContain('graph-toggle');
+    expect(team).toContain('aria-label="Teamの作業グラフ"');
+    const hidden = renderToStaticMarkup(<TaskHeader task={task} inert onToggleTeam={() => {}} />);
+    expect(hidden).not.toContain('作業グラフ');
   });
 
   it('omits the placeholder overflow control', () => {

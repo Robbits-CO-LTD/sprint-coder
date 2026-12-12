@@ -23,6 +23,7 @@ import {
   parentAgentOf,
 } from './placement';
 import { ArrowLeft, List } from '../icons';
+import { TeamGraphButton } from '../TeamGraphPanel';
 import { TeamPolicyDialog, TeamPolicyTrigger } from '../TeamPolicyDialog';
 import {
   TeamRetainedWorktreesDialog,
@@ -1200,6 +1201,7 @@ function TeamHeaderOverlay({
       >
         <List size={14} /> List表示
       </button>
+      <TeamGraphButton key={task.id} taskId={task.id} />
       <TeamPolicyTrigger onOpen={onOpenPolicy} />
       <TeamRetainedWorktreesTrigger
         count={retainedWorktreeCount(detail)}
