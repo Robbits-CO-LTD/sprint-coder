@@ -12789,6 +12789,49 @@ if (runsWithElectronAbi)
       persistence.close();
     });
 
+    it('keeps stopping the remaining Workers when one Worker stop is unconfirmed', async () => {
+      const persistence = createPersistence();
+      const task = persistence.createTask();
+      const stopped: string[] = [];
+      let failingId = '';
+      const runtime: TeamWorkerRuntime = {
+        start: async () => ({ pid: null }),
+        stop: async (agentId) => {
+          stopped.push(agentId);
+          if (agentId === failingId) throw new Error('CLIの停止を確認できませんでした。');
+        },
+        execute: async () => {
+          throw new Error('not used');
+        },
+      };
+      const coordinator = new TeamCoordinator(persistence, runtime);
+      const workers = [];
+      for (const role of ['one', 'two', 'three'])
+        workers.push(
+          await coordinator.hireWorker({
+            taskId: task.id,
+            role,
+            objective: role,
+            contextInheritancePolicy: 'none',
+            writeCapable: false,
+          }),
+        );
+      failingId = workers[0]!.id;
+
+      await expect(coordinator.stopAll(task.id)).rejects.toThrow(
+        'CLIの停止を確認できませんでした。',
+      );
+      expect(new Set(stopped)).toEqual(new Set(workers.map(({ id }) => id)));
+      const detail = coordinator.get(task.id)!;
+      const state = (id: string) => detail.workers.find((worker) => worker.id === id)?.state;
+      expect(state(workers[1]!.id)).toBe('stopped');
+      expect(state(workers[2]!.id)).toBe('stopped');
+      // The Worker whose stop is unconfirmed is not reported as stopped, and the Team stays open.
+      expect(state(workers[0]!.id)).not.toBe('stopped');
+      expect(detail.team.state).not.toBe('completed');
+      persistence.close();
+    });
+
     it('re-forms a completed Team when a later turn explicitly hires a fresh Worker', async () => {
       const persistence = createPersistence();
       const task = persistence.createTask();
