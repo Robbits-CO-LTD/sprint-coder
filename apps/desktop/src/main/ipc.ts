@@ -4875,7 +4875,12 @@ export class IpcRouter {
             return { ordinal: queued.ordinal };
           },
         );
-        if (result.executed && queueEvent !== undefined) this.publish(queueEvent);
+        if (result.executed && queueEvent !== undefined) {
+          this.publish(queueEvent);
+          // The Turn may have finished while this message was on its way (the Composer still
+          // showed it as running), and nothing else would start the queue after that.
+          this.startQueuedWhenIdle(input.taskId);
+        }
         return result.value;
       },
     );
@@ -6609,6 +6614,16 @@ export class IpcRouter {
     this.publish(started.event);
     for (const event of started.contextUsageEvents) this.publish(event);
     void this.startSelectedRuntime(started, userChatInput);
+  }
+
+  private startQueuedWhenIdle(taskId: string): void {
+    if (
+      this.persistence.getActiveTurnId(taskId) !== null ||
+      this.quarantinedRuntimeTasks.has(taskId) ||
+      !this.updateInstallMutationGate.isAccepting()
+    )
+      return;
+    this.dispatchQueueTransition(this.persistence.startNextQueued(taskId));
   }
 
   private dispatchQueueTransition(transition: QueueTransition): void {
