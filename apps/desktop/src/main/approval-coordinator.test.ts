@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -739,6 +739,40 @@ describe('ApprovalCoordinator', () => {
         'APPROVAL_DECISION_NOT_ALLOWED',
       );
       expect(harness.persistence.grants).toEqual([]);
+      harness.coordinator.resolve(resolveCommand(approval, 'allow_once'));
+      await expect(first).resolves.toMatchObject({ content: '# Review' });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('shows the file an outside read really opens, not the symlink name the AI passed', async () => {
+    const harness = createHarness();
+    const root = await mkdtemp(join(tmpdir(), 'sprint-symlink-read-'));
+    try {
+      const skill = join(root, '.codex', 'skills', 'review', 'SKILL.md');
+      await mkdir(join(root, '.codex', 'skills', 'review'), { recursive: true });
+      await writeFile(skill, '# Review');
+      const link = join(root, 'notes.md');
+      await symlink(skill, link);
+      const realSkill = await realpath(skill);
+      const tools = new ProviderWorkspaceTools({
+        workspaceFor: () => null,
+        rootIdentityFor: () => undefined,
+        policyEpochFor: () => 7,
+        authorizer: harness.coordinator.authorizeTool.bind(harness.coordinator),
+      });
+      tools.startTurn(toolContext, 'codex', { externalRead: true });
+      const first = tools.broker.dispatch({
+        ...toolContext,
+        callId: 'symlink-read',
+        providerName: 'read_external_file',
+        input: { path: link },
+      });
+      const approval = await waitForPublished(harness);
+      expect(approval.display?.target).toContain(realSkill);
+      expect(approval.display?.target).toContain(link);
+      expect(approval.display?.execution).toContain(realSkill);
       harness.coordinator.resolve(resolveCommand(approval, 'allow_once'));
       await expect(first).resolves.toMatchObject({ content: '# Review' });
     } finally {
