@@ -4876,6 +4876,42 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
       }
     });
 
+    it('does not record a Graph Worker as stopped when another Worker stop also failed', async () => {
+      const g = await unconfirmedExitGraph();
+      try {
+        const hire = (role: string) =>
+          g.coordinator.hireWorker({
+            taskId: g.f.task.id,
+            role,
+            objective: role,
+            contextInheritancePolicy: 'none',
+            writeCapable: false,
+          });
+        const failing = await hire('failing');
+        const idle = await hire('idle');
+        g.stop.mockImplementation(async (agentId: string) => {
+          if (agentId === failing.id) throw new Error('CLIの停止を確認できませんでした。');
+        });
+        await expect(g.coordinator.stopAll(g.f.task.id)).rejects.toMatchObject({
+          message: expect.stringContaining('Graph Worker stop is unconfirmed'),
+          errors: [
+            expect.objectContaining({ message: 'CLIの停止を確認できませんでした。' }),
+            expect.objectContaining({ message: 'Graph Worker stop is unconfirmed' }),
+          ],
+        });
+        const state = (id: string) =>
+          g.f.persistence.getTeamSnapshot(g.mission.teamId).agents.find((agent) => agent.id === id)
+            ?.state;
+        const graphWorkerId = g.f.persistence.getTeamExecution(g.executionId).assigneeAgentId;
+        expect(g.f.persistence.getTeamExecution(g.executionId).state).toBe('waiting_resume');
+        expect(state(graphWorkerId)).not.toBe('stopped');
+        expect(state(failing.id)).not.toBe('stopped');
+        expect(state(idle.id)).toBe('stopped');
+      } finally {
+        await g.close();
+      }
+    });
+
     it('does not finish a Team while a Graph integration hold still owns resources (issue #628)', async () => {
       const { f, a, run } = await sealedWriteFixture();
       const hold = f.persistence.holdGraphIntegration({

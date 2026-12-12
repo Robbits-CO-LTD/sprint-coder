@@ -5158,7 +5158,39 @@ export class TeamCoordinator {
       const workers = this.persistence
         .getTeamSnapshot(team.id)
         .agents.filter(({ kind }) => kind === 'worker');
-      for (const worker of workers) await this.cancelWorkerExecutions(team.id, worker.id);
+      // One Worker whose stop cannot be confirmed must not leave the others running. Try every
+      // Worker, then report the failures together without claiming the unconfirmed ones stopped.
+      const stopFailures: unknown[] = [];
+      const unconfirmedWorkerIds = new Set<string>();
+      for (const worker of workers) {
+        try {
+          await this.cancelWorkerExecutions(team.id, worker.id);
+        } catch (error) {
+          stopFailures.push(error);
+          unconfirmedWorkerIds.add(worker.id);
+        }
+      }
+      if (stopFailures.length > 0) {
+        for (const worker of workers) {
+          if (unconfirmedWorkerIds.has(worker.id)) continue;
+          // An unconfirmed Graph stop does not throw: its execution is left waiting to resume.
+          if (this.hasUnfinishedGraphExecution(team.id, worker.id)) {
+            stopFailures.push(new Error('Graph Worker stop is unconfirmed'));
+            continue;
+          }
+          if (!['done', 'failed', 'stopped'].includes(worker.state))
+            this.persistence.transitionWorkerState(worker.id, 'stopped');
+          this.persistence.setWorkerCurrentActivity(worker.id, null, this.isoNow());
+        }
+        this.emit(taskId, team.id);
+        if (stopFailures.length === 1) throw stopFailures[0];
+        throw new AggregateError(
+          stopFailures,
+          stopFailures
+            .map((error) => (error instanceof Error ? error.message : String(error)))
+            .join(' / '),
+        );
+      }
       const graphMissions = this.persistence
         .listTeamMissions(team.id)
         .filter(
@@ -5203,6 +5235,17 @@ export class TeamCoordinator {
       this.emit(taskId, team.id);
       return this.detail(team.id);
     });
+  }
+
+  private hasUnfinishedGraphExecution(teamId: string, workerId: string): boolean {
+    return this.persistence
+      .listTeamExecutions(teamId)
+      .some(
+        (execution) =>
+          execution.assigneeAgentId === workerId &&
+          !['completed', 'failed', 'canceled'].includes(execution.state) &&
+          this.persistence.getTeamMissionForExecution(execution.id)?.mode === 'graph',
+      );
   }
 
   private async cancelWorkerExecutions(teamId: string, workerId: string): Promise<void> {
