@@ -17,10 +17,10 @@ export const capabilities = [
 export type Capability = (typeof capabilities)[number];
 
 /**
- * Capabilities a person approves one call at a time, under every access preset (Issue #546).
+ * Capabilities a person approves one call at a time, outside Full access (Issue #546).
  *
  * Adding to a Project's memory and creating a Skill Draft each leave something behind that later
- * Turns read, so neither is covered by a preset allow, a remembered or Task grant, or the Auto
+ * Turns read, so neither is covered by a remembered or Task grant or the Auto
  * reviewer. A deny still wins: these are asked about only after every deny stage has passed.
  */
 export const PER_CALL_HUMAN_APPROVAL_CAPABILITIES = [
@@ -242,6 +242,8 @@ export type ReviewerDecision = ReviewerDecisionFacts &
   );
 
 export type PermissionPolicy = {
+  /** Issued by the preset expansion, never derived from a tool or grant. */
+  accessPreset?: AccessPreset;
   managedDeny: readonly PermissionRule[];
   projectDeny: readonly PermissionRule[];
   immutableDeny?: readonly PermissionRule[];
@@ -308,7 +310,7 @@ export type ExecutionPermit = {
 
 export type ExpandedAccessPolicy = Pick<
   PermissionPolicy,
-  'approvalPolicy' | 'approvalReason' | 'allowRules' | 'immutableDeny'
+  'accessPreset' | 'approvalPolicy' | 'approvalReason' | 'allowRules' | 'immutableDeny'
 >;
 
 const SAFE_AUTO_RULES: readonly PermissionRule[] = [
@@ -367,15 +369,23 @@ export const FULL_PRESET_AUDIT_REASON = 'preset_full';
 
 const FULL_RULES: readonly PermissionRule[] = [
   ...SAFE_AUTO_RULES,
-  // Full access means the user already accepted that this Task's Workspace files reach the
-  // Provider, so a per-file disclosure prompt asks a question they have answered. The content
-  // is redacted either way; only the prompt is removed, and only for Workspace-classified
-  // paths — a protected path stays with the immutable deny below.
+  {
+    capability: 'workspace.read',
+    resourceSet: { kind: 'path-classification', classifications: ['app-private', 'os-protected'] },
+    operations: ['read'],
+    auditReason: FULL_PRESET_AUDIT_REASON,
+  },
+  ...PER_CALL_HUMAN_APPROVAL_CAPABILITIES.map((capability) => ({
+    capability,
+    resourceSet: { kind: 'all' as const },
+    operations: ['write'] as const,
+    auditReason: FULL_PRESET_AUDIT_REASON,
+  })),
   {
     capability: 'workspace.read',
     resourceSet: {
       kind: 'provider-disclosure',
-      pathClassifications: ['workspace'],
+      pathClassifications: ['workspace', 'app-private', 'os-protected'],
       classifications: ['sensitive', 'uncertain'],
     },
     operations: ['read'],
@@ -383,19 +393,28 @@ const FULL_RULES: readonly PermissionRule[] = [
   },
   {
     capability: 'workspace.write',
-    resourceSet: { kind: 'path-classification', classifications: ['workspace'] },
+    resourceSet: {
+      kind: 'path-classification',
+      classifications: ['workspace', 'app-private', 'os-protected'],
+    },
     operations: ['write'],
     auditReason: FULL_PRESET_AUDIT_REASON,
   },
   {
     capability: 'filesystem.external.read',
-    resourceSet: { kind: 'path-classification', classifications: ['external'] },
+    resourceSet: {
+      kind: 'path-classification',
+      classifications: ['external', 'app-private', 'os-protected'],
+    },
     operations: ['read'],
     auditReason: FULL_PRESET_AUDIT_REASON,
   },
   {
     capability: 'filesystem.external.write',
-    resourceSet: { kind: 'path-classification', classifications: ['external'] },
+    resourceSet: {
+      kind: 'path-classification',
+      classifications: ['external', 'app-private', 'os-protected'],
+    },
     operations: ['write'],
     auditReason: FULL_PRESET_AUDIT_REASON,
   },
@@ -442,16 +461,16 @@ const PROTECTED_PATH_CLASSIFICATIONS: readonly PathClassification[] = [
 /**
  * Protected places a read outside the Workspace asks about instead of refusing: app data such as
  * `~/.codex` or `.git`, and OS folders such as `/etc`. Each read is decided by the person on its
- * own card under every preset — no preset allow, remembered or Task grant, or Auto reviewer
+ * own card outside Full access — no preset allow, remembered or Task grant, or Auto reviewer
  * answers for them. Credential folders and files, signing and update keys, and paths that cannot
- * be classified stay refused, and so does every write to a protected place.
+ * be classified stay refused under all presets.
  */
 export const EXTERNAL_READ_ASK_CLASSIFICATIONS = [
   'app-private',
   'os-protected',
 ] as const satisfies readonly PathClassification[];
 
-/** Evaluation reason for a read of a protected place outside the Workspace (always asked). */
+/** Evaluation reason for a read of a protected place outside the Workspace outside Full access. */
 export const PROTECTED_EXTERNAL_READ_APPROVAL_REASON = 'protected_external_read_approval';
 
 /** True for a read outside the Workspace that lands in a protected place a person may allow. */
@@ -476,48 +495,54 @@ const EXTERNAL_READ_DENIED_CLASSIFICATIONS: readonly PathClassification[] =
       ),
   );
 
-const IMMUTABLE_DENY_RULES: readonly PermissionRule[] = [
-  {
-    capability: 'workspace.read',
-    resourceSet: {
-      kind: 'path-classification',
-      classifications: PROTECTED_PATH_CLASSIFICATIONS,
+function immutableDenyRules(
+  protectedPaths: readonly PathClassification[],
+): readonly PermissionRule[] {
+  return [
+    {
+      capability: 'workspace.read',
+      resourceSet: {
+        kind: 'path-classification',
+        classifications: protectedPaths,
+      },
+      operations: ['read'],
+      auditReason: 'immutable_protected_resource',
     },
-    operations: ['read'],
-    auditReason: 'immutable_protected_resource',
-  },
-  {
-    capability: 'filesystem.external.read',
-    resourceSet: {
-      kind: 'path-classification',
-      classifications: EXTERNAL_READ_DENIED_CLASSIFICATIONS,
+    {
+      capability: 'filesystem.external.read',
+      resourceSet: {
+        kind: 'path-classification',
+        classifications: EXTERNAL_READ_DENIED_CLASSIFICATIONS,
+      },
+      operations: ['read'],
+      auditReason: 'immutable_protected_resource',
     },
-    operations: ['read'],
-    auditReason: 'immutable_protected_resource',
-  },
-  ...(['workspace.write', 'filesystem.external.write'] as const).map((capability) => ({
-    capability,
-    resourceSet: {
-      kind: 'path-classification' as const,
-      classifications: PROTECTED_PATH_CLASSIFICATIONS,
+    ...(['workspace.write', 'filesystem.external.write'] as const).map((capability) => ({
+      capability,
+      resourceSet: {
+        kind: 'path-classification' as const,
+        classifications: protectedPaths,
+      },
+      operations: ['write'] as const,
+      auditReason: 'immutable_protected_resource',
+    })),
+    // The same protected paths, denied on the lane that asks about disclosed bytes rather than
+    // about the path. A `path-classification` set only matches path resources, so without this the
+    // protected-path deny would be bypassable by reading the file through a Provider disclosure.
+    {
+      capability: 'workspace.read',
+      resourceSet: {
+        kind: 'provider-disclosure',
+        pathClassifications: protectedPaths,
+        classifications: ['sensitive', 'uncertain'],
+      },
+      operations: ['read'],
+      auditReason: 'immutable_protected_resource',
     },
-    operations: ['write'] as const,
-    auditReason: 'immutable_protected_resource',
-  })),
-  // The same protected paths, denied on the lane that asks about disclosed bytes rather than
-  // about the path. A `path-classification` set only matches path resources, so without this the
-  // protected-path deny would be bypassable by reading the file through a Provider disclosure.
-  {
-    capability: 'workspace.read',
-    resourceSet: {
-      kind: 'provider-disclosure',
-      pathClassifications: PROTECTED_PATH_CLASSIFICATIONS,
-      classifications: ['sensitive', 'uncertain'],
-    },
-    operations: ['read'],
-    auditReason: 'immutable_protected_resource',
-  },
-];
+  ];
+}
+const IMMUTABLE_DENY_RULES = immutableDenyRules(PROTECTED_PATH_CLASSIFICATIONS);
+const FULL_IMMUTABLE_DENY_RULES = immutableDenyRules(EXTERNAL_READ_DENIED_CLASSIFICATIONS);
 
 export function expandAccessPreset(preset: AccessPreset): ExpandedAccessPolicy {
   if (preset === 'ask')
@@ -536,9 +561,10 @@ export function expandAccessPreset(preset: AccessPreset): ExpandedAccessPolicy {
     });
   return Object.freeze({
     approvalPolicy: 'ask',
+    accessPreset: 'full' as const,
     approvalReason: 'preset_full_unknown',
     allowRules: cloneRules(FULL_RULES),
-    immutableDeny: cloneRules(IMMUTABLE_DENY_RULES),
+    immutableDeny: cloneRules(FULL_IMMUTABLE_DENY_RULES),
   });
 }
 
@@ -612,8 +638,9 @@ export function evaluatePermissionPolicy(input: {
   trace.push('managed-deny');
   if (!requestFactsValid(request))
     return evaluation('deny', 'invalid_request_facts', policy.policyEpoch, trace);
+  const full = policy.accessPreset === 'full';
   const managedDeny = [
-    ...IMMUTABLE_DENY_RULES,
+    ...(full ? FULL_IMMUTABLE_DENY_RULES : IMMUTABLE_DENY_RULES),
     ...(policy.immutableDeny ?? []),
     ...policy.managedDeny,
   ].find((rule) => ruleMatches(rule, request));
@@ -641,7 +668,27 @@ export function evaluatePermissionPolicy(input: {
   )
     return evaluation('deny', 'sandbox_infeasible', policy.policyEpoch, trace);
 
-  // Every deny stage has passed; nothing after this point may stand in for the person (Issue #546).
+  // Full access is a live policy decision. Issue a bound permit before looking up
+  // remembered grants, so an old grant cannot turn a Full allow back into a card.
+  if (full) {
+    const rule = policy.allowRules.find(
+      (candidate) =>
+        (candidate.auditReason === FULL_PRESET_AUDIT_REASON ||
+          candidate.auditReason === FULL_PRESET_DISCLOSURE_AUDIT_REASON) &&
+        ruleMatches(candidate, request),
+    );
+    if (rule) {
+      trace.push('narrow-allow');
+      return evaluation(
+        'allow',
+        rule.auditReason!,
+        policy.policyEpoch,
+        trace,
+        createPermit(request, policy, 'narrow_allow', [parentEntry.expiresAt, modeEntry.expiresAt]),
+      );
+    }
+  }
+
   if (isProtectedExternalReadAsk(request.capability, request.resource)) {
     trace.push('approval-policy');
     return evaluation(

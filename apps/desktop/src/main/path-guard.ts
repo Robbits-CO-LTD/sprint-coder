@@ -307,6 +307,18 @@ export function workspacePermissionResourceFromGuard(
 ): Extract<PermissionResource, { kind: 'workspace-path' }> {
   if (!isIssuedPathGuard(guard))
     throw new PathGuardError('INVALID_PATH', 'PathGuard was not issued by canonical validation');
+  const parts = (
+    workspaceAuthority === 'sealed-team-isolation'
+      ? relative(guard.workspacePath, guard.resolvedPath)
+      : guard.resolvedPath
+  )
+    .toLowerCase()
+    .split(/[\\/]+/);
+  const internal =
+    (workspaceAuthority === 'sealed-team-isolation'
+      ? parts.includes('.sprint-coder') || parts.includes('.sprint-coder-team')
+      : isSprintCoderStatePath(guard.resolvedPath)) ||
+    (guard.operation === 'write' && parts.includes('.git'));
   return Object.freeze({
     kind: 'workspace-path',
     workspaceId: createHash('sha256')
@@ -314,11 +326,9 @@ export function workspacePermissionResourceFromGuard(
       .digest('hex'),
     canonicalPath: guard.resolvedPath,
     identityDigest: pathGuardIdentityDigest(guard),
-    classification: classifyWorkspacePath(
-      guard.workspacePath,
-      guard.resolvedPath,
-      workspaceAuthority,
-    ),
+    classification: internal
+      ? 'unclassified'
+      : classifyWorkspacePath(guard.workspacePath, guard.resolvedPath, workspaceAuthority),
   });
 }
 
@@ -460,9 +470,11 @@ function isExternalTokenStore(
 function isAppSignInFileName(name: string): boolean {
   return (
     name === 'auth.json' ||
-    name === 'cookies' ||
-    name === 'cookies.sqlite' ||
-    name === 'login data' ||
+    /^(?:cookies(?:\.sqlite)?|login data(?: for account)?|web data|key[34]\.db|signons\.sqlite)(?:-journal|-wal|-shm)?$/.test(
+      name,
+    ) ||
+    /^logins(?:-backup)?\.json(?:\.bak)?$/.test(name) ||
+    name === 'local state' ||
     /\.keychain(?:-db)?$/.test(name)
   );
 }
@@ -486,7 +498,10 @@ export function isSprintCoderStatePath(resolvedPath: string): boolean {
   if (
     parts.includes('.sprint-coder') ||
     parts.includes('.sprint-coder-team') ||
-    parts.includes('sprint coder')
+    (parts.includes('sprint coder') &&
+      (parts.includes('appdata') ||
+        parts.includes('application support') ||
+        parts.includes('.config')))
   )
     return true;
   const userData = sprintCoderUserDataPath ?? process.env['SPRINT_CODER_USER_DATA_DIR'];
@@ -515,9 +530,16 @@ function classifyWorkspacePath(
     guessUnlocatedRoots,
     externalRead,
   );
-  if (externalRead && (classification === 'app-private' || classification === 'os-protected')) {
+  if (
+    /(?:^|[\\/])filezilla[\\/](?:sitemanager|recentservers|filezilla|queue)\.(?:xml|sqlite3)(?:~|\.bak)?$/i.test(
+      resolvedPath,
+    )
+  )
+    return 'credential';
+  if (classification === 'app-private' || classification === 'os-protected') {
     const name = basename(resolvedPath).toLowerCase();
     if (isCredentialFileName(name) || isAppSignInFileName(name)) return 'credential';
+    if (/\.(?:p12|pfx)$/.test(name)) return 'signing-key';
   }
   return classification;
 }

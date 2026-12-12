@@ -491,6 +491,22 @@ export class ToolBroker {
       } finally {
         release();
       }
+      // A protected read can outlive its authorization. Check the same binding
+      // before handing bytes to a consumer and after any ordered delivery wait.
+      const checkReadAuthority = () => {
+        if (definition.sideEffect !== 'read') return;
+        const external = definition.requiredCapabilities.includes('filesystem.external.read');
+        if (!external && !definition.requiredCapabilities.includes('workspace.read')) return;
+        if (request.signal?.aborted) throw abortError(request.signal);
+        if (
+          this.turns.get(turnKey(request.taskId, request.turnId)) !== bound ||
+          this.getCurrentPolicyEpoch(request.taskId) !== bound.context.policyEpoch
+        )
+          throw new Error(
+            external ? 'External read authority expired' : 'Workspace read authority expired',
+          );
+      };
+      checkReadAuthority();
       if (resultConsumer !== undefined) {
         if (request.signal?.aborted) throw abortError(request.signal);
         output = await resultConsumer(output);
@@ -502,6 +518,7 @@ export class ToolBroker {
       if (resultConsumer !== undefined) {
         resultGateStarted = true;
         await resultGate.complete(resultOrdinal);
+        checkReadAuthority();
         if (request.signal?.aborted) throw abortError(request.signal);
       }
       if (

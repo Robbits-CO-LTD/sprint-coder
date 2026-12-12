@@ -438,6 +438,46 @@ if ($size -eq 0 -or $size -ge 32768) { throw 'GetShortPathNameW failed' }
     expect(resource.identityDigest).toMatch(/^[a-f0-9]{64}$/);
   });
 
+  it.each(['read', 'write'] as const)(
+    'protects browser logins from %s in app data',
+    async (operation) => {
+      const { workspace } = await fixture();
+      const profile = join(
+        workspace,
+        'Library',
+        'Application Support',
+        'Firefox',
+        'Profiles',
+        'default',
+      );
+      await mkdir(profile, { recursive: true });
+      await writeFile(join(profile, 'logins.json'), '{}');
+      const guard = await createPathGuard({
+        workspacePath: workspace,
+        targetPath: 'Library/Application Support/Firefox/Profiles/default/logins.json',
+        operation,
+      });
+      expect(workspacePermissionResourceFromGuard(guard).classification).toBe('credential');
+    },
+  );
+
+  it.each(['sitemanager.xml', 'recentservers.xml'])(
+    'protects FileZilla %s inside and outside the Workspace',
+    async (name) => {
+      const { workspace } = await fixture();
+      const folder = join(workspace, 'AppData', 'Roaming', 'FileZilla');
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, name), '<example/>');
+      const guard = await createPathGuard({
+        workspacePath: folder,
+        targetPath: name,
+        operation: 'read',
+      });
+      expect(workspacePermissionResourceFromGuard(guard).classification).toBe('credential');
+      expect(externalPermissionResourceFromGuard(guard).classification).toBe('credential');
+    },
+  );
+
   it('classifies common credential directories independently of the file extension', async () => {
     const { workspace } = await fixture();
     await mkdir(join(workspace, '.config', 'gcloud'), { recursive: true });

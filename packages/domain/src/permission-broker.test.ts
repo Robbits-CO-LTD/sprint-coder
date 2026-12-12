@@ -724,6 +724,8 @@ describe('access preset expansion', () => {
         'shell.execute',
         'network.fetch',
         'external.open',
+        'project.memory.write',
+        'skill.draft.write',
       ]),
     );
     expect(full.immutableDeny).toContainEqual(
@@ -840,72 +842,14 @@ describe('access preset expansion', () => {
       allowRules: [],
       immutableDeny: PRE_526_IMMUTABLE_DENY,
     };
-    const PRE_526_FULL = {
-      approvalPolicy: 'ask',
-      approvalReason: 'preset_full_unknown',
-      allowRules: [
-        PRE_526_AUTO_READ,
-        {
-          capability: 'workspace.read',
-          resourceSet: {
-            kind: 'provider-disclosure',
-            pathClassifications: ['workspace'],
-            classifications: ['sensitive', 'uncertain'],
-          },
-          operations: ['read'],
-          auditReason: 'preset_full_disclosure',
-        },
-        {
-          capability: 'workspace.write',
-          resourceSet: { kind: 'path-classification', classifications: ['workspace'] },
-          operations: ['write'],
-          auditReason: 'preset_full',
-        },
-        {
-          capability: 'filesystem.external.read',
-          resourceSet: { kind: 'path-classification', classifications: ['external'] },
-          operations: ['read'],
-          auditReason: 'preset_full',
-        },
-        {
-          capability: 'filesystem.external.write',
-          resourceSet: { kind: 'path-classification', classifications: ['external'] },
-          operations: ['write'],
-          auditReason: 'preset_full',
-        },
-        {
-          capability: 'shell.execute',
-          resourceSet: { kind: 'all' },
-          operations: ['execute'],
-          auditReason: 'preset_full',
-        },
-        {
-          capability: 'network.fetch',
-          resourceSet: { kind: 'all' },
-          operations: ['fetch'],
-          auditReason: 'preset_full',
-        },
-        {
-          capability: 'external.open',
-          resourceSet: { kind: 'all' },
-          operations: ['open'],
-          auditReason: 'preset_full',
-        },
-      ],
-      immutableDeny: PRE_526_IMMUTABLE_DENY,
-    };
-
     const policyFor = (preset: AccessPreset) => ({
       ...basePolicy(),
       ...expandAccessPreset(preset),
     });
 
-    it('leaves the Ask and Full expansions as before #526 apart from the external-read deny', () => {
+    it('leaves the Ask expansion as before #526 apart from the external-read deny', () => {
       expect(JSON.stringify(expandAccessPreset('ask'))).toBe(
         JSON.stringify({ ...PRE_526_ASK, immutableDeny: CURRENT_IMMUTABLE_DENY }),
-      );
-      expect(JSON.stringify(expandAccessPreset('full'))).toBe(
-        JSON.stringify({ ...PRE_526_FULL, immutableDeny: CURRENT_IMMUTABLE_DENY }),
       );
     });
 
@@ -1217,7 +1161,7 @@ describe('access preset expansion', () => {
 
     // The disclosure resource carries the guard's path classification precisely so the immutable
     // deny cannot be bypassed by routing a protected file through the disclosure lane.
-    it('denies a protected path under every preset, disclosure lane included', () => {
+    it('allows only app and OS folder disclosures under Full among protected paths', () => {
       for (const pathClassification of [
         'app-private',
         'os-protected',
@@ -1234,7 +1178,12 @@ describe('access preset expansion', () => {
               policy: disclosurePolicy(preset, resource),
               now: NOW,
             }),
-          ).toMatchObject({ decision: 'deny', reason: 'immutable_protected_resource' });
+          ).toMatchObject(
+            preset === 'full' &&
+              (pathClassification === 'app-private' || pathClassification === 'os-protected')
+              ? { decision: 'allow', reason: 'preset_full_disclosure' }
+              : { decision: 'deny', reason: 'immutable_protected_resource' },
+          );
       }
     });
 
@@ -1348,27 +1297,28 @@ describe('access preset expansion', () => {
         },
       }) as const satisfies PermissionRequest;
 
-    it.each(['ask', 'auto', 'full'] as const)(
-      'asks the person about app data and OS folders under %s',
-      (preset) => {
-        for (const classification of ['app-private', 'os-protected'] as const)
-          expect(
-            evaluatePermissionPolicy({
-              request: protectedRead(classification),
-              policy: {
-                ...basePolicy(),
-                parentCeiling: externalReadCeiling,
-                modeCeiling: externalReadCeiling,
-                ...expandAccessPreset(preset),
+    it.each(['ask', 'auto', 'full'] as const)('checks protected reads under %s', (preset) => {
+      for (const classification of ['app-private', 'os-protected'] as const)
+        expect(
+          evaluatePermissionPolicy({
+            request: protectedRead(classification),
+            policy: {
+              ...basePolicy(),
+              parentCeiling: externalReadCeiling,
+              modeCeiling: externalReadCeiling,
+              ...expandAccessPreset(preset),
+            },
+            now: NOW,
+          }),
+        ).toMatchObject(
+          preset === 'full'
+            ? { decision: 'allow', reason: 'preset_full' }
+            : {
+                decision: 'approval_required',
+                reason: PROTECTED_EXTERNAL_READ_APPROVAL_REASON,
               },
-              now: NOW,
-            }),
-          ).toMatchObject({
-            decision: 'approval_required',
-            reason: PROTECTED_EXTERNAL_READ_APPROVAL_REASON,
-          });
-      },
-    );
+        );
+    });
 
     it('is not answered by a remembered grant, an allow rule or the Auto reviewer', () => {
       const request = protectedRead('app-private');
@@ -1425,7 +1375,7 @@ describe('access preset expansion', () => {
       },
     );
 
-    it('still refuses reading app data inside the Workspace and writing it outside', () => {
+    it('only allows app data inside the Workspace and writing it outside in Full', () => {
       for (const request of [
         {
           ...workspaceWriteRequest,
@@ -1438,14 +1388,35 @@ describe('access preset expansion', () => {
           capability: 'filesystem.external.write',
           operation: 'write',
         },
-      ] as const satisfies readonly PermissionRequest[])
-        expect(
-          evaluatePermissionPolicy({
-            request,
-            policy: { ...basePolicy(), ...expandAccessPreset('full') },
-            now: NOW,
-          }),
-        ).toMatchObject({ decision: 'deny', reason: 'immutable_protected_resource' });
+      ] as const satisfies readonly PermissionRequest[]) {
+        const ceiling = {
+          ...externalReadCeiling,
+          entries: [
+            {
+              ...externalReadCeiling.entries[0],
+              capability: request.capability,
+              operations: [request.operation],
+            },
+          ],
+        };
+        for (const preset of ['ask', 'auto', 'full'] as const)
+          expect(
+            evaluatePermissionPolicy({
+              request,
+              policy: {
+                ...basePolicy(),
+                parentCeiling: ceiling,
+                modeCeiling: ceiling,
+                ...expandAccessPreset(preset),
+              },
+              now: NOW,
+            }),
+          ).toMatchObject(
+            preset === 'full'
+              ? { decision: 'allow', reason: 'preset_full' }
+              : { decision: 'deny', reason: 'immutable_protected_resource' },
+          );
+      }
     });
   });
 
@@ -1634,7 +1605,7 @@ describe('access preset expansion', () => {
     ).toMatchObject({ decision: 'deny', reason: 'parent_ceiling' });
   });
 
-  it.each(['app-private', 'credential', 'signing-key', 'update-key'] as const)(
+  it.each(['credential', 'signing-key', 'update-key'] as const)(
     'denies Workspace-contained %s resources under Full',
     (classification) => {
       expect(
@@ -2006,10 +1977,7 @@ describe('per-call human approval capabilities', () => {
       parentCeiling: ceilingFor(request),
       modeCeiling: ceilingFor(request),
       sandbox: { feasible: true, profile: 'read-only' as const },
-      allowRules: expanded.allowRules,
-      immutableDeny: expanded.immutableDeny ?? [],
-      approvalPolicy: expanded.approvalPolicy,
-      ...(expanded.approvalReason === undefined ? {} : { approvalReason: expanded.approvalReason }),
+      ...expanded,
     };
   };
   const cases = [
@@ -2017,18 +1985,18 @@ describe('per-call human approval capabilities', () => {
     { name: 'Skill Draft', request: draftRequest },
   ];
 
-  it.each(cases)(
-    'asks the person about every $name call under Ask, Auto, and Full',
-    ({ request }) => {
-      for (const preset of ['ask', 'auto', 'full'] as const)
-        expect(
-          evaluatePermissionPolicy({ request, policy: policyFor(request, preset), now: NOW }),
-        ).toMatchObject({
-          decision: 'approval_required',
-          reason: 'per_call_human_approval_required',
-        });
-    },
-  );
+  it.each(cases)('asks about every $name call except under Full', ({ request }) => {
+    expect(
+      evaluatePermissionPolicy({ request, policy: policyFor(request, 'full'), now: NOW }),
+    ).toMatchObject({ decision: 'allow', reason: 'preset_full' });
+    for (const preset of ['ask', 'auto'] as const)
+      expect(
+        evaluatePermissionPolicy({ request, policy: policyFor(request, preset), now: NOW }),
+      ).toMatchObject({
+        decision: 'approval_required',
+        reason: 'per_call_human_approval_required',
+      });
+  });
 
   it.each(cases)(
     'lets no allow rule, remembered grant, old external.open grant, or reviewer stand in for the person on a $name call',

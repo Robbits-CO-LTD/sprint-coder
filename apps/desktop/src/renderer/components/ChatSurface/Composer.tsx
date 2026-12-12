@@ -1288,14 +1288,14 @@ export function Composer({ taskId }: { taskId: string }) {
             <div className="composer-ai-connection">
               <p role="status">
                 {canOmitSkillsForIssue
-                  ? '選択したSkillはこのタスクに残ります。起票文だけを承認画面に送ります。'
+                  ? '選択したSkillはこのタスクに残ります。起票文だけが投稿の対象です。'
                   : githubActionHasExtras
                     ? 'GitHubに送るときは、画像やSkillを外してください。'
                     : githubAction.operation === 'write' &&
                         githubAction.input.kind === 'incomplete' &&
                         githubAction.input.action === 'issue'
                       ? '起票案または入力例を表示します。'
-                      : '送信先と内容を確認し、承認した場合にだけGitHubに送ります。'}
+                      : 'フルアクセスでは確認なしでGitHubに送ります。それ以外では送信先と内容を確認できます。'}
               </p>
               {canOmitSkillsForIssue && (
                 <button
@@ -1304,7 +1304,7 @@ export function Composer({ taskId }: { taskId: string }) {
                   disabled={issueApprovalDisabled}
                   onClick={requestIssueApproval}
                 >
-                  起票の承認へ
+                  起票に進む
                 </button>
               )}
               {githubExample !== null && (

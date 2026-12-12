@@ -1345,7 +1345,7 @@ export function ProviderSettingsSection({ active }: { active: boolean }) {
           <h3 id="settings-providers-title">プロバイダー接続</h3>
           <p>{SECTION_DESCRIPTION}</p>
           <p>
-            デスクトップ操作の画像は、画像対応のクラウドAPIへ送る前に、1枚ごとに送信先とモデルを確認できます。
+            デスクトップ操作の画像は、フルアクセスでは確認なしで送信します。それ以外では、送信前に1枚ごとに送信先とモデルを確認できます。
           </p>
         </div>
         <div className="settings-heading-actions">
