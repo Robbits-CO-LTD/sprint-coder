@@ -88,6 +88,18 @@ export interface TeamCanvasHandle {
   resettle(): void;
 }
 
+/**
+ * Escape while converting text (IME), or while the focused field's own popup list (the Composer's
+ * "/" menu, a combobox) is open, belongs to that control: it cancels the conversion or closes its
+ * list. Only a plain Escape moves focus to the canvas. The native listener runs before React's root
+ * handlers, so an open list is still in the DOM when it is checked.
+ */
+function escapeBelongsToTarget(e: KeyboardEvent): boolean {
+  if (e.isComposing) return true;
+  const target = e.target as HTMLElement;
+  return Boolean(target.closest('[aria-controls][aria-autocomplete], [aria-expanded="true"]'));
+}
+
 export function TeamCanvas({
   task,
   leaderRef,
@@ -898,6 +910,7 @@ export function TeamCanvas({
     function onKeyDown(e: KeyboardEvent) {
       if (e.key !== 'Escape') return;
       if ((e.target as HTMLElement).closest('.team-policy-dialog')) return;
+      if (escapeBelongsToTarget(e)) return;
       e.preventDefault();
       canvasRef.current?.focus({ preventScroll: true });
     }
@@ -911,6 +924,7 @@ export function TeamCanvas({
       // Recovery controls use the browser's normal focus order until Team nodes exist.
       if (!detail) return;
       if (e.key === 'Escape') {
+        if (escapeBelongsToTarget(e.nativeEvent)) return;
         // Native-DOM Escape handling above already covers every case (including from inside the
         // portaled composer); this branch just avoids a double `.preventDefault()`/no-op re-run
         // for the ordinary, non-portaled case where this synthetic handler also fires.
