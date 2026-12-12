@@ -460,7 +460,37 @@ export class WorkerWorktreeManager {
     await mkdir(repoPath, { mode: 0o700 });
     try {
       await this.runGit(repoPath, ['init', '--template='], 'create_failed');
-      await this.snapshotGit(repoPath, sourcePath, ['add', '--all']);
+      // Ask the source index which files are visible. A fresh index would miss
+      // .git/info/exclude and parent ignore files, and omit tracked ignored files.
+      let files: string | undefined;
+      try {
+        files = (
+          await this.runGit(
+            sourcePath,
+            ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', '.'],
+            'create_failed',
+          )
+        ).stdout;
+      } catch (error) {
+        if (!(
+          error instanceof WorktreeError &&
+          error.code === 'create_failed' &&
+          /not a git repository/i.test(error.message)
+        ))
+          throw error;
+      }
+      if (files === undefined) {
+        await this.snapshotGit(repoPath, sourcePath, ['add', '--all']);
+      } else if (files.length) {
+        // Literal paths only, never pathspecs or recursive directory additions.
+        // --remove skips tracked files deleted in the working copy.
+        await this.snapshotGit(
+          repoPath,
+          sourcePath,
+          ['update-index', '--add', '--remove', '-z', '--stdin'],
+          files,
+        );
+      }
       await this.runGit(
         repoPath,
         [...WORKER_GIT_IDENTITY, 'commit', '--allow-empty', '-m', 'Worker base'],

@@ -59,6 +59,7 @@ describe('safe Git boundary', () => {
     );
     for (const args of [
       ['init', '--bare'],
+      ['update-index', '--index-info'],
       ['apply', '--unsafe-paths', '-'],
       ['apply', '--index', 'file'],
     ])

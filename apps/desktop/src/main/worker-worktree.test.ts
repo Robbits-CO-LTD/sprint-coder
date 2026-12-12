@@ -403,6 +403,23 @@ describe.skipIf(!gitAvailable)('WorkerWorktreeManager', () => {
     await expect(stat(marker)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('honors repository and parent exclusions in a snapshot of a project subfolder', async () => {
+    const { manager, repoPath } = await fixture();
+    const project = join(repoPath, 'project');
+    await mkdir(project);
+    await mkdir(join(repoPath, '.git', 'info'), { recursive: true });
+    await writeFile(join(repoPath, '.git', 'info', 'exclude'), '/project/local.txt\n');
+    await writeFile(join(repoPath, '.gitignore'), '/project/private.txt\n');
+    for (const name of ['local.txt', 'private.txt', 'draft.txt', '[draft].txt', 'tracked.txt'])
+      await writeFile(join(project, name), 'example');
+    await git(['-C', project, 'add', 'tracked.txt']);
+    await writeFile(join(project, '.gitignore'), 'tracked.txt\n');
+    const snapshot = await manager.createSnapshot('exclude-test', project);
+    expect(
+      (await git(['-C', snapshot.repoPath, 'ls-files', '-z'])).split('\0').filter(Boolean).sort(),
+    ).toEqual(['.gitignore', '[draft].txt', 'draft.txt', 'tracked.txt']);
+  }, 45_000);
+
   it('keeps concurrent edits and resumes a snapshot without changing the user index', async () => {
     const { manager, repoPath, head } = await fixture();
     const binding = await workspaceMutationBinding(repoPath);

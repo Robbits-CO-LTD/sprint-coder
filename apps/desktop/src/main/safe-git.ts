@@ -404,6 +404,15 @@ function configProbeArgs(cwd: string, query: readonly string[] = CONFIG_LIST_ARG
 
 function hardenGitCommand(command: readonly string[]): string[] {
   // The only additional operations needed for Team's private workspace snapshots.
+  if (
+    command.length === 5 &&
+    command[0] === 'update-index' &&
+    command[1] === '--add' &&
+    command[2] === '--remove' &&
+    command[3] === '-z' &&
+    command[4] === '--stdin'
+  )
+    return [...command];
   if (command.length === 2 && command[0] === 'init' && command[1] === '--template=')
     return [...command];
   if (
