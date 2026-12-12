@@ -4858,6 +4858,65 @@ if (runsWithElectronAbi)
       }
     });
 
+    it('keeps Stop and the Turn snapshot working while a Task is quarantined (issue #1583)', async () => {
+      const { persistence } = createPersistence();
+      const rootId = randomUUID();
+      const workspaceKey = 'b'.repeat(64);
+      const rootIdentityDigest = 'a'.repeat(64);
+      const project = persistence.createProject({
+        name: 'quarantine stop',
+        folders: [
+          {
+            id: rootId,
+            path: '/workspace',
+            canonicalPath: '/workspace',
+            label: 'workspace',
+            role: 'primary',
+            workspaceKey,
+            rootIdentityDigest,
+          },
+        ],
+      });
+      const task = persistence.createTask('owner', false, project.id);
+      const turn = persistence.startTurn(task.id, 'edit');
+      persistence.queueInput(task.id, 'queued while editing', 'queue-op-1583');
+      const saga = persistence.prepareEditSaga(
+        await stageEditSagaRequest({
+          id: 'project-quarantine-stop-saga',
+          taskId: task.id,
+          turnId: turn.turnId,
+          operationId: 'project-quarantine-stop-operation',
+          plan: persistedEditPlan(),
+          mutationBinding: {
+            rootId,
+            workspacePath: '/workspace',
+            workspaceKey,
+            rootIdentityDigest,
+          },
+          createdAt: '2026-07-23T00:00:00.000Z',
+        }),
+      );
+      const guard = new SqliteEditSagaLeaseGuard(
+        persistence,
+        'project-quarantine-stop-executor',
+        () => new Date('2026-07-23T00:00:01.000Z'),
+      );
+      const lease = await guard.acquire(saga, 'forward');
+      try {
+        persistence.setAccessPreset(task.id, 'auto');
+        // Stop must commit together with its queue advance instead of rolling back.
+        const stopped = persistence.cancelTurnAndFinishGoal(task.id, turn.turnId);
+        expect(stopped.event).not.toBeNull();
+        expect(persistence.getActiveTurnId(task.id)).toBeNull();
+        // Quarantine only holds back the next start; the queue stays intact and readable.
+        expect(persistence.startNextQueued(task.id)).toBeNull();
+        expect(persistence.snapshot(task.id).queued).toHaveLength(1);
+      } finally {
+        await guard.stop(lease, saga);
+        persistence.close();
+      }
+    });
+
     artifactIt('projects UI Turn diff paths onto their sealed Workspace root label', async () => {
       const { persistence, path } = createPersistence();
       const rootId = randomUUID();
@@ -8086,7 +8145,7 @@ if (runsWithElectronAbi)
         MutationQuarantinedError,
       );
       persistence.queueInput(sibling.id, 'queued while recovering', 'queued-recovery-operation');
-      expect(() => persistence.startNextQueued(sibling.id)).toThrow(MutationQuarantinedError);
+      expect(persistence.startNextQueued(sibling.id)).toBeNull();
       expect(persistence.startTurn(unrelated.id, 'can proceed')).toBeDefined();
 
       const recovery = persistence.acquireMutationLease({
