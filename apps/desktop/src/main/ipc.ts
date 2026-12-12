@@ -1055,7 +1055,7 @@ export function teamUsageOfferAvailable(
     requestedOnly?: boolean;
     providerToolsAvailable?: boolean;
     /**
-     * The Workspace can ever run a writing Worker (a Git repository with a commit), as checked
+     * The Workspace can run a writing Worker (clean base or local snapshot), as checked
      * before the Turn started (issue #1241). Without it, hiring would leave idle Workers whose
      * every assignment fails, so the Turn stays an ordinary one.
      */
@@ -6591,8 +6591,8 @@ export class IpcRouter {
 
   /**
    * Asks Git, before a Turn's start transaction, whether this Task's Workspace may be offered Team
-   * (issue #1241). Every entry that starts a Turn from a user's action awaits it, so a folder that
-   * just became a repository is offered on the very next message. Only the offered levels pay for
+   * (issue #1241). Every entry that starts a Turn from a user's action awaits it, so a folder
+   * becomes eligible again as soon as a merge ends. Only the offered levels pay for
    * the Git call; it never throws, and anything it cannot confirm leaves the Turn an ordinary one.
    */
   private async refreshTeamOfferWorkspace(taskId: string): Promise<void> {

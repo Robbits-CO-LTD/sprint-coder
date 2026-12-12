@@ -21,6 +21,7 @@ type SafeGitOptions = Readonly<{
   maxBuffer?: number;
   env?: NodeJS.ProcessEnv;
   input?: string;
+  respectHostExcludes?: boolean;
 }>;
 
 export const MAX_SAFE_GIT_INPUT_BYTES = 1_048_576;
@@ -160,6 +161,32 @@ export async function safeGitExec(
   const env = safeGitEnvironment(options.env);
   const config = await exec('git', configProbeArgs(cwd), { env, timeout: options.timeout });
   const args = safeGitInvocationArgs(cwd, command, config.stdout);
+  // A private index must respect the user's ignore file without inheriting
+  // executable host configuration. Query only its resolved path.
+  if (options.respectHostExcludes) {
+    const probe = autocrlfProbeOptions(options);
+    const { stdout } = await exec(
+      'git',
+      configProbeArgs(cwd, [
+        'config',
+        '--null',
+        '--path',
+        '--default=',
+        '--get',
+        'core.excludesFile',
+      ]),
+      { ...probe, maxBuffer: 64 * 1024 },
+    );
+    if (
+      !stdout.endsWith('\0') ||
+      stdout.indexOf('\0') !== stdout.length - 1 ||
+      stdout.includes('\uFFFD')
+    )
+      throw new Error('Invalid Git excludes path');
+    const xdg = probe.env['XDG_CONFIG_HOME'];
+    const excludes = stdout.slice(0, -1) || (xdg ? join(xdg, 'git', 'ignore') : '');
+    if (excludes) args.unshift('-c', 'core.excludesFile=' + excludes);
+  }
   const autocrlf = await exec(
     'git',
     configProbeArgs(cwd, AUTOCRLF_CONFIG_ARGS),
@@ -403,6 +430,25 @@ function configProbeArgs(cwd: string, query: readonly string[] = CONFIG_LIST_ARG
 }
 
 function hardenGitCommand(command: readonly string[]): string[] {
+  // The only additional operations needed for Team's private workspace snapshots.
+  if (
+    command.length === 5 &&
+    command[0] === 'update-index' &&
+    command[1] === '--add' &&
+    command[2] === '--remove' &&
+    command[3] === '-z' &&
+    command[4] === '--stdin'
+  )
+    return [...command];
+  if (command.length === 2 && command[0] === 'init' && command[1] === '--template=')
+    return [...command];
+  if (
+    command.length === 3 &&
+    command[0] === 'apply' &&
+    command[1] === '--index' &&
+    command[2] === '-'
+  )
+    return [...command];
   const commandIndex = gitCommandIndex(command);
   const name = command[commandIndex];
   if (name === undefined) throw new Error('Git command is required');

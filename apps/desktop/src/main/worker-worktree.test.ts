@@ -27,6 +27,7 @@ import {
   safeGitSpawnSync,
 } from './safe-git';
 import { parseGitMergeTrees } from './git-merge-batch';
+import { workspaceMutationBinding } from './path-guard';
 import {
   WorkerWorktreeManager,
   removeTreeWithoutFollowingLinks,
@@ -401,6 +402,61 @@ describe.skipIf(!gitAvailable)('WorkerWorktreeManager', () => {
     await expect(manager.requireCleanBase(repoPath)).resolves.toEqual({ head });
     await expect(stat(marker)).rejects.toMatchObject({ code: 'ENOENT' });
   });
+
+  it('honors repository and parent exclusions in a snapshot of a project subfolder', async () => {
+    const { manager, repoPath } = await fixture();
+    const project = join(repoPath, 'project');
+    await mkdir(project);
+    await mkdir(join(repoPath, '.git', 'info'), { recursive: true });
+    await writeFile(join(repoPath, '.git', 'info', 'exclude'), '/project/local.txt\n');
+    await writeFile(join(repoPath, '.gitignore'), '/project/private.txt\n');
+    const home = process.env['HOME']!;
+    await writeFile(join(home, 'private.ignore'), 'global.txt\n');
+    await writeFile(join(home, '.gitconfig'), '[core]\n excludesFile = ~/private.ignore\n');
+    await writeFile(join(project, 'global.txt'), 'example');
+    for (const name of ['local.txt', 'private.txt', 'draft.txt', '[draft].txt', 'tracked.txt'])
+      await writeFile(join(project, name), 'example');
+    await git(['-C', project, 'add', 'tracked.txt']);
+    await writeFile(join(project, '.gitignore'), 'tracked.txt\n');
+    const snapshot = await manager.createSnapshot('exclude-test', project);
+    expect(
+      (await git(['-C', snapshot.repoPath, 'ls-files', '-z'])).split('\0').filter(Boolean).sort(),
+    ).toEqual(['.gitignore', '[draft].txt', 'draft.txt', 'tracked.txt']);
+  }, 45_000);
+
+  it('keeps concurrent edits and resumes a snapshot without changing the user index', async () => {
+    const { manager, repoPath, head } = await fixture();
+    const binding = await workspaceMutationBinding(repoPath);
+    const root = { sourcePath: binding.canonicalPath, identity: binding.rootIdentityDigest };
+    const file = join(repoPath, 'README.md');
+    await writeFile(file, 'draft\n');
+    const agentId = 'local-edit';
+    const snapshot = await manager.createSnapshot(agentId, root.sourcePath);
+    const input = { agentId, repoPath: snapshot.repoPath, baseHead: snapshot.head };
+    const { path } = await manager.create({ ...input, baseRef: snapshot.head });
+    await writeFile(join(path, 'README.md'), 'worker\n');
+    await writeFile(join(path, 'new.txt'), 'created\n');
+    const sealed = await manager.finalizeChanges({ ...input, commitMessage: 'edit' });
+    const integrate = (verify = false) =>
+      manager.integrateSnapshot({ ...input, ...sealed }, root, verify);
+    await writeFile(file, 'newer user edit\n');
+    await expect(integrate()).rejects.toMatchObject({ code: 'integration_failed' });
+    expect(await readFile(file, 'utf8')).toBe('newer user edit\n');
+    await expect(stat(join(repoPath, 'new.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await writeFile(file, 'draft\n');
+    await writeFile(join(repoPath, 'new.txt'), 'user file\n');
+    await expect(integrate()).rejects.toMatchObject({ code: 'integration_failed' });
+    expect(await readFile(join(repoPath, 'new.txt'), 'utf8')).toBe('user file\n');
+    await unlink(join(repoPath, 'new.txt'));
+    await expect(integrate()).resolves.toMatchObject({ outcome: 'integrated' });
+    await expect(integrate(true)).resolves.toMatchObject({ outcome: 'already_integrated' });
+    expect(await readFile(file, 'utf8')).toBe('worker\n');
+    expect((await git(['-C', repoPath, 'rev-parse', 'HEAD'])).trim()).toBe(head);
+    expect(await git(['-C', repoPath, 'diff', '--cached'])).toBe('');
+    await writeFile(file, 'changed after integration\n');
+    await expect(integrate(true)).rejects.toThrow();
+    expect(await readFile(file, 'utf8')).toBe('changed after integration\n');
+  }, 45_000);
 
   it('rejects dirty, non-Git, and in-progress repositories', async () => {
     const dirty = await fixture();
