@@ -22,7 +22,9 @@ import {
   handleCodexNotification,
   parseCodexModels,
   probeCodex,
+  probeManagedCodex,
   resolveCodexCommand,
+  storeCodexCandidates,
   terminateCodexProcessTree,
   isUnsupportedMultiRootError,
   mergeCodexDynamicTools,
@@ -1017,6 +1019,27 @@ describe('Codex runtime probe', () => {
     },
   );
 
+  it('keeps the app CLI ahead of machine installs and only adopts a working update', async () => {
+    const baseline = await probeCodex('bundled', { SPRINT_CODER_E2E_CLI_FIXTURES: '1' });
+    const updated = { ...baseline, version: 'codex-cli 0.180.0' };
+    const probe = vi.fn<typeof probeCodex>().mockResolvedValue(baseline);
+    expect(await probeManagedCodex('bundled', undefined, probe)).toBe(baseline);
+    expect(probe).toHaveBeenCalledExactlyOnceWith('bundled');
+    probe.mockClear().mockResolvedValueOnce(updated);
+    expect(await probeManagedCodex('bundled', 'updated', probe)).toBe(updated);
+    expect(probe).toHaveBeenCalledExactlyOnceWith('updated');
+    probe.mockClear().mockResolvedValueOnce({ ...updated, models: updated.models.slice(0, 1) });
+    expect(await probeManagedCodex('bundled', 'updated', probe)).toBe(baseline);
+    expect(probe.mock.calls).toEqual([['updated'], ['bundled']]);
+    probe.mockClear().mockRejectedValueOnce(new Error('update failed'));
+    expect(await probeManagedCodex('bundled', 'updated', probe)).toBe(baseline);
+    probe
+      .mockClear()
+      .mockResolvedValueOnce({ ...baseline, available: false, readiness: 'unavailable' });
+    expect(await probeManagedCodex('bundled', undefined, probe)).toBe(baseline);
+    expect(probe.mock.calls).toEqual([['bundled'], []]);
+  });
+
   it('resolves the native Codex executable behind the Windows npm shim', async () => {
     const root = await mkdtemp(join(tmpdir(), 'sprint-coder-codex-command-'));
     temporaryRoots.push(root);
@@ -1037,6 +1060,26 @@ describe('Codex runtime probe', () => {
     await writeFile(executable, '');
 
     expect(resolveCodexCommand('codex', 'win32', root, null, '', 'x64', null)).toBe(executable);
+  });
+
+  it('discovers the bundled Store CLI only for the registered Codex package and publisher', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sprint-coder-store-'));
+    temporaryRoots.push(root);
+    const name = 'OpenAI.Codex_26.1209.2770.0_x64__2p2nqsd0c76g0';
+    const other = 'OpenAI.Codex_26.1209.2770.0_x64__othercompany0';
+    const executable = (id: string) =>
+      join(root, 'WindowsApps', id, 'app', 'resources', 'codex.exe');
+    for (const id of [name, other]) {
+      await mkdir(join(executable(id), '..'), { recursive: true });
+      await writeFile(executable(id), '');
+    }
+    const registry = [name, other, name.replace('x64', 'arm64'), '..']
+      .map((id) => 'HKEY_CURRENT_USER\\Software\\Packages\\' + id)
+      .join('\r\n');
+    expect(storeCodexCandidates(registry, root)).toEqual([
+      { executable: executable(name), source: 'desktop-versioned' },
+    ]);
+    expect(storeCodexCandidates('', root)).toEqual([]);
   });
 
   it('prefers the current Codex desktop executable over an older npm installation', async () => {

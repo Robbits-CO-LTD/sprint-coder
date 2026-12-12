@@ -94,6 +94,10 @@ export async function probeCliCommandCandidates(input: {
   });
 }
 
+function isDesktopCandidate({ source }: CliCommandCandidate): boolean {
+  return source === 'desktop-direct' || source === 'desktop-versioned';
+}
+
 export async function probeFirstCapableCliCommand(
   kind: 'codex' | 'claude' | 'grok',
   candidates: readonly CliCommandCandidate[],
@@ -101,9 +105,7 @@ export async function probeFirstCapableCliCommand(
 ): Promise<ResolvedCliCommand | null> {
   const unique = deduplicateCandidates(candidates);
   const explicit = unique.filter(({ source }) => source === 'explicit');
-  const desktop = unique.filter(
-    ({ source }) => source === 'desktop-direct' || source === 'desktop-versioned',
-  );
+  const desktop = unique.filter(isDesktopCandidate);
   const userLocal = unique.filter(({ source }) => source === 'user-local');
   const preferred =
     explicit.length > 0
@@ -116,9 +118,7 @@ export async function probeFirstCapableCliCommand(
   const selected = await probeAndSelect(preferred, probe);
   if (selected !== null || kind !== 'codex' || explicit.length > 0 || desktop.length === 0)
     return selected;
-  const fallback = unique.filter(
-    ({ source }) => source !== 'desktop-direct' && source !== 'desktop-versioned',
-  );
+  const fallback = unique.filter((candidate) => !isDesktopCandidate(candidate));
   return probeAndSelect(fallback.slice(0, 1), probe);
 }
 
@@ -141,13 +141,23 @@ export function selectResolvedCliCommand(
     [...candidates]
       .filter(({ compatibility }) => compatibility !== 'unsupported')
       .sort((left, right) => {
+        const leftVersion = parseVersion(left.version);
+        const rightVersion = parseVersion(right.version);
+        // Desktop updates can leave a working copy with an older model catalog behind.
+        if (isDesktopCandidate(left) && isDesktopCandidate(right)) {
+          const stability =
+            Number(left.compatibility === 'untested') - Number(right.compatibility === 'untested');
+          if (stability !== 0) return stability;
+          if (leftVersion !== null && rightVersion !== null) {
+            const version = compareVersion(rightVersion, leftVersion);
+            if (version !== 0) return version;
+          }
+        }
         const source = SOURCE_PRIORITY[left.source] - SOURCE_PRIORITY[right.source];
         if (source !== 0) return source;
         const compatibility =
           COMPATIBILITY_PRIORITY[left.compatibility] - COMPATIBILITY_PRIORITY[right.compatibility];
         if (compatibility !== 0) return compatibility;
-        const leftVersion = parseVersion(left.version);
-        const rightVersion = parseVersion(right.version);
         if (leftVersion !== null && rightVersion !== null) {
           const version = compareVersion(rightVersion, leftVersion);
           if (version !== 0) return version;

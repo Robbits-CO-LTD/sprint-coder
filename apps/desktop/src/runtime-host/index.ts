@@ -1,4 +1,4 @@
-import { CodexRuntimeAdapter, probeCodex } from './codex-adapter';
+import { CodexRuntimeAdapter, probeManagedCodex } from './codex-adapter';
 import { ClaudeRuntimeAdapter, probeClaude } from './claude-adapter';
 import { GrokRuntimeAdapter, probeGrok } from './grok-adapter';
 import {
@@ -422,7 +422,7 @@ async function probeAndSendCapability(operationId: string): Promise<void> {
     ? probeClaude()
     : runtimeKind === 'grok'
       ? probeGrok()
-      : probeCodex());
+      : probeManagedCodex(readCommand('--bundled-codex'), readCommand('--updated-codex')));
   // A refreshed probe owns the adapter selection; a late earlier probe must not replace it.
   if (generation !== probeGeneration) return;
   adapter.setCliVersion(probe.version ?? null);
@@ -596,6 +596,11 @@ function send(
     operationId,
     ...payload,
   } satisfies RuntimeToMainEnvelope);
+}
+
+function readCommand(flag: string): string | undefined {
+  const index = process.argv.indexOf(flag);
+  return index < 0 ? undefined : process.argv[index + 1];
 }
 
 function readRuntimeInstanceId(): string {

@@ -136,6 +136,12 @@ type RuntimeCapabilityState = Readonly<{
   observedAtMs: number;
 }>;
 
+// Set once at startup, before the first chat, title or Team host is created.
+let codexCommands: string[] = [];
+export function configureCodexCommands(bundled: string, updated?: string): void {
+  codexCommands = ['--bundled-codex', bundled, ...(updated ? ['--updated-codex', updated] : [])];
+}
+
 export class RuntimeHostClient {
   private process: UtilityProcess | null = null;
   private runtimeInstanceId = '';
@@ -573,6 +579,7 @@ export class RuntimeHostClient {
           this.kind,
           '--codex-isolation-root',
           this.codexIsolationRoot,
+          ...(this.kind === 'codex' ? codexCommands : []),
         ],
         {
           serviceName:

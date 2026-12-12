@@ -22,6 +22,9 @@ import { homedir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { IpcRouter } from './ipc';
+import { bundledCodexVersion, codexExecutable, codexTarget } from '../codex-package';
+import { configureCodexCommands } from './runtime-host';
+import { loadCodexUpdate, stageCodexUpdate } from './codex-cli-update';
 import { GraphRenderService } from './graph-render';
 import { reportDesktopControlAvailability } from './desktop-control';
 import { endDesktopControlSessions } from './desktop-control-session';
@@ -215,6 +218,14 @@ if (squirrelStartup || !hasLock) {
   app.quit();
 } else {
   initializePersistentDiagnostics();
+  const userData = app.getPath('userData');
+  const checkCodex = app.isPackaged && process.env['SPRINT_CODER_E2E_CLI_FIXTURES'] !== '1';
+  const codexUpdate = checkCodex
+    ? loadCodexUpdate(userData).catch(() => {
+        secureLogger.warn('Could not load the Codex CLI update. Using the bundled version.');
+        return null;
+      })
+    : null;
 
   app.on('second-instance', () => {
     showMainWindow();
@@ -273,6 +284,16 @@ if (squirrelStartup || !hasLock) {
         }
       }, GOAL_TIME_RECORD_INTERVAL_MS);
       reportDesktopControlAvailability();
+      const cached = await codexUpdate;
+      const vendor = app.isPackaged
+        ? process.resourcesPath
+        : resolve(
+            app.getAppPath(),
+            '../../node_modules/@openai',
+            'codex-' + codexTarget().suffix,
+            'vendor',
+          );
+      configureCodexCommands(codexExecutable(vendor), cached?.executable);
       mainWindow = createWindow();
       const trustedOrigin =
         MAIN_WINDOW_VITE_DEV_SERVER_URL === undefined
@@ -295,6 +316,11 @@ if (squirrelStartup || !hasLock) {
       await router.initialize();
       router.register();
       await loadRenderer(mainWindow);
+      if (checkCodex) {
+        void stageCodexUpdate(userData, cached?.version ?? bundledCodexVersion).catch(() =>
+          secureLogger.warn('Codex CLI update unavailable. Keeping the current version.'),
+        );
+      }
       publishUpdateHealth(persistence.getUpdateHealth());
       autoUpdateController = startAutoUpdate({
         updater: autoUpdater,
