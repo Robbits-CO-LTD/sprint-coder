@@ -5131,6 +5131,11 @@ export class TeamCoordinator {
       if (stopFailures.length > 0) {
         for (const worker of workers) {
           if (unconfirmedWorkerIds.has(worker.id)) continue;
+          // An unconfirmed Graph stop does not throw: its execution is left waiting to resume.
+          if (this.hasUnfinishedGraphExecution(team.id, worker.id)) {
+            stopFailures.push(new Error('Graph Worker stop is unconfirmed'));
+            continue;
+          }
           if (!['done', 'failed', 'stopped'].includes(worker.state))
             this.persistence.transitionWorkerState(worker.id, 'stopped');
           this.persistence.setWorkerCurrentActivity(worker.id, null, this.isoNow());
@@ -5188,6 +5193,17 @@ export class TeamCoordinator {
       this.emit(taskId, team.id);
       return this.detail(team.id);
     });
+  }
+
+  private hasUnfinishedGraphExecution(teamId: string, workerId: string): boolean {
+    return this.persistence
+      .listTeamExecutions(teamId)
+      .some(
+        (execution) =>
+          execution.assigneeAgentId === workerId &&
+          !['completed', 'failed', 'canceled'].includes(execution.state) &&
+          this.persistence.getTeamMissionForExecution(execution.id)?.mode === 'graph',
+      );
   }
 
   private async cancelWorkerExecutions(teamId: string, workerId: string): Promise<void> {
