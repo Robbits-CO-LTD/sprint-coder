@@ -391,6 +391,37 @@ if ($size -eq 0 -or $size -ge 32768) { throw 'GetShortPathNameW failed' }
     },
   );
 
+  it.runIf(process.platform === 'darwin')(
+    'keeps a credential folder linked to the macOS Data volume alias refused',
+    async () => {
+      const { root } = await fixture();
+      const home = await realpath(root);
+      const store = join(home, 'aws-store');
+      await mkdir(store);
+      await writeFile(join(store, 'config'), '[default]');
+      await symlink(`/System/Volumes/Data${store}`, join(home, '.aws'));
+      const originalHome = process.env['HOME'];
+      process.env['HOME'] = home;
+      try {
+        for (const targetPath of [
+          join(home, '.aws', 'config'),
+          join(store, 'config'),
+          `/System/Volumes/Data${join(store, 'config')}`,
+        ]) {
+          const guard = await createPathGuard({
+            workspacePath: parse(home).root,
+            targetPath,
+            operation: 'read',
+          });
+          expect(externalPermissionResourceFromGuard(guard).classification).toBe('credential');
+        }
+      } finally {
+        if (originalHome === undefined) delete process.env['HOME'];
+        else process.env['HOME'] = originalHome;
+      }
+    },
+  );
+
   it('derives protected classification and workspace identity from the guard', async () => {
     const { workspace } = await fixture();
     await mkdir(join(workspace, '.git'));

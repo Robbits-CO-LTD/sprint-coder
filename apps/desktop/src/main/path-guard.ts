@@ -779,9 +779,13 @@ function placeInParent(path: string): ProtectedRootPlace {
  * target written as `~/Profile/AWS` must still match the real `~/profile/aws`. On a volume that
  * does respect case this can only mark a path protected, never the other way. Windows paths are
  * already compared without case.
+ *
+ * The macOS Data volume spelling is folded on both sides: a root linked to
+ * `/System/Volumes/Data/...` keeps that spelling in its real path, while the guarded path was
+ * already folded to the plain one.
  */
 function protectedRootComparisonKey(path: string): string {
-  return process.platform === 'darwin' ? path.toLowerCase() : path;
+  return process.platform === 'darwin' ? foldDataVolumeAlias(path).toLowerCase() : path;
 }
 
 function hasAncestorAtPlace(resolvedPath: string, place: ProtectedRootPlace): boolean {

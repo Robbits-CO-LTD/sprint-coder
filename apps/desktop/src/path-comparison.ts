@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs';
-import { normalize, resolve, win32 } from 'node:path';
+import { normalize, posix, resolve, win32 } from 'node:path';
 
 export function pathComparisonKey(
   path: string,
@@ -37,7 +37,8 @@ export function foldDataVolumeAlias(
   platform: NodeJS.Platform = process.platform,
 ): string {
   if (platform !== 'darwin') return path;
-  const normalized = normalize(path);
+  // A macOS path whatever host runs this, so not the host's own normalize.
+  const normalized = posix.normalize(path);
   if (normalized === DATA_VOLUME_ALIAS) return '/';
   return normalized.startsWith(`${DATA_VOLUME_ALIAS}/`)
     ? normalized.slice(DATA_VOLUME_ALIAS.length)
