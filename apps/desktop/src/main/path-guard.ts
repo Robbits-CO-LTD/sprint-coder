@@ -496,7 +496,10 @@ export function isSprintCoderStatePath(resolvedPath: string): boolean {
   if (
     parts.includes('.sprint-coder') ||
     parts.includes('.sprint-coder-team') ||
-    parts.includes('sprint coder')
+    (parts.includes('sprint coder') &&
+      (parts.includes('appdata') ||
+        parts.includes('application support') ||
+        parts.includes('.config')))
   )
     return true;
   const userData = sprintCoderUserDataPath ?? process.env['SPRINT_CODER_USER_DATA_DIR'];

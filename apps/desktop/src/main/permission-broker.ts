@@ -352,6 +352,30 @@ export class PermissionBroker {
     taskId: string,
     turnId: string,
     guard: PathGuard,
+    workspaceAuthority?: 'sealed-team-isolation',
+  ): (absolutePath: string, candidate?: PathGuard) => boolean {
+    const allowedByProject = this.projectReadFilter(taskId, turnId, guard);
+    return (path, candidate) => {
+      if (!allowedByProject(path)) return false;
+      if (!candidate) return true;
+      // A search authorizes its directory once. Each file still needs the same
+      // classification as a direct read, including inside a sealed Worker root.
+      const { classification } = workspacePermissionResourceFromGuard(
+        candidate,
+        workspaceAuthority,
+      );
+      return (
+        classification === 'workspace' ||
+        ((classification === 'app-private' || classification === 'os-protected') &&
+          this.getPolicy(taskId).preset === 'full')
+      );
+    };
+  }
+
+  private projectReadFilter(
+    taskId: string,
+    turnId: string,
+    guard: PathGuard,
   ): (absolutePath: string) => boolean {
     if (!this.projectPermissions) return () => true;
     const settings = this.settingsForRoot(this.policyWorkspace(taskId, turnId), guard.rootId);

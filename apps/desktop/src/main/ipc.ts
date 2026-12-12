@@ -2166,8 +2166,16 @@ export class IpcRouter {
       providerFor: (turnId, callId) =>
         this.managedWorkerCall.get(JSON.stringify([turnId, callId]))?.providerId,
       readTeamResult: (request, read) => this.readManagedTeamResult(request, read),
-      workspaceReadFilter: (context, guard) =>
-        this.permissionBroker.workspaceReadFilter(context.taskId, context.turnId, guard),
+      workspaceReadFilter: (context, guard, callId) =>
+        this.permissionBroker.workspaceReadFilter(
+          context.taskId,
+          context.turnId,
+          guard,
+          callId !== undefined &&
+            this.managedWorkerCall.get(JSON.stringify([context.turnId, callId]))?.workspace
+            ? 'sealed-team-isolation'
+            : undefined,
+        ),
       externalReadFilter: (context, guard) =>
         this.permissionBroker.externalReadFilter(context.taskId, context.turnId, guard),
       proposeSettingsChange: (input, context, control) =>

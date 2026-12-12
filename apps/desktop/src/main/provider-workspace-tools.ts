@@ -599,7 +599,8 @@ type WorkspaceToolDeps = Readonly<{
   workspaceReadFilter?(
     context: ToolExecutionContext,
     guard: PathGuard,
-  ): (absolutePath: string) => boolean;
+    callId?: string,
+  ): (absolutePath: string, candidate?: PathGuard) => boolean;
   mutationBindingFor?(
     turnId: string,
     rootId: string,
@@ -867,7 +868,8 @@ export class ManagedCodingHarness {
       implementationKind: 'built-in',
       prepare: (input, context, control) => this.prepareSearch(input, context, control.callId),
       resourceClaims: (input) => workspaceClaims(input as PreparedWorkspaceInput, 'read'),
-      execute: async (input, context) => this.search(input as PreparedWorkspaceInput, context),
+      execute: async (input, context, control) =>
+        this.search(input as PreparedWorkspaceInput, context, control.callId),
     });
     this.broker.registerImplementation({
       toolId: VIEW_IMAGE_TOOL.toolId,
@@ -1670,6 +1672,7 @@ export class ManagedCodingHarness {
   private async search(
     input: PreparedWorkspaceInput,
     context: ToolExecutionContext,
+    callId: string,
   ): Promise<{
     rootId: string;
     rootLabel: string;
@@ -1683,7 +1686,7 @@ export class ManagedCodingHarness {
     assertPreparedWorkspaceInput(input, 'search');
     const request = input.raw as ReturnType<typeof parseSearchInput>;
     await revalidatePathGuard(input.guard);
-    const mayRead = this.deps.workspaceReadFilter?.(context, input.guard);
+    const mayRead = this.deps.workspaceReadFilter?.(context, input.guard, callId);
     const candidates = await collectSearchCandidates(
       input.guard.resolvedPath,
       input.relativePath,
@@ -1706,7 +1709,7 @@ export class ManagedCodingHarness {
           operation: 'read',
         });
         return !mayRead ||
-          (mayRead(guard.resolvedPath) && mayRead(resolve(root.path, relativePath)))
+          (mayRead(guard.resolvedPath, guard) && mayRead(resolve(root.path, relativePath)))
           ? guard
           : null;
       } catch (error) {

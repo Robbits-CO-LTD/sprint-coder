@@ -264,6 +264,65 @@ function externalReadInput(guard: PathGuard) {
 const emptySettings = { valid: true, allow: [], deny: [], digest: '' };
 
 describe('Main PermissionBroker', () => {
+  it('does not mistake a project named Sprint Coder for the application data directory', async () => {
+    const folder = join(selectedWorkspacePath, 'Sprint Coder');
+    await mkdir(folder);
+    await writeFile(join(folder, 'example.txt'), 'example');
+    const guard = await createPathGuard({
+      workspacePath: folder,
+      targetPath: 'example.txt',
+      operation: 'read',
+    });
+    expect(workspacePermissionResourceFromGuard(guard).classification).toBe('workspace');
+  });
+
+  it('filters credentials and app state from protected folder searches under Full', async () => {
+    const { broker } = fixture();
+    await broker.setAccessPreset('task-1', 'full', 2);
+    const root = join(selectedWorkspacePath, 'AppData', 'project');
+    await mkdir(join(root, '.sprint-coder'), { recursive: true });
+    for (const name of ['pgpass.conf', '.sprint-coder/settings.json', 'visible.conf'])
+      await writeFile(join(root, name), 'example');
+    const tools = new ManagedCodingHarness({
+      workspaceFor: () => ({
+        source: 'task',
+        projectId: null,
+        primaryRootId: 'root-a',
+        roots: [
+          { rootId: 'root-a', path: root, label: 'project', role: 'primary', status: 'available' },
+        ],
+        digest: 'a'.repeat(64),
+      }),
+      rootIdentityFor: () => undefined,
+      workspaceReadFilter: (context, guard) =>
+        broker.workspaceReadFilter(context.taskId, context.turnId, guard),
+      policyEpochFor: () => 3,
+      authorizer: () => ({ decision: 'allow', reason: 'preset_full', beforeExecute: () => true }),
+    });
+    const context = {
+      taskId: 'task-1',
+      turnId: 'turn-1',
+      workspaceId: 'a'.repeat(64),
+      policyEpoch: 3,
+    };
+    tools.startTurn(context, 'ollama');
+    try {
+      const search = (mode: string, query: string) =>
+        tools.broker.dispatch({
+          ...context,
+          callId: mode,
+          providerName: 'search_workspace',
+          input: { mode, query },
+        });
+      await expect(search('text', 'example')).resolves.toMatchObject({
+        matches: [{ path: 'visible.conf' }],
+      });
+      await expect(search('files', '.conf')).resolves.toMatchObject({ files: ['visible.conf'] });
+    } finally {
+      await tools.dispose();
+    }
+  });
+
   it.each(
     (['full', 'ask', 'auto'] as const).flatMap((preset) =>
       (
