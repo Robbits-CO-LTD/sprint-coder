@@ -4010,7 +4010,7 @@ export class TeamCoordinator {
       });
     } catch (error) {
       await this.enqueue(input.taskId, async () => {
-        if (owner.settled || owner.cancelled || !runtimeStopConfirmed(error)) return;
+        if (owner.settled || owner.cancelled || !directRuntimeStopConfirmed(error)) return;
         owner.settled = true;
         this.persistence.transitionTeamTask(teamTask.id, 'failed', this.isoNow());
         budget.release();
@@ -7673,6 +7673,23 @@ export function runtimeStopConfirmed(error: unknown): boolean {
       error.code === 'idle_timeout' ||
       error.code === 'hard_timeout')
   );
+}
+
+/**
+ * Whether a direct message's runtime stop is settled (issue #1587). A direct message has no
+ * worktree to protect, and the watchdog rejects with a deadline code only after `stop()` finished,
+ * so those codes count as confirmed here. Only `stop_unconfirmed` and an unconfirmed
+ * process-tree exit keep the Worker held.
+ */
+export function directRuntimeStopConfirmed(error: unknown): boolean {
+  if (
+    error instanceof WorkerRuntimeControlError &&
+    (error.code === 'heartbeat_timeout' ||
+      error.code === 'idle_timeout' ||
+      error.code === 'hard_timeout')
+  )
+    return true;
+  return runtimeStopConfirmed(error);
 }
 
 /**

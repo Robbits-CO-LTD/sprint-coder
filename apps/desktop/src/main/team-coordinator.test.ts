@@ -3269,6 +3269,48 @@ if (runsWithElectronAbi)
       },
     );
 
+    it.each(['heartbeat_timeout', 'idle_timeout', 'hard_timeout'] as const)(
+      'releases a direct Worker after a %s deadline (issue #1587)',
+      async (code) => {
+        const persistence = createPersistence();
+        const task = persistence.createTask('Direct timeout');
+        const runtime: TeamWorkerRuntime = {
+          start: async () => ({ pid: null }),
+          stop: vi.fn(async () => undefined),
+          execute: async () => {
+            throw new WorkerRuntimeControlError(code, 'deadline after the runtime stopped');
+          },
+        };
+        const coordinator = new TeamCoordinator(persistence, runtime);
+        try {
+          const worker = await coordinator.hireWorker({
+            taskId: task.id,
+            role: 'reader',
+            objective: 'read',
+            contextInheritancePolicy: 'none',
+            writeCapable: false,
+          });
+          await expect(
+            coordinator.sendToWorker({
+              taskId: task.id,
+              targetAgentId: worker.id,
+              content: 'read',
+            }),
+          ).rejects.toMatchObject({ code });
+          const agent = persistence
+            .getTeamSnapshot(worker.teamId!)
+            .agents.find(({ id }) => id === worker.id)!;
+          expect(agent.state).toBe('failed');
+          expect(coordinator.hasBusyWorkers(task.id)).toBe(false);
+          expect(
+            persistence.getTeamBudgetStatus(worker.teamId!).every(({ reserved }) => reserved === 0),
+          ).toBe(true);
+        } finally {
+          persistence.close();
+        }
+      },
+    );
+
     it('refuses direct dispatch while the ready Worker owns an unfinished durable execution', async () => {
       const persistence = createPersistence();
       const task = persistence.createTask('Durable ownership');
