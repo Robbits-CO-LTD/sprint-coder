@@ -79,7 +79,7 @@ describe('projectSidebarProjection', () => {
     expect(taskMatch.activeProjects[0]?.tasks.map(({ id }) => id)).toEqual(['one']);
   });
 
-  it('temporarily expands search and selected ancestors, including archived disclosures', () => {
+  it('temporarily reveals matching archived tasks and the archive section', () => {
     const archivedTask = task({
       id: 'archived-task',
       projectId: 'archived-project',
@@ -94,7 +94,7 @@ describe('projectSidebarProjection', () => {
     );
     expect(result.forceArchivedProjectsExpanded).toBe(true);
     expect(result.archivedProjects[0]).toMatchObject({
-      forceExpanded: true,
+      hasSelectedTask: true,
       forceArchivedExpanded: true,
     });
   });

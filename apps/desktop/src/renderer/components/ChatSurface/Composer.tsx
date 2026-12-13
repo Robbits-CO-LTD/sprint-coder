@@ -1252,7 +1252,7 @@ export function Composer({ taskId }: { taskId: string }) {
             </p>
           )}
           {selectedSkillChips.length > 0 && (
-            <ul className="composer-skill-list" aria-label="このタスクで使うSkill">
+            <ul className="composer-skill-list" aria-label="次の送信で使うSkill">
               {selectedSkillChips.map(({ selection, catalogItem, unavailable }) => {
                 const { source, skillId, digest } = selection.ref;
                 const name = catalogItem?.name ?? skillId;

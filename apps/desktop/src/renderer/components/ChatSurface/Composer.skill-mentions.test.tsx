@@ -100,17 +100,14 @@ it('continues the same conversation with the enabled Skill the user approves', a
           skills: [firstSelection, { kind: creator.kind, ref: creator.ref }],
         }),
       );
-      const retained = [firstSelection, { kind: creator.kind, ref: creator.ref }];
-      expect(window.sprintCoder!.skills.setDraftSelection).toHaveBeenCalledExactlyOnceWith(
-        taskId,
-        retained,
-      );
-      expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual(retained);
+      expect(window.sprintCoder!.skills.setDraftSelection).toHaveBeenLastCalledWith(taskId, []);
+      expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([]);
+      expect(container.querySelector('.composer-skill-chip')).toBeNull();
       await change('続きの作業', 5);
       await key('Enter');
       expect(send).toHaveBeenCalledTimes(2);
       expect(send).toHaveBeenLastCalledWith(
-        expect.objectContaining({ text: '続きの作業', skills: retained }),
+        expect.objectContaining({ text: '続きの作業', skills: [] }),
       );
     },
   );
@@ -268,7 +265,7 @@ it('keeps typing available while saved selections load without selecting, cleari
   );
 });
 
-it('shows a durable Skill chip without filling the editor or enabling an empty send', async () => {
+it('shows unsent Skills and removes the chip after acceptance', async () => {
   await withComposer(
     '',
     [first],
@@ -283,7 +280,8 @@ it('shows a durable Skill chip without filling the editor or enabling an empty s
       expect(send).toHaveBeenCalledWith(
         expect.objectContaining({ text: '次の依頼', skills: [firstSelection] }),
       );
-      expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([firstSelection]);
+      expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([]);
+      expect(container.querySelector('.composer-skill-chip')).toBeNull();
     },
   );
 });
@@ -642,6 +640,20 @@ it('keeps both qualified sources when a second same-name Skill is explicitly sel
       );
     },
   );
+});
+
+it('clears a Skill-only message after sending it and does not reuse it', async () => {
+  await withComposer('', [first], [], async ({ change, key, send, container, textarea }) => {
+    await change('$outline ', 9);
+    expect(container.querySelector('.composer-skill-chip')).not.toBeNull();
+    await key('Enter');
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ skills: [firstSelection] }));
+    expect(textarea.value).toBe('');
+    expect(container.querySelector('.composer-skill-chip')).toBeNull();
+    await change('次の質問', 4);
+    await key('Enter');
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ skills: [] }));
+  });
 });
 
 it('keeps the selected Skill and sends punctuation after its inline name', async () => {

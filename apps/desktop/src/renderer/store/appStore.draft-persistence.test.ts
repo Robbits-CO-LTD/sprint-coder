@@ -456,7 +456,7 @@ it('waits for saved Skill refs on send and guards an edit using an unhydrated li
     finishRead(pinned);
     await Promise.all([send, edit]);
     expect(read).toHaveBeenCalledExactlyOnceWith(taskId);
-    expect(write).not.toHaveBeenCalled();
+    expect(write).toHaveBeenCalledExactlyOnceWith(taskId, []);
     expect(start).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ taskId, skills: pinned }),
     );
@@ -466,7 +466,7 @@ it('waits for saved Skill refs on send and guards an edit using an unhydrated li
   }
 });
 
-it('passes explicit Task Skills to Goal start and resume without saving a new selection', async () => {
+it('uses each explicit Goal selection only once', async () => {
   const pinned = [
     {
       kind: 'chat' as const,
@@ -483,11 +483,15 @@ it('passes explicit Task Skills to Goal start and resume without saving a new se
   try {
     const store = useAppStore.getState();
     expect(await store.startGoal(taskId, '確認')).toBe(true);
+    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([]);
     await store.resumeGoal(taskId);
     expect(start).toHaveBeenCalledWith({ taskId, objective: '確認', skills: pinned });
-    expect(resume).toHaveBeenCalledWith(taskId, pinned);
-    expect(write).not.toHaveBeenCalled();
-    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual(pinned);
+    expect(resume).toHaveBeenCalledWith(taskId, []);
+    expect(write).toHaveBeenCalledExactlyOnceWith(taskId, []);
+    await store.setSkillSelection(taskId, pinned);
+    await store.resumeGoal(taskId);
+    expect(resume).toHaveBeenLastCalledWith(taskId, pinned);
+    expect(useAppStore.getState().skillSelectionByTask[taskId]).toEqual([]);
   } finally {
     vi.unstubAllGlobals();
   }
@@ -580,3 +584,78 @@ describe.each(['queueMessage', 'stopAndSend'] as const)('%s draft ABA recovery',
     vi.unstubAllGlobals();
   });
 });
+
+describe.each(['startTurn', 'queueMessage', 'stopAndSend'] as const)(
+  'one-shot selections on %s',
+  (kind) => {
+    const skill = {
+      kind: 'chat' as const,
+      ref: { source: 'created' as const, skillId: 'demo', digest: 'a'.repeat(64) },
+    };
+    const next = { ...skill, ref: { ...skill.ref, skillId: 'next' } };
+    it.each(['success', 'failure', 'changed', 'added', 'reselected', 'cleanupFailed'] as const)(
+      'handles %s without clobbering another draft',
+      async (scenario) => {
+        const save = vi.fn().mockResolvedValue(undefined);
+        let accept!: () => void;
+        let reject!: () => void;
+        const request = vi.fn(
+          () =>
+            new Promise((resolve, fail) => {
+              accept = () => resolve({ turnId: 'sent' });
+              reject = () => fail(new Error('send failed'));
+            }),
+        );
+        vi.stubGlobal('window', {
+          sprintCoder: {
+            tasks: {},
+            skills: { setDraftSelection: save },
+            turns: { start: request, queue: request, stopAndSend: request },
+          },
+        });
+        useAppStore.setState(
+          {
+            ...useAppStore.getInitialState(),
+            skillSelectionByTask: { [taskId]: [skill], other: [next] },
+          },
+          true,
+        );
+        try {
+          if (scenario === 'cleanupFailed') save.mockRejectedValueOnce(new Error('cleanup failed'));
+          const sent = invokeSend(kind);
+          expect(request).toHaveBeenCalledWith(expect.objectContaining({ skills: [skill] }));
+          if (scenario === 'added')
+            await useAppStore.getState().setSkillSelection(taskId, [skill, next]);
+          if (scenario === 'changed')
+            await useAppStore.getState().setSkillSelection(taskId, [next]);
+          if (scenario === 'reselected') {
+            await useAppStore.getState().setSkillSelection(taskId, []);
+            await useAppStore.getState().setSkillSelection(taskId, [skill]);
+          }
+          if (scenario === 'failure') reject();
+          else accept();
+          await sent;
+          if (scenario === 'cleanupFailed')
+            await vi.waitFor(() => expect(useAppStore.getState().error).toBeTruthy());
+          const expected = {
+            success: [],
+            failure: [skill],
+            changed: [next],
+            added: [next],
+            reselected: [skill],
+            cleanupFailed: [],
+          };
+          expect(useAppStore.getState().skillSelectionByTask).toEqual({
+            [taskId]: expected[scenario],
+            other: [next],
+          });
+          if (scenario === 'success') expect(save).toHaveBeenCalledExactlyOnceWith(taskId, []);
+          if (scenario === 'failure') expect(save).not.toHaveBeenCalled();
+        } finally {
+          vi.unstubAllGlobals();
+          useAppStore.setState(useAppStore.getInitialState(), true);
+        }
+      },
+    );
+  },
+);

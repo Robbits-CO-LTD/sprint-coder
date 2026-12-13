@@ -396,7 +396,11 @@ type AppState = {
   setAttachmentError(taskId: string, message: string | undefined): void;
   removeDraftAttachment(taskId: string, attachmentId: string): Promise<boolean>;
   loadSkills(): Promise<void>;
-  setSkillSelection(taskId: string, skills: TurnSkillSelection[]): Promise<void>;
+  setSkillSelection(
+    taskId: string,
+    skills: TurnSkillSelection[],
+    reason?: 'accepted',
+  ): Promise<void>;
   refreshSkillSelection(taskId: string): Promise<boolean>;
   /** Failure text for this request, or null when no separate error alert is needed. */
   startTurn(
@@ -1424,6 +1428,23 @@ export const useAppStore = create<AppState>((set, get) => {
           get().showToast('Skill の選択を読み込めませんでした。もう一度お試しください。');
         return ready && get().selectedTaskId === taskId;
       });
+  }
+
+  function skillSubmission(taskId: string, override?: readonly TurnSkillSelection[]) {
+    const draft = get().skillSelectionByTask[taskId];
+    const selectedSkills = [...(override ?? draft ?? [])];
+    return {
+      selectedSkills,
+      clearAcceptedSkills() {
+        // Only consume the exact chips sent. The user may have added or reselected
+        // a Skill while Main was accepting this message.
+        const current = get().skillSelectionByTask[taskId];
+        if (!current?.length || !selectedSkills.length) return;
+        const remaining = current.filter((skill) => !selectedSkills.includes(skill));
+        if (remaining.length !== current.length)
+          void get().setSkillSelection(taskId, remaining, 'accepted');
+      },
+    };
   }
 
   function beginAttachmentSelectionChange(taskId: string | null): () => Promise<void> {
@@ -2669,13 +2690,14 @@ export const useAppStore = create<AppState>((set, get) => {
       if (selectionRead && !(await selectionRead)) return false;
       if (attachmentDraftIsUnresolved(get(), taskId)) return false;
       if (notifyPendingPermissionChange(get(), taskId)) return false;
-      const selectedSkills = [...(get().skillSelectionByTask[taskId] ?? [])];
+      const { selectedSkills, clearAcceptedSkills } = skillSubmission(taskId);
       try {
         const result = await window.sprintCoder.goals.start({
           taskId,
           objective,
           skills: selectedSkills,
         });
+        clearAcceptedSkills();
         set((state) => ({
           tasks: state.tasks.map((task) => (task.id === taskId ? result.task : task)),
         }));
@@ -2703,9 +2725,10 @@ export const useAppStore = create<AppState>((set, get) => {
       const selectionRead = skillSelectionBeforeSend(taskId);
       if (selectionRead && !(await selectionRead)) return;
       if (notifyPendingPermissionChange(get(), taskId)) return;
-      const selectedSkills = [...(get().skillSelectionByTask[taskId] ?? [])];
+      const { selectedSkills, clearAcceptedSkills } = skillSubmission(taskId);
       try {
         const result = await window.sprintCoder.goals.resume(taskId, selectedSkills);
+        clearAcceptedSkills();
         set((state) => ({
           tasks: state.tasks.map((task) => (task.id === taskId ? result.task : task)),
         }));
@@ -3205,7 +3228,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return restoreSkillSelection(taskId, apply, get);
     },
 
-    async setSkillSelection(taskId: string, skills: TurnSkillSelection[]) {
+    async setSkillSelection(taskId: string, skills: TurnSkillSelection[], reason?: 'accepted') {
       const previous = get().skillSelectionByTask[taskId];
       const api = window.sprintCoder?.skills;
       if (
@@ -3224,7 +3247,10 @@ export const useAppStore = create<AppState>((set, get) => {
         return;
       }
       const revision = (get().skillSelectionRevisionByTask[taskId] ?? 0) + 1;
-      const selection = skills.map(({ kind, ref }) => ({ kind, ref }));
+      // Preserve identity for chips carried over by an edit, never for a fresh selection.
+      const selection = skills.map((skill) =>
+        previous?.includes(skill) ? skill : { kind: skill.kind, ref: skill.ref },
+      );
       skillSelectionReads.delete(taskId);
       set((state) => ({
         skillSelectionByTask: { ...state.skillSelectionByTask, [taskId]: selection },
@@ -3243,6 +3269,8 @@ export const useAppStore = create<AppState>((set, get) => {
           await api.setDraftSelection(taskId, selection);
           saves.committed = selection;
         } catch (error) {
+          // A failed draft write must not reattach Skills from an accepted message.
+          if (reason === 'accepted') saves.committed = selection;
           if (get().skillSelectionRevisionByTask[taskId] !== revision) return;
           if (saves.committed === undefined && typeof api.getDraftSelection === 'function') {
             try {
@@ -3272,7 +3300,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (attachmentDraftIsUnresolved(get(), taskId))
         return '画像の準備が完了してから送信してください';
       if (notifyPendingPermissionChange(get(), taskId)) return null;
-      const selectedSkills = [...(skills ?? get().skillSelectionByTask[taskId] ?? [])];
+      const { selectedSkills, clearAcceptedSkills } = skillSubmission(taskId, skills);
       const selectedAttachmentIds = [...attachmentIds];
       const draftsById = new Map(
         (get().draftAttachmentsByTask[taskId] ?? []).map((attachment) => [
@@ -3321,6 +3349,7 @@ export const useAppStore = create<AppState>((set, get) => {
               ? null
               : (get().attachmentCapabilityByTask[taskId]?.selectionIdentity ?? null),
         });
+        clearAcceptedSkills();
         // turn.accepted event (delivered via subscription) reconciles the optimistic message.
         // A DB Task exists before this point so per-Task settings have a stable id, but it becomes
         // conversation history only after this acceptance succeeds. `renamedTask` is present only
@@ -3400,7 +3429,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const selectionRead = skillSelectionBeforeSend(taskId);
       if (selectionRead && !(await selectionRead)) return false;
       if (notifyPendingPermissionChange(get(), taskId)) return false;
-      const selectedSkills = [...(skills ?? get().skillSelectionByTask[taskId] ?? [])];
+      const { selectedSkills, clearAcceptedSkills } = skillSubmission(taskId, skills);
       const ownsDraft = (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision;
       const draftRevision = submittedRevision + 1;
       if (ownsDraft) {
@@ -3409,6 +3438,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       try {
         await window.sprintCoder.turns.queue({ taskId, text, skills: selectedSkills });
+        clearAcceptedSkills();
         // queue.changed (delivered via subscription) reconciles the compact queued list.
         return true;
       } catch (err) {
@@ -3491,7 +3521,7 @@ export const useAppStore = create<AppState>((set, get) => {
         return { completed: false, draftRestored: false };
       if (notifyPendingPermissionChange(get(), taskId))
         return { completed: false, draftRestored: false };
-      const selectedSkills = [...(skills ?? get().skillSelectionByTask[taskId] ?? [])];
+      const { selectedSkills, clearAcceptedSkills } = skillSubmission(taskId, skills);
       const activeTurn = get().turnByTask[taskId];
       const ownsDraft = (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision;
       const draftRevision = submittedRevision + 1;
@@ -3512,6 +3542,7 @@ export const useAppStore = create<AppState>((set, get) => {
           text,
           skills: selectedSkills,
         });
+        clearAcceptedSkills();
         return { completed: true, draftRestored: false };
       } catch (err) {
         let restoredDraft = false;

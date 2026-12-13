@@ -4,7 +4,7 @@ export type ProjectSidebarGroup = {
   project: ProjectSummary;
   tasks: TaskSummary[];
   archivedTasks: TaskSummary[];
-  forceExpanded: boolean;
+  hasSelectedTask: boolean;
   forceArchivedExpanded: boolean;
 };
 
@@ -64,8 +64,8 @@ export function taskFallbackProjection(
   };
 }
 
-/** Pure sidebar projection. Expansion preferences stay outside this function: search and the
- * selected Task only return temporary `force*` flags and therefore never overwrite user choices. */
+/** Pure sidebar projection. The sidebar owns Project folding. Only the outer archive and
+ * archived task lists need temporary expansion to reveal a selection or a search hit. */
 export function projectSidebarProjection(
   projects: readonly ProjectSummary[],
   tasks: readonly TaskSummary[],
@@ -99,8 +99,8 @@ export function projectSidebarProjection(
       {
         project,
         tasks: activeTasks,
+        hasSelectedTask: selectedDescendant,
         archivedTasks,
-        forceExpanded: selectedDescendant || projectMatches || matchingDescendant,
         forceArchivedExpanded:
           archivedTasks.some((task) => task.id === selectedTaskId) ||
           (isSearching && archivedTasks.some((task) => projectMatches || taskMatches(task))),
@@ -132,7 +132,7 @@ export function projectSidebarProjection(
       unassignedArchivedTasks.some((task) => task.id === selectedTaskId) ||
       (isSearching && unassignedArchivedTasks.some(taskMatches)),
     forceArchivedProjectsExpanded:
-      archivedProjects.some(({ forceExpanded }) => forceExpanded) ||
+      archivedProjects.some(({ hasSelectedTask }) => hasSelectedTask) ||
       (isSearching && archivedProjects.length > 0),
   };
 }

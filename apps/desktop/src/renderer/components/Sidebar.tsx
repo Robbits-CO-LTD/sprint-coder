@@ -101,6 +101,10 @@ export function Sidebar({
   const newTaskWorkspaceNoteId = useId();
   const [query, setQuery] = useState('');
   const [collapsedProjects, setCollapsedProjects] = useState(readCollapsedProjects);
+  // Search temporarily reveals matches. Folding results must not change the saved layout.
+  const [collapsedResults, setCollapsedResults] = useState<Set<string>>(new Set());
+  const searching = query.trim() !== '';
+  const visibleCollapsed = searching ? collapsedResults : collapsedProjects;
   const [archivedProjectsExpanded, setArchivedProjectsExpanded] = useState(false);
   const [archivedTaskGroups, setArchivedTaskGroups] = useState<Set<string>>(new Set());
   const [dialog, setDialog] = useState<DialogState>(null);
@@ -223,16 +227,23 @@ export function Sidebar({
   };
 
   const toggleProject = (projectId: string): void => {
-    setCollapsedProjects((current) => {
+    const update = searching ? setCollapsedResults : setCollapsedProjects;
+    update((current) => {
       const next = new Set(current);
       if (next.has(projectId)) next.delete(projectId);
       else next.add(projectId);
-      writeCollapsedProjects(next);
+      if (!searching) writeCollapsedProjects(next);
       return next;
     });
   };
 
   const ensureProjectExpanded = (projectId: string): void => {
+    if (searching)
+      setCollapsedResults((current) => {
+        const next = new Set(current);
+        next.delete(projectId);
+        return next;
+      });
     setCollapsedProjects((current) => {
       if (!current.has(projectId)) return current;
       const next = new Set(current);
@@ -332,7 +343,10 @@ export function Sidebar({
           className="sb-new"
           data-testid="sidebar-new-task-button"
           aria-describedby={showWorkspaceNote ? newTaskWorkspaceNoteId : undefined}
-          onClick={() => void createTask(newTaskProjectId)}
+          onClick={() => {
+            if (newTaskProjectId) ensureProjectExpanded(newTaskProjectId);
+            void createTask(newTaskProjectId);
+          }}
         >
           <Plus size={16} /> 新規タスク
         </button>
@@ -347,7 +361,10 @@ export function Sidebar({
         <input
           type="search"
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setCollapsedResults(new Set());
+          }}
           placeholder="プロジェクト・タスクを検索…"
           aria-label="プロジェクト・タスクを検索"
         />
@@ -437,7 +454,7 @@ export function Sidebar({
               <ProjectGroup
                 key={group.project.id}
                 group={group}
-                expanded={!collapsedProjects.has(group.project.id) || group.forceExpanded}
+                expanded={!visibleCollapsed.has(group.project.id)}
                 archivedExpanded={
                   archivedTaskGroups.has(group.project.id) || group.forceArchivedExpanded
                 }
@@ -513,7 +530,7 @@ export function Sidebar({
                     <ProjectGroup
                       key={group.project.id}
                       group={group}
-                      expanded={!collapsedProjects.has(group.project.id) || group.forceExpanded}
+                      expanded={!visibleCollapsed.has(group.project.id)}
                       archivedExpanded={
                         archivedTaskGroups.has(group.project.id) || group.forceArchivedExpanded
                       }

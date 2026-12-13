@@ -128,6 +128,53 @@ describe('the sidebar with nothing to list', () => {
   });
 });
 
+it('can collapse the current Project without switching tasks, including during search', async () => {
+  const project: ProjectSummary = {
+    id: 'active-project',
+    name: 'Alpha',
+    revision: 1,
+    taskCount: 1,
+    archived: false,
+    folderCount: 0,
+    primaryFolder: null,
+    lastActivityAt: task.createdAt,
+    createdAt: task.createdAt,
+    updatedAt: task.updatedAt,
+  };
+  const key = 'sprint-coder:collapsed-projects';
+  localStorage.removeItem(key);
+  useAppStore.setState({
+    projects: [project],
+    tasks: [{ ...task, projectId: project.id }],
+    selectedTaskId: task.id,
+  });
+  await renderSidebar();
+  const heading = () =>
+    container.querySelector<HTMLButtonElement>('[data-project-heading="active-project"]')!;
+  const row = () => container.querySelector('[data-task-id="task-1"]');
+  try {
+    expect(row()).not.toBeNull();
+    await act(async () => heading().click());
+    expect(heading().getAttribute('aria-expanded')).toBe('false');
+    expect(row()).toBeNull();
+    expect(useAppStore.getState().selectedTaskId).toBe(task.id);
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual([project.id]);
+    await search('Alpha');
+    expect(row()).not.toBeNull();
+    await act(async () => heading().click());
+    expect(row()).toBeNull();
+    await act(async () => heading().click());
+    expect(row()).not.toBeNull();
+    await search('');
+    expect(row()).toBeNull();
+    await act(async () => heading().click());
+    expect(row()).not.toBeNull();
+    expect(heading().getAttribute('aria-expanded')).toBe('true');
+  } finally {
+    localStorage.removeItem(key);
+  }
+});
+
 describe('creating a Task from the sidebar', () => {
   it('keeps creating Tasks when the selected Project has not loaded', async () => {
     useAppStore.setState({
