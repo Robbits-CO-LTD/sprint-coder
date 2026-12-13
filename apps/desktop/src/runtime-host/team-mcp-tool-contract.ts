@@ -21,7 +21,7 @@ export const TEAM_ASSIGN_TASKS_TOO_LARGE_MESSAGE =
   'team_assign_tasks request is too large. Split the assignments into several smaller team_assign_tasks calls (fewer assignments per call) and send long instructions in separate calls.';
 
 export const PROJECT_MEMORY_MCP_TOOL_NAMES = ['project_memory_remember'] as const;
-export const SKILL_DRAFT_MCP_TOOL_NAMES = ['skill_draft_create'] as const;
+export const SKILL_INSTALL_MCP_TOOL_NAMES = ['skill_install'] as const;
 export const TEAM_CORE_MCP_TOOL_NAMES = [
   'team_list_models',
   'team_record_model_research',
@@ -43,7 +43,7 @@ export const TEAM_CORE_MCP_TOOL_NAMES = [
 
 export const TEAM_MCP_TOOL_NAMES = [
   ...PROJECT_MEMORY_MCP_TOOL_NAMES,
-  ...SKILL_DRAFT_MCP_TOOL_NAMES,
+  ...SKILL_INSTALL_MCP_TOOL_NAMES,
   ...TEAM_CORE_MCP_TOOL_NAMES,
 ] as const;
 
@@ -56,7 +56,7 @@ export const WORKER_TEAM_MCP_TOOL_NAMES = TEAM_CORE_MCP_TOOL_NAMES.filter(
 
 export type TeamMcpToolCapabilities = Readonly<{
   allowProjectMemory?: boolean;
-  allowSkillDrafts?: boolean;
+  allowSkillInstall?: boolean;
   allowTeamTools?: boolean;
   role?: TeamMcpRole;
   allowedTools?: readonly TeamMcpToolName[];
@@ -72,7 +72,7 @@ export function teamMcpToolNamesForCapabilities(
       : WORKER_TEAM_MCP_TOOL_NAMES;
   const candidates: readonly TeamMcpToolName[] = [
     ...(capabilities.allowProjectMemory === true ? PROJECT_MEMORY_MCP_TOOL_NAMES : []),
-    ...(capabilities.allowSkillDrafts === true ? SKILL_DRAFT_MCP_TOOL_NAMES : []),
+    ...(capabilities.allowSkillInstall === true ? SKILL_INSTALL_MCP_TOOL_NAMES : []),
     ...(capabilities.allowTeamTools === false ? [] : roleTools),
   ];
   if (capabilities.allowedTools === undefined) return candidates;

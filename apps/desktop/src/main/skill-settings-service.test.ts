@@ -1,18 +1,8 @@
-import {
-  link,
-  lstat,
-  mkdir,
-  mkdtemp,
-  readFile,
-  rename,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createSkillDraftWithPublicError, SkillSettingsService } from './skill-settings-service';
+import { installSkillWithPublicError, SkillSettingsService } from './skill-settings-service';
 
 const roots: string[] = [];
 
@@ -26,7 +16,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
-it('rejects incompatible or conflicting Skill drafts before displaying them for review', async () => {
+it('rejects incompatible or conflicting Skills before publication', async () => {
   const service = new SkillSettingsService({ homePath: await home() });
   const input = (extraFields: string, body: string) => ({
     kind: 'chat' as const,
@@ -38,61 +28,24 @@ it('rejects incompatible or conflicting Skill drafts before displaying them for 
       },
     ],
   });
-  await expect(service.createDraft(input('version: one\n', 'Review files.'))).rejects.toThrow(
+  await expect(service.installSkill(input('version: one\n', 'Review files.'))).rejects.toThrow(
     '先頭に未対応の項目',
   );
-  await expect(service.createDraft(input('', 'Review @guide.md.'))).rejects.toThrow('ファイル参照');
-  expect(await service.listDrafts()).toEqual([]);
+  await expect(service.installSkill(input('', 'Review @guide.md.'))).rejects.toThrow(
+    'ファイル参照',
+  );
 
   // Named arguments are supported today. Markdown examples do not require conversion.
   const valid = input(
     '',
     'Review $1. For TypeScript examples use `@types/node`.\n\n> @param sample',
   );
-  const draft = await service.createDraft(valid);
-  expect(await service.listDrafts()).toEqual([draft]);
-  const installed = await service.installDraft(draft.id, draft.digest);
-  expect(installed.ref.digest).toBe(draft.digest);
-  await expect(service.createDraft(valid)).rejects.toMatchObject({ code: 'NAME_EXISTS' });
-  expect(await service.listDrafts()).toEqual([]);
+  const installed = await service.installSkill(valid);
+  expect((await service.listCatalog()).items[0]?.ref).toEqual(installed.ref);
+  await expect(service.installSkill(valid)).rejects.toMatchObject({ code: 'NAME_EXISTS' });
 });
 
-it('enforces the persisted draft limit before listing and across simultaneous creates', async () => {
-  const root = await home();
-  const service = new SkillSettingsService({ homePath: root });
-  const input = {
-    kind: 'chat' as const,
-    skillId: 'review-helper',
-    files: [
-      { path: 'SKILL.md', content: '---\nname: Review\ndescription: Review files\n---\nReview.' },
-    ],
-  };
-  for (let index = 0; index < 63; index++) await service.createDraft(input);
-
-  const reopened = new SkillSettingsService({ homePath: root });
-  const results = await Promise.allSettled([
-    reopened.createDraft(input),
-    reopened.createDraft(input),
-  ]);
-  expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
-  expect(results).toContainEqual({
-    status: 'rejected',
-    reason: expect.objectContaining({ code: 'PREVIEW_LIMIT' }),
-  });
-
-  const atLimit = new SkillSettingsService({ homePath: root });
-  await expect(createSkillDraftWithPublicError(atLimit, input)).rejects.toMatchObject({
-    code: 'PREVIEW_LIMIT',
-    message: 'Skill Draft数の上限に達しました',
-  });
-  const drafts = await atLimit.listDrafts();
-  expect(drafts).toHaveLength(64);
-  await atLimit.discardDraft(drafts[0]!.id);
-  await atLimit.createDraft(input);
-  expect(await atLimit.listDrafts()).toHaveLength(64);
-});
-
-describe('approved Skill Draft installation', () => {
+describe('direct Skill installation', () => {
   const input = {
     kind: 'chat' as const,
     skillId: 'review-helper',
@@ -104,84 +57,26 @@ describe('approved Skill Draft installation', () => {
     ],
   };
 
-  it('loads review metadata from the verified content and binds the destination Skill ID', async () => {
+  it('rechecks authorization immediately before publication without saving a draft', async () => {
     const root = await home();
     const service = new SkillSettingsService({ homePath: root });
-    const draft = await service.createDraft(input);
-    const path = join(root, '.sprintcoder', 'skills', 'drafts', draft.id, 'draft.json');
-    await writeFile(path, JSON.stringify({ ...draft, name: 'Replacement name' }));
-    const shown = await service.loadDraftForInstall(draft.id, draft.digest);
-    expect(shown).toMatchObject({
-      id: draft.id,
-      skillId: input.skillId,
-      name: 'Review',
-      digest: draft.digest,
-    });
-    await writeFile(path, JSON.stringify({ ...draft, skillId: 'different-skill' }));
-    const stillApproved = vi.fn();
-    await expect(
-      service.installDraft(shown.id, shown.digest, stillApproved, shown.skillId),
-    ).rejects.toMatchObject({ code: 'SOURCE_CHANGED' });
-    expect((await service.listCatalog()).items).toEqual([]);
-  });
-
-  it('checks the live authorization at the final catalog commit and leaves the Draft on refusal', async () => {
-    const service = new SkillSettingsService({ homePath: await home() });
-    const draft = await service.createDraft(input);
-    const staleApproval = new Error('Expired synthetic approval');
-    const beforeCommit = vi
+    const check = vi
       .fn()
-      .mockImplementationOnce(() => {})
-      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => undefined)
       .mockImplementationOnce(() => {
-        throw staleApproval;
+        throw new Error('revoked');
       });
-
-    await expect(
-      service.installDraft(draft.id, draft.digest, beforeCommit, draft.skillId),
-    ).rejects.toBe(staleApproval);
-    expect(beforeCommit).toHaveBeenCalledTimes(3);
-    expect(await service.listDrafts()).toEqual([draft]);
+    await expect(service.installSkill(input, check)).rejects.toThrow('revoked');
     expect((await service.listCatalog()).items).toEqual([]);
-    await expect(service.installDraft(draft.id, draft.digest)).resolves.toMatchObject({
-      ref: { skillId: draft.skillId, digest: draft.digest },
+    await expect(lstat(join(root, '.sprintcoder', 'skills', 'drafts'))).rejects.toMatchObject({
+      code: 'ENOENT',
     });
-  });
-
-  it('serializes a manual discard with an approved install for the same persisted Draft', async () => {
-    const root = await home();
-    const service = new SkillSettingsService({ homePath: root });
-    const draft = await service.createDraft(input);
-    const manual = new SkillSettingsService({ homePath: root });
-    const manualStore = await manual.getStore();
-    const remove = manualStore.removeCreatedDraft.bind(manualStore);
-    let signalEntered!: () => void;
-    let releaseRemove!: () => void;
-    const entered = new Promise<void>((resolve) => {
-      signalEntered = resolve;
+    const installed = await installSkillWithPublicError(service, input);
+    expect(installed).toMatchObject({
+      enabled: true,
+      ref: { source: 'created', skillId: input.skillId },
     });
-    const release = new Promise<void>((resolve) => {
-      releaseRemove = resolve;
-    });
-    vi.spyOn(manualStore, 'removeCreatedDraft').mockImplementationOnce(async (draftId) => {
-      signalEntered();
-      await release;
-      return remove(draftId);
-    });
-    const discard = manual.discardDraft(draft.id);
-    await entered;
-    const beforeCommit = vi.fn();
-    const install = service.installDraft(draft.id, draft.digest, beforeCommit, draft.skillId);
-    const rejected = expect(install).rejects.toMatchObject({ code: 'NOT_FOUND' });
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    try {
-      expect(beforeCommit).not.toHaveBeenCalled();
-    } finally {
-      releaseRemove();
-    }
-    await discard;
-    await rejected;
-    expect((await service.listCatalog()).items).toEqual([]);
+    expect(installed).not.toHaveProperty('files');
   });
 });
 
@@ -200,14 +95,15 @@ describe('local folder Skill import', () => {
       await writeFile(join(folder, 'SKILL.md'), skill.replace('name: Review', `name: ${name}`));
       await writeFile(join(folder, '参考資料.md'), 'Sample guidance');
       const service = new SkillSettingsService({ homePath: root });
-      const draft = await service.importDraftFromFolder(folder);
-      expect(draft.skillId).toMatch(id);
-      expect(draft.name).toBe(name);
-      expect(draft.files).toContainEqual({ path: '参考資料.md', content: 'Sample guidance' });
-      expect((await service.listCatalog()).items).toEqual([]);
-
-      const installed = await service.installDraft(draft.id, draft.digest);
-      expect(installed.ref).toMatchObject({ skillId: draft.skillId, digest: draft.digest });
+      const installed = await service.importFolder(folder);
+      expect(installed.ref.skillId).toMatch(id);
+      expect(installed.name).toBe(name);
+      expect(
+        await readFile(
+          join(root, '.sprintcoder', 'skills', 'created', installed.ref.skillId, '参考資料.md'),
+          'utf8',
+        ),
+      ).toBe('Sample guidance');
     },
   );
 
@@ -217,11 +113,10 @@ describe('local folder Skill import', () => {
     await mkdir(folder);
     await writeFile(join(folder, 'unrelated.txt'), Buffer.alloc(1024 * 1024 + 1));
     const service = new SkillSettingsService({ homePath: root });
-    await expect(service.importDraftFromFolder(folder)).rejects.toThrow('SKILL.mdが見つかりません');
-    expect(await service.listDrafts()).toEqual([]);
+    await expect(service.importFolder(folder)).rejects.toThrow('SKILL.mdが見つかりません');
   });
 
-  it('saves a reviewable snapshot and installs only its confirmed contents once', async () => {
+  it('installs a snapshot of the selected folder once', async () => {
     const root = await home();
     const folder = join(root, 'review');
     await mkdir(join(folder, 'references'), { recursive: true });
@@ -229,22 +124,10 @@ describe('local folder Skill import', () => {
     await writeFile(join(folder, 'references', 'guide.md'), 'Original guide');
     await writeFile(join(root, 'outside.md'), 'Outside the selected folder');
     const service = new SkillSettingsService({ homePath: root });
-    const draft = await service.importDraftFromFolder(folder);
-
-    expect(draft.compatibility?.requiresConversion).toBe(false);
-    expect(draft.files).toEqual([
-      { path: 'references/guide.md', content: 'Original guide' },
-      { path: 'SKILL.md', content: skill },
-    ]);
-    expect((await service.listCatalog()).items).toEqual([]);
+    const installed = await service.importFolder(folder);
+    expect(installed.compatibility.requiresConversion).toBe(false);
     const reopened = new SkillSettingsService({ homePath: root });
-    expect(await reopened.listDrafts()).toEqual([draft]);
-    await expect(reopened.installDraft(draft.id, 'a'.repeat(64))).rejects.toMatchObject({
-      code: 'SOURCE_CHANGED',
-    });
     await writeFile(join(folder, 'references', 'guide.md'), 'Unconfirmed change');
-    const installed = await reopened.installDraft(draft.id, draft.digest);
-    expect(installed.ref.digest).toBe(draft.digest);
     expect(
       await readFile(
         join(root, '.sprintcoder', 'skills', 'created', 'review', 'references', 'guide.md'),
@@ -252,56 +135,41 @@ describe('local folder Skill import', () => {
       ),
     ).toBe('Original guide');
     expect((await reopened.listCatalog()).items).toHaveLength(1);
-    await expect(reopened.installDraft(draft.id, draft.digest)).rejects.toMatchObject({
-      code: 'NOT_FOUND',
-    });
-    await expect(reopened.importDraftFromFolder(folder)).rejects.toMatchObject({
+    await expect(reopened.importFolder(folder)).rejects.toMatchObject({
       code: 'NAME_EXISTS',
     });
   });
 
-  it('keeps a native Claude folder as a review-only draft that can be discarded', async () => {
+  it('rejects incompatible Claude content before publication', async () => {
     const root = await home();
     const folder = join(root, 'claude-review');
     await mkdir(folder);
     await writeFile(join(folder, 'guide.md'), 'Review guide');
     await writeFile(join(folder, 'SKILL.md'), `${skill}\nRead @guide.md.`);
     const service = new SkillSettingsService({ homePath: root });
-    const draft = await service.importDraftFromFolder(folder);
-
-    const reopened = new SkillSettingsService({ homePath: root });
-    expect((await reopened.listDrafts())[0]?.compatibility).toMatchObject({
-      requiresConversion: true,
-      features: expect.arrayContaining(['claude:file-reference']),
-      warnings: expect.arrayContaining([expect.stringContaining('@によるファイル参照')]),
-    });
-    await expect(reopened.installDraft(draft.id, draft.digest)).rejects.toMatchObject({
-      code: 'INVALID_SKILL',
-    });
-    expect((await reopened.listCatalog()).items).toEqual([]);
-    await reopened.discardDraft(draft.id);
-    expect(await reopened.listDrafts()).toEqual([]);
+    await expect(service.importFolder(folder)).rejects.toThrow('ファイル参照');
+    expect((await service.listCatalog()).items).toEqual([]);
   });
 
-  it('rejects a missing manifest, an oversized file, credentials and links without creating drafts', async () => {
+  it('rejects a missing manifest, an oversized file, credentials and links without installation', async () => {
     const root = await home();
     const folder = join(root, 'review');
     await mkdir(folder);
     const service = new SkillSettingsService({ homePath: root });
-    await expect(service.importDraftFromFolder(folder)).rejects.toMatchObject({
+    await expect(service.importFolder(folder)).rejects.toMatchObject({
       code: 'INVALID_SKILL',
     });
     await writeFile(join(folder, 'SKILL.md'), skill);
     const reference = join(folder, 'guide.md');
     await writeFile(reference, Buffer.alloc(1024 * 1024 + 1, 'a'));
-    await expect(service.importDraftFromFolder(folder)).rejects.toMatchObject({
+    await expect(service.importFolder(folder)).rejects.toMatchObject({
       code: 'INVALID_SKILL',
     });
     await writeFile(
       reference,
       '-----BEGIN PRIVATE KEY-----\nsynthetic fixture\n-----END PRIVATE KEY-----',
     );
-    await expect(service.importDraftFromFolder(folder)).rejects.toMatchObject({
+    await expect(service.importFolder(folder)).rejects.toMatchObject({
       code: 'INVALID_SKILL',
     });
     await rm(reference);
@@ -313,80 +181,9 @@ describe('local folder Skill import', () => {
       join(folder, 'linked'),
       process.platform === 'win32' ? 'junction' : 'dir',
     );
-    await expect(service.importDraftFromFolder(folder)).rejects.toMatchObject({
+    await expect(service.importFolder(folder)).rejects.toMatchObject({
       code: 'UNSAFE_SOURCE',
     });
-    expect(await service.listDrafts()).toEqual([]);
-  });
-
-  it('refuses to install a stored draft whose file contents changed after review', async () => {
-    const root = await home();
-    const folder = join(root, 'review');
-    await mkdir(folder);
-    await writeFile(join(folder, 'SKILL.md'), skill);
-    const service = new SkillSettingsService({ homePath: root });
-    const draft = await service.importDraftFromFolder(folder);
-    await writeFile(
-      join(root, '.sprintcoder', 'skills', 'drafts', draft.id, 'draft.json'),
-      JSON.stringify({ ...draft, files: [{ path: 'SKILL.md', content: `${skill}\nChanged.` }] }),
-    );
-    await expect(service.installDraft(draft.id, draft.digest)).rejects.toMatchObject({
-      code: 'SOURCE_CHANGED',
-    });
-    expect((await service.listCatalog()).items).toEqual([]);
-  });
-
-  it('refuses to install through redirected draft storage or a linked file', async () => {
-    const root = await home();
-    const folder = join(root, 'review');
-    await mkdir(folder);
-    await writeFile(join(folder, 'SKILL.md'), skill);
-    const service = new SkillSettingsService({ homePath: root });
-    const draft = await service.importDraftFromFolder(folder);
-    const draftsRoot = join(root, '.sprintcoder', 'skills', 'drafts');
-    const outside = join(root, 'outside');
-    await rename(draftsRoot, outside);
-    await symlink(outside, draftsRoot, process.platform === 'win32' ? 'junction' : 'dir');
-    await expect(service.installDraft(draft.id, draft.digest)).rejects.toMatchObject({
-      code: 'UNSAFE_SOURCE',
-    });
-    await rm(draftsRoot);
-    await rename(outside, draftsRoot);
-    const json = join(draftsRoot, draft.id, 'draft.json');
-    const externalFile = join(root, 'external-draft.json');
-    await rename(json, externalFile);
-    await link(externalFile, json);
-    await expect(service.installDraft(draft.id, draft.digest)).rejects.toMatchObject({
-      code: 'UNSAFE_SOURCE',
-    });
-    expect((await service.listCatalog()).items).toEqual([]);
-  });
-
-  it('allows the same confirmed install to finish cleanup after an interrupted attempt', async () => {
-    const root = await home();
-    const folder = join(root, 'review');
-    await mkdir(folder);
-    await writeFile(join(folder, 'SKILL.md'), skill);
-    const service = new SkillSettingsService({ homePath: root });
-    const draft = await service.importDraftFromFolder(folder);
-    const store = await service.getStore();
-    const remove = vi
-      .spyOn(store, 'removeCreatedDraft')
-      .mockRejectedValueOnce(new Error('Temporary cleanup failure'));
-    try {
-      await expect(service.installDraft(draft.id, draft.digest)).rejects.toThrow(
-        'Temporary cleanup failure',
-      );
-      expect((await service.listCatalog()).items).toHaveLength(1);
-      expect(await service.listDrafts()).toEqual([draft]);
-      await expect(service.installDraft(draft.id, draft.digest)).resolves.toMatchObject({
-        ref: { digest: draft.digest },
-      });
-      expect(await service.listDrafts()).toEqual([]);
-      expect((await service.listCatalog()).items).toHaveLength(1);
-    } finally {
-      remove.mockRestore();
-    }
   });
 });
 
@@ -499,7 +296,6 @@ describe('GitHub Skill installation', () => {
       'Use the Sprint Coder workspace',
     );
     await expect(service.deriveForSprintCoder('example', adapt, check)).rejects.toThrow();
-    expect(await service.listDrafts()).toHaveLength(0);
   });
   it('does not publish a package if the grant expires during staging', async () => {
     const root = await home();
@@ -570,7 +366,7 @@ describe('GitHub Skill installation', () => {
 describe.skipIf(process.platform === 'win32')('SkillSettingsService', () => {
   it('projects Claude metadata to portable Grok Skills for manual and automatic selection', async () => {
     const service = new SkillSettingsService({ homePath: await home() });
-    const draft = await service.createDraft({
+    const installed = await service.installSkill({
       kind: 'chat',
       skillId: 'portable-grok',
       files: [
@@ -581,7 +377,6 @@ describe.skipIf(process.platform === 'win32')('SkillSettingsService', () => {
         },
       ],
     });
-    const installed = await service.installDraft(draft.id, draft.digest);
     expect(installed.compatibility.runtimeSupport.grok).toBe('portable');
     const selected = await service.resolveSelections(
       [{ kind: 'chat', ref: installed.ref }],
@@ -629,10 +424,10 @@ describe.skipIf(process.platform === 'win32')('SkillSettingsService', () => {
     );
   });
 
-  it('keeps an AI-produced Skill as a Draft until an exact digest is confirmed for install', async () => {
+  it('publishes an AI-produced Skill immediately and retains it after reopening', async () => {
     const root = await home();
     const service = new SkillSettingsService({ homePath: root });
-    const draft = await service.createDraft({
+    const installed = await service.installSkill({
       kind: 'chat',
       skillId: 'review-helper',
       files: [
@@ -649,18 +444,10 @@ describe.skipIf(process.platform === 'win32')('SkillSettingsService', () => {
     });
 
     const reopened = new SkillSettingsService({ homePath: root });
-    expect(await reopened.listDrafts()).toEqual([draft]);
-    expect((await service.listCatalog()).items).toEqual([]);
-    await expect(service.installDraft(draft.id, '0'.repeat(64))).rejects.toMatchObject({
-      code: 'SOURCE_CHANGED',
-    });
-
-    const installed = await reopened.installDraft(draft.id, draft.digest);
     expect(installed).toMatchObject({
       kind: 'chat',
-      ref: { source: 'created', skillId: 'review-helper', digest: draft.digest },
+      ref: { source: 'created', skillId: 'review-helper', digest: installed.ref.digest },
     });
-    expect(await reopened.listDrafts()).toEqual([]);
     expect((await reopened.listCatalog()).items[0]).toMatchObject({
       ref: { source: 'created', skillId: 'review-helper' },
     });
@@ -678,11 +465,11 @@ describe.skipIf(process.platform === 'win32')('SkillSettingsService', () => {
     expect(await reopened.resolveAutoCandidates('provider')).toEqual([]);
   });
 
-  it('rejects credentials and a Team Draft without a valid Blueprint', async () => {
+  it('rejects credentials and a Team Skill without a valid Blueprint', async () => {
     const root = await home();
     const service = new SkillSettingsService({ homePath: root });
     await expect(
-      service.createDraft({
+      service.installSkill({
         kind: 'chat',
         skillId: 'unsafe',
         files: [
@@ -695,7 +482,7 @@ describe.skipIf(process.platform === 'win32')('SkillSettingsService', () => {
       }),
     ).rejects.toThrow();
     await expect(
-      service.createDraft({
+      service.installSkill({
         kind: 'team',
         skillId: 'missing-blueprint',
         files: [
@@ -724,7 +511,7 @@ describe('native CLI Skills', () => {
       await writeFile(join(dir, 'references', 'sample.txt'), marker);
       return dir;
     };
-    const draft = await service.createDraft({
+    const shared = await service.installSkill({
       kind: 'chat',
       skillId: 'shared',
       files: [
@@ -734,7 +521,6 @@ describe('native CLI Skills', () => {
         },
       ],
     });
-    const shared = await service.installDraft(draft.id, draft.digest);
     await add(root, '.agents', 'agents-home', 'USER');
     await add(root, '.codex', 'native-test', 'HOME');
     const projectDir = await add(workspace, '.agents', 'native-test', 'PROJECT');

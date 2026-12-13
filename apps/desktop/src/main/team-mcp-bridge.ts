@@ -269,7 +269,7 @@ export type TeamMcpRegistration = Readonly<{
   requesterAgentId?: string;
   accessCeiling?: 'read-only' | 'workspace-write';
   requireModelResearch?: boolean;
-  allowSkillDrafts?: boolean;
+  allowSkillInstall?: boolean;
   allowProjectMemory?: boolean;
   allowTeamTools?: boolean;
   role?: TeamMcpRole;
@@ -325,7 +325,7 @@ export class TeamMcpBridge {
     private readonly listModelCandidates?: NonNullable<
       ExecuteTeamToolOptions['listModelCandidates']
     >,
-    private readonly _legacyCreateSkillDraft?: (
+    private readonly _unusedLegacyCallback?: (
       input: unknown,
       context: { taskId: string; turnId: string },
     ) => Promise<unknown>,
@@ -759,7 +759,7 @@ export class TeamMcpBridge {
           authenticated: true,
           capabilities: {
             projectMemory: registration.allowProjectMemory === true,
-            skillDrafts: registration.allowSkillDrafts === true,
+            skillInstall: registration.allowSkillInstall === true,
             teamTools: registration.allowTeamTools !== false,
           },
           allowedTools: teamMcpToolNamesForCapabilities(registration),
@@ -782,7 +782,7 @@ export class TeamMcpBridge {
       // managed catalog. The ToolBroker is the sole authorization boundary for both names.
       if (
         managedTool === undefined &&
-        (request.tool === 'project_memory_remember' || request.tool === 'skill_draft_create')
+        (request.tool === 'project_memory_remember' || request.tool === 'skill_install')
       )
         throw new Error('Managed auxiliary tool is unavailable');
       const allowedTools = new Set<string>(teamMcpToolNamesForCapabilities(registration));

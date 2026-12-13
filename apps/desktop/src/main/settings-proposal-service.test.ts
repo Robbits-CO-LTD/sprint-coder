@@ -7,8 +7,8 @@ const turnId = 'turn-fixture';
 const proposalInput = {
   taskId,
   turnId,
-  action: 'install_skill_draft',
-  initialTarget: 'Select a Skill draft',
+  action: 'check_github_login',
+  initialTarget: 'Select a target',
   isCurrent: () => true,
 } as const;
 
@@ -41,9 +41,9 @@ describe('SettingsProposalService', () => {
     return { taskId, id: current.id, revision: current.revision, decision: kind };
   }
 
-  it('shows the selected draft before approval and applies once for the current card', async () => {
-    const apply = vi.fn(() => 'skill_installed' as const);
-    const select = vi.fn(async () => ({ target: 'fixture draft', details: 'Read only', apply }));
+  it('shows the selected target before approval and applies once for the current card', async () => {
+    const apply = vi.fn(() => 'github_login_present' as const);
+    const select = vi.fn(async () => ({ target: 'github.com', details: 'Read only', apply }));
     const outcome = service.offer({ ...proposalInput, select });
     expect(select).not.toHaveBeenCalled();
     const initial = decision('select');
@@ -56,7 +56,7 @@ describe('SettingsProposalService', () => {
     expect(select).toHaveBeenCalledOnce();
     expect(service.view(taskId)).toMatchObject({
       phase: 'approval',
-      target: 'fixture draft',
+      target: 'github.com',
       details: 'Read only',
     });
     await service.decide({ ...initial, decision: 'approve' });
@@ -65,12 +65,12 @@ describe('SettingsProposalService', () => {
     expect(apply).not.toHaveBeenCalled();
 
     await Promise.all([service.decide(approval), service.decide(approval)]);
-    await expect(outcome).resolves.toBe('skill_installed');
+    await expect(outcome).resolves.toBe('github_login_present');
     expect(apply).toHaveBeenCalledOnce();
     expect(service.view(taskId)).toMatchObject({
       phase: 'finished',
       target: '',
-      outcome: 'skill_installed',
+      outcome: 'github_login_present',
     });
     expect(service.view(taskId)).not.toHaveProperty('details');
     await service.decide(decision('approve'));
@@ -82,7 +82,7 @@ describe('SettingsProposalService', () => {
 
   it('ignores a picker result arriving after the owning Turn aborts', async () => {
     const picker = deferred<PreparedSettingsChange>();
-    const apply = vi.fn(() => 'skill_installed' as const);
+    const apply = vi.fn(() => 'github_login_present' as const);
     const controller = new AbortController();
     const select = vi.fn(() => picker.promise);
     const outcome = service.offer({ ...proposalInput, select, signal: controller.signal });
@@ -109,11 +109,11 @@ describe('SettingsProposalService', () => {
     { reason: 'changed', expected: 'stale' },
   ] as const)('does not apply an approval that is $reason', async ({ reason, expected }) => {
     let current = true;
-    const apply = vi.fn(() => 'skill_installed' as const);
+    const apply = vi.fn(() => 'github_login_present' as const);
     const outcome = service.offer({
       ...proposalInput,
       isCurrent: () => current,
-      prepared: { target: 'fixture draft', apply },
+      prepared: { target: 'github.com', apply },
     });
     const approval = decision('approve');
     if (reason === 'expired') await vi.advanceTimersByTimeAsync(180_000);
@@ -129,7 +129,7 @@ describe('SettingsProposalService', () => {
 
   it('keeps an in-flight apply single and reports its committed result after cancellation', async () => {
     const controller = new AbortController();
-    const receipt = deferred<'skill_installed'>();
+    const receipt = deferred<'github_login_present'>();
     const apply = vi.fn<PreparedSettingsChange['apply']>(({ assertCurrent }) => {
       assertCurrent();
       return receipt.promise;
@@ -138,7 +138,7 @@ describe('SettingsProposalService', () => {
       service.offer({
         ...proposalInput,
         signal: controller.signal,
-        prepared: { target: 'fixture draft', apply },
+        prepared: { target: 'github.com', apply },
       });
     const outcome = offer();
     const approval = decision('approve');
@@ -151,11 +151,14 @@ describe('SettingsProposalService', () => {
     expect(apply.mock.calls[0]?.[0].signal.aborted).toBe(true);
     expect(service.view(taskId)?.phase).toBe('applying');
 
-    receipt.resolve('skill_installed');
+    receipt.resolve('github_login_present');
     await applying;
-    await expect(outcome).resolves.toBe('skill_installed');
+    await expect(outcome).resolves.toBe('github_login_present');
     expect(apply).toHaveBeenCalledOnce();
-    expect(service.view(taskId)).toMatchObject({ phase: 'finished', outcome: 'skill_installed' });
+    expect(service.view(taskId)).toMatchObject({
+      phase: 'finished',
+      outcome: 'github_login_present',
+    });
   });
 
   it('rejects a pre-commit apply after the current proposal is canceled', async () => {
@@ -166,12 +169,12 @@ describe('SettingsProposalService', () => {
       ...proposalInput,
       signal: controller.signal,
       prepared: {
-        target: 'fixture draft',
+        target: 'github.com',
         apply: async ({ assertCurrent }) => {
           await ready.promise;
           assertCurrent();
           commit();
-          return 'skill_installed' as const;
+          return 'github_login_present' as const;
         },
       },
     });
@@ -190,10 +193,10 @@ describe('SettingsProposalService', () => {
       service = new SettingsProposalService(publish, cleared);
       const outcome = service.offer({
         ...proposalInput,
-        prepared: { target: 'fixture draft', apply: () => 'skill_installed' },
+        prepared: { target: 'github.com', apply: () => 'github_login_present' },
       });
       await service.decide(decision('approve'));
-      await expect(outcome).resolves.toBe('skill_installed');
+      await expect(outcome).resolves.toBe('github_login_present');
       const view = service.view(taskId)!;
       expect(view.phase).toBe('finished');
       return { cleared, view };

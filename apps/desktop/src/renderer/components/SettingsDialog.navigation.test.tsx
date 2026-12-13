@@ -85,7 +85,7 @@ it.each([
       return { items: cause === 'builtin' ? [] : [creator] };
     });
   Object.defineProperty(window.sprintCoder, 'skills', {
-    value: { list, listDrafts: vi.fn().mockResolvedValue([]) },
+    value: { list },
   });
   const createTask = vi.fn().mockResolvedValue(null);
   const onClose = vi.fn();
@@ -132,7 +132,7 @@ it('adds the creator without replacing saved Skill selections when opening its C
     ref: { source: 'builtin', skillId: 'skill-creator', digest: 'b'.repeat(64) },
     enabled: true,
     name: 'Skill creator',
-    description: 'Create a Skill draft',
+    description: 'Create a Skill package',
     removable: false,
     exportable: false,
     activationPolicy: 'manual',
@@ -155,7 +155,7 @@ it('adds the creator without replacing saved Skill selections when opening its C
   Object.defineProperty(window.sprintCoder, 'skills', {
     value: {
       list: vi.fn().mockResolvedValue({ items: [creator] }),
-      listDrafts: vi.fn().mockResolvedValue([]),
+
       getDraftSelection: vi.fn().mockResolvedValue([previous]),
       setDraftSelection: save,
     },

@@ -556,7 +556,7 @@ describe('Runtime Host protocol', () => {
         cliVersion: 'codex 1.0.0',
         capabilityMismatch: {
           missingTools: ['mcp__team__team_hire_worker'],
-          unexpectedTools: ['mcp__team__skill_draft_create'],
+          unexpectedTools: ['mcp__team__skill_install'],
         },
         cliResolution: {
           source: 'npm',

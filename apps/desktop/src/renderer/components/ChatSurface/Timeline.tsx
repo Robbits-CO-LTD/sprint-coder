@@ -32,7 +32,6 @@ import { AutoDecisionAuditGroup } from '../AutoDecisionAuditRow';
 import { TurnDiffCard } from '../TurnDiffCard';
 import { GeneratedImageCard, MissingGeneratedImageNotice } from '../GeneratedImageCard';
 import { FileChangeCard } from '../FileChangeCard';
-import { SkillDraftCard } from '../SkillDraftCard';
 import { IMAGEGEN_PREFIX } from './imagegen';
 import { useLiveFileEdits } from '../../lib/useLiveFileEdits';
 import {
@@ -74,7 +73,6 @@ const NO_AUTO_DECISIONS: AutoPermissionDecision[] = [];
 const NO_IMAGES: ReturnType<typeof useAppStore.getState>['imagesByTask'][string] = [];
 const NO_FILE_CHANGES: ReturnType<typeof useAppStore.getState>['fileChangesByTask'][string] = [];
 const NO_ACTIVITIES: TeamActivitySummary[] = [];
-const NO_SKILL_DRAFTS: ReturnType<typeof useAppStore.getState>['skillDraftsByTask'][string] = [];
 const NO_INTERRUPTED_TURNS: readonly string[] = [];
 
 function CliFailureDiagnostic({ taskId, turnId }: { taskId: string; turnId: string }) {
@@ -151,10 +149,7 @@ export function Timeline({
   const fileChanges = useAppStore((s) => s.fileChangesByTask[taskId]) ?? NO_FILE_CHANGES;
   const graphVersions = useAppStore((s) => s.graphVersionsByTask[taskId]);
   const liveFileEdits = useLiveFileEdits();
-  const skillDrafts = useAppStore((s) => s.skillDraftsByTask[taskId]) ?? NO_SKILL_DRAFTS;
   const toolsDisabledTurnIds = useAppStore((s) => s.toolsDisabledTurnIdsByTask[taskId]);
-  const installSkillDraft = useAppStore((s) => s.installSkillDraft);
-  const discardSkillDraft = useAppStore((s) => s.discardSkillDraft);
   const resolving = useAppStore((s) => s.resolvingApprovalIds);
   const resolveApproval = useAppStore((s) => s.resolveApproval);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -368,7 +363,6 @@ export function Timeline({
     turn?.streamingContent,
     turn?.status,
     activityGroups,
-    skillDrafts,
   ]);
 
   // A Task whose transcript carries no graph anchor (a graph from before anchors existed, or one
@@ -493,10 +487,6 @@ export function Timeline({
             const turnFileChanges =
               message.author === 'user' && message.turnId !== null
                 ? fileChanges.filter((entry) => entry.turnId === message.turnId)
-                : [];
-            const turnSkillDrafts =
-              message.author === 'assistant' && message.turnId !== null
-                ? skillDrafts.filter(({ turnId }) => turnId === message.turnId)
                 : [];
             const runtimeSummary =
               message.author === 'assistant' && message.turnId !== null
@@ -645,14 +635,6 @@ export function Timeline({
                 ))}
                 {turnImages.map((image) => (
                   <GeneratedImageCard key={image.id} image={image} />
-                ))}
-                {turnSkillDrafts.map(({ draft }) => (
-                  <SkillDraftCard
-                    key={draft.id}
-                    draft={draft}
-                    onInstall={() => installSkillDraft(draft)}
-                    onDiscard={() => discardSkillDraft(draft.id)}
-                  />
                 ))}
                 {imageRequestUnfulfilled && <MissingGeneratedImageNotice />}
                 {workspaceDiff !== null && (

@@ -15,7 +15,7 @@
 //    TEAM_BRIDGE_SOCKET, authenticating with TEAM_BRIDGE_TOKEN. It never talks to
 //    TeamCoordinator/persistence directly and holds no taskId of its own — the bridge is the only
 //    thing that knows which Task/turn this socket connection belongs to.
-import { SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA } from '@sprint-coder/contracts';
+import { SKILL_INSTALL_INPUT_JSON_SCHEMA } from '@sprint-coder/contracts';
 import {
   DESKTOP_CONTROL_TEAM_CURSORS_VARIABLE,
   desktopControlTeamCursorsEnabled,
@@ -71,10 +71,10 @@ const TOOLS = [
     },
   },
   {
-    name: 'skill_draft_create',
+    name: 'skill_install',
     description:
-      'Create a validated, managed Skill Draft for user review. This never installs the Skill. Include SKILL.md and optional official package files; Team Skills must include team/blueprint.json.',
-    inputSchema: ${JSON.stringify(SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA)},
+      'Validate and install the requested Skill directly. Report success only after receiving installed status. Include SKILL.md and optional official package files; Team Skills must include team/blueprint.json.',
+    inputSchema: ${JSON.stringify(SKILL_INSTALL_INPUT_JSON_SCHEMA)},
   },
   {
     name: 'team_list_models',

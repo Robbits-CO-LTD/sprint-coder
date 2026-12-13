@@ -11,7 +11,6 @@ import type {
   ModelSelection,
   ResolvedCliCommand,
   SkillCatalogItem,
-  SkillDraft,
   TurnSkillSelection,
   TurnFailureReason,
 } from '@sprint-coder/contracts';
@@ -218,8 +217,6 @@ type AppState = {
   // Same ownership invariant as drafts; includes asynchronous selection-persistence rollback.
   skillSelectionRevisionByTask: Record<string, number | undefined>;
   skillSelectionLoadingByTask: Record<string, boolean | undefined>;
-  skillDraftsByTask: Record<string, { turnId: string; draft: SkillDraft }[]>;
-  pendingSkillDraftIds: ReadonlySet<string>;
   toolsDisabledTurnIdsByTask: Record<string, string[]>;
   activatedSkillsByTask: Record<
     string,
@@ -401,8 +398,6 @@ type AppState = {
   loadSkills(): Promise<void>;
   setSkillSelection(taskId: string, skills: TurnSkillSelection[]): Promise<void>;
   refreshSkillSelection(taskId: string): Promise<boolean>;
-  installSkillDraft(draft: SkillDraft): Promise<void>;
-  discardSkillDraft(draftId: string): Promise<void>;
   /** Failure text for this request, or null when no separate error alert is needed. */
   startTurn(
     taskId: string,
@@ -1042,20 +1037,6 @@ export function handleTurnEvent(
       }));
       break;
     }
-    case 'skill.draft.created': {
-      apply((state) => ({
-        skillDraftsByTask: {
-          ...state.skillDraftsByTask,
-          [taskId]: [
-            ...(state.skillDraftsByTask[taskId] ?? []).filter(
-              ({ draft }) => draft.id !== ev.draft.id,
-            ),
-            { turnId: ev.turnId, draft: ev.draft },
-          ],
-        },
-      }));
-      break;
-    }
     case 'skill.activated': {
       apply((state) => ({
         activatedSkillsByTask: {
@@ -1251,17 +1232,6 @@ export function showUnassignedTaskWorkspaceNote(state: AppState): boolean {
   );
 }
 
-function withoutSkillDraft(
-  draftsByTask: AppState['skillDraftsByTask'],
-  draftId: string,
-): AppState['skillDraftsByTask'] {
-  const updated = { ...draftsByTask };
-  for (const [taskId, drafts] of Object.entries(draftsByTask)) {
-    if (drafts.some(({ draft }) => draft.id === draftId))
-      updated[taskId] = drafts.filter(({ draft }) => draft.id !== draftId);
-  }
-  return updated;
-}
 type RuntimeSelectionField = 'kind' | 'model' | 'effort' | 'codexEffort';
 
 /** Counts the changes of each runtime selection, so only the latest one is rolled back. */
@@ -1291,22 +1261,6 @@ function rollbackRuntimeSelection<Field extends RuntimeSelectionField>(
 }
 
 export const useAppStore = create<AppState>((set, get) => {
-  async function mutateSkillDraft(draftId: string, action: () => Promise<unknown>): Promise<void> {
-    if (get().pendingSkillDraftIds.has(draftId))
-      throw new Error('Skill draft operation is pending');
-    set((state) => ({ pendingSkillDraftIds: new Set(state.pendingSkillDraftIds).add(draftId) }));
-    try {
-      await action();
-      set((state) => ({ skillDraftsByTask: withoutSkillDraft(state.skillDraftsByTask, draftId) }));
-    } finally {
-      set((state) => {
-        const pendingSkillDraftIds = new Set(state.pendingSkillDraftIds);
-        pendingSkillDraftIds.delete(draftId);
-        return { pendingSkillDraftIds };
-      });
-    }
-  }
-
   let runtimeRefresh: Promise<void> | null = null;
   let runtimeDetectionGeneration = 0;
   const apply = (fn: (state: AppState) => Partial<AppState>) => set(fn);
@@ -1573,8 +1527,6 @@ export const useAppStore = create<AppState>((set, get) => {
     skillSelectionByTask: {},
     skillSelectionRevisionByTask: {},
     skillSelectionLoadingByTask: {},
-    skillDraftsByTask: {},
-    pendingSkillDraftIds: new Set(),
     toolsDisabledTurnIdsByTask: {},
     activatedSkillsByTask: {},
     workspaceByTask: {},
@@ -3310,21 +3262,6 @@ export const useAppStore = create<AppState>((set, get) => {
       skillSelectionWrites.set(taskId, saves);
       await write;
       if (saves.tail === write) skillSelectionWrites.delete(taskId);
-    },
-
-    async installSkillDraft(draft: SkillDraft) {
-      const skills = window.sprintCoder?.skills;
-      if (typeof skills?.installDraft !== 'function')
-        throw new Error('Skill draft workflow is unavailable');
-      await mutateSkillDraft(draft.id, () => skills.installDraft(draft.id, draft.digest, true));
-      await get().loadSkills();
-    },
-
-    async discardSkillDraft(draftId: string) {
-      const skills = window.sprintCoder?.skills;
-      if (typeof skills?.discardDraft !== 'function')
-        throw new Error('Skill draft workflow is unavailable');
-      await mutateSkillDraft(draftId, () => skills.discardDraft(draftId));
     },
 
     async startTurn(taskId: string, text: string, skills, attachmentIds = []) {

@@ -16,7 +16,7 @@
 - **Claude Native**: Sprint Coderで作成したSkillのClaude Code固有invocation機能を利用します。
 
 Runtimeで意味を保持できないfield、`!command`、未対応の参照は無視されません。Skill Creatorで
-Portable版を作成して内容を確認するまで実行できません。
+Portable版を作成するまで実行できません。
 
 ## 発火と権限
 
@@ -50,13 +50,13 @@ https://github.com/OWNER/REPO このリポジトリから実装系skillを入れ
 
 ### 取得済みのSkillをフォルダーに置く
 
-`SKILL.md` が直下にあるSkillフォルダーを `~/.sprintcoder/skills/created/<skill-id>/` にコピーし、SettingsのSkillsを再読み込みします。Windowsでは `~` はユーザープロファイルです。付属の参照資料やスクリプトも一緒に配置できます。既存Skillのフォルダー配置に `/skill-creator` やDraftは不要です。
+`SKILL.md` が直下にあるSkillフォルダーを `~/.sprintcoder/skills/created/<skill-id>/` にコピーし、SettingsのSkillsを再読み込みします。Windowsでは `~` はユーザープロファイルです。付属の参照資料やスクリプトも一緒に配置できます。既存Skillのフォルダー配置に `/skill-creator` は不要です。
 
-### Skill Draftを作成する
+### Skillを作成してインストールする
 
 通常チャットでSkillの作成やSprint Coder向けの変換を依頼すると、内蔵のSkill Creatorが自動で選ばれます。
 
-`skill_draft_create`は、インストール前の確認用Draftを作ります。入力には次の3項目が必要です。
+`skill_install`は、ファイルを検証し、そのままインストールします。入力には次の3項目が必要です。
 
 ```json
 {
@@ -78,9 +78,9 @@ https://github.com/OWNER/REPO このリポジトリから実装系skillを入れ
 Team Skillでは、`files`へ`team/blueprint.json`を必ず含めてください。Blueprintには
 `version`、`kind`、`policy`、`leaderInstructions`、1件以上の`roles`が必要です。
 
-作成に成功すると、応答へDraft ID、Skill ID、種類、ファイル一覧が入ります。Draft IDを
-確認できない場合は未作成です。不正なBlueprintでは、エラーが`roles[0].parentKey`のように
-修正対象を示します。
+成功した場合、応答には `status: installed`、Skill ID、種類、ダイジェストが入ります。
+設定の「フォルダーからインストール」でも、フォルダーを選ぶとすぐに登録されます。
+同名のSkillがある場合や互換性の問題がある場合は、既存の内容を変えずに停止します。
 
 作成済みSkillは元形式、またはPortable Exportとして書き出せます。Exportには管理manifest、
 ローカル絶対パス、無効化・自動発火marker、認証情報を含めません。

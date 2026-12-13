@@ -207,10 +207,6 @@ import {
   skillCatalogSchema,
   skillCatalogRequestSchema,
   skillCatalogItemSchema,
-  skillDraftSchema,
-  skillDraftCreateInputSchema,
-  skillDraftInstallInputSchema,
-  skillDraftIdInputSchema,
   settingsProposalClearedSchema,
   settingsProposalDecisionSchema,
   settingsProposalDismissSchema,
@@ -417,18 +413,13 @@ import { watchWorkspace } from './workspace-watcher';
 import { openWorkspaceFileForEdit, recoverWorkspaceFileForEdit } from './workspace-edit';
 import { executeUserFileSave } from './user-file-save-saga';
 import {
-  createSkillDraftWithPublicError,
-  SkillDraftChangedBeforePublicationError,
+  installSkillWithPublicError,
   SkillSettingsError,
   SkillSettingsService,
   skillSettingsPublicError,
 } from './skill-settings-service';
 import { clipPublicMessage } from './zod-issue-message';
-import {
-  SettingsProposalService,
-  SettingsProposalStaleError,
-  type PreparedSettingsChange,
-} from './settings-proposal-service';
+import { SettingsProposalService } from './settings-proposal-service';
 
 /** sha256 of nothing, used when a refusal has no file to hash. */
 const EMPTY_FILE_DIGEST = createHash('sha256').update('').digest('hex');
@@ -454,7 +445,7 @@ class ImageAttachmentDropError extends Error {
     super(message);
   }
 }
-const SKILL_DRAFT_UNAVAILABLE_MESSAGE =
+const SKILL_INSTALL_UNAVAILABLE_MESSAGE =
   'この接続ではSkillを作れません。ツールに対応するモデルを選んでください。';
 /** The longest a screenshot waits to learn whether its Turn's CLI model takes images. */
 export const SCREENSHOT_CATALOG_TIMEOUT_MS = 5_000;
@@ -903,7 +894,7 @@ import {
 } from './team-mcp-bridge';
 import {
   PROJECT_MEMORY_MCP_TOOL_NAMES,
-  SKILL_DRAFT_MCP_TOOL_NAMES,
+  SKILL_INSTALL_MCP_TOOL_NAMES,
   TEAM_CORE_MCP_TOOL_NAMES,
   WORKER_TEAM_MCP_TOOL_NAMES,
   teamMcpToolNamesForCapabilities,
@@ -2093,11 +2084,7 @@ export class IpcRouter {
       defaultSocketPathFactory(app.getPath('userData')),
       undefined,
       (query) => this.listTeamModelCandidates(query),
-      async (input, context) => {
-        const draft = await createSkillDraftWithPublicError(this.skillSettings, input);
-        this.publish(this.persistence.recordSkillDraft(context.taskId, context.turnId, draft));
-        return draft;
-      },
+      undefined,
       async (input, context) => this.queueProjectMemoryCandidate(input, context),
       undefined,
       undefined,
@@ -2223,10 +2210,33 @@ export class IpcRouter {
         listModelCandidates: (query) => this.listTeamModelCandidates(query),
       },
       auxiliary: {
-        createSkillDraft: async (input, context) => {
-          const draft = await createSkillDraftWithPublicError(this.skillSettings, input);
-          this.publish(this.persistence.recordSkillDraft(context.taskId, context.turnId, draft));
-          return draft;
+        installSkill: async (input, context, signal) => {
+          const checkPermission = () => {
+            signal.throwIfAborted();
+            const policy = this.persistence.getPermissionPolicy(context.taskId);
+            if (
+              this.disposed ||
+              this.pendingPermissionChanges.has(context.taskId) ||
+              this.canceledRuntimeTurns.has(context.turnId) ||
+              this.persistence.getActiveTurnId(context.taskId) !== context.turnId ||
+              policy.policyEpoch !== context.policyEpoch ||
+              policy.revokedCapabilities.includes('skill.draft.write')
+            )
+              throw new SkillSettingsError(
+                'FORBIDDEN',
+                '現在のタスクではSkillをインストールできません。',
+              );
+          };
+          checkPermission();
+          const installed = await this.updateInstallMutationGate.run(() =>
+            installSkillWithPublicError(this.skillSettings, input, checkPermission),
+          );
+          return {
+            status: 'installed',
+            skillId: installed.ref.skillId,
+            kind: installed.kind,
+            digest: installed.ref.digest,
+          };
         },
         projectMemoryTarget: (context) => this.projectMemoryTarget(context),
         queueProjectMemory: (input, context, target) =>
@@ -3119,10 +3129,10 @@ export class IpcRouter {
             taskId === undefined ? [] : this.skillWorkspaceRoots(taskId),
           )
           .catch((error) => Promise.reject(skillSettingsPublicError(error)));
-        if (taskId === undefined || this.skillDraftAvailable(taskId)) return catalog;
+        if (taskId === undefined || this.skillInstallAvailable(taskId)) return catalog;
         return {
           ...catalog,
-          revision: digestCanonical([catalog.revision, 'skill-draft-unavailable']),
+          revision: digestCanonical([catalog.revision, 'skill-install-unavailable']),
           items: catalog.items.map((item) =>
             item.ref.source === 'builtin' && item.ref.skillId === 'skill-creator'
               ? {
@@ -3175,15 +3185,10 @@ export class IpcRouter {
       z.undefined(),
       (input) => this.settingsProposals.dismiss(input),
     );
-    this.handle(IPC_CHANNELS.skillsListDrafts, emptyPayloadSchema, z.array(skillDraftSchema), () =>
-      this.skillSettings
-        .listDrafts()
-        .catch((error) => Promise.reject(skillSettingsPublicError(error))),
-    );
     this.handleMutation(
       IPC_CHANNELS.skillsImportFolder,
       emptyPayloadSchema,
-      skillDraftSchema.nullable(),
+      skillCatalogItemSchema.nullable(),
       async () => {
         try {
           const result = await dialog.showOpenDialog(this.window, {
@@ -3192,38 +3197,11 @@ export class IpcRouter {
           });
           const folder = result.filePaths[0];
           if (result.canceled || folder === undefined) return null;
-          return await this.skillSettings.importDraftFromFolder(folder);
+          return await this.skillSettings.importFolder(folder);
         } catch (error) {
           throw skillSettingsPublicError(error);
         }
       },
-    );
-    this.handle(
-      IPC_CHANNELS.skillsCreateDraft,
-      skillDraftCreateInputSchema,
-      skillDraftSchema,
-      (input) =>
-        this.skillSettings
-          .createDraft(input)
-          .catch((error) => Promise.reject(skillSettingsPublicError(error))),
-    );
-    this.handleMutation(
-      IPC_CHANNELS.skillsInstallDraft,
-      skillDraftInstallInputSchema,
-      skillCatalogItemSchema,
-      (input) =>
-        this.skillSettings
-          .installDraft(input.draftId, input.expectedDigest)
-          .catch((error) => Promise.reject(skillSettingsPublicError(error))),
-    );
-    this.handleMutation(
-      IPC_CHANNELS.skillsDiscardDraft,
-      skillDraftIdInputSchema,
-      z.undefined(),
-      (input) =>
-        this.skillSettings
-          .discardDraft(input.draftId)
-          .catch((error) => Promise.reject(skillSettingsPublicError(error))),
     );
     this.handle(
       IPC_CHANNELS.skillsRemoveCreated,
@@ -6125,40 +6103,6 @@ export class IpcRouter {
     );
   }
 
-  private async prepareSettingsSkillDraft(
-    draftId: string,
-    { digest, skillId }: { digest: string; skillId: string },
-  ): Promise<PreparedSettingsChange> {
-    const draft = await this.skillSettings.loadDraftForInstall(draftId, digest).catch((error) => {
-      const { code } = skillSettingsPublicError(error);
-      if (code === 'NOT_FOUND' || code === 'SOURCE_CHANGED') throw new SettingsProposalStaleError();
-      throw error;
-    });
-    if (draft.skillId !== skillId) throw new SettingsProposalStaleError();
-    return {
-      target: `${settingsApprovalLabel(draft.name)} (${skillId})`,
-      details: settingsApprovalLabel(draft.description),
-      files: draft.files,
-      apply: ({ assertCurrent }) =>
-        this.mailbox.run('__global__', () =>
-          this.updateInstallMutationGate.run(async () => {
-            try {
-              await this.skillSettings.installDraft(draft.id, digest, assertCurrent, skillId);
-              return 'skill_installed' as const;
-            } catch (error) {
-              if (error instanceof SkillDraftChangedBeforePublicationError)
-                throw new SettingsProposalStaleError();
-              // NAME_EXISTS is emitted before publication. installDraft handles recovery for an
-              // already-installed matching digest before returning this error.
-              if (error instanceof SkillStoreError && error.code === 'NAME_EXISTS')
-                return 'skill_name_conflict' as const;
-              throw error;
-            }
-          }),
-        ),
-    };
-  }
-
   private async proposeSettingsChange(
     input: SettingsProposalInput,
     context: { taskId: string; turnId: string; policyEpoch: number },
@@ -6204,62 +6148,15 @@ export class IpcRouter {
         : { projectLabel: settingsApprovalLabel(project.name).slice(0, 255) }),
     } as const;
     if (!isCurrent()) return 'stale';
-    if (input.action === 'check_github_login') {
-      return this.settingsProposals.offer({
-        ...proposal,
-        initialTarget: 'github.com',
-        prepared: {
-          target: 'github.com',
-          apply: async ({ assertCurrent, signal }) => {
-            assertCurrent();
-            return githubLocalLoginStatus(signal);
-          },
-        },
-      });
-    }
-    const draftId = input.draftId;
-    const receipt =
-      draftId === undefined ? null : this.persistence.getTaskSkillDraftReceipt(taskId, draftId);
-    if (draftId !== undefined && receipt !== null) {
-      try {
-        const prepared = await this.prepareSettingsSkillDraft(draftId, receipt);
-        return this.settingsProposals.offer({ ...proposal, initialTarget: '', prepared });
-      } catch {
-        return 'stale';
-      }
-    }
-    let drafts;
-    try {
-      drafts = await this.skillSettings.listDrafts();
-    } catch {
-      return 'failed';
-    }
-    const choices = new Map(
-      drafts.map((draft) => [
-        String(randomUUID()),
-        {
-          draftId: draft.id,
-          digest: draft.digest,
-          skillId: draft.skillId,
-          label: `${settingsApprovalLabel(draft.name).slice(0, 120)} (${draft.skillId})`,
-          requiresConversion: draft.compatibility?.requiresConversion === true,
-        },
-      ]),
-    );
-    if (choices.size === 0) return 'stale';
     return this.settingsProposals.offer({
       ...proposal,
-      initialTarget: '',
-      choices: [...choices].map(([id, { label, requiresConversion }]) => ({
-        id,
-        label,
-        ...(requiresConversion ? { requiresConversion: true } : {}),
-      })),
-      select: async ({ assertCurrent }, choiceId) => {
-        assertCurrent();
-        const selected = choiceId === undefined ? undefined : choices.get(choiceId);
-        if (selected === undefined) throw new SettingsProposalStaleError();
-        return this.prepareSettingsSkillDraft(selected.draftId, selected);
+      initialTarget: 'github.com',
+      prepared: {
+        target: 'github.com',
+        apply: async ({ assertCurrent, signal }) => {
+          assertCurrent();
+          return githubLocalLoginStatus(signal);
+        },
       },
     });
   }
@@ -7600,7 +7497,7 @@ export class IpcRouter {
       kind,
       {
         projectMemory: memoryTurn,
-        skillDrafts: skillCreatorTurn || autoSkills.some(isBuiltinSkillCreatorCandidate),
+        skillInstall: skillCreatorTurn,
         skillActivation: autoSkills.length > 0,
         selectedSkillRefs: started.skills.map((skill) => skill.selection.ref),
         githubSkillInstall: this.githubSkillInstallAvailable(taskId),
@@ -7821,13 +7718,13 @@ export class IpcRouter {
     return this.persistence.getEffectiveWorkspaceSet(taskId)?.roots.map((root) => root.path) ?? [];
   }
 
-  private skillDraftAvailable(taskId: string): boolean {
+  private skillInstallAvailable(taskId: string): boolean {
     const selection = this.persistence.getTaskModelSelection(taskId);
-    const nativeSkillDrafts = process.env['SPRINT_CODER_LEADER_MCP'] !== '0';
+    const nativeSkillInstall = process.env['SPRINT_CODER_LEADER_MCP'] !== '0';
     if (selection?.connectionId == null)
-      return this.persistence.getRuntime() !== 'mock' && nativeSkillDrafts;
+      return this.persistence.getRuntime() !== 'mock' && nativeSkillInstall;
     if (isExternalAcpConnection(selection.connectionId)) return true;
-    if (builtinRuntimeForModelSelection(selection) !== null) return nativeSkillDrafts;
+    if (builtinRuntimeForModelSelection(selection) !== null) return nativeSkillInstall;
     return (
       selection.requestedModel !== null &&
       this.modelCatalog.find(selection.connectionId, selection.requestedModel)?.toolCalling
@@ -7854,9 +7751,9 @@ export class IpcRouter {
       requested.some(
         ({ ref }) => ref.source === 'builtin' && ref.skillId === BUILTIN_SKILL_CREATOR_ID,
       ) &&
-      !this.skillDraftAvailable(taskId)
+      !this.skillInstallAvailable(taskId)
     )
-      throw new SkillSettingsError('INVALID_SKILL', SKILL_DRAFT_UNAVAILABLE_MESSAGE);
+      throw new SkillSettingsError('INVALID_SKILL', SKILL_INSTALL_UNAVAILABLE_MESSAGE);
     if (
       !(await this.ensureBuiltinSkills()) &&
       requested.some(({ ref }) => ref.source === 'builtin')
@@ -8425,7 +8322,7 @@ export class IpcRouter {
       contextOwner: { type: 'turn', id: turnId },
       initialWaitCursor: this.teamCoordinator.latestTeamMessageSeq(taskId),
       requireModelResearch,
-      ...(options.skillCreatorTurn ? { allowSkillDrafts: true } : {}),
+      ...(options.skillCreatorTurn ? { allowSkillInstall: true } : {}),
       ...(options.memoryTurn ? { allowProjectMemory: true } : {}),
       // The sealed Team intent is the authority for Leader tools. Passing false here produced an
       // empty MCP option that Runtime Host correctly rejected before Codex could start.
@@ -8447,7 +8344,7 @@ export class IpcRouter {
       // Only with the Team's desktop cursors on, so with them off the guidance is as it was.
       leaderDesktopControlGuidance(options.teamTurn),
       options.skillCreatorTurn
-        ? 'skill-creatorが選択されています。skill_draft_createで確認待ちDraftだけを作成し、インストールは行わないでください。team_*ツールは使用しません。'
+        ? 'skill-creatorが選択されています。依頼されたSkillをskill_installで直接登録し、結果を伝えてください。team_*ツールは使用しません。'
         : null,
       options.memoryTurn ? PROJECT_MEMORY_MCP_GUIDANCE : null,
     ]
@@ -8514,7 +8411,8 @@ export class IpcRouter {
     snapshot: ToolCatalogSnapshot,
   ): RuntimeTeamMcpOption {
     const auxiliaryNames = teamMcp.toolNames.filter(
-      (name) => name === PROJECT_MEMORY_MCP_TOOL_NAMES[0] || name === SKILL_DRAFT_MCP_TOOL_NAMES[0],
+      (name) =>
+        name === PROJECT_MEMORY_MCP_TOOL_NAMES[0] || name === SKILL_INSTALL_MCP_TOOL_NAMES[0],
     );
     if (auxiliaryNames.length === 0) return teamMcp;
     const managedTools = providerToolsFromSnapshot(snapshot).filter(({ name }) =>
@@ -10143,7 +10041,7 @@ export class IpcRouter {
       const selectedModel = this.modelCatalog.find(connectionId, modelId);
       const toolCalling = externalCli ? true : selectedModel?.toolCalling.value;
       if (skillCreatorTurn && toolCalling === false)
-        throw new SkillSettingsError('INVALID_SKILL', SKILL_DRAFT_UNAVAILABLE_MESSAGE);
+        throw new SkillSettingsError('INVALID_SKILL', SKILL_INSTALL_UNAVAILABLE_MESSAGE);
       const workspaceToolsEligible = providerWorkspaceToolsEligible(
         teamTurn,
         started.workspaceSet.roots.length,
@@ -10182,7 +10080,7 @@ export class IpcRouter {
             connection.providerId,
             {
               projectMemory: memoryTurn,
-              skillDrafts: skillCreatorTurn || autoSkills.some(isBuiltinSkillCreatorCandidate),
+              skillInstall: skillCreatorTurn,
               githubSkillInstall,
               githubSubmit,
               skillActivation: autoSkills.length > 0,
@@ -10533,7 +10431,7 @@ export class IpcRouter {
             outputLength: roundOutput.join('').length,
           });
           // The user explicitly asked to create a Skill. Retrying without its only creation
-          // tool leaves the selected Skill instructions in a Turn that cannot produce a draft.
+          // tool leaves the selected Skill instructions in a Turn that cannot install a Skill.
           if (canRetryWithoutWorkspaceTools && !skillCreatorTurn) {
             await this.mailbox.run(taskId, () => {
               if (
@@ -10568,7 +10466,7 @@ export class IpcRouter {
             externalCli
               ? externalCliFailureDetail(roundError.providerCode)
               : skillCreatorTurn && canRetryWithoutWorkspaceTools
-                ? SKILL_DRAFT_UNAVAILABLE_MESSAGE
+                ? SKILL_INSTALL_UNAVAILABLE_MESSAGE
                 : providerFailureMessage(roundError.providerCode),
           );
         }

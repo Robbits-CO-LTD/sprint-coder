@@ -150,9 +150,6 @@ import {
   type PublicErrorCode,
   type QueuedInput,
   type RuntimeKind,
-  type SkillDraft,
-  skillDigestSchema,
-  skillIdSchema,
   type SkillActivationPolicy,
   type SkillCompatibilityReport,
   type DatabaseRecovery,
@@ -6489,11 +6486,6 @@ export interface PersistenceClient {
     skill: { skillId: string; digest: string; name: string; instructions: string };
     event: TurnEvent;
   }>;
-  recordSkillDraft(taskId: string, turnId: string, draft: SkillDraft): TurnEvent;
-  getTaskSkillDraftReceipt(
-    taskId: string,
-    draftId: string,
-  ): { digest: string; skillId: string } | null;
   recordTurnToolsDisabled(taskId: string, turnId: string): TurnEvent;
   getTurnModelIdentity(taskId: string, turnId: string): TurnModelIdentity;
   recordTurnResolution(
@@ -20058,35 +20050,6 @@ ${stopNotice}`,
         }),
       };
     })();
-  }
-
-  recordSkillDraft(taskId: string, turnId: string, draft: SkillDraft): TurnEvent {
-    return this.db.transaction(() => {
-      this.getTurn(taskId, turnId);
-      return this.appendEvent({ type: 'skill.draft.created', taskId, turnId, draft });
-    })();
-  }
-
-  getTaskSkillDraftReceipt(
-    taskId: string,
-    draftId: string,
-  ): { digest: string; skillId: string } | null {
-    const row = this.db
-      .prepare(
-        `SELECT json_extract(payload_json, '$.draft.digest') AS digest,
-              json_extract(payload_json, '$.draft.skillId') AS skillId
-       FROM turn_events
-       WHERE task_id = ? AND type = 'skill.draft.created' AND turn_id IS NOT NULL
-         AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.draft.id') END = ?
-       ORDER BY seq DESC LIMIT 1`,
-      )
-      .get(taskId, draftId) as { digest: unknown; skillId: unknown } | undefined;
-    if (row === undefined) return null;
-    const digest = skillDigestSchema.safeParse(row.digest);
-    const skillId = skillIdSchema.safeParse(row.skillId);
-    return digest.success && skillId.success
-      ? { digest: digest.data, skillId: skillId.data }
-      : null;
   }
 
   recordTurnToolsDisabled(taskId: string, turnId: string): TurnEvent {

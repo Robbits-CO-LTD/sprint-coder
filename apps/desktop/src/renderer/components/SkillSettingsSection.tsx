@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { SkillCatalogItem, SkillDraft } from '@sprint-coder/contracts';
+import type { SkillCatalogItem } from '@sprint-coder/contracts';
 import { useAppStore } from '../store/appStore';
 import { skillActionFailure } from '../../skill-feedback';
 
@@ -26,8 +26,6 @@ export function SkillSettingsSection({
   }) => Promise<SkillCreationFailure | undefined>;
 }) {
   const [catalog, setCatalog] = useState<SkillCatalogItem[]>([]);
-  const [drafts, setDrafts] = useState<SkillDraft[]>([]);
-  const [reviewed, setReviewed] = useState<Set<string>>(new Set());
   const [pendingRemoval, setPendingRemoval] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState('');
@@ -37,7 +35,6 @@ export function SkillSettingsSection({
   const opened = useRef(false);
   const readVersion = useRef(0);
   const pendingRead = useRef<{ version: number; promise: Promise<void> } | null>(null);
-  const pendingDrafts = useAppStore((state) => state.pendingSkillDraftIds);
 
   const clearFeedback = useCallback(() => {
     setError(null);
@@ -53,15 +50,13 @@ export function SkillSettingsSection({
       try {
         const api = window.sprintCoder?.skills;
         if (!api) throw new Error('unavailable');
-        const [nextCatalog, nextDrafts] = await Promise.all([api.list(), api.listDrafts()]);
+        const nextCatalog = await api.list();
         if (version !== readVersion.current) return;
         setCatalog(
           nextCatalog.items.filter(
             ({ ref }) => ref.source === 'builtin' || ref.source === 'created',
           ),
         );
-        setDrafts(nextDrafts);
-        setReviewed(new Set());
         setStatus('Sprint Coder Skillsを読み込みました。');
       } catch (error) {
         if (version !== readVersion.current) return;
@@ -87,12 +82,12 @@ export function SkillSettingsSection({
       opened.current = false;
       return;
     }
-    if (!opened.current && pendingDrafts.size === 0) {
+    if (!opened.current) {
       opened.current = true;
       readVersion.current++;
       void refresh();
     }
-  }, [active, pendingDrafts.size, refresh]);
+  }, [active, refresh]);
   async function reload() {
     const state = useAppStore.getState();
     await Promise.all([refresh(), state.selectedTaskId === null ? undefined : state.loadSkills()]);
@@ -118,12 +113,11 @@ export function SkillSettingsSection({
     setImportingFolder(true);
     clearFeedback();
     try {
-      const draft = await api.importFolder();
-      if (draft === null) return;
-      setDrafts((current) => [draft, ...current.filter(({ id }) => id !== draft.id)]);
+      const installed = await api.importFolder();
+      if (installed === null) return;
       readVersion.current++;
-      await refresh();
-      setStatus(`${draft.name}を確認待ちの下書きに追加しました。`);
+      await reload();
+      setStatus(`${installed.name}をインストールしました。`);
     } catch (error) {
       setError(
         skillActionFailure(
@@ -217,35 +211,6 @@ export function SkillSettingsSection({
       );
     }
   }
-  async function installDraft(draft: SkillDraft) {
-    clearFeedback();
-    try {
-      await useAppStore.getState().installSkillDraft(draft);
-      await refresh();
-      setStatus(`${draft.name}をインストールしました。`);
-    } catch (error) {
-      setError(
-        skillActionFailure(
-          'Skillをインストールできませんでした',
-          error,
-          '下書きの内容を確認して再試行してください。',
-        ),
-      );
-    }
-  }
-  async function discardDraft(draft: SkillDraft) {
-    clearFeedback();
-    try {
-      await useAppStore.getState().discardSkillDraft(draft.id);
-      setDrafts((xs) => xs.filter((x) => x.id !== draft.id));
-      setStatus(`${draft.name}の下書きを破棄しました。`);
-    } catch (error) {
-      setError(
-        skillActionFailure('Skillの下書きを破棄できませんでした', error, '再試行してください。'),
-      );
-    }
-  }
-
   const taskCatalog = useAppStore((state) => state.skillCatalog);
   const cliSkills = taskCatalog.filter(
     ({ ref }) => ref.source !== 'created' && ref.source !== 'builtin',
@@ -269,10 +234,10 @@ export function SkillSettingsSection({
               <button
                 type="button"
                 className="settings-secondary-button"
-                disabled={loading || importingFolder || pendingDrafts.size > 0}
+                disabled={loading || importingFolder}
                 onClick={() => void importFolder()}
               >
-                フォルダーから取り込む
+                フォルダーからインストール
               </button>
             )}
           {onCreateWithAi && (
@@ -288,7 +253,7 @@ export function SkillSettingsSection({
           <button
             type="button"
             className="settings-secondary-button"
-            disabled={loading || importingFolder || pendingDrafts.size > 0}
+            disabled={loading || importingFolder}
             onClick={() => void reload()}
           >
             再読み込み
@@ -332,7 +297,7 @@ export function SkillSettingsSection({
             に置きます。モデルの接続先を変えるとCLI用の候補も切り替わります。選んだ内容は送信時に固定されます。
           </p>
           <p>
-            「AIでSkillを作成」では、下書きの内容を確認してからインストールします。作成済みSkillの「自動選択」をONにすると、AIが必要なときに使えます。手動で選んだSkillは、外すまで同じタスクの次の送信にも使われます。
+            AIが作成したSkillは、検証に通ると自動でインストールされます。作成済みSkillの「自動選択」をONにすると、AIが必要なときに使えます。手動で選んだSkillは、外すまで同じタスクの次の送信にも使われます。
           </p>
         </details>
       </div>
@@ -421,84 +386,6 @@ export function SkillSettingsSection({
               </div>
             );
           })}
-        </div>
-      )}
-      {drafts.length > 0 && (
-        <div className="settings-skill-drafts" aria-label="確認待ちのSkill Draft">
-          <h4>確認待ちのDraft</h4>
-          {drafts.map((draft) => (
-            <article key={draft.id} className="settings-skill-draft-card">
-              <div>
-                <strong>{draft.name}</strong>
-                <p>{draft.description}</p>
-                {draft.compatibility !== undefined && (
-                  <div>
-                    <p>
-                      {draft.compatibility.requiresConversion
-                        ? 'インストールするには書き方の変換が必要です。'
-                        : '変換せずにインストールできます。'}
-                    </p>
-                    {draft.compatibility.requiresConversion && (
-                      <ul>
-                        {[
-                          ...new Set([
-                            ...draft.compatibility.blockers,
-                            ...draft.compatibility.warnings,
-                          ]),
-                        ].map((reason) => (
-                          <li key={reason}>{reason}</li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                )}
-                <details
-                  className="settings-skill-draft-files"
-                  onToggle={(e) => {
-                    const open = e.currentTarget.open;
-                    setReviewed((xs) => {
-                      const n = new Set(xs);
-                      if (open) n.add(draft.id);
-                      else n.delete(draft.id);
-                      return n;
-                    });
-                  }}
-                >
-                  <summary>ファイル内容を確認</summary>
-                  {draft.files.map((file) => (
-                    <div key={file.path}>
-                      <strong>{file.path}</strong>
-                      <pre>{file.content}</pre>
-                    </div>
-                  ))}
-                </details>
-              </div>
-              <div className="settings-skill-actions">
-                <button
-                  type="button"
-                  className="settings-secondary-button"
-                  disabled={loading || importingFolder || pendingDrafts.has(draft.id)}
-                  onClick={() => void discardDraft(draft)}
-                >
-                  破棄
-                </button>
-                <button
-                  type="button"
-                  className="settings-primary-button"
-                  disabled={
-                    loading ||
-                    importingFolder ||
-                    pendingDrafts.has(draft.id) ||
-                    !reviewed.has(draft.id) ||
-                    draft.compatibility?.requiresConversion === true
-                  }
-                  onClick={() => void installDraft(draft)}
-                >
-                  内容を確認してインストール
-                </button>
-              </div>
-            </article>
-          ))}
         </div>
       )}
       {error && (

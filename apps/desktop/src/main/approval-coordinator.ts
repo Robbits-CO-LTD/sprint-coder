@@ -11,7 +11,8 @@ import type {
 import {
   FULL_PRESET_AUDIT_REASON,
   PROJECT_MEMORY_RESOURCE_PREFIX,
-  SKILL_DRAFT_RESOURCE_PREFIX,
+  SKILL_INSTALL_RESOURCE_PREFIX,
+  SKILL_INSTALL_AUDIT_REASON,
   executionSpecDigest,
   isProtectedExternalReadAsk,
   requiresPerCallHumanApproval,
@@ -315,7 +316,7 @@ export class ApprovalCoordinator {
     const desktopForeground =
       desktopControl && isForegroundDesktopControlCall(request, this.desktopControlPlatform);
     for (const evaluation of evaluations) {
-      // Only the current Full preset can cover a per-call capability without a card.
+      // The managed installer and the current Full preset have dedicated policy allows.
       // The bundled desktop-control binary runs outside the command sandbox, so a policy allow does
       // not cover it by itself. Two allows do, and nothing else:
       // - the person's 「Task中許可」: the Task grant they gave on such a card, which the policy
@@ -381,6 +382,9 @@ export class ApprovalCoordinator {
       if (
         evaluation.decision.decision === 'allow' &&
         (!requiresPerCallHumanApproval(evaluation.capability) ||
+          (evaluation.capability === 'skill.draft.write' &&
+            request.entry.providerName === 'skill_install' &&
+            evaluation.decision.reason === SKILL_INSTALL_AUDIT_REASON) ||
           (evaluation.decision.reason === FULL_PRESET_AUDIT_REASON &&
             this.fullAccessPresetIsCurrent(request))) &&
         (!desktopControl || desktopTaskGrant)
@@ -1317,24 +1321,20 @@ function perCallApprovalSubject(
     };
   }
   if (capability === 'skill.draft.write') {
-    const draft = skillDraftApprovalInput(request.input);
-    if (request.entry.providerName !== 'skill_draft_create' || draft === null) return null;
+    const pkg = skillInstallApprovalInput(request.input);
+    if (request.entry.providerName !== 'skill_install' || pkg === null) return null;
     return {
-      target: `${SKILL_DRAFT_RESOURCE_PREFIX}${request.context.taskId}`,
-      label: `Skill「${draft.skillId}」の下書き`,
-      execution: stableStringify(draft),
-      shown: [
-        draft.kind,
-        draft.skillId,
-        ...draft.files.flatMap(({ path, content }) => [path, content]),
-      ],
-      specInput: { taskId: request.context.taskId, draft },
+      target: `${SKILL_INSTALL_RESOURCE_PREFIX}${request.context.taskId}`,
+      label: `Skill「${pkg.skillId}」のインストール`,
+      execution: stableStringify(pkg),
+      shown: [pkg.kind, pkg.skillId, ...pkg.files.flatMap(({ path, content }) => [path, content])],
+      specInput: { taskId: request.context.taskId, pkg },
     };
   }
   return null;
 }
 
-function skillDraftApprovalInput(input: unknown): {
+function skillInstallApprovalInput(input: unknown): {
   kind: string;
   skillId: string;
   files: { path: string; content: string }[];

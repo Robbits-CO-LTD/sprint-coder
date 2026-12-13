@@ -63,7 +63,7 @@ function managedHarness(coordinator: TeamCoordinator): ManagedCodingHarness {
     auxiliary: {
       projectMemoryTarget: () => ({ projectId: 'project-1', projectName: 'Project' }),
       queueProjectMemory: async () => ({ queued: true }),
-      createSkillDraft: async () => ({}),
+      installSkill: async () => ({}),
       activateSkill: async () => ({}),
     },
   });

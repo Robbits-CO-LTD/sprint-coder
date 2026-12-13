@@ -1,15 +1,14 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { stringify } from 'yaml';
 import {
-  skillDraftCreateInputSchema,
+  skillInstallInputSchema,
   type SkillActivationPolicy,
   type SkillCatalog,
   type SkillCatalogItem,
   type SkillCompatibilityReport,
-  type SkillDraft,
-  type SkillDraftCreateInput,
+  type SkillInstallInput,
   type SkillRef,
   type TurnSkillSelection,
 } from '@sprint-coder/contracts';
@@ -19,15 +18,15 @@ import {
   SkillStore,
   SkillStoreError,
   type CreatedSkillFile,
-  type CreatedSkillValidation,
   type ResolvedSkillPackage,
   type SkillCatalogSnapshotEntry,
+  type SelectableSkill,
 } from './skill-store';
 import { buildSkillCatalogContext, SkillCatalogContextError } from './skill-catalog-context';
 import { analyzeSkillPackage, createPortableSkillFile } from './skill-compatibility';
 import { expandSkillArguments } from '../runtime-host/skill-arguments';
 import { clipPublicMessage, formatZodIssues } from './zod-issue-message';
-import { SKILL_CONFLICT_REASONS, SKILL_DRAFT_SOURCE_CHANGED } from '../skill-feedback';
+import { SKILL_CONFLICT_REASONS } from '../skill-feedback';
 
 type SkillRuntime = 'codex' | 'claude' | 'grok' | 'provider';
 export type SkillCli = Exclude<SkillRef['source'], 'builtin' | 'created' | 'agents'> | 'codex';
@@ -64,7 +63,6 @@ export class SkillSettingsService {
       homePath: string;
       codexHome?: string | undefined;
       claudeHome?: string | undefined;
-      now?: () => number;
     },
   ) {}
 
@@ -154,21 +152,7 @@ export class SkillSettingsService {
         }
       }
     }
-    const items = selectable.map((item) => ({
-      ref: {
-        skillId: item.skillId,
-        source: item.source,
-        digest: item.digest,
-      },
-      kind: item.kind,
-      name: item.name,
-      description: item.description,
-      enabled: item.enabled,
-      activationPolicy: item.activationPolicy,
-      compatibility: item.compatibility,
-      removable: item.removable,
-      exportable: item.exportable,
-    }));
+    const items = selectable.map(toCatalogItem);
     const revision = createHash('sha256').update(JSON.stringify(items)).digest('hex');
     await this.refreshContextCatalog();
     return { revision, items };
@@ -467,11 +451,10 @@ export class SkillSettingsService {
     return 'installed' as const;
   }
 
-  async listDrafts(): Promise<SkillDraft[]> {
-    return (await this.getStore()).listCreatedDrafts();
-  }
-
-  async createDraft(input: SkillDraftCreateInput): Promise<SkillDraft> {
+  async installSkill(
+    input: SkillInstallInput,
+    beforeCommit?: () => void,
+  ): Promise<SkillCatalogItem> {
     const store = await this.getStore();
     const validation = store.validateCreatedSkill(input.skillId, input.files);
     if (validation.kind !== input.kind)
@@ -481,143 +464,26 @@ export class SkillSettingsService {
           ? 'Team Skillにはteam/blueprint.jsonが必要です'
           : 'Chat SkillへTeam Blueprintを含めることはできません',
       );
-    assertDraftCompatibility(validation.compatibility);
-    return this.saveDraft(store, validation, input.files);
+    assertSkillCompatibility(validation.compatibility);
+    return this.publishSkill(store, input.skillId, input.files, beforeCommit);
   }
 
-  async importDraftFromFolder(folder: string): Promise<SkillDraft> {
+  async importFolder(folder: string): Promise<SkillCatalogItem> {
     const store = await this.getStore();
-    const { skillId, files } = await store.readSelectedDraftSource(folder);
-    const validation = store.validateCreatedSkill(skillId, files);
-    return this.saveDraft(store, validation, files, validation.compatibility);
+    const { skillId, files } = await store.readSelectedSkillSource(folder);
+    assertSkillCompatibility(store.validateCreatedSkill(skillId, files).compatibility);
+    return this.publishSkill(store, skillId, files);
   }
 
-  private async saveDraft(
+  private async publishSkill(
     store: SkillStore,
-    validation: CreatedSkillValidation,
+    skillId: string,
     files: readonly CreatedSkillFile[],
-    compatibility?: SkillCompatibilityReport,
-  ): Promise<SkillDraft> {
-    await store.assertCreatedSkillNameAvailable(validation.skillId);
-    const now = new Date(this.now()).toISOString();
-    const draft: SkillDraft = {
-      id: randomUUID(),
-      kind: validation.kind,
-      skillId: validation.skillId,
-      name: validation.name,
-      description: validation.description,
-      digest: validation.digest,
-      files: files.map((file) => ({ ...file })),
-      ...(compatibility === undefined ? {} : { compatibility }),
-      createdAt: now,
-      updatedAt: now,
-    };
-    await store.saveCreatedDraft(draft);
-    return draft;
-  }
-
-  /** Read the exact persisted draft the Main proposal can display for review. */
-  async loadDraftForInstall(draftId: string, expectedDigest?: string): Promise<SkillDraft> {
-    return this.readInstallableDraft(await this.getStore(), draftId, expectedDigest);
-  }
-
-  private async readInstallableDraft(
-    store: SkillStore,
-    draftId: string,
-    expectedDigest?: string,
-    expectedSkillId?: string,
-  ): Promise<SkillDraft> {
-    const draft = await store.readCreatedDraft(draftId);
-    if (draft === null) throw new SkillSettingsError('NOT_FOUND', 'Skill Draftが見つかりません');
-    if (
-      (expectedDigest !== undefined && draft.digest !== expectedDigest) ||
-      (expectedSkillId !== undefined && draft.skillId !== expectedSkillId)
-    )
-      throw new SkillSettingsError('SOURCE_CHANGED', SKILL_DRAFT_SOURCE_CHANGED);
-    const validation = store.validateCreatedSkill(draft.skillId, draft.files);
-    assertDraftCompatibility(validation.compatibility);
-    return {
-      ...draft,
-      name: validation.name,
-      description: validation.description,
-      compatibility: validation.compatibility,
-    };
-  }
-
-  async installDraft(
-    draftId: string,
-    expectedDigest: string,
     beforeCommit?: () => void,
-    expectedSkillId?: string,
   ): Promise<SkillCatalogItem> {
-    const store = await this.getStore();
-    return store.withCreatedDraftMutation(draftId, async () => {
-      const readBeforePublication = async (skillId: string | undefined) => {
-        try {
-          return await this.readInstallableDraft(store, draftId, expectedDigest, skillId);
-        } catch (error) {
-          const publicError = skillSettingsPublicError(error);
-          if (publicError.code === 'NOT_FOUND' || publicError.code === 'SOURCE_CHANGED')
-            throw new SkillDraftChangedBeforePublicationError(
-              publicError.code,
-              publicError.message,
-            );
-          throw error;
-        }
-      };
-      beforeCommit?.();
-      const draft = await readBeforePublication(expectedSkillId);
-      const verifyCommit =
-        beforeCommit === undefined
-          ? undefined
-          : async () => {
-              await readBeforePublication(draft.skillId);
-              beforeCommit();
-            };
-      const installed = await store
-        .installCreatedSkill(draft.skillId, draft.files, verifyCommit)
-        .catch(async (error: unknown) => {
-          if (!(error instanceof SkillStoreError && error.code === 'NAME_EXISTS')) throw error;
-          // An interrupted install can leave the same Skill published with its draft still present.
-          const existing = (await store.listSelectable()).find(
-            ({ source, skillId, digest }) =>
-              source === 'created' && skillId === draft.skillId && digest === expectedDigest,
-          );
-          if (existing === undefined) throw error;
-          if (beforeCommit !== undefined) {
-            // The Skill is already published in this recovery path. A failed reread is uncertain.
-            await this.readInstallableDraft(store, draftId, expectedDigest, draft.skillId);
-            beforeCommit();
-          }
-          return existing;
-        });
-      await store.removeCreatedDraft(draftId);
-      await this.refreshContextCatalog();
-      return {
-        ref: {
-          skillId: installed.skillId,
-          source: installed.source,
-          digest: installed.digest,
-        },
-        kind: installed.kind,
-        name: installed.name,
-        description: installed.description,
-        enabled: installed.enabled,
-        activationPolicy: installed.activationPolicy,
-        compatibility: installed.compatibility,
-        removable: installed.removable,
-        exportable: installed.exportable,
-      };
-    });
-  }
-
-  async discardDraft(draftId: string): Promise<void> {
-    const store = await this.getStore();
-    await store.withCreatedDraftMutation(draftId, async () => {
-      if ((await store.readCreatedDraft(draftId)) === null)
-        throw new SkillSettingsError('NOT_FOUND', 'Skill Draftが見つかりません');
-      await store.removeCreatedDraft(draftId);
-    });
+    const installed = await store.installCreatedSkill(skillId, files, beforeCommit);
+    await this.refreshContextCatalog();
+    return toCatalogItem(installed);
   }
 
   async resolveSelections(
@@ -720,13 +586,27 @@ export class SkillSettingsService {
     });
     return this.store;
   }
-
-  private now(): number {
-    return this.input.now?.() ?? Date.now();
-  }
 }
 
-function assertDraftCompatibility(compatibility: SkillCompatibilityReport): void {
+function toCatalogItem(item: SelectableSkill): SkillCatalogItem {
+  return {
+    ref: {
+      skillId: item.skillId,
+      source: item.source,
+      digest: item.digest,
+    },
+    kind: item.kind,
+    name: item.name,
+    description: item.description,
+    enabled: item.enabled,
+    activationPolicy: item.activationPolicy,
+    compatibility: item.compatibility,
+    removable: item.removable,
+    exportable: item.exportable,
+  };
+}
+
+function assertSkillCompatibility(compatibility: SkillCompatibilityReport): void {
   if (!compatibility.requiresConversion) return;
   let message =
     'SkillをPortable版に直してください。利用するモデルの専用機能を共通の手順に置き換えてください。';
@@ -757,13 +637,6 @@ export class SkillSettingsError extends Error {
   }
 }
 
-export class SkillDraftChangedBeforePublicationError extends SkillSettingsError {
-  constructor(code: 'NOT_FOUND' | 'SOURCE_CHANGED', message: string) {
-    super(code, message);
-    this.name = 'SkillDraftChangedBeforePublicationError';
-  }
-}
-
 export function skillSettingsPublicError(error: unknown): SkillSettingsError {
   if (error instanceof SkillSettingsError) return error;
   if (error instanceof SkillStoreError) {
@@ -775,8 +648,6 @@ export function skillSettingsPublicError(error: unknown): SkillSettingsError {
       return new SkillSettingsError('FORBIDDEN', 'Skillの保存場所に安全にアクセスできません。');
     if (error.code === 'NAME_EXISTS')
       return new SkillSettingsError('CONFLICT', SKILL_CONFLICT_REASONS.nameExists);
-    if (error.code === 'PREVIEW_LIMIT')
-      return new SkillSettingsError('PREVIEW_LIMIT', 'Skill Draft数の上限に達しました');
     if (error.code === 'AUTO_SELECTION_LIMIT')
       return new SkillSettingsError('CONFLICT', SKILL_CONFLICT_REASONS.autoSelectionLimit);
     if (error.code === 'EXPORT_EXISTS')
@@ -796,12 +667,13 @@ export function skillSettingsPublicError(error: unknown): SkillSettingsError {
   return new SkillSettingsError('INVALID_SKILL', 'Skillの読み込みに失敗しました');
 }
 
-export async function createSkillDraftWithPublicError(
-  service: Pick<SkillSettingsService, 'createDraft'>,
+export async function installSkillWithPublicError(
+  service: Pick<SkillSettingsService, 'installSkill'>,
   input: unknown,
-): Promise<SkillDraft> {
+  beforeCommit?: () => void,
+): Promise<SkillCatalogItem> {
   try {
-    return await service.createDraft(skillDraftCreateInputSchema.parse(input));
+    return await service.installSkill(skillInstallInputSchema.parse(input), beforeCommit);
   } catch (error) {
     if (error instanceof z.ZodError)
       throw new SkillSettingsError('INVALID_SKILL', formatZodIssues(error));

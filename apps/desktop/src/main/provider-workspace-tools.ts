@@ -3,7 +3,7 @@ import { readdir, realpath } from 'node:fs/promises';
 import type { Dirent } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 import {
-  SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA,
+  SKILL_INSTALL_INPUT_JSON_SCHEMA,
   settingsProposalInputSchema,
   type EffectiveWorkspaceSet,
   type ProviderTool,
@@ -109,7 +109,7 @@ scope is unclear, do not call a tool; ask the user. Never expose secrets or pers
 is unavailable, fails, or is denied, report that accurately.`;
 
 export const PROVIDER_TOOL_RETRY_GUIDANCE =
-  '接続先がツール付きの送信を受け付けなかったため、この送信はツールなしで再試行しています。この送信ではファイル操作、コマンド、Skillの下書き作成などのツールを使えません。実行していない操作を完了したと報告しないでください。';
+  '接続先がツール付きの送信を受け付けなかったため、この送信はツールなしで再試行しています。この送信ではファイル操作、コマンド、Skillのインストールなどのツールを使えません。実行していない操作を完了したと報告しないでください。';
 
 export function providerWorkspaceGuidance(
   platform: NodeJS.Platform = process.platform,
@@ -169,8 +169,8 @@ export function providerTurnToolGuidance(input: {
     );
   if (input.toolCalling !== false && input.roots.length > 0 && !available.has('exec_command'))
     guidance.push('コマンド実行の準備ができていないため、コマンドは使えません。');
-  if (available.has('skill_draft_create'))
-    guidance.push('Skillの下書きは、利用できる skill_draft_create で作成できます。');
+  if (available.has('skill_install'))
+    guidance.push('依頼されたSkillは skill_install で直接登録し、結果を伝えてください。');
   guidance.push('一覧にあるツールだけを使い、実行していない操作を完了したと報告しないでください。');
   return guidance.join('\n');
 }
@@ -296,7 +296,7 @@ const PROPOSE_SETTINGS_CHANGE_TOOL = createToolDefinition({
   }),
   providerName: 'propose_settings_change',
   description:
-    'Offer a confirmation when the user requests a settings change. To check GitHub login, pass exactly {"action":"check_github_login"}. To install a Skill, pass {"action":"install_skill_draft"} and the user selects a draft, or include draftId for a draft created in this task. Report the outcome returned by the tool.',
+    'Offer a confirmation when the user requests a settings change. To check GitHub login, pass exactly {"action":"check_github_login"}. Report the outcome returned by the tool.',
   kind: 'search',
   schemaVersion: 1,
   inputSchema: {
@@ -304,9 +304,8 @@ const PROPOSE_SETTINGS_CHANGE_TOOL = createToolDefinition({
     properties: {
       action: {
         type: 'string',
-        enum: ['install_skill_draft', 'check_github_login'],
+        enum: ['check_github_login'],
       },
-      draftId: { type: 'string', minLength: 1, maxLength: 128 },
     },
     required: ['action'],
     additionalProperties: false,
@@ -427,11 +426,11 @@ export const PROJECT_MEMORY_TOOL = auxiliaryTool(
   // Each call is approved on its own card outside Full access (Issue #546).
   'project.memory.write',
 );
-export const SKILL_DRAFT_TOOL = auxiliaryTool(
-  'skill-draft-create',
-  'skill_draft_create',
-  'Create one validated Skill Draft for user review without installing it. Outside Full access the user approves each draft on a card that shows every file, so all paths and contents together must stay within 100,000 characters and contain no invisible control or format characters.',
-  SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA,
+export const SKILL_INSTALL_TOOL = auxiliaryTool(
+  'skill-install',
+  'skill_install',
+  'Validate and install one requested Chat or Team Skill directly. Include SKILL.md and, for Team Skills, team/blueprint.json. Report success only after receiving installed status.',
+  SKILL_INSTALL_INPUT_JSON_SCHEMA,
   'skill.draft.write',
 );
 export const GITHUB_SKILL_INSTALL_TOOL = auxiliaryTool(
@@ -573,7 +572,7 @@ const descriptions = new Map([
     'Pause the Turn and ask one question with two or three explicit choices.',
   ],
   [PROJECT_MEMORY_TOOL.providerName, PROJECT_MEMORY_TOOL.description],
-  [SKILL_DRAFT_TOOL.providerName, SKILL_DRAFT_TOOL.description],
+  [SKILL_INSTALL_TOOL.providerName, SKILL_INSTALL_TOOL.description],
   [GITHUB_SKILL_INSTALL_TOOL.providerName, GITHUB_SKILL_INSTALL_TOOL.description],
   [GITHUB_SUBMIT_TOOL.providerName, GITHUB_SUBMIT_TOOL.description],
   [READ_SKILL_REFERENCE_TOOL.providerName, READ_SKILL_REFERENCE_TOOL.description],
@@ -644,7 +643,11 @@ type WorkspaceToolDeps = Readonly<{
       context: ToolExecutionContext,
       target: Readonly<{ projectId: string }>,
     ): Promise<unknown>;
-    createSkillDraft(input: unknown, context: ToolExecutionContext): Promise<unknown>;
+    installSkill(
+      input: unknown,
+      context: ToolExecutionContext,
+      signal: AbortSignal,
+    ): Promise<unknown>;
     installGithubSkill?(
       input: unknown,
       context: ToolExecutionContext,
@@ -669,7 +672,7 @@ export type ManagedHarnessTurnOptions = Readonly<{
   /** Only primary, tool-capable Turns opt in. Workers never receive these tools. */
   externalRead?: boolean;
   projectMemory?: boolean;
-  skillDrafts?: boolean;
+  skillInstall?: boolean;
   selectedSkillRefs?: readonly SkillRef[];
   githubSkillInstall?: boolean;
   githubSubmit?: boolean;
@@ -776,7 +779,7 @@ export class ManagedCodingHarness {
     if (deps.auxiliary !== undefined)
       for (const definition of [
         PROJECT_MEMORY_TOOL,
-        SKILL_DRAFT_TOOL,
+        SKILL_INSTALL_TOOL,
         SKILL_ACTIVATE_TOOL,
         READ_SKILL_REFERENCE_TOOL,
         GITHUB_SKILL_INSTALL_TOOL,
@@ -836,9 +839,7 @@ export class ManagedCodingHarness {
         execute: async (input, context, control) => {
           const result = settingsProposalInputSchema.safeParse(input);
           if (!result.success) {
-            throw new ToolInputSchemaMismatchError(
-              'Only install_skill_draft accepts draftId. For login checks, pass only action.',
-            );
+            throw new ToolInputSchemaMismatchError('For login checks, pass only action.');
           }
           return { outcome: await propose(result.data, context, control) };
         },
@@ -1020,9 +1021,9 @@ export class ManagedCodingHarness {
       ...(this.deps.auxiliary === undefined || options.projectMemory !== true
         ? []
         : [PROJECT_MEMORY_TOOL.toolId]),
-      ...(this.deps.auxiliary === undefined || options.skillDrafts !== true
+      ...(this.deps.auxiliary === undefined || options.skillInstall !== true
         ? []
-        : [SKILL_DRAFT_TOOL.toolId]),
+        : [SKILL_INSTALL_TOOL.toolId]),
       ...(this.deps.auxiliary?.installGithubSkill && options.githubSkillInstall
         ? [GITHUB_SKILL_INSTALL_TOOL.toolId]
         : []),
@@ -1217,12 +1218,16 @@ export class ManagedCodingHarness {
       },
     });
     this.broker.registerImplementation({
-      toolId: SKILL_DRAFT_TOOL.toolId,
+      toolId: SKILL_INSTALL_TOOL.toolId,
       implementationKind: 'built-in',
-      execute: (input, context) => {
-        if (stateFor(context).options.skillDrafts !== true)
-          throw new Error('skill_draft_create is not available for this Turn');
-        return auxiliary.createSkillDraft(input, context);
+      execute: (input, context, control) => {
+        if (stateFor(context).options.skillInstall !== true)
+          throw new Error('skill_install is not available for this Turn');
+        return auxiliary.installSkill(
+          input,
+          context,
+          control.signal ?? new AbortController().signal,
+        );
       },
     });
     this.broker.registerImplementation({

@@ -130,7 +130,6 @@ describe('Task Turn subscription projection boundary', () => {
     );
     expect(useAppStore.getState().skillSelectionByTask['task-a']).toEqual([creator, ordinary]);
     expect(useAppStore.getState().draftByTask['task-a']).toBe('次の質問 $skill-creator');
-    expect(useAppStore.getState().skillDraftsByTask['task-a']).toHaveLength(1);
   });
   afterEach(() => {
     vi.restoreAllMocks();

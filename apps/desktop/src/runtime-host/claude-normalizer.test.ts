@@ -240,7 +240,7 @@ describe('ClaudeJsonlNormalizer', () => {
 
   it.each([
     ['memory', ['mcp__team__project_memory_remember']],
-    ['skill creator', ['mcp__team__skill_draft_create']],
+    ['skill creator', ['mcp__team__skill_install']],
   ])('accepts the exact %s MCP subset', (_kind, toolNames) => {
     const normalizer = new ClaudeJsonlNormalizer({
       builtInTools: [],
@@ -269,7 +269,7 @@ describe('ClaudeJsonlNormalizer', () => {
         JSON.stringify({
           type: 'system',
           subtype: 'init',
-          tools: ['mcp__team__skill_draft_create'],
+          tools: ['mcp__team__skill_install'],
           mcp_servers: [{ name: 'team', status: 'connected' }],
         }),
       );
@@ -278,7 +278,7 @@ describe('ClaudeJsonlNormalizer', () => {
       expect(error).toBeInstanceOf(ClaudeCapabilityViolationError);
       expect(error).toMatchObject({
         missingTools: expected,
-        unexpectedTools: ['mcp__team__skill_draft_create'],
+        unexpectedTools: ['mcp__team__skill_install'],
       });
     }
   });

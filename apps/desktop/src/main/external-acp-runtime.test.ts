@@ -102,7 +102,7 @@ rl.on('line', line => {
           const continued = prompt.includes('"toolCallId":"approved-draft"') && prompt.includes('"content":"Please try again."');
           output(sessionId, continued ? 'Recovered from the previous Draft result.' : 'Missing retry context.');
         } else if (scenario === 'tool-draft-incomplete') {
-          output(sessionId, marker + '\n' + JSON.stringify({name: 'skill_draft_create', input: {}}));
+          output(sessionId, marker + '\n' + JSON.stringify({name: 'skill_install', input: {}}));
           reply({stopReason:'max_tokens'}); break;
         } else if (scenario === 'tool-result') {
           const hasResult = prompt.includes('The final tool message above is the actual result') && prompt.includes('native terminal, filesystem, built-in tools and subagents are disabled') && prompt.includes('"role":"tool"') && prompt.includes('"toolCallId":"call-1"');
@@ -324,8 +324,8 @@ describe('External ACP text chat', () => {
   });
   it('discards a Draft call from an incomplete ACP response before a new execution continues', async () => {
     const draftTool = {
-      name: 'skill_draft_create',
-      description: 'Create a Skill Draft',
+      name: 'skill_install',
+      description: 'Create a Skill package',
       inputSchema: { type: 'object' },
     };
     const messages: ProviderExecutionRequest['messages'] = [

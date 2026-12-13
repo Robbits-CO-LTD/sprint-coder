@@ -17,11 +17,10 @@ export const capabilities = [
 export type Capability = (typeof capabilities)[number];
 
 /**
- * Capabilities a person approves one call at a time, outside Full access (Issue #546).
+ * Capabilities excluded from remembered grants and Auto review (Issue #546).
  *
- * Adding to a Project's memory and creating a Skill Draft each leave something behind that later
- * Turns read, so neither is covered by a remembered or Task grant or the Auto
- * reviewer. A deny still wins: these are asked about only after every deny stage has passed.
+ * These persist beyond a Turn. Outside Full access only the dedicated installer on a
+ * Skill Creator turn is pre-authorized. A deny always wins.
  */
 export const PER_CALL_HUMAN_APPROVAL_CAPABILITIES = [
   'project.memory.write',
@@ -56,7 +55,9 @@ function reviewerDenyNeedsHuman(reason: string): boolean {
 
 /** Resource target prefixes for the per-call capabilities. Main owns the value after the colon. */
 export const PROJECT_MEMORY_RESOURCE_PREFIX = 'project-memory:';
-export const SKILL_DRAFT_RESOURCE_PREFIX = 'skill-draft:';
+// Keep the persisted skill.draft.write capability so existing revocations still apply.
+export const SKILL_INSTALL_RESOURCE_PREFIX = 'skill-install:';
+export const SKILL_INSTALL_AUDIT_REASON = 'requested_skill_install';
 
 export type PermissionOperation =
   'read' | 'write' | 'execute' | 'fetch' | 'open' | 'use' | 'egress';
@@ -594,7 +595,7 @@ export function createSessionGrant(grant: SessionGrant): SessionGrant {
     throw new Error('Shell grants require an exact execution digest');
   // Approved one call at a time (Issue #546): nothing may be written down that covers the next one.
   if (requiresPerCallHumanApproval(grant.capability) && grant.scope !== 'once')
-    throw new Error('Project memory and Skill Draft grants must be per call');
+    throw new Error('Project memory and Skill package grants must be per call');
   return Object.freeze({
     ...grant,
     resourceSet: cloneResourceSet(grant.resourceSet),
@@ -696,6 +697,21 @@ export function evaluatePermissionPolicy(input: {
       PROTECTED_EXTERNAL_READ_APPROVAL_REASON,
       policy.policyEpoch,
       trace,
+    );
+  }
+  // Only the managed installer offered on a Skill Creator turn can publish directly.
+  // The request has already passed the task binding, denies, ceilings and sandbox checks.
+  if (
+    request.capability === 'skill.draft.write' &&
+    request.subjectId === 'tool:builtin:auxiliary:skill-install@1'
+  ) {
+    trace.push('narrow-allow');
+    return evaluation(
+      'allow',
+      SKILL_INSTALL_AUDIT_REASON,
+      policy.policyEpoch,
+      trace,
+      createPermit(request, policy, 'narrow_allow', [parentEntry.expiresAt, modeEntry.expiresAt]),
     );
   }
   if (requiresPerCallHumanApproval(request.capability)) {
@@ -947,11 +963,11 @@ function requestFactsValid(request: PermissionRequest): boolean {
       request.resource.target.startsWith(PROJECT_MEMORY_RESOURCE_PREFIX) &&
       request.resource.target.length > PROJECT_MEMORY_RESOURCE_PREFIX.length
     );
-  // A Skill Draft belongs to the Task that created it, never to another one.
+  // A Skill package belongs to the Task that created it, never to another one.
   if (request.capability === 'skill.draft.write')
     return (
       request.resource.kind === 'external' &&
-      request.resource.target === `${SKILL_DRAFT_RESOURCE_PREFIX}${request.taskId}`
+      request.resource.target === `${SKILL_INSTALL_RESOURCE_PREFIX}${request.taskId}`
     );
   const resourceMatchesCapability =
     request.capability === 'workspace.read' || request.capability === 'workspace.write'

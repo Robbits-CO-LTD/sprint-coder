@@ -103,10 +103,6 @@ import {
   skillCatalogSchema,
   skillCatalogRequestSchema,
   skillCatalogItemSchema,
-  skillDraftSchema,
-  skillDraftCreateInputSchema,
-  skillDraftInstallInputSchema,
-  skillDraftIdInputSchema,
   skillExportInputSchema,
   reasoningBatchSchema,
   runtimeStatusSchema,
@@ -1143,21 +1139,13 @@ const api: SprintCoderApi = {
         taskId,
         skills,
       }),
-    listDrafts: () =>
-      invoke(IPC_CHANNELS.skillsListDrafts, emptyPayloadSchema, z.array(skillDraftSchema), {}),
     importFolder: () =>
-      invoke(IPC_CHANNELS.skillsImportFolder, emptyPayloadSchema, skillDraftSchema.nullable(), {}),
-    createDraft: (input) =>
-      invoke(IPC_CHANNELS.skillsCreateDraft, skillDraftCreateInputSchema, skillDraftSchema, input),
-    installDraft: (draftId, expectedDigest, confirmed) =>
       invoke(
-        IPC_CHANNELS.skillsInstallDraft,
-        skillDraftInstallInputSchema,
-        skillCatalogItemSchema,
-        { draftId, expectedDigest, confirmed },
+        IPC_CHANNELS.skillsImportFolder,
+        emptyPayloadSchema,
+        skillCatalogItemSchema.nullable(),
+        {},
       ),
-    discardDraft: (draftId) =>
-      invoke(IPC_CHANNELS.skillsDiscardDraft, skillDraftIdInputSchema, z.undefined(), { draftId }),
     removeCreated: (skillId, digest) =>
       invoke(IPC_CHANNELS.skillsRemoveCreated, createdSkillMutationInputSchema, z.undefined(), {
         skillId,

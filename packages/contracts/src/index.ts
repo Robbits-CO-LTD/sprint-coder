@@ -12,16 +12,13 @@ const idSchema = z.string().min(1).max(128);
 const timestampSchema = z.string().datetime();
 const taskTextSchema = z.string().max(100_000);
 
-export const settingsProposalActionSchema = z.enum(['install_skill_draft', 'check_github_login']);
+export const settingsProposalActionSchema = z.enum(['check_github_login']);
 export const settingsProposalInputSchema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('install_skill_draft'), draftId: idSchema.optional() }).strict(),
   z.object({ action: z.literal('check_github_login') }).strict(),
 ]);
 export type SettingsProposalInput = z.infer<typeof settingsProposalInputSchema>;
 
 export const settingsProposalOutcomeSchema = z.enum([
-  'skill_installed',
-  'skill_name_conflict',
   'github_login_present',
   'github_cli_missing',
   'github_login_unavailable',
@@ -56,7 +53,6 @@ export const settingsProposalViewSchema = z
     projectLabel: z.string().max(255).optional(),
     details: z.string().max(1024).optional(),
     choices: z.array(settingsProposalChoiceSchema).optional(),
-    files: z.lazy(() => skillDraftSchema.shape.files).optional(),
     outcome: settingsProposalOutcomeSchema.optional(),
   })
   .strict();
@@ -81,7 +77,7 @@ export type SettingsProposalDismiss = z.infer<typeof settingsProposalDismissSche
 export const settingsProposalClearedSchema = z.object({ taskId: idSchema, id: idSchema }).strict();
 export type SettingsProposalCleared = z.infer<typeof settingsProposalClearedSchema>;
 
-function isSafeSkillDraftPath(value: string): boolean {
+function isSafeSkillPackagePath(value: string): boolean {
   if (value.startsWith('/') || value.includes('\\')) return false;
   const parts = value.split('/');
   return (
@@ -1960,17 +1956,18 @@ export const turnSkillSelectionsSchema = z
     if (chatCount > 5) context.addIssue({ code: 'custom', message: 'Chat Skillは最大5件です' });
     if (teamCount > 1) context.addIssue({ code: 'custom', message: 'Team Skillは最大1件です' });
   });
-export const skillDraftFileSchema = z
+export const skillPackageFileSchema = z
   .object({
     path: z
       .string()
       .min(1)
       .max(500)
-      .refine(isSafeSkillDraftPath, 'Skill Draftのファイルパスが安全ではありません'),
+      .refine(isSafeSkillPackagePath, 'Skillのファイルパスが安全ではありません'),
     content: z.string().max(1024 * 1024),
   })
   .strict();
-export const skillDraftSchema = z
+// Read-only compatibility for turn history written before direct installation.
+const legacySkillDraftSchema = z
   .object({
     id: idSchema,
     kind: skillKindSchema,
@@ -1978,27 +1975,27 @@ export const skillDraftSchema = z
     name: z.string().min(1).max(200),
     description: z.string().min(1).max(2_000),
     digest: skillDigestSchema,
-    files: z.array(skillDraftFileSchema).min(1).max(256),
+    files: z.array(skillPackageFileSchema).min(1).max(256),
     compatibility: skillCompatibilityReportSchema.optional(),
     createdAt: timestampSchema,
     updatedAt: timestampSchema,
   })
   .strict();
-export const skillDraftCreateInputSchema = z
+export const skillInstallInputSchema = z
   .object({
     kind: skillKindSchema,
     skillId: skillIdSchema,
-    files: z.array(skillDraftFileSchema).min(1).max(256),
+    files: z.array(skillPackageFileSchema).min(1).max(256),
   })
   .strict();
 /**
- * LLM-facing subset of skillDraftCreateInputSchema.
+ * LLM-facing subset of skillInstallInputSchema.
  *
  * Keep this JSON Schema no stricter than the Zod contract above. Safe path
  * traversal checks remain server-side because this supported schema subset
- * cannot express isSafeSkillDraftPath.
+ * cannot express isSafeSkillPackagePath.
  */
-export const SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA = {
+export const SKILL_INSTALL_INPUT_JSON_SCHEMA = {
   type: 'object',
   properties: {
     kind: { type: 'string', enum: ['chat', 'team'] },
@@ -2026,14 +2023,6 @@ export const SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA = {
   required: ['kind', 'skillId', 'files'],
   additionalProperties: false,
 } as const;
-export const skillDraftInstallInputSchema = z
-  .object({
-    draftId: idSchema,
-    expectedDigest: skillDigestSchema,
-    confirmed: z.literal(true),
-  })
-  .strict();
-export const skillDraftIdInputSchema = z.object({ draftId: idSchema }).strict();
 export const createdSkillMutationInputSchema = z
   .object({ skillId: skillIdSchema, digest: skillDigestSchema })
   .strict();
@@ -2046,9 +2035,8 @@ export const skillExportInputSchema = createdSkillMutationInputSchema
 export const skillActivationPolicyInputSchema = z
   .object({ ref: skillRefSchema, policy: skillActivationPolicySchema })
   .strict();
-export type SkillDraftFile = z.infer<typeof skillDraftFileSchema>;
-export type SkillDraft = z.infer<typeof skillDraftSchema>;
-export type SkillDraftCreateInput = z.infer<typeof skillDraftCreateInputSchema>;
+export type SkillPackageFile = z.infer<typeof skillPackageFileSchema>;
+export type SkillInstallInput = z.infer<typeof skillInstallInputSchema>;
 export type SkillProfile = z.infer<typeof skillProfileSchema>;
 export type SkillRuntimeSupport = z.infer<typeof skillRuntimeSupportSchema>;
 export type SkillActivationPolicy = z.infer<typeof skillActivationPolicySchema>;
@@ -2743,7 +2731,7 @@ export const turnEventSchema = z.discriminatedUnion('type', [
     .object({
       type: z.literal('skill.draft.created'),
       ...turnEventBase,
-      draft: skillDraftSchema,
+      draft: legacySkillDraftSchema,
     })
     .strict(),
   z
@@ -5175,15 +5163,7 @@ export interface SprintCoderApi {
     list(taskId?: string): Promise<SkillCatalog>;
     getDraftSelection(taskId: string): Promise<TurnSkillSelection[]>;
     setDraftSelection(taskId: string, skills: TurnSkillSelection[]): Promise<void>;
-    listDrafts(): Promise<SkillDraft[]>;
-    importFolder(): Promise<SkillDraft | null>;
-    createDraft(input: SkillDraftCreateInput): Promise<SkillDraft>;
-    installDraft(
-      draftId: string,
-      expectedDigest: string,
-      confirmed: true,
-    ): Promise<SkillCatalogItem>;
-    discardDraft(draftId: string): Promise<void>;
+    importFolder(): Promise<SkillCatalogItem | null>;
     removeCreated(skillId: string, digest: string): Promise<void>;
     setCreatedEnabled(skillId: string, digest: string, enabled: boolean): Promise<void>;
     setActivationPolicy(ref: SkillRef, policy: SkillActivationPolicy): Promise<void>;
@@ -5368,11 +5348,7 @@ export const IPC_CHANNELS = {
   skillsList: 'sprint-coder:skills:list',
   skillsGetDraftSelection: 'sprint-coder:skills:get-draft-selection',
   skillsSetDraftSelection: 'sprint-coder:skills:set-draft-selection',
-  skillsListDrafts: 'sprint-coder:skills:list-drafts',
   skillsImportFolder: 'sprint-coder:skills:import-folder',
-  skillsCreateDraft: 'sprint-coder:skills:create-draft',
-  skillsInstallDraft: 'sprint-coder:skills:install-draft',
-  skillsDiscardDraft: 'sprint-coder:skills:discard-draft',
   skillsRemoveCreated: 'sprint-coder:skills:remove-created',
   skillsSetCreatedEnabled: 'sprint-coder:skills:set-created-enabled',
   skillsSetActivationPolicy: 'sprint-coder:skills:set-activation-policy',

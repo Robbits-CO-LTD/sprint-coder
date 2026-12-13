@@ -1,16 +1,9 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { SettingsProposalDecision, SettingsProposalView } from '@sprint-coder/contracts';
-import { SKILL_CONFLICT_REASONS } from '../../../skill-feedback';
 import { Check, ShieldAlert, TriangleAlert, X } from '../icons';
 import { useAppStore } from '../../store/appStore';
 
 const ACTIONS = {
-  install_skill_draft: {
-    title: 'Skillのインストール',
-    scope: '確認したSkillの下書きをカタログに追加します。',
-    select: 'Skillの下書きを選ぶ',
-    approve: 'インストール',
-  },
   check_github_login: {
     title: 'GitHubのログイン状態',
     scope: 'github.comのローカル認証状態を確認します。',
@@ -23,8 +16,6 @@ const ACTIONS = {
 >;
 
 const OUTCOMES = {
-  skill_installed: 'Skillをインストールしました。',
-  skill_name_conflict: `Skillをインストールできませんでした。${SKILL_CONFLICT_REASONS.nameExists}`,
   github_login_present: 'github.comのローカル認証情報があります。',
   github_cli_missing: 'GitHub CLIが見つかりません。',
   github_login_unavailable: 'github.comのローカル認証状態を確認できませんでした。',
@@ -39,7 +30,6 @@ const OUTCOMES = {
 
 /** Finished results that need nothing more from the user; the rest ask them to look again. */
 const SETTLED_OUTCOMES: ReadonlySet<SettingsProposalView['outcome']> = new Set([
-  'skill_installed',
   'github_login_present',
   'declined',
   'canceled',
@@ -47,7 +37,6 @@ const SETTLED_OUTCOMES: ReadonlySet<SettingsProposalView['outcome']> = new Set([
 
 type Decision = SettingsProposalDecision['decision'];
 type ProposalRevision = Pick<SettingsProposalDecision, 'taskId' | 'id' | 'revision'>;
-const DIRECTIONAL_CONTROL = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
 /** Lives beside the Composer so the pending action stays visible while the Timeline scrolls. */
 export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; taskTitle: string }) {
@@ -55,21 +44,11 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
   const [proposal, setProposal] = useState<SettingsProposalView | null>(null);
   const [pending, setPending] = useState<SettingsProposalDecision | null>(null);
   const [unconfirmed, setUnconfirmed] = useState<SettingsProposalDecision | null>(null);
-  const [skillChoice, setSkillChoice] = useState<(ProposalRevision & { choiceId: string }) | null>(
-    null,
-  );
-  const [reviewedSkill, setReviewedSkill] = useState<ProposalRevision | null>(null);
   const decisionInFlight = useRef<SettingsProposalDecision | null>(null);
   const refresh = useRef<(() => Promise<boolean>) | null>(null);
   const card = useRef<HTMLElement>(null);
   const titleId = useId();
   const proposalId = proposal?.taskId === taskId ? proposal.id : undefined;
-  const installedProposalId = proposal?.outcome === 'skill_installed' ? proposalId : undefined;
-
-  useEffect(() => {
-    if (installedProposalId !== undefined) void useAppStore.getState().loadSkills();
-  }, [installedProposalId]);
-
   useEffect(() => {
     if (!api) return;
     let live = true;
@@ -124,7 +103,7 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
       card.current?.focus({ preventScroll: true });
   }, [proposalId]);
 
-  // The button that was pressed (インストール etc.) unmounts when the card turns into the result, so
+  // The button that was pressed unmounts when the card turns into the result, so
   // focus falls to <body> and the result card's own Escape handler never fires. Hand focus to the
   // result card on that transition, but only when focus was lost — never steal it from elsewhere.
   const phase = proposal?.taskId === taskId ? proposal.phase : undefined;
@@ -145,17 +124,6 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
   const approval = proposal.phase === 'approval';
   const actionable = selection || approval;
   const scope = { taskId, id: proposal.id, revision: proposal.revision };
-  const skillInstall = proposal.action === 'install_skill_draft';
-  const choices = skillInstall && selection ? (proposal.choices ?? []) : [];
-  const hasConversionDraft = choices.some(({ requiresConversion }) => requiresConversion);
-  const choiceId = matchesProposal(proposal, skillChoice)
-    ? choices.find((choice) => choice.id === skillChoice?.choiceId && !choice.requiresConversion)
-        ?.id
-    : undefined;
-  const files = skillInstall && showTarget ? (proposal.files ?? []) : [];
-  const canSelect = !skillInstall || choiceId !== undefined;
-  const canApprove =
-    !skillInstall || (files.length > 0 && matchesProposal(proposal, reviewedSkill));
   const busy =
     pending?.taskId === taskId || proposal.phase === 'picking' || proposal.phase === 'applying';
   const uncertain = matchesProposal(proposal, unconfirmed);
@@ -164,15 +132,12 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
     if (
       !api ||
       decisionInFlight.current !== null ||
-      useAppStore.getState().selectedTaskId !== taskId ||
-      (decision === 'select' && !canSelect) ||
-      (decision === 'approve' && !canApprove)
+      useAppStore.getState().selectedTaskId !== taskId
     )
       return;
     const input: SettingsProposalDecision = {
       ...scope,
       decision,
-      ...(decision === 'select' && choiceId !== undefined && { choiceId }),
     };
     const load = refresh.current;
     decisionInFlight.current = input;
@@ -303,53 +268,6 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
           </div>
         )}
       </dl>
-      {skillInstall &&
-        selection &&
-        (choices.length > 0 ? (
-          <label className="settings-proposal-choice">
-            インストールするSkillの下書き
-            <select
-              value={choiceId ?? ''}
-              disabled={busy || uncertain}
-              onChange={(event) => setSkillChoice({ ...scope, choiceId: event.target.value })}
-            >
-              <option value="">下書きを選択</option>
-              {choices.map((choice) => (
-                <option key={choice.id} value={choice.id} disabled={choice.requiresConversion}>
-                  {choice.label}
-                  {choice.requiresConversion && '（変換が必要）'}
-                </option>
-              ))}
-            </select>
-          </label>
-        ) : (
-          <p className="settings-proposal-status">選べるSkillの下書きがありません。</p>
-        ))}
-      {hasConversionDraft && (
-        <p className="settings-proposal-status">
-          変換が必要な下書きは、設定のSkillで理由を確認できます。
-        </p>
-      )}
-      {files.length > 0 && (
-        <details
-          key={`${proposal.id}:${proposal.revision}`}
-          className="settings-proposal-files"
-          onToggle={(event) => setReviewedSkill(event.currentTarget.open ? scope : null)}
-        >
-          <summary>インストールするファイルを確認</summary>
-          <ul>
-            {files.map((file) => (
-              <li key={file.path}>
-                <code>{showDirectionalControls(file.path)}</code>
-                <pre>{showDirectionalControls(file.content)}</pre>
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
-      {skillInstall && approval && files.length === 0 && (
-        <p className="settings-proposal-status">確認できるSkillのファイルがありません。</p>
-      )}
       {proposal.phase === 'picking' && (
         <p className="settings-proposal-status" role="status">
           対象の選択を待っています。
@@ -378,7 +296,7 @@ export function SettingsProposalCard({ taskId, taskTitle }: { taskId: string; ta
           <button
             type="button"
             className="primary"
-            disabled={busy || (selection ? !canSelect : !canApprove)}
+            disabled={busy}
             onClick={() => void decide(selection ? 'select' : 'approve')}
           >
             {selection ? action.select : action.approve}
@@ -394,12 +312,5 @@ function matchesProposal(view: SettingsProposalView, decision: ProposalRevision 
     decision?.taskId === view.taskId &&
     decision.id === view.id &&
     decision.revision === view.revision
-  );
-}
-
-function showDirectionalControls(value: string): string {
-  return value.replace(
-    DIRECTIONAL_CONTROL,
-    (control) => `\\u{${control.codePointAt(0)!.toString(16)}}`,
   );
 }

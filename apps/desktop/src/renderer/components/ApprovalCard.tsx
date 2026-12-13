@@ -139,7 +139,7 @@ function CommandApprovalCard({
   // closed — deny stays available, allow does not.
   const stdinApproval = approval.toolName === 'write_stdin';
   const liveDetailMissing = stdinApproval && approval.ephemeralExecution === undefined;
-  // Project memory and Skill Drafts are approved one call at a time (Issue #546): the card says what
+  // Project memory and Skill packages are approved one call at a time (Issue #546): the card says what
   // is being kept and where, offers no Task-wide allow, and cannot be allowed when it cannot show
   // the content.
   const perCall = perCallApproval(approval);
@@ -616,11 +616,10 @@ function perCallApproval(approval: ApprovalSummary): {
     };
   if (approval.capability === 'skill.draft.write')
     return {
-      title: 'Skill の下書きを作成',
-      impact:
-        'レビュー用の下書きとして保存します。インストールはされず、使うには内容を確認してインストールする必要があります',
-      contentLabel: '作成する下書き',
-      content: skillDraftContent(approval.execution),
+      title: 'Skill をインストール',
+      impact: '許可するとSkillをインストールし、以後のタスクで利用できます',
+      contentLabel: 'インストールするファイル',
+      content: skillInstallContent(approval.execution),
     };
   return null;
 }
@@ -635,8 +634,8 @@ function projectMemoryContent(execution: string): string | null {
   }
 }
 
-/** Every file of the draft in full, or null when the execution is not a complete Skill Draft. */
-function skillDraftContent(execution: string): string | null {
+/** Every file of the draft in full, or null when the execution is not a complete Skill package. */
+function skillInstallContent(execution: string): string | null {
   try {
     const value = JSON.parse(execution) as { kind?: unknown; skillId?: unknown; files?: unknown };
     const files = value.files;

@@ -692,7 +692,7 @@ describe('what an offered Leader is given', () => {
       skillCreatorTurn: true,
       memoryTurn: false,
     });
-    expect(skillCreatorMcp?.toolNames).toEqual(['skill_draft_create']);
+    expect(skillCreatorMcp?.toolNames).toEqual(['skill_install']);
     expect(skillCreatorMcp?.guidance).toContain('team_*ツールは使用しません');
     expect(offeredMcp?.toolNames).toContain('team_hire_worker');
     expect(offeredMcp?.toolNames).toContain('team_assign_tasks');

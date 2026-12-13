@@ -1909,7 +1909,7 @@ if (runsWithElectronAbi)
       },
     );
 
-    it('retains the Skill creator selection after a draft and preserves explicit removal across reopens', () => {
+    it('retains the Skill creator selection and preserves explicit removal across reopens', () => {
       const { persistence, path } = createPersistence();
       const task = persistence.createTask('Skill creation');
       const unrelated = persistence.createTask('Independent Skill selection');
@@ -1921,32 +1921,9 @@ if (runsWithElectronAbi)
         kind: 'chat' as const,
         ref: { source: 'created' as const, skillId: 'review', digest: 'b'.repeat(64) },
       };
-      const at = '2026-10-18T00:00:00.000Z';
-      const draft = {
-        id: 'draft-1',
-        skillId: 'review',
-        name: 'Review',
-        description: 'Review code',
-        kind: 'chat' as const,
-        digest: 'c'.repeat(64),
-        files: [{ path: 'SKILL.md', content: '# Review' }],
-        createdAt: at,
-        updatedAt: at,
-      };
-      let turnId: string;
       try {
-        const turn = persistence.startTurn(task.id, 'Create a Skill');
-        turnId = turn.turnId;
         persistence.setDraftSkillSelections(task.id, [creator, other]);
         persistence.setDraftSkillSelections(unrelated.id, [creator]);
-        expect(persistence.getTaskSkillDraftReceipt(task.id, draft.id)).toBeNull();
-        const event = persistence.recordSkillDraft(task.id, turnId, draft);
-        expect(event).toMatchObject({
-          type: 'skill.draft.created',
-          taskId: task.id,
-          turnId,
-          draft,
-        });
         expect(persistence.getDraftSkillSelections(task.id)).toEqual([creator, other]);
       } finally {
         persistence.close();
@@ -1956,13 +1933,6 @@ if (runsWithElectronAbi)
       try {
         expect(reopened.getDraftSkillSelections(task.id)).toEqual([creator, other]);
         reopened.setDraftSkillSelections(task.id, [other]);
-        expect(reopened.getTaskSkillDraftReceipt(task.id, draft.id)).toEqual({
-          digest: draft.digest,
-          skillId: draft.skillId,
-        });
-        expect(reopened.getTaskSkillDraftReceipt(unrelated.id, draft.id)).toBeNull();
-        expect(reopened.getTaskSkillDraftReceipt(task.id, 'unknown')).toBeNull();
-        reopened.recordSkillDraft(task.id, turnId, { ...draft, id: 'draft-2' });
         expect(reopened.getDraftSkillSelections(task.id)).toEqual([other]);
       } finally {
         reopened.close();
@@ -1983,7 +1953,7 @@ if (runsWithElectronAbi)
       const skillId = 'review-local';
       const skills = new SkillSettingsService({ homePath: dirname(path) });
       const install = async (body: string) => {
-        const draft = await skills.createDraft({
+        return skills.installSkill({
           kind: 'chat',
           skillId,
           files: [
@@ -1993,7 +1963,6 @@ if (runsWithElectronAbi)
             },
           ],
         });
-        return skills.installDraft(draft.id, draft.digest);
       };
       let selection: ReturnType<SqlitePersistenceClient['getDraftSkillSelections']>[number];
       try {
