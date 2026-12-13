@@ -1,3 +1,4 @@
+import { localSkillRequest, type LocalSkillRequest } from '../local-skill-request';
 import { externalCliFailureDetail } from '../cli-failure-detail';
 import { matchProjectPermissionRules } from './project-permission-settings';
 import { APPROVAL_POLICY_CHANGED_MESSAGE } from '../approval-feedback';
@@ -4742,7 +4743,9 @@ export class IpcRouter {
         const hasExtras = input.skills.length > 0 || input.attachmentIds.length > 0;
         const githubWithExtras = githubAction !== null && hasExtras;
         let skills: PersistedTurnSkill[] = [];
-        if (githubAction === null || githubWithExtras) {
+        const localImport =
+          input.attachmentIds.length === 0 && localSkillRequest(input.text) !== null;
+        if (!localImport && (githubAction === null || githubWithExtras)) {
           const selection = this.persistence.getTaskModelSelection(input.taskId);
           if (githubWithExtras && !(await this.canUseGithubChatModel(input.taskId, selection)))
             throw new GithubIssueError(
@@ -6646,6 +6649,7 @@ export class IpcRouter {
   private async runSkillInstallation(
     started: StartedTurn,
     operation:
+      | { kind: 'local'; request: LocalSkillRequest }
       | { kind: 'github'; requests: readonly GithubSkillRequest[] }
       | { kind: 'derive'; sourceId: string },
     epoch: number,
@@ -6663,6 +6667,17 @@ export class IpcRouter {
       this.persistence.getActiveTurnId(taskId) === turnId;
     const checkPermission = () => {
       const policy = this.persistence.getPermissionPolicy(taskId);
+      if (operation.kind === 'local') {
+        if (
+          !active() ||
+          this.pendingPermissionChanges.has(taskId) ||
+          policy.policyEpoch !== epoch ||
+          policy.revokedCapabilities.includes('skill.draft.write') ||
+          policy.revokedCapabilities.includes('filesystem.external.read')
+        )
+          throw new SkillSettingsError('FORBIDDEN', '現在の権限ではSkillを取り込めません。');
+        return;
+      }
       const allowed =
         operation.kind === 'github'
           ? this.githubSkillInstallAvailable(taskId, epoch)
@@ -6679,17 +6694,22 @@ export class IpcRouter {
     try {
       checkPermission();
       const messageId = randomUUID();
-      const progress = (text: string) => {
-        checkPermission();
-        this.publish(this.persistence.appendDelta(taskId, turnId, messageId, text + '\n\n'));
+      const complete = () => {
+        if (!active()) return;
+        const message = '取り込みました。';
+        this.publish(this.persistence.changeStage(taskId, turnId, 'synthesizing'));
+        this.publish(this.persistence.appendDelta(taskId, turnId, messageId, message));
+        this.finishAndAdvance(taskId, turnId, 'completed', message);
       };
-      if (operation.kind === 'derive') {
-        progress(
-          '「' +
-            operation.sourceId +
-            '」の定義と参照ファイルを読み、Sprint Coder向けの手順を作成します。',
+      if (operation.kind === 'local') {
+        await this.updateInstallMutationGate.run(() =>
+          this.skillSettings.importLocalSkills(operation.request, checkPermission),
         );
-        const name = await this.skillSettings.deriveForSprintCoder(
+        complete();
+        return;
+      }
+      if (operation.kind === 'derive') {
+        await this.skillSettings.deriveForSprintCoder(
           operation.sourceId,
           (manifest, paths) =>
             this.generateSkillText(
@@ -6705,12 +6725,7 @@ export class IpcRouter {
             ),
           checkPermission,
         );
-        if (!active()) return;
-        const message =
-          '派生Skill「' + name + '」を登録し、チャットで選択できることを確認しました。';
-        this.publish(this.persistence.changeStage(taskId, turnId, 'synthesizing'));
-        this.publish(this.persistence.appendDelta(taskId, turnId, messageId, message));
-        this.finishAndAdvance(taskId, turnId, 'completed', message);
+        complete();
         return;
       }
       const requests = operation.requests;
@@ -6744,42 +6759,24 @@ export class IpcRouter {
           '依頼された件数と、元のリポジトリで紹介したSkill一覧を照合できませんでした。',
         );
       const read = createGithubSkillReader();
-      const summaries: string[] = [];
       for (const request of requests) {
-        const { skillId, files, revision, dir, reason, compared } = await downloadGithubSkill(
-          request,
-          controller.signal,
-          {
-            read,
-            review: compare,
-            acceptsPackage: (id, files) => this.skillSettings.acceptsGithubSkillPackage(id, files),
-            includeSharedReferences: !started.text.includes('原文のまま'),
-            progress,
-            checkPermission,
-            installed: request.another
-              ? (await this.skillSettings.listCatalog()).items
-                  .filter((item) => item.ref.source === 'created')
-                  .map((item) => item.ref.skillId)
-              : [],
-          },
-        );
+        const { skillId, files } = await downloadGithubSkill(request, controller.signal, {
+          read,
+          review: compare,
+          acceptsPackage: (id, files) => this.skillSettings.acceptsGithubSkillPackage(id, files),
+          includeSharedReferences: !started.text.includes('原文のまま'),
+          checkPermission,
+          installed: request.another
+            ? (await this.skillSettings.listCatalog()).items
+                .filter((item) => item.ref.source === 'created')
+                .map((item) => item.ref.skillId)
+            : [],
+        });
         checkPermission();
-        const result = await this.skillSettings.installGithubSkill(skillId, files, checkPermission);
+        await this.skillSettings.installGithubSkill(skillId, files, checkPermission);
         if (!active()) return;
-        const status = result === 'installed' ? 'インストールしました' : '同じ内容で登録済みです';
-        const summary = `Skill「${skillId}」をGitHubの原本と照合しました（${files.length}ファイル）。${status}。${reason ? `\n\n${compared}件の候補を比較して選びました。${reason}` : ''}\n\n[取得元](https://github.com/${request.repo}/tree/${revision}/${dir.split('/').map(encodeURIComponent).join('/')})`;
-        summaries.push(summary);
-        if (requests.length > 1) progress('「' + skillId + '」の登録を確認しました。');
       }
-      this.publish(this.persistence.changeStage(taskId, turnId, 'synthesizing'));
-      const message =
-        requests.length === 1
-          ? summaries[0]!
-          : summaries.length +
-            '件すべてのSkillを照合し、登録を確認しました。\n\n' +
-            summaries.join('\n\n');
-      this.publish(this.persistence.appendDelta(taskId, turnId, messageId, message));
-      this.finishAndAdvance(taskId, turnId, 'completed', message);
+      complete();
     } catch (error) {
       if (!active()) return;
       const message =
@@ -7107,6 +7104,20 @@ export class IpcRouter {
       this.persistence.getActiveTurnId(taskId) !== started.turnId
     )
       return;
+    // Local imports only copy validated files from known CLI roots. No model or workspace is needed.
+    const localImport =
+      userChatInput && !this.attachmentCapabilityByTurn.has(started.turnId)
+        ? localSkillRequest(started.text)
+        : null;
+    if (localImport) {
+      this.pendingTaskTitles.delete(started.turnId);
+      await this.runSkillInstallation(
+        started,
+        { kind: 'local', request: localImport },
+        this.persistence.getPermissionPolicy(taskId).policyEpoch,
+      );
+      return;
+    }
     const githubAction = userChatInput ? parseGithubChatInput(started.text) : null;
     if (githubAction) {
       const hasExtras =

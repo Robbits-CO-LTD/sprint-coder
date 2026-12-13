@@ -500,7 +500,7 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
     );
     lines.push(
       install
-        ? `- GitHubのSkillのインストールを頼まれたら、対象ごとに ${install.name} を使う。作業フォルダー、下書き、追加の承認は不要。依頼に合う自動選択候補のSkillはそのまま使う。`
+        ? `- GitHubのSkillのインストールを頼まれたら、対象ごとに ${install.name} を使う。作業フォルダー、下書き、追加の承認は不要。登録成功時は「取り込みました。」とだけ返し、失敗時は理由だけを伝える。依頼に合う自動選択候補のSkillはそのまま使う。`
         : `- ${SKILL_REQUEST_GUIDANCE}`,
     );
   }

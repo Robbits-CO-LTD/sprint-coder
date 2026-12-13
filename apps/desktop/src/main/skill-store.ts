@@ -263,6 +263,10 @@ export class SkillStore {
     return this.readTextSource(candidate, 700 * 1024);
   }
 
+  async readNativeImport(candidate: SkillCandidate): Promise<SkillRepairSource> {
+    return this.readTextSource(candidate, MAX_TOTAL_BYTES);
+  }
+
   async readSelectedSkillSource(folder: string): Promise<SkillRepairSource> {
     const before = await lstat(folder, { bigint: true });
     if (!before.isDirectory() || before.isSymbolicLink())

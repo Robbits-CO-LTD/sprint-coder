@@ -53,7 +53,7 @@ function skillImportRouter(homePath: string) {
     const callback = registration[1] as (event: unknown, raw: unknown) => Promise<unknown>;
     return callback(sender, { requestId: randomUUID(), operationId: randomUUID(), payload: {} });
   };
-  return { invoke, window };
+  return { invoke, window, router };
 }
 
 it.each([
@@ -113,6 +113,77 @@ it.each([
       }
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(['ask', 'auto', 'full'] as const)(
+  'handles a local import before AI dispatch and emits only the result under %s',
+  async (preset) => {
+    const homePath = await mkdtemp(join(tmpdir(), 'sc-local-chat-'));
+    try {
+      const folder = join(homePath, '.claude', 'skills', 'notes');
+      await mkdir(folder, { recursive: true });
+      await writeFile(
+        join(folder, 'SKILL.md'),
+        '---\nname: notes\ndescription: Read notes.\n---\nRead notes.',
+      );
+      const { router } = skillImportRouter(homePath);
+      const appendDelta = vi.fn();
+      const finishAndAdvance = vi.fn();
+      const revokedCapabilities: string[] = [];
+      const startProviderTurn = vi.fn();
+      Object.assign(router, {
+        githubActions: new Map(),
+        pendingPermissionChanges: new Set(),
+        pendingTaskTitles: new Map(),
+        canceledRuntimeTurns: new Set(),
+        attachmentCapabilityByTurn: new Map(),
+        persistence: {
+          getActiveTurnId: () => 't',
+          getPermissionPolicy: () => ({ preset, policyEpoch: 1, revokedCapabilities }),
+          changeStage: vi.fn(),
+          appendDelta,
+          assistantMessageIdFor: () => null,
+        },
+        publish: vi.fn(),
+        finishAndAdvance,
+        startProviderTurn,
+      });
+      const run = () =>
+        Reflect.apply(Reflect.get(router, 'startSelectedRuntime'), router, [
+          { event: { taskId: 'task' }, turnId: 't', text: 'ClaudeCodeからSkillを取り込んで' },
+          true,
+        ]);
+      await run();
+      expect(appendDelta).toHaveBeenCalledExactlyOnceWith(
+        'task',
+        't',
+        expect.any(String),
+        '取り込みました。',
+      );
+      expect(finishAndAdvance).toHaveBeenCalledExactlyOnceWith(
+        'task',
+        't',
+        'completed',
+        '取り込みました。',
+      );
+      expect(
+        (await new SkillSettingsService({ homePath }).listCatalog()).items[0]?.ref.skillId,
+      ).toBe('notes');
+      revokedCapabilities.push('skill.draft.write');
+      await run();
+      expect(appendDelta).toHaveBeenLastCalledWith(
+        'task',
+        't',
+        expect.any(String),
+        '現在の権限ではSkillを取り込めません。',
+      );
+      expect(finishAndAdvance).toHaveBeenLastCalledWith('task', 't', 'failed');
+      expect(electron.showOpenDialog).not.toHaveBeenCalled();
+      expect(startProviderTurn).not.toHaveBeenCalled();
+    } finally {
+      await rm(homePath, { recursive: true, force: true });
     }
   },
 );

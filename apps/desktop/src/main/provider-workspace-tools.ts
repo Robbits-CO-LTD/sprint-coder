@@ -165,12 +165,14 @@ export function providerTurnToolGuidance(input: {
     guidance.push(EXTERNAL_READ_GUIDANCE);
   if (available.has('github_skill_install'))
     guidance.push(
-      'GitHubのSkillのインストールには github_skill_install を使う。作業フォルダーや下書きは不要。複数頼まれたらそれぞれインストールし、ツールの結果を伝える。',
+      'GitHubのSkillのインストールには github_skill_install を使う。作業フォルダーや下書きは不要。複数頼まれたらそれぞれインストールし、全件成功時は「取り込みました。」とだけ返す。失敗時は理由だけを伝える。',
     );
   if (input.toolCalling !== false && input.roots.length > 0 && !available.has('exec_command'))
     guidance.push('コマンド実行の準備ができていないため、コマンドは使えません。');
   if (available.has('skill_install'))
-    guidance.push('依頼されたSkillは skill_install で直接登録し、結果を伝えてください。');
+    guidance.push(
+      '依頼されたSkillは skill_install で直接登録し、成功時は「取り込みました。」とだけ返す。失敗時は理由だけを伝える。',
+    );
   guidance.push('一覧にあるツールだけを使い、実行していない操作を完了したと報告しないでください。');
   return guidance.join('\n');
 }

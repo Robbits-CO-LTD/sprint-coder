@@ -11,7 +11,7 @@ export function externalReadGuidance(tools: readonly { name: string }[]): string
     : null;
 }
 export const SKILL_REQUEST_GUIDANCE =
-  '依頼に合う有効な手動選択Skillがカタログにあり、現在のモデルで利用可能で未選択なら、使う理由を説明して承認を求める。回答の最後の行に 使用するSkill「source/id」 と書き、source と id をカタログの値に置き換える。承認後のTurnで本文を使う。外部SkillをSprint Coder用に作り直すには、カタログの builtin/skill-creator を候補にする。作業フォルダーが先に必要なら、先にその選択を求める。';
+  'Skillの取り込み依頼には、確認・手動選択・作業フォルダーの指定を求めない。登録の成功を確認した場合だけ「取り込みました。」とだけ返す。取り込めない場合は理由だけを伝える。すでにあるSkillを作業に使う場合に限り、依頼に合う有効な手動選択Skillがカタログにあり、現在のモデルで利用可能で未選択なら、使う理由を説明して承認を求める。回答の最後の行に 使用するSkill「source/id」 と書き、source と id をカタログの値に置き換える。承認後のTurnで本文を使う。作業フォルダーが先に必要なら、先にその選択を求める。';
 
 export function requestedSkill(line: string) {
   return /^使用するSkill「([a-z]+)\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})」$/u.exec(line);

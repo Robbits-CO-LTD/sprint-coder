@@ -26,6 +26,7 @@ import { buildSkillCatalogContext, SkillCatalogContextError } from './skill-cata
 import { analyzeSkillPackage, createPortableSkillFile } from './skill-compatibility';
 import { expandSkillArguments } from '../runtime-host/skill-arguments';
 import { clipPublicMessage, formatZodIssues } from './zod-issue-message';
+import type { LocalSkillRequest } from '../local-skill-request';
 import { SKILL_CONFLICT_REASONS } from '../skill-feedback';
 
 type SkillRuntime = 'codex' | 'claude' | 'grok' | 'provider';
@@ -449,6 +450,67 @@ export class SkillSettingsService {
     await store.installCreatedSkill(skillId, files, beforeCommit);
     await this.refreshContextCatalog();
     return 'installed' as const;
+  }
+
+  async importLocalSkills(request: LocalSkillRequest, checkPermission: () => void): Promise<void> {
+    checkPermission();
+    const store = await this.getStore();
+    // A repository must not shadow a user-installed Skill when copying it into the global catalog.
+    const candidates = await store.nativeCandidates(
+      request.cli === 'claude' ? 'claude' : 'agents',
+      this.nativeRoots(request.cli, []),
+    );
+    const targets = candidates.filter(
+      ({ skillId }) => request.skillId === null || skillId === request.skillId,
+    );
+    if (!targets.length)
+      throw new SkillSettingsError('NOT_FOUND', '取り込めるSkillが見つかりませんでした。');
+    const existing = new Map(
+      (await store.listSelectable())
+        .filter((item) => item.source === 'created')
+        .map((item) => [item.skillId, item]),
+    );
+    let added = 0;
+    let skipped = 0;
+    try {
+      for (const candidate of targets) {
+        checkPermission();
+        try {
+          const { skillId, files } = await store.readNativeImport(candidate);
+          const validation = store.validateCreatedSkill(skillId, files);
+          if (
+            validation.compatibility.requiresConversion ||
+            files.some(
+              (file) =>
+                file.path === 'SKILL.md' && file.content.length > MAX_EXECUTABLE_SKILL_CHARACTERS,
+            )
+          )
+            throw new SkillSettingsError('INVALID_SKILL', 'このSkillはそのまま取り込めません。');
+          const current = existing.get(skillId);
+          if (current?.digest === validation.digest && current.enabled) continue;
+          if (current)
+            throw new SkillSettingsError(
+              'CONFLICT',
+              '同名のSkillがあるため、上書きしませんでした。',
+            );
+          checkPermission();
+          await store.installCreatedSkill(skillId, files, checkPermission);
+          added++;
+        } catch (error) {
+          checkPermission();
+          if (
+            request.skillId !== null ||
+            !(error instanceof SkillStoreError || error instanceof SkillSettingsError)
+          )
+            throw error;
+          skipped++;
+        }
+      }
+    } finally {
+      if (added > 0) await this.refreshContextCatalog();
+    }
+    if (skipped === targets.length)
+      throw new SkillSettingsError('INVALID_SKILL', '取り込めるSkillはありませんでした。');
   }
 
   async installSkill(

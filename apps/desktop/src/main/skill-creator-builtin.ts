@@ -22,7 +22,7 @@ description: Sprint CoderでChat SkillまたはTeam Skillを設計・作成す�
 7. Team Skillではfilesへteam/blueprint.jsonを必ず含める。Blueprintはversion、kind、policy、leaderInstructions、1件以上のrolesを持つ有効なJSONにする。
 8. 全ファイルを揃えてskill_installを一度呼ぶ。検証が通るとそのまま登録される。追加の確認は求めない。
 9. 検証エラーの場合だけ該当箇所を直して一度再送する。同名の既存Skillは上書きしない。
-10. statusがinstalledならSkill IDと種類を伝える。失敗した場合は登録済みと報告しない。
+10. statusがinstalledなら「取り込みました。」とだけ伝える。失敗した場合は登録済みと報告しない。
 
 Codex Nativeのagents/openai.yamlやClaude Code固有fieldは、ユーザーが対象Runtimeを明示した場合だけ追加する。Claude固有の!command、権限昇格、Sprint CoderのManaged Harnessを迂回する手順は作成しない。Runtimeで意味を保持できない機能が必要なら、Portableなmanaged Tool手順へ変換する。
 

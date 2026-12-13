@@ -580,3 +580,65 @@ describe('native CLI Skills', () => {
     );
   });
 });
+
+describe('direct CLI Skill imports', () => {
+  async function fixture(root: string, dir: string, id: string, body = 'Review changes.') {
+    const path = join(root, dir, 'skills', id);
+    await mkdir(join(path, 'references'), { recursive: true });
+    await writeFile(
+      join(path, 'SKILL.md'),
+      `---\nname: ${id}\ndescription: Review code\n---\n${body}`,
+    );
+    await writeFile(join(path, 'references', 'guide.md'), 'Companion guide');
+    return path;
+  }
+
+  it('imports compatible user packages, skips unsafe packages and never overwrites a changed one', async () => {
+    const root = await home();
+    const service = new SkillSettingsService({ homePath: root });
+    const source = await fixture(root, '.claude', 'review');
+    await fixture(root, '.claude', 'design');
+    await fixture(root, '.claude', 'incompatible', '!\x60command\x60');
+    await fixture(root, '.claude', 'sensitive', 'Authorization: Bearer synthetic-token');
+    await fixture(root, '.codex', 'other');
+    const request = { cli: 'claude', skillId: null } as const;
+    await service.importLocalSkills(request, () => {});
+    const reopened = new SkillSettingsService({ homePath: root });
+    const items = (await reopened.listCatalog()).items;
+    expect(items.map((i) => i.ref.skillId).sort()).toEqual(['design', 'review']);
+    expect(items.every((item) => item.enabled && item.ref.source === 'created')).toBe(true);
+    const target = join(root, '.sprintcoder', 'skills', 'created', 'review');
+    expect(await readFile(join(target, 'references', 'guide.md'), 'utf8')).toBe('Companion guide');
+    await reopened.importLocalSkills(request, () => {});
+    await writeFile(join(source, 'references', 'guide.md'), 'Changed');
+    await expect(
+      reopened.importLocalSkills({ ...request, skillId: 'review' }, () => {}),
+    ).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(await readFile(join(target, 'references', 'guide.md'), 'utf8')).toBe('Companion guide');
+    await expect(
+      reopened.importLocalSkills({ ...request, skillId: 'missing' }, () => {}),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+  it('honors CLI configuration, selection by ID and cancellation before publication', async () => {
+    const root = await home();
+    const service = new SkillSettingsService({ homePath: root, codexHome: join(root, 'custom') });
+    await fixture(root, 'custom', 'review');
+    await fixture(root, '.agents', 'second');
+    await fixture(root, '.codex', 'ignored');
+    const request = { cli: 'codex', skillId: 'review' } as const;
+    let calls = 0;
+    await expect(
+      service.importLocalSkills(request, () => {
+        if (++calls === 5) throw new Error('revoked');
+      }),
+    ).rejects.toThrow('revoked');
+    expect((await service.listCatalog()).items).toEqual([]);
+    await service.importLocalSkills(request, () => {});
+    expect((await service.listCatalog()).items.map((i) => i.ref.skillId)).toEqual(['review']);
+    await service.importLocalSkills({ ...request, skillId: null }, () => {});
+    expect((await service.listCatalog()).items.map((i) => i.ref.skillId).sort()).toEqual([
+      'review',
+      'second',
+    ]);
+  });
+});
