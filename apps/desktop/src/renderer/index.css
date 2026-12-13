@@ -6848,6 +6848,24 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--text-secondary);
   font-size: 12px;
 }
+.settings-zoom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.settings-zoom output {
+  min-width: 5ch;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.settings-zoom button {
+  min-width: 34px;
+  min-height: 32px;
+}
+.settings-zoom button:last-child {
+  margin-inline-start: auto;
+}
 .settings-inline-actions {
   display: flex;
   align-items: center;

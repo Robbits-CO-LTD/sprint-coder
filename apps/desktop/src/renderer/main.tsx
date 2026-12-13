@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import { initializeZoom } from './lib/window-zoom';
 import './fonts.css';
 import {
   applyPlatformClass,
@@ -16,6 +17,8 @@ if (root === null) throw new Error('Renderer root element is missing');
 
 const platform = window.sprintCoder?.windowControls?.platform;
 applyPlatformClass(document.documentElement, platform);
+const unsubscribeZoom = initializeZoom();
+if (unsubscribeZoom) window.addEventListener('pagehide', unsubscribeZoom, { once: true });
 
 // Before anything renders, so no drop can reach an input while a desktop-control run is going.
 installDesktopControlDropGuard(

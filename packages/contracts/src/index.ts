@@ -4879,7 +4879,13 @@ export const turnStartResultSchema = z
   .strict();
 export const voidResultSchema = z.undefined();
 
+export type ZoomAction = 'in' | 'out' | 'reset';
+
 export interface SprintCoderApi {
+  zoom: {
+    setPercent(percent: number): void;
+    onShortcut(listener: (action: ZoomAction) => void): () => void;
+  };
   graphs: {
     checkSources(input: GraphSourceCheckInput): Promise<GraphSourceStatus>;
     reviewMission(input: GraphSourceCheckInput): Promise<GraphMissionReview>;

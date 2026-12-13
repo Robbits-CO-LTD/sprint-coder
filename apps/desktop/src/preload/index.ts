@@ -194,6 +194,7 @@ import {
 } from '@sprint-coder/contracts';
 import { createTeamSubscriptionBuffer } from './team-subscription-buffer';
 import { createImageDropCapture } from './image-drop';
+import { isZoomPercent } from '../window-zoom';
 import { WINDOW_CONTROL_CHANNELS } from '../window-controls';
 import {
   applyThemeBeforeFirstPaint,
@@ -425,6 +426,18 @@ const api: SprintCoderApi = {
     },
   },
   app: { getInfo: () => invoke(IPC_CHANNELS.appGetInfo, emptyPayloadSchema, appInfoSchema, {}) },
+  zoom: {
+    setPercent: (percent) => {
+      if (isZoomPercent(percent)) ipcRenderer.send(WINDOW_CONTROL_CHANNELS.setZoom, percent);
+    },
+    onShortcut: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: unknown) => {
+        if (value === 'in' || value === 'out' || value === 'reset') listener(value);
+      };
+      ipcRenderer.on(WINDOW_CONTROL_CHANNELS.zoomShortcut, handler);
+      return () => ipcRenderer.removeListener(WINDOW_CONTROL_CHANNELS.zoomShortcut, handler);
+    },
+  },
   windowControls: {
     platform: process.platform,
     minimize: () => ipcRenderer.send(WINDOW_CONTROL_CHANNELS.action, 'minimize'),
