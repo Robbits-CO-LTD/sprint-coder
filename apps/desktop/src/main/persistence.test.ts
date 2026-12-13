@@ -4080,7 +4080,7 @@ if (runsWithElectronAbi)
       it('gives the two levels different guidance', () => {
         expect(teamUsageGuidance('auto')).not.toBe(teamUsageGuidance('proactive'));
         expect(teamUsageOfferFragmentId('auto')).not.toBe(teamUsageOfferFragmentId('proactive'));
-        expect(teamUsageGuidance('auto')).toContain('迷ったら使わない');
+        expect(teamUsageGuidance('auto')).toContain('新しい発言を受け取るたびに');
         expect(teamUsageGuidance('proactive')).toContain('積極的に');
       });
 
@@ -4116,7 +4116,7 @@ if (runsWithElectronAbi)
         persistence.close();
       });
 
-      it('keeps a Turn that asks for Team exactly as before, without the guidance', () => {
+      it('honors explicit Team requests in auto mode without marking them as optional offers', () => {
         const { persistence } = createPersistence();
         const offer = vi.fn(() => true);
         persistence.setTeamUsageOfferProvider(offer);
@@ -4127,6 +4127,9 @@ if (runsWithElectronAbi)
         expect(started).not.toHaveProperty('teamUsageOffer');
         expect(offer).not.toHaveBeenCalled();
         const prepared = persistence.prepareContext(task.id, started.turnId);
+        expect(
+          prepared.fragments.some(({ content }) => content.includes('今回の明示的な指示を優先')),
+        ).toBe(true);
         expect(teamSkillCount(prepared)).toBe(1);
         expect(offerFragments(prepared)).toEqual([]);
         persistence.close();
@@ -4152,6 +4155,11 @@ if (runsWithElectronAbi)
         available = false;
         const blocked = persistence.startTurn(task.id, '続けて');
         expect(blocked.teamTurn).toBe(false);
+        expect(
+          persistence
+            .prepareContext(task.id, blocked.turnId)
+            .fragments.some(({ content }) => content.includes('自発的な分担の条件を満たさない')),
+        ).toBe(true);
         persistence.completeTurn(task.id, blocked.turnId, 'failed');
 
         // A go-ahead after a Team the user did ask for still continues that Team.
@@ -4287,7 +4295,7 @@ if (runsWithElectronAbi)
         },
       );
 
-      it('keeps every later Turn a requested Team Turn once the offered Leader hired a Worker', () => {
+      it('reconsiders each ordinary message in auto mode even after the Leader hired a Worker', () => {
         const { persistence } = createPersistence();
         persistence.setTeamUsageOfferProvider(() => true);
         persistence.setTeamUsageMode('auto');
@@ -4316,8 +4324,17 @@ if (runsWithElectronAbi)
           expect(offerFragments(prepared), text).toEqual([]);
           persistence.completeTurn(task.id, started.turnId, 'failed');
         };
-        expectRequested('続けて');
-        expectRequested('いまどこまで進んでいますか？');
+        for (const text of ['続けて', 'ありがとう', '実装と検証を進めて']) {
+          const next = persistence.startTurn(task.id, text);
+          expect(next.teamUsageOffer, text).toBe('auto');
+          expect(
+            offerFragments(persistence.prepareContext(task.id, next.turnId)).map(
+              ({ content }) => content,
+            ),
+          ).toEqual([teamUsageGuidance('auto')]);
+          persistence.completeTurn(task.id, next.turnId, 'failed');
+        }
+        expectRequested('チームで進めて');
         // Turning the setting back does not drop the Team the Leader already runs.
         persistence.setTeamUsageMode('explicit');
         expectRequested('続けて');

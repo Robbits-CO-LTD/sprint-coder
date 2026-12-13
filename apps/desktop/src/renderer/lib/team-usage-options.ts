@@ -16,8 +16,7 @@ export const TEAM_USAGE_OPTIONS: readonly TeamUsageOption[] = Object.freeze([
   {
     value: 'auto',
     label: 'おまかせ',
-    description:
-      '分担した方がいい時だけ、AI が自分で Team を使います。ちょっとした依頼には使いません。',
+    description: 'メッセージごとに、AI が一人で進めるか、Team で分担するかを判断します。',
   },
   {
     value: 'proactive',

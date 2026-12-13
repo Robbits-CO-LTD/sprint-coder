@@ -1036,7 +1036,7 @@ export function teamGuidance(
 
 /**
  * The Leader can interpret Team requests wherever its verified Skill and tools can run.
- * Unsolicited delegation additionally requires a suitable workspace and a CLI Leader.
+ * Unsolicited delegation additionally requires a suitable workspace and a tool-capable Leader.
  */
 export function teamUsageOfferAvailable(
   input: Readonly<{
@@ -1075,7 +1075,7 @@ export function teamUsageOfferAvailable(
         agent.connectionId === input.modelSelection.connectionId &&
         agent.providerId === input.modelSelection.requestedProvider,
     );
-    if (!acp) return input.requestedOnly === true && input.providerToolsAvailable === true;
+    if (!acp) return input.providerToolsAvailable === true;
     return input.leaderMcpEnabled && input.teamMcpBridgeReady;
   }
   return (
@@ -1683,11 +1683,13 @@ export class IpcRouter {
       return teamUsageOfferAvailable({
         ...runtime,
         providerToolsAvailable:
-          runtime.requestedOnly === true &&
           connectionId !== null &&
           !connectionId.startsWith('builtin:') &&
           requestedModel !== null &&
-          this.modelCatalog.find(connectionId, requestedModel)?.toolCalling.value !== false,
+          (runtime.requestedOnly
+            ? this.modelCatalog.find(connectionId, requestedModel)?.toolCalling.value !== false
+            : this.persistence.getTeamUsageMode() === 'auto' &&
+              this.modelCatalog.find(connectionId, requestedModel)?.toolCalling.value === true),
         leaderMcpEnabled: process.env['SPRINT_CODER_LEADER_MCP'] !== '0',
         teamSkillReady: this.teamSkillReady,
         teamMcpBridgeReady: this.teamMcpBridge.socketPath !== null,
