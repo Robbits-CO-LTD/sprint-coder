@@ -2407,36 +2407,6 @@ body.is-resizing-sidebar iframe {
 .settings-proposal-status p {
   margin: 0 0 8px;
 }
-.settings-proposal-choice,
-.settings-proposal-files {
-  display: block;
-  margin: 8px 0 0;
-  font-size: 13px;
-}
-.settings-proposal-choice select {
-  display: block;
-  max-width: 100%;
-  margin-top: 4px;
-}
-.settings-proposal-files summary {
-  cursor: pointer;
-}
-.settings-proposal-files ul {
-  display: grid;
-  gap: 8px;
-  margin: 8px 0;
-  padding: 0;
-  list-style: none;
-}
-.settings-proposal-files code,
-.settings-proposal-files pre {
-  overflow-wrap: anywhere;
-  unicode-bidi: isolate;
-}
-.settings-proposal-files pre {
-  margin: 4px 0 0;
-  white-space: pre-wrap;
-}
 /* Desktop control: a run that takes the person's mouse and keyboard carries the danger edge. */
 .approval-card--foreground {
   border-color: var(--danger-line);
@@ -4727,79 +4697,6 @@ button.composer-permission-chip[aria-expanded='true'] {
   background: var(--neutral-wash-strong);
 }
 
-.skill-draft-card {
-  align-self: stretch;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border: 1px solid var(--accent-line);
-  border-radius: var(--r-lg);
-  background: color-mix(in srgb, var(--accent) 6%, var(--bg-panel));
-}
-.skill-draft-card header,
-.skill-draft-card footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-.skill-draft-card header > div {
-  min-width: 0;
-}
-.skill-draft-card header span {
-  color: var(--accent);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-.skill-draft-card h3,
-.skill-draft-card p {
-  margin: 0;
-}
-.skill-draft-card h3 {
-  margin-top: 2px;
-  font-size: 14px;
-}
-.skill-draft-card p {
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 1.55;
-}
-.skill-draft-card code {
-  color: var(--text-secondary);
-  font-size: 12px;
-}
-.skill-draft-card details {
-  font-size: 12px;
-}
-.skill-draft-card summary {
-  cursor: pointer;
-  color: var(--accent);
-}
-.skill-draft-file {
-  margin-top: 9px;
-}
-.skill-draft-file pre {
-  max-height: 220px;
-  overflow: auto;
-  margin: 5px 0 0;
-  padding: 9px;
-  border-radius: var(--r-sm);
-  background: var(--bg-app);
-  color: var(--text-primary);
-  font: 12px/1.55 var(--font-mono);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-.skill-draft-card footer {
-  justify-content: flex-end;
-}
-.skill-draft-card footer button:disabled {
-  opacity: 0.48;
-  cursor: not-allowed;
-}
-
 /* ---------- Team Canvas (demo/index.html §Team mode) ---------- */
 .team-canvas {
   position: absolute;
@@ -6951,6 +6848,24 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--text-secondary);
   font-size: 12px;
 }
+.settings-zoom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.settings-zoom output {
+  min-width: 5ch;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.settings-zoom button {
+  min-width: 34px;
+  min-height: 32px;
+}
+.settings-zoom button:last-child {
+  margin-inline-start: auto;
+}
 .settings-inline-actions {
   display: flex;
   align-items: center;
@@ -7614,65 +7529,6 @@ button.composer-permission-chip[aria-expanded='true'] {
 .settings-builtin-skill small,
 .settings-skill-row small {
   color: var(--text-secondary);
-}
-.settings-skill-drafts {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.settings-skill-drafts h4 {
-  margin: 0;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-.settings-skill-draft-card {
-  display: grid;
-  gap: 10px;
-  padding: 11px;
-  border: 1px solid var(--accent-line);
-  border-radius: var(--r-md);
-  background: var(--accent-wash);
-}
-.settings-skill-draft-card > div:first-child {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-.settings-skill-draft-card small,
-.settings-skill-draft-card p {
-  margin: 0;
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 1.5;
-}
-.settings-skill-draft-card code {
-  align-self: flex-start;
-  font-size: 12px;
-}
-.settings-skill-draft-files {
-  margin-top: 5px;
-  font-size: 12px;
-}
-.settings-skill-draft-files summary {
-  cursor: pointer;
-  color: var(--accent);
-}
-.settings-skill-draft-files > div {
-  margin-top: 8px;
-}
-.settings-skill-draft-files pre {
-  max-height: 180px;
-  overflow: auto;
-  margin: 4px 0 0;
-  padding: 8px;
-  border-radius: var(--r-sm);
-  background: var(--bg-app);
-  color: var(--text-primary);
-  font: 12px/1.5 var(--font-mono);
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 .settings-secondary-button,
 .settings-primary-button {

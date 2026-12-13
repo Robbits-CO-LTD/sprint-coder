@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface, type Interface } from 'node:readline';
 import { afterEach, describe, expect, it } from 'vitest';
-import { SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA } from '@sprint-coder/contracts';
+import { SKILL_INSTALL_INPUT_JSON_SCHEMA } from '@sprint-coder/contracts';
 import { TEAM_MCP_SERVER_SOURCE, TEAM_MCP_TOOL_NAMES } from './team-mcp-server-source';
 import { TEAM_HIRE_WORKER_TOOL } from '../main/team-tools';
 import { GRAPH_TOOLS } from '../main/graph-tools';
@@ -51,7 +51,7 @@ async function startHarness(
     managedTimeoutMs?: number;
     capabilities?: {
       projectMemory: boolean;
-      skillDrafts: boolean;
+      skillInstall: boolean;
       skillImports: boolean;
       teamTools: boolean;
     };
@@ -125,7 +125,7 @@ async function startHarness(
                   : { allowedTools: options.allowedTools ?? TEAM_MCP_TOOL_NAMES }),
                 capabilities: options.capabilities ?? {
                   projectMemory: true,
-                  skillDrafts: true,
+                  skillInstall: true,
                   skillImports: true,
                   teamTools: true,
                 },
@@ -273,8 +273,8 @@ describe('team-mcp-server-source (MCP stdio handshake)', () => {
       expect(description).toContain('access: workspace-write');
       expect(description).toContain('Manager itself');
     }
-    expect(tools.find(({ name }) => name === 'skill_draft_create')?.inputSchema).toEqual(
-      SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA,
+    expect(tools.find(({ name }) => name === 'skill_install')?.inputSchema).toEqual(
+      SKILL_INSTALL_INPUT_JSON_SCHEMA,
     );
     const hireSchema = tools.find(({ name }) => name === 'team_hire_worker')?.inputSchema;
     const hireProperties = hireSchema?.['properties'] as Record<string, unknown>;
@@ -557,7 +557,7 @@ describe('team-mcp-server-source (MCP stdio handshake)', () => {
       allowedTools: ['project_memory_remember'],
       capabilities: {
         projectMemory: true,
-        skillDrafts: true,
+        skillInstall: true,
         skillImports: true,
         teamTools: true,
       },

@@ -292,7 +292,7 @@ describe('TeamMcpBridge', () => {
   });
 
   it('dispatches both auxiliary names through the managed executor, never native callbacks', async () => {
-    const createSkillDraft = vi.fn(async () => ({ unsafe: true }));
+    const installSkill = vi.fn(async () => ({ unsafe: true }));
     const queueCandidate = vi.fn(async () => ({ unsafe: true }));
     const executeManaged = vi.fn(async (_input: unknown, context: { toolName: string }) => ({
       managed: context.toolName,
@@ -302,7 +302,7 @@ describe('TeamMcpBridge', () => {
       testSocketPath(),
       undefined,
       undefined,
-      createSkillDraft,
+      installSkill,
       queueCandidate,
       undefined,
       undefined,
@@ -315,17 +315,17 @@ describe('TeamMcpBridge', () => {
     bridge.register('turn-auxiliary', {
       taskId: 'task-1',
       token,
-      allowSkillDrafts: true,
+      allowSkillInstall: true,
       allowProjectMemory: true,
       allowTeamTools: false,
-      managedTools: ['project_memory_remember', 'skill_draft_create'].map((name) => ({
+      managedTools: ['project_memory_remember', 'skill_install'].map((name) => ({
         name,
         description: name,
         inputSchema: { type: 'object' },
       })),
       managedToolCatalogDigest: digest,
     });
-    for (const tool of ['project_memory_remember', 'skill_draft_create']) {
+    for (const tool of ['project_memory_remember', 'skill_install']) {
       const response = await roundTrip(
         socketPath as string,
         { token, tool, args: { marker: tool } },
@@ -346,7 +346,7 @@ describe('TeamMcpBridge', () => {
         catalogDigest: digest,
       }),
     );
-    expect(createSkillDraft).not.toHaveBeenCalled();
+    expect(installSkill).not.toHaveBeenCalled();
     expect(queueCandidate).not.toHaveBeenCalled();
   });
 
@@ -647,7 +647,7 @@ socket.once('error', (error) => {
       ok: true,
       result: {
         authenticated: true,
-        capabilities: { projectMemory: true, skillDrafts: false, teamTools: false },
+        capabilities: { projectMemory: true, skillInstall: false, teamTools: false },
         allowedTools: PROJECT_MEMORY_MCP_TOOL_NAMES,
       },
     });
@@ -896,8 +896,8 @@ socket.once('error', (error) => {
     expect(listWorkerReports).toHaveBeenCalledWith('task-1', 7, undefined);
   });
 
-  it('rejects an unmanaged Draft even for a turn bound to skill-creator', async () => {
-    const createSkillDraft = vi.fn(async (input: unknown) => ({
+  it('rejects unmanaged Skill installation even for a turn bound to skill-creator', async () => {
+    const installSkill = vi.fn(async (input: unknown) => ({
       id: 'draft-1',
       skillId: 'reviewer',
       kind: 'chat',
@@ -909,7 +909,7 @@ socket.once('error', (error) => {
       testSocketPath(),
       undefined,
       undefined,
-      createSkillDraft,
+      installSkill,
     );
     bridges.push(bridge);
     const socketPath = await bridge.ensureStarted();
@@ -919,7 +919,7 @@ socket.once('error', (error) => {
       socketPath as string,
       {
         token: deniedToken,
-        tool: 'skill_draft_create',
+        tool: 'skill_install',
         args: { kind: 'chat', skillId: 'reviewer', files: [] },
       },
       RESPONSE_TIMEOUT_MS,
@@ -930,19 +930,19 @@ socket.once('error', (error) => {
     bridge.register('turn-allowed', {
       taskId: 'task-1',
       token: allowedToken,
-      allowSkillDrafts: true,
+      allowSkillInstall: true,
     });
     const unmanaged = await roundTrip(
       socketPath as string,
       {
         token: allowedToken,
-        tool: 'skill_draft_create',
+        tool: 'skill_install',
         args: { kind: 'chat', skillId: 'reviewer', files: [{ path: 'SKILL.md', content: 'x' }] },
       },
       RESPONSE_TIMEOUT_MS,
     );
     expect(JSON.parse(unmanaged.lines[0] as string)).toMatchObject({ ok: false });
-    expect(createSkillDraft).not.toHaveBeenCalled();
+    expect(installSkill).not.toHaveBeenCalled();
   });
 
   it.skip('allows prepared Skill installation only for a turn explicitly bound to import-skill', async () => {
@@ -1167,7 +1167,7 @@ socket.once('error', (error) => {
     bridge.register('turn-skill-creator', {
       taskId: 'task-1',
       token,
-      allowSkillDrafts: true,
+      allowSkillInstall: true,
       allowTeamTools: false,
     });
     const response = await roundTrip(

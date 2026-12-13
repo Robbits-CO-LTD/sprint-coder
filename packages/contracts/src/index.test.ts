@@ -59,8 +59,8 @@ import {
   turnSnapshotSchema,
   workerCompletionSchema,
   workerSummarySchema,
-  SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA,
-  skillDraftCreateInputSchema,
+  SKILL_INSTALL_INPUT_JSON_SCHEMA,
+  skillInstallInputSchema,
   PROJECT_FOLDER_LIMIT,
 } from './index';
 
@@ -459,8 +459,8 @@ describe('public contracts', () => {
     );
   });
 
-  it('keeps the published Skill Draft JSON Schema aligned with the Zod limits', () => {
-    expect(SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA).toEqual({
+  it('keeps the published Skill package JSON Schema aligned with the Zod limits', () => {
+    expect(SKILL_INSTALL_INPUT_JSON_SCHEMA).toEqual({
       type: 'object',
       properties: {
         kind: { type: 'string', enum: ['chat', 'team'] },
@@ -489,7 +489,7 @@ describe('public contracts', () => {
       additionalProperties: false,
     });
     expect(
-      skillDraftCreateInputSchema.parse({
+      skillInstallInputSchema.parse({
         kind: 'chat',
         skillId: 'review.helper',
         files: [{ path: 'a/b/c/d/e/f/g/h/SKILL.md', content: '' }],
@@ -497,16 +497,16 @@ describe('public contracts', () => {
     ).toBeDefined();
   });
 
-  it('rejects Skill Draft paths that escape the managed package', () => {
+  it('rejects Skill package paths that escape the managed package', () => {
     const input = {
       kind: 'chat',
       skillId: 'reviewer',
       files: [{ path: 'SKILL.md', content: 'safe' }],
     } as const;
-    expect(skillDraftCreateInputSchema.parse(input)).toEqual(input);
+    expect(skillInstallInputSchema.parse(input)).toEqual(input);
     for (const path of ['../SKILL.md', '/tmp/SKILL.md', 'team/../../SKILL.md', 'team\\SKILL.md'])
       expect(() =>
-        skillDraftCreateInputSchema.parse({
+        skillInstallInputSchema.parse({
           ...input,
           files: [{ path, content: 'unsafe' }],
         }),

@@ -614,7 +614,7 @@ Codex／Claude CLIは推論transportだけを担当し、内蔵File／Shell tool
 | --- | --- |
 | 確認する | read/searchはpolicy評価し、edit・commandはdurable Approval CardでTurn内確認 |
 | 自動モード | Workspace内のreadと、NativeSafeFs/Edit Sagaによるファイルの作成・編集（`workspace.write`）だけを自動許可。複数パスに触れる編集（まとめた`apply_patch`、renameの書込み先）は全パスがWorkspace分類のときだけで、保護分類パスを1つでも含めばimmutable denyで全体を拒否する。Workspace外への書込みはEdit Sagaでは受け付けない（PathGuardが拒否）。command実行（probe済みsandboxを含む）とnetworkは自動reviewerが判定する |
-| フルアクセス | タスク内のコマンド実行、デスクトップ操作、画面画像の外部送信、GitHubへの投稿・プッシュ、プロジェクトメモリへの記録、Skillの下書き作成は都度確認しない。`.codex` などのアプリデータとOSフォルダーも、ファイル操作とマスキング済み本文のProvider開示を許可する。明示的な拒否や外部送信の制限は維持する。 |
+| フルアクセス | タスク内のコマンド実行、デスクトップ操作、画面画像の外部送信、GitHubへの投稿・プッシュ、プロジェクトメモリへの記録、Skillのインストールは都度確認しない。`.codex` などのアプリデータとOSフォルダーも、ファイル操作とマスキング済み本文のProvider開示を許可する。明示的な拒否や外部送信の制限は維持する。 |
 
 保護分類パス（credential、signing/update key、unclassified）のProvider開示は、preset によらず承認要求ではなくimmutable denyで拒否する。開示resourceはpath classificationを持ち、`path-classification`にしかマッチしないimmutable denyを開示lane経由で迂回できないようにする。preset展開を変更したbuildは、DB openで「直前の展開と完全一致する保存済みルール」だけを新しい展開へ書き直しpresetを維持する（それ以外の不一致は従来どおりAskへ落とす）。
 

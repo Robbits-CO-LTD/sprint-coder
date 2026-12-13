@@ -62,6 +62,46 @@ it('keeps an unconnected draft editable, blocks sending and opens connection set
   }
 });
 
+it('sends an offline local Skill import immediately and leaves pinned Skills out of the request', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const start = vi.fn().mockResolvedValue({ turnId: 'local' });
+  const taskId = 'import-local';
+  const text = 'ClaudeCodeからSkillを取り込んで';
+  Object.defineProperty(window, 'sprintCoder', {
+    configurable: true,
+    value: { tasks: {}, turns: { start } },
+  });
+  const initial = useAppStore.getInitialState();
+  useAppStore.setState({
+    ...initial,
+    selectedTaskId: taskId,
+    runtime: { ...initial.runtime, aiConnectionRequired: true },
+    draftByTask: { [taskId]: text },
+    skillSelectionByTask: {
+      [taskId]: [
+        {
+          kind: 'chat',
+          ref: { source: 'builtin', skillId: 'skill-creator', digest: 'a'.repeat(64) },
+        },
+      ],
+    },
+  });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<Composer taskId={taskId} />));
+    expect(container.querySelector('.composer-ai-connection')).toBeNull();
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[data-testid="composer-send-button"]')!.click(),
+    );
+    expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text, skills: [] }));
+    expect(useAppStore.getState().skillSelectionByTask[taskId]).toHaveLength(1);
+  } finally {
+    await act(async () => root.unmount());
+    useAppStore.setState(initial, true);
+  }
+});
+
 it.each([
   ['GitHubにIssueを起票して', GITHUB_ISSUE_INPUT_EXAMPLE],
   ['GitHubにpushして', GITHUB_PUSH_INPUT_EXAMPLE],

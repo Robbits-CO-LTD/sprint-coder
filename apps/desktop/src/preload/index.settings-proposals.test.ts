@@ -90,53 +90,13 @@ it('drops malformed updates and cleans up exactly its own event listener', () =>
   expect(bridge.removeListener).toHaveBeenCalledExactlyOnceWith(channel, receive);
 });
 
-it('passes through Main-issued Skill choices and previews and sends the chosen opaque ID', async () => {
-  const choice = { id: 'choice-1', label: 'Imported Skill' };
-  const selection: SettingsProposalView = {
-    ...proposal,
-    action: 'install_skill_draft',
-    phase: 'selection',
-    target: '',
-    choices: [choice],
-  };
-  const preview: SettingsProposalView = {
-    ...proposal,
-    action: 'install_skill_draft',
-    revision: 2,
-    target: choice.label,
-    files: [{ path: 'SKILL.md', content: '<p>literal draft text</p>' }],
-  };
-  bridge.invoke
-    .mockImplementationOnce(async (_channel: string, envelope: { requestId: string }) => ({
-      ok: true,
-      requestId: envelope.requestId,
-      value: selection,
-    }))
-    .mockImplementationOnce(async (_channel: string, envelope: { requestId: string }) => ({
-      ok: true,
-      requestId: envelope.requestId,
-      value: undefined,
-    }));
-
-  await expect(api.settingsProposals.get('task-1')).resolves.toEqual(selection);
-  const input = {
-    id: 'proposal-1',
-    taskId: 'task-1',
-    revision: 1,
-    decision: 'select',
-    choiceId: choice.id,
-  } as const;
-  await expect(api.settingsProposals.decide(input)).resolves.toBeUndefined();
-  expect(bridge.invoke).toHaveBeenLastCalledWith(
-    IPC_CHANNELS.settingsProposalsDecide,
-    expect.objectContaining({ payload: input }),
-  );
-
+it('ignores retired Skill installation proposals and exposes no draft operations', () => {
   const listener = vi.fn();
   const unsubscribe = api.settingsProposals.subscribe(listener);
   const [, receive] = bridge.on.mock.lastCall!;
-  receive({}, preview);
-  receive({}, { ...preview, files: [{ path: '/private/path', content: 'invalid path' }] });
-  expect(listener).toHaveBeenCalledExactlyOnceWith(preview);
+  receive({}, { ...proposal, action: 'install_skill_draft' });
+  expect(listener).not.toHaveBeenCalled();
   unsubscribe();
+  for (const name of ['listDrafts', 'createDraft', 'installDraft', 'discardDraft'])
+    expect(api.skills).not.toHaveProperty(name);
 });

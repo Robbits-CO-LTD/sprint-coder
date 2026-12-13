@@ -472,7 +472,7 @@ describe('Claude runtime probe', () => {
     );
     expect(withoutResearch[withoutResearch.indexOf('--allowedTools') + 1]).not.toContain('*');
     expect(withoutResearch[withoutResearch.indexOf('--allowedTools') + 1]).not.toContain(
-      'skill_draft_create',
+      'skill_install',
     );
     expect(withResearch[withResearch.indexOf('--tools') + 1]).toBe('');
     expect(withResearch[withResearch.indexOf('--allowedTools') + 1]).not.toContain('WebSearch');
@@ -624,7 +624,7 @@ describe('Claude Turn temporary folders', () => {
     const item = (await service.listCatalog('claude')).items.find(
       (i) => i.ref.source === 'claude',
     )!;
-    const draft = await service.createDraft({
+    const shared = await service.installSkill({
       kind: 'chat',
       skillId: 'sc-shared',
       files: [
@@ -634,7 +634,6 @@ describe('Claude Turn temporary folders', () => {
         },
       ],
     });
-    const shared = await service.installDraft(draft.id, draft.digest);
     const skills = await service.resolveSelections(
       [
         { kind: 'chat', ref: shared.ref },

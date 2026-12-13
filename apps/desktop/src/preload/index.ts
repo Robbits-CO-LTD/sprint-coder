@@ -103,10 +103,6 @@ import {
   skillCatalogSchema,
   skillCatalogRequestSchema,
   skillCatalogItemSchema,
-  skillDraftSchema,
-  skillDraftCreateInputSchema,
-  skillDraftInstallInputSchema,
-  skillDraftIdInputSchema,
   skillExportInputSchema,
   reasoningBatchSchema,
   runtimeStatusSchema,
@@ -198,6 +194,7 @@ import {
 } from '@sprint-coder/contracts';
 import { createTeamSubscriptionBuffer } from './team-subscription-buffer';
 import { createImageDropCapture } from './image-drop';
+import { isZoomPercent } from '../window-zoom';
 import { WINDOW_CONTROL_CHANNELS } from '../window-controls';
 import {
   applyThemeBeforeFirstPaint,
@@ -429,6 +426,18 @@ const api: SprintCoderApi = {
     },
   },
   app: { getInfo: () => invoke(IPC_CHANNELS.appGetInfo, emptyPayloadSchema, appInfoSchema, {}) },
+  zoom: {
+    setPercent: (percent) => {
+      if (isZoomPercent(percent)) ipcRenderer.send(WINDOW_CONTROL_CHANNELS.setZoom, percent);
+    },
+    onShortcut: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: unknown) => {
+        if (value === 'in' || value === 'out' || value === 'reset') listener(value);
+      };
+      ipcRenderer.on(WINDOW_CONTROL_CHANNELS.zoomShortcut, handler);
+      return () => ipcRenderer.removeListener(WINDOW_CONTROL_CHANNELS.zoomShortcut, handler);
+    },
+  },
   windowControls: {
     platform: process.platform,
     minimize: () => ipcRenderer.send(WINDOW_CONTROL_CHANNELS.action, 'minimize'),
@@ -1143,21 +1152,13 @@ const api: SprintCoderApi = {
         taskId,
         skills,
       }),
-    listDrafts: () =>
-      invoke(IPC_CHANNELS.skillsListDrafts, emptyPayloadSchema, z.array(skillDraftSchema), {}),
     importFolder: () =>
-      invoke(IPC_CHANNELS.skillsImportFolder, emptyPayloadSchema, skillDraftSchema.nullable(), {}),
-    createDraft: (input) =>
-      invoke(IPC_CHANNELS.skillsCreateDraft, skillDraftCreateInputSchema, skillDraftSchema, input),
-    installDraft: (draftId, expectedDigest, confirmed) =>
       invoke(
-        IPC_CHANNELS.skillsInstallDraft,
-        skillDraftInstallInputSchema,
-        skillCatalogItemSchema,
-        { draftId, expectedDigest, confirmed },
+        IPC_CHANNELS.skillsImportFolder,
+        emptyPayloadSchema,
+        skillCatalogItemSchema.nullable(),
+        {},
       ),
-    discardDraft: (draftId) =>
-      invoke(IPC_CHANNELS.skillsDiscardDraft, skillDraftIdInputSchema, z.undefined(), { draftId }),
     removeCreated: (skillId, digest) =>
       invoke(IPC_CHANNELS.skillsRemoveCreated, createdSkillMutationInputSchema, z.undefined(), {
         skillId,

@@ -1203,7 +1203,7 @@ describe('Main PermissionBroker', () => {
 
   it.each([
     ['project.memory.write', 'project-memory:project-1'],
-    ['skill.draft.write', 'skill-draft:task-1'],
+    ['skill.draft.write', 'skill-install:task-1'],
   ] as const)(
     'refuses a revoked %s before anyone is asked about it (Issue #546)',
     (capability, target) => {

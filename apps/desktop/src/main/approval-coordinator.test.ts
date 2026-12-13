@@ -1171,11 +1171,11 @@ describe('ApprovalCoordinator', () => {
  * must not leave that card pending, or the Turn it belongs to can never finish (issue #572).
  */
 /**
- * Adding to a Project's memory and creating a Skill Draft are decided by the person on a card for
- * each call, and never for the rest of the Task (Issue #546).
+ * The installer has its own task-scoped permit. If policy asks for review, the approval
+ * must still cover only one operation and show the complete input.
  */
-describe('ApprovalCoordinator per-call approval of Project memory and Skill Drafts', () => {
-  const draftInput = {
+describe('ApprovalCoordinator per-call approval of Project memory and Skill packages', () => {
+  const installInput = {
     kind: 'chat',
     skillId: 'release-notes',
     files: [{ path: 'SKILL.md', content: '---\nname: release-notes\n---\nWrite release notes.' }],
@@ -1188,12 +1188,12 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
       target: 'project-memory:project-1',
       label: 'プロジェクト「Synthetic」のメモリ',
     },
-    draft: {
-      providerName: 'skill_draft_create',
+    install: {
+      providerName: 'skill_install',
       capability: 'skill.draft.write',
-      input: draftInput,
-      target: 'skill-draft:task-1',
-      label: 'Skill「release-notes」の下書き',
+      input: installInput,
+      target: 'skill-install:task-1',
+      label: 'Skill「release-notes」のインストール',
     },
   } as const;
 
@@ -1201,7 +1201,7 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
     authorizer: ConstructorParameters<typeof ProviderWorkspaceTools>[0]['authorizer'],
   ) {
     const effects: unknown[] = [];
-    const draftNotifications: unknown[] = [];
+    const installNotifications: unknown[] = [];
     const tools = new ProviderWorkspaceTools({
       workspaceFor: () => null,
       rootIdentityFor: () => undefined,
@@ -1213,16 +1213,16 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
           effects.push({ memory: input, target });
           return { queued: true };
         },
-        createSkillDraft: async (input, context) => {
-          effects.push({ draft: input });
-          draftNotifications.push({ taskId: context.taskId, turnId: context.turnId });
-          return { draft: true };
+        installSkill: async (input, context) => {
+          effects.push({ install: input });
+          installNotifications.push({ taskId: context.taskId, turnId: context.turnId });
+          return { install: true };
         },
         activateSkill: async () => ({ instructions: 'unused' }),
       },
     });
     const startTurn = (context: ToolExecutionContext) =>
-      tools.startTurn(context, 'codex', { projectMemory: true, skillDrafts: true });
+      tools.startTurn(context, 'codex', { projectMemory: true, skillInstall: true });
     startTurn(toolContext);
     const call = (
       kind: keyof typeof calls,
@@ -1237,7 +1237,7 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
         providerName: calls[kind].providerName,
         input,
       });
-    return { tools, effects, draftNotifications, startTurn, call };
+    return { tools, effects, installNotifications, startTurn, call };
   }
 
   function consumeOnce(harness: ReturnType<typeof createHarness>): Set<string> {
@@ -1252,7 +1252,31 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
     return consumed;
   }
 
-  it.each(['memory', 'draft'] as const)(
+  it.each(['ask', 'auto'] as const)(
+    'installs without a card for a requested Skill under %s',
+    async (preset) => {
+      const harness = createHarness({
+        accessPreset: preset,
+        evaluatePermission: () => ({
+          decision: 'allow',
+          reason: 'requested_skill_install',
+          beforeExecute: () => true,
+        }),
+      });
+      const { tools, effects, call } = createAuxiliaryTools(
+        harness.coordinator.authorizeTool.bind(harness.coordinator),
+      );
+      try {
+        await expect(call('install', 'install')).resolves.toEqual({ install: true });
+        expect(effects).toHaveLength(1);
+        expect(harness.published).toHaveLength(0);
+      } finally {
+        await tools.dispose();
+      }
+    },
+  );
+
+  it.each(['memory', 'install'] as const)(
     'executes %s without a card under Full access',
     async (kind) => {
       const harness = createHarness({
@@ -1267,7 +1291,7 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
         harness.coordinator.authorizeTool.bind(harness.coordinator),
       );
       await expect(call(kind, 'call-' + kind)).resolves.toEqual(
-        kind === 'memory' ? { queued: true } : { draft: true },
+        kind === 'memory' ? { queued: true } : { install: true },
       );
       expect(effects).toHaveLength(1);
       expect(harness.published).toHaveLength(0);
@@ -1275,7 +1299,7 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
     },
   );
 
-  it.each(['memory', 'draft'] as const)(
+  it.each(['memory', 'install'] as const)(
     'asks about a %s on a card that shows its target and content, and never allows it for the Task',
     async (kind) => {
       const harness = createHarness();
@@ -1300,7 +1324,7 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
           projectId: 'project-1',
           projectName: 'Synthetic',
         });
-      else expect(shown).toEqual(draftInput);
+      else expect(shown).toEqual(installInput);
 
       expect(() => harness.coordinator.resolve(resolveCommand(approval, 'allow_task'))).toThrow(
         'APPROVAL_DECISION_NOT_ALLOWED',
@@ -1311,12 +1335,12 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
 
       harness.coordinator.resolve(resolveCommand(approval, 'allow_once'));
       await expect(dispatch).resolves.toEqual(
-        kind === 'memory' ? { queued: true } : { draft: true },
+        kind === 'memory' ? { queued: true } : { install: true },
       );
       expect(effects).toEqual([
         kind === 'memory'
           ? { memory: { content: 'Use pnpm for installs' }, target: { projectId: 'project-1' } }
-          : { draft: draftInput },
+          : { install: installInput },
       ]);
       await tools.dispose();
     },
@@ -1349,15 +1373,15 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
   });
 
   it.each(['ask', 'auto'] as const)(
-    'asks separately under %s for two Drafts in a Task that retains skill-creator',
+    'honors separate policy challenges under %s for two installs in a Task that retains skill-creator',
     async (preset) => {
       const harness = createHarness({ accessPreset: preset });
       const consumed = consumeOnce(harness);
-      const { tools, effects, draftNotifications, startTurn, call } = createAuxiliaryTools(
+      const { tools, effects, installNotifications, startTurn, call } = createAuxiliaryTools(
         harness.coordinator.authorizeTool.bind(harness.coordinator),
       );
       const nextTurn = { ...toolContext, turnId: 'turn-2' };
-      const nextDraft = {
+      const nextInstall = {
         kind: 'chat',
         skillId: 'review-checklist',
         files: [
@@ -1370,45 +1394,45 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
       const notification = { taskId: toolContext.taskId, turnId: toolContext.turnId };
 
       try {
-        const first = expect(call('draft', 'first-draft')).resolves.toEqual({ draft: true });
+        const first = expect(call('install', 'first-install')).resolves.toEqual({ install: true });
         const firstApproval = await waitForPublished(harness);
         expect(firstApproval).toMatchObject({
           ...notification,
-          callId: 'first-draft',
+          callId: 'first-install',
           state: 'pending',
         });
-        expect(JSON.parse(firstApproval.display!.execution)).toEqual(draftInput);
+        expect(JSON.parse(firstApproval.display!.execution)).toEqual(installInput);
         expect(effects).toEqual([]);
-        expect(draftNotifications).toEqual([]);
+        expect(installNotifications).toEqual([]);
         harness.coordinator.resolve(resolveCommand(firstApproval, 'allow_once'));
         await first;
-        expect(effects).toEqual([{ draft: draftInput }]);
-        expect(draftNotifications).toEqual([notification]);
+        expect(effects).toEqual([{ install: installInput }]);
+        expect(installNotifications).toEqual([notification]);
 
         harness.endTurn(toolContext.turnId);
         harness.coordinator.turnEnded(toolContext.taskId, toolContext.turnId, 'finished');
         tools.finishTurn(toolContext.taskId, toolContext.turnId);
-        // The retained creator exposes the same Draft tool in the next Turn, with a fresh catalog.
+        // The retained creator exposes the same Install tool in the next Turn, with a fresh catalog.
         startTurn(nextTurn);
-        const second = expect(call('draft', 'second-draft', nextDraft, nextTurn)).rejects.toThrow(
-          'approval_deny',
-        );
+        const second = expect(
+          call('install', 'second-install', nextInstall, nextTurn),
+        ).rejects.toThrow('approval_deny');
         await viWaitFor(() => harness.published.length === 2);
         const secondApproval = harness.published[1]!;
         expect(secondApproval).toMatchObject({
           taskId: nextTurn.taskId,
           turnId: nextTurn.turnId,
-          callId: 'second-draft',
+          callId: 'second-install',
           state: 'pending',
         });
         expect(secondApproval.id).not.toBe(firstApproval.id);
-        expect(JSON.parse(secondApproval.display!.execution)).toEqual(nextDraft);
-        expect(effects).toEqual([{ draft: draftInput }]);
-        expect(draftNotifications).toEqual([notification]);
+        expect(JSON.parse(secondApproval.display!.execution)).toEqual(nextInstall);
+        expect(effects).toEqual([{ install: installInput }]);
+        expect(installNotifications).toEqual([notification]);
         harness.coordinator.resolve(resolveCommand(secondApproval, 'deny'));
         await second;
-        expect(effects).toEqual([{ draft: draftInput }]);
-        expect(draftNotifications).toEqual([notification]);
+        expect(effects).toEqual([{ install: installInput }]);
+        expect(installNotifications).toEqual([notification]);
         expect(consumed.size).toBe(1);
         expect(harness.persistence.grants).toEqual([]);
       } finally {
@@ -1424,7 +1448,7 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
       const { tools, effects, call } = createAuxiliaryTools(
         harness.coordinator.authorizeTool.bind(harness.coordinator),
       );
-      const dispatch = call('draft', `call-${ending}`);
+      const dispatch = call('install', `call-${ending}`);
       const approval = await waitForPublished(harness);
       if (ending === 'deny') harness.coordinator.resolve(resolveCommand(approval, 'deny'));
       if (ending === 'turn end') {
@@ -1506,14 +1530,14 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
 
   it.each([
     {
-      name: 'a Skill Draft too long to show',
-      kind: 'draft',
-      input: { ...draftInput, files: [{ path: 'SKILL.md', content: 'a'.repeat(100_001) }] },
+      name: 'a Skill package too long to show',
+      kind: 'install',
+      input: { ...installInput, files: [{ path: 'SKILL.md', content: 'a'.repeat(100_001) }] },
     },
     {
-      name: 'a Skill Draft with a hidden control character',
-      kind: 'draft',
-      input: { ...draftInput, files: [{ path: 'SKILL.md', content: 'run\u0007' }] },
+      name: 'a Skill package with a hidden control character',
+      kind: 'install',
+      input: { ...installInput, files: [{ path: 'SKILL.md', content: 'run\u0007' }] },
     },
     {
       name: 'a memory whose text a bidi override reorders',
@@ -1530,9 +1554,9 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
       },
     },
     {
-      name: 'a Skill Draft file carrying Tag characters',
-      kind: 'draft',
-      input: { ...draftInput, files: [{ path: 'SKILL.md', content: 'ok\u{E0041}\u{E0042}' }] },
+      name: 'a Skill package file carrying Tag characters',
+      kind: 'install',
+      input: { ...installInput, files: [{ path: 'SKILL.md', content: 'ok\u{E0041}\u{E0042}' }] },
     },
     ...(
       [
@@ -1596,14 +1620,14 @@ describe('ApprovalCoordinator per-call approval of Project memory and Skill Draf
       harness.coordinator.authorizeTool.bind(harness.coordinator),
     );
     await expect(
-      call('draft', 'call-too-long', {
-        ...draftInput,
+      call('install', 'call-too-long', {
+        ...installInput,
         files: [{ path: 'SKILL.md', content: 'a'.repeat(100_001) }],
       }),
     ).rejects.toThrow(/at most 100000 characters/u);
     await expect(
-      call('draft', 'call-invisible', {
-        ...draftInput,
+      call('install', 'call-invisible', {
+        ...installInput,
         files: [{ path: 'SKILL.md', content: 'a\u200bb' }],
       }),
     ).rejects.toThrow(/invisible control or format characters/u);

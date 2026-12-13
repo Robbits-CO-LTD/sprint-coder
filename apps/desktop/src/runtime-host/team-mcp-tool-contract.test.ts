@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   PROJECT_MEMORY_MCP_TOOL_NAMES,
-  SKILL_DRAFT_MCP_TOOL_NAMES,
+  SKILL_INSTALL_MCP_TOOL_NAMES,
   TEAM_CORE_MCP_TOOL_NAMES,
   WORKER_TEAM_MCP_TOOL_NAMES,
   teamMcpToolNamesForCapabilities,
@@ -13,8 +13,8 @@ describe('Team MCP tool contract', () => {
     ['memory', { allowTeamTools: false, allowProjectMemory: true }, PROJECT_MEMORY_MCP_TOOL_NAMES],
     [
       'skill creator',
-      { allowTeamTools: false, allowSkillDrafts: true },
-      SKILL_DRAFT_MCP_TOOL_NAMES,
+      { allowTeamTools: false, allowSkillInstall: true },
+      SKILL_INSTALL_MCP_TOOL_NAMES,
     ],
   ])('derives the exact %s Turn subset', (_kind, capabilities, expected) => {
     expect(teamMcpToolNamesForCapabilities(capabilities)).toEqual(expected);

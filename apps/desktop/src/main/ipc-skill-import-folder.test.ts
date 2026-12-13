@@ -53,7 +53,7 @@ function skillImportRouter(homePath: string) {
     const callback = registration[1] as (event: unknown, raw: unknown) => Promise<unknown>;
     return callback(sender, { requestId: randomUUID(), operationId: randomUUID(), payload: {} });
   };
-  return { invoke, window };
+  return { invoke, window, router };
 }
 
 it.each([
@@ -76,7 +76,7 @@ it.each([
     requiresConversion: false,
   },
 ])(
-  'handles a $outcome native selection through the real Skill Draft IPC',
+  'handles a $outcome native selection through the real Skill import IPC',
   async ({ canceled, body, requiresConversion }) => {
     const root = await mkdtemp(join(tmpdir(), 'sprint-coder-skill-import-ipc-'));
     const homePath = join(root, 'home');
@@ -98,32 +98,117 @@ it.each([
         }),
       );
       const reopened = new SkillSettingsService({ homePath });
-      const drafts = await reopened.listDrafts();
-      expect((await reopened.listCatalog()).items).toEqual([]);
-      if (canceled) {
-        expect(result).toMatchObject({ ok: true, value: null });
-        expect(drafts).toEqual([]);
+      const { items } = await reopened.listCatalog();
+      if (canceled || requiresConversion) {
+        expect(items).toEqual([]);
+        expect(result).toMatchObject(canceled ? { ok: true, value: null } : { ok: false });
       } else {
-        expect(drafts).toEqual([
-          expect.objectContaining({
-            name: 'Review Guide',
-            files: expect.arrayContaining([
-              { path: 'SKILL.md', content: manifest },
-              { path: 'guide.md', content: 'Check the tests.' },
-            ]),
-            compatibility: expect.objectContaining({ requiresConversion }),
-          }),
-        ]);
-        if (requiresConversion)
-          expect(drafts[0]?.compatibility?.features).toContain('claude:file-reference');
-        expect(result).toMatchObject({ ok: true, value: drafts[0] });
+        expect(items).toHaveLength(1);
+        expect(items[0]).toMatchObject({
+          name: 'Review Guide',
+          enabled: true,
+          ref: { source: 'created', skillId: 'review-guide' },
+        });
+        expect(result).toMatchObject({ ok: true, value: { ref: items[0]!.ref } });
       }
-      expect(await invoke(IPC_CHANNELS.skillsListDrafts)).toMatchObject({
-        ok: true,
-        value: drafts,
-      });
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(['ask', 'auto', 'full'] as const)(
+  'handles a local import before AI dispatch and emits only the result under %s',
+  async (preset) => {
+    const homePath = await mkdtemp(join(tmpdir(), 'sc-local-chat-'));
+    try {
+      const folder = join(homePath, '.claude', 'skills', 'notes');
+      await mkdir(folder, { recursive: true });
+      await writeFile(
+        join(folder, 'SKILL.md'),
+        '---\nname: notes\ndescription: Read notes.\n---\nRead notes.',
+      );
+      const { router } = skillImportRouter(homePath);
+      const appendDelta = vi.fn();
+      const finishAndAdvance = vi.fn();
+      const revokedCapabilities: string[] = [];
+      const startProviderTurn = vi.fn();
+      Object.assign(router, {
+        githubActions: new Map(),
+        pendingPermissionChanges: new Set(),
+        pendingTaskTitles: new Map(),
+        canceledRuntimeTurns: new Set(),
+        attachmentCapabilityByTurn: new Map(),
+        persistence: {
+          getActiveTurnId: () => 't',
+          getPermissionPolicy: () => ({ preset, policyEpoch: 1, revokedCapabilities }),
+          changeStage: vi.fn(),
+          appendDelta,
+          assistantMessageIdFor: () => null,
+        },
+        publish: vi.fn(),
+        finishAndAdvance,
+        startProviderTurn,
+      });
+      const run = () =>
+        Reflect.apply(Reflect.get(router, 'startSelectedRuntime'), router, [
+          { event: { taskId: 'task' }, turnId: 't', text: 'ClaudeCodeからSkillを取り込んで' },
+          true,
+        ]);
+      await run();
+      expect(appendDelta).toHaveBeenCalledExactlyOnceWith(
+        'task',
+        't',
+        expect.any(String),
+        '取り込みました。',
+      );
+      expect(finishAndAdvance).toHaveBeenCalledExactlyOnceWith(
+        'task',
+        't',
+        'completed',
+        '取り込みました。',
+      );
+      expect(
+        (await new SkillSettingsService({ homePath }).listCatalog()).items[0]?.ref.skillId,
+      ).toBe('notes');
+      const another = join(homePath, '.claude', 'skills', 'other');
+      await mkdir(another);
+      await writeFile(
+        join(another, 'SKILL.md'),
+        '---\nname: other\ndescription: Other.\n---\nOther.',
+      );
+      await writeFile(
+        join(folder, 'SKILL.md'),
+        '---\nname: notes\ndescription: Changed.\n---\nUpdated.',
+      );
+      await run();
+      expect(appendDelta).toHaveBeenLastCalledWith(
+        'task',
+        't',
+        expect.any(String),
+        '1件を取り込みました。1件は取り込めませんでした。',
+      );
+      await run();
+      expect(appendDelta).toHaveBeenLastCalledWith(
+        'task',
+        't',
+        expect.any(String),
+        '1件は登録済みです。1件は取り込めませんでした。',
+      );
+      expect(finishAndAdvance).toHaveBeenLastCalledWith('task', 't', 'failed');
+      revokedCapabilities.push('skill.draft.write');
+      await run();
+      expect(appendDelta).toHaveBeenLastCalledWith(
+        'task',
+        't',
+        expect.any(String),
+        '現在の権限ではSkillを取り込めません。',
+      );
+      expect(finishAndAdvance).toHaveBeenLastCalledWith('task', 't', 'failed');
+      expect(electron.showOpenDialog).not.toHaveBeenCalled();
+      expect(startProviderTurn).not.toHaveBeenCalled();
+    } finally {
+      await rm(homePath, { recursive: true, force: true });
     }
   },
 );

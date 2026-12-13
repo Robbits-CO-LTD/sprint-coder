@@ -312,7 +312,7 @@ export class MockRuntimeAdapter {
       const toolCatalogSnapshot =
         this.managedHarness?.startTurn(toolContext, 'mock', {
           projectMemory: (this.persistence.getTask?.(taskId)?.projectId ?? null) !== null,
-          skillDrafts: skillCreatorTurn,
+          skillInstall: skillCreatorTurn,
           ...(input.includes('承認テスト')
             ? { mockFixture: 'approval' as const }
             : input.includes('コマンドテスト')

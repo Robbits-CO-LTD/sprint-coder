@@ -1909,7 +1909,7 @@ if (runsWithElectronAbi)
       },
     );
 
-    it('retains the Skill creator selection after a draft and preserves explicit removal across reopens', () => {
+    it('retains the Skill creator selection and preserves explicit removal across reopens', () => {
       const { persistence, path } = createPersistence();
       const task = persistence.createTask('Skill creation');
       const unrelated = persistence.createTask('Independent Skill selection');
@@ -1921,32 +1921,9 @@ if (runsWithElectronAbi)
         kind: 'chat' as const,
         ref: { source: 'created' as const, skillId: 'review', digest: 'b'.repeat(64) },
       };
-      const at = '2026-10-18T00:00:00.000Z';
-      const draft = {
-        id: 'draft-1',
-        skillId: 'review',
-        name: 'Review',
-        description: 'Review code',
-        kind: 'chat' as const,
-        digest: 'c'.repeat(64),
-        files: [{ path: 'SKILL.md', content: '# Review' }],
-        createdAt: at,
-        updatedAt: at,
-      };
-      let turnId: string;
       try {
-        const turn = persistence.startTurn(task.id, 'Create a Skill');
-        turnId = turn.turnId;
         persistence.setDraftSkillSelections(task.id, [creator, other]);
         persistence.setDraftSkillSelections(unrelated.id, [creator]);
-        expect(persistence.getTaskSkillDraftReceipt(task.id, draft.id)).toBeNull();
-        const event = persistence.recordSkillDraft(task.id, turnId, draft);
-        expect(event).toMatchObject({
-          type: 'skill.draft.created',
-          taskId: task.id,
-          turnId,
-          draft,
-        });
         expect(persistence.getDraftSkillSelections(task.id)).toEqual([creator, other]);
       } finally {
         persistence.close();
@@ -1956,13 +1933,6 @@ if (runsWithElectronAbi)
       try {
         expect(reopened.getDraftSkillSelections(task.id)).toEqual([creator, other]);
         reopened.setDraftSkillSelections(task.id, [other]);
-        expect(reopened.getTaskSkillDraftReceipt(task.id, draft.id)).toEqual({
-          digest: draft.digest,
-          skillId: draft.skillId,
-        });
-        expect(reopened.getTaskSkillDraftReceipt(unrelated.id, draft.id)).toBeNull();
-        expect(reopened.getTaskSkillDraftReceipt(task.id, 'unknown')).toBeNull();
-        reopened.recordSkillDraft(task.id, turnId, { ...draft, id: 'draft-2' });
         expect(reopened.getDraftSkillSelections(task.id)).toEqual([other]);
       } finally {
         reopened.close();
@@ -1983,7 +1953,7 @@ if (runsWithElectronAbi)
       const skillId = 'review-local';
       const skills = new SkillSettingsService({ homePath: dirname(path) });
       const install = async (body: string) => {
-        const draft = await skills.createDraft({
+        return skills.installSkill({
           kind: 'chat',
           skillId,
           files: [
@@ -1993,7 +1963,6 @@ if (runsWithElectronAbi)
             },
           ],
         });
-        return skills.installDraft(draft.id, draft.digest);
       };
       let selection: ReturnType<SqlitePersistenceClient['getDraftSkillSelections']>[number];
       try {
@@ -4111,7 +4080,7 @@ if (runsWithElectronAbi)
       it('gives the two levels different guidance', () => {
         expect(teamUsageGuidance('auto')).not.toBe(teamUsageGuidance('proactive'));
         expect(teamUsageOfferFragmentId('auto')).not.toBe(teamUsageOfferFragmentId('proactive'));
-        expect(teamUsageGuidance('auto')).toContain('迷ったら使わない');
+        expect(teamUsageGuidance('auto')).toContain('新しい発言を受け取るたびに');
         expect(teamUsageGuidance('proactive')).toContain('積極的に');
       });
 
@@ -4147,7 +4116,7 @@ if (runsWithElectronAbi)
         persistence.close();
       });
 
-      it('keeps a Turn that asks for Team exactly as before, without the guidance', () => {
+      it('honors explicit Team requests in auto mode without marking them as optional offers', () => {
         const { persistence } = createPersistence();
         const offer = vi.fn(() => true);
         persistence.setTeamUsageOfferProvider(offer);
@@ -4158,6 +4127,9 @@ if (runsWithElectronAbi)
         expect(started).not.toHaveProperty('teamUsageOffer');
         expect(offer).not.toHaveBeenCalled();
         const prepared = persistence.prepareContext(task.id, started.turnId);
+        expect(
+          prepared.fragments.some(({ content }) => content.includes('今回の明示的な指示を優先')),
+        ).toBe(true);
         expect(teamSkillCount(prepared)).toBe(1);
         expect(offerFragments(prepared)).toEqual([]);
         persistence.close();
@@ -4183,6 +4155,11 @@ if (runsWithElectronAbi)
         available = false;
         const blocked = persistence.startTurn(task.id, '続けて');
         expect(blocked.teamTurn).toBe(false);
+        expect(
+          persistence
+            .prepareContext(task.id, blocked.turnId)
+            .fragments.some(({ content }) => content.includes('自発的な分担の条件を満たさない')),
+        ).toBe(true);
         persistence.completeTurn(task.id, blocked.turnId, 'failed');
 
         // A go-ahead after a Team the user did ask for still continues that Team.
@@ -4318,7 +4295,7 @@ if (runsWithElectronAbi)
         },
       );
 
-      it('keeps every later Turn a requested Team Turn once the offered Leader hired a Worker', () => {
+      it('reconsiders each ordinary message in auto mode even after the Leader hired a Worker', () => {
         const { persistence } = createPersistence();
         persistence.setTeamUsageOfferProvider(() => true);
         persistence.setTeamUsageMode('auto');
@@ -4347,8 +4324,17 @@ if (runsWithElectronAbi)
           expect(offerFragments(prepared), text).toEqual([]);
           persistence.completeTurn(task.id, started.turnId, 'failed');
         };
-        expectRequested('続けて');
-        expectRequested('いまどこまで進んでいますか？');
+        for (const text of ['続けて', 'ありがとう', '実装と検証を進めて']) {
+          const next = persistence.startTurn(task.id, text);
+          expect(next.teamUsageOffer, text).toBe('auto');
+          expect(
+            offerFragments(persistence.prepareContext(task.id, next.turnId)).map(
+              ({ content }) => content,
+            ),
+          ).toEqual([teamUsageGuidance('auto')]);
+          persistence.completeTurn(task.id, next.turnId, 'failed');
+        }
+        expectRequested('チームで進めて');
         // Turning the setting back does not drop the Team the Leader already runs.
         persistence.setTeamUsageMode('explicit');
         expectRequested('続けて');

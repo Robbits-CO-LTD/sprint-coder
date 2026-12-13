@@ -283,11 +283,11 @@ describe('RuntimeFailureDiagnosticCollector', () => {
     const collector = new RuntimeFailureDiagnosticCollector('claude', '0.2.1', null, true);
     collector.recordCapabilityMismatch(
       ['mcp__team__team_hire_worker', '/Users/private'],
-      ['mcp__team__skill_draft_create', 'token=value'],
+      ['mcp__team__skill_install', 'token=value'],
     );
     expect(collector.snapshot('protocol_error').capabilityMismatch).toEqual({
       missingTools: ['mcp__team__team_hire_worker'],
-      unexpectedTools: ['mcp__team__skill_draft_create'],
+      unexpectedTools: ['mcp__team__skill_install'],
     });
   });
 

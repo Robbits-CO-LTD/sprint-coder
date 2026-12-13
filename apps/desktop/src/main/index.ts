@@ -95,6 +95,7 @@ import {
   WINDOW_THEME_CHANNELS,
   type ThemeId,
 } from '../window-theme';
+import { isZoomPercent, zoomShortcut } from '../window-zoom';
 import { readStoredTheme, saveStoredTheme } from './window-theme-store';
 import { createRendererCrashRecovery } from './renderer-crash-recovery';
 import {
@@ -138,6 +139,10 @@ desktopControlActivity.subscribe(() =>
   ),
 );
 
+ipcMain.on(WINDOW_CONTROL_CHANNELS.setZoom, (event, percent: unknown) => {
+  if (!isZoomPercent(percent)) return;
+  trustedMainWindowTarget(event)?.webContents.setZoomFactor(percent / 100);
+});
 ipcMain.on(WINDOW_CONTROL_CHANNELS.action, (event, action: unknown) => {
   const window = trustedWindowControlTarget(event);
   if (window === null || !isWindowControlAction(action)) return;
@@ -573,6 +578,13 @@ function createWindow(): BrowserWindow {
     void recoverRenderer(details.reason);
   });
   if (process.platform !== 'darwin') window.setMenu(null);
+  // Intercept before the native View menu so one keystroke always changes one step.
+  window.webContents.on('before-input-event', (event, input) => {
+    const action = zoomShortcut(input, process.platform);
+    if (!action) return;
+    event.preventDefault();
+    window.webContents.send(WINDOW_CONTROL_CHANNELS.zoomShortcut, action);
+  });
   window.webContents.on('will-navigate', (event) => event.preventDefault());
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) =>

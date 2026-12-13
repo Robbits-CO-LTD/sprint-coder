@@ -150,9 +150,6 @@ import {
   type PublicErrorCode,
   type QueuedInput,
   type RuntimeKind,
-  type SkillDraft,
-  skillDigestSchema,
-  skillIdSchema,
   type SkillActivationPolicy,
   type SkillCompatibilityReport,
   type DatabaseRecovery,
@@ -284,6 +281,8 @@ import { BUILTIN_TEAM_SKILL_CONTENT, BUILTIN_TEAM_SKILL_FRAGMENT_ID } from './te
 import { BUILTIN_SKILL_CREATOR_ID } from './skill-creator-builtin';
 import {
   TEAM_USAGE_OFFER_FRAGMENT_PREFIX,
+  TEAM_DECISION_PREFIX,
+  constrainedTeamDecision,
   teamUsageGuidance,
   teamUsageOfferFragmentId,
   type OfferedTeamUsageMode,
@@ -6489,11 +6488,6 @@ export interface PersistenceClient {
     skill: { skillId: string; digest: string; name: string; instructions: string };
     event: TurnEvent;
   }>;
-  recordSkillDraft(taskId: string, turnId: string, draft: SkillDraft): TurnEvent;
-  getTaskSkillDraftReceipt(
-    taskId: string,
-    draftId: string,
-  ): { digest: string; skillId: string } | null;
   recordTurnToolsDisabled(taskId: string, turnId: string): TurnEvent;
   getTurnModelIdentity(taskId: string, turnId: string): TurnModelIdentity;
   recordTurnResolution(
@@ -20060,35 +20054,6 @@ ${stopNotice}`,
     })();
   }
 
-  recordSkillDraft(taskId: string, turnId: string, draft: SkillDraft): TurnEvent {
-    return this.db.transaction(() => {
-      this.getTurn(taskId, turnId);
-      return this.appendEvent({ type: 'skill.draft.created', taskId, turnId, draft });
-    })();
-  }
-
-  getTaskSkillDraftReceipt(
-    taskId: string,
-    draftId: string,
-  ): { digest: string; skillId: string } | null {
-    const row = this.db
-      .prepare(
-        `SELECT json_extract(payload_json, '$.draft.digest') AS digest,
-              json_extract(payload_json, '$.draft.skillId') AS skillId
-       FROM turn_events
-       WHERE task_id = ? AND type = 'skill.draft.created' AND turn_id IS NOT NULL
-         AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.draft.id') END = ?
-       ORDER BY seq DESC LIMIT 1`,
-      )
-      .get(taskId, draftId) as { digest: unknown; skillId: unknown } | undefined;
-    if (row === undefined) return null;
-    const digest = skillDigestSchema.safeParse(row.digest);
-    const skillId = skillIdSchema.safeParse(row.skillId);
-    return digest.success && skillId.success
-      ? { digest: digest.data, skillId: skillId.data }
-      : null;
-  }
-
   recordTurnToolsDisabled(taskId: string, turnId: string): TurnEvent {
     this.getTurn(taskId, turnId);
     return this.appendEvent({ type: 'turn.tools_disabled', taskId, turnId });
@@ -21256,6 +21221,7 @@ ${stopNotice}`,
     includeBuiltinTeamSkill = false,
     reservedTokens = 0,
     teamUsageOffer: OfferedTeamUsageMode | null = null,
+    autoDecision = false,
   ): PreparedContext {
     const prePrompt = this.getSprintCoderPrePrompt();
     const prePromptContent = sprintCoderPrePromptContent(prePrompt);
@@ -21356,6 +21322,19 @@ ${stopNotice}`,
           messageId: null,
         });
       }
+    }
+    if (autoDecision && teamUsageOffer !== 'auto') {
+      const content = constrainedTeamDecision(includeBuiltinTeamSkill && teamUsageOffer === null);
+      skillFragments.push({
+        id: TEAM_DECISION_PREFIX + sha256(content),
+        taskId,
+        source: 'system',
+        trust: 'system',
+        content,
+        tokenEstimate: estimateTokens(content),
+        createdAt: new Date().toISOString(),
+        messageId: null,
+      });
     }
     const withdrawnFragment = this.withdrawnApprovalsFragment(taskId, turnId);
     const noticeFragments = withdrawnFragment === null ? [] : [withdrawnFragment];
@@ -22000,6 +21979,7 @@ ${stopNotice}`,
       attachmentCapability,
       selection,
     );
+    const usageMode = this.getTeamUsageMode();
     const teamRequested =
       includeBuiltinTeamSkill ||
       isTeamScenarioInput(text) ||
@@ -22008,7 +21988,7 @@ ${stopNotice}`,
       (isExistingTeamFollowupInput(text) &&
         (this.latestTurnRequestedBuiltinTeamSkill(taskId) ||
           this.getTeamByTask(taskId) !== null)) ||
-      this.taskHasHiringTeam(taskId);
+      (usageMode !== 'auto' && this.taskHasHiringTeam(taskId));
     // A Turn that uses the Leader MCP for another purpose and says not to use Team (skill-creator:
     // 「team_*ツールは使用しません」) is never offered Team. Decided here, with the seal, so dispatch
     // reads the same answer. A Project Turn's memory tool is not such a purpose: it sits beside the
@@ -22020,7 +22000,7 @@ ${stopNotice}`,
     const teamUsageOffer =
       teamRequested || skillCreatorTurn
         ? null
-        : this.teamUsageOfferFor({ taskId, runtimeKind, modelSelection });
+        : this.teamUsageOfferFor({ taskId, runtimeKind, modelSelection }, usageMode);
     const shouldSealBuiltinTeamSkill = teamRequested || teamUsageOffer !== null;
     const skillCatalogContent = this.skillCatalogContextProvider?.(
       parsedSkills.map(({ selection }) => selection),
@@ -22124,6 +22104,7 @@ ${stopNotice}`,
       shouldSealBuiltinTeamSkill,
       catalogTokenEstimate,
       teamUsageOffer,
+      usageMode === 'auto',
     );
     if (skillCatalogContent !== undefined) {
       const existingTokens = prepared.fragments.reduce(
@@ -22196,8 +22177,8 @@ ${stopNotice}`,
   }
 
   /**
-   * Whether this Task's Team has hired a Worker and can still take Team work. Every later Turn
-   * of such a Task is a Team Turn whatever its wording: the text classifiers above miss ordinary
+   * Whether this Task's Team has hired a Worker and can still take Team work. Outside おまかせ,
+   * later Turns retain Team whatever their wording: the text classifiers above miss ordinary
    * follow-ups (「もう一度お願いします。新しく Worker を 1 人雇い…」), and the always-on system
    * prompt then makes the Leader refuse for want of the Skill. A Team without a Worker (the
    * Team view was merely opened) is left to the wording. A completed or failed Team still
@@ -22221,9 +22202,8 @@ ${stopNotice}`,
    * Whether the Task's latest Turn was a Team Turn the user asked for. A Turn that carried the
    * built-in Team Skill only because of the 「Team の使い方」 setting (its seal also holds the
    * offer fragment) does not count: a bare 「続けて」 after it must not turn into a required Team.
-   * That holds only while the offered Leader hired nobody: once it hired a Worker,
-   * `taskHasHiringTeam` makes every later Turn of the Task a requested Team Turn (whatever the
-   * wording or the setting), so the Leader can keep managing the Workers it hired.
+   * In おまかせ, the Leader reconsiders delegation even after a hire. Explicit Team requests
+   * and instructions addressed to existing members still reach the Team.
    */
   private latestTurnRequestedBuiltinTeamSkill(taskId: string): boolean {
     const row = this.db
@@ -22250,8 +22230,10 @@ ${stopNotice}`,
   }
 
   /** The 「Team の使い方」 level to offer on a Turn the user did not ask Team for, or null. */
-  private teamUsageOfferFor(runtime: TeamUsageOfferRuntime): OfferedTeamUsageMode | null {
-    const mode = this.getTeamUsageMode();
+  private teamUsageOfferFor(
+    runtime: TeamUsageOfferRuntime,
+    mode: TeamUsageMode,
+  ): OfferedTeamUsageMode | null {
     try {
       if (mode !== 'explicit' && this.teamUsageOfferProvider?.(runtime)) return mode;
       return this.teamUsageOfferProvider?.({ ...runtime, requestedOnly: true }) ? 'explicit' : null;

@@ -7,7 +7,6 @@ import type {
   SettingsProposalInput,
   SettingsProposalOutcome,
   SettingsProposalView,
-  SkillDraftFile,
 } from '@sprint-coder/contracts';
 
 type ProposalControl = Readonly<{
@@ -18,7 +17,6 @@ type ProposalControl = Readonly<{
 export type PreparedSettingsChange = Readonly<{
   target: string;
   details?: string;
-  files?: readonly SkillDraftFile[];
   apply: (control: ProposalControl) => Promise<SettingsProposalOutcome> | SettingsProposalOutcome;
 }>;
 
@@ -105,9 +103,6 @@ export class SettingsProposalService {
           ...(request.projectLabel === undefined ? {} : { projectLabel: request.projectLabel }),
           ...('prepared' in request && request.prepared.details !== undefined
             ? { details: request.prepared.details }
-            : {}),
-          ...('prepared' in request && request.prepared.files !== undefined
-            ? { files: [...request.prepared.files] }
             : {}),
           ...('select' in request && request.choices !== undefined
             ? { choices: [...request.choices] }
@@ -200,7 +195,6 @@ export class SettingsProposalService {
         phase: 'approval',
         target: prepared.target,
         ...(prepared.details === undefined ? {} : { details: prepared.details }),
-        ...(prepared.files === undefined ? {} : { files: [...prepared.files] }),
       });
     } catch (error) {
       this.finish(proposal, error instanceof SettingsProposalStaleError ? 'stale' : 'failed');
@@ -239,7 +233,7 @@ export class SettingsProposalService {
     proposal.removeAbort();
     const timer = setTimeout(() => this.clearResult(taskId), retainedResultMs);
     timer.unref();
-    const { details: _details, choices: _choices, files: _files, ...publicView } = proposal.view;
+    const { details: _details, choices: _choices, ...publicView } = proposal.view;
     const view: SettingsProposalView = {
       ...publicView,
       phase: 'finished',

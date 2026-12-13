@@ -1,3 +1,4 @@
+import { localSkillRequest } from '../../../local-skill-request';
 import { uniqueActivatedSkillNames } from '../../lib/activated-skill-names';
 import { providerSkillGroups, skillRuntimeForConnection } from './skill-runtime';
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -650,6 +651,11 @@ export function Composer({ taskId }: { taskId: string }) {
     wasSendingRef.current = sending;
   }, [sending]);
 
+  const localImport =
+    !goalRequested &&
+    !imageRequested &&
+    draftAttachments.length === 0 &&
+    localSkillRequest(sendText) !== null;
   const githubAction = !goalRequested && !imageRequested ? parseGithubChatInput(sendText) : null;
   const githubDraft = githubAction !== null && isGithubIssueDraftRequest(sendText);
   const githubActionHasExtras =
@@ -675,7 +681,7 @@ export function Composer({ taskId }: { taskId: string }) {
         : githubInputTemplate(githubAction.input.action, sendText)
       : null;
   const sendBlockedByState =
-    (aiConnectionRequired && githubAction === null) ||
+    (aiConnectionRequired && githubAction === null && !localImport) ||
     skillSelectionLoading ||
     composing ||
     permissionChanging ||
@@ -684,7 +690,8 @@ export function Composer({ taskId }: { taskId: string }) {
     projectSwitching ||
     attachmentPolicy.sendBlocked ||
     (turnActive && goalRequested);
-  const sendBlocked = sendBlockedByState || unavailableSkill || githubActionHasExtras;
+  const sendBlocked =
+    sendBlockedByState || (!localImport && unavailableSkill) || githubActionHasExtras;
   const issueApprovalDisabled = sendBlockedByState || sending || turnActionPending !== null;
   const actionPolicy = composerActionPolicy({
     turnStatus: turn?.status === 'canceling' ? 'canceling' : turnActive ? 'running' : 'idle',
@@ -812,7 +819,7 @@ export function Composer({ taskId }: { taskId: string }) {
     const raw = sendText;
     if (!raw.trim() || actionPolicy.primary.disabled || actionPolicy.primary.kind === 'cancel')
       return;
-    if (needsSkillMentionConfirmation(raw)) return;
+    if (!localImport && needsSkillMentionConfirmation(raw)) return;
     // Enter while the slash picker is open already runs `/team` through runSlashCommand. Keep the
     // send button and `/team ` (with a trailing space) consistent: a standalone command opens the
     // Canvas, while `/team <request>` remains a message and Main routes it through Sprint Coder
@@ -857,11 +864,11 @@ export function Composer({ taskId }: { taskId: string }) {
     const text = composerMessageText(raw, imageRequested);
     updateImageRequested(false);
     if (!turnActive) {
-      startMessage(text, undefined, directTurnAttachmentIds(draftAttachments));
+      startMessage(text, localImport ? [] : undefined, directTurnAttachmentIds(draftAttachments));
       return;
     }
     if (actionPolicy.primary.kind === 'queue') {
-      runTurnAction('queue', () => queueMessage(taskId, text));
+      runTurnAction('queue', () => queueMessage(taskId, text, localImport ? [] : undefined));
     }
   }
 
@@ -956,13 +963,13 @@ export function Composer({ taskId }: { taskId: string }) {
     if (attachmentDraftIsUnresolved(useAppStore.getState(), taskId)) return;
     const raw = sendText;
     if (!raw.trim() || actionPolicy.interrupt.disabled) return;
-    if (needsSkillMentionConfirmation(raw)) return;
+    if (!localImport && needsSkillMentionConfirmation(raw)) return;
     const text = composerMessageText(raw, imageRequested);
     const restoreImageRequest = imageRequested;
     updateImageRequested(false);
     const imageRequestRevision = imageRequestRevisionRef.current;
     runTurnAction('interrupt', async () => {
-      const result = await stopAndSend(taskId, text);
+      const result = await stopAndSend(taskId, text, localImport ? [] : undefined);
       if (!result.completed) {
         const recovery = imageRequestFailureRecovery({
           currentDraft: useAppStore.getState().draftByTask[taskId] ?? '',
@@ -1273,7 +1280,7 @@ export function Composer({ taskId }: { taskId: string }) {
               })}
             </ul>
           )}
-          {aiConnectionRequired && githubAction === null && (
+          {aiConnectionRequired && githubAction === null && !localImport && (
             <div className="composer-ai-connection">
               <div role="status">
                 <strong>AI がつながっていません</strong>

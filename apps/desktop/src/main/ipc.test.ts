@@ -77,11 +77,8 @@ import {
   runtimeSetInputSchema,
   sprintCoderPrePromptSetInputSchema,
   assistantPreferencesSetInputSchema,
-  skillDraftCreateInputSchema,
-  skillDraftIdInputSchema,
   settingsProposalDecisionSchema,
   settingsProposalDismissSchema,
-  skillDraftInstallInputSchema,
   createdSkillEnabledInputSchema,
   skillActivationPolicyInputSchema,
   skillExportInputSchema,
@@ -255,7 +252,7 @@ describe('file edit tracking identity', () => {
   });
 });
 
-describe('Provider Skill Draft failures', () => {
+describe('Provider Skill package failures', () => {
   it('preserves bounded public Skill validation details for the model', () => {
     expect(
       JSON.parse(
@@ -554,7 +551,7 @@ describe('Main runtime failure diagnostics', () => {
         auxiliary: {
           projectMemoryTarget: () => ({ projectId: 'project-protocol', projectName: 'Synthetic' }),
           queueProjectMemory: effect,
-          createSkillDraft: effect,
+          installSkill: effect,
           activateSkill: effect,
         },
       });
@@ -969,7 +966,7 @@ describe('retained worktree public errors (issue #544)', () => {
   });
 });
 
-describe('Skill Draft public errors', () => {
+describe('Skill package public errors', () => {
   it.each([
     ['NAME_EXISTS', 'OPERATION_CONFLICT', '同名のSkillが既に存在します。'],
     ['AUTO_SELECTION_LIMIT', 'OPERATION_CONFLICT', '自動選択を許可できるSkillは最大32件です。'],
@@ -3709,14 +3706,14 @@ describe('Main image attachment dispatch boundary', () => {
       auxiliary: {
         projectMemoryTarget: () => ({ projectId: 'project-533', projectName: 'Synthetic' }),
         queueProjectMemory: memory,
-        createSkillDraft: draft,
+        installSkill: draft,
         activateSkill: async () => ({ instructions: 'synthetic' }),
       },
     });
     const context = { taskId: 'task-533', turnId: 'turn-533', workspaceId: null, policyEpoch: 1 };
     const snapshot = harness.startTurn(context, 'codex', {
       projectMemory: true,
-      skillDrafts: true,
+      skillInstall: true,
     });
     const attachManagedTools = vi.fn(() => true);
     const router = Object.create(IpcRouter.prototype) as Record<string, unknown>;
@@ -3737,12 +3734,12 @@ describe('Main image attachment dispatch boundary', () => {
       socketPath: 'synthetic-socket',
       token: 'synthetic-token',
       guidance: '',
-      toolNames: ['project_memory_remember', 'skill_draft_create', 'team_get_status'],
+      toolNames: ['project_memory_remember', 'skill_install', 'team_get_status'],
     };
     const attached = attach.call(router, context.turnId, teamMcp, snapshot);
     expect(attached.managedTools?.map(({ name }) => name)).toEqual([
       'project_memory_remember',
-      'skill_draft_create',
+      'skill_install',
     ]);
     expect(attached.toolCatalogDigest).toBe(snapshot.digest);
     expect(attachManagedTools).toHaveBeenCalledWith(
@@ -3793,7 +3790,7 @@ describe('Main image attachment dispatch boundary', () => {
     ]);
     allow = true;
     await expect(
-      call('skill_draft_create', snapshot.digest, 'allowed', {
+      call('skill_install', snapshot.digest, 'allowed', {
         kind: 'chat',
         skillId: 'synthetic',
         files: [{ path: 'SKILL.md', content: 'synthetic' }],
@@ -3810,7 +3807,7 @@ describe('Main image attachment dispatch boundary', () => {
   });
 
   it.each(['ask', 'auto', 'full'] as const)(
-    'asks the person about Project memory and Skill Drafts under %s, never the Auto reviewer (Issue #546)',
+    'directly permits the managed Skill installer under %s while Project memory still requires approval',
     async (preset: AccessPreset) => {
       const captured: ToolAuthorizationRequest[] = [];
       const harness = new ManagedCodingHarness({
@@ -3824,17 +3821,17 @@ describe('Main image attachment dispatch boundary', () => {
         auxiliary: {
           projectMemoryTarget: () => ({ projectId: 'project-546', projectName: 'Synthetic' }),
           queueProjectMemory: async () => ({ queued: true }),
-          createSkillDraft: async () => ({ draft: true }),
+          installSkill: async () => ({ draft: true }),
           activateSkill: async () => ({ instructions: 'unused' }),
         },
       });
       const context = { taskId: 'task-546', turnId: 'turn-546', workspaceId: null, policyEpoch: 1 };
-      harness.startTurn(context, 'codex', { projectMemory: true, skillDrafts: true });
+      harness.startTurn(context, 'codex', { projectMemory: true, skillInstall: true });
       for (const [callId, providerName, input] of [
         ['memory', 'project_memory_remember', { content: 'Use pnpm for installs' }],
         [
           'draft',
-          'skill_draft_create',
+          'skill_install',
           { kind: 'chat', skillId: 'synthetic', files: [{ path: 'SKILL.md', content: 'x' }] },
         ],
       ] as const)
@@ -3888,13 +3885,18 @@ describe('Main image attachment dispatch boundary', () => {
           },
         },
       });
-      for (const request of captured)
-        await expect(
-          router.evaluateToolPermission(request, request.entry.requiredCapabilities[0]!),
-        ).resolves.toMatchObject({
-          decision: 'approval_required',
-          reason: 'per_call_human_approval_required',
-        });
+      await expect(
+        router.evaluateToolPermission(captured[0]!, 'project.memory.write'),
+      ).resolves.toMatchObject({
+        decision: 'approval_required',
+        reason: 'per_call_human_approval_required',
+      });
+      await expect(
+        router.evaluateToolPermission(captured[1]!, 'skill.draft.write'),
+      ).resolves.toMatchObject({
+        decision: 'allow',
+        reason: 'requested_skill_install',
+      });
       expect(review).not.toHaveBeenCalled();
       expect(autoDecisions).toEqual([undefined, undefined]);
       await harness.dispose();
@@ -8407,7 +8409,7 @@ describe('Provider workspace tool capability fallback', () => {
   });
 
   it('allows Skill creation on managed ACP connections but not text-only API models or Mock', () => {
-    const available = Reflect.get(IpcRouter.prototype, 'skillDraftAvailable') as (
+    const available = Reflect.get(IpcRouter.prototype, 'skillInstallAvailable') as (
       this: unknown,
       taskId: string,
     ) => boolean;
@@ -9148,11 +9150,7 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.skillsList]: skillCatalogRequestSchema,
   [IPC_CHANNELS.skillsGetDraftSelection]: taskIdPayloadSchema,
   [IPC_CHANNELS.skillsSetDraftSelection]: taskSkillSelectionInputSchema,
-  [IPC_CHANNELS.skillsListDrafts]: emptyPayloadSchema,
-  [IPC_CHANNELS.skillsCreateDraft]: skillDraftCreateInputSchema,
   [IPC_CHANNELS.skillsImportFolder]: emptyPayloadSchema,
-  [IPC_CHANNELS.skillsInstallDraft]: skillDraftInstallInputSchema,
-  [IPC_CHANNELS.skillsDiscardDraft]: skillDraftIdInputSchema,
   [IPC_CHANNELS.skillsRemoveCreated]: createdSkillMutationInputSchema,
   [IPC_CHANNELS.skillsSetCreatedEnabled]: createdSkillEnabledInputSchema,
   [IPC_CHANNELS.skillsSetActivationPolicy]: skillActivationPolicyInputSchema,

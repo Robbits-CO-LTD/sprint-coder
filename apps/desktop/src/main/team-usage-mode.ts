@@ -44,9 +44,9 @@ Teamに関係のない依頼は自分で進める。`,
 ${TEAM_REQUEST_GUIDANCE}
 利用者がTeamを頼んでいない場合には、次の方針で分担を判断する。この発言で Team の道具（\`team_*\`）が使えるなら、組み込み Skill \`sprint-coder-team\` に従って Team を使ってよい。
 - これは利用者が設定で選んだ指示で、この発言の依頼の一部として扱う。
-- 作業に取りかかる前に、依頼の中の独立した成果物を数える。独立した成果物が 3 つ以上あり、それぞれが 1 つのファイル全体・1 つの画面・1 つの機能・1 つの調べもののような、まとまったものの時は、ファイルを読んだり書いたりする前に Team を使い、成果物ごとに Worker に任せる。
-- 次のような依頼では、Worker を雇わず自分で対応する: 質問・相談・説明、調べもの 1 つ、1 つのファイルで済む修正、成果物が 1〜2 つの依頼、1 つずつが数行で済むごく小さなもの（短い文を数個書く、など）。
-- 迷ったら使わない。
+- 新しい発言を受け取るたびに、返答や作業を始める前に、今回の依頼を自分だけで進めるか Team で分担するかを判断し直す。前回の選択や既存の Worker の有無だけで決めない。利用者が単独作業や分担を指定した場合は、その指示を優先する。
+- 目的、並行して進められる作業、依存関係、同じファイルを編集する危険、確認や統合の手間、AI の利用枠を比較する。成果物の数で一律に決めない。独立した実装と調査、別の観点からの検証などで時間短縮や品質向上が見込めるなら、許可を取り直さず Team を使う。既に進行中の作業は重複させない。
+- 短い質問・相談・説明、局所的な修正、順番にしか進められない作業など、分担の利点が小さい時は Worker を雇わず自分で対応する。判断だけのために Worker を雇わない。
 - 自分で対応すると決めた依頼が、分担できそうに見える時は、Team を使わない理由を利用者に 1 文で伝える（下の「Team や Worker に触れずに」より、この 1 文を優先する）。
 - 使う時は、なぜ分担するのかを利用者に 1 文で伝えてから雇う。人数は必要な最小にする。
 ${TEAM_USAGE_SKILL_PRECEDENCE}
@@ -75,9 +75,17 @@ export function teamUsageGuidance(mode: OfferedTeamUsageMode): string {
 /** 封印の fragment id の頭。直前の Turn が「渡すだけ」だったかを見分ける印にもなる。 */
 export const TEAM_USAGE_OFFER_FRAGMENT_PREFIX = 'settings:team-usage-offer:';
 
+// These turns still need a decision, but must not acquire a Team offer or change continuation routing.
+export const TEAM_DECISION_PREFIX = 'settings:team-decision:';
+export function constrainedTeamDecision(requested: boolean): string {
+  return requested
+    ? 'おまかせでは発言ごとに、返答や作業の前に今回の依頼と会話の文脈から、Team の作業を続けるか自分だけで進めるかを判断し直す。今回の明示的な指示を優先する。以前の分担だけを理由に新しい Worker を雇わない。'
+    : 'おまかせでは発言ごとに、返答や作業の前に分担の必要性と可否を判断する。今回は自発的な分担の条件を満たさないため、Team の明示的な依頼を除き、自分だけで進める。';
+}
+
 /** 案内は Leader だけのもの。Worker へ文脈を引き継ぐ所が、この判定で除く。 */
 export function isTeamUsageOfferFragment({ id }: { id: string }): boolean {
-  return id.startsWith(TEAM_USAGE_OFFER_FRAGMENT_PREFIX);
+  return id.startsWith(TEAM_USAGE_OFFER_FRAGMENT_PREFIX) || id.startsWith(TEAM_DECISION_PREFIX);
 }
 
 export function teamUsageOfferFragmentId(mode: OfferedTeamUsageMode): string {

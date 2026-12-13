@@ -1,22 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
-import { SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA } from '@sprint-coder/contracts';
-import { SKILL_DRAFT_TOOL } from './provider-workspace-tools';
+import { SKILL_INSTALL_INPUT_JSON_SCHEMA } from '@sprint-coder/contracts';
+import { SKILL_INSTALL_TOOL } from './provider-workspace-tools';
 import { BUILTIN_SKILL_CREATOR_CONTENT } from './skill-creator-builtin';
-import {
-  createSkillDraftWithPublicError,
-  skillSettingsPublicError,
-} from './skill-settings-service';
+import { installSkillWithPublicError, skillSettingsPublicError } from './skill-settings-service';
 import { containsSkillCredential, SkillStore, SkillStoreError } from './skill-store';
 
 const skillFile = {
   path: 'SKILL.md',
-  content: '---\nname: skill-draft-contract\ndescription: Validate Skill Draft contracts.\n---\n',
+  content:
+    '---\nname: skill-install-contract\ndescription: Validate Skill package contracts.\n---\n',
 } as const;
 
-describe('Skill Draft public contract', () => {
+describe('Skill package public contract', () => {
   it('publishes the actual required input fields to Provider runtimes', () => {
-    expect(SKILL_DRAFT_TOOL.inputSchema).toEqual(SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA);
-    expect(SKILL_DRAFT_TOOL.inputSchema).toMatchObject({
+    expect(SKILL_INSTALL_TOOL.inputSchema).toEqual(SKILL_INSTALL_INPUT_JSON_SCHEMA);
+    expect(SKILL_INSTALL_TOOL.inputSchema).toMatchObject({
       required: ['kind', 'skillId', 'files'],
       properties: {
         kind: expect.any(Object),
@@ -55,7 +53,7 @@ describe('Skill Draft public contract', () => {
 
     let publicError: Error | undefined;
     try {
-      store.validateCreatedSkill('skill-draft-contract', [
+      store.validateCreatedSkill('skill-install-contract', [
         skillFile,
         { path: 'team/blueprint.json', content: JSON.stringify(blueprint) },
       ]);
@@ -71,7 +69,7 @@ describe('Skill Draft public contract', () => {
     const store = Object.create(SkillStore.prototype) as SkillStore;
     let publicError: Error | undefined;
     try {
-      store.validateCreatedSkill('skill-draft-contract', [
+      store.validateCreatedSkill('skill-install-contract', [
         skillFile,
         { path: 'team/blueprint.json', content: '{"label":"PRIVATE_MARKER_VALUE",}' },
       ]);
@@ -86,41 +84,13 @@ describe('Skill Draft public contract', () => {
   it.each([
     [{ skillId: 'valid', files: [skillFile] }, 'kind'],
     [{ kind: 'chat', skillId: '-invalid', files: [skillFile] }, 'skillId'],
-  ])('formats a %s Draft input violation before calling the service', async (input, path) => {
-    const createDraft = vi.fn();
-    await expect(createSkillDraftWithPublicError({ createDraft }, input)).rejects.toMatchObject({
+  ])('formats a %s install input violation before calling the service', async (input, path) => {
+    const installSkill = vi.fn();
+    await expect(installSkillWithPublicError({ installSkill }, input)).rejects.toMatchObject({
       code: 'INVALID_SKILL',
       message: expect.stringContaining(path),
     });
-    expect(createDraft).not.toHaveBeenCalled();
-  });
-
-  it('returns the complete successful Draft result unchanged', async () => {
-    const draft = {
-      id: 'draft-1',
-      kind: 'chat' as const,
-      skillId: 'skill-draft-contract',
-      name: 'Skill Draft Contract',
-      description: 'Validate Skill Draft contracts.',
-      digest: 'a'.repeat(64),
-      files: [skillFile],
-      createdAt: '2026-08-27T00:00:00.000Z',
-      updatedAt: '2026-08-27T00:00:00.000Z',
-    };
-    const createDraft = vi.fn(async () => draft);
-
-    await expect(
-      createSkillDraftWithPublicError(
-        { createDraft },
-        { kind: 'chat', skillId: 'skill-draft-contract', files: [skillFile] },
-      ),
-    ).resolves.toMatchObject({
-      id: 'draft-1',
-      skillId: 'skill-draft-contract',
-      kind: 'chat',
-      files: [skillFile],
-    });
-    expect(createDraft).toHaveBeenCalledOnce();
+    expect(installSkill).not.toHaveBeenCalled();
   });
 
   it('keeps non-Blueprint SkillStore details redacted', () => {
@@ -143,11 +113,11 @@ describe('Skill Draft public contract', () => {
       `---\nname: test\ndescription: Test\n---\nPRIVATE_MARKER_VALUE${'x'.repeat(1024 * 1024)}`,
       '1 MiB以下',
     ],
-  ])('gives AI a safe correction for invalid draft content (%#)', (content, reason) => {
+  ])('gives AI a safe correction for invalid Skill content (%#)', (content, reason) => {
     const store = Object.create(SkillStore.prototype) as SkillStore;
     let publicError: Error | undefined;
     try {
-      store.validateCreatedSkill('skill-draft-contract', [{ ...skillFile, content }]);
+      store.validateCreatedSkill('skill-install-contract', [{ ...skillFile, content }]);
     } catch (error) {
       publicError = skillSettingsPublicError(error);
     }
@@ -168,9 +138,9 @@ describe('Skill Draft public contract', () => {
     ).toBe(true);
   });
 
-  it('teaches the built-in creator to confirm the Draft ID', () => {
+  it('teaches the built-in creator to confirm the installed', () => {
     expect(BUILTIN_SKILL_CREATOR_CONTENT).toContain('kind、skillId、files');
-    expect(BUILTIN_SKILL_CREATOR_CONTENT).toContain('Draft ID');
+    expect(BUILTIN_SKILL_CREATOR_CONTENT).toContain('installed');
     expect(BUILTIN_SKILL_CREATOR_CONTENT).toContain('team/blueprint.json');
   });
 });

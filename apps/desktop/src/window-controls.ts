@@ -1,6 +1,8 @@
 import type { BrowserWindowConstructorOptions } from 'electron';
 
 export const WINDOW_CONTROL_CHANNELS = {
+  setZoom: 'sprint-coder:window:set-zoom',
+  zoomShortcut: 'sprint-coder:window:zoom-shortcut',
   action: 'sprint-coder:window:control',
   getMaximized: 'sprint-coder:window:get-maximized',
   maximizedChanged: 'sprint-coder:window:maximized-changed',

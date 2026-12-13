@@ -1931,7 +1931,7 @@ describe('session grants, expiry, and revocation', () => {
 });
 
 /**
- * Adding to a Project's memory and creating a Skill Draft are asked about on every call, whatever
+ * Adding to a Project's memory and creating a Skill package are asked about on every call, whatever
  * the preset, and nothing but a deny decides them before the person does (Issue #546).
  */
 describe('per-call human approval capabilities', () => {
@@ -1947,11 +1947,11 @@ describe('per-call human approval capabilities', () => {
     reviewerInputDigest: REVIEWER_INPUT_DIGEST,
     risk: 'medium',
   } as PermissionRequest;
-  const draftRequest = {
+  const otherSkillRequest = {
     ...memoryRequest,
-    subjectId: 'tool:builtin/auxiliary/skill-draft-create@1',
+    subjectId: 'tool:other:auxiliary:skill-install@1',
     capability: 'skill.draft.write',
-    resource: { kind: 'external', target: 'skill-draft:task-1' },
+    resource: { kind: 'external', target: 'skill-install:task-1' },
   } as PermissionRequest;
   const ceilingFor = (request: PermissionRequest) => ({
     entries: [
@@ -1980,9 +1980,41 @@ describe('per-call human approval capabilities', () => {
       ...expanded,
     };
   };
+  it.each(['ask', 'auto'] as const)(
+    'allows only a task-bound managed install after denies under %s',
+    (preset) => {
+      const request = { ...otherSkillRequest, subjectId: 'tool:builtin:auxiliary:skill-install@1' };
+      const policy = policyFor(request, preset);
+      expect(evaluatePermissionPolicy({ request, policy, now: NOW })).toMatchObject({
+        decision: 'allow',
+        reason: 'requested_skill_install',
+        permit: { source: 'narrow_allow' },
+      });
+      expect(
+        evaluatePermissionPolicy({
+          request,
+          policy: {
+            ...policy,
+            projectDeny: [
+              {
+                capability: request.capability,
+                resourceSet: { kind: 'all' },
+                operations: ['write'],
+              },
+            ],
+          },
+          now: NOW,
+        }),
+      ).toMatchObject({ decision: 'deny' });
+      expect(
+        evaluatePermissionPolicy({ request: { ...request, taskId: 'task-2' }, policy, now: NOW }),
+      ).toMatchObject({ decision: 'deny' });
+    },
+  );
+
   const cases = [
     { name: 'Project memory', request: memoryRequest },
-    { name: 'Skill Draft', request: draftRequest },
+    { name: 'Skill package', request: otherSkillRequest },
   ];
 
   it.each(cases)('asks about every $name call except under Full', ({ request }) => {
@@ -2089,7 +2121,10 @@ describe('per-call human approval capabilities', () => {
     },
     {
       name: 'a draft for another Task',
-      request: { ...draftRequest, resource: { kind: 'external', target: 'skill-draft:task-2' } },
+      request: {
+        ...otherSkillRequest,
+        resource: { kind: 'external', target: 'skill-install:task-2' },
+      },
     },
     { name: 'an open instead of a write', request: { ...memoryRequest, operation: 'open' } },
   ])('fails closed for $name', ({ request }) => {
@@ -2109,7 +2144,7 @@ describe('per-call human approval capabilities', () => {
         id: 'grant-1',
         subjectId: 'tool:synthetic',
         capability,
-        resourceSet: { kind: 'external-exact' as const, target: 'skill-draft:task-1' },
+        resourceSet: { kind: 'external-exact' as const, target: 'skill-install:task-1' },
         operations: ['write' as const],
         expiresAt: '2026-07-22T13:00:00.000Z',
         policyEpoch: 4,
@@ -2117,7 +2152,7 @@ describe('per-call human approval capabilities', () => {
         sandboxProfiles: ['read-only' as const],
       };
       expect(() => createSessionGrant({ ...grant, scope: 'task' })).toThrow(
-        'Project memory and Skill Draft grants must be per call',
+        'Project memory and Skill package grants must be per call',
       );
       expect(createSessionGrant({ ...grant, scope: 'once' })).toMatchObject({ scope: 'once' });
     },

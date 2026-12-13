@@ -5,7 +5,7 @@ import { ProviderVerificationRequiredError } from './provider-verification';
 import { ExternalAcpError } from './external-acp-runtime';
 import {
   LIST_WORKSPACE_TOOL,
-  SKILL_DRAFT_TOOL,
+  SKILL_INSTALL_TOOL,
   READ_EXTERNAL_FILE_TOOL,
   LIST_EXTERNAL_DIRECTORY_TOOL,
 } from './provider-workspace-tools';
@@ -89,7 +89,7 @@ it.each([
       registry.register(READ_EXTERNAL_FILE_TOOL);
       registry.register(LIST_EXTERNAL_DIRECTORY_TOOL);
     } else if (rejectTools !== undefined)
-      registry.register(rejectTools === 'draft' ? SKILL_DRAFT_TOOL : LIST_WORKSPACE_TOOL);
+      registry.register(rejectTools === 'draft' ? SKILL_INSTALL_TOOL : LIST_WORKSPACE_TOOL);
     const toolSnapshot = registry.createSnapshot({
       providerId: 'ollama',
       workspaceId: rejectTools === 'ordinary' ? 'workspace-digest' : null,
@@ -553,13 +553,11 @@ it.each([
     }
     if (rejectTools === 'draft') {
       expect(execute).toHaveBeenCalledOnce();
-      expect(execute.mock.calls[0]?.[1].tools?.map(({ name }) => name)).toEqual([
-        'skill_draft_create',
-      ]);
+      expect(execute.mock.calls[0]?.[1].tools?.map(({ name }) => name)).toEqual(['skill_install']);
       expect(execute.mock.calls[0]?.[1].messages).toContainEqual(
         expect.objectContaining({
           role: 'system',
-          content: expect.stringContaining('Skillの下書きは、利用できる skill_draft_create'),
+          content: expect.stringContaining('依頼されたSkillは skill_install'),
         }),
       );
       expect(recordTurnToolsDisabled).not.toHaveBeenCalled();

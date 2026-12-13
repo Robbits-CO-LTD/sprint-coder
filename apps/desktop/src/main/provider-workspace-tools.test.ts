@@ -17,13 +17,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import sharp from 'sharp';
 import {
-  SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA,
+  SKILL_INSTALL_INPUT_JSON_SCHEMA,
   type EffectiveWorkspaceSet,
 } from '@sprint-coder/contracts';
 import {
   PROJECT_MEMORY_TOOL,
   PROVIDER_WORKSPACE_GUIDANCE,
-  SKILL_DRAFT_TOOL,
+  SKILL_INSTALL_TOOL,
   providerWorkspaceGuidance,
   providerTurnToolGuidance,
   ProviderWorkspaceTools,
@@ -58,9 +58,9 @@ it('explains the actual limits when a folder, model tools, or command execution 
   expect(guidance([root], true, ['list_workspace', 'exec_command'])).not.toContain(
     'コマンド実行の準備',
   );
-  const auxiliaryOnly = guidance([], true, ['skill_draft_create']);
+  const auxiliaryOnly = guidance([], true, ['skill_install']);
   expect(auxiliaryOnly).toContain('ファイル操作とコマンドは使えません');
-  expect(auxiliaryOnly).toContain('下書きは、利用できる skill_draft_create で作成できます');
+  expect(auxiliaryOnly).toContain('依頼されたSkillは skill_install で直接登録');
   expect(auxiliaryOnly).not.toContain('モデルはツール呼び出しに対応していません');
 });
 const searchRace = vi.hoisted(() => ({ beforeReaddir: null as (() => void) | null }));
@@ -85,10 +85,10 @@ describe('provider command output', () => {
   });
 });
 
-describe('Skill Draft Provider tool contract', () => {
+describe('Skill package Provider tool contract', () => {
   it('publishes the shared required input schema', () => {
-    expect(SKILL_DRAFT_TOOL.inputSchema).toEqual(SKILL_DRAFT_CREATE_INPUT_JSON_SCHEMA);
-    expect(SKILL_DRAFT_TOOL.inputSchema).toMatchObject({
+    expect(SKILL_INSTALL_TOOL.inputSchema).toEqual(SKILL_INSTALL_INPUT_JSON_SCHEMA);
+    expect(SKILL_INSTALL_TOOL.inputSchema).toMatchObject({
       required: ['kind', 'skillId', 'files'],
       properties: { files: expect.any(Object) },
     });
@@ -216,9 +216,8 @@ it.each(['codex', 'claude', 'grok', 'ollama'])(
         properties: {
           action: {
             type: 'string',
-            enum: ['install_skill_draft', 'check_github_login'],
+            enum: ['check_github_login'],
           },
-          draftId: { type: 'string', minLength: 1, maxLength: 128 },
         },
         required: ['action'],
         additionalProperties: false,
@@ -231,7 +230,6 @@ it.each(['codex', 'claude', 'grok', 'ollama'])(
         }),
       ).rejects.toMatchObject({
         name: 'ToolInputSchemaMismatchError',
-        hint: expect.stringContaining('Only install_skill_draft accepts draftId'),
       });
       expect(propose).not.toHaveBeenCalled();
       await expect(tools.broker.dispatch(call)).resolves.toEqual({ outcome: 'declined' });
@@ -242,7 +240,8 @@ it.each(['codex', 'claude', 'grok', 'ollama'])(
           callId: 'install-reviewed-draft',
           input: { action: 'install_skill_draft', draftId: 'reviewed-qa-draft' },
         }),
-      ).resolves.toEqual({ outcome: 'declined' });
+      ).rejects.toMatchObject({ name: 'ToolInputSchemaMismatchError' });
+      expect(propose).toHaveBeenCalledTimes(1);
     } finally {
       await tools.dispose();
     }
@@ -539,7 +538,7 @@ describe('Provider workspace read tools', () => {
       auxiliary: {
         projectMemoryTarget: () => ({ projectId: 'project', projectName: 'test' }),
         queueProjectMemory: vi.fn(),
-        createSkillDraft: vi.fn(),
+        installSkill: vi.fn(),
         activateSkill: vi.fn(),
         readSkillReference,
       },
@@ -582,7 +581,7 @@ describe('Provider workspace read tools', () => {
           calls.push('memory');
           return { queued: true };
         },
-        createSkillDraft: async () => ({ draft: true }),
+        installSkill: async () => ({ draft: true }),
         activateSkill: async () => {
           calls.push('activate');
           return { instructions: 'Follow the pinned Skill.' };
@@ -602,9 +601,7 @@ describe('Provider workspace read tools', () => {
     expect(snapshot.entries.map(({ providerName }) => providerName)).toEqual(
       expect.arrayContaining(['project_memory_remember', 'skill_activate']),
     );
-    expect(snapshot.entries.map(({ providerName }) => providerName)).not.toContain(
-      'skill_draft_create',
-    );
+    expect(snapshot.entries.map(({ providerName }) => providerName)).not.toContain('skill_install');
     await tools.broker.dispatch({
       ...context,
       callId: 'memory',
@@ -639,7 +636,7 @@ describe('Provider workspace read tools', () => {
     },
     { name: 'github_skill_install', input: { repo: 'example/skills', path: 'writer/SKILL.md' } },
     {
-      name: 'skill_draft_create',
+      name: 'skill_install',
       input: { kind: 'chat', skillId: 'synthetic', files: [{ path: 'SKILL.md', content: 'x' }] },
     },
   ])(
@@ -662,7 +659,7 @@ describe('Provider workspace read tools', () => {
         auxiliary: {
           projectMemoryTarget: () => ({ projectId: 'project-aux', projectName: 'Synthetic' }),
           queueProjectMemory: effect,
-          createSkillDraft: effect,
+          installSkill: effect,
           installGithubSkill: effect,
           submitGithub: effect,
           activateSkill: effect,
@@ -676,7 +673,7 @@ describe('Provider workspace read tools', () => {
       } as const;
       const snapshot = tools.startTurn(context, 'codex', {
         projectMemory: true,
-        skillDrafts: true,
+        skillInstall: true,
         githubSkillInstall: true,
         githubSubmit: true,
       });
@@ -704,10 +701,10 @@ describe('Provider workspace read tools', () => {
     },
   );
 
-  it('gives Project memory and Skill Drafts their own capabilities and leaves request_user_input alone', () => {
+  it('gives Project memory and Skill packages their own capabilities and leaves request_user_input alone', () => {
     // Issue #546: neither is an external.open any more, so no external.open rule or grant reaches them.
     expect(PROJECT_MEMORY_TOOL.requiredCapabilities).toEqual(['project.memory.write']);
-    expect(SKILL_DRAFT_TOOL.requiredCapabilities).toEqual(['skill.draft.write']);
+    expect(SKILL_INSTALL_TOOL.requiredCapabilities).toEqual(['skill.draft.write']);
     expect(REQUEST_USER_INPUT_TOOL.requiredCapabilities).toEqual(['external.open']);
   });
 
@@ -731,7 +728,7 @@ describe('Provider workspace read tools', () => {
           queued.push({ input, target });
           return { queued: true };
         },
-        createSkillDraft: async () => ({ draft: true }),
+        installSkill: async () => ({ draft: true }),
         activateSkill: async () => ({ instructions: 'unused' }),
       },
     });
@@ -784,7 +781,7 @@ describe('Provider workspace read tools', () => {
           throw new Error('Projectに所属しないTurnではProject Memoryを利用できません');
         },
         queueProjectMemory: async () => ({ queued: true }),
-        createSkillDraft: async () => ({ draft: true }),
+        installSkill: async () => ({ draft: true }),
         activateSkill: async () => ({ instructions: 'unused' }),
       },
     });
