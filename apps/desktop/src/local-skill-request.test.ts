@@ -38,3 +38,41 @@ it.each([
 ])('does not turn unrelated text into an import: %s', (text) =>
   expect(localSkillRequest(text)).toBeNull(),
 );
+
+it.each([
+  'Codex から実装系スキルを導入してきて',
+  'CodexのSkillフォルダーから実装系のSkillを全部取り込んで',
+  'Codexの実装系のSkillを入れておいて',
+  'Codex CLIにある実装向けのスキルをSprint Coderに取り込んでください',
+  'Codexから実装系のskillを選んでインストールして',
+])('recognizes an implementation category without treating it as a folder: %s', (text) => {
+  expect(localSkillRequest(text)).toEqual({ cli: 'codex', purpose: '実装' });
+});
+
+it('accepts a counted list only when the count matches', () => {
+  expect(localSkillRequest('Codexからreview、lint、testの3件を入れて')).toEqual({
+    cli: 'codex',
+    skillIds: ['review', 'lint', 'test'],
+  });
+  expect(localSkillRequest('Codexからreview、lintの3件を入れて')).toBeNull();
+});
+
+it('extracts only the explicitly named Skills in a list', () => {
+  expect(
+    localSkillRequest('Claude Codeから「review」、`testing`、release のスキルを取り込んで'),
+  ).toEqual({
+    cli: 'claude',
+    skillIds: ['review', 'testing', 'release'],
+  });
+});
+
+it.each([
+  'Codexから実装系スキルを導入してきていい？',
+  'Codexから実装系Skillを導入しないで',
+  'Codexから実装系Skillを導入してきてと伝えて',
+  'Codexから実装系SkillをClaude Codeに入れて',
+  'Codexからreview、../privateを取り込んで',
+  'CodexからMCP、CLIを導入して',
+])('leaves non-commands and invalid batches alone: %s', (text) =>
+  expect(localSkillRequest(text)).toBeNull(),
+);

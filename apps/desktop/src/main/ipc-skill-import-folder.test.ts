@@ -117,6 +117,37 @@ it.each([
   },
 );
 
+function chatImportRouter(homePath: string, preset: 'ask' | 'auto' | 'full') {
+  const { router } = skillImportRouter(homePath);
+  const appendDelta = vi.fn();
+  const finishAndAdvance = vi.fn();
+  const revokedCapabilities: string[] = [];
+  const startProviderTurn = vi.fn();
+  Object.assign(router, {
+    githubActions: new Map(),
+    pendingPermissionChanges: new Set(),
+    pendingTaskTitles: new Map(),
+    canceledRuntimeTurns: new Set(),
+    attachmentCapabilityByTurn: new Map(),
+    persistence: {
+      getActiveTurnId: () => 't',
+      getPermissionPolicy: () => ({ preset, policyEpoch: 1, revokedCapabilities }),
+      changeStage: vi.fn(),
+      appendDelta,
+      assistantMessageIdFor: () => null,
+    },
+    publish: vi.fn(),
+    finishAndAdvance,
+    startProviderTurn,
+  });
+  const run = (text: string) =>
+    Reflect.apply(Reflect.get(router, 'startSelectedRuntime'), router, [
+      { event: { taskId: 'task' }, turnId: 't', text },
+      true,
+    ]);
+  return { run, appendDelta, finishAndAdvance, revokedCapabilities, startProviderTurn };
+}
+
 it.each(['ask', 'auto', 'full'] as const)(
   'handles a local import before AI dispatch and emits only the result under %s',
   async (preset) => {
@@ -128,34 +159,9 @@ it.each(['ask', 'auto', 'full'] as const)(
         join(folder, 'SKILL.md'),
         '---\nname: notes\ndescription: Read notes.\n---\nRead notes.',
       );
-      const { router } = skillImportRouter(homePath);
-      const appendDelta = vi.fn();
-      const finishAndAdvance = vi.fn();
-      const revokedCapabilities: string[] = [];
-      const startProviderTurn = vi.fn();
-      Object.assign(router, {
-        githubActions: new Map(),
-        pendingPermissionChanges: new Set(),
-        pendingTaskTitles: new Map(),
-        canceledRuntimeTurns: new Set(),
-        attachmentCapabilityByTurn: new Map(),
-        persistence: {
-          getActiveTurnId: () => 't',
-          getPermissionPolicy: () => ({ preset, policyEpoch: 1, revokedCapabilities }),
-          changeStage: vi.fn(),
-          appendDelta,
-          assistantMessageIdFor: () => null,
-        },
-        publish: vi.fn(),
-        finishAndAdvance,
-        startProviderTurn,
-      });
-      const run = () =>
-        Reflect.apply(Reflect.get(router, 'startSelectedRuntime'), router, [
-          { event: { taskId: 'task' }, turnId: 't', text: 'ClaudeCodeからSkillを取り込んで' },
-          true,
-        ]);
-      await run();
+      const { run, appendDelta, finishAndAdvance, revokedCapabilities, startProviderTurn } =
+        chatImportRouter(homePath, preset);
+      await run('ClaudeCodeからSkillを取り込んで');
       expect(appendDelta).toHaveBeenCalledExactlyOnceWith(
         'task',
         't',
@@ -181,14 +187,14 @@ it.each(['ask', 'auto', 'full'] as const)(
         join(folder, 'SKILL.md'),
         '---\nname: notes\ndescription: Changed.\n---\nUpdated.',
       );
-      await run();
+      await run('ClaudeCodeからSkillを取り込んで');
       expect(appendDelta).toHaveBeenLastCalledWith(
         'task',
         't',
         expect.any(String),
         '1件を取り込みました。1件は取り込めませんでした。',
       );
-      await run();
+      await run('ClaudeCodeからSkillを取り込んで');
       expect(appendDelta).toHaveBeenLastCalledWith(
         'task',
         't',
@@ -197,7 +203,7 @@ it.each(['ask', 'auto', 'full'] as const)(
       );
       expect(finishAndAdvance).toHaveBeenLastCalledWith('task', 't', 'failed');
       revokedCapabilities.push('skill.draft.write');
-      await run();
+      await run('ClaudeCodeからSkillを取り込んで');
       expect(appendDelta).toHaveBeenLastCalledWith(
         'task',
         't',
@@ -212,3 +218,66 @@ it.each(['ask', 'auto', 'full'] as const)(
     }
   },
 );
+
+it('handles purpose and multi-name chat imports offline, with no choice, shell, or provider turn', async () => {
+  const homePath = await mkdtemp(join(tmpdir(), 'sc-purpose-'));
+  try {
+    const packages = [
+      ['feature-implement', 'Build a feature.'],
+      ['patch-helper', '機能を実装する。'],
+      ['git-worktree', 'Prepare a git worktree.'],
+      ['root-cause', 'Find the root cause of a bug.'],
+      ['e2e-test', 'End-to-end test workflow.'],
+      ['issue-flow', 'Issueの調査、計画、実装を進める。'],
+      ['design', 'Create a visual design.'],
+      ['slides', 'Make slides.'],
+      ['other', 'Review a design.'],
+      ['agent-teams-coding', 'Manage a team.'],
+      ['desktop-e2e-test', 'Desktop automation.'],
+    ] as const;
+    for (const [id, description] of packages) {
+      const folder = join(homePath, '.codex', 'skills', id);
+      await mkdir(folder, { recursive: true });
+      await writeFile(
+        join(folder, 'SKILL.md'),
+        `---\nname: ${id}\ndescription: ${description}\n---\nTest.`,
+      );
+    }
+    const { run, appendDelta, finishAndAdvance, startProviderTurn } = chatImportRouter(
+      homePath,
+      'ask',
+    );
+    const ids = async () =>
+      (await new SkillSettingsService({ homePath }).listCatalog()).items
+        .map((i) => i.ref.skillId)
+        .sort();
+    await run('Codex から実装系スキルを導入してきて');
+    expect(await ids()).toEqual(
+      packages
+        .slice(0, 6)
+        .map(([name]) => name)
+        .sort(),
+    );
+    await run('Codexからdesign、slidesのSkillを取り込んで');
+    expect(await ids()).toEqual(
+      packages
+        .slice(0, 8)
+        .map(([name]) => name)
+        .sort(),
+    );
+    expect(appendDelta.mock.calls.map((call) => call[3])).toEqual([
+      '取り込みました。',
+      '取り込みました。',
+    ]);
+    expect(startProviderTurn).not.toHaveBeenCalled();
+    expect(electron.showOpenDialog).not.toHaveBeenCalled();
+    await run('Codexから映像系Skillを導入してきて');
+    expect(finishAndAdvance).toHaveBeenLastCalledWith('task', 't', 'failed');
+    expect(appendDelta.mock.calls.at(-1)?.[3]).toBe('用途に合うSkillが見つかりませんでした。');
+    await run('Codexからdesign、missingのSkillを取り込んで');
+    expect(finishAndAdvance).toHaveBeenLastCalledWith('task', 't', 'failed');
+    expect(appendDelta.mock.calls.at(-1)?.[3]).not.toEqual('取り込みました。');
+  } finally {
+    await rm(homePath, { recursive: true, force: true });
+  }
+});

@@ -80,7 +80,11 @@ import {
 import type { TeamCoordinator, TeamResultReadSource } from './team-coordinator';
 import { canonicalizeProviderToolImage } from './image-attachment-store';
 import { parseProjectMemoryCandidate } from './project-memory-guidance';
-import { EXTERNAL_READ_GUIDANCE, WORKSPACE_REQUEST_GUIDANCE } from '../chat-continuation';
+import {
+  EXTERNAL_READ_GUIDANCE,
+  LOCAL_SKILL_GUIDANCE,
+  WORKSPACE_REQUEST_GUIDANCE,
+} from '../chat-continuation';
 import { agentActionGuidance } from './agent-action-guidance';
 import { parseGithubChatInput } from '../github-issue-request';
 
@@ -160,12 +164,12 @@ export function providerTurnToolGuidance(input: {
         : available.has('list_workspace')
           ? providerWorkspaceGuidance(input.platform, input.roots)
           : 'この送信では作業フォルダーのファイル操作は使えません。';
-  const guidance = [context, agentActionGuidance(input.platform)];
+  const guidance = [context, agentActionGuidance(input.platform), LOCAL_SKILL_GUIDANCE];
   if (available.has('read_external_file') && available.has('list_external_directory'))
     guidance.push(EXTERNAL_READ_GUIDANCE);
   if (available.has('github_skill_install'))
     guidance.push(
-      'GitHubのSkillのインストールには github_skill_install を使う。作業フォルダーや下書きは不要。複数頼まれたらそれぞれインストールし、全件成功時は「取り込みました。」とだけ返す。失敗時は理由だけを伝える。',
+      'GitHubのSkillのインストールには github_skill_install を使う。作業フォルダーや下書きは不要。複数頼まれたらそれぞれインストールし、全件成功時は「取り込みました。」とだけ返す。一部失敗時は登録済みの対象と失敗した対象、理由を伝える。全件失敗時は理由だけを伝える。',
     );
   if (input.toolCalling !== false && input.roots.length > 0 && !available.has('exec_command'))
     guidance.push('コマンド実行の準備ができていないため、コマンドは使えません。');

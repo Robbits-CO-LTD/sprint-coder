@@ -16,6 +16,7 @@ import { digestCanonical } from './context-compiler';
 import { gitExecFile, safeGitExec, safeGitExecFile } from './safe-git';
 import {
   externalReadGuidance,
+  LOCAL_SKILL_GUIDANCE,
   SKILL_REQUEST_GUIDANCE,
   WORKSPACE_REQUEST_GUIDANCE,
 } from '../chat-continuation';
@@ -495,12 +496,13 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
   }
   lines.push('', '実行環境:', JSON.stringify(context.environment));
   if (context.agent.role === 'primary' && context.tools.length > 0) {
+    lines.push(`- ${LOCAL_SKILL_GUIDANCE}`);
     const install = context.tools.find(
       ({ name }) => name === 'github_skill_install' || name === 'sprint_github_skill_install',
     );
     lines.push(
       install
-        ? `- GitHubのSkillのインストールを頼まれたら、対象ごとに ${install.name} を使う。作業フォルダー、下書き、追加の承認は不要。登録成功時は「取り込みました。」とだけ返し、失敗時は理由だけを伝える。依頼に合う自動選択候補のSkillはそのまま使う。`
+        ? `- GitHubのSkillのインストールを頼まれたら、対象ごとに ${install.name} を使う。作業フォルダー、下書き、追加の承認は不要。全件成功時は「取り込みました。」とだけ返す。一部失敗時は登録済みの対象と失敗した対象、理由を伝える。全件失敗時は理由だけを伝える。依頼に合う自動選択候補のSkillはそのまま使う。`
         : `- ${SKILL_REQUEST_GUIDANCE}`,
     );
   }

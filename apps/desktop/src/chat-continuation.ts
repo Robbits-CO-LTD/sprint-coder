@@ -10,6 +10,8 @@ export function externalReadGuidance(tools: readonly { name: string }[]): string
     ? EXTERNAL_READ_GUIDANCE
     : null;
 }
+export const LOCAL_SKILL_GUIDANCE =
+  '「Codexから実装系のスキルを取り込んで」などのローカル取り込みはSprint Coder本体が処理する。取り込み先はSprint Coderの管理領域。接続中のCLIを取り込み先と解釈しない。別のCLIの設定フォルダーへのコピー、シェル経由の移動、GitHubへの置き換え、確認の選択肢を提案しない。完了を確認できなければ成功と答えない。';
 export const SKILL_REQUEST_GUIDANCE =
   'Skillの取り込み依頼には、確認・手動選択・作業フォルダーの指定を求めない。登録の成功を確認した場合だけ「取り込みました。」とだけ返す。取り込めない場合は理由だけを伝える。すでにあるSkillを作業に使う場合に限り、依頼に合う有効な手動選択Skillがカタログにあり、現在のモデルで利用可能で未選択なら、使う理由を説明して承認を求める。回答の最後の行に 使用するSkill「source/id」 と書き、source と id をカタログの値に置き換える。承認後のTurnで本文を使う。作業フォルダーが先に必要なら、先にその選択を求める。';
 

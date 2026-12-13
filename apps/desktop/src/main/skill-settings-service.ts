@@ -48,6 +48,26 @@ export type ResolvedTurnSkill = Readonly<{
   compatibility: SkillCatalogItem['compatibility'];
 }>;
 
+// Match only the package identity and the stated purpose, never instructions or examples in the body.
+function matchesLocalSkillPurpose(
+  purpose: string,
+  skill: Pick<SelectableSkill, 'skillId' | 'name' | 'description'>,
+): boolean {
+  const identity = (skill.skillId + ' ' + skill.name).toLowerCase();
+  const summary = skill.description.split(/[。\n]|トリガー/u, 1)[0] ?? '';
+  if (/^(?:実装|開発|コーディング|implementation|coding)$/iu.test(purpose)) {
+    // Coding workflows include isolating changes, investigating failures and exercising the result.
+    return (
+      /\b(?:implement(?:ation)?|worktree|root[-_ ]cause)\b/iu.test(identity) ||
+      /(?:^|\s)(?:coding|e2e[-_ ]test)\b/iu.test(identity) ||
+      /(?:単一実装|実装(?:する|を進め|を行|し(?:て|ます)|・検証.*実行)|コード(?:修正|を変更|を実装)|\bimplement(?:s|ing)?\s+(?:code|features?)\b)/iu.test(
+        summary,
+      )
+    );
+  }
+  return (identity + ' ' + summary.toLowerCase()).includes(purpose.toLowerCase());
+}
+
 export class SkillSettingsService {
   private store: Promise<SkillStore> | null = null;
   private contextCatalogEntries: readonly SkillCatalogSnapshotEntry[] = [];
@@ -460,9 +480,18 @@ export class SkillSettingsService {
       request.cli === 'claude' ? 'claude' : 'agents',
       this.nativeRoots(request.cli, []),
     );
-    const targets = candidates.filter(
-      ({ skillId }) => request.skillId === null || skillId === request.skillId,
-    );
+    const purpose = 'purpose' in request ? request.purpose : undefined;
+    const requested =
+      'skillIds' in request
+        ? request.skillIds
+        : 'skillId' in request && request.skillId !== null
+          ? [request.skillId]
+          : null;
+    const targets =
+      requested === null
+        ? candidates
+        : candidates.filter(({ skillId }) => requested.includes(skillId));
+    const missing = requested === null ? 0 : requested.length - targets.length;
     if (!targets.length)
       throw new SkillSettingsError('NOT_FOUND', '取り込めるSkillが見つかりませんでした。');
     const existing = new Map(
@@ -471,13 +500,17 @@ export class SkillSettingsService {
         .map((item) => [item.skillId, item]),
     );
     let added = 0;
-    let skipped = 0;
+    let skipped = missing;
+    let unchanged = 0;
     try {
       for (const candidate of targets) {
         checkPermission();
+        let matched = purpose === undefined;
         try {
           const { skillId, files } = await store.readNativeImport(candidate);
           const validation = store.validateCreatedSkill(skillId, files);
+          if (purpose !== undefined && !matchesLocalSkillPurpose(purpose, validation)) continue;
+          matched = true;
           if (
             validation.compatibility.requiresConversion ||
             files.some(
@@ -487,7 +520,10 @@ export class SkillSettingsService {
           )
             throw new SkillSettingsError('INVALID_SKILL', 'このSkillはそのまま取り込めません。');
           const current = existing.get(skillId);
-          if (current?.digest === validation.digest && current.enabled) continue;
+          if (current?.digest === validation.digest && current.enabled) {
+            unchanged++;
+            continue;
+          }
           if (current)
             throw new SkillSettingsError(
               'CONFLICT',
@@ -499,17 +535,19 @@ export class SkillSettingsService {
         } catch (error) {
           checkPermission();
           if (
-            request.skillId !== null ||
+            requested?.length === 1 ||
             !(error instanceof SkillStoreError || error instanceof SkillSettingsError)
           )
             throw error;
-          skipped++;
+          if (matched) skipped++;
         }
       }
     } finally {
       if (added > 0) await this.refreshContextCatalog();
     }
-    return { added, skipped, existing: targets.length - added - skipped };
+    if (added + skipped + unchanged === 0)
+      throw new SkillSettingsError('NOT_FOUND', '用途に合うSkillが見つかりませんでした。');
+    return { added, skipped, existing: unchanged };
   }
 
   async installSkill(
