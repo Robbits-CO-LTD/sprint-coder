@@ -171,6 +171,31 @@ it.each(['ask', 'auto', 'full'] as const)(
       expect(
         (await new SkillSettingsService({ homePath }).listCatalog()).items[0]?.ref.skillId,
       ).toBe('notes');
+      const another = join(homePath, '.claude', 'skills', 'other');
+      await mkdir(another);
+      await writeFile(
+        join(another, 'SKILL.md'),
+        '---\nname: other\ndescription: Other.\n---\nOther.',
+      );
+      await writeFile(
+        join(folder, 'SKILL.md'),
+        '---\nname: notes\ndescription: Changed.\n---\nUpdated.',
+      );
+      await run();
+      expect(appendDelta).toHaveBeenLastCalledWith(
+        'task',
+        't',
+        expect.any(String),
+        '1件を取り込みました。1件は取り込めませんでした。',
+      );
+      await run();
+      expect(appendDelta).toHaveBeenLastCalledWith(
+        'task',
+        't',
+        expect.any(String),
+        '1件は登録済みです。1件は取り込めませんでした。',
+      );
+      expect(finishAndAdvance).toHaveBeenLastCalledWith('task', 't', 'failed');
       revokedCapabilities.push('skill.draft.write');
       await run();
       expect(appendDelta).toHaveBeenLastCalledWith(

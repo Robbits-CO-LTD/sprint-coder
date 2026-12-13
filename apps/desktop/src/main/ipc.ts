@@ -6658,6 +6658,7 @@ export class IpcRouter {
       turnId,
       event: { taskId },
     } = started;
+    let githubCompleted = 0;
     const controller = new AbortController();
     this.githubActions.set(turnId, controller);
     const active = () =>
@@ -6694,18 +6695,25 @@ export class IpcRouter {
     try {
       checkPermission();
       const messageId = randomUUID();
-      const complete = () => {
+      const complete = (message = '取り込みました。') => {
         if (!active()) return;
-        const message = '取り込みました。';
         this.publish(this.persistence.changeStage(taskId, turnId, 'synthesizing'));
         this.publish(this.persistence.appendDelta(taskId, turnId, messageId, message));
         this.finishAndAdvance(taskId, turnId, 'completed', message);
       };
       if (operation.kind === 'local') {
-        await this.updateInstallMutationGate.run(() =>
+        const { added, skipped, existing } = await this.updateInstallMutationGate.run(() =>
           this.skillSettings.importLocalSkills(operation.request, checkPermission),
         );
-        complete();
+        if (!skipped) complete();
+        else if (added)
+          complete(`${added}件を取り込みました。${skipped}件は取り込めませんでした。`);
+        else
+          throw new SkillSettingsError(
+            'INVALID_SKILL',
+            (existing ? `${existing}件は登録済みです。` : '') +
+              `${skipped}件は取り込めませんでした。`,
+          );
         return;
       }
       if (operation.kind === 'derive') {
@@ -6774,15 +6782,17 @@ export class IpcRouter {
         });
         checkPermission();
         await this.skillSettings.installGithubSkill(skillId, files, checkPermission);
+        githubCompleted++;
         if (!active()) return;
       }
       complete();
     } catch (error) {
       if (!active()) return;
-      const message =
+      const reason =
         error instanceof GithubSkillImportError
           ? error.message
           : skillSettingsPublicError(error).message;
+      const message = githubCompleted ? `${githubCompleted}件は登録済みです。${reason}` : reason;
       this.publish(
         this.persistence.appendDelta(
           taskId,

@@ -452,7 +452,7 @@ export class SkillSettingsService {
     return 'installed' as const;
   }
 
-  async importLocalSkills(request: LocalSkillRequest, checkPermission: () => void): Promise<void> {
+  async importLocalSkills(request: LocalSkillRequest, checkPermission: () => void) {
     checkPermission();
     const store = await this.getStore();
     // A repository must not shadow a user-installed Skill when copying it into the global catalog.
@@ -509,8 +509,7 @@ export class SkillSettingsService {
     } finally {
       if (added > 0) await this.refreshContextCatalog();
     }
-    if (skipped === targets.length)
-      throw new SkillSettingsError('INVALID_SKILL', '取り込めるSkillはありませんでした。');
+    return { added, skipped, existing: targets.length - added - skipped };
   }
 
   async installSkill(
