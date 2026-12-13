@@ -36,18 +36,18 @@ export function localSkillRequest(text: string): LocalSkillRequest | null {
     .trim()
     .replace(/^(?:確認なしで|自動で|そのまま)\s*/u, '');
   if (all.test(target)) return { cli, skillId: null };
-  const named = target
+  const unlabelled = target
     .replace(/(?:(?:の|\s+)skills?|(?:の|\s+)?スキル)$/iu, '')
     .replace(/^(?:skills?|スキル)(?:の|\s+|(?=[「`]))/iu, '')
-    .trim()
-    .replace(/^(?:「([^」]+)」|`([^`]+)`)$/u, '$1$2')
-    .replace(/^[$&]/u, '');
+    .trim();
+  const named = unlabelled.replace(/^(?:「([^」]+)」|`([^`]+)`)$/u, '$1$2').replace(/^[$&]/u, '');
   if (!id.test(named)) return null;
   // Without a Skill label, a possessive often refers to the CLI itself or its configuration.
-  if (named === target) {
+  if (unlabelled === target && !/^[$&]/u.test(target)) {
     if (!from[0].includes('から') || /^(?:mcp|cli)$|\.(?:md|toml|json|ya?ml)$/iu.test(named))
       return null;
-    if (!/(?:インストール|インポート|導入|取り込|取込|入れて)/u.test(verb[0])) return null;
+    if (named === target && !/(?:インストール|インポート|導入|取り込|取込|入れて)/u.test(verb[0]))
+      return null;
   }
   return { cli, skillId: named };
 }

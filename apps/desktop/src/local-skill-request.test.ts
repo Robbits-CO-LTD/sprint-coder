@@ -25,6 +25,8 @@ it.each([
   'Codexからスキルを取り込まないで',
   'Claude Codeからメモを入れて',
   'Claude CodeのMCPを導入して',
+  'Claude Codeの「MCP」を導入して',
+  'Codexから`config.toml`を取り込んで',
   'CodexのCLIをインストールして',
   'Claude CodeのCLAUDE.mdを取り込んで',
   'Claude CodeからCLAUDE.mdを取り込んで',
