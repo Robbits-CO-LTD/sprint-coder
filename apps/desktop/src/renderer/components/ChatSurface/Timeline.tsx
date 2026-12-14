@@ -103,10 +103,17 @@ function CliFailureDiagnostic({ taskId, turnId }: { taskId: string; turnId: stri
             setResult({ text: 'この実行には保存された失敗診断がありません。' });
             return;
           }
-          const data = JSON.parse(diagnostic) as { providerCode?: string };
+          const data = JSON.parse(diagnostic) as {
+            providerCode?: string;
+            reasonCode?: string;
+            source?: string;
+          };
           setResult({
             text: diagnostic,
-            detail: externalCliFailureDetail(data?.providerCode ?? null),
+            detail:
+              data?.source === 'main' && data.reasonCode === 'runtime_failed_unknown'
+                ? '失敗の記録はありますが、停止した工程と原因は不明です。直前の操作結果を確認し、未完了の作業だけを再開してください。'
+                : externalCliFailureDetail(data?.providerCode ?? null),
           });
         } catch {
           if (current === request.current)

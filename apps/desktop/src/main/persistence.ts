@@ -6104,7 +6104,7 @@ export interface PersistenceClient {
     turnId: string,
     diagnostic: PersistedFailureDiagnostic,
   ): PersistedRuntimeFailureDiagnostic;
-  getMainTurnFailure(taskId: string, turnId: string): MainTurnFailureReason | null;
+  getMainTurnFailure(taskId: string, turnId: string): MainTurnFailureReason | 'cli_failed' | null;
   getRuntimeFailureDiagnostic(input: {
     taskId?: string | undefined;
     turnId?: string | undefined;
@@ -15732,7 +15732,7 @@ ${stopNotice}`,
     });
   }
 
-  getMainTurnFailure(taskId: string, turnId: string): MainTurnFailureReason | null {
+  getMainTurnFailure(taskId: string, turnId: string): MainTurnFailureReason | 'cli_failed' | null {
     const reason: unknown = this.db
       .prepare(
         `SELECT json_extract(payload_json, '$.failureReason') FROM turn_events
@@ -15741,7 +15741,9 @@ ${stopNotice}`,
       )
       .pluck()
       .get(taskId, turnId);
-    return mainTurnFailureReasonSchema.safeParse(reason).data ?? null;
+    return reason === 'cli_failed'
+      ? reason
+      : (mainTurnFailureReasonSchema.safeParse(reason).data ?? null);
   }
 
   getRuntimeFailureDiagnostic(input: {

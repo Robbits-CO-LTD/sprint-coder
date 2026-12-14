@@ -1650,7 +1650,7 @@ if (runsWithElectronAbi)
       const reopened = new SqlitePersistenceClient(path);
       try {
         expect(reopened.getMainTurnFailure(task.id, first.turnId)).toBe('team_workers_missing');
-        expect(reopened.getMainTurnFailure(task.id, second.turnId)).toBeNull();
+        expect(reopened.getMainTurnFailure(task.id, second.turnId)).toBe('cli_failed');
         expect(reopened.getMainTurnFailure('wrong', first.turnId)).toBeNull();
         expect(reopened.snapshot(task.id).turnFailures).toContainEqual({
           turnId: first.turnId,

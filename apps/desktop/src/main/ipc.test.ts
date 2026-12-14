@@ -151,6 +151,7 @@ import {
   autoPermissionDecisionSource,
   requireExplicitProviderCommandApproval,
   requiredTeamWorkerFailure,
+  exportTurnFailureDiagnostic,
   shouldRetryProviderWithoutTools,
   shouldRetryEmptyOllamaToolRound,
   shouldFailRequiredTeamTurn,
@@ -502,6 +503,39 @@ describe('Main runtime failure diagnostics', () => {
     expect(nonProtocolHarness.pushRuntimeStatus).toHaveBeenCalledWith(
       expect.objectContaining({ diagnosticId: null }),
     );
+  });
+
+  it('uses Main history only for an exact leader turn without an adapter diagnostic', () => {
+    const input = { taskId: 'task-1', turnId: 'turn-1' };
+    const getMainTurnFailure = vi.fn(() => 'team_workers_missing' as const);
+    const db = { getRuntimeFailureDiagnostic: () => null, getMainTurnFailure };
+    expect(exportTurnFailureDiagnostic(db, { taskId: input.taskId })).toBeNull();
+    expect(exportTurnFailureDiagnostic(db, { ...input, workerOnly: true })).toBeNull();
+    expect(exportTurnFailureDiagnostic(db, { ...input, diagnosticId: 'other' })).toBeNull();
+    const adapter = {
+      ...new RuntimeFailureDiagnosticCollector('codex', '0.2.3', null, true).snapshot(
+        'protocol_error',
+      ),
+      ...input,
+    };
+    expect(
+      exportTurnFailureDiagnostic({ ...db, getRuntimeFailureDiagnostic: () => adapter }, input),
+    ).toBe(JSON.stringify(adapter, null, 2));
+    expect(getMainTurnFailure).not.toHaveBeenCalled();
+    expect(exportTurnFailureDiagnostic(db, input)).toBe(
+      JSON.stringify(
+        { source: 'main', stage: 'team_completion', reasonCode: 'team_workers_missing' },
+        null,
+        2,
+      ),
+    );
+    expect(getMainTurnFailure).toHaveBeenCalledWith(input.taskId, input.turnId);
+    expect(
+      exportTurnFailureDiagnostic({ ...db, getMainTurnFailure: () => 'cli_failed' }, input),
+    ).toContain('runtime_failed_unknown');
+    expect(
+      exportTurnFailureDiagnostic({ ...db, getMainTurnFailure: () => null }, input),
+    ).toBeNull();
   });
 
   it('records the Team completion failure on the owning turn without a CLI diagnostic', async () => {

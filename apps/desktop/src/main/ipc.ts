@@ -302,6 +302,7 @@ import {
   type TurnEvent,
   type TurnFailureReason,
   type MainTurnFailureReason,
+  mainTurnFailureReasonSchema,
   type TurnSkillSelection,
 } from '@sprint-coder/contracts';
 import type { PreparedContext } from './context-ledger';
@@ -2739,36 +2740,7 @@ export class IpcRouter {
       IPC_CHANNELS.runtimeFailureDiagnosticGet,
       runtimeFailureDiagnosticQuerySchema,
       runtimeFailureDiagnosticExportSchema,
-      (input) => {
-        const diagnostic = this.persistence.getRuntimeFailureDiagnostic(input);
-        if (
-          diagnostic === null &&
-          input.turnId !== undefined &&
-          input.diagnosticId === undefined &&
-          !input.workerOnly
-        ) {
-          const reasonCode = this.persistence.getMainTurnFailure(input.taskId, input.turnId);
-          if (reasonCode === null) return null;
-          const stage =
-            reasonCode === 'team_workspace_unavailable'
-              ? 'workspace_prepare'
-              : reasonCode === 'team_workers_missing'
-                ? 'team_completion'
-                : 'runtime_start';
-          return JSON.stringify({ source: 'main', stage, reasonCode }, null, 2);
-        }
-        if (
-          diagnostic === null ||
-          diagnostic.taskId !== input.taskId ||
-          (input.turnId !== undefined && diagnostic.turnId !== input.turnId) ||
-          (input.diagnosticId !== undefined && diagnostic.diagnosticId !== input.diagnosticId) ||
-          (input.workerOnly === true
-            ? diagnostic.attemptId === undefined
-            : input.turnId !== undefined && diagnostic.attemptId !== undefined)
-        )
-          return null;
-        return JSON.stringify(diagnostic, null, 2);
-      },
+      (input) => exportTurnFailureDiagnostic(this.persistence, input),
     );
     this.handle(
       IPC_CHANNELS.attachmentsCapability,
@@ -11397,7 +11369,10 @@ export class IpcRouter {
         turnId,
         'failed',
         undefined,
-        mainFailure ?? cliTurnFailureReason(error.code),
+        (mainFailure === undefined
+          ? undefined
+          : mainTurnFailureReasonSchema.safeParse(mainFailure).data) ??
+          cliTurnFailureReason(error.code),
       );
     });
   }
@@ -11703,6 +11678,48 @@ export function countRequiredTeamWorkers(
       kind === 'worker' &&
       (state !== 'stopped' || duringTurn(createdAt) || assignedOrStoppedDuringTurn.has(id)),
   ).length;
+}
+
+export function exportTurnFailureDiagnostic(
+  persistence: Pick<PersistenceClient, 'getRuntimeFailureDiagnostic' | 'getMainTurnFailure'>,
+  input: z.infer<typeof runtimeFailureDiagnosticQuerySchema>,
+): string | null {
+  const diagnostic = persistence.getRuntimeFailureDiagnostic(input);
+  if (
+    diagnostic === null &&
+    input.turnId !== undefined &&
+    input.diagnosticId === undefined &&
+    !input.workerOnly
+  ) {
+    const reasonCode = persistence.getMainTurnFailure(input.taskId, input.turnId);
+    if (reasonCode === null) return null;
+    if (reasonCode === 'cli_failed') {
+      // An older turn may only have a generic CLI failure marker, with no adapter evidence.
+      return JSON.stringify(
+        { source: 'main', stage: 'runtime_unknown', reasonCode: 'runtime_failed_unknown' },
+        null,
+        2,
+      );
+    }
+    const stage =
+      reasonCode === 'team_workspace_unavailable'
+        ? 'workspace_prepare'
+        : reasonCode === 'team_workers_missing'
+          ? 'team_completion'
+          : 'runtime_start';
+    return JSON.stringify({ source: 'main', stage, reasonCode }, null, 2);
+  }
+  if (
+    diagnostic === null ||
+    diagnostic.taskId !== input.taskId ||
+    (input.turnId !== undefined && diagnostic.turnId !== input.turnId) ||
+    (input.diagnosticId !== undefined && diagnostic.diagnosticId !== input.diagnosticId) ||
+    (input.workerOnly === true
+      ? diagnostic.attemptId === undefined
+      : input.turnId !== undefined && diagnostic.attemptId !== undefined)
+  )
+    return null;
+  return JSON.stringify(diagnostic, null, 2);
 }
 
 export function requiredTeamWorkerFailure(
