@@ -995,10 +995,17 @@ import {
   OpenAICompatibleProviderClient,
 } from './openai-compatible-provider-client';
 import {
+  ProviderEndpointConsentCanceledError,
   ProviderEndpointConsentChallenges,
   ProviderEndpointPolicy,
   type PreparedProviderEndpoint,
 } from './provider-endpoint-policy';
+import {
+  WEB_SEARCH_NOT_RUN_NOTICE,
+  WEB_SEARCH_UNAVAILABLE_GUIDANCE,
+  providerToolIsWebSearch,
+  requestsWebSearch,
+} from './provider-web-search';
 import {
   MODEL_TASK_TITLE_TIMEOUT_MS,
   TASK_TITLE_PROMPT,
@@ -3414,8 +3421,7 @@ export class IpcRouter {
               cancelId: 0,
               noLink: true,
             });
-            if (confirmation.response !== 1)
-              throw new Error('Local Provider endpoint consent was canceled');
+            if (confirmation.response !== 1) throw new ProviderEndpointConsentCanceledError();
           }
           endpoint = this.providerEndpointChallenges.confirm(
             preparedEndpoint.challenge,
@@ -8850,8 +8856,7 @@ export class IpcRouter {
           cancelId: 0,
           noLink: true,
         });
-        if (confirmation.response !== 1)
-          throw new Error('Local Provider endpoint consent was canceled');
+        if (confirmation.response !== 1) throw new ProviderEndpointConsentCanceledError();
       }
       const endpoint = this.providerEndpointChallenges.confirm(
         prepared.challenge,
@@ -10156,6 +10161,25 @@ export class IpcRouter {
             ].join('\n'),
           });
       }
+      // An API Provider Leader has no web search or fetch tool (issue #1640). Say so as an app fact,
+      // and when the user's own words asked for a search, show it before the answer so the reply
+      // cannot pass for a search result. Nothing is sent anywhere for this.
+      const webSearchUnavailable =
+        !externalCli && !roundTools.some((tool) => providerToolIsWebSearch(tool.name));
+      if (webSearchUnavailable)
+        messages.unshift({ role: 'system', content: WEB_SEARCH_UNAVAILABLE_GUIDANCE });
+      if (webSearchUnavailable && requestsWebSearch(started.event.userMessage.content))
+        await this.mailbox.run(taskId, () => {
+          if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
+          this.publish(
+            this.persistence.appendDelta(
+              taskId,
+              started.turnId,
+              messageId,
+              `${WEB_SEARCH_NOT_RUN_NOTICE}\n\n`,
+            ),
+          );
+        });
       const seenProviderToolCallIds = new Set<string>();
       let aggregateUsage: NormalizedProviderUsage | undefined;
       let finished = false;

@@ -8,6 +8,10 @@ import {
   type RequestInit as UndiciRequestInit,
 } from 'undici';
 import type { ProviderFetch } from './openai-provider-client';
+import {
+  PROVIDER_ENDPOINT_CONSENT_CANCELED_MESSAGE,
+  PROVIDER_ENDPOINT_CONSENT_EXPIRED_MESSAGE,
+} from '../provider-endpoint-consent-messages';
 
 export type ProviderEndpointAddress = Readonly<{ address: string; family: 4 | 6 }>;
 
@@ -140,11 +144,32 @@ export type ProviderEndpointConsentChallenge = Readonly<{
   expiresAt: string;
 }>;
 
+/** A consent challenge outlived its lifetime. It stays refused; only a new challenge can succeed. */
+export class ProviderEndpointConsentExpiredError extends Error {
+  readonly code = 'PROVIDER_ENDPOINT_CONSENT_EXPIRED';
+  constructor() {
+    super(PROVIDER_ENDPOINT_CONSENT_EXPIRED_MESSAGE);
+    this.name = 'ProviderEndpointConsentExpiredError';
+  }
+}
+
+export class ProviderEndpointConsentCanceledError extends Error {
+  readonly code = 'PROVIDER_ENDPOINT_CONSENT_CANCELED';
+  constructor() {
+    super(PROVIDER_ENDPOINT_CONSENT_CANCELED_MESSAGE);
+    this.name = 'ProviderEndpointConsentCanceledError';
+  }
+}
+
+const MAX_REMEMBERED_EXPIRED_CHALLENGES = 64;
+
 export class ProviderEndpointConsentChallenges {
   private readonly pending = new Map<
     string,
     Readonly<{ endpoint: PreparedProviderEndpoint; expiresAtMs: number }>
   >();
+  /** Challenges pruned for age, so a late confirmation is reported as expired, not unknown. */
+  private readonly expired = new Set<string>();
 
   constructor(
     private readonly policy = new ProviderEndpointPolicy(),
@@ -169,8 +194,11 @@ export class ProviderEndpointConsentChallenges {
   confirm(challenge: string, endpointDigest: string): PreparedProviderEndpoint {
     const prepared = this.pending.get(challenge);
     this.pending.delete(challenge);
+    const wasPruned = this.expired.delete(challenge);
+    if (prepared === undefined && !wasPruned)
+      throw new Error('Provider endpoint challenge is missing');
     if (prepared === undefined || prepared.expiresAtMs < this.now())
-      throw new Error('Provider endpoint challenge is missing or expired');
+      throw new ProviderEndpointConsentExpiredError();
     if (prepared.endpoint.digest !== endpointDigest)
       throw new Error('Provider endpoint challenge digest does not match');
     return prepared.endpoint;
@@ -178,12 +206,20 @@ export class ProviderEndpointConsentChallenges {
 
   cancel(challenge: string): void {
     this.pending.delete(challenge);
+    this.expired.delete(challenge);
   }
 
   private prune(): void {
     const now = this.now();
     for (const [challenge, prepared] of this.pending)
-      if (prepared.expiresAtMs < now) this.pending.delete(challenge);
+      if (prepared.expiresAtMs < now) {
+        this.pending.delete(challenge);
+        this.expired.add(challenge);
+      }
+    for (const challenge of this.expired) {
+      if (this.expired.size <= MAX_REMEMBERED_EXPIRED_CHALLENGES) break;
+      this.expired.delete(challenge);
+    }
   }
 }
 

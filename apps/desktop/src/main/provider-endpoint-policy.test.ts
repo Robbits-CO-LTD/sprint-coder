@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import {
   ProviderEndpointPolicy,
   ProviderEndpointConsentChallenges,
+  ProviderEndpointConsentExpiredError,
   fetchWithProviderEndpointPolicy,
   isLoopbackAddress,
   isPublicAddress,
@@ -369,13 +370,73 @@ describe('ProviderEndpointPolicy', () => {
       'digest does not match',
     );
     expect(() => challenges.confirm(prepared.challenge, prepared.endpoint.digest)).toThrow(
-      'missing or expired',
+      'is missing',
     );
 
     const expired = await challenges.prepare('http://localhost:11434/v1');
     now += 120_001;
     expect(() => challenges.confirm(expired.challenge, expired.endpoint.digest)).toThrow(
-      'missing or expired',
+      ProviderEndpointConsentExpiredError,
+    );
+  });
+
+  // The five cases of issue #1643, on a test clock.
+  it('reports an expired consent as expired, never reuses it, and lets a fresh one succeed', async () => {
+    let now = Date.parse('2026-12-14T00:00:00.000Z');
+    let sequence = 0;
+    const challenges = new ProviderEndpointConsentChallenges(
+      policy({ localhost: [{ address: '127.0.0.1', family: 4 }] }),
+      () => now,
+      () => `challenge-${++sequence}`,
+    );
+
+    // 1. Confirmed within its lifetime.
+    const inTime = await challenges.prepare('http://localhost:8080/v1');
+    now += 119_000;
+    expect(challenges.confirm(inTime.challenge, inTime.endpoint.digest).trust).toBe(
+      'trusted-local',
+    );
+
+    // 2. Confirmed 121 seconds later: refused as expired, and stays refused.
+    const late = await challenges.prepare('http://localhost:8080/v1');
+    now += 121_000;
+    let error: unknown;
+    try {
+      challenges.confirm(late.challenge, late.endpoint.digest);
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(ProviderEndpointConsentExpiredError);
+    expect((error as ProviderEndpointConsentExpiredError).code).toBe(
+      'PROVIDER_ENDPOINT_CONSENT_EXPIRED',
+    );
+    expect(String(error)).not.toContain('localhost');
+    expect(() => challenges.confirm(late.challenge, late.endpoint.digest)).toThrow('is missing');
+
+    // An expiry noticed while pruning for another attempt is still reported as expired.
+    const pruned = await challenges.prepare('http://localhost:8080/v1');
+    now += 121_000;
+    await challenges.prepare('http://localhost:8080/v1');
+    expect(() => challenges.confirm(pruned.challenge, pruned.endpoint.digest)).toThrow(
+      ProviderEndpointConsentExpiredError,
+    );
+
+    // 3. The retry is a new challenge with a new confirmation, and it succeeds.
+    const retry = await challenges.prepare('http://localhost:8080/v1');
+    expect(retry.challenge).not.toBe(late.challenge);
+    expect(challenges.confirm(retry.challenge, retry.endpoint.digest).trust).toBe('trusted-local');
+
+    // 4. Canceled: the challenge is gone, not expired.
+    const canceled = await challenges.prepare('http://localhost:8080/v1');
+    challenges.cancel(canceled.challenge);
+    expect(() => challenges.confirm(canceled.challenge, canceled.endpoint.digest)).toThrow(
+      'is missing',
+    );
+
+    // 5. A wrong endpoint is still an input problem, not an expiry.
+    const wrong = await challenges.prepare('http://localhost:8080/v1');
+    expect(() => challenges.confirm(wrong.challenge, '0'.repeat(64))).toThrow(
+      'digest does not match',
     );
   });
 });

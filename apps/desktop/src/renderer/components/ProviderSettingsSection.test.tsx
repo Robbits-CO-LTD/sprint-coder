@@ -396,6 +396,20 @@ describe('providerCreateErrorMessage', () => {
     ).toBe(`${CREATE_ERROR}（コード: PROVIDER_FAILED）`);
   });
 
+  it('tells an expired or canceled endpoint consent apart from bad input (issue #1643)', () => {
+    const expired = providerCreateErrorMessage(
+      new Error(
+        "Error invoking remote method 'providers:create-profile-connection': Error: Provider endpoint consent expired before it was confirmed",
+      ),
+    );
+    expect(expired).toContain('有効期限（2分）を過ぎた');
+    expect(expired).toContain('もう一度「追加」を押してください');
+    expect(expired).not.toBe(CREATE_ERROR);
+    expect(
+      providerCreateErrorMessage(new Error('Error: Local Provider endpoint consent was canceled')),
+    ).toBe('接続先の許可をキャンセルしたため、接続を追加しませんでした。');
+  });
+
   it('recognizes a sanitized secure-storage error after contextBridge serialization', () => {
     expect(
       providerCreateErrorMessage({

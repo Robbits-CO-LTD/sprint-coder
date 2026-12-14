@@ -8,6 +8,12 @@ import type {
 } from '@sprint-coder/contracts';
 import { useAppStore } from '../store/appStore';
 import { providerStorageGuidance } from '../../provider-storage-guidance';
+import {
+  PROVIDER_ENDPOINT_CONSENT_CANCELED_GUIDANCE,
+  PROVIDER_ENDPOINT_CONSENT_CANCELED_MESSAGE,
+  PROVIDER_ENDPOINT_CONSENT_EXPIRED_GUIDANCE,
+  PROVIDER_ENDPOINT_CONSENT_EXPIRED_MESSAGE,
+} from '../../provider-endpoint-consent-messages';
 import { ChevronDown, Eye, EyeOff, Plus, RefreshCw, X } from './icons';
 import { ModelAuthorIcon } from './ModelAuthorIcon';
 import { CLI_CHECKING_LABEL, CLI_RECHECK_LABEL } from '../lib/runtime-labels';
@@ -458,6 +464,11 @@ export function providerCreateErrorMessage(error: unknown): string {
     errorText.includes(message),
   );
   if (guidance !== undefined) return `接続を追加できませんでした。${guidance}`;
+  // Not an input problem: the confirmation timed out or was canceled (issue #1643).
+  if (errorText.includes(PROVIDER_ENDPOINT_CONSENT_EXPIRED_MESSAGE))
+    return PROVIDER_ENDPOINT_CONSENT_EXPIRED_GUIDANCE;
+  if (errorText.includes(PROVIDER_ENDPOINT_CONSENT_CANCELED_MESSAGE))
+    return PROVIDER_ENDPOINT_CONSENT_CANCELED_GUIDANCE;
   if (error !== null && typeof error === 'object') {
     const record = error as { code?: unknown };
     if (typeof record.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(record.code))
