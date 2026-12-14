@@ -33,6 +33,7 @@ import {
   executionSpecContentDigest,
   executionSpecPathGuard,
   isWindowsVersionProbe,
+  windowsSandboxRunnerArguments,
   posixSupervisorCommand,
   posixGroupSignalIsAuthorized,
   argvRepeatsExecutable,
@@ -250,6 +251,67 @@ describe('CommandRunner', () => {
       }
     },
   );
+  it('names interpreter runtime folders only for an ordinary Windows sandbox command', () => {
+    const base = {
+      network: false,
+      workspacePath: 'C:\\work',
+      protectedHome: 'C:\\Users\\fixture',
+      useExistingImageAccess: false,
+      command: ['C:\\tmp\\bin\\image.exe', '-c', 'print(1)'],
+    };
+    const prefix = ['workspace-write', 'C:\\work', '--protected-home', 'C:\\Users\\fixture'];
+    const roots = ['C:\\Python313\\Lib', 'C:\\Python313\\DLLs'];
+    expect(
+      windowsSandboxRunnerArguments({ ...base, versionProbe: false, runtimeReadRoots: roots }),
+    ).toEqual([
+      '--exec',
+      ...prefix,
+      '--runtime-read',
+      JSON.stringify(roots),
+      '--',
+      ...base.command,
+    ]);
+    // `--exec-version` accepts exactly one `--version` after `--`, so it never names a runtime.
+    expect(
+      windowsSandboxRunnerArguments({
+        ...base,
+        versionProbe: true,
+        network: true,
+        useExistingImageAccess: true,
+        runtimeReadRoots: roots,
+        command: ['C:\\tmp\\bin\\image.exe', '--version'],
+      }),
+    ).toEqual([
+      '--exec-version',
+      'workspace-write-network',
+      ...prefix.slice(1),
+      '--use-existing-image-access',
+      '--',
+      'C:\\tmp\\bin\\image.exe',
+      '--version',
+    ]);
+    expect(
+      windowsSandboxRunnerArguments({
+        ...base,
+        versionProbe: false,
+        useExistingImageAccess: true,
+        runtimeReadRoots: roots,
+      }),
+    ).toEqual([
+      '--exec',
+      ...prefix,
+      '--use-existing-image-access',
+      '--runtime-read',
+      JSON.stringify(roots),
+      '--',
+      ...base.command,
+    ]);
+    for (const runtimeReadRoots of [undefined, []])
+      expect(
+        windowsSandboxRunnerArguments({ ...base, versionProbe: false, runtimeReadRoots }),
+      ).toEqual(['--exec', ...prefix, '--', ...base.command]);
+  });
+
   executionIt('never appends a later small chunk after output has been truncated', async () => {
     const root = await workspace();
     const chunks: CommandOutputChunk[] = [];

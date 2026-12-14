@@ -120,6 +120,7 @@ fn main() -> ExitCode {
             (args[2] == "workspace-write-network").then(|| Path::new(&args[5])),
             true,
             false,
+            None,
         ));
     }
     #[cfg(target_os = "windows")]
@@ -141,6 +142,44 @@ fn main() -> ExitCode {
             (args[2] == "workspace-write-network").then(|| Path::new(&args[5])),
             true,
             true,
+            None,
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    let use_existing_image_access = args
+        .get(6)
+        .is_some_and(|argument| argument == "--use-existing-image-access");
+    #[cfg(target_os = "windows")]
+    let runtime_read_index = if use_existing_image_access { 7 } else { 6 };
+    // Runtime directories are narrowly scoped to this command and omitted from version probes.
+    #[cfg(target_os = "windows")]
+    if args.len() >= runtime_read_index + 4
+        && args[1] == "--exec"
+        && matches!(
+            args[2].as_str(),
+            "workspace-write" | "workspace-write-network"
+        )
+        && args[4] == "--protected-home"
+        && args[runtime_read_index] == "--runtime-read"
+        && args[runtime_read_index + 2] == "--"
+    {
+        let Ok(directories) =
+            serde_json::from_str::<Vec<std::path::PathBuf>>(&args[runtime_read_index + 1])
+        else {
+            eprintln!("runtime read directories rejected");
+            return ExitCode::from(64);
+        };
+        return ExitCode::from(windows_backend::execute(
+            Path::new(&args[3]),
+            &args[runtime_read_index + 3],
+            &args[runtime_read_index + 4..],
+            (args[2] == "workspace-write-network").then(|| Path::new(&args[5])),
+            false,
+            use_existing_image_access,
+            Some(windows_backend::RuntimeRead {
+                directories,
+                protected_home: Path::new(&args[5]),
+            }),
         ));
     }
     #[cfg(target_os = "windows")]
@@ -151,7 +190,7 @@ fn main() -> ExitCode {
             "workspace-write" | "workspace-write-network"
         )
         && args[4] == "--protected-home"
-        && args[6] == "--use-existing-image-access"
+        && use_existing_image_access
         && args[7] == "--"
     {
         return ExitCode::from(windows_backend::execute(
@@ -161,6 +200,7 @@ fn main() -> ExitCode {
             (args[2] == "workspace-write-network").then(|| Path::new(&args[5])),
             false,
             true,
+            None,
         ));
     }
     if args.len() >= 8
@@ -815,6 +855,7 @@ fn execute_workspace_command(
         None,
         false,
         false,
+        None,
     ))
 }
 
@@ -832,6 +873,7 @@ fn execute_network_workspace_command(
         Some(protected_home),
         false,
         false,
+        None,
     ))
 }
 

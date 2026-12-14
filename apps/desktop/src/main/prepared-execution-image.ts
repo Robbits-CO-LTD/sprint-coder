@@ -45,6 +45,11 @@ export type PreparedExecutionImage = Readonly<{
   identity: string;
   environment?: Readonly<Record<string, string>>;
   linuxSealedSources?: readonly string[];
+  /**
+   * Windows only: folders of the approved interpreter installation that the sealed copy reads its
+   * standard library from. The sandbox may read them for this command only.
+   */
+  windowsRuntimeReadRoots?: readonly string[];
   close(): Promise<void>;
 }>;
 
@@ -233,7 +238,8 @@ export async function prepareExecutionImage(
       }
     }
     assertDigestAndSize(heldBytes, expected);
-    if (process.platform === 'win32' && (!trustedWindowsPath || installationRoots !== undefined))
+    let windowsRuntimeReadRoots: readonly string[] | undefined;
+    if (process.platform === 'win32' && (!trustedWindowsPath || installationRoots !== undefined)) {
       windowsDependencyIds.push(
         ...(await prepareWindowsSideBySideImages(
           installationRoots === undefined ? imageDirectory : dirname(expected.canonicalPath),
@@ -241,6 +247,9 @@ export async function prepareExecutionImage(
           installationRoots !== undefined,
         )),
       );
+    }
+    if (process.platform === 'win32' && !trustedWindowsPath)
+      windowsRuntimeReadRoots = await prepareWindowsPythonRuntime(imageDirectory, expected);
     const digest = sha256(heldBytes);
     const shebang =
       process.platform === 'win32' || (expected.mode & 0o111) === 0
@@ -375,6 +384,7 @@ export async function prepareExecutionImage(
         ),
       ),
       ...(environment === undefined ? {} : { environment }),
+      ...(windowsRuntimeReadRoots === undefined ? {} : { windowsRuntimeReadRoots }),
       async close(): Promise<void> {
         try {
           await interpreter?.close();
@@ -670,6 +680,62 @@ async function prepareWindowsSideBySideImages(
   } catch (error) {
     for (const id of heldIds) windowsAddon().closePreparedExecutionImage(id);
     throw error;
+  }
+}
+
+const WINDOWS_PYTHON_RUNTIME_DLL = /^python3\d{1,2}\.dll$/u;
+
+/**
+ * CPython locates its standard library from the folder of the running executable. The sealed copy
+ * runs from a fresh folder that has only the executable and its DLLs, so `import encodings` fails
+ * and every script exits 1 while `--version` still works. Point the copy back at the approved
+ * installation the way a venv does (`pyvenv.cfg`, honored under `-I` as well), and return the
+ * installation's library folders for the sandbox to read.
+ *
+ * Only `Lib` and `DLLs` are returned, never the installation folder itself: an inheritable grant
+ * there would rewrite the security descriptor, and so the ctime, of the approved `python.exe` and
+ * fail the sealed identity of a concurrent command (two Team Workers). The library is read in place
+ * like any other file the command opens; only the executable and its DLLs are sealed copies.
+ * An embeddable distribution (`._pth`, `pythonXY.zip` beside the executable) is not supported here.
+ */
+async function prepareWindowsPythonRuntime(
+  imageDirectory: string,
+  expected: SealedExecutableIdentity,
+): Promise<readonly string[] | undefined> {
+  const runtime = (expected.dependencies ?? []).some((dependency) =>
+    WINDOWS_PYTHON_RUNTIME_DLL.test(
+      (dependency.importName ?? basename(dependency.canonicalPath)).toLowerCase(),
+    ),
+  );
+  if (!runtime) return undefined;
+  const home = dirname(expected.canonicalPath);
+  // The landmark CPython itself searches for. Without it this is not a standard installation.
+  if (!(await isRegularFile(join(home, 'Lib', 'os.py')))) return undefined;
+  await writeFile(join(imageDirectory, 'pyvenv.cfg'), windowsPythonVenvConfig(home), {
+    flag: 'wx',
+  });
+  const roots = [join(home, 'Lib')];
+  if (await isDirectory(join(home, 'DLLs'))) roots.push(join(home, 'DLLs'));
+  return Object.freeze(roots);
+}
+
+export function windowsPythonVenvConfig(home: string): string {
+  return `home = ${win32.normalize(home)}\r\ninclude-system-site-packages = true\r\n`;
+}
+
+async function isRegularFile(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
   }
 }
 
