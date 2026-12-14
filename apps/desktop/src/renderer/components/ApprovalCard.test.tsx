@@ -374,8 +374,52 @@ describe('ApprovalCard Project memory and Skill package approvals (Issue #546)',
     expect(html).toMatch(/data-testid="approval-allow-once"(?![^>]*disabled)/);
   });
 
+  // Issue #1637: improving an installed Skill shows what changes, file by file.
+  it('shows every changed line of a Skill update before it is applied', () => {
+    const html = renderToStaticMarkup(
+      <ApprovalCard
+        approval={{
+          ...draftApproval,
+          toolName: 'skill_update',
+          target: 'Skill「release-notes」の更新',
+          execution: JSON.stringify({
+            skillUpdate: {
+              changes: [
+                {
+                  diff: '- List changes.\n+ List changes by area.',
+                  path: 'SKILL.md',
+                  status: 'changed',
+                },
+                { diff: '+ echo synthetic', path: 'scripts/run.sh', status: 'added' },
+              ],
+              skillId: 'release-notes',
+            },
+          }),
+        }}
+        busy={false}
+        onDecision={() => undefined}
+      />,
+    );
+    expect(html).toContain('Skill を更新');
+    expect(html).toContain('Skill「release-notes」の更新');
+    expect(html).toContain('以後のタスクでは更新後の内容が使われます');
+    expect(html).toContain('■ SKILL.md（変更）');
+    expect(html).toContain('+ List changes by area.');
+    expect(html).toContain('■ scripts/run.sh（追加）');
+    expect(html).not.toContain('インストールするファイル');
+    expect(html).not.toContain('data-testid="approval-allow-task"');
+    expect(html).toMatch(/data-testid="approval-allow-once"(?![^>]*disabled)/);
+  });
+
   it.each([
     { name: 'memory execution that is not JSON', card: { execution: 'not-json' } },
+    {
+      name: 'Skill update without changes',
+      card: {
+        capability: 'skill.draft.write' as const,
+        execution: JSON.stringify({ skillUpdate: { skillId: 'x', changes: [] } }),
+      },
+    },
     { name: 'memory content that is not a string', card: { execution: '{"content":5}' } },
     {
       name: 'draft without files',

@@ -414,10 +414,13 @@ import { watchWorkspace } from './workspace-watcher';
 import { openWorkspaceFileForEdit, recoverWorkspaceFileForEdit } from './workspace-edit';
 import { executeUserFileSave } from './user-file-save-saga';
 import {
+  applySkillUpdateWithPublicError,
   installSkillWithPublicError,
+  prepareSkillUpdateWithPublicError,
   SkillSettingsError,
   SkillSettingsService,
   skillSettingsPublicError,
+  type SkillUpdatePlan,
 } from './skill-settings-service';
 import { clipPublicMessage } from './zod-issue-message';
 import { SettingsProposalService } from './settings-proposal-service';
@@ -871,6 +874,7 @@ import {
 } from './team-skill';
 import {
   bindBuiltinSkillCreatorForTurn,
+  bindSkillCreatorForImprovement,
   BUILTIN_SKILL_CREATOR_CONTENT,
   BUILTIN_SKILL_CREATOR_DIGEST,
   BUILTIN_SKILL_CREATOR_ID,
@@ -2239,6 +2243,36 @@ export class IpcRouter {
             skillId: installed.ref.skillId,
             kind: installed.kind,
             digest: installed.ref.digest,
+          };
+        },
+        // Issue #1637: improve an installed Skill selected for the Turn. The plan is shown on the
+        // approval card; the write checks the same Turn and policy as skill_install.
+        prepareSkillUpdate: (target, input) =>
+          prepareSkillUpdateWithPublicError(this.skillSettings, target, input),
+        applySkillUpdate: async (plan, context, signal) => {
+          const checkPermission = () => {
+            signal.throwIfAborted();
+            const policy = this.persistence.getPermissionPolicy(context.taskId);
+            if (
+              this.disposed ||
+              this.pendingPermissionChanges.has(context.taskId) ||
+              this.canceledRuntimeTurns.has(context.turnId) ||
+              this.persistence.getActiveTurnId(context.taskId) !== context.turnId ||
+              policy.policyEpoch !== context.policyEpoch ||
+              policy.revokedCapabilities.includes('skill.draft.write')
+            )
+              throw new SkillSettingsError('FORBIDDEN', '現在のタスクではSkillを更新できません。');
+          };
+          checkPermission();
+          const update = plan as SkillUpdatePlan;
+          const updated = await this.updateInstallMutationGate.run(() =>
+            applySkillUpdateWithPublicError(this.skillSettings, update, checkPermission),
+          );
+          return {
+            status: 'updated',
+            skillId: updated.ref.skillId,
+            digest: updated.ref.digest,
+            changedFiles: update.changes.map(({ path, status }) => ({ path, status })),
           };
         },
         projectMemoryTarget: (context) => this.projectMemoryTarget(context),
@@ -7761,7 +7795,7 @@ export class IpcRouter {
     selections: readonly TurnSkillSelection[],
   ): Promise<PersistedTurnSkill[]> {
     const skillRuntime = this.skillRuntimeForTask(taskId);
-    const requested =
+    const bound =
       text === undefined
         ? [...selections]
         : bindBuiltinSkillCreatorForTurn(
@@ -7770,6 +7804,11 @@ export class IpcRouter {
               ? bindBuiltinImagegenSkillForTurn(text, skillRuntime, selections)
               : selections,
           );
+    // Issue #1637: improving a picked Skill brings in the Creator only where it may install.
+    const requested =
+      text !== undefined && this.skillInstallAvailable(taskId)
+        ? bindSkillCreatorForImprovement(text, bound)
+        : bound;
     if (
       requested.some(
         ({ ref }) => ref.source === 'builtin' && ref.skillId === BUILTIN_SKILL_CREATOR_ID,
@@ -8438,11 +8477,18 @@ export class IpcRouter {
         name === PROJECT_MEMORY_MCP_TOOL_NAMES[0] || name === SKILL_INSTALL_MCP_TOOL_NAMES[0],
     );
     if (auxiliaryNames.length === 0) return teamMcp;
-    const managedTools = providerToolsFromSnapshot(snapshot).filter(({ name }) =>
+    const offered = providerToolsFromSnapshot(snapshot);
+    const required = offered.filter(({ name }) =>
       auxiliaryNames.some((allowed) => allowed === name),
     );
+    // Issue #1637: a Skill Creator Turn with an installed Skill selected may also improve it. The
+    // catalog offers skill_update only then, so it goes along when present and is never required.
+    const optional = auxiliaryNames.includes(SKILL_INSTALL_MCP_TOOL_NAMES[0])
+      ? offered.filter(({ name }) => name === 'skill_update')
+      : [];
+    const managedTools = [...required, ...optional];
     if (
-      managedTools.length !== auxiliaryNames.length ||
+      required.length !== auxiliaryNames.length ||
       !this.teamMcpBridge.attachManagedTools(turnId, managedTools, snapshot.digest)
     )
       throw new Error('Codex auxiliary MCP registration is unavailable');

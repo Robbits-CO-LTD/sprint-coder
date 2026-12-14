@@ -26,6 +26,8 @@ import {
   SKILL_INSTALL_TOOL,
   providerWorkspaceGuidance,
   providerTurnToolGuidance,
+  HANDOFF_FILE_GUIDANCE,
+  HANDOFF_WITHOUT_FILE_GUIDANCE,
   ProviderWorkspaceTools,
   projectMemoryAuthorizationFacts,
   providerDisclosureAuthorizationFacts,
@@ -62,6 +64,28 @@ it('explains the actual limits when a folder, model tools, or command execution 
   expect(auxiliaryOnly).toContain('ファイル操作とコマンドは使えません');
   expect(auxiliaryOnly).toContain('依頼されたSkillは skill_install で直接登録');
   expect(auxiliaryOnly).not.toContain('モデルはツール呼び出しに対応していません');
+});
+
+// Issue #1633: a handoff is saved as a new file and reported by its real path only once saved.
+it('tells the model to save a handoff as a new file, or that it cannot be saved this time', () => {
+  const root = { rootId: 'root', label: 'root', path: '/root', role: 'primary' as const };
+  const guidance = (names: string[], toolCalling: boolean | undefined = true) =>
+    providerTurnToolGuidance({
+      platform: 'linux',
+      roots: [root],
+      toolCalling,
+      tools: names.map((name) => ({ name })),
+    });
+  const writable = guidance(['list_workspace', 'exec_command', 'create_file']);
+  expect(writable).toContain(HANDOFF_FILE_GUIDANCE);
+  expect(writable).toContain('既存のファイルは上書きしない');
+  expect(writable).toContain('state が committed のときだけ');
+  expect(writable).toContain('absolutePath');
+  expect(writable).not.toContain(HANDOFF_WITHOUT_FILE_GUIDANCE);
+  const readOnly = guidance(['list_workspace', 'exec_command']);
+  expect(readOnly).toContain(HANDOFF_WITHOUT_FILE_GUIDANCE);
+  expect(readOnly).not.toContain(HANDOFF_FILE_GUIDANCE);
+  expect(guidance([], false)).not.toContain(HANDOFF_WITHOUT_FILE_GUIDANCE);
 });
 const searchRace = vi.hoisted(() => ({ beforeReaddir: null as (() => void) | null }));
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -565,6 +589,91 @@ describe('Provider workspace read tools', () => {
     expect(readSkillReference).not.toHaveBeenCalled();
     await expect(read('example')).resolves.toEqual({ content: 'test reference' });
     expect(readSkillReference).toHaveBeenCalledWith(ref, 'references/a.md', 0);
+    await tools.dispose();
+  });
+
+  // Issue #1637: an installed Skill picked for a Skill Creator Turn can be improved in place.
+  it('offers skill_update only for a picked created Skill and puts the prepared diff on the card', async () => {
+    const authorized: unknown[] = [];
+    const plan = Object.freeze({
+      skillId: 'example',
+      expectedDigest: 'a'.repeat(64),
+      nextDigest: 'b'.repeat(64),
+      files: Object.freeze([Object.freeze({ path: 'SKILL.md', content: 'new' })]),
+      changes: Object.freeze([
+        Object.freeze({ path: 'SKILL.md', status: 'changed', diff: '- old\n+ new' }),
+      ]),
+    });
+    const prepareSkillUpdate = vi.fn(async () => plan);
+    const applySkillUpdate = vi.fn(async () => ({ status: 'updated' }));
+    const tools = new ProviderWorkspaceTools({
+      workspaceFor: () => null,
+      rootIdentityFor: () => undefined,
+      policyEpochFor: () => 1,
+      authorizer: (request) => {
+        authorized.push(request.input);
+        return { decision: 'allow', reason: 'test', beforeExecute: () => true };
+      },
+      auxiliary: {
+        projectMemoryTarget: () => ({ projectId: 'project', projectName: 'test' }),
+        queueProjectMemory: vi.fn(),
+        installSkill: vi.fn(),
+        activateSkill: vi.fn(),
+        prepareSkillUpdate,
+        applySkillUpdate,
+      },
+    });
+    const ref = { source: 'created', skillId: 'example', digest: 'a'.repeat(64) } as const;
+    const builtin = {
+      source: 'builtin',
+      skillId: 'skill-creator',
+      digest: 'c'.repeat(64),
+    } as const;
+    const base = { taskId: 'task-update', workspaceId: null, policyEpoch: 1 } as const;
+    const offered = (turnId: string, options: Parameters<typeof tools.startTurn>[2]) =>
+      tools
+        .startTurn({ ...base, turnId }, 'codex', options)
+        .entries.map(({ providerName }) => providerName);
+    expect(offered('no-pick', { skillInstall: true, selectedSkillRefs: [builtin] })).not.toContain(
+      'skill_update',
+    );
+    expect(offered('no-creator', { selectedSkillRefs: [ref] })).not.toContain('skill_update');
+    expect(offered('update', { skillInstall: true, selectedSkillRefs: [ref, builtin] })).toContain(
+      'skill_update',
+    );
+
+    const call = (callId: string, skillId: string) =>
+      tools.broker.dispatch({
+        ...base,
+        turnId: 'update',
+        callId,
+        providerName: 'skill_update',
+        input: { skillId, kind: 'chat', files: [{ path: 'SKILL.md', content: 'new' }] },
+      });
+    // A Skill not picked for the Turn, even an existing one, is never prepared or written.
+    await expect(call('other', 'other-skill')).rejects.toThrow('選ばれていません');
+    await expect(call('builtin', 'skill-creator')).rejects.toThrow('created');
+    expect(prepareSkillUpdate).not.toHaveBeenCalled();
+
+    await call('picked', 'example');
+    expect(prepareSkillUpdate).toHaveBeenCalledWith(
+      ref,
+      expect.objectContaining({ skillId: 'example' }),
+    );
+    expect(authorized).toEqual([plan]);
+    expect(applySkillUpdate).toHaveBeenCalledWith(plan, expect.anything(), expect.anything());
+    // The card is built from the prepared plan, never from a look-alike.
+    const request = (input: unknown) => ({
+      context: { ...base, turnId: 'update' },
+      callId: 'picked',
+      entry: { providerName: 'skill_update', toolId: 'tool:builtin:auxiliary:skill-update@1' },
+      input,
+    });
+    const facts = approvalFactsForTool(request(plan) as never, 'skill.draft.write');
+    expect(facts).toMatchObject({ resource: { target: 'skill-install:task-update' } });
+    expect(approvalFactsForTool(request({ ...plan }) as never, 'skill.draft.write')).toMatchObject({
+      resource: { target: 'per-call-approval:unbound' },
+    });
     await tools.dispose();
   });
 
