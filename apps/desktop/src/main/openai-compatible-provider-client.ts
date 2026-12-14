@@ -19,6 +19,11 @@ import { openAICompatibleResponseRequest } from './openai-provider-client';
 import { normalizeOpenAIResponsesStream } from './openai-responses-stream';
 import { normalizeOpenAIChatCompletionsStream } from './openai-chat-completions-stream';
 import {
+  classifyProviderContextOverflow,
+  PROVIDER_CONTEXT_LIMIT_CODE,
+  readBoundedErrorBody,
+} from './provider-context-limit';
+import {
   OllamaModelLeaseCoordinator,
   type OllamaModelTarget,
   type ProviderModelLease,
@@ -285,9 +290,24 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
         const retryAfterMs = retryAfter(response.headers.get('retry-after'), this.now());
         if (response.status === 429)
           yield { type: 'rate_limit', retryAfterMs, observedAt: this.now().toISOString() };
+        // A request that does not fit the model is not a tool problem (issue #1639). Servers say
+        // so with 400, 413, 422 or even 500; only the classification and its counts are kept.
+        const contextLimit = [400, 413, 422, 500].includes(response.status)
+          ? classifyProviderContextOverflow(await readBoundedErrorBody(response))
+          : null;
         yield {
           type: 'error',
-          error: normalizeCompatibleHttpError(profile, response.status, retryAfterMs),
+          error:
+            contextLimit === null
+              ? normalizeCompatibleHttpError(profile, response.status, retryAfterMs)
+              : {
+                  category: 'invalid_request',
+                  message: 'Provider input exceeded the model context',
+                  retryable: false,
+                  retryAfterMs: null,
+                  providerCode: PROVIDER_CONTEXT_LIMIT_CODE,
+                  contextLimit,
+                },
         };
         return;
       }

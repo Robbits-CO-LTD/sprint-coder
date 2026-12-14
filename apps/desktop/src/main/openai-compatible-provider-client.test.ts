@@ -136,6 +136,57 @@ describe('OpenAICompatibleProviderClient', () => {
     expect(cancelled).toBe(true);
     expect(stream.locked).toBe(false);
   });
+  it.each([
+    {
+      status: 400,
+      body: JSON.stringify({
+        error: {
+          message: 'the request exceeds the available context size, try increasing it',
+          type: 'exceed_context_size_error',
+          n_prompt_tokens: 15722,
+          n_ctx: 8192,
+        },
+      }),
+      code: 'context_length_exceeded',
+    },
+    {
+      status: 500,
+      body: 'rpc error: desc = prompt is too long for the context window',
+      code: 'context_length_exceeded',
+    },
+    { status: 400, body: '{"error":{"message":"tools are not supported"}}', code: 'http_400' },
+    { status: 400, body: '', code: 'http_400' },
+  ])(
+    'tells a context overflow apart from other $status responses (issue #1639)',
+    async ({ status, body, code }) => {
+      const client = new OpenAICompatibleProviderClient(
+        registry(),
+        () => approvedCredential(profile, 'test-key'),
+        async () => new Response(body, { status }),
+      );
+      const events = await collect(
+        client.execute(
+          connection,
+          {
+            executionId: `context-${status}-${code}`,
+            connectionId: connection.id,
+            modelId: 'model-a',
+            messages: [{ role: 'user', content: 'hello' }],
+          },
+          new AbortController().signal,
+        ),
+      );
+      const error = events.find((event) => event.type === 'error');
+      expect(error).toMatchObject({ type: 'error', error: { providerCode: code } });
+      // The server's words are never carried on.
+      expect(JSON.stringify(events)).not.toContain('rpc error');
+      expect(JSON.stringify(events)).not.toContain('available context size');
+      if (status === 400 && code === 'context_length_exceeded')
+        expect(error).toMatchObject({
+          error: { retryable: false, contextLimit: { inputTokens: 15722, contextWindow: 8192 } },
+        });
+    },
+  );
   it('does not start a request for a pre-aborted execution', async () => {
     const providerFetch = vi.fn();
     const client = new OpenAICompatibleProviderClient(

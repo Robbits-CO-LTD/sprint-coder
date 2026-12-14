@@ -2053,9 +2053,23 @@ export type QueuedInput = z.infer<typeof queuedInputSchema>;
 
 export const contextUsageSchema = z
   .object({
+    /** Sprint Coder's own estimate (about 3 characters a token) against its internal budget. */
     usedTokens: z.number().int().nonnegative(),
+    /** The internal history budget, not the model's context window (issue #1644). */
     hardCapTokens: z.number().int().positive(),
     projectTokens: z.number().int().nonnegative().default(0),
+    /**
+     * The last Provider request of this Task as the server measured it (`prompt_tokens` of its final
+     * round, tool definitions and results included), and the model's context window when the
+     * catalog knows it. Absent before any measured request (issue #1644).
+     */
+    lastRequest: z
+      .object({
+        inputTokens: z.number().int().nonnegative(),
+        contextWindow: z.number().int().positive().nullable(),
+      })
+      .strict()
+      .optional(),
     fragments: z.array(
       z
         .object({
@@ -3258,6 +3272,17 @@ export const normalizedProviderErrorSchema = z
     retryable: z.boolean(),
     retryAfterMs: z.number().int().nonnegative().nullable(),
     providerCode: z.string().min(1).max(128).nullable(),
+    /**
+     * Only with providerCode `context_length_exceeded`: the counts the server stated, never its
+     * response text (issue #1639).
+     */
+    contextLimit: z
+      .object({
+        inputTokens: z.number().int().positive().nullable(),
+        contextWindow: z.number().int().positive().nullable(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 export type NormalizedProviderError = z.infer<typeof normalizedProviderErrorSchema>;

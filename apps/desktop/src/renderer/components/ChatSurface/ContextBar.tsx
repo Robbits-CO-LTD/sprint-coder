@@ -24,6 +24,54 @@ const SOURCE_LABEL: Record<ContextUsage['fragments'][number]['source'], string> 
 
 const WARNING_THRESHOLD_PCT = 80;
 
+export type ContextUsageView = Readonly<{
+  /** Percent shown on the chip, or null when there is nothing to compare against. */
+  pct: number | null;
+  /** True when `pct` is the server's measurement against the model's real context window. */
+  measured: boolean;
+  warning: boolean;
+  /** Plain-language lines for the breakdown, each naming its source and unit (issue #1644). */
+  lines: readonly string[];
+}>;
+
+/**
+ * Which numbers the context chip may show. The internal budget (32,000) is Sprint Coder's own
+ * history limit, not the model's, and the estimate leaves out tool definitions, so neither may be
+ * shown as if the server had measured it. The chip uses the last request's measured input against
+ * the model's context window when both are known, and otherwise says it is an estimate.
+ */
+export function contextUsageView(usage: ContextUsage): ContextUsageView {
+  const last = usage.lastRequest;
+  const estimate = `Sprint Coderの推定（ツール定義を含まない）: 約${usage.usedTokens.toLocaleString()} / 内部の管理上限 ${usage.hardCapTokens.toLocaleString()} tokens`;
+  if (last === undefined) {
+    const pct = Math.min(999, Math.ceil((usage.usedTokens / usage.hardCapTokens) * 100));
+    return {
+      pct,
+      measured: false,
+      warning: pct > WARNING_THRESHOLD_PCT,
+      lines: [estimate, 'モデルの上限: まだ送信していないため不明'],
+    };
+  }
+  const measuredLine = `直近の送信（接続先の実測）: ${last.inputTokens.toLocaleString()} tokens`;
+  if (last.contextWindow === null)
+    return {
+      pct: null,
+      measured: false,
+      warning: false,
+      lines: [measuredLine, 'モデルの上限: 不明（接続先から取得できません）', estimate],
+    };
+  const pct = Math.min(999, Math.round((last.inputTokens / last.contextWindow) * 1000) / 10);
+  return {
+    pct,
+    measured: true,
+    warning: pct > WARNING_THRESHOLD_PCT,
+    lines: [
+      `${measuredLine} / モデルの上限 ${last.contextWindow.toLocaleString()} tokens（${pct}%）`,
+      estimate,
+    ],
+  };
+}
+
 // ContextBar: Project / usage (§4.2). Access mode lives beside the Composer's plus button because
 // it configures the next send; keeping it in this row made that action look like Project metadata.
 export function ContextBar({ taskId }: { taskId: string }) {
@@ -266,8 +314,14 @@ function ContextUsageChip({ taskId }: { taskId: string }) {
     return <span className="ctx-chip">context —</span>;
   }
 
-  const pct = Math.min(999, Math.ceil((usage.usedTokens / usage.hardCapTokens) * 100));
-  const warning = pct > WARNING_THRESHOLD_PCT;
+  const view = contextUsageView(usage);
+  const { warning } = view;
+  const chipText =
+    view.pct === null
+      ? 'context ?'
+      : view.measured
+        ? `context ${view.pct}%`
+        : `context 約${view.pct}%`;
 
   return (
     <div
@@ -286,15 +340,26 @@ function ContextUsageChip({ taskId }: { taskId: string }) {
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        title="コンテキスト使用量の内訳を表示"
+        title={
+          view.measured
+            ? '直近の送信の実測とモデルの上限です。内訳を表示'
+            : 'Sprint Coderの推定です。内訳を表示'
+        }
       >
-        <span className={warning ? 'ctx-usage-warning' : undefined}>context {pct}%</span>
+        <span className={warning ? 'ctx-usage-warning' : undefined}>{chipText}</span>
       </button>
       {open && (
         <div className="ctx-usage-popover" role="dialog" aria-label="コンテキスト使用量の内訳">
-          <div className={warning ? 'ctx-usage-total ctx-usage-warning' : 'ctx-usage-total'}>
-            {usage.usedTokens.toLocaleString()} / {usage.hardCapTokens.toLocaleString()} tokens
-          </div>
+          {view.lines.map((line, index) => (
+            <div
+              key={line}
+              className={
+                index === 0 && warning ? 'ctx-usage-total ctx-usage-warning' : 'ctx-usage-total'
+              }
+            >
+              {line}
+            </div>
+          ))}
           <ul className="ctx-usage-list">
             {usage.fragments.map((fragment) => (
               <li key={fragment.source} className="ctx-usage-row">

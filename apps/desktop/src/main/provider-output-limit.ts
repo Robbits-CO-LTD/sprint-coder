@@ -1,4 +1,9 @@
 import type { CanonicalProviderEvent } from '@sprint-coder/contracts';
+import {
+  PROVIDER_CONTEXT_LIMIT_CODE,
+  providerContextLimitMessage,
+  type ProviderContextLimit,
+} from './provider-context-limit';
 
 export const PROVIDER_OUTPUT_LIMIT_MESSAGE =
   '出力トークン上限のため回答が途中で終了しました。出力範囲を絞って再試行してください。';
@@ -10,8 +15,13 @@ export const GEMINI_PROMPT_BLOCKED_MESSAGE =
 export const GEMINI_RESPONSE_FILTERED_MESSAGE =
   'Gemini のフィルターにより回答の生成が停止しました。';
 
-export function providerFailureMessage(code: string | null): string | undefined {
+export function providerFailureMessage(
+  code: string | null,
+  contextLimit?: ProviderContextLimit,
+): string | undefined {
   switch (code) {
+    case PROVIDER_CONTEXT_LIMIT_CODE:
+      return providerContextLimitMessage(contextLimit);
     case 'output_token_limit':
       return PROVIDER_OUTPUT_LIMIT_MESSAGE;
     case 'empty_response':

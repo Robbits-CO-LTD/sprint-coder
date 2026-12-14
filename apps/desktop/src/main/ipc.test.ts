@@ -8457,6 +8457,8 @@ describe('Provider workspace tool capability fallback', () => {
       'gemini_prompt_blocked',
       'gemini_response_filtered',
       'output_token_limit',
+      // A request that does not fit the model is not a tool problem (issue #1639).
+      'context_length_exceeded',
     ])
       expect(shouldRetryProviderWithoutTools({ ...base, providerCode })).toBe(false);
     expect(shouldRetryProviderWithoutTools({ ...base, ordinal: 2 })).toBe(false);

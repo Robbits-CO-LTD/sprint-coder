@@ -10158,6 +10158,7 @@ export class IpcRouter {
       }
       const seenProviderToolCallIds = new Set<string>();
       let aggregateUsage: NormalizedProviderUsage | undefined;
+      let lastRequestInputTokens: number | null = null;
       let finished = false;
       let emptyToolRoundRetries = 0;
       for (let ordinal = 1; ordinal <= MAX_PROVIDER_LEADER_ROUNDS; ordinal += 1) {
@@ -10383,8 +10384,13 @@ export class IpcRouter {
             });
             continue;
           }
-          if (providerEvent.type === 'usage')
+          if (providerEvent.type === 'usage') {
             aggregateUsage = mergeProviderTurnUsage(aggregateUsage, providerEvent.usage);
+            // The latest round's prompt is the real size of the context; the aggregate adds up
+            // every round and resend (issue #1644).
+            if (providerEvent.usage.inputTokens !== null)
+              lastRequestInputTokens = providerEvent.usage.inputTokens;
+          }
           if (providerEvent.type === 'error') {
             roundError = providerEvent.error;
             continue;
@@ -10490,7 +10496,7 @@ export class IpcRouter {
               ? externalCliFailureDetail(roundError.providerCode)
               : skillCreatorTurn && canRetryWithoutWorkspaceTools
                 ? SKILL_INSTALL_UNAVAILABLE_MESSAGE
-                : providerFailureMessage(roundError.providerCode),
+                : providerFailureMessage(roundError.providerCode, roundError.contextLimit),
           );
         }
         if (!roundCompleted)
@@ -10654,6 +10660,20 @@ export class IpcRouter {
       }
       if (!finished)
         throw new Error(`Provider Leader exceeded ${MAX_PROVIDER_LEADER_ROUNDS} provider rounds`);
+      if (lastRequestInputTokens !== null && !externalCli) {
+        const inputTokens = lastRequestInputTokens;
+        const contextWindow = selectedModel?.contextWindow.value ?? null;
+        await this.mailbox.run(taskId, () => {
+          if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
+          try {
+            this.publish(
+              this.persistence.recordProviderRequestUsage(taskId, { inputTokens, contextWindow }),
+            );
+          } catch {
+            // A usage display is secondary; it must not fail an answered Turn.
+          }
+        });
+      }
       await this.beginProviderSynthesis(taskId, started.turnId);
       await this.completeProviderTeamTurn(
         taskId,
