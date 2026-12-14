@@ -288,6 +288,37 @@ it('shows a durable Skill chip without filling the editor or enabling an empty s
   );
 });
 
+// Issue #1638: Skills earlier Turns used stay with those replies; the input lists only what the
+// next send will use.
+it('shows only the Skills selected for the next send, not ones earlier Turns used', async () => {
+  await withComposer('', [first, second], [], async ({ container }) => {
+    await act(async () =>
+      useAppStore.setState({
+        activatedSkillsByTask: {
+          [taskId]: [
+            { turnId: 'turn-1', ref: first.ref, name: first.name },
+            { turnId: 'turn-2', ref: second.ref, name: second.name },
+          ],
+        },
+      }),
+    );
+    expect(container.textContent).not.toContain('使ったSkill');
+    expect(container.textContent).not.toContain(first.name);
+    expect(container.textContent).not.toContain(second.name);
+    expect(container.querySelector('.composer-skill-chip')).toBeNull();
+
+    await act(async () =>
+      useAppStore.setState({
+        skillSelectionByTask: { [taskId]: [{ kind: second.kind, ref: second.ref }] },
+      }),
+    );
+    const chips = [...container.querySelectorAll('.composer-skill-chip')];
+    expect(chips.map((chip) => chip.textContent)).toEqual([second.name]);
+    expect(container.querySelector('[aria-label="次の送信で使うSkill"]')).not.toBeNull();
+    expect(container.textContent).not.toContain(first.name);
+  });
+});
+
 it('marks a changed digest unavailable using only the current Task catalog', async () => {
   const updated = { ...first, ref: { ...first.ref, digest: 'b'.repeat(64) } };
   await withComposer(

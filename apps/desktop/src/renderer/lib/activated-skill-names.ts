@@ -2,7 +2,7 @@ import type { TurnSkillSelection } from '@sprint-coder/contracts';
 
 /**
  * The store keeps one entry per Turn that activated a Skill, so a Skill used in three Turns
- * appears three times. The composer shows each Skill once, in the order it first fired. Two
+ * appears three times. A list shows each Skill once, in the order it first fired. Two
  * different Skills that share a name get their source added (`review（builtin）`) so they can be
  * told apart.
  */

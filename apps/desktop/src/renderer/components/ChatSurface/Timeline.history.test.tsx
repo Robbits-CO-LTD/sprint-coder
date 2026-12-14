@@ -47,6 +47,43 @@ async function render(
   }
 }
 
+// Issue #1638: the Skills a Turn used are shown with that Turn, not carried into the input.
+it('notes the Skills each Turn used under that Turn and nowhere else', async () => {
+  const ref = (skillId: string) => ({
+    source: 'created' as const,
+    skillId,
+    digest: 'a'.repeat(64),
+  });
+  useAppStore.setState({
+    messagesByTask: {
+      'task-1': [
+        message({ id: 'u1', turnId: 't1', content: '一つ目' }),
+        message({ id: 'a1', turnId: 't1', author: 'assistant', content: '一つ目の回答' }),
+        message({ id: 'u2', turnId: 't2', content: '二つ目' }),
+        message({ id: 'a2', turnId: 't2', author: 'assistant', content: '二つ目の回答' }),
+        message({ id: 'u3', turnId: 't3', content: '回答なし' }),
+        message({ id: 'u4', turnId: 't4', content: 'Skillなし' }),
+      ],
+    },
+    activatedSkillsByTask: {
+      'task-1': [
+        { turnId: 't1', ref: ref('outline'), name: 'outline' },
+        { turnId: 't2', ref: ref('review'), name: 'review' },
+        { turnId: 't2', ref: ref('review'), name: 'review' },
+        { turnId: 't3', ref: ref('plan'), name: 'plan' },
+      ],
+    },
+  });
+  const html = await render();
+  const notes = [...html.matchAll(/data-testid="turn-skill-note">([^<]*)</gu)].map((m) => m[1]);
+  expect(notes).toEqual(['使ったSkill：outline', '使ったSkill：review', '使ったSkill：plan']);
+  expect(html.indexOf('一つ目の回答')).toBeLessThan(html.indexOf('使ったSkill：outline'));
+  expect(html.indexOf('使ったSkill：outline')).toBeLessThan(html.indexOf('二つ目'));
+  expect(html.indexOf('二つ目の回答')).toBeLessThan(html.indexOf('使ったSkill：review'));
+  expect(html.indexOf('回答なし')).toBeLessThan(html.indexOf('使ったSkill：plan'));
+  expect(html.indexOf('使ったSkill：plan')).toBeLessThan(html.indexOf('Skillなし'));
+});
+
 it('places fixed API and CLI failure guidance on the matching historical Turns', async () => {
   useAppStore.setState({
     messagesByTask: {

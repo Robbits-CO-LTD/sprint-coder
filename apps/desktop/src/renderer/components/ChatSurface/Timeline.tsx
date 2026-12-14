@@ -1,4 +1,5 @@
-import type { TurnFailureReason } from '@sprint-coder/contracts';
+import type { TurnFailureReason, TurnSkillSelection } from '@sprint-coder/contracts';
+import { uniqueActivatedSkillNames } from '../../lib/activated-skill-names';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ApprovalSummary,
@@ -145,6 +146,7 @@ export function Timeline({
   const canceledTurnIds =
     useAppStore((s) => s.canceledTurnIdsByTask[taskId]) ?? NO_INTERRUPTED_TURNS;
   const turnFailures = useAppStore((s) => s.turnFailuresByTask[taskId]);
+  const activatedSkills = useAppStore((s) => s.activatedSkillsByTask[taskId]);
   const images = useAppStore((s) => s.imagesByTask[taskId]) ?? NO_IMAGES;
   const fileChanges = useAppStore((s) => s.fileChangesByTask[taskId]) ?? NO_FILE_CHANGES;
   const graphVersions = useAppStore((s) => s.graphVersionsByTask[taskId]);
@@ -226,6 +228,13 @@ export function Timeline({
     for (const messageId of lastReply.values()) markers.set(messageId, 'reply');
     return markers;
   }, [interruptedTurnIds, messages]);
+
+  // The Skills each Turn used, with that Turn (issue #1638): under its last reply, or under its
+  // last request when nothing was written. The input only shows what the next send will use.
+  const skillNoteByMessage = useMemo(
+    () => turnSkillNotes(messages, activatedSkills ?? []),
+    [activatedSkills, messages],
+  );
 
   const failureMarkerByMessage = useMemo(() => {
     const markers = new Map<string, TurnFailureReason>();
@@ -552,6 +561,11 @@ export function Timeline({
                   {...(variant === 'main' &&
                     draftIsEmpty && { onUseIssueDraft: handleUseIssueDraft })}
                 />
+                {skillNoteByMessage.has(message.id) && (
+                  <p className="turn-skill-note" data-testid="turn-skill-note">
+                    使ったSkill：{skillNoteByMessage.get(message.id)!.join('、')}
+                  </p>
+                )}
                 {message.author === 'user' &&
                   message.turnId !== null &&
                   toolsDisabledTurnIds?.includes(message.turnId) && (
@@ -708,6 +722,37 @@ export function Timeline({
       </div>
     </GraphTaskContext.Provider>
   );
+}
+
+/**
+ * Which Skills each Turn used, keyed by the message they are shown under (issue #1638): the Turn's
+ * last reply, or its last request when it wrote nothing. A Turn with no message on screen shows
+ * none; nothing of it is carried into the input.
+ */
+export function turnSkillNotes(
+  messages: readonly ChatMessage[],
+  activated: readonly { turnId: string; ref: TurnSkillSelection['ref']; name: string }[],
+): ReadonlyMap<string, readonly string[]> {
+  const byTurn = new Map<string, { ref: TurnSkillSelection['ref']; name: string }[]>();
+  for (const { turnId, ref, name } of activated) {
+    const group = byTurn.get(turnId);
+    if (group === undefined) byTurn.set(turnId, [{ ref, name }]);
+    else group.push({ ref, name });
+  }
+  const notes = new Map<string, readonly string[]>();
+  if (byTurn.size === 0) return notes;
+  const lastReply = new Map<string, string>();
+  const lastRequest = new Map<string, string>();
+  for (const message of messages) {
+    if (message.turnId === null || !byTurn.has(message.turnId)) continue;
+    if (message.author === 'assistant') lastReply.set(message.turnId, message.id);
+    else if (message.author === 'user') lastRequest.set(message.turnId, message.id);
+  }
+  for (const [turnId, skills] of byTurn) {
+    const messageId = lastReply.get(turnId) ?? lastRequest.get(turnId);
+    if (messageId !== undefined) notes.set(messageId, uniqueActivatedSkillNames(skills));
+  }
+  return notes;
 }
 
 /** The desktop-control descriptions of approvals, by Turn and call id (`desktopCallKey`). */

@@ -1,5 +1,4 @@
 import { localSkillRequest } from '../../../local-skill-request';
-import { uniqueActivatedSkillNames } from '../../lib/activated-skill-names';
 import { providerSkillGroups, skillRuntimeForConnection } from './skill-runtime';
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ClipboardEvent, DragEvent, KeyboardEvent, RefObject } from 'react';
@@ -92,11 +91,6 @@ import type {
 const EMPTY_SKILL_SELECTION: readonly TurnSkillSelection[] = [];
 const EMPTY_SKILL_CATALOG: readonly SkillCatalogItem[] = [];
 const SKILL_SELECTION_LOADING_MESSAGE = '選択済みのSkillを読み込み中です';
-const EMPTY_ACTIVATED_SKILLS: readonly {
-  turnId: string;
-  ref: TurnSkillSelection['ref'];
-  name: string;
-}[] = [];
 
 export type ComposerActionKind = 'send' | 'queue' | 'cancel';
 
@@ -106,6 +100,24 @@ export function composerSubmitShortcut(input: {
   isComposing: boolean;
 }): 'submit' | 'none' {
   return input.key === 'Enter' && !input.shiftKey && !input.isComposing ? 'submit' : 'none';
+}
+
+/**
+ * The input's guidance for the current state (issue #1646), shown as its placeholder and given to
+ * assistive technology as its description. Queueing is offered only while a queue action would
+ * really be taken now, so the text never promises one that is blocked or already in progress.
+ */
+export function composerInputGuidance(input: {
+  canceling: boolean;
+  turnActive: boolean;
+  canQueueNow: boolean;
+  goalRequested: boolean;
+}): string {
+  if (input.canceling) return '停止中（完了後に送信できます）';
+  if (input.turnActive)
+    return input.canQueueNow ? '実行中（Enterでキューに追加）' : '実行中（完了後に送信できます）';
+  if (input.goalRequested) return 'Goalを入力（Enterで開始 / Escでキャンセル）';
+  return '作業を依頼（/ で Skill）';
 }
 
 export function composerMessageText(raw: string, imageRequested: boolean): string {
@@ -344,12 +356,6 @@ export function Composer({ taskId }: { taskId: string }) {
   const composing = compositionDraft !== null;
   const draft = compositionDraft ?? storedDraft;
   const sendText = storedDraft;
-  const activatedSkills =
-    useAppStore((s) => s.activatedSkillsByTask[taskId]) ?? EMPTY_ACTIVATED_SKILLS;
-  const activatedSkillNames = useMemo(
-    () => uniqueActivatedSkillNames(activatedSkills),
-    [activatedSkills],
-  );
   const loadSkills = useAppStore((s) => s.loadSkills);
   const setSkillSelection = useAppStore((s) => s.setSkillSelection);
   // The V2 Model Picker replaces the legacy chip only once Main has answered `true` for *this*
@@ -702,15 +708,16 @@ export function Composer({ taskId }: { taskId: string }) {
     actionPending: sending || turnActionPending !== null,
     sendBlocked,
   });
-  let inputPlaceholder = '作業を依頼（/ で Skill）';
-  if (turn?.status === 'canceling') {
-    inputPlaceholder = '停止中（完了後に送信できます）';
-  } else if (turnActive) {
-    inputPlaceholder =
-      canQueue && !sendBlocked ? '実行中（Enterでキューに追加）' : '実行中（完了後に送信できます）';
-  } else if (goalRequested) {
-    inputPlaceholder = 'Goalを入力（Enterで開始 / Escでキャンセル）';
-  }
+  const inputPlaceholder = composerInputGuidance({
+    canceling: turn?.status === 'canceling',
+    turnActive,
+    canQueueNow: canQueue && !sendBlocked && !sending && turnActionPending === null,
+    goalRequested,
+  });
+  // The same guidance as a description the textarea points at (issue #1646). Chromium can keep a
+  // description it derived from an earlier placeholder; a change to the text of an element named
+  // by aria-describedby is announced to assistive technology without any input or focus change.
+  const inputGuidanceId = `composer-input-guidance-${taskId}`;
 
   function updateImageRequested(next: boolean): void {
     imageRequestRevisionRef.current += 1;
@@ -1252,7 +1259,7 @@ export function Composer({ taskId }: { taskId: string }) {
             </p>
           )}
           {selectedSkillChips.length > 0 && (
-            <ul className="composer-skill-list" aria-label="このタスクで使うSkill">
+            <ul className="composer-skill-list" aria-label="次の送信で使うSkill">
               {selectedSkillChips.map(({ selection, catalogItem, unavailable }) => {
                 const { source, skillId, digest } = selection.ref;
                 const name = catalogItem?.name ?? skillId;
@@ -1352,16 +1359,11 @@ export function Composer({ taskId }: { taskId: string }) {
                 onSelect={selectSlashItem}
               />
             )}
-            {(autoSkillCount > 0 || activatedSkillNames.length > 0) && (
+            {/* Only what applies to the next send (issue #1638). The Skills a Turn used are shown
+                with that Turn's reply in the history, not carried over into the input. */}
+            {autoSkillCount > 0 && (
               <div className="composer-skill-status">
-                {activatedSkillNames.length > 0 && (
-                  <span aria-label="このタスクで発火したSkill">
-                    使ったSkill：{activatedSkillNames.join('、')}
-                  </span>
-                )}
-                {autoSkillCount > 0 && (
-                  <span aria-label="AI自動選択候補">自動選択の候補 {autoSkillCount}件</span>
-                )}
+                <span aria-label="AI自動選択候補">自動選択の候補 {autoSkillCount}件</span>
               </div>
             )}
             {draftAttachments.length > 0 && (
@@ -1420,6 +1422,9 @@ export function Composer({ taskId }: { taskId: string }) {
                     ? '実行を停止しています'
                     : ''}
             </div>
+            <span id={inputGuidanceId} className="sr-only" data-testid="composer-input-guidance">
+              {inputPlaceholder}
+            </span>
             <div
               ref={editorRef}
               className="composer-editor"
@@ -1494,7 +1499,11 @@ export function Composer({ taskId }: { taskId: string }) {
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
                 aria-label="メッセージ入力"
-                aria-describedby={attachmentErrorId}
+                aria-describedby={
+                  attachmentErrorId === undefined
+                    ? inputGuidanceId
+                    : `${inputGuidanceId} ${attachmentErrorId}`
+                }
                 aria-autocomplete="list"
                 aria-controls={slashOpen ? 'composer-slash-commands' : undefined}
                 aria-activedescendant={

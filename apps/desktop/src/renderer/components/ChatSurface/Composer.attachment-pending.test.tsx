@@ -587,6 +587,42 @@ it('describes only the available input actions while a task is running or stoppi
   expect(placeholder()).toBe('停止中（完了後に送信できます）');
 });
 
+// Issue #1646: once a Turn ends, the input's description returns to ordinary sending without any
+// typing or focus change, for assistive technology as well as on screen.
+it.each(['completed', 'failed', 'canceled'] as const)(
+  'returns the input guidance and its description to ordinary sending once a Turn is %s',
+  async (finalStatus) => {
+    const textarea = () => container.querySelector('textarea')!;
+    const guidance = () =>
+      container.querySelector<HTMLElement>('[data-testid="composer-input-guidance"]')!;
+    const runningTurn = {
+      turnId: 'running-turn',
+      stage: 'executing',
+      reachedStageIndex: 2,
+      status: 'running',
+      startedAt: 1,
+      streamingMessageId: null,
+      streamingContent: '',
+      runtimeStarting: false,
+    } as const;
+    Object.assign(window.sprintCoder!.turns, { queue: vi.fn() });
+    await act(async () => useAppStore.setState({ turnByTask: { [taskId]: runningTurn } }));
+    expect(textarea().placeholder).toBe('実行中（Enterでキューに追加）');
+    expect(guidance().textContent).toBe('実行中（Enterでキューに追加）');
+    expect(textarea().getAttribute('aria-describedby')?.split(' ')).toContain(guidance().id);
+
+    await act(async () =>
+      useAppStore.setState({
+        turnByTask: { [taskId]: { ...runningTurn, status: finalStatus, finishedAt: 2 } },
+      }),
+    );
+    expect(textarea().placeholder).toBe('作業を依頼（/ で Skill）');
+    expect(guidance().textContent).toBe('作業を依頼（/ で Skill）');
+    expect(textarea().getAttribute('aria-describedby')?.split(' ')).toContain(guidance().id);
+    expect(document.activeElement).not.toBe(textarea());
+  },
+);
+
 it('allows pure Stop while image processing is pending and leaves other Tasks independent', async () => {
   await act(async () =>
     useAppStore.setState({

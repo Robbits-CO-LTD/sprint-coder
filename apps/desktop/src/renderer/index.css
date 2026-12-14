@@ -2521,13 +2521,8 @@ body.is-resizing-sidebar iframe {
     0 12px 28px -18px rgba(var(--shade-rgb), calc(0.6 * var(--shadow-k)));
   transition: box-shadow var(--t-quick) var(--ease-ui);
 }
-/* Focus brightens the panel's own edge rather than outlining the textarea inside it. */
-.composer-panel:focus-within {
-  box-shadow:
-    inset 0 0 0 1px var(--hairline-active),
-    inset 0 1px 0 rgba(var(--sheen-rgb), 0.05),
-    0 12px 28px -18px rgba(var(--shade-rgb), calc(0.6 * var(--shadow-k)));
-}
+/* The panel's edge stays as it is on focus: the text field inside shows focus itself (issue #1634),
+   and a control in the context strip shows its own focus ring. */
 .goal-progress {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -3024,6 +3019,15 @@ body.is-resizing-sidebar iframe {
   }
 }
 .turn-failure-marker,
+/* The Skills a Turn used, quietly under that Turn's reply (issue #1638). */
+.turn-skill-note {
+  align-self: flex-start;
+  margin: -12px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
 .turn-interrupted-marker {
   display: flex;
   align-self: flex-start;
@@ -3489,15 +3493,38 @@ button.composer-permission-chip[aria-expanded='true'] {
   outline: none;
   resize: none;
   color: var(--text-primary);
+  /* The insertion point in the accent colour (issue #1635): it stands apart from the text, the
+     placeholder and the field in both themes, and the native caret is kept (no drawn cursor). */
+  caret-color: var(--accent);
   font-family: inherit;
   font-size: 14px;
   line-height: 1.55;
   field-sizing: content;
-  max-height: 140px;
+  max-height: 152px;
   display: block;
 }
+/* The text field is its own well inside the composer panel (issue #1634): an edge and an inset
+   face set it apart from the folder, Skill, permission and model rows before anything is typed,
+   and focus lights this edge — not the whole panel's — so it is clear where typing goes. The
+   textarea fills the well, so a click anywhere in it places the caret. */
 .composer-editor {
   position: relative;
+  border-radius: var(--r-md);
+  background: var(--bg-app);
+  box-shadow: inset 0 0 0 1px var(--hairline-hover);
+  cursor: text;
+  transition: box-shadow var(--t-quick) var(--ease-ui);
+}
+.composer-editor:hover {
+  box-shadow: inset 0 0 0 1px var(--hairline-active);
+}
+.composer-editor:focus-within {
+  box-shadow:
+    inset 0 0 0 1px var(--accent-line),
+    0 0 0 2px var(--accent-wash-strong);
+}
+.composer-editor:has(.composer-input:disabled) {
+  cursor: default;
 }
 .composer-editor[data-image-drop-highlighted]:not([data-image-drop-rearm-required]) {
   outline: 2px solid var(--accent);
@@ -3505,10 +3532,12 @@ button.composer-permission-chip[aria-expanded='true'] {
   border-radius: var(--r-xs);
   background: var(--accent-wash);
 }
+/* The textarea and its highlight mirror share this padding, so the mirror's text stays over the
+   textarea's. */
 .composer-editor .composer-input {
   box-sizing: border-box;
   margin: 0;
-  padding: 2px;
+  padding: 7px 10px;
   white-space: pre-wrap;
   overflow-wrap: break-word;
   unicode-bidi: plaintext;
@@ -3527,7 +3556,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .composer-input-highlighted {
   position: relative;
   color: transparent;
-  caret-color: var(--text-primary);
+  caret-color: var(--accent);
 }
 .composer-skill-mention {
   color: var(--accent);
@@ -6148,6 +6177,13 @@ button.composer-permission-chip[aria-expanded='true'] {
 /* Forced colours strip the gradient but keep `-webkit-text-fill-color: transparent`, which would
    erase the label entirely. */
 @media (forced-colors: active) {
+  /* Box shadows are dropped here, so the text field keeps its edge and focus as outlines. */
+  .composer-editor {
+    outline: 1px solid CanvasText;
+  }
+  .composer-editor:focus-within {
+    outline: 2px solid Highlight;
+  }
   .composer-input-mirror {
     display: none;
   }
