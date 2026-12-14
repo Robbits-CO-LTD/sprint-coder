@@ -153,6 +153,7 @@ pub fn restricted_token_probe() -> Result<(), String> {
             port.to_string(),
         ],
         None,
+        false,
     );
     let result = match execution {
         Ok(_) if !inside_marker.is_file() => {
@@ -179,11 +180,17 @@ pub fn run_probe_child(inside_marker: &Path, outside_marker: &Path, port: u16) -
     0
 }
 
-pub fn execute(root: &Path, executable: &str, argv: &[String], network_home: Option<&Path>) -> u8 {
+pub fn execute(
+    root: &Path,
+    executable: &str,
+    argv: &[String],
+    network_home: Option<&Path>,
+    version_probe: bool,
+) -> u8 {
     let Ok(cwd) = std::env::current_dir() else {
         return 70;
     };
-    match execute_impl(root, &cwd, executable, argv, network_home) {
+    match execute_impl(root, &cwd, executable, argv, network_home, version_probe) {
         Ok(code) => code,
         Err(reason) => {
             eprintln!("Windows command sandbox: {reason}");
@@ -198,6 +205,7 @@ fn execute_impl(
     executable: &str,
     argv: &[String],
     network_home: Option<&Path>,
+    version_probe: bool,
 ) -> Result<u8, String> {
     // This optional compatibility preload is compiled into this runner for integrity comparison.
     // Holding a read-only-share handle prevents replacement until the command and ACL cleanup end.
@@ -240,13 +248,17 @@ fn execute_impl(
     let executable_directory = executable_acl_required
         .then(|| executable_path.parent())
         .flatten();
-    if !set_workspace_acl(&root, &sid_string)
+    // Version probes keep the real cwd, token, network policy, executable lease and mutex.
+    // They need no workspace ACE, so avoid both inheritable DACL updates on the entire tree.
+    if (!version_probe && !set_workspace_acl(&root, &sid_string))
         || executable_directory.is_some_and(|path| !set_read_tree_acl(path, &sid_string))
         || preload
             .as_ref()
             .is_some_and(|(path, _)| !set_read_file_acl(path, &sid_string))
     {
-        let _ = remove_inherited_acl(&root, &sid_string);
+        if !version_probe {
+            let _ = remove_inherited_acl(&root, &sid_string);
+        }
         if let Some(path) = executable_directory {
             let _ = remove_inherited_acl(path, &sid_string);
         }
@@ -258,7 +270,7 @@ fn execute_impl(
         return Err("appcontainer_acl_failed".to_owned());
     }
     let result = spawn_appcontainer(sid.0, &cwd, executable, argv, network_home.is_some());
-    let workspace_acl_removed = remove_inherited_acl(&root, &sid_string);
+    let workspace_acl_removed = version_probe || remove_inherited_acl(&root, &sid_string);
     let executable_acl_removed =
         executable_directory.is_none_or(|path| remove_inherited_acl(path, &sid_string));
     let preload_acl_removed = preload
@@ -310,6 +322,33 @@ fn network_root_overlaps_protected_home(root: &Path, home: &Path) -> bool {
 #[cfg(test)]
 mod network_scope_tests {
     use super::*;
+
+    #[test]
+    fn version_scope_keeps_nested_cwd_without_a_workspace_write_grant() {
+        let root = std::env::temp_dir().join(appcontainer_profile_name("SprintCoder.VersionTest"));
+        let cwd = root.join("nested");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cmd = trusted_system_executable("cmd.exe").unwrap();
+        std::fs::write(cwd.join("input.txt"), "fixture").unwrap();
+        let run = |command: &str, restricted| {
+            let argv = ["/d".into(), "/c".into(), command.into()];
+            execute_impl(&root, &cwd, cmd.to_str().unwrap(), &argv, None, restricted)
+        };
+        let location = run("if not [%CD:~-6%]==[nested] exit /b 9", true);
+        let read = run("type input.txt>nul", true);
+        let write = "echo fixture>version-marker.txt";
+        let restricted = run(write, true);
+        let restricted_wrote = cwd.join("version-marker.txt").exists();
+        let ordinary = run(write, false);
+        let marker = std::fs::read_to_string(cwd.join("version-marker.txt"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(location.unwrap(), 0);
+        assert_eq!(read.unwrap(), 1);
+        assert_eq!(restricted.unwrap(), 1);
+        assert!(!restricted_wrote);
+        assert_eq!(ordinary.unwrap(), 0);
+        assert_eq!(marker.unwrap().trim(), "fixture");
+    }
 
     #[test]
     fn busy_workspace_does_not_run_or_release_the_other_commands_lease() {

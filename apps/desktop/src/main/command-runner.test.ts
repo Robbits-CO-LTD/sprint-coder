@@ -25,6 +25,7 @@ import {
   buildControlledEnvironment,
   executionSpecContentDigest,
   executionSpecPathGuard,
+  isWindowsVersionProbe,
   posixSupervisorCommand,
   posixGroupSignalIsAuthorized,
   argvRepeatsExecutable,
@@ -99,6 +100,36 @@ async function workspace(): Promise<string> {
 const executionIt = it;
 
 describe('CommandRunner', () => {
+  it.runIf(process.platform === 'win32')(
+    'narrows only exact external tool version checks',
+    async () => {
+      const root = await workspace();
+      const tools = await workspace();
+      const check = (path: string, name: string | undefined, argv = ['--version']) =>
+        isWindowsVersionProbe(path, path, name, argv, [root]);
+      for (const name of ['git', 'gh', 'python']) {
+        const executable = join(tools, name + '.exe');
+        expect(check(executable, name)).toBe(true);
+        expect(check(executable, name.toUpperCase() + '.EXE')).toBe(true);
+        expect(check(executable, undefined)).toBe(false);
+        expect(check(executable, 'other')).toBe(false);
+        expect(check(executable, name, ['--version', 'HEAD'])).toBe(false);
+        expect(check(executable, name, ['rev-parse', 'HEAD'])).toBe(false);
+        expect(check(join(root, name + '.exe'), name)).toBe(false);
+      }
+      expect(check(join(tools, 'other.exe'), 'other')).toBe(false);
+      expect(
+        isWindowsVersionProbe(
+          join(tools, 'git.exe'),
+          join(root, 'image.exe'),
+          'git',
+          ['--version'],
+          [root],
+        ),
+      ).toBe(false);
+    },
+  );
+
   executionIt('never appends a later small chunk after output has been truncated', async () => {
     const root = await workspace();
     const chunks: CommandOutputChunk[] = [];

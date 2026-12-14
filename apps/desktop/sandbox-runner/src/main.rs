@@ -102,6 +102,25 @@ fn main() -> ExitCode {
             &args[8..],
         );
     }
+    #[cfg(target_os = "windows")]
+    if args.len() == 9
+        && args[1] == "--exec-version"
+        && matches!(
+            args[2].as_str(),
+            "workspace-write" | "workspace-write-network"
+        )
+        && args[4] == "--protected-home"
+        && args[6] == "--"
+        && args[8] == "--version"
+    {
+        return ExitCode::from(windows_backend::execute(
+            Path::new(&args[3]),
+            &args[7],
+            &args[8..],
+            (args[2] == "workspace-write-network").then(|| Path::new(&args[5])),
+            true,
+        ));
+    }
     if args.len() >= 8
         && args[1] == "--exec"
         && args[2] == "workspace-write"
@@ -747,7 +766,13 @@ fn execute_workspace_command(
     _executable: &str,
     _argv: &[String],
 ) -> ExitCode {
-    ExitCode::from(windows_backend::execute(_root, _executable, _argv, None))
+    ExitCode::from(windows_backend::execute(
+        _root,
+        _executable,
+        _argv,
+        None,
+        false,
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -762,6 +787,7 @@ fn execute_network_workspace_command(
         executable,
         argv,
         Some(protected_home),
+        false,
     ))
 }
 
