@@ -2597,6 +2597,13 @@ export const commandSummarySchema = z
     createdAt: timestampSchema,
     startedAt: timestampSchema.nullable(),
     finishedAt: timestampSchema.nullable(),
+    /**
+     * How many UTF-16 code units of the Turn's reply had been written when the command started
+     * (issue #1627), recorded by Main with its `command.started` event. The Timeline places the
+     * card at that point of the reply, so an explanation written before a command reads above it.
+     * Absent for commands from before it was recorded, which keep the old placement.
+     */
+    replyOffset: z.number().int().nonnegative().optional(),
   })
   .strict();
 export type CommandSummary = z.infer<typeof commandSummarySchema>;
@@ -2871,6 +2878,16 @@ export const turnSnapshotSchema = z
       .optional(),
     /** Latest failed foreground Turn by completion sequence, including failures without a reason. */
     latestFailedTurnId: idSchema.nullable().optional(),
+    /**
+     * Every Turn of the Task that ended `canceled` or `failed`, from the stored Turn state, newest
+     * first (issue #1628). Unlike `canceledTurnIds` it is not limited to Turns with a withdrawn
+     * card, and unlike `turnFailures` it includes failures without a reason, so the history can
+     * say a reply was cut short. Absent from older snapshots, which then mark only what they did.
+     */
+    endedTurns: z
+      .array(z.object({ turnId: idSchema, state: z.enum(['canceled', 'failed']) }).strict())
+      .max(4_096)
+      .optional(),
     /**
      * The Task's kept Auto decision rows — the newest 200 denials and the newest 200 others, oldest
      * first — up to `lastSeq` (issue #863). Read in the same call as the counts below and

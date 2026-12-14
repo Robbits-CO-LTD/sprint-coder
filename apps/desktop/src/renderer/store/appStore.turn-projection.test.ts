@@ -344,4 +344,44 @@ describe('Task Turn subscription projection boundary', () => {
     });
     expect(useAppStore.getState().canceledTurnIdsByTask['task-a']).toEqual(['old-turn', 'turn-a']);
   });
+
+  it('keeps how every stopped or failed Turn ended, from the snapshot and live (issue #1628)', async () => {
+    const h = harness([
+      Promise.resolve({
+        ...snapshot(2),
+        endedTurns: [
+          { turnId: 'stopped', state: 'canceled' as const },
+          { turnId: 'broke', state: 'failed' as const },
+        ],
+      }),
+    ]);
+    await useAppStore.getState().selectTask('task-a');
+    expect(useAppStore.getState().endedTurnStatesByTask['task-a']).toEqual({
+      stopped: 'canceled',
+      broke: 'failed',
+    });
+    const listener = h.subscriptions[0]!.listener;
+    // Not the Turn on screen: still recorded, so a later Turn cannot hide it.
+    listener({
+      type: 'turn.completed',
+      taskId: 'task-a',
+      turnId: 'elsewhere',
+      seq: 3,
+      state: 'canceled',
+      diff: [],
+    });
+    listener({
+      type: 'turn.completed',
+      taskId: 'task-a',
+      turnId: 'finished',
+      seq: 4,
+      state: 'completed',
+      diff: [],
+    });
+    expect(useAppStore.getState().endedTurnStatesByTask['task-a']).toEqual({
+      stopped: 'canceled',
+      broke: 'failed',
+      elsewhere: 'canceled',
+    });
+  });
 });

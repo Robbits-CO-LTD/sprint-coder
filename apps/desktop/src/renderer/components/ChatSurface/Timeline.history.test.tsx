@@ -161,6 +161,142 @@ describe('Timeline history (issue #842)', () => {
     );
   });
 
+  it('marks stopped and failed replies by their stored state, never by how they read (issue #1628)', async () => {
+    useAppStore.setState({
+      messagesByTask: {
+        'task-1': [
+          message({ id: 'u1', turnId: 'done', content: '完了した依頼' }),
+          // Ends with an unclosed ** and a cut-off word, yet the Turn completed.
+          message({ id: 'a1', turnId: 'done', author: 'assistant', content: '結論は **重要' }),
+          message({ id: 'u2', turnId: 'stopped', content: '止めた依頼' }),
+          message({ id: 'a2', turnId: 'stopped', author: 'assistant', content: 'Skillの取り込' }),
+          message({ id: 'u3', turnId: 'broke', content: '失敗した依頼' }),
+          message({ id: 'a3', turnId: 'broke', author: 'assistant', content: '途中まで' }),
+          message({ id: 'u4', turnId: 'stopped-early', content: '書く前に止めた依頼' }),
+          message({ id: 'u5', turnId: 'reasoned', content: '理由付きで失敗した依頼' }),
+          message({ id: 'u6', turnId: 'next', content: '次の発言' }),
+        ],
+      },
+      endedTurnStatesByTask: {
+        'task-1': {
+          stopped: 'canceled',
+          broke: 'failed',
+          'stopped-early': 'canceled',
+          reasoned: 'failed',
+        },
+      },
+      turnFailuresByTask: { 'task-1': { reasoned: 'api_network' } },
+    });
+    const html = await render();
+    const ended = html.match(/data-testid="turn-ended-marker"/gu) ?? [];
+    expect(ended).toHaveLength(3);
+    // The completed reply is left alone, whatever its last characters.
+    expect(html.indexOf('turn-ended-marker')).toBeGreaterThan(html.indexOf('結論は **重要'));
+    expect(html.indexOf('このTurnは停止されました。この回答は完了していません。')).toBeGreaterThan(
+      html.indexOf('Skillの取り込'),
+    );
+    expect(html.indexOf('このTurnは途中で失敗しました。')).toBeGreaterThan(
+      html.indexOf('途中まで'),
+    );
+    expect(html.indexOf('このTurnは回答の前に停止されました。')).toBeGreaterThan(
+      html.indexOf('書く前に止めた依頼'),
+    );
+    // A failure with a stored reason shows only its own marker.
+    expect(html.match(/data-testid="turn-failure-marker"/gu) ?? []).toHaveLength(1);
+    expect(html.match(/回答の前に失敗しました/gu) ?? []).toHaveLength(0);
+    // Still shown once the next request was sent.
+    expect(html.indexOf('次の発言')).toBeGreaterThan(html.lastIndexOf('turn-ended-marker'));
+  });
+
+  it('places commands after the explanation written before them, live and after a reload (issue #1627)', async () => {
+    const explain1 = 'まずテストを確認します。';
+    const explain2 = '\n\n次にビルドを確認します。';
+    const command = (id: string, purpose: string, replyOffset: number) => ({
+      command: {
+        id,
+        taskId: 'task-1',
+        turnId: 'turn-1',
+        callId: `call-${id}`,
+        specDigest: 'a'.repeat(64),
+        executable: 'npm',
+        argv: [id],
+        cwd: '/ws',
+        envDelta: {},
+        purpose,
+        risk: 'low' as const,
+        state: 'exited' as const,
+        pid: null,
+        exitCode: 0,
+        signal: null,
+        outputBytes: 0,
+        truncated: false,
+        createdAt: '2026-12-14T00:00:00.000Z',
+        startedAt: null,
+        finishedAt: null,
+        replyOffset,
+      },
+      tail: { lines: [], lastOutputSeq: 0 },
+    });
+    const commandsByTask = {
+      'task-1': [
+        command('cmd-1', 'テストを実行', explain1.length),
+        command('cmd-2', 'ビルドを実行', explain1.length + explain2.length),
+      ],
+    };
+    const sequence = (html: string) =>
+      ['まずテストを確認します。', 'テストを実行', '次にビルドを確認します。', 'ビルドを実行'].map(
+        (marker) => html.indexOf(marker),
+      );
+    const request = message({ id: 'u1', turnId: 'turn-1', content: '確認して' });
+
+    // Live: the reply is still streaming.
+    useAppStore.setState({
+      messagesByTask: { 'task-1': [request] },
+      commandsByTask,
+      turnByTask: {
+        'task-1': {
+          turnId: 'turn-1',
+          stage: 'executing',
+          reachedStageIndex: 2,
+          status: 'running',
+          startedAt: 1,
+          streamingMessageId: 'reply-1',
+          streamingContent: `${explain1}${explain2}`,
+          runtimeStarting: false,
+        },
+      },
+    });
+    const live = sequence(await render());
+    expect(live.every((index) => index > -1)).toBe(true);
+    expect([...live].sort((a, b) => a - b)).toEqual(live);
+
+    // Reload: the finished reply is stored, and its explanation sits before the conclusion.
+    useAppStore.setState({
+      messagesByTask: {
+        'task-1': [
+          request,
+          message({
+            id: 'reply-1',
+            turnId: 'turn-1',
+            author: 'assistant',
+            content: 'どちらも成功しました。',
+            workContent: `${explain1}${explain2}`,
+          }),
+        ],
+      },
+      commandsByTask,
+      turnByTask: {},
+    });
+    const html = await render();
+    const stored = sequence(html);
+    expect(stored.every((index) => index > -1)).toBe(true);
+    expect([...stored].sort((a, b) => a - b)).toEqual(stored);
+    expect(html.indexOf('どちらも成功しました。')).toBeGreaterThan(stored[3]!);
+    // Each text and card once.
+    for (const marker of ['まずテストを確認します。', 'テストを実行', 'どちらも成功しました。'])
+      expect(html.split(marker)).toHaveLength(2);
+  });
+
   it('marks a steered Turn once, under its last request or its last reply', async () => {
     // steerTurn adds a further user message with the same Turn id.
     useAppStore.setState({

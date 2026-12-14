@@ -10624,6 +10624,88 @@ if (runsWithElectronAbi)
       expect(fixture.executions()).toBe(0);
       expect(persistence.getApproval(task.id, card.id)).toMatchObject({ state: 'canceled' });
       expect(persistence.snapshot(task.id).canceledTurnIds).toEqual([turn.turnId]);
+      // Every stopped Turn is named for the history marker, card or not (issue #1628).
+      expect(persistence.snapshot(task.id).endedTurns).toHaveLength(2);
+      persistence.close();
+    });
+
+    it('records where the reply stood when each command started (issue #1627)', () => {
+      const { persistence } = createPersistence();
+      const task = persistence.createTask();
+      const turn = startExecutingTurn(persistence, task.id);
+      const spec = createExecutionSpec({
+        absoluteExecutable: process.execPath,
+        executionIdentityDigest: 'd'.repeat(64),
+        argv: ['--version'],
+        cwdIdentity: { canonicalPath: process.cwd(), identityDigest: 'e'.repeat(64) },
+        envDelta: {},
+        stdinMode: 'closed',
+        shell: 'none',
+      });
+      const run = (id: string) => {
+        persistence.prepareCommand({
+          id,
+          taskId: task.id,
+          turnId: turn.turnId,
+          callId: `${id}-call`,
+          spec,
+          purpose: 'record the reply offset',
+          risk: 'low',
+          createdAt: new Date().toISOString(),
+        });
+        persistence.beginCommand(id);
+        const started = persistence.startCommand({
+          commandId: id,
+          pid: 123,
+          processStartTime: `${id}-process`,
+          startedAt: new Date().toISOString(),
+        });
+        persistence.completeCommand({
+          commandId: id,
+          state: 'exited',
+          exitCode: 0,
+          signal: null,
+          outputBytes: 0,
+          truncated: false,
+          finishedAt: new Date().toISOString(),
+        });
+        return started;
+      };
+      // A command before any text starts at 0; one after an explanation starts after it.
+      const first = run('reply-offset-first');
+      persistence.appendDelta(task.id, turn.turnId, 'reply-offset-message', '確認します。😀');
+      const second = run('reply-offset-second');
+
+      expect(first.command.replyOffset).toBe(0);
+      expect(second.command.replyOffset).toBe('確認します。😀'.length);
+      expect(second.event).toMatchObject({
+        type: 'command.started',
+        command: { replyOffset: '確認します。😀'.length },
+      });
+      // The completed command and a reload both keep the position.
+      expect(persistence.getCommand('reply-offset-second').replyOffset).toBe(
+        '確認します。😀'.length,
+      );
+      expect(
+        persistence.listCommands(task.id).map(({ id, replyOffset }) => ({ id, replyOffset })),
+      ).toEqual([
+        { id: 'reply-offset-first', replyOffset: 0 },
+        { id: 'reply-offset-second', replyOffset: '確認します。😀'.length },
+      ]);
+      persistence.close();
+    });
+
+    it('names every stopped Turn for the history marker (issue #1628)', () => {
+      const { persistence } = createPersistence();
+      const task = persistence.createTask();
+      const bare = startExecutingTurn(persistence, task.id);
+      persistence.cancelTurn(task.id, bare.turnId);
+      const turn = startExecutingTurn(persistence, task.id);
+      persistence.cancelTurn(task.id, turn.turnId);
+      expect(persistence.snapshot(task.id).endedTurns).toEqual([
+        { turnId: turn.turnId, state: 'canceled' },
+        { turnId: bare.turnId, state: 'canceled' },
+      ]);
       persistence.close();
     });
 

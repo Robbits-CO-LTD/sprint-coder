@@ -17611,7 +17611,19 @@ ${stopNotice}`,
         )
         .run(input.pid, input.processStartTime, startedAt, input.commandId);
       if (updated.changes !== 1) throw new Error('Command is not starting');
-      const command = this.getCommand(input.commandId);
+      // Where the reply stood when the command started (issue #1627), kept on the event so the
+      // history can place the card after the explanation that preceded it.
+      const row = this.commandRow(input.commandId);
+      const reply = this.db
+        .prepare(
+          `SELECT m.content FROM turns AS t JOIN messages AS m ON m.id = t.assistant_message_id
+           WHERE t.id = ? AND t.task_id = ?`,
+        )
+        .get(row.turn_id, row.task_id) as { content: string } | undefined;
+      const command = commandSummarySchema.parse({
+        ...toCommandSummary(row),
+        replyOffset: reply?.content.length ?? 0,
+      });
       const event = this.appendEvent({
         type: 'command.started',
         taskId: command.taskId,
@@ -17738,16 +17750,38 @@ ${stopNotice}`,
   }
 
   getCommand(commandId: string): CommandSummary {
-    return toCommandSummary(this.commandRow(commandId));
+    const row = this.commandRow(commandId);
+    return withReplyOffset(
+      toCommandSummary(row),
+      this.commandReplyOffsets(row.task_id, row.turn_id),
+    );
   }
 
   listCommands(taskId: string): CommandSummary[] {
     this.assertTask(taskId);
+    const offsets = this.commandReplyOffsets(taskId);
     return (
       this.db
         .prepare('SELECT * FROM command_runs WHERE task_id = ? ORDER BY created_at, rowid')
         .all(taskId) as CommandRow[]
-    ).map(toCommandSummary);
+    ).map((row) => withReplyOffset(toCommandSummary(row), offsets));
+  }
+
+  /** The reply offsets recorded on `command.started` events, by command id (issue #1627). */
+  private commandReplyOffsets(taskId: string, turnId?: string): ReadonlyMap<string, number> {
+    const rows = this.db
+      .prepare(
+        `SELECT json_extract(payload_json, '$.command.id') AS id,
+                json_extract(payload_json, '$.command.replyOffset') AS offset
+         FROM turn_events
+         WHERE task_id = ? AND (? IS NULL OR turn_id = ?) AND type = 'command.started'`,
+      )
+      .all(taskId, turnId ?? null, turnId ?? null) as Array<{ id: unknown; offset: unknown }>;
+    const offsets = new Map<string, number>();
+    for (const { id, offset } of rows)
+      if (typeof id === 'string' && typeof offset === 'number' && Number.isSafeInteger(offset))
+        if (offset >= 0) offsets.set(id, offset);
+    return offsets;
   }
 
   listCommandOutput(
@@ -20376,6 +20410,15 @@ ${stopNotice}`,
          ORDER BY t.created_at DESC, t.rowid DESC LIMIT 4096`,
       )
       .all(taskId) as Array<{ id: string }>;
+    // Every stopped or failed Turn, from its stored state alone (issue #1628): never inferred from
+    // how its reply reads.
+    const endedTurns = this.db
+      .prepare(
+        `SELECT id, state FROM turns
+         WHERE task_id = ? AND state IN ('canceled', 'failed')
+         ORDER BY created_at DESC, rowid DESC LIMIT 4096`,
+      )
+      .all(taskId) as Array<{ id: string; state: 'canceled' | 'failed' }>;
     const failureRows = this.db
       .prepare(
         `SELECT turn_id, json_extract(payload_json, '$.failureReason') AS reason
@@ -20443,6 +20486,7 @@ ${stopNotice}`,
       canceledTurnIds: canceledTurns.map(({ id }) => id),
       turnFailures,
       latestFailedTurnId: latestFailedTurn?.turn_id ?? null,
+      endedTurns: endedTurns.map(({ id, state }) => ({ turnId: id, state })),
       // Read in the same call as lastSeq, so the rows and counts cover exactly the decisions up
       // to it and a subscription that resumes after lastSeq neither misses nor repeats one
       // (issue #863).
@@ -24489,6 +24533,14 @@ export function toApprovalSummary(approval: PersistedApproval): ApprovalSummary 
 
 export function toApprovalAuditSummary(approval: PersistedApproval): ApprovalSummary {
   return approvalSummarySchema.parse({ ...toApprovalSummary(approval), challenge: 'redacted' });
+}
+
+function withReplyOffset(
+  command: CommandSummary,
+  offsets: ReadonlyMap<string, number>,
+): CommandSummary {
+  const replyOffset = offsets.get(command.id);
+  return replyOffset === undefined ? command : { ...command, replyOffset };
 }
 
 function toCommandSummary(row: CommandRow): CommandSummary {

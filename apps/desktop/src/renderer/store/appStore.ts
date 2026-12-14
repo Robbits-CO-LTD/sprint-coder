@@ -79,6 +79,9 @@ export type StopAndSendResult = Readonly<{
 
 export type WorkspaceInfo = { path: string; name: string };
 
+/** A Turn that ended before finishing its reply, by its stored state (issue #1628). */
+export type EndedTurnState = 'canceled' | 'failed';
+
 export type RuntimeState = {
   kind: RuntimeKind;
   aiConnectionRequired?: true | undefined;
@@ -240,6 +243,11 @@ type AppState = {
   canceledTurnIdsByTask: Record<string, readonly string[]>;
   turnFailuresByTask: Record<string, Readonly<Record<string, TurnFailureReason>>>;
   latestFailedTurnIdByTask: Record<string, string | null | undefined>;
+  /**
+   * How each stopped or failed Turn ended, from the snapshot's stored states and live
+   * `turn.completed` (issue #1628). The history marks those replies as not finished.
+   */
+  endedTurnStatesByTask: Record<string, Readonly<Record<string, EndedTurnState>>>;
   /** Images generated per task, oldest first (issue #11). Metadata only — bytes are fetched by the
    * card that displays them, so switching tasks never drags base64 through the store. */
   imagesByTask: Record<string, GeneratedImage[]>;
@@ -1079,8 +1087,19 @@ export function handleTurnEvent(
                     }),
               }
             : {};
+        // Recorded whether or not this Turn is the one on screen, so a later Turn never hides how
+        // an earlier one ended (issue #1628).
+        const endedUpdate =
+          ev.state === 'canceled' || ev.state === 'failed'
+            ? {
+                endedTurnStatesByTask: {
+                  ...state.endedTurnStatesByTask,
+                  [taskId]: { ...state.endedTurnStatesByTask[taskId], [ev.turnId]: ev.state },
+                },
+              }
+            : {};
         const turn = state.turnByTask[taskId];
-        if (!turn || turn.turnId !== ev.turnId) return turnFailureUpdate;
+        if (!turn || turn.turnId !== ev.turnId) return { ...turnFailureUpdate, ...endedUpdate };
         const existing = state.messagesByTask[taskId] ?? [];
         let nextMessages = existing;
         if (ev.message) {
@@ -1100,6 +1119,7 @@ export function handleTurnEvent(
         }
         return {
           ...turnFailureUpdate,
+          ...endedUpdate,
           messagesByTask: { ...state.messagesByTask, [taskId]: nextMessages },
           ...taskTurnEventUpdate(state, taskId, ev, Date.now()),
           turnDiffByTask: {
@@ -1541,6 +1561,7 @@ export const useAppStore = create<AppState>((set, get) => {
     interruptedTurnIdsByTask: {},
     canceledTurnIdsByTask: {},
     turnFailuresByTask: {},
+    endedTurnStatesByTask: {},
     latestFailedTurnIdByTask: {},
     imagesByTask: {},
     fileChangesByTask: {},
@@ -2323,6 +2344,12 @@ export const useAppStore = create<AppState>((set, get) => {
           latestFailedTurnIdByTask: {
             ...state.latestFailedTurnIdByTask,
             [taskId]: snapshot.latestFailedTurnId,
+          },
+          endedTurnStatesByTask: {
+            ...state.endedTurnStatesByTask,
+            [taskId]: Object.fromEntries(
+              (snapshot.endedTurns ?? []).map(({ turnId, state: ended }) => [turnId, ended]),
+            ),
           },
         }));
       }

@@ -10,7 +10,8 @@ import type {
   TurnDiffEntry,
 } from '../../types/sprint-coder';
 import { useShallow } from 'zustand/react/shallow';
-import { useAppStore } from '../../store/appStore';
+import { useAppStore, type CommandCardState, type EndedTurnState } from '../../store/appStore';
+import { layoutReplyWithCommands, type ReplyPiece } from '../../lib/reply-command-layout';
 import { createTailFollower, isPinnedToBottom } from '../../lib/scroll-follow';
 import { groupActivitiesByMessage } from '../../lib/team-activity-display';
 import {
@@ -145,6 +146,7 @@ export function Timeline({
   const canceledTurnIds =
     useAppStore((s) => s.canceledTurnIdsByTask[taskId]) ?? NO_INTERRUPTED_TURNS;
   const turnFailures = useAppStore((s) => s.turnFailuresByTask[taskId]);
+  const endedTurnStates = useAppStore((s) => s.endedTurnStatesByTask[taskId]);
   const images = useAppStore((s) => s.imagesByTask[taskId]) ?? NO_IMAGES;
   const fileChanges = useAppStore((s) => s.fileChangesByTask[taskId]) ?? NO_FILE_CHANGES;
   const graphVersions = useAppStore((s) => s.graphVersionsByTask[taskId]);
@@ -208,24 +210,13 @@ export function Timeline({
     return content;
   }, [messages]);
 
-  // One marker per interrupted Turn (issue #842): under its last reply, or under its last request
-  // when nothing was written yet. A steered Turn holds several requests with the same Turn id.
-  const interruptedMarkerByMessage = useMemo(() => {
-    const markers = new Map<string, 'reply' | 'request'>();
-    if (interruptedTurnIds.length === 0) return markers;
-    const interrupted = new Set(interruptedTurnIds);
-    const lastReply = new Map<string, string>();
-    const lastRequest = new Map<string, string>();
-    for (const message of messages) {
-      if (message.turnId === null || !interrupted.has(message.turnId)) continue;
-      if (message.author === 'assistant') lastReply.set(message.turnId, message.id);
-      else if (message.author === 'user') lastRequest.set(message.turnId, message.id);
-    }
-    for (const [turnId, messageId] of lastRequest)
-      if (!lastReply.has(turnId)) markers.set(messageId, 'request');
-    for (const messageId of lastReply.values()) markers.set(messageId, 'reply');
-    return markers;
-  }, [interruptedTurnIds, messages]);
+  // One marker per Turn that did not finish (issues #842, #1628): under its last reply, or under
+  // its last request when nothing was written yet. A steered Turn holds several requests with the
+  // same Turn id. A failure with a known reason keeps its own marker below instead.
+  const endedMarkerByMessage = useMemo(
+    () => endedTurnMarkers(messages, interruptedTurnIds, endedTurnStates, turnFailures),
+    [endedTurnStates, interruptedTurnIds, messages, turnFailures],
+  );
 
   const failureMarkerByMessage = useMemo(() => {
     const markers = new Map<string, TurnFailureReason>();
@@ -295,6 +286,49 @@ export function Timeline({
   }, [messages]);
 
   const isActive = turn ? turn.status === 'running' || turn.status === 'canceling' : false;
+
+  // Command cards placed inside their Turn's reply at the point they ran (issue #1627), for the
+  // stored replies and for the one still streaming. A Turn missing here keeps the old placement:
+  // its cards under the request, its reply after them.
+  const liveReplyTurnId = isActive && turn?.streamingMessageId ? turn.turnId : null;
+  const liveReplyText = liveReplyTurnId === null ? null : (turn?.streamingContent ?? '');
+  const replyLayoutByTurn = useMemo(() => {
+    const layouts = new Map<string, readonly ReplyPiece[]>();
+    const cardsByTurn = new Map<string, CommandCardState[]>();
+    for (const card of commands) {
+      if (card.command.replyOffset === undefined) continue;
+      const group = cardsByTurn.get(card.command.turnId);
+      if (group === undefined) cardsByTurn.set(card.command.turnId, [card]);
+      else group.push(card);
+    }
+    if (cardsByTurn.size === 0) return layouts;
+    let liveReplyStored = false;
+    for (const message of messages) {
+      if (message.author !== 'assistant' || message.turnId === null) continue;
+      if (message.turnId === liveReplyTurnId) liveReplyStored = true;
+      const cards = cardsByTurn.get(message.turnId);
+      if (cards === undefined) continue;
+      const work = typeof message.workContent === 'string' ? message.workContent : null;
+      const layout =
+        work === null || work.length === 0
+          ? layoutReplyWithCommands(message.content, cards)
+          : layoutReplyWithCommands(`${work}\n\n${message.content}`, cards, work.length);
+      if (layout !== null) layouts.set(message.turnId, layout);
+    }
+    // A reply already stored for the live Turn keeps its own layout (and the old streaming bubble).
+    if (liveReplyTurnId !== null && liveReplyText !== null && !liveReplyStored) {
+      const cards = cardsByTurn.get(liveReplyTurnId);
+      const layout = cards === undefined ? null : layoutReplyWithCommands(liveReplyText, cards);
+      if (layout !== null) layouts.set(liveReplyTurnId, layout);
+    }
+    return layouts;
+  }, [commands, messages, liveReplyTurnId, liveReplyText]);
+  const laidOutCommandIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const pieces of replyLayoutByTurn.values())
+      for (const piece of pieces) if (piece.kind === 'command') ids.add(piece.card.command.id);
+    return ids;
+  }, [replyLayoutByTurn]);
 
   // Autoscroll follows the live tail only while the reader is actually parked at the bottom
   // (issue #3). The state is tagged with the task it was measured on so switching tasks derives
@@ -394,6 +428,39 @@ export function Timeline({
     () => desktopActionsByCall([...approvalHistory, ...approvals]),
     [approvalHistory, approvals],
   );
+  const renderReplyPieces = (
+    pieces: readonly ReplyPiece[],
+    streaming: boolean,
+    issueDraft: boolean,
+  ) => {
+    let lastText = -1;
+    pieces.forEach((piece, index) => {
+      if (piece.kind === 'text') lastText = index;
+    });
+    return pieces.map((piece, index) =>
+      piece.kind === 'text' ? (
+        <MessageBubble
+          key={piece.key}
+          author="assistant"
+          content={piece.text}
+          {...(streaming && index === lastText ? { isStreaming: true } : {})}
+          {...(issueDraft &&
+            index === lastText &&
+            variant === 'main' &&
+            draftIsEmpty && { onUseIssueDraft: handleUseIssueDraft })}
+        />
+      ) : (
+        <CommandCard
+          key={piece.key}
+          taskId={taskId}
+          card={piece.card}
+          desktopAction={desktopActionByCall.get(
+            desktopCallKey(piece.card.command.turnId, piece.card.command.callId),
+          )}
+        />
+      ),
+    );
+  };
 
   return (
     <GraphTaskContext.Provider value={taskId}>
@@ -463,8 +530,15 @@ export function Timeline({
               turn && message.author === 'user' && message.turnId === turn.turnId;
             const commandCards =
               message.author === 'user' && message.turnId !== null
-                ? commands.filter(({ command }) => command.turnId === message.turnId)
+                ? commands.filter(
+                    ({ command }) =>
+                      command.turnId === message.turnId && !laidOutCommandIds.has(command.id),
+                  )
                 : [];
+            const replyLayout =
+              message.author === 'assistant' && message.turnId !== null
+                ? replyLayoutByTurn.get(message.turnId)
+                : undefined;
             const approvalRows =
               message.author === 'user' && message.turnId !== null
                 ? approvalHistory.filter(
@@ -530,28 +604,36 @@ export function Timeline({
                 : message.turnId === null
                   ? null
                   : (assistantCreatedAtByTurn.get(message.turnId) ?? null);
+            // A reply laid out with its commands shows its work text inline, in order, so the
+            // collapsed copy would repeat it.
             const workContent =
-              message.author === 'user' && message.turnId !== null
+              message.author === 'user' &&
+              message.turnId !== null &&
+              !replyLayoutByTurn.has(message.turnId)
                 ? (assistantWorkContentByTurn.get(message.turnId) ?? null)
                 : null;
             // A Turn a restart cut short stays marked in the history (issue #842): the restart notice
             // can be dismissed, and a partial reply would otherwise read as a finished answer. The
             // marker sits under the reply, or under the request when nothing was written yet. The
             // current Turn is left to its Run Card, which already shows its final state.
-            const interruptedMarker =
+            const endedMarker =
               turn?.turnId !== message.turnId
-                ? (interruptedMarkerByMessage.get(message.id) ?? null)
+                ? (endedMarkerByMessage.get(message.id) ?? null)
                 : null;
             const failure = failureMarkerByMessage.get(message.id);
             return (
               <div key={message.id} style={{ display: 'contents' }}>
-                <MessageBubble
-                  author={message.author}
-                  content={message.content}
-                  attachments={message.attachments}
-                  {...(variant === 'main' &&
-                    draftIsEmpty && { onUseIssueDraft: handleUseIssueDraft })}
-                />
+                {replyLayout !== undefined ? (
+                  renderReplyPieces(replyLayout, false, true)
+                ) : (
+                  <MessageBubble
+                    author={message.author}
+                    content={message.content}
+                    attachments={message.attachments}
+                    {...(variant === 'main' &&
+                      draftIsEmpty && { onUseIssueDraft: handleUseIssueDraft })}
+                  />
+                )}
                 {message.author === 'user' &&
                   message.turnId !== null &&
                   toolsDisabledTurnIds?.includes(message.turnId) && (
@@ -585,16 +667,19 @@ export function Timeline({
                     )}
                   </div>
                 )}
-                {interruptedMarker !== null && (
+                {endedMarker !== null && (
                   <p
                     className="turn-interrupted-marker"
                     role="note"
-                    data-testid="turn-interrupted-marker"
+                    data-testid={
+                      endedMarker.state === 'interrupted'
+                        ? 'turn-interrupted-marker'
+                        : 'turn-ended-marker'
+                    }
+                    data-ended-state={endedMarker.state}
                   >
-                    <strong>中断</strong>
-                    {interruptedMarker === 'reply'
-                      ? 'アプリの再起動で、このTurnは途中で止まりました。この回答は完了していません。'
-                      : 'アプリの再起動で、このTurnは回答の前に止まりました。'}
+                    <strong>{ENDED_MARKER_LABEL[endedMarker.state]}</strong>
+                    {ENDED_MARKER_TEXT[endedMarker.state][endedMarker.placement]}
                   </p>
                 )}
                 {showRunCardAfter && (isActive || messageActivities.length === 0) && (
@@ -675,9 +760,17 @@ export function Timeline({
             />
           )}
 
-          {isActive && turn && turn.streamingMessageId && (
-            <MessageBubble author="assistant" content={turn.streamingContent} isStreaming />
-          )}
+          {isActive &&
+            turn &&
+            turn.streamingMessageId &&
+            (replyLayoutByTurn.has(turn.turnId) &&
+            !messages.some(
+              (message) => message.author === 'assistant' && message.turnId === turn.turnId,
+            ) ? (
+              renderReplyPieces(replyLayoutByTurn.get(turn.turnId)!, true, false)
+            ) : (
+              <MessageBubble author="assistant" content={turn.streamingContent} isStreaming />
+            ))}
           {approvals.map((approval) => (
             <ApprovalCard
               key={approval.id}
@@ -689,25 +782,86 @@ export function Timeline({
             />
           ))}
         </div>
-
-        {/* Sticky, zero-height rail so the button hovers over the tail of the timeline without
-          taking layout space or scrolling away. Rendered only while following is off, which also
-          means it never appears when there is nothing to scroll. */}
-        {!following && (
-          <div className="timeline-jump">
-            <button
-              type="button"
-              className="timeline-jump-button"
-              data-testid="timeline-jump-latest"
-              onClick={jumpToLatest}
-            >
-              <ArrowDown size={14} /> 最新へ
-            </button>
-          </div>
-        )}
+      </div>
+      {/* The jump button sits in its own strip below the scrollport (issue #1626), so it never
+          covers a line the reader is reading. The strip keeps one height whether or not the button
+          shows, so showing or hiding it never moves the text. The hidden button is out of the tab
+          order and the accessibility tree. */}
+      <div className="timeline-jump" data-testid="timeline-jump">
+        <button
+          type="button"
+          className="timeline-jump-button"
+          data-testid="timeline-jump-latest"
+          hidden={following}
+          tabIndex={following ? -1 : undefined}
+          onClick={jumpToLatest}
+        >
+          <ArrowDown size={14} /> 最新へ
+        </button>
       </div>
     </GraphTaskContext.Provider>
   );
+}
+
+type EndedMarkerState = 'interrupted' | EndedTurnState;
+export type EndedTurnMarker = Readonly<{
+  state: EndedMarkerState;
+  placement: 'reply' | 'request';
+}>;
+
+const ENDED_MARKER_LABEL: Record<EndedMarkerState, string> = {
+  interrupted: '中断',
+  canceled: '停止',
+  failed: '失敗',
+};
+
+const ENDED_MARKER_TEXT: Record<EndedMarkerState, Record<'reply' | 'request', string>> = {
+  interrupted: {
+    reply: 'アプリの再起動で、このTurnは途中で止まりました。この回答は完了していません。',
+    request: 'アプリの再起動で、このTurnは回答の前に止まりました。',
+  },
+  canceled: {
+    reply: 'このTurnは停止されました。この回答は完了していません。',
+    request: 'このTurnは回答の前に停止されました。',
+  },
+  failed: {
+    reply: 'このTurnは途中で失敗しました。この回答は完了していません。',
+    request: 'このTurnは回答の前に失敗しました。',
+  },
+};
+
+/**
+ * Where each unfinished Turn says so (issues #842, #1628): one marker per Turn, under its last
+ * reply or, with no reply, under its last request. The state comes only from what Main stored for
+ * the Turn; how a reply reads (an unclosed `**`, a cut-off word) never makes it unfinished. A
+ * failure with a stored reason is left to its own failure marker, so no Turn shows two.
+ */
+export function endedTurnMarkers(
+  messages: readonly ChatMessage[],
+  interruptedTurnIds: readonly string[],
+  endedTurnStates: Readonly<Record<string, EndedTurnState>> | undefined,
+  turnFailures: Readonly<Record<string, TurnFailureReason>> | undefined,
+): ReadonlyMap<string, EndedTurnMarker> {
+  const states = new Map<string, EndedMarkerState>();
+  for (const [turnId, state] of Object.entries(endedTurnStates ?? {}))
+    if (!(state === 'failed' && turnFailures !== undefined && Object.hasOwn(turnFailures, turnId)))
+      states.set(turnId, state);
+  for (const turnId of interruptedTurnIds) states.set(turnId, 'interrupted');
+  const markers = new Map<string, EndedTurnMarker>();
+  if (states.size === 0) return markers;
+  const lastReply = new Map<string, string>();
+  const lastRequest = new Map<string, string>();
+  for (const message of messages) {
+    if (message.turnId === null || !states.has(message.turnId)) continue;
+    if (message.author === 'assistant') lastReply.set(message.turnId, message.id);
+    else if (message.author === 'user') lastRequest.set(message.turnId, message.id);
+  }
+  for (const [turnId, messageId] of lastRequest)
+    if (!lastReply.has(turnId))
+      markers.set(messageId, { state: states.get(turnId)!, placement: 'request' });
+  for (const [turnId, messageId] of lastReply)
+    markers.set(messageId, { state: states.get(turnId)!, placement: 'reply' });
+  return markers;
 }
 
 /** The desktop-control descriptions of approvals, by Turn and call id (`desktopCallKey`). */

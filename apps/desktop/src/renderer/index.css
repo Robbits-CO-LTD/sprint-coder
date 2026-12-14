@@ -1548,7 +1548,10 @@ body.is-resizing-sidebar iframe {
   display: flex;
 }
 .surface--node .timeline {
-  padding: 20px 20px 10px;
+  padding: 20px 20px 4px;
+}
+.surface--node .timeline-jump {
+  height: 30px;
 }
 .surface--node .composer-zone {
   padding: 6px 16px 14px;
@@ -1567,33 +1570,30 @@ body.is-resizing-sidebar iframe {
 .timeline {
   max-width: calc(var(--measure) + var(--gutter) * 2);
   margin: 0 auto;
-  padding: 32px var(--gutter) 20px;
+  /* The bottom is short because the jump strip below the scrollport already spaces the last
+     message from the composer (issue #1626). */
+  padding: 32px var(--gutter) 6px;
   display: flex;
   flex-direction: column;
   gap: 22px;
 }
 
-/* Jump-to-latest (issue #3). A sticky, zero-height rail: it pins to the bottom of the scrollport
-   without consuming layout space, so showing/hiding it never reflows the timeline (which would
-   otherwise shift the very content the reader stopped to read). The button is absolutely
-   positioned inside it — `position: sticky` establishes the containing block. */
+/* Jump-to-latest (issues #3, #1626). A strip of fixed height between the scrollport and the
+   composer: the button never lies over the conversation, and the strip keeps its height whether
+   the button shows or not, so toggling it never moves the line being read. */
 .timeline-jump {
-  position: sticky;
-  bottom: 0;
-  height: 0;
-  z-index: 3;
-  pointer-events: none;
+  flex: none;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 .timeline-jump-button {
-  position: absolute;
-  bottom: 14px;
-  left: 50%;
-  transform: translateX(-50%);
-  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 13px;
+  line-height: 1;
   color: var(--text-primary);
   background: var(--bg-elevated);
   border: 1px solid var(--hairline-strong);
@@ -1606,17 +1606,20 @@ body.is-resizing-sidebar iframe {
     background var(--t-quick) var(--ease-ui),
     border-color var(--t-quick) var(--ease-ui);
 }
+.timeline-jump-button[hidden] {
+  display: none;
+}
 .timeline-jump-button:hover {
   background: var(--bg-hover);
 }
 @keyframes jumpIn {
   from {
     opacity: 0;
-    transform: translate(-50%, 6px);
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, 0);
+    transform: translateY(0);
   }
 }
 
