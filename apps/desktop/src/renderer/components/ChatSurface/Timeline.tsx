@@ -1,4 +1,4 @@
-import type { TurnFailureReason } from '@sprint-coder/contracts';
+import { mainTurnFailureReasonSchema, type TurnFailureReason } from '@sprint-coder/contracts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ApprovalSummary,
@@ -57,6 +57,14 @@ const TURN_FAILURE_TEXT: Record<TurnFailureReason, string> = {
     '選択したCLIにログインできませんでした。ターミナルでCLIにログインして、もう一度お試しください。',
   cli_stop_unconfirmed:
     'CLIが止まったか確認できませんでした。アプリを再起動してから、もう一度お試しください。',
+  team_workers_missing:
+    'TeamのWorkerが作成されませんでした。割り当てに必要なコマンドの結果とモデルの選択を確認してください。',
+  team_workspace_unavailable:
+    '作業フォルダーの確認でWorkerの作成が止まりました。プロジェクトの作業フォルダーと権限を確認してください。',
+  team_skill_unavailable:
+    'Teamの起動に必要なSkillを準備できませんでした。アプリを再起動してください。',
+  team_mcp_unavailable:
+    'Teamの起動時にMCPに接続できませんでした。接続を確認して再試行してください。',
   cli_failed:
     '選択したCLIで処理を完了できませんでした。CLIの動作を確認して、もう一度お試しください。',
 };
@@ -567,13 +575,15 @@ export function Timeline({
                   >
                     <strong>失敗</strong>
                     <span>{TURN_FAILURE_TEXT[failure]}</span>
-                    {failure === 'cli_failed' && message.turnId !== null && (
-                      <CliFailureDiagnostic
-                        key={JSON.stringify([taskId, message.turnId])}
-                        taskId={taskId}
-                        turnId={message.turnId}
-                      />
-                    )}
+                    {(failure === 'cli_failed' ||
+                      mainTurnFailureReasonSchema.safeParse(failure).success) &&
+                      message.turnId !== null && (
+                        <CliFailureDiagnostic
+                          key={JSON.stringify([taskId, message.turnId])}
+                          taskId={taskId}
+                          turnId={message.turnId}
+                        />
+                      )}
                     {failure === 'api_credentials' && (
                       <button
                         type="button"

@@ -286,12 +286,19 @@ describe('Team usage mode in dispatch', () => {
   it('fails a requested Team Turn when the Team Skill cannot be verified, as before', async () => {
     const h = createHarness({ teamSkillReady: false });
     await h.router.startSelectedRuntime(requested());
-    expect(h.handleRuntimeFailure).toHaveBeenCalledWith('grok', 'task-1', 'turn-1', {
-      code: 'RUNTIME_FAILED',
-      userMessage:
-        '組み込みTeam Skillを準備できませんでした。もう一度試し、解消しない場合はアプリを再起動してください。',
-      retryable: true,
-    });
+    expect(h.handleRuntimeFailure).toHaveBeenCalledWith(
+      'grok',
+      'task-1',
+      'turn-1',
+      {
+        code: 'RUNTIME_FAILED',
+        userMessage:
+          '組み込みTeam Skillを準備できませんでした。もう一度試し、解消しない場合はアプリを再起動してください。',
+        retryable: true,
+      },
+      undefined,
+      'team_skill_unavailable',
+    );
     expect(h.grok.start).not.toHaveBeenCalled();
   });
 
@@ -314,6 +321,8 @@ describe('Team usage mode in dispatch', () => {
       'task-1',
       'turn-1',
       expect.objectContaining({ userMessage: 'Team MCPへ接続できないためTeamを開始できません。' }),
+      undefined,
+      'team_mcp_unavailable',
     );
     expect(h.grok.start).not.toHaveBeenCalled();
   });

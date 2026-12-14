@@ -2643,7 +2643,16 @@ export const commandOutputPageSchema = z
 export type CommandOutputPage = z.infer<typeof commandOutputPageSchema>;
 
 const turnEventBase = { taskId: idSchema, turnId: idSchema, seq: z.number().int().positive() };
+// Stored with turn.completed, separately from process/adapter diagnostics. No free text.
+export const mainTurnFailureReasonSchema = z.enum([
+  'team_workers_missing',
+  'team_workspace_unavailable',
+  'team_skill_unavailable',
+  'team_mcp_unavailable',
+]);
+export type MainTurnFailureReason = z.infer<typeof mainTurnFailureReasonSchema>;
 export const turnFailureReasonSchema = z.enum([
+  ...mainTurnFailureReasonSchema.options,
   'api_credentials',
   'api_network',
   'api_timeout',

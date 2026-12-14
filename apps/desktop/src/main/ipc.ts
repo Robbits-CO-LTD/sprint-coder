@@ -301,6 +301,7 @@ import {
   type TaskSummary,
   type TurnEvent,
   type TurnFailureReason,
+  type MainTurnFailureReason,
   type TurnSkillSelection,
 } from '@sprint-coder/contracts';
 import type { PreparedContext } from './context-ledger';
@@ -2740,6 +2741,22 @@ export class IpcRouter {
       runtimeFailureDiagnosticExportSchema,
       (input) => {
         const diagnostic = this.persistence.getRuntimeFailureDiagnostic(input);
+        if (
+          diagnostic === null &&
+          input.turnId !== undefined &&
+          input.diagnosticId === undefined &&
+          !input.workerOnly
+        ) {
+          const reasonCode = this.persistence.getMainTurnFailure(input.taskId, input.turnId);
+          if (reasonCode === null) return null;
+          const stage =
+            reasonCode === 'team_workspace_unavailable'
+              ? 'workspace_prepare'
+              : reasonCode === 'team_workers_missing'
+                ? 'team_completion'
+                : 'runtime_start';
+          return JSON.stringify({ source: 'main', stage, reasonCode }, null, 2);
+        }
         if (
           diagnostic === null ||
           diagnostic.taskId !== input.taskId ||
@@ -7382,6 +7399,8 @@ export class IpcRouter {
             '組み込みTeam Skillを準備できませんでした。もう一度試し、解消しない場合はアプリを再起動してください。',
           retryable: true,
         },
+        undefined,
+        'team_skill_unavailable',
       );
       return;
     }
@@ -7402,6 +7421,8 @@ export class IpcRouter {
             userMessage: 'Team MCPへ接続できないためTeamを開始できません。',
             retryable: true,
           },
+          undefined,
+          'team_mcp_unavailable',
         );
         return;
       }
@@ -11030,6 +11051,9 @@ export class IpcRouter {
   ): Promise<'completed' | 'failed'> {
     const teamRequired = this.teamRequiredTurns.has(turnId);
     const turnCreatedAt = teamRequired ? this.persistence.getTurnCreatedAt(taskId, turnId) : '';
+    const refusal = teamRequired
+      ? this.teamCoordinator.workspaceRefusalSince(taskId, turnCreatedAt)
+      : null;
     return runRequiredTeamCompletion(
       teamRequired,
       teamRequired
@@ -11044,11 +11068,17 @@ export class IpcRouter {
           if (resolvedModel !== undefined) this.resolvedModelByTurn.set(turnId, resolvedModel);
           this.finishAndAdvance(taskId, turnId, 'completed', finalText);
         },
-        failed: (error) => this.handleRuntimeFailure(kind, taskId, turnId, error),
+        failed: (error) =>
+          this.handleRuntimeFailure(
+            kind,
+            taskId,
+            turnId,
+            error,
+            undefined,
+            refusal ? 'team_workspace_unavailable' : 'team_workers_missing',
+          ),
       },
-      teamRequired
-        ? this.teamCoordinator.workspaceRefusalSince(taskId, turnCreatedAt)?.message
-        : undefined,
+      refusal?.message,
     );
   }
 
@@ -11280,6 +11310,7 @@ export class IpcRouter {
     turnId: string,
     error: PublicError,
     diagnostic?: RuntimeFailureDiagnostic,
+    mainFailure?: MainTurnFailureReason,
   ): void {
     // A canceled/late failure still carries host-wide stop uncertainty. Set this before the
     // mailbox and ownership guards so another Task or queued Turn cannot race the barrier.
@@ -11361,7 +11392,13 @@ export class IpcRouter {
         errorCode: error.code,
         userMessage: error.userMessage,
       });
-      this.finishAndAdvance(taskId, turnId, 'failed', undefined, cliTurnFailureReason(error.code));
+      this.finishAndAdvance(
+        taskId,
+        turnId,
+        'failed',
+        undefined,
+        mainFailure ?? cliTurnFailureReason(error.code),
+      );
     });
   }
 

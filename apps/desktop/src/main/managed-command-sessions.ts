@@ -255,16 +255,17 @@ export class ManagedCommandSessions {
     sessionId: string,
     owner: Readonly<{ taskId: string; turnId: string }>,
     timeoutMs: number,
+    afterSeq = 0,
   ): Promise<ManagedCommandSnapshot | null> {
     const session = this.require(sessionId, owner);
     if (session.state !== 'starting' && session.state !== 'running')
-      return this.snapshot(session, 0);
+      return this.snapshot(session, afterSeq);
     return new Promise((resolve) => {
       const timer = setTimeout(() => resolve(null), timeoutMs);
       timer.unref?.();
       void session.completion.then(() => {
         clearTimeout(timer);
-        resolve(this.snapshot(session, 0));
+        resolve(this.snapshot(session, afterSeq));
       });
     });
   }

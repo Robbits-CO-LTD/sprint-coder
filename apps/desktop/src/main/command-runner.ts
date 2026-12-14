@@ -1117,6 +1117,10 @@ export class CommandRunner {
       if (process.platform === 'win32') {
         try {
           assignProcessToOwnedJob(child.pid, executionId);
+          // A descendant may keep stdout/stderr open after the wrapper exits. Waiting for
+          // 'close' to release the kill-on-close Job would then wait on our own cleanup.
+          // Still drain both pipes before settling. Desktop launches have a separate release policy.
+          if (!desktopControl) child.once('exit', () => closeOwnedJob(executionId));
           const controlInput = child.stdio[3] as NodeJS.WritableStream | null | undefined;
           controlInput?.end(
             JSON.stringify({

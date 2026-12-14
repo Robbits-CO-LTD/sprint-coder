@@ -504,6 +504,37 @@ describe('Main runtime failure diagnostics', () => {
     );
   });
 
+  it('records the Team completion failure on the owning turn without a CLI diagnostic', async () => {
+    const harness = createRuntimeFailureHarness();
+    Object.assign(harness.router, {
+      teamRequiredTurns: new Set(['turn-protocol']),
+      teamCoordinator: {
+        get: () => null,
+        listWorkerStops: () => [],
+        workspaceRefusalSince: () => null,
+      },
+    });
+    Object.assign(harness.router['persistence']!, {
+      getTurnCreatedAt: () => new Date().toISOString(),
+    });
+    const probe = harness.router as unknown as {
+      completeCanonicalTeamTurn(kind: 'codex', task: string, turn: string): Promise<string>;
+    };
+    expect(await probe.completeCanonicalTeamTurn('codex', 'task-protocol', 'turn-protocol')).toBe(
+      'failed',
+    );
+    await vi.waitFor(() =>
+      expect(harness.finishAndAdvance).toHaveBeenCalledWith(
+        'task-protocol',
+        'turn-protocol',
+        'failed',
+        undefined,
+        'team_workers_missing',
+      ),
+    );
+    expect(harness.recordRuntimeFailureDiagnostic).not.toHaveBeenCalled();
+  });
+
   it('ignores a duplicate protocol failure after the Turn is terminalized', async () => {
     const harness = createRuntimeFailureHarness();
     const error = {
@@ -8173,6 +8204,8 @@ describe('Provider Team completion and model errors', () => {
       'task-191',
       'turn-191',
       expect.objectContaining({ code: 'RUNTIME_FAILED' }),
+      undefined,
+      'team_workers_missing',
     );
     expect(handleRuntimeFailure).not.toHaveBeenCalledWith(
       'codex',
@@ -8268,6 +8301,8 @@ describe('Provider Team completion and model errors', () => {
       'task-543',
       'turn-543',
       expect.objectContaining({ code: 'RUNTIME_FAILED' }),
+      undefined,
+      'team_workers_missing',
     );
   });
 
@@ -8359,6 +8394,8 @@ describe('Provider Team completion and model errors', () => {
         code: 'RUNTIME_FAILED',
         userMessage: expect.stringContaining('Team MCP Workerが1名も作成されませんでした'),
       }),
+      undefined,
+      'team_workers_missing',
     );
   });
 });

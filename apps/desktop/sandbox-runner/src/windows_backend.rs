@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Isolation::{
@@ -219,7 +219,9 @@ fn execute_impl(
         return Err("appcontainer_cwd_outside_workspace".to_owned());
     }
     let workspace_profile = appcontainer_workspace_profile(&root);
-    let _workspace_mutex = acquire_workspace_mutex(&workspace_profile)?;
+    // A long-lived session can keep its lease until the user stops it. A second
+    // command must report contention rather than silently waiting for that whole lifetime.
+    let _workspace_mutex = acquire_workspace_mutex(&workspace_profile, 30_000)?;
     let profile = appcontainer_profile_name(&workspace_profile);
     let Some(sid) = appcontainer_sid(&profile) else {
         return Err("appcontainer_profile_failed".to_owned());
@@ -246,7 +248,7 @@ fn execute_impl(
     {
         let _ = remove_inherited_acl(&root, &sid_string);
         if let Some(path) = executable_directory {
-            let _ = remove_tree_acl(path, &sid_string);
+            let _ = remove_inherited_acl(path, &sid_string);
         }
         if let Some((path, _)) = &preload {
             let _ = remove_inherited_acl(path, &sid_string);
@@ -258,7 +260,7 @@ fn execute_impl(
     let result = spawn_appcontainer(sid.0, &cwd, executable, argv, network_home.is_some());
     let workspace_acl_removed = remove_inherited_acl(&root, &sid_string);
     let executable_acl_removed =
-        executable_directory.is_none_or(|path| remove_tree_acl(path, &sid_string));
+        executable_directory.is_none_or(|path| remove_inherited_acl(path, &sid_string));
     let preload_acl_removed = preload
         .as_ref()
         .is_none_or(|(path, _)| remove_inherited_acl(path, &sid_string));
@@ -308,6 +310,22 @@ fn network_root_overlaps_protected_home(root: &Path, home: &Path) -> bool {
 #[cfg(test)]
 mod network_scope_tests {
     use super::*;
+
+    #[test]
+    fn busy_workspace_does_not_run_or_release_the_other_commands_lease() {
+        let profile = appcontainer_profile_name("SprintCoder.LeaseTest");
+        let first = acquire_workspace_mutex(&profile, 0).unwrap();
+        let attempt = || {
+            let name = profile.clone();
+            std::thread::spawn(move || acquire_workspace_mutex(&name, 10).map(drop))
+                .join()
+                .unwrap()
+        };
+        assert_eq!(attempt().unwrap_err(), "appcontainer_workspace_busy");
+        assert_eq!(attempt().unwrap_err(), "appcontainer_workspace_busy");
+        drop(first);
+        attempt().unwrap();
+    }
 
     #[test]
     fn rejects_roots_that_would_inherit_acl_into_protected_home_data() {
@@ -409,7 +427,7 @@ fn delete_appcontainer_profile(profile: &str) -> bool {
     unsafe { DeleteAppContainerProfile(name.as_ptr()) >= 0 }
 }
 
-fn acquire_workspace_mutex(profile: &str) -> Result<WorkspaceMutex, String> {
+fn acquire_workspace_mutex(profile: &str, timeout_ms: u32) -> Result<WorkspaceMutex, String> {
     let name = wide(format!(r"Local\{profile}.AclLease"));
     // SAFETY: The security descriptor is null (current-user defaults), the name is NUL-terminated,
     // and the returned handle is uniquely owned by WorkspaceMutex.
@@ -419,10 +437,13 @@ fn acquire_workspace_mutex(profile: &str) -> Result<WorkspaceMutex, String> {
     }
     // SAFETY: handle is a valid mutex handle. An abandoned mutex still grants ownership and is
     // safe to use; it indicates that the previous helper exited before ACL cleanup.
-    let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+    let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
     if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
         // SAFETY: Ownership was not acquired, so only the handle itself must be closed.
         unsafe { CloseHandle(handle) };
+        if wait == WAIT_TIMEOUT {
+            return Err("appcontainer_workspace_busy".to_owned());
+        }
         return Err("appcontainer_mutex_wait_failed".to_owned());
     }
     Ok(WorkspaceMutex(handle))
@@ -534,6 +555,9 @@ fn set_workspace_acl(path: &Path, sid: &str) -> bool {
 }
 
 fn set_read_tree_acl(path: &Path, sid: &str) -> bool {
+    // Match the workspace lease: one inheritable grant, one removal. /T also
+    // rewrites every file in a tool installation, even for a version check,
+    // and grants access inside subtrees that opted out of inheritance.
     let grant = format!("*{sid}:(OI)(CI)RX");
     let Some(icacls) = trusted_system_executable("icacls.exe") else {
         return false;
@@ -541,7 +565,7 @@ fn set_read_tree_acl(path: &Path, sid: &str) -> bool {
     let mut command = Command::new(icacls);
     command
         .arg(path)
-        .args(["/grant", &grant, "/C", "/Q", "/T"])
+        .args(["/grant", &grant, "/C", "/Q"])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     command.status().is_ok_and(|status| status.success())
@@ -556,19 +580,6 @@ fn remove_inherited_acl(path: &Path, sid: &str) -> bool {
         .arg(path)
         .args(["/remove", &format!("*{sid}"), "/C", "/Q"]);
     command.stdout(Stdio::null()).stderr(Stdio::null());
-    command.status().is_ok_and(|status| status.success())
-}
-
-fn remove_tree_acl(path: &Path, sid: &str) -> bool {
-    let Some(icacls) = trusted_system_executable("icacls.exe") else {
-        return false;
-    };
-    let mut command = Command::new(icacls);
-    command
-        .arg(path)
-        .args(["/remove", &format!("*{sid}"), "/C", "/Q", "/T"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
     command.status().is_ok_and(|status| status.success())
 }
 

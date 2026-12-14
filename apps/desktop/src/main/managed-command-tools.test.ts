@@ -2307,8 +2307,17 @@ describe.runIf(process.platform === 'darwin' || process.platform === 'linux')(
       })) as { sessionId: string; state: string };
       expect(autoBackgrounded).toMatchObject({ state: 'running' });
       expect(autoBackgrounded.sessionId).toBeTruthy();
-      await expect(sessions.wait(autoBackgrounded.sessionId, owner)).resolves.toMatchObject({
+      await expect(
+        broker.dispatch({
+          ...owner,
+          callId: 'poll-prerequisite',
+          providerName: 'poll_command',
+          input: { sessionId: autoBackgrounded.sessionId, waitMs: 5000 },
+        }),
+      ).resolves.toMatchObject({
         state: 'exited',
+        result: { exitCode: 0, canceled: false },
+        chunks: [expect.objectContaining({ text: 'done' })],
       });
 
       // Providers repeat the executable as argv[0] although the tool contract forbids it (#467).

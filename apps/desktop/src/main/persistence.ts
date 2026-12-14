@@ -181,6 +181,8 @@ import {
   type TeamUsageTotals,
   type TurnEvent,
   type TurnFailureReason,
+  type MainTurnFailureReason,
+  mainTurnFailureReasonSchema,
   turnFailureReasonSchema,
   type TurnSnapshot,
   type TurnSkillSelection,
@@ -6102,6 +6104,7 @@ export interface PersistenceClient {
     turnId: string,
     diagnostic: PersistedFailureDiagnostic,
   ): PersistedRuntimeFailureDiagnostic;
+  getMainTurnFailure(taskId: string, turnId: string): MainTurnFailureReason | null;
   getRuntimeFailureDiagnostic(input: {
     taskId?: string | undefined;
     turnId?: string | undefined;
@@ -15727,6 +15730,18 @@ ${stopNotice}`,
       taskId: existing.task_id,
       turnId: existing.turn_id,
     });
+  }
+
+  getMainTurnFailure(taskId: string, turnId: string): MainTurnFailureReason | null {
+    const reason: unknown = this.db
+      .prepare(
+        `SELECT json_extract(payload_json, '$.failureReason') FROM turn_events
+       WHERE task_id = ? AND turn_id = ? AND type = 'turn.completed'
+       AND json_extract(payload_json, '$.state') = 'failed' ORDER BY seq DESC LIMIT 1`,
+      )
+      .pluck()
+      .get(taskId, turnId);
+    return mainTurnFailureReasonSchema.safeParse(reason).data ?? null;
   }
 
   getRuntimeFailureDiagnostic(input: {

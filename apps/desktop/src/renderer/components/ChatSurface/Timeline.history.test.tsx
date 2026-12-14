@@ -80,6 +80,32 @@ it('places fixed API and CLI failure guidance on the matching historical Turns',
   expect(html).toContain('CLIをインストールして');
 });
 
+it('shows the Team stop stage and a next action without blaming the CLI', async () => {
+  const getFailureDiagnostic = vi.fn(async () =>
+    JSON.stringify({
+      source: 'main',
+      stage: 'team_completion',
+      reasonCode: 'team_workers_missing',
+    }),
+  );
+  vi.stubGlobal('sprintCoder', { runtime: { getFailureDiagnostic } });
+  useAppStore.setState({
+    messagesByTask: { 'task-1': [message({ id: 'a', turnId: 'first' })] },
+    turnFailuresByTask: { 'task-1': { first: 'team_workers_missing' } },
+  });
+  await render(async (container) => {
+    const details = container.querySelector('details.turn-failure-diagnostic');
+    expect(details).not.toBeNull();
+    await act(async () => {
+      details!.setAttribute('open', '');
+      await vi.waitFor(() => expect(getFailureDiagnostic).toHaveBeenCalledOnce());
+    });
+    expect(container.textContent).toContain('Worker');
+    expect(container.textContent).toContain('割り当て');
+    expect(container.textContent).not.toContain('CLIの動作');
+  });
+});
+
 it('loads the diagnostic for each failed CLI turn only when its details are opened', async () => {
   const getFailureDiagnostic = vi.fn(async ({ turnId }: { turnId: string }) =>
     turnId === 'first' ? JSON.stringify({ providerCode: 'request_timeout' }) : null,

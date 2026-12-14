@@ -1500,6 +1500,42 @@ describe('CommandRunner', () => {
   );
 
   it.runIf(process.platform === 'win32')(
+    'drains inherited output handles on wrapper exit without losing output or the exit code',
+    async () => {
+      const runner = new CommandRunner();
+      const spec = await prepareTestExecutionSpec({
+        workspacePath: await workspace(),
+        executable: process.execPath,
+        argv: [
+          '-e',
+          [
+            "const child = require('node:child_process').spawn(process.execPath, ['-e','setTimeout(()=>{},30000)'], {stdio:['ignore','inherit','inherit']});",
+            'child.unref();',
+            "process.stdout.write('version-ready');process.exitCode=23;",
+          ].join('\n'),
+        ],
+      });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      let output = '';
+      try {
+        const result = await runner.run(spec, {
+          signal: controller.signal,
+          onChunk: (chunk) => {
+            output += chunk.text;
+          },
+        });
+        expect(result).toMatchObject({ exitCode: 23, canceled: false });
+        expect(output).toBe('version-ready');
+        expect(runner.activeCount).toBe(0);
+      } finally {
+        clearTimeout(timer);
+        await runner.dispose();
+      }
+    },
+  );
+
+  it.runIf(process.platform === 'win32')(
     'runs a short-lived Windows command exactly once after the durable dispatch boundary',
     async () => {
       const root = await workspace();
