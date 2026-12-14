@@ -9,7 +9,9 @@ import type { TurnStage } from '../types/sprint-coder';
 export const STAGE_LABEL: Record<TurnStage, string> = {
   understanding: 'ユーザーの依頼を理解中',
   planning: '方針を組み立て中',
-  executing: 'ファイル・コマンドを実行中',
+  // Neutral on purpose: a CLI runtime enters this stage before any tool runs, and a read-only tool
+  // must not read as a command (issue #1645). Real file and command activity has its own cards.
+  executing: '処理中',
   synthesizing: '回答をまとめ中',
   waiting_approval: '承認を待っています',
 };

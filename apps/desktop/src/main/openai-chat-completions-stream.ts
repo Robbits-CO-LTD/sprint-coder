@@ -41,7 +41,10 @@ export async function* normalizeOpenAIChatCompletionsStream(
       };
       return;
     }
-    if (typeof event.model === 'string') resolvedModel = event.model;
+    // Keep the last usable report; a chunk without one, or with a blank, oversized or path-like
+    // value, does not replace it (issue #1642). Otherwise the selected ID stands.
+    const reportedModel = safeReportedModel(event.model);
+    if (reportedModel !== null) resolvedModel = reportedModel;
     const eventUsage = asRecord(event.usage);
     if (eventUsage !== null) usage = eventUsage;
     const choices = Array.isArray(event.choices) ? event.choices : [];
@@ -96,12 +99,14 @@ export async function* normalizeOpenAIChatCompletionsStream(
   }
 
   for (const tool of [...tools.entries()].sort(([a], [b]) => a - b).map(([, value]) => value)) {
-    if (tool.callId === null || tool.name === null) continue;
+    if (tool.name === null) continue;
     budget.consumeToolCall();
     toolCallCount += 1;
     yield {
       type: 'tool_call',
-      callId: tool.callId,
+      // Some local servers send no ID. Dropping the call left a round with no reply at all; the
+      // consumer gives an empty ID a fresh one (issue #1647).
+      callId: tool.callId ?? '',
       name: tool.name,
       input: parseArguments(tool.arguments),
     };
@@ -135,6 +140,19 @@ export async function* normalizeOpenAIChatCompletionsStream(
       },
     };
   else yield completion;
+}
+
+/**
+ * A model ID a server reported that can be stored and shown: 1-128 characters, no whitespace or
+ * control characters, not a URL and not a local path (a llama.cpp server may report its GGUF path).
+ */
+export function safeReportedModel(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const model = value.trim();
+  if (model.length === 0 || model.length > 128) return null;
+  if (/[\s\p{Cc}\\]/u.test(model) || model.includes('://')) return null;
+  if (model.startsWith('/') || model.startsWith('~') || /^[A-Za-z]:/u.test(model)) return null;
+  return model;
 }
 
 function reasoningTextsFromDelta(delta: Record<string, unknown>): string[] {

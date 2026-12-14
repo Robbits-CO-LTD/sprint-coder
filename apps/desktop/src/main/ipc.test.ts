@@ -5810,8 +5810,10 @@ describe('Provider Team completion and model errors', () => {
       taskId,
       turnId,
       expect.any(String),
-      '画像を安全に送信できなかったため、Providerへの送信を中止しました。',
+      // The image tool ran first, so the notice also says the operation finished (issue #1647).
+      expect.stringContaining('画像を安全に送信できなかったため、Providerへの送信を中止しました。'),
     );
+    expect(JSON.stringify(appendDelta.mock.calls)).toContain('操作（1件）は終了しました');
     expect(JSON.stringify(appendDelta.mock.calls)).not.toContain('data:image/');
     expect(recordRuntimeFailureDiagnostic).toHaveBeenCalledTimes(1);
     expect(recordRuntimeFailureDiagnostic.mock.calls[0]?.[2]).toMatchObject({

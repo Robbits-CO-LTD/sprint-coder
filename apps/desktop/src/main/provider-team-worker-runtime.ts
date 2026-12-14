@@ -5,6 +5,7 @@ import {
 } from './prompt-context';
 import { randomUUID } from 'node:crypto';
 import { formatProviderToolResult, providerWorkspaceToolFailure } from './provider-tool-result';
+import { uniqueProviderToolCallId } from './provider-turn-continuity';
 import { isExternalAcpConnection } from './external-acp-profile';
 import { assertNotRetiredManagedLocal } from './retired-managed-local';
 import type {
@@ -454,10 +455,13 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
           } else if (event.type === 'tool_call') {
             if (!availableTools.some((tool) => tool.name === event.name))
               throw new Error(`External API Agent requested unauthorized Team tool: ${event.name}`);
-            if (roundToolCalls.some((toolCall) => toolCall.callId === event.callId))
-              throw new Error(`External API Agent repeated tool call ID: ${event.callId}`);
+            // A local server may leave the ID empty or repeat it; it only pairs a call with its
+            // result, which this runtime sends back itself (issue #1647).
             roundToolCalls.push({
-              callId: event.callId,
+              callId: uniqueProviderToolCallId(
+                event.callId,
+                new Set(roundToolCalls.map((toolCall) => toolCall.callId)),
+              ),
               name: event.name,
               input: event.input,
             });

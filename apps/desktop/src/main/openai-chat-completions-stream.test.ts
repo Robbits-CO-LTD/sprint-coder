@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeOpenAIChatCompletionsStream } from './openai-chat-completions-stream';
+import {
+  normalizeOpenAIChatCompletionsStream,
+  safeReportedModel,
+} from './openai-chat-completions-stream';
 
 async function events(delta: object, finishReason = 'stop') {
   const body = new ReadableStream<Uint8Array>({
@@ -106,5 +109,75 @@ describe('Chat Completions terminal responses', () => {
       type: 'completed',
       stopReason: 'stop',
     });
+  });
+});
+
+async function framesToEvents(frames: readonly object[]) {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const frame of frames)
+        controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`));
+      controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
+      controller.close();
+    },
+  });
+  const result = [];
+  for await (const event of normalizeOpenAIChatCompletionsStream(body, 'localai', 'qwen4'))
+    result.push(event);
+  return result;
+}
+
+describe('local OpenAI-compatible servers (issues #1642 / #1647)', () => {
+  it('keeps a tool call whose server sent no ID instead of dropping the whole reply', async () => {
+    const result = await framesToEvents([
+      {
+        choices: [
+          {
+            delta: {
+              tool_calls: [{ index: 0, function: { name: 'list_workspace', arguments: '{}' } }],
+            },
+            finish_reason: null,
+          },
+        ],
+      },
+      { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+    ]);
+    expect(result).toContainEqual({
+      type: 'tool_call',
+      callId: '',
+      name: 'list_workspace',
+      input: {},
+    });
+    expect(result.at(-1)).toEqual({ type: 'completed', stopReason: 'tool_calls' });
+  });
+
+  it.each([
+    { reports: ['qwen4-q4'], expected: 'qwen4-q4' },
+    { reports: ['qwen4-q4', undefined], expected: 'qwen4-q4' },
+    { reports: [''], expected: 'qwen4' },
+    { reports: ['   '], expected: 'qwen4' },
+    { reports: ['x'.repeat(129)], expected: 'qwen4' },
+    { reports: ['/models/Qwen4-30B-Q4_K_M.gguf'], expected: 'qwen4' },
+    { reports: ['C:\\models\\qwen.gguf'], expected: 'qwen4' },
+    { reports: [42], expected: 'qwen4' },
+  ])('resolves the model from usable reports only ($reports)', async ({ reports, expected }) => {
+    const result = await framesToEvents([
+      ...reports.map((model) => ({
+        ...(model === undefined ? {} : { model }),
+        choices: [{ delta: { content: 'ok' }, finish_reason: null }],
+      })),
+      { choices: [{ delta: {}, finish_reason: 'stop' }] },
+    ]);
+    expect(result).toContainEqual({
+      type: 'resolution',
+      resolution: { resolvedProvider: 'localai', resolvedModel: expected },
+    });
+  });
+
+  it('accepts ordinary model IDs and aliases', () => {
+    for (const model of ['qwen4', 'llama3.1:8b', 'Qwen/Qwen3-8B', 'x'.repeat(128)])
+      expect(safeReportedModel(model)).toBe(model);
+    for (const model of ['https://host/model', 'a b', '~/m', 'D:model'])
+      expect(safeReportedModel(model)).toBeNull();
   });
 });

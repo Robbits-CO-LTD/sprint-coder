@@ -18,7 +18,9 @@ export type TurnState = (typeof turnStates)[number];
 const transitions: Readonly<Record<TurnState, readonly TurnState[]>> = {
   queued: ['understanding', 'canceling', 'failed', 'interrupted'],
   understanding: ['planning', 'canceling', 'failed', 'interrupted'],
-  planning: ['executing', 'waiting_approval', 'canceling', 'failed', 'interrupted'],
+  // A Provider Turn that answers without a tool goes straight from waiting for the model to the
+  // answer, without claiming that files or commands ran (issue #1645).
+  planning: ['executing', 'waiting_approval', 'synthesizing', 'canceling', 'failed', 'interrupted'],
   executing: ['waiting_approval', 'synthesizing', 'canceling', 'failed', 'interrupted'],
   waiting_approval: ['executing', 'blocked', 'canceling', 'failed', 'interrupted'],
   blocked: ['executing', 'canceling', 'failed', 'interrupted'],

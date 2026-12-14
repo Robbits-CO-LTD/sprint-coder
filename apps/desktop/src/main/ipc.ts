@@ -956,6 +956,11 @@ import {
 } from './provider-stream-deadline';
 import { ProviderQuotaExceededError, ProviderStreamBudget } from './provider-stream-budget';
 import { providerFailureMessage } from './provider-output-limit';
+import {
+  providerSelectedModelGuidance,
+  providerTurnFailureNotice,
+  uniqueProviderToolCallId,
+} from './provider-turn-continuity';
 import { splitProviderOutputDelta } from './provider-output-delta';
 import {
   buildProviderFailureDiagnostic,
@@ -10002,6 +10007,9 @@ export class IpcRouter {
     const providerStartedAtMs = Date.now();
     this.providerAbortByTurn.set(started.turnId, controller);
     let synthesizing = false;
+    let toolStageAnnounced = false;
+    // Tool results this Turn handed back to the model, so a failure can say the tools finished.
+    let completedToolResults = 0;
     const messageId = randomUUID();
     this.turnMessageIds.set(started.turnId, messageId);
     let runtime: ProviderRuntime | undefined;
@@ -10035,11 +10043,11 @@ export class IpcRouter {
           context.projectItems.map((item) => item.id),
           context.projectSnapshotDigest,
         );
+      // `executing` is announced only once the model has asked for a tool (issue #1645).
       await this.mailbox.run(taskId, () => {
         if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
         this.publish(this.persistence.changeStage(taskId, started.turnId, 'understanding'));
         this.publish(this.persistence.changeStage(taskId, started.turnId, 'planning'));
-        this.publish(this.persistence.changeStage(taskId, started.turnId, 'executing'));
       });
       runtime = this.providerRegistry.resolve(connection);
       const providerImageDispatch = this.prepareProviderTurnImageAttachments(started, connection);
@@ -10145,6 +10153,9 @@ export class IpcRouter {
         { role: 'system', content: workspaceGuidance },
         { role: 'system', content: githubGuidance },
       );
+      const selectedModelText = externalCli ? null : providerSelectedModelGuidance(modelId);
+      if (selectedModelText !== null)
+        messages.unshift({ role: 'system', content: selectedModelText });
       if (externalCli && roundTools.some((tool) => tool.name === 'exec_command')) {
         const command = resolveDesktopControlCommand();
         if (command)
@@ -10365,16 +10376,15 @@ export class IpcRouter {
         )) {
           if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
           if (providerEvent.type === 'tool_call') {
-            const knownWorkspaceTool = workspaceToolSnapshot?.entries.some(
-              (tool) => tool.providerName === providerEvent.name,
-            );
-            if (!knownWorkspaceTool)
-              throw new Error(`Provider Leader requested unknown tool: ${providerEvent.name}`);
-            if (seenProviderToolCallIds.has(providerEvent.callId))
-              throw new Error(`Provider Leader repeated tool call ID: ${providerEvent.callId}`);
-            seenProviderToolCallIds.add(providerEvent.callId);
+            // A tool outside the catalog is never run: it is answered with INVALID_TOOL_INPUT
+            // below, like a call that breaks its schema, so a local model can correct itself
+            // instead of ending the Turn without a word (issue #1647).
+            // Local servers may omit or reuse call IDs across rounds. The ID only pairs a call
+            // with its result inside this Turn, so a reused one gets a fresh ID of our own.
+            const callId = uniqueProviderToolCallId(providerEvent.callId, seenProviderToolCallIds);
+            seenProviderToolCallIds.add(callId);
             roundToolCalls.push({
-              callId: providerEvent.callId,
+              callId,
               name: providerEvent.name,
               input: providerEvent.input,
               ...(providerEvent.providerMetadata === undefined
@@ -10554,6 +10564,14 @@ export class IpcRouter {
             });
           continue;
         }
+        if (!toolStageAnnounced) {
+          toolStageAnnounced = true;
+          // The first tool this Turn really runs. Until here the Turn only waited for the model.
+          await this.mailbox.run(taskId, () => {
+            if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
+            this.publish(this.persistence.changeStage(taskId, started.turnId, 'executing'));
+          });
+        }
         for (const toolCall of roundToolCalls) {
           const workspaceTool = workspaceToolSnapshot?.entries.some(
             ({ providerName }) => providerName === toolCall.name,
@@ -10650,10 +10668,20 @@ export class IpcRouter {
             toolCallId: toolCall.callId,
             toolName: toolCall.name,
           });
+          completedToolResults += 1;
         }
       }
       if (!finished)
-        throw new Error(`Provider Leader exceeded ${MAX_PROVIDER_LEADER_ROUNDS} provider rounds`);
+        throw new ProviderTurnFailureError(
+          {
+            failureStage: 'provider_error',
+            category: 'internal',
+            retryable: false,
+            providerCode: 'round_limit',
+            modelPreparation: 'not_required',
+          },
+          `ツールの呼び出しが${MAX_PROVIDER_LEADER_ROUNDS}回の上限に達したため、回答を待たずに止めました。`,
+        );
       await this.beginProviderSynthesis(taskId, started.turnId);
       await this.completeProviderTeamTurn(
         taskId,
@@ -10692,6 +10720,7 @@ export class IpcRouter {
           provider: diagnosticProvider,
           cause: providerCauseFromPreparation(error.category),
           userMessage: error.userMessage,
+          completedToolResults,
         });
         return;
       }
@@ -10713,6 +10742,7 @@ export class IpcRouter {
           cause: error.cause,
           userMessage: error.userMessage,
           cliFailure: externalCli,
+          completedToolResults,
         });
         return;
       }
@@ -10749,6 +10779,7 @@ export class IpcRouter {
                   false,
                 ),
           cliFailure: externalCli,
+          completedToolResults,
           ...(error instanceof ProviderStreamTimeoutError && !externalCli
             ? { userMessage: error.userMessage }
             : {}),
@@ -10756,6 +10787,27 @@ export class IpcRouter {
         return;
       }
       if (controller.signal.aborted || this.turnRuntimes.get(started.turnId) !== 'provider') return;
+      if (!externalCli && !(error instanceof ProviderVerificationRequiredError)) {
+        // An unexpected failure used to end the Turn with no text at all, so a finished tool and a
+        // missing answer looked the same as nothing having happened (issue #1647).
+        await this.finishProviderFailureWithDiagnostic({
+          taskId,
+          turnId: started.turnId,
+          messageId,
+          synthesizing,
+          startedAtMs: providerStartedAtMs,
+          provider: diagnosticProvider,
+          cause: Object.freeze({
+            failureStage: 'provider_error',
+            category: 'internal',
+            retryable: false,
+            providerCode: null,
+            modelPreparation: 'not_required',
+          }),
+          completedToolResults,
+        });
+        return;
+      }
       await this.mailbox.run(taskId, () => {
         if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
         if (error instanceof ProviderVerificationRequiredError)
@@ -10797,6 +10849,7 @@ export class IpcRouter {
     cause: ProviderSafeFailureCause;
     userMessage?: string | undefined;
     cliFailure?: boolean;
+    completedToolResults?: number;
   }): Promise<void> {
     await this.mailbox.run(input.taskId, () => {
       if (
@@ -10805,14 +10858,22 @@ export class IpcRouter {
         this.persistence.getActiveTurnId(input.taskId) !== input.turnId
       )
         return;
-      if (input.userMessage !== undefined)
+      // A CLI reports its own failures; an API Turn always says what is known (issue #1647).
+      const notice = input.cliFailure
+        ? input.userMessage
+        : providerTurnFailureNotice({
+            cause: input.cause,
+            userMessage: input.userMessage,
+            completedToolResults: input.completedToolResults ?? 0,
+          });
+      if (notice !== undefined)
         try {
           this.publish(
             this.persistence.appendDelta(
               input.taskId,
               input.turnId,
               input.messageId,
-              `${input.synthesizing ? '\n\n' : ''}${input.userMessage}`,
+              `${input.synthesizing ? '\n\n' : ''}${notice}`,
             ),
           );
         } catch {
