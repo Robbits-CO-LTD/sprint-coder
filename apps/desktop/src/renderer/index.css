@@ -484,6 +484,93 @@ button {
 .app-titlebar--windows {
   padding-right: 0;
 }
+/* The 表示 menu (issue #1636): beside the app name, out of the window's drag region. */
+.titlebar-view {
+  position: relative;
+  flex: none;
+  margin-inline-start: 12px;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.titlebar-view-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  color: var(--text-secondary);
+  font: inherit;
+  transition:
+    color var(--t-instant) var(--ease-ui),
+    background var(--t-instant) var(--ease-ui);
+}
+.titlebar-view-button:hover,
+.titlebar-view-button[aria-expanded='true'] {
+  background: var(--neutral-wash-strong);
+  color: var(--text-primary);
+}
+.titlebar-view-percent {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.titlebar-view-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  min-width: 196px;
+  padding: 4px;
+  border-radius: var(--r-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-2);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: normal;
+  line-height: 1.3;
+}
+.titlebar-view-current {
+  display: flex;
+  justify-content: space-between;
+  padding: 6px 8px 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.titlebar-view-current output {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.titlebar-view-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: var(--r-xs);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.titlebar-view-item:hover,
+.titlebar-view-item:focus-visible {
+  background: var(--neutral-wash-strong);
+}
+.titlebar-view-item[aria-disabled='true'] {
+  color: var(--text-secondary);
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.titlebar-view-item[aria-disabled='true']:hover {
+  background: none;
+}
+.titlebar-view-item kbd {
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+}
 .titlebar-update-button {
   flex: none;
   margin-inline-start: auto;

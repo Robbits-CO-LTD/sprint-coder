@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { UpdateInstallState } from '@sprint-coder/contracts';
 import { useLogoGlyph } from '../lib/logo-glyph';
+import { TitlebarViewMenu } from './TitlebarViewMenu';
 
 function fallbackPlatform(): string {
   const navigatorPlatform = navigator.platform.toLowerCase();
@@ -153,6 +154,7 @@ export function AppTitlebar() {
         </span>
         <span className="app-titlebar-text">Sprint Coder</span>
       </span>
+      {window.sprintCoder?.zoom !== undefined && <TitlebarViewMenu platform={platform} />}
       <TitlebarUpdateButton />
       {windows && controls !== undefined && (
         <div className="window-controls" role="group" aria-label="ウィンドウ操作">

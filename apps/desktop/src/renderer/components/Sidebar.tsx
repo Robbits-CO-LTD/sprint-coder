@@ -101,7 +101,11 @@ export function Sidebar({
   const newTaskWorkspaceNoteId = useId();
   const [query, setQuery] = useState('');
   const [collapsedProjects, setCollapsedProjects] = useState(readCollapsedProjects);
-  const [archivedProjectsExpanded, setArchivedProjectsExpanded] = useState(false);
+  // The person's own open/closed choice for the archived Projects list. Null until they make one:
+  // the list then opens by itself only to reveal the selected Task or a search hit. Once chosen,
+  // the choice holds even while a Session of an archived Project is open (issue #1630).
+  const [archivedProjectsChoice, setArchivedProjectsChoice] = useState<boolean | null>(null);
+  const [projectNotice, setProjectNotice] = useState<string | null>(null);
   const [archivedTaskGroups, setArchivedTaskGroups] = useState<Set<string>>(new Set());
   const [dialog, setDialog] = useState<DialogState>(null);
   const [editorProject, setEditorProject] = useState<ProjectSummary | null | undefined>(undefined);
@@ -110,7 +114,38 @@ export function Sidebar({
   const [pending, setPending] = useState(false);
   const [archiveNotice, setArchiveNotice] = useState<ArchiveNotice | null>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const navRef = useRef<HTMLElement>(null);
   const pendingFocusRef = useRef<PendingFocus | null>(null);
+
+  // An open Project or Task menu is a popover over the rows below it, so it closes as soon as the
+  // person acts anywhere else: a press outside it, or Escape, which returns focus to its "…"
+  // button (issue #1629). A press inside the open menu, its own button included, is left alone.
+  useEffect(() => {
+    const openMenus = (): HTMLDetailsElement[] => [
+      ...(navRef.current?.querySelectorAll<HTMLDetailsElement>('.sb-menu[open]') ?? []),
+    ];
+    const onPointerDown = (event: Event): void => {
+      const target = event.target instanceof Node ? event.target : null;
+      for (const menu of openMenus())
+        if (target === null || !menu.contains(target)) menu.removeAttribute('open');
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const open = openMenus();
+      if (open.length === 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const owner = open.find((menu) => menu.contains(document.activeElement)) ?? open[0]!;
+      for (const menu of open) menu.removeAttribute('open');
+      owner.querySelector<HTMLElement>('summary')?.focus();
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, []);
 
   const selectedProjectId = tasks.find((task) => task.id === selectedTaskId)?.projectId;
   const newTaskProjectId = projects.find(
@@ -212,6 +247,7 @@ export function Sidebar({
 
   const openDialog = (next: Exclude<DialogState, null>): void => {
     closeOpenMenus();
+    setProjectNotice(null);
     setDialogValue(next.kind === 'rename-project' ? next.project.name : '');
     setMoveTarget(next.kind === 'move-task' ? (next.task.projectId ?? '') : '');
     setDialog(next);
@@ -223,6 +259,8 @@ export function Sidebar({
   };
 
   const toggleProject = (projectId: string): void => {
+    // A keyboard press on the Project name reaches here without a pointer press outside the menu.
+    closeOpenMenus();
     setCollapsedProjects((current) => {
       const next = new Set(current);
       if (next.has(projectId)) next.delete(projectId);
@@ -262,9 +300,14 @@ export function Sidebar({
           archived: true,
         });
         if (updated === null) return;
-        setArchivedProjectsExpanded(true);
-        ensureProjectExpanded(updated.id);
-        completeDialog(`[data-project-heading="${updated.id}"]`);
+        // The Project leaves the list (issue #1630): the archived list is closed rather than
+        // opened onto it, even when one of its Sessions is on screen. That Session stays open and
+        // nothing it runs is stopped; the Project is a press away under the archived list.
+        setArchivedProjectsChoice(false);
+        setProjectNotice(
+          `「${updated.name}」をアーカイブしました。開いているセッションはそのまま使えます。「アーカイブ済みプロジェクト」から復元できます。`,
+        );
+        completeDialog('[data-archived-projects-toggle]');
       } else {
         const updated =
           moveTarget === ''
@@ -281,6 +324,7 @@ export function Sidebar({
 
   const restoreProject = async (project: ProjectSummary): Promise<void> => {
     closeOpenMenus();
+    setProjectNotice(null);
     const updated = await updateProject(project.id, project.revision, { archived: false });
     if (updated === null) return;
     ensureProjectExpanded(updated.id);
@@ -290,6 +334,7 @@ export function Sidebar({
   const initialProjectFailure = projectLoadState === 'loading' || projectLoadState === 'error';
   const showFallbackTasks = initialProjectFailure || projectLoadState === 'unavailable';
   const canManageProjects = projectLoadState !== 'unavailable' && !initialProjectFailure;
+  const archivedProjectsOpen = archivedProjectsChoice ?? projection.forceArchivedProjectsExpanded;
   const hasAnything =
     projection.activeProjects.length > 0 ||
     projection.unassignedTasks.length > 0 ||
@@ -320,6 +365,7 @@ export function Sidebar({
 
   return (
     <nav
+      ref={navRef}
       className="sidebar"
       data-testid="sidebar"
       aria-label="タスク履歴"
@@ -355,6 +401,14 @@ export function Sidebar({
       <div className="sb-scroll">
         {projectLoadState === 'refreshing' && (
           <div className="sb-status">プロジェクトを更新中…</div>
+        )}
+        {projectNotice !== null && (
+          <div className="sb-status" role="status" data-testid="sidebar-project-notice">
+            {projectNotice}
+            <button type="button" onClick={() => setProjectNotice(null)}>
+              閉じる
+            </button>
+          </div>
         )}
         {projectLoadState === 'unavailable' && (
           <div className="sb-status" role="status">
@@ -459,11 +513,17 @@ export function Sidebar({
                 editLabel={
                   projectMultiFolderUx ? 'プロジェクトを編集（名前・フォルダー）' : undefined
                 }
-                onEdit={() =>
-                  projectMultiFolderUx
-                    ? setEditorProject(group.project)
-                    : openDialog({ kind: 'rename-project', project: group.project })
-                }
+                onEdit={() => {
+                  if (!projectMultiFolderUx) {
+                    openDialog({ kind: 'rename-project', project: group.project });
+                    return;
+                  }
+                  // The editor is its own dialog: the menu that opened it must not be left open
+                  // over the Sessions when the person comes back (issue #1629).
+                  closeOpenMenus();
+                  setProjectNotice(null);
+                  setEditorProject(group.project);
+                }}
                 onArchive={() => openDialog({ kind: 'archive-project', project: group.project })}
                 {...rowProps}
               />
@@ -500,15 +560,14 @@ export function Sidebar({
                 <button
                   type="button"
                   className="sb-section sb-section--toggle"
-                  aria-expanded={
-                    archivedProjectsExpanded || projection.forceArchivedProjectsExpanded
-                  }
-                  onClick={() => setArchivedProjectsExpanded((value) => !value)}
+                  data-archived-projects-toggle=""
+                  aria-expanded={archivedProjectsOpen}
+                  onClick={() => setArchivedProjectsChoice(!archivedProjectsOpen)}
                 >
                   アーカイブ済みプロジェクト（{projection.archivedProjects.length}件）
                   <Chevron />
                 </button>
-                {(archivedProjectsExpanded || projection.forceArchivedProjectsExpanded) &&
+                {archivedProjectsOpen &&
                   projection.archivedProjects.map((group) => (
                     <ProjectGroup
                       key={group.project.id}
@@ -1012,7 +1071,7 @@ function dialogTitle(dialog: Exclude<DialogState, null>): string {
 
 function dialogDescription(dialog: Exclude<DialogState, null>): string {
   if (dialog.kind === 'archive-project')
-    return `「${dialog.project.name}」をアーカイブします。配下のタスクと設定は維持されます。`;
+    return `「${dialog.project.name}」をアーカイブします。配下のタスクと設定は維持されます。開いているセッションを閉じる必要はなく、実行中の作業も止まりません。`;
   return '';
 }
 
