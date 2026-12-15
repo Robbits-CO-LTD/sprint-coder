@@ -1964,3 +1964,90 @@ function processExists(pid: number): boolean {
     return false;
   }
 }
+
+describe('Codex persistent selection', () => {
+  it.each(['normal', 'ok', 'image', 'reject', 'empty', 'late', 'cancel', 'wrong'])(
+    'correlates CLI arguments and RPC for %s',
+    async (mode) => {
+      const root = await mkdtemp(join(tmpdir(), 'sc-effort-'));
+      temporaryRoots.push(root);
+      const script = join(root, 'cli.mjs');
+      const log = join(root, 'observed.json');
+      await writeFile(
+        script,
+        `
+import { createInterface } from 'node:readline';
+import { writeFileSync } from 'node:fs';
+const send = value => console.log(JSON.stringify(value));
+const mode = process.argv[2];
+let model;
+createInterface({input:process.stdin}).on('line', line => {
+ const {id,method,params}=JSON.parse(line);
+ if(id===undefined) return;
+ const reply = result => send({id,result});
+ if(method==='skills/list') return reply({data:[{cwd:params.cwds[0],skills:[],errors:[]}]});
+ if(method==='thread/start') {model=params.model;return reply({model,thread:{id:'thread-1'}});}
+ if(method!=='turn/start') return reply({});
+ writeFileSync(process.argv[3],JSON.stringify({argv:process.argv.slice(4),model,thread:params.threadId,effort:params.effort}));
+ const finish=()=>send({method:'turn/completed',params:{turn:{status:'completed'}}});
+ send({method:'turn/started',params:{}});
+ if(mode==='reject') return send({id,error:{message:'rejected'}});
+ if(mode==='late') finish();
+ setTimeout(()=>{
+ const result={turn:{id:'cli-turn',status:'inProgress'}};
+ if(mode==='wrong') send({id:id+20,result});
+ else reply(mode==='empty'?{}:result);
+ if(mode!=='late') setTimeout(finish,20);
+ },mode==='cancel'?500:30);
+});`,
+      );
+      const adapter = new CodexRuntimeAdapter(3000, process.execPath, [script, mode, log]);
+      const effort = mode === 'normal' ? 'high' : 'persistent';
+      const events: string[] = [];
+      const fail = vi.fn();
+      await new Promise<void>((resolve) =>
+        adapter.start(
+          'turn',
+          'test',
+          [],
+          () => events.push('general'),
+          root,
+          'gpt-6.3-astra',
+          (event) => {
+            events.push(event.type);
+            if (mode === 'cancel' && event.type === 'stage') void adapter.cancel('turn');
+          },
+          fail,
+          () => resolve(),
+          undefined,
+          effort,
+          undefined,
+          [],
+          [],
+          undefined,
+          mode === 'image'
+            ? {
+                paths: [join(root, 'image.png')],
+                beforeTurnStart: async () => {},
+                release: async () => {},
+              }
+            : undefined,
+        ),
+      );
+      expect(JSON.parse(await readFile(log, 'utf8'))).toMatchObject({
+        argv: expect.arrayContaining([
+          'model_reasoning_effort="' + effort + '"',
+          'model="gpt-6.3-astra"',
+        ]),
+        model: 'gpt-6.3-astra',
+        thread: 'thread-1',
+        effort,
+      });
+      expect(events.filter((e) => e === 'persistent_accepted')).toHaveLength(
+        ['ok', 'image'].includes(mode) ? 1 : 0,
+      );
+      if (mode === 'reject') expect(fail).toHaveBeenCalled();
+      if (['ok', 'normal', 'image'].includes(mode)) expect(fail).not.toHaveBeenCalled();
+    },
+  );
+});

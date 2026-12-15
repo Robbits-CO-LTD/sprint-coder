@@ -3646,6 +3646,7 @@ export const runtimeSettingsSchema = z
     // the renderer can show it as-is. Empty string means "no override" — the `auto` model sentinel
     // resolves its model inside the CLI, so there is no advertised set to choose from and the
     // CLI's own per-model default is left to apply.
+    persistentOffer: z.object({ taskId: idSchema, token: z.string().uuid() }).strict().optional(),
     codexEffort: z.union([effortOptionSchema.shape.id, z.literal('')]),
     modelFallbackNotice: modelFallbackNoticeSchema.nullable(),
   })
@@ -4721,6 +4722,7 @@ export const turnStartInputSchema = z
   .object({
     ...turnTextAndSkillsInputShape,
     attachmentIds: imageAttachmentIdsSchema,
+    persistentToken: z.string().uuid().optional(),
     attachmentSelectionIdentity: z.string().min(1).max(512).nullable(),
   })
   .strict()
@@ -4844,6 +4846,7 @@ export type RuntimeConnectionState = z.infer<typeof runtimeConnectionStateSchema
 export const runtimeStatusSchema = z
   .object({
     kind: runtimeKindSchema,
+    persistentAccepted: z.literal(true).optional(),
     state: runtimeConnectionStateSchema,
     taskId: idSchema.nullable(),
     turnId: idSchema.nullable().default(null),
@@ -5231,6 +5234,7 @@ export interface SprintCoderApi {
       text: string;
       skills?: TurnSkillSelection[];
       attachmentIds: string[];
+      persistentToken?: string;
       attachmentSelectionIdentity: string | null;
     }): Promise<{ turnId: string; renamedTask?: TaskSummary | undefined }>;
     queue(input: {

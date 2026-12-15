@@ -798,12 +798,18 @@ export class CodexRuntimeAdapter {
             ...(model === 'auto' ? {} : { model }),
           }),
         );
+        if (
+          effort === 'persistent' &&
+          (model !== 'gpt-6.3-astra' || threadResult['model'] !== model)
+        )
+          throw new Error('Unexpected persistent model');
         const thread = asRecord(threadResult['thread']);
         const threadId = requiredString(thread['id'], 'thread id');
         activeThreadId = threadId;
         emitRuntime({ type: 'thread', threadId });
         await localImages?.beforeTurnStart();
-        await send('turn/start', {
+        if (failed || control.canceled || sawCompletion) return;
+        const turnResult = await send('turn/start', {
           threadId,
           input: buildCodexTurnInput(
             serializedPayload ??
@@ -814,6 +820,13 @@ export class CodexRuntimeAdapter {
           ...(multiRoot ? { cwd, runtimeWorkspaceRoots } : {}),
           ...(effort === undefined || effort === '' ? {} : { effort }),
         });
+        if (failed || control.canceled) return;
+        if (effort === 'persistent' && !sawCompletion) {
+          const turn = asRecord(asRecord(turnResult)['turn']);
+          requiredString(turn['id'], 'turn id');
+          if (turn['status'] !== 'inProgress') throw new Error('Unexpected persistent turn status');
+          emitRuntime({ type: 'persistent_accepted' });
+        }
         if (localImages !== undefined) {
           accepted();
           imagesAccepted = true;

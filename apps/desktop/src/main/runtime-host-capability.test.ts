@@ -773,3 +773,74 @@ async function pendingRefreshOperationId(client: RuntimeHostClient): Promise<str
   }
   throw new Error('refresh probe did not start');
 }
+
+describe('Codex persistent dispatch', () => {
+  const model = 'gpt-6.3-astra';
+  const astra = {
+    id: model,
+    displayName: 'Astra',
+    description: 'test',
+    efforts: [
+      { id: 'persistent', description: 'long' },
+      { id: 'high', description: 'normal' },
+    ],
+    defaultEffort: 'persistent',
+  };
+  it.each([
+    { models: [] },
+    { models: [{ ...astra, id: 'other' }] },
+    { models: [{ ...astra, efforts: undefined, defaultEffort: undefined }] },
+  ])('does not issue a revision for an unsupported catalog %j', ({ models }) => {
+    const client = new RuntimeHostClient(vi.fn(), vi.fn());
+    emitReadyHello(0, true, 'hello', { codexModels: models });
+    expect(client.persistentRevision()).toBeUndefined();
+    client.dispose();
+  });
+  it('rejects stale generations and only accepts the matching operation once', async () => {
+    const emit = vi.fn();
+    const client = new RuntimeHostClient(emit, vi.fn());
+    const child = electronMock.children[0]!;
+    const catalog = new ToolRegistry().createSnapshot({ providerId: 'codex', workspaceId: null });
+    emitReadyHello(0, true, 'hello', { codexModels: [astra] });
+    const revision = client.persistentRevision();
+    expect(revision).toBeTruthy();
+    const start = (id: string, rev?: string) =>
+      client.start(
+        'task',
+        id,
+        'text',
+        null,
+        model,
+        catalog,
+        undefined,
+        undefined,
+        'persistent',
+        undefined,
+        [],
+        undefined,
+        undefined,
+        undefined,
+        rev,
+      );
+    start('normal');
+    start('direct', revision);
+    await Promise.resolve();
+    const starts = child.messages.filter(
+      (msg): msg is Record<string, unknown> =>
+        typeof msg === 'object' && msg !== null && 'type' in msg && msg.type === 'start',
+    );
+    expect(starts.map((s) => s['effort'])).toEqual(['high', 'persistent']);
+    const event = { type: 'persistent_accepted' };
+    for (const raw of [starts[0], { ...starts[1], operationId: 'wrong' }, starts[1]])
+      child.emit('message', { ...raw, seq: 1, type: 'event', event });
+    child.emit('message', { ...starts[1], seq: 2, type: 'event', event });
+    expect(emit).toHaveBeenCalledExactlyOnceWith('task', 'direct', event);
+    const refreshed = client.refreshCapabilityProbe();
+    expect(() => start('during', revision)).toThrow();
+    emitReadyHello(0, false, await pendingRefreshOperationId(client), { codexModels: [astra] });
+    await refreshed;
+    expect(client.persistentRevision()).not.toBe(revision);
+    expect(() => start('stale', revision)).toThrow();
+    client.dispose();
+  });
+});
