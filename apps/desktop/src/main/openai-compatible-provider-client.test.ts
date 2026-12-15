@@ -95,7 +95,181 @@ async function collect(
   return events;
 }
 
+const contextMessage = 'request exceeds the context window (private-fixture-1639)';
+const contextErrorBody = JSON.stringify({
+  error: { code: 'context_length_exceeded', message: contextMessage },
+});
+
+async function executeErrorResponse(
+  response: Response,
+  options: { profile?: ProviderProfile; signal?: AbortSignal } = {},
+) {
+  const target = options.profile ?? profile;
+  const profiles = new MainProviderProfileRegistry();
+  profiles.register(target);
+  const client = new OpenAICompatibleProviderClient(
+    profiles,
+    () => approvedCredential(target, 'test-key'),
+    async () => response,
+  );
+  return collect(
+    client.execute(
+      connection,
+      {
+        executionId: 'http-error-fixture',
+        connectionId: connection.id,
+        modelId: 'model-a',
+        messages: [{ role: 'user', content: 'private-prompt-1639' }],
+      },
+      options.signal ?? new AbortController().signal,
+    ),
+  );
+}
+
 describe('OpenAICompatibleProviderClient', () => {
+  it.each(['chat_completions', 'responses'] as const)(
+    'classifies context excess separately from other HTTP 400 responses (%s)',
+    async (protocol) => {
+      const cases = [
+        [contextErrorBody, 'context_length_exceeded'],
+        [JSON.stringify({ error: { code: 'context_length_exceeded' } }), 'context_length_exceeded'],
+        [JSON.stringify({ error: { message: contextMessage } }), 'context_length_exceeded'],
+        [
+          JSON.stringify({ error: { code: null, message: contextMessage } }),
+          'context_length_exceeded',
+        ],
+        [
+          JSON.stringify({ error: { code: 'invalid_request_error', message: contextMessage } }),
+          'context_length_exceeded',
+        ],
+        [
+          JSON.stringify({ error: { code: 'tools_not_supported', message: contextMessage } }),
+          'http_400',
+        ],
+        [
+          JSON.stringify({
+            error: { code: 'invalid_request_error', message: 'Request was invalid' },
+          }),
+          'http_400',
+        ],
+        [JSON.stringify({ error: { message: 'tools not supported' } }), 'http_400'],
+        [JSON.stringify({ error: { message: 'unknown request' } }), 'http_400'],
+        ['', 'http_400'],
+        [contextErrorBody.slice(0, -1), 'http_400'],
+      ];
+      for (const [body, providerCode] of cases) {
+        const events = await executeErrorResponse(new Response(body, { status: 400 }), {
+          profile: { ...profile, protocol },
+        });
+        expect(events).toEqual([
+          {
+            type: 'error',
+            error: expect.objectContaining({
+              category: 'invalid_request',
+              providerCode,
+              retryable: false,
+            }),
+          },
+        ]);
+        expect(JSON.stringify(events)).not.toContain('private-fixture-1639');
+        expect(JSON.stringify(events)).not.toContain('private-prompt-1639');
+      }
+    },
+  );
+
+  it('does not read overridden 400 or rate-limit responses', async () => {
+    const overrides: ProviderProfile = {
+      ...profile,
+      errorOverrides: [{ status: 400, category: 'provider_unavailable', retryable: true }],
+    };
+    const overridden = new Response(contextErrorBody, { status: 400 });
+    const limited = new Response(contextErrorBody, {
+      status: 429,
+      headers: { 'retry-after': '2' },
+    });
+    expect(await executeErrorResponse(overridden, { profile: overrides })).toMatchObject([
+      {
+        type: 'error',
+        error: { category: 'provider_unavailable', providerCode: 'http_400', retryable: true },
+      },
+    ]);
+    expect(await executeErrorResponse(limited)).toMatchObject([
+      { type: 'rate_limit', retryAfterMs: 2000 },
+      {
+        type: 'error',
+        error: { category: 'rate_limited', providerCode: 'http_429', retryAfterMs: 2000 },
+      },
+    ]);
+    expect(overridden.bodyUsed).toBe(false);
+    expect(limited.bodyUsed).toBe(false);
+  });
+
+  it('keeps the generic 400 on exceeding the byte cap or a stream error', async () => {
+    const oversized = new Response(contextErrorBody.padEnd(16 * 1024 + 1), { status: 400 });
+    let reads = 0;
+    const broken = new Response(
+      new ReadableStream<Uint8Array>({
+        pull(body) {
+          if (reads++ === 0) body.enqueue(new TextEncoder().encode(contextErrorBody));
+          else body.error(new Error('private-fixture-1639'));
+        },
+      }),
+      { status: 400 },
+    );
+    for (const response of [oversized, broken]) {
+      const events = await executeErrorResponse(response);
+      expect(events).toMatchObject([
+        { type: 'error', error: { category: 'invalid_request', providerCode: 'http_400' } },
+      ]);
+      expect(JSON.stringify(events)).not.toContain('private-fixture-1639');
+      expect(response.body?.locked).toBe(false);
+    }
+    const withinCap = new Response(contextErrorBody.padEnd(16 * 1024), { status: 400 });
+    expect(await executeErrorResponse(withinCap)).toMatchObject([
+      { type: 'error', error: { providerCode: 'context_length_exceeded' } },
+    ]);
+  });
+
+  it.each([false, true])('bounds a stalled error body, including abort=%s', async (abort) => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      let reads = 0;
+      const cancel = vi.fn(() => new Promise<void>(() => {}));
+      const stream = new ReadableStream<Uint8Array>({
+        pull(body) {
+          if (reads++ === 0) body.enqueue(new TextEncoder().encode(contextErrorBody));
+        },
+        cancel,
+      });
+      let finished = false;
+      const outcome = executeErrorResponse(new Response(stream, { status: 400 }), {
+        signal: controller.signal,
+      }).finally(() => {
+        finished = true;
+      });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(finished).toBe(false);
+      if (abort) controller.abort();
+      await vi.advanceTimersByTimeAsync(abort ? 0 : 400);
+      expect(finished).toBe(true);
+      expect(await outcome).toMatchObject([
+        {
+          type: 'error',
+          error: {
+            category: abort ? 'canceled' : 'invalid_request',
+            providerCode: abort ? null : 'http_400',
+            retryable: false,
+          },
+        },
+      ]);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(stream.locked).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('completes the production client and deadline drain without transport EOF after DONE', async () => {
     let cancelled = false;
     const stream = new ReadableStream<Uint8Array>({

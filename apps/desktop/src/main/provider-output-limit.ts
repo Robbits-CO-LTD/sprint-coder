@@ -5,6 +5,8 @@ import {
   type ProviderContextLimit,
 } from './provider-context-limit';
 
+/** The context-overflow message when the server stated no counts (issue #1639). */
+export const PROVIDER_INPUT_LIMIT_MESSAGE = providerContextLimitMessage(undefined);
 export const PROVIDER_OUTPUT_LIMIT_MESSAGE =
   '出力トークン上限のため回答が途中で終了しました。出力範囲を絞って再試行してください。';
 export const PROVIDER_EMPTY_RESPONSE_MESSAGE =

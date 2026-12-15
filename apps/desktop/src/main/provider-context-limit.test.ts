@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyProviderContextOverflow,
   providerContextLimitMessage,
-  readBoundedErrorBody,
 } from './provider-context-limit';
 
 describe('classifyProviderContextOverflow (issue #1639)', () => {
@@ -45,6 +44,11 @@ describe('classifyProviderContextOverflow (issue #1639)', () => {
   it.each([
     JSON.stringify({ error: { message: 'tools are not supported by this model' } }),
     JSON.stringify({ error: { message: 'invalid JSON in request' } }),
+    // Another named error wins over context wording, and a cut JSON body is not guessed at.
+    JSON.stringify({
+      error: { code: 'tools_not_supported', message: 'request exceeds the context window' },
+    }),
+    JSON.stringify({ error: { code: 'context_length_exceeded' } }).slice(0, -1),
     '',
   ])('leaves a tool or unknown 400 unclassified (%s)', (body) => {
     expect(classifyProviderContextOverflow(body)).toBeNull();
@@ -56,10 +60,5 @@ describe('classifyProviderContextOverflow (issue #1639)', () => {
     expect(message).toContain('8,192');
     expect(message).toContain('ツールを外した再送はしていません');
     expect(providerContextLimitMessage(undefined)).not.toContain('tokens）');
-  });
-
-  it('reads at most the bound of an error body', async () => {
-    const text = await readBoundedErrorBody(new Response('x'.repeat(100_000)), 1_000);
-    expect(text).toHaveLength(1_000);
   });
 });

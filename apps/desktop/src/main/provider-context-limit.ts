@@ -14,9 +14,6 @@ export type ProviderContextLimit = Readonly<{
 
 export const PROVIDER_CONTEXT_LIMIT_CODE = 'context_length_exceeded';
 
-/** Bodies are read only this far; a context error is short, and the rest is never needed. */
-export const MAX_PROVIDER_ERROR_BODY_BYTES = 16 * 1024;
-
 const CONTEXT_OVERFLOW_PATTERNS: readonly RegExp[] = [
   /context_length_exceeded/iu,
   /exceed_context_size_error/iu,
@@ -29,10 +26,22 @@ const CONTEXT_OVERFLOW_PATTERNS: readonly RegExp[] = [
   /\bprompt (?:is )?too long\b/iu,
 ];
 
+/** Error codes that may stand beside a context-overflow message. Any other string code wins. */
+const CONTEXT_ERROR_CODES: ReadonlySet<string> = new Set([
+  PROVIDER_CONTEXT_LIMIT_CODE,
+  'invalid_request_error',
+  'exceed_context_size_error',
+]);
+
 export function classifyProviderContextOverflow(body: string): ProviderContextLimit | null {
   if (!CONTEXT_OVERFLOW_PATTERNS.some((pattern) => pattern.test(body))) return null;
   const json = parseJsonRecord(body);
+  // A cut or malformed JSON body is not guessed at. Plain-text bodies (LM Studio) still are.
+  if (json === null && /^\s*[[{]/u.test(body)) return null;
   const error = asRecord(json?.['error']) ?? json;
+  // A server that names another error (say, tools_not_supported) is believed over its wording.
+  const code = error?.['code'];
+  if (typeof code === 'string' && !CONTEXT_ERROR_CODES.has(code)) return null;
   const inputTokens =
     count(error?.['n_prompt_tokens']) ??
     count(error?.['prompt_tokens']) ??
@@ -63,33 +72,8 @@ export function providerContextLimitMessage(limit: ProviderContextLimit | undefi
         : '';
   return [
     `入力がモデルのコンテキスト上限を超えたため、接続先が受け付けませんでした${counts}。`,
-    'ツールを外した再送はしていません。会話を新しいタスクで始めるか、依頼や添付を短くするか、接続先のサーバーでモデルのコンテキスト上限を上げてから、もう一度送信してください。',
+    'ツールを外した再送はしていません。履歴を短くする（新しいタスクで始める、依頼や添付を短くする）か、接続先のサーバーで上限を広げてから、もう一度送信してください。',
   ].join('');
-}
-
-/** Reads at most `limit` bytes of an error body, then cancels the rest. */
-export async function readBoundedErrorBody(
-  response: Response,
-  limit = MAX_PROVIDER_ERROR_BODY_BYTES,
-): Promise<string> {
-  if (response.body === null) return '';
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (size < limit) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const piece = value.subarray(0, limit - size);
-      chunks.push(piece);
-      size += piece.byteLength;
-    }
-  } catch {
-    // A body that cannot be read is classified as unknown.
-  } finally {
-    void reader.cancel().catch(() => undefined);
-  }
-  return new TextDecoder('utf-8', { fatal: false }).decode(Buffer.concat(chunks));
 }
 
 function count(value: unknown): number | null {

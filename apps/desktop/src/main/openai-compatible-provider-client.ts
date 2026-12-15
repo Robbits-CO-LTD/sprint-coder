@@ -21,7 +21,7 @@ import { normalizeOpenAIChatCompletionsStream } from './openai-chat-completions-
 import {
   classifyProviderContextOverflow,
   PROVIDER_CONTEXT_LIMIT_CODE,
-  readBoundedErrorBody,
+  type ProviderContextLimit,
 } from './provider-context-limit';
 import {
   OllamaModelLeaseCoordinator,
@@ -32,9 +32,13 @@ import { secureLogger } from './secure-logger';
 import { ProviderEndpointPolicy, secureProviderFetch } from './provider-endpoint-policy';
 import { ProviderQuotaExceededError, ProviderStreamBudget } from './provider-stream-budget';
 import { digestCanonical } from './context-compiler';
+import { PROVIDER_INPUT_LIMIT_MESSAGE } from './provider-output-limit';
 import type { ProviderImageInputCapabilitySnapshot } from './provider-runtime';
 
 const VERIFICATION_TTL_MS = 24 * 60 * 60 * 1_000;
+const HTTP_ERROR_BODY_MAX_BYTES = 16 * 1_024;
+const HTTP_ERROR_BODY_TIMEOUT_MS = 1_000;
+const CONTEXT_LIMIT_STATUSES: ReadonlySet<number> = new Set([400, 413, 422, 500]);
 export const OLLAMA_MODEL_PRELOAD_TIMEOUT_MS = 180_000;
 const OLLAMA_MODEL_PRELOAD_RESPONSE_BYTES = 64 * 1_024;
 const OLLAMA_IMAGE_CAPABILITY_TIMEOUT_MS = 5_000;
@@ -290,24 +294,14 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
         const retryAfterMs = retryAfter(response.headers.get('retry-after'), this.now());
         if (response.status === 429)
           yield { type: 'rate_limit', retryAfterMs, observedAt: this.now().toISOString() };
-        // A request that does not fit the model is not a tool problem (issue #1639). Servers say
-        // so with 400, 413, 422 or even 500; only the classification and its counts are kept.
-        const contextLimit = [400, 413, 422, 500].includes(response.status)
-          ? classifyProviderContextOverflow(await readBoundedErrorBody(response))
-          : null;
         yield {
           type: 'error',
-          error:
-            contextLimit === null
-              ? normalizeCompatibleHttpError(profile, response.status, retryAfterMs)
-              : {
-                  category: 'invalid_request',
-                  message: 'Provider input exceeded the model context',
-                  retryable: false,
-                  retryAfterMs: null,
-                  providerCode: PROVIDER_CONTEXT_LIMIT_CODE,
-                  contextLimit,
-                },
+          error: await normalizeCompatibleHttpError(
+            profile,
+            response,
+            retryAfterMs,
+            controller.signal,
+          ),
         };
         return;
       }
@@ -615,7 +609,7 @@ async function readBoundedOllamaJsonResponse(
   let total = 0;
   try {
     for (;;) {
-      const next = await readOllamaPreloadChunk(reader, signal);
+      const next = await readProviderResponseChunk(reader, signal);
       if (next.done) break;
       total += next.value.byteLength;
       if (total > maxBytes) throw new OllamaModelPreparationError('provider_unavailable');
@@ -657,7 +651,7 @@ function ollamaCapabilities(value: unknown): readonly string[] | null {
   return [...new Set(capabilities)].sort();
 }
 
-function readOllamaPreloadChunk(
+function readProviderResponseChunk(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   signal: AbortSignal,
 ): Promise<ReadableStreamReadResult<Uint8Array>> {
@@ -772,11 +766,13 @@ export function openAICompatibleChatCompletionRequest(
   };
 }
 
-function normalizeCompatibleHttpError(
+async function normalizeCompatibleHttpError(
   profile: ProviderProfile,
-  status: number,
+  response: Response,
   retryAfterMs: number | null,
-): NormalizedProviderError {
+  signal: AbortSignal,
+): Promise<NormalizedProviderError> {
+  const { status } = response;
   const override = profile.errorOverrides.find((candidate) => candidate.status === status);
   if (override !== undefined)
     return {
@@ -786,6 +782,24 @@ function normalizeCompatibleHttpError(
       retryAfterMs: override.category === 'rate_limited' ? retryAfterMs : null,
       providerCode: `http_${status}`,
     };
+  // A request that does not fit the model is not a tool problem (issue #1639). Servers say so with
+  // 400, 413, 422 or even 500, each in its own words; only the classification and the counts the
+  // server stated are kept, never the body.
+  if (CONTEXT_LIMIT_STATUSES.has(status)) {
+    const contextLimit = await readContextLimitError(response, signal);
+    signal.throwIfAborted();
+    if (contextLimit !== null)
+      return {
+        category: 'invalid_request',
+        message: PROVIDER_INPUT_LIMIT_MESSAGE,
+        retryable: false,
+        retryAfterMs: null,
+        providerCode: PROVIDER_CONTEXT_LIMIT_CODE,
+        ...(contextLimit.inputTokens === null && contextLimit.contextWindow === null
+          ? {}
+          : { contextLimit }),
+      };
+  }
   if (status === 401 || status === 403)
     return {
       category: 'credentials',
@@ -828,6 +842,51 @@ function normalizeCompatibleHttpError(
     retryAfterMs: null,
     providerCode: `http_${status}`,
   };
+}
+
+/**
+ * Reads a short error body within a deadline and says whether it reports a context overflow. A
+ * body too large, too slow or not valid UTF-8 is not classified.
+ */
+async function readContextLimitError(
+  response: Response,
+  signal: AbortSignal,
+): Promise<ProviderContextLimit | null> {
+  if (!response.body) return null;
+  const deadline = new AbortController();
+  const readSignal = AbortSignal.any([signal, deadline.signal]);
+  const expiresAt = performance.now() + HTTP_ERROR_BODY_TIMEOUT_MS;
+  const timeout = setTimeout(() => deadline.abort(), HTTP_ERROR_BODY_TIMEOUT_MS);
+  try {
+    const reader = response.body.getReader();
+    const bytes = new Uint8Array(HTTP_ERROR_BODY_MAX_BYTES);
+    let total = 0;
+    let done = false;
+    try {
+      for (;;) {
+        const next = await readProviderResponseChunk(reader, readSignal);
+        if (performance.now() >= expiresAt) return null;
+        if (next.done) {
+          done = true;
+          break;
+        }
+        if (total + next.value.byteLength > bytes.byteLength) return null;
+        bytes.set(next.value, total);
+        total += next.value.byteLength;
+      }
+    } finally {
+      // A stalled transport may keep the cancellation promise pending.
+      if (!done) void reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
+    return classifyProviderContextOverflow(
+      new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, total)),
+    );
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 function retryAfter(value: string | null, now: Date): number | null {
