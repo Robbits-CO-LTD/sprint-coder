@@ -268,6 +268,28 @@ describe('archiving a Project while one of its Sessions is open', () => {
     expect(row(first.id)).toBeNull();
   });
 
+  it('still shows the archived Project when it is searched for afterwards', async () => {
+    await renderSidebar();
+    await archive();
+    expect(archivedToggle().getAttribute('aria-expanded')).toBe('false');
+
+    const input = container.querySelector<HTMLInputElement>('.sb-search input')!;
+    const type = async (value: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+          input,
+          value,
+        );
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    await type('Alpha');
+    expect(archivedToggle().getAttribute('aria-expanded')).toBe('true');
+    expect(heading()).not.toBeNull();
+    // Clearing the search goes back to the list as it was left: closed.
+    await type('');
+    expect(archivedToggle().getAttribute('aria-expanded')).toBe('false');
+  });
+
   it('does not stop the Session’s running work', async () => {
     useAppStore.setState({
       turnByTask: {

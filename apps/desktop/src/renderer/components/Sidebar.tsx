@@ -103,10 +103,14 @@ export function Sidebar({
   const projectMenuGroup = useId();
   const [query, setQuery] = useState('');
   const [collapsedProjects, setCollapsedProjects] = useState(readCollapsedProjects);
-  // The person's own open/closed choice for the archived Projects list. Null until they make one:
-  // the list then opens by itself only to reveal the selected Task or a search hit. Once chosen,
-  // the choice holds even while a Session of an archived Project is open (issue #1630).
-  const [archivedProjectsChoice, setArchivedProjectsChoice] = useState<boolean | null>(null);
+  // The open/closed choice for the archived Projects list, made by a press or by archiving, and the
+  // search text it was made under. Without one the list opens by itself only to reveal the selected
+  // Task or a search hit. A choice holds even while a Session of an archived Project is open
+  // (issue #1630), until the search text changes: a new search shows its hits again.
+  const [archivedProjectsChoice, setArchivedProjectsChoice] = useState<{
+    open: boolean;
+    query: string;
+  } | null>(null);
   const [projectNotice, setProjectNotice] = useState<string | null>(null);
   const [archivedTaskGroups, setArchivedTaskGroups] = useState<Set<string>>(new Set());
   const [dialog, setDialog] = useState<DialogState>(null);
@@ -309,7 +313,7 @@ export function Sidebar({
         // The Project leaves the list (issue #1630): the archived list is closed rather than
         // opened onto it, even when one of its Sessions is on screen. That Session stays open and
         // nothing it runs is stopped; the Project is a press away under the archived list.
-        setArchivedProjectsChoice(false);
+        setArchivedProjectsChoice({ open: false, query });
         setProjectNotice(
           `「${updated.name}」をアーカイブしました。開いているセッションはそのまま使えます。「アーカイブ済みプロジェクト」から復元できます。`,
         );
@@ -340,7 +344,10 @@ export function Sidebar({
   const initialProjectFailure = projectLoadState === 'loading' || projectLoadState === 'error';
   const showFallbackTasks = initialProjectFailure || projectLoadState === 'unavailable';
   const canManageProjects = projectLoadState !== 'unavailable' && !initialProjectFailure;
-  const archivedProjectsOpen = archivedProjectsChoice ?? projection.forceArchivedProjectsExpanded;
+  const archivedProjectsOpen =
+    archivedProjectsChoice !== null && archivedProjectsChoice.query === query
+      ? archivedProjectsChoice.open
+      : projection.forceArchivedProjectsExpanded;
   const hasAnything =
     projection.activeProjects.length > 0 ||
     projection.unassignedTasks.length > 0 ||
@@ -569,7 +576,7 @@ export function Sidebar({
                   className="sb-section sb-section--toggle"
                   data-archived-projects-toggle=""
                   aria-expanded={archivedProjectsOpen}
-                  onClick={() => setArchivedProjectsChoice(!archivedProjectsOpen)}
+                  onClick={() => setArchivedProjectsChoice({ open: !archivedProjectsOpen, query })}
                 >
                   アーカイブ済みプロジェクト（{projection.archivedProjects.length}件）
                   <Chevron />
