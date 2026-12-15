@@ -81,6 +81,8 @@ export type StopAndSendResult = Readonly<{
 export type WorkspaceInfo = { path: string; name: string };
 
 export type RuntimeState = {
+  officialPersistentOffer?:
+    { taskId: string; connectionId: string; token: string; expiresAtMs: number } | undefined;
   kind: RuntimeKind;
   aiConnectionRequired?: true | undefined;
   codexAvailable: boolean;
@@ -410,6 +412,7 @@ type AppState = {
     text: string,
     skills?: readonly TurnSkillSelection[],
     attachmentIds?: readonly string[],
+    officialPersistentToken?: string,
   ): Promise<string | null>;
   queueMessage(
     taskId: string,
@@ -1894,6 +1897,21 @@ export const useAppStore = create<AppState>((set, get) => {
             selection: result.selection,
           },
         });
+        // The parallel settings read can finish before the catalog has been populated.
+        const selected = result.selection;
+        const offer = get().runtime.officialPersistentOffer;
+        const status = get().turnByTask[taskId]?.status;
+        if (
+          applies() &&
+          selected?.requestedProvider === 'openai' &&
+          selected.requestedModel === 'gpt-6.3-astra' &&
+          selected.connectionId &&
+          !selected.connectionId.startsWith('builtin:') &&
+          status !== 'running' &&
+          status !== 'canceling' &&
+          (offer?.taskId !== taskId || offer.connectionId !== selected.connectionId)
+        )
+          await get().loadRuntime();
       } catch {
         // A failed probe degrades to the legacy chip rather than to no picker at all.
         if (!applies()) return;
@@ -3358,7 +3376,13 @@ export const useAppStore = create<AppState>((set, get) => {
       if (saves.tail === write) skillSelectionWrites.delete(taskId);
     },
 
-    async startTurn(taskId: string, text: string, skills, attachmentIds = []) {
+    async startTurn(
+      taskId: string,
+      text: string,
+      skills,
+      attachmentIds = [],
+      officialPersistentToken,
+    ) {
       if (!text.trim() || !window.sprintCoder) return null;
       const token = get().persistentToken;
       const submittedRevision = get().draftRevisionByTask[taskId] ?? 0;
@@ -3384,6 +3408,18 @@ export const useAppStore = create<AppState>((set, get) => {
       const ownsDraft = (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision;
       if (
         token !== get().persistentToken ||
+        (officialPersistentToken !== undefined &&
+          (token !== null ||
+            get().selectedTaskId !== taskId ||
+            get().runtime.officialPersistentOffer?.taskId !== taskId ||
+            get().runtime.officialPersistentOffer?.token !== officialPersistentToken ||
+            (get().runtime.officialPersistentOffer?.expiresAtMs ?? 0) <= Date.now() ||
+            get().runtime.officialPersistentOffer?.connectionId !==
+              get().modelPicker.selection?.connectionId ||
+            get().modelPicker.taskId !== taskId ||
+            get().modelPicker.selection?.requestedProvider !== 'openai' ||
+            get().modelPicker.selection?.requestedModel !== 'gpt-6.3-astra' ||
+            selectedAttachmentIds.length > 0)) ||
         (token &&
           (get().runtime.persistentOffer?.taskId !== taskId ||
             get().runtime.persistentOffer?.token !== token ||
@@ -3419,11 +3455,13 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
       if (ownsDraft) persistDraftDebounced(taskId, '');
 
+      const officialOffer = get().runtime.officialPersistentOffer;
       try {
         const result = await window.sprintCoder.turns.start({
           ...(token ? { persistentToken: token } : {}),
           taskId,
           text,
+          ...(officialPersistentToken ? { officialPersistentToken } : {}),
           skills: selectedSkills,
           attachmentIds: selectedAttachmentIds,
           attachmentSelectionIdentity:
@@ -3485,6 +3523,21 @@ export const useAppStore = create<AppState>((set, get) => {
         const code = errorCode(err);
         if (get().contextInput?.sendId === optimisticId) set({ contextInput: null });
         const message = code === 'TURN_ACTIVE' ? null : describeError(err);
+        // Main consumes the offer even when an ordinary start fails before turn.accepted.
+        // Never replace a newer offer or refresh a different Task after a late rejection.
+        const current = get();
+        if (
+          !token &&
+          officialOffer?.taskId === taskId &&
+          current.runtime.officialPersistentOffer === officialOffer &&
+          current.selectedTaskId === taskId &&
+          current.modelPicker.taskId === taskId &&
+          current.modelPicker.selection?.connectionId === officialOffer.connectionId &&
+          current.persistentToken === null
+        ) {
+          set({ runtime: { ...current.runtime, officialPersistentOffer: undefined } });
+          void get().loadRuntime();
+        }
         let restoredDraft = false;
         set((state) => {
           restoredDraft = ownsDraft && state.draftRevisionByTask[taskId] === clearedRevision;
