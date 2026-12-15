@@ -3687,7 +3687,12 @@ export const runtimeSettingsSchema = z
     // CLI's own per-model default is left to apply.
     persistentOffer: z.object({ taskId: idSchema, token: z.string().uuid() }).strict().optional(),
     officialPersistentOffer: z
-      .object({ taskId: idSchema, connectionId: connectionIdSchema, token: z.string().uuid() })
+      .object({
+        taskId: idSchema,
+        connectionId: connectionIdSchema,
+        token: z.string().uuid(),
+        expiresAtMs: z.number().int().positive(),
+      })
       .strict()
       .optional(),
     codexEffort: z.union([effortOptionSchema.shape.id, z.literal('')]),

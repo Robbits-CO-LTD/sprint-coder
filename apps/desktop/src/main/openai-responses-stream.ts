@@ -301,7 +301,7 @@ export async function readPersistentResponse(
           const content = asRecord(part);
           requireFrame(content?.type === 'output_text' && typeof content.text === 'string');
           budget.consumeOutput(content.text);
-          text += content.text;
+          if (item.phase === undefined || item.phase === 'final_answer') text += content.text;
         }
       } else if (item.type === 'clock_call_output') {
         requireFrame(typeof item.call_id === 'string' && clocks.delete(item.call_id));

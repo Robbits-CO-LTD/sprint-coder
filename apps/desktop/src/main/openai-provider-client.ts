@@ -323,7 +323,9 @@ export class OpenAIProviderClient implements ProviderRuntime {
       if (message.toolCallId) seen.add(message.toolCallId);
       for (const previous of message.toolCalls ?? []) seen.add(previous.callId);
     }
-    const payload = openAICompatibleResponseRequest(parsed.data);
+    // Workspace schemas have optional properties. Keep their original local validation
+    // and opt out of Responses strict normalization for this path only.
+    const payload = openAICompatibleResponseRequest(parsed.data, false);
     const input = payload.input as unknown[];
     const tools = [...((payload.tools as unknown[] | undefined) ?? []), { type: 'clock' }];
     let deadline: number | undefined;
@@ -347,9 +349,9 @@ export class OpenAIProviderClient implements ProviderRuntime {
       });
     });
     void stopped.catch(() => undefined);
-    const check = () => {
+    const check = (duringCall = true) => {
       controller.signal.throwIfAborted();
-      budget.assertTime();
+      if (duringCall) budget.assertTime();
       if (
         !Number.isSafeInteger(turnCutoff) ||
         remaining > PROVIDER_STREAM_LIMITS.turnDurationMs ||
@@ -479,14 +481,15 @@ export class OpenAIProviderClient implements ProviderRuntime {
         }
         for (const item of result.output) input.push(item);
         for (const tool of calls) {
-          check();
+          // The response is complete. Tool approval still consumes the turn budget.
+          check(false);
           if (!eligible() || !currentTask()) return { status: 'denied' } as const;
-          check();
+          check(false);
           const output = await Promise.race([
             stopped,
             turn.runTool(Object.freeze(tool), controller.signal),
           ]);
-          check();
+          check(false);
           if (typeof output !== 'string') return { status: 'incomplete' } as const;
           budget.consumeToolResult(output);
           input.push({ type: 'function_call_output', call_id: tool.callId, output });
@@ -574,6 +577,7 @@ function isOpenAIModelList(value: unknown): value is OpenAIModelList {
 
 export function openAICompatibleResponseRequest(
   request: ProviderExecutionRequest,
+  strictTools = true,
 ): Record<string, unknown> {
   const input: Record<string, unknown>[] = [];
   for (const message of request.messages) {
@@ -620,7 +624,7 @@ export function openAICompatibleResponseRequest(
             name: tool.name,
             description: tool.description,
             parameters: tool.inputSchema,
-            strict: true,
+            strict: strictTools,
           })),
         }),
     ...(request.structuredOutput === undefined

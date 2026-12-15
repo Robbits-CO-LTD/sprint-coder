@@ -472,7 +472,10 @@ describe('official persistent turn (synthetic HTTP only)', () => {
     const ordinary = openAICompatibleResponseRequest(request);
     const payload = {
       ...ordinary,
-      tools: [...(ordinary.tools as unknown[]), { type: 'clock' }],
+      tools: [
+        ...(ordinary.tools as object[]).map((tool) => ({ ...tool, strict: false })),
+        { type: 'clock' },
+      ],
       reasoning: { experimental: { persistent: { deadline: '24h' } } },
       include: ['reasoning.encrypted_content'],
     };
@@ -617,16 +620,31 @@ describe('official persistent turn (synthetic HTTP only)', () => {
     expect(await run()).toMatchObject({ status: 'denied' });
     expect(post).toHaveBeenCalledTimes(1);
   });
+  it('keeps commentary out of the final answer and rejects commentary alone', async () => {
+    const comment = {
+      ...message,
+      phase: 'commentary',
+      content: [{ type: 'output_text', text: 'working' }],
+    };
+    expect(await setup(async () => complete('1', deadline, comment, message)).run()).toMatchObject({
+      status: 'completed',
+      text: 'yes',
+    });
+    expect((await setup(async () => complete('1', deadline, comment)).run()).status).not.toBe(
+      'completed',
+    );
+  });
   it.each([900001, 1800001])('checks local budget after a delayed result %i', async (delay) => {
     vi.useFakeTimers();
     try {
-      const { run, turn, post } = setup(async () => complete('1', deadline, fn('a')));
+      const replies = [complete('1', deadline, fn('a')), complete('2', message)];
+      const { run, turn, post } = setup(async () => replies.shift()!);
       turn.runTool.mockImplementation(async () => {
         vi.setSystemTime(Date.now() + delay);
         return 'late';
       });
-      expect(await run()).toMatchObject({ status: 'budget' });
-      expect(post).toHaveBeenCalledTimes(1);
+      expect(await run()).toMatchObject({ status: delay < 1800000 ? 'completed' : 'budget' });
+      expect(post).toHaveBeenCalledTimes(delay < 1800000 ? 2 : 1);
     } finally {
       vi.useRealTimers();
     }

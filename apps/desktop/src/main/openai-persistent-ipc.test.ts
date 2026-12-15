@@ -1,4 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
+import {
+  READ_FILE_TOOL,
+  LIST_WORKSPACE_TOOL,
+  SEARCH_WORKSPACE_TOOL,
+} from './provider-workspace-tools';
+import { ToolAuthorizationDeniedError } from './tool-broker';
 import { IpcRouter } from './ipc';
 import { OpenAIProviderClient } from './openai-provider-client';
 import { IPC_CHANNELS, turnQueueInputSchema, turnStartInputSchema } from '@sprint-coder/contracts';
@@ -130,16 +136,7 @@ function setup(credential = () => ({ apiKey: 'synthetic' })) {
     githubSkillInstallAvailable: () => false,
     managedCodingHarness: {
       startTurn: () => ({
-        entries: [
-          {
-            providerName: 'read_file',
-            inputSchema: {
-              type: 'object',
-              properties: { path: { type: 'string' } },
-              required: ['path'],
-            },
-          },
-        ],
+        entries: [READ_FILE_TOOL, LIST_WORKSPACE_TOOL, SEARCH_WORKSPACE_TOOL],
       }),
       finishTurn: vi.fn(),
     },
@@ -266,10 +263,25 @@ describe('official persistent IPC', () => {
       },
     });
     router.register();
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    Object.assign(router, {
+      codexRuntime: {
+        probe: vi.fn(probe).mockImplementationOnce(async () => {
+          await slow;
+          return probe();
+        }),
+      },
+    });
+    const stale = handlers.get(IPC_CHANNELS.settingsGetRuntime)!({ taskId: 'earlier-task' });
     const settings = (await handlers.get(IPC_CHANNELS.settingsGetRuntime)!({ taskId })) as {
       officialPersistentOffer: { token: string };
       persistentOffer?: unknown;
     };
+    release();
+    await stale;
     expect(settings.persistentOffer).toBeUndefined();
     expect(post).not.toHaveBeenCalled();
     const input = {
@@ -401,6 +413,59 @@ describe('official persistent IPC', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+  it('posts real workspace schemas without requiring optional arguments and still validates locally', async () => {
+    const { run, post, dispatch } = setup();
+    post.mockResolvedValueOnce(
+      response('r1', [
+        deadline,
+        {
+          type: 'function_call',
+          call_id: 'a',
+          name: 'read_file',
+          arguments: '{"path":"a","lineStart":0}',
+        },
+      ]),
+    );
+    await run();
+    expect(post).toHaveBeenCalledOnce();
+    expect(dispatch).not.toHaveBeenCalled();
+    const { tools } = JSON.parse(String(post.mock.calls[0]?.[1]?.body));
+    expect(tools).toContainEqual(
+      expect.objectContaining({
+        name: 'read_file',
+        strict: false,
+        parameters: READ_FILE_TOOL.inputSchema as unknown,
+      }),
+    );
+    expect(
+      tools
+        .filter((t: { type: string }) => t.type === 'function')
+        .every((t: { strict: boolean }) => t.strict === false),
+    ).toBe(true);
+  });
+  it('returns a safe permission denial to the model without rerunning the tool', async () => {
+    const { run, post, dispatch, complete } = setup();
+    dispatch.mockRejectedValueOnce(
+      new ToolAuthorizationDeniedError({ decision: 'deny', reason: 'permission_denied' }),
+    );
+    post
+      .mockResolvedValueOnce(
+        response('r1', [
+          deadline,
+          { type: 'function_call', call_id: 'a', name: 'read_file', arguments: '{"path":"a"}' },
+        ]),
+      )
+      .mockResolvedValueOnce(
+        response('r2', [
+          { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] },
+        ]),
+      );
+    await run();
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(String(post.mock.calls[1]?.[1]?.body)).toContain('PERMISSION_DENIED');
+    expect(complete).toHaveBeenCalledOnce();
   });
   it('offers the official entry without sending a request', () => {
     const { issue, post } = setup();

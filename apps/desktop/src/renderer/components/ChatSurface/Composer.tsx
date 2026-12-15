@@ -525,19 +525,20 @@ export function Composer({ taskId }: { taskId: string }) {
   const officialAstra = useAppStore(
     (s) =>
       s.modelPicker.taskId === taskId &&
-      s.modelPicker.selection?.requestedProvider === 'openai' &&
+      !!s.modelPicker.selection?.connectionId &&
+      !s.modelPicker.selection.connectionId.startsWith('builtin:') &&
+      s.modelPicker.selection.requestedProvider === 'openai' &&
       s.modelPicker.selection.requestedModel === 'gpt-6.3-astra',
   );
   const activeOfficialTask = useRef<string | null>(null);
   useEffect(() => {
-    if (turnActive && officialAstra && runtime.officialPersistentOffer?.taskId === taskId)
-      activeOfficialTask.current = taskId;
+    if (turnActive && officialAstra) activeOfficialTask.current = taskId;
     if (!turnActive) {
       const refresh = activeOfficialTask.current === taskId && officialAstra;
       activeOfficialTask.current = null;
       if (refresh) void useAppStore.getState().loadRuntime();
     }
-  }, [turnActive, officialAstra, taskId, runtime.officialPersistentOffer]);
+  }, [turnActive, officialAstra, taskId]);
   const skillRuntime = skillRuntimeForConnection(connection, runtime.kind);
   const selectedSkillChips = selectedSkills.map((selection) => {
     const catalogItem =
@@ -741,6 +742,16 @@ export function Composer({ taskId }: { taskId: string }) {
     !draftAttachments.length
       ? runtime.officialPersistentOffer
       : null;
+  const [expiredToken, setExpiredToken] = useState<string | null>(null);
+  useEffect(() => {
+    if (!officialOffer) return;
+    const timer = setTimeout(
+      () => setExpiredToken(officialOffer.token),
+      Math.max(0, officialOffer.expiresAtMs - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [officialOffer]);
+  const expired = officialOffer !== null && expiredToken === officialOffer.token;
   const draftRevision = useAppStore((s) => s.draftRevisionByTask[taskId]);
   const [consent, setConsent] = useState<{
     offer: typeof officialOffer;
@@ -749,6 +760,7 @@ export function Composer({ taskId }: { taskId: string }) {
   } | null>(null);
   const confirmed =
     consent !== null &&
+    !expired &&
     consent.offer === officialOffer &&
     consent.draft === draft &&
     consent.draftRevision === draftRevision &&
@@ -1448,7 +1460,7 @@ export function Composer({ taskId }: { taskId: string }) {
                   <input
                     type="checkbox"
                     checked={confirmed}
-                    disabled={!sendText.trim() || actionPolicy.primary.disabled}
+                    disabled={expired || !sendText.trim() || actionPolicy.primary.disabled}
                     onChange={({ currentTarget, nativeEvent }) => {
                       // Expanding the disclosure can put the checkbox under the same pointer.
                       const repeated = nativeEvent instanceof MouseEvent && nativeEvent.detail > 1;
@@ -1465,6 +1477,15 @@ export function Composer({ taskId }: { taskId: string }) {
                 >
                   持続推論で今回だけ送信
                 </button>
+                {expired && (
+                  <button
+                    type="button"
+                    className="chip-btn official-offer-refresh"
+                    onClick={() => void useAppStore.getState().loadRuntime()}
+                  >
+                    期限切れのため、送信条件を再取得
+                  </button>
+                )}
               </details>
             )}
             {slashOpen && (

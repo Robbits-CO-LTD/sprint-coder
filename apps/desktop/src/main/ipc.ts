@@ -1268,6 +1268,7 @@ type OfficialOffer = {
 };
 export class IpcRouter {
   private officialOffer: OfficialOffer | undefined;
+  private latestRuntimeRead?: symbol;
 
   private officialBinding(taskId: string, selection: ModelSelection | null) {
     if (
@@ -1315,7 +1316,7 @@ export class IpcRouter {
       catalogRevision: this.modelCatalog.revision,
       expires: Date.now() + 300000,
     };
-    return offer;
+    return { ...offer, expiresAtMs: this.officialOffer.expires };
   }
   private consumeOfficialOffer(taskId: string, token: string | undefined) {
     const offer = this.officialOffer;
@@ -2998,6 +2999,8 @@ export class IpcRouter {
       runtimeSettingsGetInputSchema,
       runtimeSettingsSchema,
       async (input) => {
+        const read = Symbol();
+        this.latestRuntimeRead = read;
         const [codexCapability, claudeCapability, grokCapability] = await Promise.all([
           this.codexRuntime.probe(),
           this.claudeRuntime.probe(),
@@ -3029,18 +3032,24 @@ export class IpcRouter {
           revision !== undefined && input.taskId !== undefined
             ? { taskId: input.taskId, token: randomUUID(), revision }
             : undefined;
-        this.persistentOffer = offer;
+        // A slower probe from a previous selection must not replace a newer grant.
+        const latest = read === this.latestRuntimeRead;
+        if (latest) this.persistentOffer = offer;
         const aiConnectionRequired =
           usesBuiltinRuntime &&
           (kind === 'mock'
             ? !this.allowsMockRuntime()
             : activeCapability.readiness === 'authentication_required');
-        const officialPersistentOffer = this.issueOfficialOffer(input.taskId, taskSelection);
+        const officialPersistentOffer = latest
+          ? this.issueOfficialOffer(input.taskId, taskSelection)
+          : undefined;
         return {
           kind,
           ...(officialPersistentOffer ? { officialPersistentOffer } : {}),
           ...(aiConnectionRequired ? { aiConnectionRequired: true as const } : {}),
-          ...(offer ? { persistentOffer: { taskId: offer.taskId, token: offer.token } } : {}),
+          ...(latest && offer
+            ? { persistentOffer: { taskId: offer.taskId, token: offer.token } }
+            : {}),
           codexAvailable: codexCapability.available,
           codexReadiness: codexCapability.readiness,
           codexCli: codexCapability.cli
@@ -10507,16 +10516,23 @@ export class IpcRouter {
                 !workspaceToolSnapshot?.entries.some((t) => t.providerName === tool.name)
               )
                 throw fail('ツールを使用できません。');
-              const output = await this.dispatchManagedRuntimeTool(
-                taskId,
-                started.turnId,
-                {
-                  callId: tool.callId,
-                  toolName: tool.name,
-                  arguments: tool.input,
-                },
-                signal,
-              );
+              let output;
+              try {
+                output = await this.dispatchManagedRuntimeTool(
+                  taskId,
+                  started.turnId,
+                  { callId: tool.callId, toolName: tool.name, arguments: tool.input },
+                  signal,
+                );
+              } catch (error) {
+                signal.throwIfAborted();
+                return redactProviderCommandFailure(
+                  connection.providerId,
+                  tool.name,
+                  providerWorkspaceToolFailure(error),
+                  roots,
+                );
+              }
               signal.throwIfAborted();
               if (isScreenshotToolResult(output) || isProviderImageBridgeDispatchResult(output))
                 throw fail('画像結果は送信できません。');

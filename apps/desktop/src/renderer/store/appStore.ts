@@ -81,7 +81,8 @@ export type StopAndSendResult = Readonly<{
 export type WorkspaceInfo = { path: string; name: string };
 
 export type RuntimeState = {
-  officialPersistentOffer?: { taskId: string; connectionId: string; token: string } | undefined;
+  officialPersistentOffer?:
+    { taskId: string; connectionId: string; token: string; expiresAtMs: number } | undefined;
   kind: RuntimeKind;
   aiConnectionRequired?: true | undefined;
   codexAvailable: boolean;
@@ -1896,6 +1897,21 @@ export const useAppStore = create<AppState>((set, get) => {
             selection: result.selection,
           },
         });
+        // The parallel settings read can finish before the catalog has been populated.
+        const selected = result.selection;
+        const offer = get().runtime.officialPersistentOffer;
+        const status = get().turnByTask[taskId]?.status;
+        if (
+          applies() &&
+          selected?.requestedProvider === 'openai' &&
+          selected.requestedModel === 'gpt-6.3-astra' &&
+          selected.connectionId &&
+          !selected.connectionId.startsWith('builtin:') &&
+          status !== 'running' &&
+          status !== 'canceling' &&
+          (offer?.taskId !== taskId || offer.connectionId !== selected.connectionId)
+        )
+          await get().loadRuntime();
       } catch {
         // A failed probe degrades to the legacy chip rather than to no picker at all.
         if (!applies()) return;
@@ -3397,6 +3413,7 @@ export const useAppStore = create<AppState>((set, get) => {
             get().selectedTaskId !== taskId ||
             get().runtime.officialPersistentOffer?.taskId !== taskId ||
             get().runtime.officialPersistentOffer?.token !== officialPersistentToken ||
+            (get().runtime.officialPersistentOffer?.expiresAtMs ?? 0) <= Date.now() ||
             get().runtime.officialPersistentOffer?.connectionId !==
               get().modelPicker.selection?.connectionId ||
             get().modelPicker.taskId !== taskId ||
