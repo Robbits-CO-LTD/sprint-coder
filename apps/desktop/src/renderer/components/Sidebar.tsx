@@ -112,7 +112,6 @@ export function Sidebar({
   const [pending, setPending] = useState(false);
   const [archiveNotice, setArchiveNotice] = useState<ArchiveNotice | null>(null);
   const sidebarRef = useRef<HTMLElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const pendingFocusRef = useRef<PendingFocus | null>(null);
 
@@ -164,7 +163,14 @@ export function Sidebar({
       if (!menu || document.querySelector('dialog[open]')) return;
 
       menu.open = false;
-      if (event.target === searchInputRef.current) return;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        !menu.contains(target) &&
+        target.matches(':read-write')
+      ) {
+        return;
+      }
 
       event.preventDefault();
       menu.querySelector<HTMLElement>('summary')?.focus({ preventScroll: true });
@@ -379,7 +385,6 @@ export function Sidebar({
       <div className="sb-search">
         <Search size={16} />
         <input
-          ref={searchInputRef}
           type="search"
           value={query}
           onChange={(event) => setQuery(event.target.value)}

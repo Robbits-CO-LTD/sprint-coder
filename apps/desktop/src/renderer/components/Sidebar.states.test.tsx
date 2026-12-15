@@ -222,6 +222,43 @@ describe('project menu dismissal', () => {
     expect(document.activeElement).toBe(searchInput);
   });
 
+  it.each([
+    ['<textarea>Draft message</textarea>', true],
+    ['<div contenteditable="true"><span tabindex="0">Draft message</span></div>', true],
+    ['<textarea readonly>Draft message</textarea>', false],
+  ])(
+    'preserves Escape outside the project menu only for editable content (%s)',
+    async (markup, editable) => {
+      await renderSidebar();
+      const menu = projectMenu();
+      const summary = menu.querySelector('summary')!;
+      const outside = document.createElement('div');
+      outside.innerHTML = markup;
+      container.append(outside);
+      const input = outside.querySelector<HTMLElement>('span, textarea')!;
+
+      summary.focus();
+      menu.open = true;
+      input.focus();
+      expect(document.activeElement).toBe(input);
+      expect(menu.open).toBe(true);
+
+      const escape = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+      input.dispatchEvent(escape);
+
+      expect(menu.open).toBe(false);
+      expect(escape.defaultPrevented).toBe(!editable);
+      expect(document.activeElement).toBe(editable ? input : summary);
+      expect(input instanceof HTMLTextAreaElement ? input.value : input.textContent).toBe(
+        'Draft message',
+      );
+    },
+  );
+
   it('dismisses on Escape and returns focus to its summary unless a dialog is handling Escape', async () => {
     await renderSidebar();
     const menu = projectMenu();
@@ -249,6 +286,15 @@ describe('project menu dismissal', () => {
     expect(menu.open).toBe(true);
 
     modal.open = false;
+    const projectAction = menu.querySelector<HTMLButtonElement>('.sb-menu-popover button')!;
+    projectAction.focus();
+    const projectEscape = escape();
+    projectAction.dispatchEvent(projectEscape);
+    expect(projectEscape.defaultPrevented).toBe(true);
+    expect(menu.open).toBe(false);
+    expect(document.activeElement).toBe(summary);
+
+    menu.open = true;
     const taskMenu = container.querySelector<HTMLDetailsElement>('.sb-task-menu')!;
     taskMenu.open = true;
     const taskAction = taskMenu.querySelector<HTMLButtonElement>('.sb-menu-popover button')!;
