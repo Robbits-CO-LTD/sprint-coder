@@ -108,3 +108,44 @@ describe('Chat Completions terminal responses', () => {
     });
   });
 });
+
+describe('last input frame', () => {
+  const model = 'local';
+  const usage = { prompt_tokens: 13603, effective_context_limit: 32768 };
+  it.each([
+    { frames: [{ model, usage }], expected: 32768 },
+    {
+      frames: [
+        { model, usage },
+        { model, usage: { prompt_tokens: 13603 } },
+      ],
+      expected: null,
+    },
+    {
+      frames: [
+        { model, usage },
+        { model, usage: { input_tokens: 13603 } },
+      ],
+      expected: null,
+    },
+    { frames: [{ model }, { usage }], expected: undefined },
+    { frames: [{ model, usage }, { model: 'other' }], expected: undefined },
+    { frames: [{ model, usage }, { usage: null }], expected: undefined },
+  ])('keeps measurement separate from billing %#', async ({ frames, expected }) => {
+    const data =
+      [{ choices: [{ delta: { content: 'x' }, finish_reason: 'stop' }] }, ...frames]
+        .map((frame) => 'data: ' + JSON.stringify(frame) + '\n\n')
+        .join('') + 'data: [DONE]\n\n';
+    const result = [];
+    for await (const e of normalizeOpenAIChatCompletionsStream(
+      new Response(data).body!,
+      'localai',
+      model,
+    ))
+      result.push(e);
+    const normalized = result.find((e) => e.type === 'usage')?.usage;
+    expect(normalized?.inputTokens).toBe(13603);
+    expect(normalized?.inputMeasurement?.effectiveLimit).toBe(expected);
+    expect(result.at(-1)?.type).toBe('completed');
+  });
+});

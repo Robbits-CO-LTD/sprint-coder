@@ -1151,3 +1151,40 @@ it('re-resolves and pins the real chat request before exposing its image body', 
   });
   expect(allowedEvents).toContainEqual({ type: 'output_delta', text: 'ok' });
 });
+
+it('uses only consistent loaded Strata declarations for a dated reference', async () => {
+  const base = {
+    owned_by: 'strata',
+    status: { value: 'loaded' },
+    max_model_len: 32768,
+    context_length: 32768,
+    max_context_length: 32768,
+  };
+  const data = [
+    {},
+    { owned_by: 'other' },
+    { status: { value: 'unloaded' } },
+    { max_model_len: undefined },
+    { context_length: 0 },
+    { max_context_length: 32000 },
+    { context_window: 32000 },
+    { max_model_len: 1.5, context_length: 1.5, max_context_length: 1.5 },
+  ].map((change, i) => ({ ...base, ...change, id: String(i) }));
+  const observedAt = '2026-07-28T00:00:00.000Z';
+  const client = new OpenAICompatibleProviderClient(
+    registry(),
+    () => approvedCredential(profile, 'test-key'),
+    async () => Response.json({ data }),
+    () => new Date(observedAt),
+  );
+  const models = await client.listModels(connection, new AbortController().signal);
+  expect(models[0]?.contextReport).toEqual({
+    source: 'strata_loaded',
+    observedAt,
+    reportedLimit: 32768,
+  });
+  expect(models[0]?.contextWindow.value).toBeNull();
+  expect(models.slice(1).map((m) => m.contextReport)).toEqual(
+    Array(data.length - 1).fill(undefined),
+  );
+});

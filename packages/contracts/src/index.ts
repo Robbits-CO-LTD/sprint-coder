@@ -3186,6 +3186,14 @@ export function catalogValueSchema<T extends z.ZodType>(
     })
     .strict();
 }
+const contextReportSchema = z
+  .object({
+    source: z.literal('strata_loaded'),
+    observedAt: timestampSchema,
+    reportedLimit: z.number().int().positive().safe(),
+  })
+  .strict();
+
 export const providerModelSchema = z
   .object({
     connectionId: connectionIdSchema,
@@ -3198,6 +3206,7 @@ export const providerModelSchema = z
     displayName: z.string().min(1).max(256),
     available: z.boolean(),
     availabilityCheckedAt: timestampSchema,
+    contextReport: contextReportSchema.optional(),
     contextWindow: catalogValueSchema(z.number().int().positive()),
     maxOutputTokens: catalogValueSchema(z.number().int().positive()),
     toolCalling: catalogValueSchema(z.boolean()),
@@ -3223,8 +3232,38 @@ export const providerModelSchema = z
   })
   .strict();
 export type ProviderModel = z.infer<typeof providerModelSchema>;
+const inputMeasurementSchema = z
+  .object({
+    inputTokens: z.number().int().nonnegative().safe().nullable(),
+    effectiveLimit: z.number().int().positive().safe().nullable(),
+    modelMatches: z.boolean(),
+  })
+  .strict();
+
+const inputRequest = {
+  taskId: idSchema,
+  turnId: idSchema,
+  sequence: z.number().int().positive().safe(),
+  generation: z.number().int().nonnegative().safe(),
+};
+export const contextInputEventSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('invalidate'), generation: inputRequest.generation }).strict(),
+  z.object({ type: z.literal('start'), ...inputRequest }).strict(),
+  z
+    .object({
+      type: z.literal('complete'),
+      ...inputRequest,
+      inputTokens: z.number().int().nonnegative().safe(),
+      effectiveLimit: z.number().int().positive().safe().nullable(),
+      report: contextReportSchema.nullable(),
+    })
+    .strict(),
+]);
+export type ContextInputEvent = z.infer<typeof contextInputEventSchema>;
+
 export const normalizedProviderUsageSchema = z
   .object({
+    inputMeasurement: inputMeasurementSchema.optional(),
     inputTokens: z.number().int().nonnegative().nullable(),
     outputTokens: z.number().int().nonnegative().nullable(),
     cacheReadTokens: z.number().int().nonnegative().nullable(),
@@ -5090,6 +5129,7 @@ export interface SprintCoderApi {
     getEffective(taskId: string): Promise<EffectiveWorkspaceSet>;
     select(taskId: string): Promise<WorkspaceSelection>;
   };
+  contextInput?: { subscribe(listener: (event: ContextInputEvent) => void): () => void };
   reasoning: {
     /** Subscribes to the active Turn's reasoning stream. Returns an unsubscribe function. */
     subscribe(listener: (batch: ReasoningBatch) => void): () => void;
@@ -5383,6 +5423,7 @@ export const IPC_CHANNELS = {
   skillsSetActivationPolicy: 'sprint-coder:skills:set-activation-policy',
   skillsExportCreated: 'sprint-coder:skills:export-created',
   /** Push-only (webContents.send), never bound to an ipcMain.handle input schema. */
+  contextInputEvent: 'sprint-coder:turns:context-input',
   reasoningEvent: 'sprint-coder:turns:reasoning',
   fileEditEvent: 'sprint-coder:turns:file-edit',
   runtimeStatusEvent: 'sprint-coder:runtime:status',
