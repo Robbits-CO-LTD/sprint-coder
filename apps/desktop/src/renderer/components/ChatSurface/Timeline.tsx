@@ -783,21 +783,18 @@ export function Timeline({
           ))}
         </div>
       </div>
-      {/* The jump button sits in its own strip below the scrollport (issue #1626), so it never
-          covers a line the reader is reading. The strip keeps one height whether or not the button
-          shows, so showing or hiding it never moves the text. The hidden button is out of the tab
-          order and the accessibility tree. */}
-      <div className="timeline-jump" data-testid="timeline-jump">
-        <button
-          type="button"
-          className="timeline-jump-button"
-          data-testid="timeline-jump-latest"
-          hidden={following}
-          tabIndex={following ? -1 : undefined}
-          onClick={jumpToLatest}
-        >
-          <ArrowDown size={14} /> 最新へ
-        </button>
+      {/* Keep this space reserved so toggling the button does not resize the scrollport. */}
+      <div className="timeline-jump">
+        {!following && (
+          <button
+            type="button"
+            className="timeline-jump-button"
+            data-testid="timeline-jump-latest"
+            onClick={jumpToLatest}
+          >
+            <ArrowDown aria-hidden="true" size={14} /> 最新へ
+          </button>
+        )}
       </div>
     </GraphTaskContext.Provider>
   );

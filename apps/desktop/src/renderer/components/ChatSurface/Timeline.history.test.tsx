@@ -47,6 +47,46 @@ async function render(
   }
 }
 
+it('keeps the latest action outside the scrollport and only focusable while reading history', async () => {
+  useAppStore.setState({
+    messagesByTask: { 'task-1': [message({ id: 'first' })] },
+  });
+  await render(async (container) => {
+    const scrollport = container.querySelector<HTMLElement>('[data-testid="timeline-scroll"]')!;
+    const controls = scrollport.nextElementSibling!;
+    const latest = () =>
+      container.querySelector<HTMLButtonElement>('[data-testid="timeline-jump-latest"]');
+    expect(controls?.classList.contains('timeline-jump')).toBe(true);
+    expect(latest()).toBeNull();
+
+    let top = 600;
+    Object.defineProperties(scrollport, {
+      clientHeight: { value: 400 },
+      scrollHeight: { value: 1000 },
+      scrollTop: {
+        get: () => top,
+        set: (value: number) => {
+          top = Math.min(value, 600);
+        },
+      },
+    });
+    await act(async () => {
+      scrollport.scrollTop = 100;
+      scrollport.dispatchEvent(new Event('scroll'));
+    });
+
+    const button = latest()!;
+    expect(button.parentElement).toBe(controls);
+    expect(button.tabIndex).toBe(0);
+    expect(scrollport.scrollTop).toBe(100);
+
+    await act(async () => button.click());
+    expect(scrollport.scrollTop).toBe(600);
+    expect(scrollport.nextElementSibling).toBe(controls);
+    expect(latest()).toBeNull();
+  });
+});
+
 it('places fixed API and CLI failure guidance on the matching historical Turns', async () => {
   useAppStore.setState({
     messagesByTask: {

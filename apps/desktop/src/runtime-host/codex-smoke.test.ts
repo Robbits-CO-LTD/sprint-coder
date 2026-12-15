@@ -41,7 +41,7 @@ function createCodexAdapter(probe: CodexProbe): CodexRuntimeAdapter {
     throw new Error('real Codex smoke requires a resolved CLI with strict_config');
   const adapter = new CodexRuntimeAdapter();
   adapter.setCliVersion(probe.version ?? null);
-  adapter.setCliResolution(probe.cli);
+  adapter.setCliResolution(probe.cli, probe.models);
   return adapter;
 }
 
