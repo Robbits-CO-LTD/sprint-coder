@@ -1003,6 +1003,8 @@ import {
 import {
   WEB_SEARCH_NOT_RUN_NOTICE,
   WEB_SEARCH_UNAVAILABLE_GUIDANCE,
+  WEB_SEARCH_VIA_COMMAND_GUIDANCE,
+  providerCommandCanFetch,
   providerToolIsWebSearch,
   requestsWebSearch,
 } from './provider-web-search';
@@ -10161,14 +10163,31 @@ export class IpcRouter {
             ].join('\n'),
           });
       }
-      // An API Provider Leader has no web search or fetch tool (issue #1640). Say so as an app fact,
-      // and when the user's own words asked for a search, show it before the answer so the reply
-      // cannot pass for a search result. Nothing is sent anywhere for this.
+      // An API Provider Leader has no web search tool (issue #1640). Say so as an app fact, and
+      // when the user's own words asked for a search, show it before the answer so the reply cannot
+      // pass for a search result. Nothing is sent anywhere for this. In a Full Access Turn whose
+      // commands may reach the network, a real fetch stays allowed and the notice is not shown.
       const webSearchUnavailable =
         !externalCli && !roundTools.some((tool) => providerToolIsWebSearch(tool.name));
+      const permissionPolicy = this.persistence.getPermissionPolicy(taskId);
+      const commandCanFetch = providerCommandCanFetch({
+        toolNames: roundTools.map((tool) => tool.name),
+        preset: permissionPolicy.preset,
+        revokedCapabilities: permissionPolicy.revokedCapabilities,
+        platform: process.platform,
+      });
       if (webSearchUnavailable)
-        messages.unshift({ role: 'system', content: WEB_SEARCH_UNAVAILABLE_GUIDANCE });
-      if (webSearchUnavailable && requestsWebSearch(started.event.userMessage.content))
+        messages.unshift({
+          role: 'system',
+          content: commandCanFetch
+            ? WEB_SEARCH_VIA_COMMAND_GUIDANCE
+            : WEB_SEARCH_UNAVAILABLE_GUIDANCE,
+        });
+      if (
+        webSearchUnavailable &&
+        !commandCanFetch &&
+        requestsWebSearch(started.event.userMessage.content)
+      )
         await this.mailbox.run(taskId, () => {
           if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
           this.publish(

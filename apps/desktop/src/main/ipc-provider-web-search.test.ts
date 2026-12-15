@@ -3,9 +3,12 @@ import { ToolRegistry } from '@sprint-coder/domain';
 import type { CanonicalProviderEvent, ProviderExecutionRequest } from '@sprint-coder/contracts';
 import { IpcRouter } from './ipc';
 import { LIST_WORKSPACE_TOOL } from './provider-workspace-tools';
+import { MANAGED_EXEC_COMMAND_TOOL } from './default-tools';
 import {
   WEB_SEARCH_NOT_RUN_NOTICE,
   WEB_SEARCH_UNAVAILABLE_GUIDANCE,
+  WEB_SEARCH_VIA_COMMAND_GUIDANCE,
+  providerCommandCanFetch,
   requestsWebSearch,
 } from './provider-web-search';
 
@@ -26,11 +29,15 @@ vi.mock('electron', () => ({
 }));
 
 /** Drives the real `startProviderTurn` for a local OpenAI-compatible connection (issue #1640). */
-async function runLocalTurn(userText: string) {
+async function runLocalTurn(
+  userText: string,
+  options: { preset?: 'full'; command?: boolean; revoked?: readonly string[] } = {},
+) {
   const taskId = 'task-1640';
   const turnId = 'turn-1640';
   const registry = new ToolRegistry();
   registry.register(LIST_WORKSPACE_TOOL);
+  if (options.command) registry.register(MANAGED_EXEC_COMMAND_TOOL);
   const toolSnapshot = registry.createSnapshot({
     providerId: 'localai',
     workspaceId: 'workspace-digest',
@@ -70,7 +77,12 @@ async function runLocalTurn(userText: string) {
   const persistence = {
     getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
     getProviderConnection: () => connection,
-    getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
+    getPermissionPolicy: () => ({
+      policyEpoch: 1,
+      preset: options.preset,
+      revokedCapabilities: options.revoked ?? [],
+    }),
+    hasAcknowledgedFullAccessRisk: () => options.preset === 'full',
     getActiveTurnId: () => activeTurn,
     changeStage: vi.fn(() => ({ type: 'stage.changed' })),
     appendDelta: vi.fn((_taskId: string, _turnId: string, _messageId: string, _text: string) => ({
@@ -204,6 +216,45 @@ describe('web search on a local model (issue #1640)', () => {
     expect(JSON.stringify(turn.requests[0]!.messages)).toContain('no web search');
     expect(turn.shownText).toBe('学習済みの知識での回答です。');
     expect(turn.outsideRequests).toBe(0);
+  });
+
+  it('lets a Full Access Turn fetch through a command, without the "no search" notice', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    try {
+      const turn = await runLocalTurn('Webで検索して、最新のNode.jsのLTSを教えて', {
+        preset: 'full',
+        command: true,
+      });
+
+      const systemText = JSON.stringify(turn.requests[0]!.messages);
+      expect(systemText).toContain('exec_command may reach the network');
+      expect(systemText).not.toContain('answer only from the conversation');
+      expect(turn.shownText).toBe('学習済みの知識での回答です。');
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+});
+
+describe('providerCommandCanFetch', () => {
+  const base = {
+    toolNames: ['list_workspace', 'exec_command'],
+    preset: 'full',
+    revokedCapabilities: [],
+    platform: 'win32',
+  } as const;
+
+  it('is true only for a macOS or Windows Full Access Turn with exec_command and network', () => {
+    expect(providerCommandCanFetch(base)).toBe(true);
+    expect(providerCommandCanFetch({ ...base, platform: 'darwin' })).toBe(true);
+    expect(providerCommandCanFetch({ ...base, platform: 'linux' })).toBe(false);
+    expect(providerCommandCanFetch({ ...base, preset: 'workspace-write' })).toBe(false);
+    expect(providerCommandCanFetch({ ...base, toolNames: ['list_workspace'] })).toBe(false);
+    expect(providerCommandCanFetch({ ...base, revokedCapabilities: ['network.fetch'] })).toBe(
+      false,
+    );
+    expect(WEB_SEARCH_VIA_COMMAND_GUIDANCE).not.toBe(WEB_SEARCH_UNAVAILABLE_GUIDANCE);
   });
 });
 
