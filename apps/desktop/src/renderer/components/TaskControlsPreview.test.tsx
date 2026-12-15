@@ -188,6 +188,7 @@ it('keeps persistent out of fixed efforts and associates acceptance with the run
   expect(effort.value).toBe('high');
   expect(effort.querySelector('option[value="persistent"]')).toBeNull();
   const choice = node.querySelector<HTMLInputElement>('.model-effort-settings input')!;
+  expect(choice.closest('.composer .persistent-effort-option')).not.toBeNull();
   expect(choice.checked).toBe(false);
   await act(async () => choice.click());
   expect(useAppStore.getState().persistentToken).toBe('one');

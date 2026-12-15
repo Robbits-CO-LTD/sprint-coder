@@ -2053,7 +2053,7 @@ function ModelEffortSettings() {
         runtime.models
           .find((m) => m.id === runtime.model)
           ?.efforts?.some((e) => e.id === 'persistent') && (
-          <label>
+          <label className="persistent-effort-option">
             <input
               type="checkbox"
               disabled={!!busy}

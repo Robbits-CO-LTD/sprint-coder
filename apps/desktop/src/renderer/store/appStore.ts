@@ -3060,6 +3060,13 @@ export const useAppStore = create<AppState>((set, get) => {
             .then((capability) => {
               if (capability === undefined || attachmentCapabilityRequests.get(taskId) !== request)
                 return;
+              // Image detection may have replaced the CLI catalog while the picker was open.
+              const previous = get().attachmentCapabilityByTask[taskId];
+              const renewOffer =
+                get().selectedTaskId === taskId &&
+                get().runtime.persistentOffer?.taskId === taskId &&
+                previous?.selectionIdentity !== capability.selectionIdentity;
+              if (renewOffer) invalidatePersistent();
               set((state) => ({
                 attachmentCapabilityByTask: {
                   ...state.attachmentCapabilityByTask,
@@ -3070,6 +3077,10 @@ export const useAppStore = create<AppState>((set, get) => {
                   [taskId]: undefined,
                 },
               }));
+              if (renewOffer)
+                return get()
+                  .loadRuntime()
+                  .then(() => undefined);
             })
             .finally(() => {
               if (attachmentCapabilityRequests.get(taskId) === request)
@@ -3422,7 +3433,6 @@ export const useAppStore = create<AppState>((set, get) => {
               : task,
           ),
         }));
-        if (selectedAttachmentIds.length > 0) void get().refreshDraftAttachments(taskId);
       } catch (err) {
         const code = errorCode(err);
         const message = code === 'TURN_ACTIVE' ? null : describeError(err);
@@ -3446,12 +3456,16 @@ export const useAppStore = create<AppState>((set, get) => {
           };
         });
         if (restoredDraft) persistDraftDebounced(taskId, text);
-        if (selectedAttachmentIds.length > 0) void get().refreshDraftAttachments(taskId);
         if (code === 'TURN_ACTIVE') {
           get().showToast('すでに実行中です。もう一度送信するとキューに追加されます');
         }
         return message;
       } finally {
+        // Issue the next offer only after the image probe has settled, never against its old generation.
+        if (selectedAttachmentIds.length > 0) {
+          const refresh = get().refreshDraftAttachments(taskId);
+          if (token) await refresh;
+        }
         if (token && get().selectedTaskId === taskId) void get().loadRuntime();
       }
       return null;
