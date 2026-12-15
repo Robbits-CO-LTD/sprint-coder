@@ -2496,11 +2496,7 @@ body.is-resizing-sidebar iframe {
   margin: 0 auto;
 }
 
-/* ---------- Composer panel ----------
-   One object. The context strip and the input used to be two separately outlined boxes stacked so
-   their edges nearly touched, which is what made the bottom of the window read as a large empty
-   frame. They now share a single matte face, a single edge and a single shadow; the only line
-   inside is the hairline that separates the strip from the field. */
+/* ---------- Composer panel ---------- */
 .composer-panel {
   --composer-inset: 12px;
   position: relative;
@@ -2512,8 +2508,8 @@ body.is-resizing-sidebar iframe {
     0 12px 28px -18px rgba(var(--shade-rgb), calc(0.6 * var(--shadow-k)));
   transition: box-shadow var(--t-quick) var(--ease-ui);
 }
-/* Focus brightens the panel's own edge rather than outlining the textarea inside it. */
-.composer-panel:focus-within {
+/* Keep the panel's focus treatment for controls outside the editor. */
+.composer-panel:focus-within:not(:has(.composer-editor:focus-within)) {
   box-shadow:
     inset 0 0 0 1px var(--hairline-active),
     inset 0 1px 0 rgba(var(--sheen-rgb), 0.05),
@@ -3491,8 +3487,19 @@ button.composer-permission-chip[aria-expanded='true'] {
   max-height: 140px;
   display: block;
 }
+/* An inset edge marks the editor without changing the textarea or highlight mirror geometry. */
 .composer-editor {
   position: relative;
+  border-radius: var(--r-xs);
+  background: var(--bg-app);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+.composer-editor:focus-within {
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
+}
+.composer-editor:has(textarea:disabled) {
+  background: none;
+  box-shadow: none;
 }
 .composer-editor[data-image-drop-highlighted]:not([data-image-drop-rearm-required]) {
   outline: 2px solid var(--accent);
@@ -6143,6 +6150,17 @@ button.composer-permission-chip[aria-expanded='true'] {
 /* Forced colours strip the gradient but keep `-webkit-text-fill-color: transparent`, which would
    erase the label entirely. */
 @media (forced-colors: active) {
+  .composer-editor {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+  .composer-editor:focus-within {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .composer-editor:has(textarea:disabled) {
+    outline-color: GrayText;
+  }
   .composer-input-mirror {
     display: none;
   }
