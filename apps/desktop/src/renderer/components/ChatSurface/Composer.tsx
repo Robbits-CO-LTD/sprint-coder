@@ -1413,6 +1413,7 @@ export function Composer({ taskId }: { taskId: string }) {
                   <p>推論期限は24時間です。アプリは1回15分、合計30分、最大32回で打ち切ります。</p>
                   <button
                     type="button"
+                    className="send-btn official-persistent-send"
                     disabled={!sendText.trim() || actionPolicy.primary.disabled}
                     onClick={() => handleSend(runtime.officialPersistentOffer!.token)}
                   >

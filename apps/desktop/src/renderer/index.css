@@ -4175,6 +4175,17 @@ button.composer-permission-chip[aria-expanded='true'] {
   padding-inline: 12px;
   border: none;
 }
+.send-btn.official-persistent-send {
+  width: fit-content;
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  padding: 6px 12px;
+  /* Keep paid send above the collapsed summary's click area, even when it wraps to two lines. */
+  margin-bottom: calc(3em + 8px);
+  font-size: 14px;
+  font-weight: 600;
+}
 .send-btn-label {
   font-size: 12px;
   font-weight: 600;
