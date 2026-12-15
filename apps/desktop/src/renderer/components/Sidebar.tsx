@@ -119,6 +119,7 @@ export function Sidebar({
   const sidebarRef = useRef<HTMLElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const pendingFocusRef = useRef<PendingFocus | null>(null);
+  const submittingDialogRef = useRef(false);
 
   const selectedProjectId = tasks.find((task) => task.id === selectedTaskId)?.projectId;
   const newTaskProjectId = projects.find(
@@ -278,7 +279,7 @@ export function Sidebar({
   };
 
   const closeDialog = (): void => {
-    if (pending) return;
+    if (submittingDialogRef.current) return;
     setDialog(null);
   };
 
@@ -322,7 +323,15 @@ export function Sidebar({
   else if (archiveCanSubmit) archiveRetryHint = '最新の内容を確認して再試行できます。';
   else if (reloadBeforeArchive) archiveRetryHint = 'プロジェクト一覧を読み直してください。';
   const submitDialog = async (): Promise<void> => {
-    if (dialog === null || pending) return;
+    if (dialog === null || submittingDialogRef.current) return;
+    if (reloadBeforeArchive) {
+      // The list can reload without keeping the confirmation dialog locked.
+      const { projectLoadState: loadState } = useAppStore.getState();
+      if (loadState !== 'loading' && loadState !== 'refreshing') void refreshProjects();
+      return;
+    }
+
+    submittingDialogRef.current = true;
     setPending(true);
     try {
       if (dialog.kind === 'create-project') {
@@ -337,10 +346,6 @@ export function Sidebar({
         if (updated === null) return;
         completeDialog(`[data-project-heading="${updated.id}"]`);
       } else if (dialog.kind === 'archive-project') {
-        if (reloadBeforeArchive) {
-          await refreshProjects();
-          return;
-        }
         const current = useAppStore.getState();
         const refreshed = current.projects.find(({ id }) => id === dialog.project.id);
         if (
@@ -376,6 +381,7 @@ export function Sidebar({
         completeDialog(`[data-task-id="${updated.id}"]`);
       }
     } finally {
+      submittingDialogRef.current = false;
       setPending(false);
     }
   };
@@ -664,7 +670,7 @@ export function Sidebar({
         ref={dialogRef}
         className="project-dialog"
         onCancel={(event) => {
-          if (pending) {
+          if (submittingDialogRef.current) {
             event.preventDefault();
             return;
           }

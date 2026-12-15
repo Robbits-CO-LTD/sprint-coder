@@ -429,8 +429,8 @@ describe('archiving a Project while its session is selected', () => {
       else Reflect.deleteProperty(dialogPrototype, name);
     }
   });
-  async function openArchive() {
-    const heading = container.querySelector('[data-project-heading="alpha"]')!;
+  async function openArchive(projectId = alpha.id) {
+    const heading = container.querySelector(`[data-project-heading="${projectId}"]`)!;
     const menu = heading.nextElementSibling!.querySelector<HTMLDetailsElement>('details')!;
     menu.open = true;
     const entry = [...menu.querySelectorAll<HTMLButtonElement>('button')].find(
@@ -574,6 +574,183 @@ describe('archiving a Project while its session is selected', () => {
     expect(archiveDialog().open).toBe(false);
   });
 
+  const cancelArchiveButton = () =>
+    [...archiveDialog().querySelectorAll<HTMLButtonElement>('button')].find(
+      (button) => button.textContent === 'キャンセル',
+    )!;
+  const submitArchiveForm = () =>
+    archiveDialog()
+      .querySelector('form')!
+      .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+  it.each([
+    ['automatic', 'cancel'],
+    ['automatic', 'Escape'],
+    ['manual', 'cancel'],
+    ['manual', 'Escape'],
+  ])(
+    'can dismiss a dialog via %s refresh and %s while the list is pending',
+    async (mode, method) => {
+      const activeBeta = { ...beta, archived: false };
+      const update = vi.fn().mockRejectedValueOnce(new Error('保存が競合しました'));
+      let finish!: (projects: ProjectSummary[]) => void;
+      const list = vi.fn();
+      if (mode === 'manual') list.mockRejectedValueOnce(new Error('一覧を取得できませんでした'));
+      list.mockImplementationOnce(
+        () =>
+          new Promise<ProjectSummary[]>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      setBridge(update, list);
+      useAppStore.setState({ projects: [alpha, activeBeta] });
+      await renderSidebar();
+      await openArchive();
+      await submitArchive();
+      if (mode === 'manual') {
+        expect(submitButton().textContent).toBe('一覧を読み直す');
+        await act(async () => {
+          submitArchiveForm();
+          submitArchiveForm();
+        });
+      }
+
+      try {
+        expect(useAppStore.getState().projectLoadState).toBe('refreshing');
+        expect(submitButton().disabled).toBe(true);
+        await act(async () => {
+          submitArchiveForm();
+        });
+        expect(update).toHaveBeenCalledOnce();
+        expect(list).toHaveBeenCalledTimes(mode === 'manual' ? 2 : 1);
+        if (method === 'cancel') {
+          await act(async () => cancelArchiveButton().click());
+        } else {
+          await act(async () =>
+            archiveDialog().dispatchEvent(new Event('cancel', { cancelable: true })),
+          );
+        }
+        expect(archiveDialog().open).toBe(false);
+        await openArchive(activeBeta.id);
+        expect(archiveDialog().textContent).toContain('Beta');
+        expect(archiveDialog().textContent).not.toContain('保存が競合しました');
+      } finally {
+        await act(async () => finish([{ ...alpha, revision: 2 }, activeBeta]));
+      }
+      expect(archiveDialog().open).toBe(true);
+      expect(archiveDialog().textContent).toContain('Beta');
+      expect(archiveDialog().textContent).not.toContain('保存が競合しました');
+      expect(update).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('keeps the dialog protected during a save and ignores a second submission', async () => {
+    let finish!: (project: ProjectSummary) => void;
+    const saved = new Promise<ProjectSummary>((resolve) => {
+      finish = resolve;
+    });
+    const update = vi.fn(() => saved);
+    setBridge(update);
+    useAppStore.setState({ projects: [alpha] });
+    await renderSidebar();
+    await openArchive();
+    try {
+      await act(async () => {
+        submitArchiveForm();
+        submitArchiveForm();
+      });
+      expect(update).toHaveBeenCalledOnce();
+      expect(cancelArchiveButton().disabled).toBe(true);
+      const escape = new Event('cancel', { cancelable: true });
+      await act(async () => archiveDialog().dispatchEvent(escape));
+      expect(escape.defaultPrevented).toBe(true);
+      expect(archiveDialog().open).toBe(true);
+    } finally {
+      await act(async () => finish({ ...alpha, archived: true, revision: 2 }));
+    }
+    expect(archiveDialog().open).toBe(false);
+  });
+  it('keeps a second Project restored when an earlier list request returns', async () => {
+    const restoredBeta = { ...beta, archived: false, revision: 2 };
+    const update = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('保存が競合しました'))
+      .mockResolvedValueOnce(restoredBeta);
+    let finish!: (projects: ProjectSummary[]) => void;
+    const list = vi.fn(
+      () =>
+        new Promise<ProjectSummary[]>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    setBridge(update, list);
+    useAppStore.setState({ projects: [alpha, beta] });
+    await renderSidebar();
+    await openArchive();
+    await submitArchive();
+    try {
+      await act(async () => cancelArchiveButton().click());
+      await act(async () => archivedToggle().click());
+      const heading = container.querySelector('[data-project-heading="beta"]')!;
+      const menu = heading.nextElementSibling!.querySelector<HTMLDetailsElement>('details')!;
+      menu.open = true;
+      const restore = [...menu.querySelectorAll<HTMLButtonElement>('button')].find(
+        (button) => button.textContent === '復元',
+      )!;
+      await act(async () => restore.click());
+      expect(update).toHaveBeenNthCalledWith(2, {
+        projectId: beta.id,
+        expectedRevision: 1,
+        archived: false,
+      });
+      expect(useAppStore.getState().projects).toContainEqual(restoredBeta);
+    } finally {
+      await act(async () => finish([{ ...alpha, revision: 2 }, beta]));
+    }
+    expect(useAppStore.getState().projects).toContainEqual(restoredBeta);
+  });
+
+  it('keeps a concurrent creation without allowing an archive before the list is current', async () => {
+    const created = { ...alpha, id: 'new-project', name: 'New Project' };
+    const update = vi.fn(async () => {
+      throw new Error('保存が競合しました');
+    });
+    let finish!: (projects: ProjectSummary[]) => void;
+    const list = vi
+      .fn(async () => [alpha])
+      .mockImplementationOnce(
+        () =>
+          new Promise<ProjectSummary[]>((resolve) => {
+            finish = resolve;
+          }),
+      );
+    const create = vi.fn(async () => created);
+    vi.stubGlobal('sprintCoder', { projects: { update, list, create } });
+    useAppStore.setState({ projects: [alpha] });
+    await renderSidebar();
+    await openArchive();
+    await submitArchive();
+    await act(async () => cancelArchiveButton().click());
+
+    const updatedAlpha = { ...alpha, name: 'Updated Alpha', revision: 2 };
+    try {
+      await act(async () => {
+        await useAppStore.getState().createProject(created.name);
+      });
+      await openArchive();
+      await act(async () => {
+        submitArchiveForm();
+      });
+      expect(update).toHaveBeenCalledOnce();
+      expect(submitButton().disabled).toBe(true);
+      expect(useAppStore.getState().projectLoadState).toBe('refreshing');
+    } finally {
+      await act(async () => finish([updatedAlpha]));
+    }
+    expect(useAppStore.getState().projects).toEqual([created, updatedAlpha]);
+    expect(archiveDialog().textContent).toContain('Updated Alpha');
+    expect(submitButton().disabled).toBe(false);
+  });
   it('won’t resend an outdated revision when the failed dialog is reopened', async () => {
     const update = vi
       .fn()
