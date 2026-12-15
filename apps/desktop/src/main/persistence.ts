@@ -6467,6 +6467,8 @@ export interface PersistenceClient {
     includeBuiltinTeamSkill?: boolean,
     attachmentIds?: readonly string[],
     attachmentCapability?: ImageAttachmentCapabilityValidator | undefined,
+    validateDirectTurn?: (turn: StartedTurn) => void,
+    omitOptionalTeamOffer?: boolean,
   ): StartedTurn;
   replaceActiveTurn(
     taskId: string,
@@ -19856,19 +19858,24 @@ ${stopNotice}`,
     includeBuiltinTeamSkill = false,
     attachmentIds: readonly string[] = [],
     attachmentCapability?: ImageAttachmentCapabilityValidator | undefined,
+    validateDirectTurn?: (turn: StartedTurn) => void,
+    omitOptionalTeamOffer?: boolean,
   ): StartedTurn {
     return this.db.transaction(() => {
       this.assertTask(taskId);
       this.assertTaskNotMutationQuarantined(taskId);
       if (this.getActiveTurnId(taskId) !== null) throw new TurnActiveError();
-      return this.startTurnInTransaction(
+      const started = this.startTurnInTransaction(
         taskId,
         text,
         skills,
         includeBuiltinTeamSkill,
         attachmentIds,
         attachmentCapability,
+        omitOptionalTeamOffer,
       );
+      validateDirectTurn?.(started);
+      return started;
     })();
   }
 
@@ -21929,6 +21936,7 @@ ${stopNotice}`,
     includeBuiltinTeamSkill = false,
     attachmentIds: readonly string[] = [],
     attachmentCapability?: ImageAttachmentCapabilityValidator | undefined,
+    omitOptionalTeamOffer = false,
   ): StartedTurn {
     // A reply may already be queued when the question Turn reports that it needs input.
     const task = this.getTaskRow(taskId);
@@ -21998,7 +22006,7 @@ ${stopNotice}`,
         selection.ref.source === 'builtin' && selection.ref.skillId === BUILTIN_SKILL_CREATOR_ID,
     );
     const teamUsageOffer =
-      teamRequested || skillCreatorTurn
+      teamRequested || skillCreatorTurn || omitOptionalTeamOffer
         ? null
         : this.teamUsageOfferFor({ taskId, runtimeKind, modelSelection }, usageMode);
     const shouldSealBuiltinTeamSkill = teamRequested || teamUsageOffer !== null;

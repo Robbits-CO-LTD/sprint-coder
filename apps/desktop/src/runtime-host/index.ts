@@ -357,6 +357,7 @@ function startAdapter(
       },
       data.toolCatalogSnapshot,
       (request) => invokeManagedTool(data, request),
+      runtimeKind === 'codex' ? data.persistentTotalMs : undefined,
     );
   } catch {
     activeTurns.delete(data.turnId);
@@ -426,7 +427,9 @@ async function probeAndSendCapability(operationId: string): Promise<void> {
   // A refreshed probe owns the adapter selection; a late earlier probe must not replace it.
   if (generation !== probeGeneration) return;
   adapter.setCliVersion(probe.version ?? null);
-  adapter.setCliResolution(probe.cli ?? null);
+  if (adapter instanceof CodexRuntimeAdapter)
+    adapter.setCliResolution(probe.cli ?? null, probe.models);
+  else adapter.setCliResolution(probe.cli ?? null);
   send('', '', operationId, {
     type: 'hello',
     codexAvailable: false,

@@ -1,3 +1,4 @@
+import { readChatInputMeasurement } from './openai-chat-input-measurement';
 import { providerCompletionEvent, PROVIDER_EMPTY_RESPONSE_MESSAGE } from './provider-output-limit';
 import type { CanonicalProviderEvent, ProviderMessageToolCall } from '@sprint-coder/contracts';
 import { ProviderStreamBudget, readBoundedServerSentJson } from './provider-stream-budget';
@@ -15,6 +16,8 @@ export async function* normalizeOpenAIChatCompletionsStream(
   budget = new ProviderStreamBudget(),
 ): AsyncIterable<CanonicalProviderEvent> {
   let resolvedModel = requestedModel;
+  let conflictingModel = false;
+  let measurement: ReturnType<typeof readChatInputMeasurement> | undefined;
   let stopReason = 'completed';
   let usage: Record<string, unknown> | null = null;
   let terminalFrameSeen = false;
@@ -41,7 +44,9 @@ export async function* normalizeOpenAIChatCompletionsStream(
       };
       return;
     }
+    if (event.model !== undefined && event.model !== requestedModel) conflictingModel = true;
     if (typeof event.model === 'string') resolvedModel = event.model;
+    if ('usage' in event) measurement = readChatInputMeasurement(event, requestedModel);
     const eventUsage = asRecord(event.usage);
     if (eventUsage !== null) usage = eventUsage;
     const choices = Array.isArray(event.choices) ? event.choices : [];
@@ -113,6 +118,7 @@ export async function* normalizeOpenAIChatCompletionsStream(
   yield {
     type: 'usage',
     usage: {
+      ...(measurement?.modelMatches && !conflictingModel ? { inputMeasurement: measurement } : {}),
       inputTokens: integerOrNull(usage?.prompt_tokens ?? usage?.input_tokens),
       outputTokens: integerOrNull(usage?.completion_tokens ?? usage?.output_tokens),
       cacheReadTokens: integerOrNull(asRecord(usage?.prompt_tokens_details)?.cached_tokens),

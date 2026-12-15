@@ -3186,6 +3186,14 @@ export function catalogValueSchema<T extends z.ZodType>(
     })
     .strict();
 }
+const contextReportSchema = z
+  .object({
+    source: z.literal('strata_loaded'),
+    observedAt: timestampSchema,
+    reportedLimit: z.number().int().positive().safe(),
+  })
+  .strict();
+
 export const providerModelSchema = z
   .object({
     connectionId: connectionIdSchema,
@@ -3198,6 +3206,7 @@ export const providerModelSchema = z
     displayName: z.string().min(1).max(256),
     available: z.boolean(),
     availabilityCheckedAt: timestampSchema,
+    contextReport: contextReportSchema.optional(),
     contextWindow: catalogValueSchema(z.number().int().positive()),
     maxOutputTokens: catalogValueSchema(z.number().int().positive()),
     toolCalling: catalogValueSchema(z.boolean()),
@@ -3223,8 +3232,38 @@ export const providerModelSchema = z
   })
   .strict();
 export type ProviderModel = z.infer<typeof providerModelSchema>;
+const inputMeasurementSchema = z
+  .object({
+    inputTokens: z.number().int().nonnegative().safe().nullable(),
+    effectiveLimit: z.number().int().positive().safe().nullable(),
+    modelMatches: z.boolean(),
+  })
+  .strict();
+
+const inputRequest = {
+  taskId: idSchema,
+  turnId: idSchema,
+  sequence: z.number().int().positive().safe(),
+  generation: z.number().int().nonnegative().safe(),
+};
+export const contextInputEventSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('invalidate'), generation: inputRequest.generation }).strict(),
+  z.object({ type: z.literal('start'), ...inputRequest }).strict(),
+  z
+    .object({
+      type: z.literal('complete'),
+      ...inputRequest,
+      inputTokens: z.number().int().nonnegative().safe(),
+      effectiveLimit: z.number().int().positive().safe().nullable(),
+      report: contextReportSchema.nullable(),
+    })
+    .strict(),
+]);
+export type ContextInputEvent = z.infer<typeof contextInputEventSchema>;
+
 export const normalizedProviderUsageSchema = z
   .object({
+    inputMeasurement: inputMeasurementSchema.optional(),
     inputTokens: z.number().int().nonnegative().nullable(),
     outputTokens: z.number().int().nonnegative().nullable(),
     cacheReadTokens: z.number().int().nonnegative().nullable(),
@@ -3646,6 +3685,16 @@ export const runtimeSettingsSchema = z
     // the renderer can show it as-is. Empty string means "no override" — the `auto` model sentinel
     // resolves its model inside the CLI, so there is no advertised set to choose from and the
     // CLI's own per-model default is left to apply.
+    persistentOffer: z.object({ taskId: idSchema, token: z.string().uuid() }).strict().optional(),
+    officialPersistentOffer: z
+      .object({
+        taskId: idSchema,
+        connectionId: connectionIdSchema,
+        token: z.string().uuid(),
+        expiresAtMs: z.number().int().positive(),
+      })
+      .strict()
+      .optional(),
     codexEffort: z.union([effortOptionSchema.shape.id, z.literal('')]),
     modelFallbackNotice: modelFallbackNoticeSchema.nullable(),
   })
@@ -4719,12 +4768,25 @@ const turnTextAndSkillsInputShape = {
 } as const;
 export const turnStartInputSchema = z
   .object({
+    officialPersistentToken: z.string().uuid().optional(),
     ...turnTextAndSkillsInputShape,
     attachmentIds: imageAttachmentIdsSchema,
+    persistentToken: z.string().uuid().optional(),
+    persistentTimeoutMs: z.number().int().positive().optional(),
     attachmentSelectionIdentity: z.string().min(1).max(512).nullable(),
   })
   .strict()
   .superRefine((input, context) => {
+    if (input.officialPersistentToken && (input.persistentToken || input.attachmentIds.length > 0))
+      context.addIssue({
+        code: 'custom',
+        message: 'Official persistent reasoning requires an exclusive direct turn',
+      });
+    if (input.persistentTimeoutMs !== undefined && input.persistentToken === undefined)
+      context.addIssue({
+        code: 'custom',
+        message: 'A CLI deadline requires a persistent selection',
+      });
     if (input.attachmentIds.length > 0 !== (input.attachmentSelectionIdentity !== null))
       context.addIssue({
         code: 'custom',
@@ -4844,6 +4906,8 @@ export type RuntimeConnectionState = z.infer<typeof runtimeConnectionStateSchema
 export const runtimeStatusSchema = z
   .object({
     kind: runtimeKindSchema,
+    persistentAccepted: z.literal(true).optional(),
+    persistentDeadlineAtMs: z.number().int().positive().optional(),
     state: runtimeConnectionStateSchema,
     taskId: idSchema.nullable(),
     turnId: idSchema.nullable().default(null),
@@ -5070,6 +5134,7 @@ export interface SprintCoderApi {
     getEffective(taskId: string): Promise<EffectiveWorkspaceSet>;
     select(taskId: string): Promise<WorkspaceSelection>;
   };
+  contextInput?: { subscribe(listener: (event: ContextInputEvent) => void): () => void };
   reasoning: {
     /** Subscribes to the active Turn's reasoning stream. Returns an unsubscribe function. */
     subscribe(listener: (batch: ReasoningBatch) => void): () => void;
@@ -5231,6 +5296,9 @@ export interface SprintCoderApi {
       text: string;
       skills?: TurnSkillSelection[];
       attachmentIds: string[];
+      persistentToken?: string;
+      officialPersistentToken?: string;
+      persistentTimeoutMs?: number;
       attachmentSelectionIdentity: string | null;
     }): Promise<{ turnId: string; renamedTask?: TaskSummary | undefined }>;
     queue(input: {
@@ -5360,6 +5428,7 @@ export const IPC_CHANNELS = {
   skillsSetActivationPolicy: 'sprint-coder:skills:set-activation-policy',
   skillsExportCreated: 'sprint-coder:skills:export-created',
   /** Push-only (webContents.send), never bound to an ipcMain.handle input schema. */
+  contextInputEvent: 'sprint-coder:turns:context-input',
   reasoningEvent: 'sprint-coder:turns:reasoning',
   fileEditEvent: 'sprint-coder:turns:file-edit',
   runtimeStatusEvent: 'sprint-coder:runtime:status',

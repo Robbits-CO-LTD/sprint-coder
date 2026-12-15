@@ -1954,3 +1954,69 @@ describe('projectFolderSchema ordinal bound', () => {
     ).toBe(false);
   });
 });
+
+it('limits the one-shot persistent token to direct text and image starts', () => {
+  const input = {
+    taskId: 'task-a',
+    text: 'message',
+    persistentToken: '442654cf-f768-4bf6-b13a-e30b42d0891a',
+  };
+  for (const schema of [
+    contracts.turnQueueInputSchema,
+    contracts.turnStopAndSendInputSchema,
+    contracts.turnSteerInputSchema,
+  ]) {
+    const extra = schema === contracts.turnSteerInputSchema ? { expectedTurnId: 'turn-a' } : {};
+    expect(schema.safeParse({ ...input, ...extra }).success).toBe(false);
+  }
+  const direct = { ...input, attachmentIds: [], attachmentSelectionIdentity: null };
+  const limited = { ...direct, persistentTimeoutMs: 120_000 };
+  expect(contracts.turnStartInputSchema.parse(limited)).toMatchObject(limited);
+  expect(
+    contracts.turnStartInputSchema.safeParse({ ...limited, persistentToken: undefined }).success,
+  ).toBe(false);
+  expect(
+    contracts.turnStartInputSchema.safeParse({
+      ...limited,
+      officialPersistentToken: input.persistentToken,
+    }).success,
+  ).toBe(false);
+  for (const persistentTimeoutMs of [
+    0,
+    -1,
+    1.5,
+    NaN,
+    Infinity,
+    Number.MAX_SAFE_INTEGER + 1,
+    '120000',
+  ])
+    expect(
+      contracts.turnStartInputSchema.safeParse({ ...direct, persistentTimeoutMs }).success,
+    ).toBe(false);
+  for (const schema of [
+    contracts.turnQueueInputSchema,
+    contracts.turnStopAndSendInputSchema,
+    contracts.turnSteerInputSchema,
+  ]) {
+    const extra = schema === contracts.turnSteerInputSchema ? { expectedTurnId: 'turn-a' } : {};
+    expect(
+      schema.safeParse({
+        taskId: input.taskId,
+        text: input.text,
+        ...extra,
+        persistentTimeoutMs: 120_000,
+      }).success,
+    ).toBe(false);
+  }
+  expect(contracts.turnStartInputSchema.parse(direct)).toMatchObject(input);
+  expect(
+    contracts.turnStartInputSchema.parse({
+      ...input,
+      attachmentIds: ['img'],
+      attachmentSelectionIdentity: 'selection',
+    }),
+  ).toMatchObject(input);
+  expect(
+    contracts.turnStartInputSchema.safeParse({ ...direct, persistentToken: 'persistent' }).success,
+  ).toBe(false);
+});

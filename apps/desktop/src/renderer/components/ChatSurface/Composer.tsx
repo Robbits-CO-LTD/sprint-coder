@@ -126,6 +126,7 @@ export function imageRequestFailureRecovery(input: {
 }
 
 export type ComposerActionPolicy = Readonly<{
+  queueAvailable: boolean;
   primary: Readonly<{
     kind: ComposerActionKind;
     label: string;
@@ -152,12 +153,14 @@ export function composerActionPolicy(input: {
 }): ComposerActionPolicy {
   const canceling = input.turnStatus === 'canceling';
   const running = input.turnStatus === 'running';
+  const queueAvailable = running && input.canQueue && !input.sendBlocked && !input.actionPending;
   const unavailableSuffix = '（この環境では利用できません）';
   const interruptVisible = input.turnStatus !== 'idle' && input.hasDraft;
 
   if (canceling || (running && !input.hasDraft)) {
     const unavailable = !input.canCancel;
     return {
+      queueAvailable,
       primary: {
         kind: 'cancel',
         label: unavailable ? `実行を停止${unavailableSuffix}` : '実行を停止',
@@ -183,13 +186,14 @@ export function composerActionPolicy(input: {
   if (running) {
     const unavailable = !input.canQueue;
     return {
+      queueAvailable,
       primary: {
         kind: 'queue',
         label: unavailable ? `キューに追加${unavailableSuffix}` : 'キューに追加',
         title: unavailable
           ? 'この環境ではキュー追加を利用できません'
           : '現在の実行が終わったら送信します',
-        disabled: input.actionPending || input.sendBlocked || unavailable,
+        disabled: !queueAvailable,
         busy: false,
       },
       interrupt: {
@@ -204,6 +208,7 @@ export function composerActionPolicy(input: {
   }
 
   return {
+    queueAvailable,
     primary: {
       kind: 'send',
       label: '送信',
@@ -302,6 +307,12 @@ export function Composer({ taskId }: { taskId: string }) {
   const permissionChanging = useAppStore((s) => s.permissionChangeByTask[taskId]) !== undefined;
   const projectSwitching = useAppStore((s) => s.projectSwitchingByTask[taskId]) ?? false;
   const turn = useAppStore((s) => s.turnByTask[taskId]);
+  const persistentAccepted = useAppStore(
+    (s) => turn !== undefined && s.persistentTurnByTask[taskId] === turn.turnId,
+  );
+  const persistentSelected = useAppStore(
+    (s) => !!s.persistentToken && s.runtime.persistentOffer?.taskId === taskId,
+  );
   const queued = useAppStore((s) => s.queuedByTask[taskId]) ?? [];
   const draftAttachments = useAppStore((s) => s.draftAttachmentsByTask[taskId]) ?? [];
   const attachmentCapability = useAppStore((s) => s.attachmentCapabilityByTask[taskId]);
@@ -511,6 +522,23 @@ export function Composer({ taskId }: { taskId: string }) {
   const connection = useAppStore((s) =>
     s.modelPicker.taskId === taskId ? s.modelPicker.selection?.connectionId : null,
   );
+  const officialAstra = useAppStore(
+    (s) =>
+      s.modelPicker.taskId === taskId &&
+      !!s.modelPicker.selection?.connectionId &&
+      !s.modelPicker.selection.connectionId.startsWith('builtin:') &&
+      s.modelPicker.selection.requestedProvider === 'openai' &&
+      s.modelPicker.selection.requestedModel === 'gpt-6.3-astra',
+  );
+  const activeOfficialTask = useRef<string | null>(null);
+  useEffect(() => {
+    if (turnActive && officialAstra) activeOfficialTask.current = taskId;
+    if (!turnActive) {
+      const refresh = activeOfficialTask.current === taskId && officialAstra;
+      activeOfficialTask.current = null;
+      if (refresh) void useAppStore.getState().loadRuntime();
+    }
+  }, [turnActive, officialAstra, taskId]);
   const skillRuntime = skillRuntimeForConnection(connection, runtime.kind);
   const selectedSkillChips = selectedSkills.map((selection) => {
     const catalogItem =
@@ -702,15 +730,61 @@ export function Composer({ taskId }: { taskId: string }) {
     actionPending: sending || turnActionPending !== null,
     sendBlocked,
   });
+  const officialOffer =
+    officialAstra &&
+    runtime.officialPersistentOffer?.taskId === taskId &&
+    runtime.officialPersistentOffer.connectionId === connection &&
+    !turnActive &&
+    !goalRequested &&
+    !imageRequested &&
+    !localImport &&
+    !githubAction &&
+    !draftAttachments.length
+      ? runtime.officialPersistentOffer
+      : null;
+  const [expiredToken, setExpiredToken] = useState<string | null>(null);
+  useEffect(() => {
+    if (!officialOffer) return;
+    const timer = setTimeout(
+      () => setExpiredToken(officialOffer.token),
+      Math.max(0, officialOffer.expiresAtMs - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [officialOffer]);
+  const expired = officialOffer !== null && expiredToken === officialOffer.token;
+  const draftRevision = useAppStore((s) => s.draftRevisionByTask[taskId]);
+  const [consent, setConsent] = useState<{
+    offer: typeof officialOffer;
+    draft: string;
+    draftRevision: number | undefined;
+  } | null>(null);
+  const confirmed =
+    consent !== null &&
+    !expired &&
+    consent.offer === officialOffer &&
+    consent.draft === draft &&
+    consent.draftRevision === draftRevision &&
+    !composing &&
+    !sending;
+  if (consent && !confirmed) setConsent(null);
+  // Consume synchronously, including a second click before React renders the disabled button.
+  const consumed = useRef(false);
+  function setOfficialConsent(value: boolean) {
+    consumed.current = !value;
+    setConsent(value ? { offer: officialOffer, draft, draftRevision } : null);
+  }
   let inputPlaceholder = '作業を依頼（/ で Skill）';
   if (turn?.status === 'canceling') {
     inputPlaceholder = '停止中（完了後に送信できます）';
   } else if (turnActive) {
-    inputPlaceholder =
-      canQueue && !sendBlocked ? '実行中（Enterでキューに追加）' : '実行中（完了後に送信できます）';
+    inputPlaceholder = actionPolicy.queueAvailable
+      ? '実行中（Enterでキューに追加）'
+      : '実行中（完了後に送信できます）';
   } else if (goalRequested) {
     inputPlaceholder = 'Goalを入力（Enterで開始 / Escでキャンセル）';
   }
+  const inputHintId = draft.length === 0 ? `composer-input-hint-${taskId}` : undefined;
+  const inputDescription = [inputHintId, attachmentErrorId].filter(Boolean).join(' ') || undefined;
 
   function updateImageRequested(next: boolean): void {
     imageRequestRevisionRef.current += 1;
@@ -808,7 +882,9 @@ export function Composer({ taskId }: { taskId: string }) {
     });
   }
 
-  function handleSend() {
+  function handleSend(officialPersistentToken?: string) {
+    if (officialPersistentToken && (!confirmed || consumed.current)) return;
+    setOfficialConsent(false);
     const state = useAppStore.getState();
     if (
       goalStartPendingRef.current ||
@@ -817,6 +893,17 @@ export function Composer({ taskId }: { taskId: string }) {
     )
       return;
     const raw = sendText;
+    if (
+      officialPersistentToken &&
+      (turnActive ||
+        goalRequested ||
+        imageRequested ||
+        localImport ||
+        draftAttachments.length ||
+        githubAction ||
+        shouldOpenTeamCanvas(raw, { goalRequested, imageRequested }))
+    )
+      return;
     if (!raw.trim() || actionPolicy.primary.disabled || actionPolicy.primary.kind === 'cancel')
       return;
     if (!localImport && needsSkillMentionConfirmation(raw)) return;
@@ -864,7 +951,12 @@ export function Composer({ taskId }: { taskId: string }) {
     const text = composerMessageText(raw, imageRequested);
     updateImageRequested(false);
     if (!turnActive) {
-      startMessage(text, localImport ? [] : undefined, directTurnAttachmentIds(draftAttachments));
+      startMessage(
+        text,
+        localImport ? [] : undefined,
+        directTurnAttachmentIds(draftAttachments),
+        officialPersistentToken,
+      );
       return;
     }
     if (actionPolicy.primary.kind === 'queue') {
@@ -913,11 +1005,15 @@ export function Composer({ taskId }: { taskId: string }) {
     text: string,
     skills?: readonly TurnSkillSelection[],
     attachmentIds?: readonly string[],
+    officialPersistentToken?: string,
   ) {
     const request = ++turnStartRequestRef.current;
     setTurnStartError(null);
     setTurnActionError(null);
-    void startTurn(taskId, text, skills, attachmentIds).then((message) => {
+    const sending = officialPersistentToken
+      ? startTurn(taskId, text, skills, attachmentIds, officialPersistentToken)
+      : startTurn(taskId, text, skills, attachmentIds);
+    void sending.then((message) => {
       if (turnStartRequestRef.current === request && message !== null)
         setTurnStartError({ taskId, message });
     });
@@ -1344,6 +1440,53 @@ export function Composer({ taskId }: { taskId: string }) {
               turnActionPending === null && (
                 <ChatContinuation key={taskId} taskId={taskId} onResume={startMessage} />
               )}
+            {officialOffer && (
+              <details
+                key={officialOffer.token}
+                onToggle={(event) => {
+                  if (!event.currentTarget.open) setOfficialConsent(false);
+                }}
+              >
+                <summary onClick={() => setOfficialConsent(false)}>
+                  公式OpenAI APIで持続推論を使う（今回のみ）
+                </summary>
+                <p>
+                  GPT-6.3 Astra
+                  はラウンドごとに履歴を再送し、利用枠を消費して追加料金が発生します。停止してもサーバーの停止は確認できず、消費が続く場合があります。
+                </p>
+                <p>推論期限は24時間です。アプリは1回15分、合計30分、最大32回で打ち切ります。</p>
+                <label className="official-persistent-consent">
+                  <input
+                    type="checkbox"
+                    checked={confirmed}
+                    disabled={expired || !sendText.trim() || actionPolicy.primary.disabled}
+                    onChange={({ currentTarget, nativeEvent }) => {
+                      // Expanding the disclosure can put the checkbox under the same pointer.
+                      const repeated = nativeEvent instanceof MouseEvent && nativeEvent.detail > 1;
+                      setOfficialConsent(currentTarget.checked && !repeated);
+                    }}
+                  />
+                  今回の追加料金に同意する
+                </label>
+                <button
+                  type="button"
+                  className="send-btn official-persistent-send"
+                  disabled={!confirmed || !sendText.trim() || actionPolicy.primary.disabled}
+                  onClick={() => handleSend(officialOffer.token)}
+                >
+                  持続推論で今回だけ送信
+                </button>
+                {expired && (
+                  <button
+                    type="button"
+                    className="chip-btn official-offer-refresh"
+                    onClick={() => void useAppStore.getState().loadRuntime()}
+                  >
+                    期限切れのため、送信条件を再取得
+                  </button>
+                )}
+              </details>
+            )}
             {slashOpen && (
               <SlashCommandMenu
                 items={slashItems}
@@ -1406,6 +1549,11 @@ export function Composer({ taskId }: { taskId: string }) {
                 )}
               </div>
             )}
+            {persistentAccepted && turn?.status === 'running' ? (
+              <div role="status">持続モードを指定・CLI受付</div>
+            ) : persistentSelected ? (
+              <div role="status">次の直接送信のみ持続モードを指定</div>
+            ) : null}
             {operationError && (
               <div className="composer-operation-error" role="alert">
                 {operationError}
@@ -1420,6 +1568,11 @@ export function Composer({ taskId }: { taskId: string }) {
                     ? '実行を停止しています'
                     : ''}
             </div>
+            {inputHintId && (
+              <div id={inputHintId} className="sr-only" aria-hidden="true">
+                {inputPlaceholder}
+              </div>
+            )}
             <div
               ref={editorRef}
               className="composer-editor"
@@ -1494,7 +1647,7 @@ export function Composer({ taskId }: { taskId: string }) {
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
                 aria-label="メッセージ入力"
-                aria-describedby={attachmentErrorId}
+                aria-describedby={inputDescription}
                 aria-autocomplete="list"
                 aria-controls={slashOpen ? 'composer-slash-commands' : undefined}
                 aria-activedescendant={
@@ -1975,7 +2128,7 @@ function effortChoicesFor(runtime: RuntimeState): {
     if (runtime.codexReadiness !== 'ready')
       return { choices: [], selected: '', disabledReason: 'Codex CLIが利用できません' };
     const model = runtime.models.find(({ id }) => id === runtime.model);
-    const efforts = model?.efforts ?? [];
+    const efforts = model?.efforts?.filter(({ id }) => id !== 'persistent') ?? [];
     if (efforts.length === 0)
       return {
         choices: [],
@@ -1995,7 +2148,10 @@ function effortChoicesFor(runtime: RuntimeState): {
       })),
       // '' means nothing is persisted, in which case the level actually in force is the model's own
       // advertised default — so showing that is accurate, not a guess.
-      selected: runtime.codexEffort || model?.defaultEffort || '',
+      selected:
+        (runtime.codexEffort === 'persistent' ? '' : runtime.codexEffort) ||
+        (model?.defaultEffort === 'persistent' ? efforts[0]?.id : model?.defaultEffort) ||
+        '',
       disabledReason: null,
     };
   }
@@ -2011,6 +2167,15 @@ function ModelEffortSettings() {
   const runtime = useAppStore((s) => s.runtime);
   const setEffort = useAppStore((s) => s.setEffort);
   const setCodexEffort = useAppStore((s) => s.setCodexEffort);
+  const taskId = useAppStore((s) => s.selectedTaskId);
+  const token = useAppStore((s) => s.persistentToken);
+  const setPersistent = useAppStore((s) => s.setPersistent);
+  const busy = useAppStore(
+    (s) =>
+      taskId &&
+      (s.sendingByTask[taskId] ||
+        ['running', 'canceling'].includes(s.turnByTask[taskId]?.status ?? '')),
+  );
   const supported =
     (runtime.kind === 'claude' && typeof window.sprintCoder?.settings?.setEffort === 'function') ||
     (runtime.kind === 'codex' &&
@@ -2023,6 +2188,23 @@ function ModelEffortSettings() {
 
   return (
     <div className="model-effort-settings">
+      {runtime.kind === 'codex' &&
+        runtime.model === 'gpt-6.3-astra' &&
+        runtime.codexReadiness === 'ready' &&
+        runtime.persistentOffer?.taskId === taskId &&
+        runtime.models
+          .find((m) => m.id === runtime.model)
+          ?.efforts?.some((e) => e.id === 'persistent') && (
+          <label className="persistent-effort-option">
+            <input
+              type="checkbox"
+              disabled={!!busy}
+              checked={!!token}
+              onChange={(e) => setPersistent(e.currentTarget.checked)}
+            />
+            次の直接送信のみ持続モード（利用枠の消費が増えることがあります）
+          </label>
+        )}
       <label className="model-effort-label">
         <span>
           推論の強さ <small>Effort</small>
@@ -2036,7 +2218,7 @@ function ModelEffortSettings() {
             if (runtime.kind === 'claude') void setEffort(effort as ClaudeEffort);
             else void setCodexEffort(effort);
           }}
-          disabled={!enabled}
+          disabled={!enabled || !!token}
         >
           {selectedChoice === undefined && <option value="">自動</option>}
           {choices.map(({ id, label }) => (

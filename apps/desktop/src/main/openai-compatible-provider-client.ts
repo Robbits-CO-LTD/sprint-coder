@@ -233,6 +233,7 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
         displayName: model.displayName ?? model.id,
         available: true,
         availabilityCheckedAt: checkedAt,
+        ...strataContextReport(model, checkedAt),
         contextWindow:
           positiveInteger(model.context_window) === null
             ? unknown
@@ -659,6 +660,26 @@ function readProviderResponseChunk(
   return Promise.race([reader.read(), aborted]).finally(() => {
     signal.removeEventListener('abort', abort);
   });
+}
+
+function strataContextReport(model: Record<string, unknown>, observedAt: string) {
+  const status = model.status;
+  const limit = model.max_model_len;
+  if (
+    model.owned_by !== 'strata' ||
+    !status ||
+    typeof status !== 'object' ||
+    !('value' in status) ||
+    status.value !== 'loaded' ||
+    typeof limit !== 'number' ||
+    !Number.isSafeInteger(limit) ||
+    limit <= 0 ||
+    model.context_length !== limit ||
+    model.max_context_length !== limit ||
+    (model.context_window !== undefined && model.context_window !== limit)
+  )
+    return {};
+  return { contextReport: { source: 'strata_loaded' as const, reportedLimit: limit, observedAt } };
 }
 
 type CompatibleModelList = Readonly<{
