@@ -69,10 +69,13 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function renderSidebar(createTask = vi.fn(async () => null)) {
+async function renderSidebar(
+  createTask = vi.fn(async () => null),
+  selectTask = vi.fn(async () => true),
+) {
   await act(async () =>
     root.render(
-      <TaskBoundaryProvider value={{ selectTask: vi.fn(async () => true), createTask }}>
+      <TaskBoundaryProvider value={{ selectTask, createTask }}>
         <Sidebar />
       </TaskBoundaryProvider>,
     ),
@@ -126,6 +129,165 @@ describe('the sidebar with nothing to list', () => {
     expect(input.value).toBe('');
     expect(container.querySelector('[data-task-id="task-1"]')).not.toBeNull();
   });
+});
+
+describe('project menu dismissal', () => {
+  const project: ProjectSummary = {
+    id: 'menu-project',
+    revision: 1,
+    name: 'Menu project',
+    archived: false,
+    folderCount: 0,
+    primaryFolder: null,
+    taskCount: 2,
+    lastActivityAt: task.createdAt,
+    createdAt: task.createdAt,
+    updatedAt: task.updatedAt,
+  };
+  const collapseKey = 'sprint-coder:collapsed-projects';
+
+  function projectMenu() {
+    return container.querySelector<HTMLDetailsElement>('.sb-project-heading details')!;
+  }
+
+  beforeEach(() => {
+    localStorage.removeItem(collapseKey);
+    vi.stubGlobal('sprintCoder', { tasks: { setPinned: vi.fn() } });
+    useAppStore.setState({
+      projects: [project],
+      tasks: [
+        { ...task, projectId: project.id },
+        { ...task, id: 'task-2', projectId: project.id },
+      ],
+    });
+  });
+
+  afterEach(() => {
+    localStorage.removeItem(collapseKey);
+  });
+
+  it('closes the project menu and still toggles the project heading', async () => {
+    await renderSidebar();
+    const menu = projectMenu();
+    menu.open = true;
+    const heading = container.querySelector<HTMLButtonElement>('.sb-project-toggle')!;
+
+    await act(async () => heading.click());
+
+    expect(menu.open).toBe(false);
+    expect(heading.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('allows an outside click and keeps the task menu and the project expansion', async () => {
+    await renderSidebar();
+    const menu = projectMenu();
+    menu.open = true;
+    const taskMenu = container.querySelector<HTMLDetailsElement>('.sb-task-menu')!;
+    taskMenu.open = true;
+    menu.querySelector('summary')!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    expect(menu.open).toBe(true);
+
+    const searchInput = container.querySelector<HTMLInputElement>('.sb-search input')!;
+    const outside = new MouseEvent('pointerdown', { bubbles: true, cancelable: true });
+    searchInput.focus();
+    searchInput.dispatchEvent(outside);
+
+    expect(menu.open).toBe(false);
+    expect(outside.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(searchInput);
+    expect(taskMenu.open).toBe(true);
+    expect(container.querySelector('.sb-project-toggle')?.getAttribute('aria-expanded')).toBe(
+      'true',
+    );
+  });
+
+  it('dismisses on Escape and returns focus to its summary unless a dialog is handling Escape', async () => {
+    await renderSidebar();
+    const menu = projectMenu();
+    const summary = menu.querySelector('summary')!;
+    menu.open = true;
+    const modal = container.querySelector('dialog')!;
+    modal.open = true;
+    const escape = () =>
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+
+    const dialogEscape = escape();
+    modal.dispatchEvent(dialogEscape);
+    expect(dialogEscape.defaultPrevented).toBe(false);
+    expect(menu.open).toBe(true);
+
+    modal.open = false;
+    const taskMenu = container.querySelector<HTMLDetailsElement>('.sb-task-menu')!;
+    taskMenu.open = true;
+    const taskAction = taskMenu.querySelector<HTMLButtonElement>('.sb-menu-popover button')!;
+    taskAction.focus();
+    taskAction.dispatchEvent(escape());
+
+    expect(menu.open).toBe(false);
+    expect(document.activeElement).toBe(summary);
+    expect(taskMenu.open).toBe(true);
+  });
+
+  it.each([true, false])(
+    'closes before editing and lets both sessions be selected after cancel (multi-folder editor: %s)',
+    async (projectMultiFolderUx) => {
+      const showModal = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal');
+      const close = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'close');
+      const previous = useAppStore.getState();
+      Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+        configurable: true,
+        value(this: HTMLDialogElement) {
+          this.open = true;
+        },
+      });
+      Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+        configurable: true,
+        value(this: HTMLDialogElement) {
+          this.open = false;
+        },
+      });
+      try {
+        useAppStore.setState({ projectMultiFolderUx, listProjectFolders: async () => [] });
+        const selectTask = vi.fn(async () => true);
+        await renderSidebar(undefined, selectTask);
+        const menu = projectMenu();
+        menu.open = true;
+
+        await act(async () =>
+          menu.querySelector<HTMLButtonElement>('.sb-menu-popover button')!.click(),
+        );
+
+        expect(container.querySelector('dialog[open]')).not.toBeNull();
+        expect(menu.open).toBe(false);
+        const cancel = [
+          ...container.querySelectorAll<HTMLButtonElement>('dialog[open] button'),
+        ].find((button) => button.textContent === 'キャンセル')!;
+        await act(async () => cancel.click());
+        expect(menu.open).toBe(false);
+        for (const id of ['task-1', 'task-2']) {
+          const row = container.querySelector<HTMLButtonElement>(
+            `[data-task-id="${id}"] .sb-item`,
+          )!;
+          await act(async () => row.click());
+        }
+        expect(selectTask.mock.calls).toEqual([['task-1'], ['task-2']]);
+      } finally {
+        await act(async () => {
+          useAppStore.setState({
+            projectMultiFolderUx: previous.projectMultiFolderUx,
+            listProjectFolders: previous.listProjectFolders,
+          });
+        });
+        for (const [name, descriptor] of [
+          ['showModal', showModal],
+          ['close', close],
+        ] as const) {
+          if (descriptor) Object.defineProperty(HTMLDialogElement.prototype, name, descriptor);
+          else Reflect.deleteProperty(HTMLDialogElement.prototype, name);
+        }
+      }
+    },
+  );
 });
 
 describe('creating a Task from the sidebar', () => {
