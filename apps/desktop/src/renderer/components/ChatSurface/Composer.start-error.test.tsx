@@ -144,6 +144,20 @@ it('sends official consent only with the dedicated action', async () => {
   );
   expect(start).not.toHaveBeenCalled();
   useAppStore.setState({ persistentToken: null, runtime });
+  const replacement = '00000000-0000-4000-8000-000000000010';
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const getRuntime = vi.fn(async () => {
+    await pending;
+    return {
+      ...runtime,
+      modelFallbackNotice: null,
+      officialPersistentOffer: { ...runtime.officialPersistentOffer!, token: replacement },
+    };
+  });
+  Object.assign(window.sprintCoder!, { settings: { getRuntime } });
   start.mockRejectedValueOnce(new Error('retry')).mockResolvedValueOnce({ turnId: 'turn-2' });
   await act(async () => root.render(<Composer taskId="task-a" />));
   await openOffer();
@@ -162,13 +176,20 @@ it('sends official consent only with the dedicated action', async () => {
   expect(container.textContent).toContain('ラウンドごとに履歴を再送');
   await send();
   expect(start.mock.calls[0]?.[0]).not.toHaveProperty('officialPersistentToken');
+  expect(getRuntime).toHaveBeenCalledExactlyOnceWith('task-a');
+  expect(summary()).toBeNull();
+  expect(start).toHaveBeenCalledOnce();
+  await act(async () => release());
+  await openOffer();
+  await act(async () => paid().click());
+  expect(start).toHaveBeenCalledOnce();
   await confirmOffer();
   await act(async () => {
     paid().click();
     paid().click();
   });
   expect(start).toHaveBeenCalledTimes(2);
-  expect(start.mock.calls[1]?.[0]).toMatchObject({ officialPersistentToken: token });
+  expect(start.mock.calls[1]?.[0]).toMatchObject({ officialPersistentToken: replacement });
   expect(consent().checked).toBe(false);
 });
 
@@ -208,7 +229,28 @@ it('Enter in the draft never uses the checked offer', async () => {
   });
   expect(start).toHaveBeenCalledOnce();
   expect(start.mock.calls[0]?.[0]).not.toHaveProperty('officialPersistentToken');
+  expect(summary()).toBeNull();
+});
+
+it('does not replace a newer offer when an ordinary start fails late', async () => {
+  selectOfficial();
+  const loadRuntime = vi.fn(async () => true);
+  useAppStore.setState({ loadRuntime });
+  let reject!: (reason: Error) => void;
+  start.mockReturnValueOnce(
+    new Promise((_resolve, fail) => {
+      reject = fail;
+    }),
+  );
+  await act(async () => root.render(<Composer taskId="task-a" />));
+  await send();
+  const fresh = '00000000-0000-4000-8000-000000000011';
+  await act(async () => selectOfficial('task-a', 'openai:primary', fresh));
+  await act(async () => reject(new Error('offline')));
+  expect(loadRuntime).not.toHaveBeenCalled();
+  expect(useAppStore.getState().runtime.officialPersistentOffer?.token).toBe(fresh);
   await openOffer();
+  expect(start).toHaveBeenCalledOnce();
 });
 
 it('preserves a CLI Astra selection when the model catalog arrives late', async () => {

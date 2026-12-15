@@ -620,6 +620,21 @@ describe('official persistent turn (synthetic HTTP only)', () => {
     expect(await run()).toMatchObject({ status: 'denied' });
     expect(post).toHaveBeenCalledTimes(1);
   });
+  it('keeps null-phase answers in order without mixing in commentary', async () => {
+    const answer = { ...message, phase: null };
+    const comment = { ...message, phase: 'commentary' };
+    const last = { ...message, content: [{ type: 'output_text', text: '!' }] };
+    expect(await setup(async () => complete('1', deadline, answer)).run()).toMatchObject({
+      status: 'completed',
+      text: 'yes',
+    });
+    expect(
+      await setup(async () => complete('1', deadline, answer, comment, last)).run(),
+    ).toMatchObject({
+      status: 'completed',
+      text: 'yes!',
+    });
+  });
   it('keeps commentary out of the final answer and rejects commentary alone', async () => {
     const comment = {
       ...message,

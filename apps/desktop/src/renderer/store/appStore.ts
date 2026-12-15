@@ -3455,6 +3455,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
       if (ownsDraft) persistDraftDebounced(taskId, '');
 
+      const officialOffer = get().runtime.officialPersistentOffer;
       try {
         const result = await window.sprintCoder.turns.start({
           ...(token ? { persistentToken: token } : {}),
@@ -3522,6 +3523,21 @@ export const useAppStore = create<AppState>((set, get) => {
         const code = errorCode(err);
         if (get().contextInput?.sendId === optimisticId) set({ contextInput: null });
         const message = code === 'TURN_ACTIVE' ? null : describeError(err);
+        // Main consumes the offer even when an ordinary start fails before turn.accepted.
+        // Never replace a newer offer or refresh a different Task after a late rejection.
+        const current = get();
+        if (
+          !token &&
+          officialOffer?.taskId === taskId &&
+          current.runtime.officialPersistentOffer === officialOffer &&
+          current.selectedTaskId === taskId &&
+          current.modelPicker.taskId === taskId &&
+          current.modelPicker.selection?.connectionId === officialOffer.connectionId &&
+          current.persistentToken === null
+        ) {
+          set({ runtime: { ...current.runtime, officialPersistentOffer: undefined } });
+          void get().loadRuntime();
+        }
         let restoredDraft = false;
         set((state) => {
           restoredDraft = ownsDraft && state.draftRevisionByTask[taskId] === clearedRevision;

@@ -304,6 +304,18 @@ describe('official persistent IPC', () => {
       }),
     ).rejects.toThrow();
     expect(post).not.toHaveBeenCalled();
+    // Main consumes the offer before even an ordinary start can fail its connection check.
+    Object.assign(router, {
+      assertChatAiConnected: vi.fn().mockRejectedValueOnce(new Error('offline')),
+    });
+    await expect(send({ ...input, officialPersistentToken: undefined })).rejects.toThrow('offline');
+    await expect(send(input)).rejects.toThrow('持続推論の選択');
+    expect(post).not.toHaveBeenCalled();
+    const renewed = (await handlers.get(IPC_CHANNELS.settingsGetRuntime)!({
+      taskId,
+    })) as typeof settings;
+    expect(renewed.officialPersistentOffer.token).not.toBe(input.officialPersistentToken);
+    input.officialPersistentToken = renewed.officialPersistentOffer.token;
     post.mockResolvedValueOnce(
       response('final', [
         deadline,

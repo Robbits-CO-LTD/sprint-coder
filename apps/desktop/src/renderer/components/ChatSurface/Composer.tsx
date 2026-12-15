@@ -1014,7 +1014,6 @@ export function Composer({ taskId }: { taskId: string }) {
       ? startTurn(taskId, text, skills, attachmentIds, officialPersistentToken)
       : startTurn(taskId, text, skills, attachmentIds);
     void sending.then((message) => {
-      if (officialPersistentToken && message !== null) void useAppStore.getState().loadRuntime();
       if (turnStartRequestRef.current === request && message !== null)
         setTurnStartError({ taskId, message });
     });
