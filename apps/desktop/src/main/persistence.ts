@@ -6502,10 +6502,6 @@ export interface PersistenceClient {
     usage: NormalizedProviderUsage,
   ): NormalizedProviderUsage;
   getTurnProviderUsage(taskId: string, turnId: string): NormalizedProviderUsage | null;
-  recordProviderRequestUsage(
-    taskId: string,
-    lastRequest: NonNullable<ContextUsage['lastRequest']>,
-  ): TurnEvent;
   /** The Turn's own creation timestamp (ISO 8601), for ordering it against other records
    * (e.g. a Worker hired during it) that were also stamped with `new Date().toISOString()`. */
   getTurnCreatedAt(taskId: string, turnId: string): string;
@@ -21687,13 +21683,9 @@ ${stopNotice}`,
       const currentUsageEvent = prepared.usageEvents[usageIndex];
       if (currentUsageEvent?.type !== 'context.usage')
         throw new Error('Turn context assembly did not publish final usage');
-      const lastRequest = currentUsageEvent.usage.lastRequest;
       const finalUsageEvent = turnEventSchema.parse({
         ...currentUsageEvent,
-        usage: {
-          ...aggregateContextUsage(prepared.fragments, projectTokens),
-          ...(lastRequest === undefined ? {} : { lastRequest }),
-        },
+        usage: aggregateContextUsage(prepared.fragments, projectTokens),
       });
       const updated = this.db
         .prepare(
@@ -22881,38 +22873,7 @@ ${stopNotice}`,
   }
 
   recordContextUsage(taskId: string, _turnId: string, usage: ContextUsage): TurnEvent {
-    const lastRequest = usage.lastRequest ?? this.latestContextUsage(taskId)?.lastRequest;
-    return this.appendEvent({
-      type: 'context.usage',
-      taskId,
-      usage: lastRequest === undefined ? usage : { ...usage, lastRequest },
-    });
-  }
-
-  /**
-   * The measured size of the Task's last Provider request (issue #1644). Kept beside, never in
-   * place of, the estimate, so the display can say which number is which.
-   */
-  recordProviderRequestUsage(
-    taskId: string,
-    lastRequest: NonNullable<ContextUsage['lastRequest']>,
-  ): TurnEvent {
-    const usage = this.latestContextUsage(taskId) ?? defaultContextUsage();
-    return this.appendEvent({ type: 'context.usage', taskId, usage: { ...usage, lastRequest } });
-  }
-
-  private latestContextUsage(taskId: string): ContextUsage | undefined {
-    const row = this.db
-      .prepare(
-        "SELECT payload_json FROM turn_events WHERE task_id = ? AND type = 'context.usage' ORDER BY seq DESC LIMIT 1",
-      )
-      .get(taskId) as { payload_json: string } | undefined;
-    if (row === undefined) return undefined;
-    try {
-      return extractContextUsage(turnEventSchema.parse(JSON.parse(row.payload_json)));
-    } catch {
-      return undefined;
-    }
+    return this.appendEvent({ type: 'context.usage', taskId, usage });
   }
 
   recordContextCompaction(

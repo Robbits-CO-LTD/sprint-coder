@@ -2053,23 +2053,9 @@ export type QueuedInput = z.infer<typeof queuedInputSchema>;
 
 export const contextUsageSchema = z
   .object({
-    /** Sprint Coder's own estimate (about 3 characters a token) against its internal budget. */
     usedTokens: z.number().int().nonnegative(),
-    /** The internal history budget, not the model's context window (issue #1644). */
     hardCapTokens: z.number().int().positive(),
     projectTokens: z.number().int().nonnegative().default(0),
-    /**
-     * The last Provider request of this Task as the server measured it (`prompt_tokens` of its final
-     * round, tool definitions and results included), and the model's context window when the
-     * catalog knows it. Absent before any measured request (issue #1644).
-     */
-    lastRequest: z
-      .object({
-        inputTokens: z.number().int().nonnegative(),
-        contextWindow: z.number().int().positive().nullable(),
-      })
-      .strict()
-      .optional(),
     fragments: z.array(
       z
         .object({
