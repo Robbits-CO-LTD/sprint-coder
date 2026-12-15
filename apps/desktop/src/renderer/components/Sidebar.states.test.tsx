@@ -201,11 +201,43 @@ describe('project menu dismissal', () => {
     );
   });
 
+  it('dismisses the project menu without intercepting Escape on the sidebar search input', async () => {
+    await renderSidebar();
+    const menu = projectMenu();
+    menu.querySelector('summary')!.focus();
+    menu.open = true;
+    const searchInput = container.querySelector<HTMLInputElement>('.sb-search input')!;
+    searchInput.focus();
+    expect(menu.open).toBe(true);
+
+    const escape = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    searchInput.dispatchEvent(escape);
+
+    expect(menu.open).toBe(false);
+    expect(escape.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(searchInput);
+  });
+
   it('dismisses on Escape and returns focus to its summary unless a dialog is handling Escape', async () => {
     await renderSidebar();
     const menu = projectMenu();
     const summary = menu.querySelector('summary')!;
     menu.open = true;
+    const composingEscape = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+      isComposing: true,
+    });
+    summary.focus();
+    summary.dispatchEvent(composingEscape);
+    expect(composingEscape.defaultPrevented).toBe(false);
+    expect(menu.open).toBe(true);
+
     const modal = container.querySelector('dialog')!;
     modal.open = true;
     const escape = () =>
