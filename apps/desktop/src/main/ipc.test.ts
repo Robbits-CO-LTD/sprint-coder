@@ -7349,6 +7349,10 @@ describe('Provider Team completion and model errors', () => {
               : runtime,
           ),
         },
+        window: {
+          isDestroyed: () => false,
+          webContents: { isDestroyed: () => false, send: vi.fn() },
+        },
         compatibleRuntime: runtime,
         providerProfiles: { get: () => profile },
         providerSecrets: { get: (reference: string) => secrets.get(reference) },
@@ -9281,6 +9285,7 @@ const NON_ROUTER_CHANNELS = new Set<string>([
   IPC_CHANNELS.tasksUpdated,
   IPC_CHANNELS.teamsEvent,
   IPC_CHANNELS.turnsPort,
+  IPC_CHANNELS.contextInputEvent,
   IPC_CHANNELS.reasoningEvent,
   IPC_CHANNELS.fileEditEvent,
   IPC_CHANNELS.runtimeStatusEvent,
@@ -9657,6 +9662,24 @@ describe('Ollama empty-round integration', () => {
       const execute = vi.fn((_connection: unknown, _request: unknown) => {
         const current = ++ordinal;
         return (async function* () {
+          if (current < calls || !partial)
+            yield {
+              type: 'usage' as const,
+              usage: {
+                inputTokens: current,
+                outputTokens: 1,
+                cacheReadTokens: null,
+                cacheWriteTokens: null,
+                reasoningTokens: null,
+                providerCost: null,
+                source: 'provider_api',
+                inputMeasurement: {
+                  inputTokens: current,
+                  modelMatches: true,
+                  effectiveLimit: 32768,
+                },
+              },
+            };
           if (current === 1) {
             yield {
               type: 'tool_call' as const,
@@ -9696,7 +9719,11 @@ describe('Ollama empty-round integration', () => {
         revision: { version: 1, tokenId: 'read-reference' },
         truncated: false,
       });
-      const complete = vi.fn().mockResolvedValue(undefined);
+      const send = vi.fn();
+      const complete = vi.fn(async (...args: unknown[]) => {
+        const publish = args[6];
+        if (typeof publish === 'function') publish();
+      });
       const fail = vi.fn().mockResolvedValue(undefined);
       const router = Object.create(IpcRouter.prototype) as Record<string, unknown>;
       Object.assign(router, {
@@ -9710,9 +9737,10 @@ describe('Ollama empty-round integration', () => {
         providerVerification: {
           requireVerifiedForExecution: vi.fn().mockResolvedValue(connection),
         },
+        window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send } },
         providerRegistry: { resolve: () => ({ execute, cancel: vi.fn() }) },
         acknowledgeRuntimeContext: vi.fn(),
-        modelCatalog: { find: () => ({ toolCalling: { value: true } }) },
+        modelCatalog: { revision: 1, find: () => ({ toolCalling: { value: true } }) },
         permissionBroker: {
           evaluate: () => ({
             decision: 'allow',
@@ -9821,6 +9849,31 @@ describe('Ollama empty-round integration', () => {
       ).toBe(!teamTurn);
       expect(dispatch).toHaveBeenCalledOnce();
       expect(complete).toHaveBeenCalledTimes(completes ? 1 : 0);
+      const notifications = send.mock.calls
+        .filter(([channel]) => channel === IPC_CHANNELS.contextInputEvent)
+        .map(([, value]) => value);
+      expect(notifications.filter((e) => e.type === 'start')).toHaveLength(teamTurn ? 0 : calls);
+      expect(notifications.filter((e) => e.type === 'complete')).toEqual(
+        completes && !teamTurn && !partial
+          ? [
+              {
+                type: 'complete',
+                taskId,
+                turnId,
+                sequence: calls,
+                generation: 1,
+                inputTokens: calls,
+                effectiveLimit: 32768,
+                report: null,
+              },
+            ]
+          : [],
+      );
+      if (completes) {
+        const billing = complete.mock.calls[0]?.[5];
+        expect(billing).not.toHaveProperty('inputMeasurement');
+        expect(billing).toMatchObject({ inputTokens: partial ? 3 : 6 });
+      }
       expect(fail).toHaveBeenCalledTimes(completes ? 0 : 1);
       if (completes) {
         const last = execute.mock.calls.at(-1)?.[1] as {
