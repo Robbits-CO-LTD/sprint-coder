@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Composer } from './Composer';
-import { useAppStore } from '../../store/appStore';
+import { handleTurnEvent, useAppStore } from '../../store/appStore';
 
 const initial = useAppStore.getInitialState();
 const retiredMessage =
@@ -44,6 +44,71 @@ async function send() {
     container.querySelector<HTMLButtonElement>('[data-testid="composer-send-button"]')!.click(),
   );
 }
+
+it.each(['body', 'add-action'] as const)(
+  'keeps the expected focus when the start reply arrives before acceptance with focus on %s',
+  async (focus) => {
+    const taskId = 'task-a';
+    const turnId = 'turn-first-reply';
+    const messageId = 'accepted-message';
+    let resolveStart!: (result: { turnId: string }) => void;
+    start.mockReturnValueOnce(
+      new Promise<{ turnId: string }>((resolve) => {
+        resolveStart = resolve;
+      }),
+    );
+    await act(async () => root.render(<Composer taskId={taskId} />));
+
+    const textarea = container.querySelector('textarea')!;
+    const content = textarea.value;
+    const addAction = container.querySelector<HTMLButtonElement>('button[aria-label="操作を追加"]')!;
+    textarea.focus();
+    expect(document.activeElement).toBe(textarea);
+    await send();
+    expect(start).toHaveBeenCalledOnce();
+    expect(textarea.disabled).toBe(true);
+    const optimisticId = useAppStore.getState().pendingOptimisticIdByTask[taskId];
+    expect(optimisticId).toBeDefined();
+
+    addAction.focus();
+    // jsdom does not reproduce the browser's automatic blur when the textarea is disabled.
+    if (focus === 'body') addAction.blur();
+    expect(textarea.disabled).toBe(true);
+    expect(document.activeElement).toBe(focus === 'body' ? document.body : addAction);
+
+    await act(async () => resolveStart({ turnId }));
+    const expectedFocus = focus === 'body' ? textarea : addAction;
+    expect(textarea.disabled).toBe(false);
+    expect(document.activeElement).toBe(expectedFocus);
+    expect(useAppStore.getState().pendingOptimisticIdByTask[taskId]).toBe(optimisticId);
+
+    await act(async () =>
+      handleTurnEvent(
+        taskId,
+        {
+          type: 'turn.accepted',
+          taskId,
+          turnId,
+          seq: 1,
+          userMessage: {
+            id: messageId,
+            taskId,
+            turnId,
+            author: 'user',
+            content,
+            attachments: [],
+            createdAt: '2026-12-16T00:00:00.000Z',
+          },
+        },
+        useAppStore.setState,
+      ),
+    );
+    expect(textarea.disabled).toBe(false);
+    expect(document.activeElement).toBe(expectedFocus);
+    expect(useAppStore.getState().pendingOptimisticIdByTask[taskId]).toBeUndefined();
+    expect(useAppStore.getState().messagesByTask[taskId]?.map(({ id }) => id)).toEqual([messageId]);
+  },
+);
 
 it('shows the rejected start reason, preserves the draft, and clears the alert on retry', async () => {
   const raw = '    担当を雇ってください。\n\nこの例文を添削してください。\n';
