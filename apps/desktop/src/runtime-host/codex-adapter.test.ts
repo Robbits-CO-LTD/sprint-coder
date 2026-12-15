@@ -120,7 +120,7 @@ describe('Codex runtime probe', () => {
         [],
         () => undefined,
         null,
-        'auto',
+        'fixture-model',
         () => undefined,
         (error, diagnostic) => {
           failure(error);
@@ -287,7 +287,7 @@ describe('Codex runtime probe', () => {
           [],
           () => undefined,
           workspace,
-          'auto',
+          'fixture-model',
           (event) => events.push(event),
           (_error, diagnostic) => {
             if (diagnostic !== undefined) diagnostics.push(diagnostic);
@@ -363,7 +363,7 @@ describe('Codex runtime probe', () => {
         [],
         () => undefined,
         root,
-        'auto',
+        'fixture-model',
         (event) => events.push(event),
         (error) => failures.push(error),
         () => resolve(),
@@ -532,7 +532,7 @@ describe('Codex runtime probe', () => {
           [],
           () => undefined,
           root,
-          'auto',
+          'fixture-model',
           (event: RuntimeCanonicalEvent) => {
             events.push(event);
           },
@@ -666,7 +666,7 @@ describe('Codex runtime probe', () => {
           [],
           () => undefined,
           root,
-          'auto',
+          'fixture-model',
           (event: RuntimeCanonicalEvent) => {
             events.push(event);
           },
@@ -926,7 +926,7 @@ describe('Codex runtime probe', () => {
           [],
           () => order.push('started'),
           null,
-          'auto',
+          'fixture-model',
           (event) => order.push(`event:${event.type}`),
           (error) => failures.push(error),
           () => resolve(),
@@ -994,7 +994,7 @@ describe('Codex runtime probe', () => {
             accepted = true;
           },
           null,
-          'auto',
+          'fixture-model',
           () => undefined,
           (error) => failures.push(error),
           () => resolve(),
@@ -1964,3 +1964,247 @@ function processExists(pid: number): boolean {
     return false;
   }
 }
+
+describe('Codex persistent selection', () => {
+  it.each([
+    ['standard', false, true],
+    ['standard', true, true],
+    ['gpt-6.3-astra', false, false],
+    ['gpt-6.3-astra', true, false],
+    ['missing', false, false],
+    ['auto', false, false],
+    ['unlisted', true, false],
+    ['no-metadata', false, false],
+    ['no-metadata', true, false],
+    ['inferred', false, false],
+    ['invalid-default', true, false],
+    ['after-timeout', false, false],
+    ['after-timeout', true, false],
+    ['empty-catalog', false, false],
+    ['legacy-no-model', false, false],
+    ['legacy-no-model', true, false],
+    ['ordinary-only', false, true],
+  ] as const)(
+    'checks resolved Auto model %s before turn/start (image %s)',
+    async (resolved, image, allowed) => {
+      const root = await mkdtemp(join(tmpdir(), 'sc-auto-'));
+      temporaryRoots.push(root);
+      const script = join(root, 'cli.mjs');
+      const log = join(root, 'rpc.jsonl');
+      await writeFile(
+        script,
+        `
+import { createInterface } from 'node:readline';
+import { appendFileSync } from 'node:fs';
+const send = value => console.log(JSON.stringify(value));
+createInterface({input:process.stdin}).on('line', line => {
+  const {id,method,params} = JSON.parse(line);
+  if(id===undefined)return;
+  const reply=result=>send({id,result});
+  if(method==='skills/list')return reply({data:[{cwd:params.cwds[0],skills:[],errors:[]}]});
+  if(method==='thread/start'||method==='turn/start')appendFileSync(process.argv[3],JSON.stringify({method,argv:process.argv.slice(4),model:params.model,effort:params.effort,threadId:params.threadId})+'\\n');
+  if(method==='thread/start')return reply({thread:{id:'chosen'},model:process.argv[2]==='missing'?undefined:process.argv[2]});
+  if(method!=='turn/start')return reply({});
+  reply({turn:{id:'turn',status:'inProgress'}});
+  setTimeout(()=>send({method:'turn/completed',params:{turn:{status:'completed'}}}),20);
+});`,
+      );
+      const responses: Partial<Record<typeof resolved, string>> = {
+        'legacy-no-model': 'missing',
+        'ordinary-only': 'standard',
+        'after-timeout': 'gpt-6.3-astra',
+        'empty-catalog': 'gpt-6.3-astra',
+      };
+      const model = responses[resolved] ?? resolved;
+      const adapter = new CodexRuntimeAdapter(3000, process.execPath, [script, model, log]);
+      const auto = { id: 'auto', displayName: 'Auto', description: '' };
+      const ordinary = parseCodexModels({
+        data: [
+          {
+            model: 'standard',
+            displayName: 'Standard',
+            description: '',
+            supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+            defaultReasoningEffort: 'high',
+          },
+        ],
+      });
+      // Older fixtures supplied neither a catalog nor a resolved model. Absence alone
+      // does not prove the CLI cannot run a persistent turn.
+      if (resolved !== 'legacy-no-model')
+        adapter.setCliResolution(null, [
+          auto,
+          {
+            id: 'gpt-6.3-astra',
+            displayName: 'Astra',
+            description: '',
+            defaultEffort: 'persistent',
+          },
+          ...ordinary,
+          ...parseCodexModels({
+            data: [
+              { model: 'no-metadata', displayName: 'Unknown', description: '' },
+              {
+                model: 'inferred',
+                displayName: 'Inferred',
+                description: '',
+                supportedReasoningEfforts: [
+                  { reasoningEffort: 'high' },
+                  { reasoningEffort: 'persistent' },
+                ],
+              },
+              {
+                model: 'invalid-default',
+                displayName: 'Invalid',
+                description: '',
+                defaultReasoningEffort: 'persistent',
+                supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+              },
+            ],
+          }),
+        ]);
+      if (resolved === 'after-timeout') adapter.setCliResolution(null, [auto]);
+      if (resolved === 'empty-catalog') adapter.setCliResolution(null, []);
+      if (resolved === 'ordinary-only') adapter.setCliResolution(null, [auto, ...ordinary]);
+      const fail = vi.fn(),
+        release = vi.fn(async () => {}),
+        accepted = vi.fn(),
+        emit = vi.fn();
+      await new Promise<void>((resolve) => {
+        adapter.start(
+          'turn',
+          'text',
+          [],
+          accepted,
+          root,
+          'auto',
+          emit,
+          fail,
+          () => resolve(),
+          undefined,
+          undefined,
+          undefined,
+          [],
+          [],
+          undefined,
+          image
+            ? { paths: [join(root, 'image.png')], beforeTurnStart: async () => {}, release }
+            : undefined,
+        );
+        // A later probe must not change the catalog bound to this child.
+        adapter.setCliResolution(null, []);
+      });
+      const calls = (await readFile(log, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      expect(calls.map((c) => c.method)).toEqual(
+        allowed ? ['thread/start', 'turn/start'] : ['thread/start'],
+      );
+      expect(calls[0].argv.join(' ')).not.toMatch(/model_reasoning_effort|model="/);
+      expect(calls[0]).not.toHaveProperty('model');
+      expect(emit).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'persistent_accepted' }),
+      );
+      if (image) {
+        expect(release).toHaveBeenCalledOnce();
+        expect(accepted).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      }
+      if (allowed) {
+        expect(calls[1].threadId).toBe('chosen');
+        expect(calls[1]).not.toHaveProperty('effort');
+        expect(fail).not.toHaveBeenCalled();
+      } else {
+        expect(fail.mock.calls[0]?.[0]).toMatchObject({
+          retryable: false,
+          userMessage: expect.stringContaining('モデルを選択してから送信してください'),
+        });
+      }
+    },
+  );
+
+  it.each(['normal', 'ok', 'image', 'reject', 'empty', 'late', 'cancel', 'wrong'])(
+    'correlates CLI arguments and RPC for %s',
+    async (mode) => {
+      const root = await mkdtemp(join(tmpdir(), 'sc-effort-'));
+      temporaryRoots.push(root);
+      const script = join(root, 'cli.mjs');
+      const log = join(root, 'observed.json');
+      await writeFile(
+        script,
+        `
+import { createInterface } from 'node:readline';
+import { writeFileSync } from 'node:fs';
+const send = value => console.log(JSON.stringify(value));
+const mode = process.argv[2];
+let model;
+createInterface({input:process.stdin}).on('line', line => {
+ const {id,method,params}=JSON.parse(line);
+ if(id===undefined) return;
+ const reply = result => send({id,result});
+ if(method==='skills/list') return reply({data:[{cwd:params.cwds[0],skills:[],errors:[]}]});
+ if(method==='thread/start') {model=params.model;return reply({model,thread:{id:'thread-1'}});}
+ if(method!=='turn/start') return reply({});
+ writeFileSync(process.argv[3],JSON.stringify({argv:process.argv.slice(4),model,thread:params.threadId,effort:params.effort}));
+ const finish=()=>send({method:'turn/completed',params:{turn:{status:'completed'}}});
+ send({method:'turn/started',params:{}});
+ if(mode==='reject') return send({id,error:{message:'rejected'}});
+ if(mode==='late') finish();
+ setTimeout(()=>{
+ const result={turn:{id:'cli-turn',status:'inProgress'}};
+ if(mode==='wrong') send({id:id+20,result});
+ else reply(mode==='empty'?{}:result);
+ if(mode!=='late') setTimeout(finish,20);
+ },mode==='cancel'?500:30);
+});`,
+      );
+      const adapter = new CodexRuntimeAdapter(3000, process.execPath, [script, mode, log]);
+      const effort = mode === 'normal' ? 'high' : 'persistent';
+      const events: string[] = [];
+      const fail = vi.fn();
+      await new Promise<void>((resolve) =>
+        adapter.start(
+          'turn',
+          'test',
+          [],
+          () => events.push('general'),
+          root,
+          'gpt-6.3-astra',
+          (event) => {
+            events.push(event.type);
+            if (mode === 'cancel' && event.type === 'stage') void adapter.cancel('turn');
+          },
+          fail,
+          () => resolve(),
+          undefined,
+          effort,
+          undefined,
+          [],
+          [],
+          undefined,
+          mode === 'image'
+            ? {
+                paths: [join(root, 'image.png')],
+                beforeTurnStart: async () => {},
+                release: async () => {},
+              }
+            : undefined,
+        ),
+      );
+      expect(JSON.parse(await readFile(log, 'utf8'))).toMatchObject({
+        argv: expect.arrayContaining([
+          'model_reasoning_effort="' + effort + '"',
+          'model="gpt-6.3-astra"',
+        ]),
+        model: 'gpt-6.3-astra',
+        thread: 'thread-1',
+        effort,
+      });
+      expect(events.filter((e) => e === 'persistent_accepted')).toHaveLength(
+        ['ok', 'image'].includes(mode) ? 1 : 0,
+      );
+      if (mode === 'reject') expect(fail).toHaveBeenCalled();
+      if (['ok', 'normal', 'image'].includes(mode)) expect(fail).not.toHaveBeenCalled();
+    },
+  );
+});

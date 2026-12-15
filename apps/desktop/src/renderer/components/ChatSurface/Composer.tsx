@@ -301,6 +301,12 @@ export function Composer({ taskId }: { taskId: string }) {
   const permissionChanging = useAppStore((s) => s.permissionChangeByTask[taskId]) !== undefined;
   const projectSwitching = useAppStore((s) => s.projectSwitchingByTask[taskId]) ?? false;
   const turn = useAppStore((s) => s.turnByTask[taskId]);
+  const persistentAccepted = useAppStore(
+    (s) => turn !== undefined && s.persistentTurnByTask[taskId] === turn.turnId,
+  );
+  const persistentSelected = useAppStore(
+    (s) => !!s.persistentToken && s.runtime.persistentOffer?.taskId === taskId,
+  );
   const queued = useAppStore((s) => s.queuedByTask[taskId]) ?? [];
   const draftAttachments = useAppStore((s) => s.draftAttachmentsByTask[taskId]) ?? [];
   const attachmentCapability = useAppStore((s) => s.attachmentCapabilityByTask[taskId]);
@@ -1397,6 +1403,11 @@ export function Composer({ taskId }: { taskId: string }) {
                 )}
               </div>
             )}
+            {persistentAccepted && turn?.status === 'running' ? (
+              <div role="status">持続モードを指定・CLI受付</div>
+            ) : persistentSelected ? (
+              <div role="status">次の直接送信のみ持続モードを指定</div>
+            ) : null}
             {operationError && (
               <div className="composer-operation-error" role="alert">
                 {operationError}
@@ -1971,7 +1982,7 @@ function effortChoicesFor(runtime: RuntimeState): {
     if (runtime.codexReadiness !== 'ready')
       return { choices: [], selected: '', disabledReason: 'Codex CLIが利用できません' };
     const model = runtime.models.find(({ id }) => id === runtime.model);
-    const efforts = model?.efforts ?? [];
+    const efforts = model?.efforts?.filter(({ id }) => id !== 'persistent') ?? [];
     if (efforts.length === 0)
       return {
         choices: [],
@@ -1991,7 +2002,10 @@ function effortChoicesFor(runtime: RuntimeState): {
       })),
       // '' means nothing is persisted, in which case the level actually in force is the model's own
       // advertised default — so showing that is accurate, not a guess.
-      selected: runtime.codexEffort || model?.defaultEffort || '',
+      selected:
+        (runtime.codexEffort === 'persistent' ? '' : runtime.codexEffort) ||
+        (model?.defaultEffort === 'persistent' ? efforts[0]?.id : model?.defaultEffort) ||
+        '',
       disabledReason: null,
     };
   }
@@ -2007,6 +2021,15 @@ function ModelEffortSettings() {
   const runtime = useAppStore((s) => s.runtime);
   const setEffort = useAppStore((s) => s.setEffort);
   const setCodexEffort = useAppStore((s) => s.setCodexEffort);
+  const taskId = useAppStore((s) => s.selectedTaskId);
+  const token = useAppStore((s) => s.persistentToken);
+  const setPersistent = useAppStore((s) => s.setPersistent);
+  const busy = useAppStore(
+    (s) =>
+      taskId &&
+      (s.sendingByTask[taskId] ||
+        ['running', 'canceling'].includes(s.turnByTask[taskId]?.status ?? '')),
+  );
   const supported =
     (runtime.kind === 'claude' && typeof window.sprintCoder?.settings?.setEffort === 'function') ||
     (runtime.kind === 'codex' &&
@@ -2019,6 +2042,23 @@ function ModelEffortSettings() {
 
   return (
     <div className="model-effort-settings">
+      {runtime.kind === 'codex' &&
+        runtime.model === 'gpt-6.3-astra' &&
+        runtime.codexReadiness === 'ready' &&
+        runtime.persistentOffer?.taskId === taskId &&
+        runtime.models
+          .find((m) => m.id === runtime.model)
+          ?.efforts?.some((e) => e.id === 'persistent') && (
+          <label className="persistent-effort-option">
+            <input
+              type="checkbox"
+              disabled={!!busy}
+              checked={!!token}
+              onChange={(e) => setPersistent(e.currentTarget.checked)}
+            />
+            次の直接送信のみ持続モード（利用枠の消費が増えることがあります）
+          </label>
+        )}
       <label className="model-effort-label">
         <span>
           推論の強さ <small>Effort</small>
@@ -2032,7 +2072,7 @@ function ModelEffortSettings() {
             if (runtime.kind === 'claude') void setEffort(effort as ClaudeEffort);
             else void setCodexEffort(effort);
           }}
-          disabled={!enabled}
+          disabled={!enabled || !!token}
         >
           {selectedChoice === undefined && <option value="">自動</option>}
           {choices.map(({ id, label }) => (
