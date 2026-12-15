@@ -934,7 +934,7 @@ describe('Codex persistent dispatch', () => {
     emitReadyHello(0, true, 'hello', { codexModels: [astra] });
     const revision = client.persistentRevision();
     expect(revision).toBeTruthy();
-    const start = (id: string, rev?: string) =>
+    const start = (id: string, rev?: string, limit?: number) =>
       client.start(
         'task',
         id,
@@ -951,16 +951,27 @@ describe('Codex persistent dispatch', () => {
         undefined,
         undefined,
         rev,
+        limit,
       );
+    expect(() => start('invalid', undefined, 120000)).toThrow();
+    expect(() => start('zero', revision, 0)).toThrow();
     start('normal');
-    start('direct', revision);
+    start('direct', revision, 120000);
+    start('long', revision, 86400000);
+    start('next');
     await Promise.resolve();
     const starts = child.messages.filter(
       (msg): msg is Record<string, unknown> =>
         typeof msg === 'object' && msg !== null && 'type' in msg && msg.type === 'start',
     );
-    expect(starts.map((s) => s['effort'])).toEqual(['high', 'persistent']);
-    const event = { type: 'persistent_accepted' };
+    expect(starts.map((s) => s['effort'])).toEqual(['high', 'persistent', 'persistent', 'high']);
+    expect(starts.map((s) => s['persistentTotalMs'])).toEqual([
+      undefined,
+      120000,
+      3600000,
+      undefined,
+    ]);
+    const event = { type: 'persistent_accepted', deadlineAtMs: Date.now() + 120000 };
     for (const raw of [starts[0], { ...starts[1], operationId: 'wrong' }, starts[1]])
       child.emit('message', { ...raw, seq: 1, type: 'event', event });
     child.emit('message', { ...starts[1], seq: 2, type: 'event', event });

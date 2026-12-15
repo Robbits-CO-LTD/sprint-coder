@@ -4723,10 +4723,16 @@ export const turnStartInputSchema = z
     ...turnTextAndSkillsInputShape,
     attachmentIds: imageAttachmentIdsSchema,
     persistentToken: z.string().uuid().optional(),
+    persistentTimeoutMs: z.number().int().positive().optional(),
     attachmentSelectionIdentity: z.string().min(1).max(512).nullable(),
   })
   .strict()
   .superRefine((input, context) => {
+    if (input.persistentTimeoutMs !== undefined && input.persistentToken === undefined)
+      context.addIssue({
+        code: 'custom',
+        message: 'A CLI deadline requires a persistent selection',
+      });
     if (input.attachmentIds.length > 0 !== (input.attachmentSelectionIdentity !== null))
       context.addIssue({
         code: 'custom',
@@ -4847,6 +4853,7 @@ export const runtimeStatusSchema = z
   .object({
     kind: runtimeKindSchema,
     persistentAccepted: z.literal(true).optional(),
+    persistentDeadlineAtMs: z.number().int().positive().optional(),
     state: runtimeConnectionStateSchema,
     taskId: idSchema.nullable(),
     turnId: idSchema.nullable().default(null),
@@ -5235,6 +5242,7 @@ export interface SprintCoderApi {
       skills?: TurnSkillSelection[];
       attachmentIds: string[];
       persistentToken?: string;
+      persistentTimeoutMs?: number;
       attachmentSelectionIdentity: string | null;
     }): Promise<{ turnId: string; renamedTask?: TaskSummary | undefined }>;
     queue(input: {

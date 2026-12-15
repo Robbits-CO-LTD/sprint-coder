@@ -357,6 +357,7 @@ function startAdapter(
       },
       data.toolCatalogSnapshot,
       (request) => invokeManagedTool(data, request),
+      runtimeKind === 'codex' ? data.persistentTotalMs : undefined,
     );
   } catch {
     activeTurns.delete(data.turnId);

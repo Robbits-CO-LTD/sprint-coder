@@ -17,6 +17,8 @@ export class RuntimeProgressDeadline {
   private activityTimer: ReturnType<typeof setTimeout> | null = null;
   private totalTimer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
+  private startedAt = 0;
+  private totalMs = 0;
   private readonly activityHolds = new Set<symbol>();
 
   constructor(
@@ -27,9 +29,32 @@ export class RuntimeProgressDeadline {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.startedAt = performance.now();
+    this.totalMs = this.options.totalMs;
     this.scheduleActivity('first_event', this.options.firstEventMs);
     this.totalTimer = setTimeout(() => this.expire('total'), this.options.totalMs);
     this.totalTimer.unref?.();
+  }
+
+  /** Only the correlated start response can change the budget. Never restart the clock. */
+  acceptTotal(totalMs: number): boolean {
+    if (!this.checkTotal()) return false;
+    if (this.totalTimer !== null) clearTimeout(this.totalTimer);
+    this.totalMs = totalMs;
+    const remaining = Math.ceil(totalMs - (performance.now() - this.startedAt));
+    if (remaining <= 0) {
+      this.expire('total');
+      return false;
+    }
+    this.totalTimer = setTimeout(() => this.expire('total'), remaining);
+    this.totalTimer.unref?.();
+    return true;
+  }
+
+  /** A queued timer may not have run yet when the CLI response arrives. */
+  checkTotal(): boolean {
+    if (this.running && performance.now() - this.startedAt >= this.totalMs) this.expire('total');
+    return this.running;
   }
 
   progress(): void {

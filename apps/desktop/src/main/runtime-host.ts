@@ -27,6 +27,7 @@ import {
   type RuntimeSkillInput,
   type RuntimeTeamMcpOption,
   type RuntimeWorkspaceSet,
+  CODEX_LONG_TURN_MS,
   runtimeToolResultFits,
   runtimeWorkspaceSetFromLegacyPath,
 } from '../runtime-host/protocol';
@@ -260,6 +261,7 @@ export class RuntimeHostClient {
     preparedImages?: RuntimePreparedImageAttachments,
     promptAgent?: PromptAgent,
     persistentRevision?: string,
+    persistentTimeoutMs?: number,
   ): boolean {
     if (this.quarantined) {
       this.onFailure(taskId, turnId, this.unavailableError());
@@ -332,6 +334,13 @@ export class RuntimeHostClient {
       (persistentRevision !== this.persistentRevision() || !persistentAvailable(models, model))
     )
       throw new Error('Stale persistent selection');
+    if (
+      persistentTimeoutMs !== undefined &&
+      (persistentRevision === undefined ||
+        !Number.isSafeInteger(persistentTimeoutMs) ||
+        persistentTimeoutMs <= 0)
+    )
+      throw new Error('Invalid persistent timeout');
     const resolvedEffort =
       persistentRevision !== undefined
         ? 'persistent'
@@ -387,6 +396,14 @@ export class RuntimeHostClient {
       // Runtime adapters need the complete sealed guidance. Claude places it in its system prompt;
       // serializeCliExecutionPayload only removes the duplicate from the user payload.
       ...(teamMcp === undefined ? {} : { teamMcp }),
+      ...(persistentRevision === undefined
+        ? {}
+        : {
+            persistentTotalMs: Math.min(
+              persistentTimeoutMs ?? CODEX_LONG_TURN_MS,
+              CODEX_LONG_TURN_MS,
+            ),
+          }),
       ...(resolvedEffort === undefined ? {} : { effort: resolvedEffort }),
       ...(writeScope === undefined ? {} : { writeScope }),
     };
