@@ -3,6 +3,7 @@ import {
   APPROVAL_POLICY_CHANGED_MESSAGE,
 } from '../../approval-feedback';
 import { create } from 'zustand';
+import { receiveContextInput, type ContextInputState } from './context-input';
 import { applyTeamDetailPatch, publicErrorSchema } from '@sprint-coder/contracts';
 import type {
   GraphView,
@@ -178,9 +179,9 @@ type AppState = {
   messagesByTask: Record<string, ChatMessage[]>;
   turnByTask: Record<string, TurnRuntimeState | undefined>;
   queuedByTask: Record<string, QueuedInput[]>;
-  /** Context-window usage breakdown per task (FR-CTX). Absent while the backend hasn't sent a
-   * `TurnSnapshot.contextUsage` or `context.usage` event yet — the ContextBar degrades to a
-   * "context —" placeholder in that case. */
+  /** Direct-send measurement is transient and never hydrated from a task snapshot. */
+  contextInput: ContextInputState | null;
+  contextInputGeneration: number;
   contextUsageByTask: Record<string, ContextUsage | undefined>;
   lastSeqByTask: Record<string, number>;
   sendingByTask: Record<string, boolean>;
@@ -431,6 +432,7 @@ type AppState = {
 // above. Without the guard, `init()` — called from an effect with `[]` deps — registers a second
 // listener under StrictMode's deliberate double-invocation in dev, and every fragment is appended
 // twice. Caught by looking at the rendered panel: every paragraph was duplicated.
+let contextInputUnsubscribe: (() => void) | undefined;
 let reasoningUnsubscribe: (() => void) | null = null;
 let fileEditUnsubscribe: (() => void) | null = null;
 let taskUpdateUnsubscribe: (() => void) | null = null;
@@ -908,6 +910,13 @@ export function handleTurnEvent(
         const withoutOptimistic = pendingId ? existing.filter((m) => m.id !== pendingId) : existing;
         const withoutDup = withoutOptimistic.filter((m) => m.id !== ev.userMessage.id);
         return {
+          contextInput:
+            state.contextInput?.taskId !== taskId
+              ? state.contextInput
+              : (state.contextInput.accepted && state.contextInput.accepted !== ev.turnId) ||
+                  (state.contextInput.result && state.contextInput.result !== ev.turnId)
+                ? null
+                : { ...state.contextInput, accepted: ev.turnId },
           messagesByTask: {
             ...state.messagesByTask,
             [taskId]: [...withoutDup, ev.userMessage],
@@ -1112,6 +1121,11 @@ export function handleTurnEvent(
             ...state.turnDiffByTask,
             [taskId]: { turnId: ev.turnId, entries: ev.diff },
           },
+          ...(ev.state !== 'completed' &&
+          state.contextInput?.taskId === taskId &&
+          state.contextInput.accepted === ev.turnId
+            ? { contextInput: null }
+            : {}),
           stageAnnouncement: finalStateLabel(ev.state),
           ...(ev.state === 'interrupted'
             ? {
@@ -1441,6 +1455,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
   function beginAttachmentSelectionChange(taskId: string | null): () => Promise<void> {
     if (taskId === null) return async () => {};
+    if (get().contextInput?.taskId === taskId) set({ contextInput: null });
     attachmentCapabilityRequests.delete(taskId);
     pendingAttachmentSelectionChanges.set(
       taskId,
@@ -1517,6 +1532,8 @@ export const useAppStore = create<AppState>((set, get) => {
     turnByTask: {},
     queuedByTask: {},
     contextUsageByTask: {},
+    contextInput: null,
+    contextInputGeneration: 0,
     lastSeqByTask: {},
     sendingByTask: {},
     draftByTask: {},
@@ -1651,6 +1668,17 @@ export const useAppStore = create<AppState>((set, get) => {
         });
       // Reasoning is a transient push stream, subscribed once for the window's lifetime (issue #17).
       // The batch carries its own turnId, so there is nothing per-task to re-subscribe.
+      contextInputUnsubscribe?.();
+      contextInputUnsubscribe = window.sprintCoder.contextInput?.subscribe((event) => {
+        set((state) =>
+          event.generation < state.contextInputGeneration
+            ? {}
+            : {
+                contextInputGeneration: event.generation,
+                contextInput: receiveContextInput(state.contextInput, event),
+              },
+        );
+      });
       if (reasoningUnsubscribe !== null) {
         reasoningUnsubscribe();
         reasoningUnsubscribe = null;
@@ -2174,6 +2202,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       set((state) => ({
         selectedTaskId: taskId,
+        contextInput: null,
         loadingMessages: true,
         error: null,
         latestFailedTurnIdByTask: { ...state.latestFailedTurnIdByTask, [taskId]: undefined },
@@ -3380,6 +3409,10 @@ export const useAppStore = create<AppState>((set, get) => {
           ...state.messagesByTask,
           [taskId]: [...(state.messagesByTask[taskId] ?? []), optimisticMessage],
         },
+        contextInput:
+          pendingAttachmentSelectionChanges.has(taskId) || state.selectedTaskId !== taskId
+            ? null
+            : { taskId, sendId: optimisticId, rounds: new Map() },
         pendingOptimisticIdByTask: { ...state.pendingOptimisticIdByTask, [taskId]: optimisticId },
         sendingByTask: { ...state.sendingByTask, [taskId]: true },
         ...(ownsDraft ? clearSubmittedDraft(state, taskId, clearedRevision) : {}),
@@ -3404,6 +3437,21 @@ export const useAppStore = create<AppState>((set, get) => {
         // when the first message also produced an automatic title (issue #4).
         const renamed = result?.renamedTask;
         set((state) => ({
+          ...(state.contextInput?.sendId === optimisticId
+            ? {
+                contextInput:
+                  result?.turnId &&
+                  (!state.contextInput.accepted || state.contextInput.accepted === result.turnId)
+                    ? {
+                        ...state.contextInput,
+                        result: result.turnId,
+                        rounds: new Map(
+                          [...state.contextInput.rounds].filter(([id]) => id === result.turnId),
+                        ),
+                      }
+                    : null,
+              }
+            : {}),
           // The accepted event may have been published while another Task was selected.
           ...(selectedAttachmentIds.length === 0
             ? {}
@@ -3435,6 +3483,7 @@ export const useAppStore = create<AppState>((set, get) => {
         }));
       } catch (err) {
         const code = errorCode(err);
+        if (get().contextInput?.sendId === optimisticId) set({ contextInput: null });
         const message = code === 'TURN_ACTIVE' ? null : describeError(err);
         let restoredDraft = false;
         set((state) => {
@@ -3589,6 +3638,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
       if (ownsDraft) persistDraftDebounced(taskId, '');
       try {
+        if (get().contextInput?.taskId === taskId) set({ contextInput: null });
         await window.sprintCoder.turns.stopAndSend({
           taskId,
           text,
@@ -3629,6 +3679,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const turn = get().turnByTask[taskId];
       if (!turn || turn.status !== 'running' || !window.sprintCoder) return false;
       set((state) => ({
+        ...(state.contextInput?.taskId === taskId ? { contextInput: null } : {}),
         turnByTask: { ...state.turnByTask, [taskId]: { ...turn, status: 'canceling' } },
       }));
       try {

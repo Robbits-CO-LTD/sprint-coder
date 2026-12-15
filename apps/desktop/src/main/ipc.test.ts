@@ -7349,6 +7349,10 @@ describe('Provider Team completion and model errors', () => {
               : runtime,
           ),
         },
+        window: {
+          isDestroyed: () => false,
+          webContents: { isDestroyed: () => false, send: vi.fn() },
+        },
         compatibleRuntime: runtime,
         providerProfiles: { get: () => profile },
         providerSecrets: { get: (reference: string) => secrets.get(reference) },
@@ -9281,6 +9285,7 @@ const NON_ROUTER_CHANNELS = new Set<string>([
   IPC_CHANNELS.tasksUpdated,
   IPC_CHANNELS.teamsEvent,
   IPC_CHANNELS.turnsPort,
+  IPC_CHANNELS.contextInputEvent,
   IPC_CHANNELS.reasoningEvent,
   IPC_CHANNELS.fileEditEvent,
   IPC_CHANNELS.runtimeStatusEvent,
@@ -9567,7 +9572,30 @@ describe('empty Ollama tool-round recovery', () => {
 });
 
 describe('Ollama empty-round integration', () => {
-  it.each([
+  const offered = {
+    providerId: 'localai',
+    emptyRounds: 0,
+    completes: true,
+    partial: false,
+    images: false,
+    teamTurn: true,
+    offer: 'explicit',
+  } as const;
+  it.each<{
+    providerId: string;
+    emptyRounds: number;
+    calls: number;
+    completes: boolean;
+    partial: boolean | 'whitespace';
+    images: boolean;
+    teamTurn?: boolean;
+    offer?: 'explicit' | 'auto';
+    teamCall?: number;
+  }>([
+    { ...offered, calls: 1 },
+    { ...offered, calls: 2 },
+    { ...offered, calls: 2, offer: 'auto', teamCall: 1 },
+    { ...offered, calls: 3, teamCall: 2 },
     {
       providerId: 'ollama',
       emptyRounds: 1,
@@ -9626,8 +9654,18 @@ describe('Ollama empty-round integration', () => {
       images: true,
     },
   ])(
-    'bounds recovery without repeating prior tools: $providerId / empty=$emptyRounds / partial=$partial / images=$images / team=$teamTurn',
-    async ({ providerId, emptyRounds, calls, completes, partial, images, teamTurn = false }) => {
+    'bounds recovery without repeating prior tools: $providerId / empty=$emptyRounds / partial=$partial / images=$images / team=$teamTurn / offer=$offer / teamCall=$teamCall / calls=$calls',
+    async ({
+      providerId,
+      emptyRounds,
+      calls,
+      completes,
+      partial,
+      images,
+      teamTurn = false,
+      offer,
+      teamCall,
+    }) => {
       const taskId = 'empty-recovery-task';
       const turnId = 'empty-recovery-turn';
       const connection = {
@@ -9657,7 +9695,38 @@ describe('Ollama empty-round integration', () => {
       const execute = vi.fn((_connection: unknown, _request: unknown) => {
         const current = ++ordinal;
         return (async function* () {
-          if (current === 1) {
+          const teamEvent = {
+            type: 'tool_call' as const,
+            callId: 'team-status',
+            name: 'team_get_status',
+            input: {},
+          };
+          // Exercise both possible orderings of usage and the Team call.
+          if (teamCall === 1 && current === 1) yield teamEvent;
+          if (current < calls || !partial)
+            yield {
+              type: 'usage' as const,
+              usage: {
+                inputTokens: current,
+                outputTokens: 1,
+                cacheReadTokens: null,
+                cacheWriteTokens: null,
+                reasoningTokens: null,
+                providerCost: null,
+                source: 'provider_api',
+                inputMeasurement: {
+                  inputTokens: current,
+                  modelMatches: true,
+                  effectiveLimit: 32768,
+                },
+              },
+            };
+          if (current === teamCall) {
+            if (current !== 1) yield teamEvent;
+            yield { type: 'completed' as const, stopReason: 'tool_calls' };
+            return;
+          }
+          if (current === 1 && calls > 1) {
             yield {
               type: 'tool_call' as const,
               callId: 'read-once',
@@ -9667,7 +9736,7 @@ describe('Ollama empty-round integration', () => {
             yield { type: 'completed' as const, stopReason: 'tool_calls' };
             return;
           }
-          if (current <= emptyRounds + 1) {
+          if (emptyRounds > 0 && current <= emptyRounds + 1) {
             if (partial)
               yield {
                 type: 'output_delta' as const,
@@ -9696,7 +9765,11 @@ describe('Ollama empty-round integration', () => {
         revision: { version: 1, tokenId: 'read-reference' },
         truncated: false,
       });
-      const complete = vi.fn().mockResolvedValue(undefined);
+      const send = vi.fn();
+      const complete = vi.fn(async (...args: unknown[]) => {
+        const publish = args[6];
+        if (typeof publish === 'function') publish();
+      });
       const fail = vi.fn().mockResolvedValue(undefined);
       const router = Object.create(IpcRouter.prototype) as Record<string, unknown>;
       Object.assign(router, {
@@ -9710,9 +9783,10 @@ describe('Ollama empty-round integration', () => {
         providerVerification: {
           requireVerifiedForExecution: vi.fn().mockResolvedValue(connection),
         },
+        window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send } },
         providerRegistry: { resolve: () => ({ execute, cancel: vi.fn() }) },
         acknowledgeRuntimeContext: vi.fn(),
-        modelCatalog: { find: () => ({ toolCalling: { value: true } }) },
+        modelCatalog: { revision: 1, find: () => ({ toolCalling: { value: true } }) },
         permissionBroker: {
           evaluate: () => ({
             decision: 'allow',
@@ -9772,6 +9846,14 @@ describe('Ollama empty-round integration', () => {
             digest: 'a'.repeat(64),
             providerId,
             entries: [
+              ...(teamTurn
+                ? [
+                    {
+                      providerName: 'team_get_status',
+                      inputSchema: { type: 'object', properties: {} },
+                    },
+                  ]
+                : []),
               {
                 providerName: 'read_file',
                 inputSchema: {
@@ -9793,6 +9875,8 @@ describe('Ollama empty-round integration', () => {
         cancelProviderExecution: vi.fn().mockResolvedValue(undefined),
       });
       const started = {
+        teamTurn,
+        teamUsageOffer: offer,
         turnId,
         text: 'read notes',
         skills: [],
@@ -9818,11 +9902,53 @@ describe('Ollama empty-round integration', () => {
         first.messages.some(
           ({ role, content }) => role === 'system' && content === SKILL_REQUEST_GUIDANCE,
         ),
-      ).toBe(!teamTurn);
-      expect(dispatch).toHaveBeenCalledOnce();
+      ).toBe(!teamTurn || !!offer);
+      expect(dispatch).toHaveBeenCalledTimes(offer ? calls - 1 : 1);
       expect(complete).toHaveBeenCalledTimes(completes ? 1 : 0);
-      expect(fail).toHaveBeenCalledTimes(completes ? 0 : 1);
+      const notifications = send.mock.calls
+        .filter(([channel]) => channel === IPC_CHANNELS.contextInputEvent)
+        .map(([, value]) => value);
+      expect(notifications.filter((e) => e.type === 'start')).toHaveLength(
+        teamTurn && !offer ? 0 : (teamCall ?? calls),
+      );
+      expect(notifications.filter((e) => e.type === 'complete')).toEqual(
+        completes && (!teamTurn || !!offer) && !teamCall && !partial
+          ? [
+              {
+                type: 'complete',
+                taskId,
+                turnId,
+                sequence: calls,
+                generation: 1,
+                inputTokens: calls,
+                effectiveLimit: 32768,
+                report: null,
+              },
+            ]
+          : [],
+      );
       if (completes) {
+        const billing = complete.mock.calls[0]?.[5];
+        expect(billing).not.toHaveProperty('inputMeasurement');
+        expect(billing).toMatchObject({ inputTokens: partial ? 3 : (calls * (calls + 1)) / 2 });
+      }
+      expect(fail).toHaveBeenCalledTimes(completes ? 0 : 1);
+      if (teamCall) {
+        const next = 'after-team';
+        router.turnRuntimes = new Map([[next, 'provider']]);
+        await start.call(router, { ...started, turnId: next }, connection.id, true);
+        expect(send).toHaveBeenCalledWith(
+          IPC_CHANNELS.contextInputEvent,
+          expect.objectContaining({
+            type: 'complete',
+            turnId: next,
+            sequence: 1,
+            inputTokens: calls + 1,
+            effectiveLimit: 32768,
+          }),
+        );
+      }
+      if (completes && emptyRounds > 0) {
         const last = execute.mock.calls.at(-1)?.[1] as {
           messages: Array<{ role: string; content: string; toolCallId?: string }>;
         };

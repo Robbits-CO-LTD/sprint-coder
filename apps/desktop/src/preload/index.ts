@@ -104,6 +104,7 @@ import {
   skillCatalogRequestSchema,
   skillCatalogItemSchema,
   skillExportInputSchema,
+  contextInputEventSchema,
   reasoningBatchSchema,
   runtimeStatusSchema,
   updateCheckResultSchema,
@@ -824,6 +825,16 @@ const api: SprintCoderApi = {
       invoke(IPC_CHANNELS.workspaceSelect, taskIdPayloadSchema, workspaceSelectionSchema, {
         taskId,
       }),
+  },
+  contextInput: {
+    subscribe: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, raw: unknown) => {
+        const parsed = contextInputEventSchema.safeParse(raw);
+        if (parsed.success) listener(parsed.data);
+      };
+      ipcRenderer.on(IPC_CHANNELS.contextInputEvent, handler);
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.contextInputEvent, handler);
+    },
   },
   reasoning: {
     // Push-only, and unfiltered by taskId here on purpose: the batch carries its own taskId/turnId

@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { ShieldAlert } from '../icons';
+import { measuredInput } from '../../store/context-input';
 import { useAppStore } from '../../store/appStore';
 import {
   accessDescription,
@@ -248,6 +249,7 @@ export function PermissionChip({ taskId }: { taskId: string }) {
 
 function ContextUsageChip({ taskId }: { taskId: string }) {
   const usage = useAppStore((s) => s.contextUsageByTask[taskId]);
+  const input = useAppStore((s) => measuredInput(s.contextInput, taskId));
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -260,14 +262,19 @@ function ContextUsageChip({ taskId }: { taskId: string }) {
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, [open]);
 
-  // Data not arrived yet (backend hasn't wired context-usage tracking, or no turn has run):
-  // render a plain, non-interactive placeholder rather than a button with nothing to show.
-  if (!usage || usage.hardCapTokens <= 0) {
-    return <span className="ctx-chip">context —</span>;
-  }
-
-  const pct = Math.min(999, Math.ceil((usage.usedTokens / usage.hardCapTokens) * 100));
-  const warning = pct > WARNING_THRESHOLD_PCT;
+  const pct =
+    usage && usage.hardCapTokens > 0
+      ? Math.min(999, Math.ceil((usage.usedTokens / usage.hardCapTokens) * 100))
+      : null;
+  const warning = pct !== null && pct > WARNING_THRESHOLD_PCT;
+  const tokens = input ? input.inputTokens.toLocaleString('ja-JP') + ' tokens' : '不明';
+  const limit = input?.effectiveLimit;
+  const report = input?.report;
+  const ratio = (value: number) =>
+    value.toLocaleString('ja-JP') +
+    ' tokens（' +
+    (((input?.inputTokens ?? 0) / value) * 100).toFixed(1) +
+    '%）';
 
   return (
     <div
@@ -288,25 +295,49 @@ function ContextUsageChip({ taskId }: { taskId: string }) {
         onClick={() => setOpen((v) => !v)}
         title="コンテキスト使用量の内訳を表示"
       >
-        <span className={warning ? 'ctx-usage-warning' : undefined}>context {pct}%</span>
+        直近入力 {tokens}
+        {pct !== null && (
+          <span className={warning ? 'ctx-usage-warning' : undefined}> 内部予算 {pct}%</span>
+        )}
       </button>
       {open && (
         <div className="ctx-usage-popover" role="dialog" aria-label="コンテキスト使用量の内訳">
-          <div className={warning ? 'ctx-usage-total ctx-usage-warning' : 'ctx-usage-total'}>
-            {usage.usedTokens.toLocaleString()} / {usage.hardCapTokens.toLocaleString()} tokens
+          <div className="ctx-usage-total">
+            <div>直近入力（実測） {tokens}</div>
+            <div>実効上限 {limit ? ratio(limit) : '不明'}</div>
+            {report && (
+              <div>
+                参考 Strata申告上限 {ratio(report.reportedLimit)}
+                <br />
+                取得日時 {new Date(report.observedAt).toLocaleString('ja-JP')}
+              </div>
+            )}
           </div>
-          <ul className="ctx-usage-list">
-            {usage.fragments.map((fragment) => (
-              <li key={fragment.source} className="ctx-usage-row">
-                <span className="ctx-usage-label">{SOURCE_LABEL[fragment.source]}</span>
-                <span className="ctx-usage-tokens">{fragment.tokens.toLocaleString()}</span>
-              </li>
-            ))}
-            <li className="ctx-usage-row" data-testid="context-project-tokens">
-              <span className="ctx-usage-label">プロジェクト</span>
-              <span className="ctx-usage-tokens">{usage.projectTokens.toLocaleString()}</span>
-            </li>
-          </ul>
+          {usage && pct !== null ? (
+            <>
+              <div className={warning ? 'ctx-usage-total ctx-usage-warning' : 'ctx-usage-total'}>
+                内部予算（送信前推定）
+                <br />
+                {usage.usedTokens.toLocaleString()} / {usage.hardCapTokens.toLocaleString()}{' '}
+                tokens（{pct}%）
+                <div>アプリが管理するコンテキスト断片とプロジェクト分の推定</div>
+              </div>
+              <ul className="ctx-usage-list">
+                {usage.fragments.map((fragment) => (
+                  <li key={fragment.source} className="ctx-usage-row">
+                    <span className="ctx-usage-label">{SOURCE_LABEL[fragment.source]}</span>
+                    <span className="ctx-usage-tokens">{fragment.tokens.toLocaleString()}</span>
+                  </li>
+                ))}
+                <li className="ctx-usage-row" data-testid="context-project-tokens">
+                  <span className="ctx-usage-label">プロジェクト</span>
+                  <span className="ctx-usage-tokens">{usage.projectTokens.toLocaleString()}</span>
+                </li>
+              </ul>
+            </>
+          ) : (
+            <div>内部予算 不明</div>
+          )}
         </div>
       )}
     </div>

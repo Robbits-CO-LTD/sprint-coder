@@ -144,6 +144,8 @@ import {
   modelSelectionSchema,
   type ModelSelection,
   type NormalizedProviderUsage,
+  type ContextInputEvent,
+  contextInputEventSchema,
   type NormalizedProviderError,
   openAIConnectionCreateInputSchema,
   openRouterConnectionCreateInputSchema,
@@ -840,6 +842,7 @@ import {
 } from './team-worker-runtime';
 import {
   isTeamScenarioInput,
+  isTeamToolName,
   requiresTeamWorkersInput,
   leaderDesktopControlGuidance,
   LEADER_MCP_SYSTEM_PROMPT,
@@ -1474,6 +1477,13 @@ export class IpcRouter {
   private readonly teamMcpBridge: TeamMcpBridge;
   private readonly skillSettings: SkillSettingsService;
   private readonly modelCatalog = new ModelCatalogService();
+
+  private sendContextInput(event: ContextInputEvent): void {
+    const parsed = contextInputEventSchema.safeParse(event);
+    if (!parsed.success || this.window.isDestroyed() || this.window.webContents.isDestroyed())
+      return;
+    this.window.webContents.send(IPC_CHANNELS.contextInputEvent, parsed.data);
+  }
   private readonly teamRuntimeAvailability = new TeamRuntimeAvailabilityTracker();
   private readonly providerRegistry = new MainProviderRegistry();
   private readonly externalAcpRuntimes: ExternalAcpRuntime[] = [];
@@ -3557,9 +3567,14 @@ export class IpcRouter {
               );
           if (connection.providerId !== input.selection.requestedProvider || !connection.enabled)
             throw new InvalidModelError('provider');
+          const reportRead = this.modelCatalog.beginReportRead();
           const models = await this.providerRegistry
             .resolve(connection)
             .listModels(connection, new AbortController().signal);
+          const previousRevision = this.modelCatalog.revision;
+          this.modelCatalog.updateContextReports(connection.id, models, reportRead);
+          if (previousRevision !== this.modelCatalog.revision)
+            this.sendContextInput({ type: 'invalidate', generation: this.modelCatalog.revision });
           if (!models.some(({ modelId }) => modelId === input.selection.requestedModel))
             throw new InvalidModelError('provider');
         } else {
@@ -5947,6 +5962,7 @@ export class IpcRouter {
     state: 'completed' | 'failed',
     finalText?: string,
     failureReason?: TurnFailureReason,
+    onCompleted?: () => void,
   ): void {
     const unverified = this.unverifiedGithubCloses?.get(turnId);
     this.unverifiedGithubCloses?.delete(turnId);
@@ -6013,6 +6029,7 @@ export class IpcRouter {
         ? { ...event, resolvedModel }
         : event,
     );
+    if (settled.state === 'completed') onCompleted?.();
     if (!authorizationTurnIsActive(null, taskId, turnId, this.managedWorkerTurn.values()))
       this.notifyTurnEnded(taskId, turnId, 'finished');
     // Keep the queue in place if a command or runtime may still be running. The
@@ -8975,6 +8992,7 @@ export class IpcRouter {
   private async refreshModelCatalog(): Promise<
     NonNullable<ModelCatalogQueryResult['unavailableSubscriptions']>
   > {
+    const reportRead = this.modelCatalog.beginReportRead();
     const [codexCapability, claudeCapability, grokCapability] = await Promise.all([
       this.codexRuntime.probe(),
       this.claudeRuntime.probe(),
@@ -9042,6 +9060,7 @@ export class IpcRouter {
       available:
         entry.capability.readiness === 'ready' && this.teamRuntimeAvailability.isAvailable(kind),
     }));
+    const previousRevision = this.modelCatalog.revision;
     this.modelCatalog.replaceCatalog(
       [
         ...subscriptions.flatMap(
@@ -9055,7 +9074,11 @@ export class IpcRouter {
               checkedAt,
             ),
         ),
-        ...externalModels,
+        ...this.modelCatalog.reconcileContextReports(
+          externalModels,
+          connections.map((c) => c.id),
+          reportRead,
+        ),
       ],
       new Map([
         ['builtin:codex-cli', 'subscription'],
@@ -9070,6 +9093,8 @@ export class IpcRouter {
         ),
       ]),
     );
+    if (previousRevision !== this.modelCatalog.revision)
+      this.sendContextInput({ type: 'invalidate', generation: this.modelCatalog.revision });
     return subscriptions
       .filter(({ available }) => !available)
       .map(({ connectionId, displayName, capability }) => ({
@@ -10267,6 +10292,11 @@ export class IpcRouter {
       const seenProviderToolCallIds = new Set<string>();
       let aggregateUsage: NormalizedProviderUsage | undefined;
       let finished = false;
+      // A Team offer also sets teamTurn. Only a request or a call in this turn excludes it.
+      let measureInput =
+        !teamRequested && !externalCli && connection.runtimeKind === 'openai_compatible';
+      let publishInput: (() => void) | undefined;
+      let sequence = 0;
       let emptyToolRoundRetries = 0;
       for (let ordinal = 1; ordinal <= MAX_PROVIDER_LEADER_ROUNDS; ordinal += 1) {
         const executionId = providerTurnCallId(started.turnId, ordinal);
@@ -10439,6 +10469,18 @@ export class IpcRouter {
               '画像を安全に送信できなかったため、Providerへの送信を中止しました。',
             );
         }
+        // A retry can reuse the execution ID. Only the last dispatch may publish its input.
+        publishInput = undefined;
+        const request = {
+          taskId,
+          turnId: started.turnId,
+          sequence: ++sequence,
+          generation: this.modelCatalog.revision,
+        };
+        const report = measureInput
+          ? this.modelCatalog.find(connectionId, modelId)?.contextReport
+          : undefined;
+        if (measureInput) this.sendContextInput({ type: 'start', ...request });
         const events = runtime.execute(
           connection,
           {
@@ -10481,6 +10523,10 @@ export class IpcRouter {
             if (seenProviderToolCallIds.has(providerEvent.callId))
               throw new Error(`Provider Leader repeated tool call ID: ${providerEvent.callId}`);
             seenProviderToolCallIds.add(providerEvent.callId);
+            if (isTeamToolName(providerEvent.name)) {
+              measureInput = false;
+              publishInput = undefined;
+            }
             roundToolCalls.push({
               callId: providerEvent.callId,
               name: providerEvent.name,
@@ -10491,8 +10537,35 @@ export class IpcRouter {
             });
             continue;
           }
-          if (providerEvent.type === 'usage')
-            aggregateUsage = mergeProviderTurnUsage(aggregateUsage, providerEvent.usage);
+          if (providerEvent.type === 'usage') {
+            const { inputMeasurement, ...billing } = providerEvent.usage;
+            aggregateUsage = mergeProviderTurnUsage(aggregateUsage, billing);
+            publishInput = undefined;
+            if (
+              measureInput &&
+              inputMeasurement?.modelMatches &&
+              inputMeasurement.inputTokens !== null
+            ) {
+              const { inputTokens, effectiveLimit } = inputMeasurement;
+              publishInput = () => {
+                if (
+                  controller.signal.aborted ||
+                  this.providerExecutionIdByTurn.get(started.turnId) !== executionId ||
+                  this.modelCatalog.revision !== request.generation
+                )
+                  return;
+                const current = this.modelCatalog.find(connectionId, modelId)?.contextReport;
+                this.sendContextInput({
+                  type: 'complete',
+                  ...request,
+                  inputTokens,
+                  effectiveLimit,
+                  report:
+                    current && current.reportedLimit === report?.reportedLimit ? current : null,
+                });
+              };
+            }
+          }
           if (providerEvent.type === 'error') {
             roundError = providerEvent.error;
             continue;
@@ -10770,6 +10843,7 @@ export class IpcRouter {
         messageId,
         synthesizing,
         aggregateUsage,
+        publishInput,
       );
     } catch (error) {
       if (error instanceof ProviderImageAttachmentError) {
@@ -11005,6 +11079,7 @@ export class IpcRouter {
     messageId: string,
     synthesizing: boolean,
     aggregateUsage: NormalizedProviderUsage | undefined,
+    publishInput?: () => void,
   ): Promise<'completed' | 'failed'> {
     const teamRequired = requiresTeamWorkersInput(input);
     return runRequiredTeamCompletion(
@@ -11021,8 +11096,17 @@ export class IpcRouter {
           if (aggregateUsage !== undefined)
             this.persistence.recordTurnProviderUsage(taskId, turnId, aggregateUsage);
           await this.mailbox.run(taskId, () => {
-            if (this.turnRuntimes.get(turnId) === 'provider')
-              this.finishAndAdvance(taskId, turnId, 'completed');
+            if (this.turnRuntimes.get(turnId) !== 'provider') return;
+            if (publishInput)
+              this.finishAndAdvance(
+                taskId,
+                turnId,
+                'completed',
+                undefined,
+                undefined,
+                publishInput,
+              );
+            else this.finishAndAdvance(taskId, turnId, 'completed');
           });
         },
         failed: async (error) => {
