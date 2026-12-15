@@ -729,6 +729,38 @@ export function Composer({ taskId }: { taskId: string }) {
     actionPending: sending || turnActionPending !== null,
     sendBlocked,
   });
+  const officialOffer =
+    officialAstra &&
+    runtime.officialPersistentOffer?.taskId === taskId &&
+    runtime.officialPersistentOffer.connectionId === connection &&
+    !turnActive &&
+    !goalRequested &&
+    !imageRequested &&
+    !localImport &&
+    !githubAction &&
+    !draftAttachments.length
+      ? runtime.officialPersistentOffer
+      : null;
+  const draftRevision = useAppStore((s) => s.draftRevisionByTask[taskId]);
+  const [consent, setConsent] = useState<{
+    offer: typeof officialOffer;
+    draft: string;
+    draftRevision: number | undefined;
+  } | null>(null);
+  const confirmed =
+    consent !== null &&
+    consent.offer === officialOffer &&
+    consent.draft === draft &&
+    consent.draftRevision === draftRevision &&
+    !composing &&
+    !sending;
+  if (consent && !confirmed) setConsent(null);
+  // Consume synchronously, including a second click before React renders the disabled button.
+  const consumed = useRef(false);
+  function setOfficialConsent(value: boolean) {
+    consumed.current = !value;
+    setConsent(value ? { offer: officialOffer, draft, draftRevision } : null);
+  }
   let inputPlaceholder = '作業を依頼（/ で Skill）';
   if (turn?.status === 'canceling') {
     inputPlaceholder = '停止中（完了後に送信できます）';
@@ -839,6 +871,8 @@ export function Composer({ taskId }: { taskId: string }) {
   }
 
   function handleSend(officialPersistentToken?: string) {
+    if (officialPersistentToken && (!confirmed || consumed.current)) return;
+    setOfficialConsent(false);
     const state = useAppStore.getState();
     if (
       goalStartPendingRef.current ||
@@ -1395,32 +1429,44 @@ export function Composer({ taskId }: { taskId: string }) {
               turnActionPending === null && (
                 <ChatContinuation key={taskId} taskId={taskId} onResume={startMessage} />
               )}
-            {officialAstra &&
-              runtime.officialPersistentOffer?.taskId === taskId &&
-              runtime.officialPersistentOffer.connectionId === connection &&
-              !turnActive &&
-              !goalRequested &&
-              !imageRequested &&
-              !localImport &&
-              !githubAction &&
-              !draftAttachments.length && (
-                <details key={runtime.officialPersistentOffer.token}>
-                  <summary>公式OpenAI APIで持続推論を使う（今回のみ）</summary>
-                  <p>
-                    GPT-6.3 Astra
-                    はラウンドごとに履歴を再送し、利用枠を消費して追加料金が発生します。停止してもサーバーの停止は確認できず、消費が続く場合があります。
-                  </p>
-                  <p>推論期限は24時間です。アプリは1回15分、合計30分、最大32回で打ち切ります。</p>
-                  <button
-                    type="button"
-                    className="send-btn official-persistent-send"
+            {officialOffer && (
+              <details
+                key={officialOffer.token}
+                onToggle={(event) => {
+                  if (!event.currentTarget.open) setOfficialConsent(false);
+                }}
+              >
+                <summary onClick={() => setOfficialConsent(false)}>
+                  公式OpenAI APIで持続推論を使う（今回のみ）
+                </summary>
+                <p>
+                  GPT-6.3 Astra
+                  はラウンドごとに履歴を再送し、利用枠を消費して追加料金が発生します。停止してもサーバーの停止は確認できず、消費が続く場合があります。
+                </p>
+                <p>推論期限は24時間です。アプリは1回15分、合計30分、最大32回で打ち切ります。</p>
+                <label className="official-persistent-consent">
+                  <input
+                    type="checkbox"
+                    checked={confirmed}
                     disabled={!sendText.trim() || actionPolicy.primary.disabled}
-                    onClick={() => handleSend(runtime.officialPersistentOffer!.token)}
-                  >
-                    費用に同意して今回だけ送信
-                  </button>
-                </details>
-              )}
+                    onChange={({ currentTarget, nativeEvent }) => {
+                      // Expanding the disclosure can put the checkbox under the same pointer.
+                      const repeated = nativeEvent instanceof MouseEvent && nativeEvent.detail > 1;
+                      setOfficialConsent(currentTarget.checked && !repeated);
+                    }}
+                  />
+                  今回の追加料金に同意する
+                </label>
+                <button
+                  type="button"
+                  className="send-btn official-persistent-send"
+                  disabled={!confirmed || !sendText.trim() || actionPolicy.primary.disabled}
+                  onClick={() => handleSend(officialOffer.token)}
+                >
+                  持続推論で今回だけ送信
+                </button>
+              </details>
+            )}
             {slashOpen && (
               <SlashCommandMenu
                 items={slashItems}

@@ -93,23 +93,42 @@ it('keeps a late failure from another Task from replacing the current request er
   expect(useAppStore.getState().draftByTask['task-a']).toBe('保持する依頼');
 });
 
-it('sends official consent only with the dedicated action', async () => {
-  const token = '00000000-0000-4000-8000-000000000009';
+const token = '00000000-0000-4000-8000-000000000009';
+
+function selectOfficial(taskId = 'task-a', connectionId = 'openai:primary', offerToken = token) {
   useAppStore.setState({
     runtime: {
       ...initial.runtime,
-      officialPersistentOffer: { taskId: 'task-a', connectionId: 'openai:primary', token },
+      officialPersistentOffer: { taskId, connectionId, token: offerToken },
     },
     modelPicker: {
-      taskId: 'task-a',
+      taskId,
       enabled: true,
       selection: {
-        connectionId: 'openai:primary',
+        connectionId,
         requestedProvider: 'openai',
         requestedModel: 'gpt-6.3-astra',
       },
     },
   });
+}
+
+const summary = () => container.querySelector('details summary') as HTMLElement;
+const consent = () => container.querySelector('details input[type=checkbox]') as HTMLInputElement;
+const paid = () => container.querySelector('details button') as HTMLButtonElement;
+async function openOffer() {
+  if (!container.querySelector('details')?.open) await act(async () => summary().click());
+  expect(paid().disabled).toBe(true);
+  expect(consent().checked).toBe(false);
+}
+async function confirmOffer() {
+  await openOffer();
+  await act(async () => consent().click());
+  expect(paid().disabled).toBe(false);
+}
+
+it('sends official consent only with the dedicated action', async () => {
+  selectOfficial();
   const runtime = useAppStore.getState().runtime;
   useAppStore.setState({
     persistentToken: token,
@@ -122,15 +141,69 @@ it('sends official consent only with the dedicated action', async () => {
   useAppStore.setState({ persistentToken: null, runtime });
   start.mockRejectedValueOnce(new Error('retry')).mockResolvedValueOnce({ turnId: 'turn-2' });
   await act(async () => root.render(<Composer taskId="task-a" />));
-  const button = Array.from(container.querySelectorAll('button')).find((b) =>
-    b.textContent?.includes('費用に同意'),
-  );
-  expect(button).toBeDefined();
+  await openOffer();
+  // At 140% zoom the second click on the disclosure can land on its newly visible label.
+  await act(async () => {
+    consent().dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }));
+  });
+  expect(consent().checked).toBe(false);
+  expect(paid().disabled).toBe(true);
+  await act(async () => {
+    paid().click();
+    paid().click();
+  });
+  expect(start).not.toHaveBeenCalled();
+  await confirmOffer();
   expect(container.textContent).toContain('ラウンドごとに履歴を再送');
   await send();
   expect(start.mock.calls[0]?.[0]).not.toHaveProperty('officialPersistentToken');
-  await act(async () => button!.click());
+  await confirmOffer();
+  await act(async () => {
+    paid().click();
+    paid().click();
+  });
+  expect(start).toHaveBeenCalledTimes(2);
   expect(start.mock.calls[1]?.[0]).toMatchObject({ officialPersistentToken: token });
+  expect(consent().checked).toBe(false);
+});
+
+it('clears consent on close, text, offer, connection and task changes', async () => {
+  selectOfficial();
+  await act(async () => root.render(<Composer taskId="task-a" />));
+  await confirmOffer();
+  await act(async () => summary().click());
+  await confirmOffer();
+  await act(async () => useAppStore.setState({ draftByTask: { 'task-a': '変更後' } }));
+  await confirmOffer();
+  const next = '00000000-0000-4000-8000-000000000012';
+  await act(async () => selectOfficial('task-a', 'openai:primary', next));
+  await confirmOffer();
+  await act(async () => selectOfficial('task-a', 'openai:second', next));
+  await confirmOffer();
+  await act(async () => {
+    useAppStore.setState({ selectedTaskId: 'task-b', draftByTask: { 'task-b': '変更後' } });
+    selectOfficial('task-b', 'openai:second', next);
+    root.render(<Composer taskId="task-b" />);
+  });
+  await openOffer();
+  expect(start).not.toHaveBeenCalled();
+});
+
+it('Enter in the draft never uses the checked offer', async () => {
+  selectOfficial();
+  start.mockRejectedValueOnce(new Error('retry'));
+  await act(async () => root.render(<Composer taskId="task-a" />));
+  await confirmOffer();
+  await act(async () => {
+    container
+      .querySelector('textarea')!
+      .dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+      );
+  });
+  expect(start).toHaveBeenCalledOnce();
+  expect(start.mock.calls[0]?.[0]).not.toHaveProperty('officialPersistentToken');
+  await openOffer();
 });
 
 it('refreshes the one-turn offer after completion and hides it for another model', async () => {

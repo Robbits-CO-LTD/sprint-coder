@@ -4175,14 +4175,20 @@ button.composer-permission-chip[aria-expanded='true'] {
   padding-inline: 12px;
   border: none;
 }
+.official-persistent-consent {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  margin-bottom: 10px;
+}
 .send-btn.official-persistent-send {
   width: fit-content;
   max-width: 100%;
   height: auto;
   min-height: 32px;
   padding: 6px 12px;
-  /* Keep paid send above the collapsed summary's click area, even when it wraps to two lines. */
-  margin-bottom: calc(3em + 8px);
+  margin-bottom: 10px;
   font-size: 14px;
   font-weight: 600;
 }
