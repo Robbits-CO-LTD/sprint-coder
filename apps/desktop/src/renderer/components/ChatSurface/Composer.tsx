@@ -126,6 +126,7 @@ export function imageRequestFailureRecovery(input: {
 }
 
 export type ComposerActionPolicy = Readonly<{
+  queueAvailable: boolean;
   primary: Readonly<{
     kind: ComposerActionKind;
     label: string;
@@ -152,12 +153,14 @@ export function composerActionPolicy(input: {
 }): ComposerActionPolicy {
   const canceling = input.turnStatus === 'canceling';
   const running = input.turnStatus === 'running';
+  const queueAvailable = running && input.canQueue && !input.sendBlocked && !input.actionPending;
   const unavailableSuffix = '（この環境では利用できません）';
   const interruptVisible = input.turnStatus !== 'idle' && input.hasDraft;
 
   if (canceling || (running && !input.hasDraft)) {
     const unavailable = !input.canCancel;
     return {
+      queueAvailable,
       primary: {
         kind: 'cancel',
         label: unavailable ? `実行を停止${unavailableSuffix}` : '実行を停止',
@@ -183,13 +186,14 @@ export function composerActionPolicy(input: {
   if (running) {
     const unavailable = !input.canQueue;
     return {
+      queueAvailable,
       primary: {
         kind: 'queue',
         label: unavailable ? `キューに追加${unavailableSuffix}` : 'キューに追加',
         title: unavailable
           ? 'この環境ではキュー追加を利用できません'
           : '現在の実行が終わったら送信します',
-        disabled: input.actionPending || input.sendBlocked || unavailable,
+        disabled: !queueAvailable,
         busy: false,
       },
       interrupt: {
@@ -204,6 +208,7 @@ export function composerActionPolicy(input: {
   }
 
   return {
+    queueAvailable,
     primary: {
       kind: 'send',
       label: '送信',
@@ -712,11 +717,14 @@ export function Composer({ taskId }: { taskId: string }) {
   if (turn?.status === 'canceling') {
     inputPlaceholder = '停止中（完了後に送信できます）';
   } else if (turnActive) {
-    inputPlaceholder =
-      canQueue && !sendBlocked ? '実行中（Enterでキューに追加）' : '実行中（完了後に送信できます）';
+    inputPlaceholder = actionPolicy.queueAvailable
+      ? '実行中（Enterでキューに追加）'
+      : '実行中（完了後に送信できます）';
   } else if (goalRequested) {
     inputPlaceholder = 'Goalを入力（Enterで開始 / Escでキャンセル）';
   }
+  const inputHintId = draft.length === 0 ? `composer-input-hint-${taskId}` : undefined;
+  const inputDescription = [inputHintId, attachmentErrorId].filter(Boolean).join(' ') || undefined;
 
   function updateImageRequested(next: boolean): void {
     imageRequestRevisionRef.current += 1;
@@ -1431,6 +1439,11 @@ export function Composer({ taskId }: { taskId: string }) {
                     ? '実行を停止しています'
                     : ''}
             </div>
+            {inputHintId && (
+              <div id={inputHintId} className="sr-only" aria-hidden="true">
+                {inputPlaceholder}
+              </div>
+            )}
             <div
               ref={editorRef}
               className="composer-editor"
@@ -1505,7 +1518,7 @@ export function Composer({ taskId }: { taskId: string }) {
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
                 aria-label="メッセージ入力"
-                aria-describedby={attachmentErrorId}
+                aria-describedby={inputDescription}
                 aria-autocomplete="list"
                 aria-controls={slashOpen ? 'composer-slash-commands' : undefined}
                 aria-activedescendant={
