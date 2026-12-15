@@ -441,13 +441,17 @@ export type RuntimeCanonicalEvent =
   // ~/.ssh/id_rsa and the app would copy it into an artifact the user then opens. Verified on
   // codex-cli 0.144.4 that `thread.started`'s `thread_id` matches the directory name exactly, so
   // Main can enumerate a bounded directory and never parse a path at all.
-  | { type: 'persistent_accepted' }
+  | { type: 'persistent_accepted'; deadlineAtMs?: number }
   | { type: 'thread'; threadId: string };
 
 // File changes never cross this Runtime boundary. Main records them from the Managed Harness
 // post-image after the Edit Saga commits, so provider output cannot forge Timeline evidence.
 
+// Application budget, matching Team MCP. The CLI does not guarantee this duration.
+export const CODEX_LONG_TURN_MS = 60 * 60_000;
+
 type RuntimeStartRequest = {
+  persistentTotalMs?: number;
   input: string;
   workspace: RuntimeWorkspaceSet;
   model: string;
@@ -640,6 +644,14 @@ export function isMainToRuntimeEnvelope(value: unknown): value is MainToRuntimeE
     (!('effort' in value) ||
       value.effort === undefined ||
       effortOptionSchema.shape.id.safeParse(value.effort).success) &&
+    (!('persistentTotalMs' in value) ||
+      ('effort' in value &&
+        value.effort === 'persistent' &&
+        value.model === 'gpt-6.3-astra' &&
+        typeof value.persistentTotalMs === 'number' &&
+        Number.isSafeInteger(value.persistentTotalMs) &&
+        value.persistentTotalMs > 0 &&
+        value.persistentTotalMs <= CODEX_LONG_TURN_MS)) &&
     // Validated here rather than trusted: this value decides whether the adapter hands the CLI a
     // writable sandbox, so an unrecognised string must not fall through to a permissive default.
     (!('writeScope' in value) ||
@@ -1564,7 +1576,15 @@ function isRuntimeCanonicalEvent(value: unknown): value is RuntimeCanonicalEvent
     );
   // Constrained to a UUID shape rather than any string: this value is interpolated into a
   // filesystem path by Main, so it must not be able to carry separators or traversal segments.
-  if (value.type === 'persistent_accepted') return Object.keys(value).length === 1;
+  if (value.type === 'persistent_accepted')
+    return (
+      Object.keys(value).length === 1 ||
+      (Object.keys(value).length === 2 &&
+        'deadlineAtMs' in value &&
+        typeof value.deadlineAtMs === 'number' &&
+        Number.isSafeInteger(value.deadlineAtMs) &&
+        value.deadlineAtMs > 0)
+    );
   if (value.type === 'thread')
     return (
       'threadId' in value &&

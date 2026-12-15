@@ -5014,7 +5014,14 @@ export class IpcRouter {
           this.dispatchStarted(
             started,
             true,
-            official ?? (offer && { revision: offer.revision, epoch }),
+            official ??
+              (offer && {
+                revision: offer.revision,
+                epoch,
+                ...(input.persistentTimeoutMs === undefined
+                  ? {}
+                  : { timeoutMs: input.persistentTimeoutMs }),
+              }),
           );
         }
         return result.value;
@@ -7922,6 +7929,7 @@ export class IpcRouter {
             imageDispatch?.receipt,
             undefined,
             persistent?.revision,
+            persistent?.timeoutMs,
           ),
       );
     } catch {
@@ -11369,6 +11377,9 @@ export class IpcRouter {
               taskId,
               turnId,
               persistentAccepted: true,
+              ...(runtimeEvent.deadlineAtMs === undefined
+                ? {}
+                : { persistentDeadlineAtMs: runtimeEvent.deadlineAtMs }),
               errorCode: null,
               userMessage: null,
             });
@@ -11772,6 +11783,7 @@ export class IpcRouter {
    */
   private pushRuntimeStatus(status: {
     persistentAccepted?: true;
+    persistentDeadlineAtMs?: number;
     kind: RuntimeKind;
     state: 'idle' | 'running' | 'failed';
     taskId: string | null;
@@ -12115,7 +12127,7 @@ export async function runRequiredTeamCompletion(
  * Better to refuse the setting while the user is in the picker than to let them discover it when
  * their next message fails.
  */
-type PersistentRequest = { revision: string; epoch: number };
+type PersistentRequest = { revision: string; epoch: number; timeoutMs?: number };
 const persistentUnavailable =
   'この送信では持続モードを利用できないため、送信しませんでした。接続とモデルを確認し、もう一度選択してください。';
 class PersistentSelectionError extends Error {}

@@ -283,6 +283,15 @@ describe('official persistent IPC', () => {
     await expect(
       send({ ...input, persistentToken: input.officialPersistentToken }),
     ).rejects.toThrow();
+    await expect(send({ ...input, persistentTimeoutMs: 60_000 })).rejects.toThrow();
+    await expect(
+      send({
+        ...input,
+        persistentToken: input.officialPersistentToken,
+        persistentTimeoutMs: 60_000,
+      }),
+    ).rejects.toThrow();
+    expect(post).not.toHaveBeenCalled();
     post.mockResolvedValueOnce(
       response('final', [
         deadline,

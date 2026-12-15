@@ -54,7 +54,7 @@ type RouterProbe = {
   startSelectedRuntime(
     started: StartedTurn,
     direct?: boolean,
-    persistent?: { epoch: number; revision: string },
+    persistent?: { epoch: number; revision: string; timeoutMs?: number },
   ): Promise<void>;
   registerLeaderMcp(
     turnId: string,
@@ -237,10 +237,14 @@ describe('Team usage mode in dispatch', () => {
       };
       Object.assign(h.router, { selectionEpoch: 0, persistentCurrent: () => true });
       validatePersistentTurn(turn);
-      await h.router.startSelectedRuntime(turn, true, { epoch, revision: 'fresh' });
+      await h.router.startSelectedRuntime(turn, true, {
+        epoch,
+        revision: 'fresh',
+        timeoutMs: 120_000,
+      });
       if (epoch === 0) {
         expect(h.handleRuntimeFailure).not.toHaveBeenCalled();
-        expect(h.codex.start.mock.calls[0]?.at(-1)).toBe('fresh');
+        expect(h.codex.start.mock.calls[0]?.slice(-2)).toEqual(['fresh', 120_000]);
       } else {
         expect(h.codex.start).not.toHaveBeenCalled();
         expect(h.handleRuntimeFailure).toHaveBeenCalledOnce();
