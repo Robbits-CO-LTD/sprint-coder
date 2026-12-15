@@ -486,12 +486,13 @@ export class CodexRuntimeAdapter {
           if (!confirmed) this.quarantined = true;
           return confirmed;
         }));
+    let rootExitCode: number | null = null;
     let reapTimer: ReturnType<typeof setTimeout> | undefined;
     let closing = false;
     // Child exit can precede the last buffered RPC. Allow a bounded drain before forced cleanup.
     const boundClose = (): void => {
       if (reapTimer || closing) return;
-      reapTimer = setTimeout(() => finishExit(null), 5_000);
+      reapTimer = setTimeout(() => finishExit(rootExitCode), 5_000);
       reapTimer.unref?.();
     };
     const control: ActiveProcess = {
@@ -965,7 +966,8 @@ export class CodexRuntimeAdapter {
       );
     };
     if (runtimeCliStopOnRootExitSupported())
-      child.once('exit', () => {
+      child.once('exit', (code) => {
+        rootExitCode = code;
         // Owned descendants can keep inherited pipes open after the root exits, delaying close.
         boundClose();
         void stop().then((confirmed) => {

@@ -2435,6 +2435,20 @@ describe('persistent total', () => {
     await t.close();
     expect(t.release).toHaveBeenCalledOnce();
   });
+  it.each([0, 1, null])(
+    'uses root exit %s when close is delayed past the drain budget',
+    async (code) => {
+      const t = await launch('persistent');
+      await t.accept();
+      t.complete();
+      t.child.emit('exit', code);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(t.events('completed')).toHaveLength(code === 0 ? 1 : 0);
+      expect(t.fail).toHaveBeenCalledTimes(code === 0 ? 0 : 1);
+      await t.close(code ?? -1);
+      expect(t.events('completed')).toHaveLength(code === 0 ? 1 : 0);
+    },
+  );
   it('bounds a missing close separately and ignores a late close', async () => {
     const t = await launch('persistent', 120000);
     await t.accept();
