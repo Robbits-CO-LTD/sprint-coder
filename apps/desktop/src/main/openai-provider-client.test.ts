@@ -496,7 +496,8 @@ describe('official persistent turn (synthetic HTTP only)', () => {
       { ...payload, input },
       { ...payload, input: [...input, ...second, result('c')] },
     ]);
-    expect(turn.authorize).toHaveBeenCalledTimes(6);
+    // One additional grant check after the first audit, never a second audit.
+    expect(turn.authorize).toHaveBeenCalledTimes(7);
     expect(turn.runTool).toHaveBeenNthCalledWith(
       1,
       { callId: 'a', name: 'lookup', input: {} },

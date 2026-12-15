@@ -3,7 +3,11 @@ import { createHash } from 'node:crypto';
 import { toolValueMatchesSchema } from '@sprint-coder/domain';
 import { digestCanonical } from './context-compiler';
 import { authorizeOfficialApiProviderEgress, type ProviderEgressInput } from './provider-egress';
-import { secureProviderFetch } from './provider-endpoint-policy';
+import {
+  fetchWithProviderEndpointPolicy,
+  ProviderEndpointPolicy,
+  secureProviderFetch,
+} from './provider-endpoint-policy';
 import {
   providerExecutionRequestSchema,
   providerMessageToolCallSchema,
@@ -331,6 +335,7 @@ export class OpenAIProviderClient implements ProviderRuntime {
     let deadline: number | undefined;
     let wait: ReturnType<typeof setTimeout> | undefined;
     let call: ReturnType<typeof setTimeout> | undefined;
+    let awaitingResponse = false;
     const termination: { reason: 'first_event' | 'idle' | 'budget' | 'stopped' } = {
       reason: 'stopped',
     };
@@ -418,7 +423,14 @@ export class OpenAIProviderClient implements ProviderRuntime {
                 !eligible()
               )
                 throw new PersistentResponseError('denied');
+              // The synchronous egress audit can itself outlast the initial grant.
+              if (round === 1 && authorize() !== true) throw new PersistentResponseError('denied');
               check();
+              awaitingResponse = true;
+            },
+            () => {
+              check();
+              if (!eligible() || !currentTask()) throw new PersistentResponseError('denied');
             },
           ),
         ]);
@@ -449,6 +461,9 @@ export class OpenAIProviderClient implements ProviderRuntime {
               if (controller.signal.aborted) return;
               clearTimeout(wait);
               wait = setTimeout(() => timeout('idle'), PROVIDER_IDLE_TIMEOUT_MS);
+            },
+            () => {
+              awaitingResponse = false;
             },
           ),
         ]);
@@ -497,9 +512,12 @@ export class OpenAIProviderClient implements ProviderRuntime {
       }
       return { status: 'round_limit' } as const;
     } catch (error) {
-      if (controller.signal.aborted)
+      if (controller.signal.aborted && termination.reason !== 'budget')
         return { status: termination.reason, serverStopConfirmed: false } as const;
-      if (error instanceof ProviderQuotaExceededError) return { status: 'budget' } as const;
+      if (controller.signal.aborted || error instanceof ProviderQuotaExceededError)
+        return awaitingResponse
+          ? ({ status: 'budget', serverStopConfirmed: false } as const)
+          : ({ status: 'budget' } as const);
       return {
         status: error instanceof PersistentResponseError ? error.reason : 'disconnected',
       } as const;
@@ -538,6 +556,7 @@ export class OpenAIProviderClient implements ProviderRuntime {
     signal: AbortSignal,
     init: RequestInit,
     beforeSend?: () => void,
+    beforeLookup?: () => void,
   ): Promise<Response> {
     const credential = await this.resolveCredential(connection);
     if (credential.apiKey.trim().length === 0) throw new Error('OpenAI API key is missing');
@@ -546,8 +565,21 @@ export class OpenAIProviderClient implements ProviderRuntime {
     if (credential.organizationId !== undefined)
       headers.set('OpenAI-Organization', credential.organizationId);
     if (credential.projectId !== undefined) headers.set('OpenAI-Project', credential.projectId);
+    const url = `${OPENAI_API_BASE_URL}${path}`;
+    const request = { ...init, headers, signal };
+    if (beforeSend && this.providerFetch === secureProviderFetch) {
+      // DNS may outlive a grant. Audit the exact payload once, just before transport.
+      beforeLookup?.();
+      return fetchWithProviderEndpointPolicy(
+        new ProviderEndpointPolicy(),
+        url,
+        request,
+        undefined,
+        beforeSend,
+      );
+    }
     beforeSend?.();
-    return this.providerFetch(`${OPENAI_API_BASE_URL}${path}`, { ...init, headers, signal });
+    return this.providerFetch(url, request);
   }
 }
 

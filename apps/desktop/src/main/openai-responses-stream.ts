@@ -173,6 +173,7 @@ export async function readPersistentResponse(
   seen: Set<string>,
   previousDeadline: number | undefined,
   progress: () => void,
+  onCompleted: () => void,
 ) {
   let id: string | undefined;
   let sequence = -1;
@@ -267,6 +268,8 @@ export async function readPersistentResponse(
         Array.isArray(response.output) &&
         response.output.length > 0,
     );
+    // The server finished even if local processing of this snapshot exceeds a quota.
+    onCompleted();
     const output: unknown[] = response.output;
     let deadline = previousDeadline;
     const calls: { callId: string; name: string; arguments: string }[] = [];

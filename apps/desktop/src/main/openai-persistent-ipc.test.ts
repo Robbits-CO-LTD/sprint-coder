@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import type * as Undici from 'undici';
 import {
   READ_FILE_TOOL,
   LIST_WORKSPACE_TOOL,
@@ -6,9 +7,17 @@ import {
 } from './provider-workspace-tools';
 import { ToolAuthorizationDeniedError } from './tool-broker';
 import { IpcRouter } from './ipc';
+import type { TurnStreamingResources } from './turn-streaming-resources';
 import { OpenAIProviderClient } from './openai-provider-client';
 import { IPC_CHANNELS, turnQueueInputSchema, turnStartInputSchema } from '@sprint-coder/contracts';
 
+// Exercise the production endpoint policy without any real DNS or network traffic.
+const { lookup, transport } = vi.hoisted(() => ({ lookup: vi.fn(), transport: vi.fn() }));
+vi.mock('node:dns/promises', () => ({ lookup }));
+vi.mock('undici', async (original) => ({
+  ...(await original<typeof Undici>()),
+  fetch: transport,
+}));
 vi.mock('electron', () => ({
   app: { isPackaged: false },
   ipcMain: { on: vi.fn() },
@@ -57,11 +66,11 @@ function response(id: string, output: unknown[]) {
   ];
   return new Response(frames.map((f) => 'data: ' + JSON.stringify(f) + '\n\n').join(''));
 }
-function setup(credential = () => ({ apiKey: 'synthetic' })) {
+function setup(credential = () => ({ apiKey: 'synthetic' }), useEndpointPolicy = false) {
   const post = vi.fn(
     async (_url: unknown, _init?: RequestInit) => new Response(null, { status: 400 }),
   );
-  const runtime = new OpenAIProviderClient(credential, post);
+  const runtime = new OpenAIProviderClient(credential, useEndpointPolicy ? undefined : post);
   const catalog = {
     revision: 1,
     checkedAt: 1,
@@ -83,6 +92,7 @@ function setup(credential = () => ({ apiKey: 'synthetic' })) {
   const failed = vi.fn();
   const progress = vi.fn();
   const router = Object.create(IpcRouter.prototype) as {
+    createTurnStreamingResources(): TurnStreamingResources;
     register(): void;
     issueOfficialOffer(id: string, selection: unknown): { token: string } | undefined;
     consumeOfficialOffer(id: string, token: string): unknown;
@@ -91,6 +101,11 @@ function setup(credential = () => ({ apiKey: 'synthetic' })) {
   const quarantinedRuntimeTasks = new Set<string>();
   const healthy = vi.fn(async () => {});
   const refused = vi.fn();
+  const streaming = router.createTurnStreamingResources();
+  const window = {
+    isDestroyed: () => false,
+    webContents: { isDestroyed: () => false, send: progress, once: vi.fn() },
+  };
   Object.assign(router, {
     quarantinedRuntimeTasks,
     quarantinedRuntimeKinds: new Set(),
@@ -98,7 +113,8 @@ function setup(credential = () => ({ apiKey: 'synthetic' })) {
     finishQuarantinedRuntimeStart: refused,
     assertTurnWorkspaceHealthy: healthy,
     turnWorkspaceByTurn: new Map(),
-    turnStreamingResources: { begin: () => ({}) },
+    window,
+    turnStreamingResources: streaming,
     selectionEpoch: 0,
     providerRegistry: { resolve: () => runtime },
     modelCatalog: catalog,
@@ -111,6 +127,7 @@ function setup(credential = () => ({ apiKey: 'synthetic' })) {
       changeStage: vi.fn(),
       appendDelta,
       recordTurnProviderUsage: usage,
+      recordRuntimeFailureDiagnostic: () => ({ diagnosticId: 'diagnostic' }),
     },
     providerVerification: { requireVerifiedForExecution: async () => connection },
     ensureProviderEndpointConsent: vi.fn(),
@@ -141,17 +158,17 @@ function setup(credential = () => ({ apiKey: 'synthetic' })) {
       finishTurn: vi.fn(),
     },
     dispatchManagedRuntimeTool: dispatch,
-    pushReasoning: progress,
     beginProviderSynthesis: vi.fn(),
     completeProviderTeamTurn: complete,
-    finishProviderFailureWithDiagnostic: failed,
-    finishAndAdvance: vi.fn(),
+    finishAndAdvance: failed,
     cancelProviderExecution: vi.fn(async () => {}),
   });
   const issue = () => router.issueOfficialOffer(taskId, selection);
   const consume = (token: string) => router.consumeOfficialOffer(taskId, token);
-  const run = async () => {
-    const grant = consume(issue()!.token);
+  const run = async (offerAgeMs = 0) => {
+    const token = issue()!.token;
+    if (offerAgeMs) vi.setSystemTime(Date.now() + offerAgeMs);
+    const grant = consume(token);
     active.mockReturnValue(turnId);
     await router.startSelectedRuntime(
       {
@@ -174,6 +191,7 @@ function setup(credential = () => ({ apiKey: 'synthetic' })) {
       false,
       grant,
     );
+    streaming.release(turnId);
   };
   return {
     run,
@@ -212,7 +230,6 @@ describe('official persistent IPC', () => {
     Object.assign(router, {
       handle: register,
       handleMutation: register,
-      window: { webContents: { once: vi.fn() } },
       codexRuntime: { probe },
       claudeRuntime: { probe },
       grokRuntime: { probe },
@@ -355,7 +372,6 @@ describe('official persistent IPC', () => {
       Object.assign(router, {
         handle: register,
         handleMutation: register,
-        window: { webContents: { once: vi.fn() } },
         assertChatAiConnected: vi.fn(),
         resolveTurnSkills: async () => [],
         refreshTeamOfferWorkspace: vi.fn(),
@@ -586,11 +602,264 @@ describe('official persistent IPC', () => {
       expect.objectContaining({ inputTokens: 8, outputTokens: 4 }),
     );
     expect(appendDelta).toHaveBeenCalledWith(taskId, turnId, expect.any(String), 'answer');
-    expect(progress).toHaveBeenCalledWith(taskId, turnId, expect.stringContaining('UTC'));
+    expect(progress).toHaveBeenCalledExactlyOnceWith(IPC_CHANNELS.reasoningEvent, {
+      taskId,
+      turnId,
+      truncated: false,
+      text: expect.stringContaining('持続推論の期限（UTC） 2099-01-01T00:00:00.000Z'),
+    });
     expect(complete).toHaveBeenCalledOnce();
     expect(
       JSON.stringify([appendDelta.mock.calls, progress.mock.calls, usage.mock.calls]),
     ).not.toContain('opaque');
+  });
+  const toolRound = (n: number) =>
+    response('r' + n, [
+      ...(n === 1 ? [deadline] : []),
+      { type: 'function_call', call_id: 'a' + n, name: 'read_file', arguments: '{"path":"a"}' },
+    ]);
+  it.each(['call', 'turn', 'quota', 'tool'] as const)(
+    'reports the remote state at the %s limit',
+    async (limit) => {
+      vi.useFakeTimers();
+      try {
+        const { run, post, dispatch, appendDelta, progress, failed } = setup();
+        let stream!: ReadableStreamDefaultController<Uint8Array>;
+        const emit = (frame: unknown) =>
+          stream.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(frame) + '\n\n'));
+        if (limit === 'turn' || limit === 'tool') {
+          post.mockResolvedValueOnce(toolRound(1));
+          dispatch.mockImplementationOnce(async () => {
+            await new Promise<void>((resolve) =>
+              setTimeout(resolve, limit === 'turn' ? 1799000 : 1800001),
+            );
+            return { content: 'ok', path: 'a', truncated: false };
+          });
+        }
+        post.mockImplementationOnce(async () => {
+          if (limit === 'quota') vi.setSystemTime(Date.now() + 900001);
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                stream = controller;
+                emit({ type: 'response.created', response: { id: 'live' } });
+                emit({ type: 'response.output_item.added', output_index: 0, item: { id: 'msg' } });
+              },
+            }),
+          );
+        });
+        const pending = run();
+        if (limit === 'call') {
+          for (let i = 1; i < 15; i++) {
+            await vi.advanceTimersByTimeAsync(60000);
+            emit({
+              type: 'response.output_text.delta',
+              output_index: 0,
+              item_id: 'msg',
+              sequence_number: i,
+              delta: 'private',
+            });
+          }
+          await vi.advanceTimersByTimeAsync(60000);
+        } else if (limit !== 'quota') {
+          await vi.advanceTimersByTimeAsync(120);
+          expect(progress).toHaveBeenCalledExactlyOnceWith(
+            IPC_CHANNELS.reasoningEvent,
+            expect.objectContaining({ text: expect.stringContaining('2099-01-01T00:00:00.000Z') }),
+          );
+          await vi.advanceTimersByTimeAsync(1800000 - 120);
+        }
+        await pending;
+        expect(post).toHaveBeenCalledTimes(limit === 'turn' ? 2 : 1);
+        expect(failed).toHaveBeenCalledOnce();
+        expect(appendDelta).toHaveBeenCalledOnce();
+        const text = appendDelta.mock.calls[0]?.[3];
+        expect(text).toContain('実行上限');
+        expect(text).not.toContain('private');
+        if (limit === 'tool') expect(text).not.toMatch(/未確認|費用/);
+        else {
+          expect(text).toContain('停止は未確認');
+          expect(text).toContain('費用');
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+  it('reports the local round limit after 32 completed responses without a pending request', async () => {
+    const { run, post, dispatch, appendDelta, progress } = setup();
+    let count = 0;
+    post.mockImplementation(async () => toolRound(++count));
+    await run();
+    expect(post).toHaveBeenCalledTimes(32);
+    expect(dispatch).toHaveBeenCalledTimes(31);
+    expect(progress).toHaveBeenCalledOnce();
+    expect(appendDelta).toHaveBeenCalledExactlyOnceWith(
+      taskId,
+      turnId,
+      expect.any(String),
+      'アプリの実行上限に達しました。',
+    );
+  });
+  it('treats excess tool calls in an already completed response as a local limit', async () => {
+    const { run, post, dispatch, appendDelta } = setup();
+    post.mockResolvedValueOnce(
+      response('done', [
+        deadline,
+        ...Array.from({ length: 129 }, (_, i) => ({
+          type: 'function_call',
+          call_id: 'a' + i,
+          name: 'read_file',
+          arguments: '{"path":"a"}',
+        })),
+      ]),
+    );
+    await run();
+    expect(post).toHaveBeenCalledOnce();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(appendDelta).toHaveBeenCalledExactlyOnceWith(
+      taskId,
+      turnId,
+      expect.any(String),
+      'アプリの実行上限に達しました。',
+    );
+  });
+  it.each(['valid', 'expired', 'changed', 'deadline', 'inactive'])(
+    'checks the %s grant after endpoint preparation',
+    async (scenario) => {
+      vi.useFakeTimers();
+      try {
+        const { run, catalog, dispatch, active } = setup(undefined, true);
+        const addresses = [{ address: '93.184.216.34', family: 4 }];
+        lookup.mockReset();
+        transport.mockReset();
+        if (scenario === 'deadline') {
+          lookup.mockResolvedValueOnce(addresses);
+          transport.mockResolvedValueOnce(
+            response('first', [
+              { ...deadline, deadline: new Date(Date.now() + 1000).toISOString() },
+              { type: 'function_call', call_id: 'a', name: 'read_file', arguments: '{"path":"a"}' },
+            ]),
+          );
+        }
+        lookup.mockImplementationOnce(async () => {
+          if (scenario === 'expired') vi.setSystemTime(Date.now() + 1001);
+          if (scenario === 'inactive') active.mockReturnValue(null);
+          if (scenario === 'changed') catalog.available = false;
+          if (scenario === 'deadline') vi.setSystemTime(Date.now() + 1001);
+          return addresses;
+        });
+        transport.mockResolvedValueOnce(new Response(null, { status: 400 }));
+        await run(scenario === 'expired' ? 299000 : 0);
+        expect(lookup).toHaveBeenCalledTimes(scenario === 'deadline' ? 2 : 1);
+        expect(dispatch).toHaveBeenCalledTimes(scenario === 'deadline' ? 1 : 0);
+        expect(transport).toHaveBeenCalledTimes(
+          scenario === 'valid' || scenario === 'deadline' ? 1 : 0,
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+  it.each([0, 1, 2])('checks the last millisecond of consent after a %ims audit', async (delay) => {
+    vi.useFakeTimers();
+    try {
+      const { router, run } = setup(undefined, true);
+      lookup.mockReset().mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }]);
+      transport.mockReset().mockResolvedValueOnce(new Response(null, { status: 400 }));
+      const evaluate = vi.fn(() => {
+        vi.setSystemTime(Date.now() + delay);
+        return { decision: 'allow', permit: {} };
+      });
+      Object.assign(router, {
+        permissionBroker: { evaluate, revalidate: () => ({ valid: true }) },
+      });
+      await run(299999);
+      expect(evaluate).toHaveBeenCalledOnce();
+      expect(transport).toHaveBeenCalledTimes(delay === 0 ? 1 : 0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it.each(['continue', 'deadline', 'turn', 'stop'])(
+    'checks %s at the second audit after initial consent has expired',
+    async (scenario) => {
+      vi.useFakeTimers();
+      try {
+        const { router, run, dispatch, complete } = setup(undefined, true);
+        lookup.mockReset().mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+        const offerAgeMs = 299999;
+        const cutoff = Date.now() + offerAgeMs + 1000;
+        transport
+          .mockReset()
+          .mockResolvedValueOnce(
+            response('first', [
+              { ...deadline, deadline: new Date(cutoff).toISOString() },
+              { type: 'function_call', call_id: 'a', name: 'read_file', arguments: '{"path":"a"}' },
+            ]),
+          )
+          .mockResolvedValueOnce(
+            response('second', [
+              {
+                type: 'message',
+                role: 'assistant',
+                content: [{ type: 'output_text', text: 'answer' }],
+              },
+            ]),
+          );
+        const evaluate = vi.fn(() => ({ decision: 'allow', permit: {} }));
+        const revalidate = vi.fn(() => {
+          if (evaluate.mock.calls.length === 2) {
+            if (scenario === 'deadline') vi.setSystemTime(cutoff);
+            if (scenario === 'turn') vi.setSystemTime(Date.now() + 1800000);
+            if (scenario === 'stop') Reflect.get(router, 'providerAbortByTurn').get(turnId).abort();
+          }
+          return { valid: true };
+        });
+        Object.assign(router, { permissionBroker: { evaluate, revalidate } });
+        dispatch.mockImplementationOnce(async () => {
+          vi.setSystemTime(Date.now() + 2);
+          return { content: 'ok', path: 'a', truncated: false };
+        });
+        await run(offerAgeMs);
+        expect(evaluate).toHaveBeenCalledTimes(2);
+        expect(revalidate).toHaveBeenCalledTimes(2);
+        expect(dispatch).toHaveBeenCalledOnce();
+        expect(transport).toHaveBeenCalledTimes(scenario === 'continue' ? 2 : 1);
+        expect(complete).toHaveBeenCalledTimes(scenario === 'continue' ? 1 : 0);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+  it('does not send on cancellation during the audit and admits only a fresh grant', async () => {
+    const { router, run, complete, active } = setup(undefined, true);
+    lookup.mockReset().mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+    transport
+      .mockReset()
+      .mockResolvedValueOnce(
+        response('fresh', [
+          deadline,
+          { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'fresh' }] },
+        ]),
+      );
+    const evaluate = vi.fn(() => ({ decision: 'allow', permit: {} }));
+    const revalidate = vi
+      .fn(() => ({ valid: true }))
+      .mockImplementationOnce(() => {
+        Reflect.get(router, 'providerAbortByTurn').get(turnId).abort();
+        return { valid: true };
+      });
+    Object.assign(router, { permissionBroker: { evaluate, revalidate } });
+    await run();
+    expect(evaluate).toHaveBeenCalledOnce();
+    expect(transport).not.toHaveBeenCalled();
+    active.mockReturnValue(null); // The canceled turn has ended before the next explicit request.
+    await run();
+    expect(evaluate).toHaveBeenCalledTimes(2);
+    expect(revalidate).toHaveBeenCalledTimes(2);
+    expect(transport).toHaveBeenCalledOnce();
+    expect(complete).toHaveBeenCalledOnce();
   });
   it('does not retry a rejected persistent request without tools', async () => {
     const { run, post, failed, complete } = setup();

@@ -1490,15 +1490,16 @@ export class IpcRouter {
   private readonly providerAbortByTurn = new Map<string, AbortController>();
   private readonly providerExecutionIdByTurn = new Map<string, string>();
   private readonly providerCancellationByExecution = new Map<string, Promise<void>>();
-  private readonly turnStreamingResources = new TurnStreamingResources(
-    (taskId, turnId, { text, truncated }) => {
+  private readonly turnStreamingResources = this.createTurnStreamingResources();
+  private createTurnStreamingResources() {
+    return new TurnStreamingResources((taskId, turnId, { text, truncated }) => {
       if (this.window.isDestroyed() || this.window.webContents.isDestroyed()) return;
       this.window.webContents.send(
         IPC_CHANNELS.reasoningEvent,
         reasoningBatchSchema.parse({ taskId, turnId, text, truncated }),
       );
-    },
-  );
+    });
+  }
   // The immutable Workspace snapshot and per-root baselines owned by each Turn.
   private readonly turnWorkspaceByTurn = new Map<string, EffectiveWorkspaceSet>();
   private readonly baselinesByTurn = new Map<string, ReadonlyMap<string, EditBaselines>>();
@@ -10494,7 +10495,7 @@ export class IpcRouter {
             broker: this.permissionBroker,
             knownWorkspaceRoots: roots,
             knownWorkspaceLabels: workspaceRootLabels(started.workspaceSet.roots),
-            authorize: () => (notified || Date.now() < official.expires) && current(),
+            authorize: () => current() && (notified || Date.now() < official.expires),
             onRound: (deadline, next) => {
               if (next) {
                 usage = mergeProviderTurnUsage(usage, next);
@@ -10505,7 +10506,8 @@ export class IpcRouter {
                 this.pushReasoning(
                   taskId,
                   started.turnId,
-                  '持続推論の期限（UTC） ' + new Date(deadline).toISOString(),
+                  // End the line so the streaming redactor can release this notice before close.
+                  '持続推論の期限（UTC） ' + new Date(deadline).toISOString() + '\n',
                 );
               }
             },
@@ -10546,6 +10548,14 @@ export class IpcRouter {
           return;
         if (result.status !== 'completed') {
           const reason = result.status;
+          if (
+            reason === 'budget' &&
+            'serverStopConfirmed' in result &&
+            result.serverStopConfirmed === false
+          )
+            throw fail(
+              'アプリの実行上限に達しました。サーバーの停止は未確認です。追加の費用が発生する可能性があります。',
+            );
           throw fail(
             reason === 'deadline'
               ? '持続推論の期限を過ぎました。'
