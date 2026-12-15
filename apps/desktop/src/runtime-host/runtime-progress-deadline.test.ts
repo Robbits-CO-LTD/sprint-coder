@@ -133,6 +133,33 @@ describe('RuntimeProgressDeadline', () => {
     }
   });
 
+  it.each(['approval', 'tool'])('keeps the accepted total active during %s', (wait) => {
+    vi.useFakeTimers();
+    try {
+      const timeout = vi.fn();
+      const deadline = new RuntimeProgressDeadline(
+        { firstEventMs: 45000, idleMs: 90000, totalMs: 600000 },
+        timeout,
+      );
+      deadline.start();
+      vi.advanceTimersByTime(10000);
+      expect(deadline.acceptTotal(120000)).toBe(true);
+      const resumeApproval = deadline.pauseActivity();
+      const resumeTool = deadline.pauseActivity();
+      if (wait === 'tool') resumeApproval();
+      else resumeTool();
+      vi.advanceTimersByTime(109999);
+      expect(timeout).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      resumeApproval();
+      resumeTool();
+      expect(timeout).toHaveBeenCalledExactlyOnceWith('total');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('leaves no timer after a completed Turn stops the deadline', () => {
     vi.useFakeTimers();
     try {

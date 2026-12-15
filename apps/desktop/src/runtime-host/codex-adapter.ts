@@ -35,7 +35,7 @@ import type {
   RuntimeTeamMcpOption,
   RuntimeWorkspaceSet,
 } from './protocol';
-import { runtimeWorkspaceSetFromLegacyPath } from './protocol';
+import { CODEX_LONG_TURN_MS, runtimeWorkspaceSetFromLegacyPath } from './protocol';
 import {
   RUNTIME_AUTH_PROBE_TIMEOUT_MS,
   RUNTIME_VERSION_PROBE_TIMEOUT_MS,
@@ -73,12 +73,9 @@ import {
 } from './codex-skill-isolation';
 
 type ActiveProcess = {
-  child: ChildProcessWithoutNullStreams;
   canceled: boolean;
-  cleanup: () => void;
   stop: () => Promise<boolean>;
-  rejectPending: (error: Error) => void;
-  releaseLocalImages: () => void;
+  cancel: () => Promise<boolean>;
 };
 type EmitEvent = (event: RuntimeCanonicalEvent) => void;
 type EmitError = (error: PublicError, diagnostic?: RuntimeFailureDiagnostic) => void;
@@ -294,6 +291,7 @@ export class CodexRuntimeAdapter {
     runtimeProcessStarted?: (pid: number) => void | boolean,
     toolCatalogSnapshot?: ToolCatalogSnapshot,
     invokeManagedTool?: InvokeManagedTool,
+    persistentTotalMs?: number,
   ): void {
     let localImageReleasePromise: Promise<void> | null = null;
     const releaseLocalImages = (): Promise<void> => {
@@ -488,13 +486,27 @@ export class CodexRuntimeAdapter {
           if (!confirmed) this.quarantined = true;
           return confirmed;
         }));
+    let reapTimer: ReturnType<typeof setTimeout> | undefined;
+    let closing = false;
+    // Child exit can precede the last buffered RPC. Allow a bounded drain before forced cleanup.
+    const boundClose = (): void => {
+      if (reapTimer || closing) return;
+      reapTimer = setTimeout(() => finishExit(null), 5_000);
+      reapTimer.unref?.();
+    };
     const control: ActiveProcess = {
-      child,
-      stop,
       canceled: false,
-      cleanup,
-      rejectPending,
-      releaseLocalImages: () => void releaseLocalImages(),
+      stop: () => {
+        deadline.stop();
+        boundClose();
+        return stop();
+      },
+      cancel: () => {
+        control.canceled = true;
+        rejectPending(new Error('Codex runtime canceled'));
+        void releaseLocalImages();
+        return control.stop();
+      },
     };
     this.active.set(turnId, control);
 
@@ -514,11 +526,10 @@ export class CodexRuntimeAdapter {
               bufferedEventBytes += byteLength;
             }
           };
-    if (process.platform !== 'win32' && localImages === undefined && teamMcp === undefined)
-      accepted();
 
     let failed = false;
     let sawCompletion = false;
+    let completion: Extract<RuntimeCanonicalEvent, { type: 'completed' }> | undefined;
     let stageIndex = -1;
     const assistantMessageId = randomUUID();
     const agentMessageBoundary = new CodexAgentMessageBoundary();
@@ -530,14 +541,26 @@ export class CodexRuntimeAdapter {
     let activeThreadId: string | null = null;
     const send = (method: string, params: unknown): Promise<unknown> =>
       new Promise((resolve, reject) => {
+        if (closing || control.canceled || failed || sawCompletion) {
+          reject(new Error('Codex turn ended'));
+          return;
+        }
         const id = nextRequestId++;
+        const line = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
+        // Image verification and serialization can outlast the budget before the timer runs.
+        if (!deadline.checkTotal()) {
+          reject(new Error('Codex runtime timed out'));
+          return;
+        }
         pending.set(id, { resolve, reject });
-        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+        child.stdin.write(line);
       });
     const sendResponse = (id: number | string, result: unknown): void => {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`);
     };
-    const effectiveTimeoutMs = teamMcp === undefined ? this.timeoutMs : 60 * 60_000;
+    const startedAtMs = Date.now();
+    const initialMs = teamMcp === undefined ? this.timeoutMs : CODEX_LONG_TURN_MS;
+    const effectiveTimeoutMs = Math.min(initialMs, persistentTotalMs ?? initialMs);
     const deadline = new RuntimeProgressDeadline(
       {
         firstEventMs: RUNTIME_FIRST_EVENT_TIMEOUT_MS,
@@ -558,8 +581,10 @@ export class CodexRuntimeAdapter {
       },
     );
     deadline.start();
+    if (process.platform !== 'win32' && localImages === undefined && teamMcp === undefined)
+      accepted();
     child.stdin.on('error', () => {
-      if (failed || control.canceled || sawCompletion) return;
+      if (failed || control.canceled || sawCompletion || closing) return;
       failed = true;
       rejectPending(new Error('Codex stdin failed'));
       void releaseLocalImages();
@@ -571,7 +596,8 @@ export class CodexRuntimeAdapter {
     });
 
     createInterface({ input: child.stdout }).on('line', (line) => {
-      if (failed || control.canceled || line.trim() === '') return;
+      if (failed || control.canceled || closing || line.trim() === '') return;
+      if (!sawCompletion && !deadline.checkTotal()) return;
       deadline.progress();
       try {
         const message = JSON.parse(line) as Record<string, unknown>;
@@ -585,6 +611,7 @@ export class CodexRuntimeAdapter {
           }
           return;
         }
+        if (sawCompletion) return;
         if (
           (typeof message['id'] === 'number' || typeof message['id'] === 'string') &&
           typeof message['method'] === 'string'
@@ -688,7 +715,7 @@ export class CodexRuntimeAdapter {
               });
             })
             .catch(() => {
-              if (failed || control.canceled) return;
+              if (failed || control.canceled || sawCompletion || closing) return;
               failed = true;
               failWithDiagnostic(
                 publicError(
@@ -716,7 +743,11 @@ export class CodexRuntimeAdapter {
           );
         handleCodexNotification(
           message,
-          emitRuntime,
+          (event) => {
+            // A successful notification is provisional until the owned process tree is gone.
+            if (event.type === 'completed') completion = event;
+            else emitRuntime(event);
+          },
           assistantMessageId,
           agentMessageBoundary,
           (stage) => {
@@ -724,6 +755,9 @@ export class CodexRuntimeAdapter {
           },
           () => {
             sawCompletion = true;
+            deadline.stop();
+            // Bound graceful shutdown independently from CLI activity and total time.
+            boundClose();
             child.stdin.end();
           },
         );
@@ -746,6 +780,7 @@ export class CodexRuntimeAdapter {
     });
     void (async () => {
       try {
+        if (control.canceled) return;
         await send('initialize', {
           clientInfo: {
             name: 'sprint-coder',
@@ -836,7 +871,7 @@ export class CodexRuntimeAdapter {
         activeThreadId = threadId;
         emitRuntime({ type: 'thread', threadId });
         await localImages?.beforeTurnStart();
-        if (failed || control.canceled || sawCompletion) return;
+        if (failed || control.canceled || sawCompletion || closing) return;
         const turnResult = await send('turn/start', {
           threadId,
           input: buildCodexTurnInput(
@@ -848,12 +883,18 @@ export class CodexRuntimeAdapter {
           ...(multiRoot ? { cwd, runtimeWorkspaceRoots } : {}),
           ...(effort === undefined || effort === '' ? {} : { effort }),
         });
-        if (failed || control.canceled) return;
+        if (failed || control.canceled || closing) return;
         if (effort === 'persistent' && !sawCompletion) {
           const turn = asRecord(asRecord(turnResult)['turn']);
           requiredString(turn['id'], 'turn id');
           if (turn['status'] !== 'inProgress') throw new Error('Unexpected persistent turn status');
-          emitRuntime({ type: 'persistent_accepted' });
+          if (persistentTotalMs !== undefined) {
+            if (!deadline.acceptTotal(persistentTotalMs)) return;
+            emitRuntime({
+              type: 'persistent_accepted',
+              deadlineAtMs: startedAtMs + persistentTotalMs,
+            });
+          } else emitRuntime({ type: 'persistent_accepted' });
         }
         if (localImages !== undefined) {
           accepted();
@@ -863,7 +904,7 @@ export class CodexRuntimeAdapter {
           bufferedEventBytes = 0;
         }
       } catch (error) {
-        if (failed || control.canceled) return;
+        if (failed || control.canceled || closing) return;
         failed = true;
         failWithDiagnostic(
           multiRoot && isUnsupportedMultiRootError(error)
@@ -890,6 +931,8 @@ export class CodexRuntimeAdapter {
     // tool arguments, paths, or credentials, so its text must never cross the Runtime boundary.
     child.stderr.on('data', (chunk: Buffer) => diagnostics.recordStderr(chunk));
     child.once('error', (error) => {
+      if (closing) return;
+      void control.stop();
       rejectPending(error);
       void releaseLocalImages();
       if (failed || control.canceled) return;
@@ -924,25 +967,35 @@ export class CodexRuntimeAdapter {
     if (runtimeCliStopOnRootExitSupported())
       child.once('exit', () => {
         // Owned descendants can keep inherited pipes open after the root exits, delaying close.
-        deadline.stop();
-        void control.stop().then((confirmed) => {
+        boundClose();
+        void stop().then((confirmed) => {
           if (!confirmed) reportUnconfirmedStop();
         });
       });
-    child.once('close', (code) => {
+    const finishExit = (code: number | null): void => {
+      if (closing) return;
+      closing = true;
       deadline.stop();
+      if (reapTimer) clearTimeout(reapTimer);
+      rejectPending(new Error('Codex runtime exited'));
+      void releaseLocalImages();
       void control.stop().then((confirmed) => {
         if (!confirmed) {
           reportUnconfirmedStop();
           return;
         }
-        deadline.stop();
-        rejectPending(new Error('Codex runtime exited'));
-        void releaseLocalImages();
         this.active.delete(turnId);
         cleanup();
         const exitCode = code ?? -1;
-        if (!control.canceled && !failed && (exitCode !== 0 || !sawCompletion)) {
+        if (
+          !control.canceled &&
+          !failed &&
+          exitCode === 0 &&
+          completion &&
+          (localImages === undefined || imagesAccepted)
+        ) {
+          emit(completion);
+        } else if (!control.canceled && !failed) {
           failed = true;
           failWithDiagnostic(
             publicError('RUNTIME_FAILED', 'Codex runtimeが正常に完了しませんでした。', true),
@@ -951,16 +1004,14 @@ export class CodexRuntimeAdapter {
         }
         exited(exitCode, control.canceled);
       });
-    });
+    };
+    child.once('close', finishExit);
   }
 
   async cancel(turnId: string): Promise<boolean> {
     const control = this.active.get(turnId);
     if (control === undefined) return false;
-    control.canceled = true;
-    control.rejectPending(new Error('Codex runtime canceled'));
-    control.releaseLocalImages();
-    return !(await control.stop());
+    return !(await control.cancel());
   }
 
   dispose(): void {

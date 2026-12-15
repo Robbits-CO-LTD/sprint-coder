@@ -84,6 +84,27 @@ describe('Runtime Host protocol', () => {
     ).toBe(false);
   });
 
+  it('bounds the explicit persistent budget and the correlated deadline event', () => {
+    const start = {
+      ...startEnvelope(),
+      model: 'gpt-6.3-astra',
+      effort: 'persistent',
+      persistentTotalMs: 120000,
+    };
+    expect(isMainToRuntimeEnvelope(start)).toBe(true);
+    expect(isMainToRuntimeEnvelope({ ...start, model: 'auto' })).toBe(false);
+    expect(isMainToRuntimeEnvelope({ ...start, effort: 'high' })).toBe(false);
+    for (const persistentTotalMs of [0, -1, 0.5, NaN, Infinity, 3600001, '120000'])
+      expect(isMainToRuntimeEnvelope({ ...start, persistentTotalMs })).toBe(false);
+    const event = { type: 'persistent_accepted', deadlineAtMs: Date.now() + 120000 };
+    const envelope = { ...start, type: 'event', event };
+    expect(isRuntimeToMainEnvelope(envelope)).toBe(true);
+    expect(isRuntimeToMainEnvelope({ ...envelope, event: { ...event, deadlineAtMs: -1 } })).toBe(
+      false,
+    );
+    expect(isRuntimeToMainEnvelope({ ...envelope, event: { ...event, extra: true } })).toBe(false);
+  });
+
   it('accepts only a non-empty unique canonical Team MCP tool subset', () => {
     const valid = {
       ...startEnvelope(),

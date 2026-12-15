@@ -55,6 +55,10 @@ vi.mock('./owned-cli-process', async (importOriginal) => {
   const actual = await importOriginal<typeof OwnedCliProcess>();
   return {
     ...actual,
+    stopOwnedCliProcess: (child: Parameters<typeof actual.stopOwnedCliProcess>[0]) =>
+      'fixtureStop' in child && typeof child.fixtureStop === 'function'
+        ? child.fixtureStop()
+        : actual.stopOwnedCliProcess(child),
     spawnOwnedCliProcess: (...args: Parameters<typeof actual.spawnOwnedCliProcess>) =>
       args[0] === 'fixture'
         ? processMock.spawn(args[0], args[1], args[2])
@@ -2207,4 +2211,249 @@ createInterface({input:process.stdin}).on('line', line => {
       if (['ok', 'normal', 'image'].includes(mode)) expect(fail).not.toHaveBeenCalled();
     },
   );
+});
+
+describe('persistent total', () => {
+  async function launch(
+    mode: 'normal' | 'team' | 'persistent' | 'effort',
+    limit = 3_600_000,
+    image: boolean | 'expired' = false,
+  ) {
+    const root = await mkdtemp(join(tmpdir(), 'sc-total-'));
+    temporaryRoots.push(root);
+    vi.stubEnv('CODEX_HOME', join(root, 'empty'));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] });
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      fixtureStop: vi.fn(async () => true),
+    });
+    processMock.spawn.mockReturnValueOnce(child);
+    const send = (value: unknown) => child.stdout.write(JSON.stringify(value) + '\n');
+    let rpc = 0;
+    child.stdin.on('data', (line: Buffer) => {
+      const { id, method, params } = JSON.parse(line.toString());
+      if (id === undefined) return;
+      if (method === 'turn/start') {
+        rpc = id;
+        return;
+      }
+      const result =
+        method === 'skills/list'
+          ? { data: [{ cwd: params.cwds[0], skills: [], errors: [] }] }
+          : method === 'mcpServerStatus/list'
+            ? { data: [{ name: 'team', tools: {} }] }
+            : method === 'thread/start'
+              ? { model: params.model, thread: { id: 'thread' } }
+              : {};
+      queueMicrotask(() => send({ id, result }));
+    });
+    const adapter = new CodexRuntimeAdapter(undefined, 'fixture', [], root);
+    const fail = vi.fn(),
+      emit = vi.fn(),
+      exit = vi.fn();
+    const release = vi.fn(async () => {});
+    const started = Date.now();
+    adapter.start(
+      'turn',
+      'test',
+      [],
+      vi.fn(),
+      root,
+      'gpt-6.3-astra',
+      emit,
+      fail,
+      exit,
+      mode === 'team'
+        ? { socketPath: 'mock', token: 'mock', guidance: '', toolNames: [] }
+        : undefined,
+      mode === 'persistent' || mode === 'effort' ? 'persistent' : 'high',
+      undefined,
+      [],
+      [],
+      undefined,
+      image
+        ? {
+            paths: [join(root, 'image.png')],
+            beforeTurnStart: async () => {
+              if (image === 'expired')
+                vi.spyOn(performance, 'now').mockReturnValue(performance.now() + limit);
+            },
+            release,
+          }
+        : undefined,
+      undefined,
+      undefined,
+      undefined,
+      mode === 'persistent' ? limit : undefined,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    if (image !== 'expired') {
+      expect(fail.mock.calls).toEqual([]);
+      expect(rpc).toBeGreaterThan(0);
+    }
+    const accept = async () => {
+      send({ id: rpc, result: { turn: { id: 'one', status: 'inProgress' } } });
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    const progress = (ms: number) => {
+      while (ms > 0) {
+        const step = Math.min(30000, ms);
+        vi.advanceTimersByTime(step);
+        send({ method: 'turn/started', params: {} });
+        ms -= step;
+      }
+    };
+    const close = async (code = 0) => {
+      child.emit('close', code);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(exit).toHaveBeenCalledOnce();
+      expect(child.fixtureStop).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    };
+    const complete = () =>
+      send({ method: 'turn/completed', params: { turn: { status: 'completed' } } });
+    const events = (type: string) => emit.mock.calls.filter(([event]) => event.type === type);
+    return {
+      child,
+      adapter,
+      fail,
+      release,
+      started,
+      accept,
+      progress,
+      close,
+      complete,
+      events,
+      rpc,
+    };
+  }
+  it.each([
+    ['normal', 600000],
+    ['team', 3600000],
+    ['effort', 600000],
+    ['persistent', 3600000],
+  ] as const)('keeps the start anchored for %s', async (mode, total) => {
+    const t = await launch(mode);
+    t.progress(30_000);
+    await t.accept();
+    if (mode === 'persistent')
+      expect(t.events('persistent_accepted')).toEqual([
+        [{ type: 'persistent_accepted', deadlineAtMs: t.started + total }],
+      ]);
+    t.progress(569_999);
+    expect(t.fail).not.toHaveBeenCalled();
+    if (total > 600000) {
+      t.progress(2);
+      expect(t.fail).not.toHaveBeenCalled();
+      t.progress(total - 600002);
+    }
+    expect(t.fail).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(t.fail).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'RUNTIME_TIMEOUT' }),
+      expect.objectContaining({ failureStage: 'total_timeout' }),
+    );
+    await t.close();
+    expect(t.fail).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])(
+    'honors 120 seconds before and after acceptance (%s)',
+    async (accepted) => {
+      const t = await launch('persistent', 120000);
+      t.progress(60000);
+      if (accepted) await t.accept();
+      t.progress(59999);
+      expect(t.fail).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      await t.accept();
+      t.complete();
+      await t.close();
+      expect(t.events('persistent_accepted')).toHaveLength(accepted ? 1 : 0);
+      expect(t.events('completed')).toHaveLength(0);
+      expect(t.fail).toHaveBeenCalledOnce();
+      expect(t.fail.mock.calls[0]?.[1].failureStage).toBe('total_timeout');
+    },
+  );
+  it('cannot extend a deadline whose callback is queued', async () => {
+    const t = await launch('persistent');
+    const now = performance.now();
+    vi.spyOn(performance, 'now').mockReturnValue(now + 600000);
+    await t.accept();
+    expect(t.events('persistent_accepted')).toHaveLength(0);
+    expect(t.fail).toHaveBeenCalledOnce();
+    await t.close();
+  });
+  it.each(['stop', 'disconnect', 'timeout', 'success'] as const)(
+    'settles once when %s wins',
+    async (winner) => {
+      const t = await launch('persistent', 120000);
+      await t.accept();
+      t.progress(119999);
+      if (winner === 'stop') await t.adapter.cancel('turn');
+      if (winner === 'disconnect') t.child.emit('error', new Error('disconnected'));
+      if (winner === 'timeout') vi.advanceTimersByTime(1);
+      t.complete();
+      t.complete();
+      vi.advanceTimersByTime(2);
+      await t.close();
+      await t.adapter.cancel('turn');
+      expect(t.events('completed')).toHaveLength(winner === 'success' ? 1 : 0);
+      expect(t.fail).toHaveBeenCalledTimes(winner === 'disconnect' || winner === 'timeout' ? 1 : 0);
+    },
+  );
+  it.each(['cancel', 'timeout', 'success'] as const)(
+    'releases images once on %s',
+    async (outcome) => {
+      const t = await launch('persistent', 120000, true);
+      if (outcome === 'cancel') await t.adapter.cancel('turn');
+      if (outcome === 'timeout') t.progress(120000);
+      await t.accept();
+      t.complete();
+      await t.close();
+      expect(t.release).toHaveBeenCalledOnce();
+      expect(t.events('completed')).toHaveLength(outcome === 'success' ? 1 : 0);
+      expect(t.events('persistent_accepted')).toHaveLength(outcome === 'success' ? 1 : 0);
+    },
+  );
+  it('does not lose buffered completion after root exit', async () => {
+    const t = await launch('persistent');
+    await t.accept();
+    t.child.emit('exit', 0);
+    t.complete();
+    await t.close();
+    expect(t.events('completed')).toHaveLength(1);
+    expect(t.fail).not.toHaveBeenCalled();
+  });
+  it('does not send turn/start after the image check exhausts the budget', async () => {
+    const t = await launch('persistent', 120000, 'expired');
+    expect(t.rpc).toBe(0);
+    expect(t.fail).toHaveBeenCalledOnce();
+    expect(t.fail.mock.calls[0]?.[1].failureStage).toBe('total_timeout');
+    await t.close();
+    expect(t.release).toHaveBeenCalledOnce();
+  });
+  it('bounds a missing close separately and ignores a late close', async () => {
+    const t = await launch('persistent', 120000);
+    await t.accept();
+    t.complete();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(t.fail).toHaveBeenCalledOnce();
+    expect(t.events('completed')).toHaveLength(0);
+    await t.close();
+  });
+  it('quarantines an unconfirmed stop without reporting completion', async () => {
+    const t = await launch('persistent');
+    await t.accept();
+    t.child.fixtureStop.mockResolvedValue(false);
+    t.complete();
+    t.child.emit('close', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.fail).toHaveBeenCalledOnce();
+    expect(t.fail.mock.calls[0]?.[0].code).toBe('RUNTIME_STOP_UNCONFIRMED');
+    expect(t.events('completed')).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
