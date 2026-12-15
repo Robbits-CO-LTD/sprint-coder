@@ -349,6 +349,7 @@ type AppState = {
     projectId: string,
     expectedRevision: number,
     patch: { name?: string; archived?: boolean },
+    onFailure?: (message: string) => void,
   ): Promise<ProjectSummary | null>;
   selectTaskWorkspace(taskId: string): Promise<void>;
   assignTaskToProject(taskId: string, projectId: string): Promise<TaskSummary | null>;
@@ -2569,9 +2570,14 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
     },
 
-    async updateProject(projectId, expectedRevision, patch) {
-      if (!window.sprintCoder || typeof window.sprintCoder.projects?.update !== 'function')
+    async updateProject(projectId, expectedRevision, patch, onFailure) {
+      if (!window.sprintCoder || typeof window.sprintCoder.projects?.update !== 'function') {
+        if (onFailure) {
+          onFailure('プロジェクトの保存機能を利用できません。');
+          await get().refreshProjects();
+        }
         return null;
+      }
       try {
         const updated = await window.sprintCoder.projects.update({
           projectId,
@@ -2583,8 +2589,14 @@ export const useAppStore = create<AppState>((set, get) => {
         }));
         return updated;
       } catch (err) {
-        set({ error: describeError(err) });
-        void get().refreshProjects();
+        const message = describeError(err);
+        if (onFailure) {
+          onFailure(message);
+          await get().refreshProjects();
+        } else {
+          set({ error: message });
+          void get().refreshProjects();
+        }
         return null;
       }
     },
