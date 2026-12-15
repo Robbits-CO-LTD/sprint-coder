@@ -689,21 +689,18 @@ export function Timeline({
             />
           ))}
         </div>
-
-        {/* Sticky, zero-height rail so the button hovers over the tail of the timeline without
-          taking layout space or scrolling away. Rendered only while following is off, which also
-          means it never appears when there is nothing to scroll. */}
+      </div>
+      {/* Keep this space reserved so toggling the button does not resize the scrollport. */}
+      <div className="timeline-jump">
         {!following && (
-          <div className="timeline-jump">
-            <button
-              type="button"
-              className="timeline-jump-button"
-              data-testid="timeline-jump-latest"
-              onClick={jumpToLatest}
-            >
-              <ArrowDown size={14} /> 最新へ
-            </button>
-          </div>
+          <button
+            type="button"
+            className="timeline-jump-button"
+            data-testid="timeline-jump-latest"
+            onClick={jumpToLatest}
+          >
+            <ArrowDown aria-hidden="true" size={14} /> 最新へ
+          </button>
         )}
       </div>
     </GraphTaskContext.Provider>
