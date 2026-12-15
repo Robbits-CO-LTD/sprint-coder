@@ -74,19 +74,24 @@ function providerTurnHarness(providerId = 'localai') {
   });
   let activeTurn: string | null = null;
   const turnRuntimes = new Map<string, string>();
+  // The real persistence accepts reply text only while a Turn streams; the fakes keep that rule so a
+  // Turn left in `planning` fails here as it would in the app.
+  const stageByTurn = new Map<string, string>();
   const persistence = {
     getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
     getProviderConnection: () => connection,
     getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
     getActiveTurnId: () => activeTurn,
-    changeStage: vi.fn((_taskId: string, turnId: string, stage: string) => ({
-      type: 'stage.changed',
-      turnId,
-      stage,
-    })),
-    appendDelta: vi.fn((_taskId: string, _turnId: string, _messageId: string, _text: string) => ({
-      type: 'message.delta',
-    })),
+    changeStage: vi.fn((_taskId: string, turnId: string, stage: string) => {
+      stageByTurn.set(turnId, stage);
+      return { type: 'stage.changed', turnId, stage };
+    }),
+    appendDelta: vi.fn((_taskId: string, turnId: string, _messageId: string, _text: string) => {
+      const stage = stageByTurn.get(turnId);
+      if (stage !== 'executing' && stage !== 'waiting_approval' && stage !== 'synthesizing')
+        throw new Error('Turn is not streaming');
+      return { type: 'message.delta' };
+    }),
     recordTurnToolsDisabled: vi.fn(),
     recordRuntimeFailureDiagnostic: vi.fn(() => ({ diagnosticId: 'fixture' })),
   };
@@ -207,11 +212,13 @@ function providerTurnHarness(providerId = 'localai') {
 }
 
 describe('Provider Turn after a tool result (issues #1645 / #1647)', () => {
-  it('answers without announcing file or command work when no tool runs', async () => {
+  it('saves and completes an answer that uses no tool', async () => {
     const harness = providerTurnHarness();
     await harness.run('turn-text', [[text('qwen4 です'), completed]]);
 
-    expect(harness.stagesOf('turn-text')).toEqual(['understanding', 'planning']);
+    // The stage the reply streams in is labelled neutrally (処理中), not as file or command work.
+    expect(harness.stagesOf('turn-text')).toEqual(['understanding', 'planning', 'executing']);
+    expect(harness.textOf('turn-text')).toBe('qwen4 です');
     expect(harness.dispatchManagedRuntimeTool).not.toHaveBeenCalled();
     expect(harness.router.completeProviderTeamTurn).toHaveBeenCalledOnce();
     expect(harness.router.finishAndAdvance).not.toHaveBeenCalled();

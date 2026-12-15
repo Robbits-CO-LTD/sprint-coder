@@ -10007,7 +10007,6 @@ export class IpcRouter {
     const providerStartedAtMs = Date.now();
     this.providerAbortByTurn.set(started.turnId, controller);
     let synthesizing = false;
-    let toolStageAnnounced = false;
     // Tool results this Turn handed back to the model, so a failure can say the tools finished.
     let completedToolResults = 0;
     const messageId = randomUUID();
@@ -10043,11 +10042,13 @@ export class IpcRouter {
           context.projectItems.map((item) => item.id),
           context.projectSnapshotDigest,
         );
-      // `executing` is announced only once the model has asked for a tool (issue #1645).
+      // The reply streams in `executing`, the first stage that accepts text. Its label is neutral
+      // (処理中), so a plain answer is not shown as file or command work (issue #1645).
       await this.mailbox.run(taskId, () => {
         if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
         this.publish(this.persistence.changeStage(taskId, started.turnId, 'understanding'));
         this.publish(this.persistence.changeStage(taskId, started.turnId, 'planning'));
+        this.publish(this.persistence.changeStage(taskId, started.turnId, 'executing'));
       });
       runtime = this.providerRegistry.resolve(connection);
       const providerImageDispatch = this.prepareProviderTurnImageAttachments(started, connection);
@@ -10563,14 +10564,6 @@ export class IpcRouter {
               toolName: toolCall.name,
             });
           continue;
-        }
-        if (!toolStageAnnounced) {
-          toolStageAnnounced = true;
-          // The first tool this Turn really runs. Until here the Turn only waited for the model.
-          await this.mailbox.run(taskId, () => {
-            if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
-            this.publish(this.persistence.changeStage(taskId, started.turnId, 'executing'));
-          });
         }
         for (const toolCall of roundToolCalls) {
           const workspaceTool = workspaceToolSnapshot?.entries.some(
