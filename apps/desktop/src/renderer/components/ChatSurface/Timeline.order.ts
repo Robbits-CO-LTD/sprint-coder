@@ -18,6 +18,16 @@ function markdownBoundary(text: string) {
     while (index < blocks.length && (blocks[index]?.position?.end.offset ?? 0) <= offset) index++;
     const block = blocks[index];
     if (!block || (block.position?.start.offset ?? 0) >= offset) return offset;
+    if (block.type === 'list' || block.type === 'blockquote') {
+      // CommonMark combines separate progress paragraphs into a loose list.
+      // Keep a single item intact, not later sibling items across a tool call.
+      const item = block.children.find(
+        (child) =>
+          (child.position?.start.offset ?? 0) < offset &&
+          (child.position?.end.offset ?? 0) > offset,
+      );
+      return item?.position?.end.offset ?? offset;
+    }
     if (block.type === 'paragraph') {
       const inline = block.children.find(
         (child) =>
@@ -53,6 +63,9 @@ export function timelineOrder(
     if (!id || message.taskId !== taskId) continue;
     if (message.author === 'user' && !firstUser.has(id)) firstUser.set(id, message.id);
     if (message.author === 'assistant') {
+      // Before the first delta a later messages() read can already contain the
+      // final row. Reserve that slot without exposing the future answer.
+      if (active?.turnId === id && !active.streamingMessageId) byReply.set(message.id, []);
       assistants.set(message.id, message);
       replies.set(id, message);
     }
@@ -88,19 +101,21 @@ export function timelineOrder(
     const known = new Set(
       order?.parts.flatMap((part) => (part.kind === 'command' ? [part.commandId] : [])),
     );
-    const pending =
-      running && order ? [...group.values()].filter((card) => !known.has(card.command.id)) : [];
+    if (running && !order) continue;
     const ids = new Set(group.keys());
-    for (const card of pending) ids.delete(card.command.id);
+    if (running && order) {
+      for (const id of ids) if (!known.has(id)) ids.delete(id);
+    }
     const parts =
       order && order.taskId === taskId && order.turnId === turnId
         ? projectDisplaySlices(order, owner, ids, markdownBoundary)
         : null;
     if (!parts) {
       // No trustworthy evidence: retain the legacy placement once per Turn.
-      if (userId) afterRequest.set(userId, [...group.values()]);
+      const visible = [...group.values()].filter((card) => ids.has(card.command.id));
+      if (userId) afterRequest.set(userId, visible);
       else if (reply) {
-        const fallback: Item[] = Array.from(group.values(), (card) => ({ kind: 'command', card }));
+        const fallback: Item[] = Array.from(visible, (card) => ({ kind: 'command', card }));
         if (reply.workContent) fallback.push({ kind: 'text', seq: -1, content: reply.workContent });
         fallback.push({ kind: 'text', seq: 0, content: reply.content });
         byReply.set(reply.id, fallback);
@@ -110,7 +125,6 @@ export function timelineOrder(
     const items: Item[] = parts.map((part) =>
       part.kind === 'text' ? part : { kind: 'command', card: group.get(part.commandId)! },
     );
-    for (const card of pending) items.push({ kind: 'command', card });
     if (owner && assistants.get(owner.id)?.turnId === turnId) byReply.set(owner.id, items);
     else if (running) live = items;
     else if (userId)

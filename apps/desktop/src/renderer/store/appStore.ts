@@ -941,7 +941,6 @@ export function handleTurnEvent(
         const existing = state.messagesByTask[taskId] ?? [];
         const pendingId = state.pendingOptimisticIdByTask[taskId];
         const withoutOptimistic = pendingId ? existing.filter((m) => m.id !== pendingId) : existing;
-        const withoutDup = withoutOptimistic.filter((m) => m.id !== ev.userMessage.id);
         return {
           contextInput:
             state.contextInput?.taskId !== taskId
@@ -954,7 +953,7 @@ export function handleTurnEvent(
             ...state.messagesByTask,
             [taskId]: withoutOptimistic.some((m) => m.id === ev.userMessage.id)
               ? withoutOptimistic
-              : [...withoutDup, ev.userMessage],
+              : [...withoutOptimistic, ev.userMessage],
           },
           pendingOptimisticIdByTask: { ...state.pendingOptimisticIdByTask, [taskId]: undefined },
           sendingByTask: { ...state.sendingByTask, [taskId]: false },
@@ -2363,17 +2362,14 @@ export const useAppStore = create<AppState>((set, get) => {
       // back while the newer selection's subscription has already resumed after its own lastSeq.
       if (!isCurrentSelection()) return;
 
-      if (messagesResult.ok) {
-        set((state) => ({
-          messagesByTask: { ...state.messagesByTask, [taskId]: messagesResult.v },
-          loadingMessages: false,
-        }));
-      } else {
-        set({ loadingMessages: false, error: describeError(messagesResult.err) });
-      }
-
-      if (commandsResult.ok) {
-        apply((state) => ({
+      // Commit messages, cards and their sequence evidence together. Otherwise a
+      // subscriber can render newer rows using the previous selection's order.
+      const restoreHistory = (state: AppState): Partial<AppState> => ({
+        loadingMessages: false,
+        ...(messagesResult.ok
+          ? { messagesByTask: { ...state.messagesByTask, [taskId]: messagesResult.v } }
+          : { error: describeError(messagesResult.err) }),
+        ...(commandsResult.ok && {
           commandsByTask: {
             ...state.commandsByTask,
             [taskId]: mergeRestoredCommands(
@@ -2381,8 +2377,9 @@ export const useAppStore = create<AppState>((set, get) => {
               state.commandsByTask[taskId] ?? [],
             ),
           },
-        }));
-      }
+        }),
+      });
+      if (!snapshot) apply(restoreHistory);
 
       if (approvalHistoryResult.ok) {
         apply((state) => ({
@@ -2426,6 +2423,7 @@ export const useAppStore = create<AppState>((set, get) => {
         afterSeq = snapshot.lastSeq;
         const projection = hydrateTaskTurn(snapshot);
         apply((state) => ({
+          ...restoreHistory(state),
           displayOrdersByTask: {
             ...state.displayOrdersByTask,
             [taskId]: new Map(

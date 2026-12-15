@@ -539,102 +539,111 @@ function visible(container: HTMLElement) {
   );
 }
 
-it('keeps explanation, starts and repeated answer in seq order through output, cancellation and reselect', async () => {
-  const taskId = 'task-1',
-    turnId = 'turn-1',
-    messageId = 'a';
-  const userMessage = message({ id: 'u' });
-  const one = commandCard('one'),
-    two = commandCard('two');
-  const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
-  const delta = (seq: number, value: string) =>
-    send({ type: 'message.delta', seq, taskId, turnId, messageId, delta: value });
-  send({ type: 'turn.accepted', seq: 1, taskId, turnId, userMessage });
-  delta(2, '説明');
-  send({
-    type: 'command.started',
-    taskId,
-    turnId,
-    seq: 3,
-    command: { ...one.command, state: 'running' },
-  });
-  const extra = message({ id: 'u2', content: '追加' });
-  useAppStore.setState({ messagesByTask: { [taskId]: [userMessage, extra] } });
-  delta(4, '\n\n同文');
-  send({
-    type: 'command.started',
-    taskId,
-    turnId,
-    seq: 5,
-    command: { ...two.command, state: 'running' },
-  });
-  const expected = ['説明', 'one', '同文', 'two'];
-  await render(async (container) => {
-    expect(visible(container)).toEqual(expected);
-    const before = container.querySelectorAll('.command-card')[1];
-    await act(async () => {
-      send({
-        type: 'command.output',
-        taskId,
-        turnId,
-        seq: 6,
-        commandId: 'two',
-        outputSeq: 1,
-        stream: 'stdout',
-        text: 'out',
-        byteLength: 3,
-      });
-      send({ type: 'command.completed', taskId, turnId, seq: 7, command: two.command });
-      send({
-        type: 'command.completed',
-        taskId,
-        turnId,
-        seq: 8,
-        command: { ...one.command, state: 'exited', exitCode: 0 },
-      });
+it.each(['', '- '])(
+  'keeps explanations, starts and repeated answer ordered through cancellation and reselect (prefix %j)',
+  async (prefix) => {
+    const taskId = 'task-1',
+      turnId = 'turn-1',
+      messageId = 'a';
+    const userMessage = message({ id: 'u' });
+    const one = commandCard('one'),
+      two = commandCard('two');
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    const delta = (seq: number, value: string) =>
+      send({ type: 'message.delta', seq, taskId, turnId, messageId, delta: value });
+    send({ type: 'turn.accepted', seq: 1, taskId, turnId, userMessage });
+    delta(2, prefix + '説明');
+    send({
+      type: 'command.started',
+      taskId,
+      turnId,
+      seq: 3,
+      command: { ...one.command, state: 'running' },
     });
-    expect(container.querySelectorAll('.command-card')[1]).toBe(before);
-    expect(before?.classList.contains('command-card--canceled')).toBe(true);
-    expect(visible(container)).toEqual(expected);
-    await act(async () => delta(9, '\n\n同文'));
-    expect(visible(container)).toEqual([...expected, '同文']);
-    const answer = message({
-      id: 'a',
-      author: 'assistant',
-      content: '同文',
-      workContent: '説明\n\n同文',
+    const extra = message({ id: 'u2', content: '追加' });
+    useAppStore.setState({ messagesByTask: { [taskId]: [userMessage, extra] } });
+    await render((container) => {
+      expect(visible(container)).toEqual(['説明', 'one']);
     });
-    await act(async () =>
-      send({
-        type: 'turn.completed',
-        taskId,
-        turnId,
-        seq: 10,
-        state: 'completed',
-        diff: [],
-        message: answer,
-      }),
-    );
-    expect(visible(container)).toEqual([...expected, '同文']);
-    await act(async () =>
-      useAppStore.setState({
-        turnByTask: {},
-        commandsByTask: { [taskId]: [two, one] },
-        messagesByTask: {
-          [taskId]: [
-            userMessage,
-            answer,
-            extra,
-            message({ id: 'another', author: 'assistant', content: '別の返信' }),
-          ],
-        },
-      }),
-    );
-    expect(visible(container)).toEqual([...expected, '同文', '別の返信']);
-    expect(container.querySelectorAll('[data-testid="user-message"]')).toHaveLength(2);
-    expect(container.querySelector('[data-testid="team-work-transcript"]')).toBeNull();
-  });
-});
+    delta(4, '\n\n' + prefix + '同文');
+    await render((container) => {
+      expect(visible(container)).toEqual(['説明', 'one', '同文']);
+    });
+    send({
+      type: 'command.started',
+      taskId,
+      turnId,
+      seq: 5,
+      command: { ...two.command, state: 'running' },
+    });
+    const expected = ['説明', 'one', '同文', 'two'];
+    await render(async (container) => {
+      expect(visible(container)).toEqual(expected);
+      const before = container.querySelectorAll('.command-card')[1];
+      await act(async () => {
+        send({
+          type: 'command.output',
+          taskId,
+          turnId,
+          seq: 6,
+          commandId: 'two',
+          outputSeq: 1,
+          stream: 'stdout',
+          text: 'out',
+          byteLength: 3,
+        });
+        send({ type: 'command.completed', taskId, turnId, seq: 7, command: two.command });
+        send({
+          type: 'command.completed',
+          taskId,
+          turnId,
+          seq: 8,
+          command: { ...one.command, state: 'exited', exitCode: 0 },
+        });
+      });
+      expect(container.querySelectorAll('.command-card')[1]).toBe(before);
+      expect(before?.classList.contains('command-card--canceled')).toBe(true);
+      expect(visible(container)).toEqual(expected);
+      await act(async () => delta(9, '\n\n' + prefix + '同文'));
+      expect(visible(container)).toEqual([...expected, '同文']);
+      const answer = message({
+        id: 'a',
+        author: 'assistant',
+        content: prefix + '同文',
+        workContent: prefix + '説明\n\n' + prefix + '同文',
+      });
+      await act(async () =>
+        send({
+          type: 'turn.completed',
+          taskId,
+          turnId,
+          seq: 10,
+          state: 'completed',
+          diff: [],
+          message: answer,
+        }),
+      );
+      expect(visible(container)).toEqual([...expected, '同文']);
+      await act(async () =>
+        useAppStore.setState({
+          turnByTask: {},
+          commandsByTask: { [taskId]: [two, one] },
+          messagesByTask: {
+            [taskId]: [
+              userMessage,
+              answer,
+              extra,
+              message({ id: 'another', author: 'assistant', content: '別の返信' }),
+            ],
+          },
+        }),
+      );
+      expect(visible(container)).toEqual([...expected, '同文', '別の返信']);
+      expect(container.querySelectorAll('[data-testid="user-message"]')).toHaveLength(2);
+      expect(container.querySelector('[data-testid="team-work-transcript"]')).toBeNull();
+    });
+  },
+);
 
 it('does not split a Markdown fence or borrow a command from another Task', async () => {
   const first = '\u0060\u0060\u0060text\ninside';

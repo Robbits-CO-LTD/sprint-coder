@@ -348,149 +348,174 @@ describe('Task Turn subscription projection boundary', () => {
     expect(useAppStore.getState().canceledTurnIdsByTask['task-a']).toEqual(['old-turn', 'turn-a']);
   });
 
-  it('converges when A→B→A reads a newer reply and command list than its active snapshot', async () => {
-    const taskId = 'task-a',
-      turnId = 'turn-a';
-    const saved: TurnSnapshot = {
-      ...snapshot(4),
-      displayOrders: [
-        {
+  it.each([true, false])(
+    'converges when A→B→A reads a newer reply and command list (before first delta: %s)',
+    async (early) => {
+      const taskId = 'task-a',
+        turnId = 'turn-a';
+      const saved: TurnSnapshot = {
+        ...snapshot(4),
+        displayOrders: [
+          {
+            taskId,
+            turnId,
+            throughSeq: 4,
+            parts: [
+              { kind: 'text', seq: 3, messageId: 'reply', length: 5 },
+              { kind: 'command', seq: 4, commandId: 'first' },
+            ],
+          },
+        ],
+      };
+      const h = harness([
+        Promise.resolve(snapshot(1)),
+        Promise.resolve(snapshot(2, 'b')),
+        Promise.resolve(
+          early
+            ? {
+                ...saved,
+                lastSeq: 2,
+                displayOrders: [],
+                activeTurn: { ...saved.activeTurn!, messageId: null, streamedText: '' },
+              }
+            : saved,
+        ),
+      ]);
+      const select = useAppStore.getState().selectTask;
+      await select(taskId);
+      await select('task-b');
+      const user = {
+        taskId,
+        turnId,
+        id: 'user',
+        author: 'user' as const,
+        content: 'request',
+        createdAt,
+        attachments: [],
+      };
+      const message = {
+        ...user,
+        id: 'reply',
+        author: 'assistant' as const,
+        content: 'end',
+        workContent: 'saved+more',
+      };
+      const extra = { ...user, id: 'extra', content: 'later' };
+      const command = {
+        taskId,
+        turnId,
+        id: 'second',
+        callId: 'two',
+        specDigest: 'a'.repeat(64),
+        executable: 'two',
+        argv: [],
+        cwd: '/',
+        envDelta: {},
+        purpose: 'two',
+        risk: 'low' as const,
+        state: 'canceled' as const,
+        pid: null,
+        exitCode: null,
+        signal: null,
+        outputBytes: 3,
+        truncated: false,
+        createdAt,
+        startedAt: createdAt,
+        finishedAt: createdAt,
+      };
+      Object.assign(window.sprintCoder!, {
+        tasks: { messages: async () => [user, message, extra] },
+        commands: {
+          list: async () => [command, { ...command, id: 'first', callId: 'one' }],
+          outputTail: async () => ({ items: [] }),
+        },
+      });
+      await select(taskId);
+      const view = () => {
+        const state = useAppStore.getState();
+        const current = state.turnByTask[taskId];
+        const result = timelineOrder(
+          taskId,
+          state.messagesByTask[taskId]!,
+          state.commandsByTask[taskId]!,
+          state.displayOrdersByTask[taskId],
+          current?.status === 'running' ? current : undefined,
+        );
+        expect(result.live).toEqual([]);
+        expect(result.afterRequest.size).toBe(0);
+        expect(result.workByRequest.size).toBe(0);
+        return result.byReply
+          .get('reply')
+          ?.map((item) => (item.kind === 'text' ? item.content : item.card.command.id));
+      };
+      const send = h.subscriptions[2]!.listener;
+      if (early) {
+        expect(view()).toEqual([]);
+        send(delta(3, 'saved'));
+        expect(view()).toEqual(['saved']);
+        send({
+          type: 'command.started',
           taskId,
           turnId,
-          throughSeq: 4,
-          parts: [
-            { kind: 'text', seq: 3, messageId: 'reply', length: 5 },
-            { kind: 'command', seq: 4, commandId: 'first' },
-          ],
-        },
-      ],
-    };
-    const h = harness([
-      Promise.resolve(snapshot(1)),
-      Promise.resolve(snapshot(2, 'b')),
-      Promise.resolve(saved),
-    ]);
-    const select = useAppStore.getState().selectTask;
-    await select(taskId);
-    await select('task-b');
-    const user = {
-      taskId,
-      turnId,
-      id: 'user',
-      author: 'user' as const,
-      content: 'request',
-      createdAt,
-      attachments: [],
-    };
-    const message = {
-      ...user,
-      id: 'reply',
-      author: 'assistant' as const,
-      content: 'end',
-      workContent: 'saved+more',
-    };
-    const extra = { ...user, id: 'extra', content: 'later' };
-    const command = {
-      taskId,
-      turnId,
-      id: 'second',
-      callId: 'two',
-      specDigest: 'a'.repeat(64),
-      executable: 'two',
-      argv: [],
-      cwd: '/',
-      envDelta: {},
-      purpose: 'two',
-      risk: 'low' as const,
-      state: 'canceled' as const,
-      pid: null,
-      exitCode: null,
-      signal: null,
-      outputBytes: 3,
-      truncated: false,
-      createdAt,
-      startedAt: createdAt,
-      finishedAt: createdAt,
-    };
-    Object.assign(window.sprintCoder!, {
-      tasks: { messages: async () => [user, message, extra] },
-      commands: {
-        list: async () => [command, { ...command, id: 'first', callId: 'one' }],
-        outputTail: async () => ({ items: [] }),
-      },
-    });
-    await select(taskId);
-    const view = () => {
-      const state = useAppStore.getState();
-      const current = state.turnByTask[taskId];
-      const result = timelineOrder(
+          seq: 4,
+          command: { ...command, id: 'first', callId: 'one', state: 'running', finishedAt: null },
+        });
+      }
+      expect(view()).toEqual(['saved', 'first']);
+      h.subscriptions[0]!.listener(delta(5, 'stale'));
+      send(delta(5, 'wrong-task', 'task-b'));
+      send(delta(5, '+more'));
+      expect(view()).toEqual(['saved', 'first', '+more']);
+      const start: TurnEvent = {
+        type: 'command.started',
         taskId,
-        state.messagesByTask[taskId]!,
-        state.commandsByTask[taskId]!,
-        state.displayOrdersByTask[taskId],
-        current?.status === 'running' ? current : undefined,
-      );
-      expect(result.live).toEqual([]);
-      expect(result.afterRequest.size).toBe(0);
-      expect(result.workByRequest.size).toBe(0);
-      return result.byReply
-        .get('reply')
-        ?.map((item) => (item.kind === 'text' ? item.content : item.card.command.id));
-    };
-    expect(view()).toEqual(['saved', 'first', 'second']);
-    const send = h.subscriptions[2]!.listener;
-    h.subscriptions[0]!.listener(delta(5, 'stale'));
-    send(delta(5, 'wrong-task', 'task-b'));
-    send(delta(5, '+more'));
-    const start: TurnEvent = {
-      type: 'command.started',
-      taskId,
-      turnId,
-      seq: 6,
-      command: { ...command, state: 'running', finishedAt: null },
-    };
-    send(start);
-    send(start);
-    expect(view()).toEqual(['saved', 'first', '+more', 'second']);
-    expect(
-      useAppStore.getState().commandsByTask[taskId]?.find((c) => c.command.id === 'second')?.command
-        .state,
-    ).toBe('canceled');
-    const output: TurnEvent = {
-      type: 'command.output',
-      taskId,
-      turnId,
-      seq: 7,
-      commandId: 'second',
-      outputSeq: 1,
-      stream: 'stdout',
-      text: 'out',
-      byteLength: 3,
-    };
-    send(output);
-    send(output);
-    const canceled: TurnEvent = { type: 'command.completed', taskId, turnId, seq: 8, command };
-    send(canceled);
-    send(canceled);
-    send(delta(9, '\n\nend'));
-    const end: TurnEvent = {
-      type: 'turn.completed',
-      taskId,
-      turnId,
-      seq: 10,
-      state: 'completed',
-      message,
-      diff: [],
-    };
-    send(end);
-    send(end);
-    expect(view()).toEqual(['saved', 'first', '+more', 'second', '\n\nend']);
-    expect(useAppStore.getState().messagesByTask[taskId]).toEqual([user, message, extra]);
-    expect(
-      useAppStore.getState().commandsByTask[taskId]?.find((c) => c.command.id === 'second')?.tail
-        .lines,
-    ).toHaveLength(1);
-  });
+        turnId,
+        seq: 6,
+        command: { ...command, state: 'running', finishedAt: null },
+      };
+      send(start);
+      send(start);
+      expect(view()).toEqual(['saved', 'first', '+more', 'second']);
+      expect(
+        useAppStore.getState().commandsByTask[taskId]?.find((c) => c.command.id === 'second')
+          ?.command.state,
+      ).toBe('canceled');
+      const output: TurnEvent = {
+        type: 'command.output',
+        taskId,
+        turnId,
+        seq: 7,
+        commandId: 'second',
+        outputSeq: 1,
+        stream: 'stdout',
+        text: 'out',
+        byteLength: 3,
+      };
+      send(output);
+      send(output);
+      const canceled: TurnEvent = { type: 'command.completed', taskId, turnId, seq: 8, command };
+      send(canceled);
+      send(canceled);
+      send(delta(9, '\n\nend'));
+      const end: TurnEvent = {
+        type: 'turn.completed',
+        taskId,
+        turnId,
+        seq: 10,
+        state: 'completed',
+        message,
+        diff: [],
+      };
+      send(end);
+      send(end);
+      expect(view()).toEqual(['saved', 'first', '+more', 'second', '\n\nend']);
+      expect(useAppStore.getState().messagesByTask[taskId]).toEqual([user, message, extra]);
+      expect(
+        useAppStore.getState().commandsByTask[taskId]?.find((c) => c.command.id === 'second')?.tail
+          .lines,
+      ).toHaveLength(1);
+    },
+  );
 
   it('keeps denial before start separate from a canceled command and retains the failed partial reply', async () => {
     const taskId = 'denied',
