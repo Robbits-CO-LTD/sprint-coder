@@ -102,24 +102,6 @@ export function composerSubmitShortcut(input: {
   return input.key === 'Enter' && !input.shiftKey && !input.isComposing ? 'submit' : 'none';
 }
 
-/**
- * The input's guidance for the current state (issue #1646), shown as its placeholder and given to
- * assistive technology as its description. Queueing is offered only while a queue action would
- * really be taken now, so the text never promises one that is blocked or already in progress.
- */
-export function composerInputGuidance(input: {
-  canceling: boolean;
-  turnActive: boolean;
-  canQueueNow: boolean;
-  goalRequested: boolean;
-}): string {
-  if (input.canceling) return '停止中（完了後に送信できます）';
-  if (input.turnActive)
-    return input.canQueueNow ? '実行中（Enterでキューに追加）' : '実行中（完了後に送信できます）';
-  if (input.goalRequested) return 'Goalを入力（Enterで開始 / Escでキャンセル）';
-  return '作業を依頼（/ で Skill）';
-}
-
 export function composerMessageText(raw: string, imageRequested: boolean): string {
   // A blank line preserves an indented Markdown block at the start of the original request.
   return imageRequested ? `${IMAGEGEN_PREFIX}\n\n${raw}` : raw;
@@ -138,6 +120,7 @@ export function imageRequestFailureRecovery(input: {
 }
 
 export type ComposerActionPolicy = Readonly<{
+  queueAvailable: boolean;
   primary: Readonly<{
     kind: ComposerActionKind;
     label: string;
@@ -164,12 +147,14 @@ export function composerActionPolicy(input: {
 }): ComposerActionPolicy {
   const canceling = input.turnStatus === 'canceling';
   const running = input.turnStatus === 'running';
+  const queueAvailable = running && input.canQueue && !input.sendBlocked && !input.actionPending;
   const unavailableSuffix = '（この環境では利用できません）';
   const interruptVisible = input.turnStatus !== 'idle' && input.hasDraft;
 
   if (canceling || (running && !input.hasDraft)) {
     const unavailable = !input.canCancel;
     return {
+      queueAvailable,
       primary: {
         kind: 'cancel',
         label: unavailable ? `実行を停止${unavailableSuffix}` : '実行を停止',
@@ -195,13 +180,14 @@ export function composerActionPolicy(input: {
   if (running) {
     const unavailable = !input.canQueue;
     return {
+      queueAvailable,
       primary: {
         kind: 'queue',
         label: unavailable ? `キューに追加${unavailableSuffix}` : 'キューに追加',
         title: unavailable
           ? 'この環境ではキュー追加を利用できません'
           : '現在の実行が終わったら送信します',
-        disabled: input.actionPending || input.sendBlocked || unavailable,
+        disabled: !queueAvailable,
         busy: false,
       },
       interrupt: {
@@ -216,6 +202,7 @@ export function composerActionPolicy(input: {
   }
 
   return {
+    queueAvailable,
     primary: {
       kind: 'send',
       label: '送信',
@@ -708,16 +695,18 @@ export function Composer({ taskId }: { taskId: string }) {
     actionPending: sending || turnActionPending !== null,
     sendBlocked,
   });
-  const inputPlaceholder = composerInputGuidance({
-    canceling: turn?.status === 'canceling',
-    turnActive,
-    canQueueNow: canQueue && !sendBlocked && !sending && turnActionPending === null,
-    goalRequested,
-  });
-  // The same guidance as a description the textarea points at (issue #1646). Chromium can keep a
-  // description it derived from an earlier placeholder; a change to the text of an element named
-  // by aria-describedby is announced to assistive technology without any input or focus change.
-  const inputGuidanceId = `composer-input-guidance-${taskId}`;
+  let inputPlaceholder = '作業を依頼（/ で Skill）';
+  if (turn?.status === 'canceling') {
+    inputPlaceholder = '停止中（完了後に送信できます）';
+  } else if (turnActive) {
+    inputPlaceholder = actionPolicy.queueAvailable
+      ? '実行中（Enterでキューに追加）'
+      : '実行中（完了後に送信できます）';
+  } else if (goalRequested) {
+    inputPlaceholder = 'Goalを入力（Enterで開始 / Escでキャンセル）';
+  }
+  const inputHintId = draft.length === 0 ? `composer-input-hint-${taskId}` : undefined;
+  const inputDescription = [inputHintId, attachmentErrorId].filter(Boolean).join(' ') || undefined;
 
   function updateImageRequested(next: boolean): void {
     imageRequestRevisionRef.current += 1;
@@ -1422,9 +1411,11 @@ export function Composer({ taskId }: { taskId: string }) {
                     ? '実行を停止しています'
                     : ''}
             </div>
-            <span id={inputGuidanceId} className="sr-only" data-testid="composer-input-guidance">
-              {inputPlaceholder}
-            </span>
+            {inputHintId && (
+              <div id={inputHintId} className="sr-only" aria-hidden="true">
+                {inputPlaceholder}
+              </div>
+            )}
             <div
               ref={editorRef}
               className="composer-editor"
@@ -1499,11 +1490,7 @@ export function Composer({ taskId }: { taskId: string }) {
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
                 aria-label="メッセージ入力"
-                aria-describedby={
-                  attachmentErrorId === undefined
-                    ? inputGuidanceId
-                    : `${inputGuidanceId} ${attachmentErrorId}`
-                }
+                aria-describedby={inputDescription}
                 aria-autocomplete="list"
                 aria-controls={slashOpen ? 'composer-slash-commands' : undefined}
                 aria-activedescendant={
