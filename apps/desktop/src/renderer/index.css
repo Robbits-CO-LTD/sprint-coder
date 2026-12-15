@@ -3328,6 +3328,10 @@ button.composer-permission-chip[aria-expanded='true'] {
   border-radius: 0;
   padding: 8px var(--composer-inset) var(--composer-inset);
 }
+/* Keep the open effort picker above the timeline jump button, including its one-turn notice. */
+.composer:has(.persistent-effort-option) {
+  z-index: 4;
+}
 .slash-command-menu {
   position: absolute;
   left: 0;

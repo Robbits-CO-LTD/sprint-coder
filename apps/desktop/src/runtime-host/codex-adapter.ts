@@ -104,6 +104,8 @@ export type CodexProbe = {
 
 const CODEX_CLI_REFERENCE = 'https://developers.openai.com/codex/cli/reference';
 const CODEX_MODEL_LIST_REFERENCE = 'Codex CLI app-server model/list';
+// Only the host needs provenance. Keep the UI's fallback for explicit choices off the Auto path.
+const inferredDefault = Symbol('inferredDefault');
 export const CODEX_MANAGED_TOOL_GUIDANCE = `This is a Sprint Coder host-tools integration.
 There is no native Codex execution environment. The native read-only sandbox and never approval
 policy do not describe the separately supplied host tools. Workspace reads, edits and commands
@@ -251,6 +253,7 @@ export class CodexRuntimeAdapter {
   private readonly active = new Map<string, ActiveProcess>();
   private cliVersion: string | null = null;
   private cli: ResolvedCliCommand | null = null;
+  private models: readonly CodexModelOption[] = [];
 
   constructor(
     private readonly timeoutMs = 10 * 60_000,
@@ -263,8 +266,9 @@ export class CodexRuntimeAdapter {
     this.cliVersion = version;
   }
 
-  setCliResolution(cli: ResolvedCliCommand | null): void {
+  setCliResolution(cli: ResolvedCliCommand | null, models: readonly CodexModelOption[] = []): void {
     this.cli = cli;
+    this.models = models;
   }
 
   start(
@@ -311,6 +315,8 @@ export class CodexRuntimeAdapter {
       teamMcp !== undefined,
     );
     diagnostics.setCliResolution(this.cli);
+    // Bind Auto to this child's probe, even if detection runs again during thread/start.
+    const models = this.models;
     const failWithDiagnostic = (error: PublicError, stage: RuntimeFailureStage): void =>
       fail(error, diagnostics.snapshot(stage));
     let temporaryDirectory: string | null = null;
@@ -798,12 +804,40 @@ export class CodexRuntimeAdapter {
             ...(model === 'auto' ? {} : { model }),
           }),
         );
+        if (
+          effort === 'persistent' &&
+          (model !== 'gpt-6.3-astra' || threadResult['model'] !== model)
+        )
+          throw new Error('Unexpected persistent model');
+        if (model === 'auto') {
+          const resolved = threadResult['model'];
+          const selected = models.find((m) => m.id === resolved);
+          if (
+            resolved === 'auto' ||
+            !selected?.defaultEffort ||
+            inferredDefault in selected ||
+            selected.defaultEffort === 'persistent'
+          ) {
+            failed = true;
+            failWithDiagnostic(
+              publicError(
+                'RUNTIME_FAILED',
+                'Autoでは持続モードを使わずに送信できるか確認できません。モデルを選択してから送信してください。',
+                false,
+              ),
+              'startup_error',
+            );
+            void control.stop();
+            return;
+          }
+        }
         const thread = asRecord(threadResult['thread']);
         const threadId = requiredString(thread['id'], 'thread id');
         activeThreadId = threadId;
         emitRuntime({ type: 'thread', threadId });
         await localImages?.beforeTurnStart();
-        await send('turn/start', {
+        if (failed || control.canceled || sawCompletion) return;
+        const turnResult = await send('turn/start', {
           threadId,
           input: buildCodexTurnInput(
             serializedPayload ??
@@ -814,6 +848,13 @@ export class CodexRuntimeAdapter {
           ...(multiRoot ? { cwd, runtimeWorkspaceRoots } : {}),
           ...(effort === undefined || effort === '' ? {} : { effort }),
         });
+        if (failed || control.canceled) return;
+        if (effort === 'persistent' && !sawCompletion) {
+          const turn = asRecord(asRecord(turnResult)['turn']);
+          requiredString(turn['id'], 'turn id');
+          if (turn['status'] !== 'inProgress') throw new Error('Unexpected persistent turn status');
+          emitRuntime({ type: 'persistent_accepted' });
+        }
         if (localImages !== undefined) {
           accepted();
           imagesAccepted = true;
@@ -1665,6 +1706,9 @@ export function parseCodexModels(value: unknown): CodexModelOption[] {
       displayName: displayName.slice(0, 128),
       description: description.slice(0, 300),
       ...efforts,
+      ...(efforts.defaultEffort !== record['defaultReasoningEffort']
+        ? { [inferredDefault]: true }
+        : {}),
       capabilities: parseCodexModelCapabilities(record, efforts),
     });
     // A partial authoritative catalog would reset saved selections that were cut off.
