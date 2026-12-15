@@ -842,6 +842,7 @@ import {
 } from './team-worker-runtime';
 import {
   isTeamScenarioInput,
+  isTeamToolName,
   requiresTeamWorkersInput,
   leaderDesktopControlGuidance,
   LEADER_MCP_SYSTEM_PROMPT,
@@ -10280,6 +10281,9 @@ export class IpcRouter {
       const seenProviderToolCallIds = new Set<string>();
       let aggregateUsage: NormalizedProviderUsage | undefined;
       let finished = false;
+      // A Team offer also sets teamTurn. Only a request or a call in this turn excludes it.
+      let measureInput =
+        !teamRequested && !externalCli && connection.runtimeKind === 'openai_compatible';
       let publishInput: (() => void) | undefined;
       let sequence = 0;
       let emptyToolRoundRetries = 0;
@@ -10462,11 +10466,10 @@ export class IpcRouter {
           sequence: ++sequence,
           generation: this.modelCatalog.revision,
         };
-        const measure = !teamTurn && !externalCli && connection.runtimeKind === 'openai_compatible';
-        const report = measure
+        const report = measureInput
           ? this.modelCatalog.find(connectionId, modelId)?.contextReport
           : undefined;
-        if (measure) this.sendContextInput({ type: 'start', ...request });
+        if (measureInput) this.sendContextInput({ type: 'start', ...request });
         const events = runtime.execute(
           connection,
           {
@@ -10509,6 +10512,10 @@ export class IpcRouter {
             if (seenProviderToolCallIds.has(providerEvent.callId))
               throw new Error(`Provider Leader repeated tool call ID: ${providerEvent.callId}`);
             seenProviderToolCallIds.add(providerEvent.callId);
+            if (isTeamToolName(providerEvent.name)) {
+              measureInput = false;
+              publishInput = undefined;
+            }
             roundToolCalls.push({
               callId: providerEvent.callId,
               name: providerEvent.name,
@@ -10524,7 +10531,7 @@ export class IpcRouter {
             aggregateUsage = mergeProviderTurnUsage(aggregateUsage, billing);
             publishInput = undefined;
             if (
-              measure &&
+              measureInput &&
               inputMeasurement?.modelMatches &&
               inputMeasurement.inputTokens !== null
             ) {

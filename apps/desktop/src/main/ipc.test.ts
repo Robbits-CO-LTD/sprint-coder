@@ -9572,7 +9572,30 @@ describe('empty Ollama tool-round recovery', () => {
 });
 
 describe('Ollama empty-round integration', () => {
-  it.each([
+  const offered = {
+    providerId: 'localai',
+    emptyRounds: 0,
+    completes: true,
+    partial: false,
+    images: false,
+    teamTurn: true,
+    offer: 'explicit',
+  } as const;
+  it.each<{
+    providerId: string;
+    emptyRounds: number;
+    calls: number;
+    completes: boolean;
+    partial: boolean | 'whitespace';
+    images: boolean;
+    teamTurn?: boolean;
+    offer?: 'explicit' | 'auto';
+    teamCall?: number;
+  }>([
+    { ...offered, calls: 1 },
+    { ...offered, calls: 2 },
+    { ...offered, calls: 2, offer: 'auto', teamCall: 1 },
+    { ...offered, calls: 3, teamCall: 2 },
     {
       providerId: 'ollama',
       emptyRounds: 1,
@@ -9631,8 +9654,18 @@ describe('Ollama empty-round integration', () => {
       images: true,
     },
   ])(
-    'bounds recovery without repeating prior tools: $providerId / empty=$emptyRounds / partial=$partial / images=$images / team=$teamTurn',
-    async ({ providerId, emptyRounds, calls, completes, partial, images, teamTurn = false }) => {
+    'bounds recovery without repeating prior tools: $providerId / empty=$emptyRounds / partial=$partial / images=$images / team=$teamTurn / offer=$offer / teamCall=$teamCall / calls=$calls',
+    async ({
+      providerId,
+      emptyRounds,
+      calls,
+      completes,
+      partial,
+      images,
+      teamTurn = false,
+      offer,
+      teamCall,
+    }) => {
       const taskId = 'empty-recovery-task';
       const turnId = 'empty-recovery-turn';
       const connection = {
@@ -9662,6 +9695,14 @@ describe('Ollama empty-round integration', () => {
       const execute = vi.fn((_connection: unknown, _request: unknown) => {
         const current = ++ordinal;
         return (async function* () {
+          const teamEvent = {
+            type: 'tool_call' as const,
+            callId: 'team-status',
+            name: 'team_get_status',
+            input: {},
+          };
+          // Exercise both possible orderings of usage and the Team call.
+          if (teamCall === 1 && current === 1) yield teamEvent;
           if (current < calls || !partial)
             yield {
               type: 'usage' as const,
@@ -9680,7 +9721,12 @@ describe('Ollama empty-round integration', () => {
                 },
               },
             };
-          if (current === 1) {
+          if (current === teamCall) {
+            if (current !== 1) yield teamEvent;
+            yield { type: 'completed' as const, stopReason: 'tool_calls' };
+            return;
+          }
+          if (current === 1 && calls > 1) {
             yield {
               type: 'tool_call' as const,
               callId: 'read-once',
@@ -9690,7 +9736,7 @@ describe('Ollama empty-round integration', () => {
             yield { type: 'completed' as const, stopReason: 'tool_calls' };
             return;
           }
-          if (current <= emptyRounds + 1) {
+          if (emptyRounds > 0 && current <= emptyRounds + 1) {
             if (partial)
               yield {
                 type: 'output_delta' as const,
@@ -9800,6 +9846,14 @@ describe('Ollama empty-round integration', () => {
             digest: 'a'.repeat(64),
             providerId,
             entries: [
+              ...(teamTurn
+                ? [
+                    {
+                      providerName: 'team_get_status',
+                      inputSchema: { type: 'object', properties: {} },
+                    },
+                  ]
+                : []),
               {
                 providerName: 'read_file',
                 inputSchema: {
@@ -9821,6 +9875,8 @@ describe('Ollama empty-round integration', () => {
         cancelProviderExecution: vi.fn().mockResolvedValue(undefined),
       });
       const started = {
+        teamTurn,
+        teamUsageOffer: offer,
         turnId,
         text: 'read notes',
         skills: [],
@@ -9846,15 +9902,17 @@ describe('Ollama empty-round integration', () => {
         first.messages.some(
           ({ role, content }) => role === 'system' && content === SKILL_REQUEST_GUIDANCE,
         ),
-      ).toBe(!teamTurn);
-      expect(dispatch).toHaveBeenCalledOnce();
+      ).toBe(!teamTurn || !!offer);
+      expect(dispatch).toHaveBeenCalledTimes(offer ? calls - 1 : 1);
       expect(complete).toHaveBeenCalledTimes(completes ? 1 : 0);
       const notifications = send.mock.calls
         .filter(([channel]) => channel === IPC_CHANNELS.contextInputEvent)
         .map(([, value]) => value);
-      expect(notifications.filter((e) => e.type === 'start')).toHaveLength(teamTurn ? 0 : calls);
+      expect(notifications.filter((e) => e.type === 'start')).toHaveLength(
+        teamTurn && !offer ? 0 : (teamCall ?? calls),
+      );
       expect(notifications.filter((e) => e.type === 'complete')).toEqual(
-        completes && !teamTurn && !partial
+        completes && (!teamTurn || !!offer) && !teamCall && !partial
           ? [
               {
                 type: 'complete',
@@ -9872,10 +9930,25 @@ describe('Ollama empty-round integration', () => {
       if (completes) {
         const billing = complete.mock.calls[0]?.[5];
         expect(billing).not.toHaveProperty('inputMeasurement');
-        expect(billing).toMatchObject({ inputTokens: partial ? 3 : 6 });
+        expect(billing).toMatchObject({ inputTokens: partial ? 3 : (calls * (calls + 1)) / 2 });
       }
       expect(fail).toHaveBeenCalledTimes(completes ? 0 : 1);
-      if (completes) {
+      if (teamCall) {
+        const next = 'after-team';
+        router.turnRuntimes = new Map([[next, 'provider']]);
+        await start.call(router, { ...started, turnId: next }, connection.id, true);
+        expect(send).toHaveBeenCalledWith(
+          IPC_CHANNELS.contextInputEvent,
+          expect.objectContaining({
+            type: 'complete',
+            turnId: next,
+            sequence: 1,
+            inputTokens: calls + 1,
+            effectiveLimit: 32768,
+          }),
+        );
+      }
+      if (completes && emptyRounds > 0) {
         const last = execute.mock.calls.at(-1)?.[1] as {
           messages: Array<{ role: string; content: string; toolCallId?: string }>;
         };

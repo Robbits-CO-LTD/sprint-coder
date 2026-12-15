@@ -122,6 +122,38 @@ describe('transient input for direct sends', () => {
     deliver();
     expect(useAppStore.getState().contextInput).toBeNull();
   });
+  it.each([0, 2])(
+    'drops the previous value when Team sends %i starts without a measurement',
+    async (starts) => {
+      const first = begin();
+      accepted();
+      deliver();
+      first.resolve({ turnId });
+      await first.sent;
+      const value = () => measuredInput(useAppStore.getState().contextInput, taskId);
+      expect(value()).toEqual(complete);
+      handleTurnEvent(
+        taskId,
+        { type: 'turn.completed', taskId, turnId, seq: 2, state: 'completed', diff: [] },
+        (update) => useAppStore.setState(update),
+      );
+      expect(value()).toEqual(complete);
+      const next = 'team-turn';
+      vi.stubGlobal('window', {
+        sprintCoder: { tasks: {}, turns: { start: async () => ({ turnId: next }) } },
+      });
+      await useAppStore.getState().startTurn(taskId, 'next');
+      accepted(next);
+      for (let sequence = 1; sequence <= starts; sequence++) {
+        useAppStore.setState(({ contextInput }) => ({
+          contextInput: receiveContextInput(contextInput, { ...start, turnId: next, sequence }),
+        }));
+      }
+      deliver();
+      expect(useAppStore.getState().contextInput?.result).toBe(next);
+      expect(value()).toBeUndefined();
+    },
+  );
   it('discards mismatched acceptance and delayed results', async () => {
     const { resolve, sent } = begin();
     accepted();
