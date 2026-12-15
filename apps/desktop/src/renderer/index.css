@@ -3009,7 +3009,6 @@ body.is-resizing-sidebar iframe {
     flex-wrap: wrap;
   }
 }
-.turn-failure-marker,
 /* The Skills a Turn used, quietly under that Turn's reply (issue #1638). */
 .turn-skill-note {
   align-self: flex-start;
@@ -3019,6 +3018,7 @@ body.is-resizing-sidebar iframe {
   line-height: 16px;
   overflow-wrap: anywhere;
 }
+.turn-failure-marker,
 .turn-interrupted-marker {
   display: flex;
   align-self: flex-start;
