@@ -900,6 +900,32 @@ describe('Codex persistent dispatch', () => {
     client.dispose();
   });
 
+  it('does not reject Auto because of another model default or forward a stored persistent effort', async () => {
+    const client = new RuntimeHostClient(vi.fn(), vi.fn());
+    emitReadyHello(0, true, 'hello', {
+      codexModels: [astra, { id: 'standard', description: '', displayName: 'Standard' }],
+    });
+    const catalog = new ToolRegistry().createSnapshot({ providerId: 'codex', workspaceId: null });
+    expect(
+      client.start(
+        'task',
+        'auto-turn',
+        'text',
+        null,
+        'auto',
+        catalog,
+        undefined,
+        undefined,
+        'persistent',
+      ),
+    ).toBe(true);
+    await Promise.resolve();
+    const message = electronMock.children[0]!.messages.at(-1);
+    expect(message).toMatchObject({ type: 'start', model: 'auto' });
+    expect(message).not.toHaveProperty('effort');
+    client.dispose();
+  });
+
   it('rejects stale generations and only accepts the matching operation once', async () => {
     const emit = vi.fn();
     const client = new RuntimeHostClient(emit, vi.fn());

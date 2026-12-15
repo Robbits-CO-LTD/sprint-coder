@@ -341,7 +341,8 @@ export class RuntimeHostClient {
     if (
       this.kind === 'codex' &&
       !resolvedEffort &&
-      models.some((m) => (model === 'auto' || m.id === model) && m.defaultEffort === 'persistent')
+      model !== 'auto' &&
+      models.some((m) => m.id === model && m.defaultEffort === 'persistent')
     )
       throw new Error('No safe ordinary Codex effort');
     const operationId = preparedImages?.operationId ?? randomUUID();

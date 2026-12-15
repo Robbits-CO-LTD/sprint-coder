@@ -1966,6 +1966,102 @@ function processExists(pid: number): boolean {
 }
 
 describe('Codex persistent selection', () => {
+  it.each([
+    ['standard', false, true],
+    ['standard', true, true],
+    ['gpt-6.3-astra', false, false],
+    ['gpt-6.3-astra', true, false],
+    ['missing', false, false],
+    ['auto', false, false],
+    ['unlisted', true, false],
+  ] as const)(
+    'checks resolved Auto model %s before turn/start (image %s)',
+    async (resolved, image, allowed) => {
+      const root = await mkdtemp(join(tmpdir(), 'sc-auto-'));
+      temporaryRoots.push(root);
+      const script = join(root, 'cli.mjs');
+      const log = join(root, 'rpc.jsonl');
+      await writeFile(
+        script,
+        `
+import { createInterface } from 'node:readline';
+import { appendFileSync } from 'node:fs';
+const send = value => console.log(JSON.stringify(value));
+createInterface({input:process.stdin}).on('line', line => {
+  const {id,method,params} = JSON.parse(line);
+  if(id===undefined)return;
+  const reply=result=>send({id,result});
+  if(method==='skills/list')return reply({data:[{cwd:params.cwds[0],skills:[],errors:[]}]});
+  if(method==='thread/start'||method==='turn/start')appendFileSync(process.argv[3],JSON.stringify({method,argv:process.argv.slice(4),model:params.model,effort:params.effort,threadId:params.threadId})+'\\n');
+  if(method==='thread/start')return reply({thread:{id:'chosen'},model:process.argv[2]==='missing'?undefined:process.argv[2]});
+  if(method!=='turn/start')return reply({});
+  reply({turn:{id:'turn',status:'inProgress'}});
+  setTimeout(()=>send({method:'turn/completed',params:{turn:{status:'completed'}}}),20);
+});`,
+      );
+      const adapter = new CodexRuntimeAdapter(3000, process.execPath, [script, resolved, log]);
+      adapter.setCliResolution(null, [
+        { id: 'auto', displayName: 'Auto', description: '' },
+        { id: 'gpt-6.3-astra', displayName: 'Astra', description: '', defaultEffort: 'persistent' },
+        { id: 'standard', displayName: 'Standard', description: '', defaultEffort: 'high' },
+      ]);
+      const fail = vi.fn(),
+        release = vi.fn(async () => {}),
+        accepted = vi.fn(),
+        emit = vi.fn();
+      await new Promise<void>((resolve) => {
+        adapter.start(
+          'turn',
+          'text',
+          [],
+          accepted,
+          root,
+          'auto',
+          emit,
+          fail,
+          () => resolve(),
+          undefined,
+          undefined,
+          undefined,
+          [],
+          [],
+          undefined,
+          image
+            ? { paths: [join(root, 'image.png')], beforeTurnStart: async () => {}, release }
+            : undefined,
+        );
+        // A later probe must not change the catalog bound to this child.
+        adapter.setCliResolution(null, []);
+      });
+      const calls = (await readFile(log, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      expect(calls.map((c) => c.method)).toEqual(
+        allowed ? ['thread/start', 'turn/start'] : ['thread/start'],
+      );
+      expect(calls[0].argv.join(' ')).not.toMatch(/model_reasoning_effort|model="/);
+      expect(calls[0]).not.toHaveProperty('model');
+      expect(emit).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'persistent_accepted' }),
+      );
+      if (image) {
+        expect(release).toHaveBeenCalledOnce();
+        expect(accepted).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      }
+      if (allowed) {
+        expect(calls[1].threadId).toBe('chosen');
+        expect(calls[1]).not.toHaveProperty('effort');
+        expect(fail).not.toHaveBeenCalled();
+      } else {
+        expect(fail.mock.calls[0]?.[0]).toMatchObject({
+          retryable: false,
+          userMessage: expect.stringContaining('Auto'),
+        });
+      }
+    },
+  );
+
   it.each(['normal', 'ok', 'image', 'reject', 'empty', 'late', 'cancel', 'wrong'])(
     'correlates CLI arguments and RPC for %s',
     async (mode) => {

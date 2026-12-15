@@ -251,6 +251,7 @@ export class CodexRuntimeAdapter {
   private readonly active = new Map<string, ActiveProcess>();
   private cliVersion: string | null = null;
   private cli: ResolvedCliCommand | null = null;
+  private models: readonly CodexModelOption[] = [];
 
   constructor(
     private readonly timeoutMs = 10 * 60_000,
@@ -263,8 +264,9 @@ export class CodexRuntimeAdapter {
     this.cliVersion = version;
   }
 
-  setCliResolution(cli: ResolvedCliCommand | null): void {
+  setCliResolution(cli: ResolvedCliCommand | null, models: readonly CodexModelOption[] = []): void {
     this.cli = cli;
+    this.models = models;
   }
 
   start(
@@ -311,6 +313,8 @@ export class CodexRuntimeAdapter {
       teamMcp !== undefined,
     );
     diagnostics.setCliResolution(this.cli);
+    // Bind Auto to this child's probe, even if detection runs again during thread/start.
+    const models = this.models;
     const failWithDiagnostic = (error: PublicError, stage: RuntimeFailureStage): void =>
       fail(error, diagnostics.snapshot(stage));
     let temporaryDirectory: string | null = null;
@@ -803,6 +807,23 @@ export class CodexRuntimeAdapter {
           (model !== 'gpt-6.3-astra' || threadResult['model'] !== model)
         )
           throw new Error('Unexpected persistent model');
+        if (model === 'auto' && models.some((m) => m.defaultEffort === 'persistent')) {
+          const resolved = threadResult['model'];
+          const selected = models.find((m) => m.id === resolved);
+          if (!selected || resolved === 'auto' || selected.defaultEffort === 'persistent') {
+            failed = true;
+            failWithDiagnostic(
+              publicError(
+                'RUNTIME_FAILED',
+                'Autoでは持続モードを使わずに送信できるか確認できません。モデルを選択してから送信してください。',
+                false,
+              ),
+              'startup_error',
+            );
+            void control.stop();
+            return;
+          }
+        }
         const thread = asRecord(threadResult['thread']);
         const threadId = requiredString(thread['id'], 'thread id');
         activeThreadId = threadId;
