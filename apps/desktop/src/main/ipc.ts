@@ -1248,7 +1248,87 @@ export function authorizationTurnIsActive(
   return false;
 }
 
+const persistentControllers = new WeakSet<AbortController>();
+function persistentStopNotice(controller: AbortController | undefined) {
+  return controller && persistentControllers.has(controller)
+    ? '持続推論の受信を停止しました。サーバーの停止は確認できず、利用枠の消費が続く場合があります。'
+    : undefined;
+}
+class OfficialSelectionError extends Error {}
+type OfficialOffer = {
+  taskId: string;
+  token: string;
+  connectionId: string;
+  binding: string;
+  catalogRevision: number;
+  expires: number;
+};
 export class IpcRouter {
+  private officialOffer: OfficialOffer | undefined;
+
+  private officialBinding(taskId: string, selection: ModelSelection | null) {
+    if (
+      !selection?.connectionId ||
+      selection.requestedProvider !== 'openai' ||
+      selection.requestedModel !== 'gpt-6.3-astra'
+    )
+      return null;
+    try {
+      const connection = this.persistence.getProviderConnection(selection.connectionId);
+      if (
+        !connection.enabled ||
+        connection.runtimeKind !== 'official_api' ||
+        connection.providerId !== 'openai' ||
+        connection.verification.status !== 'verified'
+      )
+        return null;
+      const runtime = this.providerRegistry.resolve(connection);
+      if (!(runtime instanceof OpenAIProviderClient)) return null;
+      const model = this.modelCatalog.find(connection.id, selection.requestedModel);
+      if (
+        !model?.available ||
+        model.providerId !== 'openai' ||
+        model.connectionId !== connection.id ||
+        model.modelId !== selection.requestedModel ||
+        this.persistence.getTask(taskId).localOnly
+      )
+        return null;
+      // The selected model must still be available. Unrelated catalog entries and
+      // observation timestamps are not part of a running turn's identity.
+      return digestCanonical({ connection, selection });
+    } catch {
+      return null;
+    }
+  }
+  private issueOfficialOffer(taskId: string | undefined, selection: ModelSelection | null) {
+    this.officialOffer = undefined;
+    if (!taskId || !selection?.connectionId) return undefined;
+    const binding = this.officialBinding(taskId, selection);
+    if (!binding || this.persistence.getActiveTurnId(taskId) !== null) return undefined;
+    const offer = { taskId, connectionId: selection.connectionId, token: randomUUID() };
+    this.officialOffer = {
+      ...offer,
+      binding,
+      catalogRevision: this.modelCatalog.revision,
+      expires: Date.now() + 300000,
+    };
+    return offer;
+  }
+  private consumeOfficialOffer(taskId: string, token: string | undefined) {
+    const offer = this.officialOffer;
+    if (offer?.taskId === taskId) this.officialOffer = undefined;
+    if (token === undefined) return undefined;
+    if (
+      !offer ||
+      offer.taskId !== taskId ||
+      offer.token !== token ||
+      offer.expires <= Date.now() ||
+      offer.catalogRevision !== this.modelCatalog.revision ||
+      this.officialBinding(taskId, this.persistence.getTaskModelSelection(taskId)) !== offer.binding
+    )
+      throw new OfficialSelectionError('持続推論の選択を確認し直してください。');
+    return offer;
+  }
   private graphGenerationUnsubscribe: (() => void) | null = null;
   private readonly ports = new Set<PortBinding>();
   private readonly mailbox = new TaskMailbox();
@@ -1259,8 +1339,9 @@ export class IpcRouter {
   private persistentOffer: { taskId: string; token: string; revision: string } | undefined;
   private selectionEpoch = 0;
 
-  private invalidatePersistentOffer(): void {
+  private invalidatePersistentOffer(taskId?: string): void {
     this.persistentOffer = undefined;
+    if (this.officialOffer?.taskId === taskId) this.officialOffer = undefined;
     this.selectionEpoch++;
   }
 
@@ -2944,8 +3025,10 @@ export class IpcRouter {
           (kind === 'mock'
             ? !this.allowsMockRuntime()
             : activeCapability.readiness === 'authentication_required');
+        const officialPersistentOffer = this.issueOfficialOffer(input.taskId, taskSelection);
         return {
           kind,
+          ...(officialPersistentOffer ? { officialPersistentOffer } : {}),
           ...(aiConnectionRequired ? { aiConnectionRequired: true as const } : {}),
           ...(offer ? { persistentOffer: { taskId: offer.taskId, token: offer.token } } : {}),
           codexAvailable: codexCapability.available,
@@ -3575,7 +3658,7 @@ export class IpcRouter {
           input.taskId,
           IPC_CHANNELS.modelsSetSelection,
           () => {
-            this.invalidatePersistentOffer();
+            this.invalidatePersistentOffer(input.taskId);
             if (runtime !== null) {
               this.persistence.setRuntime(runtime.runtimeKind);
               this.persistence.setModel(runtime.model);
@@ -3606,7 +3689,7 @@ export class IpcRouter {
           input.taskId ?? '',
           IPC_CHANNELS.settingsSetRuntime,
           () => {
-            this.invalidatePersistentOffer();
+            this.invalidatePersistentOffer(input.taskId);
             this.persistence.setRuntime(input.kind);
             this.attachmentDropObservations.clear();
             if (input.taskId !== undefined)
@@ -3642,7 +3725,7 @@ export class IpcRouter {
           input.taskId ?? '',
           IPC_CHANNELS.settingsSetModel,
           () => {
-            this.invalidatePersistentOffer();
+            this.invalidatePersistentOffer(input.taskId);
             if (this.persistence.getRuntime() !== runtimeKind)
               this.persistence.setRuntime(runtimeKind);
             this.persistence.setModel(input.model);
@@ -4785,6 +4868,17 @@ export class IpcRouter {
             throw new PersistentSelectionError();
           this.persistentOffer = undefined;
         }
+        const official = this.consumeOfficialOffer(input.taskId, input.officialPersistentToken);
+        if (
+          official &&
+          (input.attachmentIds.length ||
+            localSkillRequest(input.text) ||
+            parseGithubChatInput(input.text) ||
+            shouldSealBuiltinTeamSkill(input.text, []))
+        )
+          throw new OfficialSelectionError(
+            '持続推論は画像のない通常の直接送信で利用してください。',
+          );
         const githubAction = parseGithubChatInput(input.text);
         const hasExtras = input.skills.length > 0 || input.attachmentIds.length > 0;
         const githubWithExtras = githubAction !== null && hasExtras;
@@ -4892,7 +4986,21 @@ export class IpcRouter {
                       expectedSelectionIdentity: attachmentCapability.selectionIdentity,
                       nowMs: Date.now(),
                     })),
-              offer ? validatePersistentTurn : undefined,
+              official
+                ? (turn: StartedTurn) => {
+                    if (
+                      turn.teamTurn ||
+                      turn.teamUsageOffer ||
+                      turn.event.taskId !== official.taskId ||
+                      Date.now() >= official.expires ||
+                      this.officialBinding(input.taskId, turn.modelSelection) !== official.binding
+                    )
+                      throw new OfficialSelectionError('持続推論の対象が変更されました。');
+                  }
+                : offer
+                  ? validatePersistentTurn
+                  : undefined,
+              ...(official ? ([true] as const) : ([] as const)),
             );
             return {
               turnId: started.turnId,
@@ -4903,7 +5011,11 @@ export class IpcRouter {
         if (result.executed && started !== undefined) {
           if (attachmentCapability !== undefined)
             this.attachmentCapabilityByTurn.set(started.turnId, attachmentCapability);
-          this.dispatchStarted(started, true, offer && { revision: offer.revision, epoch });
+          this.dispatchStarted(
+            started,
+            true,
+            official ?? (offer && { revision: offer.revision, epoch }),
+          );
         }
         return result.value;
       },
@@ -4995,7 +5107,11 @@ export class IpcRouter {
         const activeTurnId = this.persistence.getActiveTurnId(input.taskId);
         const githubAction =
           activeTurnId === null ? undefined : this.githubActions.get(activeTurnId);
-        const stopNotice = githubAction?.stopNotice;
+        const stopNotice =
+          githubAction?.stopNotice ??
+          (activeTurnId
+            ? persistentStopNotice(this.providerAbortByTurn?.get(activeTurnId))
+            : undefined);
         githubAction?.abort();
         let runtimeStopped = true;
         if (activeTurnId !== null) {
@@ -5072,7 +5188,9 @@ export class IpcRouter {
       turnCancelInputSchema,
       z.undefined(),
       async (input, event, envelope) => {
-        const stopNotice = this.githubActions.get(input.turnId)?.stopNotice;
+        const stopNotice =
+          this.githubActions.get(input.turnId)?.stopNotice ??
+          persistentStopNotice(this.providerAbortByTurn?.get(input.turnId));
         this.notifyTurnEnded(input.taskId, input.turnId, 'canceled');
         const runtimeStopped = await this.cancelRuntime(input.taskId, input.turnId);
         let canceledEvent: TurnEvent | null = null;
@@ -6579,8 +6697,9 @@ export class IpcRouter {
   private dispatchStarted(
     started: StartedTurn,
     userChatInput = false,
-    persistent?: PersistentRequest,
+    request?: PersistentRequest | OfficialOffer,
   ): void {
+    const official = request && 'binding' in request ? request : undefined;
     // A Turn starting (sent, sent after Stop, the next Goal Turn; queued ones clear in
     // dispatchQueueTransition) makes the last finished settings result old news. An open
     // proposal is left alone.
@@ -6596,10 +6715,10 @@ export class IpcRouter {
         ? {}
         : { provider: started.modelSelection.requestedProvider }),
     });
-    this.rememberTaskTitleRequest(started);
+    if (!official) this.rememberTaskTitleRequest(started);
     this.publish(started.event);
     for (const event of started.contextUsageEvents) this.publish(event);
-    void this.startSelectedRuntime(started, userChatInput, persistent);
+    void this.startSelectedRuntime(started, official ? false : userChatInput, request);
   }
 
   private startQueuedWhenIdle(taskId: string): void {
@@ -7171,9 +7290,11 @@ export class IpcRouter {
   private async startSelectedRuntime(
     started: StartedTurn,
     userChatInput: boolean,
-    persistent?: PersistentRequest,
+    request?: PersistentRequest | OfficialOffer,
   ): Promise<void> {
     const taskId = started.event.taskId;
+    const official = request && 'binding' in request ? request : undefined;
+    const persistent = request && 'revision' in request ? request : undefined;
     // A Turn event can be published before its asynchronous Runtime startup reaches this method.
     // Cancellation/replacement may have terminalized that Turn in the meantime; never start a
     // process for a Turn that is no longer the task's active one.
@@ -7345,6 +7466,18 @@ export class IpcRouter {
     )
       return;
     if (this.turnStreamingResources.begin(taskId, started.turnId) === undefined) return;
+    if (official) {
+      this.turnRuntimes.set(started.turnId, 'provider');
+      this.turnWorkspaceByTurn.set(started.turnId, started.workspaceSet);
+      await this.startProviderTurn(
+        started,
+        official.connectionId,
+        started.teamTurn,
+        started.autoSkills,
+        official,
+      );
+      return;
+    }
     const precedingUserMessages = () =>
       this.persistence
         .listMessages(taskId)
@@ -10087,6 +10220,7 @@ export class IpcRouter {
     connectionId: string,
     teamTurn = false,
     autoSkills: readonly PersistedTurnSkill[] = [],
+    official?: OfficialOffer,
   ): Promise<void> {
     const taskId = started.event.taskId;
     if (started.event.type !== 'turn.accepted')
@@ -10105,8 +10239,19 @@ export class IpcRouter {
     let modelLease: ProviderModelLease | undefined;
     let diagnosticProvider: Readonly<{ providerId: string; profileId: string }> | undefined;
     let workspaceToolSnapshot: ToolCatalogSnapshot | undefined;
-    const streamBudget = new ProviderStreamBudget();
+    if (official) persistentControllers.add(controller);
+    const streamBudget = new ProviderStreamBudget(official ? providerStartedAtMs : undefined);
     try {
+      if (
+        official &&
+        (official.taskId !== taskId ||
+          official.connectionId !== connectionId ||
+          this.officialBinding(taskId, started.modelSelection) !== official.binding ||
+          Date.now() >= official.expires)
+      )
+        throw new OfficialSelectionError(
+          '持続推論を開始できません。接続とモデルを再確認してください。',
+        );
       await this.ensureProviderEndpointConsent(
         this.persistence.getProviderConnection(connectionId),
       );
@@ -10252,6 +10397,151 @@ export class IpcRouter {
               leaderDesktopControlGuidance(teamTurn),
             ].join('\n'),
           });
+      }
+      if (official) {
+        const fail = (message: string) =>
+          new ProviderTurnFailureError(
+            {
+              failureStage: 'provider_error',
+              category: 'invalid_request',
+              retryable: false,
+              providerCode: 'persistent_stopped',
+              modelPreparation: 'not_required',
+            },
+            message,
+          );
+        const current = () =>
+          this.turnRuntimes.get(started.turnId) === 'provider' &&
+          !controller.signal.aborted &&
+          this.officialBinding(taskId, this.persistence.getTaskModelSelection(taskId)) ===
+            official.binding;
+        if (
+          teamTurn ||
+          started.teamTurn ||
+          started.teamUsageOffer ||
+          providerImageDispatch ||
+          !selectedModel ||
+          !(runtime instanceof OpenAIProviderClient) ||
+          !current() ||
+          Date.now() >= official.expires
+        )
+          throw fail('接続またはモデルが変更されたため、持続推論を開始できません。');
+        const executionId = providerTurnCallId(started.turnId, 1);
+        this.providerExecutionIdByTurn.set(started.turnId, executionId);
+        const tools = roundTools.filter(
+          (t) => t.name !== 'view_image' && !t.name.startsWith('team_'),
+        );
+        const roots = started.workspaceSet.roots.map((root) => root.path);
+        let usage: NormalizedProviderUsage | undefined;
+        let notified = false;
+        const result = await runtime.executePersistent(
+          connection,
+          { executionId, connectionId, modelId, messages, tools: [...tools] },
+          {
+            taskId,
+            turnId: started.turnId,
+            turnStartedAt: providerStartedAtMs,
+            executionId,
+            connectionId,
+            modelId: 'gpt-6.3-astra',
+            mode: 'direct',
+            confirmed: true,
+            catalog: [selectedModel],
+            context,
+            persistence: this.persistence,
+            broker: this.permissionBroker,
+            knownWorkspaceRoots: roots,
+            knownWorkspaceLabels: workspaceRootLabels(started.workspaceSet.roots),
+            authorize: () => (notified || Date.now() < official.expires) && current(),
+            onRound: (deadline, next) => {
+              if (next) {
+                usage = mergeProviderTurnUsage(usage, next);
+                this.persistence.recordTurnProviderUsage(taskId, started.turnId, usage);
+              }
+              if (!notified) {
+                notified = true;
+                this.pushReasoning(
+                  taskId,
+                  started.turnId,
+                  '持続推論の期限（UTC） ' + new Date(deadline).toISOString(),
+                );
+              }
+            },
+            runTool: async (tool, signal) => {
+              signal.throwIfAborted();
+              if (
+                !current() ||
+                !workspaceToolSnapshot?.entries.some((t) => t.providerName === tool.name)
+              )
+                throw fail('ツールを使用できません。');
+              const output = await this.dispatchManagedRuntimeTool(
+                taskId,
+                started.turnId,
+                {
+                  callId: tool.callId,
+                  toolName: tool.name,
+                  arguments: tool.input,
+                },
+                signal,
+              );
+              signal.throwIfAborted();
+              if (isScreenshotToolResult(output) || isProviderImageBridgeDispatchResult(output))
+                throw fail('画像結果は送信できません。');
+              return formatProviderToolResult(connection.providerId, tool.name, output, roots);
+            },
+          },
+          controller.signal,
+          streamBudget,
+        );
+        if (controller.signal.aborted || this.turnRuntimes.get(started.turnId) !== 'provider')
+          return;
+        if (result.status !== 'completed') {
+          const reason = result.status;
+          throw fail(
+            reason === 'deadline'
+              ? '持続推論の期限を過ぎました。'
+              : reason === 'budget' || reason === 'round_limit'
+                ? 'アプリの実行上限に達しました。'
+                : reason === 'denied' || reason === 'unsupported'
+                  ? '持続推論を利用できません。接続と送信設定を確認してください。'
+                  : reason === 'http'
+                    ? '公式APIがリクエストを拒否しました。'
+                    : reason === 'late_rejection'
+                      ? 'ツール結果の送信後に期限を過ぎ、公式APIがリクエストを拒否しました。'
+                      : reason === 'first_event'
+                        ? '最初の応答が時間内に届きませんでした。サーバーの停止は未確認です。'
+                        : reason === 'idle'
+                          ? '応答が途絶えました。サーバーの停止は未確認です。'
+                          : reason === 'stopped'
+                            ? '持続推論を停止しました。サーバーの停止は未確認です。'
+                            : '応答を最後まで確認できませんでした。再送していません。サーバーの停止は未確認です。',
+          );
+        }
+        await this.mailbox.run(taskId, () => {
+          // A completed answer belongs to its original live turn even if the picker
+          // has moved on. No new egress or tool may follow this point.
+          if (
+            controller.signal.aborted ||
+            this.turnRuntimes.get(started.turnId) !== 'provider' ||
+            this.persistence.getActiveTurnId(taskId) !== started.turnId
+          )
+            throw fail('持続推論の対象が変わりました。');
+          for (const piece of splitProviderOutputDelta(result.text)) {
+            synthesizing = true;
+            this.publish(this.persistence.appendDelta(taskId, started.turnId, messageId, piece));
+          }
+        });
+        controller.signal.throwIfAborted();
+        await this.beginProviderSynthesis(taskId, started.turnId);
+        await this.completeProviderTeamTurn(
+          taskId,
+          started.turnId,
+          started.text,
+          messageId,
+          synthesizing,
+          undefined,
+        );
+        return;
       }
       const seenProviderToolCallIds = new Set<string>();
       let aggregateUsage: NormalizedProviderUsage | undefined;
@@ -12448,7 +12738,7 @@ async function projectFolderHealth(
 }
 
 export function toPublicError(error: unknown): PublicError {
-  if (error instanceof TeamWorkspaceRepositoryError)
+  if (error instanceof TeamWorkspaceRepositoryError || error instanceof OfficialSelectionError)
     return { code: 'INVALID_REQUEST', userMessage: error.message, retryable: false };
   if (error instanceof RetiredManagedLocalError)
     return { code: 'RUNTIME_UNAVAILABLE', userMessage: error.message, retryable: false };

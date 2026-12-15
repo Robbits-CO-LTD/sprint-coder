@@ -80,6 +80,7 @@ export type StopAndSendResult = Readonly<{
 export type WorkspaceInfo = { path: string; name: string };
 
 export type RuntimeState = {
+  officialPersistentOffer?: { taskId: string; connectionId: string; token: string } | undefined;
   kind: RuntimeKind;
   aiConnectionRequired?: true | undefined;
   codexAvailable: boolean;
@@ -409,6 +410,7 @@ type AppState = {
     text: string,
     skills?: readonly TurnSkillSelection[],
     attachmentIds?: readonly string[],
+    officialPersistentToken?: string,
   ): Promise<string | null>;
   queueMessage(
     taskId: string,
@@ -3329,7 +3331,13 @@ export const useAppStore = create<AppState>((set, get) => {
       if (saves.tail === write) skillSelectionWrites.delete(taskId);
     },
 
-    async startTurn(taskId: string, text: string, skills, attachmentIds = []) {
+    async startTurn(
+      taskId: string,
+      text: string,
+      skills,
+      attachmentIds = [],
+      officialPersistentToken,
+    ) {
       if (!text.trim() || !window.sprintCoder) return null;
       const token = get().persistentToken;
       const submittedRevision = get().draftRevisionByTask[taskId] ?? 0;
@@ -3355,6 +3363,17 @@ export const useAppStore = create<AppState>((set, get) => {
       const ownsDraft = (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision;
       if (
         token !== get().persistentToken ||
+        (officialPersistentToken !== undefined &&
+          (token !== null ||
+            get().selectedTaskId !== taskId ||
+            get().runtime.officialPersistentOffer?.taskId !== taskId ||
+            get().runtime.officialPersistentOffer?.token !== officialPersistentToken ||
+            get().runtime.officialPersistentOffer?.connectionId !==
+              get().modelPicker.selection?.connectionId ||
+            get().modelPicker.taskId !== taskId ||
+            get().modelPicker.selection?.requestedProvider !== 'openai' ||
+            get().modelPicker.selection?.requestedModel !== 'gpt-6.3-astra' ||
+            selectedAttachmentIds.length > 0)) ||
         (token &&
           (get().runtime.persistentOffer?.taskId !== taskId ||
             get().runtime.persistentOffer?.token !== token ||
@@ -3391,6 +3410,7 @@ export const useAppStore = create<AppState>((set, get) => {
           ...(token ? { persistentToken: token } : {}),
           taskId,
           text,
+          ...(officialPersistentToken ? { officialPersistentToken } : {}),
           skills: selectedSkills,
           attachmentIds: selectedAttachmentIds,
           attachmentSelectionIdentity:

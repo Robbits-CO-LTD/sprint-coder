@@ -1,15 +1,35 @@
+import type { PersistenceClient } from './persistence';
+import { createHash } from 'node:crypto';
+import { toolValueMatchesSchema } from '@sprint-coder/domain';
+import { digestCanonical } from './context-compiler';
+import { authorizeOfficialApiProviderEgress, type ProviderEgressInput } from './provider-egress';
 import { secureProviderFetch } from './provider-endpoint-policy';
 import {
   providerExecutionRequestSchema,
+  providerMessageToolCallSchema,
+  type ProviderMessageToolCall,
   type CanonicalProviderEvent,
   type NormalizedProviderError,
+  type NormalizedProviderUsage,
   type ProviderConnection,
   type ProviderExecutionRequest,
   type ProviderModel,
 } from '@sprint-coder/contracts';
 import type { ProviderRuntime, ProviderVerificationResult } from './provider-runtime';
-import { normalizeOpenAIResponsesStream } from './openai-responses-stream';
-import { ProviderQuotaExceededError, ProviderStreamBudget } from './provider-stream-budget';
+import {
+  PROVIDER_FIRST_EVENT_TIMEOUT_MS,
+  PROVIDER_IDLE_TIMEOUT_MS,
+} from './provider-stream-deadline';
+import {
+  readPersistentResponse,
+  PersistentResponseError,
+  normalizeOpenAIResponsesStream,
+} from './openai-responses-stream';
+import {
+  PROVIDER_STREAM_LIMITS,
+  ProviderQuotaExceededError,
+  ProviderStreamBudget,
+} from './provider-stream-budget';
 
 const OPENAI_API_BASE_URL = 'https://api.openai.com/v1';
 const VERIFICATION_TTL_MS = 24 * 60 * 60 * 1_000;
@@ -59,6 +79,36 @@ type OpenAIModelList = Readonly<{
     object: 'model';
   }>[];
 }>;
+
+type PersistentTurn = Pick<
+  ProviderEgressInput,
+  'broker' | 'context' | 'knownWorkspaceRoots' | 'knownWorkspaceLabels' | 'turnId'
+> & {
+  // The same Main timestamp supplied to the shared ProviderStreamBudget constructor.
+  readonly turnStartedAt: number;
+  readonly taskId: string;
+  readonly persistence: Pick<
+    PersistenceClient,
+    'getTask' | 'getActiveTurnId' | 'getProviderConnection'
+  >;
+  readonly executionId: string;
+  readonly connectionId: string;
+  readonly modelId: 'gpt-6.3-astra';
+  readonly mode: 'direct';
+  readonly confirmed: true;
+  readonly catalog: readonly Pick<
+    ProviderModel,
+    'connectionId' | 'providerId' | 'modelId' | 'available'
+  >[];
+  // Main rechecks live consent without receiving any private replay items.
+  authorize(): boolean;
+  onRound?(deadline: number, usage: NormalizedProviderUsage | undefined): void;
+  runTool(call: Readonly<ProviderMessageToolCall>, signal: AbortSignal): Promise<string>;
+};
+
+// Main issues a fresh authorization closure for exactly one direct turn, even across clients.
+const consumedSignals = new WeakSet<AbortSignal>();
+const consumedGrants = new WeakSet<PersistentTurn['authorize']>();
 
 export class OpenAIProviderClient implements ProviderRuntime {
   private readonly executions = new Map<string, AbortController>();
@@ -202,6 +252,264 @@ export class OpenAIProviderClient implements ProviderRuntime {
     }
   }
 
+  // Deliberately separate from ProviderRuntime.execute and its normal retry policy.
+  async executePersistent(
+    connection: ProviderConnection,
+    request: ProviderExecutionRequest,
+    turn: PersistentTurn,
+    signal: AbortSignal,
+    budget: ProviderStreamBudget,
+  ) {
+    const parsed = providerExecutionRequestSchema.safeParse(request);
+    if (!parsed.success) return { status: 'invalid_request' } as const;
+    const { executionId, modelId, connectionId } = parsed.data;
+    if (parsed.data.messages.some((m) => m.inlineImages?.length))
+      return { status: 'denied' } as const;
+    const { authorize, taskId, turnId, persistence } = turn;
+    const binding = digestCanonical(connection);
+    const currentTask = () => {
+      try {
+        if (
+          persistence.getActiveTurnId(taskId) !== turnId ||
+          binding !== digestCanonical(persistence.getProviderConnection(connectionId)) ||
+          binding !== digestCanonical(connection) ||
+          authorize() !== true
+        )
+          return null;
+        const task = persistence.getTask(taskId);
+        return task.id === taskId ? task : null;
+      } catch {
+        return null;
+      }
+    };
+    const eligible = () =>
+      typeof authorize === 'function' &&
+      turn.authorize === authorize &&
+      turn.turnId === turnId &&
+      turn.taskId === taskId &&
+      connection.enabled &&
+      connection.runtimeKind === 'official_api' &&
+      connection.providerId === 'openai' &&
+      connection.id === connectionId &&
+      turn.mode === 'direct' &&
+      turn.confirmed === true &&
+      turn.executionId === executionId &&
+      turn.connectionId === connectionId &&
+      modelId === 'gpt-6.3-astra' &&
+      turn.modelId === modelId &&
+      turn.catalog.some(
+        (m) =>
+          m.available &&
+          m.connectionId === connectionId &&
+          m.providerId === 'openai' &&
+          m.modelId === modelId,
+      );
+    if (
+      !eligible() ||
+      consumedSignals.has(signal) ||
+      consumedGrants.has(authorize) ||
+      this.executions.has(executionId)
+    )
+      return { status: 'unsupported' } as const;
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    this.executions.set(executionId, controller);
+    consumedGrants.add(authorize);
+    consumedSignals.add(signal);
+    const seen = new Set<string>();
+    for (const message of parsed.data.messages) {
+      if (message.toolCallId) seen.add(message.toolCallId);
+      for (const previous of message.toolCalls ?? []) seen.add(previous.callId);
+    }
+    const payload = openAICompatibleResponseRequest(parsed.data);
+    const input = payload.input as unknown[];
+    const tools = [...((payload.tools as unknown[] | undefined) ?? []), { type: 'clock' }];
+    let deadline: number | undefined;
+    let wait: ReturnType<typeof setTimeout> | undefined;
+    let call: ReturnType<typeof setTimeout> | undefined;
+    const termination: { reason: 'first_event' | 'idle' | 'budget' | 'stopped' } = {
+      reason: 'stopped',
+    };
+    const timeout = (phase: 'first_event' | 'idle' | 'budget') => {
+      if (!controller.signal.aborted) {
+        termination.reason = phase;
+        abort();
+      }
+    };
+    const turnCutoff = turn.turnStartedAt + PROVIDER_STREAM_LIMITS.turnDurationMs;
+    const remaining = turnCutoff - Date.now();
+    const total = setTimeout(() => timeout('budget'), Math.max(0, remaining));
+    const stopped = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener('abort', () => reject(new Error('aborted')), {
+        once: true,
+      });
+    });
+    void stopped.catch(() => undefined);
+    const check = () => {
+      controller.signal.throwIfAborted();
+      budget.assertTime();
+      if (
+        !Number.isSafeInteger(turnCutoff) ||
+        remaining > PROVIDER_STREAM_LIMITS.turnDurationMs ||
+        Date.now() >= turnCutoff
+      )
+        throw new ProviderQuotaExceededError('turn_duration');
+      if (deadline !== undefined && this.now().getTime() >= deadline)
+        throw new PersistentResponseError('deadline');
+    };
+    try {
+      for (let round = 1; round <= 32; round++) {
+        budget.beginCall();
+        check();
+        const body = JSON.stringify({
+          ...payload,
+          tools,
+          reasoning: { experimental: { persistent: { deadline: '24h' } } },
+          include: ['reasoning.encrypted_content'],
+        });
+        call = setTimeout(() => timeout('budget'), PROVIDER_STREAM_LIMITS.callDurationMs);
+        wait = setTimeout(() => timeout('first_event'), PROVIDER_FIRST_EVENT_TIMEOUT_MS);
+        const response = await Promise.race([
+          stopped,
+          this.authenticatedFetch(
+            connection,
+            '/responses',
+            controller.signal,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body,
+            },
+            () => {
+              check();
+              const task = currentTask();
+              if (
+                !task ||
+                !eligible() ||
+                !authorizeOfficialApiProviderEgress(
+                  {
+                    broker: turn.broker,
+                    task,
+                    turnId,
+                    context: turn.context,
+                    ...(turn.knownWorkspaceRoots
+                      ? { knownWorkspaceRoots: turn.knownWorkspaceRoots }
+                      : {}),
+                    ...(turn.knownWorkspaceLabels
+                      ? { knownWorkspaceLabels: turn.knownWorkspaceLabels }
+                      : {}),
+                    prompt: body,
+                    now: this.now().toISOString(),
+                    payloadDigest: createHash('sha256').update(body).digest('hex'),
+                    adapterVersion: 'openai-responses-persistent-v1',
+                    connectionId,
+                    modelId,
+                    endpointTrust: 'trusted-remote',
+                    round,
+                    toolCatalogDigest: digestCanonical(tools),
+                  },
+                  'openai',
+                  'trusted-remote',
+                ).allowed ||
+                !eligible()
+              )
+                throw new PersistentResponseError('denied');
+              check();
+            },
+          ),
+        ]);
+        controller.signal.throwIfAborted();
+        if (!response.ok) {
+          void response.body?.cancel().catch(() => undefined);
+          if (
+            response.status === 400 &&
+            round > 1 &&
+            deadline !== undefined &&
+            this.now().getTime() >= deadline
+          )
+            return { status: 'late_rejection' } as const;
+          return { status: 'http', code: response.status } as const;
+        }
+        if (!response.body) return { status: 'disconnected' } as const;
+        const result = await Promise.race([
+          stopped,
+          readPersistentResponse(
+            response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>(), {
+              signal: controller.signal,
+            }),
+            budget,
+            modelId,
+            seen,
+            deadline,
+            () => {
+              if (controller.signal.aborted) return;
+              clearTimeout(wait);
+              wait = setTimeout(() => timeout('idle'), PROVIDER_IDLE_TIMEOUT_MS);
+            },
+          ),
+        ]);
+        clearTimeout(wait);
+        clearTimeout(call);
+        controller.signal.throwIfAborted();
+        budget.assertTime();
+        if (Date.now() >= turnCutoff) throw new ProviderQuotaExceededError('turn_duration');
+        deadline = result.deadline;
+        turn.onRound?.(deadline, result.usage);
+        controller.signal.throwIfAborted();
+        if (!result.calls.length)
+          return { status: 'completed', text: result.text, deadline } as const;
+        if (round === 32) return { status: 'round_limit' } as const;
+        const calls: ProviderMessageToolCall[] = [];
+        for (const call of result.calls) {
+          const definition = parsed.data.tools?.find((t) => t.name === call.name);
+          const tool = providerMessageToolCallSchema.safeParse({
+            callId: call.callId,
+            name: call.name,
+            input: JSON.parse(call.arguments) as unknown,
+          });
+          if (
+            !definition ||
+            !tool.success ||
+            !toolValueMatchesSchema(definition.inputSchema as never, tool.data.input)
+          )
+            return { status: 'denied' } as const;
+          calls.push(tool.data);
+        }
+        for (const item of result.output) input.push(item);
+        for (const tool of calls) {
+          check();
+          if (!eligible() || !currentTask()) return { status: 'denied' } as const;
+          check();
+          const output = await Promise.race([
+            stopped,
+            turn.runTool(Object.freeze(tool), controller.signal),
+          ]);
+          check();
+          if (typeof output !== 'string') return { status: 'incomplete' } as const;
+          budget.consumeToolResult(output);
+          input.push({ type: 'function_call_output', call_id: tool.callId, output });
+        }
+      }
+      return { status: 'round_limit' } as const;
+    } catch (error) {
+      if (controller.signal.aborted)
+        return { status: termination.reason, serverStopConfirmed: false } as const;
+      if (error instanceof ProviderQuotaExceededError) return { status: 'budget' } as const;
+      return {
+        status: error instanceof PersistentResponseError ? error.reason : 'disconnected',
+      } as const;
+    } finally {
+      clearTimeout(wait);
+      clearTimeout(call);
+      clearTimeout(total);
+      signal.removeEventListener('abort', abort);
+      if (this.executions.get(executionId) === controller) this.executions.delete(executionId);
+      abort();
+    }
+  }
+
   async cancel(executionId: string): Promise<void> {
     this.executions.get(executionId)?.abort();
   }
@@ -226,6 +534,7 @@ export class OpenAIProviderClient implements ProviderRuntime {
     path: string,
     signal: AbortSignal,
     init: RequestInit,
+    beforeSend?: () => void,
   ): Promise<Response> {
     const credential = await this.resolveCredential(connection);
     if (credential.apiKey.trim().length === 0) throw new Error('OpenAI API key is missing');
@@ -234,6 +543,7 @@ export class OpenAIProviderClient implements ProviderRuntime {
     if (credential.organizationId !== undefined)
       headers.set('OpenAI-Organization', credential.organizationId);
     if (credential.projectId !== undefined) headers.set('OpenAI-Project', credential.projectId);
+    beforeSend?.();
     return this.providerFetch(`${OPENAI_API_BASE_URL}${path}`, { ...init, headers, signal });
   }
 }

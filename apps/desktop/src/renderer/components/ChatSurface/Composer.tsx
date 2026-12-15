@@ -522,6 +522,22 @@ export function Composer({ taskId }: { taskId: string }) {
   const connection = useAppStore((s) =>
     s.modelPicker.taskId === taskId ? s.modelPicker.selection?.connectionId : null,
   );
+  const officialAstra = useAppStore(
+    (s) =>
+      s.modelPicker.taskId === taskId &&
+      s.modelPicker.selection?.requestedProvider === 'openai' &&
+      s.modelPicker.selection.requestedModel === 'gpt-6.3-astra',
+  );
+  const activeOfficialTask = useRef<string | null>(null);
+  useEffect(() => {
+    if (turnActive && officialAstra && runtime.officialPersistentOffer?.taskId === taskId)
+      activeOfficialTask.current = taskId;
+    if (!turnActive) {
+      const refresh = activeOfficialTask.current === taskId && officialAstra;
+      activeOfficialTask.current = null;
+      if (refresh) void useAppStore.getState().loadRuntime();
+    }
+  }, [turnActive, officialAstra, taskId, runtime.officialPersistentOffer]);
   const skillRuntime = skillRuntimeForConnection(connection, runtime.kind);
   const selectedSkillChips = selectedSkills.map((selection) => {
     const catalogItem =
@@ -822,7 +838,7 @@ export function Composer({ taskId }: { taskId: string }) {
     });
   }
 
-  function handleSend() {
+  function handleSend(officialPersistentToken?: string) {
     const state = useAppStore.getState();
     if (
       goalStartPendingRef.current ||
@@ -831,6 +847,17 @@ export function Composer({ taskId }: { taskId: string }) {
     )
       return;
     const raw = sendText;
+    if (
+      officialPersistentToken &&
+      (turnActive ||
+        goalRequested ||
+        imageRequested ||
+        localImport ||
+        draftAttachments.length ||
+        githubAction ||
+        shouldOpenTeamCanvas(raw, { goalRequested, imageRequested }))
+    )
+      return;
     if (!raw.trim() || actionPolicy.primary.disabled || actionPolicy.primary.kind === 'cancel')
       return;
     if (!localImport && needsSkillMentionConfirmation(raw)) return;
@@ -878,7 +905,12 @@ export function Composer({ taskId }: { taskId: string }) {
     const text = composerMessageText(raw, imageRequested);
     updateImageRequested(false);
     if (!turnActive) {
-      startMessage(text, localImport ? [] : undefined, directTurnAttachmentIds(draftAttachments));
+      startMessage(
+        text,
+        localImport ? [] : undefined,
+        directTurnAttachmentIds(draftAttachments),
+        officialPersistentToken,
+      );
       return;
     }
     if (actionPolicy.primary.kind === 'queue') {
@@ -927,11 +959,16 @@ export function Composer({ taskId }: { taskId: string }) {
     text: string,
     skills?: readonly TurnSkillSelection[],
     attachmentIds?: readonly string[],
+    officialPersistentToken?: string,
   ) {
     const request = ++turnStartRequestRef.current;
     setTurnStartError(null);
     setTurnActionError(null);
-    void startTurn(taskId, text, skills, attachmentIds).then((message) => {
+    const sending = officialPersistentToken
+      ? startTurn(taskId, text, skills, attachmentIds, officialPersistentToken)
+      : startTurn(taskId, text, skills, attachmentIds);
+    void sending.then((message) => {
+      if (officialPersistentToken && message !== null) void useAppStore.getState().loadRuntime();
       if (turnStartRequestRef.current === request && message !== null)
         setTurnStartError({ taskId, message });
     });
@@ -1357,6 +1394,31 @@ export function Composer({ taskId }: { taskId: string }) {
               !goalRequested &&
               turnActionPending === null && (
                 <ChatContinuation key={taskId} taskId={taskId} onResume={startMessage} />
+              )}
+            {officialAstra &&
+              runtime.officialPersistentOffer?.taskId === taskId &&
+              runtime.officialPersistentOffer.connectionId === connection &&
+              !turnActive &&
+              !goalRequested &&
+              !imageRequested &&
+              !localImport &&
+              !githubAction &&
+              !draftAttachments.length && (
+                <details key={runtime.officialPersistentOffer.token}>
+                  <summary>公式OpenAI APIで持続推論を使う（今回のみ）</summary>
+                  <p>
+                    GPT-6.3 Astra
+                    はラウンドごとに履歴を再送し、利用枠を消費して追加料金が発生します。停止してもサーバーの停止は確認できず、消費が続く場合があります。
+                  </p>
+                  <p>推論期限は24時間です。アプリは1回15分、合計30分、最大32回で打ち切ります。</p>
+                  <button
+                    type="button"
+                    disabled={!sendText.trim() || actionPolicy.primary.disabled}
+                    onClick={() => handleSend(runtime.officialPersistentOffer!.token)}
+                  >
+                    費用に同意して今回だけ送信
+                  </button>
+                </details>
               )}
             {slashOpen && (
               <SlashCommandMenu

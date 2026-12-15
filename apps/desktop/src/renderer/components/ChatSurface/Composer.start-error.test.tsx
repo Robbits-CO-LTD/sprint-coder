@@ -92,3 +92,95 @@ it('keeps a late failure from another Task from replacing the current request er
   expect(container.querySelector('[role="alert"]')?.textContent).toBe('現在のTaskの送信拒否');
   expect(useAppStore.getState().draftByTask['task-a']).toBe('保持する依頼');
 });
+
+it('sends official consent only with the dedicated action', async () => {
+  const token = '00000000-0000-4000-8000-000000000009';
+  useAppStore.setState({
+    runtime: {
+      ...initial.runtime,
+      officialPersistentOffer: { taskId: 'task-a', connectionId: 'openai:primary', token },
+    },
+    modelPicker: {
+      taskId: 'task-a',
+      enabled: true,
+      selection: {
+        connectionId: 'openai:primary',
+        requestedProvider: 'openai',
+        requestedModel: 'gpt-6.3-astra',
+      },
+    },
+  });
+  const runtime = useAppStore.getState().runtime;
+  useAppStore.setState({
+    persistentToken: token,
+    runtime: { ...runtime, persistentOffer: { taskId: 'task-a', token } },
+  });
+  expect(await useAppStore.getState().startTurn('task-a', 'hello', [], [], token)).toContain(
+    '送信しませんでした',
+  );
+  expect(start).not.toHaveBeenCalled();
+  useAppStore.setState({ persistentToken: null, runtime });
+  start.mockRejectedValueOnce(new Error('retry')).mockResolvedValueOnce({ turnId: 'turn-2' });
+  await act(async () => root.render(<Composer taskId="task-a" />));
+  const button = Array.from(container.querySelectorAll('button')).find((b) =>
+    b.textContent?.includes('費用に同意'),
+  );
+  expect(button).toBeDefined();
+  expect(container.textContent).toContain('ラウンドごとに履歴を再送');
+  await send();
+  expect(start.mock.calls[0]?.[0]).not.toHaveProperty('officialPersistentToken');
+  await act(async () => button!.click());
+  expect(start.mock.calls[1]?.[0]).toMatchObject({ officialPersistentToken: token });
+});
+
+it('refreshes the one-turn offer after completion and hides it for another model', async () => {
+  const selection = {
+    connectionId: 'openai:primary',
+    requestedProvider: 'openai',
+    requestedModel: 'gpt-6.3-astra',
+  };
+  const loadRuntime = vi.fn(async () => true);
+  useAppStore.setState({
+    loadRuntime,
+    runtime: {
+      ...initial.runtime,
+      officialPersistentOffer: {
+        taskId: 'task-a',
+        connectionId: 'openai:primary',
+        token: '00000000-0000-4000-8000-000000000011',
+      },
+    },
+    modelPicker: { taskId: 'task-a', enabled: true, selection },
+  });
+  await act(async () => root.render(<Composer taskId="task-a" />));
+  expect(container.textContent).toContain('今回だけ送信');
+  await act(async () =>
+    useAppStore.setState({
+      turnByTask: {
+        'task-a': {
+          turnId: 'turn',
+          stage: 'executing',
+          reachedStageIndex: 2,
+          status: 'running',
+          startedAt: 1,
+          streamingMessageId: null,
+          streamingContent: '',
+          runtimeStarting: false,
+        },
+      },
+    }),
+  );
+  expect(container.textContent).not.toContain('今回だけ送信');
+  await act(async () => useAppStore.setState({ turnByTask: {} }));
+  expect(loadRuntime).toHaveBeenCalledOnce();
+  await act(async () =>
+    useAppStore.setState({
+      modelPicker: {
+        taskId: 'task-a',
+        enabled: true,
+        selection: { ...selection, requestedModel: 'other' },
+      },
+    }),
+  );
+  expect(container.textContent).not.toContain('今回だけ送信');
+});

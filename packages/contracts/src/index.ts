@@ -3647,6 +3647,10 @@ export const runtimeSettingsSchema = z
     // resolves its model inside the CLI, so there is no advertised set to choose from and the
     // CLI's own per-model default is left to apply.
     persistentOffer: z.object({ taskId: idSchema, token: z.string().uuid() }).strict().optional(),
+    officialPersistentOffer: z
+      .object({ taskId: idSchema, connectionId: connectionIdSchema, token: z.string().uuid() })
+      .strict()
+      .optional(),
     codexEffort: z.union([effortOptionSchema.shape.id, z.literal('')]),
     modelFallbackNotice: modelFallbackNoticeSchema.nullable(),
   })
@@ -4720,6 +4724,7 @@ const turnTextAndSkillsInputShape = {
 } as const;
 export const turnStartInputSchema = z
   .object({
+    officialPersistentToken: z.string().uuid().optional(),
     ...turnTextAndSkillsInputShape,
     attachmentIds: imageAttachmentIdsSchema,
     persistentToken: z.string().uuid().optional(),
@@ -4727,6 +4732,11 @@ export const turnStartInputSchema = z
   })
   .strict()
   .superRefine((input, context) => {
+    if (input.officialPersistentToken && (input.persistentToken || input.attachmentIds.length > 0))
+      context.addIssue({
+        code: 'custom',
+        message: 'Official persistent reasoning requires an exclusive direct turn',
+      });
     if (input.attachmentIds.length > 0 !== (input.attachmentSelectionIdentity !== null))
       context.addIssue({
         code: 'custom',
@@ -5235,6 +5245,7 @@ export interface SprintCoderApi {
       skills?: TurnSkillSelection[];
       attachmentIds: string[];
       persistentToken?: string;
+      officialPersistentToken?: string;
       attachmentSelectionIdentity: string | null;
     }): Promise<{ turnId: string; renamedTask?: TaskSummary | undefined }>;
     queue(input: {
