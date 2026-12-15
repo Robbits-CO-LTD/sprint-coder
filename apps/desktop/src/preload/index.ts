@@ -1353,7 +1353,10 @@ const api: SprintCoderApi = {
   },
   turns: {
     start: (input) =>
-      invoke(IPC_CHANNELS.turnsStart, turnStartInputSchema, turnStartResultSchema, input),
+      invoke(IPC_CHANNELS.turnsStart, turnStartInputSchema, turnStartResultSchema, {
+        ...input,
+        skills: input.skills ?? [],
+      }),
     queue: (input) =>
       invoke(IPC_CHANNELS.turnsQueue, turnQueueInputSchema, turnQueueResultSchema, input),
     steer: (input) => invoke(IPC_CHANNELS.turnsSteer, turnSteerInputSchema, z.undefined(), input),

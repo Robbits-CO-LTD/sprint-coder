@@ -6467,6 +6467,7 @@ export interface PersistenceClient {
     includeBuiltinTeamSkill?: boolean,
     attachmentIds?: readonly string[],
     attachmentCapability?: ImageAttachmentCapabilityValidator | undefined,
+    validateDirectTurn?: (turn: StartedTurn) => void,
   ): StartedTurn;
   replaceActiveTurn(
     taskId: string,
@@ -19860,12 +19861,13 @@ ${stopNotice}`,
     includeBuiltinTeamSkill = false,
     attachmentIds: readonly string[] = [],
     attachmentCapability?: ImageAttachmentCapabilityValidator | undefined,
+    validateDirectTurn?: (turn: StartedTurn) => void,
   ): StartedTurn {
     return this.db.transaction(() => {
       this.assertTask(taskId);
       this.assertTaskNotMutationQuarantined(taskId);
       if (this.getActiveTurnId(taskId) !== null) throw new TurnActiveError();
-      return this.startTurnInTransaction(
+      const started = this.startTurnInTransaction(
         taskId,
         text,
         skills,
@@ -19873,6 +19875,8 @@ ${stopNotice}`,
         attachmentIds,
         attachmentCapability,
       );
+      validateDirectTurn?.(started);
+      return started;
     })();
   }
 

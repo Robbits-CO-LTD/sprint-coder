@@ -1573,27 +1573,20 @@ body.is-resizing-sidebar iframe {
   gap: 22px;
 }
 
-/* Jump-to-latest (issue #3). A sticky, zero-height rail: it pins to the bottom of the scrollport
-   without consuming layout space, so showing/hiding it never reflows the timeline (which would
-   otherwise shift the very content the reader stopped to read). The button is absolutely
-   positioned inside it — `position: sticky` establishes the containing block. */
+/* Reserve a row outside the scrollport, even while the reader is following the tail. */
 .timeline-jump {
-  position: sticky;
-  bottom: 0;
-  height: 0;
-  z-index: 3;
-  pointer-events: none;
+  display: grid;
+  place-items: center;
+  flex: none;
+  block-size: 36px;
 }
 .timeline-jump-button {
-  position: absolute;
-  bottom: 14px;
-  left: 50%;
-  transform: translateX(-50%);
-  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 13px;
+  line-height: 1.25;
+  white-space: nowrap;
   color: var(--text-primary);
   background: var(--bg-elevated);
   border: 1px solid var(--hairline-strong);
@@ -1612,11 +1605,9 @@ body.is-resizing-sidebar iframe {
 @keyframes jumpIn {
   from {
     opacity: 0;
-    transform: translate(-50%, 6px);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, 0);
   }
 }
 
@@ -3336,6 +3327,10 @@ button.composer-permission-chip[aria-expanded='true'] {
   border: none;
   border-radius: 0;
   padding: 8px var(--composer-inset) var(--composer-inset);
+}
+/* Keep the open effort picker above the timeline jump button, including its one-turn notice. */
+.composer:has(.persistent-effort-option) {
+  z-index: 4;
 }
 .slash-command-menu {
   position: absolute;

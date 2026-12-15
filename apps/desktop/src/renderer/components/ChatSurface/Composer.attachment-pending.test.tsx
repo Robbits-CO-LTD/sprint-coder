@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { TaskSummary } from '@sprint-coder/contracts';
 import { createImageDropCapture } from '../../../preload/image-drop';
 import { Composer } from './Composer';
-import { attachmentDraftIsUnresolved, useAppStore } from '../../store/appStore';
+import { attachmentDraftIsUnresolved, handleTurnEvent, useAppStore } from '../../store/appStore';
 import type { ImageAttachmentMetadata } from '../../types/sprint-coder';
 
 const taskId = 'attachment-pending';
@@ -581,10 +581,89 @@ it('describes only the available input actions while a task is running or stoppi
   await act(async () => useAppStore.setState({ turnByTask: { [taskId]: { ...runningTurn } } }));
   expect(placeholder()).toBe('実行中（Enterでキューに追加）');
 
+  await act(async () => useAppStore.setState({ sendingByTask: { [taskId]: true } }));
+  expect(send().disabled).toBe(true);
+  expect(placeholder()).toBe('実行中（完了後に送信できます）');
+
+  await act(async () => useAppStore.setState({ sendingByTask: { [taskId]: false } }));
+  expect(send().disabled).toBe(false);
+  expect(placeholder()).toBe('実行中（Enterでキューに追加）');
+
   await act(async () =>
     useAppStore.setState({ turnByTask: { [taskId]: { ...runningTurn, status: 'canceling' } } }),
   );
   expect(placeholder()).toBe('停止中（完了後に送信できます）');
+});
+
+it.each(['completed', 'failed', 'canceled'] as const)(
+  'restores the idle placeholder and description after a %s event without replacing the textarea',
+  async (state) => {
+    Object.assign(window.sprintCoder!.turns, { queue: vi.fn() });
+    const textarea = container.querySelector('textarea')!;
+    const turnId = 'running-turn';
+    await act(async () =>
+      useAppStore.setState({
+        draftByTask: { [taskId]: '' },
+        turnByTask: {
+          [taskId]: {
+            turnId,
+            stage: 'executing',
+            reachedStageIndex: 2,
+            status: state === 'canceled' ? 'canceling' : 'running',
+            startedAt: 1,
+            streamingMessageId: null,
+            streamingContent: '',
+            runtimeStarting: false,
+          },
+        },
+      }),
+    );
+    expect(textarea.placeholder).toBe(
+      state === 'canceled' ? '停止中（完了後に送信できます）' : '実行中（Enterでキューに追加）',
+    );
+    const description = () =>
+      document.getElementById(textarea.getAttribute('aria-describedby') ?? '')?.textContent;
+    expect(description()).toBe(textarea.placeholder);
+
+    await act(async () =>
+      handleTurnEvent(
+        taskId,
+        { type: 'turn.completed', seq: 1, taskId, turnId, state, diff: [] },
+        useAppStore.setState,
+      ),
+    );
+
+    expect(container.querySelector('textarea')).toBe(textarea);
+    expect(textarea.placeholder).toBe('作業を依頼（/ で Skill）');
+    expect(description()).toBe(textarea.placeholder);
+    expect(send().getAttribute('aria-label')).toBe('送信');
+    expect(send().disabled).toBe(true);
+  },
+);
+
+it('describes an empty textarea and keeps the attachment error when the draft changes', async () => {
+  const textarea = container.querySelector('textarea')!;
+  const attachmentError = '画像を追加できませんでした';
+  const descriptions = () =>
+    (textarea.getAttribute('aria-describedby') ?? '')
+      .split(' ')
+      .filter(Boolean)
+      .map((id) => document.getElementById(id)?.textContent);
+
+  expect(descriptions()).toEqual([]);
+  await act(async () =>
+    useAppStore.setState({
+      draftByTask: { [taskId]: '' },
+      attachmentErrorByTask: { [taskId]: attachmentError },
+    }),
+  );
+  expect(descriptions()).toEqual([textarea.placeholder, attachmentError]);
+
+  await act(async () => useAppStore.setState({ draftByTask: { [taskId]: 'next request' } }));
+  expect(descriptions()).toEqual([attachmentError]);
+
+  await act(async () => useAppStore.setState({ attachmentErrorByTask: {} }));
+  expect(descriptions()).toEqual([]);
 });
 
 it('allows pure Stop while image processing is pending and leaves other Tasks independent', async () => {
