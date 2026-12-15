@@ -11833,6 +11833,7 @@ if (runsWithElectronAbi)
       const at = '2026-07-23T00:00:01.000Z';
       const first = persistence.appendDelta(taskId, turnId, messageId, '😀');
       persistence.appendDelta(taskId, turnId, messageId, '確認');
+      expect(persistence.snapshot(taskId).knownTurnIds).toEqual([turnId]);
       expect(persistence.snapshot(taskId).displayOrders?.[0]?.parts).toEqual([
         { kind: 'text', messageId, seq: first.seq, length: 4 },
       ]);
@@ -11897,6 +11898,7 @@ if (runsWithElectronAbi)
       persistence.close();
       const reopened = new SqlitePersistenceClient(path);
       try {
+        expect(reopened.snapshot(taskId).knownTurnIds).toEqual([turnId]);
         expect(reopened.snapshot(taskId).displayOrders).toEqual(expected);
         expect(reopened.listMessages(taskId).at(-1)).toMatchObject({
           content: '次',

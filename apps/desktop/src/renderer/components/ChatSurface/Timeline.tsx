@@ -376,9 +376,10 @@ export function Timeline({
     return anchored ? null : latest;
   }, [graphVersions, isActive, messages, turn?.streamingMessageId]);
 
+  const awaiting = useAppStore((s) => s.awaitingTurnIdsByTask[taskId]);
   const ordered = useMemo(
-    () => timelineOrder(taskId, messages, commands, orders, isActive ? turn : undefined),
-    [taskId, messages, commands, orders, isActive, turn],
+    () => timelineOrder(taskId, messages, commands, orders, isActive ? turn : undefined, awaiting),
+    [taskId, messages, commands, orders, isActive, turn, awaiting],
   );
   const isEmpty = messages.length === 0 && !turn && activityGroups.leading.length === 0;
   // A desktop-control command shows what its approval card described. Both carry the Turn and the
@@ -483,6 +484,7 @@ export function Timeline({
           ))}
 
           {messages.map((message) => {
+            if (message.turnId && awaiting?.has(message.turnId)) return null;
             const messageActivities = activityGroups.byMessageId[message.id] ?? [];
             const showRunCardAfter =
               turn && message.author === 'user' && message.turnId === turn.turnId;

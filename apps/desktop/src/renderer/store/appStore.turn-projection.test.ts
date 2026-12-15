@@ -348,9 +348,11 @@ describe('Task Turn subscription projection boundary', () => {
     expect(useAppStore.getState().canceledTurnIdsByTask['task-a']).toEqual(['old-turn', 'turn-a']);
   });
 
-  it.each([true, false])(
-    'converges when A→B→A reads a newer reply and command list (before first delta: %s)',
-    async (early) => {
+  it.each(['idle', 'queued', 'early', 'mid'])(
+    'converges when A→B→A reads a newer reply and command list (snapshot: %s)',
+    async (cut) => {
+      const future = cut === 'idle' || cut === 'queued';
+      const early = cut !== 'mid';
       const taskId = 'task-a',
         turnId = 'turn-a';
       const saved: TurnSnapshot = {
@@ -374,9 +376,19 @@ describe('Task Turn subscription projection boundary', () => {
           early
             ? {
                 ...saved,
-                lastSeq: 2,
+                lastSeq: future ? (cut === 'idle' ? 1 : 0) : 2,
                 displayOrders: [],
-                activeTurn: { ...saved.activeTurn!, messageId: null, streamedText: '' },
+                knownTurnIds: future ? (cut === 'idle' ? [] : ['previous']) : [turnId],
+                activeTurn: future
+                  ? cut === 'idle'
+                    ? null
+                    : {
+                        ...saved.activeTurn!,
+                        turnId: 'previous',
+                        messageId: null,
+                        streamedText: '',
+                      }
+                  : { ...saved.activeTurn!, messageId: null, streamedText: '' },
               }
             : saved,
         ),
@@ -440,6 +452,7 @@ describe('Task Turn subscription projection boundary', () => {
           state.commandsByTask[taskId]!,
           state.displayOrdersByTask[taskId],
           current?.status === 'running' ? current : undefined,
+          state.awaitingTurnIdsByTask?.[taskId],
         );
         expect(result.live).toEqual([]);
         expect(result.afterRequest.size).toBe(0);
@@ -449,6 +462,21 @@ describe('Task Turn subscription projection boundary', () => {
           ?.map((item) => (item.kind === 'text' ? item.content : item.card.command.id));
       };
       const send = h.subscriptions[2]!.listener;
+      if (future) {
+        expect(view()).toEqual([]);
+        if (cut === 'queued') {
+          send({
+            type: 'turn.completed',
+            taskId,
+            turnId: 'previous',
+            seq: 1,
+            state: 'completed',
+            diff: [],
+          });
+          expect(view()).toEqual([]);
+        }
+        send({ type: 'turn.accepted', taskId, turnId, seq: 2, userMessage: user });
+      }
       if (early) {
         expect(view()).toEqual([]);
         send(delta(3, 'saved'));

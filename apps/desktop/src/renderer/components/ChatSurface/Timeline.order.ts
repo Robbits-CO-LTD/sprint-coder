@@ -50,6 +50,7 @@ export function timelineOrder(
   commands: readonly CommandCardState[],
   orders: ReadonlyMap<string, TurnDisplayOrder> | undefined,
   active: TurnRuntimeState | undefined,
+  awaiting?: ReadonlySet<string>,
 ) {
   const byReply = new Map<string, Item[]>();
   const afterRequest = new Map<string, CommandCardState[]>();
@@ -65,14 +66,15 @@ export function timelineOrder(
     if (message.author === 'assistant') {
       // Before the first delta a later messages() read can already contain the
       // final row. Reserve that slot without exposing the future answer.
-      if (active?.turnId === id && !active.streamingMessageId) byReply.set(message.id, []);
+      if (awaiting?.has(id) || (active?.turnId === id && !active.streamingMessageId))
+        byReply.set(message.id, []);
       assistants.set(message.id, message);
       replies.set(id, message);
     }
   }
   for (const card of commands) {
     const { turnId, id } = card.command;
-    if (card.command.taskId !== taskId) continue;
+    if (card.command.taskId !== taskId || awaiting?.has(turnId)) continue;
     const group = cards.get(turnId) ?? new Map<string, CommandCardState>();
     group.set(id, card);
     cards.set(turnId, group);

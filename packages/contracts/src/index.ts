@@ -2908,6 +2908,8 @@ export function appendDisplayEvent(
 export const turnSnapshotSchema = z
   .object({
     lastSeq: z.number().int().nonnegative(),
+    // Presence distinguishes sparse history from rows read after this snapshot.
+    knownTurnIds: z.array(idSchema).optional(),
     displayOrders: z.array(turnDisplayOrderSchema).optional(),
     activeTurn: z
       .object({

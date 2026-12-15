@@ -20472,6 +20472,10 @@ ${stopNotice}`,
     const displayOrders = this.displayOrders(taskId, active?.id ?? null);
     return turnSnapshotSchema.parse({
       lastSeq,
+      knownTurnIds: this.db
+        .prepare<[string], { id: string }>('SELECT id FROM turns WHERE task_id = ?')
+        .all(taskId)
+        .map((row) => row.id),
       ...(displayOrders.length ? { displayOrders } : {}),
       activeTurn,
       ...(toolsDisabledTurns.length === 0

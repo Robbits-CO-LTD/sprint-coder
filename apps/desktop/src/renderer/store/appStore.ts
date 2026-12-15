@@ -239,6 +239,7 @@ type AppState = {
   approvalHistoryByTask: Record<string, ApprovalSummary[]>;
   autoDecisionsByTask: Record<string, AutoPermissionDecision[]>;
   autoDecisionCountsByTask: Record<string, AutoDecisionCountState>;
+  awaitingTurnIdsByTask: Record<string, ReadonlySet<string>>;
   displayOrdersByTask: Record<string, ReadonlyMap<string, TurnDisplayOrder>>;
   commandsByTask: Record<string, CommandCardState[]>;
   turnDiffByTask: Record<string, TurnDiff | undefined>;
@@ -941,7 +942,10 @@ export function handleTurnEvent(
         const existing = state.messagesByTask[taskId] ?? [];
         const pendingId = state.pendingOptimisticIdByTask[taskId];
         const withoutOptimistic = pendingId ? existing.filter((m) => m.id !== pendingId) : existing;
+        const awaiting = new Set(state.awaitingTurnIdsByTask[taskId]);
+        awaiting.delete(ev.turnId);
         return {
+          awaitingTurnIdsByTask: { ...state.awaitingTurnIdsByTask, [taskId]: awaiting },
           contextInput:
             state.contextInput?.taskId !== taskId
               ? state.contextInput
@@ -1608,6 +1612,7 @@ export const useAppStore = create<AppState>((set, get) => {
     approvalHistoryByTask: {},
     autoDecisionsByTask: {},
     autoDecisionCountsByTask: {},
+    awaitingTurnIdsByTask: {},
     displayOrdersByTask: {},
     commandsByTask: {},
     turnDiffByTask: {},
@@ -2364,7 +2369,22 @@ export const useAppStore = create<AppState>((set, get) => {
 
       // Commit messages, cards and their sequence evidence together. Otherwise a
       // subscriber can render newer rows using the previous selection's order.
+      // A queued Turn can start between snapshot() and the two list reads.
+      // Keep its rows (including unsequenced steering messages), but wait for
+      // turn.accepted before giving it a display slot. Older snapshots lack
+      // this cut, so retain their existing history fallback.
+      const awaiting = new Set<string>();
+      if (snapshot?.knownTurnIds) {
+        const known = new Set(snapshot.knownTurnIds);
+        if (messagesResult.ok)
+          for (const { turnId } of messagesResult.v)
+            if (turnId && !known.has(turnId)) awaiting.add(turnId);
+        if (commandsResult.ok)
+          for (const { command } of commandsResult.cards)
+            if (!known.has(command.turnId)) awaiting.add(command.turnId);
+      }
       const restoreHistory = (state: AppState): Partial<AppState> => ({
+        awaitingTurnIdsByTask: { ...state.awaitingTurnIdsByTask, [taskId]: awaiting },
         loadingMessages: false,
         ...(messagesResult.ok
           ? { messagesByTask: { ...state.messagesByTask, [taskId]: messagesResult.v } }
