@@ -522,6 +522,23 @@ export function Composer({ taskId }: { taskId: string }) {
   const connection = useAppStore((s) =>
     s.modelPicker.taskId === taskId ? s.modelPicker.selection?.connectionId : null,
   );
+  const officialAstra = useAppStore(
+    (s) =>
+      s.modelPicker.taskId === taskId &&
+      !!s.modelPicker.selection?.connectionId &&
+      !s.modelPicker.selection.connectionId.startsWith('builtin:') &&
+      s.modelPicker.selection.requestedProvider === 'openai' &&
+      s.modelPicker.selection.requestedModel === 'gpt-6.3-astra',
+  );
+  const activeOfficialTask = useRef<string | null>(null);
+  useEffect(() => {
+    if (turnActive && officialAstra) activeOfficialTask.current = taskId;
+    if (!turnActive) {
+      const refresh = activeOfficialTask.current === taskId && officialAstra;
+      activeOfficialTask.current = null;
+      if (refresh) void useAppStore.getState().loadRuntime();
+    }
+  }, [turnActive, officialAstra, taskId]);
   const skillRuntime = skillRuntimeForConnection(connection, runtime.kind);
   const selectedSkillChips = selectedSkills.map((selection) => {
     const catalogItem =
@@ -713,6 +730,49 @@ export function Composer({ taskId }: { taskId: string }) {
     actionPending: sending || turnActionPending !== null,
     sendBlocked,
   });
+  const officialOffer =
+    officialAstra &&
+    runtime.officialPersistentOffer?.taskId === taskId &&
+    runtime.officialPersistentOffer.connectionId === connection &&
+    !turnActive &&
+    !goalRequested &&
+    !imageRequested &&
+    !localImport &&
+    !githubAction &&
+    !draftAttachments.length
+      ? runtime.officialPersistentOffer
+      : null;
+  const [expiredToken, setExpiredToken] = useState<string | null>(null);
+  useEffect(() => {
+    if (!officialOffer) return;
+    const timer = setTimeout(
+      () => setExpiredToken(officialOffer.token),
+      Math.max(0, officialOffer.expiresAtMs - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [officialOffer]);
+  const expired = officialOffer !== null && expiredToken === officialOffer.token;
+  const draftRevision = useAppStore((s) => s.draftRevisionByTask[taskId]);
+  const [consent, setConsent] = useState<{
+    offer: typeof officialOffer;
+    draft: string;
+    draftRevision: number | undefined;
+  } | null>(null);
+  const confirmed =
+    consent !== null &&
+    !expired &&
+    consent.offer === officialOffer &&
+    consent.draft === draft &&
+    consent.draftRevision === draftRevision &&
+    !composing &&
+    !sending;
+  if (consent && !confirmed) setConsent(null);
+  // Consume synchronously, including a second click before React renders the disabled button.
+  const consumed = useRef(false);
+  function setOfficialConsent(value: boolean) {
+    consumed.current = !value;
+    setConsent(value ? { offer: officialOffer, draft, draftRevision } : null);
+  }
   let inputPlaceholder = '作業を依頼（/ で Skill）';
   if (turn?.status === 'canceling') {
     inputPlaceholder = '停止中（完了後に送信できます）';
@@ -822,7 +882,9 @@ export function Composer({ taskId }: { taskId: string }) {
     });
   }
 
-  function handleSend() {
+  function handleSend(officialPersistentToken?: string) {
+    if (officialPersistentToken && (!confirmed || consumed.current)) return;
+    setOfficialConsent(false);
     const state = useAppStore.getState();
     if (
       goalStartPendingRef.current ||
@@ -831,6 +893,17 @@ export function Composer({ taskId }: { taskId: string }) {
     )
       return;
     const raw = sendText;
+    if (
+      officialPersistentToken &&
+      (turnActive ||
+        goalRequested ||
+        imageRequested ||
+        localImport ||
+        draftAttachments.length ||
+        githubAction ||
+        shouldOpenTeamCanvas(raw, { goalRequested, imageRequested }))
+    )
+      return;
     if (!raw.trim() || actionPolicy.primary.disabled || actionPolicy.primary.kind === 'cancel')
       return;
     if (!localImport && needsSkillMentionConfirmation(raw)) return;
@@ -878,7 +951,12 @@ export function Composer({ taskId }: { taskId: string }) {
     const text = composerMessageText(raw, imageRequested);
     updateImageRequested(false);
     if (!turnActive) {
-      startMessage(text, localImport ? [] : undefined, directTurnAttachmentIds(draftAttachments));
+      startMessage(
+        text,
+        localImport ? [] : undefined,
+        directTurnAttachmentIds(draftAttachments),
+        officialPersistentToken,
+      );
       return;
     }
     if (actionPolicy.primary.kind === 'queue') {
@@ -927,11 +1005,15 @@ export function Composer({ taskId }: { taskId: string }) {
     text: string,
     skills?: readonly TurnSkillSelection[],
     attachmentIds?: readonly string[],
+    officialPersistentToken?: string,
   ) {
     const request = ++turnStartRequestRef.current;
     setTurnStartError(null);
     setTurnActionError(null);
-    void startTurn(taskId, text, skills, attachmentIds).then((message) => {
+    const sending = officialPersistentToken
+      ? startTurn(taskId, text, skills, attachmentIds, officialPersistentToken)
+      : startTurn(taskId, text, skills, attachmentIds);
+    void sending.then((message) => {
       if (turnStartRequestRef.current === request && message !== null)
         setTurnStartError({ taskId, message });
     });
@@ -1358,6 +1440,53 @@ export function Composer({ taskId }: { taskId: string }) {
               turnActionPending === null && (
                 <ChatContinuation key={taskId} taskId={taskId} onResume={startMessage} />
               )}
+            {officialOffer && (
+              <details
+                key={officialOffer.token}
+                onToggle={(event) => {
+                  if (!event.currentTarget.open) setOfficialConsent(false);
+                }}
+              >
+                <summary onClick={() => setOfficialConsent(false)}>
+                  公式OpenAI APIで持続推論を使う（今回のみ）
+                </summary>
+                <p>
+                  GPT-6.3 Astra
+                  はラウンドごとに履歴を再送し、利用枠を消費して追加料金が発生します。停止してもサーバーの停止は確認できず、消費が続く場合があります。
+                </p>
+                <p>推論期限は24時間です。アプリは1回15分、合計30分、最大32回で打ち切ります。</p>
+                <label className="official-persistent-consent">
+                  <input
+                    type="checkbox"
+                    checked={confirmed}
+                    disabled={expired || !sendText.trim() || actionPolicy.primary.disabled}
+                    onChange={({ currentTarget, nativeEvent }) => {
+                      // Expanding the disclosure can put the checkbox under the same pointer.
+                      const repeated = nativeEvent instanceof MouseEvent && nativeEvent.detail > 1;
+                      setOfficialConsent(currentTarget.checked && !repeated);
+                    }}
+                  />
+                  今回の追加料金に同意する
+                </label>
+                <button
+                  type="button"
+                  className="send-btn official-persistent-send"
+                  disabled={!confirmed || !sendText.trim() || actionPolicy.primary.disabled}
+                  onClick={() => handleSend(officialOffer.token)}
+                >
+                  持続推論で今回だけ送信
+                </button>
+                {expired && (
+                  <button
+                    type="button"
+                    className="chip-btn official-offer-refresh"
+                    onClick={() => void useAppStore.getState().loadRuntime()}
+                  >
+                    期限切れのため、送信条件を再取得
+                  </button>
+                )}
+              </details>
+            )}
             {slashOpen && (
               <SlashCommandMenu
                 items={slashItems}

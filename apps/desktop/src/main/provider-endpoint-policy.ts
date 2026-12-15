@@ -211,6 +211,7 @@ export async function fetchWithProviderEndpointPolicy(
   input: string | URL | Request,
   init: RequestInit = {},
   transport: ProviderEndpointTransport = pinnedProviderTransport,
+  beforeTransport?: () => void,
 ): Promise<Response> {
   if (typeof Request !== 'undefined' && input instanceof Request)
     throw new Error('Prepared Provider fetch does not accept Request objects');
@@ -227,6 +228,7 @@ export async function fetchWithProviderEndpointPolicy(
     initialNetwork ??= prepared.network;
     if (prepared.network !== initialNetwork)
       throw new Error('Provider redirect changed endpoint network boundary');
+    beforeTransport?.();
     const response = await transport(prepared, { ...init, headers, redirect: 'manual' });
     if (!REDIRECT_STATUSES.has(response.status)) return response;
     const location = response.headers.get('location');
