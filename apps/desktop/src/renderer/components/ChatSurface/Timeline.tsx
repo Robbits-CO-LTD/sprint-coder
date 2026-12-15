@@ -26,6 +26,7 @@ import { ArrowDown, ArrowUp } from '../icons';
 import { MessageBubble } from '../MessageBubble';
 import { RunCard } from '../RunCard';
 import { ApprovalCard } from '../ApprovalCard';
+import { timelineOrder } from './Timeline.order';
 import { CommandCard } from '../CommandCard';
 import { ApprovalAuditRow, ApprovalCanceledRow } from '../ApprovalAuditRow';
 import { AutoDecisionAuditGroup } from '../AutoDecisionAuditRow';
@@ -194,19 +195,7 @@ export function Timeline({
     }
     return timestamps;
   }, [messages]);
-  const assistantWorkContentByTurn = useMemo(() => {
-    const content = new Map<string, string>();
-    for (const message of messages) {
-      if (
-        message.author === 'assistant' &&
-        message.turnId !== null &&
-        typeof message.workContent === 'string' &&
-        message.workContent.length > 0
-      )
-        content.set(message.turnId, message.workContent);
-    }
-    return content;
-  }, [messages]);
+  const orders = useAppStore((s) => s.displayOrdersByTask[taskId]);
 
   // One marker per interrupted Turn (issue #842): under its last reply, or under its last request
   // when nothing was written yet. A steered Turn holds several requests with the same Turn id.
@@ -387,6 +376,10 @@ export function Timeline({
     return anchored ? null : latest;
   }, [graphVersions, isActive, messages, turn?.streamingMessageId]);
 
+  const ordered = useMemo(
+    () => timelineOrder(taskId, messages, commands, orders, isActive ? turn : undefined),
+    [taskId, messages, commands, orders, isActive, turn],
+  );
   const isEmpty = messages.length === 0 && !turn && activityGroups.leading.length === 0;
   // A desktop-control command shows what its approval card described. Both carry the Turn and the
   // call's id; a call id alone can repeat in another Turn of the Task.
@@ -394,6 +387,38 @@ export function Timeline({
     () => desktopActionsByCall([...approvalHistory, ...approvals]),
     [approvalHistory, approvals],
   );
+
+  function renderCard(card: (typeof commands)[number]) {
+    return (
+      <CommandCard
+        key={'command-' + card.command.id}
+        taskId={taskId}
+        card={card}
+        desktopAction={desktopActionByCall.get(
+          desktopCallKey(card.command.turnId, card.command.callId),
+        )}
+      />
+    );
+  }
+
+  function renderItems(items: typeof ordered.live, streaming: boolean) {
+    return items.map((item, index) =>
+      item.kind === 'command' ? (
+        renderCard(item.card)
+      ) : (
+        <MessageBubble
+          key={'text-' + item.seq}
+          author="assistant"
+          content={item.content}
+          isStreaming={streaming}
+          {...(!streaming &&
+            index === items.length - 1 &&
+            variant === 'main' &&
+            draftIsEmpty && { onUseIssueDraft: handleUseIssueDraft })}
+        />
+      ),
+    );
+  }
 
   return (
     <GraphTaskContext.Provider value={taskId}>
@@ -461,10 +486,8 @@ export function Timeline({
             const messageActivities = activityGroups.byMessageId[message.id] ?? [];
             const showRunCardAfter =
               turn && message.author === 'user' && message.turnId === turn.turnId;
-            const commandCards =
-              message.author === 'user' && message.turnId !== null
-                ? commands.filter(({ command }) => command.turnId === message.turnId)
-                : [];
+            const commandCards = ordered.afterRequest.get(message.id) ?? [];
+            const projected = ordered.byReply.get(message.id);
             const approvalRows =
               message.author === 'user' && message.turnId !== null
                 ? approvalHistory.filter(
@@ -530,10 +553,7 @@ export function Timeline({
                 : message.turnId === null
                   ? null
                   : (assistantCreatedAtByTurn.get(message.turnId) ?? null);
-            const workContent =
-              message.author === 'user' && message.turnId !== null
-                ? (assistantWorkContentByTurn.get(message.turnId) ?? null)
-                : null;
+            const workContent = ordered.workByRequest.get(message.id) ?? null;
             // A Turn a restart cut short stays marked in the history (issue #842): the restart notice
             // can be dismissed, and a partial reply would otherwise read as a finished answer. The
             // marker sits under the reply, or under the request when nothing was written yet. The
@@ -545,13 +565,17 @@ export function Timeline({
             const failure = failureMarkerByMessage.get(message.id);
             return (
               <div key={message.id} style={{ display: 'contents' }}>
-                <MessageBubble
-                  author={message.author}
-                  content={message.content}
-                  attachments={message.attachments}
-                  {...(variant === 'main' &&
-                    draftIsEmpty && { onUseIssueDraft: handleUseIssueDraft })}
-                />
+                {projected ? (
+                  renderItems(projected, stillRunning)
+                ) : (
+                  <MessageBubble
+                    author={message.author}
+                    content={message.content}
+                    attachments={message.attachments}
+                    {...(variant === 'main' &&
+                      draftIsEmpty && { onUseIssueDraft: handleUseIssueDraft })}
+                  />
+                )}
                 {message.author === 'user' &&
                   message.turnId !== null &&
                   toolsDisabledTurnIds?.includes(message.turnId) && (
@@ -617,16 +641,7 @@ export function Timeline({
                       : null
                   }
                 />
-                {commandCards.map((card) => (
-                  <CommandCard
-                    key={card.command.id}
-                    taskId={taskId}
-                    card={card}
-                    desktopAction={desktopActionByCall.get(
-                      desktopCallKey(card.command.turnId, card.command.callId),
-                    )}
-                  />
-                ))}
+                {commandCards.map(renderCard)}
                 {canceledApprovalRows.map((approval) => (
                   <ApprovalCanceledRow key={approval.id} approval={approval} />
                 ))}
@@ -675,9 +690,7 @@ export function Timeline({
             />
           )}
 
-          {isActive && turn && turn.streamingMessageId && (
-            <MessageBubble author="assistant" content={turn.streamingContent} isStreaming />
-          )}
+          {renderItems(ordered.live, true)}
           {approvals.map((approval) => (
             <ApprovalCard
               key={approval.id}

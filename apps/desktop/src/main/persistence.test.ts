@@ -11816,6 +11816,98 @@ if (runsWithElectronAbi)
       reopened.close();
     });
 
+    it('restores only ordered text lengths and starts across cancellation and reopen', () => {
+      const { persistence, path } = createPersistence();
+      const { id: taskId } = persistence.createTask();
+      const { turnId } = startExecutingTurn(persistence, taskId);
+      const spec = createExecutionSpec({
+        absoluteExecutable: process.execPath,
+        executionIdentityDigest: 'c'.repeat(64),
+        argv: ['--version'],
+        cwdIdentity: { canonicalPath: process.cwd(), identityDigest: 'a'.repeat(64) },
+        envDelta: {},
+        stdinMode: 'closed',
+        shell: 'none',
+      });
+      const messageId = randomUUID();
+      const at = '2026-07-23T00:00:01.000Z';
+      const first = persistence.appendDelta(taskId, turnId, messageId, '😀');
+      persistence.appendDelta(taskId, turnId, messageId, '確認');
+      expect(persistence.snapshot(taskId).displayOrders?.[0]?.parts).toEqual([
+        { kind: 'text', messageId, seq: first.seq, length: 4 },
+      ]);
+      const start = (id: string, state: 'exited' | 'canceled') => {
+        persistence.prepareCommand({
+          id,
+          taskId,
+          turnId,
+          callId: id,
+          spec,
+          purpose: '試験',
+          risk: 'low',
+          createdAt: at,
+        });
+        persistence.beginCommand(id);
+        const { event } = persistence.startCommand({
+          commandId: id,
+          pid: 123,
+          processStartTime: id,
+          startedAt: at,
+        });
+        persistence.appendCommandOutput({
+          commandId: id,
+          seq: 1,
+          stream: 'stdout',
+          text: 'ok',
+          byteLength: 2,
+          createdAt: at,
+        });
+        persistence.completeCommand({
+          commandId: id,
+          state,
+          exitCode: state === 'exited' ? 0 : null,
+          signal: null,
+          outputBytes: 2,
+          truncated: false,
+          finishedAt: at,
+        });
+        return event.seq;
+      };
+      const one = start('z', 'exited');
+      const middle = persistence.appendDelta(taskId, turnId, messageId, '\n\n次');
+      const two = start('a', 'canceled');
+      persistence.changeStage(taskId, turnId, 'synthesizing');
+      const end = persistence.appendDelta(taskId, turnId, messageId, '\n\n次');
+      persistence.completeTurn(taskId, turnId, 'completed', '次');
+      const expected = [
+        {
+          taskId,
+          turnId,
+          throughSeq: end.seq,
+          parts: [
+            { kind: 'text', seq: first.seq, messageId, length: 4 },
+            { kind: 'command', seq: one, commandId: 'z' },
+            { kind: 'text', seq: middle.seq, messageId, length: 3 },
+            { kind: 'command', seq: two, commandId: 'a' },
+            { kind: 'text', seq: end.seq, messageId, length: 3 },
+          ],
+        },
+      ];
+      expect(persistence.snapshot(taskId).displayOrders).toEqual(expected);
+      persistence.close();
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.snapshot(taskId).displayOrders).toEqual(expected);
+        expect(reopened.listMessages(taskId).at(-1)).toMatchObject({
+          content: '次',
+          workContent: '😀確認\n\n次',
+        });
+        expect(reopened.listCommands(taskId).map((c) => c.state)).toEqual(['exited', 'canceled']);
+      } finally {
+        reopened.close();
+      }
+    });
+
     it('persists command lifecycle and replays sanitized mixed-stream output in global order', () => {
       const { persistence, path } = createPersistence();
       const task = persistence.createTask();

@@ -119,6 +119,8 @@ import {
   skillCompatibilityReportSchema,
   turnEventSchema,
   turnSnapshotSchema,
+  appendDisplayEvent,
+  type TurnDisplayOrder,
   workerReportSchema,
   publicErrorCodeSchema,
   type ChatMessage,
@@ -20320,6 +20322,48 @@ ${stopNotice}`,
     return this.cancelTurnAndFinishGoal(taskId, turnId).event;
   }
 
+  // Only read text and starts for Turns that can interleave them. Include the
+  // active Turn before its first command, so replay can extend the same text run.
+  private displayOrders(taskId: string, activeId: string | null): TurnDisplayOrder[] {
+    const rows = this.db
+      .prepare<
+        [string, string | null, string],
+        { turn_id: string; seq: number; payload_json: string }
+      >(
+        `SELECT turn_id, seq, payload_json FROM turn_events
+       WHERE task_id = ? AND type IN ('message.delta','command.started')
+         AND (turn_id = ? OR turn_id IN (SELECT turn_id FROM command_runs WHERE task_id = ?))
+       ORDER BY seq`,
+      )
+      .iterate(taskId, activeId, taskId);
+    const orders = new Map<string, TurnDisplayOrder>();
+    const invalid = new Set<string>();
+    for (const row of rows) {
+      if (invalid.has(row.turn_id)) continue;
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payload_json);
+      } catch {
+        payload = null;
+      }
+      const event = turnEventSchema.safeParse(payload).data;
+      if (
+        !event ||
+        (event.type !== 'message.delta' && event.type !== 'command.started') ||
+        event.taskId !== taskId ||
+        event.turnId !== row.turn_id ||
+        event.seq !== row.seq
+      ) {
+        invalid.add(row.turn_id);
+        orders.delete(row.turn_id);
+        continue;
+      }
+      const order = appendDisplayEvent(orders.get(event.turnId), event);
+      if (order) orders.set(event.turnId, order);
+    }
+    return [...orders.values()];
+  }
+
   snapshot(taskId: string): TurnSnapshot {
     this.assertTask(taskId);
     const lastSeq = (
@@ -20425,8 +20469,10 @@ ${stopNotice}`,
         "SELECT turn_id FROM turn_events WHERE task_id = ? AND type = 'turn.tools_disabled' ORDER BY seq DESC LIMIT 4096",
       )
       .all(taskId) as Array<{ turn_id: string }>;
+    const displayOrders = this.displayOrders(taskId, active?.id ?? null);
     return turnSnapshotSchema.parse({
       lastSeq,
+      ...(displayOrders.length ? { displayOrders } : {}),
       activeTurn,
       ...(toolsDisabledTurns.length === 0
         ? {}

@@ -7,7 +7,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage, TeamDetail, TurnDiff } from '../../types/sprint-coder';
-import { useAppStore } from '../../store/appStore';
+import { handleTurnEvent, useAppStore } from '../../store/appStore';
 import { OPEN_PROVIDER_SETTINGS_EVENT } from '../../lib/settings-navigation';
 import { Timeline } from './Timeline';
 
@@ -487,3 +487,186 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
       }
     },
   );
+
+function commandCard(id: string) {
+  return {
+    command: {
+      id,
+      taskId: 'task-1',
+      turnId: 'turn-1',
+      callId: id,
+      specDigest: 'a'.repeat(64),
+      executable: id,
+      argv: [],
+      cwd: '/',
+      envDelta: {},
+      purpose: id,
+      risk: 'low' as const,
+      state: 'canceled' as const,
+      pid: null,
+      exitCode: null,
+      signal: null,
+      outputBytes: 0,
+      truncated: false,
+      createdAt: '2026-10-18T00:00:00.000Z',
+      startedAt: null,
+      finishedAt: null,
+    },
+    tail: { lines: [], lastOutputSeq: 0 },
+  };
+}
+
+it('renders each legacy command once even after steering the same Turn', async () => {
+  useAppStore.setState({
+    messagesByTask: {
+      'task-1': [
+        message({ id: 'u' }),
+        message({ id: 'v', content: '追加' }),
+        message({ id: 'a', author: 'assistant', content: '旧本文' }),
+      ],
+    },
+    commandsByTask: { 'task-1': [commandCard('one'), commandCard('two')] },
+  });
+  await render((container) => {
+    expect(container.querySelectorAll('[data-testid="command-card"]')).toHaveLength(2);
+    expect(container.textContent).toMatch(/追加.*旧本文/s);
+  });
+});
+
+function visible(container: HTMLElement) {
+  return Array.from(container.querySelectorAll('.msg-assistant,.command-card__purpose'), (node) =>
+    node.textContent?.trim(),
+  );
+}
+
+it('keeps explanation, starts and repeated answer in seq order through output, cancellation and reselect', async () => {
+  const taskId = 'task-1',
+    turnId = 'turn-1',
+    messageId = 'a';
+  const userMessage = message({ id: 'u' });
+  const one = commandCard('one'),
+    two = commandCard('two');
+  const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+  const delta = (seq: number, value: string) =>
+    send({ type: 'message.delta', seq, taskId, turnId, messageId, delta: value });
+  send({ type: 'turn.accepted', seq: 1, taskId, turnId, userMessage });
+  delta(2, '説明');
+  send({
+    type: 'command.started',
+    taskId,
+    turnId,
+    seq: 3,
+    command: { ...one.command, state: 'running' },
+  });
+  const extra = message({ id: 'u2', content: '追加' });
+  useAppStore.setState({ messagesByTask: { [taskId]: [userMessage, extra] } });
+  delta(4, '\n\n同文');
+  send({
+    type: 'command.started',
+    taskId,
+    turnId,
+    seq: 5,
+    command: { ...two.command, state: 'running' },
+  });
+  const expected = ['説明', 'one', '同文', 'two'];
+  await render(async (container) => {
+    expect(visible(container)).toEqual(expected);
+    const before = container.querySelectorAll('.command-card')[1];
+    await act(async () => {
+      send({
+        type: 'command.output',
+        taskId,
+        turnId,
+        seq: 6,
+        commandId: 'two',
+        outputSeq: 1,
+        stream: 'stdout',
+        text: 'out',
+        byteLength: 3,
+      });
+      send({ type: 'command.completed', taskId, turnId, seq: 7, command: two.command });
+      send({
+        type: 'command.completed',
+        taskId,
+        turnId,
+        seq: 8,
+        command: { ...one.command, state: 'exited', exitCode: 0 },
+      });
+    });
+    expect(container.querySelectorAll('.command-card')[1]).toBe(before);
+    expect(before?.classList.contains('command-card--canceled')).toBe(true);
+    expect(visible(container)).toEqual(expected);
+    await act(async () => delta(9, '\n\n同文'));
+    expect(visible(container)).toEqual([...expected, '同文']);
+    const answer = message({
+      id: 'a',
+      author: 'assistant',
+      content: '同文',
+      workContent: '説明\n\n同文',
+    });
+    await act(async () =>
+      send({
+        type: 'turn.completed',
+        taskId,
+        turnId,
+        seq: 10,
+        state: 'completed',
+        diff: [],
+        message: answer,
+      }),
+    );
+    expect(visible(container)).toEqual([...expected, '同文']);
+    await act(async () =>
+      useAppStore.setState({
+        turnByTask: {},
+        commandsByTask: { [taskId]: [two, one] },
+        messagesByTask: {
+          [taskId]: [
+            userMessage,
+            answer,
+            extra,
+            message({ id: 'another', author: 'assistant', content: '別の返信' }),
+          ],
+        },
+      }),
+    );
+    expect(visible(container)).toEqual([...expected, '同文', '別の返信']);
+    expect(container.querySelectorAll('[data-testid="user-message"]')).toHaveLength(2);
+    expect(container.querySelector('[data-testid="team-work-transcript"]')).toBeNull();
+  });
+});
+
+it('does not split a Markdown fence or borrow a command from another Task', async () => {
+  const first = '\u0060\u0060\u0060text\ninside';
+  const content = first + ' block\n\u0060\u0060\u0060\n\n結果';
+  const foreign = commandCard('foreign');
+  foreign.command.taskId = 'other';
+  useAppStore.setState({
+    messagesByTask: {
+      'task-1': [message({ id: 'u' }), message({ id: 'a', author: 'assistant', content })],
+    },
+    commandsByTask: { 'task-1': [foreign, commandCard('one')] },
+    displayOrdersByTask: {
+      'task-1': new Map([
+        [
+          'turn-1',
+          {
+            taskId: 'task-1',
+            turnId: 'turn-1',
+            throughSeq: 3,
+            parts: [
+              { kind: 'text', seq: 1, messageId: 'a', length: first.length },
+              { kind: 'command', seq: 2, commandId: 'one' },
+              { kind: 'text', seq: 3, messageId: 'a', length: content.length - first.length },
+            ],
+          },
+        ],
+      ]),
+    },
+  });
+  await render((container) => {
+    expect(container.querySelectorAll('pre')).toHaveLength(1);
+    expect(container.querySelector('pre')?.textContent).toContain('inside block');
+    expect(visible(container).slice(1)).toEqual(['one', '結果']);
+  });
+});

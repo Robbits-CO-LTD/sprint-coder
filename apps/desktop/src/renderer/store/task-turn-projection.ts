@@ -1,3 +1,4 @@
+import type { TurnDisplayOrder } from '@sprint-coder/contracts';
 import type { QueuedInput, TurnEvent, TurnSnapshot, TurnStage } from '../types/sprint-coder';
 import { advanceStageIndex } from '../lib/turn-progress';
 
@@ -120,4 +121,54 @@ export function applyTaskTurnEvent(
         ? { ...current, turn: { ...turn, status: event.state, finishedAt: receivedAt } }
         : current;
   }
+}
+
+export type DisplaySlice =
+  | { kind: 'text'; seq: number; content: string }
+  | { kind: 'command'; seq: number; commandId: string };
+
+/** Recover the exact stream that splitAssistantConclusion stored in two columns.
+ * Never infer a prefix by searching for the answer: it may repeat an explanation.
+ * Return null for sparse legacy data or a rewritten conclusion. */
+export function projectDisplaySlices(
+  order: TurnDisplayOrder,
+  message: { id: string; content: string; workContent?: string | null } | undefined,
+  commandIds: ReadonlySet<string>,
+  safeBoundary: (text: string) => (offset: number) => number,
+): DisplaySlice[] | null {
+  let length = 0;
+  const remaining = new Set(commandIds);
+  for (const part of order.parts) {
+    if (part.kind === 'text') {
+      if (part.messageId !== message?.id) return null;
+      length += part.length;
+    } else if (!remaining.delete(part.commandId)) return null;
+  }
+  if (remaining.size) return null;
+  const work = message?.workContent ?? '';
+  const answer = message?.content ?? '';
+  const gap = length - work.length - answer.length;
+  if (gap !== 0 && !(gap === 2 && work.length > 0)) return null;
+  const text = work + (gap === 2 ? '\n\n' : '') + answer;
+  let boundary: ((offset: number) => number) | undefined;
+  const result: DisplaySlice[] = [];
+  let offset = 0;
+  let emitted = 0;
+  let startSeq = 0;
+  for (const part of order.parts) {
+    if (part.kind === 'text') {
+      if (offset + part.length > emitted) startSeq = part.seq;
+      offset += part.length;
+      continue;
+    }
+    const end =
+      offset === 0 || offset === text.length ? offset : (boundary ??= safeBoundary(text))(offset);
+    if (end > emitted) {
+      result.push({ kind: 'text', seq: startSeq, content: text.slice(emitted, end) });
+      emitted = end;
+    }
+    result.push(part);
+  }
+  if (offset > emitted) result.push({ kind: 'text', seq: startSeq, content: text.slice(emitted) });
+  return result;
 }

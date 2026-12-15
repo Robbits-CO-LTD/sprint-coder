@@ -57,6 +57,7 @@ import {
   toolCatalogSnapshotSchema,
   turnEventSchema,
   turnSnapshotSchema,
+  turnDisplayOrderSchema,
   workerCompletionSchema,
   workerSummarySchema,
   SKILL_INSTALL_INPUT_JSON_SCHEMA,
@@ -2019,4 +2020,20 @@ it('limits the one-shot persistent token to direct text and image starts', () =>
   expect(
     contracts.turnStartInputSchema.safeParse({ ...direct, persistentToken: 'persistent' }).success,
   ).toBe(false);
+});
+
+it('checks display ownership fields, increasing seq and compact payloads', () => {
+  const text = { kind: 'text', seq: 4, messageId: 'a', length: 3 };
+  const command = { kind: 'command', seq: 6, commandId: 'c' };
+  const order = { taskId: 't', turnId: 'r', throughSeq: 6, parts: [text, command] };
+  expect(turnDisplayOrderSchema.parse(order)).toEqual(order);
+  for (const parts of [
+    [command, text],
+    [text, text],
+    [{ ...text, length: 0 }],
+    [{ ...command, seq: 7 }],
+    [{ ...command, payload: 'extra' }],
+  ]) {
+    expect(turnDisplayOrderSchema.safeParse({ ...order, parts }).success).toBe(false);
+  }
 });

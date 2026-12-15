@@ -2827,9 +2827,88 @@ export const turnEventSchema = z.discriminatedUnion('type', [
 ]);
 export type TurnEvent = z.infer<typeof turnEventSchema>;
 
+// Compact, display-only evidence. Text stays in ChatMessage / activeTurn. Lengths use
+// JavaScript UTF-16 units, never bytes or SQLite's Unicode code point count.
+export const turnDisplayOrderSchema = z
+  .object({
+    taskId: idSchema,
+    turnId: idSchema,
+    throughSeq: z.number().int().positive(),
+    parts: z
+      .array(
+        z.discriminatedUnion('kind', [
+          z
+            .object({
+              kind: z.literal('text'),
+              seq: z.number().int().positive(),
+              messageId: idSchema,
+              length: z.number().int().positive(),
+            })
+            .strict(),
+          z
+            .object({
+              kind: z.literal('command'),
+              seq: z.number().int().positive(),
+              commandId: idSchema,
+            })
+            .strict(),
+        ]),
+      )
+      .min(1),
+  })
+  .strict()
+  .refine(({ parts, throughSeq }) =>
+    parts.every((part, index) => part.seq <= throughSeq && part.seq > (parts[index - 1]?.seq ?? 0)),
+  );
+export type TurnDisplayOrder = z.infer<typeof turnDisplayOrderSchema>;
+
+export type DisplayEvent = Extract<TurnEvent, { type: 'message.delta' | 'command.started' }>;
+
+/** Both callers supply the Task stream in seq order. Coalesce token deltas up to
+ * each command start. Output and terminal events can never relocate a card. */
+export function appendDisplayEvent(
+  previous: TurnDisplayOrder | undefined,
+  event: DisplayEvent,
+): TurnDisplayOrder | undefined {
+  const { taskId, turnId, seq } = event;
+  if (
+    previous &&
+    (previous.taskId !== taskId || previous.turnId !== turnId || previous.throughSeq >= seq)
+  )
+    return previous;
+  const parts = previous?.parts ?? [];
+  const last = parts.at(-1);
+  if (event.type === 'command.started') {
+    const command = event.command;
+    if (
+      command.taskId !== taskId ||
+      command.turnId !== turnId ||
+      parts.some((part) => part.kind === 'command' && part.commandId === command.id)
+    )
+      return previous;
+    return {
+      taskId,
+      turnId,
+      throughSeq: seq,
+      parts: [...parts, { kind: 'command', seq, commandId: command.id }],
+    };
+  }
+  const length = event.delta.length;
+  return {
+    taskId,
+    turnId,
+    throughSeq: seq,
+    parts:
+      last?.kind === 'text' && last.messageId === event.messageId
+        ? [...parts.slice(0, -1), { ...last, length: last.length + length }]
+        : [...parts, { kind: 'text', seq, messageId: event.messageId, length }],
+  };
+}
+
 export const turnSnapshotSchema = z
   .object({
     lastSeq: z.number().int().nonnegative(),
+    displayOrders: z.array(turnDisplayOrderSchema).optional(),
     activeTurn: z
       .object({
         turnId: idSchema,
