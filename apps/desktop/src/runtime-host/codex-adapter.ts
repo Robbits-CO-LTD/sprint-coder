@@ -104,6 +104,8 @@ export type CodexProbe = {
 
 const CODEX_CLI_REFERENCE = 'https://developers.openai.com/codex/cli/reference';
 const CODEX_MODEL_LIST_REFERENCE = 'Codex CLI app-server model/list';
+// Only the host needs provenance. Keep the UI's fallback for explicit choices off the Auto path.
+const inferredDefault = Symbol('inferredDefault');
 export const CODEX_MANAGED_TOOL_GUIDANCE = `This is a Sprint Coder host-tools integration.
 There is no native Codex execution environment. The native read-only sandbox and never approval
 policy do not describe the separately supplied host tools. Workspace reads, edits and commands
@@ -807,10 +809,15 @@ export class CodexRuntimeAdapter {
           (model !== 'gpt-6.3-astra' || threadResult['model'] !== model)
         )
           throw new Error('Unexpected persistent model');
-        if (model === 'auto' && models.some((m) => m.defaultEffort === 'persistent')) {
+        if (model === 'auto') {
           const resolved = threadResult['model'];
           const selected = models.find((m) => m.id === resolved);
-          if (!selected || resolved === 'auto' || selected.defaultEffort === 'persistent') {
+          if (
+            resolved === 'auto' ||
+            !selected?.defaultEffort ||
+            inferredDefault in selected ||
+            selected.defaultEffort === 'persistent'
+          ) {
             failed = true;
             failWithDiagnostic(
               publicError(
@@ -1699,6 +1706,9 @@ export function parseCodexModels(value: unknown): CodexModelOption[] {
       displayName: displayName.slice(0, 128),
       description: description.slice(0, 300),
       ...efforts,
+      ...(efforts.defaultEffort !== record['defaultReasoningEffort']
+        ? { [inferredDefault]: true }
+        : {}),
       capabilities: parseCodexModelCapabilities(record, efforts),
     });
     // A partial authoritative catalog would reset saved selections that were cut off.

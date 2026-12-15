@@ -120,7 +120,7 @@ describe('Codex runtime probe', () => {
         [],
         () => undefined,
         null,
-        'auto',
+        'fixture-model',
         () => undefined,
         (error, diagnostic) => {
           failure(error);
@@ -287,7 +287,7 @@ describe('Codex runtime probe', () => {
           [],
           () => undefined,
           workspace,
-          'auto',
+          'fixture-model',
           (event) => events.push(event),
           (_error, diagnostic) => {
             if (diagnostic !== undefined) diagnostics.push(diagnostic);
@@ -363,7 +363,7 @@ describe('Codex runtime probe', () => {
         [],
         () => undefined,
         root,
-        'auto',
+        'fixture-model',
         (event) => events.push(event),
         (error) => failures.push(error),
         () => resolve(),
@@ -532,7 +532,7 @@ describe('Codex runtime probe', () => {
           [],
           () => undefined,
           root,
-          'auto',
+          'fixture-model',
           (event: RuntimeCanonicalEvent) => {
             events.push(event);
           },
@@ -666,7 +666,7 @@ describe('Codex runtime probe', () => {
           [],
           () => undefined,
           root,
-          'auto',
+          'fixture-model',
           (event: RuntimeCanonicalEvent) => {
             events.push(event);
           },
@@ -926,7 +926,7 @@ describe('Codex runtime probe', () => {
           [],
           () => order.push('started'),
           null,
-          'auto',
+          'fixture-model',
           (event) => order.push(`event:${event.type}`),
           (error) => failures.push(error),
           () => resolve(),
@@ -994,7 +994,7 @@ describe('Codex runtime probe', () => {
             accepted = true;
           },
           null,
-          'auto',
+          'fixture-model',
           () => undefined,
           (error) => failures.push(error),
           () => resolve(),
@@ -1974,6 +1974,16 @@ describe('Codex persistent selection', () => {
     ['missing', false, false],
     ['auto', false, false],
     ['unlisted', true, false],
+    ['no-metadata', false, false],
+    ['no-metadata', true, false],
+    ['inferred', false, false],
+    ['invalid-default', true, false],
+    ['after-timeout', false, false],
+    ['after-timeout', true, false],
+    ['empty-catalog', false, false],
+    ['legacy-no-model', false, false],
+    ['legacy-no-model', true, false],
+    ['ordinary-only', false, true],
   ] as const)(
     'checks resolved Auto model %s before turn/start (image %s)',
     async (resolved, image, allowed) => {
@@ -1999,12 +2009,63 @@ createInterface({input:process.stdin}).on('line', line => {
   setTimeout(()=>send({method:'turn/completed',params:{turn:{status:'completed'}}}),20);
 });`,
       );
-      const adapter = new CodexRuntimeAdapter(3000, process.execPath, [script, resolved, log]);
-      adapter.setCliResolution(null, [
-        { id: 'auto', displayName: 'Auto', description: '' },
-        { id: 'gpt-6.3-astra', displayName: 'Astra', description: '', defaultEffort: 'persistent' },
-        { id: 'standard', displayName: 'Standard', description: '', defaultEffort: 'high' },
-      ]);
+      const responses: Partial<Record<typeof resolved, string>> = {
+        'legacy-no-model': 'missing',
+        'ordinary-only': 'standard',
+        'after-timeout': 'gpt-6.3-astra',
+        'empty-catalog': 'gpt-6.3-astra',
+      };
+      const model = responses[resolved] ?? resolved;
+      const adapter = new CodexRuntimeAdapter(3000, process.execPath, [script, model, log]);
+      const auto = { id: 'auto', displayName: 'Auto', description: '' };
+      const ordinary = parseCodexModels({
+        data: [
+          {
+            model: 'standard',
+            displayName: 'Standard',
+            description: '',
+            supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+            defaultReasoningEffort: 'high',
+          },
+        ],
+      });
+      // Older fixtures supplied neither a catalog nor a resolved model. Absence alone
+      // does not prove the CLI cannot run a persistent turn.
+      if (resolved !== 'legacy-no-model')
+        adapter.setCliResolution(null, [
+          auto,
+          {
+            id: 'gpt-6.3-astra',
+            displayName: 'Astra',
+            description: '',
+            defaultEffort: 'persistent',
+          },
+          ...ordinary,
+          ...parseCodexModels({
+            data: [
+              { model: 'no-metadata', displayName: 'Unknown', description: '' },
+              {
+                model: 'inferred',
+                displayName: 'Inferred',
+                description: '',
+                supportedReasoningEfforts: [
+                  { reasoningEffort: 'high' },
+                  { reasoningEffort: 'persistent' },
+                ],
+              },
+              {
+                model: 'invalid-default',
+                displayName: 'Invalid',
+                description: '',
+                defaultReasoningEffort: 'persistent',
+                supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+              },
+            ],
+          }),
+        ]);
+      if (resolved === 'after-timeout') adapter.setCliResolution(null, [auto]);
+      if (resolved === 'empty-catalog') adapter.setCliResolution(null, []);
+      if (resolved === 'ordinary-only') adapter.setCliResolution(null, [auto, ...ordinary]);
       const fail = vi.fn(),
         release = vi.fn(async () => {}),
         accepted = vi.fn(),
@@ -2056,7 +2117,7 @@ createInterface({input:process.stdin}).on('line', line => {
       } else {
         expect(fail.mock.calls[0]?.[0]).toMatchObject({
           retryable: false,
-          userMessage: expect.stringContaining('Auto'),
+          userMessage: expect.stringContaining('モデルを選択してから送信してください'),
         });
       }
     },
