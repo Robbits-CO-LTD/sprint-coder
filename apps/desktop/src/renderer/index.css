@@ -4166,6 +4166,23 @@ button.composer-permission-chip[aria-expanded='true'] {
   padding-inline: 12px;
   border: none;
 }
+.official-persistent-consent {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  margin-bottom: 10px;
+}
+.send-btn.official-persistent-send {
+  width: fit-content;
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  padding: 6px 12px;
+  margin-bottom: 10px;
+  font-size: 14px;
+  font-weight: 600;
+}
 .send-btn-label {
   font-size: 12px;
   font-weight: 600;
