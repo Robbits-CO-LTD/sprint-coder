@@ -1954,3 +1954,31 @@ describe('projectFolderSchema ordinal bound', () => {
     ).toBe(false);
   });
 });
+
+it('limits the one-shot persistent token to direct text and image starts', () => {
+  const input = {
+    taskId: 'task-a',
+    text: 'message',
+    persistentToken: '442654cf-f768-4bf6-b13a-e30b42d0891a',
+  };
+  for (const schema of [
+    contracts.turnQueueInputSchema,
+    contracts.turnStopAndSendInputSchema,
+    contracts.turnSteerInputSchema,
+  ]) {
+    const extra = schema === contracts.turnSteerInputSchema ? { expectedTurnId: 'turn-a' } : {};
+    expect(schema.safeParse({ ...input, ...extra }).success).toBe(false);
+  }
+  const direct = { ...input, attachmentIds: [], attachmentSelectionIdentity: null };
+  expect(contracts.turnStartInputSchema.parse(direct)).toMatchObject(input);
+  expect(
+    contracts.turnStartInputSchema.parse({
+      ...input,
+      attachmentIds: ['img'],
+      attachmentSelectionIdentity: 'selection',
+    }),
+  ).toMatchObject(input);
+  expect(
+    contracts.turnStartInputSchema.safeParse({ ...direct, persistentToken: 'persistent' }).success,
+  ).toBe(false);
+});
