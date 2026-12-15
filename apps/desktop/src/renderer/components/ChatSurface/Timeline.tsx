@@ -292,8 +292,11 @@ export function Timeline({
   // its cards under the request, its reply after them.
   const liveReplyTurnId = isActive && turn?.streamingMessageId ? turn.turnId : null;
   const liveReplyText = liveReplyTurnId === null ? null : (turn?.streamingContent ?? '');
-  const replyLayoutByTurn = useMemo(() => {
+  // Only one reply of a Turn carries the layout (its last stored one, or the streaming reply), so
+  // a Turn with more than one reply shows each command card once; its other replies stay plain.
+  const { replyLayoutByTurn, replyLayoutMessageIdByTurn } = useMemo(() => {
     const layouts = new Map<string, readonly ReplyPiece[]>();
+    const layoutMessageIds = new Map<string, string>();
     const cardsByTurn = new Map<string, CommandCardState[]>();
     for (const card of commands) {
       if (card.command.replyOffset === undefined) continue;
@@ -301,7 +304,8 @@ export function Timeline({
       if (group === undefined) cardsByTurn.set(card.command.turnId, [card]);
       else group.push(card);
     }
-    if (cardsByTurn.size === 0) return layouts;
+    if (cardsByTurn.size === 0)
+      return { replyLayoutByTurn: layouts, replyLayoutMessageIdByTurn: layoutMessageIds };
     let liveReplyStored = false;
     for (const message of messages) {
       if (message.author !== 'assistant' || message.turnId === null) continue;
@@ -313,7 +317,9 @@ export function Timeline({
         work === null || work.length === 0
           ? layoutReplyWithCommands(message.content, cards)
           : layoutReplyWithCommands(`${work}\n\n${message.content}`, cards, work.length);
-      if (layout !== null) layouts.set(message.turnId, layout);
+      if (layout === null) continue;
+      layouts.set(message.turnId, layout);
+      layoutMessageIds.set(message.turnId, message.id);
     }
     // A reply already stored for the live Turn keeps its own layout (and the old streaming bubble).
     if (liveReplyTurnId !== null && liveReplyText !== null && !liveReplyStored) {
@@ -321,7 +327,7 @@ export function Timeline({
       const layout = cards === undefined ? null : layoutReplyWithCommands(liveReplyText, cards);
       if (layout !== null) layouts.set(liveReplyTurnId, layout);
     }
-    return layouts;
+    return { replyLayoutByTurn: layouts, replyLayoutMessageIdByTurn: layoutMessageIds };
   }, [commands, messages, liveReplyTurnId, liveReplyText]);
   const laidOutCommandIds = useMemo(() => {
     const ids = new Set<string>();
@@ -536,7 +542,9 @@ export function Timeline({
                   )
                 : [];
             const replyLayout =
-              message.author === 'assistant' && message.turnId !== null
+              message.author === 'assistant' &&
+              message.turnId !== null &&
+              replyLayoutMessageIdByTurn.get(message.turnId) === message.id
                 ? replyLayoutByTurn.get(message.turnId)
                 : undefined;
             const approvalRows =

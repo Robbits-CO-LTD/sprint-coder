@@ -335,6 +335,39 @@ describe('Timeline history (issue #842)', () => {
     // Each text and card once.
     for (const marker of ['まずテストを確認します。', 'テストを実行', 'どちらも成功しました。'])
       expect(html.split(marker)).toHaveLength(2);
+
+    // A Turn with two stored replies: the cards sit in its last reply only, once each.
+    useAppStore.setState({
+      messagesByTask: {
+        'task-1': [
+          request,
+          message({
+            id: 'reply-0',
+            turnId: 'turn-1',
+            author: 'assistant',
+            content: '途中の報告です。テストとビルドを順に確認しています。',
+          }),
+          message({
+            id: 'reply-1',
+            turnId: 'turn-1',
+            author: 'assistant',
+            content: 'どちらも成功しました。',
+            workContent: `${explain1}${explain2}`,
+          }),
+        ],
+      },
+      commandsByTask,
+      turnByTask: {},
+    });
+    const twoReplies = await render();
+    for (const marker of [
+      '途中の報告です。',
+      'まずテストを確認します。',
+      'テストを実行',
+      'ビルドを実行',
+      'どちらも成功しました。',
+    ])
+      expect(twoReplies.split(marker)).toHaveLength(2);
   });
 
   it('marks a steered Turn once, under its last request or its last reply', async () => {
