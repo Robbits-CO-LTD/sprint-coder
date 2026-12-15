@@ -31,6 +31,7 @@ import type { TurnStatus } from '../store/appStore';
 import { ProjectEditorDialog } from './ProjectEditorDialog';
 
 const COLLAPSED_PROJECTS_KEY = 'sprint-coder:collapsed-projects';
+const OPEN_PROJECT_MENU = '.sb-project-menu[open]';
 
 function useNow(intervalMs: number): number {
   const [now, setNow] = useState(Date.now);
@@ -99,6 +100,7 @@ export function Sidebar({
   const { selectTask, createTask } = useTaskBoundary();
   const now = useNow(60_000);
   const newTaskWorkspaceNoteId = useId();
+  const projectMenuGroup = useId();
   const [query, setQuery] = useState('');
   const [collapsedProjects, setCollapsedProjects] = useState(readCollapsedProjects);
   // The person's own open/closed choice for the archived Projects list. Null until they make one:
@@ -113,39 +115,9 @@ export function Sidebar({
   const [moveTarget, setMoveTarget] = useState('');
   const [pending, setPending] = useState(false);
   const [archiveNotice, setArchiveNotice] = useState<ArchiveNotice | null>(null);
+  const sidebarRef = useRef<HTMLElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const navRef = useRef<HTMLElement>(null);
   const pendingFocusRef = useRef<PendingFocus | null>(null);
-
-  // An open Project or Task menu is a popover over the rows below it, so it closes as soon as the
-  // person acts anywhere else: a press outside it, or Escape, which returns focus to its "…"
-  // button (issue #1629). A press inside the open menu, its own button included, is left alone.
-  useEffect(() => {
-    const openMenus = (): HTMLDetailsElement[] => [
-      ...(navRef.current?.querySelectorAll<HTMLDetailsElement>('.sb-menu[open]') ?? []),
-    ];
-    const onPointerDown = (event: Event): void => {
-      const target = event.target instanceof Node ? event.target : null;
-      for (const menu of openMenus())
-        if (target === null || !menu.contains(target)) menu.removeAttribute('open');
-    };
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
-      const open = openMenus();
-      if (open.length === 0) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const owner = open.find((menu) => menu.contains(document.activeElement)) ?? open[0]!;
-      for (const menu of open) menu.removeAttribute('open');
-      owner.querySelector<HTMLElement>('summary')?.focus();
-    };
-    document.addEventListener('pointerdown', onPointerDown, true);
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, []);
 
   const selectedProjectId = tasks.find((task) => task.id === selectedTaskId)?.projectId;
   const newTaskProjectId = projects.find(
@@ -180,6 +152,41 @@ export function Sidebar({
     },
     [],
   );
+
+  useEffect(() => {
+    const dismissOnPointerDown = (event: PointerEvent): void => {
+      const menu = sidebarRef.current?.querySelector<HTMLDetailsElement>(OPEN_PROJECT_MENU);
+      if (menu && event.target instanceof Node && !menu.contains(event.target)) {
+        menu.open = false;
+      }
+    };
+
+    const dismissOnEscape = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+      const menu = sidebarRef.current?.querySelector<HTMLDetailsElement>(OPEN_PROJECT_MENU);
+      if (!menu || document.querySelector('dialog[open]')) return;
+
+      menu.open = false;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        !menu.contains(target) &&
+        target.matches(':read-write')
+      ) {
+        return;
+      }
+
+      event.preventDefault();
+      menu.querySelector<HTMLElement>('summary')?.focus({ preventScroll: true });
+    };
+
+    document.addEventListener('pointerdown', dismissOnPointerDown, true);
+    document.addEventListener('keydown', dismissOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', dismissOnPointerDown, true);
+      document.removeEventListener('keydown', dismissOnEscape);
+    };
+  }, []);
 
   const focusLater = (selector: string, fallback = '[data-testid="sidebar-new-task-button"]') => {
     // Project mutations cross the IPC/store boundary, so the target can appear after more than two
@@ -239,9 +246,9 @@ export function Sidebar({
     focusLater(focusSelector);
   };
 
-  const closeOpenMenus = (): void => {
+  const closeOpenMenus = (selector = '.sb-menu[open]'): void => {
     document
-      .querySelectorAll<HTMLDetailsElement>('.sb-menu[open]')
+      .querySelectorAll<HTMLDetailsElement>(selector)
       .forEach((menu) => menu.removeAttribute('open'));
   };
 
@@ -259,8 +266,7 @@ export function Sidebar({
   };
 
   const toggleProject = (projectId: string): void => {
-    // A keyboard press on the Project name reaches here without a pointer press outside the menu.
-    closeOpenMenus();
+    closeOpenMenus(OPEN_PROJECT_MENU);
     setCollapsedProjects((current) => {
       const next = new Set(current);
       if (next.has(projectId)) next.delete(projectId);
@@ -365,7 +371,7 @@ export function Sidebar({
 
   return (
     <nav
-      ref={navRef}
+      ref={sidebarRef}
       className="sidebar"
       data-testid="sidebar"
       aria-label="タスク履歴"
@@ -491,6 +497,7 @@ export function Sidebar({
               <ProjectGroup
                 key={group.project.id}
                 group={group}
+                menuGroup={projectMenuGroup}
                 expanded={!collapsedProjects.has(group.project.id) || group.forceExpanded}
                 archivedExpanded={
                   archivedTaskGroups.has(group.project.id) || group.forceArchivedExpanded
@@ -513,16 +520,16 @@ export function Sidebar({
                 editLabel={
                   projectMultiFolderUx ? 'プロジェクトを編集（名前・フォルダー）' : undefined
                 }
-                onEdit={() => {
-                  if (!projectMultiFolderUx) {
+                onEdit={(opener) => {
+                  if (projectMultiFolderUx) {
+                    closeOpenMenus();
+                    setProjectNotice(null);
+                    // Preserve a visible opener for the native dialog's focus restoration.
+                    opener?.focus({ preventScroll: true });
+                    setEditorProject(group.project);
+                  } else {
                     openDialog({ kind: 'rename-project', project: group.project });
-                    return;
                   }
-                  // The editor is its own dialog: the menu that opened it must not be left open
-                  // over the Sessions when the person comes back (issue #1629).
-                  closeOpenMenus();
-                  setProjectNotice(null);
-                  setEditorProject(group.project);
                 }}
                 onArchive={() => openDialog({ kind: 'archive-project', project: group.project })}
                 {...rowProps}
@@ -572,6 +579,7 @@ export function Sidebar({
                     <ProjectGroup
                       key={group.project.id}
                       group={group}
+                      menuGroup={projectMenuGroup}
                       expanded={!collapsedProjects.has(group.project.id) || group.forceExpanded}
                       archivedExpanded={
                         archivedTaskGroups.has(group.project.id) || group.forceArchivedExpanded
@@ -722,6 +730,7 @@ export function taskArchiveBlockingWork(
 
 function ProjectGroup({
   group,
+  menuGroup,
   expanded,
   archivedExpanded,
   onToggle,
@@ -734,13 +743,14 @@ function ProjectGroup({
   ...rowProps
 }: {
   group: ProjectSidebarGroup;
+  menuGroup: string;
   expanded: boolean;
   archivedExpanded: boolean;
   onToggle: () => void;
   onToggleArchived: () => void;
   onCreateTask?: () => void;
   editLabel?: string | undefined;
-  onEdit?: () => void;
+  onEdit?: (opener: HTMLElement | null) => void;
   onArchive?: () => void;
   onRestore?: () => void;
 } & RowProps) {
@@ -777,13 +787,17 @@ function ProjectGroup({
               <Plus size={14} />
             </button>
           )}
-          <details className="sb-menu">
+          <details className="sb-menu sb-project-menu" name={menuGroup}>
             <summary aria-label={`${project.name}のメニュー`} title="プロジェクトメニュー">
               <MoreHorizontal size={14} />
             </summary>
             <div className="sb-menu-popover">
               {onEdit && (
-                <button onClick={onEdit}>
+                <button
+                  onClick={(event) =>
+                    onEdit(event.currentTarget.closest('details')?.querySelector('summary') ?? null)
+                  }
+                >
                   <Pencil size={16} />
                   {editLabel}
                 </button>
