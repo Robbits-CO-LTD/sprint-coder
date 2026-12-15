@@ -72,6 +72,25 @@ describe('Skill update', () => {
     ]);
   });
 
+  it('makes an on/off change sent during an update wait for it instead of being lost', async () => {
+    const { service, ref } = await installed();
+    const plan = await prepareSkillUpdateWithPublicError(service, ref, {
+      skillId: 'review-helper',
+      kind: 'chat',
+      files: [{ path: 'SKILL.md', content: improvedSkillMd }],
+    });
+
+    const applying = applySkillUpdateWithPublicError(service, plan);
+    const disabling = service.setCreatedEnabled(ref.skillId, ref.digest, false);
+    await applying;
+
+    // The change named the version the update replaced, so it is refused, not silently dropped.
+    await expect(disabling).rejects.toMatchObject({ code: 'SOURCE_CHANGED' });
+    const [item] = (await service.listCatalog()).items;
+    expect(item?.ref.digest).toBe(plan.nextDigest);
+    expect(item?.enabled).toBe(true);
+  });
+
   it('removes a listed file, but never SKILL.md', async () => {
     const { service, ref } = await installed();
     const plan = await service.prepareSkillUpdate(ref, {

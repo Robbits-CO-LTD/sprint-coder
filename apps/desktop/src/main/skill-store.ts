@@ -525,6 +525,9 @@ export class SkillStore {
         ),
       );
       await syncDirectory(createdRoot);
+      // Last check right before the swap: a Stop pressed while the settings and journal were being
+      // written still keeps the current Skill.
+      await checkCommit();
       await rename(destination, backup);
       movedAside = true;
       await rename(staging, destination);

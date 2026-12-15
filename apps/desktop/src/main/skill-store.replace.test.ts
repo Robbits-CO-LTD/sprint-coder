@@ -94,6 +94,26 @@ describe('replaceCreatedSkill', () => {
     expect((await readdir(join(rootPath, 'created'))).sort()).toEqual(['release-notes']);
   });
 
+  it('keeps the current Skill when a Stop lands after the settings were copied', async () => {
+    const { store, rootPath } = await openStore();
+    const installed = await store.installCreatedSkill('release-notes', original);
+    await store.setCreatedEnabled('release-notes', installed.digest, false);
+    let checks = 0;
+    await expect(
+      store.replaceCreatedSkill('release-notes', installed.digest, improved, () => {
+        checks += 1;
+        // The last check sits after the settings and journal are written, right before the swap.
+        if (checks === 3) throw new Error('turn ended');
+      }),
+    ).rejects.toThrow('turn ended');
+    expect(checks).toBe(3);
+    expect((await store.listSelectable())[0]).toMatchObject({
+      digest: installed.digest,
+      enabled: false,
+    });
+    expect((await readdir(join(rootPath, 'created'))).sort()).toEqual(['release-notes']);
+  });
+
   it('refuses a Skill that does not exist', async () => {
     const { store } = await openStore();
     await expect(

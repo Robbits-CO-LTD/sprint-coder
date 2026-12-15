@@ -107,14 +107,29 @@ export class SkillSettingsService {
     },
   ) {}
 
+  // Removing or turning a created Skill on or off waits for an update in progress (issue #1637),
+  // so an update's swap can neither drop the new setting nor bring a removed Skill back.
   async removeCreated(skillId: string, digest: string): Promise<void> {
-    await (await this.getStore()).removeCreated(skillId, digest);
-    await this.refreshContextCatalog();
+    await this.serializeCreatedSkillMutation(async () => {
+      await (await this.getStore()).removeCreated(skillId, digest);
+      await this.refreshContextCatalog();
+    });
   }
 
   async setCreatedEnabled(skillId: string, digest: string, enabled: boolean): Promise<void> {
-    await (await this.getStore()).setCreatedEnabled(skillId, digest, enabled);
-    await this.refreshContextCatalog();
+    await this.serializeCreatedSkillMutation(async () => {
+      await (await this.getStore()).setCreatedEnabled(skillId, digest, enabled);
+      await this.refreshContextCatalog();
+    });
+  }
+
+  private serializeCreatedSkillMutation<T>(action: () => Promise<T>): Promise<T> {
+    const operation = this.activationPolicyMutation.then(action);
+    this.activationPolicyMutation = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return operation;
   }
 
   async exportCreated(
