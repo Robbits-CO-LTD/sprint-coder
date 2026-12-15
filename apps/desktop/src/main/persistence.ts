@@ -20322,8 +20322,8 @@ ${stopNotice}`,
     return this.cancelTurnAndFinishGoal(taskId, turnId).event;
   }
 
-  // Only read text and starts for Turns that can interleave them. Include the
-  // active Turn before its first command, so replay can extend the same text run.
+  // Include terminal notifications: a prepared command may never start.
+  // Keep the active Turn before its first command so replay can extend the text.
   private displayOrders(taskId: string, activeId: string | null): TurnDisplayOrder[] {
     const rows = this.db
       .prepare<
@@ -20331,7 +20331,7 @@ ${stopNotice}`,
         { turn_id: string; seq: number; payload_json: string }
       >(
         `SELECT turn_id, seq, payload_json FROM turn_events
-       WHERE task_id = ? AND type IN ('message.delta','command.started')
+       WHERE task_id = ? AND type IN ('message.delta','command.started','command.completed')
          AND (turn_id = ? OR turn_id IN (SELECT turn_id FROM command_runs WHERE task_id = ?))
        ORDER BY seq`,
       )
@@ -20349,7 +20349,9 @@ ${stopNotice}`,
       const event = turnEventSchema.safeParse(payload).data;
       if (
         !event ||
-        (event.type !== 'message.delta' && event.type !== 'command.started') ||
+        (event.type !== 'message.delta' &&
+          event.type !== 'command.started' &&
+          event.type !== 'command.completed') ||
         event.taskId !== taskId ||
         event.turnId !== row.turn_id ||
         event.seq !== row.seq

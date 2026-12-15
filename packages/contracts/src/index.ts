@@ -2862,10 +2862,14 @@ export const turnDisplayOrderSchema = z
   );
 export type TurnDisplayOrder = z.infer<typeof turnDisplayOrderSchema>;
 
-export type DisplayEvent = Extract<TurnEvent, { type: 'message.delta' | 'command.started' }>;
+export type DisplayEvent = Extract<
+  TurnEvent,
+  { type: 'message.delta' | 'command.started' | 'command.completed' }
+>;
 
 /** Both callers supply the Task stream in seq order. Coalesce token deltas up to
- * each command start. Output and terminal events can never relocate a card. */
+ * each card. A pre-start termination positions the card at its notification;
+ * this is neither evidence of execution nor a claim about the reason. */
 export function appendDisplayEvent(
   previous: TurnDisplayOrder | undefined,
   event: DisplayEvent,
@@ -2878,8 +2882,23 @@ export function appendDisplayEvent(
     return previous;
   const parts = previous?.parts ?? [];
   const last = parts.at(-1);
-  if (event.type === 'command.started') {
+  if (event.type !== 'message.delta') {
     const command = event.command;
+    // A missing start alone is insufficient: a sparse history may have lost it.
+    if (
+      event.type === 'command.completed' &&
+      ((command.state !== 'canceled' &&
+        command.state !== 'failed' &&
+        command.state !== 'interrupted') ||
+        command.startedAt !== null ||
+        command.pid !== null ||
+        command.finishedAt === null ||
+        command.exitCode !== null ||
+        command.signal !== null ||
+        command.outputBytes !== 0 ||
+        command.truncated)
+    )
+      return previous;
     if (
       command.taskId !== taskId ||
       command.turnId !== turnId ||

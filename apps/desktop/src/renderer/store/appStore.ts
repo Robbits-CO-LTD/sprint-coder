@@ -1030,7 +1030,8 @@ export function handleTurnEvent(
       }));
       break;
     }
-    case 'command.started': {
+    case 'command.started':
+    case 'command.completed': {
       if (ev.command.taskId !== taskId || ev.command.turnId !== ev.turnId) break;
       apply((state) => ({
         ...extendDisplayOrder(state, ev),
@@ -1058,16 +1059,6 @@ export function handleTurnEvent(
                 }
               : card,
           ),
-        },
-      }));
-      break;
-    }
-    case 'command.completed': {
-      if (ev.command.taskId !== taskId || ev.command.turnId !== ev.turnId) break;
-      apply((state) => ({
-        commandsByTask: {
-          ...state.commandsByTask,
-          [taskId]: upsertCommand(state.commandsByTask[taskId] ?? [], ev.command),
         },
       }));
       break;

@@ -1727,6 +1727,56 @@ describe('public contracts', () => {
         command,
       }),
     ).toMatchObject({ type: 'command.started', command: { state: 'running' } });
+    // A terminal-only record can position a card, but never stand in for a
+    // missing start of a command that actually ran.
+    const done = {
+      ...command,
+      pid: null,
+      startedAt: null,
+      state: 'canceled',
+      finishedAt: '2026-07-23T00:00:02.000Z',
+    };
+    const completed = (patch: Partial<contracts.CommandSummary>, seq = 10) => {
+      const ev = turnEventSchema.parse({
+        type: 'command.completed',
+        taskId: 'task-1',
+        turnId: 'turn-1',
+        seq,
+        command: { ...done, ...patch },
+      });
+      if (ev.type !== 'command.completed') throw new Error('wrong event');
+      return ev;
+    };
+    const denied = contracts.appendDisplayEvent(undefined, completed({}));
+    expect(denied?.parts).toEqual([{ kind: 'command', commandId: command.id, seq: 10 }]);
+    expect(contracts.appendDisplayEvent(denied, completed({}, 11))).toBe(denied);
+    // Overlapping requests resolve by notification sequence, not by call or
+    // creation order. A late duplicate must not move either card.
+    const parallel = contracts.appendDisplayEvent(
+      denied,
+      completed({ id: 'command-0', callId: 'call-0' }, 12),
+    );
+    expect(parallel?.parts).toEqual([
+      { kind: 'command', commandId: command.id, seq: 10 },
+      { kind: 'command', commandId: 'command-0', seq: 12 },
+    ]);
+    expect(contracts.appendDisplayEvent(parallel, completed({}, 13))).toBe(parallel);
+    for (const state of ['interrupted', 'failed'] as const)
+      expect(contracts.appendDisplayEvent(undefined, completed({ state }))).toEqual(denied);
+    for (const patch of [
+      { startedAt: command.startedAt },
+      { pid: 123 },
+      { exitCode: 0 },
+      { signal: 'SIGTERM' },
+      { outputBytes: 3 },
+      { truncated: true },
+      { finishedAt: null },
+      { state: 'exited' as const },
+      { taskId: 'other' },
+      { turnId: 'other' },
+    ]) {
+      expect(contracts.appendDisplayEvent(undefined, completed(patch))).toBeUndefined();
+    }
     expect(
       turnEventSchema.parse({
         type: 'command.output',
