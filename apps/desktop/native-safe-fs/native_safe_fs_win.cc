@@ -31,6 +31,13 @@ std::mutex prepared_execution_mutex;
 std::unordered_map<std::string, PreparedExecutionHandles> prepared_execution_images;
 std::atomic<uint64_t> prepared_execution_sequence{1};
 
+struct ReadHandleCloser {
+  void operator()(void* handle) const {
+    if (handle != nullptr && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+  }
+};
+using ReadHandle = std::unique_ptr<void, ReadHandleCloser>;
+
 napi_value MakeString(napi_env env, const char* value) {
   napi_value result;
   napi_create_string_utf8(env, value, NAPI_AUTO_LENGTH, &result);
@@ -605,6 +612,167 @@ bool ExpandLongPath(const std::wstring& path, std::wstring* output) {
 bool SamePath(const std::wstring& left, const std::wstring& right) {
   return CompareStringOrdinal(left.data(), static_cast<int>(left.size()), right.data(),
                               static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
+// Read the machine's native registry view. Accept only literal paths, never environment
+// expansions or per-user folder overrides.
+std::wstring MachineProgramFilesPath(const wchar_t* name) {
+  constexpr wchar_t key[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
+  constexpr DWORD flags = RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY | RRF_NOEXPAND;
+  DWORD size = 0;
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, key, name, flags, nullptr, nullptr, &size) != ERROR_SUCCESS ||
+      size < sizeof(wchar_t) || size > 32768 * sizeof(wchar_t) || size % sizeof(wchar_t) != 0)
+    return {};
+  std::vector<wchar_t> value(size / sizeof(wchar_t), L'\0');
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, key, name, flags, nullptr, value.data(), &size) !=
+      ERROR_SUCCESS)
+    return {};
+  return value.back() == L'\0' ? std::wstring(value.data()) : std::wstring();
+}
+
+std::wstring FinalInstallationPath(HANDLE handle) {
+  constexpr DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+  const DWORD length = GetFinalPathNameByHandleW(handle, nullptr, 0, flags);
+  if (length == 0 || length > 32768) return {};
+  std::wstring result(length, L'\0');
+  const DWORD written = GetFinalPathNameByHandleW(handle, result.data(), length, flags);
+  if (written == 0 || written >= length) return {};
+  result.resize(written);
+  return NormalizeFinalPath(std::move(result));
+}
+
+bool IsLocalDrivePath(const std::wstring& path) {
+  return path.size() > 3 && ((path[0] >= L'A' && path[0] <= L'Z') ||
+                             (path[0] >= L'a' && path[0] <= L'z')) &&
+         path[1] == L':' && path[2] == L'\\' && path.find_first_of(L":/", 3) == std::wstring::npos &&
+         GetDriveTypeW(path.substr(0, 3).c_str()) == DRIVE_FIXED;
+}
+
+bool TokenMayBypassInstallationAcl(HANDLE token) {
+  TOKEN_ELEVATION elevation{};
+  DWORD size = 0;
+  if (!GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) ||
+      elevation.TokenIsElevated)
+    return true;
+  DWORD virtualized = 0;
+  if (!GetTokenInformation(token, TokenVirtualizationEnabled, &virtualized, sizeof(virtualized),
+                           &size) || virtualized != 0)
+    return true;
+  GetTokenInformation(token, TokenPrivileges, nullptr, 0, &size);
+  if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return true;
+  std::vector<DWORD> storage((size + sizeof(DWORD) - 1) / sizeof(DWORD));
+  if (!GetTokenInformation(token, TokenPrivileges, storage.data(), size, &size)) return true;
+  const auto* privileges = reinterpret_cast<const TOKEN_PRIVILEGES*>(storage.data());
+  // A disabled privilege can be enabled later by the holder of the same token.
+  for (const auto* name :
+       {L"SeRestorePrivilege", L"SeTakeOwnershipPrivilege", L"SeManageVolumePrivilege"}) {
+    LUID bypass{};
+    if (!LookupPrivilegeValueW(nullptr, name, &bypass)) return true;
+    for (DWORD i = 0; i < privileges->PrivilegeCount; ++i) {
+      const auto& granted = privileges->Privileges[i].Luid;
+      if (granted.LowPart == bypass.LowPart && granted.HighPart == bypass.HighPart) return true;
+    }
+  }
+  return false;
+}
+
+bool InstallationObjectIsProtected(HANDLE object, HANDLE token, DWORD mutation_rights) {
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (GetSecurityInfo(object, SE_FILE_OBJECT,
+                      OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                          DACL_SECURITY_INFORMATION,
+                      nullptr, nullptr, nullptr, nullptr, &descriptor) != ERROR_SUCCESS)
+    return false;
+  GENERIC_MAPPING mapping{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE,
+                          FILE_ALL_ACCESS};
+  PRIVILEGE_SET used{};
+  DWORD size = sizeof(used);
+  DWORD granted = 0;
+  BOOL allowed = FALSE;
+  const BOOL checked = AccessCheck(descriptor, token, MAXIMUM_ALLOWED, &mapping, &used, &size,
+                                   &granted, &allowed);
+  LocalFree(descriptor);
+  return checked && allowed && (granted & mutation_rights) == 0;
+}
+
+bool IsProtectedInstallationPath(const std::wstring& path) {
+  if (!IsLocalDrivePath(path)) return false;
+  std::wstring installation_root;
+  for (const auto* name : {L"ProgramFilesDir", L"ProgramFilesDir (x86)"}) {
+    const auto configured = MachineProgramFilesPath(name);
+    if (!IsLocalDrivePath(configured) || path.size() <= configured.size() ||
+        path[configured.size()] != L'\\' || !SamePath(path.substr(0, configured.size()), configured))
+      continue;
+    ReadHandle root(CreateFileW(configured.c_str(), FILE_READ_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    if (root.get() == INVALID_HANDLE_VALUE) return false;
+    installation_root = FinalInstallationPath(root.get());
+    // Compare the normalized spelling exactly at the boundary for case-sensitive NTFS trees.
+    if (SamePath(configured, installation_root) &&
+        path.compare(0, configured.size(), installation_root) == 0)
+      break;
+    installation_root.clear();
+  }
+  if (installation_root.empty()) return false;
+  const auto drive = path.substr(0, 3);
+  DWORD volume_flags = 0;
+  if (!GetVolumeInformationW(drive.c_str(), nullptr, 0, nullptr, nullptr, &volume_flags, nullptr, 0) ||
+      (volume_flags & FILE_PERSISTENT_ACLS) == 0)
+    return false;
+  HANDLE raw_token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &raw_token)) return false;
+  const ReadHandle process_token(raw_token);
+  if (TokenMayBypassInstallationAcl(process_token.get()) ||
+      !DuplicateToken(process_token.get(), SecurityIdentification, &raw_token))
+    return false;
+  const ReadHandle token(raw_token);
+  constexpr DWORD acl_rights = WRITE_DAC | WRITE_OWNER;
+  constexpr DWORD write_rights = acl_rights | DELETE | FILE_WRITE_DATA | FILE_APPEND_DATA |
+                                 FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
+  // Walk from the drive in order, rejecting reparse points and checking both DELETE on
+  // each child and DELETE_CHILD on its parent. Creating siblings at the drive root is harmless.
+  for (size_t end = 3;;) {
+    const bool file = end == path.size();
+    const auto current = path.substr(0, end);
+    ReadHandle object(CreateFileW(current.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+                                                     FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    const DWORD mutation_rights = end == 3 ? acl_rights | FILE_DELETE_CHILD
+                                : file     ? write_rights
+                                           : write_rights | FILE_DELETE_CHILD;
+    if (object.get() == INVALID_HANDLE_VALUE || GetFileType(object.get()) != FILE_TYPE_DISK ||
+        !GetFileInformationByHandleEx(object.get(), FileAttributeTagInfo, &tag, sizeof(tag)) ||
+        ((tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) != file ||
+        (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || tag.ReparseTag != 0 ||
+        !SamePath(current, FinalInstallationPath(object.get())) ||
+        !InstallationObjectIsProtected(object.get(), token.get(), mutation_rights))
+      return false;
+    if (file) return true;
+    FILE_CASE_SENSITIVE_INFO case_rules{};
+    if (!GetFileInformationByHandleEx(object.get(), FileCaseSensitiveInfo, &case_rules,
+                                      sizeof(case_rules)) ||
+        (case_rules.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) != 0)
+      return false;
+    end = path.find(L'\\', end == 3 ? end : end + 1);
+    if (end == std::wstring::npos) end = path.size();
+  }
+}
+
+napi_value IsProtectedInstallationImage(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  std::string path_utf8;
+  std::wstring path;
+  const bool protected_image =
+      napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok && argc == 1 &&
+      ReadString(env, argv[0], &path_utf8) && Utf8ToWide(path_utf8, &path) &&
+      IsProtectedInstallationPath(path);
+  napi_value result;
+  napi_get_boolean(env, protected_image, &result);
+  return result;
 }
 
 bool QueryStableImageIdentity(HANDLE file, FILE_ID_INFO* id, FILE_BASIC_INFO* basic,
@@ -1462,13 +1630,6 @@ napi_value DirectoryCaseSensitive(napi_env env, napi_callback_info info) {
   return result;
 }
 
-struct ReadHandleCloser {
-  void operator()(void* handle) const {
-    if (handle != nullptr && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
-  }
-};
-using ReadHandle = std::unique_ptr<void, ReadHandleCloser>;
-
 struct ReadSession {
   napi_env owner;
   // Retain every ancestor, not just the last parent: no directory in the namespace may be
@@ -1864,6 +2025,8 @@ napi_value Initialize(napi_env env, napi_value exports) {
        napi_default, nullptr},
       {"getTrustedSystemDirectory", nullptr, GetTrustedSystemDirectory, nullptr, nullptr, nullptr,
        napi_default, nullptr},
+      {"isProtectedInstallationImage", nullptr, IsProtectedInstallationImage, nullptr, nullptr,
+       nullptr, napi_default, nullptr},
       {"holdPreparedExecutionImage", nullptr, HoldPreparedExecutionImage, nullptr, nullptr, nullptr,
        napi_default, nullptr},
       {"closePreparedExecutionImage", nullptr, ClosePreparedExecutionImage, nullptr, nullptr,
