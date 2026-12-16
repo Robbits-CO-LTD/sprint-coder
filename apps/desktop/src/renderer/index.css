@@ -3580,7 +3580,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .composer-editor .composer-input {
   box-sizing: border-box;
   margin: 0;
-  padding: 2px;
+  padding: 8px 12px;
   white-space: pre-wrap;
   overflow-wrap: break-word;
   unicode-bidi: plaintext;
