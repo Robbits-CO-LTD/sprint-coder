@@ -1192,9 +1192,24 @@ export class ManagedCodingHarness {
     return this.commandSessions?.beginTaskTermination(taskId) ?? (() => Promise.resolve());
   }
 
-  async cancelTurn(taskId: string, turnId: string): Promise<void> {
+  async cancelTurn(taskId: string, turnId: string, noteCommandAttempt?: () => void): Promise<void> {
     this.finishTurn(taskId, turnId);
-    await this.commandSessions?.terminateTurn({ taskId, turnId });
+    await this.cancelTurnCommands(taskId, turnId, noteCommandAttempt);
+  }
+
+  /** A card targets the original Turn, even when another Turn shares its Workspace. */
+  hasLiveTurnCommands(taskId: string, turnId: string): boolean {
+    return this.commandSessions?.hasActiveTurnSessions({ taskId, turnId }) ?? false;
+  }
+
+  async cancelTurnCommands(
+    taskId: string,
+    turnId: string,
+    noteCommandAttempt?: () => void,
+  ): Promise<void> {
+    if (!this.commandSessions) return;
+    noteCommandAttempt?.();
+    await this.commandSessions.terminateTurn({ taskId, turnId });
   }
 
   /**

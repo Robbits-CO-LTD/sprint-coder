@@ -1,5 +1,8 @@
 // A resolved stop may still own cleanup. Keep it available without reporting a stop failure.
-type Attempt = (saved: boolean) => Promise<void | 'cleanup-pending'>;
+type Attempt = (
+  saved: boolean,
+  noteCommandAttempt?: () => void,
+) => Promise<void | 'cleanup-pending'>;
 type Entry = {
   action: Attempt;
   owner: string | undefined;
@@ -26,28 +29,41 @@ export class RetryableActionRegistry {
       entry.committedSeq = seq;
   }
 
+  /** Report what this request actually did, even if final cleanup rejected. */
   async retryCommitted(
     key: string,
     owner: string,
     stillOwned: (seq: number) => boolean,
-  ): Promise<void> {
+  ): Promise<'busy' | 'attempted' | 'unattempted'> {
     const entry = this.actions.get(key);
-    if (entry?.owner !== owner || entry.committedSeq === undefined || entry.running) return;
+    if (!entry) return 'unattempted';
+    if (entry.running || (entry.owner !== undefined && entry.owner !== owner)) return 'busy';
+    // Implicit and uncommitted closures have no replay authority.
+    if (entry.owner === undefined || entry.committedSeq === undefined) return 'unattempted';
     if (!stillOwned(entry.committedSeq)) {
       this.actions.delete(key);
-      return;
+      return 'unattempted';
     }
+    let attempted = false;
     try {
-      await this.attempt(key, entry, true);
+      await this.attempt(key, entry, true, () => {
+        attempted = true;
+      });
     } catch {
       // Retain the failure. The committed operation and quarantine are unchanged.
     }
+    return attempted ? 'attempted' : 'unattempted';
   }
 
-  private async attempt(key: string, entry: Entry, saved: boolean) {
+  private async attempt(
+    key: string,
+    entry: Entry,
+    saved: boolean,
+    noteCommandAttempt?: () => void,
+  ) {
     entry.running = true;
     try {
-      if ((await entry.action(saved)) === 'cleanup-pending') return;
+      if ((await entry.action(saved, noteCommandAttempt)) === 'cleanup-pending') return;
       if (this.actions.get(key) === entry) this.actions.delete(key);
     } finally {
       entry.running = false;

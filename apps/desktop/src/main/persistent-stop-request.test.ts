@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { IPC_CHANNELS } from '@sprint-coder/contracts';
 import { modelSelectionForRuntime } from './connection-identity';
+import { ManagedCommandSessions } from './managed-command-sessions';
+import { ManagedCodingHarness } from './provider-workspace-tools';
 import { IpcRouter, TaskMailbox } from './ipc';
 import {
   NotFoundError,
@@ -71,7 +73,7 @@ function fixture(kind = 'codex') {
     pendingTaskTitles: new Map(),
     runtimeFor: () => ({ cancel }),
     mockRuntime: { cancel },
-    managedCodingHarness: { cancelTurn: cleanup },
+    managedCodingHarness: { cancelTurn: cleanup, hasLiveTurnCommands: () => false },
     detachCanceledTurnBookkeeping: vi.fn(),
     releaseTurnAttachmentCustody: release,
     quarantinedRuntimeKinds: new Set(),
@@ -626,5 +628,120 @@ describe('Stop quarantine scope', () => {
     expect(f.release).toHaveBeenCalledTimes(3);
     expect(f.dispatch).not.toHaveBeenCalled();
     expect(f.quarantine.has(input.taskId)).toBe(true);
+  });
+});
+
+function withSessions() {
+  const f = fixture();
+  const make = (turnId: string, taskId = input.taskId) => {
+    const entry = {
+      turnId,
+      taskId,
+      state: 'running',
+      terminationUnconfirmed: false,
+      completion: Promise.resolve(),
+      controller: { abort: vi.fn() },
+    };
+    entry.controller.abort.mockImplementation(() => {
+      entry.state = 'canceled';
+    });
+    return entry;
+  };
+  const target = make(input.turnId),
+    later = make('next'),
+    foreign = make(input.turnId, 'other');
+  const sessions = new Map([
+    ['own', target],
+    ['later', later],
+    ['foreign', foreign],
+  ]);
+  const commands = Object.create(ManagedCommandSessions.prototype) as ManagedCommandSessions;
+  Object.assign(commands, { sessions });
+  const terminate = vi.spyOn(commands, 'terminateTurn');
+  const harness = Object.create(ManagedCodingHarness.prototype) as ManagedCodingHarness;
+  const finish = vi.fn();
+  Object.assign(harness, { commandSessions: commands, finishTurn: finish });
+  Object.assign(f.router, { managedCodingHarness: harness });
+  return { ...f, target, later, foreign, sessions, make, terminate, finishTools: finish };
+}
+
+describe('commands left running after the answer', () => {
+  it.each([false, true])('stops only the original owner, with successor %s', async (next) => {
+    const f = withSessions();
+    if (next) f.replace();
+    else f.idle();
+    await Promise.all([f.stop('A'), f.stop('A'), f.stop('B')]);
+    expect(f.target.controller.abort).toHaveBeenCalledOnce();
+    expect(f.later.controller.abort).not.toHaveBeenCalled();
+    expect(f.foreign.controller.abort).not.toHaveBeenCalled();
+    expect(f.terminate).toHaveBeenCalledExactlyOnceWith(input);
+    for (const fn of [f.finishTools, f.cancel, f.notify, f.dispatch, f.finish, f.release])
+      expect(fn).not.toHaveBeenCalled();
+  });
+  it('does not fall through to another cancellation after a rejected command attempt', async () => {
+    const f = withSessions();
+    f.terminate.mockRejectedValueOnce(Error('first')).mockRejectedValueOnce(Error('still running'));
+    await f.stop('A');
+    await f.stop('A');
+    expect(f.terminate).toHaveBeenCalledTimes(2);
+    expect(f.target.controller.abort).not.toHaveBeenCalled();
+    await f.stop('B');
+    expect(f.target.controller.abort).toHaveBeenCalledOnce();
+    expect(f.quarantine.has(input.taskId)).toBe(true);
+  });
+  it('can reach the command when tool cleanup rejects before termination', async () => {
+    const f = withSessions();
+    f.finishTools
+      .mockImplementationOnce(() => {
+        throw Error('first');
+      })
+      .mockImplementationOnce(() => {
+        throw Error('second');
+      });
+    await f.stop('A');
+    await f.stop('A');
+    expect(f.target.controller.abort).toHaveBeenCalledOnce();
+    await f.stop('B');
+    expect(f.target.controller.abort).toHaveBeenCalledOnce();
+    expect(f.notify).toHaveBeenCalledOnce();
+    expect(f.dispatch).not.toHaveBeenCalled();
+  });
+  it('only stops a command registered after the snapshot on another request', async () => {
+    const f = withSessions();
+    f.idle();
+    let resolve!: () => void;
+    f.target.completion = new Promise<void>((done) => {
+      resolve = done;
+    });
+    let entered!: () => void;
+    const stopping = new Promise<void>((done) => {
+      entered = done;
+    });
+    f.target.controller.abort.mockImplementation(() => {
+      f.target.state = 'canceled';
+      entered();
+    });
+    const first = f.stop('A');
+    await Promise.race([stopping, first]);
+    const late = f.make(input.turnId);
+    f.sessions.set('late', late);
+    resolve();
+    await first;
+    expect(f.target.controller.abort).toHaveBeenCalledOnce();
+    expect(late.controller.abort).not.toHaveBeenCalled();
+    await f.stop('B');
+    expect(late.controller.abort).toHaveBeenCalledOnce();
+    expect(f.target.controller.abort).toHaveBeenCalledOnce();
+  });
+  it('does not let a failed host retry conceal a different live command', async () => {
+    const f = withSessions();
+    f.cancel.mockRejectedValueOnce(Error('host'));
+    await f.stop('A');
+    const late = f.make(input.turnId);
+    f.sessions.set('late', late);
+    await f.stop('A');
+    expect(late.controller.abort).toHaveBeenCalledOnce();
+    expect(f.target.controller.abort).toHaveBeenCalledOnce();
+    expect(f.cancel).toHaveBeenCalledTimes(2);
   });
 });

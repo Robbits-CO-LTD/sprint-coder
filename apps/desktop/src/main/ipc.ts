@@ -5266,7 +5266,7 @@ export class IpcRouter {
           requestHash(input),
         );
         if (cached.found) {
-          await this.retryCommittedStop(input.taskId, input.turnId);
+          await this.stopRemainingTurnWork(input.taskId, input.turnId);
           return cached.value;
         }
         if (this.persistence.getActiveTurnId(input.taskId) !== input.turnId) {
@@ -5282,7 +5282,7 @@ export class IpcRouter {
               this.persistence.getTurnCreatedAt(input.taskId, input.turnId);
             },
           );
-          await this.retryCommittedStop(input.taskId, input.turnId);
+          await this.stopRemainingTurnWork(input.taskId, input.turnId);
           return replay.value;
         }
         const stopNotice =
@@ -10186,8 +10186,8 @@ export class IpcRouter {
     }
   }
 
-  private async retryCommittedStop(taskId: string, turnId: string): Promise<void> {
-    await this.runtimeCancelActions.retryCommitted(turnId, taskId, (seq) => {
+  private async stopRemainingTurnWork(taskId: string, turnId: string): Promise<void> {
+    const commands = await this.runtimeCancelActions.retryCommitted(turnId, taskId, (seq) => {
       this.updateInstallMutationGate.assertAccepting();
       try {
         this.persistence.getTurnCreatedAt(taskId, turnId);
@@ -10207,6 +10207,29 @@ export class IpcRouter {
         throw error;
       }
     });
+
+    // Background commands can outlive the answer. A retained host or attachment
+    // failure alone says nothing about whether this request tried to stop them.
+    if (
+      commands !== 'unattempted' ||
+      !this.managedCodingHarness.hasLiveTurnCommands(taskId, turnId)
+    )
+      return;
+    this.updateInstallMutationGate.assertAccepting();
+    this.persistence.getTurnCreatedAt(taskId, turnId);
+    if (this.persistence.getActiveTurnId(taskId) === turnId) return;
+    await runBestEffortCancellation(
+      () => this.managedCodingHarness.cancelTurnCommands(taskId, turnId),
+      (error) => {
+        this.quarantinedRuntimeTasks.add(taskId);
+        this.refreshTaskRunningWork(taskId);
+        secureLogger.warn('Background command cancellation was not confirmed', {
+          taskId,
+          turnId,
+          error,
+        });
+      },
+    );
   }
 
   private async cancelExplicitRuntime(taskId: string, turnId: string, requestOperationId: string) {
@@ -10281,7 +10304,7 @@ export class IpcRouter {
             let runtimeDone = false,
               commandsDone = false,
               released = false;
-            return async (saved) => {
+            return async (saved, noteCommandAttempt) => {
               // A write rollback still uses the original active cancellation path.
               if (!saved) runtimeDone = commandsDone = released = false;
               await cancelRuntimeWithFinalCleanup(
@@ -10311,7 +10334,7 @@ export class IpcRouter {
                 },
                 async () => {
                   if (!commandsDone) {
-                    await this.managedCodingHarness.cancelTurn(taskId, turnId);
+                    await this.managedCodingHarness.cancelTurn(taskId, turnId, noteCommandAttempt);
                     commandsDone = true;
                   }
                 },
