@@ -881,23 +881,65 @@ async function hasContextLimitError(response: Response, signal: AbortSignal): Pr
       if (!done) void reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
-    const parsed = JSON.parse(
-      new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, total)),
-    ) as {
-      error?: { code?: unknown; message?: unknown } | null;
-    } | null;
-    const error = parsed?.error;
-    if (error?.code === 'context_length_exceeded') return true;
-    return (
-      (error?.code == null || error.code === 'invalid_request_error') &&
-      typeof error?.message === 'string' &&
-      /^request exceeds the context window\b/i.test(error.message)
-    );
+    const body = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, total));
+    return isContextLimitErrorBody(body, response.headers.get('content-type'));
   } catch {
     return false;
   } finally {
     clearTimeout(timeout);
   }
+}
+
+function isContextLimitErrorBody(body: string, contentType: string | null): boolean {
+  const mediaType = contentType?.split(';', 1)[0]?.trim().toLowerCase();
+  const isJson = mediaType?.endsWith('/json') || mediaType?.endsWith('+json');
+  if (
+    !isJson &&
+    /^Trying to keep the first \d{1,9} tokens when context the overflows\. However, the model is loaded with context length of only \d{1,9} tokens, which is not enough\.$/u.test(
+      body.trim(),
+    )
+  )
+    return true;
+
+  const parsed = contextErrorRecord(JSON.parse(body));
+  if (parsed === null) return false;
+  const hasEnvelope = Object.hasOwn(parsed, 'error');
+  const error = hasEnvelope ? contextErrorRecord(parsed.error) : parsed;
+  if (error === null) return false;
+
+  const { code, type, message } = error;
+  const llamaError = code === 'exceed_context_size_error' || type === 'exceed_context_size_error';
+  if (
+    (code != null && !isContextErrorIdentifier(code) && !(code === 400 && llamaError)) ||
+    (type != null &&
+      !isContextErrorIdentifier(type) &&
+      !(type === 'BadRequestError' && code === 'context_length_exceeded'))
+  )
+    return false;
+
+  if (llamaError || code === 'context_length_exceeded' || type === 'context_length_exceeded')
+    return true;
+  if (typeof message !== 'string') return false;
+
+  return hasEnvelope
+    ? /^request exceeds the context window\b/i.test(message)
+    : /^This model's maximum context length is \d{1,9} tokens\. However, you requested \d{1,9} tokens \(\d{1,9} in the messages, \d{1,9} in the completion\)\.$/u.test(
+        message,
+      );
+}
+
+function isContextErrorIdentifier(value: unknown): boolean {
+  return (
+    value === 'invalid_request_error' ||
+    value === 'context_length_exceeded' ||
+    value === 'exceed_context_size_error'
+  );
+}
+
+function contextErrorRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
 }
 
 function retryAfter(value: string | null, now: Date): number | null {

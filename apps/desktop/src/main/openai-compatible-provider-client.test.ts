@@ -133,6 +133,14 @@ describe('OpenAICompatibleProviderClient', () => {
       const cases = [
         [contextErrorBody, 'context_length_exceeded'],
         [JSON.stringify({ error: { code: 'context_length_exceeded' } }), 'context_length_exceeded'],
+        [
+          JSON.stringify({ error: { code: 'context_length_exceeded', type: 'BadRequestError' } }),
+          'context_length_exceeded',
+        ],
+        [
+          JSON.stringify({ error: { type: 'BadRequestError', message: 'Bad request' } }),
+          'http_400',
+        ],
         [JSON.stringify({ error: { message: contextMessage } }), 'context_length_exceeded'],
         [
           JSON.stringify({ error: { code: null, message: contextMessage } }),
@@ -176,6 +184,97 @@ describe('OpenAICompatibleProviderClient', () => {
       }
     },
   );
+
+  const vllmMessage =
+    "This model's maximum context length is 8192 tokens. However, you requested 16000 tokens (15722 in the messages, 278 in the completion).";
+  const lmStudioMessage =
+    'Trying to keep the first 15722 tokens when context the overflows. However, the model is loaded with context length of only 8192 tokens, which is not enough.';
+
+  it.each([
+    {
+      name: 'llama.cpp server',
+      body: JSON.stringify({
+        error: {
+          code: 400,
+          message: 'the request exceeds the available context size, try increasing it',
+          type: 'exceed_context_size_error',
+          n_prompt_tokens: 15722,
+          n_ctx: 8192,
+        },
+      }),
+    },
+    { name: 'vLLM', body: JSON.stringify({ message: vllmMessage }) },
+    { name: 'LM Studio', body: lmStudioMessage },
+  ])('recognizes the $name 400 without disclosing its wording or counts', async ({ body }) => {
+    const [event] = await executeErrorResponse(new Response(body, { status: 400 }));
+    expect(event).toMatchObject({
+      type: 'error',
+      error: {
+        category: 'invalid_request',
+        retryable: false,
+        providerCode: 'context_length_exceeded',
+      },
+    });
+    for (const token of [
+      '15722',
+      '8192',
+      'context size',
+      'maximum context length',
+      'Trying to keep',
+    ])
+      expect(JSON.stringify(event)).not.toContain(token);
+  });
+
+  it.each([
+    [
+      'unrelated metadata',
+      JSON.stringify({
+        error: { message: 'unknown field' },
+        details: { label: 'maximum context length' },
+      }),
+    ],
+    [
+      'another type',
+      JSON.stringify({
+        error: {
+          code: 'context_length_exceeded',
+          type: 'tools_not_supported',
+          message: contextMessage,
+        },
+      }),
+    ],
+    [
+      'another code',
+      JSON.stringify({
+        error: { code: 'tools_not_supported', type: 'exceed_context_size_error' },
+      }),
+    ],
+    ['quoted example', JSON.stringify({ message: `Invalid parameter. Example: "${vllmMessage}"` })],
+    ['numbers alone', JSON.stringify({ error: { n_prompt_tokens: 15722, n_ctx: 8192 } })],
+    ['incomplete JSON', JSON.stringify({ message: vllmMessage }).slice(0, -1)],
+    ['ambiguous wording', JSON.stringify({ message: 'maximum context length is 8192 tokens' })],
+    ['incomplete plaintext', lmStudioMessage.slice(0, -1)],
+    ['quoted plaintext', `"${lmStudioMessage}"`],
+    ['JSON content type with plaintext', lmStudioMessage, 'application/problem+json'],
+  ])('keeps %s as a generic 400', async (_name, body, contentType?: string) => {
+    const events = await executeErrorResponse(
+      new Response(body, {
+        status: 400,
+        ...(contentType === undefined ? {} : { headers: { 'content-type': contentType } }),
+      }),
+    );
+    expect(events).toMatchObject([
+      { type: 'error', error: { category: 'invalid_request', providerCode: 'http_400' } },
+    ]);
+  });
+
+  it('preserves non-400 server failures despite context wording', async () => {
+    const response = new Response(JSON.stringify({ message: vllmMessage }), { status: 500 });
+    expect(await executeErrorResponse(response)).toMatchObject([
+      { type: 'error', error: { category: 'provider_unavailable', providerCode: 'http_500' } },
+    ]);
+    expect(response.bodyUsed).toBe(false);
+  });
 
   it('does not read overridden 400 or rate-limit responses', async () => {
     const overrides: ProviderProfile = {
