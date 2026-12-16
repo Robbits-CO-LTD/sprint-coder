@@ -108,6 +108,9 @@ There is no native Codex execution environment. The native read-only sandbox and
 policy do not describe the separately supplied host tools. Workspace reads, edits and commands
 must use those dynamic tools and their exact input schemas. Sprint Coder enforces the selected
 workspace, file revisions, permissions, command sandbox and user approvals for every host call.
+The built-in apply_patch always fails in this integration. When the sprint_apply_patch host tool
+is provided, use it to edit files, with a JSON object matching its input schema (no raw patch
+string).
 For an authorized edit or command, invoke the corresponding host tool; do not infer that it is
 unavailable from the native sandbox. Respect any denial or failure the host returns. Never use
 native filesystem or shell operations to bypass the host. After each successful edit, use read_file
