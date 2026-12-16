@@ -359,6 +359,7 @@ type AppState = {
     projectId: string,
     expectedRevision: number,
     patch: { name?: string; archived?: boolean },
+    onFailure?: (message: string) => void,
   ): Promise<ProjectSummary | null>;
   selectTaskWorkspace(taskId: string): Promise<void>;
   assignTaskToProject(taskId: string, projectId: string): Promise<TaskSummary | null>;
@@ -2556,7 +2557,10 @@ export const useAppStore = create<AppState>((set, get) => {
         return;
       }
       const requestToken = ++projectRefreshToken;
-      const previous = get().projectLoadState;
+      const { projectLoadState: previous, projects: projectsAtRequest } = get();
+      const startingRevisions = new Map(
+        projectsAtRequest.map(({ id, revision }) => [id, revision]),
+      );
       set({
         projectLoadState: projectRefreshState(previous, 'start'),
         projectLoadError: null,
@@ -2564,17 +2568,30 @@ export const useAppStore = create<AppState>((set, get) => {
       try {
         const projects = await window.sprintCoder.projects.list();
         if (requestToken !== projectRefreshToken) return;
-        set({
-          projects,
-          projectLoadState: projectRefreshState(previous, 'success'),
-          projectLoadError: null,
+        set((state) => {
+          // The list may have been read before another Project save completed.
+          const savedWhileLoading = new Map(
+            state.projects
+              .filter(({ id, revision }) => revision > (startingRevisions.get(id) ?? -1))
+              .map((project) => [project.id, project]),
+          );
+          const refreshed = projects.map((project) => {
+            const saved = savedWhileLoading.get(project.id);
+            savedWhileLoading.delete(project.id);
+            return saved && saved.revision > project.revision ? saved : project;
+          });
+          return {
+            projects: [...savedWhileLoading.values(), ...refreshed],
+            projectLoadState: projectRefreshState(previous, 'success'),
+            projectLoadError: null,
+          };
         });
       } catch (err) {
         if (requestToken !== projectRefreshToken) return;
-        set({
-          projectLoadState: projectRefreshState(previous, 'failure'),
+        set((state) => ({
+          projectLoadState: projectRefreshState(state.projectLoadState, 'failure'),
           projectLoadError: describeError(err),
-        });
+        }));
       }
     },
 
@@ -2583,7 +2600,19 @@ export const useAppStore = create<AppState>((set, get) => {
         return null;
       try {
         const created = await window.sprintCoder.projects.create({ name, folders });
-        set((state) => ({ projects: [created, ...state.projects], projectLoadState: 'ready' }));
+        set((state) => {
+          // A successful create confirms only one row, not the freshness of the list.
+          const listLoading =
+            state.projectLoadState === 'loading' || state.projectLoadState === 'refreshing';
+          return {
+            projects: [created, ...state.projects],
+            projectLoadState: listLoading
+              ? 'refreshing'
+              : state.projectLoadState === 'ready'
+                ? 'ready'
+                : 'stale',
+          };
+        });
         return created;
       } catch (err) {
         set({ error: describeError(err) });
@@ -2645,9 +2674,14 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
     },
 
-    async updateProject(projectId, expectedRevision, patch) {
-      if (!window.sprintCoder || typeof window.sprintCoder.projects?.update !== 'function')
+    async updateProject(projectId, expectedRevision, patch, onFailure) {
+      if (!window.sprintCoder || typeof window.sprintCoder.projects?.update !== 'function') {
+        if (onFailure) {
+          onFailure('プロジェクトの保存機能を利用できません。');
+          void get().refreshProjects();
+        }
         return null;
+      }
       try {
         const updated = await window.sprintCoder.projects.update({
           projectId,
@@ -2659,7 +2693,9 @@ export const useAppStore = create<AppState>((set, get) => {
         }));
         return updated;
       } catch (err) {
-        set({ error: describeError(err) });
+        const message = describeError(err);
+        if (onFailure) onFailure(message);
+        else set({ error: message });
         void get().refreshProjects();
         return null;
       }

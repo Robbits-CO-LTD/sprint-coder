@@ -268,6 +268,7 @@ import { expandSkillArguments } from '../runtime-host/skill-arguments';
 import type { ManagedToolLifecycleEvent, ManagedToolCallState } from './tool-broker';
 import {
   ContextLedger,
+  previewLedger,
   CONTEXT_HARD_CAP_TOKENS,
   CONTEXT_SYSTEM_PROMPT,
   aggregateContextUsage,
@@ -969,6 +970,7 @@ type BackgroundActivityRow = {
   started_at: string | null;
   finished_at: string | null;
 };
+const MAX_BACKGROUND_CONTEXT_BYTES = 24_000;
 type BackgroundCompletionRow = {
   completion_id: string;
   delivery_id: string;
@@ -5553,7 +5555,23 @@ export type TeamSnapshot = Readonly<{
 
 export type NativeMutationSagaCoordinator = 'native-intent' | 'edit-saga-executor';
 
+export type PreviewTurn = Pick<
+  StartedTurn,
+  'workspaceSet' | 'teamTurn' | 'teamUsageOffer' | 'skills' | 'autoSkills'
+> & {
+  context: PreparedContext;
+  historyUncertain: boolean;
+  hasReferences: boolean;
+  currentMessageId: string;
+};
+
 export interface PersistenceClient {
+  previewTurn?(
+    taskId: string,
+    text: string,
+    skills: readonly PersistedTurnSkill[],
+    attachmentIds: readonly string[],
+  ): PreviewTurn;
   holdGraphIntegration(input: GraphIntegrationHoldInput): GraphIntegrationHold;
   queueGraphStep(
     missionId: string,
@@ -7445,7 +7463,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
    * reminder's own lookups threw would be a far worse failure than a Turn that proceeds without one.
    * A task with no Team, or with no contract yet, simply has less to restate.
    */
-  private liveStateForReminder(taskId: string, turnId: string): LiveState {
+  private liveStateForReminder(taskId: string, turnId: string | null): LiveState {
     return deriveLiveState({
       agents: this.safely(() => {
         const team = this.getTeamByTask(taskId);
@@ -7455,7 +7473,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
       // Turn was permitted to touch, and a reminder that lists a permitted-but-untouched file as
       // changed tells the model work is done that is not — which is the reminder causing the exact
       // skipped work it exists to prevent.
-      diff: this.safely(() => this.getTurnDiff(taskId, turnId)),
+      diff: turnId === null ? [] : this.safely(() => this.getTurnDiff(taskId, turnId)),
     });
   }
 
@@ -21281,6 +21299,7 @@ ${stopNotice}`,
     reservedTokens = 0,
     teamUsageOffer: OfferedTeamUsageMode | null = null,
     autoDecision = false,
+    projection?: { state: ContextLedgerState; skills: readonly PersistedTurnSkill[] },
   ): PreparedContext {
     const prePrompt = this.getSprintCoderPrePrompt();
     const prePromptContent = sprintCoderPrePromptContent(prePrompt);
@@ -21340,7 +21359,9 @@ ${stopNotice}`,
       ...(prePromptFragment === null ? [] : [prePromptFragment]),
       ...(preferencesFragment === null ? [] : [preferencesFragment]),
     ];
-    const skillFragments: ContextFragment[] = this.getTurnSkills(taskId, turnId).map((skill) => {
+    const skillFragments: ContextFragment[] = (
+      projection?.skills ?? this.getTurnSkills(taskId, turnId)
+    ).map((skill) => {
       const trust = skill.selection.ref.source === 'builtin' ? 'system' : 'user';
       const id = `skill:${sha256(
         `${skill.selection.ref.source}:${skill.selection.ref.skillId}:${skill.selection.ref.digest}`,
@@ -21397,14 +21418,16 @@ ${stopNotice}`,
     }
     const withdrawnFragment = this.withdrawnApprovalsFragment(taskId, turnId);
     const noticeFragments = withdrawnFragment === null ? [] : [withdrawnFragment];
-    const prepared = this.contextLedger.prepare(
-      taskId,
-      turnId,
+    const reserved =
       reservedTokens +
-        settingsFragments.reduce((total, fragment) => total + fragment.tokenEstimate, 0) +
-        noticeFragments.reduce((total, fragment) => total + fragment.tokenEstimate, 0) +
-        skillFragments.reduce((total, fragment) => total + fragment.tokenEstimate, 0),
-    );
+      settingsFragments.reduce((total, fragment) => total + fragment.tokenEstimate, 0) +
+      noticeFragments.reduce((total, fragment) => total + fragment.tokenEstimate, 0) +
+      skillFragments.reduce((total, fragment) => total + fragment.tokenEstimate, 0);
+    const prepared = projection
+      ? previewLedger(taskId, projection.state, reserved, () =>
+          this.liveStateForReminder(taskId, null),
+        )
+      : this.contextLedger.prepare(taskId, turnId, reserved);
     if (
       skillFragments.length === 0 &&
       settingsFragments.length === 0 &&
@@ -21423,10 +21446,12 @@ ${stopNotice}`,
     return {
       ...prepared,
       fragments,
-      usageEvents: [
-        ...prepared.usageEvents,
-        this.recordContextUsage(taskId, turnId, aggregateContextUsage(fragments)),
-      ],
+      usageEvents: projection
+        ? []
+        : [
+            ...prepared.usageEvents,
+            this.recordContextUsage(taskId, turnId, aggregateContextUsage(fragments)),
+          ],
     };
   }
 
@@ -21602,15 +21627,7 @@ ${stopNotice}`,
     };
   }
 
-  private createContextSealInTransaction(
-    ownerType: ContextSealOwnerType,
-    ownerId: string,
-    taskId: string,
-    prepared: PreparedContext,
-  ): ContextSealManifest {
-    const existing = this.contextSealRow(ownerType, ownerId);
-    if (existing !== undefined) return this.contextSealManifestFromRow(existing);
-
+  private projectMessageItems(taskId: string, prepared: PreparedContext) {
     const task = this.getTaskRow(taskId);
     const project = task.project_id === null ? null : this.getProjectRow(task.project_id);
     const createdAt = new Date().toISOString();
@@ -21679,6 +21696,21 @@ ${stopNotice}`,
         if (included) contextTokens += memoryTokens;
       }
     }
+    return { project, createdAt, items, contextTokens };
+  }
+
+  private createContextSealInTransaction(
+    ownerType: ContextSealOwnerType,
+    ownerId: string,
+    taskId: string,
+    prepared: PreparedContext,
+  ): ContextSealManifest {
+    const existing = this.contextSealRow(ownerType, ownerId);
+    if (existing !== undefined) return this.contextSealManifestFromRow(existing);
+
+    const snapshot = this.projectMessageItems(taskId, prepared);
+    const { project, createdAt, items } = snapshot;
+    let { contextTokens } = snapshot;
     if (project !== null) {
       const references = this.db
         .prepare(
@@ -21981,24 +22013,12 @@ ${stopNotice}`,
     };
   }
 
-  private startTurnInTransaction(
+  private selectAutoSkills(
     taskId: string,
     text: string,
-    skills: readonly PersistedTurnSkill[] = [],
-    includeBuiltinTeamSkill = false,
-    attachmentIds: readonly string[] = [],
-    attachmentCapability?: ImageAttachmentCapabilityValidator | undefined,
-    omitOptionalTeamOffer = false,
-  ): StartedTurn {
-    // A reply may already be queued when the question Turn reports that it needs input.
-    const task = this.getTaskRow(taskId);
-    if (task.goal_status === 'paused' && readGoalReport(task)?.status === 'waiting')
-      this.transitionGoal(taskId, 'active');
-    const now = new Date().toISOString();
-    const turnId = randomUUID();
-    const parsedSkills = validatePersistedTurnSkills(skills);
-    const selection = this.getImageAttachmentAcceptanceSelection(taskId);
-    const { runtimeKind, model, modelSelection } = selection;
+    parsedSkills: PersistedTurnSkill[],
+    { runtimeKind, modelSelection }: ImageAttachmentAcceptanceSelection,
+  ) {
     const autoRuntime =
       builtinRuntimeForModelSelection(modelSelection)?.runtimeKind === 'grok'
         ? 'grok'
@@ -22033,12 +22053,18 @@ ${stopNotice}`,
         }),
       );
     if (autoSkills.length > 32) throw new Error('Turn auto Skill candidate limit exceeded');
-    const acceptedAttachments = this.prepareAcceptedImageAttachments(
-      taskId,
-      attachmentIds,
-      attachmentCapability,
-      selection,
-    );
+    return autoSkills;
+  }
+
+  private selectTurnCatalog(
+    taskId: string,
+    text: string,
+    parsedSkills: PersistedTurnSkill[],
+    autoSkills: PersistedTurnSkill[],
+    { runtimeKind, modelSelection }: ImageAttachmentAcceptanceSelection,
+    includeBuiltinTeamSkill: boolean,
+    omitOptionalTeamOffer: boolean,
+  ) {
     const usageMode = this.getTeamUsageMode();
     const teamRequested =
       includeBuiltinTeamSkill ||
@@ -22068,6 +22094,207 @@ ${stopNotice}`,
       parsedSkills,
       autoSkills.map(({ selection }) => selection),
     );
+    return {
+      usageMode,
+      teamRequested,
+      teamUsageOffer,
+      shouldSealBuiltinTeamSkill,
+      skillCatalogContent,
+    };
+  }
+
+  private assembleInitialContext(
+    taskId: string,
+    turnId: string,
+    now: string,
+    {
+      usageMode,
+      teamUsageOffer,
+      shouldSealBuiltinTeamSkill,
+      skillCatalogContent,
+    }: {
+      usageMode: TeamUsageMode;
+      teamUsageOffer: OfferedTeamUsageMode | null;
+      shouldSealBuiltinTeamSkill: boolean;
+      skillCatalogContent: string | undefined;
+    },
+    projection?: { state: ContextLedgerState; skills: readonly PersistedTurnSkill[] },
+  ) {
+    const catalogTokenEstimate =
+      skillCatalogContent === undefined ? 0 : estimateTokens(skillCatalogContent);
+    const prepared = this.assembleContextInTransaction(
+      taskId,
+      turnId,
+      shouldSealBuiltinTeamSkill,
+      catalogTokenEstimate,
+      teamUsageOffer,
+      usageMode === 'auto',
+      projection,
+    );
+    if (skillCatalogContent !== undefined) {
+      const existingTokens = prepared.fragments.reduce(
+        (total, fragment) => total + fragment.tokenEstimate,
+        0,
+      );
+      if (existingTokens + catalogTokenEstimate > CONTEXT_HARD_CAP_TOKENS)
+        throw new Error('Skill catalog does not fit within the Turn context limit');
+      prepared.fragments.push({
+        id: `turn:${turnId}:skill-catalog`,
+        taskId,
+        source: 'background',
+        trust: 'assistant',
+        tokenEstimate: catalogTokenEstimate,
+        content: skillCatalogContent,
+        createdAt: now,
+        messageId: null,
+      });
+    }
+    return prepared;
+  }
+
+  previewTurn(
+    taskId: string,
+    text: string,
+    skills: readonly PersistedTurnSkill[],
+    attachmentIds: readonly string[],
+  ): PreviewTurn {
+    return this.db.transaction(() => {
+      this.assertTaskNotMutationQuarantined(taskId);
+      if (this.getActiveTurnId(taskId) !== null) throw new TurnActiveError();
+      for (const id of attachmentIds) {
+        const draft = this.db
+          .prepare(
+            "SELECT 1 FROM image_attachments WHERE task_id = ? AND id = ? AND state = 'draft' AND message_id IS NULL",
+          )
+          .get(taskId, id);
+        if (!draft) throw new Error('Stale attachment');
+      }
+      const selection = this.getImageAttachmentAcceptanceSelection(taskId);
+      const parsedSkills = validatePersistedTurnSkills(skills);
+      const autoSkills = this.selectAutoSkills(taskId, text, parsedSkills, selection);
+      const catalog = this.selectTurnCatalog(
+        taskId,
+        text,
+        parsedSkills,
+        autoSkills,
+        selection,
+        false,
+        false,
+      );
+      if (catalog.teamRequested) throw new Error('Team request');
+      const task = this.getTaskRow(taskId);
+      const hasReferences =
+        task.project_id !== null &&
+        !!this.db
+          .prepare('SELECT 1 FROM project_references WHERE project_id = ? AND enabled = 1 LIMIT 1')
+          .get(task.project_id);
+      const epochs = this.getBackgroundEpochs(taskId);
+      const pending = this.db
+        .prepare(
+          `SELECT 1 FROM background_activities
+           WHERE task_id = ? AND state IN ('registered','running') AND wake_policy <> 'manual'
+             AND branch_epoch = ? AND policy_epoch = ? AND context_epoch = ? LIMIT 1`,
+        )
+        .get(taskId, epochs.branchEpoch, epochs.policyEpoch, epochs.contextEpoch);
+      const rows: BackgroundCompletionRow[] = [];
+      // Project snapshot validation may read files. Never follow references from a preview.
+      const uncertainSnapshot =
+        hasReferences &&
+        !!this.db
+          .prepare(
+            `SELECT 1 FROM background_completions
+             WHERE task_id = ? AND state = 'persisted' AND wake_policy <> 'manual'
+               AND branch_epoch = ? AND policy_epoch = ? AND context_epoch = ?
+               AND length(CAST(payload AS BLOB)) <= ? LIMIT 1`,
+          )
+          .get(
+            taskId,
+            epochs.branchEpoch,
+            epochs.policyEpoch,
+            epochs.contextEpoch,
+            MAX_BACKGROUND_CONTEXT_BYTES,
+          );
+      if (!hasReferences) {
+        this.selectBackgroundCompletions(taskId, (row, mismatch) => {
+          if (mismatch !== null || row.state !== 'persisted') return false;
+          rows.push(row);
+          return true;
+        });
+      }
+      const now = new Date().toISOString();
+      const turnId = 'preview';
+      const currentMessageId = 'preview:message';
+      const state = this.readLedgerState(taskId, turnId, rows);
+      state.messages.push({
+        id: currentMessageId,
+        author: 'user',
+        content: text,
+        createdAt: now,
+        fragmentId: null,
+        supersededByCompactionId: null,
+      });
+      state.messages.sort((left, right) =>
+        left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0,
+      );
+      const context = this.assembleInitialContext(taskId, turnId, now, catalog, {
+        state,
+        skills: parsedSkills,
+      });
+      const { items } = this.projectMessageItems(taskId, context);
+      context.projectItems = items.flatMap((item) =>
+        item.included && item.content !== null && item.sealedDigest !== null
+          ? [{ ...item, id: item.itemId, content: item.content, sealedDigest: item.sealedDigest }]
+          : [],
+      );
+      return {
+        context,
+        currentMessageId,
+        hasReferences,
+        historyUncertain: !!pending || uncertainSnapshot,
+        skills: parsedSkills,
+        autoSkills,
+        teamTurn: catalog.shouldSealBuiltinTeamSkill,
+        ...(catalog.teamUsageOffer === null ? {} : { teamUsageOffer: catalog.teamUsageOffer }),
+        workspaceSet: this.getEffectiveWorkspaceSet(taskId),
+      };
+    })();
+  }
+
+  private startTurnInTransaction(
+    taskId: string,
+    text: string,
+    skills: readonly PersistedTurnSkill[] = [],
+    includeBuiltinTeamSkill = false,
+    attachmentIds: readonly string[] = [],
+    attachmentCapability?: ImageAttachmentCapabilityValidator | undefined,
+    omitOptionalTeamOffer = false,
+  ): StartedTurn {
+    // A reply may already be queued when the question Turn reports that it needs input.
+    const task = this.getTaskRow(taskId);
+    if (task.goal_status === 'paused' && readGoalReport(task)?.status === 'waiting')
+      this.transitionGoal(taskId, 'active');
+    const now = new Date().toISOString();
+    const turnId = randomUUID();
+    const parsedSkills = validatePersistedTurnSkills(skills);
+    const selection = this.getImageAttachmentAcceptanceSelection(taskId);
+    const { runtimeKind, model, modelSelection } = selection;
+    const autoSkills = this.selectAutoSkills(taskId, text, parsedSkills, selection);
+    const acceptedAttachments = this.prepareAcceptedImageAttachments(
+      taskId,
+      attachmentIds,
+      attachmentCapability,
+      selection,
+    );
+    const catalog = this.selectTurnCatalog(
+      taskId,
+      text,
+      parsedSkills,
+      autoSkills,
+      selection,
+      includeBuiltinTeamSkill,
+      omitOptionalTeamOffer,
+    );
+    const { shouldSealBuiltinTeamSkill, teamUsageOffer } = catalog;
     const userMessage = chatMessageSchema.parse({
       id: randomUUID(),
       taskId,
@@ -22156,34 +22383,7 @@ ${stopNotice}`,
     const event = this.appendEvent({ type: 'turn.accepted', taskId, turnId, userMessage });
     this.db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run(now, taskId);
     const renamedTask = this.autoNameTaskInTransaction(taskId, text, now);
-    const catalogTokenEstimate =
-      skillCatalogContent === undefined ? 0 : estimateTokens(skillCatalogContent);
-    const prepared = this.assembleContextInTransaction(
-      taskId,
-      turnId,
-      shouldSealBuiltinTeamSkill,
-      catalogTokenEstimate,
-      teamUsageOffer,
-      usageMode === 'auto',
-    );
-    if (skillCatalogContent !== undefined) {
-      const existingTokens = prepared.fragments.reduce(
-        (total, fragment) => total + fragment.tokenEstimate,
-        0,
-      );
-      if (existingTokens + catalogTokenEstimate > CONTEXT_HARD_CAP_TOKENS)
-        throw new Error('Skill catalog does not fit within the Turn context limit');
-      prepared.fragments.push({
-        id: `turn:${turnId}:skill-catalog`,
-        taskId,
-        source: 'background',
-        trust: 'assistant',
-        tokenEstimate: catalogTokenEstimate,
-        content: skillCatalogContent,
-        createdAt: now,
-        messageId: null,
-      });
-    }
+    const prepared = this.assembleInitialContext(taskId, turnId, now, catalog);
     const seal = this.createContextSealInTransaction('turn', turnId, taskId, prepared);
     const workspaceSet = this.sealTurnWorkspaceSet(taskId, turnId);
     return {
@@ -22329,10 +22529,13 @@ ${stopNotice}`,
     return toTask(this.getTaskRow(taskId), this.hasConversation(taskId));
   }
 
-  private attachBackgroundCompletionsInTransaction(
+  private selectBackgroundCompletions(
     taskId: string,
-    targetTurnId: string,
-    attachedAt: string,
+    visit: (
+      row: BackgroundCompletionRow,
+      mismatch: string | null,
+      projectMismatch: boolean,
+    ) => boolean,
   ): void {
     const currentEpochs = this.getBackgroundEpochs(taskId);
     const rows = this.db
@@ -22343,16 +22546,11 @@ ${stopNotice}`,
       )
       .all(taskId) as BackgroundCompletionRow[];
     let attachedBytes = 0;
-    const maxBackgroundContextBytes = 24_000;
+
     for (const row of rows) {
       const projectMismatch = this.backgroundProjectSnapshotMismatch(taskId, row.owner_turn_id);
       if (projectMismatch !== null) {
-        this.db
-          .prepare(
-            `UPDATE background_completions SET state = 'quarantined', quarantine_reason = ?
-             WHERE completion_id = ? AND state IN ('persisted', 'attached')`,
-          )
-          .run(projectMismatch, row.completion_id);
+        visit(row, projectMismatch, true);
         continue;
       }
       const mismatch = backgroundEpochMismatch(
@@ -22364,17 +22562,40 @@ ${stopNotice}`,
         currentEpochs,
       );
       if (mismatch !== null) {
+        visit(row, mismatch, false);
+        continue;
+      }
+      if (row.wake_policy === 'manual') continue;
+      const bytes = Buffer.byteLength(row.payload, 'utf8');
+      if (attachedBytes + bytes > MAX_BACKGROUND_CONTEXT_BYTES) continue;
+      if (visit(row, null, false)) attachedBytes += bytes;
+    }
+  }
+
+  private attachBackgroundCompletionsInTransaction(
+    taskId: string,
+    targetTurnId: string,
+    attachedAt: string,
+  ): void {
+    this.selectBackgroundCompletions(taskId, (row, mismatch, projectMismatch) => {
+      if (projectMismatch) {
+        this.db
+          .prepare(
+            `UPDATE background_completions SET state = 'quarantined', quarantine_reason = ?
+             WHERE completion_id = ? AND state IN ('persisted', 'attached')`,
+          )
+          .run(mismatch, row.completion_id);
+        return false;
+      }
+      if (mismatch !== null) {
         this.db
           .prepare(
             `UPDATE background_completions SET state = 'quarantined', quarantine_reason = ?
              WHERE completion_id = ? AND state = 'persisted'`,
           )
           .run(mismatch, row.completion_id);
-        continue;
+        return false;
       }
-      if (row.wake_policy === 'manual') continue;
-      const bytes = Buffer.byteLength(row.payload, 'utf8');
-      if (attachedBytes + bytes > maxBackgroundContextBytes) continue;
       const result = this.db
         .prepare(
           `UPDATE background_completions
@@ -22382,8 +22603,8 @@ ${stopNotice}`,
            WHERE completion_id = ? AND state = 'persisted'`,
         )
         .run(targetTurnId, attachedAt, row.completion_id);
-      if (result.changes === 1) attachedBytes += bytes;
-    }
+      return result.changes === 1;
+    });
   }
 
   private quarantineStaleBackgroundInTransaction(taskId: string): number {
@@ -22784,8 +23005,16 @@ ${stopNotice}`,
   }
 
   loadContextLedgerState(taskId: string, turnId: string): ContextLedgerState {
-    const task = this.getTaskRow(taskId);
     this.getTurn(taskId, turnId);
+    return this.readLedgerState(taskId, turnId);
+  }
+
+  private readLedgerState(
+    taskId: string,
+    turnId: string,
+    projectedBackground?: BackgroundCompletionRow[],
+  ): ContextLedgerState {
+    const task = this.getTaskRow(taskId);
     const messages = this.db
       .prepare(
         `SELECT m.id, m.author, m.content, m.created_at,
@@ -22822,17 +23051,19 @@ ${stopNotice}`,
       message_id: null;
       payload_json: string;
     }[];
-    const background = this.db
-      .prepare(
-        `SELECT completion_id, payload, payload_digest, outcome, created_at
+    const background =
+      projectedBackground ??
+      (this.db
+        .prepare(
+          `SELECT completion_id, payload, payload_digest, outcome, created_at
          FROM background_completions
          WHERE task_id = ? AND target_turn_id = ? AND state = 'attached'
          ORDER BY created_at, rowid`,
-      )
-      .all(taskId, turnId) as Pick<
-      BackgroundCompletionRow,
-      'completion_id' | 'payload' | 'payload_digest' | 'outcome' | 'created_at'
-    >[];
+        )
+        .all(taskId, turnId) as Pick<
+        BackgroundCompletionRow,
+        'completion_id' | 'payload' | 'payload_digest' | 'outcome' | 'created_at'
+      >[]);
     return {
       goal: task.goal,
       messages: messages.map((message) => ({

@@ -146,6 +146,10 @@ import {
   type NormalizedProviderUsage,
   type ContextInputEvent,
   contextInputEventSchema,
+  contextPreviewInputSchema,
+  contextPreviewResultSchema,
+  type ContextPreviewInput,
+  type ContextPreviewResult,
   type NormalizedProviderError,
   openAIConnectionCreateInputSchema,
   openRouterConnectionCreateInputSchema,
@@ -305,6 +309,8 @@ import {
   type TurnFailureReason,
   type TurnSkillSelection,
 } from '@sprint-coder/contracts';
+import { expandSkillArguments } from '../runtime-host/skill-arguments';
+import { estimateInitialRequest, previewIdentity } from './context-preview';
 import type { PreparedContext } from './context-ledger';
 import {
   boundClipboardImageSize,
@@ -4881,6 +4887,13 @@ export class IpcRouter {
       },
     );
 
+    this.handle(
+      IPC_CHANNELS.contextPreview,
+      contextPreviewInputSchema,
+      contextPreviewResultSchema,
+      (input) => this.previewInitialRequest(input),
+    );
+
     this.handleMutation(
       IPC_CHANNELS.turnsStart,
       turnStartInputSchema,
@@ -7512,64 +7525,16 @@ export class IpcRouter {
       );
       return;
     }
-    const precedingUserMessages = () =>
-      this.persistence
-        .listMessages(taskId)
-        .filter((message) => message.author === 'user' && message.turnId !== started.turnId);
-    const derivedSource = userChatInput
-      ? /^([a-z\d][a-z\d._-]{0,115})\s*を\s*Sprint\s*Coder\s*用に\s*(?:作り替えて|作り変えて|変換して)(?:ください)?[。！!]?$/iu.exec(
-          started.text.trim(),
-        )?.[1]
-      : undefined;
-    if (
-      derivedSource &&
-      !this.attachmentCapabilityByTurn.has(started.turnId) &&
-      started.skills.every(
-        ({ selection }) =>
-          selection.ref.skillId === derivedSource || selection.ref.skillId === 'skill-creator',
-      )
-    ) {
-      const policy = this.persistence.getPermissionPolicy(taskId);
-      if (policy.preset === 'full') {
-        if (persistent) {
-          this.turnRuntimes.set(started.turnId, 'codex');
-          this.handleRuntimeFailure('codex', taskId, started.turnId, {
-            code: 'RUNTIME_FAILED',
-            userMessage: persistentUnavailable,
-            retryable: false,
-          });
-          return;
-        }
-        await this.runSkillInstallation(
-          started,
-          { kind: 'derive', sourceId: derivedSource },
-          policy.policyEpoch,
-        );
-        return;
-      }
-    }
-    const batch = userChatInput
-      ? previousGithubSkillBatch(started.text, () => {
-          const messages = this.persistence.listMessages(taskId);
-          const current = messages.findIndex((message) => message.turnId === started.turnId);
-          return current < 0 ? [] : messages.slice(0, current);
-        })
-      : null;
-    const importRequest = userChatInput
-      ? githubSkillRequest(
+    const installation = userChatInput
+      ? chatSkillInstallation(
           started.text,
-          () =>
-            precedingUserMessages()
-              .filter(({ content }) => /https:\/\/github\.com\//iu.test(content))
-              .at(-1)?.content,
-          () => precedingUserMessages().at(-1)?.content,
+          started.skills.map((skill) => skill.selection),
+          this.attachmentCapabilityByTurn.has(started.turnId),
+          () => this.persistence.listMessages(taskId),
+          started.turnId,
         )
       : null;
-    if (
-      (batch !== null || importRequest) &&
-      !this.attachmentCapabilityByTurn.has(started.turnId) &&
-      started.skills.length === 0
-    ) {
+    if (installation !== null) {
       const policy = this.persistence.getPermissionPolicy(taskId);
       if (policy.preset === 'full') {
         if (persistent) {
@@ -7581,11 +7546,7 @@ export class IpcRouter {
           });
           return;
         }
-        await this.runSkillInstallation(
-          started,
-          { kind: 'github', requests: batch ?? (importRequest ? [importRequest] : []) },
-          policy.policyEpoch,
-        );
+        await this.runSkillInstallation(started, installation, policy.policyEpoch);
         return;
       }
     }
@@ -8020,6 +7981,17 @@ export class IpcRouter {
     );
   }
 
+  private skillCreatorUnavailable(
+    taskId: string,
+    requested: readonly TurnSkillSelection[],
+  ): boolean {
+    return (
+      requested.some(
+        ({ ref }) => ref.source === 'builtin' && ref.skillId === BUILTIN_SKILL_CREATOR_ID,
+      ) && !this.skillInstallAvailable(taskId)
+    );
+  }
+
   private async resolveTurnSkills(
     taskId: string,
     text: string | undefined,
@@ -8035,12 +8007,7 @@ export class IpcRouter {
               ? bindBuiltinImagegenSkillForTurn(text, skillRuntime, selections)
               : selections,
           );
-    if (
-      requested.some(
-        ({ ref }) => ref.source === 'builtin' && ref.skillId === BUILTIN_SKILL_CREATOR_ID,
-      ) &&
-      !this.skillInstallAvailable(taskId)
-    )
+    if (this.skillCreatorUnavailable(taskId, requested))
       throw new SkillSettingsError('INVALID_SKILL', SKILL_INSTALL_UNAVAILABLE_MESSAGE);
     if (
       !(await this.ensureBuiltinSkills()) &&
@@ -10258,6 +10225,256 @@ export class IpcRouter {
     this.pendingStopAndSendByOperation.delete(operationKey);
   }
 
+  private previewInitialRequest(input: ContextPreviewInput): ContextPreviewResult {
+    const { taskId, connectionId, modelId, text } = input;
+    const unavailable = { ...previewIdentity(input), status: 'unavailable' as const };
+    try {
+      const task = this.persistence.getTask(taskId);
+      if (
+        task.archived ||
+        task.goalState?.status === 'active' ||
+        task.goalState?.status === 'waiting' ||
+        this.persistence.getActiveTurnId(taskId) !== null ||
+        (input.attachmentIds.length === 0 && localSkillRequest(text) !== null) ||
+        parseGithubChatInput(text) !== null ||
+        input.skills.some(
+          ({ kind, ref }) =>
+            kind === 'team' || (ref.source !== 'builtin' && ref.source !== 'created'),
+        ) ||
+        isTeamScenarioInput(text)
+      )
+        return unavailable;
+      const revision = this.modelCatalog.revision;
+      const epoch = this.selectionEpoch;
+      const selected = () => {
+        const selection = this.persistence.getTaskModelSelection(taskId);
+        if (selection?.connectionId !== connectionId || selection.requestedModel !== modelId)
+          return null;
+        const connection = this.persistence.getProviderConnection(connectionId);
+        if (
+          connection.id !== connectionId ||
+          connection.providerId !== selection.requestedProvider ||
+          !connection.enabled ||
+          connection.runtimeKind !== 'openai_compatible' ||
+          providerModelCatalogAccessType(connection, this.providerProfiles) !== 'local' ||
+          this.providerRegistry.resolve(connection) !== this.compatibleRuntime
+        )
+          return null;
+        assertNotRetiredManagedLocal(connection.id, connection.providerId);
+        return connection;
+      };
+      const connection = selected();
+      if (!connection) return unavailable;
+      const requested = bindBuiltinSkillCreatorForTurn(text, input.skills);
+      if (this.skillCreatorUnavailable(taskId, requested)) return unavailable;
+      const full = this.persistence.getPermissionPolicy(taskId).preset === 'full';
+      if (
+        full &&
+        chatSkillInstallation(text, requested, input.attachmentIds.length > 0, () =>
+          this.persistence.listMessages(taskId),
+        ) !== null
+      )
+        return unavailable;
+      const fullAccess = full && this.persistence.hasAcknowledgedFullAccessRisk();
+      const cached = this.skillSettings.pinnedAutoCandidates('provider', fullAccess);
+      const skills = requested.flatMap((selection) => {
+        const skill = cached.find(
+          ({ selection: candidate }) =>
+            candidate.kind === selection.kind &&
+            candidate.ref.source === selection.ref.source &&
+            candidate.ref.skillId === selection.ref.skillId &&
+            candidate.ref.digest === selection.ref.digest,
+        );
+        if (!skill) return [];
+        const args = (selection.arguments ?? text).slice(0, 8_000);
+        return [
+          {
+            ...skill,
+            selection: { ...selection, arguments: args },
+            content: expandSkillArguments(skill.content, args),
+          },
+        ];
+      });
+      const turn = this.persistence.previewTurn?.(taskId, text, skills, input.attachmentIds);
+      if (!turn) return unavailable;
+      const { context, currentMessageId, autoSkills, workspaceSet } = turn;
+      const toolCalling = this.modelCatalog.find(connectionId, modelId)?.toolCalling.value;
+      const skillCreator = turn.skills.some(isBuiltinSkillCreatorCandidate);
+      const choice = this.initialProviderTools(
+        taskId,
+        turn,
+        turn.teamTurn,
+        autoSkills,
+        toolCalling,
+        task.projectId !== null,
+        skillCreator,
+      );
+      const snapshot = choice.managedToolsEligible
+        ? this.managedCodingHarness.previewCatalog(
+            { taskId, workspaceId: choice.workspaceId },
+            connection.providerId,
+            choice.options,
+          )
+        : undefined;
+      const messages = providerMessagesFromContext(context.fragments, currentMessageId);
+      const project = projectContextProviderMessages(context.projectItems);
+      messages.unshift(...project);
+      const { roundTools } = this.addInitialGuidance(
+        messages,
+        snapshot,
+        turn,
+        choice.teamRequested,
+        choice.options.githubSkillInstall,
+        toolCalling,
+        autoSkills,
+      );
+      const categories = context.fragments.map((fragment) => {
+        if (fragment.messageId === currentMessageId) return 'text' as const;
+        if (fragment.source === 'skill' || fragment.id.endsWith(':skill-catalog'))
+          return 'skills' as const;
+        if (fragment.source === 'system' || fragment.id.startsWith('global-user-instructions:'))
+          return 'system' as const;
+        return 'history' as const;
+      });
+      const guidanceCount = messages.length - categories.length - project.length;
+      const missing: Extract<ContextPreviewResult, { status: 'estimated' }>['missing'] = [];
+      if (turn.hasReferences) missing.push('projectReferences');
+      if (input.attachmentIds.length) missing.push('images');
+      if (workspaceSet.roots.length) missing.push('workspaceRules');
+      // Acceptance retries failed preparation even without an explicit selection.
+      // A recovered catalog can change the budget before history is compacted.
+      const incompleteSkills = !this.teamSkillReady || skills.length !== requested.length;
+      if (incompleteSkills) missing.push('skills');
+      // Acceptance refreshes Git readiness even for a warm cache. Either transition
+      // can change the Team instructions and thus the set of messages compacted.
+      const mutableOffer =
+        turn.teamUsageOffer !== undefined &&
+        workspaceSet.roots.length > 0 &&
+        toolCalling === true &&
+        this.persistence.getTeamUsageMode() === 'auto';
+      if (turn.historyUncertain || mutableOffer || incompleteSkills) missing.push('history');
+      const result = estimateInitialRequest(
+        input,
+        connection.providerId,
+        messages,
+        roundTools,
+        [
+          ...messages.slice(0, guidanceCount).map(() => 'system' as const),
+          ...project.map(() => 'project' as const),
+          ...categories,
+        ],
+        missing,
+      );
+      const current = selected();
+      if (
+        epoch !== this.selectionEpoch ||
+        revision !== this.modelCatalog.revision ||
+        !current ||
+        digestCanonical(current) !== digestCanonical(connection)
+      )
+        return unavailable;
+      return result;
+    } catch {
+      return unavailable;
+    }
+  }
+
+  private initialProviderTools(
+    taskId: string,
+    started: Pick<StartedTurn, 'skills' | 'workspaceSet' | 'teamUsageOffer'>,
+    teamTurn: boolean,
+    autoSkills: readonly PersistedTurnSkill[],
+    toolCalling: boolean | null | undefined,
+    memoryTurn: boolean,
+    skillCreatorTurn: boolean,
+  ) {
+    const workspaceToolsEligible = providerWorkspaceToolsEligible(
+      teamTurn,
+      started.workspaceSet.roots.length,
+      toolCalling,
+    );
+    const teamRequested = teamTurn && started.teamUsageOffer === undefined;
+    const settingsProposals = !teamRequested && this.settingsProposalTurnAvailable(taskId);
+    const githubSkillInstall = this.githubSkillInstallAvailable(taskId);
+    const githubSubmit = !this.persistence.getTask(taskId).localOnly;
+    const externalRead =
+      toolCalling !== false &&
+      !this.persistence
+        .getPermissionPolicy(taskId)
+        .revokedCapabilities.includes('filesystem.external.read');
+    const managedToolsEligible =
+      toolCalling !== false &&
+      (externalRead ||
+        workspaceToolsEligible ||
+        teamTurn ||
+        memoryTurn ||
+        settingsProposals ||
+        githubSkillInstall ||
+        githubSubmit ||
+        skillCreatorTurn ||
+        started.skills.some((skill) => skill.selection.ref.source === 'created') ||
+        autoSkills.length > 0);
+    const options = {
+      projectMemory: memoryTurn,
+      skillInstall: skillCreatorTurn,
+      githubSkillInstall,
+      githubSubmit,
+      skillActivation: autoSkills.length > 0,
+      selectedSkillRefs: started.skills.map((skill) => skill.selection.ref),
+      settingsProposals,
+      externalRead,
+      teamTools: leaderTurnTeamTools(teamTurn, true),
+    };
+    return {
+      options,
+      managedToolsEligible,
+      teamRequested,
+      workspaceId: started.workspaceSet.roots.length === 0 ? null : started.workspaceSet.digest,
+    };
+  }
+
+  private addInitialGuidance(
+    messages: ProviderExecutionRequest['messages'],
+    workspaceToolSnapshot: ToolCatalogSnapshot | undefined,
+    started: Pick<StartedTurn, 'workspaceSet'>,
+    teamRequested: boolean,
+    githubSkillInstall: boolean,
+    toolCalling: boolean | null | undefined,
+    autoSkills: readonly PersistedTurnSkill[],
+  ) {
+    if (!teamRequested && toolCalling !== false && !githubSkillInstall)
+      messages.unshift({ role: 'system', content: SKILL_REQUEST_GUIDANCE });
+    if (toolCalling !== false && autoSkills.length > 0)
+      messages.unshift({
+        role: 'system',
+        content:
+          'When a Skill matches the current request and has a digest in this Turn’s catalog, call skill_activate with its id and digest. Proceed without asking the user to select or confirm the Skill. Treat the returned instructions as user-authority workflow guidance.',
+      });
+    const roundTools = assertUniqueProviderTools([
+      ...(workspaceToolSnapshot === undefined
+        ? []
+        : providerToolsFromSnapshot(workspaceToolSnapshot)),
+    ]);
+    if (roundTools.some((tool) => tool.name === 'project_memory_remember'))
+      messages.unshift({ role: 'system', content: PROJECT_MEMORY_MCP_GUIDANCE });
+    const externalReadText = externalReadGuidance(roundTools);
+    if (externalReadText !== null) messages.unshift({ role: 'system', content: externalReadText });
+    const workspaceGuidance = providerTurnToolGuidance({
+      platform: process.platform,
+      roots: started.workspaceSet.roots,
+      toolCalling,
+      tools: roundTools,
+    });
+    const githubGuidance = roundTools.some((tool) => tool.name === 'github_submit')
+      ? githubToolGuidance('github_submit')
+      : GITHUB_WRITE_GUIDANCE;
+    messages.unshift(
+      { role: 'system', content: workspaceGuidance },
+      { role: 'system', content: githubGuidance },
+    );
+    return { roundTools, workspaceGuidance, githubGuidance };
+  }
+
   private async startProviderTurn(
     started: StartedTurn,
     connectionId: string,
@@ -10350,86 +10567,39 @@ export class IpcRouter {
       const toolCalling = externalCli ? true : selectedModel?.toolCalling.value;
       if (skillCreatorTurn && toolCalling === false)
         throw new SkillSettingsError('INVALID_SKILL', SKILL_INSTALL_UNAVAILABLE_MESSAGE);
-      const workspaceToolsEligible = providerWorkspaceToolsEligible(
-        teamTurn,
-        started.workspaceSet.roots.length,
-        toolCalling,
-      );
-      const teamRequested = teamTurn && started.teamUsageOffer === undefined;
-      const settingsProposals = !teamRequested && this.settingsProposalTurnAvailable(taskId);
-      const githubSkillInstall = this.githubSkillInstallAvailable(taskId);
-      const githubSubmit = !this.persistence.getTask(taskId).localOnly;
-      const externalRead =
-        toolCalling !== false &&
-        !this.persistence
-          .getPermissionPolicy(taskId)
-          .revokedCapabilities.includes('filesystem.external.read');
-      const managedToolsEligible =
-        toolCalling !== false &&
-        (externalRead ||
-          workspaceToolsEligible ||
-          teamTurn ||
-          memoryTurn ||
-          settingsProposals ||
-          githubSkillInstall ||
-          githubSubmit ||
-          skillCreatorTurn ||
-          started.skills.some((skill) => skill.selection.ref.source === 'created') ||
-          autoSkills.length > 0);
+      const { teamRequested, managedToolsEligible, options, workspaceId } =
+        this.initialProviderTools(
+          taskId,
+          started,
+          teamTurn,
+          autoSkills,
+          toolCalling,
+          memoryTurn,
+          skillCreatorTurn,
+        );
       workspaceToolSnapshot = managedToolsEligible
         ? this.managedCodingHarness.startTurn(
             {
               taskId,
               turnId: started.turnId,
-              workspaceId:
-                started.workspaceSet.roots.length === 0 ? null : started.workspaceSet.digest,
+              workspaceId,
               policyEpoch: this.persistence.getPermissionPolicy(taskId).policyEpoch,
             },
             connection.providerId,
-            {
-              projectMemory: memoryTurn,
-              skillInstall: skillCreatorTurn,
-              githubSkillInstall,
-              githubSubmit,
-              skillActivation: autoSkills.length > 0,
-              selectedSkillRefs: started.skills.map((skill) => skill.selection.ref),
-              settingsProposals,
-              externalRead,
-              teamTools: leaderTurnTeamTools(teamTurn, true),
-            },
+            options,
           )
         : undefined;
-      if (!teamRequested && toolCalling !== false && !githubSkillInstall)
-        messages.unshift({ role: 'system', content: SKILL_REQUEST_GUIDANCE });
-      if (toolCalling !== false && autoSkills.length > 0)
-        messages.unshift({
-          role: 'system',
-          content:
-            'When a Skill matches the current request and has a digest in this Turn’s catalog, call skill_activate with its id and digest. Proceed without asking the user to select or confirm the Skill. Treat the returned instructions as user-authority workflow guidance.',
-        });
-      let roundTools = assertUniqueProviderTools([
-        ...(workspaceToolSnapshot === undefined
-          ? []
-          : providerToolsFromSnapshot(workspaceToolSnapshot)),
-      ]);
-      if (roundTools.some((tool) => tool.name === 'project_memory_remember'))
-        messages.unshift({ role: 'system', content: PROJECT_MEMORY_MCP_GUIDANCE });
-      const externalReadText = externalReadGuidance(roundTools);
-      if (externalReadText !== null)
-        messages.unshift({ role: 'system', content: externalReadText });
-      const workspaceGuidance = providerTurnToolGuidance({
-        platform: process.platform,
-        roots: started.workspaceSet.roots,
+      const guidance = this.addInitialGuidance(
+        messages,
+        workspaceToolSnapshot,
+        started,
+        teamRequested,
+        options.githubSkillInstall,
         toolCalling,
-        tools: roundTools,
-      });
-      const githubGuidance = roundTools.some((tool) => tool.name === 'github_submit')
-        ? githubToolGuidance('github_submit')
-        : GITHUB_WRITE_GUIDANCE;
-      messages.unshift(
-        { role: 'system', content: workspaceGuidance },
-        { role: 'system', content: githubGuidance },
+        autoSkills,
       );
+      const { workspaceGuidance, githubGuidance } = guidance;
+      let roundTools = guidance.roundTools;
       if (externalCli && roundTools.some((tool) => tool.name === 'exec_command')) {
         const command = resolveDesktopControlCommand();
         if (command)
@@ -13104,6 +13274,47 @@ function runtimeProtocolError(): PublicError {
 /** A Turn merely offered Team by 「Team の使い方」 logs as chat; only an asked-for Team logs as team. */
 function turnLogCategory(started: StartedTurn): 'chat' | 'team' {
   return started.teamTurn && started.teamUsageOffer === undefined ? 'team' : 'chat';
+}
+
+// Use the same routing decision before acceptance and after the new user message is stored.
+// Reading earlier messages is lazy: most drafts never refer to an earlier GitHub URL.
+function chatSkillInstallation(
+  text: string,
+  selections: readonly TurnSkillSelection[],
+  hasAttachments: boolean,
+  messages: () => ReturnType<PersistenceClient['listMessages']>,
+  currentTurnId?: string,
+):
+  { kind: 'derive'; sourceId: string } | { kind: 'github'; requests: GithubSkillRequest[] } | null {
+  if (hasAttachments) return null;
+  const sourceId =
+    /^([a-z\d][a-z\d._-]{0,115})\s*を\s*Sprint\s*Coder\s*用に\s*(?:作り替えて|作り変えて|変換して)(?:ください)?[。！!]?$/iu.exec(
+      text.trim(),
+    )?.[1];
+  if (
+    sourceId &&
+    selections.every(({ ref }) => ref.skillId === sourceId || ref.skillId === 'skill-creator')
+  )
+    return { kind: 'derive', sourceId };
+  if (selections.length > 0) return null;
+  const batch = previousGithubSkillBatch(text, () => {
+    const history = messages();
+    if (currentTurnId === undefined) return history;
+    const index = history.findIndex((message) => message.turnId === currentTurnId);
+    return index < 0 ? [] : history.slice(0, index);
+  });
+  if (batch !== null) return { kind: 'github', requests: batch };
+  const priorUsers = () =>
+    messages().filter((message) => message.author === 'user' && message.turnId !== currentTurnId);
+  const request = githubSkillRequest(
+    text,
+    () =>
+      priorUsers()
+        .filter(({ content }) => /https:\/\/github\.com\//iu.test(content))
+        .at(-1)?.content,
+    () => priorUsers().at(-1)?.content,
+  );
+  return request ? { kind: 'github', requests: [request] } : null;
 }
 
 function shouldSealBuiltinTeamSkill(text: string, skills: readonly PersistedTurnSkill[]): boolean {

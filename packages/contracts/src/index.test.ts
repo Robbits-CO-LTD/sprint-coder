@@ -172,6 +172,49 @@ describe('public contracts', () => {
     ).toBe(false);
   });
 
+  describe('context preview boundary', () => {
+    const input = {
+      taskId: 'task',
+      modelId: 'model',
+      connectionId: 'local',
+      generation: 3,
+      text: '合成入力',
+      skills: [],
+      attachmentIds: [],
+      contextLimit: 8192,
+      desiredOutput: 0,
+      outputLimit: null,
+      separateReservation: null,
+    };
+    it('accepts explicit zero and per-field removal', () => {
+      for (const separateReservation of [0, null])
+        expect(
+          contracts.contextPreviewInputSchema.parse({ ...input, separateReservation }),
+        ).toEqual({ ...input, separateReservation });
+    });
+    it.each([
+      { contextLimit: 0 },
+      { outputLimit: -1 },
+      { desiredOutput: 1.5 },
+      { desiredOutput: Number.MAX_SAFE_INTEGER + 1 },
+      { separateReservation: 8193 },
+      { separateReservation: '1' },
+      { generation: -1 },
+      { outputSource: 'verified' },
+      { contextSource: 'user' },
+      { tools: [] },
+      { path: 'example' },
+      { url: 'example' },
+      { history: [] },
+      { text: '   ' },
+      { outputLimit: Infinity },
+    ])('rejects invalid conditions and authority claims %j', (patch) => {
+      expect(contracts.contextPreviewInputSchema.safeParse({ ...input, ...patch }).success).toBe(
+        false,
+      );
+    });
+  });
+
   it.each([
     [
       'start',

@@ -4866,6 +4866,73 @@ const turnTextAndSkillsInputShape = {
   text: turnTextInputSchema,
   skills: turnSkillSelectionsSchema.default([]),
 } as const;
+const previewCount = z.number().int().nonnegative().safe();
+const previewLimit = z.number().int().positive().safe();
+const previewIdentity = {
+  taskId: idSchema,
+  connectionId: connectionIdSchema,
+  modelId: z.string().min(1).max(256),
+  generation: previewCount,
+};
+const previewConditions = {
+  contextLimit: previewLimit.nullable(),
+  outputLimit: previewLimit.nullable(),
+  separateReservation: previewCount.nullable(),
+  desiredOutput: previewCount.nullable(),
+};
+export const contextPreviewInputSchema = z
+  .object({
+    ...previewIdentity,
+    ...previewConditions,
+    text: turnTextInputSchema,
+    skills: turnSkillSelectionsSchema,
+    attachmentIds: imageAttachmentIdsSchema,
+  })
+  .strict()
+  .refine(
+    ({ contextLimit, separateReservation }) =>
+      contextLimit === null || separateReservation === null || separateReservation <= contextLimit,
+    { message: 'Reservation exceeds the specified context limit' },
+  );
+export type ContextPreviewInput = z.infer<typeof contextPreviewInputSchema>;
+
+const previewSource = z.enum(['user', 'unknown']);
+export const contextPreviewResultSchema = z.discriminatedUnion('status', [
+  z.object({ ...previewIdentity, status: z.literal('unavailable') }).strict(),
+  z
+    .object({
+      ...previewIdentity,
+      ...previewConditions,
+      status: z.literal('estimated'),
+      method: z.literal('codepoints-div-3'),
+      contextSource: previewSource,
+      outputSource: previewSource,
+      reservationSource: previewSource,
+      missing: z.array(
+        z.enum(['template', 'workspaceRules', 'projectReferences', 'images', 'skills', 'history']),
+      ),
+      breakdown: z
+        .object({
+          text: previewCount,
+          history: previewCount,
+          system: previewCount,
+          project: previewCount,
+          skills: previewCount,
+          tools: previewCount,
+          formatting: previewCount,
+        })
+        .strict(),
+      estimatedInput: previewCount,
+      remaining: z.number().int().safe().nullable(),
+      availableOutput: previewCount.nullable(),
+      inputExceeded: z.boolean(),
+      insufficientContext: z.boolean(),
+      insufficientOutputLimit: z.boolean(),
+    })
+    .strict(),
+]);
+export type ContextPreviewResult = z.infer<typeof contextPreviewResultSchema>;
+
 export const turnStartInputSchema = z
   .object({
     officialPersistentToken: z.string().uuid().optional(),
@@ -5234,6 +5301,7 @@ export interface SprintCoderApi {
     getEffective(taskId: string): Promise<EffectiveWorkspaceSet>;
     select(taskId: string): Promise<WorkspaceSelection>;
   };
+  contextPreview?: { estimate(input: ContextPreviewInput): Promise<ContextPreviewResult> };
   contextInput?: { subscribe(listener: (event: ContextInputEvent) => void): () => void };
   reasoning: {
     /** Subscribes to the active Turn's reasoning stream. Returns an unsubscribe function. */
@@ -5528,6 +5596,7 @@ export const IPC_CHANNELS = {
   skillsSetActivationPolicy: 'sprint-coder:skills:set-activation-policy',
   skillsExportCreated: 'sprint-coder:skills:export-created',
   /** Push-only (webContents.send), never bound to an ipcMain.handle input schema. */
+  contextPreview: 'sprint-coder:turns:context-preview',
   contextInputEvent: 'sprint-coder:turns:context-input',
   reasoningEvent: 'sprint-coder:turns:reasoning',
   fileEditEvent: 'sprint-coder:turns:file-edit',

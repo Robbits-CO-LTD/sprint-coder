@@ -853,6 +853,10 @@ describe('Provider workspace read tools', () => {
     ]);
     expect(Object.isFrozen(snapshot)).toBe(true);
     tools.finishTurn(context.taskId, context.turnId);
+    const projected = tools.previewCatalog(context, 'ollama');
+    const actual = tools.startTurn(context, 'ollama');
+    expect(providerToolsFromSnapshot(projected)).toEqual(providerToolsFromSnapshot(actual));
+    tools.finishTurn(context.taskId, context.turnId);
   });
 
   it('returns the durable approval decision as a user-input choice', async () => {

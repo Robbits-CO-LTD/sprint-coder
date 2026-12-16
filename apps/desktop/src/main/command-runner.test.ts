@@ -1,7 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import {
   access,
   chmod,
@@ -98,7 +105,120 @@ async function workspace(): Promise<string> {
 
 const executionIt = it;
 
+const installedWindowsGit = [
+  process.env['ProgramW6432'],
+  process.env['ProgramFiles'],
+  process.env['ProgramFiles(x86)'],
+]
+  .filter((directory) => directory !== undefined)
+  .map((directory) => join(directory, 'Git'))
+  .find((directory) => existsSync(join(directory, 'cmd', 'git.exe')));
+const testInstalledWindowsGit =
+  process.platform === 'win32' &&
+  process.env['SPRINT_CODER_TEST_PROTECTED_WINDOWS_GIT'] === '1' &&
+  installedWindowsGit !== undefined;
+
 describe('CommandRunner', () => {
+  for (const directory of ['cmd', 'mingw64/bin']) {
+    const executable = join(installedWindowsGit ?? '', directory, 'git.exe');
+    it.runIf(testInstalledWindowsGit && existsSync(executable)).each([false, true])(
+      `runs installed ${directory}/git.exe with sandboxed=%s`,
+      async (sandboxed) => {
+        const root = await workspace();
+        vi.stubEnv('PATH', `${dirname(executable)};${process.env['PATH'] ?? ''}`);
+        const spec = await prepareExecutionSpec({
+          workspacePath: root,
+          executable: 'git',
+          argv: ['--version'],
+        }).finally(() => vi.unstubAllEnvs());
+        expect(spec.absoluteExecutable).toBe(await realpath(executable));
+        let stdout = '';
+        let stderr = '';
+        const result = await new CommandRunner({ sandboxed }).run(spec, {
+          onChunk: (chunk) => {
+            if (chunk.stream === 'stdout') stdout += chunk.text;
+            else stderr += chunk.text;
+          },
+        });
+        expect(result.exitCode, stderr).toBe(0);
+        expect(stdout).toMatch(/^git version \d.+\.windows\./u);
+      },
+    );
+  }
+
+  it.runIf(testInstalledWindowsGit)('holds the protected installation image in place', async () => {
+    const root = await workspace();
+    const executable = await realpath(join(installedWindowsGit!, 'cmd', 'git.exe'));
+    const sealed = await preparedExecutionImageModule.sealProtectedWindowsInstallationImage(
+      executable,
+      [root],
+    );
+    expect(sealed).toMatchObject({
+      protectedWindowsInstallation: true,
+      allowSourceHardlinks: true,
+    });
+    const prepared = await preparedExecutionImageModule.prepareExecutionImage(sealed!, true, {
+      windowsInstallationWorkspaceRoots: [root],
+    });
+    try {
+      expect(prepared.launchPath).toBe(executable);
+      expect(prepared.digest).toBe(sealed!.digest);
+    } finally {
+      await prepared.close();
+    }
+  });
+
+  it.runIf(testInstalledWindowsGit)(
+    'refuses installed multi-link Git when Workspace containment cannot be verified',
+    async () => {
+      const root = await workspace();
+      const executable = join(installedWindowsGit!, 'cmd', 'git.exe');
+      await expect(
+        prepareExecutionSpec({
+          workspacePath: root,
+          workspaceRoots: [root, join(root, 'missing')],
+          executable,
+          argv: ['--version'],
+        }),
+      ).rejects.toThrow('Executable must have one link');
+    },
+  );
+
+  it.runIf(testInstalledWindowsGit)(
+    'refuses installed multi-link Git in a Workspace root',
+    async () => {
+      const root = await workspace();
+      await expect(
+        prepareExecutionSpec({
+          workspacePath: root,
+          workspaceRoots: [root, installedWindowsGit!],
+          executable: join(installedWindowsGit!, 'cmd', 'git.exe'),
+          argv: ['--version'],
+        }),
+      ).rejects.toThrow('Executable must have one link');
+    },
+  );
+
+  it.runIf(process.platform === 'win32')(
+    'refuses writable multi-link images under forged Program Files',
+    async () => {
+      const root = await workspace();
+      const directory = await workspace();
+      const executable = join(directory, 'git.exe');
+      await copyFile(process.execPath, executable);
+      await link(executable, join(directory, 'alias.exe'));
+      vi.stubEnv('ProgramFiles', directory);
+      vi.stubEnv('ProgramFiles(x86)', directory);
+      vi.stubEnv('ProgramW6432', directory);
+      try {
+        await expect(
+          prepareExecutionSpec({ workspacePath: root, executable, argv: ['--version'] }),
+        ).rejects.toThrow('Executable must have one link');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
   executionIt('never appends a later small chunk after output has been truncated', async () => {
     const root = await workspace();
     const chunks: CommandOutputChunk[] = [];

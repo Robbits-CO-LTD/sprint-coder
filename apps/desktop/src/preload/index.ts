@@ -181,6 +181,8 @@ import {
   turnQueueInputSchema,
   turnQueueResultSchema,
   turnSnapshotSchema,
+  contextPreviewInputSchema,
+  contextPreviewResultSchema,
   turnStartInputSchema,
   turnStartResultSchema,
   turnSkillSelectionsSchema,
@@ -825,6 +827,25 @@ const api: SprintCoderApi = {
       invoke(IPC_CHANNELS.workspaceSelect, taskIdPayloadSchema, workspaceSelectionSchema, {
         taskId,
       }),
+  },
+  contextPreview: {
+    estimate: async (input) => {
+      const { taskId, connectionId, modelId, generation } = input;
+      const result = await invoke(
+        IPC_CHANNELS.contextPreview,
+        contextPreviewInputSchema,
+        contextPreviewResultSchema,
+        input,
+      );
+      if (
+        result.taskId !== taskId ||
+        result.connectionId !== connectionId ||
+        result.modelId !== modelId ||
+        result.generation !== generation
+      )
+        throw new Error('Mismatched context preview');
+      return result;
+    },
   },
   contextInput: {
     subscribe: (listener) => {
