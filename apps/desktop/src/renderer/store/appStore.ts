@@ -166,7 +166,24 @@ export function projectRefreshState(
   return hasSuccessfulResult ? 'stale' : 'error';
 }
 
+export type PreviewFields = {
+  contextLimit: string;
+  desiredOutput: string;
+  outputLimit: string;
+  separateReservation: string;
+};
+type PreviewEntry = { revision: string; models: ReadonlyMap<string, PreviewFields> };
+
+// Renderer-session only. Never mix these hints into runtime settings or turn payloads.
 type AppState = {
+  previewFields: ReadonlyMap<string, PreviewEntry>;
+  prunePreviewFields(revisions: ReadonlyMap<string, string>): void;
+  setPreviewFields(
+    connectionId: string,
+    revision: string,
+    modelId: string,
+    fields: PreviewFields,
+  ): void;
   sprintCoderAvailable: boolean;
   initialized: boolean;
   loadingTasks: boolean;
@@ -1608,6 +1625,25 @@ export const useAppStore = create<AppState>((set, get) => {
     },
     runtimeDetectionStatus: 'checking',
     modelPicker: { taskId: null, enabled: null, selection: null },
+    previewFields: new Map(),
+    prunePreviewFields(revisions) {
+      const current = get().previewFields;
+      const next = new Map(current);
+      for (const [id, entry] of current) {
+        if (entry.revision !== revisions.get(id)) next.delete(id);
+      }
+      if (next.size !== current.size) set({ previewFields: next });
+    },
+    setPreviewFields(connectionId, revision, modelId, fields) {
+      const next = new Map(get().previewFields);
+      const old = next.get(connectionId);
+      const models = new Map(old?.revision === revision ? old.models : undefined);
+      if (Object.values(fields).some(Boolean)) models.set(modelId, fields);
+      else models.delete(modelId);
+      if (models.size) next.set(connectionId, { revision, models });
+      else next.delete(connectionId);
+      set({ previewFields: next });
+    },
     reasoningSeenByTurn: {},
     recovery: null,
     appVersion: null,
