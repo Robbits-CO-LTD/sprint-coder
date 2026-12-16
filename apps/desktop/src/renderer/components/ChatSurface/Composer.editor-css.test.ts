@@ -73,7 +73,7 @@ describe('Composer input boundary', () => {
     expect(input.getPropertyValue('width')).toBe('100%');
     expect(input.getPropertyValue('max-height')).toBe('140px');
     expect(shared.getPropertyValue('box-sizing')).toBe('border-box');
-    expect(shared.getPropertyValue('padding')).toBe('2px');
+    expect(shared.getPropertyValue('padding')).toBe('8px 12px');
     expect(shared.getPropertyValue('overflow-y')).toBe('auto');
     expect(shared.getPropertyValue('scrollbar-gutter')).toBe('stable');
     expect(mirror.getPropertyValue('inset')).toBe('0');
