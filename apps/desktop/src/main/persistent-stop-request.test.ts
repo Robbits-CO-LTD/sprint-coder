@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { IPC_CHANNELS } from '@sprint-coder/contracts';
+import { modelSelectionForRuntime } from './connection-identity';
 import { IpcRouter, TaskMailbox } from './ipc';
 import {
   NotFoundError,
@@ -25,6 +26,9 @@ function fixture(kind = 'codex') {
   let active: string | null = input.turnId;
   const cancel = vi.fn(async (): Promise<RuntimeStopReceipt> => receipt);
   const cleanup = vi.fn(async () => {});
+  const release = vi.fn(async () => {});
+  const quarantine = new Set<string>();
+  const gate = vi.fn();
   const notify = vi.fn();
   const dispatch = vi.fn();
   // Use the production task-scoped Turn lookup with synthetic rows only.
@@ -42,10 +46,11 @@ function fixture(kind = 'codex') {
     if (operations.has(key) && operations.get(key) !== hash) throw new OperationConflictError();
     return { found: operations.has(key) };
   });
+  const history = vi.fn(() => [{ ...input, type: 'turn.completed', state: 'canceled', seq: 2 }]);
   const finish = vi.fn(() => {
     if (active !== input.turnId) return { task: null, event: null };
     active = null;
-    return { task: null, event: { ...input, type: 'turn.completed', state: 'canceled' } };
+    return { task: null, event: { ...input, type: 'turn.completed', state: 'canceled', seq: 2 } };
   });
   type Handler = (payload: typeof input, event: object, envelope: object) => Promise<void>;
   let handler!: Handler;
@@ -58,7 +63,7 @@ function fixture(kind = 'codex') {
       throw registered;
     },
     mailbox: new TaskMailbox(),
-    updateInstallMutationGate: { run: (run: () => unknown) => run(), assertAccepting: vi.fn() },
+    updateInstallMutationGate: { run: (run: () => unknown) => run(), assertAccepting: gate },
     githubActions: new Map(),
     canceledRuntimeTurns: new Set(),
     turnRuntimes: new Map([['turn', kind]]),
@@ -68,14 +73,15 @@ function fixture(kind = 'codex') {
     mockRuntime: { cancel },
     managedCodingHarness: { cancelTurn: cleanup },
     detachCanceledTurnBookkeeping: vi.fn(),
-    releaseTurnAttachmentCustody: async () => {},
+    releaseTurnAttachmentCustody: release,
     quarantinedRuntimeKinds: new Set(),
-    quarantinedRuntimeTasks: new Set(),
+    quarantinedRuntimeTasks: quarantine,
     teamCoordinator: { revokePendingHires: vi.fn() },
     notifyTurnEnded: notify,
     dispatchQueueTransition: dispatch,
     publish: vi.fn(),
     persistence: {
+      listEventsAfter: history,
       getTurnCreatedAt: turns.getTurnCreatedAt.bind(turns),
       getActiveTurnId: (taskId: string) => (taskId === input.taskId ? active : null),
       getOperationResult: lookup,
@@ -101,7 +107,14 @@ function fixture(kind = 'codex') {
     handler(payload, {}, { payload, taskId: payload.taskId, operationId });
   return {
     router,
+    history,
     readTurn,
+    release,
+    quarantine,
+    gate,
+    idle: () => {
+      active = null;
+    },
     lookup,
     saved,
     stop,
@@ -345,5 +358,273 @@ describe('persistent Stop receipt attribution', () => {
     });
     expect(f.finish).toHaveBeenCalledOnce();
     expect(f.dispatch).not.toHaveBeenCalled();
+  });
+});
+
+describe('retrying cleanup after a committed explicit cancellation', () => {
+  it.each(['A', 'B'])('retries just the failed command cleanup on %s', async (id) => {
+    const f = fixture();
+    const stop = observe(f.router);
+    f.cleanup.mockRejectedValueOnce(new Error('pending'));
+    await f.stop('A');
+    await Promise.all([f.stop(id), f.stop(id)]);
+    expect(f.cleanup).toHaveBeenCalledTimes(2);
+    expect(f.cancel).toHaveBeenCalledOnce();
+    expect(f.release).toHaveBeenCalledOnce();
+    expect(f.notify).toHaveBeenCalledOnce();
+    expect(f.finish).toHaveBeenCalledOnce();
+    expect(f.dispatch).not.toHaveBeenCalled();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(f.quarantine.has('task')).toBe(true);
+  });
+  it('retains only unfinished owners through another rejection', async () => {
+    const f = fixture();
+    f.cancel.mockRejectedValueOnce(Error('runtime'));
+    f.cleanup.mockRejectedValueOnce(Error('command')).mockRejectedValueOnce(Error('again'));
+    await f.stop('A');
+    await f.stop('B');
+    await f.stop('C');
+    await f.stop('C');
+    expect(f.cancel).toHaveBeenCalledTimes(2);
+    expect(f.cleanup).toHaveBeenCalledTimes(3);
+    expect(f.release).toHaveBeenCalledOnce();
+    expect(f.dispatch).not.toHaveBeenCalled();
+  });
+  it('does not consume the original retry on a conflict, wrong owner or closed gate', async () => {
+    const f = fixture();
+    f.cleanup.mockRejectedValueOnce(Error('pending'));
+    await f.stop('A');
+    await expect(f.stop('A', { ...input, turnId: 'changed' })).rejects.toThrow(
+      OperationConflictError,
+    );
+    await expect(f.stop('B', { ...input, taskId: 'other' })).rejects.toThrow(NotFoundError);
+    f.gate.mockImplementationOnce(() => {
+      throw Error('gate');
+    });
+    await expect(f.stop('A')).rejects.toThrow('gate');
+    expect(f.cleanup).toHaveBeenCalledOnce();
+    await f.stop('A');
+    expect(f.cleanup).toHaveBeenCalledTimes(2);
+  });
+  it('retires a stale retry when a replacement owns the task', async () => {
+    const f = fixture();
+    f.cleanup.mockRejectedValueOnce(Error('pending'));
+    await f.stop('A');
+    f.replace();
+    await f.stop('A');
+    f.idle();
+    await f.stop('B');
+    expect(f.cleanup).toHaveBeenCalledOnce();
+  });
+  it('does not arm a retry without a stored cancellation', async () => {
+    const f = fixture();
+    f.cleanup.mockRejectedValueOnce(Error('pending'));
+    f.finish.mockImplementationOnce(() => {
+      f.idle();
+      return { task: null, event: null };
+    });
+    await f.stop('A');
+    await f.stop('A');
+    expect(f.cleanup).toHaveBeenCalledOnce();
+  });
+  it.each([false, true])(
+    'only releases the original lease after a false release (replacement %s)',
+    async (replace) => {
+      const f = fixture();
+      const { lease: original, leases, release } = custodyFixture(f.router);
+      const replacement = { id: 2 };
+      await f.stop('A');
+      expect(leases.get(input.turnId)).toBe(original);
+      if (replace) leases.set(input.turnId, replacement);
+      await f.stop('A');
+      await f.stop('B');
+      expect(leases.get(input.turnId)).toBe(replace ? replacement : undefined);
+      expect(release).toHaveBeenCalledTimes(replace ? 1 : 2);
+      expect(f.cancel).toHaveBeenCalledOnce();
+      expect(f.cleanup).toHaveBeenCalledOnce();
+      expect(f.dispatch).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(['missing', 'newer', 'different'])(
+    'retires an invalidated cancellation (%s)',
+    async (reason) => {
+      const f = fixture();
+      f.cleanup.mockRejectedValueOnce(Error('pending'));
+      await f.stop('A');
+      const terminal = f.history()[0]!;
+      if (reason === 'missing') f.readTurn.mockReturnValueOnce(undefined);
+      else if (reason === 'newer')
+        f.history.mockReturnValueOnce([terminal, { ...terminal, type: 'turn.accepted', seq: 3 }]);
+      else f.history.mockReturnValueOnce([{ ...terminal, state: 'completed' }]);
+      await f.stop('A');
+      await f.stop('A');
+      expect(f.cleanup).toHaveBeenCalledOnce();
+    },
+  );
+  it('keeps a failed action on a transient lookup error', async () => {
+    const f = fixture();
+    f.cleanup.mockRejectedValueOnce(Error('pending'));
+    await f.stop('A');
+    f.history.mockImplementationOnce(() => {
+      throw Error('read');
+    });
+    await expect(f.stop('A')).rejects.toThrow('read');
+    expect(f.cleanup).toHaveBeenCalledOnce();
+    await f.stop('A');
+    expect(f.cleanup).toHaveBeenCalledTimes(2);
+  });
+});
+function custodyFixture(router: IpcRouter, fail = true) {
+  const lease = { id: 1 };
+  const leases = new Map([[input.turnId, lease]]);
+  const capabilities = new Map([[input.turnId, {}]]);
+  const release = vi.fn(async () => true).mockResolvedValueOnce(!fail);
+  Object.assign(router, {
+    attachmentCustodyByTurn: leases,
+    attachmentCapabilityByTurn: capabilities,
+    attachmentCustodyStore: { release },
+    releaseTurnAttachmentCustody: Reflect.get(IpcRouter.prototype, 'releaseTurnAttachmentCustody'),
+  });
+  return { lease, leases, capabilities, release };
+}
+
+// Exercise the real start guard. The synthetic Turn goes inactive at the
+// workspace check, before any runtime or workspace access.
+async function blockedAtStart(router: IpcRouter, taskId: string) {
+  const target = router as unknown as {
+    persistence: { getActiveTurnId: (id: string) => string | null };
+    startSelectedRuntime: (turn: object, userChatInput: boolean) => Promise<void>;
+  };
+  const original = target.persistence.getActiveTurnId;
+  const blocked = vi.fn();
+  const check = vi.fn(async () => {
+    target.persistence.getActiveTurnId = original;
+  });
+  Object.assign(router, {
+    finishQuarantinedRuntimeStart: blocked,
+    assertTurnWorkspaceHealthy: check,
+  });
+  target.persistence.getActiveTurnId = () => 'candidate';
+  try {
+    await target.startSelectedRuntime(
+      {
+        event: { taskId },
+        turnId: 'candidate',
+        runtimeKind: 'codex',
+        skills: [],
+        modelSelection: modelSelectionForRuntime('codex', 'synthetic'),
+      },
+      false,
+    );
+    expect(blocked.mock.calls.length + check.mock.calls.length).toBe(1);
+    return blocked.mock.calls.length === 1;
+  } finally {
+    target.persistence.getActiveTurnId = original;
+  }
+}
+
+describe('Stop quarantine scope', () => {
+  it.each([
+    [false, false, false],
+    [false, false, true],
+    [false, true, false],
+    [false, true, true],
+    [true, false, false],
+    [true, false, true],
+    [true, true, false],
+    [true, true, true],
+  ] as const)(
+    'runtime failure %s, command failure %s, custody failure %s',
+    async (runtime, command, custody) => {
+      const f = fixture();
+      const observed = observe(f.router);
+      if (runtime) f.cancel.mockRejectedValueOnce(Error('runtime'));
+      if (command) f.cleanup.mockRejectedValueOnce(Error('command'));
+      const { leases, capabilities, release } = custodyFixture(f.router, custody);
+      const router = f.router as unknown as {
+        persistence: object;
+        managedCodingHarness: object;
+        taskRunningWork(task: string): { stopUnconfirmed?: boolean } | null;
+      };
+      Object.assign(router.persistence, { getTaskRecordedWork: () => ({}) });
+      Object.assign(router.managedCodingHarness, { activeTaskCommandCount: () => 0 });
+      Object.assign(router, { cliTeamWorkerRuntime: { unsettledWorkerCount: () => 0 } });
+      await f.stop('A');
+      expect(await blockedAtStart(f.router, 'other')).toBe(runtime);
+      expect(await blockedAtStart(f.router, input.taskId)).toBe(runtime || command);
+      expect(capabilities.size).toBe(0);
+      expect(router.taskRunningWork(input.taskId)?.stopUnconfirmed ?? false).toBe(
+        runtime || command,
+      );
+      expect(leases.has(input.turnId)).toBe(custody);
+      expect(await observed.mock.results[0]?.value).toEqual({
+        runtimeStopped: !runtime && !command,
+        persistentStop:
+          runtime || command
+            ? undefined
+            : { ...input, requestOperationId: 'A', runtimeOperationId: 'execution' },
+      });
+      await f.stop('A');
+      await f.stop('B');
+      expect(await blockedAtStart(f.router, 'other')).toBe(runtime);
+      expect(await blockedAtStart(f.router, input.taskId)).toBe(runtime || command);
+      expect(capabilities.size).toBe(0);
+      expect(router.taskRunningWork(input.taskId)?.stopUnconfirmed ?? false).toBe(
+        runtime || command,
+      );
+      expect(f.cancel).toHaveBeenCalledTimes(runtime ? 2 : 1);
+      expect(f.cleanup).toHaveBeenCalledTimes(command ? 2 : 1);
+      expect(release).toHaveBeenCalledTimes(custody ? 2 : 1);
+      expect(leases.size).toBe(0);
+      expect(f.dispatch).toHaveBeenCalledTimes(runtime || command ? 0 : 1);
+      expect(observed).toHaveBeenCalledOnce();
+      expect(f.notify).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('leaves custody with the store when a queued successor has already started', async () => {
+    const f = fixture();
+    const { lease, leases, capabilities, release } = custodyFixture(f.router);
+    const queued = vi.fn(() => {
+      f.replace();
+      return null;
+    });
+    Object.assign(Reflect.get(f.router, 'persistence'), { startNextQueued: queued });
+    await f.stop('A');
+    await f.stop('A');
+    f.idle();
+    await f.stop('B');
+    expect(queued).toHaveBeenCalledOnce();
+    expect(leases.get(input.turnId)).toBe(lease);
+    expect(capabilities.size).toBe(0);
+    expect(release).toHaveBeenCalledOnce();
+    expect(f.cancel).toHaveBeenCalledOnce();
+  });
+  it('does not arm an implicit cancellation for cleanup replay', async () => {
+    const f = fixture();
+    const { leases, release } = custodyFixture(f.router);
+    const cancel = Reflect.get(f.router, 'cancelRuntime');
+    expect(await cancel.call(f.router, input.taskId, input.turnId)).toBe(true);
+    f.idle();
+    await f.stop('A');
+    expect(leases.size).toBe(1);
+    expect(release).toHaveBeenCalledOnce();
+    expect(f.quarantine.size).toBe(0);
+  });
+  it('retains a rejected release without masking command failure', async () => {
+    const f = fixture();
+    f.cleanup.mockRejectedValueOnce(Error('command'));
+    f.release.mockRejectedValueOnce(Error('cleanup')).mockRejectedValueOnce(Error('again'));
+    await f.stop('A');
+    expect(await blockedAtStart(f.router, 'other')).toBe(false);
+    await f.stop('A');
+    await f.stop('B');
+    await f.stop('B');
+    expect(f.cancel).toHaveBeenCalledOnce();
+    expect(f.cleanup).toHaveBeenCalledTimes(2);
+    expect(f.release).toHaveBeenCalledTimes(3);
+    expect(f.dispatch).not.toHaveBeenCalled();
+    expect(f.quarantine.has(input.taskId)).toBe(true);
   });
 });

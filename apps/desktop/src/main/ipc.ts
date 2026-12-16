@@ -5265,14 +5265,25 @@ export class IpcRouter {
           envelope.operationId,
           requestHash(input),
         );
-        if (cached.found) return cached.value;
+        if (cached.found) {
+          await this.retryCommittedStop(input.taskId, input.turnId);
+          return cached.value;
+        }
         if (this.persistence.getActiveTurnId(input.taskId) !== input.turnId) {
           // A successful no-op still binds this operation ID to the original Stop payload.
-          return this.runMutation(event, envelope, input.taskId, IPC_CHANNELS.turnsCancel, () => {
-            // Only one turn can be active per task. Verify the inactive turn belongs
-            // to this task using the same getTurn lookup as cancelTurnAndFinishGoal.
-            this.persistence.getTurnCreatedAt(input.taskId, input.turnId);
-          }).value;
+          const replay = this.runMutation(
+            event,
+            envelope,
+            input.taskId,
+            IPC_CHANNELS.turnsCancel,
+            () => {
+              // Only one turn can be active per task. Verify the inactive turn belongs
+              // to this task using the same getTurn lookup as cancelTurnAndFinishGoal.
+              this.persistence.getTurnCreatedAt(input.taskId, input.turnId);
+            },
+          );
+          await this.retryCommittedStop(input.taskId, input.turnId);
+          return replay.value;
         }
         const stopNotice =
           this.githubActions.get(input.turnId)?.stopNotice ??
@@ -5286,6 +5297,7 @@ export class IpcRouter {
         let canceledEvent: TurnEvent | null = null;
         let goalTask: TaskSummary | null = null;
         let next: QueueTransition = null;
+        let canceledSeq: number | undefined;
         const result = this.runMutation(
           event,
           envelope,
@@ -5298,6 +5310,13 @@ export class IpcRouter {
               stopNotice,
             );
             canceledEvent = completion.event;
+            if (
+              canceledEvent?.type === 'turn.completed' &&
+              canceledEvent.state === 'canceled' &&
+              canceledEvent.taskId === input.taskId &&
+              canceledEvent.turnId === input.turnId
+            )
+              canceledSeq = canceledEvent.seq;
             goalTask = completion.task;
             next = shouldStartNextQueuedAfterCancel(
               input.startNextQueued,
@@ -5309,6 +5328,8 @@ export class IpcRouter {
           },
         );
         if (result.executed) {
+          if (canceledSeq !== undefined)
+            this.runtimeCancelActions.markCommitted(input.turnId, input.taskId, canceledSeq);
           if (goalTask !== null) this.pushTaskUpdated(goalTask);
           if (canceledEvent !== null) this.publish(canceledEvent);
           if (runtimeStopped) this.dispatchQueueTransition(next);
@@ -10165,6 +10186,29 @@ export class IpcRouter {
     }
   }
 
+  private async retryCommittedStop(taskId: string, turnId: string): Promise<void> {
+    await this.runtimeCancelActions.retryCommitted(turnId, taskId, (seq) => {
+      this.updateInstallMutationGate.assertAccepting();
+      try {
+        this.persistence.getTurnCreatedAt(taskId, turnId);
+        if (this.persistence.getActiveTurnId(taskId) !== null) return false;
+        const events = this.persistence.listEventsAfter(taskId, seq - 1);
+        const saved = events[0];
+        return (
+          saved?.type === 'turn.completed' &&
+          saved.taskId === taskId &&
+          saved.turnId === turnId &&
+          saved.state === 'canceled' &&
+          saved.seq === seq &&
+          !events.some((e) => e.type === 'turn.accepted')
+        );
+      } catch (error) {
+        if (error instanceof NotFoundError) return false;
+        throw error;
+      }
+    });
+  }
+
   private async cancelExplicitRuntime(taskId: string, turnId: string, requestOperationId: string) {
     // The retry registry can run an older closure. Its callback belongs only to that
     // invocation, even if the caller reuses the same IPC operation ID.
@@ -10194,49 +10238,90 @@ export class IpcRouter {
     const kind = this.turnRuntimes.get(turnId);
     const stopped = await runBestEffortCancellation(
       () =>
-        this.runtimeCancelActions.run(turnId, () => {
-          this.pendingTaskTitles.delete(turnId);
-          let cancelAction: () => Promise<void>;
-          if (kind === 'codex' || kind === 'claude' || kind === 'grok')
-            cancelAction = async () => {
-              const receipt = await this.runtimeFor(kind).cancel(taskId, turnId);
-              if (
-                onPersistentStop &&
-                kind === 'codex' &&
-                receipt.turnId === turnId &&
-                receipt.forced === false &&
-                receipt.persistentStop?.taskId === taskId
-              )
-                onPersistentStop(receipt.persistentStop.operationId);
+        this.runtimeCancelActions.run(
+          turnId,
+          () => {
+            this.pendingTaskTitles.delete(turnId);
+            let cancelAction: (saved: boolean) => Promise<void>;
+            if (kind === 'codex' || kind === 'claude' || kind === 'grok') {
+              const runtime = this.runtimeFor(kind);
+              cancelAction = async (saved) => {
+                const receipt = await runtime.cancel(taskId, turnId);
+                if (
+                  !saved &&
+                  onPersistentStop &&
+                  kind === 'codex' &&
+                  receipt.turnId === turnId &&
+                  receipt.forced === false &&
+                  receipt.persistentStop?.taskId === taskId
+                )
+                  onPersistentStop(receipt.persistentStop.operationId);
+              };
+            } else if (kind === 'provider') {
+              const controller = this.providerAbortByTurn.get(turnId);
+              const executionId = this.providerExecutionIdByTurn.get(turnId);
+              const identity = this.persistence.getTurnModelIdentity(taskId, turnId);
+              const provider =
+                identity.selection.connectionId === null
+                  ? null
+                  : this.providerRegistry.resolve(
+                      this.persistence.getProviderConnection(identity.selection.connectionId),
+                    );
+              cancelAction = async () => {
+                controller?.abort();
+                if (provider !== null && controller !== undefined && executionId !== undefined)
+                  await this.cancelProviderExecution(provider, controller, executionId);
+              };
+            } else
+              cancelAction = async () => {
+                await this.mockRuntime.cancel(turnId);
+              };
+            this.detachCanceledTurnBookkeeping(turnId);
+            const lease = this.attachmentCustodyByTurn?.get(turnId);
+            let runtimeDone = false,
+              commandsDone = false,
+              released = false;
+            return async (saved) => {
+              // A write rollback still uses the original active cancellation path.
+              if (!saved) runtimeDone = commandsDone = released = false;
+              await cancelRuntimeWithFinalCleanup(
+                async () => {
+                  if (!runtimeDone) {
+                    await cancelAction(saved);
+                    runtimeDone = true;
+                  }
+                },
+                async () => {
+                  if (released) return;
+                  if (onPersistentStop && this.attachmentCustodyByTurn?.get(turnId) !== lease) {
+                    released = true; // The original lease is no longer ours.
+                    return;
+                  }
+                  // Never let cleanup in finally mask either owner's stop failure.
+                  try {
+                    await this.releaseTurnAttachmentCustody(turnId);
+                  } catch (error) {
+                    if (!onPersistentStop) throw error;
+                    return;
+                  }
+                  released =
+                    !onPersistentStop ||
+                    !lease ||
+                    this.attachmentCustodyByTurn.get(turnId) !== lease;
+                },
+                async () => {
+                  if (!commandsDone) {
+                    await this.managedCodingHarness.cancelTurn(taskId, turnId);
+                    commandsDone = true;
+                  }
+                },
+              );
+              // A retained lease alone does not change the stop or queue decision.
+              return released ? undefined : ('cleanup-pending' as const);
             };
-          else if (kind === 'provider') {
-            const controller = this.providerAbortByTurn.get(turnId);
-            const executionId = this.providerExecutionIdByTurn.get(turnId);
-            const identity = this.persistence.getTurnModelIdentity(taskId, turnId);
-            const provider =
-              identity.selection.connectionId === null
-                ? null
-                : this.providerRegistry.resolve(
-                    this.persistence.getProviderConnection(identity.selection.connectionId),
-                  );
-            cancelAction = async () => {
-              controller?.abort();
-              if (provider !== null && controller !== undefined && executionId !== undefined)
-                await this.cancelProviderExecution(provider, controller, executionId);
-            };
-          } else
-            cancelAction = async () => {
-              await this.mockRuntime.cancel(turnId);
-            };
-          this.detachCanceledTurnBookkeeping(turnId);
-          return async () => {
-            await cancelRuntimeWithFinalCleanup(
-              cancelAction,
-              () => this.releaseTurnAttachmentCustody(turnId),
-              () => this.managedCodingHarness.cancelTurn(taskId, turnId),
-            );
-          };
-        }),
+          },
+          onPersistentStop ? taskId : undefined,
+        ),
       (error) => {
         if (
           (kind === 'codex' || kind === 'claude' || kind === 'grok') &&
