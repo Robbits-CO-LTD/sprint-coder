@@ -1,5 +1,6 @@
 import { isExternalAcpConnection } from './external-acp-profile';
 import Database from 'better-sqlite3';
+import { displayableId, type TurnModelComparison } from './turn-model-comparison';
 import { goalTurnGuidance, parseGoalConclusion, goalDecision } from './goal-outcome';
 import { goalResumeText } from './goal-resume';
 import { goalReportSchema, type GoalReport, PROJECT_FOLDER_LIMIT } from '@sprint-coder/contracts';
@@ -118,6 +119,8 @@ import {
   turnSkillSelectionSchema,
   skillCompatibilityReportSchema,
   turnEventSchema,
+  comparedTurnCompletionSchema,
+  type ComparedTurnCompletion,
   turnSnapshotSchema,
   appendDisplayEvent,
   displayConclusionMatcher,
@@ -4941,6 +4944,19 @@ const migrations = [
       DROP TABLE IF EXISTS project_reference_folders;
     `,
   },
+  {
+    version: 114,
+    checksum: 'turn-model-comparisons-v114',
+    sql: `
+      CREATE TABLE turn_model_comparisons (
+        turn_id TEXT PRIMARY KEY NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        selected_model TEXT,
+        reported_model TEXT
+      );
+    `,
+  },
 ];
 
 /**
@@ -6119,7 +6135,8 @@ export interface PersistenceClient {
     state: 'completed' | 'canceled' | 'failed' | 'interrupted',
     finalText?: string,
     failureReason?: TurnFailureReason,
-  ): { event: TurnEvent; task: TaskSummary | null };
+    comparison?: TurnModelComparison,
+  ): { event: TurnEvent | ComparedTurnCompletion; task: TaskSummary | null };
   recordRuntimeFailureDiagnostic(
     taskId: string,
     turnId: string,
@@ -14863,7 +14880,8 @@ export class SqlitePersistenceClient implements PersistenceClient {
     state: 'completed' | 'canceled' | 'failed' | 'interrupted',
     finalText?: string,
     failureReason?: TurnFailureReason,
-  ): { event: TurnEvent; task: TaskSummary | null } {
+    comparison?: TurnModelComparison,
+  ): { event: TurnEvent | ComparedTurnCompletion; task: TaskSummary | null } {
     // Opened before the transaction and closed after it commits: the shared locks the observation
     // sessions hold have to outlive the decision they justify.
     const observation = state === 'completed' ? this.openSealedObservation(taskId, turnId) : null;
@@ -14875,6 +14893,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
         finalText,
         observation,
         failureReason,
+        comparison,
       );
     } finally {
       observation?.close();
@@ -14888,7 +14907,8 @@ export class SqlitePersistenceClient implements PersistenceClient {
     finalText: string | undefined,
     observation: TurnSealedObservation | null,
     failureReason?: TurnFailureReason,
-  ): { event: TurnEvent; task: TaskSummary | null } {
+    comparison?: TurnModelComparison,
+  ): { event: TurnEvent | ComparedTurnCompletion; task: TaskSummary | null } {
     return this.db.transaction(() => {
       const current = this.getTaskRow(taskId);
       const ownsGoal =
@@ -14897,7 +14917,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
         current.goal_turn_id === turnId;
       // Read before the Turn closes: closing rewrites updated_at to now.
       const lastTurnActivityAt = ownsGoal ? this.getTurn(taskId, turnId).updated_at : null;
-      const { event, goalReport } = this.completeTurnInTransaction(
+      const { event: storedEvent, goalReport } = this.completeTurnInTransaction(
         taskId,
         turnId,
         state,
@@ -14906,6 +14926,52 @@ export class SqlitePersistenceClient implements PersistenceClient {
         ownsGoal,
         failureReason,
       );
+      // Keep persisted event JSON readable by older versions. Only the live
+      // notification can carry the safe resolved model after this commit.
+      let event: TurnEvent | ComparedTurnCompletion = storedEvent;
+      if (
+        comparison &&
+        state === 'completed' &&
+        event.type === 'turn.completed' &&
+        event.message?.content.trim()
+      ) {
+        try {
+          const turn = this.getTurn(taskId, turnId);
+          const selected = displayableId(comparison.selected);
+          const reported = displayableId(comparison.reported);
+          if (
+            comparison.taskId !== taskId ||
+            comparison.turnId !== turnId ||
+            turn.connection_id !== comparison.connectionId ||
+            turn.requested_provider !== comparison.providerId ||
+            displayableId(turn.requested_model) !== selected ||
+            turn.assistant_message_id !== event.message.id
+          )
+            throw new Error('Turn model comparison owner mismatch');
+          const inserted = this.db
+            .prepare(
+              `INSERT INTO turn_model_comparisons
+            (turn_id, task_id, message_id, selected_model, reported_model)
+            VALUES (?, ?, ?, ?, ?)`,
+            )
+            .run(turnId, taskId, event.message.id, selected, reported);
+          if (inserted.changes !== 1) throw new Error('Missing comparison');
+          const resolvedModel = reported ?? selected;
+          this.recordTurnResolution(taskId, turnId, {
+            resolvedProvider: comparison.providerId,
+            resolvedModel,
+          });
+          event = comparedTurnCompletionSchema.parse({
+            ...event,
+            ...(resolvedModel === null ? {} : { resolvedModel }),
+            modelComparison: { taskId, turnId, messageId: event.message.id, selected, reported },
+          });
+        } catch {
+          // Mark only this write. The outer transaction must roll back before the
+          // router can terminalize the still-active turn without a comparison.
+          throw new TurnModelComparisonWriteError('Turn model comparison could not be saved');
+        }
+      }
       if (!ownsGoal) return { event, task: null };
       const now = new Date();
       // An interrupted Turn was closed by the next launch, so the time the app stayed closed is not
@@ -24036,6 +24102,7 @@ export class InvalidProjectError extends Error {}
 export class ProjectFolderMutationBlockedError extends Error {}
 export class InvalidCanvasViewError extends Error {}
 export class CanvasViewConflictError extends Error {}
+export class TurnModelComparisonWriteError extends Error {}
 export class AcceptanceEvidenceMissingError extends Error {
   constructor(readonly openCriterionIds: readonly string[]) {
     super(`Acceptance evidence is missing: ${openCriterionIds.join(', ')}`);

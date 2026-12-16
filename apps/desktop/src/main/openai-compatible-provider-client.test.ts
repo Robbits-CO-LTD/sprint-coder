@@ -18,6 +18,8 @@ import {
 } from './provider-endpoint-policy';
 import { providerEventsWithDeadline } from './provider-stream-deadline';
 
+import { startModelReport } from './turn-model-comparison';
+
 const profile: ProviderProfile = {
   id: 'example',
   displayName: 'Example',
@@ -127,6 +129,147 @@ async function executeErrorResponse(
 }
 
 describe('OpenAICompatibleProviderClient', () => {
+  it.each([
+    ['a', 'a', undefined, 'alias'],
+    ['a', undefined, undefined, 'alias'],
+    ['a', 'b', undefined, null],
+    ['a', 'b', 'beta', null],
+  ] as const)(
+    'matches explicit response IDs before reusing earlier reports (%#)',
+    async (first, last, model, expected) => {
+      const target: ProviderProfile = {
+        ...profile,
+        protocol: 'responses',
+        baseUrl: 'http://localhost:8080/v1',
+        computeLocation: 'local',
+      };
+      const profiles = new MainProviderProfileRegistry();
+      profiles.register(target);
+      const client = new OpenAICompatibleProviderClient(
+        profiles,
+        () => approvedCredential(target, 'fixture'),
+        async () =>
+          new Response(
+            sse([
+              { type: 'response.created', response: { id: first, model: 'alias' } },
+              { type: 'response.output_text.delta', delta: 'answer' },
+              { type: 'response.completed', response: { id: last, model } },
+            ]),
+          ),
+      );
+      const report = startModelReport(
+        { taskId: 't', turnId: 'u', generation: 1, sequence: 1 },
+        'alpha',
+      );
+      const result = await collect(
+        client.execute(
+          connection,
+          {
+            executionId: 'exec',
+            connectionId: connection.id,
+            modelId: 'alpha',
+            messages: [{ role: 'user', content: 'fixture' }],
+          },
+          new AbortController().signal,
+          undefined,
+          () => report,
+        ),
+      );
+      expect(result.at(-1)?.type).toBe('completed');
+      expect(report.result()?.reported).toBe(expected);
+      expect(result.find((e) => e.type === 'resolution')?.resolution.resolvedModel).toBe(
+        expected ?? 'alpha',
+      );
+    },
+  );
+  it.each(['chat_completions', 'responses'] as const)(
+    'keeps %s comparison private and preserves the exact outgoing body',
+    async (protocol) => {
+      const messages = [{ role: 'user' as const, content: 'fixture' }];
+      const run = async (
+        models: unknown[],
+        selected = 'alpha',
+        mode: 'local' | 'cloud' | 'unknown' | 'remote' | 'excluded' = 'local',
+      ) => {
+        const target: ProviderProfile = {
+          ...profile,
+          protocol,
+          baseUrl: mode === 'remote' ? profile.baseUrl : 'http://localhost:8080/v1',
+          ...(mode === 'unknown' ? {} : { computeLocation: mode === 'cloud' ? 'cloud' : 'local' }),
+        };
+        const profiles = new MainProviderProfileRegistry();
+        profiles.register(target);
+        const bodies: unknown[] = [];
+        const client = new OpenAICompatibleProviderClient(
+          profiles,
+          () => approvedCredential(target, 'fixture'),
+          async (_url, init) => {
+            bodies.push(init?.body);
+            const events =
+              protocol === 'chat_completions'
+                ? models.map((model, index) => ({
+                    model,
+                    choices:
+                      index === 0 ? [{ delta: { content: 'answer' }, finish_reason: 'stop' }] : [],
+                    ...(index === models.length - 1 ? { usage: { prompt_tokens: 7 } } : {}),
+                  }))
+                : [
+                    { type: 'response.created', response: { model: models[0] } },
+                    { type: 'response.output_text.delta', delta: 'answer' },
+                    ...models
+                      .slice(1, -1)
+                      .map((model) => ({ type: 'response.in_progress', response: { model } })),
+                    { type: 'response.completed', response: { model: models.at(-1) } },
+                  ];
+            return new Response(sse(events));
+          },
+        );
+        const report = startModelReport(
+          { taskId: 't', turnId: 'u', generation: 1, sequence: 1 },
+          selected,
+        );
+        const start = vi.fn(() => report);
+        const result = await collect(
+          client.execute(
+            connection,
+            { executionId: 'exec', connectionId: connection.id, modelId: selected, messages },
+            new AbortController().signal,
+            undefined,
+            mode === 'excluded' ? undefined : start,
+          ),
+        );
+        expect(bodies).toHaveLength(1);
+        expect(start).toHaveBeenCalledTimes(mode === 'local' ? 1 : 0);
+        expect(result.at(-1)?.type).toBe('completed');
+        return {
+          result,
+          body: bodies[0],
+          pair: report.result(),
+          resolved: result.find((e) => e.type === 'resolution')?.resolution.resolvedModel,
+          measurement: result.find((e) => e.type === 'usage')?.usage.inputMeasurement,
+        };
+      };
+      const absent = await run([undefined, undefined]);
+      expect(absent.pair).toEqual({ selected: 'alpha', reported: null, resolvedModel: 'alpha' });
+      expect((await run(['beta', ' ', null, 'x'.repeat(129)])).resolved).toBe('beta');
+      const blocked = await run(['beta', 'sk-fixture']);
+      expect(blocked.resolved).toBe('alpha');
+      expect(blocked.pair?.reported).toBeNull();
+      expect(JSON.stringify(blocked.result)).not.toContain('sk-fixture');
+      expect((await run([undefined, undefined], 'sk-fixture')).resolved).toBeNull();
+      const recovery = await run(['sk-fixture', 'alpha']);
+      expect(recovery.pair?.reported).toBe('alpha');
+      expect(recovery.measurement).toBeUndefined();
+      expect(Boolean((await run(['alpha', 'alpha'])).measurement)).toBe(
+        protocol === 'chat_completions',
+      );
+      for (const mode of ['unknown', 'cloud', 'remote', 'excluded'] as const) {
+        const other = await run(['beta', 'sk-fixture'], 'alpha', mode);
+        expect(other.resolved).toBe('sk-fixture');
+        expect(other.body).toEqual(blocked.body);
+      }
+    },
+  );
   it.each(['chat_completions', 'responses'] as const)(
     'classifies context excess separately from other HTTP 400 responses (%s)',
     async (protocol) => {

@@ -1,3 +1,4 @@
+import type { ModelReport } from './turn-model-comparison';
 import { TurnStreamingResources } from './turn-streaming-resources';
 import { SKILL_REQUEST_GUIDANCE } from '../chat-continuation';
 import { RetryableActionRegistry } from './retryable-action';
@@ -9912,72 +9913,88 @@ describe('Ollama empty-round integration', () => {
         updatedAt: new Date(0).toISOString(),
       };
       let ordinal = 0;
-      const execute = vi.fn((_connection: unknown, _request: unknown) => {
-        const current = ++ordinal;
-        return (async function* () {
-          const teamEvent = {
-            type: 'tool_call' as const,
-            callId: 'team-status',
-            name: 'team_get_status',
-            input: {},
-          };
-          // Exercise both possible orderings of usage and the Team call.
-          if (teamCall === 1 && current === 1) yield teamEvent;
-          if (current < calls || !partial)
-            yield {
-              type: 'usage' as const,
-              usage: {
-                inputTokens: current,
-                outputTokens: 1,
-                cacheReadTokens: null,
-                cacheWriteTokens: null,
-                reasoningTokens: null,
-                providerCost: null,
-                source: 'provider_api',
-                inputMeasurement: {
-                  inputTokens: current,
-                  modelMatches: true,
-                  effectiveLimit: 32768,
-                },
-              },
-            };
-          if (current === teamCall) {
-            if (current !== 1) yield teamEvent;
-            yield { type: 'completed' as const, stopReason: 'tool_calls' };
-            return;
-          }
-          if (current === 1 && calls > 1) {
-            yield {
+      let comparison: unknown;
+      let firstReport: ModelReport | undefined;
+      const execute = vi.fn(
+        (
+          _connection: unknown,
+          _request: unknown,
+          _signal: unknown,
+          _budget: unknown,
+          startReport?: () => ModelReport,
+        ) => {
+          const current = ++ordinal;
+          const report = startReport?.();
+          if (current === 1) {
+            firstReport = report;
+            report?.report('alias');
+          } else firstReport?.report('late');
+
+          return (async function* () {
+            const teamEvent = {
               type: 'tool_call' as const,
-              callId: 'read-once',
-              name: 'read_file',
-              input: { path: 'notes.txt' },
+              callId: 'team-status',
+              name: 'team_get_status',
+              input: {},
             };
-            yield { type: 'completed' as const, stopReason: 'tool_calls' };
-            return;
-          }
-          if (emptyRounds > 0 && current <= emptyRounds + 1) {
-            if (partial)
+            // Exercise both possible orderings of usage and the Team call.
+            if (teamCall === 1 && current === 1) yield teamEvent;
+            if (current < calls || !partial)
               yield {
-                type: 'output_delta' as const,
-                text: partial === 'whitespace' ? ' \n\t' : 'partial',
+                type: 'usage' as const,
+                usage: {
+                  inputTokens: current,
+                  outputTokens: 1,
+                  cacheReadTokens: null,
+                  cacheWriteTokens: null,
+                  reasoningTokens: null,
+                  providerCost: null,
+                  source: 'provider_api',
+                  inputMeasurement: {
+                    inputTokens: current,
+                    modelMatches: true,
+                    effectiveLimit: 32768,
+                  },
+                },
               };
-            yield {
-              type: 'error' as const,
-              error: {
-                category: 'provider_unavailable' as const,
-                message: 'empty',
-                retryable: true,
-                retryAfterMs: null,
-                providerCode: 'empty_response',
-              },
-            };
-            return;
-          }
-          yield { type: 'output_delta' as const, text: 'done' };
-          yield { type: 'completed' as const, stopReason: 'stop' };
-        })();
-      });
+            if (current === teamCall) {
+              if (current !== 1) yield teamEvent;
+              yield { type: 'completed' as const, stopReason: 'tool_calls' };
+              return;
+            }
+            if (current === 1 && calls > 1) {
+              yield {
+                type: 'tool_call' as const,
+                callId: 'read-once',
+                name: 'read_file',
+                input: { path: 'notes.txt' },
+              };
+              yield { type: 'completed' as const, stopReason: 'tool_calls' };
+              return;
+            }
+            if (emptyRounds > 0 && current <= emptyRounds + 1) {
+              if (partial)
+                yield {
+                  type: 'output_delta' as const,
+                  text: partial === 'whitespace' ? ' \n\t' : 'partial',
+                };
+              yield {
+                type: 'error' as const,
+                error: {
+                  category: 'provider_unavailable' as const,
+                  message: 'empty',
+                  retryable: true,
+                  retryAfterMs: null,
+                  providerCode: 'empty_response',
+                },
+              };
+              return;
+            }
+            yield { type: 'output_delta' as const, text: 'done' };
+            yield { type: 'completed' as const, stopReason: 'stop' };
+          })();
+        },
+      );
       const dispatch = vi.fn().mockResolvedValue({
         rootId: 'root-1',
         path: 'notes.txt',
@@ -9987,12 +10004,19 @@ describe('Ollama empty-round integration', () => {
       });
       const send = vi.fn();
       const complete = vi.fn(async (...args: unknown[]) => {
+        const read = args[7];
+        if (typeof read === 'function') comparison = read();
         const publish = args[6];
         if (typeof publish === 'function') publish();
       });
       const fail = vi.fn().mockResolvedValue(undefined);
+      const executionRuntime = { execute, cancel: vi.fn() };
       const router = Object.create(IpcRouter.prototype) as Record<string, unknown>;
       Object.assign(router, {
+        modelComparisonGeneration: 0,
+        resolvedModelByTurn: new Map([[turnId, 'previous']]),
+        resolvedProviderByTurn: new Map(),
+        compatibleRuntime: executionRuntime,
         canceledRuntimeTurns: new Set(),
         turnRuntimes: new Map([[turnId, 'provider']]),
         providerAbortByTurn: new Map(),
@@ -10004,7 +10028,7 @@ describe('Ollama empty-round integration', () => {
           requireVerifiedForExecution: vi.fn().mockResolvedValue(connection),
         },
         window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send } },
-        providerRegistry: { resolve: () => ({ execute, cancel: vi.fn() }) },
+        providerRegistry: { resolve: () => executionRuntime },
         acknowledgeRuntimeContext: vi.fn(),
         modelCatalog: { revision: 1, find: () => ({ toolCalling: { value: true } }) },
         permissionBroker: {
@@ -10213,6 +10237,17 @@ describe('Ollama empty-round integration', () => {
       ).toBe(!teamTurn || !!offer);
       expect(dispatch).toHaveBeenCalledTimes(offer ? calls - 1 : 1);
       expect(complete).toHaveBeenCalledTimes(completes ? 1 : 0);
+      if (completes && (!teamTurn || offer) && !teamCall) {
+        expect(comparison).toEqual({
+          taskId,
+          turnId,
+          connectionId: connection.id,
+          providerId,
+          selected: 'test-model',
+          reported: calls === 1 ? 'alias' : null,
+        });
+        expect(router.resolvedModelByTurn).toEqual(new Map());
+      } else expect(comparison).toBeUndefined();
       const notifications = send.mock.calls
         .filter(([channel]) => channel === IPC_CHANNELS.contextInputEvent)
         .map(([, value]) => value);
@@ -10358,6 +10393,38 @@ describe('Turn completion when Edit Saga verification evidence is missing', () =
     turnId: string,
     runtimeEvent: unknown,
   ) => void;
+
+  it.each([true, false])(
+    'passes a model pair only to successful completion, refusal=%s',
+    (refuse) => {
+      const harness = createCompletionHarness([], refuse, true);
+      harness.router.turnRuntimes = new Map([['turn-466', 'provider']]);
+      const pair = {
+        taskId: 'task-466',
+        turnId: 'turn-466',
+        providerId: 'localai',
+        connectionId: 'localai:fixture',
+        selected: 'alpha',
+        reported: 'beta',
+      };
+      Reflect.get(IpcRouter.prototype, 'finishAndAdvance').call(
+        harness.router,
+        pair.taskId,
+        pair.turnId,
+        'completed',
+        undefined,
+        undefined,
+        undefined,
+        pair,
+      );
+      expect(harness.completeTurnAndFinishGoal).toHaveBeenCalledExactlyOnceWith(
+        pair.taskId,
+        pair.turnId,
+        ...(refuse ? ['failed', undefined] : ['completed', undefined, undefined, pair]),
+      );
+      expect(JSON.stringify(harness.publish.mock.calls)).not.toContain('beta');
+    },
+  );
 
   async function settleCompletedEvent(harness: ReturnType<typeof createCompletionHarness>) {
     const log = vi.spyOn(secureLogger, 'error').mockImplementation(() => undefined);
