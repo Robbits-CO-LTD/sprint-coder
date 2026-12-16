@@ -103,7 +103,11 @@ export function Sidebar({
   const projectMenuGroup = useId();
   const [query, setQuery] = useState('');
   const [collapsedProjects, setCollapsedProjects] = useState(readCollapsedProjects);
-  const [archivedProjectsExpanded, setArchivedProjectsExpanded] = useState(false);
+  const [archivedProjectsPreference, setArchivedProjectsPreference] = useState<boolean | null>(
+    null,
+  );
+  const [archivedSearchPreference, setArchivedSearchPreference] = useState<boolean | null>(null);
+  const [archiveSuppressedForTask, setArchiveSuppressedForTask] = useState<string | null>(null);
   const [archivedTaskGroups, setArchivedTaskGroups] = useState<Set<string>>(new Set());
   const [dialog, setDialog] = useState<DialogState>(null);
   const [editorProject, setEditorProject] = useState<ProjectSummary | null | undefined>(undefined);
@@ -111,9 +115,11 @@ export function Sidebar({
   const [moveTarget, setMoveTarget] = useState('');
   const [pending, setPending] = useState(false);
   const [archiveNotice, setArchiveNotice] = useState<ArchiveNotice | null>(null);
+  const [projectArchiveError, setProjectArchiveError] = useState<string | null>(null);
   const sidebarRef = useRef<HTMLElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const pendingFocusRef = useRef<PendingFocus | null>(null);
+  const submittingDialogRef = useRef(false);
 
   const selectedProjectId = tasks.find((task) => task.id === selectedTaskId)?.projectId;
   const newTaskProjectId = projects.find(
@@ -127,11 +133,27 @@ export function Sidebar({
     () => projectSidebarProjection(projects, tasks, query, selectedTaskId),
     [projects, tasks, query, selectedTaskId],
   );
+  const searching = query.trim() !== '';
+  const archivedProjectsExpanded = searching
+    ? (archivedSearchPreference ?? projection.forceArchivedProjectsExpanded)
+    : (archivedProjectsPreference ??
+      (projection.forceArchivedProjectsExpanded && archiveSuppressedForTask !== selectedTaskId));
+  const changeQuery = (next: string): void => {
+    setQuery(next);
+    setArchivedSearchPreference(null);
+  };
   const fallbackProjection = useMemo(
     () => taskFallbackProjection(tasks, query, selectedTaskId),
     [tasks, query, selectedTaskId],
   );
 
+  useEffect(
+    () =>
+      useAppStore.subscribe((next, previous) => {
+        if (next.selectedTaskId !== previous.selectedTaskId) setArchiveSuppressedForTask(null);
+      }),
+    [],
+  );
   useEffect(() => {
     const element = dialogRef.current;
     if (dialog !== null && element && !element.open) element.showModal();
@@ -250,13 +272,14 @@ export function Sidebar({
 
   const openDialog = (next: Exclude<DialogState, null>): void => {
     closeOpenMenus();
+    setProjectArchiveError(null);
     setDialogValue(next.kind === 'rename-project' ? next.project.name : '');
     setMoveTarget(next.kind === 'move-task' ? (next.task.projectId ?? '') : '');
     setDialog(next);
   };
 
   const closeDialog = (): void => {
-    if (pending) return;
+    if (submittingDialogRef.current) return;
     setDialog(null);
   };
 
@@ -281,8 +304,34 @@ export function Sidebar({
     });
   };
 
+  const archiveProject = dialog?.kind === 'archive-project' ? dialog.project : undefined;
+  const refreshedArchiveProject =
+    archiveProject && projectLoadState === 'ready'
+      ? projects.find(({ id }) => id === archiveProject.id)
+      : undefined;
+  const archiveCanSubmit = refreshedArchiveProject?.archived === false;
+  const archiveRefreshing = projectLoadState === 'loading' || projectLoadState === 'refreshing';
+  const reloadBeforeArchive =
+    !!archiveProject && !archiveRefreshing && projectLoadState !== 'ready';
+  const archiveSubmitLabel = reloadBeforeArchive
+    ? '一覧を読み直す'
+    : archiveCanSubmit && projectArchiveError !== null
+      ? '再試行'
+      : undefined;
+  let archiveRetryHint = 'このプロジェクトは現在アーカイブできません。';
+  if (pending || archiveRefreshing) archiveRetryHint = 'プロジェクト一覧を確認中です。';
+  else if (archiveCanSubmit) archiveRetryHint = '最新の内容を確認して再試行できます。';
+  else if (reloadBeforeArchive) archiveRetryHint = 'プロジェクト一覧を読み直してください。';
   const submitDialog = async (): Promise<void> => {
-    if (dialog === null) return;
+    if (dialog === null || submittingDialogRef.current) return;
+    if (reloadBeforeArchive) {
+      // The list can reload without keeping the confirmation dialog locked.
+      const { projectLoadState: loadState } = useAppStore.getState();
+      if (loadState !== 'loading' && loadState !== 'refreshing') void refreshProjects();
+      return;
+    }
+
+    submittingDialogRef.current = true;
     setPending(true);
     try {
       if (dialog.kind === 'create-project') {
@@ -297,13 +346,31 @@ export function Sidebar({
         if (updated === null) return;
         completeDialog(`[data-project-heading="${updated.id}"]`);
       } else if (dialog.kind === 'archive-project') {
-        const updated = await updateProject(dialog.project.id, dialog.project.revision, {
-          archived: true,
-        });
+        const current = useAppStore.getState();
+        const refreshed = current.projects.find(({ id }) => id === dialog.project.id);
+        if (
+          current.projectLoadState !== 'ready' ||
+          !refreshedArchiveProject ||
+          !refreshed ||
+          refreshed.archived ||
+          refreshed.revision !== refreshedArchiveProject.revision
+        ) {
+          return;
+        }
+        const updated = await updateProject(
+          refreshed.id,
+          refreshed.revision,
+          { archived: true },
+          setProjectArchiveError,
+        );
         if (updated === null) return;
-        setArchivedProjectsExpanded(true);
-        ensureProjectExpanded(updated.id);
-        completeDialog(`[data-project-heading="${updated.id}"]`);
+        const { tasks: latestTasks, selectedTaskId: latestTaskId } = useAppStore.getState();
+        if (
+          latestTasks.some(({ id, projectId }) => id === latestTaskId && projectId === updated.id)
+        ) {
+          setArchiveSuppressedForTask(latestTaskId);
+        }
+        completeDialog('[data-archived-projects-toggle]');
       } else {
         const updated =
           moveTarget === ''
@@ -314,6 +381,7 @@ export function Sidebar({
         completeDialog(`[data-task-id="${updated.id}"]`);
       }
     } finally {
+      submittingDialogRef.current = false;
       setPending(false);
     }
   };
@@ -387,7 +455,7 @@ export function Sidebar({
         <input
           type="search"
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => changeQuery(event.target.value)}
           placeholder="プロジェクト・タスクを検索…"
           aria-label="プロジェクト・タスクを検索"
         />
@@ -458,7 +526,7 @@ export function Sidebar({
             // A search that finds nothing is not an empty history: say so, and offer the way back.
             <div className="sb-empty" role="status">
               <p className="sb-empty-title">一致するプロジェクト・タスクはありません</p>
-              <button type="button" className="sb-empty-link" onClick={() => setQuery('')}>
+              <button type="button" className="sb-empty-link" onClick={() => changeQuery('')}>
                 検索をクリア
               </button>
             </div>
@@ -546,15 +614,19 @@ export function Sidebar({
                 <button
                   type="button"
                   className="sb-section sb-section--toggle"
-                  aria-expanded={
-                    archivedProjectsExpanded || projection.forceArchivedProjectsExpanded
-                  }
-                  onClick={() => setArchivedProjectsExpanded((value) => !value)}
+                  data-archived-projects-toggle=""
+                  aria-expanded={archivedProjectsExpanded}
+                  onClick={() => {
+                    const setPreference = searching
+                      ? setArchivedSearchPreference
+                      : setArchivedProjectsPreference;
+                    setPreference(!archivedProjectsExpanded);
+                  }}
                 >
                   アーカイブ済みプロジェクト（{projection.archivedProjects.length}件）
                   <Chevron />
                 </button>
-                {(archivedProjectsExpanded || projection.forceArchivedProjectsExpanded) &&
+                {archivedProjectsExpanded &&
                   projection.archivedProjects.map((group) => (
                     <ProjectGroup
                       key={group.project.id}
@@ -598,7 +670,7 @@ export function Sidebar({
         ref={dialogRef}
         className="project-dialog"
         onCancel={(event) => {
-          if (pending) {
+          if (submittingDialogRef.current) {
             event.preventDefault();
             return;
           }
@@ -645,7 +717,18 @@ export function Sidebar({
                 </select>
               </label>
             ) : (
-              <p>{dialogDescription(dialog)}</p>
+              <p>
+                {dialogDescription(
+                  refreshedArchiveProject
+                    ? { kind: 'archive-project', project: refreshedArchiveProject }
+                    : dialog,
+                )}
+              </p>
+            )}
+            {archiveProject && (projectArchiveError !== null || !archiveCanSubmit) && (
+              <p className="sb-status sb-status--warning" role="alert">
+                {projectArchiveError ?? projectLoadError} {archiveRetryHint}
+              </p>
             )}
             <div className="project-dialog-actions">
               <button type="button" disabled={pending} onClick={closeDialog}>
@@ -653,9 +736,13 @@ export function Sidebar({
               </button>
               <button
                 type="submit"
-                disabled={pending || !dialogCanSubmit(dialog, dialogValue, moveTarget)}
+                disabled={
+                  pending ||
+                  (archiveProject !== undefined && !archiveCanSubmit && !reloadBeforeArchive) ||
+                  !dialogCanSubmit(dialog, dialogValue, moveTarget)
+                }
               >
-                {pending ? '処理中…' : dialogSubmitLabel(dialog)}
+                {pending ? '処理中…' : (archiveSubmitLabel ?? dialogSubmitLabel(dialog))}
               </button>
             </div>
           </form>
