@@ -8446,6 +8446,146 @@ describe('Provider workspace tool capability fallback', () => {
     expect(find).toHaveBeenCalledExactlyOnceWith('api-connection', 'text-only');
   });
 
+  it.each(['context_length_exceeded', 'http_400'] as const)(
+    'routes a tool-bound Provider turn after %s',
+    async (providerCode) => {
+      const taskId = 'input-limit-task';
+      const turnId = 'input-limit-turn';
+      const connection = {
+        id: 'test-connection',
+        providerId: 'localai',
+        runtimeKind: 'openai_compatible',
+      };
+      const execute = vi.fn(async function* (
+        _connection: unknown,
+        _request: { tools?: readonly unknown[] },
+      ) {
+        if (execute.mock.calls.length === 1) {
+          yield {
+            type: 'error' as const,
+            error: {
+              category: 'invalid_request' as const,
+              message: 'private-fixture-1639',
+              retryable: false,
+              retryAfterMs: null,
+              providerCode,
+            },
+          };
+          return;
+        }
+        yield { type: 'output_delta' as const, text: 'reply after retry' };
+        yield { type: 'completed' as const, stopReason: 'stop' };
+      });
+      const appendDelta = vi.fn(() => ({ type: 'message.delta' }));
+      const diagnostic = vi.fn((_taskId, _turnId, value: unknown) => value);
+      const recordTurnToolsDisabled = vi.fn(() => ({ type: 'tools.disabled' }));
+      const dispatch = vi.fn();
+      const finishAndAdvance = vi.fn();
+      const completeProviderTeamTurn = vi.fn().mockResolvedValue('completed');
+      const router = Object.assign(Object.create(IpcRouter.prototype), {
+        canceledRuntimeTurns: new Set<string>(),
+        turnRuntimes: new Map([[turnId, 'provider']]),
+        providerAbortByTurn: new Map(),
+        providerExecutionIdByTurn: new Map(),
+        turnMessageIds: new Map(),
+        managedWorkerTurn: new Map(),
+        managedWorkerCall: new Map(),
+        providerVerification: {
+          requireVerifiedForExecution: vi.fn().mockResolvedValue(connection),
+        },
+        providerRegistry: { resolve: () => ({ execute, cancel: vi.fn() }) },
+        modelCatalog: { find: () => ({ toolCalling: { value: null } }) },
+        permissionBroker: {
+          evaluate: () => ({
+            decision: 'allow',
+            reason: 'test',
+            policyEpoch: 1,
+            evaluationTrace: [],
+            permit: { id: 'test' },
+          }),
+          revalidate: () => ({ valid: true, reason: 'test' }),
+        },
+        persistence: {
+          getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
+          getProviderConnection: () => connection,
+          getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
+          getActiveTurnId: () => turnId,
+          readTurnWorkspaceSetForTask: () => null,
+          changeStage: vi.fn(() => ({ type: 'stage.changed' })),
+          appendDelta,
+          recordTurnToolsDisabled,
+          recordRuntimeFailureDiagnostic: diagnostic,
+        },
+        mailbox: { run: async (_id: string, action: () => unknown) => action() },
+        publish: vi.fn(),
+        finishAndAdvance,
+        ensureProviderEndpointConsent: vi.fn().mockResolvedValue(undefined),
+        prepareContext: () => ({ fragments: [], projectItems: [], projectSnapshotDigest: null }),
+        prepareProviderTurnImageAttachments: () => undefined,
+        providerEgressTrustForConnection: () => 'trusted-local',
+        managedCodingHarness: {
+          broker: { dispatch },
+          startTurn: () => ({
+            digest: 'a'.repeat(64),
+            providerId: connection.providerId,
+            entries: [{ providerName: 'read_file', inputSchema: { type: 'object' } }],
+          }),
+          finishTurn: vi.fn(),
+        },
+        teamCoordinator: { hasUnfinishedTeamWork: () => false },
+        applyProviderTurnEvent: vi.fn(),
+        completeProviderTeamTurn,
+        cancelProviderExecution: vi.fn().mockResolvedValue(undefined),
+      });
+      const start = Reflect.get(IpcRouter.prototype, 'startProviderTurn') as (
+        started: unknown,
+        connectionId: string,
+        teamTurn: boolean,
+      ) => Promise<void>;
+      await start.call(
+        router,
+        {
+          turnId,
+          text: 'Read the notes once',
+          skills: [],
+          event: { type: 'turn.accepted', taskId, userMessage: { id: 'input-limit-user' } },
+          modelSelection: {
+            connectionId: connection.id,
+            requestedProvider: connection.providerId,
+            requestedModel: 'test-model',
+          },
+          workspaceSet: providerTestWorkspace('root-1'),
+        },
+        connection.id,
+        false,
+      );
+
+      expect(execute.mock.calls[0]?.[1].tools).toHaveLength(1);
+      expect(dispatch).not.toHaveBeenCalled();
+      if (providerCode === 'context_length_exceeded') {
+        expect(execute).toHaveBeenCalledOnce();
+        expect(recordTurnToolsDisabled).not.toHaveBeenCalled();
+        expect(appendDelta).toHaveBeenCalledExactlyOnceWith(
+          taskId,
+          turnId,
+          expect.any(String),
+          '入力上限を超えました。履歴を短くするか、サーバーの上限を広げて再試行してください。',
+        );
+        expect(diagnostic).toHaveBeenCalledOnce();
+        expect(diagnostic.mock.calls[0]?.[2]).toMatchObject({ providerCode, retryable: false });
+        expect(JSON.stringify(diagnostic.mock.calls)).not.toContain('private-fixture-1639');
+        expect(finishAndAdvance).toHaveBeenCalledExactlyOnceWith(taskId, turnId, 'failed');
+        expect(completeProviderTeamTurn).not.toHaveBeenCalled();
+      } else {
+        expect(execute).toHaveBeenCalledTimes(2);
+        expect(execute.mock.calls[1]?.[1].tools ?? []).toHaveLength(0);
+        expect(recordTurnToolsDisabled).toHaveBeenCalledExactlyOnceWith(taskId, turnId);
+        expect(diagnostic).not.toHaveBeenCalled();
+        expect(completeProviderTeamTurn).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
   it('retries unknown capability exactly once without tools only on a side-effect-free invalid request', () => {
     const base = {
       ordinal: 1,

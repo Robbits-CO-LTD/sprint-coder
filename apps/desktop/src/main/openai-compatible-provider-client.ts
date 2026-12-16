@@ -27,9 +27,12 @@ import { secureLogger } from './secure-logger';
 import { ProviderEndpointPolicy, secureProviderFetch } from './provider-endpoint-policy';
 import { ProviderQuotaExceededError, ProviderStreamBudget } from './provider-stream-budget';
 import { digestCanonical } from './context-compiler';
+import { PROVIDER_INPUT_LIMIT_MESSAGE } from './provider-output-limit';
 import type { ProviderImageInputCapabilitySnapshot } from './provider-runtime';
 
 const VERIFICATION_TTL_MS = 24 * 60 * 60 * 1_000;
+const HTTP_ERROR_BODY_MAX_BYTES = 16 * 1_024;
+const HTTP_ERROR_BODY_TIMEOUT_MS = 1_000;
 export const OLLAMA_MODEL_PRELOAD_TIMEOUT_MS = 180_000;
 const OLLAMA_MODEL_PRELOAD_RESPONSE_BYTES = 64 * 1_024;
 const OLLAMA_IMAGE_CAPABILITY_TIMEOUT_MS = 5_000;
@@ -288,7 +291,12 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
           yield { type: 'rate_limit', retryAfterMs, observedAt: this.now().toISOString() };
         yield {
           type: 'error',
-          error: normalizeCompatibleHttpError(profile, response.status, retryAfterMs),
+          error: await normalizeCompatibleHttpError(
+            profile,
+            response,
+            retryAfterMs,
+            controller.signal,
+          ),
         };
         return;
       }
@@ -596,7 +604,7 @@ async function readBoundedOllamaJsonResponse(
   let total = 0;
   try {
     for (;;) {
-      const next = await readOllamaPreloadChunk(reader, signal);
+      const next = await readProviderResponseChunk(reader, signal);
       if (next.done) break;
       total += next.value.byteLength;
       if (total > maxBytes) throw new OllamaModelPreparationError('provider_unavailable');
@@ -638,7 +646,7 @@ function ollamaCapabilities(value: unknown): readonly string[] | null {
   return [...new Set(capabilities)].sort();
 }
 
-function readOllamaPreloadChunk(
+function readProviderResponseChunk(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   signal: AbortSignal,
 ): Promise<ReadableStreamReadResult<Uint8Array>> {
@@ -773,11 +781,13 @@ export function openAICompatibleChatCompletionRequest(
   };
 }
 
-function normalizeCompatibleHttpError(
+async function normalizeCompatibleHttpError(
   profile: ProviderProfile,
-  status: number,
+  response: Response,
   retryAfterMs: number | null,
-): NormalizedProviderError {
+  signal: AbortSignal,
+): Promise<NormalizedProviderError> {
+  const { status } = response;
   const override = profile.errorOverrides.find((candidate) => candidate.status === status);
   if (override !== undefined)
     return {
@@ -787,6 +797,18 @@ function normalizeCompatibleHttpError(
       retryAfterMs: override.category === 'rate_limited' ? retryAfterMs : null,
       providerCode: `http_${status}`,
     };
+  if (status === 400) {
+    const contextExceeded = await hasContextLimitError(response, signal);
+    signal.throwIfAborted();
+    if (contextExceeded)
+      return {
+        category: 'invalid_request',
+        message: PROVIDER_INPUT_LIMIT_MESSAGE,
+        retryable: false,
+        retryAfterMs: null,
+        providerCode: 'context_length_exceeded',
+      };
+  }
   if (status === 401 || status === 403)
     return {
       category: 'credentials',
@@ -829,6 +851,95 @@ function normalizeCompatibleHttpError(
     retryAfterMs: null,
     providerCode: `http_${status}`,
   };
+}
+
+async function hasContextLimitError(response: Response, signal: AbortSignal): Promise<boolean> {
+  if (!response.body) return false;
+  const deadline = new AbortController();
+  const readSignal = AbortSignal.any([signal, deadline.signal]);
+  const expiresAt = performance.now() + HTTP_ERROR_BODY_TIMEOUT_MS;
+  const timeout = setTimeout(() => deadline.abort(), HTTP_ERROR_BODY_TIMEOUT_MS);
+  try {
+    const reader = response.body.getReader();
+    const bytes = new Uint8Array(HTTP_ERROR_BODY_MAX_BYTES);
+    let total = 0;
+    let done = false;
+    try {
+      for (;;) {
+        const next = await readProviderResponseChunk(reader, readSignal);
+        if (performance.now() >= expiresAt) return false;
+        if (next.done) {
+          done = true;
+          break;
+        }
+        if (total + next.value.byteLength > bytes.byteLength) return false;
+        bytes.set(next.value, total);
+        total += next.value.byteLength;
+      }
+    } finally {
+      // A stalled transport may keep the cancellation promise pending.
+      if (!done) void reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
+    const body = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, total));
+    return isContextLimitErrorBody(body, response.headers.get('content-type'));
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function isContextLimitErrorBody(body: string, contentType: string | null): boolean {
+  const mediaType = contentType?.split(';', 1)[0]?.trim().toLowerCase();
+  const isJson = mediaType?.endsWith('/json') || mediaType?.endsWith('+json');
+  if (
+    !isJson &&
+    /^Trying to keep the first \d{1,9} tokens when context the overflows\. However, the model is loaded with context length of only \d{1,9} tokens, which is not enough\.$/u.test(
+      body.trim(),
+    )
+  )
+    return true;
+
+  const parsed = contextErrorRecord(JSON.parse(body));
+  if (parsed === null) return false;
+  const hasEnvelope = Object.hasOwn(parsed, 'error');
+  const error = hasEnvelope ? contextErrorRecord(parsed.error) : parsed;
+  if (error === null) return false;
+
+  const { code, type, message } = error;
+  const llamaError = code === 'exceed_context_size_error' || type === 'exceed_context_size_error';
+  if (
+    (code != null && !isContextErrorIdentifier(code) && !(code === 400 && llamaError)) ||
+    (type != null &&
+      !isContextErrorIdentifier(type) &&
+      !(type === 'BadRequestError' && code === 'context_length_exceeded'))
+  )
+    return false;
+
+  if (llamaError || code === 'context_length_exceeded' || type === 'context_length_exceeded')
+    return true;
+  if (typeof message !== 'string') return false;
+
+  return hasEnvelope
+    ? /^request exceeds the context window\b/i.test(message)
+    : /^This model's maximum context length is \d{1,9} tokens\. However, you requested \d{1,9} tokens \(\d{1,9} in the messages, \d{1,9} in the completion\)\.$/u.test(
+        message,
+      );
+}
+
+function isContextErrorIdentifier(value: unknown): boolean {
+  return (
+    value === 'invalid_request_error' ||
+    value === 'context_length_exceeded' ||
+    value === 'exceed_context_size_error'
+  );
+}
+
+function contextErrorRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
 }
 
 function retryAfter(value: string | null, now: Date): number | null {
