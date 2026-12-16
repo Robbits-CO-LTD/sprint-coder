@@ -39,6 +39,8 @@ const MAX_REDIRECTS = 3;
 const CONSENT_CHALLENGE_TTL_MS = 2 * 60 * 1_000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+export class ProviderBaseUrlInputError extends Error {}
+
 export class ProviderEndpointPolicy {
   constructor(
     private readonly lookup: ProviderEndpointLookup = async (hostname) =>
@@ -52,10 +54,12 @@ export class ProviderEndpointPolicy {
 
   canonicalizeBaseUrl(input: string): string {
     if (input.includes('?') || input.includes('#'))
-      throw new Error('Provider base URL must not include query or fragment');
-    const parsed = canonicalUrl(input, false);
+      throw new ProviderBaseUrlInputError('Provider base URL must not include query or fragment');
+    const parsed = canonicalUrl(input, false, ProviderBaseUrlInputError);
     if (parsed.protocol !== 'https:' && endpointNetwork(parsed.hostname) === 'public')
-      throw new Error('Custom Provider base URL must use HTTPS or loopback/LAN HTTP');
+      throw new ProviderBaseUrlInputError(
+        'Custom Provider base URL must use HTTPS or loopback/LAN HTTP',
+      );
     return parsed.toString().replace(/\/+$/u, '');
   }
 
@@ -140,11 +144,20 @@ export type ProviderEndpointConsentChallenge = Readonly<{
   expiresAt: string;
 }>;
 
+export class ProviderEndpointConsentExpiredError extends Error {
+  constructor() {
+    super('Provider endpoint challenge expired');
+    this.name = 'ProviderEndpointConsentExpiredError';
+  }
+}
+
 export class ProviderEndpointConsentChallenges {
   private readonly pending = new Map<
     string,
-    Readonly<{ endpoint: PreparedProviderEndpoint; expiresAtMs: number }>
+    Readonly<{ issued: ProviderEndpointConsentChallenge; expiresAtMs: number }>
   >();
+  // Keep only a weak record of expiry for a dialog that still holds its issued challenge.
+  private readonly expired = new WeakSet<ProviderEndpointConsentChallenge>();
 
   constructor(
     private readonly policy = new ProviderEndpointPolicy(),
@@ -158,32 +171,68 @@ export class ProviderEndpointConsentChallenges {
     const endpoint = await this.policy.prepareBaseUrl(baseUrl);
     const challenge = this.id();
     const expiresAtMs = this.now() + CONSENT_CHALLENGE_TTL_MS;
-    this.pending.set(challenge, Object.freeze({ endpoint, expiresAtMs }));
-    return Object.freeze({
+    const issued = Object.freeze({
       challenge,
       endpoint,
       expiresAt: new Date(expiresAtMs).toISOString(),
     });
+    this.pending.set(challenge, { issued, expiresAtMs });
+    return issued;
   }
 
   confirm(challenge: string, endpointDigest: string): PreparedProviderEndpoint {
+    return this.consume(challenge, endpointDigest);
+  }
+
+  confirmForAdd(
+    issued: ProviderEndpointConsentChallenge,
+    endpointDigest: string,
+  ): PreparedProviderEndpoint {
+    return this.consume(issued.challenge, endpointDigest, issued);
+  }
+
+  private consume(
+    challenge: string,
+    endpointDigest: string,
+    issued?: ProviderEndpointConsentChallenge,
+  ): PreparedProviderEndpoint {
     const prepared = this.pending.get(challenge);
-    this.pending.delete(challenge);
-    if (prepared === undefined || prepared.expiresAtMs < this.now())
+    if (issued !== undefined && prepared?.issued !== issued) {
+      if (this.expired.delete(issued) && issued.endpoint.digest === endpointDigest)
+        throw new ProviderEndpointConsentExpiredError();
       throw new Error('Provider endpoint challenge is missing or expired');
-    if (prepared.endpoint.digest !== endpointDigest)
+    }
+    this.pending.delete(challenge);
+    if (prepared === undefined)
+      throw new Error('Provider endpoint challenge is missing or expired');
+    const endpoint = prepared.issued.endpoint;
+    if (prepared.expiresAtMs < this.now()) {
+      if (issued !== undefined && endpoint.digest === endpointDigest)
+        throw new ProviderEndpointConsentExpiredError();
+      throw new Error('Provider endpoint challenge is missing or expired');
+    }
+    if (endpoint.digest !== endpointDigest)
       throw new Error('Provider endpoint challenge digest does not match');
-    return prepared.endpoint;
+    return endpoint;
   }
 
   cancel(challenge: string): void {
     this.pending.delete(challenge);
   }
 
+  cancelForAdd(issued: ProviderEndpointConsentChallenge): void {
+    this.expired.delete(issued);
+    if (this.pending.get(issued.challenge)?.issued === issued) this.cancel(issued.challenge);
+  }
+
   private prune(): void {
     const now = this.now();
-    for (const [challenge, prepared] of this.pending)
-      if (prepared.expiresAtMs < now) this.pending.delete(challenge);
+    for (const [challenge, prepared] of this.pending) {
+      if (prepared.expiresAtMs < now) {
+        this.expired.add(prepared.issued);
+        this.pending.delete(challenge);
+      }
+    }
   }
 }
 
@@ -286,15 +335,31 @@ function pinnedDispatcher(prepared: PreparedProviderEndpoint): Agent {
   return new Agent({ connect: buildConnector({ lookup }) });
 }
 
-function canonicalUrl(input: string | URL, allowQuery: boolean): URL {
-  const parsed = new URL(input);
+function canonicalUrl(
+  input: string | URL,
+  allowQuery: boolean,
+  InvalidInput: new (message: string) => Error = Error,
+): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(input);
+  } catch (error) {
+    if (
+      InvalidInput === ProviderBaseUrlInputError &&
+      error instanceof TypeError &&
+      'code' in error &&
+      error.code === 'ERR_INVALID_URL'
+    )
+      throw new InvalidInput(error.message);
+    throw error;
+  }
   if (parsed.username !== '' || parsed.password !== '')
-    throw new Error('Provider endpoint must not include credentials');
+    throw new InvalidInput('Provider endpoint must not include credentials');
   if (!allowQuery && parsed.search !== '')
-    throw new Error('Provider base URL must not include query');
-  if (parsed.hash !== '') throw new Error('Provider endpoint must not include a fragment');
+    throw new InvalidInput('Provider base URL must not include query');
+  if (parsed.hash !== '') throw new InvalidInput('Provider endpoint must not include a fragment');
   if (!['http:', 'https:'].includes(parsed.protocol))
-    throw new Error('Provider endpoint protocol is unsupported');
+    throw new InvalidInput('Provider endpoint protocol is unsupported');
   parsed.hostname = parsed.hostname.toLowerCase().replace(/\.$/u, '');
   return parsed;
 }
