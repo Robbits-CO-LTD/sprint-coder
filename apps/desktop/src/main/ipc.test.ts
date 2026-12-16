@@ -111,6 +111,7 @@ import {
   teamWorkerRefSchema,
   turnCancelInputSchema,
   turnQueueInputSchema,
+  contextPreviewInputSchema,
   turnStartInputSchema,
   turnSteerInputSchema,
   turnStopAndSendInputSchema,
@@ -241,6 +242,7 @@ import {
 } from './desktop-control-session';
 import { ProviderEndpointPolicy } from './provider-endpoint-policy';
 import { digestCanonical } from './context-compiler';
+import * as compatibleClient from './openai-compatible-provider-client';
 import { openAICompatibleChatCompletionRequest } from './openai-compatible-provider-client';
 import sharp from 'sharp';
 
@@ -9408,6 +9410,7 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.settingsSetTeamModelRestriction]: teamModelRestrictionSetInputSchema,
   [IPC_CHANNELS.settingsGetDefaultTeamPolicy]: emptyPayloadSchema,
   [IPC_CHANNELS.settingsSetDefaultTeamPolicy]: teamPolicySchema,
+  [IPC_CHANNELS.contextPreview]: contextPreviewInputSchema,
   [IPC_CHANNELS.turnsStart]: turnStartInputSchema,
   [IPC_CHANNELS.turnsQueue]: turnQueueInputSchema,
   [IPC_CHANNELS.turnsSteer]: turnSteerInputSchema,
@@ -10033,8 +10036,96 @@ describe('Ollama empty-round integration', () => {
         connectionId: string,
         teamTurn: boolean,
       ) => Promise<void>;
+      let projected: ReturnType<typeof openAICompatibleChatCompletionRequest> | undefined;
+      if (providerId === 'ollama' && !teamTurn && !images && !partial && completes) {
+        const runtime = { execute };
+        const harness = router.managedCodingHarness as { startTurn: () => unknown };
+        const previewCatalog = vi.fn(harness.startTurn);
+        Object.assign(harness, { previewCatalog, startTurn: vi.fn(harness.startTurn) });
+        const previewTurn = vi.fn(() => ({
+          ...started,
+          autoSkills: [],
+          currentMessageId: started.event.userMessage.id,
+          context: (router.prepareContext as () => unknown)(),
+        }));
+        const previewRouter = Object.assign(Object.create(IpcRouter.prototype), router, {
+          persistence: {
+            ...(router.persistence as object),
+            previewTurn,
+            getActiveTurnId: () => null,
+            getTaskModelSelection: () => started.modelSelection,
+          },
+          compatibleRuntime: runtime,
+          providerRegistry: { resolve: () => runtime },
+          providerProfiles: { get: () => ({ computeLocation: 'local' }) },
+          skillSettings: { pinnedAutoCandidates: () => [] },
+        });
+        const input = contextPreviewInputSchema.parse({
+          taskId,
+          modelId: 'test-model',
+          connectionId: connection.id,
+          generation: 1,
+          text: started.text,
+          skills: [],
+          attachmentIds: [],
+          contextLimit: 8192,
+          outputLimit: 99,
+          separateReservation: 0,
+          desiredOutput: 100,
+        });
+        const convert = vi.spyOn(compatibleClient, 'openAICompatibleChatCompletionRequest');
+        try {
+          expect(
+            previewRouter.previewInitialRequest({ ...input, connectionId: 'other' }).status,
+          ).toBe('unavailable');
+          expect(previewTurn).not.toHaveBeenCalled();
+          expect(previewRouter.previewInitialRequest(input)).toMatchObject({
+            status: 'estimated',
+            insufficientOutputLimit: true,
+            outputSource: 'user',
+          });
+          expect(previewCatalog).toHaveBeenCalledOnce();
+          expect(harness.startTurn).not.toHaveBeenCalled();
+          expect(router.ensureProviderEndpointConsent).not.toHaveBeenCalled();
+          expect(router.publish).not.toHaveBeenCalled();
+          expect(execute).not.toHaveBeenCalled();
+          expect(send).not.toHaveBeenCalled();
+          expect(convert).toHaveBeenCalledOnce();
+          projected = convert.mock.results[0]!.value;
+          const revision = previewRouter.modelCatalog.revision;
+          previewTurn.mockImplementationOnce(() => {
+            previewRouter.modelCatalog.revision += 1;
+            return {
+              ...started,
+              autoSkills: [],
+              currentMessageId: started.event.userMessage.id,
+              context: (router.prepareContext as () => unknown)(),
+            };
+          });
+          expect(previewRouter.previewInitialRequest(input).status).toBe('unavailable');
+          previewRouter.modelCatalog.revision = revision;
+          previewRouter.providerProfiles.get = () => ({ computeLocation: 'cloud' });
+          expect(previewRouter.previewInitialRequest(input).status).toBe('unavailable');
+          const denied = Object.assign(Object.create(IpcRouter.prototype), router, {
+            ensureProviderEndpointConsent: vi.fn().mockRejectedValue(new Error('denied')),
+            finishAndAdvance: vi.fn(),
+          });
+          await start.call(denied, started, connection.id, teamTurn);
+          expect(denied.finishAndAdvance).toHaveBeenCalledWith(taskId, turnId, 'failed');
+          expect(execute).not.toHaveBeenCalled();
+          expect(harness.startTurn).not.toHaveBeenCalled();
+        } finally {
+          convert.mockRestore();
+        }
+      }
       await start.call(router, started, connection.id, teamTurn);
       expect(execute).toHaveBeenCalledTimes(calls);
+      if (projected) {
+        const actual = execute.mock.calls[0]![1] as Parameters<
+          typeof openAICompatibleChatCompletionRequest
+        >[0];
+        expect(openAICompatibleChatCompletionRequest(actual, providerId)).toEqual(projected);
+      }
       const first = execute.mock.calls[0]?.[1] as {
         messages: Array<{ role: string; content: string }>;
       };

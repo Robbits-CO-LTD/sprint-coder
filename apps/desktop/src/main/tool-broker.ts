@@ -186,6 +186,20 @@ export class ToolBroker {
     this.implementations.set(implementation.toolId, Object.freeze({ ...implementation }));
   }
 
+  previewCatalog(
+    context: Pick<ToolExecutionContext, 'workspaceId'>,
+    providerId: string,
+    availableToolIds?: readonly ToolId[],
+  ): ToolCatalogSnapshot {
+    return this.registry.createSnapshot({
+      providerId,
+      workspaceId: context.workspaceId,
+      availableToolIds: (availableToolIds ?? [...this.implementations.keys()]).filter((toolId) =>
+        this.implementations.has(toolId),
+      ),
+    });
+  }
+
   startTurn(
     context: ToolExecutionContext,
     providerId: string,
@@ -203,13 +217,7 @@ export class ToolBroker {
       throw new Error('Cannot bind a Tool catalog to a stale policy epoch');
     const key = turnKey(context.taskId, context.turnId);
     if (this.turns.has(key)) throw new Error('ToolCatalogSnapshot is already bound to this Turn');
-    const snapshot = this.registry.createSnapshot({
-      providerId,
-      workspaceId: context.workspaceId,
-      availableToolIds: (availableToolIds ?? [...this.implementations.keys()]).filter((toolId) =>
-        this.implementations.has(toolId),
-      ),
-    });
+    const snapshot = this.previewCatalog(context, providerId, availableToolIds);
     const implementations = new Map<ToolId, MainToolImplementation>();
     for (const entry of snapshot.entries) {
       const implementation = this.implementations.get(entry.toolId);
