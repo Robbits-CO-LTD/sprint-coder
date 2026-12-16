@@ -5257,11 +5257,32 @@ export class IpcRouter {
       turnCancelInputSchema,
       z.undefined(),
       async (input, event, envelope) => {
+        // runMutation checks again at commit, after the irreversible runtime call.
+        const cached = this.persistence.getOperationResult<void>(
+          principalFor(event),
+          input.taskId,
+          IPC_CHANNELS.turnsCancel,
+          envelope.operationId,
+          requestHash(input),
+        );
+        if (cached.found) return cached.value;
+        if (this.persistence.getActiveTurnId(input.taskId) !== input.turnId) {
+          // A successful no-op still binds this operation ID to the original Stop payload.
+          return this.runMutation(event, envelope, input.taskId, IPC_CHANNELS.turnsCancel, () => {
+            // Only one turn can be active per task. Verify the inactive turn belongs
+            // to this task using the same getTurn lookup as cancelTurnAndFinishGoal.
+            this.persistence.getTurnCreatedAt(input.taskId, input.turnId);
+          }).value;
+        }
         const stopNotice =
           this.githubActions.get(input.turnId)?.stopNotice ??
           persistentStopNotice(this.providerAbortByTurn?.get(input.turnId));
         this.notifyTurnEnded(input.taskId, input.turnId, 'canceled');
-        const runtimeStopped = await this.cancelRuntime(input.taskId, input.turnId);
+        const { runtimeStopped } = await this.cancelExplicitRuntime(
+          input.taskId,
+          input.turnId,
+          envelope.operationId,
+        );
         let canceledEvent: TurnEvent | null = null;
         let goalTask: TaskSummary | null = null;
         let next: QueueTransition = null;
@@ -5320,17 +5341,26 @@ export class IpcRouter {
         const { port1, port2 } = new MessageChannelMain();
         const binding: PortBinding = { taskId: input.taskId, port: port1 };
         this.ports.add(binding);
-        port1.on('message', ({ data }: { data: unknown }) => {
-          if (isUnsubscribeMessage(data)) this.closePort(binding);
-        });
-        port1.on('close', () => this.ports.delete(binding));
-        port1.start();
-        frame.postMessage(
-          IPC_CHANNELS.turnsPort,
-          { requestId: envelope.requestId, taskId: input.taskId },
-          [port2],
-        );
-        for (const replayed of replay) port1.postMessage(replayed);
+        try {
+          port1.on('message', ({ data }: { data: unknown }) => {
+            if (isUnsubscribeMessage(data)) this.closePort(binding);
+          });
+          port1.on('close', () => this.ports.delete(binding));
+          port1.start();
+          frame.postMessage(
+            IPC_CHANNELS.turnsPort,
+            { requestId: envelope.requestId, taskId: input.taskId },
+            [port2],
+          );
+          for (const replayed of replay) port1.postMessage(replayed);
+        } catch (error) {
+          try {
+            this.closePort(binding);
+          } catch {
+            // The binding is already removed. Preserve the original subscription failure.
+          }
+          throw error;
+        }
         return undefined;
       },
     );
@@ -10135,7 +10165,28 @@ export class IpcRouter {
     }
   }
 
-  private async cancelRuntime(taskId: string, turnId: string): Promise<boolean> {
+  private async cancelExplicitRuntime(taskId: string, turnId: string, requestOperationId: string) {
+    // The retry registry can run an older closure. Its callback belongs only to that
+    // invocation, even if the caller reuses the same IPC operation ID.
+    let runtimeOperationId: string | undefined;
+    const runtimeStopped = await this.cancelRuntime(taskId, turnId, (id) => {
+      runtimeOperationId = id;
+    });
+    const persistentStop =
+      runtimeStopped &&
+      runtimeOperationId &&
+      this.turnRuntimes.get(turnId) === 'codex' &&
+      this.persistence.getActiveTurnId(taskId) === turnId
+        ? { taskId, turnId, requestOperationId, runtimeOperationId }
+        : undefined;
+    return { runtimeStopped, persistentStop };
+  }
+
+  private async cancelRuntime(
+    taskId: string,
+    turnId: string,
+    onPersistentStop?: (runtimeOperationId: string) => void,
+  ): Promise<boolean> {
     // Stopping the Leader also cancels a hire it started that is still checking the Workspace
     // outside the Team's queue; otherwise that hire would create a Worker after the stop.
     this.teamCoordinator.revokePendingHires(taskId);
@@ -10148,7 +10199,15 @@ export class IpcRouter {
           let cancelAction: () => Promise<void>;
           if (kind === 'codex' || kind === 'claude' || kind === 'grok')
             cancelAction = async () => {
-              await this.runtimeFor(kind).cancel(taskId, turnId);
+              const receipt = await this.runtimeFor(kind).cancel(taskId, turnId);
+              if (
+                onPersistentStop &&
+                kind === 'codex' &&
+                receipt.turnId === turnId &&
+                receipt.forced === false &&
+                receipt.persistentStop?.taskId === taskId
+              )
+                onPersistentStop(receipt.persistentStop.operationId);
             };
           else if (kind === 'provider') {
             const controller = this.providerAbortByTurn.get(turnId);
@@ -12222,8 +12281,24 @@ export class IpcRouter {
     // A command gone on in the background keeps the Task moving after its Turn (issue #1225).
     else if (event.type === 'command.started' || event.type === 'command.completed')
       this.refreshTaskRunningWork(event.taskId);
+    let verifiedCompletion = false;
     for (const binding of this.ports) {
-      if (binding.taskId === event.taskId) binding.port.postMessage(event);
+      if (binding.taskId !== event.taskId) continue;
+      try {
+        binding.port.postMessage(event);
+      } catch (error) {
+        // Verify only on the first failed post, never across publish calls.
+        if (!verifiedCompletion) {
+          if (event.type !== 'turn.completed' || !this.persistence.hasPersistentCompletion(event))
+            throw error;
+          verifiedCompletion = true;
+        }
+        try {
+          this.closePort(binding);
+        } catch {
+          // Already detached. A failed close must not block the remaining ports.
+        }
+      }
     }
   }
 

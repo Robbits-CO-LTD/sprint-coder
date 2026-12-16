@@ -2688,11 +2688,49 @@ export const turnFailureReasonSchema = z.enum([
 ]);
 export type TurnFailureReason = z.infer<typeof turnFailureReasonSchema>;
 
+const persistentAcceptanceSchema = z
+  .object({
+    type: z.literal('turn.codex_persistent_accepted'),
+    ...turnEventBase,
+    startedAtMs: z.number().int().positive().optional(),
+    deadlineAtMs: z.number().int().positive().optional(),
+  })
+  .strict()
+  .refine(
+    (event) =>
+      (!('startedAtMs' in event) || event.startedAtMs !== undefined) &&
+      (!('deadlineAtMs' in event) || event.deadlineAtMs !== undefined) &&
+      (event.startedAtMs === undefined ||
+        event.deadlineAtMs === undefined ||
+        event.startedAtMs < event.deadlineAtMs),
+  );
+
+// A read projection of existing events, never an additional event on the wire.
+export const persistentHistoryEntrySchema = z
+  .object({
+    acceptance: persistentAcceptanceSchema,
+    terminal: z
+      .object({
+        seq: turnEventBase.seq,
+        state: z.enum(['completed', 'canceled', 'failed', 'interrupted']),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .refine(
+    (entry) =>
+      !('terminal' in entry) ||
+      (entry.terminal !== undefined && entry.acceptance.seq < entry.terminal.seq),
+  );
+export type PersistentHistoryEntry = z.infer<typeof persistentHistoryEntrySchema>;
+
 export const turnEventSchema = z.discriminatedUnion('type', [
   z
     .object({ type: z.literal('turn.accepted'), ...turnEventBase, userMessage: chatMessageSchema })
     .strict(),
   z.object({ type: z.literal('stage.changed'), ...turnEventBase, stage: turnStageSchema }).strict(),
+  persistentAcceptanceSchema,
   z.object({ type: z.literal('turn.tools_disabled'), ...turnEventBase }).strict(),
   z
     .object({

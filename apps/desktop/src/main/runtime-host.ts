@@ -52,6 +52,7 @@ import { runtimeStopConfirmationTimeoutMs } from '../runtime-host/stop-budget';
 
 type ActiveTurn = {
   awaitingPersistent: boolean;
+  persistentAccepted?: boolean;
   taskId: string;
   operationId: string;
   lastSeq: number;
@@ -70,6 +71,7 @@ export type RuntimeStopReceipt = Readonly<{
   turnId: string;
   forced: boolean;
   stoppedAt: string;
+  persistentStop?: Readonly<{ taskId: string; operationId: string }>;
 }>;
 type CancelWaiter = {
   taskId: string;
@@ -815,7 +817,17 @@ export class RuntimeHostClient {
         waiter.taskId === raw.taskId &&
         waiter.operationId === raw.operationId
       ) {
-        this.finishCancel(raw.turnId, raw.forced);
+        // This fast path also handles image preparation and bypasses normal sequence checks.
+        // Only attach evidence for a fresh stop of the accepted, still active CLI operation.
+        const current = this.active.get(raw.turnId);
+        const confirmed =
+          this.kind === 'codex' &&
+          current?.persistentAccepted === true &&
+          !current.startFailed &&
+          current.taskId === raw.taskId &&
+          current.operationId === raw.operationId &&
+          raw.seq > current.lastSeq;
+        this.finishCancel(raw.turnId, raw.forced, confirmed);
         return;
       }
     }
@@ -902,8 +914,12 @@ export class RuntimeHostClient {
       if (raw.event.type === 'persistent_accepted') {
         if (!active.awaitingPersistent || this.cancelWaiters.has(raw.turnId)) return;
         active.awaitingPersistent = false;
+        active.persistentAccepted = true;
       }
-      if (raw.event.type === 'completed') active.awaitingPersistent = false;
+      if (raw.event.type === 'completed') {
+        active.awaitingPersistent = false;
+        active.persistentAccepted = false;
+      }
       this.onEvent(raw.taskId, raw.turnId, raw.event);
     } else if (raw.type === 'started') {
       if (active.teamMcpEnabled && !active.teamRuntimeProcessBound) {
@@ -924,6 +940,7 @@ export class RuntimeHostClient {
         active.projectSnapshotDigest !== raw.acceptedProjectSnapshotDigest ||
         active.payloadDigest !== raw.acceptedPayloadDigest
       ) {
+        active.persistentAccepted = false; // Protocol cleanup is not an explicit Stop.
         void this.cancel(raw.taskId, raw.turnId).catch(() => undefined);
         this.onFailure(raw.taskId, raw.turnId, {
           code: 'RUNTIME_PROTOCOL_ERROR',
@@ -942,6 +959,7 @@ export class RuntimeHostClient {
           raw.acceptedPayloadDigest,
         );
       } catch {
+        active.persistentAccepted = false; // Failure cleanup cannot confirm an explicit Stop.
         void this.cancel(raw.taskId, raw.turnId).catch(() => undefined);
         this.onFailure(raw.taskId, raw.turnId, {
           code: 'RUNTIME_FAILED',
@@ -977,8 +995,18 @@ export class RuntimeHostClient {
         );
     } else if (raw.type === 'exit') {
       active.startAcceptanceDeadline.stop();
-      if (raw.canceled) this.finishCancel(raw.turnId, false);
-      else {
+      if (raw.canceled) {
+        // Codex emits a canceled exit only after confirmed process cleanup. It can
+        // precede stopped. Active identity and sequence were checked above.
+        const waiter = this.cancelWaiters.get(raw.turnId);
+        const confirmed =
+          this.kind === 'codex' &&
+          active.persistentAccepted === true &&
+          !active.startFailed &&
+          waiter?.taskId === raw.taskId &&
+          waiter.operationId === raw.operationId;
+        this.finishCancel(raw.turnId, false, confirmed);
+      } else {
         this.active.delete(raw.turnId);
         if (raw.code !== 0 && !active.startFailed)
           this.onFailure(raw.taskId, raw.turnId, {
@@ -995,7 +1023,7 @@ export class RuntimeHostClient {
     }
   }
 
-  private finishCancel(turnId: string, forced: boolean): void {
+  private finishCancel(turnId: string, forced: boolean, confirmedPersistent = false): void {
     this.active.get(turnId)?.startAcceptanceDeadline.stop();
     this.active.delete(turnId);
     const waiter = this.cancelWaiters.get(turnId);
@@ -1008,7 +1036,14 @@ export class RuntimeHostClient {
       this.restartHostAfterUnconfirmedStop(error);
       return;
     }
-    waiter.resolve({ turnId, forced: false, stoppedAt: new Date().toISOString() });
+    waiter.resolve({
+      turnId,
+      forced: false,
+      stoppedAt: new Date().toISOString(),
+      ...(confirmedPersistent
+        ? { persistentStop: { taskId: waiter.taskId, operationId: waiter.operationId } }
+        : {}),
+    });
   }
 
   private handleExit(instanceId: string): void {

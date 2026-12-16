@@ -896,9 +896,10 @@ export class CodexRuntimeAdapter {
             if (!deadline.acceptTotal(persistentTotalMs)) return;
             emitRuntime({
               type: 'persistent_accepted',
+              startedAtMs,
               deadlineAtMs: startedAtMs + persistentTotalMs,
             });
-          } else emitRuntime({ type: 'persistent_accepted' });
+          } else emitRuntime({ type: 'persistent_accepted', startedAtMs });
         }
         if (localImages !== undefined) {
           accepted();
