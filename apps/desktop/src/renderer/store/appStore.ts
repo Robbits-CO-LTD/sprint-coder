@@ -50,6 +50,7 @@ import type {
   TeamDetail,
   TurnDiff,
   TurnEvent,
+  TurnSnapshot,
 } from '../types/sprint-coder';
 import { STAGE_LABEL } from '../lib/stages';
 import { appendReasoning, pruneReasoning } from '../lib/reasoning-buffer';
@@ -241,6 +242,8 @@ type AppState = {
   autoDecisionCountsByTask: Record<string, AutoDecisionCountState>;
   awaitingTurnIdsByTask: Record<string, ReadonlySet<string>>;
   displayOrdersByTask: Record<string, ReadonlyMap<string, TurnDisplayOrder>>;
+  // Reference the validated row itself. A replaced row cannot inherit a previous draft action.
+  terminalTurnsByTask: Record<string, ReadonlyMap<string, ChatMessage | null>>;
   commandsByTask: Record<string, CommandCardState[]>;
   turnDiffByTask: Record<string, TurnDiff | undefined>;
   /** Turns a restart closed as interrupted, from the task snapshot (issue #842). */
@@ -696,6 +699,41 @@ function subscribeToTask(
       : window.sprintCoder.turns.subscribe(taskId, listener);
 }
 
+function restoredTerminals(
+  taskId: string,
+  snapshot: TurnSnapshot,
+  messages: readonly ChatMessage[],
+) {
+  const result = new Map<string, ChatMessage | null>();
+  if (!snapshot.terminalTurns?.length) return result;
+  const rows = new Map<string, ChatMessage | null>();
+  for (const row of messages) rows.set(row.id, rows.has(row.id) ? null : row);
+  const known = snapshot.knownTurnIds && new Set(snapshot.knownTurnIds);
+  const excluded = new Set([
+    snapshot.activeTurn?.turnId,
+    snapshot.latestFailedTurnId,
+    ...(snapshot.canceledTurnIds ?? []),
+    ...(snapshot.interruptedTurnIds ?? []),
+    ...(snapshot.turnFailures ?? []).map((failure) => failure.turnId),
+  ]);
+  for (const { turnId, state, assistantMessageId } of snapshot.terminalTurns) {
+    const row = rows.get(assistantMessageId);
+    result.set(
+      turnId,
+      state === 'completed' &&
+        known?.has(turnId) &&
+        !excluded.has(turnId) &&
+        row?.taskId === taskId &&
+        row.turnId === turnId &&
+        row.author === 'assistant' &&
+        (!result.has(turnId) || result.get(turnId) === row)
+        ? row
+        : null,
+    );
+  }
+  return result;
+}
+
 function extendDisplayOrder(state: AppState, event: DisplayEvent) {
   const { taskId, turnId } = event;
   const orders = state.displayOrdersByTask[taskId];
@@ -1130,8 +1168,39 @@ export function handleTurnEvent(
               }
             : {};
         const turn = state.turnByTask[taskId];
-        if (!turn || turn.turnId !== ev.turnId) return turnFailureUpdate;
         const existing = state.messagesByTask[taskId] ?? [];
+        const current = turn?.turnId === ev.turnId;
+        const terminals = new Map(state.terminalTurnsByTask[taskId]);
+        const prior = terminals.get(ev.turnId);
+        const answer = ev.message;
+        // Replay can finish a row read by messages() after the snapshot cut.
+        // Do not replace the active turn when reconciling such a historical row.
+        const row = current ? answer : existing.find((m) => m.id === answer?.id);
+        const confirmed =
+          ev.state === 'completed' &&
+          answer &&
+          row &&
+          (!current || !turn.streamingMessageId || turn.streamingMessageId === answer.id) &&
+          state.latestFailedTurnIdByTask[taskId] !== ev.turnId &&
+          answer.author === 'assistant' &&
+          answer.taskId === taskId &&
+          answer.turnId === ev.turnId &&
+          row.author === 'assistant' &&
+          row.taskId === taskId &&
+          row.turnId === ev.turnId &&
+          row.content === answer.content &&
+          row.workContent === answer.workContent &&
+          (prior === undefined ||
+            (prior &&
+              prior.id === answer.id &&
+              prior.content === answer.content &&
+              prior.workContent === answer.workContent));
+        terminals.set(ev.turnId, confirmed ? row : null);
+        const terminalUpdate = {
+          ...turnFailureUpdate,
+          terminalTurnsByTask: { ...state.terminalTurnsByTask, [taskId]: terminals },
+        };
+        if (!turn || !current) return terminalUpdate;
         let nextMessages = existing;
         if (ev.message) {
           const finalMessage = ev.message;
@@ -1151,7 +1220,7 @@ export function handleTurnEvent(
           nextMessages = [...existing.filter((m) => m.id !== partial.id), partial];
         }
         return {
-          ...turnFailureUpdate,
+          ...terminalUpdate,
           persistentTurnByTask: { ...state.persistentTurnByTask, [taskId]: undefined },
           messagesByTask: { ...state.messagesByTask, [taskId]: nextMessages },
           ...taskTurnEventUpdate(state, taskId, ev, Date.now()),
@@ -1606,6 +1675,7 @@ export const useAppStore = create<AppState>((set, get) => {
     autoDecisionCountsByTask: {},
     awaitingTurnIdsByTask: {},
     displayOrdersByTask: {},
+    terminalTurnsByTask: {},
     commandsByTask: {},
     turnDiffByTask: {},
     interruptedTurnIdsByTask: {},
@@ -2257,6 +2327,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       set((state) => ({
         selectedTaskId: taskId,
+        terminalTurnsByTask: { ...state.terminalTurnsByTask, [taskId]: new Map() },
         contextInput: null,
         loadingMessages: true,
         error: null,
@@ -2436,6 +2507,14 @@ export const useAppStore = create<AppState>((set, get) => {
         const projection = hydrateTaskTurn(snapshot);
         apply((state) => ({
           ...restoreHistory(state),
+          terminalTurnsByTask: {
+            ...state.terminalTurnsByTask,
+            [taskId]: restoredTerminals(
+              taskId,
+              snapshot,
+              messagesResult.ok ? messagesResult.v : [],
+            ),
+          },
           displayOrdersByTask: {
             ...state.displayOrdersByTask,
             [taskId]: new Map(

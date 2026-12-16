@@ -12554,6 +12554,39 @@ if (runsWithElectronAbi)
       reopened.close();
     });
 
+    it('restores only successful answer owners even when partial messages look identical', () => {
+      const { persistence, path } = createPersistence();
+      const { id: taskId } = persistence.createTask();
+      const expected = [];
+      for (const state of ['completed', 'canceled', 'failed', 'failed', 'interrupted'] as const) {
+        const { turnId } = startExecutingTurn(persistence, taskId);
+        const assistantMessageId = randomUUID();
+        persistence.appendDelta(taskId, turnId, assistantMessageId, 'identical answer');
+        persistence.changeStage(taskId, turnId, 'synthesizing');
+        if (state === 'canceled') persistence.cancelTurn(taskId, turnId);
+        else persistence.completeTurn(taskId, turnId, state);
+        if (state === 'completed') expected.push({ turnId, state, assistantMessageId });
+      }
+      const other = persistence.createTask();
+      expect(persistence.snapshot(other.id).terminalTurns).toEqual([]);
+      expect(persistence.snapshot(taskId).terminalTurns).toEqual(expected);
+      persistence.close();
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        const snapshot = reopened.snapshot(taskId);
+        expect(snapshot.terminalTurns).toEqual(expected);
+        expect(snapshot.canceledTurnIds).toEqual([]);
+        expect(snapshot.turnFailures ?? []).toEqual([]);
+        expect(
+          reopened
+            .listMessages(taskId)
+            .filter((m) => m.author === 'assistant' && m.content === 'identical answer'),
+        ).toHaveLength(5);
+      } finally {
+        reopened.close();
+      }
+    });
+
     it.each([true, false])('restores cancellation order (started: %s)', (started) => {
       const { persistence, path } = createPersistence();
       const { id: taskId } = persistence.createTask();
@@ -12655,6 +12688,9 @@ if (runsWithElectronAbi)
       try {
         expect(reopened.listEventsAfter(taskId, 0)).toEqual(history);
         expect(reopened.snapshot(taskId).knownTurnIds).toEqual([turnId]);
+        expect(reopened.snapshot(taskId).terminalTurns).toEqual([
+          { turnId, state: 'completed', assistantMessageId: messageId },
+        ]);
         expect(reopened.snapshot(taskId).displayOrders).toEqual(expected);
         expect(reopened.listMessages(taskId).at(-1)).toMatchObject({
           content: '次',

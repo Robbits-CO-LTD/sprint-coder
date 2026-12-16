@@ -2929,6 +2929,18 @@ export const turnSnapshotSchema = z
     lastSeq: z.number().int().nonnegative(),
     // Presence distinguishes sparse history from rows read after this snapshot.
     knownTurnIds: z.array(idSchema).optional(),
+    // Positive evidence only. Absence does not imply either success or cancellation.
+    terminalTurns: z
+      .array(
+        z
+          .object({
+            turnId: idSchema,
+            state: z.literal('completed'),
+            assistantMessageId: idSchema,
+          })
+          .strict(),
+      )
+      .optional(),
     displayOrders: z.array(turnDisplayOrderSchema).optional(),
     activeTurn: z
       .object({

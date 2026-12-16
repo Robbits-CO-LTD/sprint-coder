@@ -20490,12 +20490,19 @@ ${stopNotice}`,
       )
       .all(taskId) as Array<{ turn_id: string }>;
     const displayOrders = this.displayOrders(taskId, active?.id ?? null);
+    const turns = this.db
+      .prepare<[string], { id: string; state: string; assistant_message_id: string | null }>(
+        'SELECT id, state, assistant_message_id FROM turns WHERE task_id = ?',
+      )
+      .all(taskId);
     return turnSnapshotSchema.parse({
       lastSeq,
-      knownTurnIds: this.db
-        .prepare<[string], { id: string }>('SELECT id FROM turns WHERE task_id = ?')
-        .all(taskId)
-        .map((row) => row.id),
+      knownTurnIds: turns.map((row) => row.id),
+      terminalTurns: turns.flatMap((row) =>
+        row.state === 'completed' && row.assistant_message_id
+          ? [{ turnId: row.id, state: 'completed', assistantMessageId: row.assistant_message_id }]
+          : [],
+      ),
       ...(displayOrders.length ? { displayOrders } : {}),
       activeTurn,
       ...(toolsDisabledTurns.length === 0

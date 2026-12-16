@@ -359,7 +359,11 @@ export const Markdown = memo(function Markdown({
 
 type DocumentLayout = {
   offsets: readonly number[];
-  render: (sections: readonly ReactNode[]) => ReactNode;
+  render: (
+    sections: readonly ReactNode[],
+    crossed: ReadonlySet<number>,
+    blocks: readonly ElementContent[],
+  ) => ReactNode;
 };
 
 // Command output and control state can change without changing the document.
@@ -394,12 +398,17 @@ const ResolvedDocument = memo(
 // One stable component owns the entire row, including when there is only a command.
 // Only our transform creates an article. Raw HTML is never parsed as elements.
 const LayoutContext = createContext<DocumentLayout | null>(null);
-function DocumentRow({ children }: { children?: ReactNode }) {
+function DocumentRow({ children, node }: { children?: ReactNode; node?: Element | undefined }) {
   const layout = useContext(LayoutContext);
   const sections = Children.toArray(children).map((child) =>
     isValidElement<{ children?: ReactNode }>(child) && child.props.children != null ? child : null,
   );
-  return layout?.render(sections);
+  const crossed = node?.properties.crossed;
+  return layout?.render(
+    sections,
+    new Set(Array.isArray(crossed) ? crossed.map(Number) : []),
+    node?.children ?? [],
+  );
 }
 
 // Text nodes have *decoded* values. Walk the original token positions so an
@@ -455,6 +464,7 @@ function decodedCuts(node: Text, source: string, cuts: number[]) {
 // permit independent siblings are reopened. A link, fence, table, etc. belongs
 // to its starting section, not to the location of its closing delimiter.
 function partitionDocument(tree: Root, source: string, offsets: readonly number[]) {
+  const crossed = new Set<number>();
   const sections: Element[] = Array.from({ length: offsets.length + 1 }, () => ({
     type: 'element',
     tagName: 'div',
@@ -503,6 +513,9 @@ function partitionDocument(tree: Root, source: string, offsets: readonly number[
       !['p', 'blockquote', 'ul', 'ol', 'li'].includes(node.tagName) ||
       !node.children.length
     ) {
+      // The whole construct belongs to its opening section. Its suffix cannot
+      // also be substituted with a verbatim draft in a later section.
+      for (let i = first; i < offsets.length && offsets[i]! < end; i++) crossed.add(offsets[i]!);
       emit(first, node);
       return;
     }
@@ -530,7 +543,14 @@ function partitionDocument(tree: Root, source: string, offsets: readonly number[
     // The generated footnote section is a single document footer.
     distribute(node, offsets.length, (index, part) => sections[index]!.children.push(part));
   }
-  tree.children = [{ type: 'element', tagName: 'article', properties: {}, children: sections }];
+  tree.children = [
+    {
+      type: 'element',
+      tagName: 'article',
+      properties: { crossed: [...crossed] },
+      children: sections,
+    },
+  ];
 }
 
 function remarkMermaidBudget() {

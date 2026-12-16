@@ -131,15 +131,21 @@ export function Timeline({
   const setDraft = useAppStore((s) => s.setDraft);
   const draftIsEmpty = useAppStore((s) => !s.draftByTask[taskId]);
   const selected = useAppStore((s) => s.selectedTaskId === taskId);
-  function handleUseIssueDraft(text: string, message?: ChatMessage): void {
+  const terminals = useAppStore((s) => s.terminalTurnsByTask[taskId]);
+  function isDraftCurrent(message: ChatMessage): boolean {
     const current = useAppStore.getState();
-    if (variant !== 'main' || current.selectedTaskId !== taskId || current.draftByTask[taskId])
-      return;
-    if (!message) return setDraft(taskId, text);
     const id = message.turnId;
     const latest = current.turnByTask[taskId];
     if (
       !id ||
+      variant !== 'main' ||
+      current.selectedTaskId !== taskId ||
+      current.draftByTask[taskId] ||
+      current.terminalTurnsByTask[taskId] !== terminals ||
+      terminals?.get(id) !== message ||
+      current.messagesByTask[taskId] !== messages ||
+      current.displayOrdersByTask[taskId] !== orders ||
+      current.awaitingTurnIdsByTask[taskId]?.has(id) ||
       message.taskId !== taskId ||
       (latest?.turnId === id && latest.status !== 'completed') ||
       current.interruptedTurnIdsByTask[taskId]?.includes(id) ||
@@ -149,8 +155,8 @@ export function Timeline({
         ?.filter((m) => m.author === 'assistant' && m.turnId === id)
         .at(-1) !== message
     )
-      return;
-    setDraft(taskId, text);
+      return false;
+    return true;
   }
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn);
   const approvals = useAppStore((s) => s.approvalsByTask[taskId]) ?? NO_APPROVALS;
@@ -400,6 +406,29 @@ export function Timeline({
     [taskId, messages, commands, orders, isActive, turn, awaiting],
   );
   const isEmpty = messages.length === 0 && !turn && activityGroups.leading.length === 0;
+  function draftAction(message: ChatMessage) {
+    const id = message.turnId;
+    if (
+      !id ||
+      message.author !== 'assistant' ||
+      message.taskId !== taskId ||
+      !selected ||
+      !draftIsEmpty ||
+      variant !== 'main' ||
+      awaiting?.has(id) ||
+      terminals?.get(id) !== message ||
+      ordered.replies.get(id) !== message ||
+      (turn?.turnId === id && turn.status !== 'completed') ||
+      turnFailures?.[id] ||
+      canceledTurnIds.includes(id) ||
+      interruptedTurnIds.includes(id)
+    )
+      return;
+    return {
+      isDraftCurrent: () => isDraftCurrent(message),
+      onUseIssueDraft: (text: string) => setDraft(taskId, text),
+    };
+  }
   // A desktop-control command shows what its approval card described. Both carry the Turn and the
   // call's id; a call id alone can repeat in another Turn of the Task.
   const desktopActionByCall = useMemo(
@@ -429,33 +458,20 @@ export function Timeline({
       else cards.push({ offset: source.length, element: renderCard(item.card) });
     }
     const tail = items.at(-1);
-    const id = message?.turnId;
-    const final =
-      message &&
-      id &&
-      ordered.replies.get(id) === message &&
-      (turn?.turnId !== id || turn.status === 'completed') &&
-      !turnFailures?.[id] &&
-      !canceledTurnIds.includes(id) &&
-      !interruptedTurnIds.includes(id);
+    const action = message && draftAction(message);
     return (
       <OrderedReply
         source={source}
         cards={cards}
         isStreaming={streaming}
         finalSource={
-          final && tail?.kind === 'text'
+          action && message && tail?.kind === 'text'
             ? message.workContent
               ? message.content
               : tail.content
             : ''
         }
-        {...(message &&
-          variant === 'main' &&
-          selected &&
-          draftIsEmpty && {
-            onUseIssueDraft: (text: string) => handleUseIssueDraft(text, message),
-          })}
+        {...action}
       />
     );
   }
@@ -633,8 +649,8 @@ export function Timeline({
                     author={message.author}
                     content={message.content}
                     attachments={message.attachments}
-                    {...(variant === 'main' &&
-                      draftIsEmpty && { onUseIssueDraft: handleUseIssueDraft })}
+                    requireDraftAction
+                    {...draftAction(message)}
                   />
                 )}
                 {message.author === 'user' &&

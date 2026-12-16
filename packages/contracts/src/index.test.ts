@@ -2115,6 +2115,49 @@ it('limits the one-shot persistent token to direct text and image starts', () =>
   ).toBe(false);
 });
 
+it('binds successful turns to a single answer field and accepts legacy snapshots', () => {
+  const legacy = {
+    lastSeq: 1,
+    activeTurn: null,
+    queued: [],
+    contextUsage: { usedTokens: 0, hardCapTokens: 32, projectTokens: 0, fragments: [] },
+  };
+  const owner = { turnId: 't', state: 'completed', assistantMessageId: 'm' };
+  expect(turnSnapshotSchema.parse(legacy).terminalTurns).toBeUndefined();
+  const current = { ...legacy, terminalTurns: [owner] };
+  expect(turnSnapshotSchema.parse(current).terminalTurns).toEqual([owner]);
+  const oldReader = turnSnapshotSchema.omit({ terminalTurns: true });
+  expect(oldReader.safeParse(legacy).success).toBe(true);
+  expect(oldReader.safeParse(current).success).toBe(false);
+  const history = Array.from({ length: 4097 }, (_, index) => ({
+    ...owner,
+    turnId: 't-' + index,
+    assistantMessageId: 'm-' + index,
+  }));
+  expect(
+    turnSnapshotSchema.parse(
+      JSON.parse(
+        JSON.stringify({
+          ...legacy,
+          knownTurnIds: history.map((item) => item.turnId),
+          terminalTurns: history,
+        }),
+      ),
+    ).terminalTurns,
+  ).toEqual(history);
+  for (const bad of [
+    { state: 'canceled' },
+    { assistantMessageId: '' },
+    { assistantMessageId: null },
+    { content: 'body' },
+    { taskId: 'foreign' },
+  ]) {
+    expect(
+      turnSnapshotSchema.safeParse({ ...legacy, terminalTurns: [{ ...owner, ...bad }] }).success,
+    ).toBe(false);
+  }
+});
+
 it('checks display ownership fields, increasing seq and compact payloads', () => {
   const text = { kind: 'text', seq: 4, messageId: 'a', length: 3 };
   const command = { kind: 'command', seq: 6, commandId: 'c' };

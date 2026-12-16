@@ -573,6 +573,7 @@ function orderedReply(first: string, second: string, last: string, split = false
   useAppStore.setState({
     selectedTaskId: taskId,
     messagesByTask: { [taskId]: [message({ id: 'u' }), answer] },
+    terminalTurnsByTask: { [taskId]: new Map([[turnId, answer]]) },
     commandsByTask: { [taskId]: [commandCard('one'), commandCard('two')] },
     displayOrdersByTask: {
       [taskId]: new Map([
@@ -717,6 +718,144 @@ it('keeps the command-only row mounted if the turn ends without text', async () 
   });
 });
 
+function draftRow(kind: string, content = draftSource) {
+  orderedReply('説明A\n\n', '説明B\n\n', content, kind === 'split');
+  if (kind !== 'normal' && kind !== 'legacy') return;
+  const answer = message({ id: 'a', author: 'assistant', content });
+  useAppStore.setState({
+    messagesByTask: { 'task-1': [message({ id: 'u' }), answer] },
+    terminalTurnsByTask: { 'task-1': new Map([['turn-1', answer]]) },
+    displayOrdersByTask: {},
+    ...(kind === 'normal' && { commandsByTask: {} }),
+  });
+}
+
+describe.each(['normal', 'legacy', 'ordered', 'split'])('bound draft %s', (kind) => {
+  it('keeps both proposals visible without a combined action', async () => {
+    draftRow(kind, draftSource + '\n' + draftSource);
+    await render((root) => {
+      expect(root.textContent?.split('配色ボタン')).toHaveLength(3);
+      expect(transfer(root)).toBeUndefined();
+      expect(root.querySelector('.md-copy-btn')).toBeNull();
+    });
+  });
+
+  it.each(['switch', 'typed', 'lost', 'generation', 'answer'])(
+    'invalidates both actions before render: %s',
+    async (change) => {
+      draftRow(kind);
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal('navigator', { clipboard: { writeText } });
+      await render(async (root) => {
+        const copy = root.querySelector<HTMLButtonElement>('.md-copy-btn')!;
+        const apply = transfer(root)!;
+        expect(copy).toBeTruthy();
+        expect(apply).toBeTruthy();
+        const state = useAppStore.getState();
+        await act(async () => {
+          if (change === 'typed') useAppStore.setState({ draftByTask: { 'task-1': '既入力' } });
+          if (change === 'switch') useAppStore.setState({ selectedTaskId: 'other' });
+          if (change === 'lost') useAppStore.setState({ terminalTurnsByTask: {} });
+          if (change === 'generation')
+            useAppStore.setState({
+              terminalTurnsByTask: { 'task-1': new Map(state.terminalTurnsByTask['task-1']) },
+            });
+          if (change === 'answer') useAppStore.setState({ messagesByTask: { 'task-1': [] } });
+          copy.click();
+          apply.click();
+        });
+        expect(writeText).not.toHaveBeenCalled();
+        expect(useAppStore.getState().draftByTask['task-1'] ?? '').toBe(
+          change === 'typed' ? '既入力' : '',
+        );
+        expect(root.textContent).not.toContain('コピーしました');
+      }, true);
+    },
+  );
+
+  it('keeps title examples in the body and copies source rather than displayed text', async () => {
+    const value = draftSource + '\nタイトル: 本文の例\n\\[^escape]';
+    draftRow(kind, value);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    await render(async (root) => {
+      const copy = root.querySelector<HTMLButtonElement>('.md-copy-btn')!;
+      expect(transfer(root)).toBeDefined();
+      await act(async () => copy.click());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(value);
+      expect(copy.textContent).toBe('コピーしました');
+      await act(async () => transfer(root)!.click());
+      expect(root.querySelector('textarea')?.value).toBe(value);
+    }, true);
+  });
+});
+
+it.each([true, false])('bound draft resolves its own note once (shared %s)', async (shared) => {
+  const value = draftSource + ' 参照[^1]\n\n[^1]: 固有補足';
+  orderedReply(shared ? '説明A[^1]\n\n' : '説明A\n\n', '説明B\n\n', value, shared);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const refs = Array.from(root.querySelectorAll('.md-body > p sup'));
+    const tail = '本文: [参照][guide] 参照1';
+    expect(refs.map((n) => n.parentElement?.textContent)).toEqual(
+      shared ? ['説明A1', tail] : [tail],
+    );
+    expect(refs.map((n) => n.textContent)).toEqual(shared ? ['1', '1'] : ['1']);
+    expect(root.querySelectorAll('[data-footnotes] li')).toHaveLength(1);
+    expect(root.textContent?.split('固有補足')).toHaveLength(2);
+    await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(value);
+    await act(async () => transfer(root)!.click());
+    expect(root.querySelector('textarea')?.value).toBe(value);
+  }, true);
+});
+
+it.each(['reject', 'missing', 'late'])('bound draft never confirms a %s copy', async (mode) => {
+  draftRow('legacy');
+  let finish = () => {};
+  const writeText = vi.fn(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        if (mode === 'reject') reject(new Error('denied'));
+        finish = resolve;
+      }),
+  );
+  vi.stubGlobal('navigator', mode === 'missing' ? {} : { clipboard: { writeText } });
+  await render(async (root) => {
+    const copy = root.querySelector<HTMLButtonElement>('.md-copy-btn')!;
+    await act(async () => copy.click());
+    if (mode === 'late')
+      await act(async () => {
+        useAppStore.setState({ selectedTaskId: 'other' });
+        finish();
+      });
+    expect(root.textContent).not.toContain('コピーしました');
+    expect(root.textContent).toContain('配色ボタン');
+    expect(useAppStore.getState().draftByTask['task-1'] ?? '').toBe('');
+  });
+});
+
+it('binds a dedicated copy to the original, even if the displayed text changes', async () => {
+  draftRow('normal');
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    root.querySelector('pre code')!.textContent = '表示だけ変更';
+    await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(draftSource);
+  });
+});
+
+it('keeps both ordinary code blocks without choosing one mixed fence', async () => {
+  draftRow('normal', '~~~text\n例\n~~~\n\n' + fencedDraft);
+  await render((root) => {
+    expect(transfer(root)).toBeUndefined();
+    expect(root.querySelectorAll('pre')).toHaveLength(2);
+    expect(root.querySelectorAll('.md-copy-btn')).toHaveLength(2);
+  });
+});
+
 it('keeps the document footer when the final draft is displayed verbatim', async () => {
   orderedReply('説明A[^1]\n\n', '説明B[^1]\n\n[^1]: 補足本文\n\n', draftSource);
   await render((root) => {
@@ -749,6 +888,103 @@ function transfer(root: HTMLElement) {
     (button) => button.textContent === '起票案を入力欄に入れる',
   );
 }
+
+it.each([true, false])(
+  'requires positive completion after restore (ordered %s)',
+  async (ordered) => {
+    const taskId = 'task-1',
+      turnId = 'turn-1';
+    orderedReply('説明A\n\n', '説明B\n\n', draftSource);
+    const original = useAppStore.getState();
+    const answer = message({ id: 'a', author: 'assistant', content: draftSource });
+    const completed = { turnId, state: 'completed', assistantMessageId: 'a' };
+    let terminalTurns: (typeof completed)[] | undefined = [completed];
+    vi.stubGlobal('sprintCoder', {
+      tasks: { messages: async () => (ordered ? original.messagesByTask[taskId] : [answer]) },
+      commands: {
+        list: async () => (ordered ? original.commandsByTask[taskId]!.map((c) => c.command) : []),
+        outputTail: async () => ({ items: [] }),
+      },
+      turns: {
+        snapshot: async () => ({
+          lastSeq: 9,
+          activeTurn: null,
+          queued: [],
+          knownTurnIds: [turnId],
+          displayOrders: ordered ? [original.displayOrdersByTask[taskId]!.get(turnId)] : [],
+          terminalTurns,
+        }),
+        subscribe: () => () => undefined,
+      },
+    });
+    const select = () => useAppStore.getState().selectTask(taskId);
+    await select();
+    await render(async (root) => {
+      expect(transfer(root)).toBeDefined();
+      const previous = transfer(root)!;
+      await act(async () => {
+        const pending = select();
+        previous.click();
+        await pending;
+      });
+      expect(useAppStore.getState().draftByTask[taskId] ?? '').toBe('');
+      expect(transfer(root)).toBeDefined();
+      for (terminalTurns of [
+        [],
+        undefined,
+        [{ ...completed, assistantMessageId: 'other' }],
+        [completed, { ...completed, assistantMessageId: 'wrong' }],
+      ]) {
+        await act(select);
+        expect(transfer(root)).toBeUndefined();
+        expect(root.textContent?.split('配色ボタン')).toHaveLength(2);
+        expect(root.querySelector('pre')).toBeNull();
+      }
+      terminalTurns = [completed];
+      await act(select);
+      await act(async () => transfer(root)!.click());
+      expect(useAppStore.getState().draftByTask[taskId]).toBe(draftSource);
+    });
+  },
+);
+
+it.each(['~~~', fence + fence])(
+  'never substitutes a draft spanning a code fence %s',
+  async (marker) => {
+    orderedReply(
+      '説明A\n\n',
+      '説明B\n\n' + marker + 'text\n',
+      draftSource + '\n' + marker + '\n\n補足',
+    );
+    await render((root) => {
+      expect(root.textContent?.split('配色ボタン')).toHaveLength(2);
+      expect(root.textContent).toContain('補足');
+      expect(root.querySelector('pre')?.textContent).toBe(draftSource + '\n');
+      const cardB = root.querySelectorAll('.command-card')[1]!;
+      const after = Array.from(root.querySelectorAll('.md-body p')).find(
+        (p) => p.textContent === '補足',
+      )!;
+      expect(
+        root.querySelector('pre')!.compareDocumentPosition(cardB) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(cardB.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(transfer(root)).toBeUndefined();
+    });
+  },
+);
+
+it('retains the ordinary code copy when an unclosed block owns the whole tail', async () => {
+  orderedReply('説明A\n\n', '説明B\n\n~~~text\n', draftSource);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    expect(transfer(root)).toBeUndefined();
+    expect(root.textContent?.split('配色ボタン')).toHaveLength(2);
+    await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(draftSource + '\n');
+  });
+});
 
 it.each([
   'typed',
@@ -790,6 +1026,33 @@ it.each([
     true,
     mode === 'node' ? 'node' : 'main',
   );
+});
+
+describe.each(['normal', 'ordered'])('single fence line endings in %s', (kind) => {
+  it.each([
+    ['LF', '\n', ''],
+    ['CRLF', '\r\n', ''],
+    ['LF with trailing space and blank line', '\n', '  \n'],
+    ['CRLF with trailing space and blank line', '\r\n', '  \r\n'],
+  ] as const)('preserves the original transfer and code copy for %s', async (_, eol, suffix) => {
+    const body = draftSource.replaceAll('\n', eol) + suffix;
+    const source = [fence + 'text', body, fence].join(eol);
+    draftRow(kind, source);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    await render(async (root) => {
+      const code = body + '\n';
+      expect(root.querySelector('pre')?.textContent).toBe(code);
+      await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(code);
+      expect(transfer(root)).toBeDefined();
+      await act(async () => transfer(root)!.click());
+      // The original extractor consumes the final LF. The textarea converts CR and CRLF to LF.
+      const original = body + (eol === '\r\n' ? '\r' : '');
+      expect(useAppStore.getState().draftByTask['task-1']).toBe(original);
+      expect(root.querySelector('textarea')?.value).toBe(original.replace(/\r\n?/g, '\n'));
+    }, true);
+  });
 });
 
 it('transfers the single fenced draft and leaves the copy action on its original code', async () => {

@@ -84,6 +84,100 @@ describe('Task Turn subscription projection boundary', () => {
     }),
   );
 
+  it('confirms a non-current row only on matching replay and invalidates conflicts and superseded reads', async () => {
+    const taskId = 'task-a',
+      turnId = 'earlier';
+    const row = {
+      taskId,
+      turnId,
+      id: 'earlier-answer',
+      author: 'assistant' as const,
+      content: 'body',
+      attachments: [],
+      createdAt,
+    };
+    const done = {
+      type: 'turn.completed' as const,
+      taskId,
+      turnId,
+      state: 'completed' as const,
+      message: row,
+      diff: [],
+      seq: 2,
+    };
+    const old = deferred<TurnSnapshot>();
+    const valid = {
+      ...snapshot(4),
+      knownTurnIds: [turnId],
+      terminalTurns: [{ turnId, state: 'completed' as const, assistantMessageId: row.id }],
+    };
+    const failed = deferred<TurnSnapshot>();
+    const h = harness([
+      Promise.resolve(snapshot(1)),
+      old.promise,
+      Promise.resolve(snapshot(2)),
+      Promise.resolve(valid),
+      failed.promise,
+    ]);
+    vi.mocked(window.sprintCoder!.tasks.messages).mockResolvedValue([row]);
+    const select = () => useAppStore.getState().selectTask(taskId);
+    const owner = () => useAppStore.getState().terminalTurnsByTask[taskId]?.get(turnId);
+    await select();
+    const send = h.subscriptions[0]!.listener;
+    expect(owner()).toBeUndefined();
+    send(done);
+    expect(owner()).toBe(row);
+    send(done);
+    expect(owner()).toBe(row);
+    send({ ...done, seq: 3, state: 'failed' });
+    send({ ...done, seq: 4 });
+    expect(owner()).toBeNull();
+    expect(useAppStore.getState().turnByTask[taskId]?.turnId).toBe('turn-a');
+    const stale = select();
+    await select();
+    old.resolve(valid);
+    await stale;
+    send({ ...done, seq: 3 });
+    expect(owner()).toBeUndefined();
+    await select();
+    expect(owner()).toBe(row);
+    const missing = select();
+    expect(owner()).toBeUndefined();
+    failed.reject(new Error('synthetic'));
+    await missing;
+    expect(owner()).toBeUndefined();
+  });
+
+  it('keeps the oldest confirmed answer beyond the bounded diagnostic lists', async () => {
+    const taskId = 'task-a';
+    const answers = Array.from({ length: 4097 }, (_, n) => ({
+      taskId,
+      turnId: 'turn-' + n,
+      id: 'message-' + n,
+      author: 'assistant' as const,
+      content: 'text',
+      attachments: [],
+      createdAt,
+    }));
+    const saved = {
+      ...snapshot(20000),
+      activeTurn: null,
+      knownTurnIds: answers.map((row) => row.turnId),
+      terminalTurns: answers.map((row) => ({
+        turnId: row.turnId,
+        state: 'completed' as const,
+        assistantMessageId: row.id,
+      })),
+    };
+    harness([Promise.resolve(saved)]);
+    vi.mocked(window.sprintCoder!.tasks.messages).mockResolvedValue(answers);
+    await useAppStore.getState().selectTask(taskId);
+    const owners = useAppStore.getState().terminalTurnsByTask[taskId]!;
+    expect(owners.size).toBe(4097);
+    expect(owners.get('turn-0')).toBe(answers[0]);
+    expect(owners.get('turn-4096')).toBe(answers[4096]);
+  });
+
   it('keeps explicit Skills on follow-up messages and after the draft arrives', async () => {
     const creator = {
       kind: 'chat' as const,
