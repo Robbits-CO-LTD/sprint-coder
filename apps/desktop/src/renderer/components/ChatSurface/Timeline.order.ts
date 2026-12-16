@@ -8,10 +8,91 @@ import { projectDisplaySlices } from '../../store/task-turn-projection';
 
 const parser = unified().use(remarkParse).use(remarkGfm);
 
+type Block = ReturnType<typeof parser.parse>['children'][number];
+
+// References are resolved across a whole document by remark, but each bubble
+// is rendered separately. Carry only the definitions used by that bubble.
+// Keep the original deltas, offsets and message contents untouched.
+function markdownDocument(text: string) {
+  const blocks = parser.parse(text).children;
+  const definitions = new Map<string, { start: number; end: number; uses: string[] }>();
+  const references: { start: number; key: string }[] = [];
+  const notes = new Map<string, { start: number; end: number }>();
+  // A footnote body must be emitted only once. Nested definitions cannot
+  // safely be lifted out of a list/quote, nor can a later definition win
+  // over the first one. Protect just the affected blocks in those cases.
+  const scopes = new Map<string, { start: number; end: number; shared: boolean }>();
+  function collect(node: Block, block: Block, uses?: string[]) {
+    if ('identifier' in node) {
+      const note = node.type === 'footnoteDefinition' || node.type === 'footnoteReference';
+      const key = (note ? 'note:' : 'link:') + node.identifier;
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (start === undefined || end === undefined) return;
+      const scope = scopes.get(key) ?? {
+        start: block.position?.start.offset ?? 0,
+        end,
+        shared: false,
+      };
+      scope.end = block.position?.end.offset ?? text.length;
+      scopes.set(key, scope);
+      if (node.type === 'definition' || node.type === 'footnoteDefinition') {
+        if (node !== block || definitions.has(key)) scope.shared = true;
+        uses = [];
+        definitions.set(key, { start, end, uses });
+      } else {
+        if (uses) uses.push(key);
+        else {
+          references.push({ start, key });
+          if (note) {
+            const previous = notes.get(key);
+            if (previous) previous.end = end;
+            else notes.set(key, { start, end });
+          }
+        }
+      }
+    }
+    if ('children' in node) for (const child of node.children) collect(child, block, uses);
+  }
+  if (text.includes(']:')) for (const block of blocks) collect(block, block);
+  const protectedRanges = [
+    ...Array.from(scopes.values()).filter((scope) => scope.shared),
+    ...notes.values(),
+  ].sort((a, b) => a.start - b.start);
+  const adjust = markdownBoundary(blocks, text);
+  let range = 0;
+  function boundary(offset: number) {
+    let end = adjust(offset);
+    while (range < protectedRanges.length && protectedRanges[range]!.start < end) {
+      const span = protectedRanges[range++]!;
+      if (end < span.end) end = adjust(span.end);
+    }
+    return end;
+  }
+  let cursor = 0;
+  let ref = 0;
+  function render(content: string) {
+    const start = cursor;
+    cursor += content.length;
+    const needed = new Set<string>();
+    while (ref < references.length && references[ref]!.start < cursor)
+      needed.add(references[ref++]!.key);
+    let markdown = content;
+    for (const key of needed) {
+      const definition = definitions.get(key);
+      if (!definition) continue;
+      for (const dependency of definition.uses) needed.add(dependency);
+      if (definition.start < start || definition.end > cursor)
+        markdown += '\n\n' + text.slice(definition.start, definition.end);
+    }
+    return markdown;
+  }
+  return { boundary, render };
+}
+
 // A tool may interrupt a fenced block, list or inline construct. Finish that
 // unit in the preceding bubble rather than interpreting its tail as new markup.
-function markdownBoundary(text: string) {
-  const blocks = parser.parse(text).children;
+function markdownBoundary(blocks: Block[], text: string) {
   let index = 0;
   return (offset: number) => {
     if (!offset || offset === text.length) return offset;
@@ -42,7 +123,8 @@ function markdownBoundary(text: string) {
 }
 
 type Item =
-  { kind: 'text'; seq: number; content: string } | { kind: 'command'; card: CommandCardState };
+  | { kind: 'text'; seq: number; content: string; markdown?: string }
+  | { kind: 'command'; card: CommandCardState };
 
 export function timelineOrder(
   taskId: string,
@@ -103,14 +185,20 @@ export function timelineOrder(
     const known = new Set(
       order?.parts.flatMap((part) => (part.kind === 'command' ? [part.commandId] : [])),
     );
-    if (running && !order) continue;
     const ids = new Set(group.keys());
-    if (running && order) {
+    // Only filter ahead-of-snapshot rows when replay can supply their starts.
+    // Later deltas cannot recover pre-snapshot starts in legacy history.
+    if (running && !active.legacyCommandPlacement) {
+      if (!order) continue;
       for (const id of ids) if (!known.has(id)) ids.delete(id);
     }
+    let document: ReturnType<typeof markdownDocument> | undefined;
     const parts =
       order && order.taskId === taskId && order.turnId === turnId
-        ? projectDisplaySlices(order, owner, ids, markdownBoundary)
+        ? projectDisplaySlices(order, owner, ids, (source) => {
+            document = markdownDocument(source);
+            return document.boundary;
+          })
         : null;
     if (!parts) {
       // No trustworthy evidence: retain the legacy placement once per Turn.
@@ -124,9 +212,11 @@ export function timelineOrder(
       }
       continue;
     }
-    const items: Item[] = parts.map((part) =>
-      part.kind === 'text' ? part : { kind: 'command', card: group.get(part.commandId)! },
-    );
+    const items: Item[] = parts.map((part) => {
+      if (part.kind === 'command') return { kind: 'command', card: group.get(part.commandId)! };
+      const markdown = document?.render(part.content);
+      return markdown !== undefined && markdown !== part.content ? { ...part, markdown } : part;
+    });
     if (owner && assistants.get(owner.id)?.turnId === turnId) byReply.set(owner.id, items);
     else if (running) live = items;
     else if (userId)

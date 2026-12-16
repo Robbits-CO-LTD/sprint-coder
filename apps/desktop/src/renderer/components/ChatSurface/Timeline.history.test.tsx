@@ -10,6 +10,7 @@ import type { ChatMessage, TeamDetail, TurnDiff } from '../../types/sprint-coder
 import { handleTurnEvent, useAppStore } from '../../store/appStore';
 import { OPEN_PROVIDER_SETTINGS_EVENT } from '../../lib/settings-navigation';
 import { Timeline } from './Timeline';
+import { timelineOrder } from './Timeline.order';
 
 const initial = useAppStore.getState();
 
@@ -679,3 +680,207 @@ it('does not split a Markdown fence or borrow a command from another Task', asyn
     expect(visible(container).slice(1)).toEqual(['one', '結果']);
   });
 });
+
+it.each(['legacy', 'empty', 'omitted'])(
+  'restores a running card only when its start is known (%s)',
+  async (format) => {
+    const legacy = format === 'legacy';
+    const taskId = 'task-1',
+      turnId = 'turn-1';
+    const card = commandCard('one');
+    const running = {
+      ...card.command,
+      state: 'running' as const,
+      startedAt: card.command.createdAt,
+    };
+    const snapshot: TurnSnapshot = {
+      lastSeq: legacy ? 4 : 3,
+      activeTurn: {
+        turnId,
+        stage: 'executing',
+        startedAtEpochMs: 1000,
+        messageId: 'a',
+        streamedText: '説明',
+      },
+      ...(!legacy && { knownTurnIds: [turnId] }),
+      ...(format === 'empty' && { displayOrders: [] }),
+      queued: [],
+      contextUsage: { usedTokens: 0, hardCapTokens: 100, projectTokens: 0, fragments: [] },
+      pendingApprovals: [],
+      activatedSkills: [],
+      latestTurnDiff: null,
+      interruptedTurnIds: [],
+      canceledTurnIds: [],
+      autoDecisions: [],
+      autoDecisionCounts: [],
+    };
+    let send!: (event: TurnEvent) => void;
+    vi.stubGlobal('sprintCoder', {
+      tasks: { messages: async () => [message({ id: 'u' }), message({ id: 'extra' })] },
+      turns: {
+        snapshot: async () => snapshot,
+        subscribe: (_: string, listener: typeof send) => {
+          send = listener;
+          return () => undefined;
+        },
+      },
+      commands: { list: async () => [running], outputTail: async () => ({ items: [] }) },
+    });
+    await useAppStore.getState().selectTask(taskId);
+    await render(async (container) => {
+      const cards = () => container.querySelectorAll('.command-card');
+      const stop = () =>
+        Array.from(container.querySelectorAll('button')).filter(
+          (b) => b.textContent === 'この実行を停止',
+        );
+      expect(cards()).toHaveLength(legacy ? 1 : 0);
+      expect(stop()).toHaveLength(legacy ? 1 : 0);
+      if (!legacy)
+        await act(async () =>
+          send({ type: 'command.started', taskId, turnId, seq: 4, command: running }),
+        );
+      expect(stop()).toHaveLength(1);
+      const before = cards()[0];
+      await act(async () =>
+        send({
+          type: 'command.output',
+          taskId,
+          turnId,
+          seq: 5,
+          commandId: 'one',
+          outputSeq: 1,
+          stream: 'stdout',
+          text: 'out',
+          byteLength: 3,
+        }),
+      );
+      expect(cards()[0]).toBe(before);
+      expect(container.textContent).toContain('out');
+      await act(async () =>
+        send({ type: 'message.delta', taskId, turnId, seq: 6, messageId: 'a', delta: '続き' }),
+      );
+      expect(stop()).toHaveLength(1);
+      expect(container.textContent).toContain('説明続き');
+      await act(async () =>
+        send({ type: 'command.completed', taskId, turnId, seq: 7, command: card.command }),
+      );
+      expect(cards()).toHaveLength(1);
+      expect(stop()).toHaveLength(0);
+      expect(cards()[0]?.classList.contains('command-card--canceled')).toBe(true);
+      await act(async () =>
+        send({
+          type: 'turn.completed',
+          taskId,
+          turnId,
+          seq: 8,
+          state: 'completed',
+          diff: [],
+          message: message({ id: 'a', author: 'assistant', content: '説明続き' }),
+        }),
+      );
+      expect(cards()).toHaveLength(1);
+      expect(container.textContent?.split('説明続き')).toHaveLength(2);
+    });
+  },
+);
+
+it.each([
+  ['説明[^1]', '[^1]: 補足内容\n\n結果', 'note'],
+  ['説明[^1] と補足[^1]', '[^1]: 補足内容\n\n結果', 'note'],
+  ['説明[^1]\n\n[^1]: 補足内容', '結果', 'note'],
+  ['説明[^1]', '結果\n\n[^1]: 補足内容', 'note'],
+  [
+    '説明[^1]',
+    '結果\n\n[^1]: 補足内容 [参照][guide]\n\n[guide]: https://example.org/help',
+    'linked-note',
+  ],
+  ['説明[参照][guide]', '結果\n\n[guide]: file:///invalid', 'unsafe'],
+  ['説明[参照][guide]', '[guide]: https://example.org/help\n\n結果', 'link'],
+  ['[guide]: https://example.org/help\n\n説明', '[参照][guide]結果', 'reverse'],
+  ['説明[参照][guide]\n\n[guide]: https://example.org/help', '結果', 'local'],
+])(
+  'preserves document references across command boundaries: %s / %s',
+  async (first, second, kind) => {
+    const taskId = 'task-1',
+      turnId = 'turn-1';
+    const prefix = first + '\n\n',
+      content = prefix + second;
+    const user = message({ id: 'u' }),
+      answer = message({ id: 'a', author: 'assistant', content });
+    const card = commandCard('one');
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    send({ type: 'turn.accepted', taskId, turnId, seq: 1, userMessage: user });
+    send({ type: 'message.delta', seq: 2, taskId, turnId, messageId: 'a', delta: prefix });
+    send({
+      type: 'command.started',
+      seq: 3,
+      taskId,
+      turnId,
+      command: { ...card.command, state: 'running' },
+    });
+    send({ type: 'message.delta', seq: 4, taskId, turnId, messageId: 'a', delta: second });
+    const check = (container: HTMLElement) => {
+      const state = useAppStore.getState();
+      const active = state.turnByTask[taskId];
+      const projected = timelineOrder(
+        taskId,
+        state.messagesByTask[taskId]!,
+        state.commandsByTask[taskId]!,
+        state.displayOrdersByTask[taskId],
+        active?.status === 'running' ? active : undefined,
+      );
+      const pieces = projected.byReply.get('a') ?? projected.live;
+      expect(pieces.map((piece) => (piece.kind === 'text' ? piece.content : '')).join('')).toBe(
+        content,
+      );
+      expect(container.querySelectorAll('.command-card')).toHaveLength(1);
+      if (kind === 'note' || kind === 'linked-note') {
+        expect(container.querySelectorAll('[data-footnotes]')).toHaveLength(1);
+        expect(container.textContent?.split('補足内容')).toHaveLength(2);
+      }
+      if (kind === 'unsafe') {
+        expect(container.querySelector('a')).toBeNull();
+        expect(container.querySelector('.md-link-plain')?.textContent).toBe('参照');
+      } else if (kind !== 'note') {
+        expect(container.querySelectorAll('a[href="https://example.org/help"]')).toHaveLength(1);
+      }
+      const text = visible(container);
+      expect(text[0]).toContain('説明');
+      expect(text[1]).toBe('one');
+      expect(text[2]).toContain('結果');
+    };
+    await render(check);
+    send({ type: 'command.completed', seq: 5, taskId, turnId, command: card.command });
+    send({
+      type: 'turn.completed',
+      seq: 6,
+      taskId,
+      turnId,
+      state: 'completed',
+      diff: [],
+      message: answer,
+    });
+    await render(check);
+    const order = useAppStore.getState().displayOrdersByTask[taskId]!.get(turnId)!;
+    vi.stubGlobal('sprintCoder', {
+      tasks: { messages: async () => [user, answer] },
+      commands: { list: async () => [card.command], outputTail: async () => ({ items: [] }) },
+      turns: {
+        snapshot: async () => ({
+          lastSeq: 6,
+          activeTurn: null,
+          queued: [],
+          displayOrders: [order],
+          knownTurnIds: [turnId],
+        }),
+        subscribe: () => () => undefined,
+      },
+    });
+    await useAppStore.getState().selectTask(taskId);
+    await render(check);
+    useAppStore.setState(initial, true);
+    await useAppStore.getState().selectTask(taskId);
+    expect(useAppStore.getState().messagesByTask[taskId]?.[1]?.content).toBe(content);
+    await render(check);
+  },
+);

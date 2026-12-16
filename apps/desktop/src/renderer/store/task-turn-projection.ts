@@ -21,6 +21,8 @@ export type TurnRuntimeState = {
   finishedAt?: number;
   streamingMessageId: string | null;
   streamingContent: string;
+  /** A pre-order snapshot cannot replay starts at or before its lastSeq. */
+  legacyCommandPlacement?: true;
 };
 
 /** One Task's Turn/queue display. Sequence recovery, Task selection and effects belong to the store.
@@ -44,7 +46,7 @@ export type TaskTurnEvent = Extract<
 >;
 
 export function hydrateTaskTurn(
-  snapshot: Pick<TurnSnapshot, 'activeTurn' | 'queued'>,
+  snapshot: Pick<TurnSnapshot, 'activeTurn' | 'queued' | 'displayOrders' | 'knownTurnIds'>,
 ): TaskTurnProjection {
   const active = snapshot.activeTurn;
   return {
@@ -59,6 +61,11 @@ export function hydrateTaskTurn(
           startedAt: active.startedAtEpochMs,
           streamingMessageId: active.messageId,
           streamingContent: active.streamedText,
+          // Current Main omits empty orders but always includes the snapshot's Turn IDs.
+          ...(snapshot.displayOrders === undefined &&
+            snapshot.knownTurnIds === undefined && {
+              legacyCommandPlacement: true as const,
+            }),
         }
       : undefined,
     queued: snapshot.queued,

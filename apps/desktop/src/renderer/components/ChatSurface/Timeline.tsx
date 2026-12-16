@@ -410,7 +410,7 @@ export function Timeline({
         <MessageBubble
           key={'text-' + item.seq}
           author="assistant"
-          content={item.content}
+          content={item.markdown ?? item.content}
           isStreaming={streaming}
           {...(!streaming &&
             index === items.length - 1 &&
