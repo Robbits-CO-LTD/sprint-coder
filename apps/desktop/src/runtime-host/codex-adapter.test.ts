@@ -453,41 +453,62 @@ describe('Codex runtime probe', () => {
     ['read_file', 'read_file'],
     ['exec_command', 'sprint_exec_command'],
     ['write_stdin', 'sprint_write_stdin'],
+    ['apply_patch', 'sprint_apply_patch'],
   ])(
     'routes host tool %s through %s with native environments disabled',
     async (providerName, toolName) => {
       const root = await mkdtemp(join(tmpdir(), 'sprint-coder-managed-codex-'));
       temporaryRoots.push(root);
-      const script = join(root, 'managed-codex.mjs');
-      await writeFile(
-        script,
-        [
-          "import { createInterface } from 'node:readline';",
-          'const send = (value) => process.stdout.write(`${JSON.stringify(value)}\\n`);',
-          "createInterface({ input: process.stdin }).on('line', (line) => {",
-          '  const message = JSON.parse(line);',
-          "  if (message.method === 'initialize') send({ jsonrpc: '2.0', id: message.id, result: {} });",
-          "  if (message.method === 'skills/extraRoots/set') send({ jsonrpc: '2.0', id: message.id, result: {} });",
-          "  if (message.method === 'skills/list') send({ jsonrpc: '2.0', id: message.id, result: { data: [{ cwd: message.params.cwds[0], skills: [], errors: [] }] } });",
-          "  if (message.method === 'thread/start') {",
-          "    if (message.params.sandbox !== 'read-only' || message.params.environments?.length !== 0) process.exit(21);",
-          `    if (message.params.dynamicTools?.[0]?.name !== ${JSON.stringify(toolName)}) process.exit(22);`,
-          "    if (!message.params.developerInstructions?.includes('host-tools integration')) process.exit(23);",
-          "    if (message.params.approvalPolicy !== 'never') process.exit(24);",
-          "    send({ jsonrpc: '2.0', id: message.id, result: { thread: { id: 'thread-managed' } } });",
-          '  }',
-          "  if (message.method === 'turn/start') {",
-          "    send({ jsonrpc: '2.0', id: message.id, result: {} });",
-          "    send({ jsonrpc: '2.0', method: 'turn/started', params: {} });",
-          "    send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { itemId: 'preamble', delta: '実行します。' } });",
-          `    send({ jsonrpc: '2.0', id: 'managed-call', method: 'item/tool/call', params: { threadId: 'thread-managed', turnId: 'turn-1', callId: 'call-read', namespace: null, tool: ${JSON.stringify(toolName)}, arguments: { path: 'README.md' } } });`,
-          '  }',
-          "  if (message.id === 'managed-call' && message.result?.success === true) {",
-          "    setTimeout(() => send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { status: 'completed' } } }), 80);",
-          '  }',
-          '});',
-        ].join('\n'),
-      );
+      vi.stubEnv('CODEX_HOME', join(root, 'empty'));
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        fixtureStop: vi.fn(async () => true),
+      });
+      processMock.spawn.mockReturnValueOnce(child);
+      const send = (value: object) =>
+        child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
+      let threadParams: unknown;
+      let managedResult: unknown;
+      child.stdin.on('data', (line: Buffer) => {
+        const message = JSON.parse(line.toString());
+        if (message.id === undefined) return;
+        queueMicrotask(() => {
+          if (message.id === 'managed-call') {
+            managedResult = message.result;
+            send({ method: 'turn/completed', params: { turn: { status: 'completed' } } });
+            return;
+          }
+          if (message.method === 'thread/start') threadParams = message.params;
+          const result =
+            message.method === 'skills/list'
+              ? { data: [{ cwd: root, skills: [], errors: [] }] }
+              : message.method === 'thread/start'
+                ? { thread: { id: 'thread-managed' } }
+                : {};
+          send({ id: message.id, result });
+          if (message.method !== 'turn/start') return;
+          send({ method: 'turn/started', params: {} });
+          send({
+            method: 'item/agentMessage/delta',
+            params: { itemId: 'preamble', delta: '実行します。' },
+          });
+          send({
+            id: 'managed-call',
+            method: 'item/tool/call',
+            params: {
+              threadId: 'thread-managed',
+              turnId: 'turn-1',
+              callId: 'call-read',
+              namespace: null,
+              tool: toolName,
+              arguments: { path: 'README.md' },
+            },
+          });
+        });
+      });
+      child.stdin.once('finish', () => child.emit('close', 0));
       const registry = new ToolRegistry();
       registry.register(
         createToolDefinition({
@@ -528,7 +549,7 @@ describe('Codex runtime probe', () => {
       // also timed out healthy post-approval IPC on a loaded runner.
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const failures: unknown[] = [];
-      const adapter = new CodexRuntimeAdapter(120_000, process.execPath, [script]);
+      const adapter = new CodexRuntimeAdapter(120_000, 'fixture', [], root);
       const completed = new Promise<void>((resolve) => {
         adapter.start(
           'managed-tool-turn',
@@ -578,6 +599,14 @@ describe('Codex runtime probe', () => {
         vi.useRealTimers();
         await adapter.cancel('managed-tool-turn');
       }
+      expect(threadParams).toMatchObject({
+        sandbox: 'read-only',
+        environments: [],
+        approvalPolicy: 'never',
+        developerInstructions: expect.stringContaining('host-tools integration'),
+        dynamicTools: [expect.objectContaining({ name: toolName })],
+      });
+      expect(managedResult).toMatchObject({ success: true });
       expect(calls).toEqual([
         {
           callId: 'call-read',
@@ -1224,6 +1253,14 @@ describe('Codex runtime probe', () => {
 
   it('uses the interactive app-server transport for the immutable managed profile', () => {
     expect(buildCodexArgs('auto').slice(0, 3)).toEqual(['app-server', '--listen', 'stdio://']);
+  });
+
+  it('directs Codex to the managed edit tool when provided', () => {
+    const guidance = CODEX_MANAGED_TOOL_GUIDANCE.replace(/\s+/gu, ' ');
+    expect(guidance).toContain('The built-in apply_patch always fails');
+    expect(guidance).toContain(
+      'When the sprint_apply_patch host tool is provided, use it to edit files, with a JSON object matching its input schema (no raw patch string).',
+    );
   });
 
   it('tells Codex to wait for a host call that waits on its approval card (issue #1303)', () => {

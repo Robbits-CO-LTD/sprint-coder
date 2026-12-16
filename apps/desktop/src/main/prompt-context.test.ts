@@ -311,6 +311,7 @@ describe('prompt context compiler', () => {
             tool('exec_command', 'command.exec', 'command', 'write'),
             tool('write_stdin', 'command.stdin', 'command', 'write'),
             tool('read_file', 'workspace.read', 'workspace', 'read'),
+            tool('apply_patch', 'workspace.patch', 'workspace', 'write'),
           ]),
           providerId,
         },
@@ -319,14 +320,16 @@ describe('prompt context compiler', () => {
         agent: {
           role: 'subagent',
           mode: 'write-capable',
-          parentToolNames: ['exec_command', 'read_file'],
+          parentToolNames: ['exec_command', 'read_file', 'apply_patch'],
         },
       });
       const commandName = providerId === 'codex' ? 'sprint_exec_command' : 'exec_command';
+      const patchName = providerId === 'codex' ? 'sprint_apply_patch' : 'apply_patch';
       expect(compiled.context.tools.map(({ name }) => name).sort()).toEqual(
-        [commandName, 'read_file'].sort(),
+        [commandName, 'read_file', patchName].sort(),
       );
       expect(compiled.content).toContain(commandName);
+      expect(compiled.content).toContain(`- ${patchName} [id=workspace.patch;`);
       expect(compiled.content).toContain('Workerのコマンドは外部と通信できない');
       expect(compiled.content).not.toContain('write_stdin');
       expect(compiled.context.tools.find(({ name }) => name === commandName)?.id).toBe(
