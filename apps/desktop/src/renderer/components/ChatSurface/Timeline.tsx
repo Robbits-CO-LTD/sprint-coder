@@ -23,7 +23,7 @@ import {
 } from '../../lib/team-execution-display';
 import { TeamActivityCard, TeamActivityGroup } from '../TeamActivityCard';
 import { ArrowDown, ArrowUp } from '../icons';
-import { MessageBubble } from '../MessageBubble';
+import { MessageBubble, OrderedReply } from '../MessageBubble';
 import { RunCard } from '../RunCard';
 import { ApprovalCard } from '../ApprovalCard';
 import { timelineOrder } from './Timeline.order';
@@ -130,9 +130,27 @@ export function Timeline({
   const turn = useAppStore((s) => s.turnByTask[taskId]);
   const setDraft = useAppStore((s) => s.setDraft);
   const draftIsEmpty = useAppStore((s) => !s.draftByTask[taskId]);
-  function handleUseIssueDraft(text: string): void {
+  const selected = useAppStore((s) => s.selectedTaskId === taskId);
+  function handleUseIssueDraft(text: string, message?: ChatMessage): void {
     const current = useAppStore.getState();
-    if (current.selectedTaskId === taskId && !current.draftByTask[taskId]) setDraft(taskId, text);
+    if (variant !== 'main' || current.selectedTaskId !== taskId || current.draftByTask[taskId])
+      return;
+    if (!message) return setDraft(taskId, text);
+    const id = message.turnId;
+    const latest = current.turnByTask[taskId];
+    if (
+      !id ||
+      message.taskId !== taskId ||
+      (latest?.turnId === id && latest.status !== 'completed') ||
+      current.interruptedTurnIdsByTask[taskId]?.includes(id) ||
+      current.canceledTurnIdsByTask[taskId]?.includes(id) ||
+      current.turnFailuresByTask[taskId]?.[id] ||
+      current.messagesByTask[taskId]
+        ?.filter((m) => m.author === 'assistant' && m.turnId === id)
+        .at(-1) !== message
+    )
+      return;
+    setDraft(taskId, text);
   }
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn);
   const approvals = useAppStore((s) => s.approvalsByTask[taskId]) ?? NO_APPROVALS;
@@ -392,7 +410,7 @@ export function Timeline({
   function renderCard(card: (typeof commands)[number]) {
     return (
       <CommandCard
-        key={'command-' + card.command.id}
+        key={JSON.stringify([taskId, card.command.turnId, card.command.id])}
         taskId={taskId}
         card={card}
         desktopAction={desktopActionByCall.get(
@@ -402,24 +420,56 @@ export function Timeline({
     );
   }
 
-  function renderItems(items: typeof ordered.live, streaming: boolean) {
-    return items.map((item, index) =>
-      item.kind === 'command' ? (
-        renderCard(item.card)
-      ) : (
-        <MessageBubble
-          key={'text-' + item.seq}
-          author="assistant"
-          content={item.markdown ?? item.content}
-          isStreaming={streaming}
-          {...(!streaming &&
-            index === items.length - 1 &&
-            variant === 'main' &&
-            draftIsEmpty && { onUseIssueDraft: handleUseIssueDraft })}
-        />
-      ),
+  function renderItems(items: typeof ordered.live, streaming: boolean, message?: ChatMessage) {
+    if (!items.length) return null;
+    let source = '';
+    const cards = [];
+    for (const item of items) {
+      if (item.kind === 'text') source += item.content;
+      else cards.push({ offset: source.length, element: renderCard(item.card) });
+    }
+    const tail = items.at(-1);
+    const id = message?.turnId;
+    const final =
+      message &&
+      id &&
+      ordered.replies.get(id) === message &&
+      (turn?.turnId !== id || turn.status === 'completed') &&
+      !turnFailures?.[id] &&
+      !canceledTurnIds.includes(id) &&
+      !interruptedTurnIds.includes(id);
+    return (
+      <OrderedReply
+        source={source}
+        cards={cards}
+        isStreaming={streaming}
+        finalSource={
+          final && tail?.kind === 'text'
+            ? message.workContent
+              ? message.content
+              : tail.content
+            : ''
+        }
+        {...(message &&
+          variant === 'main' &&
+          selected &&
+          draftIsEmpty && {
+            onUseIssueDraft: (text: string) => handleUseIssueDraft(text, message),
+          })}
+      />
     );
   }
+
+  // Keep the transient row in the same React child list as its durable successor.
+  type Standalone = { turnId: string; items: typeof ordered.live; streaming: boolean };
+  const rows: (ChatMessage | Standalone)[] = [];
+  for (const message of messages) {
+    rows.push(message);
+    const items = ordered.withoutReply.get(message.id);
+    if (items && message.turnId) rows.push({ turnId: message.turnId, items, streaming: false });
+  }
+  if (turn && ordered.live.length)
+    rows.push({ turnId: turn.turnId, items: ordered.live, streaming: true });
 
   return (
     <GraphTaskContext.Provider value={taskId}>
@@ -483,7 +533,13 @@ export function Timeline({
             <TeamActivityCard key={activity.id} activity={activity} />
           ))}
 
-          {messages.map((message) => {
+          {rows.map((message) => {
+            if ('items' in message)
+              return (
+                <div key={JSON.stringify([taskId, message.turnId])} style={{ display: 'contents' }}>
+                  {renderItems(message.items, message.streaming)}
+                </div>
+              );
             if (message.turnId && awaiting?.has(message.turnId)) return null;
             const messageActivities = activityGroups.byMessageId[message.id] ?? [];
             const showRunCardAfter =
@@ -566,9 +622,12 @@ export function Timeline({
                 : null;
             const failure = failureMarkerByMessage.get(message.id);
             return (
-              <div key={message.id} style={{ display: 'contents' }}>
+              <div
+                key={projected?.length ? JSON.stringify([taskId, message.turnId]) : message.id}
+                style={{ display: 'contents' }}
+              >
                 {projected ? (
-                  renderItems(projected, stillRunning)
+                  renderItems(projected, stillRunning, message)
                 ) : (
                   <MessageBubble
                     author={message.author}
@@ -692,7 +751,6 @@ export function Timeline({
             />
           )}
 
-          {renderItems(ordered.live, true)}
           {approvals.map((approval) => (
             <ApprovalCard
               key={approval.id}

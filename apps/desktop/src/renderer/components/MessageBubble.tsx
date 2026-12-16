@@ -1,4 +1,5 @@
 import { parseGithubActionInput } from '../../github-issue-request';
+import type { ReactNode } from 'react';
 import type { ChatMessage } from '../types/sprint-coder';
 import { Markdown, StandardPreBlock } from './Markdown';
 
@@ -8,6 +9,7 @@ type Props = {
   attachments?: ChatMessage['attachments'];
   isStreaming?: boolean;
   onUseIssueDraft?: (text: string) => void;
+  rendered?: ReactNode;
 };
 
 export function MessageBubble({
@@ -16,6 +18,7 @@ export function MessageBubble({
   attachments = [],
   isStreaming = false,
   onUseIssueDraft,
+  rendered,
 }: Props) {
   if (author === 'system') {
     return (
@@ -47,7 +50,7 @@ export function MessageBubble({
     );
   }
 
-  const issueDraft = isStreaming ? null : issueDraftFromReply(content);
+  const issueDraft = isStreaming || !content ? null : issueDraftFromReply(content);
   return (
     <div
       className="msg msg-assistant"
@@ -62,7 +65,7 @@ export function MessageBubble({
             </StandardPreBlock>
           </>
         ) : (
-          <Markdown content={content} isStreaming={isStreaming} />
+          (rendered ?? <Markdown content={content} isStreaming={isStreaming} />)
         )}
         {issueDraft !== null && onUseIssueDraft && (
           <button
@@ -75,6 +78,65 @@ export function MessageBubble({
         )}
       </div>
     </div>
+  );
+}
+
+export function OrderedReply({
+  source,
+  cards,
+  finalSource,
+  isStreaming,
+  onUseIssueDraft,
+}: {
+  source: string;
+  cards: { offset: number; element: ReactNode }[];
+  finalSource: string;
+  isStreaming: boolean;
+  onUseIssueDraft?: (text: string) => void;
+}) {
+  const offsets = cards.map((card) => card.offset);
+  const start = source.length - finalSource.length;
+  const lastStart = offsets.at(-1) ?? 0;
+  const draft =
+    !isStreaming &&
+    finalSource &&
+    start >= lastStart &&
+    (finalSource.match(/^[ \t]*タイトル[ \t]*[:：]/gmu)?.length ?? 0) === 1 &&
+    issueDraftFromReply(finalSource)
+      ? finalSource
+      : '';
+  // Only a genuine separate draft needs its own bubble inside a longer tail.
+  if (draft && start > lastStart) offsets.push(start);
+  const draftIndex = offsets.length;
+  // A verbatim draft replaces only its own Markdown, never the generated
+  // footnote list from earlier parts of the document.
+  if (draft && !draft.includes('```')) offsets.push(source.length);
+  return (
+    <Markdown
+      content={source}
+      isStreaming={isStreaming}
+      layout={{
+        offsets,
+        render(sections) {
+          return sections.flatMap((section, i) => {
+            const content = i === draftIndex ? draft : '';
+            return [
+              section && (
+                <MessageBubble
+                  key={'body-' + i}
+                  author="assistant"
+                  rendered={section}
+                  content={content}
+                  isStreaming={isStreaming}
+                  {...(onUseIssueDraft && { onUseIssueDraft })}
+                />
+              ),
+              cards[i]?.element,
+            ];
+          });
+        },
+      }}
+    />
   );
 }
 
