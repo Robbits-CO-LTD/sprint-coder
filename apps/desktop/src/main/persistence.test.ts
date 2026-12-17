@@ -2765,6 +2765,210 @@ if (runsWithElectronAbi)
       }
     });
 
+    function finishComparison(
+      { persistence, taskId, begin }: ReturnType<typeof comparisonFixture>,
+      reported?: string | null,
+      selected = 'alpha',
+    ) {
+      const { comparison } = begin();
+      const { event } = persistence.completeTurnAndFinishGoal(
+        taskId,
+        comparison.turnId,
+        'completed',
+        undefined,
+        undefined,
+        reported === undefined ? undefined : { ...comparison, selected, reported },
+      );
+      if (event.type !== 'turn.completed') throw new Error('Expected a completion');
+      return event;
+    }
+
+    it('projects only committed comparisons through the requested sequence without changing replay', () => {
+      const fixture = comparisonFixture();
+      const { persistence, taskId, db, begin, path, connection } = fixture;
+      try {
+        const first = finishComparison(fixture, 'beta');
+        const old = finishComparison(fixture);
+        persistence.recordTurnResolution(taskId, old.turnId, {
+          resolvedProvider: 'localai',
+          resolvedModel: 'beta',
+        });
+        const missing = finishComparison(fixture, null);
+        const hidden = finishComparison(fixture, 'sk-fixture');
+        const last = finishComparison(fixture, 'alpha');
+        const { comparison } = begin();
+        persistence.cancelTurn(taskId, comparison.turnId);
+        persistence.setTaskModelSelection(taskId, {
+          connectionId: connection.id,
+          requestedProvider: connection.providerId,
+          requestedModel: 'sk-fixture',
+        });
+        const withheld = finishComparison(fixture, 'sk-fixture', 'sk-fixture');
+        expect(withheld).toMatchObject({ modelComparison: { selected: null, reported: null } });
+        const snapshot = persistence.snapshot(taskId);
+        const replay = persistence.listEventsAfter(taskId, 0);
+        const messages = persistence.listMessages(taskId);
+        const before = db.prepare('SELECT payload_json FROM turn_events ORDER BY seq').all();
+        const read = (through: number, after = 0) =>
+          persistence.listComparedCompletions(taskId, through, after);
+        expect(read(first.seq - 1)).toEqual([]);
+        expect(read(old.seq)).toEqual([first]);
+        expect(read(last.seq, first.seq)).toEqual([missing, hidden, last]);
+        expect(read(snapshot.lastSeq)).toEqual([first, missing, hidden, last, withheld]);
+        expect(read(last.seq, last.seq)).toEqual([]);
+        expect(read(last.seq, snapshot.lastSeq)).toEqual([]);
+        expect(read(last.seq - 0.5)).toEqual([]);
+        expect(read(Number.NaN)).toEqual([]);
+        expect(read(last.seq, -1)).toEqual([]);
+        expect(persistence.listEventsAfter(taskId, 0)).toEqual(replay);
+        expect(persistence.snapshot(taskId)).toEqual(snapshot);
+        expect(persistence.listMessages(taskId)).toEqual(messages);
+        expect(db.prepare('SELECT payload_json FROM turn_events ORDER BY seq').all()).toEqual(
+          before,
+        );
+        expect(JSON.stringify(replay)).not.toMatch(/modelComparison|sk-fixture/);
+        persistence.close();
+        const reopened = new SqlitePersistenceClient(path);
+        try {
+          expect(reopened.listComparedCompletions(taskId, snapshot.lastSeq)).toEqual([
+            first,
+            missing,
+            hidden,
+            last,
+            withheld,
+          ]);
+          db.prepare('DELETE FROM tasks WHERE id=?').run(taskId);
+          expect(db.prepare('SELECT * FROM turn_model_comparisons').all()).toEqual([]);
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        db.close();
+        persistence.close();
+      }
+    });
+
+    it('rejects inconsistent comparison owners, terminal rows and duplicate completions independently', () => {
+      const fixture = comparisonFixture();
+      const { persistence, taskId, db } = fixture;
+      try {
+        const other = persistence.createTask('Other').id;
+        const first = finishComparison(fixture, 'beta');
+        const second = finishComparison(fixture, 'beta');
+        const read = () => persistence.listComparedCompletions(taskId, second.seq);
+        expect(persistence.listComparedCompletions(other, second.seq)).toEqual([]);
+        const raw = db
+          .prepare('SELECT payload_json FROM turn_events WHERE task_id=? AND seq=?')
+          .get(taskId, first.seq) as { payload_json: string };
+        const event = turnEventSchema.parse(JSON.parse(raw.payload_json));
+        if (event.type !== 'turn.completed' || !event.message) throw new Error('fixture');
+        // Commit each change before reading from the client's separate connection.
+        const check = (
+          sql: string,
+          bad: unknown,
+          original: unknown,
+          ...keys: (string | number)[]
+        ) => {
+          const update = db.prepare(sql);
+          expect(update.run(bad, ...keys).changes).toBe(1);
+          expect(read()).toEqual([second]);
+          expect(update.run(original, ...keys).changes).toBe(1);
+          expect(read()).toEqual([first, second]);
+        };
+        check(
+          'UPDATE turn_model_comparisons SET task_id=? WHERE turn_id=?',
+          other,
+          taskId,
+          first.turnId,
+        );
+        const otherMessage = comparedTurnCompletionSchema.parse(second).message.id;
+        check(
+          'UPDATE turn_model_comparisons SET message_id=? WHERE turn_id=?',
+          otherMessage,
+          event.message.id,
+          first.turnId,
+        );
+        check(
+          'UPDATE turns SET assistant_message_id=? WHERE id=?',
+          otherMessage,
+          event.message.id,
+          first.turnId,
+        );
+        check('UPDATE turns SET state=? WHERE id=?', 'failed', 'completed', first.turnId);
+        check(
+          'UPDATE messages SET content=? WHERE id=?',
+          'changed',
+          event.message.content,
+          event.message.id,
+        );
+        check(
+          'UPDATE messages SET turn_id=? WHERE id=?',
+          second.turnId,
+          first.turnId,
+          event.message.id,
+        );
+        check(
+          'UPDATE turn_model_comparisons SET selected_model=? WHERE turn_id=?',
+          'other',
+          'alpha',
+          first.turnId,
+        );
+        check(
+          'UPDATE turn_model_comparisons SET reported_model=? WHERE turn_id=?',
+          'sk-fixture',
+          'beta',
+          first.turnId,
+        );
+        check(
+          'UPDATE turn_model_comparisons SET reported_model=? WHERE turn_id=?',
+          'other',
+          'beta',
+          first.turnId,
+        );
+        check(
+          'UPDATE turn_events SET schema_version=? WHERE task_id=? AND seq=?',
+          2,
+          1,
+          taskId,
+          first.seq,
+        );
+        for (const payload of [
+          '{',
+          JSON.stringify({ ...event, resolvedModel: 'other' }),
+          JSON.stringify({ ...event, taskId: other }),
+          JSON.stringify({ ...event, turnId: second.turnId }),
+          JSON.stringify({ ...event, seq: second.seq }),
+          JSON.stringify({ ...event, state: 'failed' }),
+          JSON.stringify({ ...event, message: { ...event.message, author: 'user' } }),
+          JSON.stringify({ ...event, message: { ...event.message, id: randomUUID() } }),
+          JSON.stringify({ ...event, message: { ...event.message, content: ' ' } }),
+        ])
+          check(
+            'UPDATE turn_events SET payload_json=? WHERE task_id=? AND seq=?',
+            payload,
+            raw.payload_json,
+            taskId,
+            first.seq,
+          );
+        expect(read()).toEqual([first, second]);
+        db.prepare(
+          `INSERT INTO turn_events(id,task_id,turn_id,seq,type,payload_json,created_at)
+          SELECT ?,task_id,turn_id,?,type,?,created_at FROM turn_events WHERE task_id=? AND seq=?`,
+        ).run(
+          randomUUID(),
+          second.seq + 1,
+          JSON.stringify({ ...event, seq: second.seq + 1 }),
+          taskId,
+          first.seq,
+        );
+        expect(persistence.listComparedCompletions(taskId, second.seq + 1)).toEqual([second]);
+        expect(persistence.listComparedCompletions(taskId, second.seq + 1, second.seq)).toEqual([]);
+      } finally {
+        db.close();
+        persistence.close();
+      }
+    });
+
     it('stores Codex work updates separately from the final user-facing conclusion', () => {
       const { persistence } = createPersistence();
       const task = persistence.createTask();

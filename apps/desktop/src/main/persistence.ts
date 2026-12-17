@@ -20837,6 +20837,91 @@ ${stopNotice}`,
     ).map(toStepSnapshot);
   }
 
+  // Comparison-aware readers only. Never enrich the persisted JSON or the legacy replay.
+  listComparedCompletions(
+    taskId: string,
+    throughSeq: number,
+    afterSeq = 0,
+  ): ComparedTurnCompletion[] {
+    this.assertTask(taskId);
+    if (
+      !Number.isSafeInteger(throughSeq) ||
+      !Number.isSafeInteger(afterSeq) ||
+      afterSeq < 0 ||
+      throughSeq <= afterSeq
+    )
+      return [];
+
+    // Count terminals before applying the lower bound: a duplicate after a replay
+    // cursor cannot stand in for a success already covered by the snapshot.
+    const rows = this.db
+      .prepare(
+        `
+      WITH terminal AS (
+        SELECT turn_id, MIN(seq) AS seq FROM turn_events
+        WHERE task_id = @taskId AND type = 'turn.completed' AND seq <= @throughSeq
+        GROUP BY turn_id HAVING COUNT(*) = 1
+      )
+      SELECT e.seq, e.payload_json, c.turn_id, c.message_id, c.selected_model, c.reported_model,
+             t.requested_model, t.resolved_model, m.content
+      FROM terminal x
+      JOIN turn_events e ON e.task_id = @taskId AND e.seq = x.seq
+      JOIN turn_model_comparisons c ON c.task_id = e.task_id AND c.turn_id = x.turn_id
+      JOIN turns t ON t.id = c.turn_id AND t.task_id = c.task_id
+        AND t.assistant_message_id = c.message_id AND t.state = 'completed'
+      JOIN messages m ON m.id = c.message_id AND m.task_id = c.task_id
+        AND m.turn_id = c.turn_id AND m.author = 'assistant'
+      WHERE e.schema_version = 1 AND x.seq > @afterSeq ORDER BY x.seq
+    `,
+      )
+      .all({ taskId, throughSeq, afterSeq }) as {
+      seq: number;
+      payload_json: string;
+      turn_id: string;
+      message_id: string;
+      selected_model: string | null;
+      reported_model: string | null;
+      requested_model: string | null;
+      resolved_model: string | null;
+      content: string;
+    }[];
+
+    return rows.flatMap((row) => {
+      const legacy = turnEventSchema.safeParse(parseRecordedJson(row.payload_json));
+      if (!legacy.success || legacy.data.type !== 'turn.completed') return [];
+      const event = legacy.data;
+      const selected = displayableId(row.selected_model);
+      const reported = displayableId(row.reported_model);
+      const resolvedModel = reported ?? selected;
+      if (
+        event.taskId !== taskId ||
+        event.turnId !== row.turn_id ||
+        event.seq !== row.seq ||
+        event.message?.id !== row.message_id ||
+        typeof row.content !== 'string' ||
+        event.message.content !== clampMessageText(row.content) ||
+        selected !== row.selected_model ||
+        reported !== row.reported_model ||
+        selected !== displayableId(row.requested_model) ||
+        resolvedModel !== row.resolved_model ||
+        (event.resolvedModel !== undefined && event.resolvedModel !== resolvedModel)
+      )
+        return [];
+      const result = comparedTurnCompletionSchema.safeParse({
+        ...event,
+        ...(resolvedModel === null ? {} : { resolvedModel }),
+        modelComparison: {
+          taskId,
+          turnId: row.turn_id,
+          messageId: row.message_id,
+          selected,
+          reported,
+        },
+      });
+      return result.success ? [result.data] : [];
+    });
+  }
+
   listEventsAfter(taskId: string, afterSeq: number): TurnEvent[] {
     this.assertTask(taskId);
     return (
