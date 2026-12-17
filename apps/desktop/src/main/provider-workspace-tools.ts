@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { EditEffectRefusedError } from './edit-saga';
+import { PatchValidationError } from './structured-patch';
 import { releaseScreenshotPicturesForTurn } from './desktop-control-screenshot';
 import { readdir, realpath } from 'node:fs/promises';
 import type { Dirent } from 'node:fs';
@@ -68,6 +71,9 @@ import {
   executeWorkspacePatchBatch,
   parseBatchInput,
   type WorkspacePatchDeps,
+  type HandoffCreateCall,
+  type HandoffCreateRequest,
+  requireNewHandoff,
 } from './workspace-patch-tool';
 import { resolveWorkspaceToolRoot } from './workspace-root-resolution';
 import { ManagedCommandSessions } from './managed-command-sessions';
@@ -628,6 +634,8 @@ type WorkspaceToolDeps = Readonly<{
   lifecycle?: (event: ManagedToolLifecycleEvent) => void;
   command?: CommandToolBoundary;
   workspaceEdit?: WorkspacePatchDeps;
+  /** Only Main may identify an explicit handoff. null denotes an ordinary edit. */
+  handoffFor?(context: ToolExecutionContext, callId: string): HandoffCreateRequest | null;
   team?: {
     coordinator: TeamCoordinator;
     listModelCandidates?: ExecuteTeamToolOptions['listModelCandidates'];
@@ -715,6 +723,29 @@ type PreparedWorkspaceInput = Readonly<{
     callId: string;
   }>;
 }>;
+
+type HandoffSlot = {
+  receipt?: Readonly<
+    HandoffCreateCall['target'] & {
+      operationId: string;
+      result: Readonly<Awaited<ReturnType<typeof executeWorkspaceCreateFile>>>;
+    }
+  >;
+  detach?: () => void;
+};
+
+function safeCreatePath(path: string) {
+  return (
+    !!path && !isAbsolute(path) && !win32.parse(path).root && !path.split(/[\\/]/).includes('..')
+  );
+}
+
+function unconfirmedCreate() {
+  return new WorkspaceToolRejection(
+    'CREATE_UNCONFIRMED',
+    'File creation could not be confirmed. Do not retry or choose a different name.',
+  );
+}
 
 const issuedPreparedInputs = new WeakSet<object>();
 
@@ -886,24 +917,10 @@ export class ManagedCodingHarness {
       this.broker.registerImplementation({
         toolId: WORKSPACE_CREATE_FILE_TOOL.toolId,
         implementationKind: 'built-in',
-        prepare: (input, context, control) =>
-          this.prepareMutation('create', input, context, control.callId),
+        prepare: (input, context, control) => this.prepareCreate(input, context, control.callId),
         resourceClaims: (input) => workspaceClaims(input as PreparedWorkspaceInput, 'write'),
-        execute: (input, context) => {
-          const prepared = input as PreparedWorkspaceInput;
-          return executeWorkspaceCreateFile(
-            prepared.raw,
-            context,
-            deps.workspaceEdit!,
-            prepared.guard,
-            {
-              workspace: prepared.workspace,
-              ...(prepared.mutationBinding === undefined
-                ? {}
-                : { mutationBinding: prepared.mutationBinding }),
-            },
-          );
-        },
+        execute: (input, context, control) =>
+          this.executeCreate(input as PreparedWorkspaceInput, context, control),
       });
       if (deps.workspaceEdit.supportsPatch !== false)
         this.broker.registerImplementation({
@@ -1148,16 +1165,21 @@ export class ManagedCodingHarness {
   }
 
   finishTurn(taskId: string, turnId: string): void {
+    const key = JSON.stringify([taskId, turnId]);
+    this.handoffs.get(key)?.detach?.();
+    this.handoffs.delete(key);
     releaseScreenshotPicturesForTurn(taskId, turnId);
     this.graphReads.finishTurn(taskId, turnId);
     this.deps.graphs?.finishTurn?.(taskId, turnId);
     this.broker.finishTurn(taskId, turnId);
     this.revisions.finishTurn({ taskId, turnId });
-    this.providersByTurn.delete(JSON.stringify([taskId, turnId]));
+    this.providersByTurn.delete(key);
     this.auxiliaryByTurn.delete(JSON.stringify([taskId, turnId]));
   }
 
   async dispose(): Promise<void> {
+    for (const slot of this.handoffs.values()) slot.detach?.();
+    this.handoffs.clear();
     await this.commandSessions?.dispose();
     await this.broker.dispose();
   }
@@ -1807,6 +1829,209 @@ export class ManagedCodingHarness {
         matches.length >= request.maxResults ||
         candidates.files.length > searchedFiles,
     };
+  }
+
+  // Keep Main-only information off the frozen input (also used by authorization and audit).
+  private readonly handoffs = new Map<string, HandoffSlot>();
+  private readonly createCalls = new WeakMap<
+    PreparedWorkspaceInput,
+    { callId: string; handoff?: HandoffCreateCall }
+  >();
+
+  private async prepareCreate(input: unknown, context: ToolExecutionContext, callId: string) {
+    const key = JSON.stringify([context.taskId, context.turnId]);
+    // Once reserved, a missing classification must not fall back to ordinary creation.
+    // The broker already rejects an identical call ID. A competing call cannot replace it.
+    if (this.handoffs.has(key))
+      throw new WorkspaceToolRejection(
+        'HANDOFF_RESERVED',
+        'Another call represents this handoff. Check its outcome. Do not create another file.',
+      );
+    let request: HandoffCreateRequest | null;
+    try {
+      request = this.deps.handoffFor ? this.deps.handoffFor(context, callId) : null;
+    } catch {
+      throw unconfirmedCreate();
+    }
+    if (request === null) {
+      try {
+        const prepared = await this.prepareMutation('create', input, context, callId);
+        this.createCalls.set(prepared, { callId });
+        return prepared;
+      } catch {
+        throw new WorkspaceToolRejection(
+          'TOOL_EXECUTION_FAILED',
+          'Workspace tool execution failed',
+        );
+      }
+    }
+    // Reserve synchronously, including the wait for the card. Failure never authorizes a retry.
+    const slot: HandoffSlot = {};
+    this.handoffs.set(key, slot);
+    try {
+      const messageId = request.messageId;
+      const operationId = requireNewHandoff(request, context, callId);
+      const prepared = await this.prepareMutation('create', input, context, callId);
+      const content = (prepared.raw as { content: string }).content;
+      const target = Object.freeze({
+        taskId: context.taskId,
+        turnId: context.turnId,
+        callId,
+        messageId,
+        policyEpoch: context.policyEpoch,
+        rootId: prepared.rootId,
+        path: prepared.relativePath,
+        contentHash: createHash('sha256').update(content).digest('hex'),
+      });
+      if (!safeCreatePath(target.path)) throw new Error();
+      const current = () => {
+        try {
+          return (
+            this.handoffs.get(key) === slot &&
+            this.deps.policyEpochFor(context.taskId) === context.policyEpoch
+          );
+        } catch {
+          return false;
+        }
+      };
+      if (!current()) throw new Error();
+      this.createCalls.set(prepared, {
+        callId,
+        handoff: { request, target, operationId, current },
+      });
+      return prepared;
+    } catch {
+      throw unconfirmedCreate();
+    }
+  }
+
+  private async executeCreate(
+    prepared: PreparedWorkspaceInput,
+    context: ToolExecutionContext,
+    control: { callId: string; authorizationDecision?: string; signal?: AbortSignal },
+  ) {
+    const binding = this.createCalls.get(prepared);
+    this.createCalls.delete(prepared);
+    const handoff = binding?.handoff;
+    if (
+      !binding ||
+      binding.callId !== control.callId ||
+      (handoff && control.authorizationDecision !== 'allow_once')
+    )
+      throw new WorkspaceToolRejection(
+        'CREATE_UNAVAILABLE',
+        'File creation did not receive the required approval.',
+      );
+    if (
+      prepared.guard.rootId !== prepared.rootId ||
+      prepared.guard.originalTargetPath !== prepared.relativePath
+    )
+      throw unconfirmedCreate();
+    let result: Awaited<ReturnType<typeof executeWorkspaceCreateFile>>;
+    try {
+      result = await executeWorkspaceCreateFile(
+        prepared.raw,
+        context,
+        this.deps.workspaceEdit!,
+        prepared.guard,
+        {
+          workspace: prepared.workspace,
+          ...(prepared.mutationBinding === undefined
+            ? {}
+            : { mutationBinding: prepared.mutationBinding }),
+        },
+        handoff && { ...handoff, current: () => !control.signal?.aborted && handoff.current() },
+      );
+    } catch (error) {
+      if (!handoff)
+        throw new WorkspaceToolRejection(
+          'TOOL_EXECUTION_FAILED',
+          'Workspace tool execution failed',
+        );
+      if (error instanceof PatchValidationError && error.code === 'DESTINATION_EXISTS')
+        throw new WorkspaceToolRejection(
+          'DESTINATION_EXISTS',
+          'The destination already exists. Do not overwrite it.',
+        );
+      if (error instanceof EditEffectRefusedError)
+        throw new WorkspaceToolRejection('CREATE_REFUSED', 'The file creation was refused.');
+      throw unconfirmedCreate();
+    }
+    if (result.state === 'restored')
+      throw new WorkspaceToolRejection('CREATE_RESTORED', 'File creation was rolled back.');
+    // Only handoffs have already passed the issued Saga identity check in executeWorkspaceCreateFile.
+    if (handoff && result.state === 'recovery_required')
+      throw new WorkspaceToolRejection(
+        'CREATE_RECOVERY_REQUIRED',
+        'File creation requires recovery. Do not retry or create another file.',
+      );
+    if (result.state !== 'committed') throw unconfirmedCreate();
+    const { rootId, sagaId, state, kind } = result;
+    const path = isAbsolute(result.path)
+      ? relative(prepared.guard.workspacePath, prepared.guard.resolvedPath)
+      : result.path;
+    if (
+      rootId !== prepared.rootId ||
+      result.path !== prepared.relativePath ||
+      !safeCreatePath(path)
+    )
+      throw unconfirmedCreate();
+    if (handoff) {
+      const slot = this.handoffs.get(JSON.stringify([context.taskId, context.turnId]));
+      if (
+        !slot ||
+        !handoff.current() ||
+        control.signal?.aborted ||
+        !result.absolutePath ||
+        rootId !== handoff.target.rootId ||
+        path !== handoff.target.path
+      )
+        throw unconfirmedCreate();
+      slot.receipt = Object.freeze({
+        ...handoff.target,
+        operationId: handoff.operationId,
+        result: Object.freeze(result),
+      });
+      if (control.signal) {
+        const abort = () => {
+          delete slot.receipt;
+        };
+        control.signal.addEventListener('abort', abort, { once: true });
+        slot.detach = () => control.signal?.removeEventListener('abort', abort);
+      }
+    }
+    // The Codex bridge serializes this object directly, without provider-tool-result.
+    return { rootId, path, sagaId, state, kind };
+  }
+
+  /** Main must transfer this once before finishTurn clears it, then discard it unless
+   * the original answer completes. A history lookup cannot supply a missing live result. */
+  takeHandoffResult(owner: {
+    taskId: string;
+    turnId: string;
+    messageId: string;
+    callId: string;
+    operationId: string;
+    sagaId: string;
+  }) {
+    const slot = this.handoffs.get(JSON.stringify([owner.taskId, owner.turnId]));
+    const receipt = slot?.receipt;
+    if (
+      !slot ||
+      !receipt ||
+      receipt.messageId !== owner.messageId ||
+      receipt.callId !== owner.callId ||
+      receipt.operationId !== owner.operationId ||
+      receipt.result.sagaId !== owner.sagaId
+    )
+      return null;
+    slot.detach?.();
+    delete slot.receipt;
+    try {
+      return this.deps.policyEpochFor(owner.taskId) === receipt.policyEpoch ? receipt : null;
+    } catch {
+      return null;
+    }
   }
 
   private async prepareMutation(
