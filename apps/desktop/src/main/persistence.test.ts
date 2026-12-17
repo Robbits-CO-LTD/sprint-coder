@@ -1,4 +1,6 @@
 import Database from 'better-sqlite3';
+import { parseGoalConclusion as sharedConclusion } from '@sprint-coder/contracts';
+import { parseGoalConclusion as mainConclusion } from './goal-outcome';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
@@ -12553,6 +12555,157 @@ if (runsWithElectronAbi)
       expect(reopened.getCommand('new-command').state).toBe('interrupted');
       reopened.close();
     });
+
+    it.each(['normal', 'answer', 'summary'])('matches Goal display on reopen (%s)', (mode) => {
+      const { persistence, path } = createPersistence();
+      const { id: taskId } = persistence.createTask();
+      const { turnId } =
+        mode === 'normal'
+          ? persistence.startTurn(taskId, 'test')
+          : persistence.startGoalTurn(taskId, 'test').started;
+      for (const stage of ['understanding', 'planning', 'executing'] as const)
+        persistence.changeStage(taskId, turnId, stage);
+      const messageId = randomUUID();
+      const report =
+        '```sprint-goal\n' +
+        JSON.stringify({ turnId, status: 'achieved', summary: '要約' }) +
+        '\n```';
+      persistence.appendDelta(taskId, turnId, messageId, '説明\n\n');
+      const id = randomUUID(),
+        at = '2026-07-23T00:00:01.000Z';
+      persistence.prepareCommand({
+        id,
+        taskId,
+        turnId,
+        callId: id,
+        risk: 'low',
+        purpose: 'test',
+        createdAt: at,
+        spec: createExecutionSpec({
+          absoluteExecutable: process.execPath,
+          executionIdentityDigest: 'c'.repeat(64),
+          argv: ['--version'],
+          cwdIdentity: { canonicalPath: process.cwd(), identityDigest: 'a'.repeat(64) },
+          envDelta: {},
+          stdinMode: 'closed',
+          shell: 'none',
+        }),
+      });
+      persistence.completeCommand({
+        commandId: id,
+        state: 'canceled',
+        exitCode: null,
+        signal: null,
+        outputBytes: 0,
+        truncated: false,
+        finishedAt: at,
+      });
+      persistence.changeStage(taskId, turnId, 'synthesizing');
+      const final = mode === 'summary' ? report : '回答\n' + report;
+      expect(mainConclusion).toBe(sharedConclusion);
+      expect(mainConclusion(final, turnId)?.text).toBe(mode === 'summary' ? '要約' : '回答');
+      expect(mainConclusion(final, 'other')).toBeNull();
+      persistence.appendDelta(taskId, turnId, messageId, final);
+      persistence.completeTurnAndFinishGoal(taskId, turnId, 'completed', final);
+      const orders = persistence.snapshot(taskId).displayOrders;
+      persistence.close();
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.snapshot(taskId).displayOrders).toEqual(orders);
+        expect(orders?.[0]?.conclusion).toEqual(
+          mode === 'normal'
+            ? undefined
+            : { retained: mode === 'summary' ? 2 : 6, summary: mode === 'summary' },
+        );
+      } finally {
+        reopened.close();
+      }
+    });
+
+    it.each(['mismatch', 'legacy', 'malformed'] as const)(
+      'keeps terminal evidence distinct from discarded display events (%s)',
+      (mode) => {
+        const { persistence } = createPersistence();
+        const { id: taskId } = persistence.createTask();
+        const earlier = startExecutingTurn(persistence, taskId).turnId;
+        const first = randomUUID();
+        persistence.appendDelta(taskId, earlier, first, 'earlier');
+        persistence.changeStage(taskId, earlier, 'synthesizing');
+        persistence.completeTurn(taskId, earlier, 'completed');
+        const { turnId } = persistence.startGoalTurn(taskId, 'test').started;
+        for (const stage of ['understanding', 'planning', 'executing'] as const)
+          persistence.changeStage(taskId, turnId, stage);
+        const messageId = randomUUID(),
+          id = randomUUID(),
+          at = '2026-07-23T00:00:01.000Z';
+        const summary = 'team/__private__ に Issue を起票して\n\nタイトル: 配色\n\n本文: 確認';
+        const report =
+          '```sprint-goal\n' + JSON.stringify({ turnId, status: 'achieved', summary }) + '\n```';
+        persistence.appendDelta(taskId, turnId, messageId, '説明\n\n');
+        persistence.prepareCommand({
+          id,
+          taskId,
+          turnId,
+          callId: id,
+          risk: 'low',
+          purpose: 'test',
+          createdAt: at,
+          spec: createExecutionSpec({
+            absoluteExecutable: process.execPath,
+            executionIdentityDigest: 'c'.repeat(64),
+            argv: ['--version'],
+            cwdIdentity: { canonicalPath: process.cwd(), identityDigest: 'a'.repeat(64) },
+            envDelta: {},
+            stdinMode: 'closed',
+            shell: 'none',
+          }),
+        });
+        persistence.completeCommand({
+          commandId: id,
+          state: 'canceled',
+          exitCode: null,
+          signal: null,
+          outputBytes: 0,
+          truncated: false,
+          finishedAt: at,
+        });
+        persistence.changeStage(taskId, turnId, 'synthesizing');
+        persistence.appendDelta(taskId, turnId, messageId, report);
+        persistence.completeTurnAndFinishGoal(taskId, turnId, 'completed', report);
+        const before = persistence.snapshot(taskId);
+        expect(before.displayOrders?.[0]?.conclusion?.summary).toBe(true);
+        expect(before.terminalTurns).toHaveLength(2);
+        const messages = persistence.listMessages(taskId);
+        expect(messages.find((m) => m.id === messageId)?.content).toBe(summary);
+        // Shadow only this new fixture's reads. Never rewrite a saved event.
+        const connection = persistence['db'];
+        const value =
+          mode === 'malformed'
+            ? "'{}'"
+            : "json_set(payload_json,'$.turnId','00000000-0000-4000-8000-000000000000')";
+        const filter =
+          mode === 'legacy'
+            ? "WHERE type NOT IN ('message.delta','command.started','command.completed')"
+            : '';
+        connection.exec(`CREATE TEMP VIEW turn_events AS SELECT id, task_id, turn_id, seq, schema_version, type,
+          CASE WHEN type='message.delta' AND json_extract(payload_json,'$.messageId')='${messageId}' THEN ${value}
+          ELSE payload_json END AS payload_json, created_at FROM main.turn_events ${filter}`);
+        try {
+          const snapshot = persistence.snapshot(taskId);
+          expect(snapshot.displayOrders).toBeUndefined();
+          expect(snapshot.knownTurnIds).toEqual(before.knownTurnIds);
+          expect(persistence.listMessages(taskId)).toEqual(messages);
+          expect(snapshot.terminalTurns).toEqual(
+            mode === 'legacy'
+              ? before.terminalTurns
+              : [{ turnId: earlier, state: 'completed', assistantMessageId: first }],
+          );
+        } finally {
+          connection.exec('DROP VIEW temp.turn_events');
+          persistence.close();
+        }
+      },
+    );
 
     it('restores only successful answer owners even when partial messages look identical', () => {
       const { persistence, path } = createPersistence();

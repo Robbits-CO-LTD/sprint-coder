@@ -53,7 +53,7 @@ export function MessageBubble({
     );
   }
 
-  if (!isStreaming && (!requireDraftAction || onUseIssueDraft)) {
+  if (!isStreaming) {
     const draft = issueDraftFromReply(content);
     if (draft)
       return (
@@ -61,7 +61,8 @@ export function MessageBubble({
           source={content}
           cards={[]}
           start={0}
-          draft={draft}
+          candidate={draft}
+          allowDraft={!requireDraftAction || !!onUseIssueDraft}
           isStreaming={false}
           onUseIssueDraft={onUseIssueDraft}
           isDraftCurrent={isDraftCurrent}
@@ -93,40 +94,88 @@ type ReplyProps = DraftActions & {
   isStreaming: boolean;
 };
 
-export function OrderedReply({ finalSource, ...reply }: ReplyProps & { finalSource: string }) {
-  const start = reply.source.length - finalSource.length;
+export function OrderedReply({
+  finalSource,
+  detachedAnswer,
+  ...reply
+}: ReplyProps & { finalSource: string; detachedAnswer?: string | undefined }) {
+  const source =
+    detachedAnswer === undefined ? reply.source : reply.source + '\n\n' + detachedAnswer;
+  const answer = detachedAnswer ?? finalSource;
+  const start = source.length - answer.length;
+  // Cards in the discarded report sit exactly at the end of the retained text.
   const draft =
     !reply.isStreaming &&
-    finalSource &&
-    reply.source.endsWith(finalSource) &&
-    start >= (reply.cards.at(-1)?.offset ?? 0)
-      ? issueDraftFromReply(finalSource)
+    answer &&
+    source.endsWith(answer) &&
+    !reply.cards.some((card) => card.offset > start && card.offset < source.length)
+      ? issueDraftFromReply(answer)
       : null;
-  return <ReplyDocument {...reply} start={start} draft={draft} />;
+  return (
+    <ReplyDocument
+      {...reply}
+      source={source}
+      start={start}
+      candidate={draft}
+      workEnd={detachedAnswer === undefined ? undefined : reply.source.length}
+      // A separate block can also be a verified legacy answer. Timeline
+      // withholds the action for summaries and unverified fallback rows.
+      allowDraft={!!reply.onUseIssueDraft}
+    />
+  );
 }
 
-type Draft = { text: string; fenced: boolean };
+type Draft = { text: string; fenced: boolean; repository: string };
 
 function ReplyDocument({
   source,
   cards,
   isStreaming,
   start,
-  draft,
+  candidate,
+  workEnd,
+  allowDraft,
   onUseIssueDraft,
   isDraftCurrent,
-}: ReplyProps & { start: number; draft: Draft | null }) {
-  const offsets = cards.map((card) => card.offset);
-  if (draft && start > (offsets.at(-1) ?? 0)) offsets.push(start);
-  const index = offsets.length;
-  // Keep the generated document footer separate from the range that owns the actions.
-  if (draft) offsets.push(source.length);
+}: ReplyProps & {
+  start: number;
+  candidate: Draft | null;
+  allowDraft: boolean;
+  workEnd?: number | undefined;
+}) {
+  // Draft actions disappear once the input is populated. The original
+  // destination must remain legible even without those controls.
+  const draft = allowDraft ? candidate : null;
+  const slots = [...cards];
+  let index = slots.length;
+  if (draft) {
+    while (index && slots[index - 1]!.offset > start) index--;
+    if (start > (slots[index - 1]?.offset ?? 0)) {
+      slots.splice(index, 0, { offset: start, element: null });
+      index++;
+    }
+    // A trailing card already separates the proposal from the document footer.
+    if (index === slots.length) slots.push({ offset: source.length, element: null });
+  }
+  const offsets = slots.map((slot) => slot.offset);
+  // The parser already rejected non-identical link destinations. Locate only
+  // the repository on the instruction line, never a reference in the body.
+  const repoAt = candidate && !candidate.fenced ? candidate.text.indexOf(candidate.repository) : -1;
   return (
     <Markdown
       content={source}
       isStreaming={isStreaming}
       layout={{
         offsets,
+        workEnd,
+        ...(candidate && repoAt >= 0
+          ? {
+              repository: {
+                start: start + repoAt,
+                end: start + repoAt + candidate.repository.length,
+              },
+            }
+          : {}),
         render(sections, crossed, blocks) {
           return sections.flatMap((section, i) => {
             const block = blocks[i];
@@ -163,7 +212,7 @@ function ReplyDocument({
                   )}
                 </AssistantBubble>
               ),
-              cards[i]?.element,
+              slots[i]?.element,
             ];
           });
         },
@@ -232,7 +281,27 @@ function resolveDraft(block: Element, source: string, start: number, draft: Draf
     const expected = (draft.text + '\n').replaceAll('\r\n', '\n');
     if (value?.type !== 'text' || value.value.replaceAll('\r\n', '\n') !== expected) return null;
   }
-  return { ...draft, plain: !draft.fenced && isPlainDraft(block, source, start) };
+  const plain = !draft.fenced && isPlainDraft(block, source, start);
+  if (!draft.fenced && !plain) {
+    // An indivisible construct crossing the target can still hide characters.
+    // Do not authorize a draft on the strength of a later mention of the repo.
+    const first = block.children.find((child) => child.type === 'element');
+    if (!first || first.type !== 'element') return null;
+    const visible = (node: Element): string =>
+      node.children
+        .map((child) =>
+          child.type === 'text' ? child.value : child.type === 'element' ? visible(child) : '',
+        )
+        .join('');
+    if (
+      !visible(first)
+        .trimStart()
+        .replace(/^https:\/\/github\.com\//iu, '')
+        .startsWith(draft.repository)
+    )
+      return null;
+  }
+  return { ...draft, plain };
 }
 
 function DraftBody({
@@ -296,7 +365,7 @@ function issueDraftFromReply(content: string): Draft | null {
   }
   const parsed = parseGithubActionInput(candidate);
   return parsed?.kind === 'create' && parsed.request.action === 'issue'
-    ? { text: candidate, fenced: blocks.length > 1 }
+    ? { text: candidate, fenced: blocks.length > 1, repository: parsed.request.repository }
     : null;
 }
 

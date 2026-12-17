@@ -2173,3 +2173,45 @@ it('checks display ownership fields, increasing seq and compact payloads', () =>
     expect(turnDisplayOrderSchema.safeParse({ ...order, parts }).success).toBe(false);
   }
 });
+
+it('requires the entire matching stream and bound report for display evidence', () => {
+  const turnId = 't';
+  const report =
+    '```sprint-goal\n' + JSON.stringify({ turnId, status: 'achieved', summary: '要約' }) + '\n```';
+  function match(raw: string, work: string, content: string, id = 'a') {
+    const matcher = contracts.displayConclusionMatcher('a', work, content);
+    for (let i = 0; i < raw.length; i += 3) matcher.append(raw.slice(i, i + 3));
+    return matcher.finish({
+      taskId: 'task',
+      turnId,
+      throughSeq: 2,
+      parts: [
+        { kind: 'command', commandId: 'cmd', seq: 1 },
+        { kind: 'text', messageId: id, seq: 2, length: raw.length },
+      ],
+    });
+  }
+  const body = '説明😀\n\n結論';
+  const raw = body + '\r\n' + report + ' '.repeat(17000);
+  const order = match(raw, '説明😀', '結論');
+  expect(order.conclusion).toEqual({ retained: body.length, summary: false });
+  expect(contracts.turnDisplayOrderSchema.parse(order)).toEqual(order);
+  for (const retained of [-1, 0.5, raw.length]) {
+    expect(
+      contracts.turnDisplayOrderSchema.safeParse({
+        ...order,
+        conclusion: { retained, summary: false },
+      }).success,
+    ).toBe(false);
+  }
+  expect(match(raw, '', raw).conclusion).toBeUndefined();
+  expect(match(raw.replace('"t"', '"z"'), '説明😀', '結論').conclusion).toBeUndefined();
+  expect(match(raw.replace('結論', '別文'), '説明😀', '結論').conclusion).toBeUndefined();
+  expect(match(raw, '説明😀', '結論', 'other').conclusion).toBeUndefined();
+  expect(match('説明\n\n' + report, '説明', '要約').conclusion).toEqual({
+    retained: 2,
+    summary: true,
+  });
+  expect(match(report, '', '要約').conclusion).toEqual({ retained: 0, summary: true });
+  expect(match(report, '', '結論').conclusion).toBeUndefined();
+});

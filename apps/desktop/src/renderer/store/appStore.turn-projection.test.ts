@@ -553,7 +553,7 @@ describe('Task Turn subscription projection boundary', () => {
         expect(result.workByRequest.size).toBe(0);
         return result.byReply
           .get('reply')
-          ?.map((item) => (item.kind === 'text' ? item.content : item.card.command.id));
+          ?.map((item) => (item.kind === 'command' ? item.card.command.id : item.content));
       };
       const send = h.subscriptions[2]!.listener;
       if (future) {
@@ -758,7 +758,7 @@ describe('Task Turn subscription projection boundary', () => {
         return [
           ...[...order.afterRequest.values()].flat().map((card) => card.command.id),
           ...[...order.live, ...[...order.byReply.values()].flat()].map((item) =>
-            item.kind === 'text' ? item.content : item.card.command.id,
+            item.kind === 'command' ? item.card.command.id : item.content,
           ),
         ];
       };
@@ -870,4 +870,51 @@ describe('Task Turn subscription projection boundary', () => {
       });
     },
   );
+  it('applies the Goal proof only to its own snapshot plus later deltas', async () => {
+    const taskId = 'task-a',
+      turnId = 'turn-a';
+    const report =
+      '```sprint-goal\n' +
+      JSON.stringify({ turnId, status: 'achieved', summary: '要約' }) +
+      '\n```';
+    const data = snapshot(2, turnId, '説明');
+    data.displayOrders = [
+      {
+        taskId,
+        turnId,
+        throughSeq: 2,
+        parts: [
+          { kind: 'text', messageId: 'reply', seq: 1, length: 2 },
+          { kind: 'command', commandId: 'cmd', seq: 2 },
+        ],
+      },
+    ];
+    const { subscriptions } = harness([Promise.resolve(data)]);
+    await useAppStore.getState().selectTask(taskId);
+    const send = subscriptions[0]!.listener;
+    send(delta(3, '回答\n' + report));
+    const done: TurnEvent = {
+      type: 'turn.completed',
+      taskId,
+      turnId,
+      seq: 4,
+      state: 'completed',
+      diff: [],
+      message: {
+        id: 'reply',
+        taskId,
+        turnId,
+        author: 'assistant',
+        content: '説明回答',
+        attachments: [],
+        createdAt,
+      },
+    };
+    send(done);
+    send(done);
+    expect(useAppStore.getState().displayOrdersByTask[taskId]?.get(turnId)?.conclusion).toEqual({
+      retained: 4,
+      summary: false,
+    });
+  });
 });

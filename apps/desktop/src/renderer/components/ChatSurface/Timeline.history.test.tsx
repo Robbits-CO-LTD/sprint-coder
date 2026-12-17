@@ -731,6 +731,52 @@ function draftRow(kind: string, content = draftSource) {
 }
 
 describe.each(['normal', 'legacy', 'ordered', 'split'])('bound draft %s', (kind) => {
+  it.each([
+    'team/__private__',
+    '\nteam/__private__',
+    '  \n \t\nteam/__private__',
+    'team/_x_',
+    'a-b/.github',
+    'A9/R-1.2_x',
+    'team/a__b',
+    'team/__x__.y_',
+    'team/project.',
+    'team/-_-',
+    'https://github.com/team/__private__/',
+    '[https://github.com/team/__private__](https://github.com/team/__private__)',
+    'a'.repeat(39) + '/' + 'b'.repeat(100),
+  ])('shows the parsed repository %s alongside the original actions', async (target) => {
+    const repo = target
+      .trimStart()
+      .replace(/^\[?https:\/\/github.com\//, '')
+      .split(']')[0]!
+      .replace(/\/$/, '');
+    const value =
+      draftSource.replace('https://github.com/team/repo', target) + ' 参照[^1]\n\n[^1]: 補足';
+    draftRow(kind, value);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    await render(async (root) => {
+      const wrap = root.querySelector('.md-pre-wrap')!;
+      expect(wrap.textContent).toContain(repo);
+      expect(wrap.textContent).not.toContain('team/private');
+      expect(root.querySelectorAll('[data-footnotes] li')).toHaveLength(1);
+      await act(async () => wrap.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(value);
+      await act(async () => transfer(root)!.click());
+      expect(root.querySelector('textarea')?.value).toBe(value);
+      expect(transfer(root)).toBeUndefined();
+      expect(root.querySelector('.md-pre-wrap')).toBeNull();
+      const displayed = Array.from(
+        root.querySelectorAll('.msg-assistant'),
+        (row) => row.textContent,
+      ).join('');
+      expect(displayed).toContain(repo);
+      expect(displayed).not.toContain('team/private');
+      expect(root.querySelectorAll('[data-footnotes] li')).toHaveLength(1);
+    }, true);
+  });
+
   it('keeps both proposals visible without a combined action', async () => {
     draftRow(kind, draftSource + '\n' + draftSource);
     await render((root) => {
@@ -1677,3 +1723,439 @@ it.each([
     await render(check);
   },
 );
+
+it.each([false, true])(
+  'retains the open command through Goal completion (summary %s)',
+  async (summary) => {
+    const taskId = 'task-1',
+      turnId = 'turn-1';
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    const result = summary ? draftSource : '回答';
+    const report =
+      '```sprint-goal\n' +
+      JSON.stringify({ turnId, status: 'achieved', summary: result }) +
+      '\n```';
+    const delta = (seq: number, value: string) =>
+      send({ type: 'message.delta', taskId, turnId, seq, messageId: 'a', delta: value });
+    send({ type: 'turn.accepted', taskId, turnId, seq: 1, userMessage: message({ id: 'u' }) });
+    delta(2, '説明\n\n');
+    send({
+      type: 'command.started',
+      taskId,
+      turnId,
+      seq: 3,
+      command: { ...commandCard('one').command, state: 'running' },
+    });
+    delta(4, summary ? report.slice(0, 10) : result + '\n');
+    send({
+      type: 'command.started',
+      taskId,
+      turnId,
+      seq: 5,
+      command: { ...commandCard('two').command, state: 'running' },
+    });
+    delta(6, summary ? report.slice(10) : report);
+    await render(async (root) => {
+      const card = root.querySelector('.command-card')!;
+      await act(async () =>
+        card.querySelector<HTMLButtonElement>('footer button:last-child')!.click(),
+      );
+      const log = card.querySelector<HTMLElement>('[role=log]')!;
+      log.scrollTop = 12;
+      await act(async () =>
+        send({
+          type: 'turn.completed',
+          taskId,
+          turnId,
+          seq: 7,
+          state: 'completed',
+          diff: [],
+          message: message({ id: 'a', author: 'assistant', workContent: '説明', content: result }),
+        }),
+      );
+      expect(root.querySelector('.command-card')).toBe(card);
+      expect(card.querySelector('[role=log]')).toBe(log);
+      expect(log.scrollTop).toBe(12);
+      expect(root.querySelectorAll('.command-card')).toHaveLength(2);
+      expect(root.textContent?.split('説明')).toHaveLength(2);
+      expect(root.textContent).not.toContain('sprint-goal');
+      expect(root.textContent?.split(summary ? '配色ボタン' : '回答')).toHaveLength(2);
+      expect(transfer(root)).toBeUndefined();
+      expect(root.querySelector('.md-pre-wrap')).toBeNull();
+    });
+  },
+);
+
+const literalDraft = draftSource.replace('https://github.com/team/repo', 'team/__private__');
+
+function goalCardAnswer(
+  work: string,
+  answer: string,
+  mode: 'split' | 'unsplit' | 'across' | 'summary' | 'corrupt' = 'summary',
+) {
+  const taskId = 'task-1',
+    turnId = 'turn-1';
+  const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+  useAppStore.setState({ selectedTaskId: taskId });
+  const summary = mode === 'summary' || mode === 'corrupt';
+  const report =
+    fence +
+    'sprint-goal\n' +
+    JSON.stringify({
+      turnId: mode === 'corrupt' ? 'turn-2' : turnId,
+      status: 'achieved',
+      summary: summary ? answer : '完了',
+    }) +
+    '\n' +
+    fence;
+  const delta = (seq: number, value: string) =>
+    send({ type: 'message.delta', taskId, turnId, seq, messageId: 'a', delta: value });
+  const card = (seq: number, id: string) =>
+    send({
+      type: 'command.started',
+      taskId,
+      turnId,
+      seq,
+      command: { ...commandCard(id).command, state: 'running' },
+    });
+  send({ type: 'turn.accepted', taskId, turnId, seq: 1, userMessage: message({ id: 'u' }) });
+  delta(2, work + '\n\n');
+  card(3, 'one');
+  const tail = (summary ? '' : answer + '\n\n') + report;
+  const cut = mode === 'across' ? 8 : tail.length - report.length + 10;
+  delta(4, tail.slice(0, cut));
+  card(5, 'two');
+  delta(6, tail.slice(cut));
+  send({
+    type: 'turn.completed',
+    taskId,
+    turnId,
+    seq: 7,
+    state: 'completed',
+    diff: [],
+    message: message({
+      id: 'a',
+      author: 'assistant',
+      ...(mode === 'unsplit'
+        ? { content: work + '\n\n' + answer }
+        : { workContent: work, content: answer }),
+    }),
+  });
+  const order = useAppStore.getState().displayOrdersByTask[taskId]!.get(turnId)!;
+  if (mode === 'corrupt') expect(order.conclusion).toBeUndefined();
+  else expect(order.conclusion?.summary).toBe(summary);
+  return order;
+}
+
+it.each(['normal', 'ordered', 'split'])(
+  'keeps the target literal when emphasis ends on another line (%s)',
+  async (kind) => {
+    const value = 'team/__private に Issue を起票して\nタイトル: 修正__\n本文: **確認**';
+    draftRow(kind, value);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    await render(async (root) => {
+      const text = () =>
+        Array.from(root.querySelectorAll('.msg-assistant'), (row) => row.textContent).join('');
+      expect(text()).toContain('team/__private');
+      expect(text()).not.toContain('team/private');
+      expect(root.querySelector('.md-pre-wrap strong')?.textContent).toBe('確認');
+      await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(value);
+      await act(async () => transfer(root)!.click());
+      expect(root.querySelector('textarea')?.value).toBe(value);
+      expect(text()).toContain('team/__private');
+      expect(transfer(root)).toBeUndefined();
+    }, true);
+  },
+);
+
+it('keeps a split proposal actionable before a card inside the removed report', async () => {
+  goalCardAnswer('説明', literalDraft, 'split');
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const cards = root.querySelectorAll('.command-card');
+    const draft = root.querySelector('.md-pre-wrap');
+    expect(root.textContent).toContain('team/__private__');
+    expect(draft).not.toBeNull();
+    expect(
+      cards[0]!.compareDocumentPosition(draft!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      draft!.compareDocumentPosition(cards[1]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    const use = transfer(root)!;
+    const copy = draft!.querySelector<HTMLButtonElement>('.md-copy-btn')!;
+    await act(async () => copy.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(literalDraft);
+    await act(async () => use.click());
+    expect(root.querySelector('textarea')?.value).toBe(literalDraft);
+    expect(transfer(root)).toBeUndefined();
+    expect(root.querySelectorAll('.command-card')[1]).toBe(cards[1]);
+    expect(
+      Array.from(root.querySelectorAll('.msg-assistant'), (row) => row.textContent).join(''),
+    ).toContain('team/__private__');
+  }, true);
+});
+
+it.each(['unsplit', 'across'] as const)(
+  'does not authorize earlier or divided text (%s)',
+  async (mode) => {
+    goalCardAnswer('説明', literalDraft, mode);
+    await render((root) => {
+      expect(root.querySelectorAll('.command-card')).toHaveLength(2);
+      expect(transfer(root)).toBeUndefined();
+      expect(root.querySelector('.md-pre-wrap')).toBeNull();
+    });
+  },
+);
+
+it.each(['valid', 'omitted', 'corrupt'] as const)(
+  'never enables actions on a mismatched projection (%s)',
+  async (mode) => {
+    const order = goalCardAnswer('説明', literalDraft, mode === 'corrupt' ? 'corrupt' : 'summary');
+    if (mode === 'omitted') {
+      const { conclusion, ...without } = order;
+      expect(conclusion?.summary).toBe(true);
+      useAppStore.setState({ displayOrdersByTask: { 'task-1': new Map([['turn-1', without]]) } });
+    }
+    await render((root) => {
+      expect(root.textContent?.split('配色ボタン')).toHaveLength(2);
+      expect(root.querySelectorAll('.command-card')).toHaveLength(2);
+      expect(transfer(root)).toBeUndefined();
+      expect(root.querySelector('.md-pre-wrap')).toBeNull();
+    });
+  },
+);
+
+it('rejects stale draft actions when an order stops matching its answer', async () => {
+  draftRow('ordered', literalDraft);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const use = transfer(root)!;
+    const copy = root.querySelector<HTMLButtonElement>('.md-copy-btn')!;
+    const order = useAppStore.getState().displayOrdersByTask['task-1']!.get('turn-1')!;
+    const parts = order.parts.map((part) =>
+      part.kind === 'text' ? { ...part, length: part.length + 1 } : part,
+    );
+    await act(async () => {
+      useAppStore.setState({
+        displayOrdersByTask: { 'task-1': new Map([['turn-1', { ...order, parts }]]) },
+      });
+      use.click();
+      copy.click();
+    });
+    expect(writeText).not.toHaveBeenCalled();
+    expect(useAppStore.getState().draftByTask['task-1'] ?? '').toBe('');
+    expect(transfer(root)).toBeUndefined();
+  });
+});
+
+it('shares footnotes and diagram limits with a trailing Goal summary', async () => {
+  const block = fence + 'mermaid\n' + 'a\n'.repeat(301) + fence + '\n\n';
+  goalCardAnswer(
+    '説明[^1]\n\n' + block.repeat(4).trimEnd(),
+    '要約\n\n[^1]: 固有補足\n\n' + block.trimEnd(),
+  );
+  await render((root) => {
+    expect(root.querySelectorAll('code.language-mermaid')).toHaveLength(4);
+    expect(root.querySelectorAll('code.language-mermaid-fallback')).toHaveLength(1);
+    expect(root.querySelectorAll('sup')).toHaveLength(1);
+    expect(root.querySelectorAll('[data-footnotes] li')).toHaveLength(1);
+    expect(root.textContent?.split('固有補足')).toHaveLength(2);
+    expect(root.textContent?.split('要約')).toHaveLength(2);
+    const summary = Array.from(root.querySelectorAll('p')).find((p) => p.textContent === '要約')!;
+    expect(
+      root.querySelectorAll('.command-card')[1]!.compareDocumentPosition(summary) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(transfer(root)).toBeUndefined();
+  });
+});
+
+it('keeps the summary after all cards even if the work fence is unclosed', async () => {
+  goalCardAnswer('~~~text\n作業中', '独立した要約');
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const summary = Array.from(root.querySelectorAll('p')).find(
+      (p) => p.textContent === '独立した要約',
+    )!;
+    expect(
+      root.querySelectorAll('.command-card')[1]!.compareDocumentPosition(summary) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(root.querySelector('pre')?.textContent).toBe('作業中\n');
+    await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('作業中\n');
+    expect(transfer(root)).toBeUndefined();
+  });
+});
+
+it.each(['<!-- 注記', '<pre>例', '~~~~text\n作業中'])(
+  'isolates an unfinished block from a summary with references (%s)',
+  async (open) => {
+    goalCardAnswer('説明[^1]\n\n' + open, '**独立した要約**\n\n[^1]: 注釈本文');
+    await render((root) => {
+      const summary = root.querySelector('strong');
+      expect(summary?.textContent).toBe('独立した要約');
+      expect(
+        root.querySelectorAll('.command-card')[1]!.compareDocumentPosition(summary!) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(root.querySelectorAll('sup')).toHaveLength(1);
+      expect(root.querySelectorAll('[data-footnotes] li')).toHaveLength(1);
+      expect(root.textContent?.split('注釈本文')).toHaveLength(2);
+      expect(transfer(root)).toBeUndefined();
+    });
+  },
+);
+
+it.each([true, false])(
+  'preserves ordinary code copy without reauthorizing a broken projection (request %s)',
+  async (request) => {
+    goalCardAnswer('説明', fence + 'text\n' + literalDraft + '\n' + fence, 'corrupt');
+    if (!request) {
+      const saved = useAppStore.getState().messagesByTask['task-1']!;
+      useAppStore.setState({
+        messagesByTask: { 'task-1': saved.filter((row) => row.author !== 'user') },
+      });
+    }
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    await render(async (root) => {
+      expect(transfer(root)).toBeUndefined();
+      expect(root.querySelectorAll('.command-card')).toHaveLength(2);
+      expect(root.querySelectorAll('.md-copy-btn')).toHaveLength(1);
+      await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(literalDraft + '\n');
+      expect(root.querySelector('textarea')?.value).toBe('');
+    }, true);
+  },
+);
+
+it.each([1, 2])('keeps a normal split proposal before %i trailing cards', async (count) => {
+  orderedReply('説明\n\n', '補足\n\n', literalDraft, true);
+  const order = useAppStore.getState().displayOrdersByTask['task-1']!.get('turn-1')!;
+  const cards = Array.from({ length: count }, (_, i) => commandCard('after-' + i));
+  const parts = [
+    ...order.parts,
+    ...cards.map((card, i) => ({
+      kind: 'command' as const,
+      seq: 6 + i,
+      commandId: card.command.id,
+    })),
+  ];
+  useAppStore.setState({
+    commandsByTask: { 'task-1': [commandCard('one'), commandCard('two'), ...cards] },
+    displayOrdersByTask: {
+      'task-1': new Map([['turn-1', { ...order, throughSeq: 5 + count, parts }]]),
+    },
+  });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const rows = root.querySelectorAll('.command-card');
+    expect(rows).toHaveLength(2 + count);
+    expect(root.textContent).toContain('team/__private__');
+    expect(root.textContent).not.toContain('team/private');
+    const use = transfer(root)!;
+    expect(use.compareDocumentPosition(rows[2]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(literalDraft);
+    await act(async () => use.click());
+    expect(root.querySelector('textarea')?.value).toBe(literalDraft);
+    expect(root.querySelectorAll('.command-card')[2]).toBe(rows[2]);
+    expect(root.textContent).toContain('team/__private__');
+    expect(transfer(root)).toBeUndefined();
+  }, true);
+});
+
+it('withdraws stale actions when the next snapshot lacks both order and owner', async () => {
+  draftRow('legacy', literalDraft);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const use = transfer(root)!;
+    const copy = root.querySelector<HTMLButtonElement>('.md-copy-btn')!;
+    await act(async () => {
+      useAppStore.setState({ terminalTurnsByTask: { 'task-1': new Map() } });
+      use.click();
+      copy.click();
+    });
+    expect(writeText).not.toHaveBeenCalled();
+    expect(root.querySelector('textarea')?.value).toBe('');
+    expect(root.textContent).toContain('team/__private__');
+    expect(transfer(root)).toBeUndefined();
+    expect(root.querySelector('.md-copy-btn')).toBeNull();
+  }, true);
+});
+
+describe.each(['excluded', 'partial', 'legacy'] as const)('fallback placement (%s)', (mode) => {
+  it.each([false, true])(
+    'keeps the stored answer separate from work (request %s)',
+    async (request) => {
+      const answer = fence + 'text\n' + literalDraft + '\n' + fence;
+      goalCardAnswer('説明', answer, mode === 'legacy' ? 'split' : 'summary');
+      const current = useAppStore.getState();
+      const order = current.displayOrdersByTask['task-1']!.get('turn-1')!;
+      const { conclusion, ...partial } = order;
+      expect(conclusion).toBeDefined();
+      const saved = current.messagesByTask['task-1']!;
+      useAppStore.setState({
+        messagesByTask: { 'task-1': saved.filter((row) => request || row.author !== 'user') },
+        displayOrdersByTask: mode === 'partial' ? { 'task-1': new Map([['turn-1', partial]]) } : {},
+        ...(mode === 'excluded' && { terminalTurnsByTask: { 'task-1': new Map() } }),
+      });
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal('navigator', { clipboard: { writeText } });
+      await render(async (root) => {
+        expect(root.querySelectorAll('.command-card')).toHaveLength(2);
+        expect(root.querySelectorAll('.md-copy-btn')).toHaveLength(1);
+        await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+        expect(writeText).toHaveBeenCalledExactlyOnceWith(literalDraft + '\n');
+        expect(root.textContent?.split('配色ボタン')).toHaveLength(2);
+        expect(root.textContent).toContain('team/__private__');
+        if (mode === 'legacy') {
+          expect(transfer(root)).toBeDefined();
+          await act(async () => transfer(root)!.click());
+          expect(root.querySelector('textarea')?.value).toBe(literalDraft);
+        } else {
+          expect(transfer(root)).toBeUndefined();
+          expect(root.querySelector('textarea')?.value).toBe('');
+        }
+        await act(async () => useAppStore.setState({ draftByTask: { 'task-1': '既入力' } }));
+        expect(transfer(root)).toBeUndefined();
+        writeText.mockClear();
+        await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+        expect(writeText).toHaveBeenCalledExactlyOnceWith(literalDraft + '\n');
+        expect(root.querySelector('textarea')?.value).toBe('既入力');
+      }, true);
+    },
+  );
+});
+
+it('retains plain legacy actions without a request even after an open work fence', async () => {
+  goalCardAnswer('~~~text\n説明', literalDraft, 'split');
+  const saved = useAppStore.getState().messagesByTask['task-1']!;
+  useAppStore.setState({
+    messagesByTask: { 'task-1': saved.filter((row) => row.author !== 'user') },
+    displayOrdersByTask: {},
+  });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const buttons = root.querySelectorAll<HTMLButtonElement>('.md-copy-btn');
+    expect(buttons).toHaveLength(2);
+    await act(async () => buttons[0]!.click());
+    expect(writeText).toHaveBeenLastCalledWith('説明\n');
+    await act(async () => buttons[1]!.click());
+    expect(writeText).toHaveBeenLastCalledWith(literalDraft);
+    await act(async () => transfer(root)!.click());
+    expect(root.querySelector('textarea')?.value).toBe(literalDraft);
+    expect(transfer(root)).toBeUndefined();
+    expect(root.querySelectorAll('.md-copy-btn')).toHaveLength(1);
+  }, true);
+});

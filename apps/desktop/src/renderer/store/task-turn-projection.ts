@@ -154,9 +154,16 @@ export function projectDisplaySlices(
   if (remaining.size) return null;
   const work = message?.workContent ?? '';
   const answer = message?.content ?? '';
-  const gap = length - work.length - answer.length;
-  if (gap !== 0 && !(gap === 2 && work.length > 0)) return null;
-  const text = work + (gap === 2 ? '\n\n' : '') + answer;
+  const proof = order.conclusion;
+  // A replacement summary has no source seq. The row renders it after the
+  // last card as a separate block, without assigning it a stream offset.
+  const kept = proof?.summary ? '' : answer;
+  const limit = proof?.retained ?? length;
+  if (proof && (!message || !answer || limit >= length || (proof.summary && limit !== work.length)))
+    return null;
+  const gap = limit - work.length - kept.length;
+  if (gap !== 0 && !(gap === 2 && (work.length > 0 || proof))) return null;
+  const text = work + (gap === 2 ? '\n\n' : '') + kept;
   let boundary: ((offset: number) => number) | undefined;
   const result: DisplaySlice[] = [];
   let offset = 0;
@@ -164,8 +171,9 @@ export function projectDisplaySlices(
   let startSeq = 0;
   for (const part of order.parts) {
     if (part.kind === 'text') {
-      if (offset + part.length > emitted) startSeq = part.seq;
-      offset += part.length;
+      const end = Math.min(limit, offset + part.length);
+      if (end > emitted && offset <= emitted) startSeq = part.seq;
+      offset = end;
       continue;
     }
     const end =

@@ -145,6 +145,7 @@ export function Timeline({
       terminals?.get(id) !== message ||
       current.messagesByTask[taskId] !== messages ||
       current.displayOrdersByTask[taskId] !== orders ||
+      (current.commandsByTask[taskId] ?? NO_COMMANDS) !== commands ||
       current.awaitingTurnIdsByTask[taskId]?.has(id) ||
       message.taskId !== taskId ||
       (latest?.turnId === id && latest.status !== 'completed') ||
@@ -402,12 +403,22 @@ export function Timeline({
 
   const awaiting = useAppStore((s) => s.awaitingTurnIdsByTask[taskId]);
   const ordered = useMemo(
-    () => timelineOrder(taskId, messages, commands, orders, isActive ? turn : undefined, awaiting),
-    [taskId, messages, commands, orders, isActive, turn, awaiting],
+    () =>
+      timelineOrder(
+        taskId,
+        messages,
+        commands,
+        orders,
+        isActive ? turn : undefined,
+        awaiting,
+        terminals,
+      ),
+    [taskId, messages, commands, orders, isActive, turn, awaiting, terminals],
   );
   const isEmpty = messages.length === 0 && !turn && activityGroups.leading.length === 0;
   function draftAction(message: ChatMessage) {
     const id = message.turnId;
+    const order = id ? orders?.get(id) : undefined;
     if (
       !id ||
       message.author !== 'assistant' ||
@@ -418,6 +429,12 @@ export function Timeline({
       awaiting?.has(id) ||
       terminals?.get(id) !== message ||
       ordered.replies.get(id) !== message ||
+      order?.conclusion?.summary ||
+      (order &&
+        (order.conclusion ||
+          ordered.cardTurns.has(id) ||
+          order.parts.some((part) => part.kind === 'command')) &&
+        !ordered.byReply.get(message.id)?.some((item) => item.kind === 'text' && item.seq > 0)) ||
       (turn?.turnId === id && turn.status !== 'completed') ||
       turnFailures?.[id] ||
       canceledTurnIds.includes(id) ||
@@ -455,21 +472,25 @@ export function Timeline({
     const cards = [];
     for (const item of items) {
       if (item.kind === 'text') source += item.content;
-      else cards.push({ offset: source.length, element: renderCard(item.card) });
+      else if (item.kind === 'command')
+        cards.push({ offset: source.length, element: renderCard(item.card) });
     }
     const tail = items.at(-1);
     const action = message && draftAction(message);
     return (
       <OrderedReply
+        detachedAnswer={
+          tail?.kind === 'summary' || tail?.kind === 'fallback' ? tail.content : undefined
+        }
         source={source}
         cards={cards}
         isStreaming={streaming}
         finalSource={
-          action && message && tail?.kind === 'text'
-            ? message.workContent
-              ? message.content
-              : tail.content
-            : ''
+          message?.workContent
+            ? message.content
+            : message && tail?.kind === 'text'
+              ? tail.content
+              : ''
         }
         {...action}
       />

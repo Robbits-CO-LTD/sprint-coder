@@ -6,6 +6,7 @@ import { create } from 'zustand';
 import { receiveContextInput, type ContextInputState } from './context-input';
 import {
   appendDisplayEvent,
+  displayConclusionMatcher,
   type DisplayEvent,
   type TurnDisplayOrder,
   applyTeamDetailPatch,
@@ -1196,7 +1197,38 @@ export function handleTurnEvent(
               prior.content === answer.content &&
               prior.workContent === answer.workContent));
         terminals.set(ev.turnId, confirmed ? row : null);
+        const orders = state.displayOrdersByTask[taskId];
+        const original = orders?.get(ev.turnId);
+        let resolved = original;
+        if (
+          confirmed &&
+          current &&
+          answer &&
+          turn.streamingMessageId === answer.id &&
+          original &&
+          original.taskId === taskId &&
+          original.turnId === ev.turnId &&
+          original.throughSeq < ev.seq &&
+          !original.conclusion &&
+          original.parts.some((p) => p.kind === 'command')
+        ) {
+          const matcher = displayConclusionMatcher(
+            answer.id,
+            answer.workContent ?? '',
+            answer.content,
+          );
+          matcher.append(turn.streamingContent);
+          resolved = matcher.finish(original);
+        }
         const terminalUpdate = {
+          ...(resolved && resolved !== original
+            ? {
+                displayOrdersByTask: {
+                  ...state.displayOrdersByTask,
+                  [taskId]: new Map(orders).set(ev.turnId, resolved),
+                },
+              }
+            : {}),
           ...turnFailureUpdate,
           terminalTurnsByTask: { ...state.terminalTurnsByTask, [taskId]: terminals },
         };

@@ -70,7 +70,9 @@ export function StandardPreBlock({ children, node, ...rest }: MarkdownElementPro
       ?.writeText(text)
       .then(() => {
         setCopied(true);
-        window.setTimeout(() => setCopied(false), 1500);
+        window.setTimeout(() => {
+          if (preRef.current) setCopied(false);
+        }, 1500);
       })
       .catch(() => undefined);
   }
@@ -344,7 +346,13 @@ export const Markdown = memo(function Markdown({
   if (layout) {
     return (
       <LayoutContext.Provider value={layout}>
-        <ResolvedDocument content={content} offsets={layout.offsets} components={components} />
+        <ResolvedDocument
+          content={content}
+          offsets={layout.offsets}
+          repository={layout.repository}
+          workEnd={layout.workEnd}
+          components={components}
+        />
       </LayoutContext.Provider>
     );
   }
@@ -358,6 +366,8 @@ export const Markdown = memo(function Markdown({
 });
 
 type DocumentLayout = {
+  workEnd?: number | undefined;
+  repository?: { start: number; end: number };
   offsets: readonly number[];
   render: (
     sections: readonly ReactNode[],
@@ -372,16 +382,28 @@ const ResolvedDocument = memo(
   function ResolvedDocument({
     content,
     offsets,
+    repository,
+    workEnd,
     components,
   }: {
+    repository: DocumentLayout['repository'];
+    workEnd: number | undefined;
     content: string;
     offsets: readonly number[];
     components: Components;
   }) {
     return (
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMermaidBudget]}
-        rehypePlugins={[() => (tree: Root) => partitionDocument(tree, content, offsets)]}
+        remarkPlugins={[
+          remarkGfm,
+          () => (tree: ReturnType<typeof documentParser.parse>) => {
+            if (workEnd !== undefined) separateSummary(tree, content, workEnd);
+          },
+          remarkMermaidBudget,
+        ]}
+        rehypePlugins={[
+          () => (tree: Root) => partitionDocument(tree, content, offsets, repository),
+        ]}
         components={{ ...components, article: DocumentRow }}
       >
         {content}
@@ -390,7 +412,10 @@ const ResolvedDocument = memo(
   },
   (a, b) =>
     a.content === b.content &&
+    a.workEnd === b.workEnd &&
     a.components === b.components &&
+    a.repository?.start === b.repository?.start &&
+    a.repository?.end === b.repository?.end &&
     a.offsets.length === b.offsets.length &&
     a.offsets.every((offset, i) => offset === b.offsets[i]),
 );
@@ -414,6 +439,36 @@ function DocumentRow({ children, node }: { children?: ReactNode; node?: Element 
 // Text nodes have *decoded* values. Walk the original token positions so an
 // escape, character reference, surrogate pair or CRLF cannot straddle a card.
 const tokenParser = unified().use(remarkParse);
+
+const documentParser = unified().use(remarkParse).use(remarkGfm);
+
+// A blank line normally separates the summary. If an unfinished code or HTML
+// block consumes it, keep the exact work-only block and resolve the rest together.
+// Whitespace in its place preserves all source offsets, including card positions.
+function separateSummary(
+  tree: ReturnType<typeof documentParser.parse>,
+  source: string,
+  end: number,
+) {
+  const open = tree.children.find(
+    (node) =>
+      (node.type === 'code' || node.type === 'html') &&
+      (node.position?.start.offset ?? Infinity) < end &&
+      (node.position?.end.offset ?? 0) > end + 2,
+  );
+  const start = open?.position?.start.offset;
+  if (start === undefined) return;
+  const work = source.slice(0, end);
+  const block = documentParser.parse(work).children.at(-1);
+  if (!block || block.position?.start.offset !== start) return;
+  const masked =
+    source.slice(0, start) + work.slice(start).replace(/[^\r\n]/g, ' ') + source.slice(end);
+  const { children } = documentParser.parse(masked);
+  const next = children.findIndex((child) => (child.position?.start.offset ?? Infinity) >= end);
+  children.splice(next < 0 ? children.length : next, 0, block);
+  tree.children = children;
+}
+
 function decodedCuts(node: Text, source: string, cuts: number[]) {
   const start = node.position?.start.offset ?? 0;
   const end = node.position?.end.offset ?? start;
@@ -463,7 +518,49 @@ function decodedCuts(node: Text, source: string, cuts: number[]) {
 // Split the resolved tree, never the Markdown input. Only containers that
 // permit independent siblings are reopened. A link, fence, table, etc. belongs
 // to its starting section, not to the location of its closing delimiter.
-function partitionDocument(tree: Root, source: string, offsets: readonly number[]) {
+function partitionDocument(
+  tree: Root,
+  source: string,
+  offsets: readonly number[],
+  repository: DocumentLayout['repository'],
+) {
+  // Restore literal underscores before slicing the document. A split text
+  // node still carries its parent's original offsets, so it is too late there.
+  if (repository) {
+    const { start, end } = repository;
+    function restore(parent: Root | Element) {
+      parent.children.forEach((child, index) => {
+        if (child.type !== 'element') return;
+        const from = child.position?.start.offset,
+          to = child.position?.end.offset;
+        if (from === undefined || to === undefined || from >= end || to <= start) return;
+        if (from >= start && to <= end && (child.tagName === 'em' || child.tagName === 'strong')) {
+          parent.children[index] = {
+            type: 'text',
+            value: source.slice(from, to),
+            position: child.position,
+          };
+        } else {
+          restore(child);
+          // The repository can open emphasis which closes on another line.
+          // Keep nested markup and put back both literal delimiters.
+          if (
+            from >= start &&
+            from < end &&
+            to > end &&
+            source[from] === '_' &&
+            (child.tagName === 'em' || child.tagName === 'strong')
+          ) {
+            const marker = child.tagName === 'strong' ? '__' : '_';
+            child.tagName = 'span';
+            child.children.unshift({ type: 'text', value: marker });
+            child.children.push({ type: 'text', value: marker });
+          }
+        }
+      });
+    }
+    restore(tree);
+  }
   const crossed = new Set<number>();
   const sections: Element[] = Array.from({ length: offsets.length + 1 }, () => ({
     type: 'element',

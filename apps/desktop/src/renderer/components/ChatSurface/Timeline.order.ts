@@ -4,7 +4,9 @@ import type { CommandCardState, TurnRuntimeState } from '../../store/appStore';
 import { projectDisplaySlices } from '../../store/task-turn-projection';
 
 type Item =
-  { kind: 'text'; seq: number; content: string } | { kind: 'command'; card: CommandCardState };
+  | { kind: 'summary' | 'fallback'; content: string }
+  | { kind: 'text'; seq: number; content: string }
+  | { kind: 'command'; card: CommandCardState };
 
 export function timelineOrder(
   taskId: string,
@@ -13,6 +15,7 @@ export function timelineOrder(
   orders: ReadonlyMap<string, TurnDisplayOrder> | undefined,
   active: TurnRuntimeState | undefined,
   awaiting?: ReadonlySet<string>,
+  terminals?: ReadonlyMap<string, ChatMessage | null>,
 ) {
   const byReply = new Map<string, Item[]>();
   const withoutReply = new Map<string, Item[]>();
@@ -75,7 +78,14 @@ export function timelineOrder(
     }
     // Keep UTF-16 source offsets intact. Only the renderer can decide where resolved markup splits.
     const parts =
-      order && order.taskId === taskId && order.turnId === turnId
+      order &&
+      order.taskId === taskId &&
+      order.turnId === turnId &&
+      (!order.conclusion ||
+        (!running &&
+          reply &&
+          replies.get(turnId) === reply &&
+          (!terminals || terminals.get(turnId) === reply)))
         ? projectDisplaySlices(order, owner, ids, () => (offset) => offset)
         : null;
     if (!parts) {
@@ -85,7 +95,10 @@ export function timelineOrder(
       else if (reply) {
         const fallback: Item[] = Array.from(visible, (card) => ({ kind: 'command', card }));
         if (reply.workContent) fallback.push({ kind: 'text', seq: -1, content: reply.workContent });
-        fallback.push({ kind: 'text', seq: 0, content: reply.content });
+        // Without a request row the explanation is here too. Keep the answer
+        // independent so its opening fence cannot join the preceding line.
+        if (reply.workContent) fallback.push({ kind: 'fallback', content: reply.content });
+        else fallback.push({ kind: 'text', seq: 0, content: reply.content });
         byReply.set(reply.id, fallback);
       }
       continue;
@@ -94,6 +107,8 @@ export function timelineOrder(
       if (part.kind === 'command') return { kind: 'command', card: group.get(part.commandId)! };
       return part;
     });
+    if (order?.conclusion?.summary && reply)
+      items.push({ kind: 'summary', content: reply.content });
     if (owner && assistants.get(owner.id)?.turnId === turnId) byReply.set(owner.id, items);
     else if (running) live = items;
     else if (userId) withoutReply.set(userId, items);
@@ -107,5 +122,5 @@ export function timelineOrder(
         [workByRequest.get(request), message.workContent].filter(Boolean).join('\n\n'),
       );
   }
-  return { byReply, afterRequest, workByRequest, live, replies, withoutReply };
+  return { byReply, afterRequest, workByRequest, live, replies, withoutReply, cardTurns: cards };
 }

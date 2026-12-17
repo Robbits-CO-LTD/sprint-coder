@@ -214,6 +214,31 @@ export const goalReportSchema = z.discriminatedUnion('status', [
     .strict(),
 ]);
 export type GoalReport = z.infer<typeof goalReportSchema>;
+const fence = '```sprint-goal';
+export function parseGoalConclusion(
+  content: string,
+  turnId: string,
+): { report: GoalReport; text: string } | null {
+  const end = content.trimEnd();
+  if (!end.endsWith('\n```')) return null;
+  const line = end.lastIndexOf('\n' + fence);
+  const start = line >= 0 ? line + 1 : 0;
+  if (!end.startsWith(fence, start)) return null;
+  const block = end.slice(start + fence.length, -4);
+  if (!/^\r?\n/.test(block) || block.length > 16_384) return null;
+  try {
+    const value: unknown = JSON.parse(block);
+    if (!value || typeof value !== 'object' || !('turnId' in value) || value.turnId !== turnId)
+      return null;
+    const { turnId: _id, ...fields } = value;
+    const report = goalReportSchema.safeParse(fields);
+    if (!report.success) return null;
+    return { report: report.data, text: content.slice(0, start).trimEnd() || report.data.summary };
+  } catch {
+    return null;
+  }
+}
+
 export const goalSummarySchema = z
   .object({
     // Legacy Task Goals used taskTextSchema (100k). Keep them readable while goalStartInputSchema
@@ -2855,12 +2880,96 @@ export const turnDisplayOrderSchema = z
         ]),
       )
       .min(1),
+    conclusion: z
+      .object({ retained: z.number().int().nonnegative(), summary: z.boolean() })
+      .strict()
+      .optional(),
   })
   .strict()
+  .refine(
+    ({ parts, conclusion }) =>
+      !conclusion ||
+      (parts.some((p) => p.kind === 'command') &&
+        parts.filter((p) => p.kind === 'text').reduce((n, p) => n + p.length, 0) >
+          conclusion.retained),
+  )
   .refine(({ parts, throughSeq }) =>
     parts.every((part, index) => part.seq <= throughSeq && part.seq > (parts[index - 1]?.seq ?? 0)),
   );
 export type TurnDisplayOrder = z.infer<typeof turnDisplayOrderSchema>;
+
+// Match the saved answer against the original, ordered deltas. Keep references to
+// the two columns, counters for whitespace, and at most one bounded report per
+// candidate. No delta text is sent across the snapshot boundary.
+export function displayConclusionMatcher(messageId: string, work: string, answer: string) {
+  // splitAssistantConclusion can remove one LF pair before the final answer.
+  // The report itself may replace an otherwise empty final answer with its summary.
+  const candidates = [0, 2].flatMap((gap) =>
+    [false, true].map((summary) => ({
+      gap,
+      summary,
+      prefix: work.length + gap + (summary ? 0 : answer.length),
+      valid: (gap === 2 || !work.endsWith('\n\n')) && (summary || answer.trimEnd() === answer),
+      lineStart: summary,
+      report: '',
+    })),
+  );
+  let length = 0;
+  return {
+    append(delta: string) {
+      for (const c of candidates) {
+        if (!c.valid) continue;
+        for (let i = 0; i < delta.length; i++) {
+          const pos = length + i;
+          const char = delta[i]!;
+          if (pos < c.prefix) {
+            const n = pos - work.length;
+            if (char === (n < 0 ? work[pos] : n < c.gap ? '\n' : answer[n - c.gap])) continue;
+          } else if (!c.report && /\s/u.test(char)) {
+            c.lineStart = char === '\n';
+            continue;
+          } else if (c.report || (c.lineStart && char === fence[0])) {
+            if (c.report.length < fence.length + 16_384 + 4) {
+              c.report += char;
+              continue;
+            }
+            // trimEnd in the real parser ignores unlimited trailing whitespace.
+            if (/\s/u.test(char)) continue;
+          }
+          c.valid = false;
+          break;
+        }
+      }
+      length += delta.length;
+    },
+    finish(order: TurnDisplayOrder): TurnDisplayOrder {
+      let total = 0;
+      let command = false;
+      for (const part of order.parts) {
+        if (part.kind === 'command') command = true;
+        else {
+          if (part.messageId !== messageId) return order;
+          total += part.length;
+        }
+      }
+      if (!command || total !== length || !answer || length <= work.length + answer.length)
+        return order;
+      let conclusion: TurnDisplayOrder['conclusion'];
+      for (const c of candidates) {
+        if (!c.valid || !c.report.startsWith(fence) || c.report.includes('\n' + fence)) continue;
+        const parsed = parseGoalConclusion(c.report, order.turnId);
+        if (!parsed || (c.summary && parsed.report.summary !== answer)) continue;
+        // Both LF interpretations of a report-only conclusion yield the same
+        // visible work, command offsets and trailing non-actionable summary.
+        const retained = c.summary ? work.length : c.prefix;
+        if (conclusion && (conclusion.retained !== retained || !c.summary || !conclusion.summary))
+          return order;
+        conclusion = { retained, summary: c.summary };
+      }
+      return conclusion ? { ...order, conclusion } : order;
+    },
+  };
+}
 
 export type DisplayEvent = Extract<
   TurnEvent,
