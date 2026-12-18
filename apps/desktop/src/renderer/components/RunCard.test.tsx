@@ -2,6 +2,11 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { useAppStore, type TurnRuntimeState } from '../store/appStore';
 import { formatWorkElapsed } from '../lib/format';
+import {
+  applyTaskTurnEvent,
+  type TaskTurnEvent,
+  type TaskTurnProjection,
+} from '../store/task-turn-projection';
 import { RunCard } from './RunCard';
 
 function renderRunCard(turn: TurnRuntimeState): string {
@@ -82,6 +87,90 @@ describe('RunCard terminal status', () => {
     expect(html).toContain('run-rule');
     expect(html).not.toContain('run-stage-inline');
     expect(html).not.toContain('run-card-stop-button');
+  });
+
+  it('shows a neutral CLI stage before tools and preserves approval and cancel labels', () => {
+    const { finishedAt: _settled, ...unsettled } = terminalTurn;
+    const turnId = unsettled.turnId;
+    const taskId = 'task-191';
+    let projection: TaskTurnProjection = {
+      queued: [],
+      turn: {
+        ...unsettled,
+        stage: 'planning',
+        reachedStageIndex: 1,
+        status: 'running',
+        streamingMessageId: null,
+        streamingContent: '',
+      },
+    };
+    const applyAndRender = (event: TaskTurnEvent): string => {
+      projection = applyTaskTurnEvent(projection, event, 1_000);
+      if (!projection.turn) throw new Error('Expected a projected turn');
+      return renderRunCard(projection.turn);
+    };
+
+    const waiting = applyAndRender({
+      type: 'stage.changed',
+      seq: 1,
+      taskId,
+      turnId,
+      stage: 'executing',
+    });
+    expect(waiting).toContain('処理中');
+    expect(waiting).not.toContain('ファイル・コマンドを実行中');
+
+    const generating = applyAndRender({
+      type: 'message.delta',
+      seq: 2,
+      taskId,
+      turnId,
+      messageId: 'message-191',
+      delta: 'テキストのみ',
+    });
+    expect(generating).toContain('処理中');
+
+    const approval = applyAndRender({
+      type: 'approval.requested',
+      seq: 3,
+      taskId,
+      turnId,
+      approvalId: 'approval-191',
+      approval: {
+        id: 'approval-191',
+        taskId,
+        turnId,
+        callId: 'read-191',
+        state: 'pending',
+        decision: null,
+        revision: 0,
+        policyEpoch: 0,
+        toolName: 'read_file',
+        reason: 'Fixture',
+        target: 'sample.txt',
+        impact: 'read',
+        execution: 'Fixture',
+        risk: 'low',
+        capability: 'workspace.read',
+        challenge: 'challenge-191',
+        createdAt: '2026-12-16T00:00:00.000Z',
+        expiresAt: '2026-12-16T00:01:00.000Z',
+      },
+    });
+    expect(approval).toContain('承認を待っています');
+    expect(approval).not.toContain('処理中');
+
+    const canceled = applyAndRender({
+      type: 'turn.completed',
+      seq: 4,
+      taskId,
+      turnId,
+      state: 'canceled',
+      diff: [],
+    });
+    expect(canceled).toContain('中止');
+    expect(canceled).not.toContain('承認を待っています');
+    expect(canceled).not.toContain('run-card-stop-button');
   });
 
   it('prints a running Turn left to right with stage, compact elapsed time and stop', () => {
