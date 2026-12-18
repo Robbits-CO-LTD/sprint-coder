@@ -14,6 +14,7 @@ import {
 } from '@sprint-coder/contracts';
 import {
   BUILTIN_SKILL_IDS,
+  canonicalSkillFilePath,
   MAX_EXECUTABLE_SKILL_CHARACTERS,
   SkillStore,
   SkillStoreError,
@@ -28,6 +29,12 @@ import { expandSkillArguments } from '../runtime-host/skill-arguments';
 import { clipPublicMessage, formatZodIssues } from './zod-issue-message';
 import type { LocalSkillRequest } from '../local-skill-request';
 import { SKILL_CONFLICT_REASONS } from '../skill-feedback';
+import {
+  SKILL_UPDATE_NOT_EDITABLE_MESSAGE,
+  SKILL_UPDATE_NOT_SELECTED_MESSAGE,
+  skillFileChanges,
+  type SkillFileChange,
+} from './skill-update-diff';
 
 type SkillRuntime = 'codex' | 'claude' | 'grok' | 'provider';
 export type SkillCli = Exclude<SkillRef['source'], 'builtin' | 'created' | 'agents'> | 'codex';
@@ -36,6 +43,39 @@ function nativeSkillSource(cli: SkillCli | 'provider') {
 }
 function compatibilityRuntime(cli: SkillCli | 'provider'): SkillRuntime {
   return cli === 'claude' || cli === 'codex' || cli === 'grok' ? cli : 'provider';
+}
+
+const skillUpdateInputSchema = z
+  .object({
+    skillId: z.string().min(1).max(128),
+    kind: z.enum(['chat', 'team']),
+    files: z
+      .array(z.object({ path: z.string().min(1).max(512), content: z.string() }).strict())
+      .max(256),
+    removeFiles: z.array(z.string().min(1).max(512)).max(256).optional(),
+  })
+  .strict()
+  .refine((input) => input.files.length > 0 || (input.removeFiles?.length ?? 0) > 0, {
+    message: 'filesに変更後のファイルを1件以上入れてください。',
+  });
+
+/** An improvement of a created Skill, worked out and waiting for approval (issue #1637). */
+export type SkillUpdatePlan = Readonly<{
+  skillId: string;
+  kind: 'chat' | 'team';
+  name: string;
+  expectedDigest: string;
+  nextDigest: string;
+  files: readonly CreatedSkillFile[];
+  changes: readonly SkillFileChange[];
+}>;
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
 }
 
 export type ResolvedTurnSkill = Readonly<{
@@ -67,14 +107,29 @@ export class SkillSettingsService {
     },
   ) {}
 
+  // Removing or turning a created Skill on or off waits for an update in progress (issue #1637),
+  // so an update's swap can neither drop the new setting nor bring a removed Skill back.
   async removeCreated(skillId: string, digest: string): Promise<void> {
-    await (await this.getStore()).removeCreated(skillId, digest);
-    await this.refreshContextCatalog();
+    await this.serializeCreatedSkillMutation(async () => {
+      await (await this.getStore()).removeCreated(skillId, digest);
+      await this.refreshContextCatalog();
+    });
   }
 
   async setCreatedEnabled(skillId: string, digest: string, enabled: boolean): Promise<void> {
-    await (await this.getStore()).setCreatedEnabled(skillId, digest, enabled);
-    await this.refreshContextCatalog();
+    await this.serializeCreatedSkillMutation(async () => {
+      await (await this.getStore()).setCreatedEnabled(skillId, digest, enabled);
+      await this.refreshContextCatalog();
+    });
+  }
+
+  private serializeCreatedSkillMutation<T>(action: () => Promise<T>): Promise<T> {
+    const operation = this.activationPolicyMutation.then(action);
+    this.activationPolicyMutation = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return operation;
   }
 
   async exportCreated(
@@ -529,6 +584,89 @@ export class SkillSettingsService {
     return this.publishSkill(store, input.skillId, input.files, beforeCommit);
   }
 
+  /**
+   * Works out what an AI-proposed improvement of a created Skill changes (issue #1637). The
+   * change is made against the version selected for the Turn, `target`: the one whose content the
+   * AI was given. Files not named stay as they are; `removeFiles` drops files. Nothing is written
+   * here. The plan is what the person sees on the approval card and what `applySkillUpdate` writes.
+   */
+  async prepareSkillUpdate(target: SkillRef, input: unknown): Promise<SkillUpdatePlan> {
+    if (target.source !== 'created')
+      throw new SkillSettingsError('FORBIDDEN', SKILL_UPDATE_NOT_EDITABLE_MESSAGE);
+    const request = skillUpdateInputSchema.safeParse(input);
+    if (!request.success)
+      throw new SkillSettingsError('INVALID_SKILL', formatZodIssues(request.error));
+    if (request.data.skillId !== target.skillId)
+      throw new SkillSettingsError('INVALID_SKILL', SKILL_UPDATE_NOT_SELECTED_MESSAGE);
+    const store = await this.getStore();
+    const current = await store.readCreatedSkillSource(target.skillId, target.digest);
+    const files = new Map(current.files.map((file) => [canonicalSkillFilePath(file.path), file]));
+    for (const path of request.data.removeFiles ?? []) {
+      const canonical = canonicalSkillFilePath(path);
+      if (canonical === 'SKILL.md')
+        throw new SkillSettingsError('INVALID_SKILL', 'SKILL.mdは削除できません。');
+      if (!files.delete(canonical))
+        throw new SkillSettingsError('INVALID_SKILL', `削除するファイル ${path} がありません。`);
+    }
+    for (const file of request.data.files) {
+      const path = canonicalSkillFilePath(file.path);
+      files.set(path, { path, content: file.content });
+    }
+    const next = [...files.values()];
+    const validation = store.validateCreatedSkill(target.skillId, next);
+    const currentKind = current.files.some(
+      ({ path }) => canonicalSkillFilePath(path) === 'team/blueprint.json',
+    )
+      ? 'team'
+      : 'chat';
+    if (validation.kind !== currentKind || request.data.kind !== currentKind)
+      throw new SkillSettingsError(
+        'INVALID_SKILL',
+        'Skillの種類（Chat / Team）は変えられません。別の種類にするときは新しい名前で作成してください。',
+      );
+    assertSkillCompatibility(validation.compatibility);
+    if (validation.digest === target.digest)
+      throw new SkillSettingsError(
+        'INVALID_SKILL',
+        '変更がありません。直す内容を反映してください。',
+      );
+    const changes = skillFileChanges(current.files, next);
+    return deepFreeze({
+      skillId: target.skillId,
+      kind: currentKind,
+      name: validation.name,
+      expectedDigest: target.digest,
+      nextDigest: validation.digest,
+      files: next.map(({ path, content }) => ({ path, content })),
+      changes: changes.map((change) => ({ ...change })),
+    });
+  }
+
+  /** Writes an approved update plan, if the Skill is still the version it was made against. */
+  async applySkillUpdate(
+    plan: SkillUpdatePlan,
+    beforeCommit?: () => void,
+  ): Promise<SkillCatalogItem> {
+    // Serialized with the Skill's auto-selection changes, so the setting read at the swap is the
+    // latest one.
+    const operation = this.activationPolicyMutation.then(async () => {
+      const store = await this.getStore();
+      const updated = await store.replaceCreatedSkill(
+        plan.skillId,
+        plan.expectedDigest,
+        plan.files,
+        beforeCommit,
+      );
+      await this.refreshContextCatalog();
+      return toCatalogItem(updated);
+    });
+    this.activationPolicyMutation = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return operation;
+  }
+
   async importFolder(folder: string): Promise<SkillCatalogItem> {
     const store = await this.getStore();
     const { skillId, files } = await store.readSelectedSkillSource(folder);
@@ -713,6 +851,8 @@ export function skillSettingsPublicError(error: unknown): SkillSettingsError {
       return new SkillSettingsError('CONFLICT', SKILL_CONFLICT_REASONS.autoSelectionLimit);
     if (error.code === 'EXPORT_EXISTS')
       return new SkillSettingsError('CONFLICT', SKILL_CONFLICT_REASONS.exportExists);
+    if (error.code === 'CONFLICT' && error.publicDetail !== undefined)
+      return new SkillSettingsError('CONFLICT', clipPublicMessage(error.publicDetail));
     if (error.code === 'CONFLICT')
       return new SkillSettingsError(
         'CONFLICT',
@@ -738,6 +878,37 @@ export async function installSkillWithPublicError(
   } catch (error) {
     if (error instanceof z.ZodError)
       throw new SkillSettingsError('INVALID_SKILL', formatZodIssues(error));
+    throw skillSettingsPublicError(error);
+  }
+}
+
+/** Issue #1637: the update steps with the errors a person can read and act on. */
+export async function prepareSkillUpdateWithPublicError(
+  service: Pick<SkillSettingsService, 'prepareSkillUpdate'>,
+  target: SkillRef,
+  input: unknown,
+): Promise<SkillUpdatePlan> {
+  try {
+    return await service.prepareSkillUpdate(target, input);
+  } catch (error) {
+    throw skillSettingsPublicError(error);
+  }
+}
+
+export async function applySkillUpdateWithPublicError(
+  service: Pick<SkillSettingsService, 'applySkillUpdate'>,
+  plan: SkillUpdatePlan,
+  beforeCommit?: () => void,
+): Promise<SkillCatalogItem> {
+  try {
+    return await service.applySkillUpdate(plan, beforeCommit);
+  } catch (error) {
+    if (error instanceof SkillSettingsError) throw error;
+    if (error instanceof SkillStoreError && error.code === 'SOURCE_CHANGED')
+      throw new SkillSettingsError(
+        'SOURCE_CHANGED',
+        '承認の間にSkillが変更されたため、反映していません。最新の内容をもとにもう一度提案してください。',
+      );
     throw skillSettingsPublicError(error);
   }
 }

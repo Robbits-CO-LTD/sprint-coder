@@ -70,6 +70,10 @@ import {
   type WorkspacePatchDeps,
 } from './workspace-patch-tool';
 import { resolveWorkspaceToolRoot } from './workspace-root-resolution';
+import {
+  SKILL_UPDATE_NOT_EDITABLE_MESSAGE,
+  SKILL_UPDATE_NOT_SELECTED_MESSAGE,
+} from './skill-update-diff';
 import { ManagedCommandSessions } from './managed-command-sessions';
 import {
   TEAM_TOOLS,
@@ -142,6 +146,15 @@ absolute node.exe with -e and node:fs instead. Verify every requested change wit
   ].join('\n');
 }
 
+export const SKILL_UPDATE_GUIDANCE =
+  '選択中の登録済みSkillの改善を頼まれたら、skill_install ではなく skill_update を使う。変える・足すファイルだけを完全な内容で渡し、ほかのファイルはそのまま残る。呼ぶと利用者に変更前後の差分が示され、承認後に反映される。status が updated のときだけ「反映しました」と伝え、変えた点を短くまとめる。承認されなかったときや失敗したときは、反映していないことと理由を伝え、同じ依頼を繰り返させない。';
+
+export const HANDOFF_FILE_GUIDANCE =
+  '引き継ぎ書やMarkdown文書をファイルで求められたら、create_file で作業フォルダーに新しい .md ファイルとして保存する（例: handoff-YYYYMMDD-HHMM.md）。既存のファイルは上書きしない。同名があって作成できないときは別の名前で作り直す。結果の state が committed のときだけ「保存しました」と伝え、結果の absolutePath をそのままコードブロックで示す。保存できなかったときは「保存できませんでした」と結果のエラー理由を伝え、本文を回答に残したうえで、別の作業フォルダー（rootId）や別の名前を選べば同じ内容で保存し直せると案内する。';
+
+export const HANDOFF_WITHOUT_FILE_GUIDANCE =
+  'この送信ではファイルを保存できない。引き継ぎ書などをファイルで求められたら、保存していないことをはっきり伝えて本文を回答に出し、書き込みできる作業フォルダーを選んでもう一度頼めば同じ内容をファイルに保存できると案内する。';
+
 export function providerTurnToolGuidance(input: {
   platform: NodeJS.Platform;
   roots: readonly Pick<
@@ -169,10 +182,15 @@ export function providerTurnToolGuidance(input: {
     );
   if (input.toolCalling !== false && input.roots.length > 0 && !available.has('exec_command'))
     guidance.push('コマンド実行の準備ができていないため、コマンドは使えません。');
+  // Issue #1633: a handoff (or any document asked for "as a file") is saved, not only printed,
+  // and only a save the tool reports as committed is called saved.
+  if (available.has('create_file')) guidance.push(HANDOFF_FILE_GUIDANCE);
+  else if (input.toolCalling !== false) guidance.push(HANDOFF_WITHOUT_FILE_GUIDANCE);
   if (available.has('skill_install'))
     guidance.push(
       '依頼されたSkillは skill_install で直接登録し、成功時は「取り込みました。」とだけ返す。失敗時は理由だけを伝える。',
     );
+  if (available.has('skill_update')) guidance.push(SKILL_UPDATE_GUIDANCE);
   guidance.push('一覧にあるツールだけを使い、実行していない操作を完了したと報告しないでください。');
   return guidance.join('\n');
 }
@@ -435,6 +453,35 @@ export const SKILL_INSTALL_TOOL = auxiliaryTool(
   SKILL_INSTALL_INPUT_JSON_SCHEMA,
   'skill.draft.write',
 );
+/**
+ * Issue #1637: improves an installed (created) Skill selected for the Turn. Main shows the
+ * person what changes, file by file, on an approval card (outside Full access) before writing.
+ */
+export const SKILL_UPDATE_TOOL = auxiliaryTool(
+  'skill-update',
+  'skill_update',
+  'Improve one installed Skill that is selected for this request. Pass its skillId, its kind (chat or team), and in files only the files to change or add, each with its complete new content; files not listed stay unchanged. removeFiles lists files to delete. The person sees the differences and approves them before anything is written. Report the change as applied only after receiving status updated; a denial means nothing was changed.',
+  {
+    type: 'object',
+    properties: {
+      skillId: { type: 'string' },
+      kind: { type: 'string', enum: ['chat', 'team'] },
+      files: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: { path: { type: 'string' }, content: { type: 'string' } },
+          required: ['path', 'content'],
+          additionalProperties: false,
+        },
+      },
+      removeFiles: { type: 'array', items: { type: 'string' } },
+    },
+    required: ['skillId', 'kind', 'files'],
+    additionalProperties: false,
+  },
+  'skill.draft.write',
+);
 export const GITHUB_SKILL_INSTALL_TOOL = auxiliaryTool(
   'github-skill-install',
   'github_skill_install',
@@ -575,6 +622,7 @@ const descriptions = new Map([
   ],
   [PROJECT_MEMORY_TOOL.providerName, PROJECT_MEMORY_TOOL.description],
   [SKILL_INSTALL_TOOL.providerName, SKILL_INSTALL_TOOL.description],
+  [SKILL_UPDATE_TOOL.providerName, SKILL_UPDATE_TOOL.description],
   [GITHUB_SKILL_INSTALL_TOOL.providerName, GITHUB_SKILL_INSTALL_TOOL.description],
   [GITHUB_SUBMIT_TOOL.providerName, GITHUB_SUBMIT_TOOL.description],
   [READ_SKILL_REFERENCE_TOOL.providerName, READ_SKILL_REFERENCE_TOOL.description],
@@ -662,6 +710,16 @@ type WorkspaceToolDeps = Readonly<{
     ): Promise<unknown>;
     readSkillReference?(ref: SkillRef, path: string, offset: number): Promise<unknown>;
     activateSkill(input: unknown, context: ToolExecutionContext): Promise<unknown>;
+    /**
+     * Issue #1637: works out an improvement of a Skill selected for this Turn (nothing written),
+     * for the approval card, then writes the approved plan.
+     */
+    prepareSkillUpdate?(target: SkillRef, input: unknown): Promise<object>;
+    applySkillUpdate?(
+      plan: object,
+      context: ToolExecutionContext,
+      signal: AbortSignal,
+    ): Promise<unknown>;
   }>;
   recordPlan?: (
     context: ToolExecutionContext,
@@ -738,6 +796,15 @@ type PreparedProjectMemoryInput = Readonly<{
 
 /** Project memory inputs this module prepared, so approval facts are never read off a lookalike. */
 const issuedProjectMemoryInputs = new WeakSet<object>();
+/** Skill update plans this module prepared (issue #1637), for the same reason. */
+const issuedSkillUpdatePlans = new WeakSet<object>();
+
+/** The plan an approved skill_update call was prepared with, or undefined for anything else. */
+export function skillUpdateAuthorizationFacts(input: unknown): object | undefined {
+  if (typeof input !== 'object' || input === null || !issuedSkillUpdatePlans.has(input))
+    return undefined;
+  return input;
+}
 
 export class ManagedCodingHarness {
   private readonly graphReads = new GraphReadReceipts();
@@ -782,6 +849,7 @@ export class ManagedCodingHarness {
       for (const definition of [
         PROJECT_MEMORY_TOOL,
         SKILL_INSTALL_TOOL,
+        SKILL_UPDATE_TOOL,
         SKILL_ACTIVATE_TOOL,
         READ_SKILL_REFERENCE_TOOL,
         GITHUB_SKILL_INSTALL_TOOL,
@@ -1038,6 +1106,13 @@ export class ManagedCodingHarness {
       ...(this.deps.auxiliary === undefined || options.skillInstall !== true
         ? []
         : [SKILL_INSTALL_TOOL.toolId]),
+      // Only on a Skill Creator Turn that also has an installed Skill selected: the one to improve.
+      ...(this.deps.auxiliary?.prepareSkillUpdate !== undefined &&
+      this.deps.auxiliary.applySkillUpdate !== undefined &&
+      options.skillInstall === true &&
+      options.selectedSkillRefs?.some((ref) => ref.source === 'created')
+        ? [SKILL_UPDATE_TOOL.toolId]
+        : []),
       ...(this.deps.auxiliary?.installGithubSkill && options.githubSkillInstall
         ? [GITHUB_SKILL_INSTALL_TOOL.toolId]
         : []),
@@ -1247,6 +1322,49 @@ export class ManagedCodingHarness {
           throw new Error('skill_install is not available for this Turn');
         return auxiliary.installSkill(
           input,
+          context,
+          control.signal ?? new AbortController().signal,
+        );
+      },
+    });
+    this.broker.registerImplementation({
+      toolId: SKILL_UPDATE_TOOL.toolId,
+      implementationKind: 'built-in',
+      // The plan is worked out before authorization, so the approval card shows the real
+      // differences against the selected version, and the approved plan is what is written.
+      prepare: async (input, context) => {
+        const options = stateFor(context).options;
+        if (options.skillInstall !== true || auxiliary.prepareSkillUpdate === undefined)
+          throw new Error('skill_update is not available for this Turn');
+        const skillId =
+          typeof input === 'object' && input !== null
+            ? (input as Record<string, unknown>)['skillId']
+            : undefined;
+        const target = options.selectedSkillRefs?.find(
+          (ref) => ref.source === 'created' && ref.skillId === skillId,
+        );
+        if (target === undefined) {
+          const other = options.selectedSkillRefs?.find((ref) => ref.skillId === skillId);
+          throw new Error(
+            other === undefined
+              ? SKILL_UPDATE_NOT_SELECTED_MESSAGE
+              : SKILL_UPDATE_NOT_EDITABLE_MESSAGE,
+          );
+        }
+        const plan = await auxiliary.prepareSkillUpdate(target, input);
+        issuedSkillUpdatePlans.add(plan);
+        return plan;
+      },
+      execute: (input, context, control) => {
+        const plan = skillUpdateAuthorizationFacts(input);
+        if (
+          stateFor(context).options.skillInstall !== true ||
+          auxiliary.applySkillUpdate === undefined ||
+          plan === undefined
+        )
+          throw new Error('skill_update is not available for this Turn');
+        return auxiliary.applySkillUpdate(
+          plan,
           context,
           control.signal ?? new AbortController().signal,
         );

@@ -52,6 +52,7 @@ import {
 import { secureLogger } from './secure-logger';
 import {
   projectMemoryAuthorizationFacts,
+  skillUpdateAuthorizationFacts,
   externalReadAuthorizationFacts,
   providerDisclosureAuthorizationFacts,
   teamResultReadAuthorizationFacts,
@@ -1320,6 +1321,27 @@ function perCallApprovalSubject(
       specInput: { projectId: memory.projectId, content: memory.content },
     };
   }
+  if (capability === 'skill.draft.write' && request.entry.providerName === 'skill_update') {
+    // Issue #1637: the prepared plan Main worked out against the selected version. The card shows
+    // every changed line; the digest binds the whole new package and the version it replaces.
+    const plan = skillUpdateApprovalInput(skillUpdateAuthorizationFacts(request.input));
+    if (plan === null) return null;
+    return {
+      target: `${SKILL_INSTALL_RESOURCE_PREFIX}${request.context.taskId}`,
+      label: `Skill「${plan.skillId}」の更新`,
+      execution: stableStringify({ skillUpdate: { skillId: plan.skillId, changes: plan.changes } }),
+      shown: [plan.skillId, ...plan.changes.flatMap(({ path, diff }) => [path, diff])],
+      specInput: {
+        taskId: request.context.taskId,
+        update: {
+          skillId: plan.skillId,
+          expectedDigest: plan.expectedDigest,
+          nextDigest: plan.nextDigest,
+          files: plan.files,
+        },
+      },
+    };
+  }
   if (capability === 'skill.draft.write') {
     const pkg = skillInstallApprovalInput(request.input);
     if (request.entry.providerName !== 'skill_install' || pkg === null) return null;
@@ -1332,6 +1354,56 @@ function perCallApprovalSubject(
     };
   }
   return null;
+}
+
+function skillUpdateApprovalInput(input: unknown): {
+  skillId: string;
+  expectedDigest: string;
+  nextDigest: string;
+  files: { path: string; content: string }[];
+  changes: { path: string; status: string; diff: string }[];
+} | null {
+  if (typeof input !== 'object' || input === null) return null;
+  const record = input as Record<string, unknown>;
+  const files = record['files'];
+  const changes = record['changes'];
+  const isText = (value: unknown) => typeof value === 'string';
+  if (
+    !isText(record['skillId']) ||
+    !isText(record['expectedDigest']) ||
+    !isText(record['nextDigest']) ||
+    !Array.isArray(files) ||
+    !Array.isArray(changes) ||
+    changes.length === 0 ||
+    !files.every(
+      (file) =>
+        typeof file === 'object' &&
+        file !== null &&
+        isText((file as Record<string, unknown>)['path']) &&
+        isText((file as Record<string, unknown>)['content']),
+    ) ||
+    !changes.every(
+      (change) =>
+        typeof change === 'object' &&
+        change !== null &&
+        isText((change as Record<string, unknown>)['path']) &&
+        isText((change as Record<string, unknown>)['status']) &&
+        isText((change as Record<string, unknown>)['diff']),
+    )
+  )
+    return null;
+  return {
+    skillId: record['skillId'] as string,
+    expectedDigest: record['expectedDigest'] as string,
+    nextDigest: record['nextDigest'] as string,
+    files: (files as { path: string; content: string }[]).map(({ path, content }) => ({
+      path,
+      content,
+    })),
+    changes: (changes as { path: string; status: string; diff: string }[]).map(
+      ({ path, status, diff }) => ({ path, status, diff }),
+    ),
+  };
 }
 
 function skillInstallApprovalInput(input: unknown): {

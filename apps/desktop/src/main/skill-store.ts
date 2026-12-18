@@ -434,8 +434,6 @@ export class SkillStore {
     const createdRoot = join(this.rootPath, 'created');
     const destination = join(createdRoot, skillId);
     const staging = join(createdRoot, `.staging-${randomUUID()}`);
-    const paths = new Set<string>();
-    let totalBytes = 0;
     let commitCheckFailed = false;
     const checkCommit = async () => {
       try {
@@ -447,31 +445,7 @@ export class SkillStore {
     };
     try {
       await ensurePrivateDirectory(staging);
-      for (const file of files) {
-        const path = normalizeSkillFilePath(file.path);
-        if (paths.has(path))
-          throw new SkillStoreError('INVALID_SKILL', `Duplicate Skill file: ${path}`);
-        paths.add(path);
-        const bytes = Buffer.from(file.content, 'utf8');
-        if (bytes.byteLength > MAX_FILE_BYTES)
-          throw new SkillStoreError('INVALID_SKILL', `Skill file is too large: ${path}`);
-        totalBytes += bytes.byteLength;
-        if (totalBytes > MAX_TOTAL_BYTES)
-          throw new SkillStoreError('INVALID_SKILL', 'Skill exceeds the total size limit');
-        if (containsSkillCredential(file.content))
-          throw new SkillStoreError('INVALID_SKILL', `認証情報を含む可能性があります: ${path}`);
-        const target = safeChild(staging, path);
-        await ensurePrivateDirectory(dirname(target));
-        await writeExclusive(target, bytes);
-      }
-      if (!paths.has('SKILL.md'))
-        throw new SkillStoreError('INVALID_SKILL', 'SKILL.md is required');
-      if (paths.has('team/blueprint.json')) {
-        const raw = files.find(
-          ({ path }) => normalizeSkillFilePath(path) === 'team/blueprint.json',
-        )!.content;
-        teamBlueprintSchema.parse(JSON.parse(raw));
-      }
+      await writeCreatedSkillFiles(staging, files);
       await syncDirectoryTree(staging);
       if (beforeCommit !== undefined) await checkCommit();
       await this.ensureRevisionFromDirectory('created', skillId, validated.digest, staging);
@@ -486,6 +460,101 @@ export class SkillStore {
       await rm(staging, { recursive: true, force: true }).catch(() => undefined);
       if (commitCheckFailed || error instanceof SkillStoreError) throw error;
       throw new SkillStoreError('INVALID_SKILL', 'Skillの検証に失敗しました');
+    }
+  }
+
+  /**
+   * Replaces a created Skill with a complete new package (issue #1637). The version replaced must
+   * still be `expectedDigest` at the swap; its on/off and auto-selection settings, read right before
+   * the swap, travel to the new version. A journal written before the old folder is moved aside
+   * lets `open` finish or undo a swap a crash interrupted, so the Skill is never left missing.
+   */
+  async replaceCreatedSkill(
+    skillId: string,
+    expectedDigest: string,
+    files: readonly CreatedSkillFile[],
+    beforeCommit?: () => void | Promise<void>,
+  ): Promise<SelectableSkill> {
+    const validated = this.validateCreatedSkill(skillId, files);
+    const createdRoot = join(this.rootPath, 'created');
+    const destination = join(createdRoot, skillId);
+    const current = await this.readSelectableAt('created', skillId, true);
+    if (current === null) throw new SkillStoreError('NOT_FOUND', 'Created Skill does not exist');
+    if (current.digest !== expectedDigest)
+      throw new SkillStoreError('SOURCE_CHANGED', 'Created Skill changed before update');
+    const enabledNow = async () => !(await pathExists(join(destination, '.disabled')));
+    if (validated.digest === expectedDigest) return { ...current, enabled: await enabledNow() };
+
+    const id = randomUUID();
+    const staging = join(createdRoot, `.staging-${id}`);
+    const backup = join(createdRoot, `.backup-${id}`);
+    const journal = join(createdRoot, `.replace-${id}.json`);
+    let commitCheckFailed = false;
+    let movedAside = false;
+    const checkCommit = async () => {
+      try {
+        await beforeCommit?.();
+      } catch (error) {
+        commitCheckFailed = true;
+        throw error;
+      }
+    };
+    try {
+      await ensurePrivateDirectory(staging);
+      await writeCreatedSkillFiles(staging, files);
+      await syncDirectoryTree(staging);
+      await checkCommit();
+      await this.ensureRevisionFromDirectory('created', skillId, validated.digest, staging);
+      if ((await digestDirectory(destination)) !== expectedDigest)
+        throw new SkillStoreError('SOURCE_CHANGED', 'Created Skill changed before update');
+      await checkCommit();
+      // The settings are read as late as possible, so a change made while staging is kept.
+      for (const marker of ['.disabled', '.auto-allowed'] as const) {
+        const bytes = await readFile(join(destination, marker)).catch((error: unknown) => {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+          throw error;
+        });
+        if (bytes !== null) await writeExclusive(join(staging, marker), bytes);
+      }
+      await syncDirectory(staging);
+      await writeExclusive(
+        journal,
+        Buffer.from(
+          `${JSON.stringify({ version: 1, skillId, backup: `.backup-${id}` }, null, 2)}\n`,
+          'utf8',
+        ),
+      );
+      await syncDirectory(createdRoot);
+      // Last check right before the swap: a Stop pressed while the settings and journal were being
+      // written still keeps the current Skill.
+      await checkCommit();
+      await rename(destination, backup);
+      movedAside = true;
+      await rename(staging, destination);
+      movedAside = false;
+      await syncDirectory(createdRoot);
+      await rm(backup, { recursive: true, force: true });
+      await rm(journal, { force: true });
+      await syncDirectory(createdRoot);
+      const updated = await this.readSelectableAt('created', skillId, await enabledNow());
+      if (updated === null)
+        throw new SkillStoreError('CONFLICT', 'Created Skill could not be read after update');
+      return updated;
+    } catch (error) {
+      if (movedAside && !(await pathExists(destination)))
+        await rename(backup, destination).catch(() => undefined);
+      if (await pathExists(destination)) await rm(journal, { force: true }).catch(() => undefined);
+      await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+      if (commitCheckFailed || error instanceof SkillStoreError) throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
+        throw new SkillStoreError(
+          'CONFLICT',
+          'Created Skill is in use and could not be replaced',
+          false,
+          'Skillのファイルが使用中のため更新できませんでした。少し待ってからもう一度反映してください。',
+        );
+      throw new SkillStoreError('CONFLICT', 'Created Skill update could not be committed');
     }
   }
 
@@ -1465,6 +1534,20 @@ async function readCompatibilityFiles(
   }
 }
 
+/** A Skill file path in the form the store keeps it (`./a\b` → `a/b`); throws when unsafe. */
+export function canonicalSkillFilePath(path: string): string {
+  try {
+    return normalizeSkillFilePath(path);
+  } catch {
+    throw new SkillStoreError(
+      'INVALID_SKILL',
+      'Skill file path is invalid',
+      false,
+      `${path} を、親フォルダーを参照しない相対パスに直してください。`,
+    );
+  }
+}
+
 function normalizeSkillFilePath(path: string): string {
   const normalized = path.replaceAll('\\', '/').replace(/^\.\/+/, '');
   const parts = normalized.split('/');
@@ -1538,7 +1621,79 @@ async function ensurePrivateDirectories(paths: readonly string[]): Promise<void>
   } else for (const path of unique) await chmod(path, 0o700);
 }
 
+/** Writes a created Skill's files into a fresh staging folder, each file exactly once. */
+async function writeCreatedSkillFiles(
+  staging: string,
+  files: readonly CreatedSkillFile[],
+): Promise<void> {
+  const paths = new Set<string>();
+  let totalBytes = 0;
+  for (const file of files) {
+    const path = normalizeSkillFilePath(file.path);
+    if (paths.has(path))
+      throw new SkillStoreError('INVALID_SKILL', `Duplicate Skill file: ${path}`);
+    paths.add(path);
+    const bytes = Buffer.from(file.content, 'utf8');
+    if (bytes.byteLength > MAX_FILE_BYTES)
+      throw new SkillStoreError('INVALID_SKILL', `Skill file is too large: ${path}`);
+    totalBytes += bytes.byteLength;
+    if (totalBytes > MAX_TOTAL_BYTES)
+      throw new SkillStoreError('INVALID_SKILL', 'Skill exceeds the total size limit');
+    if (containsSkillCredential(file.content))
+      throw new SkillStoreError('INVALID_SKILL', `認証情報を含む可能性があります: ${path}`);
+    const target = safeChild(staging, path);
+    await ensurePrivateDirectory(dirname(target));
+    await writeExclusive(target, bytes);
+  }
+  if (!paths.has('SKILL.md')) throw new SkillStoreError('INVALID_SKILL', 'SKILL.md is required');
+  if (paths.has('team/blueprint.json')) {
+    const raw = files.find(
+      ({ path }) => normalizeSkillFilePath(path) === 'team/blueprint.json',
+    )!.content;
+    teamBlueprintSchema.parse(JSON.parse(raw));
+  }
+}
+
+/**
+ * Finishes or undoes a created Skill replacement a crash interrupted (issue #1637). The journal is
+ * written before the old folder is moved aside: with the new folder in place the old copy is
+ * removed, without it the old copy goes back. A journal that cannot be read is left alone, with
+ * whatever it points at, rather than guessed at.
+ */
+async function recoverCreatedSkillReplacements(rootPath: string): Promise<void> {
+  const createdRoot = join(rootPath, 'created');
+  for (const name of await readdir(createdRoot)) {
+    if (!/^\.replace-[0-9a-f-]{36}\.json$/.test(name)) continue;
+    const journal = join(createdRoot, name);
+    let record: { skillId?: unknown; backup?: unknown };
+    try {
+      record = JSON.parse(await readFile(journal, 'utf8')) as typeof record;
+    } catch {
+      continue;
+    }
+    const { skillId, backup } = record;
+    if (
+      typeof skillId !== 'string' ||
+      !SKILL_ID.test(skillId) ||
+      typeof backup !== 'string' ||
+      !/^\.backup-[0-9a-f-]{36}$/.test(backup)
+    )
+      continue;
+    const destination = join(createdRoot, skillId);
+    const backupPath = join(createdRoot, backup);
+    const backupItem = await lstat(backupPath).catch(() => null);
+    if (backupItem !== null && (!backupItem.isDirectory() || backupItem.isSymbolicLink())) continue;
+    if (backupItem !== null) {
+      if (await pathExists(destination)) await rm(backupPath, { recursive: true, force: true });
+      else await rename(backupPath, destination);
+    }
+    await rm(journal, { force: true });
+    await syncDirectory(createdRoot);
+  }
+}
+
 async function removeOwnedStagingDirectories(rootPath: string): Promise<void> {
+  await recoverCreatedSkillReplacements(rootPath);
   const createdRoot = join(rootPath, 'created');
   for (const name of await readdir(createdRoot)) {
     if (!/^\.(?:staging|trash)-[0-9a-f-]{36}$/.test(name)) continue;

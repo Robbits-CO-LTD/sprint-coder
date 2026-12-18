@@ -457,7 +457,15 @@ export async function executeWorkspaceCreateFile(
   deps: WorkspacePatchDeps,
   approvedGuard: PathGuard,
   boundary?: PreparedWorkspaceBoundary,
-): Promise<{ rootId: string; path: string; sagaId: string; state: string; kind: 'add' }> {
+): Promise<{
+  rootId: string;
+  path: string;
+  sagaId: string;
+  state: string;
+  kind: 'add';
+  /** The file's real path on disk: given only once the save committed (issue #1633). */
+  absolutePath?: string;
+}> {
   const request = parseCreateFileInput(input);
   const workspace = boundary?.workspace ?? deps.turnWorkspaceSetFor(context.taskId, context.turnId);
   if (workspace === null) throw new Error('create_file requires a sealed Turn Workspace snapshot');
@@ -508,6 +516,9 @@ export async function executeWorkspaceCreateFile(
     sagaId: saga.id,
     state: saga.state,
     kind: 'add',
+    // The path the approved guard resolved inside the selected root, never one built from the
+    // request, and only for a committed save: a path to report as "saved" (issue #1633).
+    ...(saga.state === 'committed' ? { absolutePath: approvedGuard.resolvedPath } : {}),
   };
 }
 

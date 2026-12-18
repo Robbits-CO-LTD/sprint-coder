@@ -782,7 +782,9 @@ export class TeamMcpBridge {
       // managed catalog. The ToolBroker is the sole authorization boundary for both names.
       if (
         managedTool === undefined &&
-        (request.tool === 'project_memory_remember' || request.tool === 'skill_install')
+        (request.tool === 'project_memory_remember' ||
+          request.tool === 'skill_install' ||
+          request.tool === 'skill_update')
       )
         throw new Error('Managed auxiliary tool is unavailable');
       const allowedTools = new Set<string>(teamMcpToolNamesForCapabilities(registration));
