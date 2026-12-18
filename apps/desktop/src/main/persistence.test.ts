@@ -12774,6 +12774,46 @@ if (runsWithElectronAbi)
       }
     });
 
+    it('restores history outcomes without inferring from messages or approval withdrawal', () => {
+      const { persistence, path } = createPersistence();
+      const { taskId, canceled, failed, interrupted } = (() => {
+        try {
+          const { id: taskId } = persistence.createTask();
+          const canceled = startExecutingTurn(persistence, taskId).turnId;
+          persistence.cancelTurnAndFinishGoal(taskId, canceled, 'part');
+          const failed = startExecutingTurn(persistence, taskId).turnId;
+          persistence.completeTurn(taskId, failed, 'failed');
+          const completed = startExecutingTurn(persistence, taskId).turnId;
+          persistence.changeStage(taskId, completed, 'synthesizing');
+          persistence.completeTurn(taskId, completed, 'completed', 'partial **');
+          const interrupted = startExecutingTurn(persistence, taskId).turnId;
+          expect(persistence.interruptActiveTurns()).toBe(1);
+          const { id: otherTask } = persistence.createTask();
+          const other = startExecutingTurn(persistence, otherTask).turnId;
+          persistence.cancelTurnAndFinishGoal(otherTask, other, 'another task');
+          return { taskId, canceled, failed, interrupted };
+        } finally {
+          persistence.close();
+        }
+      })();
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        const snapshot = reopened.snapshot(taskId);
+        expect(snapshot.turnOutcomes).toHaveLength(3);
+        expect(snapshot.turnOutcomes).toEqual(
+          expect.arrayContaining([
+            { turnId: canceled, state: 'canceled' },
+            { turnId: failed, state: 'failed' },
+            { turnId: interrupted, state: 'interrupted' },
+          ]),
+        );
+        expect(snapshot.canceledTurnIds).toEqual([]);
+        expect(snapshot.turnFailures).toEqual([]);
+      } finally {
+        reopened.close();
+      }
+    });
+
     it.each([true, false])('restores cancellation order (started: %s)', (started) => {
       const { persistence, path } = createPersistence();
       const { id: taskId } = persistence.createTask();

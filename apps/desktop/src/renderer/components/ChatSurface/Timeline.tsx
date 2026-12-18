@@ -192,6 +192,7 @@ export function Timeline({
   const canceledTurnIds =
     useAppStore((s) => s.canceledTurnIdsByTask[taskId]) ?? NO_INTERRUPTED_TURNS;
   const turnFailures = useAppStore((s) => s.turnFailuresByTask[taskId]);
+  const turnOutcomes = useAppStore((s) => s.turnOutcomesByTask[taskId]);
   const images = useAppStore((s) => s.imagesByTask[taskId]) ?? NO_IMAGES;
   const fileChanges = useAppStore((s) => s.fileChangesByTask[taskId]) ?? NO_FILE_CHANGES;
   const graphVersions = useAppStore((s) => s.graphVersionsByTask[taskId]);
@@ -247,8 +248,10 @@ export function Timeline({
   // when nothing was written yet. A steered Turn holds several requests with the same Turn id.
   const interruptedMarkerByMessage = useMemo(() => {
     const markers = new Map<string, 'reply' | 'request'>();
-    if (interruptedTurnIds.length === 0) return markers;
     const interrupted = new Set(interruptedTurnIds);
+    for (const [id, outcome] of turnOutcomes ?? [])
+      if (outcome === 'interrupted') interrupted.add(id);
+    if (interrupted.size === 0) return markers;
     const lastReply = new Map<string, string>();
     const lastRequest = new Map<string, string>();
     for (const message of messages) {
@@ -260,22 +263,27 @@ export function Timeline({
       if (!lastReply.has(turnId)) markers.set(messageId, 'request');
     for (const messageId of lastReply.values()) markers.set(messageId, 'reply');
     return markers;
-  }, [interruptedTurnIds, messages]);
+  }, [interruptedTurnIds, messages, turnOutcomes]);
 
-  const failureMarkerByMessage = useMemo(() => {
-    const markers = new Map<string, TurnFailureReason>();
-    if (turnFailures === undefined) return markers;
-    const lastMessageByTurn = new Map<string, string>();
+  const historyEndMarkers = useMemo(() => {
+    const failure = new Map<string, TurnFailureReason | null>();
+    const stopped = new Set<string>();
+    const anchors = new Map<string, ChatMessage>();
     for (const message of messages) {
-      if (message.turnId !== null && Object.hasOwn(turnFailures, message.turnId))
-        lastMessageByTurn.set(message.turnId, message.id);
+      const id = message.turnId;
+      if (id === null || (message.author !== 'assistant' && message.author !== 'user')) continue;
+      if (message.author === 'assistant' || anchors.get(id)?.author !== 'assistant')
+        anchors.set(id, message);
     }
-    for (const [turnId, messageId] of lastMessageByTurn) {
-      const reason = turnFailures[turnId];
-      if (reason !== undefined) markers.set(messageId, reason);
+    for (const [id, message] of anchors) {
+      const reason = turnFailures && Object.hasOwn(turnFailures, id) ? turnFailures[id] : undefined;
+      const outcome = turnOutcomes?.get(id);
+      if (outcome === 'canceled') stopped.add(message.id);
+      else if (outcome === 'failed' || (outcome === undefined && reason !== undefined))
+        failure.set(message.id, reason ?? null);
     }
-    return markers;
-  }, [messages, turnFailures]);
+    return { failure, stopped };
+  }, [messages, turnFailures, turnOutcomes]);
 
   // The cards a Turn left unanswered (issue #1285), under the Turn's last reply — or its last
   // request when nothing was written — so they read after what the Turn said, not above it. A
@@ -718,7 +726,9 @@ export function Timeline({
               turn?.turnId !== message.turnId
                 ? (interruptedMarkerByMessage.get(message.id) ?? null)
                 : null;
-            const failure = failureMarkerByMessage.get(message.id);
+            const failure = historyEndMarkers.failure.get(message.id);
+            const stopped =
+              turn?.turnId !== message.turnId && historyEndMarkers.stopped.has(message.id);
             return (
               <div
                 key={projected?.length ? JSON.stringify([taskId, message.turnId]) : message.id}
@@ -750,7 +760,11 @@ export function Timeline({
                     data-testid="turn-failure-marker"
                   >
                     <strong>失敗</strong>
-                    <span>{TURN_FAILURE_TEXT[failure]}</span>
+                    <span>
+                      {failure === null
+                        ? '処理に失敗しました。原因は記録されていません。'
+                        : TURN_FAILURE_TEXT[failure]}
+                    </span>
                     {(failure === 'cli_failed' ||
                       mainTurnFailureReasonSchema.safeParse(failure).success) &&
                       message.turnId !== null && (
@@ -770,6 +784,16 @@ export function Timeline({
                       </button>
                     )}
                   </div>
+                )}
+                {stopped && (
+                  <p
+                    className="turn-interrupted-marker"
+                    role="note"
+                    data-testid="turn-stopped-marker"
+                  >
+                    <strong>停止</strong>
+                    この回答は完了する前に停止されました。
+                  </p>
                 )}
                 {interruptedMarker !== null && (
                   <p

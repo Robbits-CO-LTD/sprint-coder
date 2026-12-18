@@ -2312,3 +2312,70 @@ it('retains plain legacy actions without a request even after an open work fence
     expect(root.querySelectorAll('.md-copy-btn')).toHaveLength(1);
   }, true);
 });
+it('keeps recorded stop and reasonless failure beside the historical Turn', async () => {
+  const taskId = 'task-1';
+  useAppStore.setState({
+    messagesByTask: {
+      [taskId]: [
+        message({ id: 's', turnId: 'stopped', author: 'assistant', content: 'stopped text' }),
+        message({ id: 'f', turnId: 'failed', content: 'failed request' }),
+        message({ id: 'ok', turnId: 'ok', author: 'assistant', content: 'partial **' }),
+      ],
+    },
+  });
+  const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+  send({ type: 'turn.completed', taskId, turnId: 'stopped', seq: 1, state: 'canceled', diff: [] });
+  send({ type: 'turn.completed', taskId, turnId: 'failed', seq: 2, state: 'failed', diff: [] });
+  await render((container) => {
+    const stopped = container.querySelectorAll('[data-testid="turn-stopped-marker"]');
+    const failed = container.querySelectorAll('[data-testid="turn-failure-marker"]');
+    expect(stopped).toHaveLength(1);
+    expect(failed).toHaveLength(1);
+    expect(stopped[0]?.previousElementSibling?.textContent).toBe('stopped text');
+    expect(failed[0]?.previousElementSibling?.textContent).toBe('failed request');
+  });
+});
+
+it('shows each recorded outcome again after reselecting a saved history', async () => {
+  const taskId = 'task-1';
+  const msgs = [
+    message({ id: 'request-a', turnId: 'a' }),
+    message({ id: 'answer-a', turnId: 'a', author: 'assistant', content: 'stopped answer' }),
+    message({ id: 'request-a2', turnId: 'a', content: 'steered request' }),
+    message({ id: 'request-b', turnId: 'b', content: 'failed request' }),
+    message({ id: 'request-c', turnId: 'c', content: 'interrupted request' }),
+  ];
+  vi.stubGlobal('sprintCoder', {
+    tasks: { messages: async () => msgs },
+    commands: { list: async () => [], outputTail: async () => ({ items: [] }) },
+    turns: {
+      snapshot: async () => ({
+        lastSeq: 9,
+        activeTurn: null,
+        queued: [],
+        turnOutcomes: [
+          { turnId: 'a', state: 'canceled' },
+          { turnId: 'b', state: 'failed' },
+          { turnId: 'c', state: 'interrupted' },
+        ],
+      }),
+      subscribe: () => () => undefined,
+    },
+  });
+  const select = () => useAppStore.getState().selectTask(taskId);
+  await select();
+  await render(async (root) => {
+    for (let i = 0; i < 2; i++) {
+      if (i) await act(select);
+      for (const [marker, expected] of [
+        ['turn-stopped-marker', 'stopped answer'],
+        ['turn-failure-marker', 'failed request'],
+        ['turn-interrupted-marker', 'interrupted request'],
+      ]) {
+        const rows = root.querySelectorAll('[data-testid="' + marker + '"]');
+        expect(rows).toHaveLength(1);
+        expect(rows[0]?.previousElementSibling?.textContent).toBe(expected);
+      }
+    }
+  });
+});

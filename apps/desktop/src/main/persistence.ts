@@ -20587,6 +20587,11 @@ ${stopNotice}`,
       interruptedTurnIds: interruptedTurns.map(({ id }) => id),
       canceledTurnIds: canceledTurns.map(({ id }) => id),
       turnFailures,
+      turnOutcomes: turns.flatMap(({ id, state }) =>
+        state === 'canceled' || state === 'failed' || state === 'interrupted'
+          ? [{ turnId: id, state }]
+          : [],
+      ),
       latestFailedTurnId: latestFailedTurn?.turn_id ?? null,
       // Read in the same call as lastSeq, so the rows and counts cover exactly the decisions up
       // to it and a subscription that resumes after lastSeq neither misses nor repeats one
