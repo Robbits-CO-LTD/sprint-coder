@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +10,8 @@ import {
   executeWorkspacePatch,
   executeWorkspacePatchBatch,
   executeWorkspaceCreateFile,
+  handoffOperationId,
+  type HandoffCreateCall,
   executeWorkspaceCreateDirectory,
   WorkspacePatchRejection,
   WORKSPACE_PATCH_TOOL,
@@ -16,9 +19,13 @@ import {
 } from './workspace-patch-tool';
 import {
   EditEffectRefusedError,
+  EditSagaExecutor,
+  InMemoryEditSagaStore,
   type EditSagaApplyRequest,
   type EditSagaSnapshot,
+  type EditSagaStep,
 } from './edit-saga';
+import { createEditArtifactReference } from './edit-artifact-store';
 import { createPathGuard, workspaceMutationBinding } from './path-guard';
 
 const roots: string[] = [];
@@ -29,6 +36,45 @@ afterEach(async () => {
 });
 
 const SOURCE = ['function alpha(input) {', '  return input + 1;', '}', ''].join('\n');
+
+// Exercise the real journal and commit checks with synthetic I/O and an in-memory lease.
+function commitAdd(request: EditSagaApplyRequest) {
+  function observe({ operation }: EditSagaStep) {
+    if (!operation.postArtifact) throw new Error('Missing add post-image');
+    const { contentHash, size } = operation.postArtifact;
+    return {
+      source: { state: 'present', revision: { identityDigest: 'a'.repeat(64), contentHash, size } },
+      destination: { state: 'absent' },
+    } as const;
+  }
+  return new EditSagaExecutor(
+    new InMemoryEditSagaStore(),
+    {
+      apply: async (step) => observe(step),
+      observe: async (step) => ({ state: 'post', observation: observe(step) }),
+      restore: async () => {
+        throw new Error('Unexpected restore');
+      },
+    },
+    {
+      put: async ({ owner, bytes }) => createEditArtifactReference(owner, bytes),
+      read: async () => {
+        throw new Error('Unexpected artifact read');
+      },
+      release: async () => undefined,
+    },
+    undefined,
+    {
+      acquire: async (saga) => saga.id,
+      current: (lease) => lease,
+      assertCurrent: async (lease, saga) => {
+        expect(lease).toBe(saga.id);
+      },
+      release: async () => undefined,
+      stop: async () => undefined,
+    },
+  ).apply(request);
+}
 
 // Windows refuses to rename a directory while any process holds a handle inside it without
 // FILE_SHARE_DELETE. An on-access scanner briefly opening the file harness() just wrote does
@@ -348,9 +394,7 @@ describe('the agent edit tool', () => {
     );
 
     expect(result).toMatchObject({ path: 'src/new.txt', state: 'committed', kind: 'add' });
-    // Issue #1633: the committed save carries the approved real path, to hand on as a file.
-    expect(result.absolutePath).toBe(createGuard.resolvedPath);
-    expect(result.absolutePath?.endsWith(join('src', 'new.txt'))).toBe(true);
+    expect(result).not.toHaveProperty('absolutePath'); // The stub returns only id and state.
     expect(applied[0]?.plan.operations[0]).toMatchObject({
       kind: 'add',
       path: 'src/new.txt',
@@ -359,6 +403,279 @@ describe('the agent edit tool', () => {
     await expect(readFile(join(workspace, 'src', 'new.txt'), 'utf8')).rejects.toMatchObject({
       code: 'ENOENT',
     });
+  });
+
+  const add = { path: 'src/new.txt', content: '# SC1633-D8-NEXT\n\n- 本文は変更しません。\n' };
+
+  function binding(): HandoffCreateCall {
+    const callId = 'call-A';
+    return {
+      target: {
+        ...context,
+        callId,
+        rootId: 'root-a',
+        messageId: 'm',
+        path: add.path,
+        policyEpoch: 1,
+        contentHash: createHash('sha256').update(add.content).digest('hex'),
+      },
+      operationId: handoffOperationId(context, callId),
+      current: () => true,
+      request: {
+        messageId: 'm',
+        prior: 'new',
+        findEditSaga: () => null,
+        getEditSaga: () => {
+          throw new Error('Unexpected read');
+        },
+        approved: () => true,
+      },
+    };
+  }
+
+  it('binds only the explicit add to its call and preserves random operation ids for ordinary edits', async () => {
+    const { deps, createGuard } = await harness();
+    const call = binding();
+    const ids: string[] = [];
+    const edit = {
+      ...deps,
+      apply: async (issued: EditSagaApplyRequest) => {
+        ids.push(issued.operationId);
+        return commitAdd(issued);
+      },
+    };
+    const result = await executeWorkspaceCreateFile(
+      add,
+      context,
+      edit,
+      createGuard,
+      undefined,
+      call,
+    );
+    expect(result.absolutePath).toBe(createGuard.resolvedPath);
+    expect(ids[0]).toBe(
+      'handoff-v1-' +
+        createHash('sha256')
+          .update(JSON.stringify(['task-1', 'turn-1', 'create_file', 'call-A']))
+          .digest('hex'),
+    );
+    await executeWorkspaceCreateFile(add, context, edit, createGuard);
+    expect(ids[1]).toMatch(/^[\da-f-]{36}$/);
+    expect(handoffOperationId(context, 'call-B')).not.toBe(ids[0]);
+    expect(handoffOperationId({ ...context, turnId: 'other' }, 'call-A')).not.toBe(ids[0]);
+    expect(handoffOperationId({ ...context, taskId: 'other' }, 'call-A')).not.toBe(ids[0]);
+  });
+
+  it.each([
+    'task',
+    'turn',
+    'message',
+    'call',
+    'epoch',
+    'root',
+    'content',
+    'path',
+    'operation',
+    'approval',
+    'expired',
+  ] as const)('rejects a changed handoff %s before issuing any Saga', async (field) => {
+    const { deps, applied, createGuard } = await harness();
+    const call = binding();
+    const updates = {
+      task: { taskId: 'other' },
+      turn: { turnId: 'other' },
+      message: { messageId: 'other' },
+      call: { callId: 'other' },
+      epoch: { policyEpoch: 2 },
+      root: { rootId: 'other' },
+      content: { contentHash: '0'.repeat(64) },
+      path: { path: 'other.md' },
+      operation: {},
+      approval: {},
+      expired: {},
+    };
+    await expect(
+      executeWorkspaceCreateFile(add, context, deps, createGuard, undefined, {
+        ...call,
+        target: { ...call.target, ...updates[field] },
+        operationId: field === 'operation' ? 'wrong' : call.operationId,
+        current: () => field !== 'expired',
+        request: { ...call.request, approved: () => field !== 'approval' },
+      }),
+    ).rejects.toThrow('binding changed');
+    expect(applied).toHaveLength(0);
+  });
+
+  it('does not reapply an operation that appeared while preparing the add', async () => {
+    const { deps, applied, createGuard } = await harness();
+    const call = binding();
+    const existing = {
+      ...context,
+      operationId: call.operationId,
+      id: 'original',
+      planDigest: 'p',
+      state: 'prepared',
+      revision: 0,
+    } as EditSagaSnapshot;
+    let reads = 0,
+      issued = 0;
+    const lookup = vi.fn(() => existing);
+    await expect(
+      executeWorkspaceCreateFile(
+        add,
+        context,
+        { ...deps, newId: () => String(++issued) },
+        createGuard,
+        undefined,
+        {
+          ...call,
+          request: {
+            ...call.request,
+            findEditSaga: () => (++reads === 1 ? null : existing),
+            getEditSaga: lookup,
+          },
+        },
+      ),
+    ).rejects.toThrow('already issued');
+    expect(lookup).toHaveBeenCalledWith('original');
+    expect(issued).toBe(0);
+    expect(applied).toHaveLength(0);
+  });
+
+  it.each(['project', 'task'] as const)(
+    'returns the approved path for a committed %s add',
+    async (source) => {
+      const { deps, createGuard } = await harness();
+      const workspace = deps.turnWorkspaceSetFor(context.taskId, context.turnId)!;
+      const result = await executeWorkspaceCreateFile(
+        add,
+        context,
+        {
+          ...deps,
+          turnWorkspaceSetFor: () => ({
+            ...workspace,
+            source,
+            projectId: source === 'task' ? null : workspace.projectId,
+          }),
+          apply: commitAdd,
+        },
+        createGuard,
+      );
+      expect(result).toMatchObject({
+        rootId: 'root-a',
+        path: add.path,
+        kind: 'add',
+        state: 'committed',
+        absolutePath: createGuard.resolvedPath,
+      });
+    },
+  );
+
+  it.each([
+    { state: 'restored' },
+    { state: 'recovery_required' },
+    { state: 'applying' },
+    { id: 'other' },
+    { taskId: 'other' },
+    { turnId: 'other' },
+    { operationId: 'other' },
+    { rootId: 'other' },
+    { rootId: null },
+    { workspaceKey: 'other' },
+    { rootIdentityDigest: 'other' },
+    { planDigest: 'other' },
+    { policyEpoch: 2 },
+    { steps: [] },
+  ] as const)('omits the success path for an unconfirmed add %j', async (change) => {
+    const { deps, createGuard } = await harness();
+    const result = await executeWorkspaceCreateFile(
+      add,
+      context,
+      {
+        ...deps,
+        apply: async (request) => ({ ...(await commitAdd(request)), ...change }),
+      },
+      createGuard,
+    );
+    expect(result).not.toHaveProperty('absolutePath');
+  });
+
+  it.each([
+    { canonicalPath: 'other' },
+    { path: 'other' },
+    { kind: 'update' },
+    { postHash: 'other' },
+  ] as const)('omits the path when the journal operation differs %j', async (change) => {
+    const { deps, createGuard } = await harness();
+    const result = await executeWorkspaceCreateFile(
+      add,
+      context,
+      {
+        ...deps,
+        apply: async (request) => {
+          const saga = await commitAdd(request);
+          const step = saga.steps[0]!;
+          return { ...saga, steps: [{ ...step, operation: { ...step.operation, ...change } }] };
+        },
+      },
+      createGuard,
+    );
+    expect(result).not.toHaveProperty('absolutePath');
+  });
+
+  it('omits the path when another root has a guard for the same file', async () => {
+    const { workspace, deps } = await harness();
+    const other = await createPathGuard({
+      rootId: 'root-b',
+      workspacePath: workspace,
+      targetPath: add.path,
+      operation: 'write',
+    });
+    const result = await executeWorkspaceCreateFile(
+      add,
+      context,
+      { ...deps, apply: commitAdd },
+      other,
+    );
+    expect(result).not.toHaveProperty('absolutePath');
+  });
+
+  it('keeps project binding and apply failures as errors', async () => {
+    const { deps, createGuard, applied } = await harness();
+    await expect(
+      executeWorkspaceCreateFile(
+        add,
+        context,
+        { ...deps, turnRootMutationBindingsFor: () => new Map() },
+        createGuard,
+      ),
+    ).rejects.toThrow('identity is incomplete');
+    expect(applied).toHaveLength(0);
+    const error = new Error('unknown effect');
+    await expect(
+      executeWorkspaceCreateFile(
+        add,
+        context,
+        {
+          ...deps,
+          apply: async () => {
+            throw error;
+          },
+        },
+        createGuard,
+      ),
+    ).rejects.toBe(error);
+  });
+
+  it('rejects a different approved target and a name collision before applying an add', async () => {
+    const { workspace, deps, createGuard, createDirectoryGuard, applied } = await harness();
+    await expect(
+      executeWorkspaceCreateFile(add, context, deps, createDirectoryGuard),
+    ).rejects.toThrow('target changed');
+    await writeFile(join(workspace, add.path), 'existing');
+    await expect(executeWorkspaceCreateFile(add, context, deps, createGuard)).rejects.toThrow();
+    expect(applied).toHaveLength(0);
+    expect(await readFile(join(workspace, add.path), 'utf8')).toBe('existing');
   });
 
   // Issue #1633: a save that did not commit gives no path to report, and an existing file is

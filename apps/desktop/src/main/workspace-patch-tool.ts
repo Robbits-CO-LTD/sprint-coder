@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { EffectiveWorkspaceSet } from '@sprint-coder/contracts';
 import { createToolDefinition, createToolId, type ToolDefinition } from '@sprint-coder/domain';
 import {
@@ -17,7 +17,7 @@ import {
   type StructuredPatchOperation,
 } from './structured-patch';
 import { describeAnchorFailure } from './anchor-failure-message';
-import { isIssuedPathGuard, type PathGuard } from './path-guard';
+import { isIssuedPathGuard, revalidatePathGuard, type PathGuard } from './path-guard';
 
 // The agent's edit tool.
 //
@@ -451,28 +451,191 @@ function assertApprovedBatchTargets(
   }
 }
 
+/** Main identifies the original user request. Nothing in the model's arguments selects it. */
+export type HandoffCreateRequest = Readonly<{
+  messageId: string;
+  // Only a positively identified new request may allocate an operation.
+  prior: 'new' | 'unknown' | { turnId: string; callId: string; sagaId: string; planDigest: string };
+  findEditSaga(taskId: string, turnId: string, operationId: string): EditSagaSnapshot | null;
+  getEditSaga(id: string): EditSagaSnapshot;
+  // Main checks the resolved workspace.write card, runtime call, entry and snapshot separately.
+  approved(target: HandoffTarget): boolean;
+}>;
+
+type HandoffTarget = Readonly<
+  WorkspacePatchContext & {
+    messageId: string;
+    callId: string;
+    rootId: string;
+    path: string;
+    contentHash: string;
+    policyEpoch: number;
+  }
+>;
+
+export function handoffOperationId(
+  { taskId, turnId }: WorkspacePatchContext,
+  callId: string,
+): string {
+  return (
+    'handoff-v1-' +
+    createHash('sha256')
+      .update(JSON.stringify([taskId, turnId, 'create_file', callId]))
+      .digest('hex')
+  );
+}
+
+// apply(existing) may initiate recovery. Never enter it to discover an earlier outcome.
+export function requireNewHandoff(
+  request: HandoffCreateRequest,
+  context: WorkspacePatchContext,
+  callId: string,
+): string {
+  const { taskId } = context;
+  const prior = request.prior;
+  if (!request.messageId || !callId || !prior || prior === 'unknown')
+    throw new Error('Unconfirmed handoff');
+  const turnId = prior === 'new' ? context.turnId : prior.turnId;
+  const originalCall = prior === 'new' ? callId : prior.callId;
+  if (!turnId || !originalCall) throw new Error('Unconfirmed handoff');
+  const operationId = handoffOperationId({ taskId, turnId }, originalCall);
+  const existing = request.findEditSaga(taskId, turnId, operationId);
+  if (existing === null && prior === 'new') return operationId;
+  if (
+    !existing ||
+    existing.taskId !== taskId ||
+    existing.turnId !== turnId ||
+    existing.operationId !== operationId ||
+    (prior !== 'new' && (existing.id !== prior.sagaId || existing.planDigest !== prior.planDigest))
+  ) {
+    throw new Error('Unconfirmed handoff');
+  }
+  const original = request.getEditSaga(existing.id);
+  if (
+    original.id !== existing.id ||
+    original.taskId !== taskId ||
+    original.turnId !== turnId ||
+    original.operationId !== operationId ||
+    original.planDigest !== existing.planDigest ||
+    original.revision !== existing.revision ||
+    original.state !== existing.state
+  ) {
+    throw new Error('Conflicting handoff records');
+  }
+  throw new Error('Handoff already issued');
+}
+
+export type HandoffCreateCall = Readonly<{
+  request: HandoffCreateRequest;
+  target: HandoffTarget;
+  operationId: string;
+  current(): boolean;
+}>;
+
+function verifyHandoff(
+  call: HandoffCreateCall,
+  context: WorkspacePatchContext,
+  guard: PathGuard,
+  path: string,
+  content: string,
+  epoch: number,
+) {
+  const { target, request, operationId } = call;
+  if (
+    !call.current() ||
+    target.taskId !== context.taskId ||
+    target.turnId !== context.turnId ||
+    target.messageId !== request.messageId ||
+    target.rootId !== guard.rootId ||
+    target.path !== path ||
+    target.policyEpoch !== epoch ||
+    target.contentHash !== createHash('sha256').update(content).digest('hex') ||
+    requireNewHandoff(request, context, target.callId) !== operationId ||
+    request.approved(target) !== true
+  )
+    throw new Error('Handoff binding changed');
+}
+
+type CreateBinding = Pick<EditSagaSnapshot, 'rootId' | 'workspaceKey' | 'rootIdentityDigest'>;
+
+// A standalone Task issues an unbound add. SQLite keeps its null rootId but fills
+// the key and identity from the Task. Only the owning Turn's seal can predict them.
+function taskCreateBinding(
+  deps: WorkspacePatchDeps,
+  context: WorkspacePatchContext,
+  workspace: EffectiveWorkspaceSet,
+  guard: PathGuard,
+): CreateBinding {
+  const current = deps.turnWorkspaceSetFor(context.taskId, context.turnId);
+  const root = current?.roots[0];
+  if (
+    !isIssuedPathGuard(guard) ||
+    current?.source !== 'task' ||
+    current.digest !== workspace.digest ||
+    current.roots.length !== 1 ||
+    !root ||
+    root.role !== 'primary' ||
+    root.status !== 'available' ||
+    root.rootId !== context.taskId ||
+    root.rootId !== current.primaryRootId ||
+    root.rootId !== guard.rootId ||
+    root.path !== guard.workspacePath ||
+    workspace.roots.length !== 1 ||
+    workspace.primaryRootId !== root.rootId ||
+    workspace.roots[0]?.path !== root.path
+  )
+    throw new Error('Unconfirmed handoff');
+  const bindings = deps.turnRootMutationBindingsFor(context.turnId);
+  const seal = bindings.get(root.rootId);
+  if (
+    bindings.size !== 1 ||
+    !seal?.workspaceKey ||
+    seal.rootIdentityDigest !== guard.rootIdentityDigest
+  )
+    throw new Error('Unconfirmed handoff');
+  return {
+    rootId: null,
+    workspaceKey: seal.workspaceKey,
+    rootIdentityDigest: seal.rootIdentityDigest,
+  };
+}
+
 export async function executeWorkspaceCreateFile(
   input: unknown,
   context: WorkspacePatchContext,
   deps: WorkspacePatchDeps,
   approvedGuard: PathGuard,
   boundary?: PreparedWorkspaceBoundary,
+  handoff?: HandoffCreateCall,
 ): Promise<{
   rootId: string;
   path: string;
   sagaId: string;
   state: string;
   kind: 'add';
-  /** The file's real path on disk: given only once the save committed (issue #1633). */
+  /** Approved destination of this committed add. Content read-back is a separate check. */
   absolutePath?: string;
 }> {
   const request = parseCreateFileInput(input);
+  const verify = () => {
+    if (handoff)
+      verifyHandoff(
+        handoff,
+        context,
+        approvedGuard,
+        request.path,
+        request.content,
+        deps.policyEpochFor(context.taskId),
+      );
+  };
+  verify();
   const workspace = boundary?.workspace ?? deps.turnWorkspaceSetFor(context.taskId, context.turnId);
   if (workspace === null) throw new Error('create_file requires a sealed Turn Workspace snapshot');
   if (workspace.roots.length === 0) throw new Error('create_file requires a selected Workspace');
   const requestedRootId = request.rootId ?? workspace.primaryRootId;
   const root = workspace.roots.find(({ rootId }) => rootId === requestedRootId);
-  if (root === undefined) throw new Error('create_file requires a valid Workspace rootId');
+  if (root === undefined || (handoff && root.rootId !== approvedGuard.rootId))
+    throw new Error('create_file requires a valid Workspace rootId');
   const mutationBinding =
     boundary?.mutationBinding ??
     (workspace.source === 'project'
@@ -480,23 +643,37 @@ export async function executeWorkspaceCreateFile(
       : undefined);
   if (workspace.source === 'project' && mutationBinding === undefined)
     throw new Error('create_file Turn Workspace identity is incomplete');
+  const taskBinding =
+    handoff && workspace.source === 'task' && mutationBinding === undefined
+      ? taskCreateBinding(deps, context, workspace, approvedGuard)
+      : undefined;
+  const identity = mutationBinding?.rootIdentityDigest ?? taskBinding?.rootIdentityDigest;
   const plan = await prepareStructuredPatch({
     owner: { taskId: context.taskId, turnId: context.turnId },
     rootId: root.rootId,
     workspacePath: root.path,
-    ...(mutationBinding === undefined
-      ? {}
-      : { expectedRootIdentityDigest: mutationBinding.rootIdentityDigest }),
+    ...(identity == null ? {} : { expectedRootIdentityDigest: identity }),
     policyEpoch: deps.policyEpochFor(context.taskId),
     registry: deps.revisions,
     operations: [{ kind: 'add', path: request.path, content: request.content }],
   });
   assertApprovedPatchTarget(plan, approvedGuard, 'add');
-  const saga = await deps.apply({
+  if (taskBinding) await revalidatePathGuard(approvedGuard);
+  // The plan awaited filesystem observations. The original operation may now be present.
+  verify();
+  if (taskBinding) {
+    const current = taskCreateBinding(deps, context, workspace, approvedGuard);
+    if (
+      current.workspaceKey !== taskBinding.workspaceKey ||
+      current.rootIdentityDigest !== taskBinding.rootIdentityDigest
+    )
+      throw new Error('Unconfirmed handoff');
+  }
+  const issued: EditSagaApplyRequest = {
     id: (deps.newId ?? randomUUID)(),
     taskId: context.taskId,
     turnId: context.turnId,
-    operationId: (deps.newId ?? randomUUID)(),
+    operationId: handoff?.operationId ?? (deps.newId ?? randomUUID)(),
     plan,
     ...(mutationBinding === undefined
       ? {}
@@ -509,17 +686,67 @@ export async function executeWorkspaceCreateFile(
           },
         }),
     createdAt: (deps.now ?? (() => new Date().toISOString()))(),
-  });
+  };
+  const expected = taskBinding ?? {
+    rootId: issued.mutationBinding?.rootId ?? null,
+    workspaceKey: issued.mutationBinding?.workspaceKey ?? null,
+    rootIdentityDigest: issued.mutationBinding?.rootIdentityDigest ?? null,
+  };
+  const saga = await deps.apply(issued);
+  // A rollback is only meaningful for this exact issuance, just like a commit.
+  if (handoff && !matchesIssuedCreate(issued, saga, expected))
+    throw new Error('Unconfirmed handoff');
   return {
     rootId: root.rootId,
     path: request.path,
     sagaId: saga.id,
     state: saga.state,
     kind: 'add',
-    // The path the approved guard resolved inside the selected root, never one built from the
-    // request, and only for a committed save: a path to report as "saved" (issue #1633).
-    ...(saga.state === 'committed' ? { absolutePath: approvedGuard.resolvedPath } : {}),
+    ...(approvedGuard.rootId === root.rootId && matchesCommittedAdd(issued, saga, expected)
+      ? { absolutePath: approvedGuard.resolvedPath }
+      : {}),
   };
+}
+
+function matchesIssuedCreate(
+  issued: EditSagaApplyRequest,
+  saga: EditSagaSnapshot,
+  expected: CreateBinding,
+): boolean {
+  const { plan } = issued;
+  return (
+    saga.id === issued.id &&
+    saga.taskId === issued.taskId &&
+    saga.turnId === issued.turnId &&
+    saga.operationId === issued.operationId &&
+    saga.planDigest === plan.digest &&
+    saga.policyEpoch === plan.policyEpoch &&
+    saga.rootId === expected.rootId &&
+    saga.workspaceKey === expected.workspaceKey &&
+    saga.rootIdentityDigest === expected.rootIdentityDigest
+  );
+}
+
+// The guard already matched the plan before apply. Only disclose its path for that same add.
+function matchesCommittedAdd(
+  issued: EditSagaApplyRequest,
+  saga: EditSagaSnapshot,
+  expected: CreateBinding,
+): boolean {
+  const target = issued.plan.operations[0];
+  const step = saga.steps?.[0];
+  return (
+    matchesIssuedCreate(issued, saga, expected) &&
+    saga.state === 'committed' &&
+    saga.recovery === null &&
+    saga.steps?.length === 1 &&
+    step?.state === 'effect_observed' &&
+    target?.kind === 'add' &&
+    step.operation.kind === 'add' &&
+    step.operation.path === target.path &&
+    step.operation.canonicalPath === target.canonicalPath &&
+    step.operation.postHash === target.postHash
+  );
 }
 
 export async function executeWorkspaceCreateDirectory(

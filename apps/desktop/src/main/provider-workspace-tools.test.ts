@@ -7,6 +7,7 @@ import {
   link,
   mkdir,
   mkdtemp,
+  realpath,
   open,
   rename,
   rm,
@@ -16,6 +17,9 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import sharp from 'sharp';
+import { providerWorkspaceToolFailure } from './provider-tool-result';
+import { runtimeToolResultFits } from '../runtime-host/protocol';
+import { codexDynamicToolResponseFromManaged } from '../runtime-host/codex-adapter';
 import {
   SKILL_INSTALL_INPUT_JSON_SCHEMA,
   type EffectiveWorkspaceSet,
@@ -35,6 +39,8 @@ import {
   workspaceToolAuthorizationGuard,
   workspaceToolAuthorizationGuards,
 } from './provider-workspace-tools';
+import { handoffOperationId, type HandoffCreateRequest } from './workspace-patch-tool';
+import type { EditSagaApplyRequest, EditSagaSnapshot } from './edit-saga';
 import { FileRevisionRegistry } from './file-revision';
 import { REQUEST_USER_INPUT_TOOL, commandToolTruncated } from './default-tools';
 import { normalizeTrustedWindowsCmdArgv } from './command-runner';
@@ -330,6 +336,486 @@ async function harness(
   const snapshot = tools.startTurn(context, 'ollama');
   return { root, tools, context, snapshot, authorizationGuards, disclosureFacts };
 }
+
+describe('managed create_file results', () => {
+  const context = { taskId: 'r', turnId: 'turn', workspaceId: 'b'.repeat(64), policyEpoch: 1 };
+  const owner = {
+    taskId: context.taskId,
+    turnId: context.turnId,
+    callId: 'call',
+    messageId: 'message',
+    operationId: handoffOperationId(context, 'call'),
+    sagaId: 'saga',
+  };
+  const input = {
+    path: 'sc1633-retry.md',
+    content: '# SC1633-D8-NEXT\n\n- 本文は変更しません。\n',
+  };
+  const response = {
+    rootId: 'r',
+    path: input.path,
+    kind: 'add',
+    sagaId: owner.sagaId,
+    state: 'committed',
+  };
+  async function setup(
+    options: {
+      ordinary?: boolean;
+      worker?: boolean;
+      prior?: HandoffCreateRequest['prior'];
+      stored?: EditSagaSnapshot;
+      other?: EditSagaSnapshot;
+      approval?: 'allow_task' | 'deny';
+      approved?: boolean;
+      change?: Partial<EditSagaSnapshot>;
+      failure?: Error;
+    } = {},
+  ) {
+    const root = await mkdtemp(join(tmpdir(), 'handoff-'));
+    roots.push(root);
+    const { canonicalPath, workspaceKey, rootIdentityDigest } =
+      await workspaceMutationBinding(root);
+    const seal = { workspaceKey, rootIdentityDigest };
+    const bindings = vi.fn(() => new Map([['r', seal]]));
+    const workspace: EffectiveWorkspaceSet = {
+      source: 'task',
+      projectId: null,
+      primaryRootId: 'r',
+      digest: context.workspaceId,
+      roots: [
+        {
+          rootId: 'r',
+          role: 'primary',
+          status: 'available',
+          path: canonicalPath,
+          label: 'Workspace',
+        },
+      ],
+    };
+    const find = vi.fn(() => options.stored ?? null);
+    const get = vi.fn(() => options.other ?? options.stored!);
+    const approved = vi.fn(() => options.approved ?? true);
+    const workspaceFor = vi.fn(() => workspace);
+    const owned = vi.fn((taskId: string, turnId: string): EffectiveWorkspaceSet | null =>
+      taskId === context.taskId && turnId === context.turnId ? workspace : null,
+    );
+    const newId = vi.fn(() => owner.sagaId);
+    const apply = vi.fn(async (req: EditSagaApplyRequest) => {
+      if (options.failure) throw options.failure;
+      return {
+        ...req,
+        state: 'committed',
+        recovery: null,
+        planDigest: req.plan.digest,
+        policyEpoch: req.plan.policyEpoch,
+        rootId: options.worker ? 'r' : null,
+        workspaceKey,
+        rootIdentityDigest,
+        steps: [{ state: 'effect_observed', operation: req.plan.operations[0] }],
+        ...options.change,
+      } as unknown as EditSagaSnapshot;
+    });
+    const tools = new ProviderWorkspaceTools({
+      workspaceFor,
+      rootIdentityFor: () => undefined,
+      mutationBindingFor: () => (options.worker ? seal : undefined),
+      policyEpochFor: () => 1,
+      authorizer: () => ({
+        decision: options.approval === 'deny' ? 'deny' : 'allow',
+        reason: 'test',
+        approvalDecision: options.approval ?? 'allow_once',
+        beforeExecute: () => true,
+      }),
+      handoffFor: () =>
+        options.ordinary
+          ? null
+          : {
+              messageId: owner.messageId,
+              prior: options.prior ?? 'new',
+              getEditSaga: get,
+              findEditSaga: find,
+              approved,
+            },
+      workspaceEdit: {
+        turnWorkspaceSetFor: owned,
+        turnRootMutationBindingsFor: bindings,
+        policyEpochFor: () => 1,
+        newId,
+        apply,
+        revisions: new FileRevisionRegistry(),
+      },
+    });
+    tools.startTurn(context, 'codex');
+    const dispatch = (callId = owner.callId, path = input.path, signal?: AbortSignal) =>
+      tools.broker.dispatch({
+        ...context,
+        providerName: 'create_file',
+        callId,
+        input: { ...input, path },
+        ...(signal ? { signal } : {}),
+      });
+    return {
+      root,
+      tools,
+      find,
+      get,
+      workspaceFor,
+      newId,
+      approved,
+      apply,
+      dispatch,
+      bindings,
+      seal,
+      owned,
+    };
+  }
+
+  it('matches a sealed standalone Task without changing the apply request', async () => {
+    const { tools, dispatch, apply, root } = await setup();
+    await expect(dispatch()).resolves.toStrictEqual(response);
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(apply.mock.calls[0]?.[0]).not.toHaveProperty('mutationBinding');
+    expect(tools.takeHandoffResult(owner)?.result).toStrictEqual({
+      ...response,
+      absolutePath: join(await realpath(root), input.path),
+    });
+    expect(tools.takeHandoffResult(owner)).toBeNull();
+  });
+
+  it.each([
+    { workspaceKey: null, rootIdentityDigest: null },
+    { workspaceKey: null },
+    { rootIdentityDigest: null },
+    { workspaceKey: '0'.repeat(64) },
+    { rootIdentityDigest: '0'.repeat(64) },
+    { rootId: 'r' },
+  ])('rejects a different persisted Task binding %j', async (change) => {
+    const { dispatch, tools, apply } = await setup({ change });
+    await expect(dispatch()).rejects.toMatchObject({ code: 'CREATE_UNCONFIRMED' });
+    expect(tools.takeHandoffResult(owner)).toBeNull();
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['absent', 'partial', 'identity', 'other root', 'changed during prepare'])(
+    'stops before issuing a Task add when the seal is %s',
+    async (fault) => {
+      const { dispatch, apply, bindings, seal } = await setup();
+      if (fault === 'absent') bindings.mockReturnValue(new Map());
+      if (fault === 'partial') seal.workspaceKey = '';
+      if (fault === 'identity') seal.rootIdentityDigest = '0'.repeat(64);
+      if (fault === 'other root') bindings.mockReturnValue(new Map([['other', seal]]));
+      if (fault === 'changed during prepare')
+        bindings
+          .mockReturnValueOnce(new Map([['r', seal]]))
+          .mockReturnValue(new Map([['r', { ...seal, workspaceKey: '0'.repeat(64) }]]));
+      await expect(dispatch()).rejects.toMatchObject({ code: 'CREATE_UNCONFIRMED' });
+      expect(apply).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not derive the expected key from a seal changed after issuance', async () => {
+    const { dispatch, apply, seal, tools } = await setup();
+    const original = apply.getMockImplementation()!;
+    apply.mockImplementationOnce(async (req) => {
+      seal.workspaceKey = '0'.repeat(64);
+      return { ...(await original(req)), workspaceKey: seal.workspaceKey };
+    });
+    await expect(dispatch()).rejects.toMatchObject({ code: 'CREATE_UNCONFIRMED' });
+    expect(tools.takeHandoffResult(owner)).toBeNull();
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an explicit Worker binding instead of the parent Task seal', async () => {
+    const { dispatch, bindings, owned, apply, seal } = await setup({ worker: true });
+    await expect(dispatch()).resolves.toStrictEqual(response);
+    expect(bindings).not.toHaveBeenCalled();
+    expect(owned).not.toHaveBeenCalled();
+    expect(apply.mock.calls[0]?.[0].mutationBinding).toMatchObject({ ...seal, rootId: 'r' });
+  });
+
+  it.each(['owner', 'digest', 'primary', 'path', 'extra root', 'late owner'])(
+    'does not issue a Task handoff when the Turn changes: %s',
+    async (fault) => {
+      const { dispatch, owned, workspaceFor, apply } = await setup();
+      const workspace = workspaceFor();
+      const root = workspace.roots[0]!;
+      if (fault === 'owner') owned.mockReturnValue(null);
+      if (fault === 'late owner') owned.mockReturnValueOnce(workspace).mockReturnValue(null);
+      if (fault === 'digest') owned.mockReturnValue({ ...workspace, digest: '0'.repeat(64) });
+      if (fault === 'primary') owned.mockReturnValue({ ...workspace, primaryRootId: 'other' });
+      if (fault === 'path')
+        owned.mockReturnValue({ ...workspace, roots: [{ ...root, path: 'other' }] });
+      if (fault === 'extra root')
+        owned.mockReturnValue({ ...workspace, roots: [root, { ...root, rootId: 'other' }] });
+      await expect(dispatch()).rejects.toMatchObject({ code: 'CREATE_UNCONFIRMED' });
+      expect(apply).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps the actual committed result for its owner once, projecting only five fields before the broker', async () => {
+    const { root, tools, dispatch, apply, approved } = await setup();
+    const first = dispatch();
+    await expect(dispatch()).rejects.toThrow('Duplicate');
+    await expect(dispatch('another', 'elsewhere.md')).rejects.toMatchObject({
+      code: 'HANDOFF_RESERVED',
+    });
+    const output = await first;
+    expect(output).toStrictEqual(response);
+    expect(runtimeToolResultFits(output)).toBe(true);
+    const delivered = codexDynamicToolResponseFromManaged({ success: true, output }, 'not_given');
+    expect(delivered.contentItems).toStrictEqual([
+      { type: 'inputText', text: JSON.stringify(output) },
+    ]);
+    expect(JSON.stringify(delivered)).not.toContain('absolutePath');
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(apply.mock.calls[0]?.[0].operationId).toBe(owner.operationId);
+    expect(approved).toHaveBeenCalledWith(
+      expect.objectContaining({
+        callId: owner.callId,
+        rootId: 'r',
+        path: input.path,
+        contentHash: createHash('sha256').update(input.content).digest('hex'),
+      }),
+    );
+    for (const key of Object.keys(owner))
+      expect(tools.takeHandoffResult({ ...owner, [key]: 'different' })).toBeNull();
+    expect(tools.takeHandoffResult(owner)?.result).toStrictEqual({
+      ...response,
+      absolutePath: join(await realpath(root), input.path),
+    });
+    expect(tools.takeHandoffResult(owner)).toBeNull();
+    await expect(dispatch()).rejects.toThrow('Duplicate');
+    await expect(dispatch('again')).rejects.toMatchObject({ code: 'HANDOFF_RESERVED' });
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not downgrade an existing reservation to an ordinary edit if identification is lost', async () => {
+    const options = { ordinary: false };
+    const { dispatch, apply, newId } = await setup(options);
+    const first = dispatch();
+    options.ordinary = true;
+    await expect(dispatch('other', 'alternate.md')).rejects.toMatchObject({
+      code: 'HANDOFF_RESERVED',
+    });
+    await expect(first).resolves.toStrictEqual(response);
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(newId).toHaveBeenCalledTimes(1);
+  });
+
+  it('transfers the live receipt before turn cleanup and cannot rebuild it afterwards', async () => {
+    const { tools, dispatch, root } = await setup();
+    await dispatch();
+    const pending = tools.takeHandoffResult(owner);
+    tools.finishTurn(context.taskId, context.turnId);
+    expect(pending?.result.absolutePath).toBe(join(await realpath(root), input.path));
+    expect(tools.takeHandoffResult(owner)).toBeNull();
+  });
+
+  it('does not publish a late result after cleanup', async () => {
+    const { tools, dispatch, apply } = await setup();
+    const original = apply.getMockImplementation()!;
+    apply.mockImplementationOnce(async (req) => {
+      const result = await original(req);
+      tools.finishTurn(context.taskId, context.turnId);
+      return result;
+    });
+    await expect(dispatch()).rejects.toThrow();
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(tools.takeHandoffResult(owner)).toBeNull();
+  });
+
+  it('keeps the ordinary generic failure classification without exception text', async () => {
+    const { dispatch } = await setup({ ordinary: true, failure: new Error('D:/private/secret') });
+    await expect(dispatch()).rejects.toMatchObject({
+      code: 'TOOL_EXECUTION_FAILED',
+      message: 'Workspace tool execution failed',
+    });
+  });
+
+  it.each(['abort', 'finish', 'dispose'] as const)(
+    'drops private results on %s',
+    async (action) => {
+      const { tools, dispatch } = await setup();
+      const abort = new AbortController();
+      await dispatch('call', input.path, abort.signal);
+      if (action === 'abort') abort.abort();
+      if (action === 'finish') tools.finishTurn(context.taskId, context.turnId);
+      if (action === 'dispose') await tools.dispose();
+      expect(tools.takeHandoffResult(owner)).toBeNull();
+    },
+  );
+
+  it('returns the same public contract for an ordinary edit without claiming a handoff', async () => {
+    const { tools, dispatch, root, find, apply } = await setup({ ordinary: true });
+    await expect(dispatch()).resolves.toStrictEqual(response);
+    await expect(dispatch('second', join(root, 'other.md'))).resolves.toStrictEqual({
+      ...response,
+      path: 'other.md',
+    });
+    expect(tools.takeHandoffResult(owner)).toBeNull();
+    expect(find).not.toHaveBeenCalled();
+    expect(apply).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    'prepared',
+    'applying',
+    'compensating',
+    'committed',
+    'restored',
+    'recovery_required',
+  ] as const)(
+    'looks up the original %s Saga before even preparing a second write',
+    async (state) => {
+      const prior = {
+        turnId: 'previous',
+        callId: 'prior',
+        sagaId: 'previous-saga',
+        planDigest: 'old',
+      };
+      const operationId = handoffOperationId({ ...context, turnId: prior.turnId }, prior.callId);
+      const stored = {
+        id: prior.sagaId,
+        taskId: context.taskId,
+        turnId: prior.turnId,
+        operationId,
+        planDigest: 'old',
+        revision: 1,
+        state,
+      } as EditSagaSnapshot;
+      const { tools, dispatch, find, get, workspaceFor, apply, newId } = await setup({
+        prior,
+        stored,
+      });
+      await expect(dispatch()).rejects.toMatchObject({ code: 'CREATE_UNCONFIRMED' });
+      expect(find).toHaveBeenCalledWith(context.taskId, prior.turnId, operationId);
+      expect(get).toHaveBeenCalledWith(prior.sagaId);
+      expect(workspaceFor).not.toHaveBeenCalled();
+      expect(newId).not.toHaveBeenCalled();
+      expect(apply).not.toHaveBeenCalled();
+      expect(tools.takeHandoffResult(owner)).toBeNull();
+    },
+  );
+
+  it('refuses missing, old, contradictory and mismatched operation records', async () => {
+    const prior = {
+      turnId: context.turnId,
+      callId: owner.callId,
+      sagaId: owner.sagaId,
+      planDigest: 'plan',
+    };
+    const stored = {
+      ...context,
+      id: owner.sagaId,
+      operationId: owner.operationId,
+      planDigest: 'plan',
+      state: 'committed',
+      revision: 1,
+    } as unknown as EditSagaSnapshot;
+    for (const options of [
+      { prior: 'unknown' as const },
+      { prior },
+      { prior, stored: { ...stored, operationId: 'legacy' } },
+      { prior, stored: { ...stored, planDigest: 'other' } },
+      { prior, stored, other: { ...stored, revision: 2 } },
+      { stored },
+    ]) {
+      const { tools, dispatch, workspaceFor, apply, newId } = await setup(options);
+      await expect(dispatch()).rejects.toMatchObject({ code: 'CREATE_UNCONFIRMED' });
+      expect(workspaceFor).not.toHaveBeenCalled();
+      expect(newId).not.toHaveBeenCalled();
+      expect(apply).not.toHaveBeenCalled();
+      expect(tools.takeHandoffResult(owner)).toBeNull();
+    }
+  });
+
+  it.each([
+    { approval: 'deny' as const },
+    { approval: 'allow_task' as const },
+    { approved: false },
+  ])('requires a matching one-time decision %j', async (options) => {
+    const { tools, dispatch, apply } = await setup(options);
+    await expect(dispatch()).rejects.toThrow();
+    expect(apply).not.toHaveBeenCalled();
+    expect(tools.takeHandoffResult(owner)).toBeNull();
+  });
+
+  it('does not treat an unrelated rollback as the outcome of this call', async () => {
+    const { dispatch } = await setup({ change: { state: 'restored', id: 'another' } });
+    await expect(dispatch()).rejects.toMatchObject({ code: 'CREATE_UNCONFIRMED' });
+  });
+
+  it.each([
+    { name: 'same issuance', change: {}, confirmed: true },
+    { name: 'another Saga', change: { id: 'other' }, confirmed: false },
+    { name: 'another operation', change: { operationId: 'other' }, confirmed: false },
+    { name: 'another plan', change: { planDigest: 'other' }, confirmed: false },
+    { name: 'another binding', change: { rootId: 'other' }, confirmed: false },
+  ])('reports recovery only for a verified handoff: $name', async ({ change, confirmed }) => {
+    const { tools, dispatch, apply, newId } = await setup({
+      change: {
+        ...change,
+        state: 'recovery_required',
+        recovery: {
+          reason: 'effect_outcome_unknown',
+          ordinal: 0,
+          message: 'D:/private/secret ' + input.content,
+          observed: null,
+        },
+      },
+    });
+    const error = await dispatch().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    const expected = confirmed
+      ? {
+          code: 'CREATE_RECOVERY_REQUIRED',
+          message: 'File creation requires recovery. Do not retry or create another file.',
+        }
+      : {
+          code: 'CREATE_UNCONFIRMED',
+          message: 'File creation could not be confirmed. Do not retry or choose a different name.',
+        };
+    expect(error).toMatchObject(expected);
+    expect(JSON.parse(providerWorkspaceToolFailure(error))).toStrictEqual({
+      ok: false,
+      error: expected,
+    });
+    expect(tools.takeHandoffResult(owner)).toBeNull();
+    await expect(dispatch('new', 'other.md')).rejects.toMatchObject({ code: 'HANDOFF_RESERVED' });
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(newId).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the ordinary failure classification without handoff verification', async () => {
+    const { dispatch } = await setup({ ordinary: true, change: { state: 'recovery_required' } });
+    await expect(dispatch()).rejects.toMatchObject({ code: 'CREATE_UNCONFIRMED' });
+  });
+
+  it('never forwards an exception or promotes an unconfirmed result to a receipt', async () => {
+    for (const options of [
+      { failure: new Error('D:/private/secret') },
+      { change: { state: 'restored' as const } },
+      { change: { state: 'applying' as const } },
+      { change: { id: 'different' } },
+      { change: { steps: [] } },
+    ]) {
+      const { tools, dispatch, apply } = await setup(options);
+      const error = await dispatch().then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(error).toMatchObject({
+        code: options.change?.state === 'restored' ? 'CREATE_RESTORED' : 'CREATE_UNCONFIRMED',
+      });
+      expect(String(error)).not.toContain('private');
+      expect(tools.takeHandoffResult(owner)).toBeNull();
+      await expect(dispatch('new', 'other.md')).rejects.toThrow();
+      expect(apply).toHaveBeenCalledTimes(1);
+    }
+  });
+});
 
 describe('Provider workspace read tools', () => {
   it.each(['read_file', 'list_workspace'])(
