@@ -2380,6 +2380,40 @@ if (runsWithElectronAbi)
       persistence.close();
     });
 
+    it('keeps Main diagnostics scoped to the failed Turn after restart', () => {
+      const { persistence, path } = createPersistence();
+      const task = persistence.createTask();
+      const first = persistence.startTurn(task.id, 'first');
+      persistence.completeTurnAndFinishGoal(
+        task.id,
+        first.turnId,
+        'failed',
+        undefined,
+        'team_workers_missing',
+      );
+      const second = persistence.startTurn(task.id, 'second');
+      persistence.completeTurnAndFinishGoal(
+        task.id,
+        second.turnId,
+        'failed',
+        undefined,
+        'cli_failed',
+      );
+      persistence.close();
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.getMainTurnFailure(task.id, first.turnId)).toBe('team_workers_missing');
+        expect(reopened.getMainTurnFailure(task.id, second.turnId)).toBe('cli_failed');
+        expect(reopened.getMainTurnFailure('wrong', first.turnId)).toBeNull();
+        expect(reopened.snapshot(task.id).turnFailures).toContainEqual({
+          turnId: first.turnId,
+          reason: 'team_workers_missing',
+        });
+      } finally {
+        reopened.close();
+      }
+    });
+
     it('reopens failure history from bounded Turn metadata without creating assistant content', () => {
       const { persistence, path } = createPersistence();
       const task = persistence.createTask();

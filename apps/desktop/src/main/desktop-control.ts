@@ -541,10 +541,10 @@ function comparisonKey(path: string, lookup: DesktopControlLookup): string {
  * once written. A root is read in both forms too. Inside in any form means inside, so a link can
  * only make a path read as inside, never as outside.
  */
-function outsideWorkspaceRoots(
+export function outsideWorkspaceRoots(
   path: string,
   workspaceRoots: readonly string[],
-  lookup: DesktopControlLookup,
+  lookup: DesktopControlLookup = {},
 ): boolean {
   const paths = (lookup.platform ?? process.platform) === 'win32' ? win32 : posix;
   const targets = pathForms(path, lookup);

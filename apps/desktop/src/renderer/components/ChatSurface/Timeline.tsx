@@ -1,4 +1,4 @@
-import type { TurnFailureReason } from '@sprint-coder/contracts';
+import { mainTurnFailureReasonSchema, type TurnFailureReason } from '@sprint-coder/contracts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ApprovalSummary,
@@ -58,6 +58,14 @@ const TURN_FAILURE_TEXT: Record<TurnFailureReason, string> = {
     '選択したCLIにログインできませんでした。ターミナルでCLIにログインして、もう一度お試しください。',
   cli_stop_unconfirmed:
     'CLIが止まったか確認できませんでした。アプリを再起動してから、もう一度お試しください。',
+  team_workers_missing:
+    'TeamのWorkerが作成されませんでした。割り当てに必要なコマンドの結果とモデルの選択を確認してください。',
+  team_workspace_unavailable:
+    '作業フォルダーの確認でWorkerの作成が止まりました。プロジェクトの作業フォルダーと権限を確認してください。',
+  team_skill_unavailable:
+    'Teamの起動に必要なSkillを準備できませんでした。アプリを再起動してください。',
+  team_mcp_unavailable:
+    'Teamの起動時にMCPに接続できませんでした。接続を確認して再試行してください。',
   cli_failed:
     '選択したCLIで処理を完了できませんでした。CLIの動作を確認して、もう一度お試しください。',
 };
@@ -96,10 +104,17 @@ function CliFailureDiagnostic({ taskId, turnId }: { taskId: string; turnId: stri
             setResult({ text: 'この実行には保存された失敗診断がありません。' });
             return;
           }
-          const data = JSON.parse(diagnostic) as { providerCode?: string };
+          const data = JSON.parse(diagnostic) as {
+            providerCode?: string;
+            reasonCode?: string;
+            source?: string;
+          };
           setResult({
             text: diagnostic,
-            detail: externalCliFailureDetail(data?.providerCode ?? null),
+            detail:
+              data?.source === 'main' && data.reasonCode === 'runtime_failed_unknown'
+                ? '失敗の記録はありますが、停止した工程と原因は不明です。直前の操作結果を確認し、未完了の作業だけを再開してください。'
+                : externalCliFailureDetail(data?.providerCode ?? null),
           });
         } catch {
           if (current === request.current)
@@ -689,13 +704,15 @@ export function Timeline({
                   >
                     <strong>失敗</strong>
                     <span>{TURN_FAILURE_TEXT[failure]}</span>
-                    {failure === 'cli_failed' && message.turnId !== null && (
-                      <CliFailureDiagnostic
-                        key={JSON.stringify([taskId, message.turnId])}
-                        taskId={taskId}
-                        turnId={message.turnId}
-                      />
-                    )}
+                    {(failure === 'cli_failed' ||
+                      mainTurnFailureReasonSchema.safeParse(failure).success) &&
+                      message.turnId !== null && (
+                        <CliFailureDiagnostic
+                          key={JSON.stringify([taskId, message.turnId])}
+                          taskId={taskId}
+                          turnId={message.turnId}
+                        />
+                      )}
                     {failure === 'api_credentials' && (
                       <button
                         type="button"

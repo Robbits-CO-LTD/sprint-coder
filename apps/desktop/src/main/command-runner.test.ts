@@ -32,6 +32,7 @@ import {
   buildControlledEnvironment,
   executionSpecContentDigest,
   executionSpecPathGuard,
+  isWindowsVersionProbe,
   posixSupervisorCommand,
   posixGroupSignalIsAuthorized,
   argvRepeatsExecutable,
@@ -119,6 +120,36 @@ const testInstalledWindowsGit =
   installedWindowsGit !== undefined;
 
 describe('CommandRunner', () => {
+  it.runIf(process.platform === 'win32')(
+    'narrows only exact external tool version checks',
+    async () => {
+      const root = await workspace();
+      const tools = await workspace();
+      const check = (path: string, name: string | undefined, argv = ['--version']) =>
+        isWindowsVersionProbe(path, path, name, argv, [root]);
+      for (const name of ['git', 'gh', 'python']) {
+        const executable = join(tools, name + '.exe');
+        expect(check(executable, name)).toBe(true);
+        expect(check(executable, name.toUpperCase() + '.EXE')).toBe(true);
+        expect(check(executable, undefined)).toBe(false);
+        expect(check(executable, 'other')).toBe(false);
+        expect(check(executable, name, ['--version', 'HEAD'])).toBe(false);
+        expect(check(executable, name, ['rev-parse', 'HEAD'])).toBe(false);
+        expect(check(join(root, name + '.exe'), name)).toBe(false);
+      }
+      expect(check(join(tools, 'other.exe'), 'other')).toBe(false);
+      expect(
+        isWindowsVersionProbe(
+          join(tools, 'git.exe'),
+          join(root, 'image.exe'),
+          'git',
+          ['--version'],
+          [root],
+        ),
+      ).toBe(false);
+    },
+  );
+
   for (const directory of ['cmd', 'mingw64/bin']) {
     const executable = join(installedWindowsGit ?? '', directory, 'git.exe');
     it.runIf(testInstalledWindowsGit && existsSync(executable)).each([false, true])(
@@ -1616,6 +1647,42 @@ describe('CommandRunner', () => {
         }),
       ).resolves.toMatchObject({ exitCode: 0 });
       expect(JSON.parse(output.trim())).toEqual(['', 'middle', '']);
+    },
+  );
+
+  it.runIf(process.platform === 'win32')(
+    'drains inherited output handles on wrapper exit without losing output or the exit code',
+    async () => {
+      const runner = new CommandRunner();
+      const spec = await prepareTestExecutionSpec({
+        workspacePath: await workspace(),
+        executable: process.execPath,
+        argv: [
+          '-e',
+          [
+            "const child = require('node:child_process').spawn(process.execPath, ['-e','setTimeout(()=>{},30000)'], {stdio:['ignore','inherit','inherit']});",
+            'child.unref();',
+            "process.stdout.write('version-ready');process.exitCode=23;",
+          ].join('\n'),
+        ],
+      });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      let output = '';
+      try {
+        const result = await runner.run(spec, {
+          signal: controller.signal,
+          onChunk: (chunk) => {
+            output += chunk.text;
+          },
+        });
+        expect(result).toMatchObject({ exitCode: 23, canceled: false });
+        expect(output).toBe('version-ready');
+        expect(runner.activeCount).toBe(0);
+      } finally {
+        clearTimeout(timer);
+        await runner.dispose();
+      }
     },
   );
 

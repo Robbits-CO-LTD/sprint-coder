@@ -103,6 +103,47 @@ fn main() -> ExitCode {
         );
     }
     #[cfg(target_os = "windows")]
+    if args.len() == 9
+        && args[1] == "--exec-version"
+        && matches!(
+            args[2].as_str(),
+            "workspace-write" | "workspace-write-network"
+        )
+        && args[4] == "--protected-home"
+        && args[6] == "--"
+        && args[8] == "--version"
+    {
+        return ExitCode::from(windows_backend::execute(
+            Path::new(&args[3]),
+            &args[7],
+            &args[8..],
+            (args[2] == "workspace-write-network").then(|| Path::new(&args[5])),
+            true,
+            false,
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    if args.len() == 10
+        && args[1] == "--exec-version"
+        && matches!(
+            args[2].as_str(),
+            "workspace-write" | "workspace-write-network"
+        )
+        && args[4] == "--protected-home"
+        && args[6] == "--use-existing-image-access"
+        && args[7] == "--"
+        && args[9] == "--version"
+    {
+        return ExitCode::from(windows_backend::execute(
+            Path::new(&args[3]),
+            &args[8],
+            &args[9..],
+            (args[2] == "workspace-write-network").then(|| Path::new(&args[5])),
+            true,
+            true,
+        ));
+    }
+    #[cfg(target_os = "windows")]
     if args.len() >= 9
         && args[1] == "--exec"
         && matches!(
@@ -118,6 +159,7 @@ fn main() -> ExitCode {
             &args[8],
             &args[9..],
             (args[2] == "workspace-write-network").then(|| Path::new(&args[5])),
+            false,
             true,
         ));
     }
@@ -772,6 +814,7 @@ fn execute_workspace_command(
         _argv,
         None,
         false,
+        false,
     ))
 }
 
@@ -787,6 +830,7 @@ fn execute_network_workspace_command(
         executable,
         argv,
         Some(protected_home),
+        false,
         false,
     ))
 }

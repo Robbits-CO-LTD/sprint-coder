@@ -133,7 +133,7 @@ export const MANAGED_EXEC_COMMAND_TOOL = createToolDefinition({
   }),
   providerName: 'exec_command',
   description:
-    "Execute one sealed executable and argv in the managed OS sandbox. In primary macOS and Windows Full Access turns, outbound network is available. Other managed command modes have no network access. To write outside the Workspace, use the existing destination directory as absolute cwd and omit rootId. The sandbox permits writes within that directory; verify external writes with a second command. argv must contain arguments only and must not repeat executable. Command success is process evidence only and never creates Edit Saga assurance evidence; use trusted workspace reads for that. Long-running work may continue as an owned background session. On Windows, launch developer executables directly with an absolute .exe path: cmd.exe or PowerShell cannot start PATH child programs inside the AppContainer. When native write tools are unavailable, use an installed runtime with direct file I/O (for example Node fs) and absolute Workspace file paths. Windows PowerShell filesystem cmdlets may fall back to the drive root even when process cwd is correct; do not infer Workspace paths from those errors. Inside the Windows AppContainer, a Node.js process cannot give a child piped stdin/stdout/stderr: Node retries the pipe creation forever, so Node code that captures a child's output (execFileSync, execSync, spawn with piped stdio) never finishes, while children with inherited or ignored stdio work. Run Node tests in-process by putting the isolation flag first: node.exe --experimental-test-isolation=none --test on Node 22.8 to 23.5 or node.exe --test-isolation=none --test on Node 23.6 and later, or run one test file directly with node.exe <file>; the default process isolation is rejected before approval.",
+    "Execute one sealed executable and argv in the managed OS sandbox. In primary macOS and Windows Full Access turns, outbound network is available. Other managed command modes have no network access. To write outside the Workspace, use the existing destination directory as absolute cwd and omit rootId. The sandbox permits writes within that directory; verify external writes with a second command. argv must contain arguments only and must not repeat executable. Command success is process evidence only and never creates Edit Saga assurance evidence; use trusted workspace reads for that. If state is running, poll the same sessionId with poll_command (optional waitMs 0-5000) for the exit code and output before starting dependent work. On Windows, launch developer executables directly with an absolute .exe path: cmd.exe or PowerShell cannot start PATH child programs inside the AppContainer. When native write tools are unavailable, use an installed runtime with direct file I/O (for example Node fs) and absolute Workspace file paths. Windows PowerShell filesystem cmdlets may fall back to the drive root even when process cwd is correct; do not infer Workspace paths from those errors. Inside the Windows AppContainer, a Node.js process cannot give a child piped stdin/stdout/stderr: Node retries the pipe creation forever, so Node code that captures a child's output (execFileSync, execSync, spawn with piped stdio) never finishes, while children with inherited or ignored stdio work. Run Node tests in-process by putting the isolation flag first: node.exe --experimental-test-isolation=none --test on Node 22.8 to 23.5 or node.exe --test-isolation=none --test on Node 23.6 and later, or run one test file directly with node.exe <file>; the default process isolation is rejected before approval.",
   parallelism: 'serial',
   maxOutputBytes: 2 * 1024 * 1024,
   supportsCancellation: true,
@@ -184,7 +184,11 @@ function managedCommandControlTool(
 export const POLL_COMMAND_TOOL = managedCommandControlTool(
   'poll',
   'poll_command',
-  { sessionId: { type: 'string' }, afterSeq: { type: 'integer', minimum: 0 } },
+  {
+    sessionId: { type: 'string' },
+    afterSeq: { type: 'integer', minimum: 0 },
+    waitMs: { type: 'integer', minimum: 0, maximum: 5000 },
+  },
   ['sessionId'],
 );
 export const TERMINATE_COMMAND_TOOL = managedCommandControlTool(
@@ -1317,9 +1321,17 @@ export function registerManagedCommandControlTools(
   broker.registerImplementation({
     toolId: POLL_COMMAND_TOOL.toolId,
     implementationKind: 'built-in',
-    execute: (input, context) => {
-      const request = input as { sessionId: string; afterSeq?: number };
-      return sessions.poll(request.sessionId, context, request.afterSeq ?? 0);
+    execute: async (input, context) => {
+      const {
+        sessionId,
+        afterSeq = 0,
+        waitMs = 0,
+      } = input as { sessionId: string; afterSeq?: number; waitMs?: number };
+      if (waitMs > 0) {
+        const completed = await sessions.waitFor(sessionId, context, waitMs, afterSeq);
+        if (completed !== null) return completed;
+      }
+      return sessions.poll(sessionId, context, afterSeq);
     },
   });
   broker.registerImplementation({

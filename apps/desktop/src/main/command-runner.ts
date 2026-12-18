@@ -36,6 +36,7 @@ import {
   desktopControlOwnWindowOwner,
   desktopControlScopeOptionRefusal,
   desktopControlStateRoot,
+  outsideWorkspaceRoots,
   runsOutsideCommandSandbox,
   type DesktopControlSessionVariables,
 } from './desktop-control';
@@ -316,6 +317,26 @@ export async function resolveBareExecutable(
   if (name === 'gh') message = GITHUB_CLI_INSTALL_GUIDANCE;
   if (checked && !uncertain) throw new CommandExecutableNotFoundError(message);
   throw new CommandRunnerError('EXECUTION_SPEC_INVALID', message);
+}
+
+export function isWindowsVersionProbe(
+  executable: string,
+  launchPath: string,
+  trustedName: string | undefined,
+  argv: readonly string[],
+  roots: readonly string[],
+): boolean {
+  // The sealed launch copy has a random name. Classify the approved source, matched on the
+  // controlled PATH, while Main still has its identity. This selects a narrower workspace ACL.
+  const name = windowsPath.basename(executable).toLowerCase();
+  return (
+    argv.length === 1 &&
+    argv[0] === '--version' &&
+    ['git.exe', 'gh.exe', 'python.exe'].includes(name) &&
+    (trustedName?.toLowerCase() === name || trustedName?.toLowerCase() === name.slice(0, -4)) &&
+    outsideWorkspaceRoots(executable, roots) &&
+    outsideWorkspaceRoots(launchPath, roots)
+  );
 }
 
 async function isTrustedWindowsMultiLinkExecutable(
@@ -1127,6 +1148,10 @@ export class CommandRunner {
       if (process.platform === 'win32') {
         try {
           assignProcessToOwnedJob(child.pid, executionId);
+          // A descendant may keep stdout/stderr open after the wrapper exits. Waiting for
+          // 'close' to release the kill-on-close Job would then wait on our own cleanup.
+          // Still drain both pipes before settling. Desktop launches have a separate release policy.
+          if (!desktopControl) child.once('exit', () => closeOwnedJob(executionId));
           const controlInput = child.stdio[3] as NodeJS.WritableStream | null | undefined;
           controlInput?.end(
             JSON.stringify({
@@ -1136,7 +1161,18 @@ export class CommandRunner {
                 sandboxExecutable === null
                   ? [...executionImage.argvPrefix, ...spec.argv]
                   : [
-                      '--exec',
+                      isWindowsVersionProbe(
+                        spec.absoluteExecutable,
+                        executionImage.launchPath,
+                        preparedIdentity.trustedExecutableName,
+                        [...executionImage.argvPrefix, ...spec.argv],
+                        [
+                          preparedIdentity.pathGuard.workspacePath,
+                          ...preparedIdentity.workspaceRoots,
+                        ],
+                      )
+                        ? '--exec-version'
+                        : '--exec',
                       preparedIdentity.allowOutboundNetwork
                         ? 'workspace-write-network'
                         : 'workspace-write',
