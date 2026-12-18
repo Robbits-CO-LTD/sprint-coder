@@ -214,6 +214,31 @@ export const goalReportSchema = z.discriminatedUnion('status', [
     .strict(),
 ]);
 export type GoalReport = z.infer<typeof goalReportSchema>;
+const fence = '```sprint-goal';
+export function parseGoalConclusion(
+  content: string,
+  turnId: string,
+): { report: GoalReport; text: string } | null {
+  const end = content.trimEnd();
+  if (!end.endsWith('\n```')) return null;
+  const line = end.lastIndexOf('\n' + fence);
+  const start = line >= 0 ? line + 1 : 0;
+  if (!end.startsWith(fence, start)) return null;
+  const block = end.slice(start + fence.length, -4);
+  if (!/^\r?\n/.test(block) || block.length > 16_384) return null;
+  try {
+    const value: unknown = JSON.parse(block);
+    if (!value || typeof value !== 'object' || !('turnId' in value) || value.turnId !== turnId)
+      return null;
+    const { turnId: _id, ...fields } = value;
+    const report = goalReportSchema.safeParse(fields);
+    if (!report.success) return null;
+    return { report: report.data, text: content.slice(0, start).trimEnd() || report.data.summary };
+  } catch {
+    return null;
+  }
+}
+
 export const goalSummarySchema = z
   .object({
     // Legacy Task Goals used taskTextSchema (100k). Keep them readable while goalStartInputSchema
@@ -2643,7 +2668,16 @@ export const commandOutputPageSchema = z
 export type CommandOutputPage = z.infer<typeof commandOutputPageSchema>;
 
 const turnEventBase = { taskId: idSchema, turnId: idSchema, seq: z.number().int().positive() };
+// Stored with turn.completed, separately from process/adapter diagnostics. No free text.
+export const mainTurnFailureReasonSchema = z.enum([
+  'team_workers_missing',
+  'team_workspace_unavailable',
+  'team_skill_unavailable',
+  'team_mcp_unavailable',
+]);
+export type MainTurnFailureReason = z.infer<typeof mainTurnFailureReasonSchema>;
 export const turnFailureReasonSchema = z.enum([
+  ...mainTurnFailureReasonSchema.options,
   'api_credentials',
   'api_network',
   'api_timeout',
@@ -2827,9 +2861,205 @@ export const turnEventSchema = z.discriminatedUnion('type', [
 ]);
 export type TurnEvent = z.infer<typeof turnEventSchema>;
 
+// Compact, display-only evidence. Text stays in ChatMessage / activeTurn. Lengths use
+// JavaScript UTF-16 units, never bytes or SQLite's Unicode code point count.
+export const turnDisplayOrderSchema = z
+  .object({
+    taskId: idSchema,
+    turnId: idSchema,
+    throughSeq: z.number().int().positive(),
+    parts: z
+      .array(
+        z.discriminatedUnion('kind', [
+          z
+            .object({
+              kind: z.literal('text'),
+              seq: z.number().int().positive(),
+              messageId: idSchema,
+              length: z.number().int().positive(),
+            })
+            .strict(),
+          z
+            .object({
+              kind: z.literal('command'),
+              seq: z.number().int().positive(),
+              commandId: idSchema,
+            })
+            .strict(),
+        ]),
+      )
+      .min(1),
+    conclusion: z
+      .object({ retained: z.number().int().nonnegative(), summary: z.boolean() })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .refine(
+    ({ parts, conclusion }) =>
+      !conclusion ||
+      (parts.some((p) => p.kind === 'command') &&
+        parts.filter((p) => p.kind === 'text').reduce((n, p) => n + p.length, 0) >
+          conclusion.retained),
+  )
+  .refine(({ parts, throughSeq }) =>
+    parts.every((part, index) => part.seq <= throughSeq && part.seq > (parts[index - 1]?.seq ?? 0)),
+  );
+export type TurnDisplayOrder = z.infer<typeof turnDisplayOrderSchema>;
+
+// Match the saved answer against the original, ordered deltas. Keep references to
+// the two columns, counters for whitespace, and at most one bounded report per
+// candidate. No delta text is sent across the snapshot boundary.
+export function displayConclusionMatcher(messageId: string, work: string, answer: string) {
+  // splitAssistantConclusion can remove one LF pair before the final answer.
+  // The report itself may replace an otherwise empty final answer with its summary.
+  const candidates = [0, 2].flatMap((gap) =>
+    [false, true].map((summary) => ({
+      gap,
+      summary,
+      prefix: work.length + gap + (summary ? 0 : answer.length),
+      valid: (gap === 2 || !work.endsWith('\n\n')) && (summary || answer.trimEnd() === answer),
+      lineStart: summary,
+      report: '',
+    })),
+  );
+  let length = 0;
+  return {
+    append(delta: string) {
+      for (const c of candidates) {
+        if (!c.valid) continue;
+        for (let i = 0; i < delta.length; i++) {
+          const pos = length + i;
+          const char = delta[i]!;
+          if (pos < c.prefix) {
+            const n = pos - work.length;
+            if (char === (n < 0 ? work[pos] : n < c.gap ? '\n' : answer[n - c.gap])) continue;
+          } else if (!c.report && /\s/u.test(char)) {
+            c.lineStart = char === '\n';
+            continue;
+          } else if (c.report || (c.lineStart && char === fence[0])) {
+            if (c.report.length < fence.length + 16_384 + 4) {
+              c.report += char;
+              continue;
+            }
+            // trimEnd in the real parser ignores unlimited trailing whitespace.
+            if (/\s/u.test(char)) continue;
+          }
+          c.valid = false;
+          break;
+        }
+      }
+      length += delta.length;
+    },
+    finish(order: TurnDisplayOrder): TurnDisplayOrder {
+      let total = 0;
+      let command = false;
+      for (const part of order.parts) {
+        if (part.kind === 'command') command = true;
+        else {
+          if (part.messageId !== messageId) return order;
+          total += part.length;
+        }
+      }
+      if (!command || total !== length || !answer || length <= work.length + answer.length)
+        return order;
+      let conclusion: TurnDisplayOrder['conclusion'];
+      for (const c of candidates) {
+        if (!c.valid || !c.report.startsWith(fence) || c.report.includes('\n' + fence)) continue;
+        const parsed = parseGoalConclusion(c.report, order.turnId);
+        if (!parsed || (c.summary && parsed.report.summary !== answer)) continue;
+        // Both LF interpretations of a report-only conclusion yield the same
+        // visible work, command offsets and trailing non-actionable summary.
+        const retained = c.summary ? work.length : c.prefix;
+        if (conclusion && (conclusion.retained !== retained || !c.summary || !conclusion.summary))
+          return order;
+        conclusion = { retained, summary: c.summary };
+      }
+      return conclusion ? { ...order, conclusion } : order;
+    },
+  };
+}
+
+export type DisplayEvent = Extract<
+  TurnEvent,
+  { type: 'message.delta' | 'command.started' | 'command.completed' }
+>;
+
+/** Both callers supply the Task stream in seq order. Coalesce token deltas up to
+ * each card. A pre-start termination positions the card at its notification;
+ * this is neither evidence of execution nor a claim about the reason. */
+export function appendDisplayEvent(
+  previous: TurnDisplayOrder | undefined,
+  event: DisplayEvent,
+): TurnDisplayOrder | undefined {
+  const { taskId, turnId, seq } = event;
+  if (
+    previous &&
+    (previous.taskId !== taskId || previous.turnId !== turnId || previous.throughSeq >= seq)
+  )
+    return previous;
+  const parts = previous?.parts ?? [];
+  const last = parts.at(-1);
+  if (event.type !== 'message.delta') {
+    const command = event.command;
+    // A missing start alone is insufficient: a sparse history may have lost it.
+    if (
+      event.type === 'command.completed' &&
+      ((command.state !== 'canceled' &&
+        command.state !== 'failed' &&
+        command.state !== 'interrupted') ||
+        command.startedAt !== null ||
+        command.pid !== null ||
+        command.finishedAt === null ||
+        command.exitCode !== null ||
+        command.signal !== null ||
+        command.outputBytes !== 0 ||
+        command.truncated)
+    )
+      return previous;
+    if (
+      command.taskId !== taskId ||
+      command.turnId !== turnId ||
+      parts.some((part) => part.kind === 'command' && part.commandId === command.id)
+    )
+      return previous;
+    return {
+      taskId,
+      turnId,
+      throughSeq: seq,
+      parts: [...parts, { kind: 'command', seq, commandId: command.id }],
+    };
+  }
+  const length = event.delta.length;
+  return {
+    taskId,
+    turnId,
+    throughSeq: seq,
+    parts:
+      last?.kind === 'text' && last.messageId === event.messageId
+        ? [...parts.slice(0, -1), { ...last, length: last.length + length }]
+        : [...parts, { kind: 'text', seq, messageId: event.messageId, length }],
+  };
+}
+
 export const turnSnapshotSchema = z
   .object({
     lastSeq: z.number().int().nonnegative(),
+    // Presence distinguishes sparse history from rows read after this snapshot.
+    knownTurnIds: z.array(idSchema).optional(),
+    // Positive evidence only. Absence does not imply either success or cancellation.
+    terminalTurns: z
+      .array(
+        z
+          .object({
+            turnId: idSchema,
+            state: z.literal('completed'),
+            assistantMessageId: idSchema,
+          })
+          .strict(),
+      )
+      .optional(),
+    displayOrders: z.array(turnDisplayOrderSchema).optional(),
     activeTurn: z
       .object({
         turnId: idSchema,

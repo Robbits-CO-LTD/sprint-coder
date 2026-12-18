@@ -119,6 +119,9 @@ import {
   skillCompatibilityReportSchema,
   turnEventSchema,
   turnSnapshotSchema,
+  appendDisplayEvent,
+  displayConclusionMatcher,
+  type TurnDisplayOrder,
   workerReportSchema,
   publicErrorCodeSchema,
   type ChatMessage,
@@ -181,6 +184,8 @@ import {
   type TeamUsageTotals,
   type TurnEvent,
   type TurnFailureReason,
+  type MainTurnFailureReason,
+  mainTurnFailureReasonSchema,
   turnFailureReasonSchema,
   type TurnSnapshot,
   type TurnSkillSelection,
@@ -6120,6 +6125,7 @@ export interface PersistenceClient {
     turnId: string,
     diagnostic: PersistedFailureDiagnostic,
   ): PersistedRuntimeFailureDiagnostic;
+  getMainTurnFailure(taskId: string, turnId: string): MainTurnFailureReason | 'cli_failed' | null;
   getRuntimeFailureDiagnostic(input: {
     taskId?: string | undefined;
     turnId?: string | undefined;
@@ -15749,6 +15755,20 @@ ${stopNotice}`,
     });
   }
 
+  getMainTurnFailure(taskId: string, turnId: string): MainTurnFailureReason | 'cli_failed' | null {
+    const reason: unknown = this.db
+      .prepare(
+        `SELECT json_extract(payload_json, '$.failureReason') FROM turn_events
+       WHERE task_id = ? AND turn_id = ? AND type = 'turn.completed'
+       AND json_extract(payload_json, '$.state') = 'failed' ORDER BY seq DESC LIMIT 1`,
+      )
+      .pluck()
+      .get(taskId, turnId);
+    return reason === 'cli_failed'
+      ? reason
+      : (mainTurnFailureReasonSchema.safeParse(reason).data ?? null);
+  }
+
   getRuntimeFailureDiagnostic(input: {
     taskId?: string | undefined;
     turnId?: string | undefined;
@@ -20338,6 +20358,82 @@ ${stopNotice}`,
     return this.cancelTurnAndFinishGoal(taskId, turnId).event;
   }
 
+  // Include terminal notifications: a prepared command may never start.
+  // Keep the active Turn before its first command so replay can extend the text.
+  private displayOrders(
+    taskId: string,
+    activeId: string | null,
+    completed: ReadonlyMap<string, string>,
+  ): { orders: TurnDisplayOrder[]; invalid: ReadonlySet<string> } {
+    // Group the existing event cursor by Turn so only one completed answer is
+    // needed at a time. Never join a full answer onto every token row.
+    const answer = this.db.prepare<
+      [string, string, string],
+      Pick<MessageRow, 'content' | 'work_content'>
+    >(
+      "SELECT content, work_content FROM messages WHERE id = ? AND task_id = ? AND turn_id = ? AND author = 'assistant'",
+    );
+    let current: string | undefined;
+    let matcher: ReturnType<typeof displayConclusionMatcher> | undefined;
+    const rows = this.db
+      .prepare<
+        [string, string | null, string],
+        { turn_id: string; seq: number; payload_json: string }
+      >(
+        `SELECT turn_id, seq, payload_json FROM turn_events
+       WHERE task_id = ? AND type IN ('message.delta','command.started','command.completed')
+         AND (turn_id = ? OR turn_id IN (SELECT turn_id FROM command_runs WHERE task_id = ?))
+       ORDER BY turn_id, seq`,
+      )
+      .iterate(taskId, activeId, taskId);
+    const orders = new Map<string, TurnDisplayOrder>();
+    const invalid = new Set<string>();
+    function finish() {
+      const order = current && orders.get(current);
+      if (order && matcher) orders.set(order.turnId, matcher.finish(order));
+    }
+    for (const row of rows) {
+      if (row.turn_id !== current) {
+        finish();
+        current = row.turn_id;
+        matcher = undefined;
+        const id = completed.get(current);
+        const saved = id && answer.get(id, taskId, current);
+        if (saved && id)
+          matcher = displayConclusionMatcher(id, saved.work_content ?? '', saved.content);
+      }
+      if (invalid.has(row.turn_id)) continue;
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payload_json);
+      } catch {
+        payload = null;
+      }
+      const event = turnEventSchema.safeParse(payload).data;
+      if (
+        !event ||
+        (event.type !== 'message.delta' &&
+          event.type !== 'command.started' &&
+          event.type !== 'command.completed') ||
+        event.taskId !== taskId ||
+        event.turnId !== row.turn_id ||
+        event.seq !== row.seq
+      ) {
+        invalid.add(row.turn_id);
+        orders.delete(row.turn_id);
+        continue;
+      }
+      if (event.type === 'message.delta') matcher?.append(event.delta);
+      const order = appendDisplayEvent(orders.get(event.turnId), event);
+      if (order) orders.set(event.turnId, order);
+    }
+    finish();
+    return {
+      orders: [...orders.values()].sort((a, b) => a.parts[0]!.seq - b.parts[0]!.seq),
+      invalid,
+    };
+  }
+
   snapshot(taskId: string): TurnSnapshot {
     this.assertTask(taskId);
     const lastSeq = (
@@ -20443,8 +20539,32 @@ ${stopNotice}`,
         "SELECT turn_id FROM turn_events WHERE task_id = ? AND type = 'turn.tools_disabled' ORDER BY seq DESC LIMIT 4096",
       )
       .all(taskId) as Array<{ turn_id: string }>;
+    const turns = this.db
+      .prepare<[string], { id: string; state: string; assistant_message_id: string | null }>(
+        'SELECT id, state, assistant_message_id FROM turns WHERE task_id = ?',
+      )
+      .all(taskId);
+    const completed = new Map<string, string>();
+    for (const row of turns) {
+      if (row.state === 'completed' && row.assistant_message_id)
+        completed.set(row.id, row.assistant_message_id);
+    }
+    const { orders: displayOrders, invalid } = this.displayOrders(
+      taskId,
+      active?.id ?? null,
+      completed,
+    );
     return turnSnapshotSchema.parse({
       lastSeq,
+      knownTurnIds: turns.map((row) => row.id),
+      // A discarded, contradictory stream cannot attest the answer for draft
+      // actions. Legacy history with no display events has no such conflict.
+      terminalTurns: turns.flatMap((row) =>
+        row.state === 'completed' && row.assistant_message_id && !invalid.has(row.id)
+          ? [{ turnId: row.id, state: 'completed', assistantMessageId: row.assistant_message_id }]
+          : [],
+      ),
+      ...(displayOrders.length ? { displayOrders } : {}),
       activeTurn,
       ...(toolsDisabledTurns.length === 0
         ? {}

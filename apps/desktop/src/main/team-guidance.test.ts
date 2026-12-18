@@ -43,6 +43,9 @@ describe('builtin Team skill', () => {
   it('is the single source of Leader guidance', () => {
     expect(LEADER_MCP_SYSTEM_PROMPT).toBe(BUILTIN_TEAM_SKILL_CONTENT);
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('team_list_models');
+    expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('poll_command');
+    expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('同じsessionId');
+    expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('計画のみ');
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('team_send_message');
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('team_read_messages');
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('team_hire_worker');

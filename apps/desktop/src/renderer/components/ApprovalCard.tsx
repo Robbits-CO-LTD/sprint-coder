@@ -614,6 +614,14 @@ function perCallApproval(approval: ApprovalSummary): {
       contentLabel: '保存する内容',
       content: projectMemoryContent(approval.execution),
     };
+  if (approval.capability === 'skill.draft.write' && isSkillUpdateExecution(approval.execution))
+    return {
+      title: 'Skill を更新',
+      impact:
+        '許可すると、選択中のSkillをこの変更で更新し、以後のタスクでは更新後の内容が使われます',
+      contentLabel: '変更点（- 削除した行 / + 追加した行）',
+      content: skillUpdateContent(approval.execution),
+    };
   if (approval.capability === 'skill.draft.write')
     return {
       title: 'Skill をインストール',
@@ -629,6 +637,52 @@ function projectMemoryContent(execution: string): string | null {
   try {
     const value = JSON.parse(execution) as { content?: unknown };
     return typeof value.content === 'string' ? value.content : null;
+  } catch {
+    return null;
+  }
+}
+
+function isSkillUpdateExecution(execution: string): boolean {
+  try {
+    const value = JSON.parse(execution) as { skillUpdate?: unknown };
+    return typeof value.skillUpdate === 'object' && value.skillUpdate !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Issue #1637: every changed line of a Skill update, file by file, or null when the execution is
+ * not a complete update.
+ */
+function skillUpdateContent(execution: string): string | null {
+  try {
+    const { skillUpdate } = JSON.parse(execution) as {
+      skillUpdate?: { skillId?: unknown; changes?: unknown };
+    };
+    const changes = skillUpdate?.changes;
+    if (
+      typeof skillUpdate?.skillId !== 'string' ||
+      !Array.isArray(changes) ||
+      changes.length === 0 ||
+      !changes.every(
+        (change: unknown) =>
+          typeof change === 'object' &&
+          change !== null &&
+          typeof (change as { path?: unknown }).path === 'string' &&
+          typeof (change as { status?: unknown }).status === 'string' &&
+          typeof (change as { diff?: unknown }).diff === 'string',
+      )
+    )
+      return null;
+    const statusLabel = (status: string) =>
+      status === 'added' ? '追加' : status === 'removed' ? '削除' : '変更';
+    return [
+      `Skill: ${skillUpdate.skillId}（更新）`,
+      ...(changes as { path: string; status: string; diff: string }[]).map(
+        ({ path, status, diff }) => `■ ${path}（${statusLabel(status)}）\n${diff}`,
+      ),
+    ].join('\n\n');
   } catch {
     return null;
   }

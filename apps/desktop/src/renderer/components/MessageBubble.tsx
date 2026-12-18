@@ -1,13 +1,17 @@
 import { parseGithubActionInput } from '../../github-issue-request';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import type { Element } from 'hast';
 import type { ChatMessage } from '../types/sprint-coder';
-import { Markdown, StandardPreBlock } from './Markdown';
+import { Markdown } from './Markdown';
 
 type Props = {
   author: ChatMessage['author'];
   content: string;
   attachments?: ChatMessage['attachments'];
   isStreaming?: boolean;
-  onUseIssueDraft?: (text: string) => void;
+  onUseIssueDraft?: ((text: string) => void) | undefined;
+  requireDraftAction?: boolean;
+  isDraftCurrent?: (() => boolean) | undefined;
 };
 
 export function MessageBubble({
@@ -16,6 +20,8 @@ export function MessageBubble({
   attachments = [],
   isStreaming = false,
   onUseIssueDraft,
+  requireDraftAction,
+  isDraftCurrent,
 }: Props) {
   if (author === 'system') {
     return (
@@ -47,48 +53,320 @@ export function MessageBubble({
     );
   }
 
-  const issueDraft = isStreaming ? null : issueDraftFromReply(content);
+  if (!isStreaming) {
+    const draft = issueDraftFromReply(content);
+    if (draft)
+      return (
+        <ReplyDocument
+          source={content}
+          cards={[]}
+          start={0}
+          candidate={draft}
+          allowDraft={!requireDraftAction || !!onUseIssueDraft}
+          isStreaming={false}
+          onUseIssueDraft={onUseIssueDraft}
+          isDraftCurrent={isDraftCurrent}
+        />
+      );
+  }
+  return (
+    <AssistantBubble isStreaming={isStreaming}>
+      <Markdown content={content} isStreaming={isStreaming} />
+    </AssistantBubble>
+  );
+}
+
+function AssistantBubble({ children, isStreaming }: { children: ReactNode; isStreaming: boolean }) {
   return (
     <div
       className="msg msg-assistant"
       data-testid={isStreaming ? 'streaming-assistant-message' : 'assistant-message'}
     >
-      <div className="bubble">
-        {issueDraft !== null && issueDraft === content ? (
-          <>
-            <p>この下書きをコピーして送ると、投稿先と内容を確認して承認できます。</p>
-            <StandardPreBlock>
-              <code>{content}</code>
-            </StandardPreBlock>
-          </>
-        ) : (
-          <Markdown content={content} isStreaming={isStreaming} />
-        )}
-        {issueDraft !== null && onUseIssueDraft && (
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={() => onUseIssueDraft(issueDraft)}
-          >
-            起票案を入力欄に入れる
-          </button>
-        )}
-      </div>
+      <div className="bubble">{children}</div>
     </div>
   );
 }
 
-function issueDraftFromReply(content: string): string | null {
+type DraftActions = Pick<Props, 'onUseIssueDraft' | 'isDraftCurrent'>;
+type ReplyProps = DraftActions & {
+  source: string;
+  cards: { offset: number; element: ReactNode }[];
+  isStreaming: boolean;
+};
+
+export function OrderedReply({
+  finalSource,
+  detachedAnswer,
+  ...reply
+}: ReplyProps & { finalSource: string; detachedAnswer?: string | undefined }) {
+  const source =
+    detachedAnswer === undefined ? reply.source : reply.source + '\n\n' + detachedAnswer;
+  const answer = detachedAnswer ?? finalSource;
+  const start = source.length - answer.length;
+  // Cards in the discarded report sit exactly at the end of the retained text.
+  const draft =
+    !reply.isStreaming &&
+    answer &&
+    source.endsWith(answer) &&
+    !reply.cards.some((card) => card.offset > start && card.offset < source.length)
+      ? issueDraftFromReply(answer)
+      : null;
+  return (
+    <ReplyDocument
+      {...reply}
+      source={source}
+      start={start}
+      candidate={draft}
+      workEnd={detachedAnswer === undefined ? undefined : reply.source.length}
+      // A separate block can also be a verified legacy answer. Timeline
+      // withholds the action for summaries and unverified fallback rows.
+      allowDraft={!!reply.onUseIssueDraft}
+    />
+  );
+}
+
+type Draft = { text: string; fenced: boolean; repository: string };
+
+function ReplyDocument({
+  source,
+  cards,
+  isStreaming,
+  start,
+  candidate,
+  workEnd,
+  allowDraft,
+  onUseIssueDraft,
+  isDraftCurrent,
+}: ReplyProps & {
+  start: number;
+  candidate: Draft | null;
+  allowDraft: boolean;
+  workEnd?: number | undefined;
+}) {
+  // Draft actions disappear once the input is populated. The original
+  // destination must remain legible even without those controls.
+  const draft = allowDraft ? candidate : null;
+  const slots = [...cards];
+  let index = slots.length;
+  if (draft) {
+    while (index && slots[index - 1]!.offset > start) index--;
+    if (start > (slots[index - 1]?.offset ?? 0)) {
+      slots.splice(index, 0, { offset: start, element: null });
+      index++;
+    }
+    // A trailing card already separates the proposal from the document footer.
+    if (index === slots.length) slots.push({ offset: source.length, element: null });
+  }
+  const offsets = slots.map((slot) => slot.offset);
+  // The parser already rejected non-identical link destinations. Locate only
+  // the repository on the instruction line, never a reference in the body.
+  const repoAt = candidate && !candidate.fenced ? candidate.text.indexOf(candidate.repository) : -1;
+  return (
+    <Markdown
+      content={source}
+      isStreaming={isStreaming}
+      layout={{
+        offsets,
+        workEnd,
+        ...(candidate && repoAt >= 0
+          ? {
+              repository: {
+                start: start + repoAt,
+                end: start + repoAt + candidate.repository.length,
+              },
+            }
+          : {}),
+        render(sections, crossed, blocks) {
+          return sections.flatMap((section, i) => {
+            const block = blocks[i];
+            const match =
+              i === index && draft && !crossed.has(start) && block?.type === 'element'
+                ? resolveDraft(block, source, start, draft)
+                : null;
+            return [
+              section && (
+                <AssistantBubble key={'body-' + i} isStreaming={isStreaming}>
+                  {match && !match.fenced ? (
+                    <DraftBody key={match.text} text={match.text} isDraftCurrent={isDraftCurrent}>
+                      {match.plain ? (
+                        <pre>
+                          <code>{match.text}</code>
+                        </pre>
+                      ) : (
+                        section
+                      )}
+                    </DraftBody>
+                  ) : (
+                    section
+                  )}
+                  {match && onUseIssueDraft && (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => {
+                        if (!isDraftCurrent || isDraftCurrent()) onUseIssueDraft(match.text);
+                      }}
+                    >
+                      起票案を入力欄に入れる
+                    </button>
+                  )}
+                </AssistantBubble>
+              ),
+              slots[i]?.element,
+            ];
+          });
+        },
+      }}
+    />
+  );
+}
+
+// Preserve the verbatim presentation only for plain paragraphs. A definition
+// removed by remark leaves a source gap. Never print it beside its resolved use.
+function isPlainDraft(block: Element, source: string, start: number) {
+  let cursor = start;
+  for (const paragraph of block.children) {
+    if (paragraph.type !== 'element' || paragraph.tagName !== 'p') return false;
+    const from = paragraph.position?.start.offset,
+      to = paragraph.position?.end.offset;
+    if (
+      from === undefined ||
+      to === undefined ||
+      from < cursor ||
+      source.slice(cursor, from).trim()
+    )
+      return false;
+    for (const part of paragraph.children) {
+      if (part.type === 'text') {
+        if (
+          !part.position ||
+          source.slice(part.position.start.offset, part.position.end.offset) !== part.value
+        )
+          return false;
+        continue;
+      }
+      if (
+        part.type !== 'element' ||
+        part.tagName !== 'a' ||
+        !part.position ||
+        source.slice(part.position.start.offset, part.position.end.offset) !== part.properties.href
+      )
+        return false;
+    }
+    cursor = to;
+  }
+  return !source.slice(cursor).trim();
+}
+
+// Check the candidate against this section of the parsed document. Code in
+// quotes or lists is not a standalone draft. Its normal copy remains available.
+function resolveDraft(block: Element, source: string, start: number, draft: Draft) {
+  const code: Element[] = [];
+  function visit(parent: Element) {
+    for (const child of parent.children) {
+      if (child.type !== 'element') continue;
+      if (child.tagName === 'pre') code.push(child);
+      else visit(child);
+    }
+  }
+  visit(block);
+  if (code.length > 1) return null;
+  if (draft.fenced) {
+    const pre = code[0];
+    if (!pre || !block.children.includes(pre)) return null;
+    const child = pre.children[0];
+    const value = child?.type === 'element' ? child.children[0] : null;
+    // The legacy extraction leaves the CR of a closing CRLF in the transfer.
+    // Restore the LF before normalizing for comparison only.
+    const expected = (draft.text + '\n').replaceAll('\r\n', '\n');
+    if (value?.type !== 'text' || value.value.replaceAll('\r\n', '\n') !== expected) return null;
+  }
+  const plain = !draft.fenced && isPlainDraft(block, source, start);
+  if (!draft.fenced && !plain) {
+    // An indivisible construct crossing the target can still hide characters.
+    // Do not authorize a draft on the strength of a later mention of the repo.
+    const first = block.children.find((child) => child.type === 'element');
+    if (!first || first.type !== 'element') return null;
+    const visible = (node: Element): string =>
+      node.children
+        .map((child) =>
+          child.type === 'text' ? child.value : child.type === 'element' ? visible(child) : '',
+        )
+        .join('');
+    if (
+      !visible(first)
+        .trimStart()
+        .replace(/^https:\/\/github\.com\//iu, '')
+        .startsWith(draft.repository)
+    )
+      return null;
+  }
+  return { ...draft, plain };
+}
+
+function DraftBody({
+  text,
+  isDraftCurrent,
+  children,
+}: { text: string; children: ReactNode } & Pick<Props, 'isDraftCurrent'>) {
+  const [copied, setCopied] = useState(false);
+  const attempt = useRef(0);
+  useEffect(
+    () => () => {
+      attempt.current++;
+    },
+    [],
+  );
+  async function copy() {
+    if (isDraftCurrent && !isDraftCurrent()) return;
+    const id = ++attempt.current;
+    setCopied(false);
+    try {
+      if (!navigator.clipboard?.writeText) return;
+      await navigator.clipboard.writeText(text);
+      if (id !== attempt.current || (isDraftCurrent && !isDraftCurrent())) return;
+      setCopied(true);
+      window.setTimeout(() => {
+        if (id === attempt.current) setCopied(false);
+      }, 1500);
+    } catch {
+      // A rejected clipboard write leaves the original visible for manual copying.
+    }
+  }
+  return (
+    <>
+      <p>この下書きをコピーして送ると、投稿先と内容を確認して承認できます。</p>
+      <div className="md-pre-wrap">
+        <button type="button" className="md-copy-btn" onClick={() => void copy()}>
+          {copied ? 'コピーしました' : 'コピー'}
+        </button>
+        {children}
+      </div>
+    </>
+  );
+}
+
+function issueDraftFromReply(content: string): Draft | null {
+  // A title line by itself can be an ordinary example in the body. A second
+  // title/body pair, including one outside a proposed fence, is ambiguous.
+  if (
+    !content ||
+    (content.match(/^[ \t]*タイトル[ \t]*[:：][^\n]+\n(?:[ \t]*\r?\n)*本文[ \t]*[:：]/gmu)
+      ?.length ?? 0) !== 1
+  )
+    return null;
   let candidate = content;
-  if (content.includes('```')) {
-    const blocks = content.split('```');
+  const blocks = content.split('```');
+  if (blocks.length > 1) {
     if (blocks.length !== 3) return null;
     const fenced = /^(?:text|plaintext)?[ \t]*\r?\n([\s\S]*)\r?\n$/u.exec(blocks[1] ?? '');
     if (fenced?.[1] === undefined) return null;
     candidate = fenced[1];
   }
   const parsed = parseGithubActionInput(candidate);
-  return parsed?.kind === 'create' && parsed.request.action === 'issue' ? candidate : null;
+  return parsed?.kind === 'create' && parsed.request.action === 'issue'
+    ? { text: candidate, fenced: blocks.length > 1, repository: parsed.request.repository }
+    : null;
 }
 
 function formatAttachmentBytes(byteLength: number): string {

@@ -1,6 +1,19 @@
-import { isValidElement, memo, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Children,
+  createContext,
+  isValidElement,
+  memo,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import type { Element, ElementContent, Root, Text } from 'hast';
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
 import type { ComponentPropsWithoutRef, ReactNode } from 'react';
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { GRAPH_INLINE_FENCE_LANG, parseGraphInlineReference } from '@sprint-coder/contracts';
 import { InlineGraphCard } from './InlineGraphCard';
@@ -57,7 +70,9 @@ export function StandardPreBlock({ children, node, ...rest }: MarkdownElementPro
       ?.writeText(text)
       .then(() => {
         setCopied(true);
-        window.setTimeout(() => setCopied(false), 1500);
+        window.setTimeout(() => {
+          if (preRef.current) setCopied(false);
+        }, 1500);
       })
       .catch(() => undefined);
   }
@@ -311,9 +326,11 @@ function TableBlock({ children, node, ...rest }: MarkdownElementProps<'table'>) 
 export const Markdown = memo(function Markdown({
   content,
   isStreaming = false,
+  layout,
 }: {
   content: string;
   isStreaming?: boolean;
+  layout?: DocumentLayout;
 }) {
   const components = useMemo(
     () => ({
@@ -326,6 +343,19 @@ export const Markdown = memo(function Markdown({
     }),
     [isStreaming],
   );
+  if (layout) {
+    return (
+      <LayoutContext.Provider value={layout}>
+        <ResolvedDocument
+          content={content}
+          offsets={layout.offsets}
+          repository={layout.repository}
+          workEnd={layout.workEnd}
+          components={components}
+        />
+      </LayoutContext.Provider>
+    );
+  }
   return (
     <div className="md-body">
       <ReactMarkdown remarkPlugins={[remarkGfm, remarkMermaidBudget]} components={components}>
@@ -334,6 +364,291 @@ export const Markdown = memo(function Markdown({
     </div>
   );
 });
+
+type DocumentLayout = {
+  workEnd?: number | undefined;
+  repository?: { start: number; end: number };
+  offsets: readonly number[];
+  render: (
+    sections: readonly ReactNode[],
+    crossed: ReadonlySet<number>,
+    blocks: readonly ElementContent[],
+  ) => ReactNode;
+};
+
+// Command output and control state can change without changing the document.
+// The context consumer still renders the latest cards in that case.
+const ResolvedDocument = memo(
+  function ResolvedDocument({
+    content,
+    offsets,
+    repository,
+    workEnd,
+    components,
+  }: {
+    repository: DocumentLayout['repository'];
+    workEnd: number | undefined;
+    content: string;
+    offsets: readonly number[];
+    components: Components;
+  }) {
+    return (
+      <ReactMarkdown
+        remarkPlugins={[
+          remarkGfm,
+          () => (tree: ReturnType<typeof documentParser.parse>) => {
+            if (workEnd !== undefined) separateSummary(tree, content, workEnd);
+          },
+          remarkMermaidBudget,
+        ]}
+        rehypePlugins={[
+          () => (tree: Root) => partitionDocument(tree, content, offsets, repository),
+        ]}
+        components={{ ...components, article: DocumentRow }}
+      >
+        {content}
+      </ReactMarkdown>
+    );
+  },
+  (a, b) =>
+    a.content === b.content &&
+    a.workEnd === b.workEnd &&
+    a.components === b.components &&
+    a.repository?.start === b.repository?.start &&
+    a.repository?.end === b.repository?.end &&
+    a.offsets.length === b.offsets.length &&
+    a.offsets.every((offset, i) => offset === b.offsets[i]),
+);
+
+// One stable component owns the entire row, including when there is only a command.
+// Only our transform creates an article. Raw HTML is never parsed as elements.
+const LayoutContext = createContext<DocumentLayout | null>(null);
+function DocumentRow({ children, node }: { children?: ReactNode; node?: Element | undefined }) {
+  const layout = useContext(LayoutContext);
+  const sections = Children.toArray(children).map((child) =>
+    isValidElement<{ children?: ReactNode }>(child) && child.props.children != null ? child : null,
+  );
+  const crossed = node?.properties.crossed;
+  return layout?.render(
+    sections,
+    new Set(Array.isArray(crossed) ? crossed.map(Number) : []),
+    node?.children ?? [],
+  );
+}
+
+// Text nodes have *decoded* values. Walk the original token positions so an
+// escape, character reference, surrogate pair or CRLF cannot straddle a card.
+const tokenParser = unified().use(remarkParse);
+
+const documentParser = unified().use(remarkParse).use(remarkGfm);
+
+// A blank line normally separates the summary. If an unfinished code or HTML
+// block consumes it, keep the exact work-only block and resolve the rest together.
+// Whitespace in its place preserves all source offsets, including card positions.
+function separateSummary(
+  tree: ReturnType<typeof documentParser.parse>,
+  source: string,
+  end: number,
+) {
+  const open = tree.children.find(
+    (node) =>
+      (node.type === 'code' || node.type === 'html') &&
+      (node.position?.start.offset ?? Infinity) < end &&
+      (node.position?.end.offset ?? 0) > end + 2,
+  );
+  const start = open?.position?.start.offset;
+  if (start === undefined) return;
+  const work = source.slice(0, end);
+  const block = documentParser.parse(work).children.at(-1);
+  if (!block || block.position?.start.offset !== start) return;
+  const masked =
+    source.slice(0, start) + work.slice(start).replace(/[^\r\n]/g, ' ') + source.slice(end);
+  const { children } = documentParser.parse(masked);
+  const next = children.findIndex((child) => (child.position?.start.offset ?? Infinity) >= end);
+  children.splice(next < 0 ? children.length : next, 0, block);
+  tree.children = children;
+}
+
+function decodedCuts(node: Text, source: string, cuts: number[]) {
+  const start = node.position?.start.offset ?? 0;
+  const end = node.position?.end.offset ?? start;
+  const offsets: number[] = [];
+  const entities = new Map<string, string>();
+  let index = start;
+  let value = 0;
+  for (const cut of cuts) {
+    while (index < cut && index < end) {
+      const point = source.codePointAt(index)!;
+      let token = String.fromCodePoint(point);
+      let decoded = token;
+      if (token === '\\' && /[!-/:-@[-`{-~]/.test(source[index + 1] ?? '')) {
+        decoded = source[index + 1]!;
+        token += decoded;
+      } else if (token === '&') {
+        const entity = /^&(?:#[xX][\da-fA-F]{1,6}|#\d{1,7}|[A-Za-z][A-Za-z0-9]{1,31});/.exec(
+          source.slice(index, index + 35),
+        )?.[0];
+        if (entity) {
+          let replacement = entities.get(entity);
+          if (replacement === undefined) {
+            const paragraph = tokenParser.parse(entity).children[0];
+            const text = paragraph?.type === 'paragraph' ? paragraph.children[0] : undefined;
+            replacement = text?.type === 'text' ? text.value : entity;
+            entities.set(entity, replacement);
+          }
+          if (replacement !== entity) {
+            token = entity;
+            decoded = replacement;
+          }
+        }
+      } else if (token === '\r' && source[index + 1] === '\n') {
+        token = '\r\n';
+        decoded = node.value[value] === '\r' ? token : '\n';
+      }
+      // List indentation and quote prefixes may have been stripped by remark.
+      if (node.value.startsWith(decoded, value)) value += decoded.length;
+      else if (!/^[\s>]+$/u.test(token)) return null;
+      index += token.length;
+    }
+    offsets.push(value);
+  }
+  return offsets;
+}
+
+// Split the resolved tree, never the Markdown input. Only containers that
+// permit independent siblings are reopened. A link, fence, table, etc. belongs
+// to its starting section, not to the location of its closing delimiter.
+function partitionDocument(
+  tree: Root,
+  source: string,
+  offsets: readonly number[],
+  repository: DocumentLayout['repository'],
+) {
+  // Restore literal underscores before slicing the document. A split text
+  // node still carries its parent's original offsets, so it is too late there.
+  if (repository) {
+    const { start, end } = repository;
+    function restore(parent: Root | Element) {
+      parent.children.forEach((child, index) => {
+        if (child.type !== 'element') return;
+        const from = child.position?.start.offset,
+          to = child.position?.end.offset;
+        if (from === undefined || to === undefined || from >= end || to <= start) return;
+        if (from >= start && to <= end && (child.tagName === 'em' || child.tagName === 'strong')) {
+          parent.children[index] = {
+            type: 'text',
+            value: source.slice(from, to),
+            position: child.position,
+          };
+        } else {
+          restore(child);
+          // The repository can open emphasis which closes on another line.
+          // Keep nested markup and put back both literal delimiters.
+          if (
+            from >= start &&
+            from < end &&
+            to > end &&
+            source[from] === '_' &&
+            (child.tagName === 'em' || child.tagName === 'strong')
+          ) {
+            const marker = child.tagName === 'strong' ? '__' : '_';
+            child.tagName = 'span';
+            child.children.unshift({ type: 'text', value: marker });
+            child.children.push({ type: 'text', value: marker });
+          }
+        }
+      });
+    }
+    restore(tree);
+  }
+  const crossed = new Set<number>();
+  const sections: Element[] = Array.from({ length: offsets.length + 1 }, () => ({
+    type: 'element',
+    tagName: 'div',
+    properties: { className: ['md-body'] },
+    children: [],
+  }));
+  function sectionAt(pos: number) {
+    let low = 0,
+      high = offsets.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (offsets[mid]! <= pos) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  }
+  function distribute(
+    node: ElementContent,
+    fallback: number,
+    emit: (index: number, child: ElementContent) => void,
+  ) {
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    const first = start === undefined ? fallback : sectionAt(start);
+    if (end === undefined || first === offsets.length || offsets[first]! >= end) {
+      emit(first, node);
+      return;
+    }
+    if (node.type === 'text') {
+      const cuts = offsets.slice(first, sectionAt(end - 1));
+      const decoded = decodedCuts(node, source, cuts);
+      // If a future extension rewrites a literal in an unfamiliar way, keep
+      // just that span inert, with its own raw offsets. Never reparse a tail.
+      const value = decoded ? node.value : source.slice(start, end);
+      const stops = decoded ?? cuts.map((cut) => cut - (start ?? 0));
+      let from = 0;
+      stops.push(value.length);
+      stops.forEach((to, i) => {
+        if (to > from) emit(first + i, { ...node, value: value.slice(from, to) });
+        from = to;
+      });
+      return;
+    }
+    if (
+      node.type !== 'element' ||
+      !['p', 'blockquote', 'ul', 'ol', 'li'].includes(node.tagName) ||
+      !node.children.length
+    ) {
+      // The whole construct belongs to its opening section. Its suffix cannot
+      // also be substituted with a verbatim draft in a later section.
+      for (let i = first; i < offsets.length && offsets[i]! < end; i++) crossed.add(offsets[i]!);
+      emit(first, node);
+      return;
+    }
+    const groups = new Map<number, Element>();
+    let ordinal = Number(node.properties.start ?? 1);
+    for (const child of node.children) {
+      if (!child.position && child.type === 'text' && !child.value.trim() && node.tagName !== 'li')
+        continue;
+      distribute(child, first, (index, part) => {
+        let container = groups.get(index);
+        if (!container) {
+          container = { ...node, children: [] };
+          if (node.tagName === 'ol') container.properties = { ...node.properties, start: ordinal };
+          groups.set(index, container);
+        }
+        container.children.push(part);
+      });
+      if (child.type === 'element' && child.tagName === 'li') ordinal++;
+    }
+    for (const [index, group] of groups) emit(index, group);
+  }
+  for (const node of tree.children) {
+    if (node.type === 'doctype' || (!node.position && node.type === 'text' && !node.value.trim()))
+      continue;
+    // The generated footnote section is a single document footer.
+    distribute(node, offsets.length, (index, part) => sections[index]!.children.push(part));
+  }
+  tree.children = [
+    {
+      type: 'element',
+      tagName: 'article',
+      properties: { crossed: [...crossed] },
+      children: sections,
+    },
+  ];
+}
 
 function remarkMermaidBudget() {
   return (tree: unknown): void => {

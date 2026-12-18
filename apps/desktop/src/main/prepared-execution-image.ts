@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, type BigIntStats } from 'node:fs';
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   open,
@@ -13,7 +14,7 @@ import {
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, dirname, extname, join } from 'node:path';
+import { basename, dirname, extname, join, win32 } from 'node:path';
 import { runsOutsideCommandSandbox } from './desktop-control';
 import { isBundledMacNode } from './macos-bundled-node';
 import { nativeSafeFsAddonPath } from './native-safe-fs';
@@ -30,6 +31,7 @@ export type SealedExecutableIdentity = Readonly<{
   mode: number;
   digest: string;
   allowSourceHardlinks?: boolean;
+  protectedWindowsInstallation?: true;
   importName?: string;
   interpreter?: SealedExecutableIdentity;
   dependencies?: readonly SealedExecutableIdentity[];
@@ -43,6 +45,11 @@ export type PreparedExecutionImage = Readonly<{
   identity: string;
   environment?: Readonly<Record<string, string>>;
   linuxSealedSources?: readonly string[];
+  /**
+   * Windows only: folders of the approved interpreter installation that the sealed copy reads its
+   * standard library from. The sandbox may read them for this command only.
+   */
+  windowsRuntimeReadRoots?: readonly string[];
   close(): Promise<void>;
 }>;
 
@@ -97,6 +104,7 @@ export function sealedExecutableIdentityDigest(identity: SealedExecutableIdentit
           ? null
           : sealedExecutableIdentityDigest(identity.interpreter),
         (identity.dependencies ?? []).map(sealedExecutableIdentityDigest).sort(),
+        ...(identity.protectedWindowsInstallation ? ['protected-windows-installation'] : []),
       ]),
       'utf8',
     ),
@@ -105,6 +113,7 @@ export function sealedExecutableIdentityDigest(identity: SealedExecutableIdentit
 
 type WindowsExecutionAddon = Readonly<{
   getTrustedSystemDirectory(): string;
+  isProtectedInstallationImage?(path: string): boolean;
   readNoReparseImageFile(path: string, allowHardlinks?: boolean): Buffer;
   holdPreparedExecutionImage(
     path: string,
@@ -138,6 +147,7 @@ export type PrepareExecutionImageOptions = Readonly<{
   desktopControlWorkspaceRoots?: readonly string[];
   /** Main's bound Workspace roots for the bundled Node path in ordinary sandboxed commands. */
   sandboxedWorkspaceRoots?: readonly string[];
+  windowsInstallationWorkspaceRoots?: readonly string[];
 }>;
 
 export async function prepareExecutionImage(
@@ -145,8 +155,24 @@ export async function prepareExecutionImage(
   allowScript = true,
   options: PrepareExecutionImageOptions = {},
 ): Promise<PreparedExecutionImage> {
+  const installationRoots = expected.protectedWindowsInstallation
+    ? options.windowsInstallationWorkspaceRoots
+    : undefined;
+  if (expected.protectedWindowsInstallation) {
+    // Recheck the import graph so a newly installed local DLL cannot replace a system import.
+    const current =
+      installationRoots === undefined
+        ? undefined
+        : await sealProtectedWindowsInstallationImage(expected.canonicalPath, installationRoots);
+    if (
+      current === undefined ||
+      sealedExecutableIdentityDigest(current) !== sealedExecutableIdentityDigest(expected)
+    )
+      throw new Error('Windows installation image protection or identity changed');
+  }
   const trustedWindowsPath =
-    process.platform === 'win32' && (await isWindowsSystem32Image(expected.canonicalPath));
+    process.platform === 'win32' &&
+    (installationRoots !== undefined || (await isWindowsSystem32Image(expected.canonicalPath)));
   const directory = await mkdtemp(join(tmpdir(), 'sprint-coder-execution-'));
   await chmod(directory, 0o700);
   const imageDirectory = join(directory, 'bin');
@@ -179,6 +205,8 @@ export async function prepareExecutionImage(
       );
       windowsId = prepared.id;
       heldBytes = prepared.bytes;
+      if (installationRoots !== undefined)
+        assertExpectedStats(await stat(expected.canonicalPath, { bigint: true }), expected);
     } else if (process.platform === 'linux') {
       const sealed = posixAddon().prepareSealedExecutionImage(sourceBytes, expected.mode & 0o777);
       sealedId = sealed.id;
@@ -210,10 +238,18 @@ export async function prepareExecutionImage(
       }
     }
     assertDigestAndSize(heldBytes, expected);
-    if (process.platform === 'win32' && !trustedWindowsPath)
+    let windowsRuntimeReadRoots: readonly string[] | undefined;
+    if (process.platform === 'win32' && (!trustedWindowsPath || installationRoots !== undefined)) {
       windowsDependencyIds.push(
-        ...(await prepareWindowsSideBySideImages(imageDirectory, expected.dependencies ?? [])),
+        ...(await prepareWindowsSideBySideImages(
+          installationRoots === undefined ? imageDirectory : dirname(expected.canonicalPath),
+          expected.dependencies ?? [],
+          installationRoots !== undefined,
+        )),
       );
+    }
+    if (process.platform === 'win32' && !trustedWindowsPath)
+      windowsRuntimeReadRoots = await prepareWindowsPythonRuntime(imageDirectory, expected);
     const digest = sha256(heldBytes);
     const shebang =
       process.platform === 'win32' || (expected.mode & 0o111) === 0
@@ -348,6 +384,7 @@ export async function prepareExecutionImage(
         ),
       ),
       ...(environment === undefined ? {} : { environment }),
+      ...(windowsRuntimeReadRoots === undefined ? {} : { windowsRuntimeReadRoots }),
       async close(): Promise<void> {
         try {
           await interpreter?.close();
@@ -605,6 +642,7 @@ export function hasUnsafeWindowsDllImport(bytes: Buffer): boolean {
 async function prepareWindowsSideBySideImages(
   imageDirectory: string,
   dependencies: readonly SealedExecutableIdentity[],
+  holdInPlace: boolean,
 ): Promise<readonly string[]> {
   const queue = [...dependencies];
   const copied = new Set<string>();
@@ -619,25 +657,85 @@ async function prepareWindowsSideBySideImages(
         throw new Error('Windows execution image has an unsafe DLL dependency name');
       if (copied.size >= 512)
         throw new Error('Windows execution image exceeds the side-by-side DLL limit');
+      const destination = join(imageDirectory, name);
+      if (holdInPlace && (await realpath(destination)) !== dependency.canonicalPath)
+        throw new Error('Windows installation dependency is no longer protected');
       const bytes = await readExpectedWindowsImage(dependency, `side-by-side dependency ${name}`);
       totalBytes += bytes.byteLength;
       if (totalBytes > MAX_EXECUTION_IMAGE_BYTES)
         throw new Error('Windows execution image dependencies exceed the size limit');
-      const destination = join(imageDirectory, name);
-      await writeFile(destination, bytes, { flag: 'wx' });
-      const prepared = windowsAddon().holdPreparedExecutionImage(destination);
-      if (!prepared.bytes.equals(bytes)) {
-        windowsAddon().closePreparedExecutionImage(prepared.id);
-        throw new Error('Windows side-by-side execution image changed while pinned');
-      }
-      copied.add(name);
+      if (!holdInPlace) await writeFile(destination, bytes, { flag: 'wx' });
+      const prepared = windowsAddon().holdPreparedExecutionImage(
+        destination,
+        holdInPlace && dependency.allowSourceHardlinks === true,
+      );
       heldIds.push(prepared.id);
+      if (!prepared.bytes.equals(bytes))
+        throw new Error('Windows side-by-side execution image changed while pinned');
+      if (holdInPlace) assertExpectedStats(await stat(destination, { bigint: true }), dependency);
+      copied.add(name);
       queue.push(...(dependency.dependencies ?? []));
     }
     return Object.freeze(heldIds);
   } catch (error) {
     for (const id of heldIds) windowsAddon().closePreparedExecutionImage(id);
     throw error;
+  }
+}
+
+const WINDOWS_PYTHON_RUNTIME_DLL = /^python3\d{1,2}\.dll$/u;
+
+/**
+ * CPython locates its standard library from the folder of the running executable. The sealed copy
+ * runs from a fresh folder that has only the executable and its DLLs, so `import encodings` fails
+ * and every script exits 1 while `--version` still works. Point the copy back at the approved
+ * installation the way a venv does (`pyvenv.cfg`, honored under `-I` as well), and return the
+ * installation's library folders for the sandbox to read.
+ *
+ * Only `Lib` and `DLLs` are returned, never the installation folder itself: an inheritable grant
+ * there would rewrite the security descriptor, and so the ctime, of the approved `python.exe` and
+ * fail the sealed identity of a concurrent command (two Team Workers). The library is read in place
+ * like any other file the command opens; only the executable and its DLLs are sealed copies.
+ * An embeddable distribution (`._pth`, `pythonXY.zip` beside the executable) is not supported here.
+ */
+async function prepareWindowsPythonRuntime(
+  imageDirectory: string,
+  expected: SealedExecutableIdentity,
+): Promise<readonly string[] | undefined> {
+  const runtime = (expected.dependencies ?? []).some((dependency) =>
+    WINDOWS_PYTHON_RUNTIME_DLL.test(
+      (dependency.importName ?? basename(dependency.canonicalPath)).toLowerCase(),
+    ),
+  );
+  if (!runtime) return undefined;
+  const home = dirname(expected.canonicalPath);
+  // The landmark CPython itself searches for. Without it this is not a standard installation.
+  if (!(await isRegularFile(join(home, 'Lib', 'os.py')))) return undefined;
+  await writeFile(join(imageDirectory, 'pyvenv.cfg'), windowsPythonVenvConfig(home), {
+    flag: 'wx',
+  });
+  const roots = [join(home, 'Lib')];
+  if (await isDirectory(join(home, 'DLLs'))) roots.push(join(home, 'DLLs'));
+  return Object.freeze(roots);
+}
+
+export function windowsPythonVenvConfig(home: string): string {
+  return `home = ${win32.normalize(home)}\r\ninclude-system-site-packages = true\r\n`;
+}
+
+async function isRegularFile(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
   }
 }
 
@@ -736,16 +834,58 @@ export async function sealExecutablePath(
   return sealExecutablePathInternal(path, allowHardlinks, allowScript, new Set());
 }
 
+class UnprotectedWindowsInstallationError extends Error {}
+
+export async function sealProtectedWindowsInstallationImage(
+  path: string,
+  workspaceRoots: readonly string[],
+): Promise<SealedExecutableIdentity | undefined> {
+  if (!(await isProtectedWindowsInstallationImage(path, workspaceRoots))) return undefined;
+  try {
+    const sealed = await sealExecutablePathInternal(path, true, false, new Set(), workspaceRoots);
+    return Object.freeze({ ...sealed, protectedWindowsInstallation: true });
+  } catch (error) {
+    if (error instanceof UnprotectedWindowsInstallationError) return undefined;
+    throw error;
+  }
+}
+
+async function isProtectedWindowsInstallationImage(
+  path: string,
+  workspaceRoots: readonly string[],
+): Promise<boolean> {
+  if (process.platform !== 'win32' || workspaceRoots.length === 0) return false;
+  try {
+    if (windowsAddon().isProtectedInstallationImage?.(path) !== true) return false;
+    for (const root of workspaceRoots) {
+      for (const spelling of [root, await realpath(root)]) {
+        const child = win32.relative(spelling, path);
+        if (
+          child === '' ||
+          (!win32.isAbsolute(child) && child !== '..' && !child.startsWith('..\\'))
+        )
+          return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function sealExecutablePathInternal(
   path: string,
   allowHardlinks: boolean,
   allowScript: boolean,
   seen: Set<string>,
+  installationRoots?: readonly string[],
 ): Promise<SealedExecutableIdentity> {
   const canonicalPath = await realpath(path);
   if (canonicalPath.split('/').at(-1) === 'env')
     throw new Error('Dynamic shebang interpreters are unsupported');
   if (process.platform === 'win32') {
+    if (installationRoots !== undefined && path.toLowerCase() !== canonicalPath.toLowerCase())
+      throw new UnprotectedWindowsInstallationError();
     const key = canonicalPath.toLowerCase();
     if (seen.has(key)) throw new Error('Windows execution image has a cyclic DLL dependency');
     seen.add(key);
@@ -783,8 +923,14 @@ async function sealExecutablePathInternal(
       const dependencyPath = join(dirname(canonicalPath), name);
       let localDependency = true;
       try {
-        await stat(dependencyPath);
-      } catch {
+        // A dangling local reparse point is still a loader candidate if its target later appears.
+        await (installationRoots === undefined ? stat(dependencyPath) : lstat(dependencyPath));
+      } catch (error) {
+        if (
+          installationRoots !== undefined &&
+          !(error instanceof Error && 'code' in error && error.code === 'ENOENT')
+        )
+          throw new UnprotectedWindowsInstallationError();
         localDependency = false;
       }
       if (!localDependency) {
@@ -792,13 +938,19 @@ async function sealExecutablePathInternal(
           throw new Error(`Windows execution image dependency is unavailable: ${name}`);
         continue;
       }
+      if (
+        installationRoots !== undefined &&
+        !(await isProtectedWindowsInstallationImage(dependencyPath, installationRoots))
+      )
+        throw new UnprotectedWindowsInstallationError();
       const dependencyCanonicalPath = await realpath(dependencyPath);
       if (seen.has(dependencyCanonicalPath.toLowerCase())) continue;
       const dependency = await sealExecutablePathInternal(
-        dependencyCanonicalPath,
+        installationRoots === undefined ? dependencyCanonicalPath : dependencyPath,
         true,
         false,
         seen,
+        installationRoots,
       );
       dependencies.push(Object.freeze({ ...dependency, importName: name.toLowerCase() }));
     }

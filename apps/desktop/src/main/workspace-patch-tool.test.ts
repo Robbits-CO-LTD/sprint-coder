@@ -678,6 +678,42 @@ describe('the agent edit tool', () => {
     expect(await readFile(join(workspace, add.path), 'utf8')).toBe('existing');
   });
 
+  // Issue #1633: a save that did not commit gives no path to report, and an existing file is
+  // never overwritten by create_file.
+  it('gives no saved path for an uncommitted save and refuses to replace an existing file', async () => {
+    const { workspace, identity, deps, createGuard } = await harness();
+    const failing: WorkspacePatchDeps = {
+      ...deps,
+      apply: async (request) =>
+        ({ id: request.id, state: 'failed' }) as unknown as EditSagaSnapshot,
+    };
+    const result = await executeWorkspaceCreateFile(
+      { path: 'src/new.txt', content: 'new file\n' },
+      context,
+      failing,
+      createGuard,
+    );
+    expect(result.state).toBe('failed');
+    expect(result).not.toHaveProperty('absolutePath');
+
+    const existingGuard = await createPathGuard({
+      rootId: 'root-a',
+      workspacePath: workspace,
+      expectedRootIdentityDigest: identity.rootIdentityDigest,
+      targetPath: 'src/a.txt',
+      operation: 'write',
+    });
+    await expect(
+      executeWorkspaceCreateFile(
+        { path: 'src/a.txt', content: 'replaced\n' },
+        context,
+        deps,
+        existingGuard,
+      ),
+    ).rejects.toThrow();
+    expect(await readFile(join(workspace, 'src/a.txt'), 'utf8')).toBe(SOURCE);
+  });
+
   it('plans mkdir as a distinct durable Saga operation', async () => {
     const { workspace, deps, applied, createDirectoryGuard } = await harness();
     const result = await executeWorkspaceCreateDirectory(

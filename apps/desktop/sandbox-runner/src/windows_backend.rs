@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Isolation::{
@@ -153,6 +153,9 @@ pub fn restricted_token_probe() -> Result<(), String> {
             port.to_string(),
         ],
         None,
+        false,
+        false,
+        None,
     );
     let result = match execution {
         Ok(_) if !inside_marker.is_file() => {
@@ -179,11 +182,37 @@ pub fn run_probe_child(inside_marker: &Path, outside_marker: &Path, port: u16) -
     0
 }
 
-pub fn execute(root: &Path, executable: &str, argv: &[String], network_home: Option<&Path>) -> u8 {
+/// Read-only runtime directories requested by Main for one command, with the protected home used
+/// to refuse a directory whose inheritable grant would reach credentials or Sprint Coder data.
+pub struct RuntimeRead<'a> {
+    pub directories: Vec<PathBuf>,
+    pub protected_home: &'a Path,
+}
+
+pub const MAX_RUNTIME_READ_DIRECTORIES: usize = 4;
+
+pub fn execute(
+    root: &Path,
+    executable: &str,
+    argv: &[String],
+    network_home: Option<&Path>,
+    version_probe: bool,
+    use_existing_image_access: bool,
+    runtime_read: Option<RuntimeRead<'_>>,
+) -> u8 {
     let Ok(cwd) = std::env::current_dir() else {
         return 70;
     };
-    match execute_impl(root, &cwd, executable, argv, network_home) {
+    match execute_impl(
+        root,
+        &cwd,
+        executable,
+        argv,
+        network_home,
+        version_probe,
+        use_existing_image_access,
+        runtime_read,
+    ) {
         Ok(code) => code,
         Err(reason) => {
             eprintln!("Windows command sandbox: {reason}");
@@ -198,6 +227,9 @@ fn execute_impl(
     executable: &str,
     argv: &[String],
     network_home: Option<&Path>,
+    version_probe: bool,
+    use_existing_image_access: bool,
+    runtime_read: Option<RuntimeRead<'_>>,
 ) -> Result<u8, String> {
     // This optional compatibility preload is compiled into this runner for integrity comparison.
     // Holding a read-only-share handle prevents replacement until the command and ACL cleanup end.
@@ -212,6 +244,10 @@ fn execute_impl(
             return Err("appcontainer_network_scope_includes_protected_home_data".to_owned());
         }
     }
+    let runtime_directories = match runtime_read {
+        Some(request) => runtime_read_directories(&root, &request)?,
+        None => Vec::new(),
+    };
     // Preserve the host-sealed working directory independently of the access boundary.
     let cwd =
         std::fs::canonicalize(cwd).map_err(|_| "appcontainer_cwd_resolution_failed".to_owned())?;
@@ -219,7 +255,9 @@ fn execute_impl(
         return Err("appcontainer_cwd_outside_workspace".to_owned());
     }
     let workspace_profile = appcontainer_workspace_profile(&root);
-    let _workspace_mutex = acquire_workspace_mutex(&workspace_profile)?;
+    // A long-lived session can keep its lease until the user stops it. A second
+    // command must report contention rather than silently waiting for that whole lifetime.
+    let _workspace_mutex = acquire_workspace_mutex(&workspace_profile, 30_000)?;
     let profile = appcontainer_profile_name(&workspace_profile);
     let Some(sid) = appcontainer_sid(&profile) else {
         return Err("appcontainer_profile_failed".to_owned());
@@ -233,20 +271,27 @@ fn execute_impl(
         }
     };
     let executable_path = Path::new(executable);
-    let executable_acl_required =
-        !is_windows_system_path(executable_path) && !is_path_inside(&root, executable_path);
+    // Main holds protected installation images in place. Their existing AppContainer read/execute
+    // ACLs suffice. This flag only suppresses a grant, so CreateProcess still enforces access.
+    let executable_acl_required = !use_existing_image_access
+        && !is_windows_system_path(executable_path)
+        && !is_path_inside(&root, executable_path);
     let executable_directory = executable_acl_required
         .then(|| executable_path.parent())
         .flatten();
-    if !set_workspace_acl(&root, &sid_string)
+    // Version probes keep the real cwd, token, network policy, executable lease and mutex.
+    // They need no workspace ACE, so avoid both inheritable DACL updates on the entire tree.
+    if (!version_probe && !set_workspace_acl(&root, &sid_string))
         || executable_directory.is_some_and(|path| !set_read_tree_acl(path, &sid_string))
         || preload
             .as_ref()
             .is_some_and(|(path, _)| !set_read_file_acl(path, &sid_string))
     {
-        let _ = remove_inherited_acl(&root, &sid_string);
+        if !version_probe {
+            let _ = remove_inherited_acl(&root, &sid_string);
+        }
         if let Some(path) = executable_directory {
-            let _ = remove_tree_acl(path, &sid_string);
+            let _ = remove_inherited_acl(path, &sid_string);
         }
         if let Some((path, _)) = &preload {
             let _ = remove_inherited_acl(path, &sid_string);
@@ -255,16 +300,30 @@ fn execute_impl(
         let _ = delete_appcontainer_profile(&profile);
         return Err("appcontainer_acl_failed".to_owned());
     }
+    // Best effort: a runtime under Program Files is already readable by every AppContainer and
+    // refuses a DACL change from a standard user. Only grants made here are removed below.
+    let runtime_granted = runtime_directories
+        .iter()
+        .filter(|path| with_runtime_acl_lock(path, || set_read_tree_acl(path, &sid_string)))
+        .collect::<Vec<_>>();
     let result = spawn_appcontainer(sid.0, &cwd, executable, argv, network_home.is_some());
-    let workspace_acl_removed = remove_inherited_acl(&root, &sid_string);
+    let workspace_acl_removed = version_probe || remove_inherited_acl(&root, &sid_string);
     let executable_acl_removed =
-        executable_directory.is_none_or(|path| remove_tree_acl(path, &sid_string));
+        executable_directory.is_none_or(|path| remove_inherited_acl(path, &sid_string));
     let preload_acl_removed = preload
         .as_ref()
         .is_none_or(|(path, _)| remove_inherited_acl(path, &sid_string));
+    // Attempt every removal even after one fails.
+    let runtime_acl_removed = runtime_granted.iter().fold(true, |removed, path| {
+        with_runtime_acl_lock(path, || remove_inherited_acl(path, &sid_string)) && removed
+    });
     drop(sid);
     let profile_deleted = delete_appcontainer_profile(&profile);
-    if !workspace_acl_removed || !executable_acl_removed || !preload_acl_removed || !profile_deleted
+    if !workspace_acl_removed
+        || !executable_acl_removed
+        || !preload_acl_removed
+        || !runtime_acl_removed
+        || !profile_deleted
     {
         return Err("appcontainer_cleanup_failed".to_owned());
     }
@@ -305,9 +364,113 @@ fn network_root_overlaps_protected_home(root: &Path, home: &Path) -> bool {
     })
 }
 
+/// Resolve the interpreter runtime directories that Main asked to expose read-only, leaving out
+/// those the command can already read: Windows itself, or a runtime inside the Workspace lease.
+fn runtime_read_directories(
+    root: &Path,
+    request: &RuntimeRead<'_>,
+) -> Result<Vec<PathBuf>, String> {
+    if request.directories.is_empty() || request.directories.len() > MAX_RUNTIME_READ_DIRECTORIES {
+        return Err("appcontainer_runtime_resolution_failed".to_owned());
+    }
+    let home = std::fs::canonicalize(request.protected_home)
+        .map_err(|_| "appcontainer_protected_home_resolution_failed".to_owned())?;
+    let mut directories: Vec<PathBuf> = Vec::new();
+    for requested in &request.directories {
+        let directory = std::fs::canonicalize(requested)
+            .map_err(|_| "appcontainer_runtime_resolution_failed".to_owned())?;
+        if !directory.is_dir() {
+            return Err("appcontainer_runtime_resolution_failed".to_owned());
+        }
+        if runtime_read_overlaps_protected_home(&directory, &home) {
+            return Err("appcontainer_runtime_scope_includes_protected_home_data".to_owned());
+        }
+        if directories
+            .iter()
+            .any(|known| is_path_inside(known, &directory) || is_path_inside(&directory, known))
+        {
+            return Err("appcontainer_runtime_resolution_failed".to_owned());
+        }
+        if is_windows_system_path(&directory) || is_path_inside(root, &directory) {
+            continue;
+        }
+        directories.push(directory);
+    }
+    Ok(directories)
+}
+
+fn runtime_read_overlaps_protected_home(directory: &Path, home: &Path) -> bool {
+    // An inheritable grant on the home or one of its ancestors would reach every protected entry.
+    is_path_inside(directory, home) || network_root_overlaps_protected_home(directory, home)
+}
+
+fn with_runtime_acl_lock(path: &Path, change: impl FnOnce() -> bool) -> bool {
+    // Commands in different Workspaces can share one interpreter runtime. Serialize only the DACL
+    // edits, not the commands, so two inheritable propagations over one tree never interleave.
+    let mut hasher = DefaultHasher::new();
+    normalized_windows_path(path).hash(&mut hasher);
+    let profile = format!("SprintCoder.RuntimeRead.{:016x}", hasher.finish());
+    let Ok(_lock) = acquire_workspace_mutex(&profile, 30_000) else {
+        return false;
+    };
+    change()
+}
+
 #[cfg(test)]
 mod network_scope_tests {
     use super::*;
+
+    #[test]
+    fn version_scope_keeps_nested_cwd_without_a_workspace_write_grant() {
+        let root = std::env::temp_dir().join(appcontainer_profile_name("SprintCoder.VersionTest"));
+        let cwd = root.join("nested");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cmd = trusted_system_executable("cmd.exe").unwrap();
+        std::fs::write(cwd.join("input.txt"), "fixture").unwrap();
+        let run = |command: &str, restricted| {
+            let argv = ["/d".into(), "/c".into(), command.into()];
+            execute_impl(
+                &root,
+                &cwd,
+                cmd.to_str().unwrap(),
+                &argv,
+                None,
+                restricted,
+                false,
+                None,
+            )
+        };
+        let location = run("if not [%CD:~-6%]==[nested] exit /b 9", true);
+        let read = run("type input.txt>nul", true);
+        let write = "echo fixture>version-marker.txt";
+        let restricted = run(write, true);
+        let restricted_wrote = cwd.join("version-marker.txt").exists();
+        let ordinary = run(write, false);
+        let marker = std::fs::read_to_string(cwd.join("version-marker.txt"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(location.unwrap(), 0);
+        assert_eq!(read.unwrap(), 1);
+        assert_eq!(restricted.unwrap(), 1);
+        assert!(!restricted_wrote);
+        assert_eq!(ordinary.unwrap(), 0);
+        assert_eq!(marker.unwrap().trim(), "fixture");
+    }
+
+    #[test]
+    fn busy_workspace_does_not_run_or_release_the_other_commands_lease() {
+        let profile = appcontainer_profile_name("SprintCoder.LeaseTest");
+        let first = acquire_workspace_mutex(&profile, 0).unwrap();
+        let attempt = || {
+            let name = profile.clone();
+            std::thread::spawn(move || acquire_workspace_mutex(&name, 10).map(drop))
+                .join()
+                .unwrap()
+        };
+        assert_eq!(attempt().unwrap_err(), "appcontainer_workspace_busy");
+        assert_eq!(attempt().unwrap_err(), "appcontainer_workspace_busy");
+        drop(first);
+        attempt().unwrap();
+    }
 
     #[test]
     fn rejects_roots_that_would_inherit_acl_into_protected_home_data() {
@@ -332,6 +495,83 @@ mod network_scope_tests {
             &home.join("Work"),
             home
         ));
+    }
+
+    #[test]
+    fn runtime_read_refuses_the_home_its_ancestors_and_protected_data() {
+        let home = Path::new(r"C:\Users\fixture");
+        assert!(runtime_read_overlaps_protected_home(home, home));
+        assert!(runtime_read_overlaps_protected_home(
+            Path::new(r"C:\Users"),
+            home
+        ));
+        assert!(runtime_read_overlaps_protected_home(
+            Path::new(r"C:\"),
+            home
+        ));
+        assert!(runtime_read_overlaps_protected_home(
+            &home.join(".ssh"),
+            home
+        ));
+        assert!(runtime_read_overlaps_protected_home(
+            &home.join("AppData/Roaming"),
+            home
+        ));
+        assert!(!runtime_read_overlaps_protected_home(
+            &home.join(r"AppData\Local\Programs\Python\Python313"),
+            home
+        ));
+        assert!(!runtime_read_overlaps_protected_home(
+            Path::new(r"D:\Tools\Python313"),
+            home
+        ));
+    }
+
+    #[test]
+    fn runtime_read_grants_only_directories_outside_the_workspace() {
+        let base = std::env::temp_dir().join(appcontainer_profile_name("SprintCoder.RuntimeTest"));
+        let workspace = base.join("workspace");
+        let inside = workspace.join("python").join("Lib");
+        let lib = base.join("python").join("Lib");
+        let dlls = base.join("python").join("DLLs");
+        let home = std::env::temp_dir().join(appcontainer_profile_name("SprintCoder.RuntimeHome"));
+        for directory in [&inside, &lib, &dlls, &home] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let root = std::fs::canonicalize(&workspace).unwrap();
+        let resolve = |directories: Vec<PathBuf>| {
+            runtime_read_directories(
+                &root,
+                &RuntimeRead {
+                    directories,
+                    protected_home: &home,
+                },
+            )
+        };
+        let granted = resolve(vec![inside.clone(), lib.clone(), dlls.clone()]);
+        let missing = resolve(vec![base.join("missing")]);
+        let overlapping = resolve(vec![base.join("python"), lib.clone()]);
+        let empty = resolve(Vec::new());
+        let too_many = resolve(vec![lib.clone(); MAX_RUNTIME_READ_DIRECTORIES + 1]);
+        std::fs::remove_dir_all(&base).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(
+            granted
+                .unwrap()
+                .iter()
+                .map(|path| normalized_windows_path(path))
+                .collect::<Vec<_>>(),
+            vec![
+                normalized_windows_path(&lib),
+                normalized_windows_path(&dlls)
+            ]
+        );
+        for refused in [missing, overlapping, empty, too_many] {
+            assert_eq!(
+                refused.unwrap_err(),
+                "appcontainer_runtime_resolution_failed"
+            );
+        }
     }
 }
 
@@ -409,7 +649,7 @@ fn delete_appcontainer_profile(profile: &str) -> bool {
     unsafe { DeleteAppContainerProfile(name.as_ptr()) >= 0 }
 }
 
-fn acquire_workspace_mutex(profile: &str) -> Result<WorkspaceMutex, String> {
+fn acquire_workspace_mutex(profile: &str, timeout_ms: u32) -> Result<WorkspaceMutex, String> {
     let name = wide(format!(r"Local\{profile}.AclLease"));
     // SAFETY: The security descriptor is null (current-user defaults), the name is NUL-terminated,
     // and the returned handle is uniquely owned by WorkspaceMutex.
@@ -419,10 +659,13 @@ fn acquire_workspace_mutex(profile: &str) -> Result<WorkspaceMutex, String> {
     }
     // SAFETY: handle is a valid mutex handle. An abandoned mutex still grants ownership and is
     // safe to use; it indicates that the previous helper exited before ACL cleanup.
-    let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+    let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
     if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
         // SAFETY: Ownership was not acquired, so only the handle itself must be closed.
         unsafe { CloseHandle(handle) };
+        if wait == WAIT_TIMEOUT {
+            return Err("appcontainer_workspace_busy".to_owned());
+        }
         return Err("appcontainer_mutex_wait_failed".to_owned());
     }
     Ok(WorkspaceMutex(handle))
@@ -534,6 +777,9 @@ fn set_workspace_acl(path: &Path, sid: &str) -> bool {
 }
 
 fn set_read_tree_acl(path: &Path, sid: &str) -> bool {
+    // Match the workspace lease: one inheritable grant, one removal. /T also
+    // rewrites every file in a tool installation, even for a version check,
+    // and grants access inside subtrees that opted out of inheritance.
     let grant = format!("*{sid}:(OI)(CI)RX");
     let Some(icacls) = trusted_system_executable("icacls.exe") else {
         return false;
@@ -541,7 +787,7 @@ fn set_read_tree_acl(path: &Path, sid: &str) -> bool {
     let mut command = Command::new(icacls);
     command
         .arg(path)
-        .args(["/grant", &grant, "/C", "/Q", "/T"])
+        .args(["/grant", &grant, "/C", "/Q"])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     command.status().is_ok_and(|status| status.success())
@@ -556,19 +802,6 @@ fn remove_inherited_acl(path: &Path, sid: &str) -> bool {
         .arg(path)
         .args(["/remove", &format!("*{sid}"), "/C", "/Q"]);
     command.stdout(Stdio::null()).stderr(Stdio::null());
-    command.status().is_ok_and(|status| status.success())
-}
-
-fn remove_tree_acl(path: &Path, sid: &str) -> bool {
-    let Some(icacls) = trusted_system_executable("icacls.exe") else {
-        return false;
-    };
-    let mut command = Command::new(icacls);
-    command
-        .arg(path)
-        .args(["/remove", &format!("*{sid}"), "/C", "/Q", "/T"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
     command.status().is_ok_and(|status| status.success())
 }
 

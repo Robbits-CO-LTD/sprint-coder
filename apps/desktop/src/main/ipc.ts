@@ -307,6 +307,8 @@ import {
   type TaskSummary,
   type TurnEvent,
   type TurnFailureReason,
+  type MainTurnFailureReason,
+  mainTurnFailureReasonSchema,
   type TurnSkillSelection,
 } from '@sprint-coder/contracts';
 import { expandSkillArguments } from '../runtime-host/skill-arguments';
@@ -422,10 +424,13 @@ import { watchWorkspace } from './workspace-watcher';
 import { openWorkspaceFileForEdit, recoverWorkspaceFileForEdit } from './workspace-edit';
 import { executeUserFileSave } from './user-file-save-saga';
 import {
+  applySkillUpdateWithPublicError,
   installSkillWithPublicError,
+  prepareSkillUpdateWithPublicError,
   SkillSettingsError,
   SkillSettingsService,
   skillSettingsPublicError,
+  type SkillUpdatePlan,
 } from './skill-settings-service';
 import { clipPublicMessage } from './zod-issue-message';
 import { SettingsProposalService } from './settings-proposal-service';
@@ -880,6 +885,7 @@ import {
 } from './team-skill';
 import {
   bindBuiltinSkillCreatorForTurn,
+  bindSkillCreatorForImprovement,
   BUILTIN_SKILL_CREATOR_CONTENT,
   BUILTIN_SKILL_CREATOR_DIGEST,
   BUILTIN_SKILL_CREATOR_ID,
@@ -2360,6 +2366,36 @@ export class IpcRouter {
             digest: installed.ref.digest,
           };
         },
+        // Issue #1637: improve an installed Skill selected for the Turn. The plan is shown on the
+        // approval card; the write checks the same Turn and policy as skill_install.
+        prepareSkillUpdate: (target, input) =>
+          prepareSkillUpdateWithPublicError(this.skillSettings, target, input),
+        applySkillUpdate: async (plan, context, signal) => {
+          const checkPermission = () => {
+            signal.throwIfAborted();
+            const policy = this.persistence.getPermissionPolicy(context.taskId);
+            if (
+              this.disposed ||
+              this.pendingPermissionChanges.has(context.taskId) ||
+              this.canceledRuntimeTurns.has(context.turnId) ||
+              this.persistence.getActiveTurnId(context.taskId) !== context.turnId ||
+              policy.policyEpoch !== context.policyEpoch ||
+              policy.revokedCapabilities.includes('skill.draft.write')
+            )
+              throw new SkillSettingsError('FORBIDDEN', '現在のタスクではSkillを更新できません。');
+          };
+          checkPermission();
+          const update = plan as SkillUpdatePlan;
+          const updated = await this.updateInstallMutationGate.run(() =>
+            applySkillUpdateWithPublicError(this.skillSettings, update, checkPermission),
+          );
+          return {
+            status: 'updated',
+            skillId: updated.ref.skillId,
+            digest: updated.ref.digest,
+            changedFiles: update.changes.map(({ path, status }) => ({ path, status })),
+          };
+        },
         projectMemoryTarget: (context) => this.projectMemoryTarget(context),
         queueProjectMemory: (input, context, target) =>
           this.queueProjectMemoryCandidate(input, context, target.projectId),
@@ -2857,20 +2893,7 @@ export class IpcRouter {
       IPC_CHANNELS.runtimeFailureDiagnosticGet,
       runtimeFailureDiagnosticQuerySchema,
       runtimeFailureDiagnosticExportSchema,
-      (input) => {
-        const diagnostic = this.persistence.getRuntimeFailureDiagnostic(input);
-        if (
-          diagnostic === null ||
-          diagnostic.taskId !== input.taskId ||
-          (input.turnId !== undefined && diagnostic.turnId !== input.turnId) ||
-          (input.diagnosticId !== undefined && diagnostic.diagnosticId !== input.diagnosticId) ||
-          (input.workerOnly === true
-            ? diagnostic.attemptId === undefined
-            : input.turnId !== undefined && diagnostic.attemptId !== undefined)
-        )
-          return null;
-        return JSON.stringify(diagnostic, null, 2);
-      },
+      (input) => exportTurnFailureDiagnostic(this.persistence, input),
     );
     this.handle(
       IPC_CHANNELS.attachmentsCapability,
@@ -7596,6 +7619,8 @@ export class IpcRouter {
             '組み込みTeam Skillを準備できませんでした。もう一度試し、解消しない場合はアプリを再起動してください。',
           retryable: true,
         },
+        undefined,
+        'team_skill_unavailable',
       );
       return;
     }
@@ -7616,6 +7641,8 @@ export class IpcRouter {
             userMessage: 'Team MCPへ接続できないためTeamを開始できません。',
             retryable: true,
           },
+          undefined,
+          'team_mcp_unavailable',
         );
         return;
       }
@@ -7998,7 +8025,7 @@ export class IpcRouter {
     selections: readonly TurnSkillSelection[],
   ): Promise<PersistedTurnSkill[]> {
     const skillRuntime = this.skillRuntimeForTask(taskId);
-    const requested =
+    const bound =
       text === undefined
         ? [...selections]
         : bindBuiltinSkillCreatorForTurn(
@@ -8007,6 +8034,11 @@ export class IpcRouter {
               ? bindBuiltinImagegenSkillForTurn(text, skillRuntime, selections)
               : selections,
           );
+    // Issue #1637: improving a picked Skill brings in the Creator only where it may install.
+    const requested =
+      text !== undefined && this.skillInstallAvailable(taskId)
+        ? bindSkillCreatorForImprovement(text, bound)
+        : bound;
     if (this.skillCreatorUnavailable(taskId, requested))
       throw new SkillSettingsError('INVALID_SKILL', SKILL_INSTALL_UNAVAILABLE_MESSAGE);
     if (
@@ -8670,11 +8702,18 @@ export class IpcRouter {
         name === PROJECT_MEMORY_MCP_TOOL_NAMES[0] || name === SKILL_INSTALL_MCP_TOOL_NAMES[0],
     );
     if (auxiliaryNames.length === 0) return teamMcp;
-    const managedTools = providerToolsFromSnapshot(snapshot).filter(({ name }) =>
+    const offered = providerToolsFromSnapshot(snapshot);
+    const required = offered.filter(({ name }) =>
       auxiliaryNames.some((allowed) => allowed === name),
     );
+    // Issue #1637: a Skill Creator Turn with an installed Skill selected may also improve it. The
+    // catalog offers skill_update only then, so it goes along when present and is never required.
+    const optional = auxiliaryNames.includes(SKILL_INSTALL_MCP_TOOL_NAMES[0])
+      ? offered.filter(({ name }) => name === 'skill_update')
+      : [];
+    const managedTools = [...required, ...optional];
     if (
-      managedTools.length !== auxiliaryNames.length ||
+      required.length !== auxiliaryNames.length ||
       !this.teamMcpBridge.attachManagedTools(turnId, managedTools, snapshot.digest)
     )
       throw new Error('Codex auxiliary MCP registration is unavailable');
@@ -11721,6 +11760,9 @@ export class IpcRouter {
   ): Promise<'completed' | 'failed'> {
     const teamRequired = this.teamRequiredTurns.has(turnId);
     const turnCreatedAt = teamRequired ? this.persistence.getTurnCreatedAt(taskId, turnId) : '';
+    const refusal = teamRequired
+      ? this.teamCoordinator.workspaceRefusalSince(taskId, turnCreatedAt)
+      : null;
     return runRequiredTeamCompletion(
       teamRequired,
       teamRequired
@@ -11735,11 +11777,17 @@ export class IpcRouter {
           if (resolvedModel !== undefined) this.resolvedModelByTurn.set(turnId, resolvedModel);
           this.finishAndAdvance(taskId, turnId, 'completed', finalText);
         },
-        failed: (error) => this.handleRuntimeFailure(kind, taskId, turnId, error),
+        failed: (error) =>
+          this.handleRuntimeFailure(
+            kind,
+            taskId,
+            turnId,
+            error,
+            undefined,
+            refusal ? 'team_workspace_unavailable' : 'team_workers_missing',
+          ),
       },
-      teamRequired
-        ? this.teamCoordinator.workspaceRefusalSince(taskId, turnCreatedAt)?.message
-        : undefined,
+      refusal?.message,
     );
   }
 
@@ -11971,6 +12019,7 @@ export class IpcRouter {
     turnId: string,
     error: PublicError,
     diagnostic?: RuntimeFailureDiagnostic,
+    mainFailure?: MainTurnFailureReason,
   ): void {
     // A canceled/late failure still carries host-wide stop uncertainty. Set this before the
     // mailbox and ownership guards so another Task or queued Turn cannot race the barrier.
@@ -12052,7 +12101,16 @@ export class IpcRouter {
         errorCode: error.code,
         userMessage: error.userMessage,
       });
-      this.finishAndAdvance(taskId, turnId, 'failed', undefined, cliTurnFailureReason(error.code));
+      this.finishAndAdvance(
+        taskId,
+        turnId,
+        'failed',
+        undefined,
+        (mainFailure === undefined
+          ? undefined
+          : mainTurnFailureReasonSchema.safeParse(mainFailure).data) ??
+          cliTurnFailureReason(error.code),
+      );
     });
   }
 
@@ -12359,6 +12417,48 @@ export function countRequiredTeamWorkers(
       kind === 'worker' &&
       (state !== 'stopped' || duringTurn(createdAt) || assignedOrStoppedDuringTurn.has(id)),
   ).length;
+}
+
+export function exportTurnFailureDiagnostic(
+  persistence: Pick<PersistenceClient, 'getRuntimeFailureDiagnostic' | 'getMainTurnFailure'>,
+  input: z.infer<typeof runtimeFailureDiagnosticQuerySchema>,
+): string | null {
+  const diagnostic = persistence.getRuntimeFailureDiagnostic(input);
+  if (
+    diagnostic === null &&
+    input.turnId !== undefined &&
+    input.diagnosticId === undefined &&
+    !input.workerOnly
+  ) {
+    const reasonCode = persistence.getMainTurnFailure(input.taskId, input.turnId);
+    if (reasonCode === null) return null;
+    if (reasonCode === 'cli_failed') {
+      // An older turn may only have a generic CLI failure marker, with no adapter evidence.
+      return JSON.stringify(
+        { source: 'main', stage: 'runtime_unknown', reasonCode: 'runtime_failed_unknown' },
+        null,
+        2,
+      );
+    }
+    const stage =
+      reasonCode === 'team_workspace_unavailable'
+        ? 'workspace_prepare'
+        : reasonCode === 'team_workers_missing'
+          ? 'team_completion'
+          : 'runtime_start';
+    return JSON.stringify({ source: 'main', stage, reasonCode }, null, 2);
+  }
+  if (
+    diagnostic === null ||
+    diagnostic.taskId !== input.taskId ||
+    (input.turnId !== undefined && diagnostic.turnId !== input.turnId) ||
+    (input.diagnosticId !== undefined && diagnostic.diagnosticId !== input.diagnosticId) ||
+    (input.workerOnly === true
+      ? diagnostic.attemptId === undefined
+      : input.turnId !== undefined && diagnostic.attemptId !== undefined)
+  )
+    return null;
+  return JSON.stringify(diagnostic, null, 2);
 }
 
 export function requiredTeamWorkerFailure(

@@ -1,7 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import {
   access,
   chmod,
@@ -25,6 +32,8 @@ import {
   buildControlledEnvironment,
   executionSpecContentDigest,
   executionSpecPathGuard,
+  isWindowsVersionProbe,
+  windowsSandboxRunnerArguments,
   posixSupervisorCommand,
   posixGroupSignalIsAuthorized,
   argvRepeatsExecutable,
@@ -98,7 +107,211 @@ async function workspace(): Promise<string> {
 
 const executionIt = it;
 
+const installedWindowsGit = [
+  process.env['ProgramW6432'],
+  process.env['ProgramFiles'],
+  process.env['ProgramFiles(x86)'],
+]
+  .filter((directory) => directory !== undefined)
+  .map((directory) => join(directory, 'Git'))
+  .find((directory) => existsSync(join(directory, 'cmd', 'git.exe')));
+const testInstalledWindowsGit =
+  process.platform === 'win32' &&
+  process.env['SPRINT_CODER_TEST_PROTECTED_WINDOWS_GIT'] === '1' &&
+  installedWindowsGit !== undefined;
+
 describe('CommandRunner', () => {
+  it.runIf(process.platform === 'win32')(
+    'narrows only exact external tool version checks',
+    async () => {
+      const root = await workspace();
+      const tools = await workspace();
+      const check = (path: string, name: string | undefined, argv = ['--version']) =>
+        isWindowsVersionProbe(path, path, name, argv, [root]);
+      for (const name of ['git', 'gh', 'python']) {
+        const executable = join(tools, name + '.exe');
+        expect(check(executable, name)).toBe(true);
+        expect(check(executable, name.toUpperCase() + '.EXE')).toBe(true);
+        expect(check(executable, undefined)).toBe(false);
+        expect(check(executable, 'other')).toBe(false);
+        expect(check(executable, name, ['--version', 'HEAD'])).toBe(false);
+        expect(check(executable, name, ['rev-parse', 'HEAD'])).toBe(false);
+        expect(check(join(root, name + '.exe'), name)).toBe(false);
+      }
+      expect(check(join(tools, 'other.exe'), 'other')).toBe(false);
+      expect(
+        isWindowsVersionProbe(
+          join(tools, 'git.exe'),
+          join(root, 'image.exe'),
+          'git',
+          ['--version'],
+          [root],
+        ),
+      ).toBe(false);
+    },
+  );
+
+  for (const directory of ['cmd', 'mingw64/bin']) {
+    const executable = join(installedWindowsGit ?? '', directory, 'git.exe');
+    it.runIf(testInstalledWindowsGit && existsSync(executable)).each([false, true])(
+      `runs installed ${directory}/git.exe with sandboxed=%s`,
+      async (sandboxed) => {
+        const root = await workspace();
+        vi.stubEnv('PATH', `${dirname(executable)};${process.env['PATH'] ?? ''}`);
+        const spec = await prepareExecutionSpec({
+          workspacePath: root,
+          executable: 'git',
+          argv: ['--version'],
+        }).finally(() => vi.unstubAllEnvs());
+        expect(spec.absoluteExecutable).toBe(await realpath(executable));
+        let stdout = '';
+        let stderr = '';
+        const result = await new CommandRunner({ sandboxed }).run(spec, {
+          onChunk: (chunk) => {
+            if (chunk.stream === 'stdout') stdout += chunk.text;
+            else stderr += chunk.text;
+          },
+        });
+        expect(result.exitCode, stderr).toBe(0);
+        expect(stdout).toMatch(/^git version \d.+\.windows\./u);
+      },
+    );
+  }
+
+  it.runIf(testInstalledWindowsGit)('holds the protected installation image in place', async () => {
+    const root = await workspace();
+    const executable = await realpath(join(installedWindowsGit!, 'cmd', 'git.exe'));
+    const sealed = await preparedExecutionImageModule.sealProtectedWindowsInstallationImage(
+      executable,
+      [root],
+    );
+    expect(sealed).toMatchObject({
+      protectedWindowsInstallation: true,
+      allowSourceHardlinks: true,
+    });
+    const prepared = await preparedExecutionImageModule.prepareExecutionImage(sealed!, true, {
+      windowsInstallationWorkspaceRoots: [root],
+    });
+    try {
+      expect(prepared.launchPath).toBe(executable);
+      expect(prepared.digest).toBe(sealed!.digest);
+    } finally {
+      await prepared.close();
+    }
+  });
+
+  it.runIf(testInstalledWindowsGit)(
+    'refuses installed multi-link Git when Workspace containment cannot be verified',
+    async () => {
+      const root = await workspace();
+      const executable = join(installedWindowsGit!, 'cmd', 'git.exe');
+      await expect(
+        prepareExecutionSpec({
+          workspacePath: root,
+          workspaceRoots: [root, join(root, 'missing')],
+          executable,
+          argv: ['--version'],
+        }),
+      ).rejects.toThrow('Executable must have one link');
+    },
+  );
+
+  it.runIf(testInstalledWindowsGit)(
+    'refuses installed multi-link Git in a Workspace root',
+    async () => {
+      const root = await workspace();
+      await expect(
+        prepareExecutionSpec({
+          workspacePath: root,
+          workspaceRoots: [root, installedWindowsGit!],
+          executable: join(installedWindowsGit!, 'cmd', 'git.exe'),
+          argv: ['--version'],
+        }),
+      ).rejects.toThrow('Executable must have one link');
+    },
+  );
+
+  it.runIf(process.platform === 'win32')(
+    'refuses writable multi-link images under forged Program Files',
+    async () => {
+      const root = await workspace();
+      const directory = await workspace();
+      const executable = join(directory, 'git.exe');
+      await copyFile(process.execPath, executable);
+      await link(executable, join(directory, 'alias.exe'));
+      vi.stubEnv('ProgramFiles', directory);
+      vi.stubEnv('ProgramFiles(x86)', directory);
+      vi.stubEnv('ProgramW6432', directory);
+      try {
+        await expect(
+          prepareExecutionSpec({ workspacePath: root, executable, argv: ['--version'] }),
+        ).rejects.toThrow('Executable must have one link');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+  it('names interpreter runtime folders only for an ordinary Windows sandbox command', () => {
+    const base = {
+      network: false,
+      workspacePath: 'C:\\work',
+      protectedHome: 'C:\\Users\\fixture',
+      useExistingImageAccess: false,
+      command: ['C:\\tmp\\bin\\image.exe', '-c', 'print(1)'],
+    };
+    const prefix = ['workspace-write', 'C:\\work', '--protected-home', 'C:\\Users\\fixture'];
+    const roots = ['C:\\Python313\\Lib', 'C:\\Python313\\DLLs'];
+    expect(
+      windowsSandboxRunnerArguments({ ...base, versionProbe: false, runtimeReadRoots: roots }),
+    ).toEqual([
+      '--exec',
+      ...prefix,
+      '--runtime-read',
+      JSON.stringify(roots),
+      '--',
+      ...base.command,
+    ]);
+    // `--exec-version` accepts exactly one `--version` after `--`, so it never names a runtime.
+    expect(
+      windowsSandboxRunnerArguments({
+        ...base,
+        versionProbe: true,
+        network: true,
+        useExistingImageAccess: true,
+        runtimeReadRoots: roots,
+        command: ['C:\\tmp\\bin\\image.exe', '--version'],
+      }),
+    ).toEqual([
+      '--exec-version',
+      'workspace-write-network',
+      ...prefix.slice(1),
+      '--use-existing-image-access',
+      '--',
+      'C:\\tmp\\bin\\image.exe',
+      '--version',
+    ]);
+    expect(
+      windowsSandboxRunnerArguments({
+        ...base,
+        versionProbe: false,
+        useExistingImageAccess: true,
+        runtimeReadRoots: roots,
+      }),
+    ).toEqual([
+      '--exec',
+      ...prefix,
+      '--use-existing-image-access',
+      '--runtime-read',
+      JSON.stringify(roots),
+      '--',
+      ...base.command,
+    ]);
+    for (const runtimeReadRoots of [undefined, []])
+      expect(
+        windowsSandboxRunnerArguments({ ...base, versionProbe: false, runtimeReadRoots }),
+      ).toEqual(['--exec', ...prefix, '--', ...base.command]);
+  });
+
   executionIt('never appends a later small chunk after output has been truncated', async () => {
     const root = await workspace();
     const chunks: CommandOutputChunk[] = [];
@@ -1496,6 +1709,42 @@ describe('CommandRunner', () => {
         }),
       ).resolves.toMatchObject({ exitCode: 0 });
       expect(JSON.parse(output.trim())).toEqual(['', 'middle', '']);
+    },
+  );
+
+  it.runIf(process.platform === 'win32')(
+    'drains inherited output handles on wrapper exit without losing output or the exit code',
+    async () => {
+      const runner = new CommandRunner();
+      const spec = await prepareTestExecutionSpec({
+        workspacePath: await workspace(),
+        executable: process.execPath,
+        argv: [
+          '-e',
+          [
+            "const child = require('node:child_process').spawn(process.execPath, ['-e','setTimeout(()=>{},30000)'], {stdio:['ignore','inherit','inherit']});",
+            'child.unref();',
+            "process.stdout.write('version-ready');process.exitCode=23;",
+          ].join('\n'),
+        ],
+      });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      let output = '';
+      try {
+        const result = await runner.run(spec, {
+          signal: controller.signal,
+          onChunk: (chunk) => {
+            output += chunk.text;
+          },
+        });
+        expect(result).toMatchObject({ exitCode: 23, canceled: false });
+        expect(output).toBe('version-ready');
+        expect(runner.activeCount).toBe(0);
+      } finally {
+        clearTimeout(timer);
+        await runner.dispose();
+      }
     },
   );
 
