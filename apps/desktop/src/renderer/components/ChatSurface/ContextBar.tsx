@@ -1,5 +1,9 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import type { ContextPreviewInput, ContextPreviewResult } from '@sprint-coder/contracts';
+import type { PreviewFields } from '../../store/appStore';
 import { ShieldAlert } from '../icons';
+import { measuredInput } from '../../store/context-input';
 import { useAppStore } from '../../store/appStore';
 import {
   accessDescription,
@@ -26,15 +30,490 @@ const WARNING_THRESHOLD_PCT = 80;
 
 // ContextBar: Project / usage (§4.2). Access mode lives beside the Composer's plus button because
 // it configures the next send; keeping it in this row made that action look like Project metadata.
-export function ContextBar({ taskId }: { taskId: string }) {
+export function ContextBar({ taskId, ...preview }: PreviewProps) {
   const hasWorkspace = useAppStore((state) => taskHasEffectiveWorkspaceRoot(taskId, state));
   return (
     <div className="context-bar">
       <ProjectPicker taskId={taskId} />
       <FileEditorDialog key={taskId} taskId={taskId} hasWorkspace={hasWorkspace} />
       <span className="ctx-spacer" />
+      {preview.previewAttachmentIds &&
+        typeof window !== 'undefined' &&
+        window.sprintCoder?.contextPreview?.estimate && (
+          <PreviewTarget key={taskId} taskId={taskId} {...preview} />
+        )}
       <ContextUsageChip taskId={taskId} />
     </div>
+  );
+}
+
+type PreviewProps = {
+  taskId: string;
+  previewText?: string | null | undefined;
+  previewAttachmentIds?: string[] | undefined;
+};
+type Estimate = Extract<ContextPreviewResult, { status: 'estimated' }>;
+const EMPTY_FIELDS: PreviewFields = {
+  contextLimit: '',
+  outputLimit: '',
+  desiredOutput: '',
+  separateReservation: '',
+};
+const FIELD_NAMES = {
+  contextLimit: '稼働上限',
+  desiredOutput: '希望回答枠',
+  outputLimit: '出力上限',
+  separateReservation: '別予約枠',
+};
+const MISSING = {
+  template: 'サーバーのテンプレート',
+  workspaceRules: '作業フォルダーの指示',
+  projectReferences: 'プロジェクト参照',
+  images: '画像',
+  skills: 'Skill',
+  history: '圧縮後の履歴',
+};
+const PARTS = {
+  text: '本文',
+  history: '履歴',
+  system: 'システム指示',
+  project: 'プロジェクト',
+  skills: 'Skill',
+  tools: 'ツール定義',
+  formatting: '形式',
+};
+const count = (n: number) => n.toLocaleString('ja-JP');
+
+function conditions(fields: PreviewFields) {
+  const values = {
+    contextLimit: null,
+    desiredOutput: null,
+    outputLimit: null,
+    separateReservation: null,
+  } as Pick<ContextPreviewInput, keyof PreviewFields>;
+  for (const key of Object.keys(FIELD_NAMES) as (keyof PreviewFields)[]) {
+    const raw = fields[key];
+    if (raw === '') continue;
+    const value = Number(raw);
+    const min = key === 'contextLimit' || key === 'outputLimit' ? 1 : 0;
+    if (!/^[0-9]+$/u.test(raw) || !Number.isSafeInteger(value) || value < min)
+      return { error: FIELD_NAMES[key] + 'は' + min + '以上の半角整数で入力してください', key };
+    values[key] = value;
+  }
+  if (
+    values.contextLimit !== null &&
+    values.separateReservation !== null &&
+    values.separateReservation > values.contextLimit
+  )
+    return { error: '別予約枠が稼働上限を超えています', key: 'separateReservation' };
+  return { values };
+}
+
+// Read only Main's local registry. No catalog refresh, CLI detection or provider probe.
+// Endpoint replacement creates a connection. Retire a changed revision conservatively too.
+function PreviewTarget({ taskId, previewText, previewAttachmentIds }: PreviewProps) {
+  const picker = useAppStore((s) => s.modelPicker);
+  const selected = useAppStore((s) => s.selectedTaskId === taskId);
+  const runtime = useAppStore((s) => s.runtime);
+  const selection = selected && picker.taskId === taskId ? picker.selection : null;
+  const { connectionId, requestedModel: modelId, requestedProvider: providerId } = selection ?? {};
+  const [focus, setFocus] = useState(0);
+  const lookup = useMemo(
+    () => ({ picker, runtime, focus, connectionId, modelId, providerId }),
+    [picker, runtime, focus, connectionId, modelId, providerId],
+  );
+  const [verified, setVerified] = useState<{
+    lookup: typeof lookup;
+    revision: string;
+    name: string;
+  }>();
+  useEffect(() => {
+    const providers = window.sprintCoder?.providers;
+    if (
+      !connectionId ||
+      connectionId.startsWith('builtin:') ||
+      !modelId ||
+      !providerId ||
+      !providers?.listConnections
+    )
+      return;
+    let current = true;
+    const refresh = () => setFocus((n) => n + 1);
+    // The settings dialog can change global instructions without changing the model.
+    const settingsClosed = (event: Event) => {
+      if (
+        event.target instanceof HTMLDialogElement &&
+        event.target.classList.contains('settings-dialog')
+      )
+        refresh();
+    };
+    document.addEventListener('close', settingsClosed, true);
+    window.addEventListener('focus', refresh);
+    void (async () => {
+      try {
+        const connections = await providers.listConnections();
+        if (!current) return;
+        const revisions = new Map<string, string>();
+        for (const c of connections) {
+          if (c.enabled && c.runtimeKind === 'openai_compatible' && c.computeLocation === 'local') {
+            revisions.set(c.id, JSON.stringify([c.providerId, c.createdAt, c.updatedAt]));
+          }
+        }
+        useAppStore.getState().prunePreviewFields(revisions);
+        const revision = revisions.get(connectionId);
+        const target = connections.find(
+          (c) => c.id === connectionId && c.providerId === providerId,
+        );
+        if (revision && target) setVerified({ lookup, revision, name: target.displayName });
+      } catch {
+        // Older or unavailable registry: do not inspect the draft.
+      }
+    })();
+    return () => {
+      current = false;
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('close', settingsClosed, true);
+    };
+  }, [lookup, connectionId, modelId, providerId]);
+  if (!connectionId || !modelId || verified?.lookup !== lookup) return null;
+  return (
+    <PreviewChip
+      taskId={taskId}
+      previewText={previewText}
+      previewAttachmentIds={previewAttachmentIds}
+      connectionId={connectionId}
+      modelId={modelId}
+      revision={verified.revision}
+      connectionName={verified.name}
+    />
+  );
+}
+
+let previewGeneration = 0;
+function PreviewChip({
+  taskId,
+  previewText,
+  previewAttachmentIds,
+  connectionId,
+  modelId,
+  revision,
+  connectionName,
+}: PreviewProps & {
+  connectionId: string;
+  modelId: string;
+  revision: string;
+  connectionName: string;
+}) {
+  const entry = useAppStore((s) => s.previewFields.get(connectionId));
+  const fields = (entry?.revision === revision && entry.models.get(modelId)) || EMPTY_FIELDS;
+  const setFields = useAppStore((s) => s.setPreviewFields);
+  // Uncommitted digits belong to this mounted field, never to the connection's session.
+  const [composition, setComposition] = useState<{
+    key: keyof PreviewFields;
+    value: string;
+  } | null>(null);
+  const composing = composition !== null;
+  const parsed = useMemo(() => conditions(fields), [fields]);
+  const context = useAppStore(
+    useShallow((s) => ({
+      task: s.tasks.find((t) => t.id === taskId),
+      projects: s.projects,
+      workspace: s.workspaceByTask[taskId],
+      permission: s.permissionByTask[taskId],
+      tools: s.toolsDisabledTurnIdsByTask[taskId],
+      team: s.teamByTask[taskId],
+      history: s.messagesByTask[taskId],
+      usage: s.contextUsageByTask[taskId],
+      seq: s.lastSeqByTask[taskId],
+      draft: s.draftRevisionByTask[taskId],
+      skills: s.skillSelectionByTask[taskId],
+      skillRevision: s.skillSelectionRevisionByTask[taskId],
+      catalog: s.skillCatalogRevision,
+      skillCatalog: s.skillCatalog,
+      contextInput: s.contextInput,
+      // Catalog invalidation also changes the tool set before any measurement exists.
+      contextInputGeneration: s.contextInputGeneration,
+      files: s.fileChangesByTask[taskId],
+      turn: s.turnByTask[taskId],
+      attachments: s.attachmentCapabilityByTask[taskId],
+    })),
+  );
+  const request = useMemo(
+    () => ({
+      token: {},
+      composing,
+      taskId,
+      connectionId,
+      modelId,
+      previewText,
+      previewAttachmentIds,
+      context,
+      parsed,
+    }),
+    [taskId, connectionId, modelId, previewText, previewAttachmentIds, context, parsed, composing],
+  );
+  // Keep only the token with a response, never retain the previous draft or its history.
+  const [reply, setReply] = useState<{ token: object; result: Estimate | null }>();
+  useEffect(() => {
+    const { previewText: text, previewAttachmentIds, parsed, context } = request;
+    if (request.composing || !text?.trim() || !parsed.values || !previewAttachmentIds) return;
+    const generation = ++previewGeneration;
+    let current = true;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        let result: Estimate | null = null;
+        try {
+          const response = await window.sprintCoder?.contextPreview?.estimate({
+            taskId,
+            connectionId,
+            modelId,
+            generation,
+            text,
+            skills: context.skills ?? [],
+            attachmentIds: previewAttachmentIds,
+            ...parsed.values,
+          });
+          if (
+            response?.status === 'estimated' &&
+            response.taskId === taskId &&
+            response.connectionId === connectionId &&
+            response.modelId === modelId &&
+            response.generation === generation &&
+            response.contextLimit === parsed.values.contextLimit &&
+            response.outputLimit === parsed.values.outputLimit &&
+            response.desiredOutput === parsed.values.desiredOutput &&
+            response.separateReservation === parsed.values.separateReservation
+          )
+            result = response;
+        } catch {
+          // Draft and IPC errors may include private text. Never forward them to diagnostics.
+        }
+        if (current) setReply({ token: request.token, result });
+      })();
+    }, 220);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+  }, [request, taskId, connectionId, modelId]);
+  const estimate = reply?.token === request.token ? reply.result : undefined;
+  const warning = estimate?.inputExceeded
+    ? '入力超過'
+    : estimate?.insufficientContext || estimate?.insufficientOutputLimit
+      ? '回答不足'
+      : null;
+  const status = composing
+    ? '変換中'
+    : parsed.error
+      ? '指定を確認'
+      : !previewText?.trim()
+        ? '見積もり'
+        : estimate === undefined
+          ? '推定中'
+          : !estimate
+            ? '推定できません'
+            : (warning ??
+              (estimate.remaining === null ? '残量不明' : '残り' + count(estimate.remaining)));
+  const dialog = useRef<HTMLDialogElement>(null);
+  function field(key: keyof PreviewFields) {
+    const change = (value: string) =>
+      setFields(connectionId, revision, modelId, { ...fields, [key]: value });
+    return (
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBlock: 6 }}>
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flex: 1,
+            minWidth: 0,
+          }}
+        >
+          {FIELD_NAMES[key]}
+          <input
+            aria-label={FIELD_NAMES[key]}
+            placeholder={key === 'contextLimit' || key === 'outputLimit' ? '不明' : '未指定'}
+            inputMode="numeric"
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={parsed.key === key}
+            value={composition?.key === key ? composition.value : fields[key]}
+            style={{
+              width: '50%',
+              minWidth: 0,
+              background: 'var(--bg-panel)',
+              color: 'inherit',
+              border: '1px solid var(--hairline-strong)',
+              borderRadius: 'var(--r-xs)',
+              padding: 4,
+            }}
+            onCompositionStart={(e) => setComposition({ key, value: e.currentTarget.value })}
+            onCompositionEnd={(e) => {
+              if (composition?.key !== key) return;
+              setComposition(null);
+              if (e.data !== '') change(e.currentTarget.value);
+            }}
+            onBlur={() => {
+              if (composition?.key === key) setComposition(null);
+            }}
+            onChange={(e) => {
+              const value = e.currentTarget.value;
+              if (
+                composition?.key === key ||
+                (e.nativeEvent instanceof InputEvent && e.nativeEvent.isComposing)
+              )
+                setComposition({ key, value });
+              else change(value);
+            }}
+          />
+        </label>
+        <button
+          type="button"
+          className="chip-btn"
+          aria-label={FIELD_NAMES[key] + 'を解除'}
+          disabled={!fields[key]}
+          onClick={() => change('')}
+        >
+          解除
+        </button>
+      </div>
+    );
+  }
+  return (
+    <>
+      <button
+        type="button"
+        className="ctx-chip chip-btn"
+        aria-haspopup="dialog"
+        aria-label={'送信前の見積もり ' + status}
+        onClick={() => dialog.current?.showModal()}
+      >
+        <span role="status" className={warning ? 'ctx-usage-warning' : undefined}>
+          {estimate ? '推定' : '送信前'} {status}
+        </span>
+      </button>
+      <dialog
+        ref={dialog}
+        onClose={() => setComposition(null)}
+        role="dialog"
+        aria-label="送信前の見積もり"
+        style={{
+          background: 'var(--bg-elevated)',
+          color: 'var(--text-primary)',
+          border: '1px solid var(--hairline)',
+          borderRadius: 'var(--r-md)',
+          width: 'min(360px, 90vw)',
+          maxHeight: '85vh',
+          overflow: 'auto',
+          overflowWrap: 'anywhere',
+          margin: 'auto',
+          padding: 16,
+          lineHeight: 1.6,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <strong>送信前の見積もり（トークン）</strong>
+          <button type="button" className="chip-btn" onClick={() => dialog.current?.close()}>
+            閉じる
+          </button>
+        </div>
+        <p>
+          {connectionName} / {modelId} · このセッションのみ。接続更新時に解除
+        </p>
+        {field('contextLimit')}
+        {field('desiredOutput')}
+        <details>
+          <summary>詳細（見積もり専用）</summary>
+          サーバー設定で確認した値だけを入力してください。送信内容や設定は変わりません。
+          {field('outputLimit')}
+          {field('separateReservation')}
+          別予約枠には、入力にも稼働上限の差し引きにも含まれない分だけを指定してください。
+        </details>
+        <div role="status">
+          {parsed.error ??
+            (estimate ? (
+              <EstimateReport result={estimate} />
+            ) : previewText?.trim() ? (
+              status
+            ) : (
+              '通常のメッセージを入力すると推定します'
+            ))}
+        </div>
+      </dialog>
+    </>
+  );
+}
+
+function EstimateReport({ result: r }: { result: Estimate }) {
+  const history = r.missing.includes('history');
+  const reason = r.inputExceeded
+    ? '入力超過'
+    : r.insufficientContext
+      ? '回答不足（残量）'
+      : r.insufficientOutputLimit
+        ? '回答不足（出力上限）'
+        : null;
+  return (
+    <>
+      <p>
+        <strong>
+          推定入力 {count(r.estimatedInput)} ·{' '}
+          {r.remaining === null
+            ? '残量不明'
+            : r.remaining < 0
+              ? count(-r.remaining) + '超過'
+              : '残り' + count(r.remaining)}
+        </strong>
+      </p>
+      {reason && (
+        <p className="ctx-usage-warning">
+          {reason}。
+          {r.inputExceeded || r.insufficientContext
+            ? '履歴、ツール、作業フォルダー、稼働上限を確認してください。'
+            : '出力上限と希望回答枠を確認してください。'}
+        </p>
+      )}
+      <div>
+        {r.contextLimit === null
+          ? '稼働上限不明'
+          : '稼働上限 ' + count(r.contextLimit) + '（本人指定）'}
+      </div>
+      <div>
+        {r.outputLimit === null
+          ? '出力上限不明'
+          : '出力上限 ' + count(r.outputLimit) + '（本人指定）'}
+        {r.insufficientOutputLimit ? ' · 指定した出力上限では希望に届きません' : ''}
+      </div>
+      <div>
+        {r.separateReservation === null
+          ? '別予約枠未指定'
+          : '別予約枠 ' + count(r.separateReservation) + '（本人指定）'}
+      </div>
+      {r.availableOutput !== null && <div>推定回答枠 最大{count(r.availableOutput)}</div>}
+      {r.desiredOutput === null && <div>希望回答枠未指定のため回答不足の判定は保留</div>}
+      {history && <div>履歴の圧縮が未確定のため、残り枠は未算出</div>}
+      <p>
+        {(Object.keys(PARTS) as (keyof typeof PARTS)[])
+          .map(
+            (key) =>
+              PARTS[key] +
+              ' ' +
+              count(r.breakdown[key]) +
+              (key === 'history' && history ? '（暫定）' : ''),
+          )
+          .join(' · ')}
+      </p>
+      <div>
+        約3文字で1トークンとした概算です。
+        {r.missing.some((k) => k !== 'history') &&
+          '未確認で未計上の項目（' +
+            r.missing
+              .filter((k) => k !== 'history')
+              .map((k) => MISSING[k])
+              .join('、') +
+            '）があります。'}
+      </div>
+    </>
   );
 }
 
@@ -248,6 +727,7 @@ export function PermissionChip({ taskId }: { taskId: string }) {
 
 function ContextUsageChip({ taskId }: { taskId: string }) {
   const usage = useAppStore((s) => s.contextUsageByTask[taskId]);
+  const input = useAppStore((s) => measuredInput(s.contextInput, taskId));
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -260,14 +740,19 @@ function ContextUsageChip({ taskId }: { taskId: string }) {
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, [open]);
 
-  // Data not arrived yet (backend hasn't wired context-usage tracking, or no turn has run):
-  // render a plain, non-interactive placeholder rather than a button with nothing to show.
-  if (!usage || usage.hardCapTokens <= 0) {
-    return <span className="ctx-chip">context —</span>;
-  }
-
-  const pct = Math.min(999, Math.ceil((usage.usedTokens / usage.hardCapTokens) * 100));
-  const warning = pct > WARNING_THRESHOLD_PCT;
+  const pct =
+    usage && usage.hardCapTokens > 0
+      ? Math.min(999, Math.ceil((usage.usedTokens / usage.hardCapTokens) * 100))
+      : null;
+  const warning = pct !== null && pct > WARNING_THRESHOLD_PCT;
+  const tokens = input ? input.inputTokens.toLocaleString('ja-JP') + ' tokens' : '不明';
+  const limit = input?.effectiveLimit;
+  const report = input?.report;
+  const ratio = (value: number) =>
+    value.toLocaleString('ja-JP') +
+    ' tokens（' +
+    (((input?.inputTokens ?? 0) / value) * 100).toFixed(1) +
+    '%）';
 
   return (
     <div
@@ -288,25 +773,49 @@ function ContextUsageChip({ taskId }: { taskId: string }) {
         onClick={() => setOpen((v) => !v)}
         title="コンテキスト使用量の内訳を表示"
       >
-        <span className={warning ? 'ctx-usage-warning' : undefined}>context {pct}%</span>
+        直近入力 {tokens}
+        {pct !== null && (
+          <span className={warning ? 'ctx-usage-warning' : undefined}> 内部予算 {pct}%</span>
+        )}
       </button>
       {open && (
         <div className="ctx-usage-popover" role="dialog" aria-label="コンテキスト使用量の内訳">
-          <div className={warning ? 'ctx-usage-total ctx-usage-warning' : 'ctx-usage-total'}>
-            {usage.usedTokens.toLocaleString()} / {usage.hardCapTokens.toLocaleString()} tokens
+          <div className="ctx-usage-total">
+            <div>直近入力（実測） {tokens}</div>
+            <div>実効上限 {limit ? ratio(limit) : '不明'}</div>
+            {report && (
+              <div>
+                参考 Strata申告上限 {ratio(report.reportedLimit)}
+                <br />
+                取得日時 {new Date(report.observedAt).toLocaleString('ja-JP')}
+              </div>
+            )}
           </div>
-          <ul className="ctx-usage-list">
-            {usage.fragments.map((fragment) => (
-              <li key={fragment.source} className="ctx-usage-row">
-                <span className="ctx-usage-label">{SOURCE_LABEL[fragment.source]}</span>
-                <span className="ctx-usage-tokens">{fragment.tokens.toLocaleString()}</span>
-              </li>
-            ))}
-            <li className="ctx-usage-row" data-testid="context-project-tokens">
-              <span className="ctx-usage-label">プロジェクト</span>
-              <span className="ctx-usage-tokens">{usage.projectTokens.toLocaleString()}</span>
-            </li>
-          </ul>
+          {usage && pct !== null ? (
+            <>
+              <div className={warning ? 'ctx-usage-total ctx-usage-warning' : 'ctx-usage-total'}>
+                内部予算（送信前推定）
+                <br />
+                {usage.usedTokens.toLocaleString()} / {usage.hardCapTokens.toLocaleString()}{' '}
+                tokens（{pct}%）
+                <div>アプリが管理するコンテキスト断片とプロジェクト分の推定</div>
+              </div>
+              <ul className="ctx-usage-list">
+                {usage.fragments.map((fragment) => (
+                  <li key={fragment.source} className="ctx-usage-row">
+                    <span className="ctx-usage-label">{SOURCE_LABEL[fragment.source]}</span>
+                    <span className="ctx-usage-tokens">{fragment.tokens.toLocaleString()}</span>
+                  </li>
+                ))}
+                <li className="ctx-usage-row" data-testid="context-project-tokens">
+                  <span className="ctx-usage-label">プロジェクト</span>
+                  <span className="ctx-usage-tokens">{usage.projectTokens.toLocaleString()}</span>
+                </li>
+              </ul>
+            </>
+          ) : (
+            <div>内部予算 不明</div>
+          )}
         </div>
       )}
     </div>

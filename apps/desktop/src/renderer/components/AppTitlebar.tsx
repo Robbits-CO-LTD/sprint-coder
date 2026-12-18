@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { UpdateInstallState } from '@sprint-coder/contracts';
+import { MAX_ZOOM, MIN_ZOOM } from '../../window-zoom';
 import { useLogoGlyph } from '../lib/logo-glyph';
+import { changeZoom, useZoomPercent } from '../lib/window-zoom';
 
 function fallbackPlatform(): string {
   const navigatorPlatform = navigator.platform.toLowerCase();
@@ -110,6 +112,79 @@ function TitlebarUpdateButton() {
   );
 }
 
+function TitlebarZoom({ macOS }: { macOS: boolean }) {
+  const percent = useZoomPercent();
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
+  const modifier = macOS ? '⌘' : 'Ctrl';
+  const actions = [
+    { action: 'in', label: '拡大', key: '＋', unavailable: percent === MAX_ZOOM },
+    { action: 'out', label: '縮小', key: '−', unavailable: percent === MIN_ZOOM },
+    { action: 'reset', label: '100% に戻す', key: '0', unavailable: percent === 100 },
+  ] as const;
+
+  useEffect(() => {
+    if (!open) return;
+    function dismissFromOutside(event: PointerEvent) {
+      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) {
+        setOpen(false);
+      }
+    }
+    document.addEventListener('pointerdown', dismissFromOutside, true);
+    return () => document.removeEventListener('pointerdown', dismissFromOutside, true);
+  }, [open]);
+
+  return (
+    <div
+      className="titlebar-zoom"
+      ref={rootRef}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+      onKeyDown={(event) => {
+        if (!open || event.key !== 'Escape' || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }}
+    >
+      <button
+        className="titlebar-zoom-trigger"
+        ref={triggerRef}
+        type="button"
+        aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
+        onClick={() => setOpen(!open)}
+      >
+        表示 <span>{percent}%</span>
+      </button>
+      {open && (
+        <div className="titlebar-zoom-panel" id={panelId} role="group" aria-label="画面のズーム">
+          {actions.map(({ action, label, key, unavailable }) => (
+            <button
+              className="titlebar-zoom-action"
+              key={action}
+              type="button"
+              aria-disabled={unavailable}
+              onClick={() => {
+                if (!unavailable) changeZoom(action);
+              }}
+            >
+              {label}{' '}
+              <kbd>
+                {modifier} {key}
+              </kbd>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function AppTitlebar() {
   const controls = window.sprintCoder?.windowControls;
   const platform = controls?.platform ?? fallbackPlatform();
@@ -153,6 +228,7 @@ export function AppTitlebar() {
         </span>
         <span className="app-titlebar-text">Sprint Coder</span>
       </span>
+      {window.sprintCoder?.zoom !== undefined && <TitlebarZoom macOS={macOS} />}
       <TitlebarUpdateButton />
       {windows && controls !== undefined && (
         <div className="window-controls" role="group" aria-label="ウィンドウ操作">

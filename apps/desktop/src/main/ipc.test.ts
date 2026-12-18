@@ -111,6 +111,7 @@ import {
   teamWorkerRefSchema,
   turnCancelInputSchema,
   turnQueueInputSchema,
+  contextPreviewInputSchema,
   turnStartInputSchema,
   turnSteerInputSchema,
   turnStopAndSendInputSchema,
@@ -241,6 +242,7 @@ import {
 } from './desktop-control-session';
 import { ProviderEndpointPolicy } from './provider-endpoint-policy';
 import { digestCanonical } from './context-compiler';
+import * as compatibleClient from './openai-compatible-provider-client';
 import { openAICompatibleChatCompletionRequest } from './openai-compatible-provider-client';
 import sharp from 'sharp';
 
@@ -7349,6 +7351,10 @@ describe('Provider Team completion and model errors', () => {
               : runtime,
           ),
         },
+        window: {
+          isDestroyed: () => false,
+          webContents: { isDestroyed: () => false, send: vi.fn() },
+        },
         compatibleRuntime: runtime,
         providerProfiles: { get: () => profile },
         providerSecrets: { get: (reference: string) => secrets.get(reference) },
@@ -8442,6 +8448,146 @@ describe('Provider workspace tool capability fallback', () => {
     expect(find).toHaveBeenCalledExactlyOnceWith('api-connection', 'text-only');
   });
 
+  it.each(['context_length_exceeded', 'http_400'] as const)(
+    'routes a tool-bound Provider turn after %s',
+    async (providerCode) => {
+      const taskId = 'input-limit-task';
+      const turnId = 'input-limit-turn';
+      const connection = {
+        id: 'test-connection',
+        providerId: 'localai',
+        runtimeKind: 'openai_compatible',
+      };
+      const execute = vi.fn(async function* (
+        _connection: unknown,
+        _request: { tools?: readonly unknown[] },
+      ) {
+        if (execute.mock.calls.length === 1) {
+          yield {
+            type: 'error' as const,
+            error: {
+              category: 'invalid_request' as const,
+              message: 'private-fixture-1639',
+              retryable: false,
+              retryAfterMs: null,
+              providerCode,
+            },
+          };
+          return;
+        }
+        yield { type: 'output_delta' as const, text: 'reply after retry' };
+        yield { type: 'completed' as const, stopReason: 'stop' };
+      });
+      const appendDelta = vi.fn(() => ({ type: 'message.delta' }));
+      const diagnostic = vi.fn((_taskId, _turnId, value: unknown) => value);
+      const recordTurnToolsDisabled = vi.fn(() => ({ type: 'tools.disabled' }));
+      const dispatch = vi.fn();
+      const finishAndAdvance = vi.fn();
+      const completeProviderTeamTurn = vi.fn().mockResolvedValue('completed');
+      const router = Object.assign(Object.create(IpcRouter.prototype), {
+        canceledRuntimeTurns: new Set<string>(),
+        turnRuntimes: new Map([[turnId, 'provider']]),
+        providerAbortByTurn: new Map(),
+        providerExecutionIdByTurn: new Map(),
+        turnMessageIds: new Map(),
+        managedWorkerTurn: new Map(),
+        managedWorkerCall: new Map(),
+        providerVerification: {
+          requireVerifiedForExecution: vi.fn().mockResolvedValue(connection),
+        },
+        providerRegistry: { resolve: () => ({ execute, cancel: vi.fn() }) },
+        modelCatalog: { find: () => ({ toolCalling: { value: null } }) },
+        permissionBroker: {
+          evaluate: () => ({
+            decision: 'allow',
+            reason: 'test',
+            policyEpoch: 1,
+            evaluationTrace: [],
+            permit: { id: 'test' },
+          }),
+          revalidate: () => ({ valid: true, reason: 'test' }),
+        },
+        persistence: {
+          getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
+          getProviderConnection: () => connection,
+          getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
+          getActiveTurnId: () => turnId,
+          readTurnWorkspaceSetForTask: () => null,
+          changeStage: vi.fn(() => ({ type: 'stage.changed' })),
+          appendDelta,
+          recordTurnToolsDisabled,
+          recordRuntimeFailureDiagnostic: diagnostic,
+        },
+        mailbox: { run: async (_id: string, action: () => unknown) => action() },
+        publish: vi.fn(),
+        finishAndAdvance,
+        ensureProviderEndpointConsent: vi.fn().mockResolvedValue(undefined),
+        prepareContext: () => ({ fragments: [], projectItems: [], projectSnapshotDigest: null }),
+        prepareProviderTurnImageAttachments: () => undefined,
+        providerEgressTrustForConnection: () => 'trusted-local',
+        managedCodingHarness: {
+          broker: { dispatch },
+          startTurn: () => ({
+            digest: 'a'.repeat(64),
+            providerId: connection.providerId,
+            entries: [{ providerName: 'read_file', inputSchema: { type: 'object' } }],
+          }),
+          finishTurn: vi.fn(),
+        },
+        teamCoordinator: { hasUnfinishedTeamWork: () => false },
+        applyProviderTurnEvent: vi.fn(),
+        completeProviderTeamTurn,
+        cancelProviderExecution: vi.fn().mockResolvedValue(undefined),
+      });
+      const start = Reflect.get(IpcRouter.prototype, 'startProviderTurn') as (
+        started: unknown,
+        connectionId: string,
+        teamTurn: boolean,
+      ) => Promise<void>;
+      await start.call(
+        router,
+        {
+          turnId,
+          text: 'Read the notes once',
+          skills: [],
+          event: { type: 'turn.accepted', taskId, userMessage: { id: 'input-limit-user' } },
+          modelSelection: {
+            connectionId: connection.id,
+            requestedProvider: connection.providerId,
+            requestedModel: 'test-model',
+          },
+          workspaceSet: providerTestWorkspace('root-1'),
+        },
+        connection.id,
+        false,
+      );
+
+      expect(execute.mock.calls[0]?.[1].tools).toHaveLength(1);
+      expect(dispatch).not.toHaveBeenCalled();
+      if (providerCode === 'context_length_exceeded') {
+        expect(execute).toHaveBeenCalledOnce();
+        expect(recordTurnToolsDisabled).not.toHaveBeenCalled();
+        expect(appendDelta).toHaveBeenCalledExactlyOnceWith(
+          taskId,
+          turnId,
+          expect.any(String),
+          '入力上限を超えました。履歴を短くするか、サーバーの上限を広げて再試行してください。',
+        );
+        expect(diagnostic).toHaveBeenCalledOnce();
+        expect(diagnostic.mock.calls[0]?.[2]).toMatchObject({ providerCode, retryable: false });
+        expect(JSON.stringify(diagnostic.mock.calls)).not.toContain('private-fixture-1639');
+        expect(finishAndAdvance).toHaveBeenCalledExactlyOnceWith(taskId, turnId, 'failed');
+        expect(completeProviderTeamTurn).not.toHaveBeenCalled();
+      } else {
+        expect(execute).toHaveBeenCalledTimes(2);
+        expect(execute.mock.calls[1]?.[1].tools ?? []).toHaveLength(0);
+        expect(recordTurnToolsDisabled).toHaveBeenCalledExactlyOnceWith(taskId, turnId);
+        expect(diagnostic).not.toHaveBeenCalled();
+        expect(completeProviderTeamTurn).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
   it('retries unknown capability exactly once without tools only on a side-effect-free invalid request', () => {
     const base = {
       ordinal: 1,
@@ -9264,6 +9410,7 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.settingsSetTeamModelRestriction]: teamModelRestrictionSetInputSchema,
   [IPC_CHANNELS.settingsGetDefaultTeamPolicy]: emptyPayloadSchema,
   [IPC_CHANNELS.settingsSetDefaultTeamPolicy]: teamPolicySchema,
+  [IPC_CHANNELS.contextPreview]: contextPreviewInputSchema,
   [IPC_CHANNELS.turnsStart]: turnStartInputSchema,
   [IPC_CHANNELS.turnsQueue]: turnQueueInputSchema,
   [IPC_CHANNELS.turnsSteer]: turnSteerInputSchema,
@@ -9281,6 +9428,7 @@ const NON_ROUTER_CHANNELS = new Set<string>([
   IPC_CHANNELS.tasksUpdated,
   IPC_CHANNELS.teamsEvent,
   IPC_CHANNELS.turnsPort,
+  IPC_CHANNELS.contextInputEvent,
   IPC_CHANNELS.reasoningEvent,
   IPC_CHANNELS.fileEditEvent,
   IPC_CHANNELS.runtimeStatusEvent,
@@ -9567,7 +9715,30 @@ describe('empty Ollama tool-round recovery', () => {
 });
 
 describe('Ollama empty-round integration', () => {
-  it.each([
+  const offered = {
+    providerId: 'localai',
+    emptyRounds: 0,
+    completes: true,
+    partial: false,
+    images: false,
+    teamTurn: true,
+    offer: 'explicit',
+  } as const;
+  it.each<{
+    providerId: string;
+    emptyRounds: number;
+    calls: number;
+    completes: boolean;
+    partial: boolean | 'whitespace';
+    images: boolean;
+    teamTurn?: boolean;
+    offer?: 'explicit' | 'auto';
+    teamCall?: number;
+  }>([
+    { ...offered, calls: 1 },
+    { ...offered, calls: 2 },
+    { ...offered, calls: 2, offer: 'auto', teamCall: 1 },
+    { ...offered, calls: 3, teamCall: 2 },
     {
       providerId: 'ollama',
       emptyRounds: 1,
@@ -9626,8 +9797,18 @@ describe('Ollama empty-round integration', () => {
       images: true,
     },
   ])(
-    'bounds recovery without repeating prior tools: $providerId / empty=$emptyRounds / partial=$partial / images=$images / team=$teamTurn',
-    async ({ providerId, emptyRounds, calls, completes, partial, images, teamTurn = false }) => {
+    'bounds recovery without repeating prior tools: $providerId / empty=$emptyRounds / partial=$partial / images=$images / team=$teamTurn / offer=$offer / teamCall=$teamCall / calls=$calls',
+    async ({
+      providerId,
+      emptyRounds,
+      calls,
+      completes,
+      partial,
+      images,
+      teamTurn = false,
+      offer,
+      teamCall,
+    }) => {
       const taskId = 'empty-recovery-task';
       const turnId = 'empty-recovery-turn';
       const connection = {
@@ -9657,7 +9838,38 @@ describe('Ollama empty-round integration', () => {
       const execute = vi.fn((_connection: unknown, _request: unknown) => {
         const current = ++ordinal;
         return (async function* () {
-          if (current === 1) {
+          const teamEvent = {
+            type: 'tool_call' as const,
+            callId: 'team-status',
+            name: 'team_get_status',
+            input: {},
+          };
+          // Exercise both possible orderings of usage and the Team call.
+          if (teamCall === 1 && current === 1) yield teamEvent;
+          if (current < calls || !partial)
+            yield {
+              type: 'usage' as const,
+              usage: {
+                inputTokens: current,
+                outputTokens: 1,
+                cacheReadTokens: null,
+                cacheWriteTokens: null,
+                reasoningTokens: null,
+                providerCost: null,
+                source: 'provider_api',
+                inputMeasurement: {
+                  inputTokens: current,
+                  modelMatches: true,
+                  effectiveLimit: 32768,
+                },
+              },
+            };
+          if (current === teamCall) {
+            if (current !== 1) yield teamEvent;
+            yield { type: 'completed' as const, stopReason: 'tool_calls' };
+            return;
+          }
+          if (current === 1 && calls > 1) {
             yield {
               type: 'tool_call' as const,
               callId: 'read-once',
@@ -9667,7 +9879,7 @@ describe('Ollama empty-round integration', () => {
             yield { type: 'completed' as const, stopReason: 'tool_calls' };
             return;
           }
-          if (current <= emptyRounds + 1) {
+          if (emptyRounds > 0 && current <= emptyRounds + 1) {
             if (partial)
               yield {
                 type: 'output_delta' as const,
@@ -9696,7 +9908,11 @@ describe('Ollama empty-round integration', () => {
         revision: { version: 1, tokenId: 'read-reference' },
         truncated: false,
       });
-      const complete = vi.fn().mockResolvedValue(undefined);
+      const send = vi.fn();
+      const complete = vi.fn(async (...args: unknown[]) => {
+        const publish = args[6];
+        if (typeof publish === 'function') publish();
+      });
       const fail = vi.fn().mockResolvedValue(undefined);
       const router = Object.create(IpcRouter.prototype) as Record<string, unknown>;
       Object.assign(router, {
@@ -9710,9 +9926,10 @@ describe('Ollama empty-round integration', () => {
         providerVerification: {
           requireVerifiedForExecution: vi.fn().mockResolvedValue(connection),
         },
+        window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send } },
         providerRegistry: { resolve: () => ({ execute, cancel: vi.fn() }) },
         acknowledgeRuntimeContext: vi.fn(),
-        modelCatalog: { find: () => ({ toolCalling: { value: true } }) },
+        modelCatalog: { revision: 1, find: () => ({ toolCalling: { value: true } }) },
         permissionBroker: {
           evaluate: () => ({
             decision: 'allow',
@@ -9772,6 +9989,14 @@ describe('Ollama empty-round integration', () => {
             digest: 'a'.repeat(64),
             providerId,
             entries: [
+              ...(teamTurn
+                ? [
+                    {
+                      providerName: 'team_get_status',
+                      inputSchema: { type: 'object', properties: {} },
+                    },
+                  ]
+                : []),
               {
                 providerName: 'read_file',
                 inputSchema: {
@@ -9793,6 +10018,8 @@ describe('Ollama empty-round integration', () => {
         cancelProviderExecution: vi.fn().mockResolvedValue(undefined),
       });
       const started = {
+        teamTurn,
+        teamUsageOffer: offer,
         turnId,
         text: 'read notes',
         skills: [],
@@ -9809,8 +10036,96 @@ describe('Ollama empty-round integration', () => {
         connectionId: string,
         teamTurn: boolean,
       ) => Promise<void>;
+      let projected: ReturnType<typeof openAICompatibleChatCompletionRequest> | undefined;
+      if (providerId === 'ollama' && !teamTurn && !images && !partial && completes) {
+        const runtime = { execute };
+        const harness = router.managedCodingHarness as { startTurn: () => unknown };
+        const previewCatalog = vi.fn(harness.startTurn);
+        Object.assign(harness, { previewCatalog, startTurn: vi.fn(harness.startTurn) });
+        const previewTurn = vi.fn(() => ({
+          ...started,
+          autoSkills: [],
+          currentMessageId: started.event.userMessage.id,
+          context: (router.prepareContext as () => unknown)(),
+        }));
+        const previewRouter = Object.assign(Object.create(IpcRouter.prototype), router, {
+          persistence: {
+            ...(router.persistence as object),
+            previewTurn,
+            getActiveTurnId: () => null,
+            getTaskModelSelection: () => started.modelSelection,
+          },
+          compatibleRuntime: runtime,
+          providerRegistry: { resolve: () => runtime },
+          providerProfiles: { get: () => ({ computeLocation: 'local' }) },
+          skillSettings: { pinnedAutoCandidates: () => [] },
+        });
+        const input = contextPreviewInputSchema.parse({
+          taskId,
+          modelId: 'test-model',
+          connectionId: connection.id,
+          generation: 1,
+          text: started.text,
+          skills: [],
+          attachmentIds: [],
+          contextLimit: 8192,
+          outputLimit: 99,
+          separateReservation: 0,
+          desiredOutput: 100,
+        });
+        const convert = vi.spyOn(compatibleClient, 'openAICompatibleChatCompletionRequest');
+        try {
+          expect(
+            previewRouter.previewInitialRequest({ ...input, connectionId: 'other' }).status,
+          ).toBe('unavailable');
+          expect(previewTurn).not.toHaveBeenCalled();
+          expect(previewRouter.previewInitialRequest(input)).toMatchObject({
+            status: 'estimated',
+            insufficientOutputLimit: true,
+            outputSource: 'user',
+          });
+          expect(previewCatalog).toHaveBeenCalledOnce();
+          expect(harness.startTurn).not.toHaveBeenCalled();
+          expect(router.ensureProviderEndpointConsent).not.toHaveBeenCalled();
+          expect(router.publish).not.toHaveBeenCalled();
+          expect(execute).not.toHaveBeenCalled();
+          expect(send).not.toHaveBeenCalled();
+          expect(convert).toHaveBeenCalledOnce();
+          projected = convert.mock.results[0]!.value;
+          const revision = previewRouter.modelCatalog.revision;
+          previewTurn.mockImplementationOnce(() => {
+            previewRouter.modelCatalog.revision += 1;
+            return {
+              ...started,
+              autoSkills: [],
+              currentMessageId: started.event.userMessage.id,
+              context: (router.prepareContext as () => unknown)(),
+            };
+          });
+          expect(previewRouter.previewInitialRequest(input).status).toBe('unavailable');
+          previewRouter.modelCatalog.revision = revision;
+          previewRouter.providerProfiles.get = () => ({ computeLocation: 'cloud' });
+          expect(previewRouter.previewInitialRequest(input).status).toBe('unavailable');
+          const denied = Object.assign(Object.create(IpcRouter.prototype), router, {
+            ensureProviderEndpointConsent: vi.fn().mockRejectedValue(new Error('denied')),
+            finishAndAdvance: vi.fn(),
+          });
+          await start.call(denied, started, connection.id, teamTurn);
+          expect(denied.finishAndAdvance).toHaveBeenCalledWith(taskId, turnId, 'failed');
+          expect(execute).not.toHaveBeenCalled();
+          expect(harness.startTurn).not.toHaveBeenCalled();
+        } finally {
+          convert.mockRestore();
+        }
+      }
       await start.call(router, started, connection.id, teamTurn);
       expect(execute).toHaveBeenCalledTimes(calls);
+      if (projected) {
+        const actual = execute.mock.calls[0]![1] as Parameters<
+          typeof openAICompatibleChatCompletionRequest
+        >[0];
+        expect(openAICompatibleChatCompletionRequest(actual, providerId)).toEqual(projected);
+      }
       const first = execute.mock.calls[0]?.[1] as {
         messages: Array<{ role: string; content: string }>;
       };
@@ -9818,11 +10133,53 @@ describe('Ollama empty-round integration', () => {
         first.messages.some(
           ({ role, content }) => role === 'system' && content === SKILL_REQUEST_GUIDANCE,
         ),
-      ).toBe(!teamTurn);
-      expect(dispatch).toHaveBeenCalledOnce();
+      ).toBe(!teamTurn || !!offer);
+      expect(dispatch).toHaveBeenCalledTimes(offer ? calls - 1 : 1);
       expect(complete).toHaveBeenCalledTimes(completes ? 1 : 0);
-      expect(fail).toHaveBeenCalledTimes(completes ? 0 : 1);
+      const notifications = send.mock.calls
+        .filter(([channel]) => channel === IPC_CHANNELS.contextInputEvent)
+        .map(([, value]) => value);
+      expect(notifications.filter((e) => e.type === 'start')).toHaveLength(
+        teamTurn && !offer ? 0 : (teamCall ?? calls),
+      );
+      expect(notifications.filter((e) => e.type === 'complete')).toEqual(
+        completes && (!teamTurn || !!offer) && !teamCall && !partial
+          ? [
+              {
+                type: 'complete',
+                taskId,
+                turnId,
+                sequence: calls,
+                generation: 1,
+                inputTokens: calls,
+                effectiveLimit: 32768,
+                report: null,
+              },
+            ]
+          : [],
+      );
       if (completes) {
+        const billing = complete.mock.calls[0]?.[5];
+        expect(billing).not.toHaveProperty('inputMeasurement');
+        expect(billing).toMatchObject({ inputTokens: partial ? 3 : (calls * (calls + 1)) / 2 });
+      }
+      expect(fail).toHaveBeenCalledTimes(completes ? 0 : 1);
+      if (teamCall) {
+        const next = 'after-team';
+        router.turnRuntimes = new Map([[next, 'provider']]);
+        await start.call(router, { ...started, turnId: next }, connection.id, true);
+        expect(send).toHaveBeenCalledWith(
+          IPC_CHANNELS.contextInputEvent,
+          expect.objectContaining({
+            type: 'complete',
+            turnId: next,
+            sequence: 1,
+            inputTokens: calls + 1,
+            effectiveLimit: 32768,
+          }),
+        );
+      }
+      if (completes && emptyRounds > 0) {
         const last = execute.mock.calls.at(-1)?.[1] as {
           messages: Array<{ role: string; content: string; toolCallId?: string }>;
         };

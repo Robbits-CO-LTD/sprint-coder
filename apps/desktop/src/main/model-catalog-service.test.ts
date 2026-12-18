@@ -313,3 +313,54 @@ describe('ModelCatalogService', () => {
     ]);
   });
 });
+
+it('refreshes report time without hiding reloads for the same model ID', () => {
+  const catalog = new ModelCatalogService();
+  const item = model(1);
+  const report = {
+    source: 'strata_loaded' as const,
+    reportedLimit: 32768,
+    observedAt: item.availabilityCheckedAt,
+  };
+  catalog.replaceCatalog([{ ...item, contextReport: report }]);
+  const revision = catalog.revision;
+  const observedAt = '2026-07-29T00:00:00.000Z';
+  catalog.replaceCatalog([{ ...item, contextReport: { ...report, observedAt } }]);
+  expect(catalog.revision).toBe(revision);
+  expect(catalog.find(item.connectionId, item.modelId)?.contextReport?.observedAt).toBe(observedAt);
+  catalog.replaceCatalog([item]);
+  catalog.replaceCatalog([{ ...item, contextReport: report }]);
+  expect(catalog.revision).toBe(revision + 2);
+});
+
+it('does not reintroduce withdrawn declarations from an earlier catalog or selection read', () => {
+  const catalog = new ModelCatalogService();
+  const item = model(1);
+  const loaded = {
+    ...item,
+    contextReport: {
+      source: 'strata_loaded' as const,
+      observedAt: item.availabilityCheckedAt,
+      reportedLimit: 32768,
+    },
+  };
+  catalog.replaceCatalog([loaded]);
+  const stale = catalog.beginReportRead();
+  const newer = catalog.beginReportRead();
+  catalog.updateContextReports(item.connectionId, [item], newer);
+  expect(catalog.find(item.connectionId, item.modelId)?.contextReport).toBeUndefined();
+  catalog.replaceCatalog(catalog.reconcileContextReports([loaded], [item.connectionId], stale));
+  catalog.updateContextReports(item.connectionId, [loaded], stale);
+  expect(catalog.find(item.connectionId, item.modelId)?.contextReport).toBeUndefined();
+  const refreshed = { ...item, contextReport: { ...loaded.contextReport, reportedLimit: 8192 } };
+  catalog.updateContextReports(item.connectionId, [refreshed], catalog.beginReportRead());
+  expect(catalog.find(item.connectionId, item.modelId)?.contextReport?.reportedLimit).toBe(8192);
+  catalog.replaceCatalog(catalog.reconcileContextReports([], [item.connectionId], stale));
+  expect(catalog.find(item.connectionId, item.modelId)?.contextReport?.reportedLimit).toBe(8192);
+  const before = catalog.beginReportRead();
+  catalog.replaceCatalog(
+    catalog.reconcileContextReports([item], [item.connectionId], catalog.beginReportRead()),
+  );
+  catalog.replaceCatalog(catalog.reconcileContextReports([refreshed], [item.connectionId], before));
+  expect(catalog.find(item.connectionId, item.modelId)?.contextReport).toBeUndefined();
+});

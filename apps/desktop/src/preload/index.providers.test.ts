@@ -60,3 +60,38 @@ it('preserves the validated Skill error as plain data across the isolated render
   }));
   await expect(api.skills.list()).rejects.toStrictEqual(error);
 });
+
+it('validates preview conditions and rejects responses that include draft data', async () => {
+  const identity = { taskId: 'task', connectionId: 'local', modelId: 'model', generation: 4 };
+  const input = {
+    ...identity,
+    text: 'draft',
+    skills: [],
+    attachmentIds: [],
+    contextLimit: null,
+    desiredOutput: 0,
+    outputLimit: null,
+    separateReservation: null,
+  };
+  const estimate = api.contextPreview!.estimate;
+  await expect(estimate({ ...input, outputLimit: -1 })).rejects.toBeDefined();
+  expect(bridge.invoke).not.toHaveBeenCalled();
+  bridge.invoke.mockImplementation(async (_channel: string, envelope: { requestId: string }) => ({
+    requestId: envelope.requestId,
+    ok: true,
+    value: { ...identity, status: 'unavailable', text: input.text },
+  }));
+  await expect(estimate(input)).rejects.toBeDefined();
+  bridge.invoke.mockImplementationOnce(
+    async (_channel: string, envelope: { requestId: string }) => ({
+      requestId: envelope.requestId,
+      ok: true,
+      value: { ...identity, generation: 3, status: 'unavailable' },
+    }),
+  );
+  await expect(estimate(input)).rejects.toThrow('Mismatched context preview');
+  expect(bridge.invoke).toHaveBeenCalledWith(
+    IPC_CHANNELS.contextPreview,
+    expect.objectContaining({ taskId: identity.taskId, payload: input }),
+  );
+});

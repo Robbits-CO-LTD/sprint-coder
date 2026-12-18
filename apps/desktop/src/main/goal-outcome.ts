@@ -1,4 +1,4 @@
-import { goalReportSchema, type GoalReport } from '@sprint-coder/contracts';
+import type { GoalReport } from '@sprint-coder/contracts';
 
 // Bounds unattended calls even when a model keeps rewording the same claim of progress.
 // An explicit resume or user reply starts a new series.
@@ -19,29 +19,7 @@ export function goalTurnGuidance(turnId: string): string {
   ].join('\n');
 }
 
-export function parseGoalConclusion(
-  content: string,
-  turnId: string,
-): { report: GoalReport; text: string } | null {
-  const end = content.trimEnd();
-  if (!end.endsWith('\n```')) return null;
-  const line = end.lastIndexOf('\n' + fence);
-  const start = line >= 0 ? line + 1 : 0;
-  if (!end.startsWith(fence, start)) return null;
-  const block = end.slice(start + fence.length, -4);
-  if (!/^\r?\n/.test(block) || block.length > 16_384) return null;
-  try {
-    const value: unknown = JSON.parse(block);
-    if (!value || typeof value !== 'object' || !('turnId' in value) || value.turnId !== turnId)
-      return null;
-    const { turnId: _id, ...fields } = value;
-    const report = goalReportSchema.safeParse(fields);
-    if (!report.success) return null;
-    return { report: report.data, text: content.slice(0, start).trimEnd() || report.data.summary };
-  } catch {
-    return null;
-  }
-}
+export { parseGoalConclusion } from '@sprint-coder/contracts';
 
 export function goalDecision(
   report: GoalReport | null,

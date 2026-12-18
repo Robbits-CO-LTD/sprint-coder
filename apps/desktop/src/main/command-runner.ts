@@ -49,6 +49,7 @@ import {
   linuxSandboxExecutionImage,
   prepareExecutionImage,
   sealExecutablePath,
+  sealProtectedWindowsInstallationImage,
   sealedExecutableIdentityDigest,
   type PreparedExecutionImage,
   type SealedExecutableIdentity,
@@ -196,7 +197,17 @@ export async function prepareExecutionSpec(
     (process.platform === 'darwin' &&
       executableStats.nlink > 1n &&
       (await isRootOwnedSystemExecutable(executableCanonicalPath)));
-  if (executableStats.nlink !== 1n && !allowSourceHardlinks)
+  const workspaceRoots =
+    process.platform === 'win32'
+      ? [...new Set([input.workspacePath, ...(input.workspaceRoots ?? [])])]
+      : [...(input.workspaceRoots ?? [input.workspacePath])];
+  // Only images that would otherwise be refused launch in place (Git for Windows). Single-link
+  // programs such as node.exe keep the sealed-copy launch.
+  const protectedWindowsImage =
+    process.platform === 'win32' && executableStats.nlink !== 1n && !allowSourceHardlinks
+      ? await sealProtectedWindowsInstallationImage(executableCanonicalPath, workspaceRoots)
+      : undefined;
+  if (executableStats.nlink !== 1n && !allowSourceHardlinks && protectedWindowsImage === undefined)
     throw new CommandRunnerError('EXECUTION_SPEC_INVALID', 'Executable must have one link');
   const pathGuard = await createPathGuard({
     rootId: input.rootId,
@@ -207,14 +218,13 @@ export async function prepareExecutionSpec(
   });
   if (pathGuard.targetIdentity?.kind !== 'directory')
     throw new CommandRunnerError('EXECUTION_SPEC_INVALID', 'Command cwd must be a directory');
-  const executableIdentity = await sealExecutablePath(
-    executableCanonicalPath,
-    allowSourceHardlinks,
-  );
+  const executableIdentity =
+    protectedWindowsImage ??
+    (await sealExecutablePath(executableCanonicalPath, allowSourceHardlinks));
   const identity: PreparedIdentity = {
     pathGuard,
     executable: executableIdentity,
-    workspaceRoots: [...(input.workspaceRoots ?? [input.workspacePath])],
+    workspaceRoots,
     ...(namedPath === executableCanonicalPath ? { trustedExecutableName: lookupName } : {}),
     allowOutboundNetwork: input.allowOutboundNetwork === true,
   };
@@ -1133,6 +1143,9 @@ export class CommandRunner {
                       preparedIdentity.pathGuard.workspacePath,
                       '--protected-home',
                       homedir(),
+                      ...(preparedIdentity.executable.protectedWindowsInstallation
+                        ? ['--use-existing-image-access']
+                        : []),
                       '--',
                       executionImage.launchPath,
                       ...executionImage.argvPrefix,
@@ -1595,6 +1608,9 @@ export class CommandRunner {
       return await prepareExecutionImage(identity.executable, true, {
         ...(desktopControlWorkspaceRoots === undefined ? {} : { desktopControlWorkspaceRoots }),
         ...(this.sandboxed ? { sandboxedWorkspaceRoots: identity.workspaceRoots } : {}),
+        ...(identity.executable.protectedWindowsInstallation
+          ? { windowsInstallationWorkspaceRoots: identity.workspaceRoots }
+          : {}),
       });
     } catch (error) {
       throw new CommandRunnerError('EXECUTION_IDENTITY_CHANGED', errorMessage(error));

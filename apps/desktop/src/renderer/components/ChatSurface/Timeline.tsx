@@ -23,9 +23,10 @@ import {
 } from '../../lib/team-execution-display';
 import { TeamActivityCard, TeamActivityGroup } from '../TeamActivityCard';
 import { ArrowDown, ArrowUp } from '../icons';
-import { MessageBubble } from '../MessageBubble';
+import { MessageBubble, OrderedReply } from '../MessageBubble';
 import { RunCard } from '../RunCard';
 import { ApprovalCard } from '../ApprovalCard';
+import { timelineOrder } from './Timeline.order';
 import { CommandCard } from '../CommandCard';
 import { ApprovalAuditRow, ApprovalCanceledRow } from '../ApprovalAuditRow';
 import { AutoDecisionAuditGroup } from '../AutoDecisionAuditRow';
@@ -129,9 +130,34 @@ export function Timeline({
   const turn = useAppStore((s) => s.turnByTask[taskId]);
   const setDraft = useAppStore((s) => s.setDraft);
   const draftIsEmpty = useAppStore((s) => !s.draftByTask[taskId]);
-  function handleUseIssueDraft(text: string): void {
+  const selected = useAppStore((s) => s.selectedTaskId === taskId);
+  const terminals = useAppStore((s) => s.terminalTurnsByTask[taskId]);
+  function isDraftCurrent(message: ChatMessage): boolean {
     const current = useAppStore.getState();
-    if (current.selectedTaskId === taskId && !current.draftByTask[taskId]) setDraft(taskId, text);
+    const id = message.turnId;
+    const latest = current.turnByTask[taskId];
+    if (
+      !id ||
+      variant !== 'main' ||
+      current.selectedTaskId !== taskId ||
+      current.draftByTask[taskId] ||
+      current.terminalTurnsByTask[taskId] !== terminals ||
+      terminals?.get(id) !== message ||
+      current.messagesByTask[taskId] !== messages ||
+      current.displayOrdersByTask[taskId] !== orders ||
+      (current.commandsByTask[taskId] ?? NO_COMMANDS) !== commands ||
+      current.awaitingTurnIdsByTask[taskId]?.has(id) ||
+      message.taskId !== taskId ||
+      (latest?.turnId === id && latest.status !== 'completed') ||
+      current.interruptedTurnIdsByTask[taskId]?.includes(id) ||
+      current.canceledTurnIdsByTask[taskId]?.includes(id) ||
+      current.turnFailuresByTask[taskId]?.[id] ||
+      current.messagesByTask[taskId]
+        ?.filter((m) => m.author === 'assistant' && m.turnId === id)
+        .at(-1) !== message
+    )
+      return false;
+    return true;
   }
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn);
   const approvals = useAppStore((s) => s.approvalsByTask[taskId]) ?? NO_APPROVALS;
@@ -194,19 +220,7 @@ export function Timeline({
     }
     return timestamps;
   }, [messages]);
-  const assistantWorkContentByTurn = useMemo(() => {
-    const content = new Map<string, string>();
-    for (const message of messages) {
-      if (
-        message.author === 'assistant' &&
-        message.turnId !== null &&
-        typeof message.workContent === 'string' &&
-        message.workContent.length > 0
-      )
-        content.set(message.turnId, message.workContent);
-    }
-    return content;
-  }, [messages]);
+  const orders = useAppStore((s) => s.displayOrdersByTask[taskId]);
 
   // One marker per interrupted Turn (issue #842): under its last reply, or under its last request
   // when nothing was written yet. A steered Turn holds several requests with the same Turn id.
@@ -387,13 +401,112 @@ export function Timeline({
     return anchored ? null : latest;
   }, [graphVersions, isActive, messages, turn?.streamingMessageId]);
 
+  const awaiting = useAppStore((s) => s.awaitingTurnIdsByTask[taskId]);
+  const ordered = useMemo(
+    () =>
+      timelineOrder(
+        taskId,
+        messages,
+        commands,
+        orders,
+        isActive ? turn : undefined,
+        awaiting,
+        terminals,
+      ),
+    [taskId, messages, commands, orders, isActive, turn, awaiting, terminals],
+  );
   const isEmpty = messages.length === 0 && !turn && activityGroups.leading.length === 0;
+  function draftAction(message: ChatMessage) {
+    const id = message.turnId;
+    const order = id ? orders?.get(id) : undefined;
+    if (
+      !id ||
+      message.author !== 'assistant' ||
+      message.taskId !== taskId ||
+      !selected ||
+      !draftIsEmpty ||
+      variant !== 'main' ||
+      awaiting?.has(id) ||
+      terminals?.get(id) !== message ||
+      ordered.replies.get(id) !== message ||
+      order?.conclusion?.summary ||
+      (order &&
+        (order.conclusion ||
+          ordered.cardTurns.has(id) ||
+          order.parts.some((part) => part.kind === 'command')) &&
+        !ordered.byReply.get(message.id)?.some((item) => item.kind === 'text' && item.seq > 0)) ||
+      (turn?.turnId === id && turn.status !== 'completed') ||
+      turnFailures?.[id] ||
+      canceledTurnIds.includes(id) ||
+      interruptedTurnIds.includes(id)
+    )
+      return;
+    return {
+      isDraftCurrent: () => isDraftCurrent(message),
+      onUseIssueDraft: (text: string) => setDraft(taskId, text),
+    };
+  }
   // A desktop-control command shows what its approval card described. Both carry the Turn and the
   // call's id; a call id alone can repeat in another Turn of the Task.
   const desktopActionByCall = useMemo(
     () => desktopActionsByCall([...approvalHistory, ...approvals]),
     [approvalHistory, approvals],
   );
+
+  function renderCard(card: (typeof commands)[number]) {
+    return (
+      <CommandCard
+        key={JSON.stringify([taskId, card.command.turnId, card.command.id])}
+        taskId={taskId}
+        card={card}
+        desktopAction={desktopActionByCall.get(
+          desktopCallKey(card.command.turnId, card.command.callId),
+        )}
+      />
+    );
+  }
+
+  function renderItems(items: typeof ordered.live, streaming: boolean, message?: ChatMessage) {
+    if (!items.length) return null;
+    let source = '';
+    const cards = [];
+    for (const item of items) {
+      if (item.kind === 'text') source += item.content;
+      else if (item.kind === 'command')
+        cards.push({ offset: source.length, element: renderCard(item.card) });
+    }
+    const tail = items.at(-1);
+    const action = message && draftAction(message);
+    return (
+      <OrderedReply
+        detachedAnswer={
+          tail?.kind === 'summary' || tail?.kind === 'fallback' ? tail.content : undefined
+        }
+        source={source}
+        cards={cards}
+        isStreaming={streaming}
+        finalSource={
+          message?.workContent
+            ? message.content
+            : message && tail?.kind === 'text'
+              ? tail.content
+              : ''
+        }
+        {...action}
+      />
+    );
+  }
+
+  // Keep the transient row in the same React child list as its durable successor.
+  type Standalone = { turnId: string; items: typeof ordered.live; streaming: boolean };
+  const rows: (ChatMessage | Standalone)[] = [];
+  for (const message of messages) {
+    rows.push(message);
+    const items = ordered.withoutReply.get(message.id);
+    if (items && message.turnId) rows.push({ turnId: message.turnId, items, streaming: false });
+  }
+  if (turn && ordered.live.length)
+    rows.push({ turnId: turn.turnId, items: ordered.live, streaming: true });
 
   return (
     <GraphTaskContext.Provider value={taskId}>
@@ -457,14 +570,19 @@ export function Timeline({
             <TeamActivityCard key={activity.id} activity={activity} />
           ))}
 
-          {messages.map((message) => {
+          {rows.map((message) => {
+            if ('items' in message)
+              return (
+                <div key={JSON.stringify([taskId, message.turnId])} style={{ display: 'contents' }}>
+                  {renderItems(message.items, message.streaming)}
+                </div>
+              );
+            if (message.turnId && awaiting?.has(message.turnId)) return null;
             const messageActivities = activityGroups.byMessageId[message.id] ?? [];
             const showRunCardAfter =
               turn && message.author === 'user' && message.turnId === turn.turnId;
-            const commandCards =
-              message.author === 'user' && message.turnId !== null
-                ? commands.filter(({ command }) => command.turnId === message.turnId)
-                : [];
+            const commandCards = ordered.afterRequest.get(message.id) ?? [];
+            const projected = ordered.byReply.get(message.id);
             const approvalRows =
               message.author === 'user' && message.turnId !== null
                 ? approvalHistory.filter(
@@ -530,10 +648,7 @@ export function Timeline({
                 : message.turnId === null
                   ? null
                   : (assistantCreatedAtByTurn.get(message.turnId) ?? null);
-            const workContent =
-              message.author === 'user' && message.turnId !== null
-                ? (assistantWorkContentByTurn.get(message.turnId) ?? null)
-                : null;
+            const workContent = ordered.workByRequest.get(message.id) ?? null;
             // A Turn a restart cut short stays marked in the history (issue #842): the restart notice
             // can be dismissed, and a partial reply would otherwise read as a finished answer. The
             // marker sits under the reply, or under the request when nothing was written yet. The
@@ -544,14 +659,21 @@ export function Timeline({
                 : null;
             const failure = failureMarkerByMessage.get(message.id);
             return (
-              <div key={message.id} style={{ display: 'contents' }}>
-                <MessageBubble
-                  author={message.author}
-                  content={message.content}
-                  attachments={message.attachments}
-                  {...(variant === 'main' &&
-                    draftIsEmpty && { onUseIssueDraft: handleUseIssueDraft })}
-                />
+              <div
+                key={projected?.length ? JSON.stringify([taskId, message.turnId]) : message.id}
+                style={{ display: 'contents' }}
+              >
+                {projected ? (
+                  renderItems(projected, stillRunning, message)
+                ) : (
+                  <MessageBubble
+                    author={message.author}
+                    content={message.content}
+                    attachments={message.attachments}
+                    requireDraftAction
+                    {...draftAction(message)}
+                  />
+                )}
                 {message.author === 'user' &&
                   message.turnId !== null &&
                   toolsDisabledTurnIds?.includes(message.turnId) && (
@@ -617,16 +739,7 @@ export function Timeline({
                       : null
                   }
                 />
-                {commandCards.map((card) => (
-                  <CommandCard
-                    key={card.command.id}
-                    taskId={taskId}
-                    card={card}
-                    desktopAction={desktopActionByCall.get(
-                      desktopCallKey(card.command.turnId, card.command.callId),
-                    )}
-                  />
-                ))}
+                {commandCards.map(renderCard)}
                 {canceledApprovalRows.map((approval) => (
                   <ApprovalCanceledRow key={approval.id} approval={approval} />
                 ))}
@@ -675,9 +788,6 @@ export function Timeline({
             />
           )}
 
-          {isActive && turn && turn.streamingMessageId && (
-            <MessageBubble author="assistant" content={turn.streamingContent} isStreaming />
-          )}
           {approvals.map((approval) => (
             <ApprovalCard
               key={approval.id}
@@ -689,21 +799,18 @@ export function Timeline({
             />
           ))}
         </div>
-
-        {/* Sticky, zero-height rail so the button hovers over the tail of the timeline without
-          taking layout space or scrolling away. Rendered only while following is off, which also
-          means it never appears when there is nothing to scroll. */}
+      </div>
+      {/* Keep this space reserved so toggling the button does not resize the scrollport. */}
+      <div className="timeline-jump">
         {!following && (
-          <div className="timeline-jump">
-            <button
-              type="button"
-              className="timeline-jump-button"
-              data-testid="timeline-jump-latest"
-              onClick={jumpToLatest}
-            >
-              <ArrowDown size={14} /> 最新へ
-            </button>
-          </div>
+          <button
+            type="button"
+            className="timeline-jump-button"
+            data-testid="timeline-jump-latest"
+            onClick={jumpToLatest}
+          >
+            <ArrowDown aria-hidden="true" size={14} /> 最新へ
+          </button>
         )}
       </div>
     </GraphTaskContext.Provider>

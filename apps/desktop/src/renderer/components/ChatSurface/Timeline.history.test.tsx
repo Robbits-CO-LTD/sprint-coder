@@ -2,14 +2,20 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { TurnEvent, TurnSnapshot } from '@sprint-coder/contracts';
+import {
+  formatGraphInlineMarker,
+  type TurnEvent,
+  type TurnSnapshot,
+} from '@sprint-coder/contracts';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage, TeamDetail, TurnDiff } from '../../types/sprint-coder';
-import { useAppStore } from '../../store/appStore';
+import { handleTurnEvent, useAppStore } from '../../store/appStore';
 import { OPEN_PROVIDER_SETTINGS_EVENT } from '../../lib/settings-navigation';
 import { Timeline } from './Timeline';
+import { Composer } from './Composer';
+import { timelineOrder } from './Timeline.order';
 
 const initial = useAppStore.getState();
 
@@ -34,11 +40,20 @@ afterEach(() => {
 // the Timeline is mounted in jsdom rather than rendered to static markup.
 async function render(
   interact?: (container: HTMLElement) => void | Promise<void>,
+  withComposer = false,
+  variant: 'main' | 'node' = 'main',
 ): Promise<string> {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const container = document.createElement('div');
   const root = createRoot(container);
-  await act(async () => root.render(<Timeline taskId="task-1" />));
+  await act(async () =>
+    root.render(
+      <>
+        <Timeline taskId="task-1" variant={variant} />
+        {withComposer && <Composer taskId="task-1" />}
+      </>,
+    ),
+  );
   try {
     await interact?.(container);
     return container.innerHTML;
@@ -46,6 +61,46 @@ async function render(
     await act(async () => root.unmount());
   }
 }
+
+it('keeps the latest action outside the scrollport and only focusable while reading history', async () => {
+  useAppStore.setState({
+    messagesByTask: { 'task-1': [message({ id: 'first' })] },
+  });
+  await render(async (container) => {
+    const scrollport = container.querySelector<HTMLElement>('[data-testid="timeline-scroll"]')!;
+    const controls = scrollport.nextElementSibling!;
+    const latest = () =>
+      container.querySelector<HTMLButtonElement>('[data-testid="timeline-jump-latest"]');
+    expect(controls?.classList.contains('timeline-jump')).toBe(true);
+    expect(latest()).toBeNull();
+
+    let top = 600;
+    Object.defineProperties(scrollport, {
+      clientHeight: { value: 400 },
+      scrollHeight: { value: 1000 },
+      scrollTop: {
+        get: () => top,
+        set: (value: number) => {
+          top = Math.min(value, 600);
+        },
+      },
+    });
+    await act(async () => {
+      scrollport.scrollTop = 100;
+      scrollport.dispatchEvent(new Event('scroll'));
+    });
+
+    const button = latest()!;
+    expect(button.parentElement).toBe(controls);
+    expect(button.tabIndex).toBe(0);
+    expect(scrollport.scrollTop).toBe(100);
+
+    await act(async () => button.click());
+    expect(scrollport.scrollTop).toBe(600);
+    expect(scrollport.nextElementSibling).toBe(controls);
+    expect(latest()).toBeNull();
+  });
+});
 
 it('places fixed API and CLI failure guidance on the matching historical Turns', async () => {
   useAppStore.setState({
@@ -447,3 +502,1660 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
       }
     },
   );
+
+function commandCard(id: string) {
+  return {
+    command: {
+      id,
+      taskId: 'task-1',
+      turnId: 'turn-1',
+      callId: id,
+      specDigest: 'a'.repeat(64),
+      executable: id,
+      argv: [],
+      cwd: '/',
+      envDelta: {},
+      purpose: id,
+      risk: 'low' as const,
+      state: 'canceled' as const,
+      pid: null,
+      exitCode: null,
+      signal: null,
+      outputBytes: 0,
+      truncated: false,
+      createdAt: '2026-10-18T00:00:00.000Z',
+      startedAt: null,
+      finishedAt: null,
+    },
+    tail: { lines: [], lastOutputSeq: 0 },
+  };
+}
+
+it('renders each legacy command once even after steering the same Turn', async () => {
+  useAppStore.setState({
+    messagesByTask: {
+      'task-1': [
+        message({ id: 'u' }),
+        message({ id: 'v', content: '追加' }),
+        message({ id: 'a', author: 'assistant', content: '旧本文' }),
+      ],
+    },
+    commandsByTask: { 'task-1': [commandCard('one'), commandCard('two')] },
+  });
+  await render((container) => {
+    expect(container.querySelectorAll('[data-testid="command-card"]')).toHaveLength(2);
+    expect(container.textContent).toMatch(/追加.*旧本文/s);
+  });
+});
+
+function visible(container: HTMLElement) {
+  return Array.from(container.querySelectorAll('.msg-assistant,.command-card__purpose'), (node) =>
+    node.textContent?.trim(),
+  );
+}
+
+function orderedReply(first: string, second: string, last: string, split = false) {
+  const taskId = 'task-1',
+    turnId = 'turn-1';
+  const part = (seq: number, content: string) => ({
+    kind: 'text' as const,
+    messageId: 'a',
+    seq,
+    length: content.length,
+  });
+  const answer = message({
+    id: 'a',
+    author: 'assistant',
+    ...(split
+      ? { workContent: first + second, content: last }
+      : { content: first + second + last }),
+  });
+  useAppStore.setState({
+    selectedTaskId: taskId,
+    messagesByTask: { [taskId]: [message({ id: 'u' }), answer] },
+    terminalTurnsByTask: { [taskId]: new Map([[turnId, answer]]) },
+    commandsByTask: { [taskId]: [commandCard('one'), commandCard('two')] },
+    displayOrdersByTask: {
+      [taskId]: new Map([
+        [
+          turnId,
+          {
+            taskId,
+            turnId,
+            throughSeq: 5,
+            parts: [
+              part(1, first),
+              { kind: 'command', commandId: 'one', seq: 2 },
+              part(3, second),
+              { kind: 'command', commandId: 'two', seq: 4 },
+              part(5, last),
+            ],
+          },
+        ],
+      ]),
+    },
+  });
+}
+
+it.each([true, false])(
+  'orders two commands between repeated footnotes (middle %s)',
+  async (middle) => {
+    const taskId = 'task-1',
+      turnId = 'turn-1';
+    const first = '説明A[^1]\n\n',
+      second = middle ? '説明B[^1]\n\n' : '説明B\n\n';
+    const last = (middle ? '結果' : '結果[^1]') + '\n\n[^1]: 補足本文';
+    const user = message({ id: 'u' });
+    const answer = message({ id: 'a', author: 'assistant', content: first + second + last });
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    const delta = (seq: number, value: string) =>
+      send({ type: 'message.delta', taskId, turnId, seq, messageId: 'a', delta: value });
+    const cards = [commandCard('one').command, commandCard('two').command];
+    send({ type: 'turn.accepted', seq: 1, taskId, turnId, userMessage: user });
+    delta(2, first);
+    send({
+      type: 'command.started',
+      seq: 3,
+      taskId,
+      turnId,
+      command: { ...cards[0]!, state: 'running' },
+    });
+    delta(4, second);
+    send({
+      type: 'command.started',
+      seq: 5,
+      taskId,
+      turnId,
+      command: { ...cards[1]!, state: 'running' },
+    });
+    delta(6, last);
+    const check = (root: HTMLElement) => {
+      expect(visible(root)).toEqual([
+        expect.stringContaining('説明A'),
+        'one',
+        expect.stringContaining('説明B'),
+        'two',
+        expect.stringContaining('結果'),
+      ]);
+      // GFM also uses sup for the second back-reference in the generated footer.
+      const refs = Array.from(root.querySelectorAll('.md-body > p sup'));
+      expect(refs.map((ref) => ref.textContent)).toEqual(['1', '1']);
+      expect(refs.map((ref) => ref.parentElement?.textContent)).toEqual([
+        '説明A1',
+        middle ? '説明B1' : '結果1',
+      ]);
+      expect(root.querySelectorAll('[data-footnotes]')).toHaveLength(1);
+      expect(root.textContent?.split('補足本文')).toHaveLength(2);
+    };
+    await render(async (root) => {
+      check(root);
+      await act(async () => {
+        send({ type: 'command.completed', seq: 7, taskId, turnId, command: cards[0]! });
+        send({ type: 'command.completed', seq: 8, taskId, turnId, command: cards[1]! });
+        send({
+          type: 'turn.completed',
+          seq: 9,
+          taskId,
+          turnId,
+          state: 'completed',
+          diff: [],
+          message: answer,
+        });
+      });
+      check(root);
+    });
+    const order = useAppStore.getState().displayOrdersByTask[taskId]!.get(turnId)!;
+    vi.stubGlobal('sprintCoder', {
+      tasks: { messages: async (id: string) => (id === taskId ? [user, answer] : []) },
+      commands: {
+        list: async (id: string) => (id === taskId ? cards : []),
+        outputTail: async () => ({ items: [] }),
+      },
+      turns: {
+        snapshot: async (id: string) => ({
+          lastSeq: 9,
+          activeTurn: null,
+          queued: [],
+          displayOrders: id === taskId ? [order] : [],
+          knownTurnIds: id === taskId ? [turnId] : [],
+        }),
+        subscribe: () => () => undefined,
+      },
+    });
+    await useAppStore.getState().selectTask('other');
+    await useAppStore.getState().selectTask(taskId);
+    await render(check);
+    useAppStore.setState(initial, true);
+    await useAppStore.getState().selectTask(taskId);
+    await render(check);
+  },
+);
+
+const draftSource =
+  'https://github.com/team/repo に Issue を起票して\n\nタイトル: 配色ボタン\n\n本文: [参照][guide]';
+
+const fence = '\u0060\u0060\u0060';
+it('keeps the command-only row mounted if the turn ends without text', async () => {
+  const taskId = 'task-1',
+    turnId = 'turn-1';
+  const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+  send({ type: 'turn.accepted', taskId, turnId, seq: 1, userMessage: message({ id: 'u' }) });
+  send({
+    type: 'command.started',
+    taskId,
+    turnId,
+    seq: 2,
+    command: { ...commandCard('one').command, state: 'running' },
+  });
+  await render(async (root) => {
+    const original = root.querySelector('.command-card');
+    expect(original).not.toBeNull();
+    await act(async () =>
+      send({ type: 'turn.completed', taskId, turnId, seq: 3, state: 'canceled', diff: [] }),
+    );
+    expect(root.querySelectorAll('.command-card')).toHaveLength(1);
+    expect(root.querySelector('.command-card')).toBe(original);
+  });
+});
+
+function draftRow(kind: string, content = draftSource) {
+  orderedReply('説明A\n\n', '説明B\n\n', content, kind === 'split');
+  if (kind !== 'normal' && kind !== 'legacy') return;
+  const answer = message({ id: 'a', author: 'assistant', content });
+  useAppStore.setState({
+    messagesByTask: { 'task-1': [message({ id: 'u' }), answer] },
+    terminalTurnsByTask: { 'task-1': new Map([['turn-1', answer]]) },
+    displayOrdersByTask: {},
+    ...(kind === 'normal' && { commandsByTask: {} }),
+  });
+}
+
+describe.each(['normal', 'legacy', 'ordered', 'split'])('bound draft %s', (kind) => {
+  it.each([
+    'team/__private__',
+    '\nteam/__private__',
+    '  \n \t\nteam/__private__',
+    'team/_x_',
+    'a-b/.github',
+    'A9/R-1.2_x',
+    'team/a__b',
+    'team/__x__.y_',
+    'team/project.',
+    'team/-_-',
+    'https://github.com/team/__private__/',
+    '[https://github.com/team/__private__](https://github.com/team/__private__)',
+    'a'.repeat(39) + '/' + 'b'.repeat(100),
+  ])('shows the parsed repository %s alongside the original actions', async (target) => {
+    const repo = target
+      .trimStart()
+      .replace(/^\[?https:\/\/github.com\//, '')
+      .split(']')[0]!
+      .replace(/\/$/, '');
+    const value =
+      draftSource.replace('https://github.com/team/repo', target) + ' 参照[^1]\n\n[^1]: 補足';
+    draftRow(kind, value);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    await render(async (root) => {
+      const wrap = root.querySelector('.md-pre-wrap')!;
+      expect(wrap.textContent).toContain(repo);
+      expect(wrap.textContent).not.toContain('team/private');
+      expect(root.querySelectorAll('[data-footnotes] li')).toHaveLength(1);
+      await act(async () => wrap.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(value);
+      await act(async () => transfer(root)!.click());
+      expect(root.querySelector('textarea')?.value).toBe(value);
+      expect(transfer(root)).toBeUndefined();
+      expect(root.querySelector('.md-pre-wrap')).toBeNull();
+      const displayed = Array.from(
+        root.querySelectorAll('.msg-assistant'),
+        (row) => row.textContent,
+      ).join('');
+      expect(displayed).toContain(repo);
+      expect(displayed).not.toContain('team/private');
+      expect(root.querySelectorAll('[data-footnotes] li')).toHaveLength(1);
+    }, true);
+  });
+
+  it('keeps both proposals visible without a combined action', async () => {
+    draftRow(kind, draftSource + '\n' + draftSource);
+    await render((root) => {
+      expect(root.textContent?.split('配色ボタン')).toHaveLength(3);
+      expect(transfer(root)).toBeUndefined();
+      expect(root.querySelector('.md-copy-btn')).toBeNull();
+    });
+  });
+
+  it.each(['switch', 'typed', 'lost', 'generation', 'answer'])(
+    'invalidates both actions before render: %s',
+    async (change) => {
+      draftRow(kind);
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal('navigator', { clipboard: { writeText } });
+      await render(async (root) => {
+        const copy = root.querySelector<HTMLButtonElement>('.md-copy-btn')!;
+        const apply = transfer(root)!;
+        expect(copy).toBeTruthy();
+        expect(apply).toBeTruthy();
+        const state = useAppStore.getState();
+        await act(async () => {
+          if (change === 'typed') useAppStore.setState({ draftByTask: { 'task-1': '既入力' } });
+          if (change === 'switch') useAppStore.setState({ selectedTaskId: 'other' });
+          if (change === 'lost') useAppStore.setState({ terminalTurnsByTask: {} });
+          if (change === 'generation')
+            useAppStore.setState({
+              terminalTurnsByTask: { 'task-1': new Map(state.terminalTurnsByTask['task-1']) },
+            });
+          if (change === 'answer') useAppStore.setState({ messagesByTask: { 'task-1': [] } });
+          copy.click();
+          apply.click();
+        });
+        expect(writeText).not.toHaveBeenCalled();
+        expect(useAppStore.getState().draftByTask['task-1'] ?? '').toBe(
+          change === 'typed' ? '既入力' : '',
+        );
+        expect(root.textContent).not.toContain('コピーしました');
+      }, true);
+    },
+  );
+
+  it('keeps title examples in the body and copies source rather than displayed text', async () => {
+    const value = draftSource + '\nタイトル: 本文の例\n\\[^escape]';
+    draftRow(kind, value);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    await render(async (root) => {
+      const copy = root.querySelector<HTMLButtonElement>('.md-copy-btn')!;
+      expect(transfer(root)).toBeDefined();
+      await act(async () => copy.click());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(value);
+      expect(copy.textContent).toBe('コピーしました');
+      await act(async () => transfer(root)!.click());
+      expect(root.querySelector('textarea')?.value).toBe(value);
+    }, true);
+  });
+});
+
+it.each([true, false])('bound draft resolves its own note once (shared %s)', async (shared) => {
+  const value = draftSource + ' 参照[^1]\n\n[^1]: 固有補足';
+  orderedReply(shared ? '説明A[^1]\n\n' : '説明A\n\n', '説明B\n\n', value, shared);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const refs = Array.from(root.querySelectorAll('.md-body > p sup'));
+    const tail = '本文: [参照][guide] 参照1';
+    expect(refs.map((n) => n.parentElement?.textContent)).toEqual(
+      shared ? ['説明A1', tail] : [tail],
+    );
+    expect(refs.map((n) => n.textContent)).toEqual(shared ? ['1', '1'] : ['1']);
+    expect(root.querySelectorAll('[data-footnotes] li')).toHaveLength(1);
+    expect(root.textContent?.split('固有補足')).toHaveLength(2);
+    await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(value);
+    await act(async () => transfer(root)!.click());
+    expect(root.querySelector('textarea')?.value).toBe(value);
+  }, true);
+});
+
+it.each(['reject', 'missing', 'late'])('bound draft never confirms a %s copy', async (mode) => {
+  draftRow('legacy');
+  let finish = () => {};
+  const writeText = vi.fn(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        if (mode === 'reject') reject(new Error('denied'));
+        finish = resolve;
+      }),
+  );
+  vi.stubGlobal('navigator', mode === 'missing' ? {} : { clipboard: { writeText } });
+  await render(async (root) => {
+    const copy = root.querySelector<HTMLButtonElement>('.md-copy-btn')!;
+    await act(async () => copy.click());
+    if (mode === 'late')
+      await act(async () => {
+        useAppStore.setState({ selectedTaskId: 'other' });
+        finish();
+      });
+    expect(root.textContent).not.toContain('コピーしました');
+    expect(root.textContent).toContain('配色ボタン');
+    expect(useAppStore.getState().draftByTask['task-1'] ?? '').toBe('');
+  });
+});
+
+it('binds a dedicated copy to the original, even if the displayed text changes', async () => {
+  draftRow('normal');
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    root.querySelector('pre code')!.textContent = '表示だけ変更';
+    await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(draftSource);
+  });
+});
+
+it('keeps both ordinary code blocks without choosing one mixed fence', async () => {
+  draftRow('normal', '~~~text\n例\n~~~\n\n' + fencedDraft);
+  await render((root) => {
+    expect(transfer(root)).toBeUndefined();
+    expect(root.querySelectorAll('pre')).toHaveLength(2);
+    expect(root.querySelectorAll('.md-copy-btn')).toHaveLength(2);
+  });
+});
+
+it('keeps the document footer when the final draft is displayed verbatim', async () => {
+  orderedReply('説明A[^1]\n\n', '説明B[^1]\n\n[^1]: 補足本文\n\n', draftSource);
+  await render((root) => {
+    expect(root.querySelector('pre')?.textContent).toBe(draftSource);
+    expect(root.querySelector('[data-footnotes]')?.textContent).toContain('補足本文');
+  });
+});
+
+it('withholds the action while the projected tail is streaming', async () => {
+  const taskId = 'task-1',
+    turnId = 'turn-1';
+  const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+  send({ type: 'turn.accepted', taskId, turnId, seq: 1, userMessage: message({ id: 'u' }) });
+  send({
+    type: 'command.started',
+    taskId,
+    turnId,
+    seq: 2,
+    command: { ...commandCard('one').command, state: 'running' },
+  });
+  send({ type: 'message.delta', taskId, turnId, seq: 3, messageId: 'a', delta: draftSource });
+  await render((root) => {
+    expect(root.querySelector('.msg-assistant')?.textContent).toContain('配色ボタン');
+    expect(transfer(root)).toBeUndefined();
+  });
+});
+const fencedDraft = [fence + 'text', draftSource, fence].join('\n');
+function transfer(root: HTMLElement) {
+  return Array.from(root.querySelectorAll('button')).find(
+    (button) => button.textContent === '起票案を入力欄に入れる',
+  );
+}
+
+it.each([true, false])(
+  'requires positive completion after restore (ordered %s)',
+  async (ordered) => {
+    const taskId = 'task-1',
+      turnId = 'turn-1';
+    orderedReply('説明A\n\n', '説明B\n\n', draftSource);
+    const original = useAppStore.getState();
+    const answer = message({ id: 'a', author: 'assistant', content: draftSource });
+    const completed = { turnId, state: 'completed', assistantMessageId: 'a' };
+    let terminalTurns: (typeof completed)[] | undefined = [completed];
+    vi.stubGlobal('sprintCoder', {
+      tasks: { messages: async () => (ordered ? original.messagesByTask[taskId] : [answer]) },
+      commands: {
+        list: async () => (ordered ? original.commandsByTask[taskId]!.map((c) => c.command) : []),
+        outputTail: async () => ({ items: [] }),
+      },
+      turns: {
+        snapshot: async () => ({
+          lastSeq: 9,
+          activeTurn: null,
+          queued: [],
+          knownTurnIds: [turnId],
+          displayOrders: ordered ? [original.displayOrdersByTask[taskId]!.get(turnId)] : [],
+          terminalTurns,
+        }),
+        subscribe: () => () => undefined,
+      },
+    });
+    const select = () => useAppStore.getState().selectTask(taskId);
+    await select();
+    await render(async (root) => {
+      expect(transfer(root)).toBeDefined();
+      const previous = transfer(root)!;
+      await act(async () => {
+        const pending = select();
+        previous.click();
+        await pending;
+      });
+      expect(useAppStore.getState().draftByTask[taskId] ?? '').toBe('');
+      expect(transfer(root)).toBeDefined();
+      for (terminalTurns of [
+        [],
+        undefined,
+        [{ ...completed, assistantMessageId: 'other' }],
+        [completed, { ...completed, assistantMessageId: 'wrong' }],
+      ]) {
+        await act(select);
+        expect(transfer(root)).toBeUndefined();
+        expect(root.textContent?.split('配色ボタン')).toHaveLength(2);
+        expect(root.querySelector('pre')).toBeNull();
+      }
+      terminalTurns = [completed];
+      await act(select);
+      await act(async () => transfer(root)!.click());
+      expect(useAppStore.getState().draftByTask[taskId]).toBe(draftSource);
+    });
+  },
+);
+
+it.each(['~~~', fence + fence])(
+  'never substitutes a draft spanning a code fence %s',
+  async (marker) => {
+    orderedReply(
+      '説明A\n\n',
+      '説明B\n\n' + marker + 'text\n',
+      draftSource + '\n' + marker + '\n\n補足',
+    );
+    await render((root) => {
+      expect(root.textContent?.split('配色ボタン')).toHaveLength(2);
+      expect(root.textContent).toContain('補足');
+      expect(root.querySelector('pre')?.textContent).toBe(draftSource + '\n');
+      const cardB = root.querySelectorAll('.command-card')[1]!;
+      const after = Array.from(root.querySelectorAll('.md-body p')).find(
+        (p) => p.textContent === '補足',
+      )!;
+      expect(
+        root.querySelector('pre')!.compareDocumentPosition(cardB) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(cardB.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(transfer(root)).toBeUndefined();
+    });
+  },
+);
+
+it('retains the ordinary code copy when an unclosed block owns the whole tail', async () => {
+  orderedReply('説明A\n\n', '説明B\n\n~~~text\n', draftSource);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    expect(transfer(root)).toBeUndefined();
+    expect(root.textContent?.split('配色ボタン')).toHaveLength(2);
+    await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(draftSource + '\n');
+  });
+});
+
+it.each([
+  'typed',
+  'changed task',
+  'node',
+  'existing',
+  'canceled',
+  'multiple',
+  'fences',
+  'incomplete',
+])('protects the composer for %s', async (mode) => {
+  const content =
+    mode === 'multiple'
+      ? draftSource + '\n' + draftSource
+      : mode === 'fences'
+        ? fencedDraft + '\n' + fencedDraft
+        : mode === 'incomplete'
+          ? fence + 'text\n' + draftSource
+          : draftSource;
+  orderedReply('説明A\n\n', '説明B\n\n', content);
+  if (mode === 'canceled')
+    useAppStore.setState({ canceledTurnIdsByTask: { 'task-1': ['turn-1'] } });
+  if (mode === 'existing') useAppStore.setState({ draftByTask: { 'task-1': '既入力' } });
+  await render(
+    async (root) => {
+      const button = transfer(root);
+      if (mode === 'typed' || mode === 'changed task') {
+        expect(button).toBeDefined();
+        await act(async () => {
+          if (mode === 'typed') useAppStore.setState({ draftByTask: { 'task-1': '既入力' } });
+          else useAppStore.setState({ selectedTaskId: 'other' });
+          button!.click();
+        });
+      } else expect(button).toBeUndefined();
+      const expected = ['typed', 'existing'].includes(mode) ? '既入力' : '';
+      expect(useAppStore.getState().draftByTask['task-1'] ?? '').toBe(expected);
+      expect(root.querySelector('textarea')?.value).toBe(expected);
+    },
+    true,
+    mode === 'node' ? 'node' : 'main',
+  );
+});
+
+describe.each(['normal', 'ordered'])('single fence line endings in %s', (kind) => {
+  it.each([
+    ['LF', '\n', ''],
+    ['CRLF', '\r\n', ''],
+    ['LF with trailing space and blank line', '\n', '  \n'],
+    ['CRLF with trailing space and blank line', '\r\n', '  \r\n'],
+  ] as const)('preserves the original transfer and code copy for %s', async (_, eol, suffix) => {
+    const body = draftSource.replaceAll('\n', eol) + suffix;
+    const source = [fence + 'text', body, fence].join(eol);
+    draftRow(kind, source);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    await render(async (root) => {
+      const code = body + '\n';
+      expect(root.querySelector('pre')?.textContent).toBe(code);
+      await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(code);
+      expect(transfer(root)).toBeDefined();
+      await act(async () => transfer(root)!.click());
+      // The original extractor consumes the final LF. The textarea converts CR and CRLF to LF.
+      const original = body + (eol === '\r\n' ? '\r' : '');
+      expect(useAppStore.getState().draftByTask['task-1']).toBe(original);
+      expect(root.querySelector('textarea')?.value).toBe(original.replace(/\r\n?/g, '\n'));
+    }, true);
+  });
+});
+
+it('transfers the single fenced draft and leaves the copy action on its original code', async () => {
+  orderedReply('説明A\n\n', '説明B\n\n', '下書き\n' + fencedDraft);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    expect(root.querySelectorAll('pre')).toHaveLength(1);
+    expect(root.querySelector('pre')?.textContent).toBe(draftSource + '\n');
+    await act(async () => {
+      root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click();
+      transfer(root)!.click();
+    });
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(draftSource + '\n');
+    expect(root.querySelector('textarea')?.value).toBe(draftSource);
+    expect(useAppStore.getState().draftByTask['task-1']).toBe(draftSource);
+  }, true);
+});
+
+it('shares the diagram limit across commands and keeps unsupported graphs as code', async () => {
+  // Oversized line counts prevent actual diagram import, independently of the document budget.
+  const block = fence + 'mermaid\n' + 'a\n'.repeat(301) + fence + '\n\n';
+  orderedReply(block.repeat(2), block.repeat(2), block + fence + 'sprint-graph\ninvalid\n' + fence);
+  await render((root) => {
+    expect(root.querySelectorAll('code.language-mermaid')).toHaveLength(4);
+    expect(root.querySelectorAll('code.language-mermaid-fallback')).toHaveLength(1);
+    expect(root.querySelector('code.language-sprint-graph')?.textContent).toBe('invalid\n');
+    expect(root.querySelectorAll('.md-copy-btn')).toHaveLength(6);
+  });
+});
+
+it('holds an interrupted graph together and only trusts a version saved on this task', async () => {
+  const version = {
+    id: '11111111-1111-4111-8111-111111111111',
+    revision: 1,
+    renderRevision: 1,
+    title: '保存図',
+    kind: 'workflow' as const,
+  };
+  const marker = formatGraphInlineMarker({
+    graphId: version.id,
+    revision: 1,
+    renderRevision: 1,
+    title: version.title,
+    kind: version.kind,
+    nodeCount: 1,
+    edgeCount: 0,
+  });
+  orderedReply(marker.slice(0, 29), marker.slice(29) + '後続\n\n', '結果');
+  useAppStore.setState({
+    graphVersionsByTask: { other: [version] },
+    graphVersionsStateByTask: { 'task-1': 'loaded' },
+  });
+  await render(async (root) => {
+    expect(root.querySelector('[data-testid="inline-graph-card"]')).toBeNull();
+    expect(root.querySelectorAll('code.language-sprint-graph')).toHaveLength(1);
+    const before = root.querySelector('.command-card');
+    await act(async () => useAppStore.setState({ graphVersionsByTask: { 'task-1': [version] } }));
+    expect(root.querySelectorAll('[data-testid="inline-graph-card"]')).toHaveLength(1);
+    expect(visible(root)).toEqual([
+      expect.stringContaining('保存図'),
+      'one',
+      '後続',
+      'two',
+      '結果',
+    ]);
+    expect(root.querySelector('.command-card')).toBe(before);
+  });
+});
+
+it.each([
+  ['説明', '後半', '結果', '説明', '後半', '結果'],
+  ['説明\r', '\n後半', '結果', '説明', '後半', '結果'],
+  ['説明\\', '*後半', '結果', '説明*', '後半', '結果'],
+  ['説明&am', 'p;後半', '結果', '説明&', '後半', '結果'],
+  ['説明\ud83d', '\ude00後半', '結果', '説明😀', '後半', '結果'],
+  ['**説明', '強調**後半', '結果', '説明強調', '後半', '結果'],
+  ['[説明', 'リンク](https://example.org)後半', '結果', '説明リンク', '後半', '結果'],
+  ['\u0060説明', '内側\u0060後半', '結果', '説明内側', '後半', '結果'],
+  ['![説明', '画像](https://example.org)後半', '結果', '説明画像', '後半', '結果'],
+  ['> 説明', '後半', '\n>\n> 結果', '説明', '後半', '結果'],
+  ['3. 説明', '後半', '\n4. 結果', '説明', '後半', '結果'],
+  ['- 説明', '\n  - 後半', '\n  - 結果', '説明', '後半', '結果'],
+])('keeps the smallest complete unit for %j / %j', async (first, second, last, a, b, c) => {
+  for (const suffix of ['', '\n\n[id]: https://example.org']) {
+    orderedReply(first, second, last + suffix);
+    await render((root) => {
+      expect(visible(root)).toEqual([a, 'one', b, 'two', c]);
+      if (first.startsWith('3.'))
+        expect(Array.from(root.querySelectorAll('ol'), (el) => el.start)).toEqual([3, 3, 4]);
+      if (first.startsWith('>')) expect(root.querySelectorAll('blockquote')).toHaveLength(3);
+      if (first.startsWith('-')) expect(root.querySelectorAll('ul ul')).toHaveLength(2);
+      expect(root.querySelector('img, .md-body .command-card')).toBeNull();
+    });
+  }
+});
+
+it('keeps both starts after the same table and before the following paragraph', async () => {
+  orderedReply('| A | B |\n|---|---|\n| one', 'cell | tw', 'ocell |\n\n次の文章');
+  await render((root) => {
+    expect(root.querySelectorAll('table')).toHaveLength(1);
+    expect(visible(root)).toEqual([expect.stringContaining('twocell'), 'one', 'two', '次の文章']);
+  });
+});
+
+it('keeps nested definitions local to the answer, resolves the first and never enables raw HTML', async () => {
+  orderedReply(
+    '> [x]: https://first.example\n\n[前][x]\n\n',
+    '[後][x]\n\n[x]: https://second.example\n\n',
+    '<article><img src="https://example.org"></article>\n\n[mail](mailto:test@example.org) [禁止](javascript:alert) ![画像](https://example.org)',
+  );
+  const prior = useAppStore.getState().messagesByTask['task-1']!;
+  useAppStore.setState({
+    messagesByTask: {
+      'task-1': [
+        ...prior,
+        message({ id: 'next', turnId: 'turn-2', author: 'assistant', content: '[別][x]' }),
+      ],
+    },
+  });
+  await render((root) => {
+    expect(
+      Array.from(root.querySelectorAll('.md-body a'), (el) => el.getAttribute('href')),
+    ).toEqual(['https://first.example', 'https://first.example', 'mailto:test@example.org']);
+    expect(root.querySelector('img,article')).toBeNull();
+    expect(root.querySelectorAll('.command-card')).toHaveLength(2);
+    expect(visible(root).at(-1)).toBe('[別][x]');
+  });
+});
+
+it('retains an expanded card through first text, late definitions, completion and stop of its own turn', async () => {
+  const taskId = 'task-1',
+    turnId = 'turn-1';
+  const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+  const card = commandCard('one');
+  let finishStop!: () => void;
+  const cancel = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        finishStop = resolve;
+      }),
+  );
+  const outputPage = vi.fn(async ({ afterSeq }: { afterSeq: number }) => ({
+    items: [{ text: '出力' + (afterSeq + 1) + '\n', stream: 'stdout', seq: afterSeq + 1 }],
+    eof: true,
+    nextAfterSeq: afterSeq + 1,
+  }));
+  vi.stubGlobal('sprintCoder', { commands: { outputPage }, turns: { cancel } });
+  send({ type: 'turn.accepted', taskId, turnId, seq: 1, userMessage: message({ id: 'u' }) });
+  send({
+    type: 'command.started',
+    taskId,
+    turnId,
+    seq: 2,
+    command: { ...card.command, state: 'running' },
+  });
+  await render(async (root) => {
+    const original = root.querySelector('.command-card')!;
+    await act(async () =>
+      original.querySelector<HTMLButtonElement>('footer button:last-child')!.click(),
+    );
+    const log = original.querySelector<HTMLElement>('div[role=log]')!;
+    expect(log.textContent).toContain('出力1');
+    log.scrollTop = 12;
+    const first = '説明[^1]\n\n',
+      last = '答え[^1]\n\n[^1]: 補足';
+    const delta = (seq: number, value: string) =>
+      send({ type: 'message.delta', taskId, turnId, seq, messageId: 'a', delta: value });
+    await act(async () => delta(3, first));
+    await act(async () =>
+      send({
+        type: 'command.started',
+        taskId,
+        turnId,
+        seq: 4,
+        command: { ...commandCard('two').command, state: 'running' },
+      }),
+    );
+    await act(async () => delta(5, last));
+    await act(async () =>
+      send({
+        type: 'command.output',
+        seq: 6,
+        taskId,
+        turnId,
+        commandId: 'one',
+        outputSeq: 2,
+        text: '出力2',
+        byteLength: 7,
+        stream: 'stdout',
+      }),
+    );
+    expect(log.textContent).toContain('出力2');
+    expect(log.textContent).toContain('出力1');
+    const answer = message({ id: 'a', author: 'assistant', content: first + last });
+    await act(async () =>
+      useAppStore.setState({ messagesByTask: { [taskId]: [message({ id: 'u' }), answer] } }),
+    );
+    expect(root.querySelector('.command-card')).toBe(original);
+    expect(root.querySelectorAll('[data-footnotes]')).toHaveLength(1);
+    await act(async () =>
+      send({
+        type: 'turn.completed',
+        taskId,
+        turnId,
+        seq: 7,
+        state: 'completed',
+        diff: [],
+        message: answer,
+      }),
+    );
+    expect(root.querySelector('.command-card')).toBe(original);
+    expect(root.querySelectorAll('[data-footnotes]')).toHaveLength(1);
+    await act(async () =>
+      send({
+        type: 'turn.accepted',
+        taskId,
+        turnId: 'next',
+        seq: 8,
+        userMessage: message({ id: 'next-u', turnId: 'next' }),
+      }),
+    );
+    expect(root.querySelector('div[role=log]')).toBe(log);
+    expect(log.scrollTop).toBe(12);
+    const stop = original.querySelector<HTMLButtonElement>('footer button')!;
+    await act(async () => stop.click());
+    expect(cancel).toHaveBeenCalledExactlyOnceWith({ taskId, turnId, startNextQueued: false });
+    expect(stop.disabled).toBe(true);
+    await act(async () =>
+      send({
+        type: 'command.completed',
+        seq: 9,
+        taskId,
+        turnId,
+        command: { ...commandCard('two').command, state: 'exited', exitCode: 0 },
+      }),
+    );
+    await act(async () =>
+      send({
+        type: 'command.completed',
+        seq: 9,
+        taskId,
+        turnId,
+        command: { ...commandCard('two').command, state: 'exited', exitCode: 0 },
+      }),
+    );
+    expect(stop.textContent).toBe('停止中…');
+    await act(async () => stop.click());
+    expect(cancel).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      finishStop();
+    });
+    await act(async () =>
+      send({ type: 'command.completed', seq: 10, taskId, turnId, command: card.command }),
+    );
+    expect(root.querySelector('.command-card')).toBe(original);
+    expect(original.classList.contains('command-card--canceled')).toBe(true);
+    expect(original.contains(stop)).toBe(false);
+  });
+});
+
+it.each([true, false])('copies and transfers only the original draft (split %s)', async (split) => {
+  orderedReply('[guide]: https://example.org/help\n\n説明A\n\n', '説明B\n\n', draftSource, split);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const apply = Array.from(root.querySelectorAll('button')).filter(
+      (b) => b.textContent === '起票案を入力欄に入れる',
+    );
+    expect(apply).toHaveLength(1);
+    await act(async () => {
+      root.querySelector<HTMLButtonElement>('.msg-assistant .md-copy-btn')!.click();
+      apply[0]!.click();
+    });
+    expect.soft(writeText).toHaveBeenCalledWith(draftSource);
+    expect.soft(useAppStore.getState().draftByTask['task-1']).toBe(draftSource);
+    expect(root.querySelector('textarea')?.value).toBe(draftSource);
+  }, true);
+});
+
+it.each(['', '- '])(
+  'keeps explanations, starts and repeated answer ordered through cancellation and reselect (prefix %j)',
+  async (prefix) => {
+    const taskId = 'task-1',
+      turnId = 'turn-1',
+      messageId = 'a';
+    const userMessage = message({ id: 'u' });
+    const one = commandCard('one'),
+      two = commandCard('two');
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    const delta = (seq: number, value: string) =>
+      send({ type: 'message.delta', seq, taskId, turnId, messageId, delta: value });
+    send({ type: 'turn.accepted', seq: 1, taskId, turnId, userMessage });
+    delta(2, prefix + '説明');
+    send({
+      type: 'command.started',
+      taskId,
+      turnId,
+      seq: 3,
+      command: { ...one.command, state: 'running' },
+    });
+    const extra = message({ id: 'u2', content: '追加' });
+    useAppStore.setState({ messagesByTask: { [taskId]: [userMessage, extra] } });
+    await render((container) => {
+      expect(visible(container)).toEqual(['説明', 'one']);
+    });
+    delta(4, '\n\n' + prefix + '同文');
+    await render((container) => {
+      expect(visible(container)).toEqual(['説明', 'one', '同文']);
+    });
+    send({
+      type: 'command.started',
+      taskId,
+      turnId,
+      seq: 5,
+      command: { ...two.command, state: 'running' },
+    });
+    const expected = ['説明', 'one', '同文', 'two'];
+    await render(async (container) => {
+      expect(visible(container)).toEqual(expected);
+      const before = container.querySelectorAll('.command-card')[1];
+      await act(async () => {
+        send({
+          type: 'command.output',
+          taskId,
+          turnId,
+          seq: 6,
+          commandId: 'two',
+          outputSeq: 1,
+          stream: 'stdout',
+          text: 'out',
+          byteLength: 3,
+        });
+        send({ type: 'command.completed', taskId, turnId, seq: 7, command: two.command });
+        send({
+          type: 'command.completed',
+          taskId,
+          turnId,
+          seq: 8,
+          command: { ...one.command, state: 'exited', exitCode: 0 },
+        });
+      });
+      expect(container.querySelectorAll('.command-card')[1]).toBe(before);
+      expect(before?.classList.contains('command-card--canceled')).toBe(true);
+      expect(visible(container)).toEqual(expected);
+      await act(async () => delta(9, '\n\n' + prefix + '同文'));
+      expect(visible(container)).toEqual([...expected, '同文']);
+      const answer = message({
+        id: 'a',
+        author: 'assistant',
+        content: prefix + '同文',
+        workContent: prefix + '説明\n\n' + prefix + '同文',
+      });
+      await act(async () =>
+        send({
+          type: 'turn.completed',
+          taskId,
+          turnId,
+          seq: 10,
+          state: 'completed',
+          diff: [],
+          message: answer,
+        }),
+      );
+      expect(visible(container)).toEqual([...expected, '同文']);
+      await act(async () =>
+        useAppStore.setState({
+          turnByTask: {},
+          commandsByTask: { [taskId]: [two, one] },
+          messagesByTask: {
+            [taskId]: [
+              userMessage,
+              answer,
+              extra,
+              message({ id: 'another', author: 'assistant', content: '別の返信' }),
+            ],
+          },
+        }),
+      );
+      expect(visible(container)).toEqual([...expected, '同文', '別の返信']);
+      expect(container.querySelectorAll('[data-testid="user-message"]')).toHaveLength(2);
+      expect(container.querySelector('[data-testid="team-work-transcript"]')).toBeNull();
+    });
+  },
+);
+
+it('does not split a Markdown fence or borrow a command from another Task', async () => {
+  const first = '\u0060\u0060\u0060text\ninside';
+  const content = first + ' block\n\u0060\u0060\u0060\n\n結果';
+  const foreign = commandCard('foreign');
+  foreign.command.taskId = 'other';
+  useAppStore.setState({
+    messagesByTask: {
+      'task-1': [message({ id: 'u' }), message({ id: 'a', author: 'assistant', content })],
+    },
+    commandsByTask: { 'task-1': [foreign, commandCard('one')] },
+    displayOrdersByTask: {
+      'task-1': new Map([
+        [
+          'turn-1',
+          {
+            taskId: 'task-1',
+            turnId: 'turn-1',
+            throughSeq: 3,
+            parts: [
+              { kind: 'text', seq: 1, messageId: 'a', length: first.length },
+              { kind: 'command', seq: 2, commandId: 'one' },
+              { kind: 'text', seq: 3, messageId: 'a', length: content.length - first.length },
+            ],
+          },
+        ],
+      ]),
+    },
+  });
+  await render((container) => {
+    expect(container.querySelectorAll('pre')).toHaveLength(1);
+    expect(container.querySelector('pre')?.textContent).toContain('inside block');
+    expect(visible(container).slice(1)).toEqual(['one', '結果']);
+  });
+});
+
+it.each(['legacy', 'empty', 'omitted'])(
+  'restores a running card only when its start is known (%s)',
+  async (format) => {
+    const legacy = format === 'legacy';
+    const taskId = 'task-1',
+      turnId = 'turn-1';
+    const card = commandCard('one');
+    const running = {
+      ...card.command,
+      state: 'running' as const,
+      startedAt: card.command.createdAt,
+    };
+    const snapshot: TurnSnapshot = {
+      lastSeq: legacy ? 4 : 3,
+      activeTurn: {
+        turnId,
+        stage: 'executing',
+        startedAtEpochMs: 1000,
+        messageId: 'a',
+        streamedText: '説明',
+      },
+      ...(!legacy && { knownTurnIds: [turnId] }),
+      ...(format === 'empty' && { displayOrders: [] }),
+      queued: [],
+      contextUsage: { usedTokens: 0, hardCapTokens: 100, projectTokens: 0, fragments: [] },
+      pendingApprovals: [],
+      activatedSkills: [],
+      latestTurnDiff: null,
+      interruptedTurnIds: [],
+      canceledTurnIds: [],
+      autoDecisions: [],
+      autoDecisionCounts: [],
+    };
+    let send!: (event: TurnEvent) => void;
+    vi.stubGlobal('sprintCoder', {
+      tasks: { messages: async () => [message({ id: 'u' }), message({ id: 'extra' })] },
+      turns: {
+        snapshot: async () => snapshot,
+        subscribe: (_: string, listener: typeof send) => {
+          send = listener;
+          return () => undefined;
+        },
+      },
+      commands: { list: async () => [running], outputTail: async () => ({ items: [] }) },
+    });
+    await useAppStore.getState().selectTask(taskId);
+    await render(async (container) => {
+      const cards = () => container.querySelectorAll('.command-card');
+      const stop = () =>
+        Array.from(container.querySelectorAll('button')).filter(
+          (b) => b.textContent === 'この実行を停止',
+        );
+      expect(cards()).toHaveLength(legacy ? 1 : 0);
+      expect(stop()).toHaveLength(legacy ? 1 : 0);
+      if (!legacy)
+        await act(async () =>
+          send({ type: 'command.started', taskId, turnId, seq: 4, command: running }),
+        );
+      expect(stop()).toHaveLength(1);
+      const before = cards()[0];
+      await act(async () =>
+        send({
+          type: 'command.output',
+          taskId,
+          turnId,
+          seq: 5,
+          commandId: 'one',
+          outputSeq: 1,
+          stream: 'stdout',
+          text: 'out',
+          byteLength: 3,
+        }),
+      );
+      expect(cards()[0]).toBe(before);
+      expect(container.textContent).toContain('out');
+      await act(async () =>
+        send({ type: 'message.delta', taskId, turnId, seq: 6, messageId: 'a', delta: '続き' }),
+      );
+      expect(stop()).toHaveLength(1);
+      expect(container.textContent).toContain('説明続き');
+      await act(async () =>
+        send({ type: 'command.completed', taskId, turnId, seq: 7, command: card.command }),
+      );
+      expect(cards()).toHaveLength(1);
+      expect(stop()).toHaveLength(0);
+      expect(cards()[0]?.classList.contains('command-card--canceled')).toBe(true);
+      await act(async () =>
+        send({
+          type: 'turn.completed',
+          taskId,
+          turnId,
+          seq: 8,
+          state: 'completed',
+          diff: [],
+          message: message({ id: 'a', author: 'assistant', content: '説明続き' }),
+        }),
+      );
+      expect(cards()).toHaveLength(1);
+      expect(container.textContent?.split('説明続き')).toHaveLength(2);
+    });
+  },
+);
+
+it.each([
+  ['説明[^1]', '[^1]: 補足内容\n\n結果', 'note'],
+  ['説明[^1] と補足[^1]', '[^1]: 補足内容\n\n結果', 'note'],
+  ['説明[^1]\n\n[^1]: 補足内容', '結果', 'note'],
+  ['説明[^1]', '結果\n\n[^1]: 補足内容', 'note'],
+  [
+    '説明[^1]',
+    '結果\n\n[^1]: 補足内容 [参照][guide]\n\n[guide]: https://example.org/help',
+    'linked-note',
+  ],
+  ['説明[参照][guide]', '結果\n\n[guide]: file:///invalid', 'unsafe'],
+  ['説明[参照][guide]', '[guide]: https://example.org/help\n\n結果', 'link'],
+  ['[guide]: https://example.org/help\n\n説明', '[参照][guide]結果', 'reverse'],
+  ['説明[参照][guide]\n\n[guide]: https://example.org/help', '結果', 'local'],
+])(
+  'preserves document references across command boundaries: %s / %s',
+  async (first, second, kind) => {
+    const taskId = 'task-1',
+      turnId = 'turn-1';
+    const prefix = first + '\n\n',
+      content = prefix + second;
+    const user = message({ id: 'u' }),
+      answer = message({ id: 'a', author: 'assistant', content });
+    const card = commandCard('one');
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    send({ type: 'turn.accepted', taskId, turnId, seq: 1, userMessage: user });
+    send({ type: 'message.delta', seq: 2, taskId, turnId, messageId: 'a', delta: prefix });
+    send({
+      type: 'command.started',
+      seq: 3,
+      taskId,
+      turnId,
+      command: { ...card.command, state: 'running' },
+    });
+    send({ type: 'message.delta', seq: 4, taskId, turnId, messageId: 'a', delta: second });
+    const check = (container: HTMLElement) => {
+      const state = useAppStore.getState();
+      const active = state.turnByTask[taskId];
+      const projected = timelineOrder(
+        taskId,
+        state.messagesByTask[taskId]!,
+        state.commandsByTask[taskId]!,
+        state.displayOrdersByTask[taskId],
+        active?.status === 'running' ? active : undefined,
+      );
+      const pieces = projected.byReply.get('a') ?? projected.live;
+      expect(pieces.map((piece) => (piece.kind === 'text' ? piece.content : '')).join('')).toBe(
+        content,
+      );
+      expect(container.querySelectorAll('.command-card')).toHaveLength(1);
+      if (kind === 'note' || kind === 'linked-note') {
+        expect(container.querySelectorAll('[data-footnotes]')).toHaveLength(1);
+        expect(container.textContent?.split('補足内容')).toHaveLength(2);
+      }
+      if (kind === 'unsafe') {
+        expect(container.querySelector('a')).toBeNull();
+        expect(container.querySelector('.md-link-plain')?.textContent).toBe('参照');
+      } else if (kind !== 'note') {
+        expect(container.querySelectorAll('a[href="https://example.org/help"]')).toHaveLength(1);
+      }
+      const text = visible(container);
+      expect(text[0]).toContain('説明');
+      expect(text[1]).toBe('one');
+      expect(text[2]).toContain('結果');
+    };
+    await render(check);
+    send({ type: 'command.completed', seq: 5, taskId, turnId, command: card.command });
+    send({
+      type: 'turn.completed',
+      seq: 6,
+      taskId,
+      turnId,
+      state: 'completed',
+      diff: [],
+      message: answer,
+    });
+    await render(check);
+    const order = useAppStore.getState().displayOrdersByTask[taskId]!.get(turnId)!;
+    vi.stubGlobal('sprintCoder', {
+      tasks: { messages: async () => [user, answer] },
+      commands: { list: async () => [card.command], outputTail: async () => ({ items: [] }) },
+      turns: {
+        snapshot: async () => ({
+          lastSeq: 6,
+          activeTurn: null,
+          queued: [],
+          displayOrders: [order],
+          knownTurnIds: [turnId],
+        }),
+        subscribe: () => () => undefined,
+      },
+    });
+    await useAppStore.getState().selectTask(taskId);
+    await render(check);
+    useAppStore.setState(initial, true);
+    await useAppStore.getState().selectTask(taskId);
+    expect(useAppStore.getState().messagesByTask[taskId]?.[1]?.content).toBe(content);
+    await render(check);
+  },
+);
+
+it.each([false, true])(
+  'retains the open command through Goal completion (summary %s)',
+  async (summary) => {
+    const taskId = 'task-1',
+      turnId = 'turn-1';
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    const result = summary ? draftSource : '回答';
+    const report =
+      '```sprint-goal\n' +
+      JSON.stringify({ turnId, status: 'achieved', summary: result }) +
+      '\n```';
+    const delta = (seq: number, value: string) =>
+      send({ type: 'message.delta', taskId, turnId, seq, messageId: 'a', delta: value });
+    send({ type: 'turn.accepted', taskId, turnId, seq: 1, userMessage: message({ id: 'u' }) });
+    delta(2, '説明\n\n');
+    send({
+      type: 'command.started',
+      taskId,
+      turnId,
+      seq: 3,
+      command: { ...commandCard('one').command, state: 'running' },
+    });
+    delta(4, summary ? report.slice(0, 10) : result + '\n');
+    send({
+      type: 'command.started',
+      taskId,
+      turnId,
+      seq: 5,
+      command: { ...commandCard('two').command, state: 'running' },
+    });
+    delta(6, summary ? report.slice(10) : report);
+    await render(async (root) => {
+      const card = root.querySelector('.command-card')!;
+      await act(async () =>
+        card.querySelector<HTMLButtonElement>('footer button:last-child')!.click(),
+      );
+      const log = card.querySelector<HTMLElement>('[role=log]')!;
+      log.scrollTop = 12;
+      await act(async () =>
+        send({
+          type: 'turn.completed',
+          taskId,
+          turnId,
+          seq: 7,
+          state: 'completed',
+          diff: [],
+          message: message({ id: 'a', author: 'assistant', workContent: '説明', content: result }),
+        }),
+      );
+      expect(root.querySelector('.command-card')).toBe(card);
+      expect(card.querySelector('[role=log]')).toBe(log);
+      expect(log.scrollTop).toBe(12);
+      expect(root.querySelectorAll('.command-card')).toHaveLength(2);
+      expect(root.textContent?.split('説明')).toHaveLength(2);
+      expect(root.textContent).not.toContain('sprint-goal');
+      expect(root.textContent?.split(summary ? '配色ボタン' : '回答')).toHaveLength(2);
+      expect(transfer(root)).toBeUndefined();
+      expect(root.querySelector('.md-pre-wrap')).toBeNull();
+    });
+  },
+);
+
+const literalDraft = draftSource.replace('https://github.com/team/repo', 'team/__private__');
+
+function goalCardAnswer(
+  work: string,
+  answer: string,
+  mode: 'split' | 'unsplit' | 'across' | 'summary' | 'corrupt' = 'summary',
+) {
+  const taskId = 'task-1',
+    turnId = 'turn-1';
+  const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+  useAppStore.setState({ selectedTaskId: taskId });
+  const summary = mode === 'summary' || mode === 'corrupt';
+  const report =
+    fence +
+    'sprint-goal\n' +
+    JSON.stringify({
+      turnId: mode === 'corrupt' ? 'turn-2' : turnId,
+      status: 'achieved',
+      summary: summary ? answer : '完了',
+    }) +
+    '\n' +
+    fence;
+  const delta = (seq: number, value: string) =>
+    send({ type: 'message.delta', taskId, turnId, seq, messageId: 'a', delta: value });
+  const card = (seq: number, id: string) =>
+    send({
+      type: 'command.started',
+      taskId,
+      turnId,
+      seq,
+      command: { ...commandCard(id).command, state: 'running' },
+    });
+  send({ type: 'turn.accepted', taskId, turnId, seq: 1, userMessage: message({ id: 'u' }) });
+  delta(2, work + '\n\n');
+  card(3, 'one');
+  const tail = (summary ? '' : answer + '\n\n') + report;
+  const cut = mode === 'across' ? 8 : tail.length - report.length + 10;
+  delta(4, tail.slice(0, cut));
+  card(5, 'two');
+  delta(6, tail.slice(cut));
+  send({
+    type: 'turn.completed',
+    taskId,
+    turnId,
+    seq: 7,
+    state: 'completed',
+    diff: [],
+    message: message({
+      id: 'a',
+      author: 'assistant',
+      ...(mode === 'unsplit'
+        ? { content: work + '\n\n' + answer }
+        : { workContent: work, content: answer }),
+    }),
+  });
+  const order = useAppStore.getState().displayOrdersByTask[taskId]!.get(turnId)!;
+  if (mode === 'corrupt') expect(order.conclusion).toBeUndefined();
+  else expect(order.conclusion?.summary).toBe(summary);
+  return order;
+}
+
+it.each(['normal', 'ordered', 'split'])(
+  'keeps the target literal when emphasis ends on another line (%s)',
+  async (kind) => {
+    const value = 'team/__private に Issue を起票して\nタイトル: 修正__\n本文: **確認**';
+    draftRow(kind, value);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    await render(async (root) => {
+      const text = () =>
+        Array.from(root.querySelectorAll('.msg-assistant'), (row) => row.textContent).join('');
+      expect(text()).toContain('team/__private');
+      expect(text()).not.toContain('team/private');
+      expect(root.querySelector('.md-pre-wrap strong')?.textContent).toBe('確認');
+      await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(value);
+      await act(async () => transfer(root)!.click());
+      expect(root.querySelector('textarea')?.value).toBe(value);
+      expect(text()).toContain('team/__private');
+      expect(transfer(root)).toBeUndefined();
+    }, true);
+  },
+);
+
+it('keeps a split proposal actionable before a card inside the removed report', async () => {
+  goalCardAnswer('説明', literalDraft, 'split');
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const cards = root.querySelectorAll('.command-card');
+    const draft = root.querySelector('.md-pre-wrap');
+    expect(root.textContent).toContain('team/__private__');
+    expect(draft).not.toBeNull();
+    expect(
+      cards[0]!.compareDocumentPosition(draft!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      draft!.compareDocumentPosition(cards[1]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    const use = transfer(root)!;
+    const copy = draft!.querySelector<HTMLButtonElement>('.md-copy-btn')!;
+    await act(async () => copy.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(literalDraft);
+    await act(async () => use.click());
+    expect(root.querySelector('textarea')?.value).toBe(literalDraft);
+    expect(transfer(root)).toBeUndefined();
+    expect(root.querySelectorAll('.command-card')[1]).toBe(cards[1]);
+    expect(
+      Array.from(root.querySelectorAll('.msg-assistant'), (row) => row.textContent).join(''),
+    ).toContain('team/__private__');
+  }, true);
+});
+
+it.each(['unsplit', 'across'] as const)(
+  'does not authorize earlier or divided text (%s)',
+  async (mode) => {
+    goalCardAnswer('説明', literalDraft, mode);
+    await render((root) => {
+      expect(root.querySelectorAll('.command-card')).toHaveLength(2);
+      expect(transfer(root)).toBeUndefined();
+      expect(root.querySelector('.md-pre-wrap')).toBeNull();
+    });
+  },
+);
+
+it.each(['valid', 'omitted', 'corrupt'] as const)(
+  'never enables actions on a mismatched projection (%s)',
+  async (mode) => {
+    const order = goalCardAnswer('説明', literalDraft, mode === 'corrupt' ? 'corrupt' : 'summary');
+    if (mode === 'omitted') {
+      const { conclusion, ...without } = order;
+      expect(conclusion?.summary).toBe(true);
+      useAppStore.setState({ displayOrdersByTask: { 'task-1': new Map([['turn-1', without]]) } });
+    }
+    await render((root) => {
+      expect(root.textContent?.split('配色ボタン')).toHaveLength(2);
+      expect(root.querySelectorAll('.command-card')).toHaveLength(2);
+      expect(transfer(root)).toBeUndefined();
+      expect(root.querySelector('.md-pre-wrap')).toBeNull();
+    });
+  },
+);
+
+it('rejects stale draft actions when an order stops matching its answer', async () => {
+  draftRow('ordered', literalDraft);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const use = transfer(root)!;
+    const copy = root.querySelector<HTMLButtonElement>('.md-copy-btn')!;
+    const order = useAppStore.getState().displayOrdersByTask['task-1']!.get('turn-1')!;
+    const parts = order.parts.map((part) =>
+      part.kind === 'text' ? { ...part, length: part.length + 1 } : part,
+    );
+    await act(async () => {
+      useAppStore.setState({
+        displayOrdersByTask: { 'task-1': new Map([['turn-1', { ...order, parts }]]) },
+      });
+      use.click();
+      copy.click();
+    });
+    expect(writeText).not.toHaveBeenCalled();
+    expect(useAppStore.getState().draftByTask['task-1'] ?? '').toBe('');
+    expect(transfer(root)).toBeUndefined();
+  });
+});
+
+it('shares footnotes and diagram limits with a trailing Goal summary', async () => {
+  const block = fence + 'mermaid\n' + 'a\n'.repeat(301) + fence + '\n\n';
+  goalCardAnswer(
+    '説明[^1]\n\n' + block.repeat(4).trimEnd(),
+    '要約\n\n[^1]: 固有補足\n\n' + block.trimEnd(),
+  );
+  await render((root) => {
+    expect(root.querySelectorAll('code.language-mermaid')).toHaveLength(4);
+    expect(root.querySelectorAll('code.language-mermaid-fallback')).toHaveLength(1);
+    expect(root.querySelectorAll('sup')).toHaveLength(1);
+    expect(root.querySelectorAll('[data-footnotes] li')).toHaveLength(1);
+    expect(root.textContent?.split('固有補足')).toHaveLength(2);
+    expect(root.textContent?.split('要約')).toHaveLength(2);
+    const summary = Array.from(root.querySelectorAll('p')).find((p) => p.textContent === '要約')!;
+    expect(
+      root.querySelectorAll('.command-card')[1]!.compareDocumentPosition(summary) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(transfer(root)).toBeUndefined();
+  });
+});
+
+it('keeps the summary after all cards even if the work fence is unclosed', async () => {
+  goalCardAnswer('~~~text\n作業中', '独立した要約');
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const summary = Array.from(root.querySelectorAll('p')).find(
+      (p) => p.textContent === '独立した要約',
+    )!;
+    expect(
+      root.querySelectorAll('.command-card')[1]!.compareDocumentPosition(summary) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(root.querySelector('pre')?.textContent).toBe('作業中\n');
+    await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('作業中\n');
+    expect(transfer(root)).toBeUndefined();
+  });
+});
+
+it.each(['<!-- 注記', '<pre>例', '~~~~text\n作業中'])(
+  'isolates an unfinished block from a summary with references (%s)',
+  async (open) => {
+    goalCardAnswer('説明[^1]\n\n' + open, '**独立した要約**\n\n[^1]: 注釈本文');
+    await render((root) => {
+      const summary = root.querySelector('strong');
+      expect(summary?.textContent).toBe('独立した要約');
+      expect(
+        root.querySelectorAll('.command-card')[1]!.compareDocumentPosition(summary!) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(root.querySelectorAll('sup')).toHaveLength(1);
+      expect(root.querySelectorAll('[data-footnotes] li')).toHaveLength(1);
+      expect(root.textContent?.split('注釈本文')).toHaveLength(2);
+      expect(transfer(root)).toBeUndefined();
+    });
+  },
+);
+
+it.each([true, false])(
+  'preserves ordinary code copy without reauthorizing a broken projection (request %s)',
+  async (request) => {
+    goalCardAnswer('説明', fence + 'text\n' + literalDraft + '\n' + fence, 'corrupt');
+    if (!request) {
+      const saved = useAppStore.getState().messagesByTask['task-1']!;
+      useAppStore.setState({
+        messagesByTask: { 'task-1': saved.filter((row) => row.author !== 'user') },
+      });
+    }
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    await render(async (root) => {
+      expect(transfer(root)).toBeUndefined();
+      expect(root.querySelectorAll('.command-card')).toHaveLength(2);
+      expect(root.querySelectorAll('.md-copy-btn')).toHaveLength(1);
+      await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(literalDraft + '\n');
+      expect(root.querySelector('textarea')?.value).toBe('');
+    }, true);
+  },
+);
+
+it.each([1, 2])('keeps a normal split proposal before %i trailing cards', async (count) => {
+  orderedReply('説明\n\n', '補足\n\n', literalDraft, true);
+  const order = useAppStore.getState().displayOrdersByTask['task-1']!.get('turn-1')!;
+  const cards = Array.from({ length: count }, (_, i) => commandCard('after-' + i));
+  const parts = [
+    ...order.parts,
+    ...cards.map((card, i) => ({
+      kind: 'command' as const,
+      seq: 6 + i,
+      commandId: card.command.id,
+    })),
+  ];
+  useAppStore.setState({
+    commandsByTask: { 'task-1': [commandCard('one'), commandCard('two'), ...cards] },
+    displayOrdersByTask: {
+      'task-1': new Map([['turn-1', { ...order, throughSeq: 5 + count, parts }]]),
+    },
+  });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const rows = root.querySelectorAll('.command-card');
+    expect(rows).toHaveLength(2 + count);
+    expect(root.textContent).toContain('team/__private__');
+    expect(root.textContent).not.toContain('team/private');
+    const use = transfer(root)!;
+    expect(use.compareDocumentPosition(rows[2]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(literalDraft);
+    await act(async () => use.click());
+    expect(root.querySelector('textarea')?.value).toBe(literalDraft);
+    expect(root.querySelectorAll('.command-card')[2]).toBe(rows[2]);
+    expect(root.textContent).toContain('team/__private__');
+    expect(transfer(root)).toBeUndefined();
+  }, true);
+});
+
+it('withdraws stale actions when the next snapshot lacks both order and owner', async () => {
+  draftRow('legacy', literalDraft);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const use = transfer(root)!;
+    const copy = root.querySelector<HTMLButtonElement>('.md-copy-btn')!;
+    await act(async () => {
+      useAppStore.setState({ terminalTurnsByTask: { 'task-1': new Map() } });
+      use.click();
+      copy.click();
+    });
+    expect(writeText).not.toHaveBeenCalled();
+    expect(root.querySelector('textarea')?.value).toBe('');
+    expect(root.textContent).toContain('team/__private__');
+    expect(transfer(root)).toBeUndefined();
+    expect(root.querySelector('.md-copy-btn')).toBeNull();
+  }, true);
+});
+
+describe.each(['excluded', 'partial', 'legacy'] as const)('fallback placement (%s)', (mode) => {
+  it.each([false, true])(
+    'keeps the stored answer separate from work (request %s)',
+    async (request) => {
+      const answer = fence + 'text\n' + literalDraft + '\n' + fence;
+      goalCardAnswer('説明', answer, mode === 'legacy' ? 'split' : 'summary');
+      const current = useAppStore.getState();
+      const order = current.displayOrdersByTask['task-1']!.get('turn-1')!;
+      const { conclusion, ...partial } = order;
+      expect(conclusion).toBeDefined();
+      const saved = current.messagesByTask['task-1']!;
+      useAppStore.setState({
+        messagesByTask: { 'task-1': saved.filter((row) => request || row.author !== 'user') },
+        displayOrdersByTask: mode === 'partial' ? { 'task-1': new Map([['turn-1', partial]]) } : {},
+        ...(mode === 'excluded' && { terminalTurnsByTask: { 'task-1': new Map() } }),
+      });
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal('navigator', { clipboard: { writeText } });
+      await render(async (root) => {
+        expect(root.querySelectorAll('.command-card')).toHaveLength(2);
+        expect(root.querySelectorAll('.md-copy-btn')).toHaveLength(1);
+        await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+        expect(writeText).toHaveBeenCalledExactlyOnceWith(literalDraft + '\n');
+        expect(root.textContent?.split('配色ボタン')).toHaveLength(2);
+        expect(root.textContent).toContain('team/__private__');
+        if (mode === 'legacy') {
+          expect(transfer(root)).toBeDefined();
+          await act(async () => transfer(root)!.click());
+          expect(root.querySelector('textarea')?.value).toBe(literalDraft);
+        } else {
+          expect(transfer(root)).toBeUndefined();
+          expect(root.querySelector('textarea')?.value).toBe('');
+        }
+        await act(async () => useAppStore.setState({ draftByTask: { 'task-1': '既入力' } }));
+        expect(transfer(root)).toBeUndefined();
+        writeText.mockClear();
+        await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+        expect(writeText).toHaveBeenCalledExactlyOnceWith(literalDraft + '\n');
+        expect(root.querySelector('textarea')?.value).toBe('既入力');
+      }, true);
+    },
+  );
+});
+
+it('retains plain legacy actions without a request even after an open work fence', async () => {
+  goalCardAnswer('~~~text\n説明', literalDraft, 'split');
+  const saved = useAppStore.getState().messagesByTask['task-1']!;
+  useAppStore.setState({
+    messagesByTask: { 'task-1': saved.filter((row) => row.author !== 'user') },
+    displayOrdersByTask: {},
+  });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  await render(async (root) => {
+    const buttons = root.querySelectorAll<HTMLButtonElement>('.md-copy-btn');
+    expect(buttons).toHaveLength(2);
+    await act(async () => buttons[0]!.click());
+    expect(writeText).toHaveBeenLastCalledWith('説明\n');
+    await act(async () => buttons[1]!.click());
+    expect(writeText).toHaveBeenLastCalledWith(literalDraft);
+    await act(async () => transfer(root)!.click());
+    expect(root.querySelector('textarea')?.value).toBe(literalDraft);
+    expect(transfer(root)).toBeUndefined();
+    expect(root.querySelectorAll('.md-copy-btn')).toHaveLength(1);
+  }, true);
+});

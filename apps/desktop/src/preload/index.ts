@@ -104,6 +104,7 @@ import {
   skillCatalogRequestSchema,
   skillCatalogItemSchema,
   skillExportInputSchema,
+  contextInputEventSchema,
   reasoningBatchSchema,
   runtimeStatusSchema,
   updateCheckResultSchema,
@@ -180,6 +181,8 @@ import {
   turnQueueInputSchema,
   turnQueueResultSchema,
   turnSnapshotSchema,
+  contextPreviewInputSchema,
+  contextPreviewResultSchema,
   turnStartInputSchema,
   turnStartResultSchema,
   turnSkillSelectionsSchema,
@@ -825,6 +828,35 @@ const api: SprintCoderApi = {
         taskId,
       }),
   },
+  contextPreview: {
+    estimate: async (input) => {
+      const { taskId, connectionId, modelId, generation } = input;
+      const result = await invoke(
+        IPC_CHANNELS.contextPreview,
+        contextPreviewInputSchema,
+        contextPreviewResultSchema,
+        input,
+      );
+      if (
+        result.taskId !== taskId ||
+        result.connectionId !== connectionId ||
+        result.modelId !== modelId ||
+        result.generation !== generation
+      )
+        throw new Error('Mismatched context preview');
+      return result;
+    },
+  },
+  contextInput: {
+    subscribe: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, raw: unknown) => {
+        const parsed = contextInputEventSchema.safeParse(raw);
+        if (parsed.success) listener(parsed.data);
+      };
+      ipcRenderer.on(IPC_CHANNELS.contextInputEvent, handler);
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.contextInputEvent, handler);
+    },
+  },
   reasoning: {
     // Push-only, and unfiltered by taskId here on purpose: the batch carries its own taskId/turnId
     // and the store decides relevance, mirroring how the Team subscription is shaped. Unknown
@@ -1353,7 +1385,10 @@ const api: SprintCoderApi = {
   },
   turns: {
     start: (input) =>
-      invoke(IPC_CHANNELS.turnsStart, turnStartInputSchema, turnStartResultSchema, input),
+      invoke(IPC_CHANNELS.turnsStart, turnStartInputSchema, turnStartResultSchema, {
+        ...input,
+        skills: input.skills ?? [],
+      }),
     queue: (input) =>
       invoke(IPC_CHANNELS.turnsQueue, turnQueueInputSchema, turnQueueResultSchema, input),
     steer: (input) => invoke(IPC_CHANNELS.turnsSteer, turnSteerInputSchema, z.undefined(), input),

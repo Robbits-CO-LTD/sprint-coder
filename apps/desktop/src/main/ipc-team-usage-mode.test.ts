@@ -2,7 +2,7 @@ import { TurnStreamingResources } from './turn-streaming-resources';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { IPC_CHANNELS, type PublicError, type RuntimeKind } from '@sprint-coder/contracts';
 import type { ToolCatalogSnapshot } from '@sprint-coder/domain';
-import { IpcRouter, teamUsageOfferAvailable } from './ipc';
+import { IpcRouter, teamUsageOfferAvailable, validatePersistentTurn } from './ipc';
 import { createEmptyToolCatalogSnapshot, MANAGED_EXEC_COMMAND_TOOL } from './default-tools';
 import type { StartedTurn } from './persistence';
 import type { RuntimeHostClient } from './runtime-host';
@@ -51,7 +51,11 @@ type LeaderMcpOption = {
   toolNames: readonly string[];
 };
 type RouterProbe = {
-  startSelectedRuntime(started: StartedTurn): Promise<void>;
+  startSelectedRuntime(
+    started: StartedTurn,
+    direct?: boolean,
+    persistent?: { epoch: number; revision: string; timeoutMs?: number },
+  ): Promise<void>;
   registerLeaderMcp(
     turnId: string,
     taskId: string,
@@ -139,6 +143,7 @@ function createHarness(
     turnWorkspaceByTurn: new Map(),
     runtimeDiagnosticContextByTurn: new Map(),
     attachmentCapabilityByTurn: new Map(),
+    attachmentCustodyByTurn: new Map(),
     assertTurnWorkspaceHealthy: vi.fn(async () => undefined),
     pushRuntimeStatus: vi.fn(),
     prepareContext,
@@ -215,6 +220,44 @@ afterEach(() => {
 });
 
 describe('Team usage mode in dispatch', () => {
+  it.each([0, 1])(
+    'only dispatches a direct persistent turn when its model epoch still matches (%s)',
+    async (epoch) => {
+      const h = createHarness();
+      const model = 'gpt-6.3-astra';
+      const turn = {
+        ...offered('explicit', '短く答えて'),
+        runtimeKind: 'codex' as const,
+        model,
+        modelSelection: {
+          connectionId: 'builtin:codex-cli',
+          requestedProvider: 'openai',
+          requestedModel: model,
+        },
+      };
+      Object.assign(h.router, { selectionEpoch: 0, persistentCurrent: () => true });
+      validatePersistentTurn(turn);
+      await h.router.startSelectedRuntime(turn, true, {
+        epoch,
+        revision: 'fresh',
+        timeoutMs: 120_000,
+      });
+      if (epoch === 0) {
+        expect(h.handleRuntimeFailure).not.toHaveBeenCalled();
+        expect(h.codex.start.mock.calls[0]?.slice(-2)).toEqual(['fresh', 120_000]);
+      } else {
+        expect(h.codex.start).not.toHaveBeenCalled();
+        expect(h.handleRuntimeFailure).toHaveBeenCalledOnce();
+      }
+    },
+  );
+  it('distinguishes an optional offer from a requested Team for direct persistent starts', () => {
+    const codex = { runtimeKind: 'codex' as const, model: 'gpt-6.3-astra' };
+    expect(() => validatePersistentTurn({ ...requested(), ...codex })).toThrow();
+    for (const mode of ['explicit', 'auto', 'proactive'] as const)
+      expect(() => validatePersistentTurn({ ...offered(mode), ...codex })).not.toThrow();
+    expect(() => validatePersistentTurn(startedTurn(codex))).not.toThrow();
+  });
   it.each(['explicit', 'auto', 'proactive'] as const)(
     'gives the %s-offered Leader the Team tools and the sealed Skill, without requiring Workers',
     async (mode) => {

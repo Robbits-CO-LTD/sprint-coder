@@ -153,6 +153,7 @@ pub fn restricted_token_probe() -> Result<(), String> {
             port.to_string(),
         ],
         None,
+        false,
     );
     let result = match execution {
         Ok(_) if !inside_marker.is_file() => {
@@ -179,11 +180,24 @@ pub fn run_probe_child(inside_marker: &Path, outside_marker: &Path, port: u16) -
     0
 }
 
-pub fn execute(root: &Path, executable: &str, argv: &[String], network_home: Option<&Path>) -> u8 {
+pub fn execute(
+    root: &Path,
+    executable: &str,
+    argv: &[String],
+    network_home: Option<&Path>,
+    use_existing_image_access: bool,
+) -> u8 {
     let Ok(cwd) = std::env::current_dir() else {
         return 70;
     };
-    match execute_impl(root, &cwd, executable, argv, network_home) {
+    match execute_impl(
+        root,
+        &cwd,
+        executable,
+        argv,
+        network_home,
+        use_existing_image_access,
+    ) {
         Ok(code) => code,
         Err(reason) => {
             eprintln!("Windows command sandbox: {reason}");
@@ -198,6 +212,7 @@ fn execute_impl(
     executable: &str,
     argv: &[String],
     network_home: Option<&Path>,
+    use_existing_image_access: bool,
 ) -> Result<u8, String> {
     // This optional compatibility preload is compiled into this runner for integrity comparison.
     // Holding a read-only-share handle prevents replacement until the command and ACL cleanup end.
@@ -233,8 +248,11 @@ fn execute_impl(
         }
     };
     let executable_path = Path::new(executable);
-    let executable_acl_required =
-        !is_windows_system_path(executable_path) && !is_path_inside(&root, executable_path);
+    // Main holds protected installation images in place. Their existing AppContainer read/execute
+    // ACLs suffice. This flag only suppresses a grant, so CreateProcess still enforces access.
+    let executable_acl_required = !use_existing_image_access
+        && !is_windows_system_path(executable_path)
+        && !is_path_inside(&root, executable_path);
     let executable_directory = executable_acl_required
         .then(|| executable_path.parent())
         .flatten();

@@ -46,6 +46,32 @@ describe('Provider failure diagnostic', () => {
     expect(isPersistedFailureDiagnostic(diagnostic)).toBe(true);
   });
 
+  it('retains only the safe context limit code from a normalized Provider error', () => {
+    const cause = providerCauseFromNormalizedError(
+      {
+        category: 'invalid_request',
+        message: 'request exceeds the context window (private-fixture-1639)',
+        retryable: false,
+        retryAfterMs: null,
+        providerCode: 'context_length_exceeded',
+      },
+      'not_required',
+    )!;
+    const diagnostic = buildProviderFailureDiagnostic({
+      cause,
+      providerId: 'localai',
+      profileId: 'localai',
+      elapsedMs: 10,
+      appVersion: '0.9.4',
+    });
+    expect(diagnostic).toMatchObject({
+      category: 'invalid_request',
+      providerCode: 'context_length_exceeded',
+    });
+    expect(JSON.stringify(diagnostic)).not.toContain('private-fixture-1639');
+    expect(isPersistedFailureDiagnostic(diagnostic)).toBe(true);
+  });
+
   it('rejects cancel, unknown keys, unsafe identifiers, and unallowlisted codes', () => {
     expect(
       providerCauseFromNormalizedError(

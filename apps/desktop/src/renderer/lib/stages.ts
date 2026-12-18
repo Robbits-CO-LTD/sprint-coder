@@ -9,7 +9,7 @@ import type { TurnStage } from '../types/sprint-coder';
 export const STAGE_LABEL: Record<TurnStage, string> = {
   understanding: 'ユーザーの依頼を理解中',
   planning: '方針を組み立て中',
-  executing: 'ファイル・コマンドを実行中',
+  executing: '処理中',
   synthesizing: '回答をまとめ中',
   waiting_approval: '承認を待っています',
 };
