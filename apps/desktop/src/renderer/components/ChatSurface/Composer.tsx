@@ -314,7 +314,12 @@ export function Composer({ taskId }: { taskId: string }) {
     (s) => !!s.persistentToken && s.runtime.persistentOffer?.taskId === taskId,
   );
   const queued = useAppStore((s) => s.queuedByTask[taskId]) ?? [];
-  const draftAttachments = useAppStore((s) => s.draftAttachmentsByTask[taskId]) ?? [];
+  const draftAttachments =
+    useAppStore((s) => s.draftAttachmentsByTask[taskId]) ?? EMPTY_ATTACHMENTS;
+  const attachmentIds = useMemo(
+    () => directTurnAttachmentIds(draftAttachments),
+    [draftAttachments],
+  );
   const attachmentCapability = useAppStore((s) => s.attachmentCapabilityByTask[taskId]);
   const attachmentBusy = useAppStore((s) => s.attachmentBusyByTask[taskId]) ?? false;
   const attachmentDropPending = useAppStore((s) => s.attachmentDropByTask[taskId]) !== undefined;
@@ -1341,7 +1346,21 @@ export function Composer({ taskId }: { taskId: string }) {
         {/* One matte panel: the run context strip and the input share a single surface, edge and
             shadow rather than stacking two framed boxes on top of each other. */}
         <div className="composer-panel">
-          <ContextBar taskId={taskId} />
+          <ContextBar
+            taskId={taskId}
+            previewText={
+              !turnActive &&
+              !goalRequested &&
+              !imageRequested &&
+              !localImport &&
+              !githubAction &&
+              !actionPolicy.primary.disabled &&
+              !shouldOpenTeamCanvas(sendText, { goalRequested, imageRequested })
+                ? composerMessageText(sendText, imageRequested)
+                : null
+            }
+            previewAttachmentIds={attachmentIds}
+          />
           {skillSelectionLoading && (
             <p className="composer-skill-loading" role="status">
               {SKILL_SELECTION_LOADING_MESSAGE}
@@ -2315,6 +2334,7 @@ function formatAttachmentBytes(byteLength: number): string {
   return `${(byteLength / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const EMPTY_ATTACHMENTS: ImageAttachmentMetadata[] = [];
 export function directTurnAttachmentIds(attachments: readonly ImageAttachmentMetadata[]): string[] {
   return attachments.map(({ id }) => id);
 }
