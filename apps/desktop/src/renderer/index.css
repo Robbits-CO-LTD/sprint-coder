@@ -484,6 +484,76 @@ button {
 .app-titlebar--windows {
   padding-right: 0;
 }
+.app-titlebar:has(.titlebar-zoom) .app-titlebar-name {
+  min-width: 14px;
+}
+.app-titlebar:has(.titlebar-zoom) .app-titlebar-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.titlebar-zoom {
+  position: relative;
+  flex: none;
+  margin-inline: 6px;
+}
+.titlebar-zoom-trigger,
+.titlebar-zoom-panel {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.titlebar-zoom-trigger {
+  padding: 6px;
+  border-radius: var(--r-sm);
+  color: var(--text-primary);
+  font: inherit;
+  white-space: nowrap;
+}
+.titlebar-zoom-trigger span {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.titlebar-zoom-trigger:hover,
+.titlebar-zoom-trigger[aria-expanded='true'],
+.titlebar-zoom-action:not([aria-disabled='true']):hover {
+  background: var(--neutral-wash-strong);
+}
+.titlebar-zoom-panel {
+  position: absolute;
+  z-index: 1;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-start: 0;
+  display: grid;
+  width: 176px;
+  padding: 4px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-2);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.titlebar-zoom-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+  padding: 4px 8px;
+  border-radius: var(--r-sm);
+  color: inherit;
+  font: inherit;
+}
+.titlebar-zoom-action[aria-disabled='true'],
+.titlebar-zoom-action kbd {
+  color: var(--text-secondary);
+}
+.titlebar-zoom-action[aria-disabled='true'] {
+  cursor: default;
+}
+.titlebar-zoom-action kbd {
+  font: inherit;
+}
 .titlebar-update-button {
   flex: none;
   margin-inline-start: auto;
@@ -1573,27 +1643,20 @@ body.is-resizing-sidebar iframe {
   gap: 22px;
 }
 
-/* Jump-to-latest (issue #3). A sticky, zero-height rail: it pins to the bottom of the scrollport
-   without consuming layout space, so showing/hiding it never reflows the timeline (which would
-   otherwise shift the very content the reader stopped to read). The button is absolutely
-   positioned inside it — `position: sticky` establishes the containing block. */
+/* Reserve a row outside the scrollport, even while the reader is following the tail. */
 .timeline-jump {
-  position: sticky;
-  bottom: 0;
-  height: 0;
-  z-index: 3;
-  pointer-events: none;
+  display: grid;
+  place-items: center;
+  flex: none;
+  block-size: 36px;
 }
 .timeline-jump-button {
-  position: absolute;
-  bottom: 14px;
-  left: 50%;
-  transform: translateX(-50%);
-  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 13px;
+  line-height: 1.25;
+  white-space: nowrap;
   color: var(--text-primary);
   background: var(--bg-elevated);
   border: 1px solid var(--hairline-strong);
@@ -1612,11 +1675,9 @@ body.is-resizing-sidebar iframe {
 @keyframes jumpIn {
   from {
     opacity: 0;
-    transform: translate(-50%, 6px);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, 0);
   }
 }
 
@@ -2505,11 +2566,7 @@ body.is-resizing-sidebar iframe {
   margin: 0 auto;
 }
 
-/* ---------- Composer panel ----------
-   One object. The context strip and the input used to be two separately outlined boxes stacked so
-   their edges nearly touched, which is what made the bottom of the window read as a large empty
-   frame. They now share a single matte face, a single edge and a single shadow; the only line
-   inside is the hairline that separates the strip from the field. */
+/* ---------- Composer panel ---------- */
 .composer-panel {
   --composer-inset: 12px;
   position: relative;
@@ -2521,8 +2578,8 @@ body.is-resizing-sidebar iframe {
     0 12px 28px -18px rgba(var(--shade-rgb), calc(0.6 * var(--shadow-k)));
   transition: box-shadow var(--t-quick) var(--ease-ui);
 }
-/* Focus brightens the panel's own edge rather than outlining the textarea inside it. */
-.composer-panel:focus-within {
+/* Keep the panel's focus treatment for controls outside the editor. */
+.composer-panel:focus-within:not(:has(.composer-editor:focus-within)) {
   box-shadow:
     inset 0 0 0 1px var(--hairline-active),
     inset 0 1px 0 rgba(var(--sheen-rgb), 0.05),
@@ -3337,6 +3394,10 @@ button.composer-permission-chip[aria-expanded='true'] {
   border-radius: 0;
   padding: 8px var(--composer-inset) var(--composer-inset);
 }
+/* Keep the open effort picker above the timeline jump button, including its one-turn notice. */
+.composer:has(.persistent-effort-option) {
+  z-index: 4;
+}
 .slash-command-menu {
   position: absolute;
   left: 0;
@@ -3496,8 +3557,19 @@ button.composer-permission-chip[aria-expanded='true'] {
   max-height: 140px;
   display: block;
 }
+/* An inset edge marks the editor without changing the textarea or highlight mirror geometry. */
 .composer-editor {
   position: relative;
+  border-radius: var(--r-xs);
+  background: var(--bg-app);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+.composer-editor:focus-within {
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
+}
+.composer-editor:has(textarea:disabled) {
+  background: none;
+  box-shadow: none;
 }
 .composer-editor[data-image-drop-highlighted]:not([data-image-drop-rearm-required]) {
   outline: 2px solid var(--accent);
@@ -3508,7 +3580,7 @@ button.composer-permission-chip[aria-expanded='true'] {
 .composer-editor .composer-input {
   box-sizing: border-box;
   margin: 0;
-  padding: 2px;
+  padding: 8px 12px;
   white-space: pre-wrap;
   overflow-wrap: break-word;
   unicode-bidi: plaintext;
@@ -4170,6 +4242,23 @@ button.composer-permission-chip[aria-expanded='true'] {
   gap: 4px;
   padding-inline: 12px;
   border: none;
+}
+.official-persistent-consent {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  margin-bottom: 10px;
+}
+.send-btn.official-persistent-send {
+  width: fit-content;
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  padding: 6px 12px;
+  margin-bottom: 10px;
+  font-size: 14px;
+  font-weight: 600;
 }
 .send-btn-label {
   font-size: 12px;
@@ -6148,6 +6237,17 @@ button.composer-permission-chip[aria-expanded='true'] {
 /* Forced colours strip the gradient but keep `-webkit-text-fill-color: transparent`, which would
    erase the label entirely. */
 @media (forced-colors: active) {
+  .composer-editor {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+  .composer-editor:focus-within {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .composer-editor:has(textarea:disabled) {
+    outline-color: GrayText;
+  }
   .composer-input-mirror {
     display: none;
   }

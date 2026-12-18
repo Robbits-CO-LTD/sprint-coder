@@ -976,13 +976,25 @@ export class ManagedCodingHarness {
     }
   }
 
-  startTurn(
-    context: ToolExecutionContext,
+  previewCatalog(
+    context: Pick<ToolExecutionContext, 'workspaceId' | 'taskId'>,
     providerId: string,
     options: ManagedHarnessTurnOptions = {},
   ): ToolCatalogSnapshot {
+    return this.broker.previewCatalog(
+      context,
+      providerId,
+      this.managedToolIds(context, providerId, options),
+    );
+  }
+
+  private managedToolIds(
+    context: Pick<ToolExecutionContext, 'taskId'>,
+    providerId: string,
+    options: ManagedHarnessTurnOptions = {},
+  ) {
     const mockFixture = providerId === 'mock' ? options.mockFixture : undefined;
-    const managedToolIds = [
+    return [
       ...(options.externalRead === true &&
       !this.deps.revokedCapabilitiesFor?.(context.taskId).includes('filesystem.external.read')
         ? [READ_EXTERNAL_FILE_TOOL.toolId, LIST_EXTERNAL_DIRECTORY_TOOL.toolId]
@@ -1043,6 +1055,14 @@ export class ManagedCodingHarness {
         ? []
         : [PROPOSE_SETTINGS_CHANGE_TOOL.toolId]),
     ];
+  }
+
+  startTurn(
+    context: ToolExecutionContext,
+    providerId: string,
+    options: ManagedHarnessTurnOptions = {},
+  ): ToolCatalogSnapshot {
+    const managedToolIds = this.managedToolIds(context, providerId, options);
     const snapshot = this.broker.startTurn(
       context,
       providerId,

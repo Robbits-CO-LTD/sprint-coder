@@ -154,6 +154,7 @@ pub fn restricted_token_probe() -> Result<(), String> {
         ],
         None,
         false,
+        false,
     );
     let result = match execution {
         Ok(_) if !inside_marker.is_file() => {
@@ -186,11 +187,20 @@ pub fn execute(
     argv: &[String],
     network_home: Option<&Path>,
     version_probe: bool,
+    use_existing_image_access: bool,
 ) -> u8 {
     let Ok(cwd) = std::env::current_dir() else {
         return 70;
     };
-    match execute_impl(root, &cwd, executable, argv, network_home, version_probe) {
+    match execute_impl(
+        root,
+        &cwd,
+        executable,
+        argv,
+        network_home,
+        version_probe,
+        use_existing_image_access,
+    ) {
         Ok(code) => code,
         Err(reason) => {
             eprintln!("Windows command sandbox: {reason}");
@@ -206,6 +216,7 @@ fn execute_impl(
     argv: &[String],
     network_home: Option<&Path>,
     version_probe: bool,
+    use_existing_image_access: bool,
 ) -> Result<u8, String> {
     // This optional compatibility preload is compiled into this runner for integrity comparison.
     // Holding a read-only-share handle prevents replacement until the command and ACL cleanup end.
@@ -243,8 +254,11 @@ fn execute_impl(
         }
     };
     let executable_path = Path::new(executable);
-    let executable_acl_required =
-        !is_windows_system_path(executable_path) && !is_path_inside(&root, executable_path);
+    // Main holds protected installation images in place. Their existing AppContainer read/execute
+    // ACLs suffice. This flag only suppresses a grant, so CreateProcess still enforces access.
+    let executable_acl_required = !use_existing_image_access
+        && !is_windows_system_path(executable_path)
+        && !is_path_inside(&root, executable_path);
     let executable_directory = executable_acl_required
         .then(|| executable_path.parent())
         .flatten();
@@ -332,7 +346,15 @@ mod network_scope_tests {
         std::fs::write(cwd.join("input.txt"), "fixture").unwrap();
         let run = |command: &str, restricted| {
             let argv = ["/d".into(), "/c".into(), command.into()];
-            execute_impl(&root, &cwd, cmd.to_str().unwrap(), &argv, None, restricted)
+            execute_impl(
+                &root,
+                &cwd,
+                cmd.to_str().unwrap(),
+                &argv,
+                None,
+                restricted,
+                false,
+            )
         };
         let location = run("if not [%CD:~-6%]==[nested] exit /b 9", true);
         let read = run("type input.txt>nul", true);

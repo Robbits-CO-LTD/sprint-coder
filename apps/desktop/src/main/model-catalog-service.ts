@@ -18,6 +18,52 @@ export class ModelCatalogService {
    * 0 and can coincide with this one's. */
   readonly instanceId = randomBytes(4).toString('hex');
   private revisionValue = 0;
+  private reportRead = 0;
+  private readonly lastReportRead = new Map<string, number>();
+
+  beginReportRead(): number {
+    return ++this.reportRead;
+  }
+
+  // Selection checks and catalog refreshes both read the provider. A late response
+  // must not restore a declaration already withdrawn by a newer read.
+  updateContextReports(connectionId: string, models: readonly ProviderModel[], read: number): void {
+    if (read <= (this.lastReportRead.get(connectionId) ?? 0)) return;
+    this.lastReportRead.set(connectionId, read);
+    const reports = new Map(
+      models
+        .filter((model) => model.connectionId === connectionId)
+        .map((model) => [teamModelIdentityKey(model), model.contextReport]),
+    );
+    const entries = this.indexed.map(({ model }) => {
+      if (model.connectionId !== connectionId) return model;
+      const { contextReport: previous, ...rest } = model;
+      const report = reports.get(teamModelIdentityKey(model));
+      if (previous === report) return model;
+      return report ? { ...rest, contextReport: report } : rest;
+    });
+    if (entries.some((entry, index) => entry !== this.indexed[index]?.model))
+      this.replaceCatalog(
+        entries,
+        new Map(this.indexed.map((entry) => [entry.model.connectionId, entry.accessType])),
+      );
+  }
+
+  reconcileContextReports(
+    models: readonly ProviderModel[],
+    connections: readonly string[],
+    read: number,
+  ): ProviderModel[] {
+    const outdated = new Set(connections.filter((id) => read < (this.lastReportRead.get(id) ?? 0)));
+    for (const id of connections) if (!outdated.has(id)) this.lastReportRead.set(id, read);
+    // An older read can also omit a model or fail altogether.
+    return [
+      ...models.filter((model) => !outdated.has(model.connectionId)),
+      ...this.indexed
+        .filter(({ model }) => outdated.has(model.connectionId))
+        .map(({ model }) => model),
+    ];
+  }
   private fingerprint = '';
   private indexed: readonly IndexedModel[] = [];
   private indexBuildCountValue = 0;

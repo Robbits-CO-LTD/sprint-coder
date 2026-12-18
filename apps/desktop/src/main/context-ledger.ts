@@ -92,88 +92,124 @@ export class ContextLedger {
 
   prepare(taskId: string, turnId: string, reservedTokens = 0): PreparedContext {
     const state = this.storage.loadContextLedgerState(taskId, turnId);
-    const now = new Date().toISOString();
-    const persisted: PersistedFragment[] = [];
-    const system = makeFragment(taskId, 'system', 'system', CONTEXT_SYSTEM_PROMPT, now, null);
-    persisted.push(withoutContent(system));
-
-    const goal =
-      state.goal === null || state.goal.length === 0
-        ? null
-        : makeFragment(taskId, 'goal', 'user', state.goal, now, null);
-    if (goal !== null) persisted.push(withoutContent(goal));
-
-    const history = state.messages.map((message) => {
-      const fragment: ContextFragment = {
-        id: message.fragmentId ?? randomUUID(),
-        taskId,
-        source: 'history',
-        trust: message.author,
-        tokenEstimate: estimateTokens(message.content),
-        content: message.content,
-        createdAt: message.createdAt,
-        messageId: message.id,
-      };
-      if (message.fragmentId === null) persisted.push(withoutContent(fragment));
-      return { fragment, supersededByCompactionId: message.supersededByCompactionId };
-    });
-    this.storage.recordContextFragments(persisted);
-
-    const activeHistory = history
-      .filter(({ supersededByCompactionId }) => supersededByCompactionId === null)
-      .map(({ fragment }) => fragment);
-    const before = [
-      system,
-      ...(goal === null ? [] : [goal]),
-      ...activeHistory,
-      ...state.compactions,
-      ...state.background,
-    ];
+    const plan = planContext(taskId, state, reservedTokens, new Date().toISOString(), randomUUID);
+    this.storage.recordContextFragments(plan.persisted);
     const usageEvents = [
-      this.storage.recordContextUsage(taskId, turnId, aggregateContextUsage(before)),
+      this.storage.recordContextUsage(taskId, turnId, aggregateContextUsage(plan.before)),
     ];
-    const nonHistoryTokens = before
-      .filter((fragment) => fragment.source !== 'history')
-      .reduce((total, fragment) => total + fragment.tokenEstimate, 0);
-    const historyBudget = Math.max(
-      0,
-      CONTEXT_HARD_CAP_TOKENS - Math.max(0, reservedTokens) - nonHistoryTokens,
-    );
-    const superseded = selectHistoryForCompaction(activeHistory, historyBudget);
-    if (superseded.length === 0)
-      return {
-        fragments: before,
-        projectItems: [],
-        projectSnapshotDigest: null,
-        usageEvents,
-        compacted: false,
-      };
+    if (plan.compaction !== null) {
+      this.storage.recordContextCompaction(taskId, turnId, plan.compaction, plan.supersededIds);
+    }
+    const fragments = plan.finish(() => this.liveState?.(taskId, turnId) ?? null);
+    if (plan.compaction !== null)
+      usageEvents.push(
+        this.storage.recordContextUsage(taskId, turnId, aggregateContextUsage(fragments)),
+      );
+    return {
+      fragments,
+      projectItems: [],
+      projectSnapshotDigest: null,
+      usageEvents,
+      compacted: plan.compaction !== null,
+    };
+  }
+}
 
-    const summaryContent = createCompactionStub(superseded);
-    const compaction = makeFragment(
+export function previewLedger(
+  taskId: string,
+  state: ContextLedgerState,
+  reservedTokens: number,
+  live: () => LiveState,
+): PreparedContext {
+  let sequence = 0;
+  const plan = planContext(taskId, state, reservedTokens, '', () => 'preview:' + sequence++);
+  return {
+    fragments: plan.finish(live),
+    projectItems: [],
+    projectSnapshotDigest: null,
+    usageEvents: [],
+    compacted: plan.compaction !== null,
+  };
+}
+
+function planContext(
+  taskId: string,
+  state: ContextLedgerState,
+  reservedTokens: number,
+  now: string,
+  nextId: () => string,
+) {
+  const persisted: PersistedFragment[] = [];
+  const system = makeFragment(
+    taskId,
+    'system',
+    'system',
+    CONTEXT_SYSTEM_PROMPT,
+    now,
+    null,
+    nextId(),
+  );
+  persisted.push(withoutContent(system));
+
+  const goal =
+    state.goal === null || state.goal.length === 0
+      ? null
+      : makeFragment(taskId, 'goal', 'user', state.goal, now, null, nextId());
+  if (goal !== null) persisted.push(withoutContent(goal));
+
+  const history = state.messages.map((message) => {
+    const fragment: ContextFragment = {
+      id: message.fragmentId ?? nextId(),
       taskId,
-      'compaction',
-      lowestTrust(superseded),
-      summaryContent,
-      now,
-      null,
-    );
-    this.storage.recordContextCompaction(
-      taskId,
-      turnId,
-      compaction,
-      superseded.map((fragment) => fragment.id),
-    );
-    const supersededIds = new Set(superseded.map((fragment) => fragment.id));
-    // Last, so it is the most recent thing the model reads: the summary above it is history, and
-    // this is what is still true. Deliberately not persisted — it is derived from live state, and a
-    // replayed Turn must rebuild it from the state of that moment rather than restore this one.
-    const reminderContent =
-      this.liveState === null ? null : formatStateReminder(this.liveState(taskId, turnId));
+      source: 'history',
+      trust: message.author,
+      tokenEstimate: estimateTokens(message.content),
+      content: message.content,
+      createdAt: message.createdAt,
+      messageId: message.id,
+    };
+    if (message.fragmentId === null) persisted.push(withoutContent(fragment));
+    return { fragment, supersededByCompactionId: message.supersededByCompactionId };
+  });
+  const activeHistory = history
+    .filter(({ supersededByCompactionId }) => supersededByCompactionId === null)
+    .map(({ fragment }) => fragment);
+  const before = [
+    system,
+    ...(goal === null ? [] : [goal]),
+    ...activeHistory,
+    ...state.compactions,
+    ...state.background,
+  ];
+  const nonHistoryTokens = before
+    .filter((fragment) => fragment.source !== 'history')
+    .reduce((total, fragment) => total + fragment.tokenEstimate, 0);
+  const historyBudget = Math.max(
+    0,
+    CONTEXT_HARD_CAP_TOKENS - Math.max(0, reservedTokens) - nonHistoryTokens,
+  );
+  const superseded = selectHistoryForCompaction(activeHistory, historyBudget);
+  if (superseded.length === 0)
+    return { persisted, before, compaction: null, supersededIds: [], finish: () => before };
+  const summaryContent = createCompactionStub(superseded);
+  const compaction = makeFragment(
+    taskId,
+    'compaction',
+    lowestTrust(superseded),
+    summaryContent,
+    now,
+    null,
+    nextId(),
+  );
+  const supersededIds = new Set(superseded.map((fragment) => fragment.id));
+  // Read live state after recording the compaction on the send path.
+  const finish = (live: () => LiveState | null) => {
+    const current = live();
+    const reminderContent = current === null ? null : formatStateReminder(current);
     const reminder =
       reminderContent === null
         ? null
-        : makeFragment(taskId, 'background', 'assistant', reminderContent, now, null);
+        : makeFragment(taskId, 'background', 'assistant', reminderContent, now, null, nextId());
     const after = [
       system,
       ...(goal === null ? [] : [goal]),
@@ -183,15 +219,9 @@ export class ContextLedger {
       ...state.background,
       ...(reminder === null ? [] : [reminder]),
     ];
-    usageEvents.push(this.storage.recordContextUsage(taskId, turnId, aggregateContextUsage(after)));
-    return {
-      fragments: after,
-      projectItems: [],
-      projectSnapshotDigest: null,
-      usageEvents,
-      compacted: true,
-    };
-  }
+    return after;
+  };
+  return { before, persisted, compaction, supersededIds: [...supersededIds], finish };
 }
 
 export function estimateTokens(content: string): number {
@@ -262,9 +292,10 @@ function makeFragment(
   content: string,
   createdAt: string,
   messageId: string | null,
+  id: string,
 ): ContextFragment {
   return {
-    id: randomUUID(),
+    id,
     taskId,
     source,
     trust,

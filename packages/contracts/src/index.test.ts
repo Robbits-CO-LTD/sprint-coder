@@ -57,6 +57,7 @@ import {
   toolCatalogSnapshotSchema,
   turnEventSchema,
   turnSnapshotSchema,
+  turnDisplayOrderSchema,
   workerCompletionSchema,
   workerSummarySchema,
   SKILL_INSTALL_INPUT_JSON_SCHEMA,
@@ -169,6 +170,49 @@ describe('public contracts', () => {
       contracts.imageAttachmentDropResultSchema.safeParse({ ...result, paths: request.paths })
         .success,
     ).toBe(false);
+  });
+
+  describe('context preview boundary', () => {
+    const input = {
+      taskId: 'task',
+      modelId: 'model',
+      connectionId: 'local',
+      generation: 3,
+      text: '合成入力',
+      skills: [],
+      attachmentIds: [],
+      contextLimit: 8192,
+      desiredOutput: 0,
+      outputLimit: null,
+      separateReservation: null,
+    };
+    it('accepts explicit zero and per-field removal', () => {
+      for (const separateReservation of [0, null])
+        expect(
+          contracts.contextPreviewInputSchema.parse({ ...input, separateReservation }),
+        ).toEqual({ ...input, separateReservation });
+    });
+    it.each([
+      { contextLimit: 0 },
+      { outputLimit: -1 },
+      { desiredOutput: 1.5 },
+      { desiredOutput: Number.MAX_SAFE_INTEGER + 1 },
+      { separateReservation: 8193 },
+      { separateReservation: '1' },
+      { generation: -1 },
+      { outputSource: 'verified' },
+      { contextSource: 'user' },
+      { tools: [] },
+      { path: 'example' },
+      { url: 'example' },
+      { history: [] },
+      { text: '   ' },
+      { outputLimit: Infinity },
+    ])('rejects invalid conditions and authority claims %j', (patch) => {
+      expect(contracts.contextPreviewInputSchema.safeParse({ ...input, ...patch }).success).toBe(
+        false,
+      );
+    });
   });
 
   it.each([
@@ -1726,6 +1770,56 @@ describe('public contracts', () => {
         command,
       }),
     ).toMatchObject({ type: 'command.started', command: { state: 'running' } });
+    // A terminal-only record can position a card, but never stand in for a
+    // missing start of a command that actually ran.
+    const done = {
+      ...command,
+      pid: null,
+      startedAt: null,
+      state: 'canceled',
+      finishedAt: '2026-07-23T00:00:02.000Z',
+    };
+    const completed = (patch: Partial<contracts.CommandSummary>, seq = 10) => {
+      const ev = turnEventSchema.parse({
+        type: 'command.completed',
+        taskId: 'task-1',
+        turnId: 'turn-1',
+        seq,
+        command: { ...done, ...patch },
+      });
+      if (ev.type !== 'command.completed') throw new Error('wrong event');
+      return ev;
+    };
+    const denied = contracts.appendDisplayEvent(undefined, completed({}));
+    expect(denied?.parts).toEqual([{ kind: 'command', commandId: command.id, seq: 10 }]);
+    expect(contracts.appendDisplayEvent(denied, completed({}, 11))).toBe(denied);
+    // Overlapping requests resolve by notification sequence, not by call or
+    // creation order. A late duplicate must not move either card.
+    const parallel = contracts.appendDisplayEvent(
+      denied,
+      completed({ id: 'command-0', callId: 'call-0' }, 12),
+    );
+    expect(parallel?.parts).toEqual([
+      { kind: 'command', commandId: command.id, seq: 10 },
+      { kind: 'command', commandId: 'command-0', seq: 12 },
+    ]);
+    expect(contracts.appendDisplayEvent(parallel, completed({}, 13))).toBe(parallel);
+    for (const state of ['interrupted', 'failed'] as const)
+      expect(contracts.appendDisplayEvent(undefined, completed({ state }))).toEqual(denied);
+    for (const patch of [
+      { startedAt: command.startedAt },
+      { pid: 123 },
+      { exitCode: 0 },
+      { signal: 'SIGTERM' },
+      { outputBytes: 3 },
+      { truncated: true },
+      { finishedAt: null },
+      { state: 'exited' as const },
+      { taskId: 'other' },
+      { turnId: 'other' },
+    ]) {
+      expect(contracts.appendDisplayEvent(undefined, completed(patch))).toBeUndefined();
+    }
     expect(
       turnEventSchema.parse({
         type: 'command.output',
@@ -1953,4 +2047,171 @@ describe('projectFolderSchema ordinal bound', () => {
       contracts.projectFolderSchema.safeParse({ ...folder, ordinal: PROJECT_FOLDER_LIMIT }).success,
     ).toBe(false);
   });
+});
+
+it('limits the one-shot persistent token to direct text and image starts', () => {
+  const input = {
+    taskId: 'task-a',
+    text: 'message',
+    persistentToken: '442654cf-f768-4bf6-b13a-e30b42d0891a',
+  };
+  for (const schema of [
+    contracts.turnQueueInputSchema,
+    contracts.turnStopAndSendInputSchema,
+    contracts.turnSteerInputSchema,
+  ]) {
+    const extra = schema === contracts.turnSteerInputSchema ? { expectedTurnId: 'turn-a' } : {};
+    expect(schema.safeParse({ ...input, ...extra }).success).toBe(false);
+  }
+  const direct = { ...input, attachmentIds: [], attachmentSelectionIdentity: null };
+  const limited = { ...direct, persistentTimeoutMs: 120_000 };
+  expect(contracts.turnStartInputSchema.parse(limited)).toMatchObject(limited);
+  expect(
+    contracts.turnStartInputSchema.safeParse({ ...limited, persistentToken: undefined }).success,
+  ).toBe(false);
+  expect(
+    contracts.turnStartInputSchema.safeParse({
+      ...limited,
+      officialPersistentToken: input.persistentToken,
+    }).success,
+  ).toBe(false);
+  for (const persistentTimeoutMs of [
+    0,
+    -1,
+    1.5,
+    NaN,
+    Infinity,
+    Number.MAX_SAFE_INTEGER + 1,
+    '120000',
+  ])
+    expect(
+      contracts.turnStartInputSchema.safeParse({ ...direct, persistentTimeoutMs }).success,
+    ).toBe(false);
+  for (const schema of [
+    contracts.turnQueueInputSchema,
+    contracts.turnStopAndSendInputSchema,
+    contracts.turnSteerInputSchema,
+  ]) {
+    const extra = schema === contracts.turnSteerInputSchema ? { expectedTurnId: 'turn-a' } : {};
+    expect(
+      schema.safeParse({
+        taskId: input.taskId,
+        text: input.text,
+        ...extra,
+        persistentTimeoutMs: 120_000,
+      }).success,
+    ).toBe(false);
+  }
+  expect(contracts.turnStartInputSchema.parse(direct)).toMatchObject(input);
+  expect(
+    contracts.turnStartInputSchema.parse({
+      ...input,
+      attachmentIds: ['img'],
+      attachmentSelectionIdentity: 'selection',
+    }),
+  ).toMatchObject(input);
+  expect(
+    contracts.turnStartInputSchema.safeParse({ ...direct, persistentToken: 'persistent' }).success,
+  ).toBe(false);
+});
+
+it('binds successful turns to a single answer field and accepts legacy snapshots', () => {
+  const legacy = {
+    lastSeq: 1,
+    activeTurn: null,
+    queued: [],
+    contextUsage: { usedTokens: 0, hardCapTokens: 32, projectTokens: 0, fragments: [] },
+  };
+  const owner = { turnId: 't', state: 'completed', assistantMessageId: 'm' };
+  expect(turnSnapshotSchema.parse(legacy).terminalTurns).toBeUndefined();
+  const current = { ...legacy, terminalTurns: [owner] };
+  expect(turnSnapshotSchema.parse(current).terminalTurns).toEqual([owner]);
+  const oldReader = turnSnapshotSchema.omit({ terminalTurns: true });
+  expect(oldReader.safeParse(legacy).success).toBe(true);
+  expect(oldReader.safeParse(current).success).toBe(false);
+  const history = Array.from({ length: 4097 }, (_, index) => ({
+    ...owner,
+    turnId: 't-' + index,
+    assistantMessageId: 'm-' + index,
+  }));
+  expect(
+    turnSnapshotSchema.parse(
+      JSON.parse(
+        JSON.stringify({
+          ...legacy,
+          knownTurnIds: history.map((item) => item.turnId),
+          terminalTurns: history,
+        }),
+      ),
+    ).terminalTurns,
+  ).toEqual(history);
+  for (const bad of [
+    { state: 'canceled' },
+    { assistantMessageId: '' },
+    { assistantMessageId: null },
+    { content: 'body' },
+    { taskId: 'foreign' },
+  ]) {
+    expect(
+      turnSnapshotSchema.safeParse({ ...legacy, terminalTurns: [{ ...owner, ...bad }] }).success,
+    ).toBe(false);
+  }
+});
+
+it('checks display ownership fields, increasing seq and compact payloads', () => {
+  const text = { kind: 'text', seq: 4, messageId: 'a', length: 3 };
+  const command = { kind: 'command', seq: 6, commandId: 'c' };
+  const order = { taskId: 't', turnId: 'r', throughSeq: 6, parts: [text, command] };
+  expect(turnDisplayOrderSchema.parse(order)).toEqual(order);
+  for (const parts of [
+    [command, text],
+    [text, text],
+    [{ ...text, length: 0 }],
+    [{ ...command, seq: 7 }],
+    [{ ...command, payload: 'extra' }],
+  ]) {
+    expect(turnDisplayOrderSchema.safeParse({ ...order, parts }).success).toBe(false);
+  }
+});
+
+it('requires the entire matching stream and bound report for display evidence', () => {
+  const turnId = 't';
+  const report =
+    '```sprint-goal\n' + JSON.stringify({ turnId, status: 'achieved', summary: '要約' }) + '\n```';
+  function match(raw: string, work: string, content: string, id = 'a') {
+    const matcher = contracts.displayConclusionMatcher('a', work, content);
+    for (let i = 0; i < raw.length; i += 3) matcher.append(raw.slice(i, i + 3));
+    return matcher.finish({
+      taskId: 'task',
+      turnId,
+      throughSeq: 2,
+      parts: [
+        { kind: 'command', commandId: 'cmd', seq: 1 },
+        { kind: 'text', messageId: id, seq: 2, length: raw.length },
+      ],
+    });
+  }
+  const body = '説明😀\n\n結論';
+  const raw = body + '\r\n' + report + ' '.repeat(17000);
+  const order = match(raw, '説明😀', '結論');
+  expect(order.conclusion).toEqual({ retained: body.length, summary: false });
+  expect(contracts.turnDisplayOrderSchema.parse(order)).toEqual(order);
+  for (const retained of [-1, 0.5, raw.length]) {
+    expect(
+      contracts.turnDisplayOrderSchema.safeParse({
+        ...order,
+        conclusion: { retained, summary: false },
+      }).success,
+    ).toBe(false);
+  }
+  expect(match(raw, '', raw).conclusion).toBeUndefined();
+  expect(match(raw.replace('"t"', '"z"'), '説明😀', '結論').conclusion).toBeUndefined();
+  expect(match(raw.replace('結論', '別文'), '説明😀', '結論').conclusion).toBeUndefined();
+  expect(match(raw, '説明😀', '結論', 'other').conclusion).toBeUndefined();
+  expect(match('説明\n\n' + report, '説明', '要約').conclusion).toEqual({
+    retained: 2,
+    summary: true,
+  });
+  expect(match(report, '', '要約').conclusion).toEqual({ retained: 0, summary: true });
+  expect(match(report, '', '結論').conclusion).toBeUndefined();
 });

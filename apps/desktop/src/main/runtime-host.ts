@@ -27,6 +27,7 @@ import {
   type RuntimeSkillInput,
   type RuntimeTeamMcpOption,
   type RuntimeWorkspaceSet,
+  CODEX_LONG_TURN_MS,
   runtimeToolResultFits,
   runtimeWorkspaceSetFromLegacyPath,
 } from '../runtime-host/protocol';
@@ -46,10 +47,11 @@ import {
 } from './runtime-start-acceptance-deadline';
 import { compilePromptGuidance, injectPromptGuidance, type PromptAgent } from './prompt-context';
 import { secureLogger } from './secure-logger';
-import { clampCodexEffort } from './codex-effort';
+import { clampCodexEffort, persistentAvailable } from './codex-effort';
 import { runtimeStopConfirmationTimeoutMs } from '../runtime-host/stop-budget';
 
 type ActiveTurn = {
+  awaitingPersistent: boolean;
   taskId: string;
   operationId: string;
   lastSeq: number;
@@ -189,6 +191,21 @@ export class RuntimeHostClient {
     this.launch();
   }
 
+  persistentRevision(): string | undefined {
+    const { report, runtimeInstanceId, readinessRevision } = this.capabilityState;
+    if (
+      this.kind !== 'codex' ||
+      this.disposed ||
+      this.quarantined ||
+      this.resolveProbe !== null ||
+      !report.available ||
+      report.readiness !== 'ready' ||
+      !persistentAvailable(report.models, 'gpt-6.3-astra')
+    )
+      return undefined;
+    return runtimeInstanceId + ':' + readinessRevision;
+  }
+
   async probe(): Promise<RuntimeCapabilityReport> {
     if (this.quarantined) return this.capabilityState.report;
     if (this.process === null && !this.disposed) this.launch();
@@ -243,6 +260,8 @@ export class RuntimeHostClient {
     serializedPayload?: SerializedExecutionPayload,
     preparedImages?: RuntimePreparedImageAttachments,
     promptAgent?: PromptAgent,
+    persistentRevision?: string,
+    persistentTimeoutMs?: number,
   ): boolean {
     if (this.quarantined) {
       this.onFailure(taskId, turnId, this.unavailableError());
@@ -309,6 +328,32 @@ export class RuntimeHostClient {
       this.onFailure(taskId, turnId, this.imageProtocolError());
       return false;
     }
+    const models = this.capabilityState.report.models;
+    if (
+      persistentRevision !== undefined &&
+      (persistentRevision !== this.persistentRevision() || !persistentAvailable(models, model))
+    )
+      throw new Error('Stale persistent selection');
+    if (
+      persistentTimeoutMs !== undefined &&
+      (persistentRevision === undefined ||
+        !Number.isSafeInteger(persistentTimeoutMs) ||
+        persistentTimeoutMs <= 0)
+    )
+      throw new Error('Invalid persistent timeout');
+    const resolvedEffort =
+      persistentRevision !== undefined
+        ? 'persistent'
+        : this.kind === 'codex'
+          ? clampCodexEffort(effort ?? '', models, model) || undefined
+          : effort;
+    if (
+      this.kind === 'codex' &&
+      !resolvedEffort &&
+      model !== 'auto' &&
+      models.some((m) => m.id === model && m.defaultEffort === 'persistent')
+    )
+      throw new Error('No safe ordinary Codex effort');
     const operationId = preparedImages?.operationId ?? randomUUID();
     if (preparedImages !== undefined) {
       this.consumedImageReceipts.add(preparedImages);
@@ -319,6 +364,7 @@ export class RuntimeHostClient {
       () => this.failUnacknowledgedStart(taskId, turnId, operationId),
     );
     this.active.set(turnId, {
+      awaitingPersistent: persistentRevision !== undefined,
       taskId,
       operationId,
       lastSeq: 0,
@@ -334,10 +380,7 @@ export class RuntimeHostClient {
       toolControllers: new Map(),
     });
     startAcceptanceDeadline.start();
-    const resolvedEffort =
-      this.kind === 'codex'
-        ? clampCodexEffort(effort ?? '', this.capabilityState.report.models, model) || undefined
-        : effort;
+
     const startPayload = {
       ...this.base(taskId, turnId, operationId, 1),
       input,
@@ -353,6 +396,14 @@ export class RuntimeHostClient {
       // Runtime adapters need the complete sealed guidance. Claude places it in its system prompt;
       // serializeCliExecutionPayload only removes the duplicate from the user payload.
       ...(teamMcp === undefined ? {} : { teamMcp }),
+      ...(persistentRevision === undefined
+        ? {}
+        : {
+            persistentTotalMs: Math.min(
+              persistentTimeoutMs ?? CODEX_LONG_TURN_MS,
+              CODEX_LONG_TURN_MS,
+            ),
+          }),
       ...(resolvedEffort === undefined ? {} : { effort: resolvedEffort }),
       ...(writeScope === undefined ? {} : { writeScope }),
     };
@@ -848,6 +899,11 @@ export class RuntimeHostClient {
         .get(raw.callId)
         ?.abort(new Error('Runtime canceled managed tool call'));
     } else if (raw.type === 'event') {
+      if (raw.event.type === 'persistent_accepted') {
+        if (!active.awaitingPersistent || this.cancelWaiters.has(raw.turnId)) return;
+        active.awaitingPersistent = false;
+      }
+      if (raw.event.type === 'completed') active.awaitingPersistent = false;
       this.onEvent(raw.taskId, raw.turnId, raw.event);
     } else if (raw.type === 'started') {
       if (active.teamMcpEnabled && !active.teamRuntimeProcessBound) {

@@ -1,4 +1,6 @@
 import Database from 'better-sqlite3';
+import { parseGoalConclusion as sharedConclusion } from '@sprint-coder/contracts';
+import { parseGoalConclusion as mainConclusion } from './goal-outcome';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
@@ -22,6 +24,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  type ProviderExecutionRequest,
   DEFAULT_ASSISTANT_PREFERENCES,
   goalStartInputSchema,
   turnQueueInputSchema,
@@ -212,8 +215,758 @@ function bindMutationWorkspace(
   return workspaceKey;
 }
 
+function reviewerFixture() {
+  return {
+    selection: {
+      kind: 'chat' as const,
+      ref: { source: 'created' as const, skillId: 'reviewer', digest: 'b'.repeat(64) },
+      arguments: 'review this',
+    },
+    name: 'Reviewer',
+    description: 'Review safely',
+    content: 'Review $ARGUMENTS carefully.',
+    packagePath: '/tmp/sprint-coder-skill-revisions/created/reviewer/b',
+    activationPolicy: 'auto-allowed' as const,
+    compatibility: {
+      profile: 'portable' as const,
+      runtimeSupport: {
+        codex: 'full' as const,
+        claude: 'full' as const,
+        grok: 'full' as const,
+        provider: 'full' as const,
+      },
+      features: ['standard:description', 'standard:name'],
+      requestedTools: [],
+      warnings: [],
+      blockers: [],
+      requiresConversion: false,
+      nativeModeConsentRequired: false,
+    },
+  };
+}
+
+if (runsWithElectronAbi)
+  describe('initial request projection', () => {
+    const modelId = 'fixture-model';
+    async function fixture() {
+      const { IpcRouter } = await import('./ipc');
+      const { ManagedCodingHarness } = await import('./provider-workspace-tools');
+      const { persistence, path } = createPersistence();
+      const taskId = persistence.createTask('Projection fixture').id;
+      const now = new Date().toISOString();
+      const connection = persistence.createProviderConnection({
+        id: 'localai:projection',
+        providerId: 'localai',
+        runtimeKind: 'openai_compatible',
+        displayName: 'Projection',
+        enabled: true,
+        secretReference: null,
+        verification: { status: 'unverified', verifiedAt: null, expiresAt: null, message: null },
+        rateLimit: {
+          mode: 'auto',
+          maxConcurrentRequests: 2,
+          requestsPerMinute: null,
+          tokensPerMinute: null,
+          lastObservedRateLimitHeaders: null,
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+      persistence.setTaskModelSelection(taskId, {
+        connectionId: connection.id,
+        requestedProvider: connection.providerId,
+        requestedModel: modelId,
+      });
+      const harness = new ManagedCodingHarness({
+        rootIdentityFor: () => undefined,
+        workspaceFor: () => persistence.getEffectiveWorkspaceSet(taskId),
+        policyEpochFor: () => persistence.getPermissionPolicy(taskId).policyEpoch,
+        revokedCapabilitiesFor: () => persistence.getPermissionPolicy(taskId).revokedCapabilities,
+        authorizer: () => {
+          throw new Error('No tool execution expected');
+        },
+      });
+      const startCatalog = vi.spyOn(harness, 'startTurn');
+      const consent = vi.fn().mockResolvedValue(undefined);
+      const runtime = {
+        execute: vi.fn((_connection: unknown, _request: ProviderExecutionRequest) =>
+          (async function* () {
+            yield { type: 'output_delta' as const, text: 'fixture' };
+            yield { type: 'completed' as const, stopReason: 'stop' };
+          })(),
+        ),
+      };
+      const router = Object.assign(Object.create(IpcRouter.prototype), {
+        persistence,
+        managedCodingHarness: harness,
+        providerRegistry: { resolve: () => runtime },
+        compatibleRuntime: runtime,
+        providerProfiles: { get: () => ({ computeLocation: 'local' }) },
+        teamSkillReady: true,
+        skillSettings: { pinnedAutoCandidates: () => [] },
+        modelCatalog: { revision: 1, find: () => ({ toolCalling: { value: true } }) },
+        providerVerification: { requireVerifiedForExecution: async () => connection },
+        ensureProviderEndpointConsent: consent,
+        providerEgressTrustForConnection: () => 'trusted-local',
+        providerImageAttachmentStillValid: async () => true,
+        turnRuntimes: new Map(),
+        turnMessageIds: new Map(),
+        providerExecutionIdByTurn: new Map(),
+        providerAbortByTurn: new Map(),
+        attachmentCapabilityByTurn: new Map(),
+        teamSkillExpectedTurns: new Set(),
+        teamSkillResolutionByTurn: new Map(),
+        permissionBroker: {
+          evaluate: () => ({
+            decision: 'allow',
+            reason: 'fixture',
+            policyEpoch: 1,
+            evaluationTrace: [],
+            permit: { id: 'fixture' },
+          }),
+          revalidate: () => ({ valid: true, reason: 'fixture' }),
+        },
+        mailbox: { run: async (_id: string, action: () => unknown) => action() },
+        publish: vi.fn(),
+        sendContextInput: vi.fn(),
+        acknowledgeRuntimeContext: vi.fn(),
+        applyProviderTurnEvent: vi.fn(),
+        beginProviderSynthesis: vi.fn(),
+        completeProviderTeamTurn: vi.fn(),
+        finishAndAdvance: vi.fn(),
+        finishProviderFailureWithDiagnostic: vi.fn(),
+        cancelProviderExecution: vi.fn(),
+      });
+      const db = Reflect.get(persistence, 'db') as Database.Database;
+      const changes = () => db.prepare('SELECT total_changes() AS n').get();
+      const estimate = (text: string, extras = {}) => {
+        const before = changes();
+        const result = router.previewInitialRequest({
+          text,
+          taskId,
+          connectionId: connection.id,
+          modelId,
+          generation: 1,
+          contextLimit: 8192,
+          desiredOutput: 100,
+          outputLimit: 99,
+          separateReservation: null,
+          skills: [],
+          attachmentIds: [],
+          ...extras,
+        });
+        expect(changes()).toEqual(before);
+        expect(startCatalog).not.toHaveBeenCalled();
+        expect(consent).not.toHaveBeenCalled();
+        expect(router.publish).not.toHaveBeenCalled();
+        expect(runtime.execute).not.toHaveBeenCalled();
+        return result;
+      };
+      return { taskId, router, persistence, db, path, estimate, runtime, connection, consent };
+    }
+
+    it.each([
+      'short',
+      'compact',
+      'summary',
+      'revoked',
+      'selected',
+      'image',
+      'background',
+      'stale',
+      'assigned',
+      'corrupt',
+      'team',
+      'denied',
+      'project',
+    ])('matches the first authorized mock request: %s', async (scenario) => {
+      const { taskId, router, persistence, estimate, runtime, connection, db, path } =
+        await fixture();
+      const compatible = await import('./openai-compatible-provider-client');
+      const convert = vi.spyOn(compatible, 'openAICompatibleChatCompletionRequest');
+      const auth = vi.spyOn(
+        await import('./provider-egress'),
+        'authorizeOfficialApiProviderEgress',
+      );
+      const images = vi.spyOn(persistence, 'getAcceptedImageAttachments');
+      try {
+        if (scenario === 'project') {
+          const project = persistence.createProject('Synthetic');
+          persistence.setProjectInstruction({
+            projectId: project.id,
+            expectedRevision: project.revision,
+            instruction: 'Synthetic project instruction',
+          });
+          persistence.assignTaskToProject({
+            projectId: project.id,
+            taskId,
+            expectedProjectId: null,
+          });
+        }
+        const long = 'x'.repeat(76803);
+        let text = scenario === 'compact' ? long : 'review this';
+        if (scenario === 'summary') {
+          const previous = persistence.startTurn(taskId, long);
+          persistence.cancelTurn(taskId, previous.turnId);
+        }
+        const now = new Date().toISOString();
+        if (['background', 'stale', 'assigned', 'corrupt'].includes(scenario)) {
+          const owner = startExecutingTurn(persistence, taskId);
+          persistence.createBackgroundActivity({
+            id: 'bg',
+            taskId,
+            ownerThreadId: taskId,
+            ownerTurnId: owner.turnId,
+            kind: 'scheduler',
+            wakePolicy: 'nextSafePoint',
+            requiredCapabilities: [],
+            volumeQuotaBytes: 1000,
+            createdAt: now,
+          });
+          persistence.transitionBackgroundActivity('bg', 'running', now);
+          persistence.changeStage(taskId, owner.turnId, 'synthesizing');
+          persistence.completeTurn(taskId, owner.turnId, 'completed');
+          persistence.completeBackgroundActivity({
+            activityId: 'bg',
+            completionId: 'result',
+            outcome: 'completed',
+            payload: 'synthetic completion payload',
+            outputCursor: 1,
+            completedAt: now,
+          });
+          if (scenario === 'assigned') {
+            // A completed turn releases unconsumed assignments. Pin a still-owned row instead.
+            db.prepare(
+              "UPDATE background_completions SET state='attached',target_turn_id=?,attached_at=? WHERE completion_id='result'",
+            ).run(owner.turnId, now);
+          }
+          if (scenario === 'corrupt') {
+            db.prepare("UPDATE background_completions SET payload = 'damaged'").run();
+            expect(estimate(text).status).toBe('unavailable');
+            expect(() => persistence.startTurn(taskId, text)).toThrow(/integrity/i);
+            return;
+          }
+        }
+        if (scenario === 'revoked' || scenario === 'stale')
+          persistence.revokePermissionCapability(taskId, 'filesystem.external.read', now);
+        const candidate = reviewerFixture();
+        router.skillSettings.pinnedAutoCandidates = () => [candidate];
+        persistence.setSkillCatalogContextProvider(() => 'Synthetic catalog');
+        persistence.setGlobalInstructionProvider(() => 'Global rule');
+        const skills =
+          scenario === 'selected'
+            ? [{ ...candidate, content: 'Review review this carefully.' }]
+            : [];
+        const attachmentIds =
+          scenario === 'image'
+            ? [
+                persistence.createDraftImageAttachment({
+                  taskId,
+                  fileName: 'first.png',
+                  mimeType: 'image/png',
+                  bytes: Buffer.from('canonical-first'),
+                  createdAt: now,
+                }).id,
+              ]
+            : [];
+        if (scenario === 'team') {
+          const { TeamOfferWorkspaceGate } = await import('./team-workspace-repository');
+          const { CONTEXT_HARD_CAP_TOKENS } = await import('./context-ledger');
+          const check = vi.fn().mockResolvedValue(undefined);
+          const gate = new TeamOfferWorkspaceGate({
+            check,
+            workspaceKey: () => persistence.getEffectiveWorkspaceSet(taskId).digest,
+          });
+          bindMutationWorkspace(
+            persistence,
+            taskId,
+            dirname(path),
+            currentWorkspaceRootIdentityDigest(dirname(path))!,
+          );
+          persistence.setTeamUsageMode('auto');
+          persistence.setTeamUsageOfferProvider(
+            ({ requestedOnly }) => !!requestedOnly || gate.isReady(taskId),
+          );
+          const project = (value: string) => persistence.previewTurn(taskId, value, [], []).context;
+          const boundary = () =>
+            Math.floor(
+              0.8 *
+                (CONTEXT_HARD_CAP_TOKENS -
+                  project('a')
+                    .fragments.filter((f) => f.source !== 'history')
+                    .reduce((n, f) => n + f.tokenEstimate, 0)),
+            );
+          const cold = boundary();
+          await gate.refresh(taskId);
+          const warm = boundary();
+          expect(cold).not.toBe(warm);
+          text = 'x'.repeat(Math.max(cold, warm) * 3);
+          const refreshed = project(text).compacted;
+          check.mockRejectedValueOnce(new Error('fixture workspace changed'));
+          await gate.refresh(taskId);
+          expect(project(text).compacted).not.toBe(refreshed);
+          const uncertain = estimate(text);
+          expect(uncertain).toMatchObject({
+            remaining: null,
+            inputExceeded: false,
+            insufficientContext: false,
+            insufficientOutputLimit: true,
+          });
+          expect(check).toHaveBeenCalledTimes(2);
+          convert.mockClear();
+          await gate.refresh(taskId);
+          expect(project(text).compacted).toBe(refreshed);
+        }
+        if (scenario === 'compact' || scenario === 'summary') {
+          const before = persistence.previewTurn(taskId, text, [], []).context;
+          expect(before.compacted).toBe(scenario === 'compact');
+          expect(before.fragments.some((f) => f.source === 'compaction')).toBe(true);
+        }
+        const projected = estimate(text, { skills: skills.map((s) => s.selection), attachmentIds });
+        expect(projected.status).toBe('estimated');
+        if (scenario === 'team') expect(projected.remaining).toBeNull();
+        expect(images).not.toHaveBeenCalled();
+        expect(auth).not.toHaveBeenCalled();
+        expect(convert).toHaveBeenCalledOnce();
+        const wire = convert.mock.results[0]!.value;
+        convert.mockRestore();
+        const started = persistence.startTurn(
+          taskId,
+          text,
+          skills,
+          false,
+          attachmentIds,
+          () => true,
+        );
+        if (attachmentIds.length) {
+          expect(projected.missing).toContain('images');
+          const {
+            buildProviderImageAttachmentSelectionIdentity,
+            imageAttachmentSelectionIdentityDigest,
+          } = await import('./image-attachment-capability');
+          const snapshot = {
+            runtimeKind: 'provider' as const,
+            connectionId: connection.id,
+            providerId: connection.providerId,
+            modelId,
+            value: true,
+            revision: 'a'.repeat(64),
+            capturedAtMs: Date.now(),
+          };
+          const selectionIdentity = imageAttachmentSelectionIdentityDigest(
+            buildProviderImageAttachmentSelectionIdentity(
+              persistence.getImageAttachmentAcceptanceSelection(taskId),
+              snapshot,
+            )!,
+          );
+          router.attachmentCapabilityByTurn.set(started.turnId, {
+            kind: 'provider_inline',
+            snapshot,
+            selectionIdentity,
+          });
+        }
+        router.turnRuntimes.set(started.turnId, 'provider');
+        if (scenario === 'denied')
+          router.ensureProviderEndpointConsent.mockRejectedValueOnce(new Error('denied'));
+        await router.startProviderTurn(
+          started,
+          connection.id,
+          started.teamTurn,
+          started.autoSkills,
+        );
+        expect(router.ensureProviderEndpointConsent).toHaveBeenCalledWith(connection);
+        if (scenario === 'denied') {
+          expect(runtime.execute).not.toHaveBeenCalled();
+          expect(auth).not.toHaveBeenCalled();
+          expect(router.finishAndAdvance).toHaveBeenCalledWith(taskId, started.turnId, 'failed');
+          return;
+        }
+        expect(runtime.execute).toHaveBeenCalledOnce();
+        const sent = runtime.execute.mock.calls[0]![1];
+        expect(auth.mock.calls[0]![0].payloadDigest).toBe(
+          createHash('sha256')
+            .update(JSON.stringify({ messages: sent.messages, tools: sent.tools }))
+            .digest('hex'),
+        );
+        if (attachmentIds.length) {
+          expect(auth.mock.calls[0]![0].attachmentByteCount).toBe(
+            Buffer.byteLength('canonical-first'),
+          );
+          expect(sent.messages.some((m) => m.inlineImages?.length)).toBe(true);
+        }
+        const actual = compatible.openAICompatibleChatCompletionRequest(
+          {
+            ...sent,
+            messages: sent.messages.map(({ inlineImages: _images, ...message }) => message),
+          },
+          connection.providerId,
+        );
+        expect(actual).toEqual(wire);
+        if (scenario === 'project')
+          expect(JSON.stringify(actual.messages)).toContain('Synthetic project instruction');
+        expect(JSON.stringify(actual.tools).includes('read_external_file')).toBe(
+          !['revoked', 'stale'].includes(scenario),
+        );
+        expect(JSON.stringify(actual.messages).includes('synthetic completion payload')).toBe(
+          scenario === 'background',
+        );
+        if (skills.length)
+          expect(JSON.stringify(actual.messages)).toContain('Review review this carefully.');
+      } finally {
+        convert.mockRestore();
+        auth.mockRestore();
+        images.mockRestore();
+        persistence.close();
+      }
+    });
+    it.each([
+      'sample を Sprint Coder 用に変換してください',
+      'このリポジトリから実装系skillを入れて\nhttps://github.com/example/skills',
+    ])('does not project a normal request when installation owns the turn: %s', async (text) => {
+      const { persistence, taskId, estimate, router, runtime } = await fixture();
+      try {
+        expect(estimate(text).status).toBe('estimated');
+        persistence.setAccessPreset(taskId, 'full');
+        expect(estimate(text).status).toBe('unavailable');
+        const runSkillInstallation = vi.fn();
+        Object.assign(router, {
+          canceledRuntimeTurns: new Set(),
+          quarantinedRuntimeTasks: new Set(),
+          quarantinedRuntimeKinds: new Set(),
+          turnStreamingResources: { begin: () => ({}) },
+          runSkillInstallation,
+        });
+        await router.startSelectedRuntime(persistence.startTurn(taskId, text), true);
+        expect(runSkillInstallation).toHaveBeenCalledOnce();
+        expect(runtime.execute).not.toHaveBeenCalled();
+      } finally {
+        persistence.close();
+      }
+    });
+
+    it('excludes incompatible CLI Skills from ordinary provider estimates', async () => {
+      const { persistence, estimate } = await fixture();
+      try {
+        const { selection } = reviewerFixture();
+        expect(
+          estimate('fixture', {
+            skills: [{ ...selection, ref: { ...selection.ref, source: 'agents' } }],
+          }).status,
+        ).toBe('unavailable');
+        const unknown = estimate('fixture', { skills: [selection] });
+        expect(unknown.missing).toContain('skills');
+        expect(unknown.remaining).toBeNull();
+      } finally {
+        persistence.close();
+      }
+    });
+
+    it('holds the history budget until a failed built-in preparation recovers at acceptance', async () => {
+      const { CONTEXT_HARD_CAP_TOKENS } = await import('./context-ledger');
+      const { taskId, router, persistence, estimate } = await fixture();
+      try {
+        router.teamSkillReady = false;
+        const getStore = vi
+          .fn()
+          .mockRejectedValueOnce(new Error('synthetic failure'))
+          .mockResolvedValue({ installBuiltin: vi.fn() });
+        const refreshContextCatalog = vi.fn();
+        const markContextCatalogUnavailable = vi.fn();
+        Object.assign(router.skillSettings, {
+          getStore,
+          refreshContextCatalog,
+          markContextCatalogUnavailable,
+          resolveSelections: vi.fn().mockResolvedValue([]),
+        });
+        expect(await router.ensureBuiltinSkills()).toBe(false);
+        expect(markContextCatalogUnavailable).toHaveBeenCalledOnce();
+        persistence.setSkillCatalogContextProvider(() =>
+          router.teamSkillReady ? 'ready'.repeat(150) : 'minimal',
+        );
+        const project = (text: string) => persistence.previewTurn(taskId, text, [], []).context;
+        const reserved = project('x')
+          .fragments.filter((f) => f.source !== 'history')
+          .reduce((sum, f) => sum + f.tokenEstimate, 0);
+        const text = 'x'.repeat(Math.floor((CONTEXT_HARD_CAP_TOKENS - reserved) * 0.8) * 3);
+        expect(project(text).compacted).toBe(false);
+        const prior = estimate(text);
+        expect(getStore).toHaveBeenCalledOnce();
+        expect(refreshContextCatalog).not.toHaveBeenCalled();
+        expect(await router.resolveTurnSkills(taskId, text, [])).toEqual([]);
+        expect(getStore).toHaveBeenCalledTimes(2);
+        expect(refreshContextCatalog).toHaveBeenCalledOnce();
+        expect(project(text).compacted).toBe(true);
+        const recovered = estimate(text);
+        expect(recovered.remaining).not.toBeNull();
+        expect(recovered.missing).not.toContain('history');
+        expect(recovered.missing).not.toContain('skills');
+        expect(recovered.estimatedInput).toBeLessThan(prior.estimatedInput);
+        const started = persistence.startTurn(taskId, text);
+        expect(
+          persistence
+            .prepareContext(taskId, started.turnId)
+            .fragments.some((f) => f.source === 'compaction'),
+        ).toBe(true);
+        expect(prior).toMatchObject({
+          status: 'estimated',
+          remaining: null,
+          availableOutput: null,
+          inputExceeded: false,
+          insufficientContext: false,
+          insufficientOutputLimit: true,
+          missing: expect.arrayContaining(['skills', 'history']),
+        });
+      } finally {
+        persistence.close();
+      }
+    });
+
+    it.each([true, false])(
+      'rejects a requested Creator before candidate lookup when tools are disabled (explicit: %s)',
+      async (explicit) => {
+        const { bindBuiltinSkillCreatorForTurn } = await import('./skill-creator-builtin');
+        const { taskId, router, persistence, estimate } = await fixture();
+        try {
+          const text = explicit ? 'fixture' : 'Skillを作って';
+          const skills = explicit ? bindBuiltinSkillCreatorForTurn('Skillを作って', []) : [];
+          const candidates = vi.fn().mockReturnValue([]);
+          router.skillSettings.pinnedAutoCandidates = candidates;
+          router.modelCatalog.find = () => ({ toolCalling: { value: false } });
+          const rejected = estimate(text, { skills });
+          await expect(router.resolveTurnSkills(taskId, text, skills)).rejects.toThrow(
+            'この接続ではSkillを作れません',
+          );
+          expect(rejected.status).toBe('unavailable');
+          expect(rejected).not.toHaveProperty('insufficientOutputLimit');
+          expect(candidates).not.toHaveBeenCalled();
+          expect(estimate('ordinary').status).toBe('estimated');
+          router.modelCatalog.find = () => ({ toolCalling: { value: true } });
+          expect(estimate(text, { skills })).toMatchObject({
+            status: 'estimated',
+            remaining: null,
+            missing: expect.arrayContaining(['skills', 'history']),
+          });
+        } finally {
+          persistence.close();
+        }
+      },
+    );
+
+    it('attributes global instructions to system and not history', async () => {
+      const { persistence, estimate } = await fixture();
+      try {
+        const before = estimate('fixture');
+        persistence.setGlobalInstructionProvider(() => 'synthetic global instruction');
+        const after = estimate('fixture');
+        expect(after.breakdown.history).toBe(before.breakdown.history);
+        expect(after.breakdown.system - before.breakdown.system).toBe(
+          after.estimatedInput -
+            before.estimatedInput -
+            (after.breakdown.formatting - before.breakdown.formatting),
+        );
+        expect(after.estimatedInput).toBeGreaterThan(before.estimatedInput);
+      } finally {
+        persistence.close();
+      }
+    });
+
+    it('holds only refresh-sensitive Team projections without probing the workspace', async () => {
+      const { TeamOfferWorkspaceGate } = await import('./team-workspace-repository');
+      const { persistence, taskId, estimate, path } = await fixture();
+      try {
+        let clock = 0;
+        const check = vi.fn().mockResolvedValue(undefined);
+        const gate = new TeamOfferWorkspaceGate({
+          check,
+          nowMs: () => clock,
+          ttlMs: 10,
+          workspaceKey: () => {
+            const workspace = persistence.getEffectiveWorkspaceSet(taskId);
+            return workspace.roots.length ? workspace.digest : null;
+          },
+        });
+        persistence.setTeamUsageMode('auto');
+        persistence.setTeamUsageOfferProvider(
+          ({ requestedOnly }) => !!requestedOnly || gate.isReady(taskId),
+        );
+        expect(estimate('fixture').remaining).not.toBeNull();
+        bindMutationWorkspace(persistence, taskId, dirname(path), 'a'.repeat(64));
+        const cold = estimate('fixture');
+        expect(check).not.toHaveBeenCalled();
+        expect(cold).toMatchObject({ remaining: null, insufficientOutputLimit: true });
+        expect(cold.missing).toContain('history');
+        await gate.refresh(taskId);
+        const ready = estimate('fixture');
+        expect(ready.estimatedInput).not.toBe(cold.estimatedInput);
+        clock = 11;
+        expect(estimate('fixture')).toEqual(cold);
+        expect(check).toHaveBeenCalledOnce();
+        persistence.setTeamUsageMode('explicit');
+        expect(estimate('fixture').remaining).not.toBeNull();
+      } finally {
+        persistence.close();
+      }
+    });
+
+    it('retains a known estimate for uncounted references until a background result depends on them', async () => {
+      const { persistence, taskId, estimate, path, db } = await fixture();
+      try {
+        const project = persistence.createProject('Fixture project');
+        const root = dirname(path);
+        const identity = currentWorkspaceRootIdentityDigest(root)!;
+        writeFileSync(join(root, 'example.txt'), 'reference fixture');
+        bindMutationWorkspace(persistence, taskId, root, identity);
+        persistence.assignTaskToProject({ projectId: project.id, taskId, expectedProjectId: null });
+        db.prepare('UPDATE projects SET workspace_roots_configured = 0 WHERE id = ?').run(
+          project.id,
+        );
+        db.prepare('UPDATE tasks SET legacy_project_workspace_fallback = 1 WHERE id = ?').run(
+          taskId,
+        );
+        persistence.addProjectReference({
+          projectId: project.id,
+          sourceTaskId: taskId,
+          relativePath: 'example.txt',
+          registeredRootIdentity: identity,
+        });
+        const result = estimate('fixture', { contextLimit: 1 });
+        expect(result.missing).toContain('projectReferences');
+        expect(result.missing).not.toContain('history');
+        expect(result.inputExceeded).toBe(true);
+        const owner = startExecutingTurn(persistence, taskId);
+        const now = new Date().toISOString();
+        persistence.createBackgroundActivity({
+          id: 'bg',
+          taskId,
+          ownerThreadId: taskId,
+          ownerTurnId: owner.turnId,
+          kind: 'scheduler',
+          wakePolicy: 'nextSafePoint',
+          requiredCapabilities: [],
+          volumeQuotaBytes: 1000,
+          createdAt: now,
+        });
+        persistence.transitionBackgroundActivity('bg', 'running', now);
+        persistence.changeStage(taskId, owner.turnId, 'synthesizing');
+        persistence.completeTurn(taskId, owner.turnId, 'completed');
+        persistence.completeBackgroundActivity({
+          activityId: 'bg',
+          completionId: 'result',
+          outcome: 'completed',
+          payload: 'synthetic',
+          outputCursor: 1,
+          completedAt: now,
+        });
+        const read = vi.spyOn(
+          persistence as unknown as { readReferenceForModel: () => unknown },
+          'readReferenceForModel',
+        );
+        expect(estimate('fixture').remaining).toBeNull();
+        db.prepare(
+          "UPDATE background_completions SET payload = ? WHERE completion_id = 'result'",
+        ).run('あ'.repeat(8001));
+        expect(estimate('fixture').remaining).not.toBeNull();
+        expect(read).not.toHaveBeenCalled();
+        read.mockRestore();
+      } finally {
+        persistence.close();
+      }
+    });
+  });
+
 if (runsWithElectronAbi)
   describe('provider connections', () => {
+    it.each(['manual', 'nextSafePoint'] as const)(
+      'projects background selection and Project instructions without consuming %s results',
+      (wakePolicy) => {
+        const { persistence } = createPersistence();
+        try {
+          const project = persistence.createProject('Preview Project');
+          persistence.setProjectInstruction({
+            projectId: project.id,
+            expectedRevision: project.revision,
+            instruction: 'Synthetic rule',
+          });
+          persistence.setSkillCatalogContextProvider(() => 'Synthetic catalog');
+          const task = persistence.createTask('Preview', false, project.id);
+          const owner = startExecutingTurn(persistence, task.id);
+          const now = new Date().toISOString();
+          persistence.createBackgroundActivity({
+            id: 'activity',
+            taskId: task.id,
+            ownerThreadId: task.id,
+            ownerTurnId: owner.turnId,
+            kind: 'scheduler',
+            wakePolicy,
+            requiredCapabilities: [],
+            volumeQuotaBytes: 10_000,
+            createdAt: now,
+          });
+          persistence.transitionBackgroundActivity('activity', 'running', now);
+          persistence.changeStage(task.id, owner.turnId, 'synthesizing');
+          persistence.completeTurn(task.id, owner.turnId, 'completed');
+          const preview = () => persistence.previewTurn(task.id, 'fixture', [], []);
+          expect(preview().historyUncertain).toBe(wakePolicy !== 'manual');
+          persistence.completeBackgroundActivity({
+            activityId: 'activity',
+            completionId: 'completion',
+            outcome: 'completed',
+            payload: 'synthetic result',
+            outputCursor: 1,
+            completedAt: now,
+          });
+          const db = Reflect.get(persistence, 'db') as Database.Database;
+          const changes = () => db.prepare('SELECT total_changes() AS n').get();
+          const before = changes();
+          const projected = preview();
+          expect(projected.historyUncertain).toBe(false);
+          expect(
+            projected.context.fragments.some((f) => f.content.includes('synthetic result')),
+          ).toBe(wakePolicy !== 'manual');
+          expect(projected.context.projectItems.map((item) => item.content)).toEqual([
+            'Synthetic rule',
+          ]);
+          expect(persistence.listBackgroundCompletions(task.id)[0]?.state).toBe('persisted');
+          expect(changes()).toEqual(before);
+          const actual = persistence.startTurn(task.id, 'fixture');
+          const sealed = persistence.prepareContext(task.id, actual.turnId);
+          expect(projected.context.fragments.map((f) => f.content)).toEqual(
+            sealed.fragments.map((f) => f.content),
+          );
+          expect(projected.context.projectItems.map((f) => f.content)).toEqual(
+            sealed.projectItems.map((f) => f.content),
+          );
+        } finally {
+          persistence.close();
+        }
+      },
+    );
+
+    it('projects the initial context without writing, sealing or starting a turn', () => {
+      const { persistence } = createPersistence();
+      try {
+        const task = persistence.createTask('Preview fixture');
+        const db = Reflect.get(persistence, 'db') as Database.Database;
+        const changes = () => db.prepare('SELECT total_changes() AS n').get();
+        const before = changes();
+        const text = '合成入力の確認';
+        const preview = persistence.previewTurn(task.id, text, [], []);
+        expect(preview.context.usageEvents).toEqual([]);
+        expect(persistence.getActiveTurnId(task.id)).toBeNull();
+        expect(() => persistence.previewTurn(task.id, text, [], ['unrelated'])).toThrow();
+        expect(changes()).toEqual(before);
+        const started = persistence.startTurn(task.id, text);
+        const sent = persistence.prepareContext(task.id, started.turnId);
+        const content = (context: typeof sent) =>
+          context.fragments.map(({ source, content, trust }) => ({ source, content, trust }));
+        expect(content(preview.context)).toEqual(content(sent));
+        expect(preview.context.projectItems).toEqual(sent.projectItems);
+        expect(preview.context.fragments.filter((f) => f.content === text)).toHaveLength(1);
+      } finally {
+        persistence.close();
+      }
+    });
+
     it('preserves source snapshots and reads legacy graph rows that predate sources', () => {
       const { persistence, path } = createPersistence();
       const task = persistence.createTask('Graph source storage');
@@ -2498,35 +3251,11 @@ if (runsWithElectronAbi)
     it('pins auto Skill candidates once and records activation without allowing replay', () => {
       const { persistence, path } = createPersistence();
       const task = persistence.createTask('auto-skills');
-      const candidate = {
-        selection: {
-          kind: 'chat' as const,
-          ref: { source: 'created' as const, skillId: 'reviewer', digest: 'b'.repeat(64) },
-          arguments: 'review this',
-        },
-        name: 'Reviewer',
-        description: 'Review safely',
-        content: 'Review $ARGUMENTS carefully.',
-        packagePath: '/tmp/sprint-coder-skill-revisions/created/reviewer/b',
-        activationPolicy: 'auto-allowed' as const,
-        compatibility: {
-          profile: 'portable' as const,
-          runtimeSupport: {
-            codex: 'full' as const,
-            claude: 'full' as const,
-            grok: 'full' as const,
-            provider: 'full' as const,
-          },
-          features: ['standard:description', 'standard:name'],
-          requestedTools: [],
-          warnings: [],
-          blockers: [],
-          requiresConversion: false,
-          nativeModeConsentRequired: false,
-        },
-      };
+      const candidate = reviewerFixture();
       persistence.setAutoSkillProvider?.(() => [candidate]);
+      const projected = persistence.previewTurn(task.id, 'review this', [], []);
       const started = persistence.startTurn(task.id, 'review this');
+      expect(projected.autoSkills).toEqual(started.autoSkills);
       const boundCandidate = { ...candidate, content: 'Review review this carefully.' };
       expect(started.autoSkills).toEqual([boundCandidate]);
       expect(persistence.hasTurnAutoSkillSet(task.id, started.turnId)).toBe(true);
@@ -11504,8 +12233,19 @@ if (runsWithElectronAbi)
       const task = persistence.createTask();
       persistence.setGoal(task.id, 'Keep the answer deterministic');
       const original = 'x'.repeat(76_803);
+      const readDiff = vi.spyOn(persistence, 'getTurnDiff');
+      const projection = persistence.previewTurn(task.id, original, [], []);
+      const diffReads = readDiff.mock.calls.length;
+      readDiff.mockRestore();
+      const projectedEvents = persistence.listEventsAfter(task.id, 0);
       const started = persistence.startTurn(task.id, original);
       const prepared = persistence.prepareContext(task.id, started.turnId);
+      expect(projection.context.compacted).toBe(true);
+      expect(diffReads).toBe(0);
+      expect(projectedEvents).toEqual([]);
+      expect(projection.context.fragments.map((f) => f.content)).toEqual(
+        prepared.fragments.map((f) => f.content),
+      );
 
       expect(prepared.compacted).toBe(true);
       expect(started.contextUsageEvents.map((event) => [event.type, event.seq])).toEqual([
@@ -11850,6 +12590,305 @@ if (runsWithElectronAbi)
       reopened.close();
     });
 
+    it.each(['normal', 'answer', 'summary'])('matches Goal display on reopen (%s)', (mode) => {
+      const { persistence, path } = createPersistence();
+      const { id: taskId } = persistence.createTask();
+      const { turnId } =
+        mode === 'normal'
+          ? persistence.startTurn(taskId, 'test')
+          : persistence.startGoalTurn(taskId, 'test').started;
+      for (const stage of ['understanding', 'planning', 'executing'] as const)
+        persistence.changeStage(taskId, turnId, stage);
+      const messageId = randomUUID();
+      const report =
+        '```sprint-goal\n' +
+        JSON.stringify({ turnId, status: 'achieved', summary: '要約' }) +
+        '\n```';
+      persistence.appendDelta(taskId, turnId, messageId, '説明\n\n');
+      const id = randomUUID(),
+        at = '2026-07-23T00:00:01.000Z';
+      persistence.prepareCommand({
+        id,
+        taskId,
+        turnId,
+        callId: id,
+        risk: 'low',
+        purpose: 'test',
+        createdAt: at,
+        spec: createExecutionSpec({
+          absoluteExecutable: process.execPath,
+          executionIdentityDigest: 'c'.repeat(64),
+          argv: ['--version'],
+          cwdIdentity: { canonicalPath: process.cwd(), identityDigest: 'a'.repeat(64) },
+          envDelta: {},
+          stdinMode: 'closed',
+          shell: 'none',
+        }),
+      });
+      persistence.completeCommand({
+        commandId: id,
+        state: 'canceled',
+        exitCode: null,
+        signal: null,
+        outputBytes: 0,
+        truncated: false,
+        finishedAt: at,
+      });
+      persistence.changeStage(taskId, turnId, 'synthesizing');
+      const final = mode === 'summary' ? report : '回答\n' + report;
+      expect(mainConclusion).toBe(sharedConclusion);
+      expect(mainConclusion(final, turnId)?.text).toBe(mode === 'summary' ? '要約' : '回答');
+      expect(mainConclusion(final, 'other')).toBeNull();
+      persistence.appendDelta(taskId, turnId, messageId, final);
+      persistence.completeTurnAndFinishGoal(taskId, turnId, 'completed', final);
+      const orders = persistence.snapshot(taskId).displayOrders;
+      persistence.close();
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.snapshot(taskId).displayOrders).toEqual(orders);
+        expect(orders?.[0]?.conclusion).toEqual(
+          mode === 'normal'
+            ? undefined
+            : { retained: mode === 'summary' ? 2 : 6, summary: mode === 'summary' },
+        );
+      } finally {
+        reopened.close();
+      }
+    });
+
+    it.each(['mismatch', 'legacy', 'malformed'] as const)(
+      'keeps terminal evidence distinct from discarded display events (%s)',
+      (mode) => {
+        const { persistence } = createPersistence();
+        const { id: taskId } = persistence.createTask();
+        const earlier = startExecutingTurn(persistence, taskId).turnId;
+        const first = randomUUID();
+        persistence.appendDelta(taskId, earlier, first, 'earlier');
+        persistence.changeStage(taskId, earlier, 'synthesizing');
+        persistence.completeTurn(taskId, earlier, 'completed');
+        const { turnId } = persistence.startGoalTurn(taskId, 'test').started;
+        for (const stage of ['understanding', 'planning', 'executing'] as const)
+          persistence.changeStage(taskId, turnId, stage);
+        const messageId = randomUUID(),
+          id = randomUUID(),
+          at = '2026-07-23T00:00:01.000Z';
+        const summary = 'team/__private__ に Issue を起票して\n\nタイトル: 配色\n\n本文: 確認';
+        const report =
+          '```sprint-goal\n' + JSON.stringify({ turnId, status: 'achieved', summary }) + '\n```';
+        persistence.appendDelta(taskId, turnId, messageId, '説明\n\n');
+        persistence.prepareCommand({
+          id,
+          taskId,
+          turnId,
+          callId: id,
+          risk: 'low',
+          purpose: 'test',
+          createdAt: at,
+          spec: createExecutionSpec({
+            absoluteExecutable: process.execPath,
+            executionIdentityDigest: 'c'.repeat(64),
+            argv: ['--version'],
+            cwdIdentity: { canonicalPath: process.cwd(), identityDigest: 'a'.repeat(64) },
+            envDelta: {},
+            stdinMode: 'closed',
+            shell: 'none',
+          }),
+        });
+        persistence.completeCommand({
+          commandId: id,
+          state: 'canceled',
+          exitCode: null,
+          signal: null,
+          outputBytes: 0,
+          truncated: false,
+          finishedAt: at,
+        });
+        persistence.changeStage(taskId, turnId, 'synthesizing');
+        persistence.appendDelta(taskId, turnId, messageId, report);
+        persistence.completeTurnAndFinishGoal(taskId, turnId, 'completed', report);
+        const before = persistence.snapshot(taskId);
+        expect(before.displayOrders?.[0]?.conclusion?.summary).toBe(true);
+        expect(before.terminalTurns).toHaveLength(2);
+        const messages = persistence.listMessages(taskId);
+        expect(messages.find((m) => m.id === messageId)?.content).toBe(summary);
+        // Shadow only this new fixture's reads. Never rewrite a saved event.
+        const connection = persistence['db'];
+        const value =
+          mode === 'malformed'
+            ? "'{}'"
+            : "json_set(payload_json,'$.turnId','00000000-0000-4000-8000-000000000000')";
+        const filter =
+          mode === 'legacy'
+            ? "WHERE type NOT IN ('message.delta','command.started','command.completed')"
+            : '';
+        connection.exec(`CREATE TEMP VIEW turn_events AS SELECT id, task_id, turn_id, seq, schema_version, type,
+          CASE WHEN type='message.delta' AND json_extract(payload_json,'$.messageId')='${messageId}' THEN ${value}
+          ELSE payload_json END AS payload_json, created_at FROM main.turn_events ${filter}`);
+        try {
+          const snapshot = persistence.snapshot(taskId);
+          expect(snapshot.displayOrders).toBeUndefined();
+          expect(snapshot.knownTurnIds).toEqual(before.knownTurnIds);
+          expect(persistence.listMessages(taskId)).toEqual(messages);
+          expect(snapshot.terminalTurns).toEqual(
+            mode === 'legacy'
+              ? before.terminalTurns
+              : [{ turnId: earlier, state: 'completed', assistantMessageId: first }],
+          );
+        } finally {
+          connection.exec('DROP VIEW temp.turn_events');
+          persistence.close();
+        }
+      },
+    );
+
+    it('restores only successful answer owners even when partial messages look identical', () => {
+      const { persistence, path } = createPersistence();
+      const { id: taskId } = persistence.createTask();
+      const expected = [];
+      for (const state of ['completed', 'canceled', 'failed', 'failed', 'interrupted'] as const) {
+        const { turnId } = startExecutingTurn(persistence, taskId);
+        const assistantMessageId = randomUUID();
+        persistence.appendDelta(taskId, turnId, assistantMessageId, 'identical answer');
+        persistence.changeStage(taskId, turnId, 'synthesizing');
+        if (state === 'canceled') persistence.cancelTurn(taskId, turnId);
+        else persistence.completeTurn(taskId, turnId, state);
+        if (state === 'completed') expected.push({ turnId, state, assistantMessageId });
+      }
+      const other = persistence.createTask();
+      expect(persistence.snapshot(other.id).terminalTurns).toEqual([]);
+      expect(persistence.snapshot(taskId).terminalTurns).toEqual(expected);
+      persistence.close();
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        const snapshot = reopened.snapshot(taskId);
+        expect(snapshot.terminalTurns).toEqual(expected);
+        expect(snapshot.canceledTurnIds).toEqual([]);
+        expect(snapshot.turnFailures ?? []).toEqual([]);
+        expect(
+          reopened
+            .listMessages(taskId)
+            .filter((m) => m.author === 'assistant' && m.content === 'identical answer'),
+        ).toHaveLength(5);
+      } finally {
+        reopened.close();
+      }
+    });
+
+    it.each([true, false])('restores cancellation order (started: %s)', (started) => {
+      const { persistence, path } = createPersistence();
+      const { id: taskId } = persistence.createTask();
+      const { turnId } = startExecutingTurn(persistence, taskId);
+      const spec = createExecutionSpec({
+        absoluteExecutable: process.execPath,
+        executionIdentityDigest: 'c'.repeat(64),
+        argv: ['--version'],
+        cwdIdentity: { canonicalPath: process.cwd(), identityDigest: 'a'.repeat(64) },
+        envDelta: {},
+        stdinMode: 'closed',
+        shell: 'none',
+      });
+      const messageId = randomUUID();
+      const at = '2026-07-23T00:00:01.000Z';
+      const first = persistence.appendDelta(taskId, turnId, messageId, '😀');
+      persistence.appendDelta(taskId, turnId, messageId, '確認');
+      expect(persistence.snapshot(taskId).knownTurnIds).toEqual([turnId]);
+      expect(persistence.snapshot(taskId).displayOrders?.[0]?.parts).toEqual([
+        { kind: 'text', messageId, seq: first.seq, length: 4 },
+      ]);
+      const record = (id: string, state: 'exited' | 'canceled') => {
+        persistence.prepareCommand({
+          id,
+          taskId,
+          turnId,
+          callId: id,
+          spec,
+          purpose: '試験',
+          risk: 'low',
+          createdAt: at,
+        });
+        if (id === 'a' && !started) {
+          const { event, command } = persistence.completeCommand({
+            commandId: id,
+            state: 'canceled',
+            exitCode: null,
+            signal: null,
+            outputBytes: 0,
+            truncated: false,
+            finishedAt: at,
+          });
+          expect(command).toMatchObject({ startedAt: null, pid: null, state: 'canceled' });
+          return event.seq;
+        }
+        persistence.beginCommand(id);
+        const { event } = persistence.startCommand({
+          commandId: id,
+          pid: 123,
+          processStartTime: id,
+          startedAt: at,
+        });
+        persistence.appendCommandOutput({
+          commandId: id,
+          seq: 1,
+          stream: 'stdout',
+          text: 'ok',
+          byteLength: 2,
+          createdAt: at,
+        });
+        persistence.completeCommand({
+          commandId: id,
+          state,
+          exitCode: state === 'exited' ? 0 : null,
+          signal: null,
+          outputBytes: 2,
+          truncated: false,
+          finishedAt: at,
+        });
+        return event.seq;
+      };
+      const one = record('z', 'exited');
+      const middle = persistence.appendDelta(taskId, turnId, messageId, '\n\n次');
+      const two = record('a', 'canceled');
+      persistence.changeStage(taskId, turnId, 'synthesizing');
+      const end = persistence.appendDelta(taskId, turnId, messageId, '\n\n次');
+      persistence.completeTurn(taskId, turnId, 'completed', '次');
+      const expected = [
+        {
+          taskId,
+          turnId,
+          throughSeq: end.seq,
+          parts: [
+            { kind: 'text', seq: first.seq, messageId, length: 4 },
+            { kind: 'command', seq: one, commandId: 'z' },
+            { kind: 'text', seq: middle.seq, messageId, length: 3 },
+            { kind: 'command', seq: two, commandId: 'a' },
+            { kind: 'text', seq: end.seq, messageId, length: 3 },
+          ],
+        },
+      ];
+      const history = persistence.listEventsAfter(taskId, 0);
+      expect(history.filter((e) => e.type === 'command.started').length).toBe(started ? 2 : 1);
+      expect(history.filter((e) => e.type === 'command.completed').length).toBe(2);
+      const orders = persistence.snapshot(taskId).displayOrders;
+      persistence.close();
+      expect(orders).toEqual(expected);
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.listEventsAfter(taskId, 0)).toEqual(history);
+        expect(reopened.snapshot(taskId).knownTurnIds).toEqual([turnId]);
+        expect(reopened.snapshot(taskId).terminalTurns).toEqual([
+          { turnId, state: 'completed', assistantMessageId: messageId },
+        ]);
+        expect(reopened.snapshot(taskId).displayOrders).toEqual(expected);
+        expect(reopened.listMessages(taskId).at(-1)).toMatchObject({
+          content: '次',
+          workContent: '😀確認\n\n次',
+        });
+        expect(reopened.listCommands(taskId).map((c) => c.state)).toEqual(['exited', 'canceled']);
+      } finally {
+        reopened.close();
+      }
+    });
+
     it('persists command lifecycle and replays sanitized mixed-stream output in global order', () => {
       const { persistence, path } = createPersistence();
       const task = persistence.createTask();
@@ -12093,12 +13132,14 @@ if (runsWithElectronAbi)
         createdAt: '2026-07-23T00:00:00.000Z',
       });
       persistence.beginCommand('command-interrupted');
-      persistence.startCommand({
+      const running = persistence.startCommand({
         commandId: 'command-interrupted',
         pid: 999_999,
         processStartTime: 'old-process',
         startedAt: '2026-07-23T00:00:01.000Z',
       });
+      const messageId = randomUUID();
+      const before = persistence.appendDelta(task.id, started.turnId, messageId, 'A');
       persistence.prepareCommand({
         id: 'command-never-dispatched',
         taskId: task.id,
@@ -12114,10 +13155,25 @@ if (runsWithElectronAbi)
       const reopened = new SqlitePersistenceClient(path);
       expect(reopened.getCommand('command-interrupted').state).toBe('interrupted');
       expect(reopened.getCommand('command-never-dispatched').state).toBe('interrupted');
-      expect(
-        reopened.listEventsAfter(task.id, 0).filter((event) => event.type === 'command.completed'),
-      ).toHaveLength(2);
+      const terminals = reopened
+        .listEventsAfter(task.id, 0)
+        .filter((event) => event.type === 'command.completed');
+      const orders = reopened.snapshot(task.id).displayOrders;
       reopened.close();
+      expect(terminals).toHaveLength(2);
+      const unstarted = terminals.find((e) => e.command.id === 'command-never-dispatched')!;
+      expect(unstarted.command).toMatchObject({ state: 'interrupted', pid: null, startedAt: null });
+      expect(orders?.[0]?.parts).toEqual([
+        { kind: 'command', commandId: 'command-interrupted', seq: running.event.seq },
+        { kind: 'text', messageId, seq: before.seq, length: 1 },
+        { kind: 'command', commandId: 'command-never-dispatched', seq: unstarted.seq },
+      ]);
+      const again = new SqlitePersistenceClient(path);
+      try {
+        expect(again.snapshot(task.id).displayOrders).toEqual(orders);
+      } finally {
+        again.close();
+      }
     });
 
     commandExecutionIt(

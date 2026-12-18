@@ -57,6 +57,10 @@ import {
   type RuntimeImageAttachmentManifestEntry,
 } from '../runtime-host/protocol';
 import { RuntimeHostClient } from './runtime-host';
+import {
+  toPublicImageAttachmentCapability,
+  validateImageAttachmentCapabilitySnapshot,
+} from './image-attachment-capability';
 import { secureLogger } from './secure-logger';
 import { RUNTIME_HOST_HELLO_TIMEOUT_MS } from '../runtime-host/probe-budget';
 
@@ -773,3 +777,211 @@ async function pendingRefreshOperationId(client: RuntimeHostClient): Promise<str
   }
   throw new Error('refresh probe did not start');
 }
+
+describe('Codex persistent dispatch', () => {
+  const model = 'gpt-6.3-astra';
+  const astra = {
+    id: model,
+    displayName: 'Astra',
+    description: 'test',
+    efforts: [
+      { id: 'persistent', description: 'long' },
+      { id: 'high', description: 'normal' },
+    ],
+    defaultEffort: 'persistent',
+  };
+  it.each([
+    { models: [] },
+    { models: [{ ...astra, id: 'other' }] },
+    { models: [{ ...astra, efforts: undefined, defaultEffort: undefined }] },
+  ])('does not issue a revision for an unsupported catalog %j', ({ models }) => {
+    const client = new RuntimeHostClient(vi.fn(), vi.fn());
+    emitReadyHello(0, true, 'hello', { codexModels: models });
+    expect(client.persistentRevision()).toBeUndefined();
+    client.dispose();
+  });
+  it('binds a reselected persistent image commit to the refreshed CLI and image generation', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const client = new RuntimeHostClient(vi.fn(), vi.fn());
+    const child = electronMock.children[0]!;
+    const selection = {
+      taskId: 'task',
+      runtimeKind: 'codex' as const,
+      model,
+      modelSelection: {
+        connectionId: 'builtin:codex-cli',
+        requestedProvider: 'openai',
+        requestedModel: model,
+      },
+    };
+    emitReadyHello(0, true, 'hello', { codexModels: [astra] });
+    const previous = client.persistentRevision();
+    const imageIdentity = async () =>
+      toPublicImageAttachmentCapability(
+        selection,
+        await client.captureImageAttachmentCapability(),
+        client.currentImageAttachmentCapability(),
+        Date.now(),
+      ).selectionIdentity;
+    const oldImage = await imageIdentity();
+    expect(oldImage).toBeTruthy();
+    clock.mockReturnValue(6001);
+    const refresh = imageIdentity();
+    emitReadyHello(0, false, await pendingRefreshOperationId(client), { codexModels: [astra] });
+    const current = await refresh;
+    if (!current) throw new Error('missing refreshed image selection');
+    expect(current).not.toBe(oldImage);
+    const revision = client.persistentRevision();
+    expect(revision).toBeTruthy();
+    expect(revision).not.toBe(previous);
+    clock.mockReturnValue(11000);
+    const snapshot = await client.captureImageAttachmentCapability();
+    const valid = (expectedSelectionIdentity: string, nowMs = Date.now()) =>
+      validateImageAttachmentCapabilitySnapshot({
+        selection,
+        snapshot,
+        current: client.currentImageAttachmentCapability(),
+        expectedSelectionIdentity,
+        nowMs,
+      });
+    expect(valid(oldImage!)).toBe(false);
+    expect(valid(current, 11002)).toBe(false);
+    expect(valid(current)).toBe(true);
+    const manifest = [
+      { id: 'one', mimeType: 'image/png' as const, byteLength: 128, sha256: 'a'.repeat(64) },
+    ];
+    const manifestDigest = runtimeImageManifestDigest(manifest);
+    const receipt = client.prepareImageAttachments({
+      taskId: 'task',
+      turnId: 'turn',
+      selectionIdentity: current,
+      manifest,
+      manifestDigest,
+      paths: ['/custody/turn/001.png'],
+    });
+    await Promise.resolve();
+    const prepare = child.messages.at(-1);
+    expect(prepare).toMatchObject({ type: 'prepare_images', selectionIdentity: current });
+    child.emit('message', {
+      ...(prepare as object),
+      type: 'images_prepared',
+      decodedByteLength: 128,
+      seq: 1,
+    });
+    const prepared = await receipt;
+    const catalog = new ToolRegistry().createSnapshot({ providerId: 'codex', workspaceId: null });
+    const send = (generation: string | undefined) =>
+      client.start(
+        'task',
+        'turn',
+        'image',
+        null,
+        model,
+        catalog,
+        undefined,
+        undefined,
+        'high',
+        'read-only',
+        [],
+        undefined,
+        prepared,
+        undefined,
+        generation,
+      );
+    expect(() => send(previous)).toThrow();
+    expect(send(revision)).toBe(true);
+    await Promise.resolve();
+    expect(child.messages.at(-1)).toMatchObject({
+      type: 'commit_images',
+      selectionIdentity: current,
+      effort: 'persistent',
+      manifestDigest,
+    });
+    client.dispose();
+  });
+
+  it('does not reject Auto because of another model default or forward a stored persistent effort', async () => {
+    const client = new RuntimeHostClient(vi.fn(), vi.fn());
+    emitReadyHello(0, true, 'hello', {
+      codexModels: [astra, { id: 'standard', description: '', displayName: 'Standard' }],
+    });
+    const catalog = new ToolRegistry().createSnapshot({ providerId: 'codex', workspaceId: null });
+    expect(
+      client.start(
+        'task',
+        'auto-turn',
+        'text',
+        null,
+        'auto',
+        catalog,
+        undefined,
+        undefined,
+        'persistent',
+      ),
+    ).toBe(true);
+    await Promise.resolve();
+    const message = electronMock.children[0]!.messages.at(-1);
+    expect(message).toMatchObject({ type: 'start', model: 'auto' });
+    expect(message).not.toHaveProperty('effort');
+    client.dispose();
+  });
+
+  it('rejects stale generations and only accepts the matching operation once', async () => {
+    const emit = vi.fn();
+    const client = new RuntimeHostClient(emit, vi.fn());
+    const child = electronMock.children[0]!;
+    const catalog = new ToolRegistry().createSnapshot({ providerId: 'codex', workspaceId: null });
+    emitReadyHello(0, true, 'hello', { codexModels: [astra] });
+    const revision = client.persistentRevision();
+    expect(revision).toBeTruthy();
+    const start = (id: string, rev?: string, limit?: number) =>
+      client.start(
+        'task',
+        id,
+        'text',
+        null,
+        model,
+        catalog,
+        undefined,
+        undefined,
+        'persistent',
+        undefined,
+        [],
+        undefined,
+        undefined,
+        undefined,
+        rev,
+        limit,
+      );
+    expect(() => start('invalid', undefined, 120000)).toThrow();
+    expect(() => start('zero', revision, 0)).toThrow();
+    start('normal');
+    start('direct', revision, 120000);
+    start('long', revision, 86400000);
+    start('next');
+    await Promise.resolve();
+    const starts = child.messages.filter(
+      (msg): msg is Record<string, unknown> =>
+        typeof msg === 'object' && msg !== null && 'type' in msg && msg.type === 'start',
+    );
+    expect(starts.map((s) => s['effort'])).toEqual(['high', 'persistent', 'persistent', 'high']);
+    expect(starts.map((s) => s['persistentTotalMs'])).toEqual([
+      undefined,
+      120000,
+      3600000,
+      undefined,
+    ]);
+    const event = { type: 'persistent_accepted', deadlineAtMs: Date.now() + 120000 };
+    for (const raw of [starts[0], { ...starts[1], operationId: 'wrong' }, starts[1]])
+      child.emit('message', { ...raw, seq: 1, type: 'event', event });
+    child.emit('message', { ...starts[1], seq: 2, type: 'event', event });
+    expect(emit).toHaveBeenCalledExactlyOnceWith('task', 'direct', event);
+    const refreshed = client.refreshCapabilityProbe();
+    expect(() => start('during', revision)).toThrow();
+    emitReadyHello(0, false, await pendingRefreshOperationId(client), { codexModels: [astra] });
+    await refreshed;
+    expect(client.persistentRevision()).not.toBe(revision);
+    expect(() => start('stale', revision)).toThrow();
+    client.dispose();
+  });
+});

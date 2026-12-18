@@ -95,7 +95,280 @@ async function collect(
   return events;
 }
 
+const contextMessage = 'request exceeds the context window (private-fixture-1639)';
+const contextErrorBody = JSON.stringify({
+  error: { code: 'context_length_exceeded', message: contextMessage },
+});
+
+async function executeErrorResponse(
+  response: Response,
+  options: { profile?: ProviderProfile; signal?: AbortSignal } = {},
+) {
+  const target = options.profile ?? profile;
+  const profiles = new MainProviderProfileRegistry();
+  profiles.register(target);
+  const client = new OpenAICompatibleProviderClient(
+    profiles,
+    () => approvedCredential(target, 'test-key'),
+    async () => response,
+  );
+  return collect(
+    client.execute(
+      connection,
+      {
+        executionId: 'http-error-fixture',
+        connectionId: connection.id,
+        modelId: 'model-a',
+        messages: [{ role: 'user', content: 'private-prompt-1639' }],
+      },
+      options.signal ?? new AbortController().signal,
+    ),
+  );
+}
+
 describe('OpenAICompatibleProviderClient', () => {
+  it.each(['chat_completions', 'responses'] as const)(
+    'classifies context excess separately from other HTTP 400 responses (%s)',
+    async (protocol) => {
+      const cases = [
+        [contextErrorBody, 'context_length_exceeded'],
+        [JSON.stringify({ error: { code: 'context_length_exceeded' } }), 'context_length_exceeded'],
+        [
+          JSON.stringify({ error: { code: 'context_length_exceeded', type: 'BadRequestError' } }),
+          'context_length_exceeded',
+        ],
+        [
+          JSON.stringify({ error: { type: 'BadRequestError', message: 'Bad request' } }),
+          'http_400',
+        ],
+        [JSON.stringify({ error: { message: contextMessage } }), 'context_length_exceeded'],
+        [
+          JSON.stringify({ error: { code: null, message: contextMessage } }),
+          'context_length_exceeded',
+        ],
+        [
+          JSON.stringify({ error: { code: 'invalid_request_error', message: contextMessage } }),
+          'context_length_exceeded',
+        ],
+        [
+          JSON.stringify({ error: { code: 'tools_not_supported', message: contextMessage } }),
+          'http_400',
+        ],
+        [
+          JSON.stringify({
+            error: { code: 'invalid_request_error', message: 'Request was invalid' },
+          }),
+          'http_400',
+        ],
+        [JSON.stringify({ error: { message: 'tools not supported' } }), 'http_400'],
+        [JSON.stringify({ error: { message: 'unknown request' } }), 'http_400'],
+        ['', 'http_400'],
+        [contextErrorBody.slice(0, -1), 'http_400'],
+      ];
+      for (const [body, providerCode] of cases) {
+        const events = await executeErrorResponse(new Response(body, { status: 400 }), {
+          profile: { ...profile, protocol },
+        });
+        expect(events).toEqual([
+          {
+            type: 'error',
+            error: expect.objectContaining({
+              category: 'invalid_request',
+              providerCode,
+              retryable: false,
+            }),
+          },
+        ]);
+        expect(JSON.stringify(events)).not.toContain('private-fixture-1639');
+        expect(JSON.stringify(events)).not.toContain('private-prompt-1639');
+      }
+    },
+  );
+
+  const vllmMessage =
+    "This model's maximum context length is 8192 tokens. However, you requested 16000 tokens (15722 in the messages, 278 in the completion).";
+  const lmStudioMessage =
+    'Trying to keep the first 15722 tokens when context the overflows. However, the model is loaded with context length of only 8192 tokens, which is not enough.';
+
+  it.each([
+    {
+      name: 'llama.cpp server',
+      body: JSON.stringify({
+        error: {
+          code: 400,
+          message: 'the request exceeds the available context size, try increasing it',
+          type: 'exceed_context_size_error',
+          n_prompt_tokens: 15722,
+          n_ctx: 8192,
+        },
+      }),
+    },
+    { name: 'vLLM', body: JSON.stringify({ message: vllmMessage }) },
+    { name: 'LM Studio', body: lmStudioMessage },
+  ])('recognizes the $name 400 without disclosing its wording or counts', async ({ body }) => {
+    const [event] = await executeErrorResponse(new Response(body, { status: 400 }));
+    expect(event).toMatchObject({
+      type: 'error',
+      error: {
+        category: 'invalid_request',
+        retryable: false,
+        providerCode: 'context_length_exceeded',
+      },
+    });
+    for (const token of [
+      '15722',
+      '8192',
+      'context size',
+      'maximum context length',
+      'Trying to keep',
+    ])
+      expect(JSON.stringify(event)).not.toContain(token);
+  });
+
+  it.each([
+    [
+      'unrelated metadata',
+      JSON.stringify({
+        error: { message: 'unknown field' },
+        details: { label: 'maximum context length' },
+      }),
+    ],
+    [
+      'another type',
+      JSON.stringify({
+        error: {
+          code: 'context_length_exceeded',
+          type: 'tools_not_supported',
+          message: contextMessage,
+        },
+      }),
+    ],
+    [
+      'another code',
+      JSON.stringify({
+        error: { code: 'tools_not_supported', type: 'exceed_context_size_error' },
+      }),
+    ],
+    ['quoted example', JSON.stringify({ message: `Invalid parameter. Example: "${vllmMessage}"` })],
+    ['numbers alone', JSON.stringify({ error: { n_prompt_tokens: 15722, n_ctx: 8192 } })],
+    ['incomplete JSON', JSON.stringify({ message: vllmMessage }).slice(0, -1)],
+    ['ambiguous wording', JSON.stringify({ message: 'maximum context length is 8192 tokens' })],
+    ['incomplete plaintext', lmStudioMessage.slice(0, -1)],
+    ['quoted plaintext', `"${lmStudioMessage}"`],
+    ['JSON content type with plaintext', lmStudioMessage, 'application/problem+json'],
+  ])('keeps %s as a generic 400', async (_name, body, contentType?: string) => {
+    const events = await executeErrorResponse(
+      new Response(body, {
+        status: 400,
+        ...(contentType === undefined ? {} : { headers: { 'content-type': contentType } }),
+      }),
+    );
+    expect(events).toMatchObject([
+      { type: 'error', error: { category: 'invalid_request', providerCode: 'http_400' } },
+    ]);
+  });
+
+  it('preserves non-400 server failures despite context wording', async () => {
+    const response = new Response(JSON.stringify({ message: vllmMessage }), { status: 500 });
+    expect(await executeErrorResponse(response)).toMatchObject([
+      { type: 'error', error: { category: 'provider_unavailable', providerCode: 'http_500' } },
+    ]);
+    expect(response.bodyUsed).toBe(false);
+  });
+
+  it('does not read overridden 400 or rate-limit responses', async () => {
+    const overrides: ProviderProfile = {
+      ...profile,
+      errorOverrides: [{ status: 400, category: 'provider_unavailable', retryable: true }],
+    };
+    const overridden = new Response(contextErrorBody, { status: 400 });
+    const limited = new Response(contextErrorBody, {
+      status: 429,
+      headers: { 'retry-after': '2' },
+    });
+    expect(await executeErrorResponse(overridden, { profile: overrides })).toMatchObject([
+      {
+        type: 'error',
+        error: { category: 'provider_unavailable', providerCode: 'http_400', retryable: true },
+      },
+    ]);
+    expect(await executeErrorResponse(limited)).toMatchObject([
+      { type: 'rate_limit', retryAfterMs: 2000 },
+      {
+        type: 'error',
+        error: { category: 'rate_limited', providerCode: 'http_429', retryAfterMs: 2000 },
+      },
+    ]);
+    expect(overridden.bodyUsed).toBe(false);
+    expect(limited.bodyUsed).toBe(false);
+  });
+
+  it('keeps the generic 400 on exceeding the byte cap or a stream error', async () => {
+    const oversized = new Response(contextErrorBody.padEnd(16 * 1024 + 1), { status: 400 });
+    let reads = 0;
+    const broken = new Response(
+      new ReadableStream<Uint8Array>({
+        pull(body) {
+          if (reads++ === 0) body.enqueue(new TextEncoder().encode(contextErrorBody));
+          else body.error(new Error('private-fixture-1639'));
+        },
+      }),
+      { status: 400 },
+    );
+    for (const response of [oversized, broken]) {
+      const events = await executeErrorResponse(response);
+      expect(events).toMatchObject([
+        { type: 'error', error: { category: 'invalid_request', providerCode: 'http_400' } },
+      ]);
+      expect(JSON.stringify(events)).not.toContain('private-fixture-1639');
+      expect(response.body?.locked).toBe(false);
+    }
+    const withinCap = new Response(contextErrorBody.padEnd(16 * 1024), { status: 400 });
+    expect(await executeErrorResponse(withinCap)).toMatchObject([
+      { type: 'error', error: { providerCode: 'context_length_exceeded' } },
+    ]);
+  });
+
+  it.each([false, true])('bounds a stalled error body, including abort=%s', async (abort) => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      let reads = 0;
+      const cancel = vi.fn(() => new Promise<void>(() => {}));
+      const stream = new ReadableStream<Uint8Array>({
+        pull(body) {
+          if (reads++ === 0) body.enqueue(new TextEncoder().encode(contextErrorBody));
+        },
+        cancel,
+      });
+      let finished = false;
+      const outcome = executeErrorResponse(new Response(stream, { status: 400 }), {
+        signal: controller.signal,
+      }).finally(() => {
+        finished = true;
+      });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(finished).toBe(false);
+      if (abort) controller.abort();
+      await vi.advanceTimersByTimeAsync(abort ? 0 : 400);
+      expect(finished).toBe(true);
+      expect(await outcome).toMatchObject([
+        {
+          type: 'error',
+          error: {
+            category: abort ? 'canceled' : 'invalid_request',
+            providerCode: abort ? null : 'http_400',
+            retryable: false,
+          },
+        },
+      ]);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(stream.locked).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('completes the production client and deadline drain without transport EOF after DONE', async () => {
     let cancelled = false;
     const stream = new ReadableStream<Uint8Array>({
@@ -1150,4 +1423,41 @@ it('re-resolves and pins the real chat request before exposing its image body', 
     addresses: [{ address: '127.0.0.1', family: 4 }],
   });
   expect(allowedEvents).toContainEqual({ type: 'output_delta', text: 'ok' });
+});
+
+it('uses only consistent loaded Strata declarations for a dated reference', async () => {
+  const base = {
+    owned_by: 'strata',
+    status: { value: 'loaded' },
+    max_model_len: 32768,
+    context_length: 32768,
+    max_context_length: 32768,
+  };
+  const data = [
+    {},
+    { owned_by: 'other' },
+    { status: { value: 'unloaded' } },
+    { max_model_len: undefined },
+    { context_length: 0 },
+    { max_context_length: 32000 },
+    { context_window: 32000 },
+    { max_model_len: 1.5, context_length: 1.5, max_context_length: 1.5 },
+  ].map((change, i) => ({ ...base, ...change, id: String(i) }));
+  const observedAt = '2026-07-28T00:00:00.000Z';
+  const client = new OpenAICompatibleProviderClient(
+    registry(),
+    () => approvedCredential(profile, 'test-key'),
+    async () => Response.json({ data }),
+    () => new Date(observedAt),
+  );
+  const models = await client.listModels(connection, new AbortController().signal);
+  expect(models[0]?.contextReport).toEqual({
+    source: 'strata_loaded',
+    observedAt,
+    reportedLimit: 32768,
+  });
+  expect(models[0]?.contextWindow.value).toBeNull();
+  expect(models.slice(1).map((m) => m.contextReport)).toEqual(
+    Array(data.length - 1).fill(undefined),
+  );
 });

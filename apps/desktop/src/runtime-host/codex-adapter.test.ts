@@ -55,6 +55,10 @@ vi.mock('./owned-cli-process', async (importOriginal) => {
   const actual = await importOriginal<typeof OwnedCliProcess>();
   return {
     ...actual,
+    stopOwnedCliProcess: (child: Parameters<typeof actual.stopOwnedCliProcess>[0]) =>
+      'fixtureStop' in child && typeof child.fixtureStop === 'function'
+        ? child.fixtureStop()
+        : actual.stopOwnedCliProcess(child),
     spawnOwnedCliProcess: (...args: Parameters<typeof actual.spawnOwnedCliProcess>) =>
       args[0] === 'fixture'
         ? processMock.spawn(args[0], args[1], args[2])
@@ -120,7 +124,7 @@ describe('Codex runtime probe', () => {
         [],
         () => undefined,
         null,
-        'auto',
+        'fixture-model',
         () => undefined,
         (error, diagnostic) => {
           failure(error);
@@ -287,7 +291,7 @@ describe('Codex runtime probe', () => {
           [],
           () => undefined,
           workspace,
-          'auto',
+          'fixture-model',
           (event) => events.push(event),
           (_error, diagnostic) => {
             if (diagnostic !== undefined) diagnostics.push(diagnostic);
@@ -363,7 +367,7 @@ describe('Codex runtime probe', () => {
         [],
         () => undefined,
         root,
-        'auto',
+        'fixture-model',
         (event) => events.push(event),
         (error) => failures.push(error),
         () => resolve(),
@@ -449,41 +453,62 @@ describe('Codex runtime probe', () => {
     ['read_file', 'read_file'],
     ['exec_command', 'sprint_exec_command'],
     ['write_stdin', 'sprint_write_stdin'],
+    ['apply_patch', 'sprint_apply_patch'],
   ])(
     'routes host tool %s through %s with native environments disabled',
     async (providerName, toolName) => {
       const root = await mkdtemp(join(tmpdir(), 'sprint-coder-managed-codex-'));
       temporaryRoots.push(root);
-      const script = join(root, 'managed-codex.mjs');
-      await writeFile(
-        script,
-        [
-          "import { createInterface } from 'node:readline';",
-          'const send = (value) => process.stdout.write(`${JSON.stringify(value)}\\n`);',
-          "createInterface({ input: process.stdin }).on('line', (line) => {",
-          '  const message = JSON.parse(line);',
-          "  if (message.method === 'initialize') send({ jsonrpc: '2.0', id: message.id, result: {} });",
-          "  if (message.method === 'skills/extraRoots/set') send({ jsonrpc: '2.0', id: message.id, result: {} });",
-          "  if (message.method === 'skills/list') send({ jsonrpc: '2.0', id: message.id, result: { data: [{ cwd: message.params.cwds[0], skills: [], errors: [] }] } });",
-          "  if (message.method === 'thread/start') {",
-          "    if (message.params.sandbox !== 'read-only' || message.params.environments?.length !== 0) process.exit(21);",
-          `    if (message.params.dynamicTools?.[0]?.name !== ${JSON.stringify(toolName)}) process.exit(22);`,
-          "    if (!message.params.developerInstructions?.includes('host-tools integration')) process.exit(23);",
-          "    if (message.params.approvalPolicy !== 'never') process.exit(24);",
-          "    send({ jsonrpc: '2.0', id: message.id, result: { thread: { id: 'thread-managed' } } });",
-          '  }',
-          "  if (message.method === 'turn/start') {",
-          "    send({ jsonrpc: '2.0', id: message.id, result: {} });",
-          "    send({ jsonrpc: '2.0', method: 'turn/started', params: {} });",
-          "    send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { itemId: 'preamble', delta: '実行します。' } });",
-          `    send({ jsonrpc: '2.0', id: 'managed-call', method: 'item/tool/call', params: { threadId: 'thread-managed', turnId: 'turn-1', callId: 'call-read', namespace: null, tool: ${JSON.stringify(toolName)}, arguments: { path: 'README.md' } } });`,
-          '  }',
-          "  if (message.id === 'managed-call' && message.result?.success === true) {",
-          "    setTimeout(() => send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { status: 'completed' } } }), 80);",
-          '  }',
-          '});',
-        ].join('\n'),
-      );
+      vi.stubEnv('CODEX_HOME', join(root, 'empty'));
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        fixtureStop: vi.fn(async () => true),
+      });
+      processMock.spawn.mockReturnValueOnce(child);
+      const send = (value: object) =>
+        child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
+      let threadParams: unknown;
+      let managedResult: unknown;
+      child.stdin.on('data', (line: Buffer) => {
+        const message = JSON.parse(line.toString());
+        if (message.id === undefined) return;
+        queueMicrotask(() => {
+          if (message.id === 'managed-call') {
+            managedResult = message.result;
+            send({ method: 'turn/completed', params: { turn: { status: 'completed' } } });
+            return;
+          }
+          if (message.method === 'thread/start') threadParams = message.params;
+          const result =
+            message.method === 'skills/list'
+              ? { data: [{ cwd: root, skills: [], errors: [] }] }
+              : message.method === 'thread/start'
+                ? { thread: { id: 'thread-managed' } }
+                : {};
+          send({ id: message.id, result });
+          if (message.method !== 'turn/start') return;
+          send({ method: 'turn/started', params: {} });
+          send({
+            method: 'item/agentMessage/delta',
+            params: { itemId: 'preamble', delta: '実行します。' },
+          });
+          send({
+            id: 'managed-call',
+            method: 'item/tool/call',
+            params: {
+              threadId: 'thread-managed',
+              turnId: 'turn-1',
+              callId: 'call-read',
+              namespace: null,
+              tool: toolName,
+              arguments: { path: 'README.md' },
+            },
+          });
+        });
+      });
+      child.stdin.once('finish', () => child.emit('close', 0));
       const registry = new ToolRegistry();
       registry.register(
         createToolDefinition({
@@ -524,7 +549,7 @@ describe('Codex runtime probe', () => {
       // also timed out healthy post-approval IPC on a loaded runner.
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const failures: unknown[] = [];
-      const adapter = new CodexRuntimeAdapter(120_000, process.execPath, [script]);
+      const adapter = new CodexRuntimeAdapter(120_000, 'fixture', [], root);
       const completed = new Promise<void>((resolve) => {
         adapter.start(
           'managed-tool-turn',
@@ -532,7 +557,7 @@ describe('Codex runtime probe', () => {
           [],
           () => undefined,
           root,
-          'auto',
+          'fixture-model',
           (event: RuntimeCanonicalEvent) => {
             events.push(event);
           },
@@ -574,6 +599,14 @@ describe('Codex runtime probe', () => {
         vi.useRealTimers();
         await adapter.cancel('managed-tool-turn');
       }
+      expect(threadParams).toMatchObject({
+        sandbox: 'read-only',
+        environments: [],
+        approvalPolicy: 'never',
+        developerInstructions: expect.stringContaining('host-tools integration'),
+        dynamicTools: [expect.objectContaining({ name: toolName })],
+      });
+      expect(managedResult).toMatchObject({ success: true });
       expect(calls).toEqual([
         {
           callId: 'call-read',
@@ -666,7 +699,7 @@ describe('Codex runtime probe', () => {
           [],
           () => undefined,
           root,
-          'auto',
+          'fixture-model',
           (event: RuntimeCanonicalEvent) => {
             events.push(event);
           },
@@ -926,7 +959,7 @@ describe('Codex runtime probe', () => {
           [],
           () => order.push('started'),
           null,
-          'auto',
+          'fixture-model',
           (event) => order.push(`event:${event.type}`),
           (error) => failures.push(error),
           () => resolve(),
@@ -994,7 +1027,7 @@ describe('Codex runtime probe', () => {
             accepted = true;
           },
           null,
-          'auto',
+          'fixture-model',
           () => undefined,
           (error) => failures.push(error),
           () => resolve(),
@@ -1220,6 +1253,14 @@ describe('Codex runtime probe', () => {
 
   it('uses the interactive app-server transport for the immutable managed profile', () => {
     expect(buildCodexArgs('auto').slice(0, 3)).toEqual(['app-server', '--listen', 'stdio://']);
+  });
+
+  it('directs Codex to the managed edit tool when provided', () => {
+    const guidance = CODEX_MANAGED_TOOL_GUIDANCE.replace(/\s+/gu, ' ');
+    expect(guidance).toContain('The built-in apply_patch always fails');
+    expect(guidance).toContain(
+      'When the sprint_apply_patch host tool is provided, use it to edit files, with a JSON object matching its input schema (no raw patch string).',
+    );
   });
 
   it('tells Codex to wait for a host call that waits on its approval card (issue #1303)', () => {
@@ -1964,3 +2005,506 @@ function processExists(pid: number): boolean {
     return false;
   }
 }
+
+describe('Codex persistent selection', () => {
+  it.each([
+    ['standard', false, true],
+    ['standard', true, true],
+    ['gpt-6.3-astra', false, false],
+    ['gpt-6.3-astra', true, false],
+    ['missing', false, false],
+    ['auto', false, false],
+    ['unlisted', true, false],
+    ['no-metadata', false, false],
+    ['no-metadata', true, false],
+    ['inferred', false, false],
+    ['invalid-default', true, false],
+    ['after-timeout', false, false],
+    ['after-timeout', true, false],
+    ['empty-catalog', false, false],
+    ['legacy-no-model', false, false],
+    ['legacy-no-model', true, false],
+    ['ordinary-only', false, true],
+  ] as const)(
+    'checks resolved Auto model %s before turn/start (image %s)',
+    async (resolved, image, allowed) => {
+      const root = await mkdtemp(join(tmpdir(), 'sc-auto-'));
+      temporaryRoots.push(root);
+      const script = join(root, 'cli.mjs');
+      const log = join(root, 'rpc.jsonl');
+      await writeFile(
+        script,
+        `
+import { createInterface } from 'node:readline';
+import { appendFileSync } from 'node:fs';
+const send = value => console.log(JSON.stringify(value));
+createInterface({input:process.stdin}).on('line', line => {
+  const {id,method,params} = JSON.parse(line);
+  if(id===undefined)return;
+  const reply=result=>send({id,result});
+  if(method==='skills/list')return reply({data:[{cwd:params.cwds[0],skills:[],errors:[]}]});
+  if(method==='thread/start'||method==='turn/start')appendFileSync(process.argv[3],JSON.stringify({method,argv:process.argv.slice(4),model:params.model,effort:params.effort,threadId:params.threadId})+'\\n');
+  if(method==='thread/start')return reply({thread:{id:'chosen'},model:process.argv[2]==='missing'?undefined:process.argv[2]});
+  if(method!=='turn/start')return reply({});
+  reply({turn:{id:'turn',status:'inProgress'}});
+  setTimeout(()=>send({method:'turn/completed',params:{turn:{status:'completed'}}}),20);
+});`,
+      );
+      const responses: Partial<Record<typeof resolved, string>> = {
+        'legacy-no-model': 'missing',
+        'ordinary-only': 'standard',
+        'after-timeout': 'gpt-6.3-astra',
+        'empty-catalog': 'gpt-6.3-astra',
+      };
+      const model = responses[resolved] ?? resolved;
+      const adapter = new CodexRuntimeAdapter(3000, process.execPath, [script, model, log]);
+      const auto = { id: 'auto', displayName: 'Auto', description: '' };
+      const ordinary = parseCodexModels({
+        data: [
+          {
+            model: 'standard',
+            displayName: 'Standard',
+            description: '',
+            supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+            defaultReasoningEffort: 'high',
+          },
+        ],
+      });
+      // Older fixtures supplied neither a catalog nor a resolved model. Absence alone
+      // does not prove the CLI cannot run a persistent turn.
+      if (resolved !== 'legacy-no-model')
+        adapter.setCliResolution(null, [
+          auto,
+          {
+            id: 'gpt-6.3-astra',
+            displayName: 'Astra',
+            description: '',
+            defaultEffort: 'persistent',
+          },
+          ...ordinary,
+          ...parseCodexModels({
+            data: [
+              { model: 'no-metadata', displayName: 'Unknown', description: '' },
+              {
+                model: 'inferred',
+                displayName: 'Inferred',
+                description: '',
+                supportedReasoningEfforts: [
+                  { reasoningEffort: 'high' },
+                  { reasoningEffort: 'persistent' },
+                ],
+              },
+              {
+                model: 'invalid-default',
+                displayName: 'Invalid',
+                description: '',
+                defaultReasoningEffort: 'persistent',
+                supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+              },
+            ],
+          }),
+        ]);
+      if (resolved === 'after-timeout') adapter.setCliResolution(null, [auto]);
+      if (resolved === 'empty-catalog') adapter.setCliResolution(null, []);
+      if (resolved === 'ordinary-only') adapter.setCliResolution(null, [auto, ...ordinary]);
+      const fail = vi.fn(),
+        release = vi.fn(async () => {}),
+        accepted = vi.fn(),
+        emit = vi.fn();
+      await new Promise<void>((resolve) => {
+        adapter.start(
+          'turn',
+          'text',
+          [],
+          accepted,
+          root,
+          'auto',
+          emit,
+          fail,
+          () => resolve(),
+          undefined,
+          undefined,
+          undefined,
+          [],
+          [],
+          undefined,
+          image
+            ? { paths: [join(root, 'image.png')], beforeTurnStart: async () => {}, release }
+            : undefined,
+        );
+        // A later probe must not change the catalog bound to this child.
+        adapter.setCliResolution(null, []);
+      });
+      const calls = (await readFile(log, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      expect(calls.map((c) => c.method)).toEqual(
+        allowed ? ['thread/start', 'turn/start'] : ['thread/start'],
+      );
+      expect(calls[0].argv.join(' ')).not.toMatch(/model_reasoning_effort|model="/);
+      expect(calls[0]).not.toHaveProperty('model');
+      expect(emit).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'persistent_accepted' }),
+      );
+      if (image) {
+        expect(release).toHaveBeenCalledOnce();
+        expect(accepted).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      }
+      if (allowed) {
+        expect(calls[1].threadId).toBe('chosen');
+        expect(calls[1]).not.toHaveProperty('effort');
+        expect(fail).not.toHaveBeenCalled();
+      } else {
+        expect(fail.mock.calls[0]?.[0]).toMatchObject({
+          retryable: false,
+          userMessage: expect.stringContaining('モデルを選択してから送信してください'),
+        });
+      }
+    },
+  );
+
+  it.each(['normal', 'ok', 'image', 'reject', 'empty', 'late', 'cancel', 'wrong'])(
+    'correlates CLI arguments and RPC for %s',
+    async (mode) => {
+      const root = await mkdtemp(join(tmpdir(), 'sc-effort-'));
+      temporaryRoots.push(root);
+      const script = join(root, 'cli.mjs');
+      const log = join(root, 'observed.json');
+      await writeFile(
+        script,
+        `
+import { createInterface } from 'node:readline';
+import { writeFileSync } from 'node:fs';
+const send = value => console.log(JSON.stringify(value));
+const mode = process.argv[2];
+let model;
+createInterface({input:process.stdin}).on('line', line => {
+ const {id,method,params}=JSON.parse(line);
+ if(id===undefined) return;
+ const reply = result => send({id,result});
+ if(method==='skills/list') return reply({data:[{cwd:params.cwds[0],skills:[],errors:[]}]});
+ if(method==='thread/start') {model=params.model;return reply({model,thread:{id:'thread-1'}});}
+ if(method!=='turn/start') return reply({});
+ writeFileSync(process.argv[3],JSON.stringify({argv:process.argv.slice(4),model,thread:params.threadId,effort:params.effort}));
+ const finish=()=>send({method:'turn/completed',params:{turn:{status:'completed'}}});
+ send({method:'turn/started',params:{}});
+ if(mode==='reject') return send({id,error:{message:'rejected'}});
+ if(mode==='late') finish();
+ setTimeout(()=>{
+ const result={turn:{id:'cli-turn',status:'inProgress'}};
+ if(mode==='wrong') send({id:id+20,result});
+ else reply(mode==='empty'?{}:result);
+ if(mode!=='late') setTimeout(finish,20);
+ },mode==='cancel'?500:30);
+});`,
+      );
+      const adapter = new CodexRuntimeAdapter(3000, process.execPath, [script, mode, log]);
+      const effort = mode === 'normal' ? 'high' : 'persistent';
+      const events: string[] = [];
+      const fail = vi.fn();
+      await new Promise<void>((resolve) =>
+        adapter.start(
+          'turn',
+          'test',
+          [],
+          () => events.push('general'),
+          root,
+          'gpt-6.3-astra',
+          (event) => {
+            events.push(event.type);
+            if (mode === 'cancel' && event.type === 'stage') void adapter.cancel('turn');
+          },
+          fail,
+          () => resolve(),
+          undefined,
+          effort,
+          undefined,
+          [],
+          [],
+          undefined,
+          mode === 'image'
+            ? {
+                paths: [join(root, 'image.png')],
+                beforeTurnStart: async () => {},
+                release: async () => {},
+              }
+            : undefined,
+        ),
+      );
+      expect(JSON.parse(await readFile(log, 'utf8'))).toMatchObject({
+        argv: expect.arrayContaining([
+          'model_reasoning_effort="' + effort + '"',
+          'model="gpt-6.3-astra"',
+        ]),
+        model: 'gpt-6.3-astra',
+        thread: 'thread-1',
+        effort,
+      });
+      expect(events.filter((e) => e === 'persistent_accepted')).toHaveLength(
+        ['ok', 'image'].includes(mode) ? 1 : 0,
+      );
+      if (mode === 'reject') expect(fail).toHaveBeenCalled();
+      if (['ok', 'normal', 'image'].includes(mode)) expect(fail).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe('persistent total', () => {
+  async function launch(
+    mode: 'normal' | 'team' | 'persistent' | 'effort',
+    limit = 3_600_000,
+    image: boolean | 'expired' = false,
+  ) {
+    const root = await mkdtemp(join(tmpdir(), 'sc-total-'));
+    temporaryRoots.push(root);
+    vi.stubEnv('CODEX_HOME', join(root, 'empty'));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] });
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      fixtureStop: vi.fn(async () => true),
+    });
+    processMock.spawn.mockReturnValueOnce(child);
+    const send = (value: unknown) => child.stdout.write(JSON.stringify(value) + '\n');
+    let rpc = 0;
+    child.stdin.on('data', (line: Buffer) => {
+      const { id, method, params } = JSON.parse(line.toString());
+      if (id === undefined) return;
+      if (method === 'turn/start') {
+        rpc = id;
+        return;
+      }
+      const result =
+        method === 'skills/list'
+          ? { data: [{ cwd: params.cwds[0], skills: [], errors: [] }] }
+          : method === 'mcpServerStatus/list'
+            ? { data: [{ name: 'team', tools: {} }] }
+            : method === 'thread/start'
+              ? { model: params.model, thread: { id: 'thread' } }
+              : {};
+      queueMicrotask(() => send({ id, result }));
+    });
+    const adapter = new CodexRuntimeAdapter(undefined, 'fixture', [], root);
+    const fail = vi.fn(),
+      emit = vi.fn(),
+      exit = vi.fn();
+    const release = vi.fn(async () => {});
+    const started = Date.now();
+    adapter.start(
+      'turn',
+      'test',
+      [],
+      vi.fn(),
+      root,
+      'gpt-6.3-astra',
+      emit,
+      fail,
+      exit,
+      mode === 'team'
+        ? { socketPath: 'mock', token: 'mock', guidance: '', toolNames: [] }
+        : undefined,
+      mode === 'persistent' || mode === 'effort' ? 'persistent' : 'high',
+      undefined,
+      [],
+      [],
+      undefined,
+      image
+        ? {
+            paths: [join(root, 'image.png')],
+            beforeTurnStart: async () => {
+              if (image === 'expired')
+                vi.spyOn(performance, 'now').mockReturnValue(performance.now() + limit);
+            },
+            release,
+          }
+        : undefined,
+      undefined,
+      undefined,
+      undefined,
+      mode === 'persistent' ? limit : undefined,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    if (image !== 'expired') {
+      expect(fail.mock.calls).toEqual([]);
+      expect(rpc).toBeGreaterThan(0);
+    }
+    const accept = async () => {
+      send({ id: rpc, result: { turn: { id: 'one', status: 'inProgress' } } });
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    const progress = (ms: number) => {
+      while (ms > 0) {
+        const step = Math.min(30000, ms);
+        vi.advanceTimersByTime(step);
+        send({ method: 'turn/started', params: {} });
+        ms -= step;
+      }
+    };
+    const close = async (code = 0) => {
+      child.emit('close', code);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(exit).toHaveBeenCalledOnce();
+      expect(child.fixtureStop).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    };
+    const complete = () =>
+      send({ method: 'turn/completed', params: { turn: { status: 'completed' } } });
+    const events = (type: string) => emit.mock.calls.filter(([event]) => event.type === type);
+    return {
+      child,
+      adapter,
+      fail,
+      release,
+      started,
+      accept,
+      progress,
+      close,
+      complete,
+      events,
+      rpc,
+    };
+  }
+  it.each([
+    ['normal', 600000],
+    ['team', 3600000],
+    ['effort', 600000],
+    ['persistent', 3600000],
+  ] as const)('keeps the start anchored for %s', async (mode, total) => {
+    const t = await launch(mode);
+    t.progress(30_000);
+    await t.accept();
+    if (mode === 'persistent')
+      expect(t.events('persistent_accepted')).toEqual([
+        [{ type: 'persistent_accepted', deadlineAtMs: t.started + total }],
+      ]);
+    t.progress(569_999);
+    expect(t.fail).not.toHaveBeenCalled();
+    if (total > 600000) {
+      t.progress(2);
+      expect(t.fail).not.toHaveBeenCalled();
+      t.progress(total - 600002);
+    }
+    expect(t.fail).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(t.fail).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'RUNTIME_TIMEOUT' }),
+      expect.objectContaining({ failureStage: 'total_timeout' }),
+    );
+    await t.close();
+    expect(t.fail).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])(
+    'honors 120 seconds before and after acceptance (%s)',
+    async (accepted) => {
+      const t = await launch('persistent', 120000);
+      t.progress(60000);
+      if (accepted) await t.accept();
+      t.progress(59999);
+      expect(t.fail).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      await t.accept();
+      t.complete();
+      await t.close();
+      expect(t.events('persistent_accepted')).toHaveLength(accepted ? 1 : 0);
+      expect(t.events('completed')).toHaveLength(0);
+      expect(t.fail).toHaveBeenCalledOnce();
+      expect(t.fail.mock.calls[0]?.[1].failureStage).toBe('total_timeout');
+    },
+  );
+  it('cannot extend a deadline whose callback is queued', async () => {
+    const t = await launch('persistent');
+    const now = performance.now();
+    vi.spyOn(performance, 'now').mockReturnValue(now + 600000);
+    await t.accept();
+    expect(t.events('persistent_accepted')).toHaveLength(0);
+    expect(t.fail).toHaveBeenCalledOnce();
+    await t.close();
+  });
+  it.each(['stop', 'disconnect', 'timeout', 'success'] as const)(
+    'settles once when %s wins',
+    async (winner) => {
+      const t = await launch('persistent', 120000);
+      await t.accept();
+      t.progress(119999);
+      if (winner === 'stop') await t.adapter.cancel('turn');
+      if (winner === 'disconnect') t.child.emit('error', new Error('disconnected'));
+      if (winner === 'timeout') vi.advanceTimersByTime(1);
+      t.complete();
+      t.complete();
+      vi.advanceTimersByTime(2);
+      await t.close();
+      await t.adapter.cancel('turn');
+      expect(t.events('completed')).toHaveLength(winner === 'success' ? 1 : 0);
+      expect(t.fail).toHaveBeenCalledTimes(winner === 'disconnect' || winner === 'timeout' ? 1 : 0);
+    },
+  );
+  it.each(['cancel', 'timeout', 'success'] as const)(
+    'releases images once on %s',
+    async (outcome) => {
+      const t = await launch('persistent', 120000, true);
+      if (outcome === 'cancel') await t.adapter.cancel('turn');
+      if (outcome === 'timeout') t.progress(120000);
+      await t.accept();
+      t.complete();
+      await t.close();
+      expect(t.release).toHaveBeenCalledOnce();
+      expect(t.events('completed')).toHaveLength(outcome === 'success' ? 1 : 0);
+      expect(t.events('persistent_accepted')).toHaveLength(outcome === 'success' ? 1 : 0);
+    },
+  );
+  it('does not lose buffered completion after root exit', async () => {
+    const t = await launch('persistent');
+    await t.accept();
+    t.child.emit('exit', 0);
+    t.complete();
+    await t.close();
+    expect(t.events('completed')).toHaveLength(1);
+    expect(t.fail).not.toHaveBeenCalled();
+  });
+  it('does not send turn/start after the image check exhausts the budget', async () => {
+    const t = await launch('persistent', 120000, 'expired');
+    expect(t.rpc).toBe(0);
+    expect(t.fail).toHaveBeenCalledOnce();
+    expect(t.fail.mock.calls[0]?.[1].failureStage).toBe('total_timeout');
+    await t.close();
+    expect(t.release).toHaveBeenCalledOnce();
+  });
+  it.each([0, 1, null])(
+    'uses root exit %s when close is delayed past the drain budget',
+    async (code) => {
+      const t = await launch('persistent');
+      await t.accept();
+      t.complete();
+      t.child.emit('exit', code);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(t.events('completed')).toHaveLength(code === 0 ? 1 : 0);
+      expect(t.fail).toHaveBeenCalledTimes(code === 0 ? 0 : 1);
+      await t.close(code ?? -1);
+      expect(t.events('completed')).toHaveLength(code === 0 ? 1 : 0);
+    },
+  );
+  it('bounds a missing close separately and ignores a late close', async () => {
+    const t = await launch('persistent', 120000);
+    await t.accept();
+    t.complete();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(t.fail).toHaveBeenCalledOnce();
+    expect(t.events('completed')).toHaveLength(0);
+    await t.close();
+  });
+  it('quarantines an unconfirmed stop without reporting completion', async () => {
+    const t = await launch('persistent');
+    await t.accept();
+    t.child.fixtureStop.mockResolvedValue(false);
+    t.complete();
+    t.child.emit('close', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.fail).toHaveBeenCalledOnce();
+    expect(t.fail.mock.calls[0]?.[0].code).toBe('RUNTIME_STOP_UNCONFIRMED');
+    expect(t.events('completed')).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

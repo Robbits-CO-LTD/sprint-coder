@@ -17,11 +17,12 @@ const statusLabels: Record<TurnStatus | 'idle' | 'waiting', string> = {
   interrupted: '中断',
 };
 
-function revealTaskApproval(taskId: string): void {
+function revealTaskApproval(taskId: string, index: number): void {
   const timeline = Array.from(
     document.querySelectorAll<HTMLElement>('.timeline-scroll[data-task-id]'),
   ).find((element) => element.dataset.taskId === taskId && element.closest('[inert]') === null);
-  const card = timeline?.querySelector<HTMLElement>('[data-testid="approval-card"]');
+  // Timeline renders one card per approval in store order.
+  const card = timeline?.querySelectorAll<HTMLElement>('[data-testid="approval-card"]')[index];
   if (card == null) return;
   card.scrollIntoView({ block: 'nearest' });
   card.focus({ preventScroll: true });
@@ -54,9 +55,17 @@ export function TaskHeader({
   const hasTeam = useAppStore(
     (s) => s.teamByTask[task.id] != null || s.teamLoadFailedByTask[task.id] === true,
   );
-  const turnStatus = useAppStore((s) => s.turnByTask[task.id]?.status);
-  const approvalCount = useAppStore((s) => s.approvalsByTask[task.id]?.length ?? 0);
-  const activity = turnStatus ?? (task.activeTurnId ? 'running' : 'idle');
+  const turn = useAppStore((s) => s.turnByTask[task.id]);
+  const approvals = useAppStore((s) => s.approvalsByTask[task.id]) ?? [];
+  const activity =
+    task.activeTurnId && task.activeTurnId !== turn?.turnId ? 'running' : (turn?.status ?? 'idle');
+  // A Mission can still request approval after the conversation ends. Only suppress
+  // approvals belonging to the stopping or finished conversation turn.
+  const visibleApprovals =
+    turn && turn.status !== 'running'
+      ? approvals.filter((approval) => approval.turnId !== turn.turnId)
+      : approvals;
+  const approvalCount = visibleApprovals.length;
   const status = approvalCount > 0 ? 'waiting' : activity;
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState(task.title);
@@ -148,7 +157,12 @@ export function TaskHeader({
           className="task-header-status task-header-status--waiting"
           data-testid="task-header-approval"
           aria-label={'承認待ち ' + approvalCount + '件。確認箇所へ移動'}
-          onClick={() => revealTaskApproval(task.id)}
+          onClick={() =>
+            revealTaskApproval(
+              task.id,
+              approvals.findIndex((approval) => approval === visibleApprovals[0]),
+            )
+          }
         >
           <span className="task-header-status-dot" aria-hidden="true" />
           承認待ち <span className="task-header-status-count">{approvalCount}</span>
