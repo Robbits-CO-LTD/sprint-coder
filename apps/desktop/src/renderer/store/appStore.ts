@@ -4,7 +4,14 @@ import {
 } from '../../approval-feedback';
 import { create } from 'zustand';
 import { receiveContextInput, type ContextInputState } from './context-input';
-import { applyTeamDetailPatch, publicErrorSchema } from '@sprint-coder/contracts';
+import {
+  appendDisplayEvent,
+  displayConclusionMatcher,
+  type DisplayEvent,
+  type TurnDisplayOrder,
+  applyTeamDetailPatch,
+  publicErrorSchema,
+} from '@sprint-coder/contracts';
 import type {
   GraphView,
   DesktopControlActivity,
@@ -44,6 +51,7 @@ import type {
   TeamDetail,
   TurnDiff,
   TurnEvent,
+  TurnSnapshot,
 } from '../types/sprint-coder';
 import { STAGE_LABEL } from '../lib/stages';
 import { appendReasoning, pruneReasoning } from '../lib/reasoning-buffer';
@@ -233,6 +241,10 @@ type AppState = {
   approvalHistoryByTask: Record<string, ApprovalSummary[]>;
   autoDecisionsByTask: Record<string, AutoPermissionDecision[]>;
   autoDecisionCountsByTask: Record<string, AutoDecisionCountState>;
+  awaitingTurnIdsByTask: Record<string, ReadonlySet<string>>;
+  displayOrdersByTask: Record<string, ReadonlyMap<string, TurnDisplayOrder>>;
+  // Reference the validated row itself. A replaced row cannot inherit a previous draft action.
+  terminalTurnsByTask: Record<string, ReadonlyMap<string, ChatMessage | null>>;
   commandsByTask: Record<string, CommandCardState[]>;
   turnDiffByTask: Record<string, TurnDiff | undefined>;
   /** Turns a restart closed as interrupted, from the task snapshot (issue #842). */
@@ -662,10 +674,16 @@ function subscribeToTask(
   }
   currentSubscribedTaskId = taskId;
   if (!window.sprintCoder) return;
+  const generation = taskSelectionGeneration;
   const listener = (ev: TurnEvent) => {
     // Ignore stray events if the user has since switched tasks and this callback
     // has not been torn down yet (defensive; unsubscribe should prevent this).
-    if (currentSubscribedTaskId !== taskId) return;
+    if (
+      currentSubscribedTaskId !== taskId ||
+      generation !== taskSelectionGeneration ||
+      ev.taskId !== taskId
+    )
+      return;
     const lastSeq = get().lastSeqByTask[taskId] ?? 0;
     if (ev.seq <= lastSeq) return;
     if (ev.seq > lastSeq + 1) {
@@ -682,11 +700,62 @@ function subscribeToTask(
       : window.sprintCoder.turns.subscribe(taskId, listener);
 }
 
+function restoredTerminals(
+  taskId: string,
+  snapshot: TurnSnapshot,
+  messages: readonly ChatMessage[],
+) {
+  const result = new Map<string, ChatMessage | null>();
+  if (!snapshot.terminalTurns?.length) return result;
+  const rows = new Map<string, ChatMessage | null>();
+  for (const row of messages) rows.set(row.id, rows.has(row.id) ? null : row);
+  const known = snapshot.knownTurnIds && new Set(snapshot.knownTurnIds);
+  const excluded = new Set([
+    snapshot.activeTurn?.turnId,
+    snapshot.latestFailedTurnId,
+    ...(snapshot.canceledTurnIds ?? []),
+    ...(snapshot.interruptedTurnIds ?? []),
+    ...(snapshot.turnFailures ?? []).map((failure) => failure.turnId),
+  ]);
+  for (const { turnId, state, assistantMessageId } of snapshot.terminalTurns) {
+    const row = rows.get(assistantMessageId);
+    result.set(
+      turnId,
+      state === 'completed' &&
+        known?.has(turnId) &&
+        !excluded.has(turnId) &&
+        row?.taskId === taskId &&
+        row.turnId === turnId &&
+        row.author === 'assistant' &&
+        (!result.has(turnId) || result.get(turnId) === row)
+        ? row
+        : null,
+    );
+  }
+  return result;
+}
+
+function extendDisplayOrder(state: AppState, event: DisplayEvent) {
+  const { taskId, turnId } = event;
+  const orders = state.displayOrdersByTask[taskId];
+  const previous = orders?.get(turnId);
+  const order = appendDisplayEvent(previous, event);
+  if (!order || previous === order) return {};
+  return {
+    displayOrdersByTask: {
+      ...state.displayOrdersByTask,
+      [taskId]: new Map(orders).set(turnId, order),
+    },
+  };
+}
+
 function upsertCommand(
   cards: readonly CommandCardState[],
   command: CommandSummary,
 ): CommandCardState[] {
   const existing = cards.find((card) => card.command.id === command.id);
+  // A later list() read may already include the terminal state of a replayed start.
+  if (command.state === 'running' && existing?.command.finishedAt != null) return [...cards];
   const next: CommandCardState = {
     command,
     tail: existing?.tail ?? { lines: Object.freeze([]), lastOutputSeq: 0 },
@@ -897,6 +966,7 @@ export function handleTurnEvent(
   ev: TurnEvent,
   apply: (fn: (state: AppState) => Partial<AppState>) => void,
 ) {
+  if (ev.taskId !== taskId) return;
   apply((state) => ({ lastSeqByTask: { ...state.lastSeqByTask, [taskId]: ev.seq } }));
 
   switch (ev.type) {
@@ -912,8 +982,10 @@ export function handleTurnEvent(
         const existing = state.messagesByTask[taskId] ?? [];
         const pendingId = state.pendingOptimisticIdByTask[taskId];
         const withoutOptimistic = pendingId ? existing.filter((m) => m.id !== pendingId) : existing;
-        const withoutDup = withoutOptimistic.filter((m) => m.id !== ev.userMessage.id);
+        const awaiting = new Set(state.awaitingTurnIdsByTask[taskId]);
+        awaiting.delete(ev.turnId);
         return {
+          awaitingTurnIdsByTask: { ...state.awaitingTurnIdsByTask, [taskId]: awaiting },
           contextInput:
             state.contextInput?.taskId !== taskId
               ? state.contextInput
@@ -923,7 +995,9 @@ export function handleTurnEvent(
                 : { ...state.contextInput, accepted: ev.turnId },
           messagesByTask: {
             ...state.messagesByTask,
-            [taskId]: [...withoutDup, ev.userMessage],
+            [taskId]: withoutOptimistic.some((m) => m.id === ev.userMessage.id)
+              ? withoutOptimistic
+              : [...withoutOptimistic, ev.userMessage],
           },
           pendingOptimisticIdByTask: { ...state.pendingOptimisticIdByTask, [taskId]: undefined },
           sendingByTask: { ...state.sendingByTask, [taskId]: false },
@@ -996,8 +1070,11 @@ export function handleTurnEvent(
       }));
       break;
     }
-    case 'command.started': {
+    case 'command.started':
+    case 'command.completed': {
+      if (ev.command.taskId !== taskId || ev.command.turnId !== ev.turnId) break;
       apply((state) => ({
+        ...extendDisplayOrder(state, ev),
         commandsByTask: {
           ...state.commandsByTask,
           [taskId]: upsertCommand(state.commandsByTask[taskId] ?? [], ev.command),
@@ -1010,7 +1087,7 @@ export function handleTurnEvent(
         commandsByTask: {
           ...state.commandsByTask,
           [taskId]: (state.commandsByTask[taskId] ?? []).map((card) =>
-            card.command.id === ev.commandId
+            card.command.id === ev.commandId && card.command.turnId === ev.turnId
               ? {
                   ...card,
                   tail: appendCommandOutput(card.tail, {
@@ -1026,21 +1103,15 @@ export function handleTurnEvent(
       }));
       break;
     }
-    case 'command.completed': {
-      apply((state) => ({
-        commandsByTask: {
-          ...state.commandsByTask,
-          [taskId]: upsertCommand(state.commandsByTask[taskId] ?? [], ev.command),
-        },
-      }));
-      break;
-    }
     case 'permission.auto_decided': {
       queueAutoDecision(taskId, ev.seq, ev.autoDecision, apply);
       break;
     }
     case 'message.delta': {
-      apply((state) => taskTurnEventUpdate(state, taskId, ev, Date.now()));
+      apply((state) => ({
+        ...taskTurnEventUpdate(state, taskId, ev, Date.now()),
+        ...(state.turnByTask[taskId]?.turnId === ev.turnId ? extendDisplayOrder(state, ev) : {}),
+      }));
       break;
     }
     case 'turn.tools_disabled': {
@@ -1098,12 +1169,76 @@ export function handleTurnEvent(
               }
             : {};
         const turn = state.turnByTask[taskId];
-        if (!turn || turn.turnId !== ev.turnId) return turnFailureUpdate;
         const existing = state.messagesByTask[taskId] ?? [];
+        const current = turn?.turnId === ev.turnId;
+        const terminals = new Map(state.terminalTurnsByTask[taskId]);
+        const prior = terminals.get(ev.turnId);
+        const answer = ev.message;
+        // Replay can finish a row read by messages() after the snapshot cut.
+        // Do not replace the active turn when reconciling such a historical row.
+        const row = current ? answer : existing.find((m) => m.id === answer?.id);
+        const confirmed =
+          ev.state === 'completed' &&
+          answer &&
+          row &&
+          (!current || !turn.streamingMessageId || turn.streamingMessageId === answer.id) &&
+          state.latestFailedTurnIdByTask[taskId] !== ev.turnId &&
+          answer.author === 'assistant' &&
+          answer.taskId === taskId &&
+          answer.turnId === ev.turnId &&
+          row.author === 'assistant' &&
+          row.taskId === taskId &&
+          row.turnId === ev.turnId &&
+          row.content === answer.content &&
+          row.workContent === answer.workContent &&
+          (prior === undefined ||
+            (prior &&
+              prior.id === answer.id &&
+              prior.content === answer.content &&
+              prior.workContent === answer.workContent));
+        terminals.set(ev.turnId, confirmed ? row : null);
+        const orders = state.displayOrdersByTask[taskId];
+        const original = orders?.get(ev.turnId);
+        let resolved = original;
+        if (
+          confirmed &&
+          current &&
+          answer &&
+          turn.streamingMessageId === answer.id &&
+          original &&
+          original.taskId === taskId &&
+          original.turnId === ev.turnId &&
+          original.throughSeq < ev.seq &&
+          !original.conclusion &&
+          original.parts.some((p) => p.kind === 'command')
+        ) {
+          const matcher = displayConclusionMatcher(
+            answer.id,
+            answer.workContent ?? '',
+            answer.content,
+          );
+          matcher.append(turn.streamingContent);
+          resolved = matcher.finish(original);
+        }
+        const terminalUpdate = {
+          ...(resolved && resolved !== original
+            ? {
+                displayOrdersByTask: {
+                  ...state.displayOrdersByTask,
+                  [taskId]: new Map(orders).set(ev.turnId, resolved),
+                },
+              }
+            : {}),
+          ...turnFailureUpdate,
+          terminalTurnsByTask: { ...state.terminalTurnsByTask, [taskId]: terminals },
+        };
+        if (!turn || !current) return terminalUpdate;
         let nextMessages = existing;
         if (ev.message) {
           const finalMessage = ev.message;
-          nextMessages = [...existing.filter((m) => m.id !== finalMessage.id), finalMessage];
+          nextMessages = existing.some((m) => m.id === finalMessage.id)
+            ? existing.map((m) => (m.id === finalMessage.id ? finalMessage : m))
+            : [...existing, finalMessage];
         } else if (turn.streamingContent.trim().length > 0) {
           const partial: ChatMessage = {
             id: turn.streamingMessageId ?? `partial-${ev.turnId}`,
@@ -1117,7 +1252,7 @@ export function handleTurnEvent(
           nextMessages = [...existing.filter((m) => m.id !== partial.id), partial];
         }
         return {
-          ...turnFailureUpdate,
+          ...terminalUpdate,
           persistentTurnByTask: { ...state.persistentTurnByTask, [taskId]: undefined },
           messagesByTask: { ...state.messagesByTask, [taskId]: nextMessages },
           ...taskTurnEventUpdate(state, taskId, ev, Date.now()),
@@ -1570,6 +1705,9 @@ export const useAppStore = create<AppState>((set, get) => {
     approvalHistoryByTask: {},
     autoDecisionsByTask: {},
     autoDecisionCountsByTask: {},
+    awaitingTurnIdsByTask: {},
+    displayOrdersByTask: {},
+    terminalTurnsByTask: {},
     commandsByTask: {},
     turnDiffByTask: {},
     interruptedTurnIdsByTask: {},
@@ -2221,6 +2359,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       set((state) => ({
         selectedTaskId: taskId,
+        terminalTurnsByTask: { ...state.terminalTurnsByTask, [taskId]: new Map() },
         contextInput: null,
         loadingMessages: true,
         error: null,
@@ -2294,8 +2433,8 @@ export const useAppStore = create<AppState>((set, get) => {
           .catch((err: unknown) => ({ ok: false as const, err })),
         snapshotRequest,
         typeof sprintCoder.commands?.list === 'function'
-          ? sprintCoder.commands
-              .list(taskId)
+          ? snapshotRequest
+              .then(() => sprintCoder.commands.list(taskId))
               .then(async (commands) => {
                 const cards = await Promise.all(
                   commands.map(async (command): Promise<CommandCardState> => {
@@ -2323,17 +2462,29 @@ export const useAppStore = create<AppState>((set, get) => {
       // back while the newer selection's subscription has already resumed after its own lastSeq.
       if (!isCurrentSelection()) return;
 
-      if (messagesResult.ok) {
-        set((state) => ({
-          messagesByTask: { ...state.messagesByTask, [taskId]: messagesResult.v },
-          loadingMessages: false,
-        }));
-      } else {
-        set({ loadingMessages: false, error: describeError(messagesResult.err) });
+      // Commit messages, cards and their sequence evidence together. Otherwise a
+      // subscriber can render newer rows using the previous selection's order.
+      // A queued Turn can start between snapshot() and the two list reads.
+      // Keep its rows (including unsequenced steering messages), but wait for
+      // turn.accepted before giving it a display slot. Older snapshots lack
+      // this cut, so retain their existing history fallback.
+      const awaiting = new Set<string>();
+      if (snapshot?.knownTurnIds) {
+        const known = new Set(snapshot.knownTurnIds);
+        if (messagesResult.ok)
+          for (const { turnId } of messagesResult.v)
+            if (turnId && !known.has(turnId)) awaiting.add(turnId);
+        if (commandsResult.ok)
+          for (const { command } of commandsResult.cards)
+            if (!known.has(command.turnId)) awaiting.add(command.turnId);
       }
-
-      if (commandsResult.ok) {
-        apply((state) => ({
+      const restoreHistory = (state: AppState): Partial<AppState> => ({
+        awaitingTurnIdsByTask: { ...state.awaitingTurnIdsByTask, [taskId]: awaiting },
+        loadingMessages: false,
+        ...(messagesResult.ok
+          ? { messagesByTask: { ...state.messagesByTask, [taskId]: messagesResult.v } }
+          : { error: describeError(messagesResult.err) }),
+        ...(commandsResult.ok && {
           commandsByTask: {
             ...state.commandsByTask,
             [taskId]: mergeRestoredCommands(
@@ -2341,8 +2492,9 @@ export const useAppStore = create<AppState>((set, get) => {
               state.commandsByTask[taskId] ?? [],
             ),
           },
-        }));
-      }
+        }),
+      });
+      if (!snapshot) apply(restoreHistory);
 
       if (approvalHistoryResult.ok) {
         apply((state) => ({
@@ -2386,6 +2538,23 @@ export const useAppStore = create<AppState>((set, get) => {
         afterSeq = snapshot.lastSeq;
         const projection = hydrateTaskTurn(snapshot);
         apply((state) => ({
+          ...restoreHistory(state),
+          terminalTurnsByTask: {
+            ...state.terminalTurnsByTask,
+            [taskId]: restoredTerminals(
+              taskId,
+              snapshot,
+              messagesResult.ok ? messagesResult.v : [],
+            ),
+          },
+          displayOrdersByTask: {
+            ...state.displayOrdersByTask,
+            [taskId]: new Map(
+              snapshot.displayOrders
+                ?.filter((order) => order.taskId === taskId && order.throughSeq <= snapshot.lastSeq)
+                .map((order) => [order.turnId, order]),
+            ),
+          },
           turnByTask: { ...state.turnByTask, [taskId]: projection.turn },
           toolsDisabledTurnIdsByTask: {
             ...state.toolsDisabledTurnIdsByTask,

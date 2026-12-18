@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TurnEvent, TurnSnapshot } from '../types/sprint-coder';
+import { timelineOrder } from '../components/ChatSurface/Timeline.order';
 import { handleTurnEvent, useAppStore } from './appStore';
 
 const createdAt = '2026-10-20T01:02:03.000Z';
@@ -68,6 +69,8 @@ describe('Task Turn subscription projection boundary', () => {
     useAppStore.setState({
       selectedTaskId: null,
       turnByTask: {},
+      displayOrdersByTask: {},
+      commandsByTask: {},
       latestFailedTurnIdByTask: {},
       queuedByTask: {},
       lastSeqByTask: {},
@@ -80,6 +83,100 @@ describe('Task Turn subscription projection boundary', () => {
       error: null,
     }),
   );
+
+  it('confirms a non-current row only on matching replay and invalidates conflicts and superseded reads', async () => {
+    const taskId = 'task-a',
+      turnId = 'earlier';
+    const row = {
+      taskId,
+      turnId,
+      id: 'earlier-answer',
+      author: 'assistant' as const,
+      content: 'body',
+      attachments: [],
+      createdAt,
+    };
+    const done = {
+      type: 'turn.completed' as const,
+      taskId,
+      turnId,
+      state: 'completed' as const,
+      message: row,
+      diff: [],
+      seq: 2,
+    };
+    const old = deferred<TurnSnapshot>();
+    const valid = {
+      ...snapshot(4),
+      knownTurnIds: [turnId],
+      terminalTurns: [{ turnId, state: 'completed' as const, assistantMessageId: row.id }],
+    };
+    const failed = deferred<TurnSnapshot>();
+    const h = harness([
+      Promise.resolve(snapshot(1)),
+      old.promise,
+      Promise.resolve(snapshot(2)),
+      Promise.resolve(valid),
+      failed.promise,
+    ]);
+    vi.mocked(window.sprintCoder!.tasks.messages).mockResolvedValue([row]);
+    const select = () => useAppStore.getState().selectTask(taskId);
+    const owner = () => useAppStore.getState().terminalTurnsByTask[taskId]?.get(turnId);
+    await select();
+    const send = h.subscriptions[0]!.listener;
+    expect(owner()).toBeUndefined();
+    send(done);
+    expect(owner()).toBe(row);
+    send(done);
+    expect(owner()).toBe(row);
+    send({ ...done, seq: 3, state: 'failed' });
+    send({ ...done, seq: 4 });
+    expect(owner()).toBeNull();
+    expect(useAppStore.getState().turnByTask[taskId]?.turnId).toBe('turn-a');
+    const stale = select();
+    await select();
+    old.resolve(valid);
+    await stale;
+    send({ ...done, seq: 3 });
+    expect(owner()).toBeUndefined();
+    await select();
+    expect(owner()).toBe(row);
+    const missing = select();
+    expect(owner()).toBeUndefined();
+    failed.reject(new Error('synthetic'));
+    await missing;
+    expect(owner()).toBeUndefined();
+  });
+
+  it('keeps the oldest confirmed answer beyond the bounded diagnostic lists', async () => {
+    const taskId = 'task-a';
+    const answers = Array.from({ length: 4097 }, (_, n) => ({
+      taskId,
+      turnId: 'turn-' + n,
+      id: 'message-' + n,
+      author: 'assistant' as const,
+      content: 'text',
+      attachments: [],
+      createdAt,
+    }));
+    const saved = {
+      ...snapshot(20000),
+      activeTurn: null,
+      knownTurnIds: answers.map((row) => row.turnId),
+      terminalTurns: answers.map((row) => ({
+        turnId: row.turnId,
+        state: 'completed' as const,
+        assistantMessageId: row.id,
+      })),
+    };
+    harness([Promise.resolve(saved)]);
+    vi.mocked(window.sprintCoder!.tasks.messages).mockResolvedValue(answers);
+    await useAppStore.getState().selectTask(taskId);
+    const owners = useAppStore.getState().terminalTurnsByTask[taskId]!;
+    expect(owners.size).toBe(4097);
+    expect(owners.get('turn-0')).toBe(answers[0]);
+    expect(owners.get('turn-4096')).toBe(answers[4096]);
+  });
 
   it('keeps explicit Skills on follow-up messages and after the draft arrives', async () => {
     const creator = {
@@ -343,5 +440,481 @@ describe('Task Turn subscription projection boundary', () => {
       diff: [],
     });
     expect(useAppStore.getState().canceledTurnIdsByTask['task-a']).toEqual(['old-turn', 'turn-a']);
+  });
+
+  it.each(['idle', 'queued', 'early', 'mid'])(
+    'converges when A→B→A reads a newer reply and command list (snapshot: %s)',
+    async (cut) => {
+      const future = cut === 'idle' || cut === 'queued';
+      const early = cut !== 'mid';
+      const taskId = 'task-a',
+        turnId = 'turn-a';
+      const saved: TurnSnapshot = {
+        ...snapshot(4),
+        displayOrders: [
+          {
+            taskId,
+            turnId,
+            throughSeq: 4,
+            parts: [
+              { kind: 'text', seq: 3, messageId: 'reply', length: 5 },
+              { kind: 'command', seq: 4, commandId: 'first' },
+            ],
+          },
+        ],
+      };
+      const h = harness([
+        Promise.resolve(snapshot(1)),
+        Promise.resolve(snapshot(2, 'b')),
+        Promise.resolve(
+          early
+            ? {
+                ...saved,
+                lastSeq: future ? (cut === 'idle' ? 1 : 0) : 2,
+                displayOrders: [],
+                knownTurnIds: future ? (cut === 'idle' ? [] : ['previous']) : [turnId],
+                activeTurn: future
+                  ? cut === 'idle'
+                    ? null
+                    : {
+                        ...saved.activeTurn!,
+                        turnId: 'previous',
+                        messageId: null,
+                        streamedText: '',
+                      }
+                  : { ...saved.activeTurn!, messageId: null, streamedText: '' },
+              }
+            : saved,
+        ),
+      ]);
+      const select = useAppStore.getState().selectTask;
+      await select(taskId);
+      await select('task-b');
+      const user = {
+        taskId,
+        turnId,
+        id: 'user',
+        author: 'user' as const,
+        content: 'request',
+        createdAt,
+        attachments: [],
+      };
+      const message = {
+        ...user,
+        id: 'reply',
+        author: 'assistant' as const,
+        content: 'end',
+        workContent: 'saved+more',
+      };
+      const extra = { ...user, id: 'extra', content: 'later' };
+      const command = {
+        taskId,
+        turnId,
+        id: 'second',
+        callId: 'two',
+        specDigest: 'a'.repeat(64),
+        executable: 'two',
+        argv: [],
+        cwd: '/',
+        envDelta: {},
+        purpose: 'two',
+        risk: 'low' as const,
+        state: 'canceled' as const,
+        pid: null,
+        exitCode: null,
+        signal: null,
+        outputBytes: 3,
+        truncated: false,
+        createdAt,
+        startedAt: createdAt,
+        finishedAt: createdAt,
+      };
+      Object.assign(window.sprintCoder!, {
+        tasks: { messages: async () => [user, message, extra] },
+        commands: {
+          list: async () => [command, { ...command, id: 'first', callId: 'one' }],
+          outputTail: async () => ({ items: [] }),
+        },
+      });
+      await select(taskId);
+      const view = () => {
+        const state = useAppStore.getState();
+        const current = state.turnByTask[taskId];
+        const result = timelineOrder(
+          taskId,
+          state.messagesByTask[taskId]!,
+          state.commandsByTask[taskId]!,
+          state.displayOrdersByTask[taskId],
+          current?.status === 'running' ? current : undefined,
+          state.awaitingTurnIdsByTask?.[taskId],
+        );
+        expect(result.live).toEqual([]);
+        expect(result.afterRequest.size).toBe(0);
+        expect(result.workByRequest.size).toBe(0);
+        return result.byReply
+          .get('reply')
+          ?.map((item) => (item.kind === 'command' ? item.card.command.id : item.content));
+      };
+      const send = h.subscriptions[2]!.listener;
+      if (future) {
+        expect(view()).toEqual([]);
+        if (cut === 'queued') {
+          send({
+            type: 'turn.completed',
+            taskId,
+            turnId: 'previous',
+            seq: 1,
+            state: 'completed',
+            diff: [],
+          });
+          expect(view()).toEqual([]);
+        }
+        send({ type: 'turn.accepted', taskId, turnId, seq: 2, userMessage: user });
+      }
+      if (early) {
+        expect(view()).toEqual([]);
+        send(delta(3, 'saved'));
+        expect(view()).toEqual(['saved']);
+        send({
+          type: 'command.started',
+          taskId,
+          turnId,
+          seq: 4,
+          command: { ...command, id: 'first', callId: 'one', state: 'running', finishedAt: null },
+        });
+      }
+      expect(view()).toEqual(['saved', 'first']);
+      h.subscriptions[0]!.listener(delta(5, 'stale'));
+      send(delta(5, 'wrong-task', 'task-b'));
+      send(delta(5, '+more'));
+      expect(view()).toEqual(['saved', 'first', '+more']);
+      const start: TurnEvent = {
+        type: 'command.started',
+        taskId,
+        turnId,
+        seq: 6,
+        command: { ...command, state: 'running', finishedAt: null },
+      };
+      send(start);
+      send(start);
+      expect(view()).toEqual(['saved', 'first', '+more', 'second']);
+      expect(
+        useAppStore.getState().commandsByTask[taskId]?.find((c) => c.command.id === 'second')
+          ?.command.state,
+      ).toBe('canceled');
+      const output: TurnEvent = {
+        type: 'command.output',
+        taskId,
+        turnId,
+        seq: 7,
+        commandId: 'second',
+        outputSeq: 1,
+        stream: 'stdout',
+        text: 'out',
+        byteLength: 3,
+      };
+      send(output);
+      send(output);
+      const canceled: TurnEvent = { type: 'command.completed', taskId, turnId, seq: 8, command };
+      send(canceled);
+      send(canceled);
+      send(delta(9, '\n\nend'));
+      const end: TurnEvent = {
+        type: 'turn.completed',
+        taskId,
+        turnId,
+        seq: 10,
+        state: 'completed',
+        message,
+        diff: [],
+      };
+      send(end);
+      send(end);
+      expect(view()).toEqual(['saved', 'first', '+more', 'second', '\n\nend']);
+      expect(useAppStore.getState().messagesByTask[taskId]).toEqual([user, message, extra]);
+      expect(
+        useAppStore.getState().commandsByTask[taskId]?.find((c) => c.command.id === 'second')?.tail
+          .lines,
+      ).toHaveLength(1);
+    },
+  );
+
+  it('keeps denial before start separate from a canceled command and retains the failed partial reply', async () => {
+    const taskId = 'denied',
+      turnId = 'a';
+    const h = harness([
+      Promise.resolve({
+        ...snapshot(4, turnId),
+        displayOrders: [
+          {
+            taskId,
+            turnId,
+            throughSeq: 4,
+            parts: [{ kind: 'text', messageId: 'reply', length: 5, seq: 4 }],
+          },
+        ],
+      }),
+    ]);
+    await useAppStore.getState().selectTask(taskId);
+    const send = h.subscriptions[0]!.listener;
+    const approval = {
+      id: 'request',
+      taskId,
+      turnId,
+      callId: 'call',
+      state: 'pending' as const,
+      decision: null,
+      revision: 0,
+      policyEpoch: 0,
+      toolName: 'exec_command',
+      reason: 'synthetic',
+      target: 'sample',
+      impact: 'read',
+      execution: 'synthetic',
+      risk: 'low' as const,
+      capability: 'workspace.read' as const,
+      challenge: 'challenge',
+      createdAt,
+      expiresAt: createdAt,
+    };
+    send({ type: 'approval.requested', seq: 5, taskId, turnId, approvalId: approval.id, approval });
+    send({
+      type: 'approval.resolved',
+      seq: 6,
+      taskId,
+      turnId,
+      approvalId: approval.id,
+      decision: 'deny',
+      approval: { ...approval, state: 'resolved', decision: 'deny' },
+    });
+    send({ type: 'turn.completed', seq: 7, taskId, turnId, state: 'failed', diff: [] });
+    const state = useAppStore.getState();
+    expect(state.approvalHistoryByTask[taskId]?.[0]?.decision).toBe('deny');
+    expect(state.commandsByTask[taskId] ?? []).toEqual([]);
+    expect(state.messagesByTask[taskId]?.map((m) => m.content)).toEqual(['saved']);
+    expect(state.displayOrdersByTask[taskId]?.get(turnId)?.parts.map((part) => part.kind)).toEqual([
+      'text',
+    ]);
+  });
+
+  it.each(['completed', 'failed'] as const)(
+    'keeps A in place when B is denied before start and the Turn is %s',
+    async (terminal) => {
+      const taskId = 'denied',
+        turnId = 'a';
+      const restored = deferred<TurnSnapshot>();
+      const h = harness([
+        Promise.resolve(snapshot(1, turnId, '')),
+        Promise.resolve(snapshot(0, 'other')),
+        restored.promise,
+      ]);
+      const user = {
+        taskId,
+        turnId,
+        id: 'user',
+        author: 'user' as const,
+        content: 'request',
+        createdAt,
+        attachments: [],
+      };
+      Object.assign(window.sprintCoder!, { tasks: { messages: async () => [user] } });
+      await useAppStore.getState().selectTask(taskId);
+      const send = (ev: TurnEvent) => {
+        h.subscriptions[0]!.listener(ev);
+        h.subscriptions[0]!.listener(ev);
+      };
+      const first = {
+        taskId,
+        turnId,
+        id: 'first',
+        callId: 'one',
+        specDigest: 'a'.repeat(64),
+        executable: 'sample',
+        argv: [],
+        cwd: '/',
+        envDelta: {},
+        purpose: 'sample',
+        risk: 'low' as const,
+        state: 'running' as const,
+        pid: 123,
+        exitCode: null,
+        signal: null,
+        outputBytes: 0,
+        truncated: false,
+        createdAt,
+        startedAt: createdAt,
+        finishedAt: null,
+      };
+      const view = () => {
+        const s = useAppStore.getState();
+        const active = s.turnByTask[taskId];
+        const order = timelineOrder(
+          taskId,
+          s.messagesByTask[taskId]!,
+          s.commandsByTask[taskId]!,
+          s.displayOrdersByTask[taskId],
+          active?.status === 'running' ? active : undefined,
+        );
+        return [
+          ...[...order.afterRequest.values()].flat().map((card) => card.command.id),
+          ...[...order.live, ...[...order.byReply.values()].flat()].map((item) =>
+            item.kind === 'command' ? item.card.command.id : item.content,
+          ),
+        ];
+      };
+      send({ type: 'message.delta', taskId, turnId, messageId: 'reply', seq: 2, delta: 'A1' });
+      send({ type: 'command.started', taskId, turnId, seq: 3, command: first });
+      send({
+        type: 'command.completed',
+        taskId,
+        turnId,
+        seq: 4,
+        command: { ...first, state: 'exited', exitCode: 0, finishedAt: createdAt },
+      });
+      send(delta(5, 'B', taskId, turnId));
+      const approval = {
+        id: 'request',
+        taskId,
+        turnId,
+        callId: 'call',
+        state: 'pending' as const,
+        decision: null,
+        revision: 0,
+        policyEpoch: 0,
+        toolName: 'exec_command',
+        reason: 'synthetic',
+        target: 'sample',
+        impact: 'read',
+        execution: 'synthetic',
+        risk: 'low' as const,
+        capability: 'workspace.read' as const,
+        challenge: 'challenge',
+        createdAt,
+        expiresAt: createdAt,
+      };
+      send({
+        type: 'approval.requested',
+        seq: 6,
+        taskId,
+        turnId,
+        approvalId: approval.id,
+        approval,
+      });
+      send({
+        type: 'approval.resolved',
+        seq: 7,
+        taskId,
+        turnId,
+        approvalId: approval.id,
+        decision: 'deny',
+        approval: { ...approval, state: 'resolved', decision: 'deny' },
+      });
+      expect(view()).toEqual(['A1', 'first', 'B']);
+      const denied = {
+        ...first,
+        id: 'second',
+        callId: approval.callId,
+        state: 'canceled' as const,
+        startedAt: null,
+        pid: null,
+        finishedAt: createdAt,
+      };
+      send({ type: 'command.completed', seq: 8, taskId, turnId, command: denied });
+      const live = view();
+      send({ type: 'turn.completed', seq: 9, taskId, turnId, state: terminal, diff: [] });
+      const state = useAppStore.getState();
+      expect(state.approvalHistoryByTask[taskId]?.[0]?.decision).toBe('deny');
+      expect(state.commandsByTask[taskId]?.map((c) => c.command.state)).toEqual([
+        'exited',
+        'canceled',
+      ]);
+      expect(state.messagesByTask[taskId]?.map((m) => m.content)).toEqual(['request', 'A1B']);
+      expect(view()).toEqual(['A1', 'first', 'B', 'second']);
+      expect(live).toEqual(view());
+      const order = state.displayOrdersByTask[taskId]!.get(turnId)!;
+      expect(order.parts.map((part) => part.seq)).toEqual([2, 3, 5, 8]);
+      // Legacy rows without a notification still use the single request fallback.
+      const sparse = timelineOrder(
+        taskId,
+        state.messagesByTask[taskId]!,
+        state.commandsByTask[taskId]!,
+        new Map([[turnId, { ...order, parts: order.parts.slice(0, -1) }]]),
+        undefined,
+      );
+      expect(sparse.afterRequest.get(user.id)?.map((c) => c.command.id)).toEqual([
+        'first',
+        'second',
+      ]);
+      expect(sparse.byReply.size).toBe(0);
+      await state.selectTask('other');
+      Object.assign(window.sprintCoder!, {
+        tasks: { messages: async () => state.messagesByTask[taskId] },
+        commands: {
+          list: async () => state.commandsByTask[taskId]!.map((c) => c.command),
+          outputTail: async () => ({ items: [] }),
+        },
+      });
+      restored.resolve({
+        ...snapshot(9),
+        activeTurn: null,
+        queued: [],
+        knownTurnIds: [turnId],
+        displayOrders: [order],
+      });
+      await state.selectTask(taskId);
+      expect(view()).toEqual(live);
+      expect(useAppStore.getState().commandsByTask[taskId]?.[1]?.command).toMatchObject({
+        state: 'canceled',
+        startedAt: null,
+        pid: null,
+      });
+    },
+  );
+  it('applies the Goal proof only to its own snapshot plus later deltas', async () => {
+    const taskId = 'task-a',
+      turnId = 'turn-a';
+    const report =
+      '```sprint-goal\n' +
+      JSON.stringify({ turnId, status: 'achieved', summary: '要約' }) +
+      '\n```';
+    const data = snapshot(2, turnId, '説明');
+    data.displayOrders = [
+      {
+        taskId,
+        turnId,
+        throughSeq: 2,
+        parts: [
+          { kind: 'text', messageId: 'reply', seq: 1, length: 2 },
+          { kind: 'command', commandId: 'cmd', seq: 2 },
+        ],
+      },
+    ];
+    const { subscriptions } = harness([Promise.resolve(data)]);
+    await useAppStore.getState().selectTask(taskId);
+    const send = subscriptions[0]!.listener;
+    send(delta(3, '回答\n' + report));
+    const done: TurnEvent = {
+      type: 'turn.completed',
+      taskId,
+      turnId,
+      seq: 4,
+      state: 'completed',
+      diff: [],
+      message: {
+        id: 'reply',
+        taskId,
+        turnId,
+        author: 'assistant',
+        content: '説明回答',
+        attachments: [],
+        createdAt,
+      },
+    };
+    send(done);
+    send(done);
+    expect(useAppStore.getState().displayOrdersByTask[taskId]?.get(turnId)?.conclusion).toEqual({
+      retained: 4,
+      summary: false,
+    });
   });
 });

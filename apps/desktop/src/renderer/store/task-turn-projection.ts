@@ -1,3 +1,4 @@
+import type { TurnDisplayOrder } from '@sprint-coder/contracts';
 import type { QueuedInput, TurnEvent, TurnSnapshot, TurnStage } from '../types/sprint-coder';
 import { advanceStageIndex } from '../lib/turn-progress';
 
@@ -20,6 +21,8 @@ export type TurnRuntimeState = {
   finishedAt?: number;
   streamingMessageId: string | null;
   streamingContent: string;
+  /** A pre-order snapshot cannot replay starts at or before its lastSeq. */
+  legacyCommandPlacement?: true;
 };
 
 /** One Task's Turn/queue display. Sequence recovery, Task selection and effects belong to the store.
@@ -43,7 +46,7 @@ export type TaskTurnEvent = Extract<
 >;
 
 export function hydrateTaskTurn(
-  snapshot: Pick<TurnSnapshot, 'activeTurn' | 'queued'>,
+  snapshot: Pick<TurnSnapshot, 'activeTurn' | 'queued' | 'displayOrders' | 'knownTurnIds'>,
 ): TaskTurnProjection {
   const active = snapshot.activeTurn;
   return {
@@ -58,6 +61,11 @@ export function hydrateTaskTurn(
           startedAt: active.startedAtEpochMs,
           streamingMessageId: active.messageId,
           streamingContent: active.streamedText,
+          // Current Main omits empty orders but always includes the snapshot's Turn IDs.
+          ...(snapshot.displayOrders === undefined &&
+            snapshot.knownTurnIds === undefined && {
+              legacyCommandPlacement: true as const,
+            }),
         }
       : undefined,
     queued: snapshot.queued,
@@ -120,4 +128,62 @@ export function applyTaskTurnEvent(
         ? { ...current, turn: { ...turn, status: event.state, finishedAt: receivedAt } }
         : current;
   }
+}
+
+export type DisplaySlice =
+  | { kind: 'text'; seq: number; content: string }
+  | { kind: 'command'; seq: number; commandId: string };
+
+/** Recover the exact stream that splitAssistantConclusion stored in two columns.
+ * Never infer a prefix by searching for the answer: it may repeat an explanation.
+ * Return null for sparse legacy data or a rewritten conclusion. */
+export function projectDisplaySlices(
+  order: TurnDisplayOrder,
+  message: { id: string; content: string; workContent?: string | null } | undefined,
+  commandIds: ReadonlySet<string>,
+  safeBoundary: (text: string) => (offset: number) => number,
+): DisplaySlice[] | null {
+  let length = 0;
+  const remaining = new Set(commandIds);
+  for (const part of order.parts) {
+    if (part.kind === 'text') {
+      if (part.messageId !== message?.id) return null;
+      length += part.length;
+    } else if (!remaining.delete(part.commandId)) return null;
+  }
+  if (remaining.size) return null;
+  const work = message?.workContent ?? '';
+  const answer = message?.content ?? '';
+  const proof = order.conclusion;
+  // A replacement summary has no source seq. The row renders it after the
+  // last card as a separate block, without assigning it a stream offset.
+  const kept = proof?.summary ? '' : answer;
+  const limit = proof?.retained ?? length;
+  if (proof && (!message || !answer || limit >= length || (proof.summary && limit !== work.length)))
+    return null;
+  const gap = limit - work.length - kept.length;
+  if (gap !== 0 && !(gap === 2 && (work.length > 0 || proof))) return null;
+  const text = work + (gap === 2 ? '\n\n' : '') + kept;
+  let boundary: ((offset: number) => number) | undefined;
+  const result: DisplaySlice[] = [];
+  let offset = 0;
+  let emitted = 0;
+  let startSeq = 0;
+  for (const part of order.parts) {
+    if (part.kind === 'text') {
+      const end = Math.min(limit, offset + part.length);
+      if (end > emitted && offset <= emitted) startSeq = part.seq;
+      offset = end;
+      continue;
+    }
+    const end =
+      offset === 0 || offset === text.length ? offset : (boundary ??= safeBoundary(text))(offset);
+    if (end > emitted) {
+      result.push({ kind: 'text', seq: startSeq, content: text.slice(emitted, end) });
+      emitted = end;
+    }
+    result.push(part);
+  }
+  if (offset > emitted) result.push({ kind: 'text', seq: startSeq, content: text.slice(emitted) });
+  return result;
 }
