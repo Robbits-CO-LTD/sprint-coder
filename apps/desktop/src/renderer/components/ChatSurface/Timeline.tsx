@@ -12,6 +12,7 @@ import type {
 import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../../store/appStore';
 import { createTailFollower, isPinnedToBottom } from '../../lib/scroll-follow';
+import { groupActivatedSkillsByTurn } from '../../lib/activated-skill-names';
 import { groupActivitiesByMessage } from '../../lib/team-activity-display';
 import {
   executionStateLabel,
@@ -179,6 +180,11 @@ export function Timeline({
   const commands = useAppStore((s) => s.commandsByTask[taskId]) ?? NO_COMMANDS;
   const approvalHistory = useAppStore((s) => s.approvalHistoryByTask[taskId]) ?? NO_APPROVALS;
   const autoDecisions = useAppStore((s) => s.autoDecisionsByTask[taskId]) ?? NO_AUTO_DECISIONS;
+  const activatedSkills = useAppStore((s) => s.activatedSkillsByTask[taskId]);
+  const skillsByTurn = useMemo(
+    () => groupActivatedSkillsByTurn(activatedSkills ?? []),
+    [activatedSkills],
+  );
   const autoDecisionTallies = useAppStore((s) => s.autoDecisionCountsByTask[taskId]?.byTurn);
   const turnDiff = useAppStore((s) => s.turnDiffByTask[taskId]);
   const interruptedTurnIds =
@@ -386,6 +392,7 @@ export function Timeline({
     approvals,
     approvalHistory,
     autoDecisions,
+    activatedSkills,
     commands,
     turnDiff,
     turn?.stage,
@@ -523,6 +530,29 @@ export function Timeline({
   if (turn && ordered.live.length)
     rows.push({ turnId: turn.turnId, items: ordered.live, streaming: true });
 
+  // Put each Turn's saved activations on its one visible reply, or on the
+  // last request when the Turn never produced one. Streaming takes precedence.
+  const skillRowByTurn = new Map<string, { index: number; priority: number }>();
+  if (skillsByTurn.size > 0) {
+    rows.forEach((row, index) => {
+      if (row.turnId === null || !skillsByTurn.has(row.turnId)) return;
+      if ('author' in row && awaiting?.has(row.turnId)) return;
+      const priority =
+        'items' in row
+          ? row.streaming
+            ? 4
+            : 2
+          : row.author === 'assistant'
+            ? 3
+            : row.author === 'user'
+              ? 1
+              : 0;
+      if (priority > 0 && priority >= (skillRowByTurn.get(row.turnId)?.priority ?? 0)) {
+        skillRowByTurn.set(row.turnId, { index, priority });
+      }
+    });
+  }
+
   return (
     <GraphTaskContext.Provider value={taskId}>
       <div
@@ -585,11 +615,27 @@ export function Timeline({
             <TeamActivityCard key={activity.id} activity={activity} />
           ))}
 
-          {rows.map((message) => {
+          {rows.map((message, index) => {
+            const turnId = message.turnId;
+            const skillNotice =
+              turnId !== null && skillRowByTurn.get(turnId)?.index === index ? (
+                <p
+                  className="sys-notice turn-skill-activations"
+                  role="note"
+                  data-testid="turn-skill-activations"
+                >
+                  自動で読み込んだSkill：
+                  {skillsByTurn
+                    .get(turnId)
+                    ?.map(({ label }) => label)
+                    .join('、')}
+                </p>
+              ) : null;
             if ('items' in message)
               return (
                 <div key={JSON.stringify([taskId, message.turnId])} style={{ display: 'contents' }}>
                   {renderItems(message.items, message.streaming)}
+                  {skillNotice}
                 </div>
               );
             if (message.turnId && awaiting?.has(message.turnId)) return null;
@@ -689,6 +735,7 @@ export function Timeline({
                     {...draftAction(message)}
                   />
                 )}
+                {skillNotice}
                 {message.author === 'user' &&
                   message.turnId !== null &&
                   toolsDisabledTurnIds?.includes(message.turnId) && (
