@@ -155,6 +155,7 @@ pub fn restricted_token_probe() -> Result<(), String> {
         None,
         false,
         false,
+        None,
     );
     let result = match execution {
         Ok(_) if !inside_marker.is_file() => {
@@ -181,6 +182,15 @@ pub fn run_probe_child(inside_marker: &Path, outside_marker: &Path, port: u16) -
     0
 }
 
+/// Read-only runtime directories requested by Main for one command, with the protected home used
+/// to refuse a directory whose inheritable grant would reach credentials or Sprint Coder data.
+pub struct RuntimeRead<'a> {
+    pub directories: Vec<PathBuf>,
+    pub protected_home: &'a Path,
+}
+
+pub const MAX_RUNTIME_READ_DIRECTORIES: usize = 4;
+
 pub fn execute(
     root: &Path,
     executable: &str,
@@ -188,6 +198,7 @@ pub fn execute(
     network_home: Option<&Path>,
     version_probe: bool,
     use_existing_image_access: bool,
+    runtime_read: Option<RuntimeRead<'_>>,
 ) -> u8 {
     let Ok(cwd) = std::env::current_dir() else {
         return 70;
@@ -200,6 +211,7 @@ pub fn execute(
         network_home,
         version_probe,
         use_existing_image_access,
+        runtime_read,
     ) {
         Ok(code) => code,
         Err(reason) => {
@@ -217,6 +229,7 @@ fn execute_impl(
     network_home: Option<&Path>,
     version_probe: bool,
     use_existing_image_access: bool,
+    runtime_read: Option<RuntimeRead<'_>>,
 ) -> Result<u8, String> {
     // This optional compatibility preload is compiled into this runner for integrity comparison.
     // Holding a read-only-share handle prevents replacement until the command and ACL cleanup end.
@@ -231,6 +244,10 @@ fn execute_impl(
             return Err("appcontainer_network_scope_includes_protected_home_data".to_owned());
         }
     }
+    let runtime_directories = match runtime_read {
+        Some(request) => runtime_read_directories(&root, &request)?,
+        None => Vec::new(),
+    };
     // Preserve the host-sealed working directory independently of the access boundary.
     let cwd =
         std::fs::canonicalize(cwd).map_err(|_| "appcontainer_cwd_resolution_failed".to_owned())?;
@@ -283,6 +300,12 @@ fn execute_impl(
         let _ = delete_appcontainer_profile(&profile);
         return Err("appcontainer_acl_failed".to_owned());
     }
+    // Best effort: a runtime under Program Files is already readable by every AppContainer and
+    // refuses a DACL change from a standard user. Only grants made here are removed below.
+    let runtime_granted = runtime_directories
+        .iter()
+        .filter(|path| with_runtime_acl_lock(path, || set_read_tree_acl(path, &sid_string)))
+        .collect::<Vec<_>>();
     let result = spawn_appcontainer(sid.0, &cwd, executable, argv, network_home.is_some());
     let workspace_acl_removed = version_probe || remove_inherited_acl(&root, &sid_string);
     let executable_acl_removed =
@@ -290,9 +313,17 @@ fn execute_impl(
     let preload_acl_removed = preload
         .as_ref()
         .is_none_or(|(path, _)| remove_inherited_acl(path, &sid_string));
+    // Attempt every removal even after one fails.
+    let runtime_acl_removed = runtime_granted.iter().fold(true, |removed, path| {
+        with_runtime_acl_lock(path, || remove_inherited_acl(path, &sid_string)) && removed
+    });
     drop(sid);
     let profile_deleted = delete_appcontainer_profile(&profile);
-    if !workspace_acl_removed || !executable_acl_removed || !preload_acl_removed || !profile_deleted
+    if !workspace_acl_removed
+        || !executable_acl_removed
+        || !preload_acl_removed
+        || !runtime_acl_removed
+        || !profile_deleted
     {
         return Err("appcontainer_cleanup_failed".to_owned());
     }
@@ -333,6 +364,58 @@ fn network_root_overlaps_protected_home(root: &Path, home: &Path) -> bool {
     })
 }
 
+/// Resolve the interpreter runtime directories that Main asked to expose read-only, leaving out
+/// those the command can already read: Windows itself, or a runtime inside the Workspace lease.
+fn runtime_read_directories(
+    root: &Path,
+    request: &RuntimeRead<'_>,
+) -> Result<Vec<PathBuf>, String> {
+    if request.directories.is_empty() || request.directories.len() > MAX_RUNTIME_READ_DIRECTORIES {
+        return Err("appcontainer_runtime_resolution_failed".to_owned());
+    }
+    let home = std::fs::canonicalize(request.protected_home)
+        .map_err(|_| "appcontainer_protected_home_resolution_failed".to_owned())?;
+    let mut directories: Vec<PathBuf> = Vec::new();
+    for requested in &request.directories {
+        let directory = std::fs::canonicalize(requested)
+            .map_err(|_| "appcontainer_runtime_resolution_failed".to_owned())?;
+        if !directory.is_dir() {
+            return Err("appcontainer_runtime_resolution_failed".to_owned());
+        }
+        if runtime_read_overlaps_protected_home(&directory, &home) {
+            return Err("appcontainer_runtime_scope_includes_protected_home_data".to_owned());
+        }
+        if directories
+            .iter()
+            .any(|known| is_path_inside(known, &directory) || is_path_inside(&directory, known))
+        {
+            return Err("appcontainer_runtime_resolution_failed".to_owned());
+        }
+        if is_windows_system_path(&directory) || is_path_inside(root, &directory) {
+            continue;
+        }
+        directories.push(directory);
+    }
+    Ok(directories)
+}
+
+fn runtime_read_overlaps_protected_home(directory: &Path, home: &Path) -> bool {
+    // An inheritable grant on the home or one of its ancestors would reach every protected entry.
+    is_path_inside(directory, home) || network_root_overlaps_protected_home(directory, home)
+}
+
+fn with_runtime_acl_lock(path: &Path, change: impl FnOnce() -> bool) -> bool {
+    // Commands in different Workspaces can share one interpreter runtime. Serialize only the DACL
+    // edits, not the commands, so two inheritable propagations over one tree never interleave.
+    let mut hasher = DefaultHasher::new();
+    normalized_windows_path(path).hash(&mut hasher);
+    let profile = format!("SprintCoder.RuntimeRead.{:016x}", hasher.finish());
+    let Ok(_lock) = acquire_workspace_mutex(&profile, 30_000) else {
+        return false;
+    };
+    change()
+}
+
 #[cfg(test)]
 mod network_scope_tests {
     use super::*;
@@ -354,6 +437,7 @@ mod network_scope_tests {
                 None,
                 restricted,
                 false,
+                None,
             )
         };
         let location = run("if not [%CD:~-6%]==[nested] exit /b 9", true);
@@ -411,6 +495,83 @@ mod network_scope_tests {
             &home.join("Work"),
             home
         ));
+    }
+
+    #[test]
+    fn runtime_read_refuses_the_home_its_ancestors_and_protected_data() {
+        let home = Path::new(r"C:\Users\fixture");
+        assert!(runtime_read_overlaps_protected_home(home, home));
+        assert!(runtime_read_overlaps_protected_home(
+            Path::new(r"C:\Users"),
+            home
+        ));
+        assert!(runtime_read_overlaps_protected_home(
+            Path::new(r"C:\"),
+            home
+        ));
+        assert!(runtime_read_overlaps_protected_home(
+            &home.join(".ssh"),
+            home
+        ));
+        assert!(runtime_read_overlaps_protected_home(
+            &home.join("AppData/Roaming"),
+            home
+        ));
+        assert!(!runtime_read_overlaps_protected_home(
+            &home.join(r"AppData\Local\Programs\Python\Python313"),
+            home
+        ));
+        assert!(!runtime_read_overlaps_protected_home(
+            Path::new(r"D:\Tools\Python313"),
+            home
+        ));
+    }
+
+    #[test]
+    fn runtime_read_grants_only_directories_outside_the_workspace() {
+        let base = std::env::temp_dir().join(appcontainer_profile_name("SprintCoder.RuntimeTest"));
+        let workspace = base.join("workspace");
+        let inside = workspace.join("python").join("Lib");
+        let lib = base.join("python").join("Lib");
+        let dlls = base.join("python").join("DLLs");
+        let home = std::env::temp_dir().join(appcontainer_profile_name("SprintCoder.RuntimeHome"));
+        for directory in [&inside, &lib, &dlls, &home] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let root = std::fs::canonicalize(&workspace).unwrap();
+        let resolve = |directories: Vec<PathBuf>| {
+            runtime_read_directories(
+                &root,
+                &RuntimeRead {
+                    directories,
+                    protected_home: &home,
+                },
+            )
+        };
+        let granted = resolve(vec![inside.clone(), lib.clone(), dlls.clone()]);
+        let missing = resolve(vec![base.join("missing")]);
+        let overlapping = resolve(vec![base.join("python"), lib.clone()]);
+        let empty = resolve(Vec::new());
+        let too_many = resolve(vec![lib.clone(); MAX_RUNTIME_READ_DIRECTORIES + 1]);
+        std::fs::remove_dir_all(&base).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(
+            granted
+                .unwrap()
+                .iter()
+                .map(|path| normalized_windows_path(path))
+                .collect::<Vec<_>>(),
+            vec![
+                normalized_windows_path(&lib),
+                normalized_windows_path(&dlls)
+            ]
+        );
+        for refused in [missing, overlapping, empty, too_many] {
+            assert_eq!(
+                refused.unwrap_err(),
+                "appcontainer_runtime_resolution_failed"
+            );
+        }
     }
 }
 

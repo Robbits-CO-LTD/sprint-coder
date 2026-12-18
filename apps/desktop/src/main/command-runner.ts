@@ -339,6 +339,35 @@ export function isWindowsVersionProbe(
   );
 }
 
+/**
+ * The Windows sandbox runner's argv. A version probe keeps its fixed shape (`--exec-version` takes
+ * exactly `--version`). Any other command may name the read-only interpreter runtime folders.
+ */
+export function windowsSandboxRunnerArguments(
+  input: Readonly<{
+    versionProbe: boolean;
+    network: boolean;
+    workspacePath: string;
+    protectedHome: string;
+    useExistingImageAccess: boolean;
+    runtimeReadRoots?: readonly string[] | undefined;
+    command: readonly string[];
+  }>,
+): string[] {
+  const runtimeReadRoots = input.versionProbe ? [] : (input.runtimeReadRoots ?? []);
+  return [
+    input.versionProbe ? '--exec-version' : '--exec',
+    input.network ? 'workspace-write-network' : 'workspace-write',
+    input.workspacePath,
+    '--protected-home',
+    input.protectedHome,
+    ...(input.useExistingImageAccess ? ['--use-existing-image-access'] : []),
+    ...(runtimeReadRoots.length === 0 ? [] : ['--runtime-read', JSON.stringify(runtimeReadRoots)]),
+    '--',
+    ...input.command,
+  ];
+}
+
 async function isTrustedWindowsMultiLinkExecutable(
   canonicalPath: string,
   trustedSystemDirectory?: string,
@@ -1160,8 +1189,8 @@ export class CommandRunner {
               argv:
                 sandboxExecutable === null
                   ? [...executionImage.argvPrefix, ...spec.argv]
-                  : [
-                      isWindowsVersionProbe(
+                  : windowsSandboxRunnerArguments({
+                      versionProbe: isWindowsVersionProbe(
                         spec.absoluteExecutable,
                         executionImage.launchPath,
                         preparedIdentity.trustedExecutableName,
@@ -1170,23 +1199,19 @@ export class CommandRunner {
                           preparedIdentity.pathGuard.workspacePath,
                           ...preparedIdentity.workspaceRoots,
                         ],
-                      )
-                        ? '--exec-version'
-                        : '--exec',
-                      preparedIdentity.allowOutboundNetwork
-                        ? 'workspace-write-network'
-                        : 'workspace-write',
-                      preparedIdentity.pathGuard.workspacePath,
-                      '--protected-home',
-                      homedir(),
-                      ...(preparedIdentity.executable.protectedWindowsInstallation
-                        ? ['--use-existing-image-access']
-                        : []),
-                      '--',
-                      executionImage.launchPath,
-                      ...executionImage.argvPrefix,
-                      ...spec.argv,
-                    ],
+                      ),
+                      useExistingImageAccess:
+                        preparedIdentity.executable.protectedWindowsInstallation === true,
+                      network: preparedIdentity.allowOutboundNetwork,
+                      workspacePath: preparedIdentity.pathGuard.workspacePath,
+                      protectedHome: homedir(),
+                      runtimeReadRoots: executionImage.windowsRuntimeReadRoots,
+                      command: [
+                        executionImage.launchPath,
+                        ...executionImage.argvPrefix,
+                        ...spec.argv,
+                      ],
+                    }),
               cwd: launchCwd,
               env: commandEnvironment,
             }),

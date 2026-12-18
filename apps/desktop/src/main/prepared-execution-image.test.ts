@@ -1,6 +1,15 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { existsSync } from 'node:fs';
-import { appendFile, copyFile, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import {
+  appendFile,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
@@ -12,6 +21,7 @@ import {
   linuxSandboxExecutionImage,
   sealExecutablePath,
   sealedExecutableIdentityDigest,
+  windowsPythonVenvConfig,
 } from './prepared-execution-image';
 import * as desktopControlModule from './desktop-control';
 
@@ -204,6 +214,70 @@ describe('hasUnsafeWindowsDllImport', () => {
       await expect(sealExecutablePath(executable)).rejects.toThrow(
         'Windows execution image dependency is unavailable',
       );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  windowsIt(
+    'points a sealed CPython copy back at its installation and names only the library folders',
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'sprint-coder-python-runtime-'));
+      try {
+        const home = join(directory, 'Python313');
+        await mkdir(join(home, 'Lib'), { recursive: true });
+        await mkdir(join(home, 'DLLs'));
+        await writeFile(join(home, 'Lib', 'os.py'), '# landmark\n');
+        await writeFile(join(home, 'python.exe'), peWithImport('python313.dll'));
+        await writeFile(join(home, 'python313.dll'), peWithImport('KERNEL32.dll'));
+        const canonicalHome = await realpath(home);
+
+        const prepared = await prepareExecutionImage(
+          await sealExecutablePath(join(home, 'python.exe')),
+        );
+        try {
+          const imageDirectory = dirname(prepared.launchPath);
+          expect(imageDirectory.toLowerCase()).not.toBe(canonicalHome.toLowerCase());
+          expect(await readFile(join(imageDirectory, 'pyvenv.cfg'), 'utf8')).toBe(
+            windowsPythonVenvConfig(canonicalHome),
+          );
+          // Never the installation folder itself: a grant there rewrites python.exe's ctime.
+          expect(prepared.windowsRuntimeReadRoots).toEqual([
+            join(canonicalHome, 'Lib'),
+            join(canonicalHome, 'DLLs'),
+          ]);
+        } finally {
+          await prepared.close();
+        }
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  windowsIt('leaves other executables and non-standard Python layouts unchanged', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'sprint-coder-python-runtime-'));
+    try {
+      const python = join(directory, 'embedded');
+      const tool = join(directory, 'tool');
+      await mkdir(python);
+      await mkdir(join(tool, 'Lib'), { recursive: true });
+      // An embeddable layout has no Lib\os.py beside the executable.
+      await writeFile(join(python, 'python.exe'), peWithImport('python313.dll'));
+      await writeFile(join(python, 'python313.dll'), peWithImport('KERNEL32.dll'));
+      await writeFile(join(tool, 'Lib', 'os.py'), '');
+      await writeFile(join(tool, 'tool.exe'), peWithImport('vcruntime140.dll'));
+      await writeFile(join(tool, 'vcruntime140.dll'), peWithImport('KERNEL32.dll'));
+
+      for (const executable of [join(python, 'python.exe'), join(tool, 'tool.exe')]) {
+        const prepared = await prepareExecutionImage(await sealExecutablePath(executable));
+        try {
+          expect(prepared.windowsRuntimeReadRoots).toBeUndefined();
+          expect(existsSync(join(dirname(prepared.launchPath), 'pyvenv.cfg'))).toBe(false);
+        } finally {
+          await prepared.close();
+        }
+      }
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
