@@ -563,6 +563,7 @@ export class CodexRuntimeAdapter {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`);
     };
     const startedAtMs = Date.now();
+    let acceptedPersistentDeadlineAtMs: number | undefined;
     const initialMs = teamMcp === undefined ? this.timeoutMs : CODEX_LONG_TURN_MS;
     const effectiveTimeoutMs = Math.min(initialMs, persistentTotalMs ?? initialMs);
     const deadline = new RuntimeProgressDeadline(
@@ -574,9 +575,12 @@ export class CodexRuntimeAdapter {
       (phase) => {
         if (!failed && !control.canceled) {
           failed = true;
-          failWithDiagnostic(
+          const diagnostic = diagnostics.snapshot(`${phase}_timeout`);
+          fail(
             publicError('RUNTIME_TIMEOUT', codexTimeoutMessage(phase), true),
-            `${phase}_timeout`,
+            phase === 'total' && acceptedPersistentDeadlineAtMs !== undefined
+              ? { ...diagnostic, persistentDeadlineAtMs: acceptedPersistentDeadlineAtMs }
+              : diagnostic,
           );
         }
         rejectPending(new Error('Codex runtime timed out'));
@@ -894,10 +898,11 @@ export class CodexRuntimeAdapter {
           if (turn['status'] !== 'inProgress') throw new Error('Unexpected persistent turn status');
           if (persistentTotalMs !== undefined) {
             if (!deadline.acceptTotal(persistentTotalMs)) return;
+            acceptedPersistentDeadlineAtMs = startedAtMs + persistentTotalMs;
             emitRuntime({
               type: 'persistent_accepted',
               startedAtMs,
-              deadlineAtMs: startedAtMs + persistentTotalMs,
+              deadlineAtMs: acceptedPersistentDeadlineAtMs,
             });
           } else emitRuntime({ type: 'persistent_accepted', startedAtMs });
         }

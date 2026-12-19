@@ -284,38 +284,69 @@ export function Timeline({
   // stopped Turn's cards are left unmarked: the stop already says why they went.
   const liveTurnId = turn?.turnId;
   const liveStatus = turn?.status;
+  const historyRefresh = useMemo(
+    () => ({ canceledTurnIds, turnFailures }),
+    [canceledTurnIds, turnFailures],
+  );
   const persistentHistory = usePersistentHistoryEntries(
     taskId,
-    canceledTurnIds,
-    canceledTurnIds.length > 0,
+    historyRefresh,
+    canceledTurnIds.length > 0 ||
+      (turnFailures !== undefined && Object.keys(turnFailures).length > 0),
   );
   const lastEvidenceSeq = useAppStore((s) => s.lastSeqByTask[taskId] ?? 0);
-  const persistentStopByMessage = useMemo(() => {
-    const markers = new Map<string, PersistentStopOutcome>();
+  const persistentOutcomeByMessage = useMemo(() => {
+    type Outcome = PersistentStopOutcome | 'deadline_reached';
+    const markers = new Map<string, Outcome>();
     if (!persistentHistory.length) return markers;
     const canceled = new Set(canceledTurnIds);
-    const trusted = new Map<string, PersistentStopOutcome>();
+    const trusted = new Map<string, Outcome>();
     const seen = new Set<string>();
     for (const { acceptance, terminal } of persistentHistory) {
       const { turnId } = acceptance;
-      if (acceptance.taskId !== taskId || turnId === liveTurnId || !canceled.has(turnId)) continue;
+      if (
+        acceptance.taskId !== taskId ||
+        turnId === liveTurnId ||
+        !terminal ||
+        terminal.seq > lastEvidenceSeq
+      )
+        continue;
       if (seen.has(turnId)) {
         trusted.delete(turnId);
         continue;
       }
       seen.add(turnId);
-      if (terminal?.state === 'canceled' && terminal.stopOutcome && terminal.seq <= lastEvidenceSeq)
+      if (terminal.state === 'canceled' && terminal.stopOutcome && canceled.has(turnId))
         trusted.set(turnId, terminal.stopOutcome);
+      if (
+        terminal.state === 'failed' &&
+        terminal.deadlineReached &&
+        acceptance.deadlineAtMs !== undefined &&
+        Object.hasOwn(turnFailures ?? {}, turnId)
+      )
+        trusted.set(turnId, 'deadline_reached');
     }
     const anchor = new Map<string, ChatMessage>();
     for (const message of messages) {
       if (message.turnId === null || !trusted.has(message.turnId)) continue;
-      if (message.author === 'assistant' || anchor.get(message.turnId)?.author !== 'assistant')
+      if (
+        trusted.get(message.turnId) === 'deadline_reached' ||
+        message.author === 'assistant' ||
+        anchor.get(message.turnId)?.author !== 'assistant'
+      )
         anchor.set(message.turnId, message);
     }
     for (const [id, message] of anchor) markers.set(message.id, trusted.get(id)!);
     return markers;
-  }, [persistentHistory, canceledTurnIds, lastEvidenceSeq, liveTurnId, messages, taskId]);
+  }, [
+    persistentHistory,
+    canceledTurnIds,
+    lastEvidenceSeq,
+    liveTurnId,
+    messages,
+    taskId,
+    turnFailures,
+  ]);
   const canceledApprovalsByMessage = useMemo(() => {
     const byMessage = new Map<string, ApprovalSummary[]>();
     const stopped = new Set(canceledTurnIds);
@@ -753,6 +784,7 @@ export function Timeline({
                 ? (interruptedMarkerByMessage.get(message.id) ?? null)
                 : null;
             const failure = failureMarkerByMessage.get(message.id);
+            const outcome = persistentOutcomeByMessage.get(message.id);
             return (
               <div
                 key={projected?.length ? JSON.stringify([taskId, message.turnId]) : message.id}
@@ -777,9 +809,9 @@ export function Timeline({
                       接続先がツール付きの送信を受け付けなかったため、ツールなしで再送しました。
                     </p>
                   )}
-                {persistentStopByMessage.has(message.id) && (
+                {(outcome === 'stop_confirmed' || outcome === 'stop_unconfirmed') && (
                   <p className="sys-notice" role="note" data-testid="persistent-stop-history">
-                    {persistentStopByMessage.get(message.id) === 'stop_confirmed'
+                    {outcome === 'stop_confirmed'
                       ? '持続モード · 停止確認済'
                       : '持続モード · 停止未確認'}
                   </p>
@@ -790,8 +822,10 @@ export function Timeline({
                     role="note"
                     data-testid="turn-failure-marker"
                   >
-                    <strong>失敗</strong>
-                    <span>{TURN_FAILURE_TEXT[failure]}</span>
+                    <strong>
+                      {outcome === 'deadline_reached' ? '持続モード · 期限に到達' : '失敗'}
+                    </strong>
+                    {outcome !== 'deadline_reached' && <span>{TURN_FAILURE_TEXT[failure]}</span>}
                     {(failure === 'cli_failed' ||
                       mainTurnFailureReasonSchema.safeParse(failure).success) &&
                       message.turnId !== null && (

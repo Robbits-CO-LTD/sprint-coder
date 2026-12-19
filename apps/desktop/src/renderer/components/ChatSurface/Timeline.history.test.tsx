@@ -2362,3 +2362,37 @@ it('restores an explicit Stop result once on its own historical reply or request
     expect(markers[1]?.previousElementSibling?.textContent).toContain('Latest request');
   });
 });
+
+it('shows a verified finite deadline in history without relabeling a different failure', async () => {
+  vi.stubGlobal('sprintCoder', {
+    turns: {
+      readPersistentHistory: vi.fn().mockResolvedValue([
+        {
+          acceptance: { taskId: 'task-1', turnId: 'timer', seq: 1, deadlineAtMs: 3000 },
+          terminal: { state: 'failed', seq: 2, deadlineReached: true },
+        },
+        {
+          acceptance: { taskId: 'task-1', turnId: 'ordinary', seq: 3, deadlineAtMs: 4000 },
+          terminal: { state: 'failed', seq: 4 },
+        },
+      ]),
+    },
+  });
+  useAppStore.setState({
+    lastSeqByTask: { 'task-1': 4 },
+    turnFailuresByTask: { 'task-1': { timer: 'cli_failed', ordinary: 'cli_failed' } },
+    messagesByTask: {
+      'task-1': [
+        message({ id: 'timer-message', turnId: 'timer', content: 'Deadline fixture' }),
+        message({ id: 'ordinary-message', turnId: 'ordinary', content: 'Other error' }),
+      ],
+    },
+  });
+  await render((container) => {
+    const markers = [...container.querySelectorAll('[data-testid="turn-failure-marker"] strong')];
+    expect(markers.map((marker) => marker.textContent)).toEqual([
+      '持続モード · 期限に到達',
+      '失敗',
+    ]);
+  });
+});

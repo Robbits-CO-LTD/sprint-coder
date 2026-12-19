@@ -26,7 +26,12 @@ export function readPersistentTurn(
   if (terminal) {
     if (terminal.state !== turn.state || terminal.seq > turn.lastSeq) return undefined;
     // Do not turn a generic cancellation into a confirmed Stop.
-    const state = terminal.state === 'canceled' ? terminal.stopOutcome : terminal.state;
+    const state =
+      terminal.state === 'canceled'
+        ? terminal.stopOutcome
+        : terminal.deadlineReached && deadlineAtMs !== undefined
+          ? 'deadline_reached'
+          : terminal.state;
     if (state === undefined) return undefined;
     return projectPersistentTurn({ ...turn, state, terminalSeq: terminal.seq }, timing, nowMs);
   }
