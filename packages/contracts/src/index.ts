@@ -2705,7 +2705,10 @@ const persistentAcceptanceSchema = z
         event.startedAtMs < event.deadlineAtMs),
   );
 
-// A read projection of existing events, never an additional event on the wire.
+export const persistentStopOutcomeSchema = z.enum(['stop_confirmed', 'stop_unconfirmed']);
+export type PersistentStopOutcome = z.infer<typeof persistentStopOutcomeSchema>;
+
+// A read projection of existing events and explicit stop evidence, never a new TurnEvent.
 export const persistentHistoryEntrySchema = z
   .object({
     acceptance: persistentAcceptanceSchema,
@@ -2713,8 +2716,10 @@ export const persistentHistoryEntrySchema = z
       .object({
         seq: turnEventBase.seq,
         state: z.enum(['completed', 'canceled', 'failed', 'interrupted']),
+        stopOutcome: persistentStopOutcomeSchema.optional(),
       })
       .strict()
+      .refine(({ state, stopOutcome }) => stopOutcome === undefined || state === 'canceled')
       .optional(),
   })
   .strict()

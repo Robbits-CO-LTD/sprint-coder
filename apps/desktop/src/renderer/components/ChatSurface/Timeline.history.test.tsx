@@ -2312,3 +2312,53 @@ it('retains plain legacy actions without a request even after an open work fence
     expect(root.querySelectorAll('.md-copy-btn')).toHaveLength(1);
   }, true);
 });
+
+it('restores an explicit Stop result once on its own historical reply or request', async () => {
+  const entries = [
+    {
+      acceptance: { taskId: 'task-1', turnId: 'a', seq: 1 },
+      terminal: { state: 'canceled', seq: 3, stopOutcome: 'stop_confirmed' },
+    },
+    {
+      acceptance: { taskId: 'task-1', turnId: 'b', seq: 4 },
+      terminal: { state: 'canceled', seq: 6, stopOutcome: 'stop_unconfirmed' },
+    },
+    {
+      acceptance: { taskId: 'other', turnId: 'c', seq: 7 },
+      terminal: { state: 'canceled', seq: 8, stopOutcome: 'stop_confirmed' },
+    },
+    {
+      acceptance: { taskId: 'task-1', turnId: 'd', seq: 9 },
+      terminal: { state: 'canceled', seq: 12, stopOutcome: 'stop_confirmed' },
+    },
+  ];
+  vi.stubGlobal('sprintCoder', {
+    turns: { readPersistentHistory: vi.fn().mockResolvedValue(entries) },
+  });
+  useAppStore.setState({
+    lastSeqByTask: { 'task-1': 10 },
+    canceledTurnIdsByTask: { 'task-1': ['a', 'b', 'c', 'd', 'old'] },
+    messagesByTask: {
+      'task-1': [
+        message({ id: 'a1', turnId: 'a', content: 'First request' }),
+        message({ id: 'a2', turnId: 'a', author: 'assistant', content: 'Saved reply' }),
+        message({ id: 'b1', turnId: 'b', content: 'Second request' }),
+        message({ id: 'b2', turnId: 'b', content: 'Latest request' }),
+        message({ id: 'c1', turnId: 'c', content: 'Not this task' }),
+        message({ id: 'd1', turnId: 'd', content: 'Future evidence' }),
+        message({ id: 'old1', turnId: 'old', content: 'Legacy cancellation' }),
+      ],
+    },
+  });
+  await render((container) => {
+    const markers = Array.from(
+      container.querySelectorAll('[data-testid="persistent-stop-history"]'),
+    );
+    expect(markers.map((item) => item.textContent)).toEqual([
+      '持続モード · 停止確認済',
+      '持続モード · 停止未確認',
+    ]);
+    expect(markers[0]?.previousElementSibling?.textContent).toContain('Saved reply');
+    expect(markers[1]?.previousElementSibling?.textContent).toContain('Latest request');
+  });
+});

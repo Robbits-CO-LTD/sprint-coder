@@ -24,18 +24,11 @@ export function readPersistentTurn(
     ...(deadlineAtMs === undefined ? {} : { deadlineAtMs }),
   };
   if (terminal) {
-    // Generic cancellation has no evidence of how an explicit Stop ended.
-    if (
-      terminal.state !== turn.state ||
-      terminal.state === 'canceled' ||
-      terminal.seq > turn.lastSeq
-    )
-      return undefined;
-    return projectPersistentTurn(
-      { ...turn, state: terminal.state, terminalSeq: terminal.seq },
-      timing,
-      nowMs,
-    );
+    if (terminal.state !== turn.state || terminal.seq > turn.lastSeq) return undefined;
+    // Do not turn a generic cancellation into a confirmed Stop.
+    const state = terminal.state === 'canceled' ? terminal.stopOutcome : terminal.state;
+    if (state === undefined) return undefined;
+    return projectPersistentTurn({ ...turn, state, terminalSeq: terminal.seq }, timing, nowMs);
   }
   const { state } = turn;
   if (state !== 'running' && state !== 'waiting_approval' && state !== 'canceling')

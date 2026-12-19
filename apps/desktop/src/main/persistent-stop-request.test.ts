@@ -43,6 +43,7 @@ function fixture(kind = 'codex') {
   Object.assign(turns, { db: { prepare: () => ({ get: readTurn }) } });
   const operations = new Map<string, string>();
   const saved = vi.fn();
+  const recordEvidence = vi.fn();
   const lookup = vi.fn((who: string, task: string, channel: string, id: string, hash: string) => {
     const key = JSON.stringify([who, task, channel, id]);
     if (operations.has(key) && operations.get(key) !== hash) throw new OperationConflictError();
@@ -100,6 +101,7 @@ function fixture(kind = 'codex') {
         saved(_who, _task, _kind, id);
       },
       cancelTurnAndFinishGoal: finish,
+      recordPersistentStopOutcome: recordEvidence,
       startNextQueued: () => null,
     },
   });
@@ -119,6 +121,7 @@ function fixture(kind = 'codex') {
     },
     lookup,
     saved,
+    recordEvidence,
     stop,
     cancel,
     cleanup,
@@ -132,6 +135,40 @@ function fixture(kind = 'codex') {
 }
 
 describe('explicit persistent Stop', () => {
+  it('records only the matching Stop receipt once before publishing the canceled turn', async () => {
+    const f = fixture();
+    await f.stop('matched');
+    await f.stop('matched');
+    expect(f.recordEvidence).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ ...input, type: 'turn.completed', state: 'canceled', seq: 2 }),
+      'matched',
+      'stop_confirmed',
+      'execution',
+    );
+  });
+
+  it('does not report a successful Stop from another task’s receipt', async () => {
+    const f = fixture();
+    f.cancel.mockResolvedValueOnce({
+      ...receipt,
+      persistentStop: { taskId: 'other', operationId: 'execution' },
+    });
+    await f.stop('foreign');
+    expect(f.recordEvidence).not.toHaveBeenCalled();
+  });
+
+  it('records a failed runtime stop as unconfirmed, never confirmed', async () => {
+    const f = fixture();
+    f.cancel.mockRejectedValueOnce(new Error('stop unconfirmed'));
+    await f.stop('unconfirmed');
+    expect(f.recordEvidence).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ ...input, state: 'canceled', seq: 2 }),
+      'unconfirmed',
+      'stop_unconfirmed',
+    );
+    expect(f.dispatch).not.toHaveBeenCalled();
+  });
+
   it('records an already finished turn once before a competing Stop can target its replacement', async () => {
     const f = fixture();
     f.replace();
