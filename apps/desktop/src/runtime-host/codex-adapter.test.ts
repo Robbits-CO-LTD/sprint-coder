@@ -2412,8 +2412,22 @@ describe('persistent total', () => {
       expect(t.events('completed')).toHaveLength(0);
       expect(t.fail).toHaveBeenCalledOnce();
       expect(t.fail.mock.calls[0]?.[1].failureStage).toBe('total_timeout');
+      expect(t.fail.mock.calls[0]?.[1].persistentDeadlineAtMs).toBe(
+        accepted ? t.started + 120000 : undefined,
+      );
     },
   );
+
+  it('does not describe an idle timeout as the accepted persistent deadline', async () => {
+    const t = await launch('persistent', 120000);
+    await t.accept();
+    expect(t.events('persistent_accepted')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(t.fail.mock.calls[0]?.[1]).toMatchObject({ failureStage: 'idle_timeout' });
+    expect(t.fail.mock.calls[0]?.[1].persistentDeadlineAtMs).toBeUndefined();
+    await t.close();
+  });
+
   it('cannot extend a deadline whose callback is queued', async () => {
     const t = await launch('persistent');
     const now = performance.now();

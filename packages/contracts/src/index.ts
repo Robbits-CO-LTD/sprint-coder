@@ -2740,9 +2740,14 @@ export const persistentHistoryEntrySchema = z
         seq: turnEventBase.seq,
         state: z.enum(['completed', 'canceled', 'failed', 'interrupted']),
         stopOutcome: persistentStopOutcomeSchema.optional(),
+        deadlineReached: z.literal(true).optional(),
       })
       .strict()
-      .refine(({ state, stopOutcome }) => stopOutcome === undefined || state === 'canceled')
+      .refine(
+        ({ state, stopOutcome, deadlineReached }) =>
+          (stopOutcome === undefined || state === 'canceled') &&
+          (deadlineReached === undefined || state === 'failed'),
+      )
       .optional(),
   })
   .strict()

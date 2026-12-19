@@ -366,6 +366,8 @@ export type RuntimeFailureDiagnostic = Readonly<{
   diagnosticId: string;
   runtimeKind: RuntimeKind;
   failureStage: RuntimeFailureStage;
+  /** The accepted finite persistent deadline that triggered this timeout, never a renderer estimate. */
+  persistentDeadlineAtMs?: number;
   /** Observed Grok HTTP status. Absent unless it was an integer from 100 to 599. */
   httpStatus?: number;
   /** Grok only. */
@@ -1238,6 +1240,7 @@ export function isRuntimeFailureDiagnostic(value: unknown): value is RuntimeFail
         'diagnosticId',
         'runtimeKind',
         'failureStage',
+        'persistentDeadlineAtMs',
         'httpStatus',
         'grokProtocol',
         'elapsedMs',
@@ -1265,6 +1268,12 @@ export function isRuntimeFailureDiagnostic(value: unknown): value is RuntimeFail
       record['runtimeKind'] === 'claude' ||
       record['runtimeKind'] === 'grok') &&
     isAllowedFailureStage(record['runtimeKind'], record['failureStage']) &&
+    (!('persistentDeadlineAtMs' in record) ||
+      (record['runtimeKind'] === 'codex' &&
+        record['failureStage'] === 'total_timeout' &&
+        typeof record['persistentDeadlineAtMs'] === 'number' &&
+        Number.isSafeInteger(record['persistentDeadlineAtMs']) &&
+        record['persistentDeadlineAtMs'] > 0)) &&
     (!('httpStatus' in record) ||
       record['httpStatus'] === undefined ||
       isAllowedDiagnosticHttpStatus(record['runtimeKind'], record['httpStatus'])) &&

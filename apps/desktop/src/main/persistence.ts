@@ -3,6 +3,7 @@ import Database from 'better-sqlite3';
 import { persistentHistoryEntries } from './persistent-history-entries';
 import { readPersistentStopOutcomes, recordPersistentStopOutcome } from './persistent-stop-outcome';
 import type { PersistentStopOutcome } from '@sprint-coder/contracts';
+import { readPersistentDeadlineOutcomes } from './persistent-deadline-outcome';
 import { readPersistentTurnHistory } from './read-persistent-turn-history';
 import { displayableId, type TurnModelComparison } from './turn-model-comparison';
 import { goalTurnGuidance, parseGoalConclusion, goalDecision } from './goal-outcome';
@@ -7343,6 +7344,9 @@ function safePersistedFailureDiagnostic(
           : { codexIsolation: diagnostic.codexIsolation }),
         recordedAt,
         ...(diagnostic.reasonCode === undefined ? {} : { reasonCode: diagnostic.reasonCode }),
+        ...(diagnostic.persistentDeadlineAtMs === undefined
+          ? {}
+          : { persistentDeadlineAtMs: diagnostic.persistentDeadlineAtMs }),
       };
 }
 
@@ -20533,10 +20537,14 @@ ${stopNotice}`,
   readPersistentHistory(taskId: string) {
     this.assertTask(taskId);
     return this.db.transaction(() =>
-      readPersistentStopOutcomes(
+      readPersistentDeadlineOutcomes(
         this.db,
         taskId,
-        persistentHistoryEntries(taskId, readPersistentTurnHistory(this.db, taskId)),
+        readPersistentStopOutcomes(
+          this.db,
+          taskId,
+          persistentHistoryEntries(taskId, readPersistentTurnHistory(this.db, taskId)),
+        ),
       ),
     )();
   }
