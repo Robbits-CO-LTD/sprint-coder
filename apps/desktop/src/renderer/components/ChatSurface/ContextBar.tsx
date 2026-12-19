@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import type { ContextPreviewInput, ContextPreviewResult } from '@sprint-coder/contracts';
 import type { PreviewFields } from '../../store/appStore';
@@ -51,6 +51,7 @@ type PreviewProps = {
   taskId: string;
   previewText?: string | null | undefined;
   previewAttachmentIds?: string[] | undefined;
+  onPreviewFocusReturn?: (() => void) | undefined;
 };
 type Estimate = Extract<ContextPreviewResult, { status: 'estimated' }>;
 const EMPTY_FIELDS: PreviewFields = {
@@ -111,7 +112,12 @@ function conditions(fields: PreviewFields) {
 
 // Read only Main's local registry. No catalog refresh, CLI detection or provider probe.
 // Endpoint replacement creates a connection. Retire a changed revision conservatively too.
-function PreviewTarget({ taskId, previewText, previewAttachmentIds }: PreviewProps) {
+function PreviewTarget({
+  taskId,
+  previewText,
+  previewAttachmentIds,
+  onPreviewFocusReturn,
+}: PreviewProps) {
   const picker = useAppStore((s) => s.modelPicker);
   const selected = useAppStore((s) => s.selectedTaskId === taskId);
   const runtime = useAppStore((s) => s.runtime);
@@ -179,6 +185,7 @@ function PreviewTarget({ taskId, previewText, previewAttachmentIds }: PreviewPro
   return (
     <PreviewChip
       taskId={taskId}
+      onPreviewFocusReturn={onPreviewFocusReturn}
       previewText={previewText}
       previewAttachmentIds={previewAttachmentIds}
       connectionId={connectionId}
@@ -194,6 +201,7 @@ function PreviewChip({
   taskId,
   previewText,
   previewAttachmentIds,
+  onPreviewFocusReturn,
   connectionId,
   modelId,
   revision,
@@ -315,6 +323,27 @@ function PreviewChip({
             : (warning ??
               (estimate.remaining === null ? '残量不明' : '残り' + count(estimate.remaining)));
   const dialog = useRef<HTMLDialogElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const panel = dialog.current;
+    const button = trigger.current;
+    return () => {
+      const focused = document.activeElement;
+      if (focused !== button && !panel?.contains(focused)) return;
+      // Removal of a focused modal can restore the now-removed opener or leave focus on body.
+      // Wait until it is gone; never pull focus away from another control or another task.
+      queueMicrotask(() => {
+        const active = document.activeElement;
+        if (
+          button?.isConnected ||
+          useAppStore.getState().selectedTaskId !== taskId ||
+          (active !== document.body && active?.isConnected)
+        )
+          return;
+        onPreviewFocusReturn?.();
+      });
+    };
+  }, [taskId, onPreviewFocusReturn]);
   function field(key: keyof PreviewFields) {
     const change = (value: string) =>
       setFields(connectionId, revision, modelId, { ...fields, [key]: value });
@@ -386,6 +415,7 @@ function PreviewChip({
         className="ctx-chip chip-btn"
         aria-haspopup="dialog"
         aria-label={'送信前の見積もり ' + status}
+        ref={trigger}
         onClick={() => dialog.current?.showModal()}
       >
         <span role="status" className={warning ? 'ctx-usage-warning' : undefined}>

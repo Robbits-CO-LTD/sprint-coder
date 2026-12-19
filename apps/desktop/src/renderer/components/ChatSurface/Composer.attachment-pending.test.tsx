@@ -559,6 +559,66 @@ it('never sends a draft for an unverified connection', async () => {
   expect(estimate).not.toHaveBeenCalled();
 });
 
+it('returns focus to the same draft when its preview connection disappears', async () => {
+  const { estimate, connections, listConnections } = await setupPreview();
+  const delayed = deferred<ContextPreviewResult>();
+  estimate.mockImplementationOnce(() => delayed.promise);
+  fill('稼働上限', '8192');
+  await advancePreview();
+  const request = estimate.mock.calls.at(-1)![0];
+  const textarea = container.querySelector('textarea')!;
+  field('稼働上限').focus();
+  expect(document.activeElement).toBe(field('稼働上限'));
+
+  listConnections.mockResolvedValueOnce(connections.filter(({ id }) => id !== 'local'));
+  await act(async () => window.dispatchEvent(new FocusEvent('focus')));
+  expect(previewButton()).toBeNull();
+  expect(document.activeElement).toBe(textarea);
+  expect(textarea.value).toBe('describe image');
+  estimate.mockClear();
+  await act(async () => delayed.resolve(syntheticPreview(request)));
+  await advancePreview();
+  expect(previewButton()).toBeNull();
+  expect(estimate).not.toHaveBeenCalled();
+  expect(start).not.toHaveBeenCalled();
+
+  connections[0]!.updatedAt = '2026-11-01T00:00:00.000Z';
+  await act(async () => window.dispatchEvent(new FocusEvent('focus')));
+  await advancePreview();
+  expect(previewButton()).not.toBeNull();
+  expect(estimate.mock.calls.at(-1)?.[0]).toMatchObject({ contextLimit: null });
+  expect(document.activeElement).toBe(textarea);
+  expect(start).not.toHaveBeenCalled();
+});
+
+it('does not move focus from another control when the preview disappears', async () => {
+  const { connections, listConnections } = await setupPreview();
+  const settingsField = document.createElement('input');
+  document.body.append(settingsField);
+  try {
+    settingsField.focus();
+    expect(document.activeElement).toBe(settingsField);
+    listConnections.mockResolvedValueOnce(connections.filter(({ id }) => id !== 'local'));
+    await act(async () => window.dispatchEvent(new FocusEvent('focus')));
+    expect(previewButton()).toBeNull();
+    expect(document.activeElement).toBe(settingsField);
+    expect(start).not.toHaveBeenCalled();
+  } finally {
+    settingsField.remove();
+  }
+});
+
+it('does not return focus to an old composer after changing tasks', async () => {
+  await setupPreview();
+  field('稼働上限').focus();
+  expect(document.activeElement).toBe(field('稼働上限'));
+  const draft = container.querySelector('textarea');
+  await act(async () => useAppStore.setState({ selectedTaskId: 'another-task' }));
+  expect(previewButton()).toBeNull();
+  expect(document.activeElement).not.toBe(draft);
+  expect(start).not.toHaveBeenCalled();
+});
+
 it('keeps the measured limit and internal budget separate from the next request', async () => {
   const { estimate } = await setupPreview();
   const turnId = 'past';
