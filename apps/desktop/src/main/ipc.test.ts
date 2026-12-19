@@ -5877,7 +5877,13 @@ describe('Provider Team completion and model errors', () => {
       taskId,
       turnId,
       expect.any(String),
-      '画像を安全に送信できなかったため、Providerへの送信を中止しました。',
+      expect.stringContaining('このターンで実行した操作（1件）は終了しました'),
+    );
+    expect(appendDelta).toHaveBeenCalledWith(
+      taskId,
+      turnId,
+      expect.any(String),
+      expect.stringContaining('画像を安全に送信できなかったため、Providerへの送信を中止しました。'),
     );
     expect(JSON.stringify(appendDelta.mock.calls)).not.toContain('data:image/');
     expect(recordRuntimeFailureDiagnostic).toHaveBeenCalledTimes(1);

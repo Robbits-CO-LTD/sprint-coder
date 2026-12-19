@@ -971,6 +971,7 @@ import {
 } from './provider-stream-deadline';
 import { ProviderQuotaExceededError, ProviderStreamBudget } from './provider-stream-budget';
 import { providerFailureMessage } from './provider-output-limit';
+import { providerTurnFailureNotice, uniqueProviderToolCallId } from './provider-turn-continuity';
 import { splitProviderOutputDelta } from './provider-output-delta';
 import {
   buildProviderFailureDiagnostic,
@@ -10532,6 +10533,7 @@ export class IpcRouter {
     const providerStartedAtMs = Date.now();
     this.providerAbortByTurn.set(started.turnId, controller);
     let synthesizing = false;
+    let completedToolResults = 0;
     const messageId = randomUUID();
     this.turnMessageIds.set(started.turnId, messageId);
     let runtime: ProviderRuntime | undefined;
@@ -11042,15 +11044,14 @@ export class IpcRouter {
             );
             if (!knownWorkspaceTool)
               throw new Error(`Provider Leader requested unknown tool: ${providerEvent.name}`);
-            if (seenProviderToolCallIds.has(providerEvent.callId))
-              throw new Error(`Provider Leader repeated tool call ID: ${providerEvent.callId}`);
-            seenProviderToolCallIds.add(providerEvent.callId);
+            const callId = uniqueProviderToolCallId(providerEvent.callId, seenProviderToolCallIds);
+            seenProviderToolCallIds.add(callId);
             if (isTeamToolName(providerEvent.name)) {
               measureInput = false;
               publishInput = undefined;
             }
             roundToolCalls.push({
-              callId: providerEvent.callId,
+              callId,
               name: providerEvent.name,
               input: providerEvent.input,
               ...(providerEvent.providerMetadata === undefined
@@ -11353,10 +11354,20 @@ export class IpcRouter {
             toolCallId: toolCall.callId,
             toolName: toolCall.name,
           });
+          completedToolResults += 1;
         }
       }
       if (!finished)
-        throw new Error(`Provider Leader exceeded ${MAX_PROVIDER_LEADER_ROUNDS} provider rounds`);
+        throw new ProviderTurnFailureError(
+          {
+            failureStage: 'provider_error',
+            category: 'internal',
+            retryable: false,
+            providerCode: 'round_limit',
+            modelPreparation: 'not_required',
+          },
+          `ツールの呼び出しが${MAX_PROVIDER_LEADER_ROUNDS}回の上限に達したため、回答を待たずに止めました。`,
+        );
       await this.beginProviderSynthesis(taskId, started.turnId);
       await this.completeProviderTeamTurn(
         taskId,
@@ -11370,6 +11381,18 @@ export class IpcRouter {
     } catch (error) {
       if (error instanceof ProviderImageAttachmentError) {
         controller.abort();
+        const notice =
+          providerTurnFailureNotice({
+            cause: {
+              failureStage: 'provider_error',
+              category: 'invalid_request',
+              retryable: false,
+              providerCode: null,
+              modelPreparation: 'not_required',
+            },
+            userMessage: error.userMessage,
+            completedToolResults,
+          }) ?? error.userMessage;
         await this.mailbox.run(taskId, () => {
           if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
           this.publish(
@@ -11377,7 +11400,7 @@ export class IpcRouter {
               taskId,
               started.turnId,
               messageId,
-              `${synthesizing ? '\n\n' : ''}${error.userMessage}`,
+              `${synthesizing ? '\n\n' : ''}${notice}`,
             ),
           );
           this.finishAndAdvance(taskId, started.turnId, 'failed');
@@ -11396,6 +11419,7 @@ export class IpcRouter {
           provider: diagnosticProvider,
           cause: providerCauseFromPreparation(error.category),
           userMessage: error.userMessage,
+          completedToolResults,
         });
         return;
       }
@@ -11417,6 +11441,7 @@ export class IpcRouter {
           cause: error.cause,
           userMessage: error.userMessage,
           cliFailure: externalCli,
+          completedToolResults,
         });
         return;
       }
@@ -11453,6 +11478,7 @@ export class IpcRouter {
                   false,
                 ),
           cliFailure: externalCli,
+          completedToolResults,
           ...(error instanceof ProviderStreamTimeoutError && !externalCli
             ? { userMessage: error.userMessage }
             : {}),
@@ -11460,6 +11486,29 @@ export class IpcRouter {
         return;
       }
       if (controller.signal.aborted || this.turnRuntimes.get(started.turnId) !== 'provider') return;
+      if (
+        !externalCli &&
+        completedToolResults > 0 &&
+        !(error instanceof ProviderVerificationRequiredError)
+      ) {
+        await this.finishProviderFailureWithDiagnostic({
+          taskId,
+          turnId: started.turnId,
+          messageId,
+          synthesizing,
+          startedAtMs: providerStartedAtMs,
+          provider: diagnosticProvider,
+          cause: {
+            failureStage: 'provider_error',
+            category: 'internal',
+            retryable: false,
+            providerCode: null,
+            modelPreparation: 'not_required',
+          },
+          completedToolResults,
+        });
+        return;
+      }
       await this.mailbox.run(taskId, () => {
         if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
         if (error instanceof ProviderVerificationRequiredError)
@@ -11501,6 +11550,7 @@ export class IpcRouter {
     cause: ProviderSafeFailureCause;
     userMessage?: string | undefined;
     cliFailure?: boolean;
+    completedToolResults?: number;
   }): Promise<void> {
     await this.mailbox.run(input.taskId, () => {
       if (
@@ -11509,14 +11559,21 @@ export class IpcRouter {
         this.persistence.getActiveTurnId(input.taskId) !== input.turnId
       )
         return;
-      if (input.userMessage !== undefined)
+      const notice = input.cliFailure
+        ? input.userMessage
+        : providerTurnFailureNotice({
+            cause: input.cause,
+            userMessage: input.userMessage,
+            completedToolResults: input.completedToolResults ?? 0,
+          });
+      if (notice !== undefined)
         try {
           this.publish(
             this.persistence.appendDelta(
               input.taskId,
               input.turnId,
               input.messageId,
-              `${input.synthesizing ? '\n\n' : ''}${input.userMessage}`,
+              `${input.synthesizing ? '\n\n' : ''}${notice}`,
             ),
           );
         } catch {

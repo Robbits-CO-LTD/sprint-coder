@@ -1,0 +1,278 @@
+import { describe, expect, it, vi } from 'vitest';
+import { ToolRegistry } from '@sprint-coder/domain';
+import type { CanonicalProviderEvent, ProviderExecutionRequest } from '@sprint-coder/contracts';
+import { join } from 'node:path';
+import { IpcRouter } from './ipc';
+import { LIST_WORKSPACE_TOOL } from './provider-workspace-tools';
+
+vi.mock('electron', () => ({
+  app: { isPackaged: false },
+  clipboard: {},
+  dialog: {},
+  ipcMain: { handle: vi.fn(), removeHandler: vi.fn(), removeListener: vi.fn() },
+  MessageChannelMain: class {},
+  BrowserWindow: class {},
+  nativeImage: {},
+  shell: {},
+  utilityProcess: {},
+  session: {},
+  safeStorage: {},
+  screen: {},
+  globalShortcut: {},
+}));
+
+type Round = readonly CanonicalProviderEvent[];
+
+const completed: CanonicalProviderEvent = { type: 'completed', stopReason: 'completed' };
+const listCall = (callId: string): CanonicalProviderEvent => ({
+  type: 'tool_call',
+  callId,
+  name: 'list_workspace',
+  input: {},
+});
+const text = (value: string): CanonicalProviderEvent => ({ type: 'output_delta', text: value });
+
+function providerTurnHarness() {
+  const taskId = 'task-1647';
+  const providerId = 'localai';
+  const registry = new ToolRegistry();
+  registry.register(LIST_WORKSPACE_TOOL);
+  const toolSnapshot = registry.createSnapshot({ providerId, workspaceId: 'workspace-digest' });
+  const connection = {
+    id: 'profile:localai',
+    providerId,
+    runtimeKind: 'openai_compatible',
+    displayName: 'local',
+    enabled: true,
+    secretReference: null,
+    verification: {
+      status: 'verified',
+      verifiedAt: new Date(Date.now() - 1_000).toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      message: null,
+    },
+    rateLimit: {
+      mode: 'auto',
+      maxConcurrentRequests: null,
+      requestsPerMinute: null,
+      tokensPerMinute: null,
+      lastObservedRateLimitHeaders: null,
+    },
+    createdAt: new Date(0).toISOString(),
+    updatedAt: new Date(0).toISOString(),
+  };
+  const rounds: Round[] = [];
+  const requests: ProviderExecutionRequest[] = [];
+  const execute = vi.fn((_connection: unknown, request: ProviderExecutionRequest) => {
+    requests.push(structuredClone(request));
+    const round = rounds.shift() ?? [];
+    return (async function* () {
+      yield* round;
+    })();
+  });
+  let activeTurn: string | null = null;
+  const turnRuntimes = new Map<string, string>();
+  const stageByTurn = new Map<string, string>();
+  const persistence = {
+    getTask: () => ({ id: taskId, projectId: null, localOnly: false }),
+    getProviderConnection: () => connection,
+    getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
+    getActiveTurnId: () => activeTurn,
+    changeStage: vi.fn((_taskId: string, turnId: string, stage: string) => {
+      stageByTurn.set(turnId, stage);
+      return { type: 'stage.changed', turnId, stage };
+    }),
+    appendDelta: vi.fn((_taskId: string, turnId: string, _messageId: string, _text: string) => {
+      const stage = stageByTurn.get(turnId);
+      if (stage !== 'executing' && stage !== 'waiting_approval' && stage !== 'synthesizing')
+        throw new Error('Turn is not streaming');
+      return { type: 'message.delta' };
+    }),
+    recordTurnToolsDisabled: vi.fn(),
+    recordRuntimeFailureDiagnostic: vi.fn(() => ({ diagnosticId: 'fixture' })),
+  };
+  const dispatchManagedRuntimeTool = vi.fn(async () => ({ entries: ['README.md'] }));
+  const router = Object.create(IpcRouter.prototype) as Record<string, unknown>;
+  Object.assign(router, {
+    canceledRuntimeTurns: new Set<string>(),
+    quarantinedRuntimeTasks: new Set<string>(),
+    turnRuntimes,
+    providerAbortByTurn: new Map(),
+    providerExecutionIdByTurn: new Map(),
+    turnMessageIds: new Map(),
+    providerVerification: { requireVerifiedForExecution: vi.fn().mockResolvedValue(connection) },
+    providerRegistry: { resolve: vi.fn(() => ({ execute, cancel: vi.fn() })) },
+    modelCatalog: { revision: 1, find: vi.fn(() => ({ toolCalling: { value: true } })) },
+    window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send: vi.fn() } },
+    managedCodingHarness: { startTurn: () => toolSnapshot, finishTurn: vi.fn() },
+    permissionBroker: {
+      evaluate: vi.fn(() => ({
+        decision: 'allow',
+        reason: 'test_allow',
+        policyEpoch: 1,
+        evaluationTrace: ['test-allow'],
+        permit: { id: 'test-permit' },
+      })),
+      revalidate: vi.fn(() => ({ valid: true, reason: 'test_valid' })),
+    },
+    persistence,
+    mailbox: { run: async (_taskId: string, action: () => unknown) => action() },
+    publish: vi.fn(),
+    ensureProviderEndpointConsent: vi.fn().mockResolvedValue(undefined),
+    prepareContext: vi.fn((_taskId: string, turnId: string) => ({
+      fragments: [
+        {
+          id: `current-${turnId}`,
+          taskId,
+          source: 'history',
+          trust: 'user',
+          tokenEstimate: 1,
+          content: `question for ${turnId}`,
+          createdAt: new Date(0).toISOString(),
+          messageId: `message-${turnId}`,
+        },
+      ],
+      projectItems: [],
+      projectSnapshotDigest: null,
+    })),
+    acknowledgeRuntimeContext: vi.fn(),
+    prepareProviderTurnImageAttachments: vi.fn(() => undefined),
+    providerImageAttachmentStillValid: vi.fn().mockResolvedValue(true),
+    providerEgressTrustForConnection: () => 'trusted-local',
+    teamCoordinator: { hasUnfinishedTeamWork: () => false },
+    applyProviderTurnEvent: vi.fn(),
+    captureProviderToolImageBinding: vi.fn().mockResolvedValue(null),
+    dispatchManagedRuntimeTool,
+    beginProviderSynthesis: vi.fn().mockResolvedValue(undefined),
+    completeProviderTeamTurn: vi.fn(async () => {
+      activeTurn = null;
+      return 'completed';
+    }),
+    finishAndAdvance: vi.fn((_taskId: string, turnId: string) => {
+      if (activeTurn === turnId) activeTurn = null;
+    }),
+    cancelProviderExecution: vi.fn().mockResolvedValue(undefined),
+  });
+  const startProviderTurn = Reflect.get(IpcRouter.prototype, 'startProviderTurn') as (
+    this: typeof router,
+    started: unknown,
+    connectionId: string,
+    teamTurn: boolean,
+    autoSkills: readonly unknown[],
+  ) => Promise<void>;
+  const run = async (turnId: string, script: readonly Round[]) => {
+    rounds.push(...script);
+    activeTurn = turnId;
+    turnRuntimes.set(turnId, 'provider');
+    await startProviderTurn.call(
+      router,
+      {
+        turnId,
+        text: `question for ${turnId}`,
+        skills: [],
+        event: { type: 'turn.accepted', taskId, userMessage: { id: `message-${turnId}` } },
+        modelSelection: {
+          connectionId: connection.id,
+          requestedProvider: providerId,
+          requestedModel: 'qwen4',
+        },
+        workspaceSet: {
+          source: 'task',
+          projectId: null,
+          primaryRootId: 'root',
+          digest: 'a'.repeat(64),
+          roots: [
+            {
+              rootId: 'root',
+              label: 'fixture',
+              path: join(process.cwd(), '.missing-provider-test-workspace'),
+              role: 'primary',
+              status: 'available',
+            },
+          ],
+        },
+      },
+      connection.id,
+      false,
+      [],
+    );
+  };
+  const textOf = (turnId: string) =>
+    persistence.appendDelta.mock.calls
+      .filter(([, calledTurnId]) => calledTurnId === turnId)
+      .map(([, , , value]) => value)
+      .join('');
+  return {
+    taskId,
+    router: router as Record<string, ReturnType<typeof vi.fn>>,
+    persistence,
+    requests,
+    dispatchManagedRuntimeTool,
+    run,
+    textOf,
+  };
+}
+
+describe('Provider tool-call continuation (issue #1647)', () => {
+  it('pairs repeated IDs with unique results and delivers the final answer', async () => {
+    const harness = providerTurnHarness();
+    await harness.run('turn-repeat', [
+      [listCall('call_0'), completed],
+      [listCall('call_0'), completed],
+      [text('READMEの要約です。'), completed],
+    ]);
+
+    expect(
+      harness.dispatchManagedRuntimeTool,
+      JSON.stringify({
+        requests: harness.requests.length,
+        diagnostics: harness.persistence.recordRuntimeFailureDiagnostic.mock.calls,
+        finished: harness.router.finishAndAdvance?.mock.calls,
+      }),
+    ).toHaveBeenCalledTimes(2);
+    const lastMessages = harness.requests[2]!.messages;
+    const callIds = lastMessages.flatMap(
+      ({ toolCalls }) => toolCalls?.map(({ callId }) => callId) ?? [],
+    );
+    const resultIds = lastMessages.flatMap(({ toolCallId }) =>
+      toolCallId === undefined ? [] : [toolCallId],
+    );
+    expect(new Set(callIds).size).toBe(2);
+    expect(resultIds).toEqual(callIds);
+    expect(harness.textOf('turn-repeat')).toContain('READMEの要約です。');
+    expect(harness.router.completeProviderTeamTurn).toHaveBeenCalledOnce();
+    expect(harness.router.finishAndAdvance).not.toHaveBeenCalled();
+  });
+
+  it('reports an interrupted answer after a tool and keeps the next turn independent', async () => {
+    const harness = providerTurnHarness();
+    await harness.run('turn-cut', [[listCall('call_0'), completed], [text('途中')]] as const);
+
+    const failureNotice = harness.textOf('turn-cut');
+    expect(failureNotice).toContain('操作（1件）は終了しました');
+    expect(failureNotice).toContain('回答は完了していません');
+    expect(failureNotice).toContain('完了する前に途切れました');
+    expect(failureNotice).not.toContain('/fixture');
+    expect(harness.router.finishAndAdvance).toHaveBeenCalledExactlyOnceWith(
+      harness.taskId,
+      'turn-cut',
+      'failed',
+    );
+    expect(harness.persistence.recordRuntimeFailureDiagnostic).toHaveBeenCalledOnce();
+    expect(
+      JSON.stringify(harness.persistence.recordRuntimeFailureDiagnostic.mock.calls),
+    ).not.toContain('途中');
+
+    await harness.run('turn-next', [[text('別の質問への回答です。'), completed]]);
+
+    const nextRequest = harness.requests.at(-1)!;
+    expect(nextRequest.messages.some(({ role }) => role === 'tool')).toBe(false);
+    expect(nextRequest.messages).toContainEqual({
+      role: 'user',
+      content: 'question for turn-next',
+    });
+    expect(harness.dispatchManagedRuntimeTool).toHaveBeenCalledOnce();
+    expect(harness.textOf('turn-next')).toContain('別の質問への回答です。');
+    expect(harness.router.completeProviderTeamTurn).toHaveBeenCalledOnce();
+  });
+});

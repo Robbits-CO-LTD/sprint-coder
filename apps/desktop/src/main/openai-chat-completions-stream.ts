@@ -2,6 +2,7 @@ import { readChatInputMeasurement } from './openai-chat-input-measurement';
 import { providerCompletionEvent, PROVIDER_EMPTY_RESPONSE_MESSAGE } from './provider-output-limit';
 import type { CanonicalProviderEvent, ProviderMessageToolCall } from '@sprint-coder/contracts';
 import { ProviderStreamBudget, readBoundedServerSentJson } from './provider-stream-budget';
+import { uniqueProviderToolCallId } from './provider-turn-continuity';
 
 type ToolAccumulator = {
   callId: string | null;
@@ -100,13 +101,16 @@ export async function* normalizeOpenAIChatCompletionsStream(
     return;
   }
 
+  const seenToolCallIds = new Set<string>();
   for (const tool of [...tools.entries()].sort(([a], [b]) => a - b).map(([, value]) => value)) {
-    if (tool.callId === null || tool.name === null) continue;
+    if (tool.name === null) continue;
     budget.consumeToolCall();
     toolCallCount += 1;
+    const callId = uniqueProviderToolCallId(tool.callId ?? '', seenToolCallIds);
+    seenToolCallIds.add(callId);
     yield {
       type: 'tool_call',
-      callId: tool.callId,
+      callId,
       name: tool.name,
       input: parseArguments(tool.arguments),
     };
