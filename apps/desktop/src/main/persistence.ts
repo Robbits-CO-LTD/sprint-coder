@@ -1,5 +1,9 @@
 import { isExternalAcpConnection } from './external-acp-profile';
 import Database from 'better-sqlite3';
+import { persistentHistoryEntries } from './persistent-history-entries';
+import { readPersistentStopOutcomes, recordPersistentStopOutcome } from './persistent-stop-outcome';
+import type { PersistentStopOutcome } from '@sprint-coder/contracts';
+import { readPersistentTurnHistory } from './read-persistent-turn-history';
 import { displayableId, type TurnModelComparison } from './turn-model-comparison';
 import { goalTurnGuidance, parseGoalConclusion, goalDecision } from './goal-outcome';
 import { goalResumeText } from './goal-resume';
@@ -4945,6 +4949,7 @@ const migrations = [
     `,
   },
   {
+  {
     version: 114,
     checksum: 'turn-model-comparisons-v114',
     sql: `
@@ -4954,6 +4959,23 @@ const migrations = [
         message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
         selected_model TEXT,
         reported_model TEXT
+      );
+    `,
+  },
+  {
+    version: 115,
+    checksum: 'persistent-stop-outcome-v115',
+    sql: `
+      CREATE TABLE persistent_stop_outcomes (
+        turn_id TEXT PRIMARY KEY NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL,
+        terminal_seq INTEGER NOT NULL,
+        request_operation_id TEXT NOT NULL,
+        runtime_operation_id TEXT,
+        outcome TEXT NOT NULL CHECK(outcome IN ('stop_confirmed', 'stop_unconfirmed')),
+        CHECK((outcome = 'stop_confirmed') = (runtime_operation_id IS NOT NULL)),
+        UNIQUE(task_id, request_operation_id),
+        FOREIGN KEY(task_id, terminal_seq) REFERENCES turn_events(task_id, seq) ON DELETE CASCADE
       );
     `,
   },
@@ -6569,6 +6591,13 @@ export interface PersistenceClient {
   ): TurnEvent;
   cancelTurn(taskId: string, turnId: string): TurnEvent | null;
   snapshot(taskId: string): TurnSnapshot;
+  readPersistentHistory?(taskId: string): ReturnType<typeof persistentHistoryEntries>;
+  recordPersistentStopOutcome?(
+    terminal: Extract<TurnEvent, { type: 'turn.completed' }>,
+    requestOperationId: string,
+    outcome: PersistentStopOutcome,
+    runtimeOperationId?: string,
+  ): boolean;
   prepareContext(taskId: string, turnId: string): PreparedContext;
   getContextSealManifest(ownerType: ContextSealOwnerType, ownerId: string): ContextSealManifest;
   sealTeamExecutionContext(input: {
@@ -20501,6 +20530,31 @@ ${stopNotice}`,
     };
   }
 
+  readPersistentHistory(taskId: string) {
+    this.assertTask(taskId);
+    return this.db.transaction(() =>
+      readPersistentStopOutcomes(
+        this.db,
+        taskId,
+        persistentHistoryEntries(taskId, readPersistentTurnHistory(this.db, taskId)),
+      ),
+    )();
+  }
+
+  recordPersistentStopOutcome(
+    terminal: Extract<TurnEvent, { type: 'turn.completed' }>,
+    requestOperationId: string,
+    outcome: PersistentStopOutcome,
+    runtimeOperationId?: string,
+  ): boolean {
+    return recordPersistentStopOutcome(
+      this.db,
+      terminal,
+      requestOperationId,
+      outcome,
+      runtimeOperationId,
+    );
+  }
   snapshot(taskId: string): TurnSnapshot {
     this.assertTask(taskId);
     const lastSeq = (

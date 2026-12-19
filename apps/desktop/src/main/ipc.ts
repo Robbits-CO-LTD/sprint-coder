@@ -5275,7 +5275,11 @@ export class IpcRouter {
           this.githubActions.get(input.turnId)?.stopNotice ??
           persistentStopNotice(this.providerAbortByTurn?.get(input.turnId));
         this.notifyTurnEnded(input.taskId, input.turnId, 'canceled');
-        const runtimeStopped = await this.cancelRuntime(input.taskId, input.turnId);
+        const { runtimeStopped, persistentStop } = await this.cancelExplicitRuntime(
+          input.taskId,
+          input.turnId,
+          envelope.operationId,
+        );
         let canceledEvent: TurnEvent | null = null;
         let goalTask: TaskSummary | null = null;
         let next: QueueTransition = null;
@@ -5291,6 +5295,36 @@ export class IpcRouter {
               stopNotice,
             );
             canceledEvent = completion.event;
+            if (
+              canceledEvent?.type === 'turn.completed' &&
+              canceledEvent.state === 'canceled' &&
+              canceledEvent.taskId === input.taskId &&
+              canceledEvent.turnId === input.turnId
+            ) {
+              canceledSeq = canceledEvent.seq;
+              try {
+                if (
+                  persistentStop?.taskId === input.taskId &&
+                  persistentStop.turnId === input.turnId &&
+                  persistentStop.requestOperationId === envelope.operationId
+                )
+                  this.persistence.recordPersistentStopOutcome?.(
+                    canceledEvent,
+                    envelope.operationId,
+                    'stop_confirmed',
+                    persistentStop.runtimeOperationId,
+                  );
+                else if (!runtimeStopped)
+                  this.persistence.recordPersistentStopOutcome?.(
+                    canceledEvent,
+                    envelope.operationId,
+                    'stop_unconfirmed',
+                  );
+              } catch {
+                // Optional display evidence must not change the established cancel result.
+                secureLogger.warn('Could not record the persistent stop outcome');
+              }
+            }
             goalTask = completion.task;
             next = shouldStartNextQueuedAfterCancel(
               input.startNextQueued,

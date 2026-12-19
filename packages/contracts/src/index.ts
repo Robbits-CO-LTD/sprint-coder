@@ -2711,6 +2711,48 @@ export function isComparisonModelId(value: unknown): value is string {
   );
 }
 
+const persistentAcceptanceSchema = z
+  .object({
+    type: z.literal('turn.codex_persistent_accepted'),
+    ...turnEventBase,
+    startedAtMs: z.number().int().positive().optional(),
+    deadlineAtMs: z.number().int().positive().optional(),
+  })
+  .strict()
+  .refine(
+    (event) =>
+      (!('startedAtMs' in event) || event.startedAtMs !== undefined) &&
+      (!('deadlineAtMs' in event) || event.deadlineAtMs !== undefined) &&
+      (event.startedAtMs === undefined ||
+        event.deadlineAtMs === undefined ||
+        event.startedAtMs < event.deadlineAtMs),
+  );
+
+export const persistentStopOutcomeSchema = z.enum(['stop_confirmed', 'stop_unconfirmed']);
+export type PersistentStopOutcome = z.infer<typeof persistentStopOutcomeSchema>;
+
+// A read projection of existing events and explicit stop evidence, never a new TurnEvent.
+export const persistentHistoryEntrySchema = z
+  .object({
+    acceptance: persistentAcceptanceSchema,
+    terminal: z
+      .object({
+        seq: turnEventBase.seq,
+        state: z.enum(['completed', 'canceled', 'failed', 'interrupted']),
+        stopOutcome: persistentStopOutcomeSchema.optional(),
+      })
+      .strict()
+      .refine(({ state, stopOutcome }) => stopOutcome === undefined || state === 'canceled')
+      .optional(),
+  })
+  .strict()
+  .refine(
+    (entry) =>
+      !('terminal' in entry) ||
+      (entry.terminal !== undefined && entry.acceptance.seq < entry.terminal.seq),
+  );
+}
+
 const comparisonIdSchema = z.string().refine(isComparisonModelId).nullable();
 
 // Only Main can attach a committed pair. Missing and withheld reports stay

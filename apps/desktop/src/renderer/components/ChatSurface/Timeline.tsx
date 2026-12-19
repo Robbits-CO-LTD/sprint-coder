@@ -30,6 +30,8 @@ import { ApprovalCard } from '../ApprovalCard';
 import { timelineOrder } from './Timeline.order';
 import { ModelIdComparison } from './ModelIdComparison';
 import { useTurnModelComparisons } from './useTurnModelComparisons';
+import { usePersistentHistoryEntries } from '../usePersistentHistoryEntries';
+import type { PersistentStopOutcome } from '@sprint-coder/contracts';
 import { CommandCard } from '../CommandCard';
 import { ApprovalAuditRow, ApprovalCanceledRow } from '../ApprovalAuditRow';
 import { AutoDecisionAuditGroup } from '../AutoDecisionAuditRow';
@@ -284,6 +286,38 @@ export function Timeline({
   // stopped Turn's cards are left unmarked: the stop already says why they went.
   const liveTurnId = turn?.turnId;
   const liveStatus = turn?.status;
+  const persistentHistory = usePersistentHistoryEntries(
+    taskId,
+    canceledTurnIds,
+    canceledTurnIds.length > 0,
+  );
+  const lastEvidenceSeq = useAppStore((s) => s.lastSeqByTask[taskId] ?? 0);
+  const persistentStopByMessage = useMemo(() => {
+    const markers = new Map<string, PersistentStopOutcome>();
+    if (!persistentHistory.length) return markers;
+    const canceled = new Set(canceledTurnIds);
+    const trusted = new Map<string, PersistentStopOutcome>();
+    const seen = new Set<string>();
+    for (const { acceptance, terminal } of persistentHistory) {
+      const { turnId } = acceptance;
+      if (acceptance.taskId !== taskId || turnId === liveTurnId || !canceled.has(turnId)) continue;
+      if (seen.has(turnId)) {
+        trusted.delete(turnId);
+        continue;
+      }
+      seen.add(turnId);
+      if (terminal?.state === 'canceled' && terminal.stopOutcome && terminal.seq <= lastEvidenceSeq)
+        trusted.set(turnId, terminal.stopOutcome);
+    }
+    const anchor = new Map<string, ChatMessage>();
+    for (const message of messages) {
+      if (message.turnId === null || !trusted.has(message.turnId)) continue;
+      if (message.author === 'assistant' || anchor.get(message.turnId)?.author !== 'assistant')
+        anchor.set(message.turnId, message);
+    }
+    for (const [id, message] of anchor) markers.set(message.id, trusted.get(id)!);
+    return markers;
+  }, [persistentHistory, canceledTurnIds, lastEvidenceSeq, liveTurnId, messages, taskId]);
   const canceledApprovalsByMessage = useMemo(() => {
     const byMessage = new Map<string, ApprovalSummary[]>();
     const stopped = new Set(canceledTurnIds);
@@ -751,6 +785,13 @@ export function Timeline({
                       接続先がツール付きの送信を受け付けなかったため、ツールなしで再送しました。
                     </p>
                   )}
+                {persistentStopByMessage.has(message.id) && (
+                  <p className="sys-notice" role="note" data-testid="persistent-stop-history">
+                    {persistentStopByMessage.get(message.id) === 'stop_confirmed'
+                      ? '持続モード · 停止確認済'
+                      : '持続モード · 停止未確認'}
+                  </p>
+                )}
                 {failure !== undefined && (
                   <div
                     className="turn-failure-marker"
