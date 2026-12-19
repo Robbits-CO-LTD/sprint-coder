@@ -158,7 +158,10 @@ import {
   providerConnectionViewSchema,
   providerConnectionModelReleaseUpdateInputSchema,
   providerConnectionRateLimitLowerInputSchema,
+  providerProfileConnectionCreateGuidance,
   providerProfileConnectionCreateInputSchema,
+  providerProfileConnectionCreateResultSchema,
+  type ProviderProfileConnectionCreateResult,
   providerProfileSchema,
   projectAssignTaskInputSchema,
   projectContextManifestGetInputSchema,
@@ -589,6 +592,8 @@ class ProviderImageProbeError extends Error {
   }
 }
 
+class ProviderProfileCreateConsentCanceledError extends Error {}
+
 class ProviderEndpointConsentRequiredError extends Error {
   constructor() {
     super('Local Provider endpoint requires explicit consent');
@@ -1011,7 +1016,9 @@ import {
   OpenAICompatibleProviderClient,
 } from './openai-compatible-provider-client';
 import {
+  ProviderBaseUrlInputError,
   ProviderEndpointConsentChallenges,
+  ProviderEndpointConsentExpiredError,
   ProviderEndpointPolicy,
   type PreparedProviderEndpoint,
 } from './provider-endpoint-policy';
@@ -3574,14 +3581,13 @@ export class IpcRouter {
               type: 'warning',
               title: 'ローカルProviderへの接続',
               message: 'このローカル接続先を許可しますか？',
-              detail: preparedEndpoint.endpoint.canonicalUrl,
+              detail: `${preparedEndpoint.endpoint.canonicalUrl}\n許可の有効期限は2分です。`,
               buttons: ['キャンセル', 'この接続先を許可'],
               defaultId: 0,
               cancelId: 0,
               noLink: true,
             });
-            if (confirmation.response !== 1)
-              throw new Error('Local Provider endpoint consent was canceled');
+            if (confirmation.response !== 1) throw new ProviderProfileCreateConsentCanceledError();
           }
           endpoint = this.providerEndpointChallenges.confirm(
             preparedEndpoint.challenge,
@@ -5593,7 +5599,10 @@ export class IpcRouter {
     const envelopeSchema = commandEnvelopeSchema(inputSchema);
     ipcMain.handle(
       channel,
-      async (event: InvokeEvent, raw: unknown): Promise<CommandResult<TOutput>> => {
+      async (
+        event: InvokeEvent,
+        raw: unknown,
+      ): Promise<CommandResult<TOutput> | ProviderProfileConnectionCreateResult> => {
         const fallbackRequestId = getRequestId(raw);
         try {
           this.validateSender(event);
@@ -5610,6 +5619,15 @@ export class IpcRouter {
           }
           return { ok: true, requestId: envelope.requestId, value };
         } catch (error) {
+          if (channel === IPC_CHANNELS.providersCreateProfileConnection) {
+            const guidance = providerProfileCreatePublicError(error);
+            if (guidance !== undefined)
+              return providerProfileConnectionCreateResultSchema.parse({
+                ok: false,
+                requestId: fallbackRequestId,
+                error: guidance,
+              });
+          }
           const publicError = toPublicError(error);
           if (publicError.code === 'INTERNAL_ERROR')
             secureLogger.error('IPC request failed unexpectedly', {
@@ -13183,6 +13201,32 @@ async function projectFolderHealth(
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing';
     return 'unreadable';
+  }
+}
+
+function providerProfileCreatePublicError(
+  error: unknown,
+): Extract<ProviderProfileConnectionCreateResult, { ok: false }>['error'] | undefined {
+  const code =
+    error instanceof ProviderEndpointConsentExpiredError
+      ? 'PROVIDER_CONSENT_EXPIRED'
+      : error instanceof ProviderProfileCreateConsentCanceledError
+        ? 'USER_CANCELED'
+        : error instanceof ProviderBaseUrlInputError
+          ? 'INVALID_REQUEST'
+          : undefined;
+  switch (code) {
+    case 'PROVIDER_CONSENT_EXPIRED':
+      return {
+        code,
+        retryable: false,
+        userMessage: providerProfileConnectionCreateGuidance.PROVIDER_CONSENT_EXPIRED,
+      };
+    case 'USER_CANCELED':
+    case 'INVALID_REQUEST':
+      return { code, retryable: false, userMessage: providerProfileConnectionCreateGuidance[code] };
+    default:
+      return undefined;
   }
 }
 
