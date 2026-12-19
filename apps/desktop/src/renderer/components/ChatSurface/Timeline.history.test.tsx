@@ -62,6 +62,110 @@ async function render(
   }
 }
 
+it('shows saved Skill use once beside its own Turn, not in the Composer', async () => {
+  const activation = (turnId: string, name: string) => ({
+    turnId,
+    name,
+    ref: { source: 'builtin' as const, skillId: name, digest: 'a'.repeat(64) },
+  });
+  useAppStore.setState({
+    messagesByTask: {
+      'task-1': [
+        message({ id: 'request-a', turnId: 'a', content: 'A request' }),
+        message({ id: 'steer-a', turnId: 'a', content: 'A follow-up' }),
+        message({ id: 'reply-a', turnId: 'a', author: 'assistant', content: 'A answer' }),
+        message({ id: 'request-b', turnId: 'b', content: 'B request without an answer' }),
+        message({ id: 'request-c', turnId: 'c', content: 'C request' }),
+        message({ id: 'reply-c', turnId: 'c', author: 'assistant', content: 'C answer' }),
+      ],
+    },
+    activatedSkillsByTask: {
+      'task-1': [
+        activation('a', 'Alpha'),
+        activation('a', 'Alpha'),
+        activation('b', 'Beta'),
+        activation('c', 'Alpha'),
+        activation('unknown', 'Unmatched'),
+      ],
+      other: [activation('a', 'Other task Skill')],
+    },
+  });
+  await render((container) => {
+    const markers = [...container.querySelectorAll('[data-testid="turn-skill-activations"]')];
+    expect(markers.map((marker) => marker.textContent)).toEqual([
+      '自動で読み込んだSkill：Alpha',
+      '自動で読み込んだSkill：Beta',
+      '自動で読み込んだSkill：Alpha',
+    ]);
+    expect(markers.map((marker) => marker.previousElementSibling?.textContent)).toEqual([
+      'A answer',
+      'B request without an answer',
+      'C answer',
+    ]);
+    expect(container.querySelector('.composer-skill-status')?.textContent ?? '').not.toContain(
+      'Alpha',
+    );
+    expect(container.textContent).not.toContain('Other task Skill');
+    expect(container.textContent).not.toContain('Unmatched');
+  }, true);
+});
+
+it('moves the Skill note from the request to the streaming and settled answer without duplication', async () => {
+  const taskId = 'task-1';
+  const turnId = 'turn-1';
+  const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+  send({
+    type: 'turn.accepted',
+    taskId,
+    turnId,
+    seq: 1,
+    userMessage: message({ id: 'u', content: 'My request' }),
+  });
+  useAppStore.setState({
+    activatedSkillsByTask: {
+      [taskId]: [
+        {
+          turnId,
+          name: 'Alpha',
+          ref: { source: 'builtin', skillId: 'alpha', digest: 'a'.repeat(64) },
+        },
+      ],
+    },
+  });
+  await render(async (container) => {
+    const checkNote = (neighbor: string) => {
+      const notes = container.querySelectorAll('[data-testid="turn-skill-activations"]');
+      expect(notes).toHaveLength(1);
+      expect(notes[0]?.previousElementSibling?.textContent).toContain(neighbor);
+    };
+    checkNote('My request');
+    await act(async () =>
+      send({
+        type: 'message.delta',
+        taskId,
+        turnId,
+        seq: 2,
+        messageId: 'a',
+        delta: 'Streaming answer',
+      }),
+    );
+    checkNote('Streaming answer');
+    await act(async () =>
+      send({
+        type: 'turn.completed',
+        taskId,
+        turnId,
+        seq: 3,
+        state: 'completed',
+        diff: [],
+        message: message({ id: 'a', author: 'assistant', content: 'Streaming answer' }),
+      }),
+    );
+    expect(useAppStore.getState().turnByTask[taskId]?.status).toBe('completed');
+    checkNote('Streaming answer');
+  });
+});
+
 it('keeps the latest action outside the scrollport and only focusable while reading history', async () => {
   useAppStore.setState({
     messagesByTask: { 'task-1': [message({ id: 'first' })] },

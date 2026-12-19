@@ -1,5 +1,4 @@
 import { localSkillRequest } from '../../../local-skill-request';
-import { uniqueActivatedSkillNames } from '../../lib/activated-skill-names';
 import { providerSkillGroups, skillRuntimeForConnection } from './skill-runtime';
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ClipboardEvent, DragEvent, KeyboardEvent, RefObject } from 'react';
@@ -92,11 +91,6 @@ import type {
 const EMPTY_SKILL_SELECTION: readonly TurnSkillSelection[] = [];
 const EMPTY_SKILL_CATALOG: readonly SkillCatalogItem[] = [];
 const SKILL_SELECTION_LOADING_MESSAGE = '選択済みのSkillを読み込み中です';
-const EMPTY_ACTIVATED_SKILLS: readonly {
-  turnId: string;
-  ref: TurnSkillSelection['ref'];
-  name: string;
-}[] = [];
 
 export type ComposerActionKind = 'send' | 'queue' | 'cancel';
 
@@ -360,12 +354,6 @@ export function Composer({ taskId }: { taskId: string }) {
   const composing = compositionDraft !== null;
   const draft = compositionDraft ?? storedDraft;
   const sendText = storedDraft;
-  const activatedSkills =
-    useAppStore((s) => s.activatedSkillsByTask[taskId]) ?? EMPTY_ACTIVATED_SKILLS;
-  const activatedSkillNames = useMemo(
-    () => uniqueActivatedSkillNames(activatedSkills),
-    [activatedSkills],
-  );
   const loadSkills = useAppStore((s) => s.loadSkills);
   const setSkillSelection = useAppStore((s) => s.setSkillSelection);
   // The V2 Model Picker replaces the legacy chip only once Main has answered `true` for *this*
@@ -1514,16 +1502,9 @@ export function Composer({ taskId }: { taskId: string }) {
                 onSelect={selectSlashItem}
               />
             )}
-            {(autoSkillCount > 0 || activatedSkillNames.length > 0) && (
+            {autoSkillCount > 0 && (
               <div className="composer-skill-status">
-                {activatedSkillNames.length > 0 && (
-                  <span aria-label="このタスクで発火したSkill">
-                    使ったSkill：{activatedSkillNames.join('、')}
-                  </span>
-                )}
-                {autoSkillCount > 0 && (
-                  <span aria-label="AI自動選択候補">自動選択の候補 {autoSkillCount}件</span>
-                )}
+                <span aria-label="AI自動選択候補">自動選択の候補 {autoSkillCount}件</span>
               </div>
             )}
             {draftAttachments.length > 0 && (
