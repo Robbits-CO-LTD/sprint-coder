@@ -1,6 +1,14 @@
 import { localSkillRequest } from '../../../local-skill-request';
 import { providerSkillGroups, skillRuntimeForConnection } from './skill-runtime';
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type { ClipboardEvent, DragEvent, KeyboardEvent, RefObject } from 'react';
 import type { GoalSummary, SkillCatalogItem, TurnSkillSelection } from '@sprint-coder/contracts';
 import {
@@ -362,6 +370,12 @@ export function Composer({ taskId }: { taskId: string }) {
   // being off — or the query never arriving — is indistinguishable from today's UI.
   const modelPickerV2 = useAppStore((s) => isModelPickerV2Active(s.modelPicker, taskId));
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const restorePreviewFocus = useCallback(() => {
+    const draft = textareaRef.current;
+    if (draft?.isConnected && !draft.disabled && !draft.closest('[inert]')) {
+      draft.focus({ preventScroll: true });
+    }
+  }, []);
   const editorRef = useRef<HTMLDivElement>(null);
   const [imageDropTarget, setImageDropTarget] = useState<{
     taskId: string;
@@ -1336,6 +1350,7 @@ export function Composer({ taskId }: { taskId: string }) {
         <div className="composer-panel">
           <ContextBar
             taskId={taskId}
+            onPreviewFocusReturn={restorePreviewFocus}
             previewText={
               !turnActive &&
               !goalRequested &&
