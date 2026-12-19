@@ -498,9 +498,7 @@ describe('ProviderEndpointConsentChallenges for new connections', () => {
     expect(() => challenges.confirmForAdd(copy, issued.endpoint.digest)).toThrow(
       'missing or expired',
     );
-    expect(() => challenges.confirmForAdd(issued, '0'.repeat(64))).toThrow(
-      'digest does not match',
-    );
+    expect(() => challenges.confirmForAdd(issued, '0'.repeat(64))).toThrow('digest does not match');
     expect(() => challenges.confirmForAdd(issued, issued.endpoint.digest)).toThrow(
       'missing or expired',
     );
