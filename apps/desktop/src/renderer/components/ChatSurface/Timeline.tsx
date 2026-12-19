@@ -284,22 +284,14 @@ export function Timeline({
   // stopped Turn's cards are left unmarked: the stop already says why they went.
   const liveTurnId = turn?.turnId;
   const liveStatus = turn?.status;
-  const historyRefresh = useMemo(
-    () => ({ canceledTurnIds, turnFailures }),
-    [canceledTurnIds, turnFailures],
-  );
-  const persistentHistory = usePersistentHistoryEntries(
-    taskId,
-    historyRefresh,
-    canceledTurnIds.length > 0 ||
-      (turnFailures !== undefined && Object.keys(turnFailures).length > 0),
-  );
+  // Refresh when a Turn settles or history is restored, not on streaming text or approvals.
+  // A saved explicit Stop does not require any approval to have been canceled.
+  const persistentHistory = usePersistentHistoryEntries(taskId, terminals, messages.length > 0);
   const lastEvidenceSeq = useAppStore((s) => s.lastSeqByTask[taskId] ?? 0);
   const persistentOutcomeByMessage = useMemo(() => {
     type Outcome = PersistentStopOutcome | 'deadline_reached';
     const markers = new Map<string, Outcome>();
     if (!persistentHistory.length) return markers;
-    const canceled = new Set(canceledTurnIds);
     const trusted = new Map<string, Outcome>();
     const seen = new Set<string>();
     for (const { acceptance, terminal } of persistentHistory) {
@@ -316,7 +308,7 @@ export function Timeline({
         continue;
       }
       seen.add(turnId);
-      if (terminal.state === 'canceled' && terminal.stopOutcome && canceled.has(turnId))
+      if (terminal.state === 'canceled' && terminal.stopOutcome)
         trusted.set(turnId, terminal.stopOutcome);
       if (
         terminal.state === 'failed' &&
@@ -338,15 +330,7 @@ export function Timeline({
     }
     for (const [id, message] of anchor) markers.set(message.id, trusted.get(id)!);
     return markers;
-  }, [
-    persistentHistory,
-    canceledTurnIds,
-    lastEvidenceSeq,
-    liveTurnId,
-    messages,
-    taskId,
-    turnFailures,
-  ]);
+  }, [persistentHistory, lastEvidenceSeq, liveTurnId, messages, taskId, turnFailures]);
   const canceledApprovalsByMessage = useMemo(() => {
     const byMessage = new Map<string, ApprovalSummary[]>();
     const stopped = new Set(canceledTurnIds);
