@@ -2356,6 +2356,7 @@ describe('persistent total', () => {
       child,
       adapter,
       fail,
+      exit,
       release,
       started,
       accept,
@@ -2377,7 +2378,11 @@ describe('persistent total', () => {
     await t.accept();
     if (mode === 'persistent')
       expect(t.events('persistent_accepted')).toEqual([
-        [{ type: 'persistent_accepted', deadlineAtMs: t.started + total }],
+        [{ type: 'persistent_accepted', startedAtMs: t.started, deadlineAtMs: t.started + total }],
+      ]);
+    if (mode === 'effort')
+      expect(t.events('persistent_accepted')).toEqual([
+        [{ type: 'persistent_accepted', startedAtMs: t.started }],
       ]);
     t.progress(569_999);
     expect(t.fail).not.toHaveBeenCalled();
@@ -2412,8 +2417,22 @@ describe('persistent total', () => {
       expect(t.events('completed')).toHaveLength(0);
       expect(t.fail).toHaveBeenCalledOnce();
       expect(t.fail.mock.calls[0]?.[1].failureStage).toBe('total_timeout');
+      expect(t.fail.mock.calls[0]?.[1].persistentDeadlineAtMs).toBe(
+        accepted ? t.started + 120000 : undefined,
+      );
     },
   );
+
+  it('does not describe an idle timeout as the accepted persistent deadline', async () => {
+    const t = await launch('persistent', 120000);
+    await t.accept();
+    expect(t.events('persistent_accepted')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(t.fail.mock.calls[0]?.[1]).toMatchObject({ failureStage: 'idle_timeout' });
+    expect(t.fail.mock.calls[0]?.[1].persistentDeadlineAtMs).toBeUndefined();
+    await t.close();
+  });
+
   it('cannot extend a deadline whose callback is queued', async () => {
     const t = await launch('persistent');
     const now = performance.now();
@@ -2495,6 +2514,24 @@ describe('persistent total', () => {
     expect(t.events('completed')).toHaveLength(0);
     await t.close();
   });
+  it.each([true, false])(
+    'emits canceled exit only after confirmed cleanup (%s)',
+    async (confirmed) => {
+      const t = await launch('persistent');
+      await t.accept();
+      t.child.fixtureStop.mockResolvedValue(confirmed);
+      const cancel = t.adapter.cancel('turn');
+      t.child.emit('close', -1);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await cancel).toBe(!confirmed);
+      if (confirmed) expect(t.exit).toHaveBeenCalledExactlyOnceWith(-1, true);
+      else {
+        expect(t.exit).not.toHaveBeenCalled();
+        expect(t.fail.mock.calls[0]?.[0].code).toBe('RUNTIME_STOP_UNCONFIRMED');
+      }
+      expect(t.child.fixtureStop).toHaveBeenCalledOnce();
+    },
+  );
   it('quarantines an unconfirmed stop without reporting completion', async () => {
     const t = await launch('persistent');
     await t.accept();

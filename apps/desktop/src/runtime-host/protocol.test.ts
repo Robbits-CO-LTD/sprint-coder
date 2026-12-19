@@ -96,6 +96,21 @@ describe('Runtime Host protocol', () => {
     expect(isMainToRuntimeEnvelope({ ...start, effort: 'high' })).toBe(false);
     for (const persistentTotalMs of [0, -1, 0.5, NaN, Infinity, 3600001, '120000'])
       expect(isMainToRuntimeEnvelope({ ...start, persistentTotalMs })).toBe(false);
+    const accepted = (fields: Record<string, unknown>) =>
+      isRuntimeToMainEnvelope({
+        ...start,
+        type: 'event',
+        event: { type: 'persistent_accepted', ...fields },
+      });
+    for (const fields of [{}, { startedAtMs: 10 }, { startedAtMs: 10, deadlineAtMs: 20 }])
+      expect(accepted(fields)).toBe(true);
+    for (const invalid of [undefined, null, '1', 0, -1, 1.5, NaN, Infinity, 2 ** 53]) {
+      expect(accepted({ startedAtMs: invalid })).toBe(false);
+      expect(accepted({ startedAtMs: 1, deadlineAtMs: invalid })).toBe(false);
+    }
+    expect(accepted({ startedAtMs: 10, deadlineAtMs: 10 })).toBe(false);
+    expect(accepted({ startedAtMs: 10, deadlineAtMs: 9 })).toBe(false);
+    expect(accepted({ startedAtMs: 10, deadlineAtMs: 20, extra: true })).toBe(false);
     const event = { type: 'persistent_accepted', deadlineAtMs: Date.now() + 120000 };
     const envelope = { ...start, type: 'event', event };
     expect(isRuntimeToMainEnvelope(envelope)).toBe(true);

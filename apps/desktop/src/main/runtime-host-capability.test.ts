@@ -926,6 +926,114 @@ describe('Codex persistent dispatch', () => {
     client.dispose();
   });
 
+  it.each([
+    'stopped',
+    'exit',
+    'stale',
+    'completed',
+    'ordinary',
+    'pending',
+    'forced',
+    'timeout',
+    'exit-only',
+    'no-waiter',
+    'uncanceled',
+    'completed-exit',
+    'ordinary-exit',
+    'pending-exit',
+    'automatic-exit',
+    'automatic-stopped',
+  ] as const)('only confirms a fresh matching persistent stop (%s)', async (scenario) => {
+    const client = new RuntimeHostClient(vi.fn(), vi.fn());
+    const child = electronMock.children[0]!;
+    emitReadyHello(0, true, 'hello', { codexModels: [astra] });
+    const revision = client.persistentRevision();
+    expect(revision).toBeTruthy();
+    await expect(client.cancel('task', 'absent')).resolves.not.toHaveProperty('persistentStop');
+    client.start(
+      'task',
+      'turn',
+      'text',
+      null,
+      model,
+      new ToolRegistry().createSnapshot({ providerId: 'codex', workspaceId: null }),
+      undefined,
+      undefined,
+      'persistent',
+      undefined,
+      [],
+      undefined,
+      undefined,
+      undefined,
+      scenario.startsWith('ordinary') ? undefined : revision,
+    );
+    await Promise.resolve();
+    const start = child.messages.at(-1) as Record<string, unknown>;
+    expect(start).toMatchObject({ type: 'start', turnId: 'turn' });
+    const send = (seq: number, fields: Record<string, unknown>) =>
+      child.emit('message', { ...start, seq, ...fields });
+    const accepted = { type: 'event', event: { type: 'persistent_accepted', startedAtMs: 10 } };
+    if (!scenario.startsWith('pending')) send(1, accepted);
+    const exit = { type: 'exit', canceled: true, code: -1 };
+    if (scenario === 'no-waiter') {
+      send(2, exit);
+      await expect(client.cancel('task', 'turn')).resolves.not.toHaveProperty('persistentStop');
+      client.dispose();
+      return;
+    }
+    if (scenario.startsWith('automatic')) {
+      send(2, {
+        type: 'started',
+        acceptedContextFragmentIds: ['mismatch'],
+        acceptedProjectItemIds: [],
+        acceptedProjectSnapshotDigest: null,
+        acceptedPayloadDigest: start['payloadDigest'],
+      });
+      await Promise.resolve();
+      expect(child.messages.at(-1)).toMatchObject({ type: 'cancel' });
+    }
+    if (scenario === 'timeout') vi.useFakeTimers();
+    const first = client.cancel('task', 'turn');
+    const second = client.cancel('task', 'turn');
+    if (scenario.startsWith('pending')) send(1, accepted);
+    if (scenario.startsWith('completed'))
+      send(2, { type: 'event', event: { type: 'completed', finalText: 'done' } });
+    const stopped = { type: 'stopped', forced: false };
+    const resolved = vi.fn();
+    void first.then(resolved, resolved);
+    send(3, { ...stopped, operationId: 'wrong' });
+    send(3, { ...exit, operationId: 'wrong' });
+    send(3, { ...exit, taskId: 'other' });
+    send(3, { ...exit, turnId: 'other' });
+    send(1, exit);
+    await Promise.resolve();
+    expect(resolved).not.toHaveBeenCalled();
+    if (scenario === 'forced' || scenario === 'timeout') {
+      if (scenario === 'forced') send(4, { ...stopped, forced: true });
+      else {
+        vi.advanceTimersByTime(10000);
+        vi.useRealTimers();
+      }
+      send(5, exit);
+      await expect(first).rejects.toThrow(/not .*confirmed/);
+      await expect(second).rejects.toThrow(/not .*confirmed/);
+      client.dispose();
+      return;
+    }
+    if (scenario === 'uncanceled') send(3, { ...exit, canceled: false, code: 0 });
+    else if (scenario.startsWith('exit') || scenario.endsWith('-exit')) send(3, exit);
+    if (scenario !== 'exit-only') send(scenario === 'stale' ? 1 : 4, stopped);
+    if (scenario === 'stopped') send(5, exit);
+    for (const receipt of await Promise.all([first, second])) {
+      if (scenario === 'stopped' || scenario === 'exit' || scenario === 'exit-only')
+        expect(receipt).toMatchObject({
+          persistentStop: { taskId: 'task', operationId: start['operationId'] },
+        });
+      else expect(receipt).not.toHaveProperty('persistentStop');
+    }
+    client.dispose();
+  });
+
   it('rejects stale generations and only accepts the matching operation once', async () => {
     const emit = vi.fn();
     const client = new RuntimeHostClient(emit, vi.fn());

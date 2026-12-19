@@ -2688,11 +2688,59 @@ export const turnFailureReasonSchema = z.enum([
 ]);
 export type TurnFailureReason = z.infer<typeof turnFailureReasonSchema>;
 
+const persistentAcceptanceSchema = z
+  .object({
+    type: z.literal('turn.codex_persistent_accepted'),
+    ...turnEventBase,
+    startedAtMs: z.number().int().positive().optional(),
+    deadlineAtMs: z.number().int().positive().optional(),
+  })
+  .strict()
+  .refine(
+    (event) =>
+      (!('startedAtMs' in event) || event.startedAtMs !== undefined) &&
+      (!('deadlineAtMs' in event) || event.deadlineAtMs !== undefined) &&
+      (event.startedAtMs === undefined ||
+        event.deadlineAtMs === undefined ||
+        event.startedAtMs < event.deadlineAtMs),
+  );
+
+export const persistentStopOutcomeSchema = z.enum(['stop_confirmed', 'stop_unconfirmed']);
+export type PersistentStopOutcome = z.infer<typeof persistentStopOutcomeSchema>;
+
+// A read projection of existing events and explicit stop evidence, never a new TurnEvent.
+export const persistentHistoryEntrySchema = z
+  .object({
+    acceptance: persistentAcceptanceSchema,
+    terminal: z
+      .object({
+        seq: turnEventBase.seq,
+        state: z.enum(['completed', 'canceled', 'failed', 'interrupted']),
+        stopOutcome: persistentStopOutcomeSchema.optional(),
+        deadlineReached: z.literal(true).optional(),
+      })
+      .strict()
+      .refine(
+        ({ state, stopOutcome, deadlineReached }) =>
+          (stopOutcome === undefined || state === 'canceled') &&
+          (deadlineReached === undefined || state === 'failed'),
+      )
+      .optional(),
+  })
+  .strict()
+  .refine(
+    (entry) =>
+      !('terminal' in entry) ||
+      (entry.terminal !== undefined && entry.acceptance.seq < entry.terminal.seq),
+  );
+export type PersistentHistoryEntry = z.infer<typeof persistentHistoryEntrySchema>;
+
 export const turnEventSchema = z.discriminatedUnion('type', [
   z
     .object({ type: z.literal('turn.accepted'), ...turnEventBase, userMessage: chatMessageSchema })
     .strict(),
   z.object({ type: z.literal('stage.changed'), ...turnEventBase, stage: turnStageSchema }).strict(),
+  persistentAcceptanceSchema,
   z.object({ type: z.literal('turn.tools_disabled'), ...turnEventBase }).strict(),
   z
     .object({
@@ -5589,6 +5637,7 @@ export interface SprintCoderApi {
     stopTask(taskId: string): Promise<TaskRunningWork | null>;
   };
   turns: {
+    readPersistentHistory?(taskId: string): Promise<PersistentHistoryEntry[]>;
     start(input: {
       taskId: string;
       text: string;
@@ -5798,6 +5847,7 @@ export const IPC_CHANNELS = {
   turnsStopAndSend: 'sprint-coder:turns:stop-and-send',
   turnsCancel: 'sprint-coder:turns:cancel',
   turnsSnapshot: 'sprint-coder:turns:snapshot',
+  turnsReadPersistentHistory: 'sprint-coder:turns:read-persistent-history',
   turnsSubscribe: 'sprint-coder:turns:subscribe',
   turnsPort: 'sprint-coder:turns:port',
 } as const;

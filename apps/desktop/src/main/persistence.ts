@@ -1,5 +1,10 @@
 import { isExternalAcpConnection } from './external-acp-profile';
 import Database from 'better-sqlite3';
+import { persistentHistoryEntries } from './persistent-history-entries';
+import { readPersistentStopOutcomes, recordPersistentStopOutcome } from './persistent-stop-outcome';
+import type { PersistentStopOutcome } from '@sprint-coder/contracts';
+import { readPersistentDeadlineOutcomes } from './persistent-deadline-outcome';
+import { readPersistentTurnHistory } from './read-persistent-turn-history';
 import { goalTurnGuidance, parseGoalConclusion, goalDecision } from './goal-outcome';
 import { goalResumeText } from './goal-resume';
 import { goalReportSchema, type GoalReport, PROJECT_FOLDER_LIMIT } from '@sprint-coder/contracts';
@@ -267,6 +272,7 @@ import {
   type WorkerState,
 } from '@sprint-coder/domain';
 import { portableSkillCompatibility } from './skill-compatibility';
+import type { RuntimeCanonicalEvent } from '../runtime-host/protocol';
 import { expandSkillArguments } from '../runtime-host/skill-arguments';
 import type { ManagedToolLifecycleEvent, ManagedToolCallState } from './tool-broker';
 import {
@@ -320,6 +326,7 @@ import {
   builtinRuntimeForModelSelection,
   modelSelectionForRuntime,
 } from './connection-identity';
+import { hasPersistentCompletion } from './has-persistent-completion';
 import { sanitizeTerminalOutput } from './ansi-sanitizer';
 import { RUNTIME_DIAGNOSTIC_MAX_BYTES } from '../runtime-host/runtime-failure-diagnostics';
 import {
@@ -4941,6 +4948,23 @@ const migrations = [
       DROP TABLE IF EXISTS project_reference_folders;
     `,
   },
+  {
+    version: 115,
+    checksum: 'persistent-stop-outcome-v115',
+    sql: `
+      CREATE TABLE persistent_stop_outcomes (
+        turn_id TEXT PRIMARY KEY NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL,
+        terminal_seq INTEGER NOT NULL,
+        request_operation_id TEXT NOT NULL,
+        runtime_operation_id TEXT,
+        outcome TEXT NOT NULL CHECK(outcome IN ('stop_confirmed', 'stop_unconfirmed')),
+        CHECK((outcome = 'stop_confirmed') = (runtime_operation_id IS NOT NULL)),
+        UNIQUE(task_id, request_operation_id),
+        FOREIGN KEY(task_id, terminal_seq) REFERENCES turn_events(task_id, seq) ON DELETE CASCADE
+      );
+    `,
+  },
 ];
 
 /**
@@ -6514,6 +6538,11 @@ export interface PersistenceClient {
     skill: { skillId: string; digest: string; name: string; instructions: string };
     event: TurnEvent;
   }>;
+  recordCodexPersistentAcceptance(
+    taskId: string,
+    turnId: string,
+    acceptance: Extract<RuntimeCanonicalEvent, { type: 'persistent_accepted' }>,
+  ): TurnEvent | null;
   recordTurnToolsDisabled(taskId: string, turnId: string): TurnEvent;
   getTurnModelIdentity(taskId: string, turnId: string): TurnModelIdentity;
   recordTurnResolution(
@@ -6552,6 +6581,13 @@ export interface PersistenceClient {
   ): TurnEvent;
   cancelTurn(taskId: string, turnId: string): TurnEvent | null;
   snapshot(taskId: string): TurnSnapshot;
+  readPersistentHistory?(taskId: string): ReturnType<typeof persistentHistoryEntries>;
+  recordPersistentStopOutcome?(
+    terminal: Extract<TurnEvent, { type: 'turn.completed' }>,
+    requestOperationId: string,
+    outcome: PersistentStopOutcome,
+    runtimeOperationId?: string,
+  ): boolean;
   prepareContext(taskId: string, turnId: string): PreparedContext;
   getContextSealManifest(ownerType: ContextSealOwnerType, ownerId: string): ContextSealManifest;
   sealTeamExecutionContext(input: {
@@ -6573,6 +6609,7 @@ export interface PersistenceClient {
   }): StepSnapshot;
   transitionIntelligenceStep(stepId: string, state: IntelligenceStepState): void;
   listIntelligenceSteps(turnId: string): StepSnapshot[];
+  hasPersistentCompletion(event: Extract<TurnEvent, { type: 'turn.completed' }>): boolean;
   listEventsAfter(taskId: string, afterSeq: number): TurnEvent[];
   executeOperation<T>(
     principal: string,
@@ -7296,6 +7333,9 @@ function safePersistedFailureDiagnostic(
           : { codexIsolation: diagnostic.codexIsolation }),
         recordedAt,
         ...(diagnostic.reasonCode === undefined ? {} : { reasonCode: diagnostic.reasonCode }),
+        ...(diagnostic.persistentDeadlineAtMs === undefined
+          ? {}
+          : { persistentDeadlineAtMs: diagnostic.persistentDeadlineAtMs }),
       };
 }
 
@@ -20099,6 +20139,42 @@ ${stopNotice}`,
     })();
   }
 
+  // RuntimeHostClient has already correlated this acknowledgement with the pending execution.
+  recordCodexPersistentAcceptance(
+    taskId: string,
+    turnId: string,
+    acceptance: Extract<RuntimeCanonicalEvent, { type: 'persistent_accepted' }>,
+  ): TurnEvent | null {
+    return this.db.transaction(() => {
+      if (acceptance.type !== 'persistent_accepted' || this.getActiveTurnId(taskId) !== turnId)
+        return null;
+      const turn = this.getTurn(taskId, turnId);
+      if (turn.runtime_kind !== 'codex' || turn.state === 'canceling') return null;
+      // Non-builtin connections can inherit the default runtime_kind.
+      const selection = readCanonicalModelSelection({
+        connectionId: turn.connection_id,
+        requestedProvider: turn.requested_provider,
+        requestedModel: turn.requested_model,
+      });
+      if (selection === null || builtinRuntimeForModelSelection(selection)?.runtimeKind !== 'codex')
+        return null;
+      const recorded = this.db
+        .prepare(
+          "SELECT 1 FROM turn_events WHERE task_id = ? AND turn_id = ? AND type = 'turn.codex_persistent_accepted' LIMIT 1",
+        )
+        .get(taskId, turnId);
+      if (recorded !== undefined) return null;
+      const { startedAtMs, deadlineAtMs } = acceptance;
+      return this.appendEvent({
+        type: 'turn.codex_persistent_accepted',
+        taskId,
+        turnId,
+        ...(startedAtMs === undefined ? {} : { startedAtMs }),
+        ...(deadlineAtMs === undefined ? {} : { deadlineAtMs }),
+      });
+    })();
+  }
+
   recordTurnToolsDisabled(taskId: string, turnId: string): TurnEvent {
     this.getTurn(taskId, turnId);
     return this.appendEvent({ type: 'turn.tools_disabled', taskId, turnId });
@@ -20432,6 +20508,36 @@ ${stopNotice}`,
       orders: [...orders.values()].sort((a, b) => a.parts[0]!.seq - b.parts[0]!.seq),
       invalid,
     };
+  }
+
+  readPersistentHistory(taskId: string) {
+    this.assertTask(taskId);
+    return this.db.transaction(() =>
+      readPersistentDeadlineOutcomes(
+        this.db,
+        taskId,
+        readPersistentStopOutcomes(
+          this.db,
+          taskId,
+          persistentHistoryEntries(taskId, readPersistentTurnHistory(this.db, taskId)),
+        ),
+      ),
+    )();
+  }
+
+  recordPersistentStopOutcome(
+    terminal: Extract<TurnEvent, { type: 'turn.completed' }>,
+    requestOperationId: string,
+    outcome: PersistentStopOutcome,
+    runtimeOperationId?: string,
+  ): boolean {
+    return recordPersistentStopOutcome(
+      this.db,
+      terminal,
+      requestOperationId,
+      outcome,
+      runtimeOperationId,
+    );
   }
 
   snapshot(taskId: string): TurnSnapshot {
@@ -20769,6 +20875,10 @@ ${stopNotice}`,
         .prepare('SELECT * FROM intelligence_steps WHERE turn_id = ? ORDER BY ordinal')
         .all(turnId) as IntelligenceStepRow[]
     ).map(toStepSnapshot);
+  }
+
+  hasPersistentCompletion(event: Extract<TurnEvent, { type: 'turn.completed' }>): boolean {
+    return hasPersistentCompletion(this.db, event);
   }
 
   listEventsAfter(taskId: string, afterSeq: number): TurnEvent[] {
