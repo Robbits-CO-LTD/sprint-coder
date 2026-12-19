@@ -42,6 +42,7 @@ async function render(
   interact?: (container: HTMLElement) => void | Promise<void>,
   withComposer = false,
   variant: 'main' | 'node' = 'main',
+  taskId = 'task-1',
 ): Promise<string> {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const container = document.createElement('div');
@@ -49,8 +50,8 @@ async function render(
   await act(async () =>
     root.render(
       <>
-        <Timeline taskId="task-1" variant={variant} />
-        {withComposer && <Composer taskId="task-1" />}
+        <Timeline taskId={taskId} variant={variant} />
+        {withComposer && <Composer taskId={taskId} />}
       </>,
     ),
   );
@@ -2368,7 +2369,6 @@ it('restores an explicit Stop result once on its own historical reply or request
   });
   useAppStore.setState({
     lastSeqByTask: { 'task-1': 10 },
-    canceledTurnIdsByTask: { 'task-1': ['a', 'b', 'c', 'd', 'old'] },
     messagesByTask: {
       'task-1': [
         message({ id: 'a1', turnId: 'a', content: 'First request' }),
@@ -2393,6 +2393,68 @@ it('restores an explicit Stop result once on its own historical reply or request
     expect(markers[1]?.previousElementSibling?.textContent).toContain('Latest request');
   });
 });
+
+if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
+  it('restores the saved persistent Stop after SQLite reopen with no withdrawn approvals', async () => {
+    const { SqlitePersistenceClient } = await import('../../../main/persistence');
+    const folder = mkdtempSync(join(tmpdir(), 'sc-persistent-stop-renderer-'));
+    const database = join(folder, 'synthetic.sqlite3');
+    let persistence = new SqlitePersistenceClient(database, undefined, undefined, folder);
+    try {
+      persistence.setRuntime('codex');
+      const target = persistence.createTask('Synthetic persisted Stop');
+      const ordinary = persistence.startTurn(target.id, 'Ordinary canceled request');
+      persistence.cancelTurnAndFinishGoal(target.id, ordinary.turnId);
+      const accepted = persistence.startTurn(target.id, 'Explicit persistent Stop request');
+      for (const stage of ['understanding', 'planning', 'executing'] as const)
+        persistence.changeStage(target.id, accepted.turnId, stage);
+      expect(
+        persistence.recordCodexPersistentAcceptance(target.id, accepted.turnId, {
+          type: 'persistent_accepted',
+        }),
+      ).not.toBeNull();
+      const { event } = persistence.cancelTurnAndFinishGoal(target.id, accepted.turnId);
+      if (event?.type !== 'turn.completed') throw new Error('Missing synthetic completion');
+      expect(
+        persistence.recordPersistentStopOutcome(
+          event,
+          'test-stop',
+          'stop_confirmed',
+          'test-runtime',
+        ),
+      ).toBe(true);
+
+      persistence.close();
+      persistence = new SqlitePersistenceClient(database, undefined, undefined, folder);
+      expect(persistence.snapshot(target.id).canceledTurnIds).toEqual([]);
+      vi.stubGlobal('sprintCoder', {
+        tasks: { messages: async (id: string) => persistence.listMessages(id) },
+        turns: {
+          snapshot: async (id: string) => persistence.snapshot(id),
+          subscribe: () => () => undefined,
+          readPersistentHistory: async (id: string) => persistence.readPersistentHistory(id),
+        },
+      });
+      await useAppStore.getState().selectTask(target.id);
+      await render(
+        (container) => {
+          const markers = container.querySelectorAll('[data-testid="persistent-stop-history"]');
+          expect(markers).toHaveLength(1);
+          expect(markers[0]?.previousElementSibling?.textContent).toContain(
+            'Explicit persistent Stop request',
+          );
+          expect(container.textContent).toContain('Ordinary canceled request');
+          expect(container.querySelector('[data-testid="run-card"]')).toBeNull();
+        },
+        false,
+        'main',
+        target.id,
+      );
+    } finally {
+      persistence.close();
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
 
 it('shows a verified finite deadline in history without relabeling a different failure', async () => {
   vi.stubGlobal('sprintCoder', {
