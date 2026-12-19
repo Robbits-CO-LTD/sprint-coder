@@ -98,8 +98,8 @@ it('reopens only stop evidence anchored to the saved persistent cancellation', (
   }
 });
 
-it('adds the stop-evidence table to a v114 database without relabeling old cancellations', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'sprint-coder-v114-stop-evidence-'));
+it('adds the stop-evidence table to a pre-v115 database without relabeling old cancellations', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sprint-coder-pre-v115-stop-evidence-'));
   const path = join(dir, 'synthetic.sqlite3');
   try {
     const baseline = new SqlitePersistenceClient(path, undefined, undefined, dir);
