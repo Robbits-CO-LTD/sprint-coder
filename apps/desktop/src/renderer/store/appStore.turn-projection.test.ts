@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TurnEvent, TurnSnapshot } from '../types/sprint-coder';
 import { timelineOrder } from '../components/ChatSurface/Timeline.order';
-import { handleTurnEvent, useAppStore } from './appStore';
+import { handleTurnEvent, STAGE_LABEL, useAppStore } from './appStore';
 
 const createdAt = '2026-10-20T01:02:03.000Z';
 const startedAt = Date.parse(createdAt);
@@ -639,6 +639,67 @@ describe('Task Turn subscription projection boundary', () => {
     },
   );
 
+  it('keeps approval waiting only while this turn has another pending card', async () => {
+    const taskId = 'task-progress';
+    const turnId = 'turn-progress';
+    const h = harness([Promise.resolve(snapshot(1, turnId, ''))]);
+    await useAppStore.getState().selectTask(taskId);
+    const send = h.subscriptions[0]!.listener;
+    const approval = {
+      id: 'first-progress',
+      taskId,
+      turnId,
+      callId: 'first-call',
+      state: 'pending' as const,
+      decision: null,
+      revision: 0,
+      policyEpoch: 0,
+      toolName: 'read_file',
+      reason: 'test',
+      target: 'fixture.txt',
+      impact: 'read',
+      execution: 'fixture',
+      risk: 'low' as const,
+      capability: 'workspace.read' as const,
+      challenge: 'first-challenge',
+      createdAt,
+      expiresAt: createdAt,
+    };
+    const second = { ...approval, id: 'second-progress', callId: 'second-call' };
+    send({ type: 'approval.requested', seq: 2, taskId, turnId, approvalId: approval.id, approval });
+    send({
+      type: 'approval.requested',
+      seq: 3,
+      taskId,
+      turnId,
+      approvalId: second.id,
+      approval: second,
+    });
+    send({
+      type: 'approval.canceled',
+      seq: 4,
+      taskId,
+      turnId,
+      approvalId: approval.id,
+      approval: { ...approval, state: 'canceled' },
+    });
+    expect(useAppStore.getState().turnByTask[taskId]?.stage).toBe('waiting_approval');
+    send({
+      type: 'approval.canceled',
+      seq: 5,
+      taskId,
+      turnId,
+      approvalId: second.id,
+      approval: { ...second, state: 'canceled' },
+    });
+    expect(useAppStore.getState().approvalsByTask[taskId]).toEqual([]);
+    expect(useAppStore.getState().turnByTask[taskId]?.stage).toBe('executing');
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.executing);
+    expect(useAppStore.getState().commandsByTask[taskId] ?? []).toEqual([]);
+    send({ type: 'turn.completed', seq: 6, taskId, turnId, state: 'canceled', diff: [] });
+    expect(useAppStore.getState().turnByTask[taskId]?.status).toBe('canceled');
+    expect(useAppStore.getState().stageAnnouncement).not.toBe(STAGE_LABEL.executing);
+  });
   it('keeps denial before start separate from a canceled command and retains the failed partial reply', async () => {
     const taskId = 'denied',
       turnId = 'a';

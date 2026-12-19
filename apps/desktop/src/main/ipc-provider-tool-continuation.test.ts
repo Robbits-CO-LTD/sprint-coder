@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ToolRegistry } from '@sprint-coder/domain';
 import type { CanonicalProviderEvent, ProviderExecutionRequest } from '@sprint-coder/contracts';
+import { mkdtemp, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { IpcRouter } from './ipc';
 import { LIST_WORKSPACE_TOOL } from './provider-workspace-tools';
@@ -21,7 +23,7 @@ vi.mock('electron', () => ({
   globalShortcut: {},
 }));
 
-type Round = readonly CanonicalProviderEvent[];
+type Round = readonly CanonicalProviderEvent[] | Promise<readonly CanonicalProviderEvent[]>;
 
 const completed: CanonicalProviderEvent = { type: 'completed', stopReason: 'completed' };
 const listCall = (callId: string): CanonicalProviderEvent => ({
@@ -67,7 +69,7 @@ function providerTurnHarness() {
     requests.push(structuredClone(request));
     const round = rounds.shift() ?? [];
     return (async function* () {
-      yield* round;
+      yield* await round;
     })();
   });
   let activeTurn: string | null = null;
@@ -214,6 +216,47 @@ function providerTurnHarness() {
 }
 
 describe('Provider tool-call continuation (issue #1647)', () => {
+  it('does not dispatch any tool while a text-only answer is delayed or generated', async () => {
+    const harness = providerTurnHarness();
+    let release!: (events: readonly CanonicalProviderEvent[]) => void;
+    const held = new Promise<readonly CanonicalProviderEvent[]>((resolve) => {
+      release = resolve;
+    });
+    const running = harness.run('turn-plain-text', [held]);
+    try {
+      await vi.waitFor(() => expect(harness.requests).toHaveLength(1));
+      expect(harness.dispatchManagedRuntimeTool).not.toHaveBeenCalled();
+      expect(harness.textOf('turn-plain-text')).toBe('');
+    } finally {
+      release([text('Fixture answer'), completed]);
+      await running;
+    }
+    expect(harness.dispatchManagedRuntimeTool).not.toHaveBeenCalled();
+    expect(harness.textOf('turn-plain-text')).toBe('Fixture answer');
+  });
+
+  it('requests one read-only listing and delivers its result before the next model round', async () => {
+    const harness = providerTurnHarness();
+    const directory = await mkdtemp(join(tmpdir(), 'sc-1645-fixture-'));
+    try {
+      await writeFile(join(directory, 'sample.txt'), 'Fixture only', 'utf8');
+      harness.dispatchManagedRuntimeTool.mockImplementationOnce(async () => ({
+        entries: await readdir(directory),
+      }));
+      await harness.run('turn-listing', [
+        [listCall('only-read'), completed],
+        [text('Done'), completed],
+      ]);
+      expect(harness.dispatchManagedRuntimeTool).toHaveBeenCalledOnce();
+      expect(harness.requests).toHaveLength(2);
+      expect(JSON.stringify(harness.requests[1]!.messages)).toContain('sample.txt');
+      expect(harness.textOf('turn-listing')).toBe('Done');
+    } finally {
+      await rm(join(directory, 'sample.txt'), { force: true });
+      await rmdir(directory);
+    }
+  });
+
   it('pairs repeated IDs with unique results and delivers the final answer', async () => {
     const harness = providerTurnHarness();
     await harness.run('turn-repeat', [

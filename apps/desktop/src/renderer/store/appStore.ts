@@ -1067,24 +1067,37 @@ export function handleTurnEvent(
     case 'approval.canceled':
     case 'approval.stale':
     case 'approval.expired': {
-      apply((state) => ({
-        approvalsByTask: {
-          ...state.approvalsByTask,
-          [taskId]: (state.approvalsByTask[taskId] ?? []).filter(({ id }) => id !== ev.approvalId),
-        },
-        // A card withdrawn without an answer stays in the history too (issue #1285), so the Turn
-        // can say what was left unanswered and not run.
-        approvalHistoryByTask:
-          ev.type === 'approval.resolved' || ev.type === 'approval.canceled'
-            ? {
-                ...state.approvalHistoryByTask,
-                [taskId]: upsertApprovalHistory(
-                  state.approvalHistoryByTask[taskId] ?? [],
-                  ev.approval,
-                ),
-              }
-            : state.approvalHistoryByTask,
-      }));
+      apply((state) => {
+        const approvals = state.approvalsByTask[taskId] ?? [];
+        const pending = approvals.filter(({ id }) => id !== ev.approvalId);
+        const turn = state.turnByTask[taskId];
+        // Closing the last card resumes the saved Turn's neutral stage. It is not
+        // evidence that any tool started, and an older card cannot resume a different Turn.
+        const resumed =
+          turn?.turnId === ev.turnId &&
+          turn.status === 'running' &&
+          turn.stage === 'waiting_approval' &&
+          approvals.some(({ id, turnId }) => id === ev.approvalId && turnId === ev.turnId) &&
+          !pending.some(({ turnId }) => turnId === ev.turnId);
+        return {
+          approvalsByTask: { ...state.approvalsByTask, [taskId]: pending },
+          ...(resumed && {
+            turnByTask: { ...state.turnByTask, [taskId]: { ...turn, stage: 'executing' } },
+            ...(state.selectedTaskId === taskId && { stageAnnouncement: STAGE_LABEL.executing }),
+          }),
+          // A withdrawn card also belongs in history; it was left unanswered, not run.
+          approvalHistoryByTask:
+            ev.type === 'approval.resolved' || ev.type === 'approval.canceled'
+              ? {
+                  ...state.approvalHistoryByTask,
+                  [taskId]: upsertApprovalHistory(
+                    state.approvalHistoryByTask[taskId] ?? [],
+                    ev.approval,
+                  ),
+                }
+              : state.approvalHistoryByTask,
+        };
+      });
       break;
     }
     case 'command.started':
