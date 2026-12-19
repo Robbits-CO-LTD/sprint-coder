@@ -94,6 +94,24 @@ describe('Chat Completions terminal responses', () => {
     expect(result.at(-1)).toEqual({ type: 'completed', stopReason: 'tool_calls' });
   });
 
+  it('keeps tool calls with missing or duplicate IDs and gives each a distinct ID', async () => {
+    const result = await events(
+      {
+        tool_calls: [
+          { index: 0, id: 'call_0', function: { name: 'read_file', arguments: '{}' } },
+          { index: 1, id: 'call_0', function: { name: 'read_file', arguments: '{}' } },
+          { index: 2, function: { name: 'read_file', arguments: '{}' } },
+        ],
+      },
+      'tool_calls',
+    );
+    const calls = result.filter((event) => event.type === 'tool_call');
+    expect(calls).toHaveLength(3);
+    expect(calls[0]?.callId).toBe('call_0');
+    expect(new Set(calls.map((call) => call.callId)).size).toBe(3);
+    expect(calls.every((call) => call.callId.trim() !== '')).toBe(true);
+  });
+
   it('preserves an output-limit failure even when the provider returned no visible text', async () => {
     expect((await events({}, 'length')).at(-1)).toMatchObject({
       type: 'error',
