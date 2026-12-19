@@ -282,6 +282,7 @@ import {
   xAIConnectionCreateInputSchema,
   turnQueueInputSchema,
   turnQueueResultSchema,
+  turnModelComparisonSchema,
   turnSnapshotSchema,
   turnStartInputSchema,
   turnStartResultSchema,
@@ -5302,6 +5303,12 @@ export class IpcRouter {
         this.releaseCanceledRuntime(input.turnId);
         return result.value;
       },
+    );
+    this.handle(
+      IPC_CHANNELS.turnsListModelComparisons,
+      taskIdPayloadSchema,
+      z.array(turnModelComparisonSchema),
+      ({ taskId }) => this.persistence.listModelComparisons?.(taskId) ?? [],
     );
     this.handle(
       IPC_CHANNELS.turnsSnapshot,

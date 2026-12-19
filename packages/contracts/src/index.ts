@@ -2742,6 +2742,8 @@ export const comparedTurnCompletionSchema = turnCompletedSchema
       resolvedModel === (pair.reported ?? pair.selected ?? undefined),
   );
 export type ComparedTurnCompletion = z.infer<typeof comparedTurnCompletionSchema>;
+export const turnModelComparisonSchema = comparedTurnCompletionSchema.shape.modelComparison;
+export type TurnModelComparisonView = z.infer<typeof turnModelComparisonSchema>;
 
 export const turnEventSchema = z.discriminatedUnion('type', [
   z
@@ -5627,6 +5629,7 @@ export interface SprintCoderApi {
     stopTask(taskId: string): Promise<TaskRunningWork | null>;
   };
   turns: {
+    listModelComparisons?(taskId: string): Promise<TurnModelComparisonView[]>;
     start(input: {
       taskId: string;
       text: string;
@@ -5836,6 +5839,7 @@ export const IPC_CHANNELS = {
   turnsStopAndSend: 'sprint-coder:turns:stop-and-send',
   turnsCancel: 'sprint-coder:turns:cancel',
   turnsSnapshot: 'sprint-coder:turns:snapshot',
+  turnsListModelComparisons: 'sprint-coder:turns:list-model-comparisons',
   turnsSubscribe: 'sprint-coder:turns:subscribe',
   turnsPort: 'sprint-coder:turns:port',
 } as const;

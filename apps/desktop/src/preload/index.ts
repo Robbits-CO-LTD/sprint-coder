@@ -180,6 +180,7 @@ import {
   xAIConnectionCreateInputSchema,
   turnQueueInputSchema,
   turnQueueResultSchema,
+  turnModelComparisonSchema,
   turnSnapshotSchema,
   contextPreviewInputSchema,
   contextPreviewResultSchema,
@@ -1384,6 +1385,15 @@ const api: SprintCoderApi = {
       }),
   },
   turns: {
+    listModelComparisons: (taskId) =>
+      invoke(
+        IPC_CHANNELS.turnsListModelComparisons,
+        taskIdPayloadSchema,
+        z
+          .array(turnModelComparisonSchema)
+          .refine((entries) => entries.every((entry) => entry.taskId === taskId)),
+        { taskId },
+      ),
     start: (input) =>
       invoke(IPC_CHANNELS.turnsStart, turnStartInputSchema, turnStartResultSchema, {
         ...input,

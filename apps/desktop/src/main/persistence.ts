@@ -6591,6 +6591,7 @@ export interface PersistenceClient {
   transitionIntelligenceStep(stepId: string, state: IntelligenceStepState): void;
   listIntelligenceSteps(turnId: string): StepSnapshot[];
   listEventsAfter(taskId: string, afterSeq: number): TurnEvent[];
+  listModelComparisons?(taskId: string): ComparedTurnCompletion['modelComparison'][];
   executeOperation<T>(
     principal: string,
     taskId: string,
@@ -20835,6 +20836,20 @@ ${stopNotice}`,
         .prepare('SELECT * FROM intelligence_steps WHERE turn_id = ? ORDER BY ordinal')
         .all(turnId) as IntelligenceStepRow[]
     ).map(toStepSnapshot);
+  }
+
+  listModelComparisons(taskId: string): ComparedTurnCompletion['modelComparison'][] {
+    return this.db.transaction(() => {
+      this.assertTask(taskId);
+      const { lastSeq } = this.db
+        .prepare<[string], { lastSeq: number }>(
+          'SELECT COALESCE(MAX(seq), 0) AS lastSeq FROM turn_events WHERE task_id = ?',
+        )
+        .get(taskId)!;
+      return this.listComparedCompletions(taskId, lastSeq).map(
+        ({ modelComparison }) => modelComparison,
+      );
+    })();
   }
 
   // Comparison-aware readers only. Never enrich the persisted JSON or the legacy replay.

@@ -2815,6 +2815,12 @@ if (runsWithElectronAbi)
         expect(read(old.seq)).toEqual([first]);
         expect(read(last.seq, first.seq)).toEqual([missing, hidden, last]);
         expect(read(snapshot.lastSeq)).toEqual([first, missing, hidden, last, withheld]);
+        expect(persistence.listModelComparisons(taskId)).toEqual(
+          [first, missing, hidden, last, withheld].map((event) => {
+            if (!('modelComparison' in event)) throw new Error('Expected committed comparison');
+            return event.modelComparison;
+          }),
+        );
         expect(read(last.seq, last.seq)).toEqual([]);
         expect(read(last.seq, snapshot.lastSeq)).toEqual([]);
         expect(read(last.seq - 0.5)).toEqual([]);
