@@ -112,6 +112,10 @@ it('reads the displayed persistent turns from one SQLite snapshot without starti
     expect(latest.lastSeq).toBe(after.lastSeq);
     expect(latest.activeTurnId).toBeNull();
     expect([...latest.history.keys()]).toEqual([answer, command]);
+    expect(store.readPersistentHistory(taskId).map(({ acceptance }) => acceptance.turnId)).toEqual([
+      answer,
+      command,
+    ]);
     expect(store.snapshot(taskId)).toEqual(after);
     expect([...readPersistentTurnHistory(reader, other).history.keys()]).toEqual([foreign]);
   } finally {

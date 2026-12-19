@@ -277,6 +277,7 @@ import {
   xAIConnectionCreateInputSchema,
   turnQueueInputSchema,
   turnQueueResultSchema,
+  persistentHistoryEntrySchema,
   turnSnapshotSchema,
   turnStartInputSchema,
   turnStartResultSchema,
@@ -5337,6 +5338,12 @@ export class IpcRouter {
         this.releaseCanceledRuntime(input.turnId);
         return result.value;
       },
+    );
+    this.handle(
+      IPC_CHANNELS.turnsReadPersistentHistory,
+      taskIdPayloadSchema,
+      z.array(persistentHistoryEntrySchema),
+      ({ taskId }) => this.persistence.readPersistentHistory?.(taskId) ?? [],
     );
     this.handle(
       IPC_CHANNELS.turnsSnapshot,
@@ -11913,7 +11920,18 @@ export class IpcRouter {
         if (this.turnRuntimes.get(turnId) !== kind) return;
         if (runtimeEvent.type === 'heartbeat') return;
         if (runtimeEvent.type === 'persistent_accepted') {
-          if (kind === 'codex' && this.persistence.getActiveTurnId(taskId) === turnId)
+          if (kind === 'codex' && this.persistence.getActiveTurnId(taskId) === turnId) {
+            try {
+              const saved = this.persistence.recordCodexPersistentAcceptance(
+                taskId,
+                turnId,
+                runtimeEvent,
+              );
+              if (saved !== null) this.publish(saved);
+            } catch {
+              // Failure to record display evidence must not cancel the ongoing operation.
+              secureLogger.warn('Could not record persistent mode acceptance');
+            }
             this.pushRuntimeStatus({
               kind,
               state: 'running',
@@ -11926,6 +11944,7 @@ export class IpcRouter {
               errorCode: null,
               userMessage: null,
             });
+          }
           return;
         }
         if (runtimeEvent.type === 'stage') {

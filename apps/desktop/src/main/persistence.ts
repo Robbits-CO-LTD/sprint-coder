@@ -1,5 +1,7 @@
 import { isExternalAcpConnection } from './external-acp-profile';
 import Database from 'better-sqlite3';
+import { persistentHistoryEntries } from './persistent-history-entries';
+import { readPersistentTurnHistory } from './read-persistent-turn-history';
 import { goalTurnGuidance, parseGoalConclusion, goalDecision } from './goal-outcome';
 import { goalResumeText } from './goal-resume';
 import { goalReportSchema, type GoalReport, PROJECT_FOLDER_LIMIT } from '@sprint-coder/contracts';
@@ -6559,6 +6561,7 @@ export interface PersistenceClient {
   ): TurnEvent;
   cancelTurn(taskId: string, turnId: string): TurnEvent | null;
   snapshot(taskId: string): TurnSnapshot;
+  readPersistentHistory?(taskId: string): ReturnType<typeof persistentHistoryEntries>;
   prepareContext(taskId: string, turnId: string): PreparedContext;
   getContextSealManifest(ownerType: ContextSealOwnerType, ownerId: string): ContextSealManifest;
   sealTeamExecutionContext(input: {
@@ -20476,6 +20479,11 @@ ${stopNotice}`,
       orders: [...orders.values()].sort((a, b) => a.parts[0]!.seq - b.parts[0]!.seq),
       invalid,
     };
+  }
+
+  readPersistentHistory(taskId: string) {
+    this.assertTask(taskId);
+    return persistentHistoryEntries(taskId, readPersistentTurnHistory(this.db, taskId));
   }
 
   snapshot(taskId: string): TurnSnapshot {

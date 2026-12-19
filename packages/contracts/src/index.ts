@@ -5627,6 +5627,7 @@ export interface SprintCoderApi {
     stopTask(taskId: string): Promise<TaskRunningWork | null>;
   };
   turns: {
+    readPersistentHistory?(taskId: string): Promise<PersistentHistoryEntry[]>;
     start(input: {
       taskId: string;
       text: string;
@@ -5836,6 +5837,7 @@ export const IPC_CHANNELS = {
   turnsStopAndSend: 'sprint-coder:turns:stop-and-send',
   turnsCancel: 'sprint-coder:turns:cancel',
   turnsSnapshot: 'sprint-coder:turns:snapshot',
+  turnsReadPersistentHistory: 'sprint-coder:turns:read-persistent-history',
   turnsSubscribe: 'sprint-coder:turns:subscribe',
   turnsPort: 'sprint-coder:turns:port',
 } as const;

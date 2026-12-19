@@ -9494,6 +9494,7 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.turnsStopAndSend]: turnStopAndSendInputSchema,
   [IPC_CHANNELS.turnsCancel]: turnCancelInputSchema,
   [IPC_CHANNELS.turnsSnapshot]: taskIdPayloadSchema,
+  [IPC_CHANNELS.turnsReadPersistentHistory]: taskIdPayloadSchema,
   [IPC_CHANNELS.turnsSubscribe]: turnSubscriptionInputSchema,
 };
 // Channels owned directly by Main or sent from Main to Renderer do not pass through IpcRouter's
