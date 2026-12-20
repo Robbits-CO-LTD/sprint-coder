@@ -33,11 +33,13 @@ export function RunCard({
   taskId,
   onStop,
   variant = 'main',
+  failureShownInHistory = false,
 }: {
   turn: TurnRuntimeState;
   taskId: string;
   onStop: () => void;
   variant?: 'main' | 'node';
+  failureShownInHistory?: boolean;
 }) {
   const isRunning = turn.status === 'running';
   const isActive = isRunning || turn.status === 'canceling';
@@ -71,12 +73,17 @@ export function RunCard({
   // `waiting_approval` replaces the label outright: the turn is stopped waiting for the user, and
   // calling that "思考中" would blame the model for the user's turn.
   const teamProgress = isRunning ? teamRunProgress(team) : null;
+  const detailsOnly = failureShownInHistory && turn.status === 'failed';
   const ordinaryLabel = runtimeStarting
-    ? '起動中'
-    : (teamProgress?.label ??
-      (isRunning && turn.stage === 'waiting_approval' ? '承認待ち' : TITLE_BY_STATUS[turn.status]));
+      ? '起動中'
+      : (teamProgress?.label ??
+        (isRunning && turn.stage === 'waiting_approval'
+          ? '承認待ち'
+          : TITLE_BY_STATUS[turn.status]));
   const persistentParts = persistentRunParts(persistent, ordinaryLabel);
-  const label = persistentParts?.label ?? ordinaryLabel;
+  const label = detailsOnly
+    ? '実行の詳細'
+    : (persistentParts?.label ?? ordinaryLabel);
   const stageLabel = runtimeStarting
     ? 'Runtime起動待ち'
     : (teamProgress?.detail ??
@@ -115,7 +122,7 @@ export function RunCard({
               <span className={`run-title${isWorking ? ' sheen' : ''}`}>{label}</span>
               <ChevronDown className="think-chevron" size={14} aria-hidden="true" />
             </button>
-          ) : (
+          ) : detailsOnly ? null : (
             // Non-interactive span, not a disabled button: there is nothing to disclose, and a
             // disabled control invites the user to wonder what they did wrong.
             <span className="think-toggle think-toggle--static">

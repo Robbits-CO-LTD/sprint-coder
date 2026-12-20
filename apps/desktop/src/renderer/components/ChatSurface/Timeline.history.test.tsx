@@ -2313,6 +2313,189 @@ it('retains plain legacy actions without a request even after an open work fence
     expect(root.querySelectorAll('.md-copy-btn')).toHaveLength(1);
   }, true);
 });
+it('keeps recorded stop and reasonless failure beside the historical Turn', async () => {
+  const taskId = 'task-1';
+  useAppStore.setState({
+    messagesByTask: {
+      [taskId]: [
+        message({ id: 's', turnId: 'stopped', author: 'assistant', content: 'stopped text' }),
+        message({ id: 'f', turnId: 'failed', content: 'failed request' }),
+        message({ id: 'ok', turnId: 'ok', author: 'assistant', content: 'partial **' }),
+      ],
+    },
+  });
+  const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+  send({ type: 'turn.completed', taskId, turnId: 'stopped', seq: 1, state: 'canceled', diff: [] });
+  send({ type: 'turn.completed', taskId, turnId: 'failed', seq: 2, state: 'failed', diff: [] });
+  await render((container) => {
+    const stopped = container.querySelectorAll('[data-testid="turn-stopped-marker"]');
+    const failed = container.querySelectorAll('[data-testid="turn-failure-marker"]');
+    expect(stopped).toHaveLength(1);
+    expect(failed).toHaveLength(1);
+    expect(stopped[0]?.previousElementSibling?.textContent).toBe('stopped text');
+    expect(failed[0]?.previousElementSibling?.textContent).toBe('failed request');
+  });
+});
+
+it('shows each recorded outcome again after reselecting a saved history', async () => {
+  const taskId = 'task-1';
+  const msgs = [
+    message({ id: 'request-a', turnId: 'a' }),
+    message({ id: 'answer-a', turnId: 'a', author: 'assistant', content: 'stopped answer' }),
+    message({ id: 'request-a2', turnId: 'a', content: 'steered request' }),
+    message({ id: 'request-b', turnId: 'b', content: 'failed request' }),
+    message({ id: 'request-c', turnId: 'c', content: 'interrupted request' }),
+  ];
+  vi.stubGlobal('sprintCoder', {
+    tasks: { messages: async () => msgs },
+    commands: { list: async () => [], outputTail: async () => ({ items: [] }) },
+    turns: {
+      snapshot: async () => ({
+        lastSeq: 9,
+        activeTurn: null,
+        queued: [],
+        turnOutcomes: [
+          { turnId: 'a', state: 'canceled' },
+          { turnId: 'b', state: 'failed' },
+          { turnId: 'c', state: 'interrupted' },
+        ],
+      }),
+      subscribe: () => () => undefined,
+    },
+  });
+  const select = () => useAppStore.getState().selectTask(taskId);
+  await select();
+  await render(async (root) => {
+    for (let i = 0; i < 2; i++) {
+      if (i) await act(select);
+      for (const [marker, expected] of [
+        ['turn-stopped-marker', 'stopped answer'],
+        ['turn-failure-marker', 'failed request'],
+        ['turn-interrupted-marker', 'interrupted request'],
+      ]) {
+        const rows = root.querySelectorAll('[data-testid="' + marker + '"]');
+        expect(rows).toHaveLength(1);
+        expect(rows[0]?.previousElementSibling?.textContent).toBe(expected);
+      }
+    }
+  });
+});
+
+it.each([
+  [undefined, false],
+  ['api_credentials', false],
+  ['api_credentials', true],
+] as const)(
+  'shows the current failure once without losing its details (%s, reasoning %s)',
+  async (failureReason, hasReasoning) => {
+    const taskId = 'task-1';
+    const turnId = 'turn-1';
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    send({
+      type: 'turn.accepted',
+      taskId,
+      turnId,
+      seq: 1,
+      userMessage: message({ id: 'failed-now', content: '失敗する依頼' }),
+    });
+    send({
+      type: 'turn.completed',
+      taskId,
+      turnId,
+      seq: 2,
+      state: 'failed',
+      diff: [],
+      ...(failureReason !== undefined && { failureReason }),
+    });
+    if (hasReasoning)
+      useAppStore.setState({ reasoningSeenByTurn: { [turnId]: { seen: true, truncated: false } } });
+    await render((root) => {
+      expect(root.querySelectorAll('[data-testid="turn-failure-marker"]')).toHaveLength(1);
+      const card = root.querySelector('[data-testid="run-card"]');
+      if (hasReasoning) {
+        expect(card?.querySelector('[data-testid="run-card-reasoning-toggle"]')?.textContent).toBe(
+          '実行の詳細',
+        );
+      } else {
+        expect(card?.querySelector('[data-testid="run-card-reasoning-toggle"]')).toBeNull();
+      }
+      expect(card?.textContent).not.toContain('失敗');
+      expect(card?.querySelector('.run-stage-inline')?.textContent).toBe('未完了');
+      expect(card?.querySelector('.run-elapsed')?.textContent).toBeTruthy();
+      expect(root.textContent).toContain(
+        failureReason === undefined ? '原因は記録されていません' : '接続設定を開く',
+      );
+    });
+  },
+);
+
+it.each(['canceled', 'interrupted'] as const)(
+  'keeps the current %s outcome when activity replaces the RunCard',
+  async (state) => {
+    const taskId = 'task-1';
+    const turnId = 'turn-1';
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    send({ type: 'turn.accepted', taskId, turnId, seq: 1, userMessage: message({ id: 'u' }) });
+    useAppStore.setState({
+      teamByTask: {
+        [taskId]: {
+          team: {
+            id: 'team-1',
+            taskId,
+            state: 'active',
+            leaderAgentId: 'leader',
+            budget: {},
+            revision: 1,
+            createdAt: '2026-10-18T00:00:00.000Z',
+            updatedAt: '2026-10-18T00:00:01.000Z',
+            policy: {
+              maxAgentDepth: 2,
+              maxConcurrentExecutions: 4,
+              allowWorkerDirectMessages: false,
+              budgetMode: 'bounded',
+            },
+          },
+          workers: [],
+          executions: [],
+          missions: [],
+          messages: [],
+          budgets: [],
+          activities: [
+            {
+              id: 'activity-1',
+              teamId: 'team-1',
+              seq: 1,
+              type: 'worker_hired',
+              actorAgentId: null,
+              actorRole: null,
+              subjectAgentId: null,
+              subjectRole: null,
+              executionId: null,
+              attemptId: null,
+              status: null,
+              queueReason: null,
+              attemptOrdinal: null,
+              terminalReason: null,
+              connectionId: null,
+              requestedProvider: null,
+              requestedModel: null,
+              modelSelectionReason: null,
+              recordedAt: '2026-10-18T00:00:01.000Z',
+            },
+          ],
+        },
+      },
+    });
+    send({ type: 'turn.completed', taskId, turnId, seq: 2, state, diff: [] });
+    await render((root) => {
+      expect(root.querySelector('[data-testid="run-card"]')).toBeNull();
+      const marker = state === 'canceled' ? 'turn-stopped-marker' : 'turn-interrupted-marker';
+      const markers = root.querySelectorAll('[data-testid="' + marker + '"]');
+      expect(markers).toHaveLength(1);
+      expect(markers[0]?.textContent).toContain('回答の前に');
+    });
+  },
+);
 
 it('renders the confirmed model IDs at their matching answer and refreshes after completion', async () => {
   const first = {

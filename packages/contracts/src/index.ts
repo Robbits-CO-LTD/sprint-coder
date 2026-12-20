@@ -3199,6 +3199,17 @@ export const turnSnapshotSchema = z
       .array(z.object({ turnId: idSchema, reason: turnFailureReasonSchema }).strict())
       .max(4_096)
       .optional(),
+    /** Recorded non-success outcomes, distinct from approval-card withdrawal and positive answer proofs. */
+    turnOutcomes: z
+      .array(
+        z
+          .object({
+            turnId: idSchema,
+            state: z.enum(['canceled', 'failed', 'interrupted']),
+          })
+          .strict(),
+      )
+      .optional(),
     /** Latest failed foreground Turn by completion sequence, including failures without a reason. */
     latestFailedTurnId: idSchema.nullable().optional(),
     /**

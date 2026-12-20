@@ -272,6 +272,10 @@ type AppState = {
    */
   canceledTurnIdsByTask: Record<string, readonly string[]>;
   turnFailuresByTask: Record<string, Readonly<Record<string, TurnFailureReason>>>;
+  turnOutcomesByTask: Record<
+    string,
+    ReadonlyMap<string, NonNullable<TurnSnapshot['turnOutcomes']>[number]['state']>
+  >;
   latestFailedTurnIdByTask: Record<string, string | null | undefined>;
   /** Images generated per task, oldest first (issue #11). Metadata only — bytes are fetched by the
    * card that displays them, so switching tasks never drags base64 through the store. */
@@ -1260,6 +1264,14 @@ export function handleTurnEvent(
               }
             : {}),
           ...turnFailureUpdate,
+          ...(ev.state === 'canceled' || ev.state === 'failed' || ev.state === 'interrupted'
+            ? {
+                turnOutcomesByTask: {
+                  ...state.turnOutcomesByTask,
+                  [taskId]: new Map(state.turnOutcomesByTask[taskId]).set(ev.turnId, ev.state),
+                },
+              }
+            : {}),
           terminalTurnsByTask: { ...state.terminalTurnsByTask, [taskId]: terminals },
         };
         if (!turn || !current) return terminalUpdate;
@@ -1743,6 +1755,7 @@ export const useAppStore = create<AppState>((set, get) => {
     interruptedTurnIdsByTask: {},
     canceledTurnIdsByTask: {},
     turnFailuresByTask: {},
+    turnOutcomesByTask: {},
     latestFailedTurnIdByTask: {},
     imagesByTask: {},
     fileChangesByTask: {},
@@ -2633,6 +2646,12 @@ export const useAppStore = create<AppState>((set, get) => {
           canceledTurnIdsByTask: {
             ...state.canceledTurnIdsByTask,
             [taskId]: snapshot.canceledTurnIds ?? [],
+          },
+          turnOutcomesByTask: {
+            ...state.turnOutcomesByTask,
+            [taskId]: new Map(
+              (snapshot.turnOutcomes ?? []).map(({ turnId, state }) => [turnId, state]),
+            ),
           },
           turnFailuresByTask: {
             ...state.turnFailuresByTask,

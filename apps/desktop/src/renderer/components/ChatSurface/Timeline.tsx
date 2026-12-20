@@ -196,6 +196,7 @@ export function Timeline({
   const canceledTurnIds =
     useAppStore((s) => s.canceledTurnIdsByTask[taskId]) ?? NO_INTERRUPTED_TURNS;
   const turnFailures = useAppStore((s) => s.turnFailuresByTask[taskId]);
+  const turnOutcomes = useAppStore((s) => s.turnOutcomesByTask[taskId]);
   const images = useAppStore((s) => s.imagesByTask[taskId]) ?? NO_IMAGES;
   const fileChanges = useAppStore((s) => s.fileChangesByTask[taskId]) ?? NO_FILE_CHANGES;
   const graphVersions = useAppStore((s) => s.graphVersionsByTask[taskId]);
@@ -251,8 +252,10 @@ export function Timeline({
   // when nothing was written yet. A steered Turn holds several requests with the same Turn id.
   const interruptedMarkerByMessage = useMemo(() => {
     const markers = new Map<string, 'reply' | 'request'>();
-    if (interruptedTurnIds.length === 0) return markers;
     const interrupted = new Set(interruptedTurnIds);
+    for (const [id, outcome] of turnOutcomes ?? [])
+      if (outcome === 'interrupted') interrupted.add(id);
+    if (interrupted.size === 0) return markers;
     const lastReply = new Map<string, string>();
     const lastRequest = new Map<string, string>();
     for (const message of messages) {
@@ -264,22 +267,27 @@ export function Timeline({
       if (!lastReply.has(turnId)) markers.set(messageId, 'request');
     for (const messageId of lastReply.values()) markers.set(messageId, 'reply');
     return markers;
-  }, [interruptedTurnIds, messages]);
+  }, [interruptedTurnIds, messages, turnOutcomes]);
 
-  const failureMarkerByMessage = useMemo(() => {
-    const markers = new Map<string, TurnFailureReason>();
-    if (turnFailures === undefined) return markers;
-    const lastMessageByTurn = new Map<string, string>();
+  const historyEndMarkers = useMemo(() => {
+    const failure = new Map<string, TurnFailureReason | null>();
+    const stopped = new Set<string>();
+    const anchors = new Map<string, ChatMessage>();
     for (const message of messages) {
-      if (message.turnId !== null && Object.hasOwn(turnFailures, message.turnId))
-        lastMessageByTurn.set(message.turnId, message.id);
+      const id = message.turnId;
+      if (id === null || (message.author !== 'assistant' && message.author !== 'user')) continue;
+      if (message.author === 'assistant' || anchors.get(id)?.author !== 'assistant')
+        anchors.set(id, message);
     }
-    for (const [turnId, messageId] of lastMessageByTurn) {
-      const reason = turnFailures[turnId];
-      if (reason !== undefined) markers.set(messageId, reason);
+    for (const [id, message] of anchors) {
+      const reason = turnFailures && Object.hasOwn(turnFailures, id) ? turnFailures[id] : undefined;
+      const outcome = turnOutcomes?.get(id);
+      if (outcome === 'canceled') stopped.add(message.id);
+      else if (outcome === 'failed' || (outcome === undefined && reason !== undefined))
+        failure.set(message.id, reason ?? null);
     }
-    return markers;
-  }, [messages, turnFailures]);
+    return { failure, stopped };
+  }, [messages, turnFailures, turnOutcomes]);
 
   // The cards a Turn left unanswered (issue #1285), under the Turn's last reply — or its last
   // request when nothing was written — so they read after what the Turn said, not above it. A
@@ -582,6 +590,34 @@ export function Timeline({
   if (turn && ordered.live.length)
     rows.push({ turnId: turn.turnId, items: ordered.live, streaming: true });
 
+  // A settled Turn only has a visible RunCard if one of its requests can host it.
+  // Use that same row for suppression, not merely the presence of a current Turn.
+  let settledRunCardRow: ChatMessage | undefined;
+  if (turn && !isActive && turn.status !== 'completed') {
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i]!;
+      if (
+        'author' in row &&
+        row.author === 'user' &&
+        row.turnId === turn.turnId &&
+        !awaiting?.has(row.turnId) &&
+        !activityGroups.byMessageId[row.id]?.length
+      ) {
+        settledRunCardRow = row;
+        break;
+      }
+    }
+  }
+  const currentFailureInHistory =
+    turn?.status === 'failed' &&
+    rows.some(
+      (row) =>
+        'author' in row &&
+        row.turnId === turn.turnId &&
+        !awaiting?.has(row.turnId) &&
+        historyEndMarkers.failure.has(row.id),
+    );
+
   // Put each Turn's saved activations on its one visible reply, or on the
   // last request when the Turn never produced one. Streaming takes precedence.
   const skillRowByTurn = new Map<string, { index: number; priority: number }>();
@@ -693,7 +729,12 @@ export function Timeline({
             if (message.turnId && awaiting?.has(message.turnId)) return null;
             const messageActivities = activityGroups.byMessageId[message.id] ?? [];
             const showRunCardAfter =
-              turn && message.author === 'user' && message.turnId === turn.turnId;
+              turn &&
+              (isActive || turn.status === 'completed'
+                ? message.author === 'user' &&
+                  message.turnId === turn.turnId &&
+                  (isActive || messageActivities.length === 0)
+                : settledRunCardRow === message);
             const commandCards = ordered.afterRequest.get(message.id) ?? [];
             const projected = ordered.byReply.get(message.id);
             const approvalRows =
@@ -765,12 +806,16 @@ export function Timeline({
             // A Turn a restart cut short stays marked in the history (issue #842): the restart notice
             // can be dismissed, and a partial reply would otherwise read as a finished answer. The
             // marker sits under the reply, or under the request when nothing was written yet. The
-            // current Turn is left to its Run Card, which already shows its final state.
+            // current Turn uses its RunCard only when it actually displays the same outcome.
+            const showsCurrentOutcome = settledRunCardRow && turn?.turnId === message.turnId;
             const interruptedMarker =
-              turn?.turnId !== message.turnId
-                ? (interruptedMarkerByMessage.get(message.id) ?? null)
-                : null;
-            const failure = failureMarkerByMessage.get(message.id);
+              showsCurrentOutcome && turn?.status === 'interrupted'
+                ? null
+                : (interruptedMarkerByMessage.get(message.id) ?? null);
+            const failure = historyEndMarkers.failure.get(message.id);
+            const stopped =
+              !(showsCurrentOutcome && turn?.status === 'canceled') &&
+              historyEndMarkers.stopped.has(message.id);
             const outcome = persistentOutcomeByMessage.get(message.id);
             const ids =
               message.author === 'assistant' ? modelComparisons.get(message.id) : undefined;
@@ -817,7 +862,13 @@ export function Timeline({
                     <strong>
                       {outcome === 'deadline_reached' ? '持続モード · 期限に到達' : '失敗'}
                     </strong>
-                    {outcome !== 'deadline_reached' && <span>{TURN_FAILURE_TEXT[failure]}</span>}
+                    {outcome !== 'deadline_reached' && (
+                      <span>
+                        {failure === null
+                          ? '処理に失敗しました。原因は記録されていません。'
+                          : TURN_FAILURE_TEXT[failure]}
+                      </span>
+                    )}
                     {(failure === 'cli_failed' ||
                       mainTurnFailureReasonSchema.safeParse(failure).success) &&
                       message.turnId !== null && (
@@ -838,6 +889,18 @@ export function Timeline({
                     )}
                   </div>
                 )}
+                {stopped && (
+                  <p
+                    className="turn-interrupted-marker"
+                    role="note"
+                    data-testid="turn-stopped-marker"
+                  >
+                    <strong>停止</strong>
+                    {message.author === 'assistant'
+                      ? 'この回答は完了する前に停止されました。'
+                      : '回答の前に停止しました。'}
+                  </p>
+                )}
                 {interruptedMarker !== null && (
                   <p
                     className="turn-interrupted-marker"
@@ -850,12 +913,13 @@ export function Timeline({
                       : 'アプリの再起動で、このTurnは回答の前に止まりました。'}
                   </p>
                 )}
-                {showRunCardAfter && (isActive || messageActivities.length === 0) && (
+                {showRunCardAfter && (
                   <RunCard
                     turn={turn}
                     taskId={taskId}
                     variant={variant}
                     onStop={() => void cancelActiveTurn(taskId)}
+                    failureShownInHistory={currentFailureInHistory}
                   />
                 )}
                 {approvalRows.map((approval) => (
