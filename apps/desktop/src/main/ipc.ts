@@ -3590,7 +3590,7 @@ export class IpcRouter {
               type: 'warning',
               title: 'ローカルProviderへの接続',
               message: 'このローカル接続先を許可しますか？',
-              detail: `${preparedEndpoint.endpoint.canonicalUrl}\n許可の有効期限は2分です。`,
+              detail: `${preparedEndpoint.endpoint.canonicalUrl}\nこの確認画面では2分以内に操作してください。承認すると、この接続先への許可が保存されます。`,
               buttons: ['キャンセル', 'この接続先を許可'],
               defaultId: 0,
               cancelId: 0,
