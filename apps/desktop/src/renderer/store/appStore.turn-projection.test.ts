@@ -765,10 +765,10 @@ describe('Task Turn subscription projection boundary', () => {
       type: 'stage.changed',
       taskId: 'task-a',
       turnId: 'turn-a',
-      stage: 'waiting_approval',
+      stage: 'planning',
       seq: 2,
     });
-    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.waiting_approval);
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.planning);
     await useAppStore.getState().selectTask('task-b');
     expect(useAppStore.getState().stageAnnouncement).toBe('');
   });
