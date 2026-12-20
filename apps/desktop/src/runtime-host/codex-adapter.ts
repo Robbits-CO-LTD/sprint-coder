@@ -904,7 +904,7 @@ export class CodexRuntimeAdapter {
               startedAtMs,
               deadlineAtMs: acceptedPersistentDeadlineAtMs,
             });
-          } else emitRuntime({ type: 'persistent_accepted' });
+          } else emitRuntime({ type: 'persistent_accepted', startedAtMs });
         }
         if (localImages !== undefined) {
           accepted();

@@ -771,9 +771,9 @@ export function Timeline({
                 ? (interruptedMarkerByMessage.get(message.id) ?? null)
                 : null;
             const failure = failureMarkerByMessage.get(message.id);
+            const outcome = persistentOutcomeByMessage.get(message.id);
             const ids =
               message.author === 'assistant' ? modelComparisons.get(message.id) : undefined;
-            const outcome = persistentOutcomeByMessage.get(message.id);
             return (
               <div
                 key={projected?.length ? JSON.stringify([taskId, message.turnId]) : message.id}

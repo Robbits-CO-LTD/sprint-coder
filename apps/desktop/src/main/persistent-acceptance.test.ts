@@ -50,7 +50,7 @@ function fixture(kind = 'codex', state = 'executing') {
 }
 
 describe('persistent CLI acceptance recording', () => {
-  it('records and publishes the correlated execution once in task sequence', async () => {
+  it('records the correlated execution once, in task sequence, without enabling production emission', async () => {
     const store = fixture();
     store.recordTurnToolsDisabled('task', 'turn');
     const mailbox = new TaskMailbox();
@@ -127,15 +127,19 @@ describe('persistent CLI acceptance recording', () => {
     router.handleRuntimeEvent('codex', 'other', 'turn', acceptance);
     await mailbox.run('task', () => undefined);
     expect(status).toHaveBeenCalledOnce();
-    const saved = {
+    expect(publish).not.toHaveBeenCalled();
+    expect(store.listEventsAfter('task', 1)).toEqual([]);
+
+    // Only the test connects the host callback to persistence at this stage.
+    const saved = store.recordCodexPersistentAcceptance(...onEvent.mock.calls[0]!);
+    expect(saved).toEqual({
       type: 'turn.codex_persistent_accepted',
       taskId: 'task',
       turnId: 'turn',
       seq: 2,
       startedAtMs: 20000,
       deadlineAtMs: 620000,
-    };
-    expect(publish).toHaveBeenCalledExactlyOnceWith(saved);
+    });
     expect(
       store.recordCodexPersistentAcceptance('task', 'turn', { ...acceptance, startedAtMs: 30000 }),
     ).toBeNull();

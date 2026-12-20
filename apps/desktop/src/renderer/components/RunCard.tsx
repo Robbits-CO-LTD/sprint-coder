@@ -1,10 +1,11 @@
 import { useEffect, useId, useState } from 'react';
 import { STAGE_LABEL, useAppStore, type TurnRuntimeState } from '../store/appStore';
-import { COMMAND_RUNNING_LABEL, hasRunningCommand } from '../lib/stages';
 import { formatWorkElapsed } from '../lib/format';
 import { teamRunProgress } from '../lib/team-progress';
 import { ChevronDown, Sparkles } from './icons';
 import { ReasoningPanel } from './ReasoningPanel';
+import { usePersistentRunEvidence } from './usePersistentRunEvidence';
+import { persistentRunParts } from './persistent-run-parts';
 
 // A single quiet status line above the answer, read left to right the way Codex prints it:
 // `思考中  方針を組み立て中 · 12s · 停止`. The status word carries the motion (a light band sweeping
@@ -47,7 +48,7 @@ export function RunCard({
   const panelId = useId();
   const reasoning = useAppStore((s) => s.reasoningSeenByTurn[turn.turnId]);
   const team = useAppStore((s) => s.teamByTask[taskId]);
-  const commandRunning = useAppStore((s) => hasRunningCommand(turn, s.commandsByTask[taskId]));
+  const persistent = usePersistentRunEvidence(taskId, turn, now);
 
   useEffect(() => {
     if (!isActive) return;
@@ -70,17 +71,17 @@ export function RunCard({
   // `waiting_approval` replaces the label outright: the turn is stopped waiting for the user, and
   // calling that "思考中" would blame the model for the user's turn.
   const teamProgress = isRunning ? teamRunProgress(team) : null;
-  const label = runtimeStarting
+  const ordinaryLabel = runtimeStarting
     ? '起動中'
     : (teamProgress?.label ??
       (isRunning && turn.stage === 'waiting_approval' ? '承認待ち' : TITLE_BY_STATUS[turn.status]));
+  const persistentParts = persistentRunParts(persistent, ordinaryLabel);
+  const label = persistentParts?.label ?? ordinaryLabel;
   const stageLabel = runtimeStarting
     ? 'Runtime起動待ち'
     : (teamProgress?.detail ??
       (isRunning
-        ? commandRunning
-          ? COMMAND_RUNNING_LABEL
-          : STAGE_LABEL[turn.stage]
+        ? STAGE_LABEL[turn.stage]
         : turn.status === 'completed' || turn.status === 'canceling'
           ? null
           : turn.streamingContent.trim() === ''
@@ -124,9 +125,13 @@ export function RunCard({
           {stageLabel !== null && <span className="run-stage-inline">{stageLabel}</span>}
           {/* aria-hidden: this ticks every 500ms and would otherwise be announced each time
               (NFR-A11Y-03). Stage changes are announced by ChatSurface's own live region. */}
-          <span className="run-elapsed" aria-hidden="true">
-            {formatWorkElapsed((turn.finishedAt ?? now) - turn.startedAt)}
-          </span>
+          {persistentParts ? (
+            persistentParts.clock
+          ) : (
+            <span className="run-elapsed" aria-hidden="true">
+              {formatWorkElapsed((turn.finishedAt ?? now) - turn.startedAt)}
+            </span>
+          )}
           {isActive && (
             // Sibling of the disclosure, never nested inside it: a button inside a button is invalid
             // and would make every stop click ambiguous.

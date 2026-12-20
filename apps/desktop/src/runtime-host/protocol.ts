@@ -443,7 +443,7 @@ export type RuntimeCanonicalEvent =
   // ~/.ssh/id_rsa and the app would copy it into an artifact the user then opens. Verified on
   // codex-cli 0.144.4 that `thread.started`'s `thread_id` matches the directory name exactly, so
   // Main can enumerate a bounded directory and never parse a path at all.
-  | { type: 'persistent_accepted'; deadlineAtMs?: number }
+  | { type: 'persistent_accepted'; startedAtMs?: number; deadlineAtMs?: number }
   | { type: 'thread'; threadId: string };
 
 // File changes never cross this Runtime boundary. Main records them from the Managed Harness
@@ -1585,15 +1585,23 @@ function isRuntimeCanonicalEvent(value: unknown): value is RuntimeCanonicalEvent
     );
   // Constrained to a UUID shape rather than any string: this value is interpolated into a
   // filesystem path by Main, so it must not be able to carry separators or traversal segments.
-  if (value.type === 'persistent_accepted')
+  if (value.type === 'persistent_accepted') {
+    const validTime = (time: unknown): time is number =>
+      typeof time === 'number' && Number.isSafeInteger(time) && time > 0;
+    if (
+      !Object.keys(value).every(
+        (key) => key === 'type' || key === 'startedAtMs' || key === 'deadlineAtMs',
+      )
+    )
+      return false;
+    if (!('startedAtMs' in value))
+      return !('deadlineAtMs' in value) || validTime(value.deadlineAtMs);
     return (
-      Object.keys(value).length === 1 ||
-      (Object.keys(value).length === 2 &&
-        'deadlineAtMs' in value &&
-        typeof value.deadlineAtMs === 'number' &&
-        Number.isSafeInteger(value.deadlineAtMs) &&
-        value.deadlineAtMs > 0)
+      validTime(value.startedAtMs) &&
+      (!('deadlineAtMs' in value) ||
+        (validTime(value.deadlineAtMs) && value.startedAtMs < value.deadlineAtMs))
     );
+  }
   if (value.type === 'thread')
     return (
       'threadId' in value &&

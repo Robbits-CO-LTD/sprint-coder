@@ -2345,6 +2345,8 @@ it('renders the confirmed model IDs at their matching answer and refreshes after
     expect(container.textContent).toContain('served-a');
   });
   expect(listModelComparisons.mock.calls).toEqual([['task-1'], ['task-1']]);
+});
+
 it('restores an explicit Stop result once on its own historical reply or request', async () => {
   const entries = [
     {
