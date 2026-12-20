@@ -1626,7 +1626,7 @@ describe('public contracts', () => {
     const expired = {
       code: 'PROVIDER_CONSENT_EXPIRED',
       userMessage:
-        '許可の有効期限（2分）が切れました。接続先を確認し、もう一度追加して許可してください。',
+        '確認画面の操作期限（2分）が切れました。接続先を確認し、もう一度追加して許可してください。承認すると、この接続先への許可が保存されます。',
       retryable: false,
     };
 

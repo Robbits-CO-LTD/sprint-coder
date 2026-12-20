@@ -4265,7 +4265,7 @@ export const commandResultSchema = <T extends z.ZodType>(value: T) =>
 
 export const providerProfileConnectionCreateGuidance = {
   PROVIDER_CONSENT_EXPIRED:
-    '許可の有効期限（2分）が切れました。接続先を確認し、もう一度追加して許可してください。',
+    '確認画面の操作期限（2分）が切れました。接続先を確認し、もう一度追加して許可してください。承認すると、この接続先への許可が保存されます。',
   USER_CANCELED: '接続先の許可をキャンセルしました。',
   INVALID_REQUEST: '接続先のURLを確認してください。',
 } as const;
