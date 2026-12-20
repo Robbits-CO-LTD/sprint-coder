@@ -53,7 +53,7 @@ import type {
   TurnEvent,
   TurnSnapshot,
 } from '../types/sprint-coder';
-import { STAGE_LABEL } from '../lib/stages';
+import { COMMAND_RUNNING_LABEL, hasRunningCommand, STAGE_LABEL } from '../lib/stages';
 import { appendReasoning, pruneReasoning } from '../lib/reasoning-buffer';
 import { applyFileEditFrame, clearFileEdits } from '../lib/file-edit-buffer';
 import {
@@ -132,6 +132,8 @@ export type ModelPickerState = ModelPickerSnapshot;
 // Re-exported so existing importers keep working; the definitions moved to lib/stages.ts to break
 // the cycle with lib/turn-progress.ts (issue #16).
 export { STAGE_LABEL, STAGE_ORDER } from '../lib/stages';
+
+const STOPPING_ANNOUNCEMENT = '停止しています…';
 
 function finalStateLabel(status: TurnStatus): string {
   switch (status) {
@@ -996,6 +998,26 @@ function taskTurnEventUpdate(
   };
 }
 
+/** Announce changes in observed process state, not requests or historical command cards. */
+function commandProgressUpdate(
+  state: AppState,
+  event: Extract<TurnEvent, { type: 'command.started' | 'command.completed' }>,
+): Pick<AppState, 'commandsByTask'> & Partial<Pick<AppState, 'stageAnnouncement'>> {
+  const { taskId, turnId, command } = event;
+  const previous = state.commandsByTask[taskId] ?? [];
+  const commands = upsertCommand(previous, command);
+  const turn = state.turnByTask[taskId];
+  const update = { commandsByTask: { ...state.commandsByTask, [taskId]: commands } };
+  if (state.selectedTaskId !== taskId || turn?.turnId !== turnId) return update;
+  const wasRunning = hasRunningCommand(turn, previous);
+  const isRunning = hasRunningCommand(turn, commands);
+  if (wasRunning === isRunning) return update;
+  return {
+    ...update,
+    stageAnnouncement: isRunning ? COMMAND_RUNNING_LABEL : STAGE_LABEL[turn.stage],
+  };
+}
+
 const latestTurnIdByTask = new Map<string, string>();
 
 export function handleTurnEvent(
@@ -1062,11 +1084,17 @@ export function handleTurnEvent(
       apply((state) => {
         const turn = state.turnByTask[taskId];
         if (!turn || turn.turnId !== ev.turnId) return {};
+        const next = taskTurnEventUpdate(state, taskId, ev, Date.now());
         return {
-          ...taskTurnEventUpdate(state, taskId, ev, Date.now()),
+          ...next,
           ...(state.selectedTaskId === taskId &&
             turn.status === 'running' && {
-              stageAnnouncement: STAGE_LABEL[ev.stage],
+              stageAnnouncement: hasRunningCommand(
+                next.turnByTask[taskId],
+                state.commandsByTask[taskId],
+              )
+                ? COMMAND_RUNNING_LABEL
+                : STAGE_LABEL[ev.stage],
             }),
         };
       });
@@ -1112,7 +1140,12 @@ export function handleTurnEvent(
             turnByTask: { ...state.turnByTask, [taskId]: { ...turn, stage: 'executing' } },
             ...(state.selectedTaskId === taskId &&
               turn.status === 'running' && {
-                stageAnnouncement: STAGE_LABEL.executing,
+                stageAnnouncement: hasRunningCommand(
+                  { ...turn, stage: 'executing' },
+                  state.commandsByTask[taskId],
+                )
+                  ? COMMAND_RUNNING_LABEL
+                  : STAGE_LABEL.executing,
               }),
           }),
           // A withdrawn card also belongs in history; it was left unanswered, not run.
@@ -1135,10 +1168,7 @@ export function handleTurnEvent(
       if (ev.command.taskId !== taskId || ev.command.turnId !== ev.turnId) break;
       apply((state) => ({
         ...extendDisplayOrder(state, ev),
-        commandsByTask: {
-          ...state.commandsByTask,
-          [taskId]: upsertCommand(state.commandsByTask[taskId] ?? [], ev.command),
-        },
+        ...commandProgressUpdate(state, ev),
       }));
       break;
     }
@@ -3981,6 +4011,10 @@ export const useAppStore = create<AppState>((set, get) => {
       const draftRevision = submittedRevision + 1;
       set((state) => ({
         ...(ownsDraft ? clearSubmittedDraft(state, taskId, draftRevision) : {}),
+        ...(state.selectedTaskId === taskId &&
+          activeTurn?.status === 'running' && {
+            stageAnnouncement: STOPPING_ANNOUNCEMENT,
+          }),
         turnByTask:
           activeTurn?.status === 'running'
             ? {
@@ -4022,7 +4056,12 @@ export const useAppStore = create<AppState>((set, get) => {
               : state.turnByTask,
             ...(restoreTurn &&
               state.selectedTaskId === taskId && {
-                stageAnnouncement: STAGE_LABEL[currentTurn.stage],
+                stageAnnouncement: hasRunningCommand(
+                  { ...currentTurn, status: 'running' },
+                  state.commandsByTask[taskId],
+                )
+                  ? COMMAND_RUNNING_LABEL
+                  : STAGE_LABEL[currentTurn.stage],
               }),
             error: describeError(err),
           };
@@ -4038,6 +4077,7 @@ export const useAppStore = create<AppState>((set, get) => {
       set((state) => ({
         ...(state.contextInput?.taskId === taskId ? { contextInput: null } : {}),
         turnByTask: { ...state.turnByTask, [taskId]: { ...turn, status: 'canceling' } },
+        ...(state.selectedTaskId === taskId && { stageAnnouncement: STOPPING_ANNOUNCEMENT }),
       }));
       try {
         await window.sprintCoder.turns.cancel({
@@ -4060,7 +4100,12 @@ export const useAppStore = create<AppState>((set, get) => {
               : state.turnByTask,
             ...(shouldRestore &&
               state.selectedTaskId === taskId && {
-                stageAnnouncement: STAGE_LABEL[current.stage],
+                stageAnnouncement: hasRunningCommand(
+                  { ...current, status: 'running' },
+                  state.commandsByTask[taskId],
+                )
+                  ? COMMAND_RUNNING_LABEL
+                  : STAGE_LABEL[current.stage],
               }),
             error: describeError(err),
           };

@@ -773,6 +773,63 @@ describe('Task Turn subscription projection boundary', () => {
     expect(useAppStore.getState().stageAnnouncement).toBe('');
   });
 
+  it('announces only actual commands on the foreground turn and clears the label on the final exit', async () => {
+    const taskId = 'task-progress';
+    const turnId = 'turn-current';
+    const h = harness([Promise.resolve(snapshot(1, turnId))]);
+    await useAppStore.getState().selectTask(taskId);
+    const send = h.subscriptions[0]!.listener;
+    const command = {
+      taskId,
+      turnId,
+      id: 'first',
+      callId: 'test-call',
+      specDigest: 'a'.repeat(64),
+      executable: 'sample',
+      argv: [],
+      cwd: '/',
+      envDelta: {},
+      purpose: 'sample',
+      risk: 'low' as const,
+      state: 'running' as const,
+      pid: 123,
+      exitCode: null,
+      signal: null,
+      outputBytes: 0,
+      truncated: false,
+      createdAt,
+      startedAt: createdAt,
+      finishedAt: null,
+    };
+    const announcement = () => useAppStore.getState().stageAnnouncement;
+    const runningLabel = 'コマンドを実行中';
+    send({ type: 'stage.changed', taskId, turnId, stage: 'executing', seq: 2 });
+    const old = { ...command, id: 'old', turnId: 'previous' };
+    send({ type: 'command.started', taskId, turnId: old.turnId, seq: 3, command: old });
+    expect(announcement()).toBe(STAGE_LABEL.executing);
+    send({ type: 'command.started', taskId, turnId, seq: 4, command });
+    expect(announcement()).toBe(runningLabel);
+    send({ type: 'stage.changed', taskId, turnId, stage: 'synthesizing', seq: 5 });
+    expect(announcement()).toBe(runningLabel);
+    const second = { ...command, id: 'second', callId: 'second-call' };
+    send({ type: 'command.started', taskId, turnId, seq: 6, command: second });
+    const exited = { state: 'exited' as const, finishedAt: createdAt, exitCode: 0 };
+    send({ type: 'command.completed', taskId, turnId, seq: 7, command: { ...command, ...exited } });
+    expect(announcement()).toBe(runningLabel);
+    send({ type: 'command.completed', taskId, turnId, seq: 8, command: { ...second, ...exited } });
+    expect(announcement()).toBe(STAGE_LABEL.synthesizing);
+
+    const third = { ...command, id: 'third', callId: 'third-call' };
+    send({ type: 'command.started', taskId, turnId, seq: 9, command: third });
+    expect(announcement()).toBe(runningLabel);
+    await expect(useAppStore.getState().cancelActiveTurn(taskId)).resolves.toBe(true);
+    expect(announcement()).toBe('停止しています…');
+    send({ type: 'command.completed', taskId, turnId, seq: 10, command: { ...third, ...exited } });
+    expect(announcement()).toBe('停止しています…');
+    send({ type: 'turn.completed', taskId, turnId, seq: 11, state: 'canceled', diff: [] });
+    expect(announcement()).toBe('中止しました');
+  });
+
   it('does not project a late approval onto a different live turn', async () => {
     const taskId = 'task-progress';
     const turnId = 'turn-current';
