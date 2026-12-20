@@ -1,3 +1,4 @@
+import type { ModelReport } from './turn-model-comparison';
 import { isDeepStrictEqual } from 'node:util';
 import type { CanonicalProviderEvent } from '@sprint-coder/contracts';
 import { ProviderStreamBudget, readBoundedServerSentJson } from './provider-stream-budget';
@@ -8,11 +9,22 @@ export async function* normalizeOpenAIResponsesStream(
   requestedModel: string,
   options: Readonly<{ costTicksPerUsd?: number }> = {},
   budget = new ProviderStreamBudget(),
+  report?: ModelReport,
 ): AsyncIterable<CanonicalProviderEvent> {
   const toolArguments = new Map<string, string>();
+  let responseId: string | undefined;
   for await (const value of readBoundedServerSentJson(body, budget)) {
     const event = asRecord(value);
     if (event === null || typeof event.type !== 'string') continue;
+    if (report) {
+      // Missing IDs carry no evidence. Contradictory explicit IDs make the
+      // model attribution ambiguous for this request, not the output itself.
+      for (const id of [event.response_id, asRecord(event.response)?.id]) {
+        if (typeof id !== 'string' || !id.trim()) continue;
+        responseId ??= id;
+        if (id !== responseId) report.invalidateReport();
+      }
+    }
     if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') {
       budget.consumeOutput(event.delta);
       yield { type: 'output_delta', text: event.delta };
@@ -56,6 +68,13 @@ export async function* normalizeOpenAIResponsesStream(
       }
       continue;
     }
+    if (
+      report &&
+      (event.type === 'response.created' ||
+        event.type === 'response.in_progress' ||
+        event.type === 'response.completed')
+    )
+      report.report(asRecord(event.response)?.model);
     if (event.type === 'response.completed') {
       const response = asRecord(event.response);
       const usage = asRecord(response?.usage);
@@ -65,7 +84,11 @@ export async function* normalizeOpenAIResponsesStream(
         type: 'resolution',
         resolution: {
           resolvedProvider: providerId,
-          resolvedModel: typeof response?.model === 'string' ? response.model : requestedModel,
+          resolvedModel: report
+            ? report.resolvedModel
+            : typeof response?.model === 'string'
+              ? response.model
+              : requestedModel,
         },
       };
       yield {

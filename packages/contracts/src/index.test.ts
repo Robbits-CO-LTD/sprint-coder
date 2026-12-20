@@ -1386,6 +1386,71 @@ describe('public contracts', () => {
     ).toThrow();
   });
 
+  it('binds live model comparisons to one successful assistant answer and keeps ports strict', () => {
+    const owner = { taskId: 'task', turnId: 'turn' };
+    const message = {
+      ...owner,
+      id: 'answer',
+      author: 'assistant',
+      content: 'answer',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const legacy = {
+      ...owner,
+      type: 'turn.completed',
+      seq: 2,
+      state: 'completed',
+      message,
+      diff: [],
+      resolvedModel: 'beta',
+    };
+    const pair = { ...owner, messageId: message.id, selected: 'alpha', reported: 'beta' };
+    const live = { ...legacy, modelComparison: pair };
+    const parse = contracts.comparedTurnCompletionSchema.safeParse;
+    expect(parse(live).success).toBe(true);
+    expect(parse(legacy).success).toBe(false);
+    expect(turnEventSchema.safeParse(legacy).success).toBe(true);
+    expect(turnEventSchema.safeParse(live).success).toBe(false);
+    for (const override of [
+      { state: 'failed' },
+      { state: 'interrupted' },
+      { state: 'canceled' },
+      { failureReason: 'api_timeout' },
+      { message: undefined },
+      { resolvedModel: 'alpha' },
+      { resolvedModel: undefined },
+      ...[
+        { taskId: 'other' },
+        { turnId: 'other' },
+        { id: 'other' },
+        { author: 'user' },
+        { content: '  ' },
+      ].map((change) => ({ message: { ...message, ...change } })),
+      ...[
+        { taskId: 'other' },
+        { turnId: 'other' },
+        { messageId: 'other' },
+        { reported: undefined },
+        { selected: 'sk-fixture' },
+        { selected: '../fixture' },
+        { reported: 'x'.repeat(129) },
+        { extra: 'unexpected' },
+      ].map((change) => ({ modelComparison: { ...pair, ...change } })),
+    ])
+      expect(parse({ ...live, ...override }).success).toBe(false);
+    for (const [selected, reported] of [
+      ['alpha', 'alpha'],
+      ['alpha', null],
+      [null, 'beta'],
+      [null, null],
+    ] as const) {
+      const resolvedModel = reported ?? selected ?? undefined;
+      expect(
+        parse({ ...live, resolvedModel, modelComparison: { ...pair, selected, reported } }).success,
+      ).toBe(true);
+    }
+  });
+
   it('rejects malformed turn events', () => {
     expect(() =>
       turnEventSchema.parse({

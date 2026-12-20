@@ -14,6 +14,7 @@ import {
   resolveProfileBaseUrl,
   resolvedProfileEndpointTrust,
 } from './provider-profile';
+import type { ModelReport } from './turn-model-comparison';
 import type { ProviderFetch } from './openai-provider-client';
 import { openAICompatibleResponseRequest } from './openai-provider-client';
 import { normalizeOpenAIResponsesStream } from './openai-responses-stream';
@@ -262,6 +263,7 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
     request: ProviderExecutionRequest,
     signal: AbortSignal,
     budget = new ProviderStreamBudget(),
+    startReport?: () => ModelReport,
   ): AsyncIterable<CanonicalProviderEvent> {
     assertCompatibleConnection(connection);
     const parsed = providerExecutionRequestSchema.parse(request);
@@ -280,11 +282,22 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
         profile.protocol === 'responses'
           ? openAICompatibleResponseRequest(parsed)
           : openAICompatibleChatCompletionRequest(parsed, connection.providerId);
-      const response = await this.authenticatedFetch(connection, profile, path, controller.signal, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
+      let report: ModelReport | undefined;
+      const response = await this.authenticatedFetch(
+        connection,
+        profile,
+        path,
+        controller.signal,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        },
+        () => {
+          if (profile.computeLocation === 'local' && body['model'] === parsed.modelId)
+            report = startReport?.();
+        },
+      );
       if (!response.ok) {
         const retryAfterMs = retryAfter(response.headers.get('retry-after'), this.now());
         if (response.status === 429)
@@ -320,6 +333,7 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
           parsed.modelId,
           {},
           budget.beginCall(),
+          report,
         );
       else
         yield* normalizeOpenAIChatCompletionsStream(
@@ -327,6 +341,7 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
           connection.providerId,
           parsed.modelId,
           budget.beginCall(),
+          report,
         );
     } catch (error) {
       if (error instanceof ProviderQuotaExceededError) {
@@ -513,6 +528,7 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
     path: string,
     signal: AbortSignal,
     init: RequestInit,
+    onLocalDispatch?: () => void,
   ): Promise<Response> {
     const credential = await this.resolveCredential(connection);
     for (const field of profile.requiredCredentialFields)
@@ -531,11 +547,11 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
     const baseUrl = resolveProfileBaseUrl(profile, credential);
     if (credential.endpointDigest !== endpointPolicy.digestForBaseUrl(baseUrl))
       throw new Error('Provider endpoint requires validation');
-    if (
-      resolvedProfileEndpointTrust(profile, credential) === 'trusted-local' &&
-      credential.localConsentDigest !== endpointPolicy.digestForBaseUrl(baseUrl)
-    )
-      throw new Error('Local Provider endpoint requires explicit consent');
+    if (resolvedProfileEndpointTrust(profile, credential) === 'trusted-local') {
+      if (credential.localConsentDigest !== endpointPolicy.digestForBaseUrl(baseUrl))
+        throw new Error('Local Provider endpoint requires explicit consent');
+      onLocalDispatch?.();
+    }
     return this.providerFetch(`${baseUrl}${path}`, { ...init, headers, signal });
   }
 }

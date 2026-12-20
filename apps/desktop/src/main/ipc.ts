@@ -1,3 +1,8 @@
+import {
+  startModelReport,
+  type ModelReport,
+  type TurnModelComparison,
+} from './turn-model-comparison';
 import { localSkillRequest, type LocalSkillRequest } from '../local-skill-request';
 import { externalCliFailureDetail } from '../cli-failure-detail';
 import { matchProjectPermissionRules } from './project-permission-settings';
@@ -277,6 +282,7 @@ import {
   xAIConnectionCreateInputSchema,
   turnQueueInputSchema,
   turnQueueResultSchema,
+  turnModelComparisonSchema,
   turnSnapshotSchema,
   turnStartInputSchema,
   turnStartResultSchema,
@@ -368,6 +374,7 @@ import {
 } from './persistence';
 import {
   AcceptanceEvidenceMissingError,
+  TurnModelComparisonWriteError,
   CanvasViewConflictError,
   InvalidCanvasViewError,
   ImageAttachmentLimitError,
@@ -1498,6 +1505,7 @@ export class IpcRouter {
   // stream-json `system/init` event by ClaudeJsonlNormalizer), keyed by turnId until
   // finishAndAdvance persists it as execution resolution and folds it into the outgoing
   // `turn.completed` event.
+  private modelComparisonGeneration = 0;
   private readonly resolvedModelByTurn = new Map<string, string>();
   private readonly resolvedProviderByTurn = new Map<string, string>();
   private readonly providerAbortByTurn = new Map<string, AbortController>();
@@ -5297,6 +5305,12 @@ export class IpcRouter {
       },
     );
     this.handle(
+      IPC_CHANNELS.turnsListModelComparisons,
+      taskIdPayloadSchema,
+      z.array(turnModelComparisonSchema),
+      ({ taskId }) => this.persistence.listModelComparisons?.(taskId) ?? [],
+    );
+    this.handle(
       IPC_CHANNELS.turnsSnapshot,
       taskIdPayloadSchema,
       turnSnapshotSchema,
@@ -6125,6 +6139,7 @@ export class IpcRouter {
     finalText?: string,
     failureReason?: TurnFailureReason,
     onCompleted?: () => void,
+    comparison?: TurnModelComparison,
   ): void {
     const unverified = this.unverifiedGithubCloses?.get(turnId);
     this.unverifiedGithubCloses?.delete(turnId);
@@ -6135,7 +6150,8 @@ export class IpcRouter {
     const pendingTaskTitle = this.pendingTaskTitles.get(turnId);
     this.pendingTaskTitles.delete(turnId);
     const kind = this.turnRuntimes.get(turnId);
-    this.turnRuntimes.delete(turnId);
+    const ownsComparison = comparison !== undefined && kind === 'provider' && state === 'completed';
+    if (!ownsComparison) this.turnRuntimes.delete(turnId);
     this.managedCodingHarness.finishTurn(taskId, turnId);
     void this.releaseTurnAttachmentCustody(turnId);
     // Flush the tail and stop the timer before the turn is finalised, so the last thought is not
@@ -6153,7 +6169,9 @@ export class IpcRouter {
     this.teamRequiredTurns.delete(turnId);
     this.teamSkillExpectedTurns.delete(turnId);
     this.teamSkillResolutionByTurn.delete(turnId);
-    const resolvedModel = this.resolvedModelByTurn.get(turnId);
+    // A completion gate may have downgraded this attempt to failed. Even then,
+    // never revive the previous request's compatibility value.
+    const resolvedModel = comparison ? undefined : this.resolvedModelByTurn.get(turnId);
     const resolvedProvider = this.resolvedProviderByTurn.get(turnId);
     this.resolvedModelByTurn.delete(turnId);
     this.resolvedProviderByTurn.delete(turnId);
@@ -6163,7 +6181,43 @@ export class IpcRouter {
         resolvedProvider: resolvedProvider ?? null,
         resolvedModel,
       });
-    const settled = this.settleTurnCompletion(taskId, turnId, state, finalText, failureReason);
+    let settled: ReturnType<IpcRouter['settleTurnCompletion']>;
+    try {
+      settled = this.settleTurnCompletion(
+        taskId,
+        turnId,
+        state,
+        finalText,
+        failureReason,
+        comparison,
+      );
+    } catch (error) {
+      if (!ownsComparison || !(error instanceof TurnModelComparisonWriteError)) {
+        if (ownsComparison) this.turnRuntimes.delete(turnId);
+        throw error;
+      }
+      // This synchronous mailbox action still owns the provider turn. Never
+      // replay the provider, tools, approval gate or success transaction.
+      try {
+        if (
+          this.turnRuntimes.get(turnId) !== 'provider' ||
+          this.persistence.getActiveTurnId(taskId) !== turnId
+        )
+          return;
+        settled = this.settleTurnCompletion(taskId, turnId, 'failed');
+      } catch {
+        // The failure itself could not be recorded. Invalidate late completions,
+        // retain the owner for Stop, and leave the queue for startup recovery.
+        this.providerExecutionIdByTurn.delete(turnId);
+        this.pendingProjectMemoriesByTurn.delete(turnId);
+        secureLogger.error(
+          'Turn termination could not be saved after comparison rollback; stop or restart for recovery',
+          { taskId, turnId },
+        );
+        return;
+      }
+    }
+    if (ownsComparison) this.turnRuntimes.delete(turnId);
     if (settled.refusal === 'active_command') this.commandRefusedTurnByTask?.set(taskId, turnId);
     else this.commandRefusedTurnByTask?.delete(taskId);
     // Back to idle on a clean finish. A Runtime failure already pushed its own `failed` status with
@@ -6186,11 +6240,18 @@ export class IpcRouter {
     if (settled.completion.task !== null) this.pushTaskUpdated(settled.completion.task);
     if (settled.state === 'completed') this.commitProjectMemoryCandidates(turnId);
     else this.pendingProjectMemoriesByTurn.delete(turnId);
-    this.publish(
-      event.type === 'turn.completed' && resolvedModel !== undefined
-        ? { ...event, resolvedModel }
-        : event,
-    );
+    if ('modelComparison' in event) {
+      // Until subscriptions negotiate comparison support, even one extra
+      // property would make legacy preload drop the entire terminal event.
+      const { modelComparison: _comparison, ...legacy } = event;
+      this.publish(legacy);
+    } else {
+      this.publish(
+        event.type === 'turn.completed' && resolvedModel !== undefined
+          ? { ...event, resolvedModel }
+          : event,
+      );
+    }
     if (settled.state === 'completed') onCompleted?.();
     if (!authorizationTurnIsActive(null, taskId, turnId, this.managedWorkerTurn.values()))
       this.notifyTurnEnded(taskId, turnId, 'finished');
@@ -6251,6 +6312,7 @@ export class IpcRouter {
     state: 'completed' | 'failed',
     finalText?: string,
     failureReason?: TurnFailureReason,
+    comparison?: TurnModelComparison,
   ): {
     state: 'completed' | 'failed';
     completion: ReturnType<PersistenceClient['completeTurnAndFinishGoal']>;
@@ -6273,15 +6335,24 @@ export class IpcRouter {
       return {
         state,
         completion:
-          failureReason === undefined
-            ? this.persistence.completeTurnAndFinishGoal(taskId, turnId, state, finalText)
-            : this.persistence.completeTurnAndFinishGoal(
+          state === 'completed' && comparison
+            ? this.persistence.completeTurnAndFinishGoal(
                 taskId,
                 turnId,
                 state,
                 finalText,
-                failureReason,
-              ),
+                undefined,
+                comparison,
+              )
+            : failureReason === undefined
+              ? this.persistence.completeTurnAndFinishGoal(taskId, turnId, state, finalText)
+              : this.persistence.completeTurnAndFinishGoal(
+                  taskId,
+                  turnId,
+                  state,
+                  finalText,
+                  failureReason,
+                ),
         refusal: null,
       };
     } catch (error) {
@@ -10819,6 +10890,14 @@ export class IpcRouter {
       // A Team offer also sets teamTurn. Only a request or a call in this turn excludes it.
       let measureInput =
         !teamRequested && !externalCli && connection.runtimeKind === 'openai_compatible';
+      let compareModels =
+        !teamRequested &&
+        !externalCli &&
+        connection.runtimeKind === 'openai_compatible' &&
+        started.modelSelection.connectionId === connection.id &&
+        connection.id === connectionId;
+      const generation = ++this.modelComparisonGeneration;
+      let finalComparison: (() => TurnModelComparison | undefined) | undefined;
       let publishInput: (() => void) | undefined;
       let sequence = 0;
       let emptyToolRoundRetries = 0;
@@ -11005,20 +11084,41 @@ export class IpcRouter {
           ? this.modelCatalog.find(connectionId, modelId)?.contextReport
           : undefined;
         if (measureInput) this.sendContextInput({ type: 'start', ...request });
-        const events = runtime.execute(
-          connection,
-          {
-            executionId,
-            connectionId,
-            modelId,
-            messages: dispatchRound.messages,
-            ...(dispatchRound.tools === undefined || dispatchRound.tools.length === 0
-              ? {}
-              : { tools: dispatchRound.tools }),
-          },
-          controller.signal,
-          streamBudget,
-        );
+        const execution: ProviderExecutionRequest = {
+          executionId,
+          connectionId,
+          modelId,
+          messages: dispatchRound.messages,
+          ...(dispatchRound.tools === undefined || dispatchRound.tools.length === 0
+            ? {}
+            : { tools: dispatchRound.tools }),
+        };
+        // A fresh handle per dispatch. The controller owns this execution generation,
+        // not the catalog revision used for input measurement.
+        const current = () =>
+          this.providerAbortByTurn.get(started.turnId) === controller &&
+          !controller.signal.aborted &&
+          request.sequence === sequence &&
+          this.providerExecutionIdByTurn.get(started.turnId) === executionId;
+        const capture: { report?: ModelReport } = {};
+        const events =
+          compareModels && runtime === this.compatibleRuntime
+            ? this.compatibleRuntime.execute(
+                connection,
+                execution,
+                controller.signal,
+                streamBudget,
+                () => {
+                  const report = startModelReport({ ...request, generation }, modelId);
+                  capture.report = report;
+                  if (current()) {
+                    this.resolvedModelByTurn.delete(started.turnId);
+                    this.resolvedProviderByTurn.delete(started.turnId);
+                  }
+                  return report;
+                },
+              )
+            : runtime.execute(connection, execution, controller.signal, streamBudget);
         // ACP has its own bounded requests and publishes tool calls only after the CLI stops.
         const boundedEvents = externalCli
           ? events
@@ -11037,7 +11137,11 @@ export class IpcRouter {
           boundedEvents,
           connection.providerId === 'ollama' ? 'completed' : 'not_required',
         )) {
-          if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
+          if (
+            this.turnRuntimes.get(started.turnId) !== 'provider' ||
+            (capture.report && !current())
+          )
+            return;
           if (providerEvent.type === 'tool_call') {
             const knownWorkspaceTool = workspaceToolSnapshot?.entries.some(
               (tool) => tool.providerName === providerEvent.name,
@@ -11047,6 +11151,7 @@ export class IpcRouter {
             const callId = uniqueProviderToolCallId(providerEvent.callId, seenProviderToolCallIds);
             seenProviderToolCallIds.add(callId);
             if (isTeamToolName(providerEvent.name)) {
+              compareModels = false;
               measureInput = false;
               publishInput = undefined;
             }
@@ -11111,6 +11216,7 @@ export class IpcRouter {
               }
               return;
             }
+            if (providerEvent.type === 'resolution' && capture.report) return;
             if (providerEvent.type !== 'usage')
               this.applyProviderTurnEvent(taskId, started.turnId, providerEvent);
             if (providerEvent.type === 'completed') roundCompleted = true;
@@ -11220,6 +11326,22 @@ export class IpcRouter {
           continue;
         }
         if (roundToolCalls.length === 0) {
+          if (capture.report && compareModels) {
+            finalComparison = () => {
+              if (!current()) return undefined;
+              const pair = capture.report?.result();
+              return (
+                pair && {
+                  taskId,
+                  turnId: started.turnId,
+                  connectionId,
+                  providerId: connection.providerId,
+                  selected: pair.selected,
+                  reported: pair.reported,
+                }
+              );
+            };
+          }
           finished = true;
           break;
         }
@@ -11377,6 +11499,7 @@ export class IpcRouter {
         synthesizing,
         aggregateUsage,
         publishInput,
+        finalComparison,
       );
     } catch (error) {
       if (error instanceof ProviderImageAttachmentError) {
@@ -11533,10 +11656,11 @@ export class IpcRouter {
       await modelLease?.release();
       if (workspaceToolSnapshot !== undefined)
         this.managedCodingHarness.finishTurn(taskId, started.turnId);
-      if (this.providerAbortByTurn.get(started.turnId) === controller)
+      if (this.providerAbortByTurn.get(started.turnId) === controller) {
         this.providerAbortByTurn.delete(started.turnId);
-      this.providerExecutionIdByTurn.delete(started.turnId);
-      this.turnMessageIds.delete(started.turnId);
+        this.providerExecutionIdByTurn.delete(started.turnId);
+        this.turnMessageIds.delete(started.turnId);
+      }
     }
   }
 
@@ -11659,6 +11783,7 @@ export class IpcRouter {
     synthesizing: boolean,
     aggregateUsage: NormalizedProviderUsage | undefined,
     publishInput?: () => void,
+    finalComparison?: () => TurnModelComparison | undefined,
   ): Promise<'completed' | 'failed'> {
     const teamRequired = requiresTeamWorkersInput(input);
     return runRequiredTeamCompletion(
@@ -11676,7 +11801,19 @@ export class IpcRouter {
             this.persistence.recordTurnProviderUsage(taskId, turnId, aggregateUsage);
           await this.mailbox.run(taskId, () => {
             if (this.turnRuntimes.get(turnId) !== 'provider') return;
-            if (publishInput)
+            if (finalComparison) {
+              const comparison = finalComparison();
+              if (!comparison) return;
+              this.finishAndAdvance(
+                taskId,
+                turnId,
+                'completed',
+                undefined,
+                undefined,
+                publishInput,
+                comparison,
+              );
+            } else if (publishInput)
               this.finishAndAdvance(
                 taskId,
                 turnId,

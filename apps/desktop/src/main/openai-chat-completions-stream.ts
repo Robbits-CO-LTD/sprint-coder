@@ -1,3 +1,4 @@
+import type { ModelReport } from './turn-model-comparison';
 import { readChatInputMeasurement } from './openai-chat-input-measurement';
 import { providerCompletionEvent, PROVIDER_EMPTY_RESPONSE_MESSAGE } from './provider-output-limit';
 import type { CanonicalProviderEvent, ProviderMessageToolCall } from '@sprint-coder/contracts';
@@ -15,8 +16,9 @@ export async function* normalizeOpenAIChatCompletionsStream(
   providerId: string,
   requestedModel: string,
   budget = new ProviderStreamBudget(),
+  report?: ModelReport,
 ): AsyncIterable<CanonicalProviderEvent> {
-  let resolvedModel = requestedModel;
+  let resolvedModel: string | null = report ? null : requestedModel;
   let conflictingModel = false;
   let measurement: ReturnType<typeof readChatInputMeasurement> | undefined;
   let stopReason = 'completed';
@@ -46,7 +48,8 @@ export async function* normalizeOpenAIChatCompletionsStream(
       return;
     }
     if (event.model !== undefined && event.model !== requestedModel) conflictingModel = true;
-    if (typeof event.model === 'string') resolvedModel = event.model;
+    if (report) report.report(event.model);
+    else if (typeof event.model === 'string') resolvedModel = event.model;
     if ('usage' in event) measurement = readChatInputMeasurement(event, requestedModel);
     const eventUsage = asRecord(event.usage);
     if (eventUsage !== null) usage = eventUsage;
@@ -117,7 +120,10 @@ export async function* normalizeOpenAIChatCompletionsStream(
   }
   yield {
     type: 'resolution',
-    resolution: { resolvedProvider: providerId, resolvedModel },
+    resolution: {
+      resolvedProvider: providerId,
+      resolvedModel: report ? report.resolvedModel : resolvedModel,
+    },
   };
   yield {
     type: 'usage',
