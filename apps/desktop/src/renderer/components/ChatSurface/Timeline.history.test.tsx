@@ -2415,10 +2415,12 @@ it.each([
         expect(card?.querySelector('[data-testid="run-card-reasoning-toggle"]')?.textContent).toBe(
           '実行の詳細',
         );
-        expect(card?.textContent).not.toContain('失敗');
       } else {
-        expect(card).toBeNull();
+        expect(card?.querySelector('[data-testid="run-card-reasoning-toggle"]')).toBeNull();
       }
+      expect(card?.textContent).not.toContain('失敗');
+      expect(card?.querySelector('.run-stage-inline')?.textContent).toBe('未完了');
+      expect(card?.querySelector('.run-elapsed')?.textContent).toBeTruthy();
       expect(root.textContent).toContain(
         failureReason === undefined ? '原因は記録されていません' : '接続設定を開く',
       );

@@ -71,7 +71,6 @@ export function RunCard({
   // calling that "思考中" would blame the model for the user's turn.
   const teamProgress = isRunning ? teamRunProgress(team) : null;
   const detailsOnly = failureShownInHistory && turn.status === 'failed';
-  if (detailsOnly && !hasReasoning) return null;
   const label = detailsOnly
     ? '実行の詳細'
     : runtimeStarting
@@ -118,7 +117,7 @@ export function RunCard({
               <span className={`run-title${isWorking ? ' sheen' : ''}`}>{label}</span>
               <ChevronDown className="think-chevron" size={14} aria-hidden="true" />
             </button>
-          ) : (
+          ) : detailsOnly ? null : (
             // Non-interactive span, not a disabled button: there is nothing to disclose, and a
             // disabled control invites the user to wonder what they did wrong.
             <span className="think-toggle think-toggle--static">
