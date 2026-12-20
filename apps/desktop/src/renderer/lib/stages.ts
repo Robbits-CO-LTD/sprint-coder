@@ -1,3 +1,4 @@
+import type { CommandCardState, TurnRuntimeState } from '../store/appStore';
 import type { TurnStage } from '../types/sprint-coder';
 
 // Turn stage vocabulary. Extracted from store/appStore.ts (issue #16) to break a cycle: the progress
@@ -21,3 +22,25 @@ export const STAGE_ORDER: TurnStage[] = [
   'waiting_approval',
   'synthesizing',
 ];
+
+export const COMMAND_RUNNING_LABEL = 'コマンドを実行中';
+
+/** A generic stage or approval does not imply a process was launched. */
+export function hasRunningCommand(
+  turn: TurnRuntimeState | undefined,
+  commands: readonly CommandCardState[] | undefined,
+): boolean {
+  return (
+    turn?.status === 'running' &&
+    !turn.runtimeStarting &&
+    turn.stage !== 'waiting_approval' &&
+    (commands?.some(
+      ({ command }) =>
+        command.turnId === turn.turnId &&
+        command.state === 'running' &&
+        command.finishedAt === null &&
+        command.desktopAction === undefined,
+    ) ??
+      false)
+  );
+}
