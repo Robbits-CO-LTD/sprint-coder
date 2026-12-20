@@ -3597,12 +3597,12 @@ export class IpcRouter {
             });
             if (confirmation.response !== 1) throw new ProviderProfileCreateConsentCanceledError();
           }
-          endpoint = this.providerEndpointChallenges.confirm(
-            preparedEndpoint.challenge,
+          endpoint = this.providerEndpointChallenges.confirmForAdd(
+            preparedEndpoint,
             preparedEndpoint.endpoint.digest,
           );
         } catch (error) {
-          this.providerEndpointChallenges.cancel(preparedEndpoint.challenge);
+          this.providerEndpointChallenges.cancelForAdd(preparedEndpoint);
           throw error;
         }
         const created = this.runMutation(
