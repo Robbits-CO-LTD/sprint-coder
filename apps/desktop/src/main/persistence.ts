@@ -275,6 +275,7 @@ import {
   type WorkerState,
 } from '@sprint-coder/domain';
 import { portableSkillCompatibility } from './skill-compatibility';
+import type { RuntimeCanonicalEvent } from '../runtime-host/protocol';
 import { expandSkillArguments } from '../runtime-host/skill-arguments';
 import type { ManagedToolLifecycleEvent, ManagedToolCallState } from './tool-broker';
 import {
@@ -328,9 +329,9 @@ import {
   builtinRuntimeForModelSelection,
   modelSelectionForRuntime,
 } from './connection-identity';
+import { hasPersistentCompletion } from './has-persistent-completion';
 import { sanitizeTerminalOutput } from './ansi-sanitizer';
 import { RUNTIME_DIAGNOSTIC_MAX_BYTES } from '../runtime-host/runtime-failure-diagnostics';
-import type { RuntimeCanonicalEvent } from '../runtime-host/protocol';
 import {
   isPersistedFailureDiagnostic,
   type PersistedFailureDiagnostic,
@@ -6546,11 +6547,6 @@ export interface PersistenceClient {
   pinTurnAutoSkills(taskId: string, turnId: string, skills: readonly PersistedTurnSkill[]): void;
   hasTurnAutoSkillSet(taskId: string, turnId: string): boolean;
   getTurnAutoSkills(taskId: string, turnId: string): PersistedTurnSkill[];
-  recordCodexPersistentAcceptance(
-    taskId: string,
-    turnId: string,
-    acceptance: Extract<RuntimeCanonicalEvent, { type: 'persistent_accepted' }>,
-  ): TurnEvent | null;
   activateTurnAutoSkill(
     taskId: string,
     turnId: string,
@@ -6559,6 +6555,11 @@ export interface PersistenceClient {
     skill: { skillId: string; digest: string; name: string; instructions: string };
     event: TurnEvent;
   }>;
+  recordCodexPersistentAcceptance(
+    taskId: string,
+    turnId: string,
+    acceptance: Extract<RuntimeCanonicalEvent, { type: 'persistent_accepted' }>,
+  ): TurnEvent | null;
   recordTurnToolsDisabled(taskId: string, turnId: string): TurnEvent;
   getTurnModelIdentity(taskId: string, turnId: string): TurnModelIdentity;
   recordTurnResolution(
@@ -6625,6 +6626,7 @@ export interface PersistenceClient {
   }): StepSnapshot;
   transitionIntelligenceStep(stepId: string, state: IntelligenceStepState): void;
   listIntelligenceSteps(turnId: string): StepSnapshot[];
+  hasPersistentCompletion(event: Extract<TurnEvent, { type: 'turn.completed' }>): boolean;
   listEventsAfter(taskId: string, afterSeq: number): TurnEvent[];
   listModelComparisons?(taskId: string): ComparedTurnCompletion['modelComparison'][];
   executeOperation<T>(
@@ -20153,51 +20155,6 @@ ${stopNotice}`,
     }));
   }
 
-  // RuntimeHostClient has already correlated this acknowledgement with the pending execution.
-  recordCodexPersistentAcceptance(
-    taskId: string,
-    turnId: string,
-    acceptance: Extract<RuntimeCanonicalEvent, { type: 'persistent_accepted' }>,
-  ): TurnEvent | null {
-    return this.db.transaction(() => {
-      if (acceptance.type !== 'persistent_accepted' || this.getActiveTurnId(taskId) !== turnId)
-        return null;
-      const turn = this.getTurn(taskId, turnId);
-      if (turn.runtime_kind !== 'codex' || turn.state === 'canceling') return null;
-      const selection = readCanonicalModelSelection({
-        connectionId: turn.connection_id,
-        requestedProvider: turn.requested_provider,
-        requestedModel: turn.requested_model,
-      });
-      if (selection === null || builtinRuntimeForModelSelection(selection)?.runtimeKind !== 'codex')
-        return null;
-      const recorded = this.db
-        .prepare(
-          "SELECT payload_json FROM turn_events WHERE task_id = ? AND turn_id = ? AND type = 'turn.codex_persistent_accepted' LIMIT 1",
-        )
-        .get(taskId, turnId);
-      if (recorded !== undefined) {
-        const existing = turnEventSchema.parse(JSON.parse((recorded as { payload_json: string }).payload_json));
-        if (
-          existing.type === 'turn.codex_persistent_accepted' &&
-          existing.startedAtMs === acceptance.startedAtMs &&
-          existing.deadlineAtMs === acceptance.deadlineAtMs
-        ) {
-          return existing;
-        }
-        return null;
-      }
-      const { startedAtMs, deadlineAtMs } = acceptance;
-      return this.appendEvent({
-        type: 'turn.codex_persistent_accepted',
-        taskId,
-        turnId,
-        ...(startedAtMs === undefined ? {} : { startedAtMs }),
-        ...(deadlineAtMs === undefined ? {} : { deadlineAtMs }),
-      });
-    })();
-  }
-
   activateTurnAutoSkill(
     taskId: string,
     turnId: string,
@@ -20246,6 +20203,42 @@ ${stopNotice}`,
           name: row.name,
         }),
       };
+    })();
+  }
+
+  // RuntimeHostClient has already correlated this acknowledgement with the pending execution.
+  recordCodexPersistentAcceptance(
+    taskId: string,
+    turnId: string,
+    acceptance: Extract<RuntimeCanonicalEvent, { type: 'persistent_accepted' }>,
+  ): TurnEvent | null {
+    return this.db.transaction(() => {
+      if (acceptance.type !== 'persistent_accepted' || this.getActiveTurnId(taskId) !== turnId)
+        return null;
+      const turn = this.getTurn(taskId, turnId);
+      if (turn.runtime_kind !== 'codex' || turn.state === 'canceling') return null;
+      // Non-builtin connections can inherit the default runtime_kind.
+      const selection = readCanonicalModelSelection({
+        connectionId: turn.connection_id,
+        requestedProvider: turn.requested_provider,
+        requestedModel: turn.requested_model,
+      });
+      if (selection === null || builtinRuntimeForModelSelection(selection)?.runtimeKind !== 'codex')
+        return null;
+      const recorded = this.db
+        .prepare(
+          "SELECT 1 FROM turn_events WHERE task_id = ? AND turn_id = ? AND type = 'turn.codex_persistent_accepted' LIMIT 1",
+        )
+        .get(taskId, turnId);
+      if (recorded !== undefined) return null;
+      const { startedAtMs, deadlineAtMs } = acceptance;
+      return this.appendEvent({
+        type: 'turn.codex_persistent_accepted',
+        taskId,
+        turnId,
+        ...(startedAtMs === undefined ? {} : { startedAtMs }),
+        ...(deadlineAtMs === undefined ? {} : { deadlineAtMs }),
+      });
     })();
   }
 
@@ -20613,6 +20606,7 @@ ${stopNotice}`,
       runtimeOperationId,
     );
   }
+
   snapshot(taskId: string): TurnSnapshot {
     this.assertTask(taskId);
     const lastSeq = (
@@ -20953,6 +20947,10 @@ ${stopNotice}`,
         .prepare('SELECT * FROM intelligence_steps WHERE turn_id = ? ORDER BY ordinal')
         .all(turnId) as IntelligenceStepRow[]
     ).map(toStepSnapshot);
+  }
+
+  hasPersistentCompletion(event: Extract<TurnEvent, { type: 'turn.completed' }>): boolean {
+    return hasPersistentCompletion(this.db, event);
   }
 
   listModelComparisons(taskId: string): ComparedTurnCompletion['modelComparison'][] {
