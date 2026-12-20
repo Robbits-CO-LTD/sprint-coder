@@ -11112,7 +11112,7 @@ export class IpcRouter {
         started.modelSelection.connectionId === connection.id &&
         connection.id === connectionId;
       const generation = ++this.modelComparisonGeneration;
-      let finalComparison: (() => TurnModelComparison | undefined) | undefined;
+      let finalComparison: (() => TurnModelComparison | null | undefined) | undefined;
       let publishInput: (() => void) | undefined;
       let sequence = 0;
       let emptyToolRoundRetries = 0;
@@ -11543,7 +11543,7 @@ export class IpcRouter {
         if (roundToolCalls.length === 0) {
           if (capture.report && compareModels) {
             finalComparison = () => {
-              if (!current()) return undefined;
+              if (!current()) return null;
               const pair = capture.report?.result();
               return (
                 pair && {
@@ -11998,7 +11998,7 @@ export class IpcRouter {
     synthesizing: boolean,
     aggregateUsage: NormalizedProviderUsage | undefined,
     publishInput?: () => void,
-    finalComparison?: () => TurnModelComparison | undefined,
+    finalComparison?: () => TurnModelComparison | null | undefined,
   ): Promise<'completed' | 'failed'> {
     const teamRequired = requiresTeamWorkersInput(input);
     return runRequiredTeamCompletion(
@@ -12016,9 +12016,12 @@ export class IpcRouter {
             this.persistence.recordTurnProviderUsage(taskId, turnId, aggregateUsage);
           await this.mailbox.run(taskId, () => {
             if (this.turnRuntimes.get(turnId) !== 'provider') return;
+            let comparison: TurnModelComparison | null | undefined;
             if (finalComparison) {
-              const comparison = finalComparison();
-              if (!comparison) return;
+              comparison = finalComparison();
+              if (comparison === null) return;
+            }
+            if (comparison) {
               this.finishAndAdvance(
                 taskId,
                 turnId,
