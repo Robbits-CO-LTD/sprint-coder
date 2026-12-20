@@ -25,6 +25,8 @@ import { basename, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   type ProviderExecutionRequest,
+  comparedTurnCompletionSchema,
+  turnEventSchema,
   DEFAULT_ASSISTANT_PREFERENCES,
   goalStartInputSchema,
   turnQueueInputSchema,
@@ -2439,6 +2441,537 @@ if (runsWithElectronAbi)
         expect(reopened.listMessages(task.id).every(({ author }) => author === 'user')).toBe(true);
       } finally {
         reopened.close();
+      }
+    });
+
+    function comparisonFixture() {
+      const { persistence, path } = createPersistence();
+      const modelId = 'alpha';
+      const taskId = persistence.createTask('Projection fixture').id;
+      const now = new Date().toISOString();
+      const connection = persistence.createProviderConnection({
+        id: 'localai:projection',
+        providerId: 'localai',
+        runtimeKind: 'openai_compatible',
+        displayName: 'Projection',
+        enabled: true,
+        secretReference: null,
+        verification: { status: 'unverified', verifiedAt: null, expiresAt: null, message: null },
+        rateLimit: {
+          mode: 'auto',
+          maxConcurrentRequests: 2,
+          requestsPerMinute: null,
+          tokensPerMinute: null,
+          lastObservedRateLimitHeaders: null,
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+      persistence.setTaskModelSelection(taskId, {
+        connectionId: connection.id,
+        requestedProvider: connection.providerId,
+        requestedModel: modelId,
+      });
+
+      const db = new Database(path);
+      db.pragma('foreign_keys = ON');
+      const rows = () => db.prepare('SELECT * FROM turn_model_comparisons').all();
+      const begin = () => {
+        const { turnId } = startExecutingTurn(persistence, taskId);
+        const messageId = randomUUID();
+        persistence.changeStage(taskId, turnId, 'synthesizing');
+        persistence.appendDelta(taskId, turnId, messageId, 'answer');
+        return {
+          messageId,
+          comparison: {
+            taskId,
+            turnId,
+            providerId: connection.providerId,
+            connectionId: connection.id,
+            selected: modelId,
+            reported: 'beta',
+          },
+        };
+      };
+      return { persistence, path, db, rows, begin, taskId, connection };
+    }
+
+    it.each(['insert', 'ignored', 'owner', 'blocked', 'cancel', 'refused', 'success'] as const)(
+      'recovers a comparison at the router boundary (%s)',
+      async (mode) => {
+        const { IpcRouter, TaskMailbox } = await import('./ipc');
+        const { persistence, db, rows, begin, taskId } = comparisonFixture();
+        try {
+          const { comparison } = begin();
+          const { turnId } = comparison;
+          const runtimes = new Map([[turnId, 'provider']]);
+          const mailbox = new TaskMailbox();
+          const publish = vi.fn(),
+            unrelated = vi.fn(),
+            advance = vi.fn(),
+            send = vi.fn(),
+            measured = vi.fn(),
+            finish = vi.fn();
+          const router = Object.assign(Object.create(IpcRouter.prototype), {
+            persistence,
+            mailbox,
+            turnRuntimes: runtimes,
+            managedCodingHarness: { finishTurn: finish, hasActiveCommandSessions: () => false },
+            providerRegistry: { resolve: send },
+            dispatchQueueTransition: advance,
+            recordTurnDiagnosticEvent: vi.fn(),
+            pushTaskUpdated: vi.fn(),
+            ports: [
+              { taskId, port: { postMessage: publish } },
+              { taskId: 'other', port: { postMessage: unrelated } },
+            ],
+            teamMcpBridge: { unregister: vi.fn() },
+            turnStreamingResources: { release: vi.fn() },
+            teamRequiredTurns: new Set(),
+            teamSkillExpectedTurns: new Set(),
+            teamSkillResolutionByTurn: new Map(),
+            unverifiedGithubCloses:
+              mode === 'refused'
+                ? new Map([[turnId, new Map([['fixture', 'denied']])]])
+                : new Map(),
+            resolvedModelByTurn: new Map([[turnId, 'stale-fixture']]),
+            resolvedProviderByTurn: new Map(),
+            pendingTaskTitles: new Map(),
+            pendingProjectMemoriesByTurn: new Map(),
+            runtimeDiagnosticContextByTurn: new Map(),
+            turnWorkspaceByTurn: new Map(),
+            baselinesByTurn: new Map(),
+            fileEditByKey: new Map(),
+            quarantinedRuntimeTasks: new Set(),
+            providerExecutionIdByTurn: new Map([[turnId, 'exec']]),
+            managedWorkerTurn: new Map(),
+            attachmentCapabilityByTurn: new Map(),
+            attachmentCustodyByTurn: new Map(),
+            notifyTurnEnded: vi.fn(),
+            ingestGeneratedImages: vi.fn(),
+            commitProjectMemoryCandidates: vi.fn(),
+          });
+          const complete = () =>
+            Reflect.get(IpcRouter.prototype, 'completeProviderTeamTurn').call(
+              router,
+              taskId,
+              turnId,
+              'answer',
+              'message',
+              true,
+              undefined,
+              measured,
+              () =>
+                !router.providerExecutionIdByTurn.has(turnId)
+                  ? undefined
+                  : mode === 'owner'
+                    ? { ...comparison, connectionId: 'wrong' }
+                    : comparison,
+            );
+          if (mode === 'cancel') {
+            await mailbox.run(taskId, () => {
+              persistence.cancelTurn(taskId, turnId);
+              runtimes.delete(turnId);
+            });
+            await complete();
+            expect(publish).not.toHaveBeenCalled();
+            expect(rows()).toEqual([]);
+            expect(persistence.getActiveTurnId(taskId)).toBeNull();
+            return;
+          }
+          persistence.queueInput(taskId, 'next', 'next-operation');
+          if (mode === 'ignored')
+            db.exec(
+              'CREATE TRIGGER ignore_pair BEFORE INSERT ON turn_model_comparisons BEGIN SELECT RAISE(IGNORE); END',
+            );
+          if (mode === 'insert' || mode === 'blocked')
+            db.exec(
+              "CREATE TRIGGER block_pair BEFORE INSERT ON turn_model_comparisons BEGIN SELECT RAISE(ABORT,'fixture'); END",
+            );
+          if (mode === 'blocked')
+            db.exec(
+              "CREATE TRIGGER block_failed BEFORE UPDATE OF state ON turns WHEN NEW.state='failed' BEGIN SELECT RAISE(ABORT,'blocked'); END",
+            );
+          await Promise.all([complete(), complete()]);
+          expect(unrelated).not.toHaveBeenCalled();
+          expect(send).not.toHaveBeenCalled();
+          expect(rows()).toHaveLength(mode === 'success' ? 1 : 0);
+          expect(measured).toHaveBeenCalledTimes(mode === 'success' ? 1 : 0);
+          expect(finish).toHaveBeenCalledTimes(1);
+          if (mode === 'blocked') {
+            expect(publish).not.toHaveBeenCalled();
+            expect(advance).not.toHaveBeenCalled();
+            expect(persistence.getActiveTurnId(taskId)).toBe(turnId);
+            expect(runtimes.get(turnId)).toBe('provider');
+            db.exec('DROP TRIGGER block_failed');
+            expect(persistence.interruptActiveTurns()).toBe(1);
+            return;
+          }
+          expect(runtimes.has(turnId)).toBe(false);
+          expect(publish).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              type: 'turn.completed',
+              turnId,
+              state: mode === 'success' ? 'completed' : 'failed',
+            }),
+          );
+          const [wire] = publish.mock.calls[0] ?? [];
+          expect(turnEventSchema.safeParse(wire).success).toBe(true);
+          expect(wire).not.toHaveProperty('modelComparison');
+          expect(wire.resolvedModel).toBe(mode === 'success' ? 'beta' : undefined);
+          expect(persistence.getTurnModelIdentity(taskId, turnId).resolution.resolvedModel).toBe(
+            mode === 'success' ? 'beta' : null,
+          );
+          if (mode !== 'success') expect(JSON.stringify(publish.mock.calls)).not.toContain('beta');
+          expect(advance).toHaveBeenCalledTimes(1);
+          const next = persistence.getActiveTurnId(taskId);
+          expect(next).not.toBeNull();
+          expect(next).not.toBe(turnId);
+          expect(advance).toHaveBeenCalledWith(
+            expect.objectContaining({
+              started: expect.objectContaining({ turnId: next, text: 'next' }),
+            }),
+          );
+        } finally {
+          db.close();
+          persistence.close();
+        }
+      },
+    );
+
+    it('commits a private model comparison only with its final answer and rolls back on error', () => {
+      const { persistence, path, db, rows, begin, taskId, connection } = comparisonFixture();
+      try {
+        for (const state of ['failed', 'interrupted', 'canceled'] as const) {
+          const { comparison } = begin();
+          if (state === 'canceled') persistence.cancelTurn(taskId, comparison.turnId);
+          else
+            persistence.completeTurnAndFinishGoal(
+              taskId,
+              comparison.turnId,
+              state,
+              undefined,
+              undefined,
+              comparison,
+            );
+          expect(rows()).toEqual([]);
+        }
+        const { messageId, comparison } = begin();
+        const { turnId } = comparison;
+        const complete = (value: typeof comparison) =>
+          persistence.completeTurnAndFinishGoal(
+            taskId,
+            turnId,
+            'completed',
+            undefined,
+            undefined,
+            value,
+          );
+        expect(() => complete({ ...comparison, taskId: 'other' })).toThrow();
+        expect(rows()).toEqual([]);
+        db.exec(
+          "CREATE TRIGGER reject_pair BEFORE INSERT ON turn_model_comparisons BEGIN SELECT RAISE(ABORT,'fixture'); END",
+        );
+        expect(() => complete(comparison)).toThrow('Turn model comparison could not be saved');
+        expect(persistence.getActiveTurnId(taskId)).toBe(turnId);
+        expect(rows()).toEqual([]);
+        db.exec('DROP TRIGGER reject_pair');
+        const committed = complete(comparison).event;
+        expect(comparedTurnCompletionSchema.safeParse(committed).success).toBe(true);
+        expect(committed).toMatchObject({
+          modelComparison: { taskId, turnId, messageId, selected: 'alpha', reported: 'beta' },
+          resolvedModel: 'beta',
+          message: { id: messageId, content: 'answer' },
+        });
+        expect(rows()).toEqual([
+          {
+            task_id: taskId,
+            turn_id: turnId,
+            message_id: messageId,
+            selected_model: 'alpha',
+            reported_model: 'beta',
+          },
+        ]);
+        expect(() => complete(comparison)).toThrow();
+        const next = begin().comparison;
+        expect(
+          persistence.completeTurnAndFinishGoal(
+            taskId,
+            next.turnId,
+            'completed',
+            undefined,
+            undefined,
+            { ...next, reported: 'sk-fixture' },
+          ).event,
+        ).toMatchObject({
+          resolvedModel: 'alpha',
+          modelComparison: { taskId, turnId: next.turnId, selected: 'alpha', reported: null },
+        });
+        expect(rows()).toContainEqual(
+          expect.objectContaining({ turn_id: next.turnId, reported_model: null }),
+        );
+        persistence.setTaskModelSelection(taskId, {
+          connectionId: connection.id,
+          requestedProvider: connection.providerId,
+          requestedModel: 'sk-fixture',
+        });
+        const hidden = begin().comparison;
+        const withheld = persistence.completeTurnAndFinishGoal(
+          taskId,
+          hidden.turnId,
+          'completed',
+          undefined,
+          undefined,
+          { ...hidden, selected: 'sk-fixture', reported: 'sk-fixture' },
+        ).event;
+        expect(withheld).not.toHaveProperty('resolvedModel');
+        expect(withheld).toMatchObject({
+          modelComparison: { taskId, turnId: hidden.turnId, selected: null, reported: null },
+        });
+        expect(rows()).toContainEqual(
+          expect.objectContaining({
+            turn_id: hidden.turnId,
+            selected_model: null,
+            reported_model: null,
+          }),
+        );
+        expect(
+          JSON.stringify(db.prepare('SELECT resolution_json,resolved_model FROM turns').all()),
+        ).not.toContain('sk-fixture');
+        const oldEvents = JSON.stringify(db.prepare('SELECT payload_json FROM turn_events').all());
+        expect(oldEvents).not.toMatch(
+          /modelComparison|reported_model|reportedModel|resolvedModel|sk-fixture/,
+        );
+        expect(
+          persistence
+            .listEventsAfter(taskId, 0)
+            .filter((e) => e.type === 'turn.completed' && e.turnId === turnId),
+        ).toHaveLength(1);
+        persistence.close();
+        const reopened = new SqlitePersistenceClient(path);
+        try {
+          expect(reopened.getTurnModelIdentity(taskId, turnId).resolution.resolvedModel).toBe(
+            'beta',
+          );
+          expect(rows()).toHaveLength(3);
+          db.prepare('DELETE FROM tasks WHERE id=?').run(taskId);
+          expect(rows()).toEqual([]);
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        db.close();
+        persistence.close();
+      }
+    });
+
+    function finishComparison(
+      { persistence, taskId, begin }: ReturnType<typeof comparisonFixture>,
+      reported?: string | null,
+      selected = 'alpha',
+    ) {
+      const { comparison } = begin();
+      const { event } = persistence.completeTurnAndFinishGoal(
+        taskId,
+        comparison.turnId,
+        'completed',
+        undefined,
+        undefined,
+        reported === undefined ? undefined : { ...comparison, selected, reported },
+      );
+      if (event.type !== 'turn.completed') throw new Error('Expected a completion');
+      return event;
+    }
+
+    it('projects only committed comparisons through the requested sequence without changing replay', () => {
+      const fixture = comparisonFixture();
+      const { persistence, taskId, db, begin, path, connection } = fixture;
+      try {
+        const first = finishComparison(fixture, 'beta');
+        const old = finishComparison(fixture);
+        persistence.recordTurnResolution(taskId, old.turnId, {
+          resolvedProvider: 'localai',
+          resolvedModel: 'beta',
+        });
+        const missing = finishComparison(fixture, null);
+        const hidden = finishComparison(fixture, 'sk-fixture');
+        const last = finishComparison(fixture, 'alpha');
+        const { comparison } = begin();
+        persistence.cancelTurn(taskId, comparison.turnId);
+        persistence.setTaskModelSelection(taskId, {
+          connectionId: connection.id,
+          requestedProvider: connection.providerId,
+          requestedModel: 'sk-fixture',
+        });
+        const withheld = finishComparison(fixture, 'sk-fixture', 'sk-fixture');
+        expect(withheld).toMatchObject({ modelComparison: { selected: null, reported: null } });
+        const snapshot = persistence.snapshot(taskId);
+        const replay = persistence.listEventsAfter(taskId, 0);
+        const messages = persistence.listMessages(taskId);
+        const before = db.prepare('SELECT payload_json FROM turn_events ORDER BY seq').all();
+        const read = (through: number, after = 0) =>
+          persistence.listComparedCompletions(taskId, through, after);
+        expect(read(first.seq - 1)).toEqual([]);
+        expect(read(old.seq)).toEqual([first]);
+        expect(read(last.seq, first.seq)).toEqual([missing, hidden, last]);
+        expect(read(snapshot.lastSeq)).toEqual([first, missing, hidden, last, withheld]);
+        expect(persistence.listModelComparisons(taskId)).toEqual(
+          [first, missing, hidden, last, withheld].map((event) => {
+            if (!('modelComparison' in event)) throw new Error('Expected committed comparison');
+            return event.modelComparison;
+          }),
+        );
+        expect(read(last.seq, last.seq)).toEqual([]);
+        expect(read(last.seq, snapshot.lastSeq)).toEqual([]);
+        expect(read(last.seq - 0.5)).toEqual([]);
+        expect(read(Number.NaN)).toEqual([]);
+        expect(read(last.seq, -1)).toEqual([]);
+        expect(persistence.listEventsAfter(taskId, 0)).toEqual(replay);
+        expect(persistence.snapshot(taskId)).toEqual(snapshot);
+        expect(persistence.listMessages(taskId)).toEqual(messages);
+        expect(db.prepare('SELECT payload_json FROM turn_events ORDER BY seq').all()).toEqual(
+          before,
+        );
+        expect(JSON.stringify(replay)).not.toMatch(/modelComparison|sk-fixture/);
+        persistence.close();
+        const reopened = new SqlitePersistenceClient(path);
+        try {
+          expect(reopened.listComparedCompletions(taskId, snapshot.lastSeq)).toEqual([
+            first,
+            missing,
+            hidden,
+            last,
+            withheld,
+          ]);
+          db.prepare('DELETE FROM tasks WHERE id=?').run(taskId);
+          expect(db.prepare('SELECT * FROM turn_model_comparisons').all()).toEqual([]);
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        db.close();
+        persistence.close();
+      }
+    });
+
+    it('rejects inconsistent comparison owners, terminal rows and duplicate completions independently', () => {
+      const fixture = comparisonFixture();
+      const { persistence, taskId, db } = fixture;
+      try {
+        const other = persistence.createTask('Other').id;
+        const first = finishComparison(fixture, 'beta');
+        const second = finishComparison(fixture, 'beta');
+        const read = () => persistence.listComparedCompletions(taskId, second.seq);
+        expect(persistence.listComparedCompletions(other, second.seq)).toEqual([]);
+        const raw = db
+          .prepare('SELECT payload_json FROM turn_events WHERE task_id=? AND seq=?')
+          .get(taskId, first.seq) as { payload_json: string };
+        const event = turnEventSchema.parse(JSON.parse(raw.payload_json));
+        if (event.type !== 'turn.completed' || !event.message) throw new Error('fixture');
+        // Commit each change before reading from the client's separate connection.
+        const check = (
+          sql: string,
+          bad: unknown,
+          original: unknown,
+          ...keys: (string | number)[]
+        ) => {
+          const update = db.prepare(sql);
+          expect(update.run(bad, ...keys).changes).toBe(1);
+          expect(read()).toEqual([second]);
+          expect(update.run(original, ...keys).changes).toBe(1);
+          expect(read()).toEqual([first, second]);
+        };
+        check(
+          'UPDATE turn_model_comparisons SET task_id=? WHERE turn_id=?',
+          other,
+          taskId,
+          first.turnId,
+        );
+        const otherMessage = comparedTurnCompletionSchema.parse(second).message.id;
+        check(
+          'UPDATE turn_model_comparisons SET message_id=? WHERE turn_id=?',
+          otherMessage,
+          event.message.id,
+          first.turnId,
+        );
+        check(
+          'UPDATE turns SET assistant_message_id=? WHERE id=?',
+          otherMessage,
+          event.message.id,
+          first.turnId,
+        );
+        check('UPDATE turns SET state=? WHERE id=?', 'failed', 'completed', first.turnId);
+        check(
+          'UPDATE messages SET content=? WHERE id=?',
+          'changed',
+          event.message.content,
+          event.message.id,
+        );
+        check(
+          'UPDATE messages SET turn_id=? WHERE id=?',
+          second.turnId,
+          first.turnId,
+          event.message.id,
+        );
+        check(
+          'UPDATE turn_model_comparisons SET selected_model=? WHERE turn_id=?',
+          'other',
+          'alpha',
+          first.turnId,
+        );
+        check(
+          'UPDATE turn_model_comparisons SET reported_model=? WHERE turn_id=?',
+          'sk-fixture',
+          'beta',
+          first.turnId,
+        );
+        check(
+          'UPDATE turn_model_comparisons SET reported_model=? WHERE turn_id=?',
+          'other',
+          'beta',
+          first.turnId,
+        );
+        check(
+          'UPDATE turn_events SET schema_version=? WHERE task_id=? AND seq=?',
+          2,
+          1,
+          taskId,
+          first.seq,
+        );
+        for (const payload of [
+          '{',
+          JSON.stringify({ ...event, resolvedModel: 'other' }),
+          JSON.stringify({ ...event, taskId: other }),
+          JSON.stringify({ ...event, turnId: second.turnId }),
+          JSON.stringify({ ...event, seq: second.seq }),
+          JSON.stringify({ ...event, state: 'failed' }),
+          JSON.stringify({ ...event, message: { ...event.message, author: 'user' } }),
+          JSON.stringify({ ...event, message: { ...event.message, id: randomUUID() } }),
+          JSON.stringify({ ...event, message: { ...event.message, content: ' ' } }),
+        ])
+          check(
+            'UPDATE turn_events SET payload_json=? WHERE task_id=? AND seq=?',
+            payload,
+            raw.payload_json,
+            taskId,
+            first.seq,
+          );
+        expect(read()).toEqual([first, second]);
+        db.prepare(
+          `INSERT INTO turn_events(id,task_id,turn_id,seq,type,payload_json,created_at)
+          SELECT ?,task_id,turn_id,?,type,?,created_at FROM turn_events WHERE task_id=? AND seq=?`,
+        ).run(
+          randomUUID(),
+          second.seq + 1,
+          JSON.stringify({ ...event, seq: second.seq + 1 }),
+          taskId,
+          first.seq,
+        );
+        expect(persistence.listComparedCompletions(taskId, second.seq + 1)).toEqual([second]);
+        expect(persistence.listComparedCompletions(taskId, second.seq + 1, second.seq)).toEqual([]);
+      } finally {
+        db.close();
+        persistence.close();
       }
     });
 
@@ -13904,6 +14437,7 @@ if (runsWithElectronAbi)
         { version: 111 },
         { version: 112 },
         { version: 113 },
+        { version: 114 },
       ]);
       for (const [table, columns] of [
         ['team_graph_resource_reservations', ['write_claims_json', 'write_claims_digest']],

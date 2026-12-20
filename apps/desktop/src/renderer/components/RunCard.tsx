@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from 'react';
 import { STAGE_LABEL, useAppStore, type TurnRuntimeState } from '../store/appStore';
+import { COMMAND_RUNNING_LABEL, hasRunningCommand } from '../lib/stages';
 import { formatWorkElapsed } from '../lib/format';
 import { teamRunProgress } from '../lib/team-progress';
 import { ChevronDown, Sparkles } from './icons';
@@ -48,6 +49,7 @@ export function RunCard({
   const panelId = useId();
   const reasoning = useAppStore((s) => s.reasoningSeenByTurn[turn.turnId]);
   const team = useAppStore((s) => s.teamByTask[taskId]);
+  const commandRunning = useAppStore((s) => hasRunningCommand(turn, s.commandsByTask[taskId]));
 
   useEffect(() => {
     if (!isActive) return;
@@ -83,7 +85,9 @@ export function RunCard({
     ? 'Runtime起動待ち'
     : (teamProgress?.detail ??
       (isRunning
-        ? STAGE_LABEL[turn.stage]
+        ? commandRunning
+          ? COMMAND_RUNNING_LABEL
+          : STAGE_LABEL[turn.stage]
         : turn.status === 'completed' || turn.status === 'canceling'
           ? null
           : turn.streamingContent.trim() === ''

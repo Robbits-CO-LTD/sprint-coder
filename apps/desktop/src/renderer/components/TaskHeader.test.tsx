@@ -3,8 +3,10 @@ import { act, type ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
 import type { TaskSummary } from '../types/sprint-coder';
-import { useAppStore } from '../store/appStore';
+import { useAppStore, type TurnRuntimeState } from '../store/appStore';
 import { TaskHeader } from './TaskHeader';
+import { RunCard } from './RunCard';
+import type { CommandSummary } from '@sprint-coder/contracts';
 
 const task: TaskSummary = {
   id: 'task-1',
@@ -84,5 +86,87 @@ describe('TaskHeader Team button', () => {
     const html = renderToStaticMarkup(<TaskHeader task={task} onToggleTeam={() => {}} />);
     expect(html).not.toContain('その他の操作');
     expect(html).not.toContain('今回のスコープ外です');
+  });
+});
+
+describe('confirmed command progress (#1645)', () => {
+  it('labels both surfaces only for a running command of the active turn', () => {
+    const turn: TurnRuntimeState = {
+      turnId: 'turn-active',
+      stage: 'executing',
+      runtimeStarting: false,
+      reachedStageIndex: 2,
+      status: 'running',
+      startedAt: 0,
+      streamingMessageId: null,
+      streamingContent: '',
+    };
+    const command: CommandSummary = {
+      id: 'command-active',
+      taskId: task.id,
+      turnId: turn.turnId,
+      callId: 'call-active',
+      specDigest: 'a'.repeat(64),
+      executable: 'git',
+      argv: ['--version'],
+      cwd: 'C:/fixture',
+      envDelta: {},
+      purpose: 'Fixture',
+      risk: 'low',
+      state: 'running',
+      pid: 42,
+      exitCode: null,
+      signal: null,
+      outputBytes: 0,
+      truncated: false,
+      createdAt: task.createdAt,
+      startedAt: task.createdAt,
+      finishedAt: null,
+    };
+    const progress = (currentTurn: TurnRuntimeState, currentCommand?: CommandSummary) => {
+      withTeam(false);
+      useAppStore.setState({
+        turnByTask: { [task.id]: currentTurn },
+        approvalsByTask: {},
+        commandsByTask: currentCommand
+          ? { [task.id]: [{ command: currentCommand, tail: { lines: [], lastOutputSeq: 0 } }] }
+          : {},
+      });
+      return [
+        renderToStaticMarkup(
+          <TaskHeader task={{ ...task, activeTurnId: turn.turnId }} onToggleTeam={() => {}} />,
+        ),
+        renderToStaticMarkup(<RunCard turn={currentTurn} taskId={task.id} onStop={() => {}} />),
+      ];
+    };
+    const label = 'コマンドを実行中';
+    try {
+      expect(progress(turn).every((html) => !html.includes(label))).toBe(true);
+      expect(
+        progress(turn, { ...command, state: 'starting' }).every((html) => !html.includes(label)),
+      ).toBe(true);
+      expect(
+        progress(turn, { ...command, turnId: 'turn-old' }).every((html) => !html.includes(label)),
+      ).toBe(true);
+      expect(
+        progress({ ...turn, stage: 'waiting_approval' }, command).every(
+          (html) => !html.includes(label),
+        ),
+      ).toBe(true);
+      expect(progress(turn, command).every((html) => html.includes(label))).toBe(true);
+      expect(
+        progress(turn, { ...command, state: 'exited', finishedAt: task.createdAt }).every(
+          (html) => !html.includes(label),
+        ),
+      ).toBe(true);
+      expect(
+        progress({ ...turn, status: 'canceling' }, command).every((html) => !html.includes(label)),
+      ).toBe(true);
+      expect(
+        progress({ ...turn, status: 'failed' }, command).every((html) => !html.includes(label)),
+      ).toBe(true);
+    } finally {
+      useAppStore.setState({ turnByTask: {}, commandsByTask: {}, approvalsByTask: {} });
+    }
   });
 });

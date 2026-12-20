@@ -1386,6 +1386,71 @@ describe('public contracts', () => {
     ).toThrow();
   });
 
+  it('binds live model comparisons to one successful assistant answer and keeps ports strict', () => {
+    const owner = { taskId: 'task', turnId: 'turn' };
+    const message = {
+      ...owner,
+      id: 'answer',
+      author: 'assistant',
+      content: 'answer',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const legacy = {
+      ...owner,
+      type: 'turn.completed',
+      seq: 2,
+      state: 'completed',
+      message,
+      diff: [],
+      resolvedModel: 'beta',
+    };
+    const pair = { ...owner, messageId: message.id, selected: 'alpha', reported: 'beta' };
+    const live = { ...legacy, modelComparison: pair };
+    const parse = contracts.comparedTurnCompletionSchema.safeParse;
+    expect(parse(live).success).toBe(true);
+    expect(parse(legacy).success).toBe(false);
+    expect(turnEventSchema.safeParse(legacy).success).toBe(true);
+    expect(turnEventSchema.safeParse(live).success).toBe(false);
+    for (const override of [
+      { state: 'failed' },
+      { state: 'interrupted' },
+      { state: 'canceled' },
+      { failureReason: 'api_timeout' },
+      { message: undefined },
+      { resolvedModel: 'alpha' },
+      { resolvedModel: undefined },
+      ...[
+        { taskId: 'other' },
+        { turnId: 'other' },
+        { id: 'other' },
+        { author: 'user' },
+        { content: '  ' },
+      ].map((change) => ({ message: { ...message, ...change } })),
+      ...[
+        { taskId: 'other' },
+        { turnId: 'other' },
+        { messageId: 'other' },
+        { reported: undefined },
+        { selected: 'sk-fixture' },
+        { selected: '../fixture' },
+        { reported: 'x'.repeat(129) },
+        { extra: 'unexpected' },
+      ].map((change) => ({ modelComparison: { ...pair, ...change } })),
+    ])
+      expect(parse({ ...live, ...override }).success).toBe(false);
+    for (const [selected, reported] of [
+      ['alpha', 'alpha'],
+      ['alpha', null],
+      [null, 'beta'],
+      [null, null],
+    ] as const) {
+      const resolvedModel = reported ?? selected ?? undefined;
+      expect(
+        parse({ ...live, resolvedModel, modelComparison: { ...pair, selected, reported } }).success,
+      ).toBe(true);
+    }
+  });
+
   it('rejects malformed turn events', () => {
     expect(() =>
       turnEventSchema.parse({
@@ -1551,6 +1616,96 @@ describe('public contracts', () => {
           retryable: false,
         }).code,
       ).toBe(code);
+  });
+
+  describe('Provider Profile connection creation result', () => {
+    const resultSchema = contracts.providerProfileConnectionCreateResultSchema;
+    const guidanceSchema = contracts.providerProfileConnectionCreateGuidanceErrorSchema;
+    const generalResultSchema = contracts.commandResultSchema(providerConnectionSchema);
+    const requestId = 'provider-add-request';
+    const expired = {
+      code: 'PROVIDER_CONSENT_EXPIRED',
+      userMessage:
+        '許可の有効期限（2分）が切れました。接続先を確認し、もう一度追加して許可してください。',
+      retryable: false,
+    };
+
+    it('accepts only the fixed new expiry in the dedicated result', () => {
+      const result = { ok: false, requestId, error: expired };
+      expect(resultSchema.parse(result)).toEqual(result);
+      expect(guidanceSchema.parse(expired)).toEqual(expired);
+      expect(generalResultSchema.safeParse(result).success).toBe(false);
+      expect(publicErrorSchema.safeParse(expired).success).toBe(false);
+      expect(contracts.publicErrorCodeSchema.safeParse(expired.code).success).toBe(false);
+
+      for (const error of [
+        { ...expired, retryable: true },
+        { ...expired, userMessage: '別の案内' },
+        { ...expired, retryAt: '2026-12-17T00:00:00.000Z' },
+        { ...expired, detail: 'fixture' },
+        { ...expired, code: 'UNKNOWN_FIXTURE_CODE' },
+      ]) {
+        expect(resultSchema.safeParse({ ...result, error }).success).toBe(false);
+        expect(guidanceSchema.safeParse(error).success).toBe(false);
+      }
+      expect(resultSchema.safeParse({ ...result, requestId: '' }).success).toBe(false);
+      expect(resultSchema.safeParse({ ...result, extra: true }).success).toBe(false);
+    });
+
+    it.each([
+      { code: 'USER_CANCELED', userMessage: '接続先の許可をキャンセルしました。' },
+      { code: 'INVALID_REQUEST', userMessage: '接続先のURLを確認してください。' },
+    ])('recognizes the fixed $code guidance and preserves other messages', (fixed) => {
+      const error = { ...fixed, retryable: false };
+      const legacy = { ...error, userMessage: '従来の案内' };
+      expect(guidanceSchema.parse(error)).toEqual(error);
+      expect(guidanceSchema.safeParse(legacy).success).toBe(false);
+      expect(guidanceSchema.safeParse({ ...error, retryable: true }).success).toBe(false);
+      for (const entry of [error, legacy]) {
+        const result = { ok: false, requestId, error: entry };
+        expect(resultSchema.parse(result)).toEqual(generalResultSchema.parse(result));
+      }
+    });
+
+    it('preserves ordinary errors and the ProviderConnection success and correlation fields', () => {
+      expectTypeOf<
+        Extract<contracts.ProviderProfileConnectionCreateResult, { ok: true }>['value']
+      >().toEqualTypeOf<contracts.ProviderConnection>();
+      const failure = {
+        ok: false,
+        requestId,
+        error: { code: 'INTERNAL_ERROR', userMessage: '従来のエラー', retryable: true },
+      };
+      expect(resultSchema.parse(failure)).toEqual(generalResultSchema.parse(failure));
+      expect(guidanceSchema.safeParse(failure.error).success).toBe(false);
+
+      const value: contracts.ProviderConnection = {
+        id: 'fixture-add',
+        providerId: 'localai',
+        runtimeKind: 'openai_compatible',
+        displayName: 'Fixture',
+        enabled: true,
+        secretReference: null,
+        verification: { status: 'unverified', verifiedAt: null, expiresAt: null, message: null },
+        rateLimit: {
+          mode: 'bypass',
+          maxConcurrentRequests: null,
+          requestsPerMinute: null,
+          tokensPerMinute: null,
+          lastObservedRateLimitHeaders: null,
+        },
+        createdAt: '2026-12-17T00:00:00.000Z',
+        updatedAt: '2026-12-17T00:00:00.000Z',
+      };
+      const success = { ok: true, requestId, revision: 0, value };
+      expect(resultSchema.parse(success)).toEqual(generalResultSchema.parse(success));
+      expect(resultSchema.parse({ ...success, requestId: 'different-request' }).requestId).toBe(
+        'different-request',
+      );
+      expect(
+        resultSchema.safeParse({ ...success, value: { ...value, displayName: '' } }).success,
+      ).toBe(false);
+    });
   });
 
   it('validates task-scoped permission preset settings', () => {

@@ -2495,3 +2495,36 @@ it.each(['canceled', 'interrupted'] as const)(
     });
   },
 );
+
+it('renders the confirmed model IDs at their matching answer and refreshes after completion', async () => {
+  const first = {
+    taskId: 'task-1',
+    turnId: 'a',
+    messageId: 'reply-a',
+    selected: 'chosen-a',
+    reported: 'served-a',
+  };
+  const second = {
+    taskId: 'task-1',
+    turnId: 'b',
+    messageId: 'reply-b',
+    selected: 'chosen-b',
+    reported: null,
+  };
+  const listModelComparisons = vi
+    .fn()
+    .mockResolvedValueOnce([first, { ...second, turnId: 'unmatched' }])
+    .mockResolvedValueOnce([first, second]);
+  vi.stubGlobal('sprintCoder', { turns: { listModelComparisons } });
+  const a = message({ id: 'reply-a', turnId: 'a', author: 'assistant', content: 'First answer' });
+  const b = message({ id: 'reply-b', turnId: 'b', author: 'assistant', content: 'Second answer' });
+  useAppStore.setState({ messagesByTask: { 'task-1': [a] } });
+  await render(async (container) => {
+    expect(container.textContent).toContain('送信時の選択 chosen-a · サーバー報告 served-a');
+    expect(container.textContent).not.toContain('chosen-b');
+    await act(async () => useAppStore.setState({ messagesByTask: { 'task-1': [a, b] } }));
+    expect(container.textContent).toContain('送信時の選択 chosen-b · サーバー報告 確認できず');
+    expect(container.textContent).toContain('served-a');
+  });
+  expect(listModelComparisons.mock.calls).toEqual([['task-1'], ['task-1']]);
+});

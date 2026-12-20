@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { IPC_CHANNELS, type SprintCoderApi } from '@sprint-coder/contracts';
+import {
+  IPC_CHANNELS,
+  providerProfileConnectionCreateGuidance,
+  type SprintCoderApi,
+} from '@sprint-coder/contracts';
 import { LOCAL_PROVIDER_PROFILES } from '../main/bundled-provider-profiles';
 
 const bridge = vi.hoisted(() => ({
@@ -94,4 +98,36 @@ it('validates preview conditions and rejects responses that include draft data',
     IPC_CHANNELS.contextPreview,
     expect.objectContaining({ taskId: identity.taskId, payload: input }),
   );
+});
+
+it('delivers the fixed consent-expired text only for the correlated add response', async () => {
+  const input = { profileId: 'localai', displayName: 'Local fixture' };
+  const message = providerProfileConnectionCreateGuidance.PROVIDER_CONSENT_EXPIRED;
+  const error = { code: 'PROVIDER_CONSENT_EXPIRED', userMessage: message, retryable: false };
+  bridge.invoke.mockImplementation(
+    async (_channel: string, { requestId }: { requestId: string }) => ({
+      requestId,
+      ok: false,
+      error,
+    }),
+  );
+  await expect(api.providers.createProfileConnection(input)).rejects.toThrow(message);
+  expect(bridge.invoke).toHaveBeenCalledTimes(1);
+  expect(bridge.invoke.mock.calls[0]?.[0]).toBe(IPC_CHANNELS.providersCreateProfileConnection);
+
+  bridge.invoke.mockResolvedValueOnce({ requestId: 'wrong', ok: false, error });
+  await expect(api.providers.createProfileConnection(input)).rejects.toThrow(
+    'IPC response correlation failed',
+  );
+
+  bridge.invoke.mockImplementationOnce(
+    async (_channel: string, { requestId }: { requestId: string }) => ({
+      requestId,
+      ok: false,
+      error: { ...error, userMessage: 'unexpected fixture' },
+    }),
+  );
+  await expect(api.providers.createProfileConnection(input)).rejects.toMatchObject({
+    name: 'ZodError',
+  });
 });

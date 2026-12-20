@@ -28,6 +28,8 @@ import { MessageBubble, OrderedReply } from '../MessageBubble';
 import { RunCard } from '../RunCard';
 import { ApprovalCard } from '../ApprovalCard';
 import { timelineOrder } from './Timeline.order';
+import { ModelIdComparison } from './ModelIdComparison';
+import { useTurnModelComparisons } from './useTurnModelComparisons';
 import { CommandCard } from '../CommandCard';
 import { ApprovalAuditRow, ApprovalCanceledRow } from '../ApprovalAuditRow';
 import { AutoDecisionAuditGroup } from '../AutoDecisionAuditRow';
@@ -337,6 +339,7 @@ export function Timeline({
     return null;
   }, [messages]);
 
+  const modelComparisons = useTurnModelComparisons(taskId, latestAssistantMessageId);
   const isActive = turn ? turn.status === 'running' || turn.status === 'canceling' : false;
 
   // Autoscroll follows the live tail only while the reader is actually parked at the bottom
@@ -764,6 +767,8 @@ export function Timeline({
             const stopped =
               !(showsCurrentOutcome && turn?.status === 'canceled') &&
               historyEndMarkers.stopped.has(message.id);
+            const ids =
+              message.author === 'assistant' ? modelComparisons.get(message.id) : undefined;
             return (
               <div
                 key={projected?.length ? JSON.stringify([taskId, message.turnId]) : message.id}
@@ -779,6 +784,9 @@ export function Timeline({
                     requireDraftAction
                     {...draftAction(message)}
                   />
+                )}
+                {ids !== undefined && ids.turnId === message.turnId && (
+                  <ModelIdComparison selected={ids.selected} reported={ids.reported} />
                 )}
                 {skillNotice}
                 {message.author === 'user' &&

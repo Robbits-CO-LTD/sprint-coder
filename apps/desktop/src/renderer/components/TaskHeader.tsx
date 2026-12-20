@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAppStore } from '../store/appStore';
+import { COMMAND_RUNNING_LABEL, hasRunningCommand } from '../lib/stages';
 import { PanelLeft } from './icons';
 import { TeamGraphButton } from './TeamGraphPanel';
 import { SIDEBAR_SHORTCUT_ARIA, SIDEBAR_SHORTCUT_LABEL } from '../lib/sidebar-preference';
@@ -67,6 +68,13 @@ export function TaskHeader({
       : approvals;
   const approvalCount = visibleApprovals.length;
   const status = approvalCount > 0 ? 'waiting' : activity;
+  const commandRunning = useAppStore(
+    (s) =>
+      (!task.activeTurnId || task.activeTurnId === turn?.turnId) &&
+      hasRunningCommand(turn, s.commandsByTask[task.id]),
+  );
+  const statusLabel =
+    status === 'running' && commandRunning ? COMMAND_RUNNING_LABEL : statusLabels[status];
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState(task.title);
   const [syncedTitle, setSyncedTitle] = useState(task.title);
@@ -149,7 +157,7 @@ export function TaskHeader({
         </button>
       )}
       <span className="sr-only" role="status">
-        {statusLabels[status]}
+        {statusLabel}
       </span>
       {status === 'waiting' ? (
         <button
@@ -170,7 +178,7 @@ export function TaskHeader({
       ) : (
         <span className={'task-header-status task-header-status--' + status} aria-hidden="true">
           <span className="task-header-status-dot" />
-          {statusLabels[status]}
+          {statusLabel}
         </span>
       )}
       {hasTeam && (

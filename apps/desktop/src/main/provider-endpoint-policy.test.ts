@@ -3,8 +3,10 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import {
+  ProviderBaseUrlInputError,
   ProviderEndpointPolicy,
   ProviderEndpointConsentChallenges,
+  ProviderEndpointConsentExpiredError,
   fetchWithProviderEndpointPolicy,
   isLoopbackAddress,
   isPublicAddress,
@@ -14,6 +16,48 @@ import {
 function policy(records: Record<string, readonly ProviderEndpointAddress[]>) {
   return new ProviderEndpointPolicy(async (hostname) => records[hostname] ?? []);
 }
+
+describe('Provider base URL input classification', () => {
+  it.each([
+    ['not-a-url', 'Invalid URL'],
+    ['http://localhost/v1?fixture=yes', 'Provider base URL must not include query or fragment'],
+    ['http://localhost/v1#fixture', 'Provider base URL must not include query or fragment'],
+    ['https://fixture@example.invalid/v1', 'Provider endpoint must not include credentials'],
+    ['file:///fixture', 'Provider endpoint protocol is unsupported'],
+    ['http://example.invalid/v1', 'Custom Provider base URL must use HTTPS or loopback/LAN HTTP'],
+  ])('classifies a static input rejection before lookup: %s', async (input, message) => {
+    const lookup = vi.fn(async () => []);
+    const endpointPolicy = new ProviderEndpointPolicy(lookup);
+    const outcome = endpointPolicy.prepareBaseUrl(input);
+
+    await expect(outcome).rejects.toBeInstanceOf(ProviderBaseUrlInputError);
+    await expect(outcome).rejects.toMatchObject({ name: 'Error', message });
+    await expect(outcome).rejects.not.toHaveProperty('input');
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('accepts a canonical loopback base URL and keeps other errors in their original types', async () => {
+    const lookupFailure = new Error('Synthetic resolver failure');
+    const endpointPolicy = new ProviderEndpointPolicy(async (hostname) => {
+      if (hostname === 'fail.local') throw lookupFailure;
+      return [{ address: '127.0.0.1', family: 4 }];
+    });
+
+    await expect(
+      endpointPolicy.prepareBaseUrl('http://LOCALHOST:49199/v1/'),
+    ).resolves.toMatchObject({
+      canonicalUrl: 'http://localhost:49199/v1',
+    });
+    await expect(endpointPolicy.prepareBaseUrl('http://fail.local/v1')).rejects.toBe(lookupFailure);
+    const forbidden = endpointPolicy.prepareBaseUrl('http://fixture.local/v1');
+    await expect(forbidden).rejects.toThrow('forbidden network address');
+    await expect(forbidden).rejects.not.toBeInstanceOf(ProviderBaseUrlInputError);
+    await expect(endpointPolicy.prepareRequestUrl('not-a-url')).rejects.toBeInstanceOf(TypeError);
+    const request = endpointPolicy.prepareRequestUrl('file:///fixture');
+    await expect(request).rejects.toThrow('protocol is unsupported');
+    await expect(request).rejects.not.toBeInstanceOf(ProviderBaseUrlInputError);
+  });
+});
 
 describe('ProviderEndpointPolicy', () => {
   it.each([
@@ -374,6 +418,105 @@ describe('ProviderEndpointPolicy', () => {
 
     const expired = await challenges.prepare('http://localhost:11434/v1');
     now += 120_001;
+    expect(() => challenges.confirm(expired.challenge, expired.endpoint.digest)).toThrow(
+      'missing or expired',
+    );
+  });
+});
+
+describe('ProviderEndpointConsentChallenges for new connections', () => {
+  const baseUrl = 'http://localhost:11434/v1';
+
+  function setup() {
+    let now = 0;
+    const lookup = vi.fn(async () => [{ address: '127.0.0.1', family: 4 as const }]);
+    const challenges = new ProviderEndpointConsentChallenges(
+      new ProviderEndpointPolicy(lookup),
+      () => now,
+    );
+    return { challenges, lookup, advance: (milliseconds: number) => (now += milliseconds) };
+  }
+
+  it('accepts the exact issuance once at the 120-second boundary', async () => {
+    const { challenges, advance } = setup();
+    const issued = await challenges.prepare(baseUrl);
+    expect(Object.isFrozen(issued)).toBe(true);
+    advance(120_000);
+
+    expect(challenges.confirmForAdd(issued, issued.endpoint.digest)).toBe(issued.endpoint);
+    advance(1);
+    expect(() => challenges.confirmForAdd(issued, issued.endpoint.digest)).toThrow(
+      'missing or expired',
+    );
+  });
+
+  it.each([120_001, 121_000])('identifies expiry at %i ms only once', async (elapsed) => {
+    const { challenges, advance } = setup();
+    const issued = await challenges.prepare(baseUrl);
+    advance(elapsed);
+    const confirm = () => challenges.confirmForAdd(issued, issued.endpoint.digest);
+
+    expect(confirm).toThrow(ProviderEndpointConsentExpiredError);
+    expect(confirm).toThrow('missing or expired');
+  });
+
+  it('identifies expiry after pruning and confirms a fresh validation exactly once', async () => {
+    const { challenges, lookup, advance } = setup();
+    const expired = await challenges.prepare(baseUrl);
+    advance(121_000);
+    const fresh = await challenges.prepare(baseUrl);
+    expect(lookup).toHaveBeenCalledTimes(2);
+
+    expect(() => challenges.confirmForAdd({ ...expired }, expired.endpoint.digest)).toThrow(
+      'missing or expired',
+    );
+    const confirmExpired = () => challenges.confirmForAdd(expired, expired.endpoint.digest);
+    expect(confirmExpired).toThrow(ProviderEndpointConsentExpiredError);
+    expect(confirmExpired).toThrow('missing or expired');
+    const confirmFresh = () => challenges.confirmForAdd(fresh, fresh.endpoint.digest);
+    expect(confirmFresh()).toBe(fresh.endpoint);
+    expect(confirmFresh).toThrow('missing or expired');
+  });
+
+  it.each([false, true])('forgets a canceled issuance (pruned: %s)', async (pruned) => {
+    const { challenges, advance } = setup();
+    const issued = await challenges.prepare(baseUrl);
+    advance(121_000);
+    if (pruned) await challenges.prepare(baseUrl);
+    challenges.cancelForAdd(issued);
+
+    expect(() => challenges.confirmForAdd(issued, issued.endpoint.digest)).toThrow(
+      'missing or expired',
+    );
+  });
+
+  it('consumes the issuance on digest mismatch and ignores different references', async () => {
+    const { challenges } = setup();
+    const issued = await challenges.prepare(baseUrl);
+    const copy = { ...issued };
+    challenges.cancelForAdd(copy);
+    expect(() => challenges.confirmForAdd(copy, issued.endpoint.digest)).toThrow(
+      'missing or expired',
+    );
+    expect(() => challenges.confirmForAdd(issued, '0'.repeat(64))).toThrow('digest does not match');
+    expect(() => challenges.confirmForAdd(issued, issued.endpoint.digest)).toThrow(
+      'missing or expired',
+    );
+  });
+
+  it('preserves the legacy confirmation and cancellation behavior', async () => {
+    const { challenges, advance } = setup();
+    const valid = await challenges.prepare(baseUrl);
+    const canceled = await challenges.prepare(baseUrl);
+    const expired = await challenges.prepare(baseUrl);
+    advance(120_000);
+    expect(challenges.confirm(valid.challenge, valid.endpoint.digest)).toBe(valid.endpoint);
+    challenges.cancel(canceled.challenge);
+    expect(() => challenges.confirm(canceled.challenge, canceled.endpoint.digest)).toThrow(
+      'missing or expired',
+    );
+    advance(1);
+    await challenges.prepare(baseUrl);
     expect(() => challenges.confirm(expired.challenge, expired.endpoint.digest)).toThrow(
       'missing or expired',
     );
