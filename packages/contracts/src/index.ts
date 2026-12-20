@@ -4204,6 +4204,45 @@ export const commandResultSchema = <T extends z.ZodType>(value: T) =>
     z.object({ ok: z.literal(false), requestId: idSchema, error: publicErrorSchema }).strict(),
   ]);
 
+export const providerProfileConnectionCreateGuidance = {
+  PROVIDER_CONSENT_EXPIRED:
+    '許可の有効期限（2分）が切れました。接続先を確認し、もう一度追加して許可してください。',
+  USER_CANCELED: '接続先の許可をキャンセルしました。',
+  INVALID_REQUEST: '接続先のURLを確認してください。',
+} as const;
+
+const providerConsentExpiredErrorSchema = z.strictObject({
+  code: z.literal('PROVIDER_CONSENT_EXPIRED'),
+  userMessage: z.literal(providerProfileConnectionCreateGuidance.PROVIDER_CONSENT_EXPIRED),
+  retryable: z.literal(false),
+});
+
+export const providerProfileConnectionCreateGuidanceErrorSchema = z.discriminatedUnion('code', [
+  providerConsentExpiredErrorSchema,
+  z.strictObject({
+    code: z.literal('USER_CANCELED'),
+    userMessage: z.literal(providerProfileConnectionCreateGuidance.USER_CANCELED),
+    retryable: z.literal(false),
+  }),
+  z.strictObject({
+    code: z.literal('INVALID_REQUEST'),
+    userMessage: z.literal(providerProfileConnectionCreateGuidance.INVALID_REQUEST),
+    retryable: z.literal(false),
+  }),
+]);
+
+export const providerProfileConnectionCreateResultSchema = z.union([
+  commandResultSchema(providerConnectionSchema),
+  z.strictObject({
+    ok: z.literal(false),
+    requestId: idSchema,
+    error: providerConsentExpiredErrorSchema,
+  }),
+]);
+export type ProviderProfileConnectionCreateResult = z.infer<
+  typeof providerProfileConnectionCreateResultSchema
+>;
+
 export const graphRenderInputSchema = z
   .object({ taskId: idSchema, diagram: z.record(z.string(), z.unknown()) })
   .strict();

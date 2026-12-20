@@ -54,6 +54,7 @@ import {
   providerConnectionModelReleaseUpdateInputSchema,
   providerConnectionRateLimitLowerInputSchema,
   providerProfileConnectionCreateInputSchema,
+  providerProfileConnectionCreateResultSchema,
   providerProfileSchema,
   projectAssignTaskInputSchema,
   projectContextManifestGetInputSchema,
@@ -241,9 +242,13 @@ async function invokeEnvelope<TInput, TOutput>(
       ? { requestId, operationId, payload: parsedPayload }
       : { requestId, operationId, taskId: scopedTaskId, payload: parsedPayload };
   const validatedEnvelope = commandEnvelopeSchema(inputSchema).parse(envelope);
-  const result = commandResultSchema(outputSchema).parse(
-    await ipcRenderer.invoke(channel, validatedEnvelope),
-  ) as CommandResult<TOutput>;
+  const rawResult: unknown = await ipcRenderer.invoke(channel, validatedEnvelope);
+  if (channel === IPC_CHANNELS.providersCreateProfileConnection) {
+    const providerResult = providerProfileConnectionCreateResultSchema.parse(rawResult);
+    if (providerResult.requestId !== requestId) throw new Error('IPC response correlation failed');
+    if (!providerResult.ok) throw new Error(providerResult.error.userMessage);
+  }
+  const result = commandResultSchema(outputSchema).parse(rawResult) as CommandResult<TOutput>;
   if (result.requestId !== requestId) throw new Error('IPC response correlation failed');
   if (!result.ok) {
     // Electron copies Error.message across contextBridge but drops custom fields such as code.

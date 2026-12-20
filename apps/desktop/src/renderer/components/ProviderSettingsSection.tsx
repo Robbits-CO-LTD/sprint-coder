@@ -7,6 +7,7 @@ import type {
   ProviderVerificationStatus,
 } from '@sprint-coder/contracts';
 import { useAppStore } from '../store/appStore';
+import { providerProfileConnectionCreateGuidance } from '@sprint-coder/contracts';
 import { providerStorageGuidance } from '../../provider-storage-guidance';
 import { ChevronDown, Eye, EyeOff, Plus, RefreshCw, X } from './icons';
 import { ModelAuthorIcon } from './ModelAuthorIcon';
@@ -453,6 +454,14 @@ export function hasOptionalProviderFields(state: {
 }
 
 export function providerCreateErrorMessage(error: unknown): string {
+  if (error !== null && typeof error === 'object' && 'message' in error) {
+    // Electron preserves Error.message across the bridge, not custom Error properties.
+    const message = error.message;
+    const consentGuidance = Object.values(providerProfileConnectionCreateGuidance).find(
+      (guidance) => guidance === message,
+    );
+    if (consentGuidance !== undefined) return consentGuidance;
+  }
   const errorText = String(error);
   const guidance = Object.values(providerStorageGuidance).find((message) =>
     errorText.includes(message),
