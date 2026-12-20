@@ -2379,3 +2379,117 @@ it('shows each recorded outcome again after reselecting a saved history', async 
     }
   });
 });
+
+it.each([
+  [undefined, false],
+  ['api_credentials', false],
+  ['api_credentials', true],
+] as const)(
+  'shows the current failure once without losing its details (%s, reasoning %s)',
+  async (failureReason, hasReasoning) => {
+    const taskId = 'task-1';
+    const turnId = 'turn-1';
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    send({
+      type: 'turn.accepted',
+      taskId,
+      turnId,
+      seq: 1,
+      userMessage: message({ id: 'failed-now', content: '失敗する依頼' }),
+    });
+    send({
+      type: 'turn.completed',
+      taskId,
+      turnId,
+      seq: 2,
+      state: 'failed',
+      diff: [],
+      ...(failureReason !== undefined && { failureReason }),
+    });
+    if (hasReasoning)
+      useAppStore.setState({ reasoningSeenByTurn: { [turnId]: { seen: true, truncated: false } } });
+    await render((root) => {
+      expect(root.querySelectorAll('[data-testid="turn-failure-marker"]')).toHaveLength(1);
+      const card = root.querySelector('[data-testid="run-card"]');
+      if (hasReasoning) {
+        expect(card?.querySelector('[data-testid="run-card-reasoning-toggle"]')?.textContent).toBe(
+          '実行の詳細',
+        );
+        expect(card?.textContent).not.toContain('失敗');
+      } else {
+        expect(card).toBeNull();
+      }
+      expect(root.textContent).toContain(
+        failureReason === undefined ? '原因は記録されていません' : '接続設定を開く',
+      );
+    });
+  },
+);
+
+it.each(['canceled', 'interrupted'] as const)(
+  'keeps the current %s outcome when activity replaces the RunCard',
+  async (state) => {
+    const taskId = 'task-1';
+    const turnId = 'turn-1';
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    send({ type: 'turn.accepted', taskId, turnId, seq: 1, userMessage: message({ id: 'u' }) });
+    useAppStore.setState({
+      teamByTask: {
+        [taskId]: {
+          team: {
+            id: 'team-1',
+            taskId,
+            state: 'active',
+            leaderAgentId: 'leader',
+            budget: {},
+            revision: 1,
+            createdAt: '2026-10-18T00:00:00.000Z',
+            updatedAt: '2026-10-18T00:00:01.000Z',
+            policy: {
+              maxAgentDepth: 2,
+              maxConcurrentExecutions: 4,
+              allowWorkerDirectMessages: false,
+              budgetMode: 'bounded',
+            },
+          },
+          workers: [],
+          executions: [],
+          missions: [],
+          messages: [],
+          budgets: [],
+          activities: [
+            {
+              id: 'activity-1',
+              teamId: 'team-1',
+              seq: 1,
+              type: 'worker_hired',
+              actorAgentId: null,
+              actorRole: null,
+              subjectAgentId: null,
+              subjectRole: null,
+              executionId: null,
+              attemptId: null,
+              status: null,
+              queueReason: null,
+              attemptOrdinal: null,
+              terminalReason: null,
+              connectionId: null,
+              requestedProvider: null,
+              requestedModel: null,
+              modelSelectionReason: null,
+              recordedAt: '2026-10-18T00:00:01.000Z',
+            },
+          ],
+        },
+      },
+    });
+    send({ type: 'turn.completed', taskId, turnId, seq: 2, state, diff: [] });
+    await render((root) => {
+      expect(root.querySelector('[data-testid="run-card"]')).toBeNull();
+      const marker = state === 'canceled' ? 'turn-stopped-marker' : 'turn-interrupted-marker';
+      const markers = root.querySelectorAll('[data-testid="' + marker + '"]');
+      expect(markers).toHaveLength(1);
+      expect(markers[0]?.textContent).toContain('回答の前に');
+    });
+  },
+);

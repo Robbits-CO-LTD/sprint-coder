@@ -31,11 +31,13 @@ export function RunCard({
   taskId,
   onStop,
   variant = 'main',
+  failureShownInHistory = false,
 }: {
   turn: TurnRuntimeState;
   taskId: string;
   onStop: () => void;
   variant?: 'main' | 'node';
+  failureShownInHistory?: boolean;
 }) {
   const isRunning = turn.status === 'running';
   const isActive = isRunning || turn.status === 'canceling';
@@ -68,10 +70,16 @@ export function RunCard({
   // `waiting_approval` replaces the label outright: the turn is stopped waiting for the user, and
   // calling that "思考中" would blame the model for the user's turn.
   const teamProgress = isRunning ? teamRunProgress(team) : null;
-  const label = runtimeStarting
-    ? '起動中'
-    : (teamProgress?.label ??
-      (isRunning && turn.stage === 'waiting_approval' ? '承認待ち' : TITLE_BY_STATUS[turn.status]));
+  const detailsOnly = failureShownInHistory && turn.status === 'failed';
+  if (detailsOnly && !hasReasoning) return null;
+  const label = detailsOnly
+    ? '実行の詳細'
+    : runtimeStarting
+      ? '起動中'
+      : (teamProgress?.label ??
+        (isRunning && turn.stage === 'waiting_approval'
+          ? '承認待ち'
+          : TITLE_BY_STATUS[turn.status]));
   const stageLabel = runtimeStarting
     ? 'Runtime起動待ち'
     : (teamProgress?.detail ??
