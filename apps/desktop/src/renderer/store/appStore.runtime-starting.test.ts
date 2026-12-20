@@ -16,6 +16,7 @@ describe('Runtime starting projection', () => {
       sendingByTask: {},
       turnByTask: {},
       lastSeqByTask: { [taskId]: 0 },
+      selectedTaskId: taskId,
       stageAnnouncement: '',
     });
   });

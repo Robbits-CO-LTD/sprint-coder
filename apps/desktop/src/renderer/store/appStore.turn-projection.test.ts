@@ -64,6 +64,29 @@ function delta(seq: number, text: string, taskId = 'task-a', turnId = 'turn-a'):
   return { type: 'message.delta', taskId, turnId, seq, messageId: 'reply', delta: text };
 }
 
+function lateApproval(taskId: string, turnId: string) {
+  return {
+    id: 'old-approval',
+    taskId,
+    turnId,
+    callId: 'old-call',
+    state: 'pending' as const,
+    decision: null,
+    revision: 0,
+    policyEpoch: 0,
+    toolName: 'read_file',
+    reason: 'test',
+    target: 'fixture.txt',
+    impact: 'read',
+    execution: 'fixture',
+    risk: 'low' as const,
+    capability: 'workspace.read' as const,
+    challenge: 'old-challenge',
+    createdAt,
+    expiresAt: createdAt,
+  };
+}
+
 describe('Task Turn subscription projection boundary', () => {
   beforeEach(() =>
     useAppStore.setState({
@@ -702,6 +725,96 @@ describe('Task Turn subscription projection boundary', () => {
       ).toHaveLength(1);
     },
   );
+
+  it('keeps live progress with the selected task through background stages and completion', async () => {
+    const h = harness([Promise.resolve(snapshot(1, 'turn-b')), Promise.resolve(snapshot(1))]);
+    await useAppStore.getState().selectTask('task-b');
+    const oldTurn = useAppStore.getState().turnByTask['task-b'];
+    await useAppStore.getState().selectTask('task-a');
+    const send = h.subscriptions.at(-1)!.listener;
+    send({ type: 'stage.changed', taskId: 'task-a', turnId: 'turn-a', stage: 'planning', seq: 2 });
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.planning);
+    useAppStore.setState((state) => ({ turnByTask: { ...state.turnByTask, 'task-b': oldTurn } }));
+    handleTurnEvent(
+      'task-b',
+      { type: 'stage.changed', taskId: 'task-b', turnId: 'turn-b', stage: 'executing', seq: 2 },
+      useAppStore.setState,
+    );
+    expect(useAppStore.getState().turnByTask['task-b']?.stage).toBe('executing');
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.planning);
+    handleTurnEvent(
+      'task-b',
+      {
+        type: 'turn.completed',
+        taskId: 'task-b',
+        turnId: 'turn-b',
+        seq: 3,
+        state: 'completed',
+        diff: [],
+      },
+      useAppStore.setState,
+    );
+    expect(useAppStore.getState().turnByTask['task-b']?.status).toBe('completed');
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.planning);
+  });
+
+  it('clears the previous announcement when selecting a different task', async () => {
+    const h = harness([Promise.resolve(snapshot(1)), Promise.resolve(snapshot(1, 'turn-b'))]);
+    await useAppStore.getState().selectTask('task-a');
+    h.subscriptions.at(-1)!.listener({
+      type: 'stage.changed',
+      taskId: 'task-a',
+      turnId: 'turn-a',
+      stage: 'waiting_approval',
+      seq: 2,
+    });
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.waiting_approval);
+    await useAppStore.getState().selectTask('task-b');
+    expect(useAppStore.getState().stageAnnouncement).toBe('');
+  });
+
+  it('does not project a late approval onto a different live turn', async () => {
+    const taskId = 'task-progress';
+    const turnId = 'turn-current';
+    const h = harness([Promise.resolve(snapshot(1, turnId, ''))]);
+    await useAppStore.getState().selectTask(taskId);
+    const send = h.subscriptions[0]!.listener;
+    send({ type: 'stage.changed', seq: 2, taskId, turnId, stage: 'planning' });
+    const approval = lateApproval(taskId, 'turn-old');
+    send({
+      type: 'approval.requested',
+      seq: 3,
+      taskId,
+      turnId: approval.turnId,
+      approvalId: approval.id,
+      approval,
+    });
+    expect(useAppStore.getState().turnByTask[taskId]?.stage).toBe('planning');
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.planning);
+    expect(useAppStore.getState().approvalsByTask[taskId]).toContainEqual(approval);
+  });
+
+  it('restores the current approval stage if stopping fails after the request arrives', async () => {
+    const taskId = 'task-progress';
+    const turnId = 'turn-current';
+    const h = harness([Promise.resolve(snapshot(1, turnId, ''))]);
+    const failure = deferred<void>();
+    h.cancel.mockReturnValueOnce(failure.promise);
+    await useAppStore.getState().selectTask(taskId);
+    const send = h.subscriptions[0]!.listener;
+    const canceling = useAppStore.getState().cancelActiveTurn(taskId);
+    const approval = lateApproval(taskId, turnId);
+    send({ type: 'approval.requested', seq: 2, taskId, turnId, approvalId: approval.id, approval });
+    expect(useAppStore.getState().turnByTask[taskId]?.status).toBe('canceling');
+    expect(useAppStore.getState().stageAnnouncement).not.toBe(STAGE_LABEL.waiting_approval);
+    failure.reject(new Error('synthetic cancellation failure'));
+    await expect(canceling).resolves.toBe(false);
+    expect(useAppStore.getState().turnByTask[taskId]).toMatchObject({
+      status: 'running',
+      stage: 'waiting_approval',
+    });
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.waiting_approval);
+  });
 
   it('keeps approval waiting only while this turn has another pending card', async () => {
     const taskId = 'task-progress';

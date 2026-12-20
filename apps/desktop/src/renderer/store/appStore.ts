@@ -1053,7 +1053,7 @@ export function handleTurnEvent(
             ),
           },
           ...taskTurnEventUpdate(state, taskId, ev, Date.now()),
-          stageAnnouncement: 'Runtime起動待ち',
+          ...(state.selectedTaskId === taskId && { stageAnnouncement: 'Runtime起動待ち' }),
         };
       });
       break;
@@ -1064,7 +1064,10 @@ export function handleTurnEvent(
         if (!turn || turn.turnId !== ev.turnId) return {};
         return {
           ...taskTurnEventUpdate(state, taskId, ev, Date.now()),
-          stageAnnouncement: STAGE_LABEL[ev.stage],
+          ...(state.selectedTaskId === taskId &&
+            turn.status === 'running' && {
+              stageAnnouncement: STAGE_LABEL[ev.stage],
+            }),
         };
       });
       break;
@@ -1079,7 +1082,11 @@ export function handleTurnEvent(
           ],
         },
         ...taskTurnEventUpdate(state, taskId, ev, Date.now()),
-        stageAnnouncement: STAGE_LABEL.waiting_approval,
+        ...(state.selectedTaskId === taskId &&
+          state.turnByTask[taskId]?.turnId === ev.turnId &&
+          state.turnByTask[taskId]?.status === 'running' && {
+            stageAnnouncement: STAGE_LABEL.waiting_approval,
+          }),
       }));
       break;
     }
@@ -1095,7 +1102,7 @@ export function handleTurnEvent(
         // evidence that any tool started, and an older card cannot resume a different Turn.
         const resumed =
           turn?.turnId === ev.turnId &&
-          turn.status === 'running' &&
+          (turn.status === 'running' || turn.status === 'canceling') &&
           turn.stage === 'waiting_approval' &&
           approvals.some(({ id, turnId }) => id === ev.approvalId && turnId === ev.turnId) &&
           !pending.some(({ turnId }) => turnId === ev.turnId);
@@ -1103,7 +1110,10 @@ export function handleTurnEvent(
           approvalsByTask: { ...state.approvalsByTask, [taskId]: pending },
           ...(resumed && {
             turnByTask: { ...state.turnByTask, [taskId]: { ...turn, stage: 'executing' } },
-            ...(state.selectedTaskId === taskId && { stageAnnouncement: STAGE_LABEL.executing }),
+            ...(state.selectedTaskId === taskId &&
+              turn.status === 'running' && {
+                stageAnnouncement: STAGE_LABEL.executing,
+              }),
           }),
           // A withdrawn card also belongs in history; it was left unanswered, not run.
           approvalHistoryByTask:
@@ -1323,7 +1333,7 @@ export function handleTurnEvent(
           state.contextInput.accepted === ev.turnId
             ? { contextInput: null }
             : {}),
-          stageAnnouncement: finalStateLabel(ev.state),
+          ...(state.selectedTaskId === taskId && { stageAnnouncement: finalStateLabel(ev.state) }),
           ...(ev.state === 'interrupted'
             ? {
                 interruptedTurnIdsByTask: {
@@ -2437,6 +2447,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       set((state) => ({
         selectedTaskId: taskId,
+        ...(state.selectedTaskId !== taskId && { stageAnnouncement: '' }),
         terminalTurnsByTask: { ...state.terminalTurnsByTask, [taskId]: new Map() },
         contextInput: null,
         loadingMessages: true,
@@ -4009,6 +4020,10 @@ export const useAppStore = create<AppState>((set, get) => {
                   [taskId]: { ...currentTurn, status: 'running' },
                 }
               : state.turnByTask,
+            ...(restoreTurn &&
+              state.selectedTaskId === taskId && {
+                stageAnnouncement: STAGE_LABEL[currentTurn.stage],
+              }),
             error: describeError(err),
           };
         });
@@ -4043,6 +4058,10 @@ export const useAppStore = create<AppState>((set, get) => {
                   [taskId]: { ...current, status: 'running' },
                 }
               : state.turnByTask,
+            ...(shouldRestore &&
+              state.selectedTaskId === taskId && {
+                stageAnnouncement: STAGE_LABEL[current.stage],
+              }),
             error: describeError(err),
           };
         });
