@@ -786,6 +786,12 @@ function upsertCommand(
   );
 }
 
+function isTerminalCommand({ state }: CommandSummary): boolean {
+  return (
+    state === 'exited' || state === 'canceled' || state === 'failed' || state === 'interrupted'
+  );
+}
+
 function mergeRestoredCommands(
   restored: readonly CommandCardState[],
   live: readonly CommandCardState[],
@@ -793,8 +799,18 @@ function mergeRestoredCommands(
   const merged = new Map(restored.map((card) => [card.command.id, card]));
   for (const card of live) {
     const persisted = merged.get(card.command.id);
-    if (persisted === undefined || card.tail.lastOutputSeq > persisted.tail.lastOutputSeq)
+    if (persisted === undefined) {
       merged.set(card.command.id, card);
+      continue;
+    }
+    const newerTail = card.tail.lastOutputSeq > persisted.tail.lastOutputSeq ? card : persisted;
+    // An unavailable output tail must not roll back a known terminal state.
+    const command = isTerminalCommand(persisted.command)
+      ? persisted.command
+      : isTerminalCommand(card.command)
+        ? card.command
+        : newerTail.command;
+    merged.set(card.command.id, { command, tail: newerTail.tail });
   }
   return [...merged.values()].sort((left, right) =>
     left.command.createdAt.localeCompare(right.command.createdAt),

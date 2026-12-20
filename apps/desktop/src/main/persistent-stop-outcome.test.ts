@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -98,13 +99,15 @@ it('reopens only stop evidence anchored to the saved persistent cancellation', (
   }
 });
 
-it('adds the stop-evidence table to a pre-v115 database without relabeling old cancellations', () => {
+it('upgrades v114 without losing model evidence or relabeling old cancellations', () => {
   const dir = mkdtempSync(join(tmpdir(), 'sprint-coder-pre-v115-stop-evidence-'));
   const path = join(dir, 'synthetic.sqlite3');
   try {
     const baseline = new SqlitePersistenceClient(path, undefined, undefined, dir);
     let taskId: string;
     let original: ReturnType<SqlitePersistenceClient['listEventsAfter']>;
+    let modelTaskId: string;
+    let modelPair: ReturnType<SqlitePersistenceClient['listModelComparisons']>[number];
     try {
       baseline.setRuntime('codex');
       taskId = baseline.createTask('A pre-migration task').id;
@@ -114,6 +117,60 @@ it('adds the stop-evidence table to a pre-v115 database without relabeling old c
       });
       baseline.cancelTurnAndFinishGoal(taskId, turnId);
       original = baseline.listEventsAfter(taskId, 0);
+
+      modelTaskId = baseline.createTask('A pre-migration model comparison').id;
+      const now = new Date().toISOString();
+      const connection = baseline.createProviderConnection({
+        id: 'localai:projection',
+        providerId: 'localai',
+        runtimeKind: 'openai_compatible',
+        displayName: 'Projection',
+        enabled: true,
+        secretReference: null,
+        verification: { status: 'unverified', verifiedAt: null, expiresAt: null, message: null },
+        rateLimit: {
+          mode: 'auto',
+          maxConcurrentRequests: 2,
+          requestsPerMinute: null,
+          tokensPerMinute: null,
+          lastObservedRateLimitHeaders: null,
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+      baseline.setTaskModelSelection(modelTaskId, {
+        connectionId: connection.id,
+        requestedProvider: connection.providerId,
+        requestedModel: 'alpha',
+      });
+      const { turnId: comparedTurnId } = baseline.startTurn(modelTaskId, 'Compare model IDs');
+      for (const stage of ['understanding', 'planning', 'executing', 'synthesizing'] as const)
+        baseline.changeStage(modelTaskId, comparedTurnId, stage);
+      const messageId = randomUUID();
+      baseline.appendDelta(modelTaskId, comparedTurnId, messageId, 'A completed answer');
+      modelPair = {
+        taskId: modelTaskId,
+        turnId: comparedTurnId,
+        messageId,
+        selected: 'alpha',
+        reported: 'beta',
+      };
+      baseline.completeTurnAndFinishGoal(
+        modelTaskId,
+        comparedTurnId,
+        'completed',
+        undefined,
+        undefined,
+        {
+          taskId: modelTaskId,
+          turnId: comparedTurnId,
+          selected: modelPair.selected,
+          reported: modelPair.reported,
+          providerId: connection.providerId,
+          connectionId: connection.id,
+        },
+      );
+      expect(baseline.listModelComparisons(modelTaskId)).toEqual([modelPair]);
     } finally {
       baseline.close();
     }
@@ -130,6 +187,7 @@ it('adds the stop-evidence table to a pre-v115 database without relabeling old c
       const reopened = new SqlitePersistenceClient(path, undefined, undefined, dir);
       try {
         expect(reopened.listEventsAfter(taskId, 0)).toEqual(original);
+        expect(reopened.listModelComparisons(modelTaskId)).toEqual([modelPair]);
         const entries = reopened.readPersistentHistory(taskId);
         expect(entries).toHaveLength(1);
         expect(entries[0]?.terminal?.state).toBe('canceled');
@@ -137,6 +195,22 @@ it('adds the stop-evidence table to a pre-v115 database without relabeling old c
       } finally {
         reopened.close();
       }
+    }
+    const migrated = new Database(path, { fileMustExist: true, readonly: true });
+    try {
+      expect(
+        migrated
+          .prepare(
+            'SELECT version, checksum FROM schema_migrations WHERE version >= 114 ORDER BY version',
+          )
+          .all(),
+      ).toEqual([
+        { version: 114, checksum: 'turn-model-comparisons-v114' },
+        { version: 115, checksum: 'persistent-stop-outcome-v115' },
+      ]);
+      expect(migrated.pragma('foreign_key_check')).toEqual([]);
+    } finally {
+      migrated.close();
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

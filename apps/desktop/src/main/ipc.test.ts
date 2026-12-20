@@ -9495,6 +9495,7 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.turnsStopAndSend]: turnStopAndSendInputSchema,
   [IPC_CHANNELS.turnsCancel]: turnCancelInputSchema,
   [IPC_CHANNELS.turnsSnapshot]: taskIdPayloadSchema,
+  [IPC_CHANNELS.turnsReadPersistentHistory]: taskIdPayloadSchema,
   [IPC_CHANNELS.turnsListModelComparisons]: taskIdPayloadSchema,
   [IPC_CHANNELS.turnsSubscribe]: turnSubscriptionInputSchema,
 };
@@ -10309,6 +10310,82 @@ describe('Ollama empty-round integration', () => {
       }
     },
   );
+});
+
+describe('Provider completion when model comparison is unavailable', () => {
+  it('finishes the active turn without comparison evidence', async () => {
+    const turnRuntimes = new Map([['turn', 'provider']]);
+    const finishAndAdvance = vi.fn((_taskId: string, turnId: string) => {
+      turnRuntimes.delete(turnId);
+    });
+    const router = Object.assign(Object.create(IpcRouter.prototype), {
+      turnRuntimes,
+      persistence: {},
+      mailbox: { run: async (_taskId: string, action: () => unknown) => action() },
+      finishAndAdvance,
+    });
+    const complete = Reflect.get(IpcRouter.prototype, 'completeProviderTeamTurn') as (
+      this: unknown,
+      taskId: string,
+      turnId: string,
+      input: string,
+      messageId: string,
+      synthesizing: boolean,
+      aggregateUsage: undefined,
+      publishInput: undefined,
+      finalComparison: () => undefined,
+    ) => Promise<'completed' | 'failed'>;
+
+    await complete.call(
+      router,
+      'task',
+      'turn',
+      'ordinary provider request',
+      'message',
+      false,
+      undefined,
+      undefined,
+      () => undefined,
+    );
+
+    expect(finishAndAdvance).toHaveBeenCalledWith('task', 'turn', 'completed');
+    expect(turnRuntimes.has('turn')).toBe(false);
+  });
+
+  it('does not finish a turn whose comparison callback marks it stale', async () => {
+    const finishAndAdvance = vi.fn();
+    const router = Object.assign(Object.create(IpcRouter.prototype), {
+      turnRuntimes: new Map([['turn', 'provider']]),
+      persistence: {},
+      mailbox: { run: async (_taskId: string, action: () => unknown) => action() },
+      finishAndAdvance,
+    });
+    const complete = Reflect.get(IpcRouter.prototype, 'completeProviderTeamTurn') as (
+      this: unknown,
+      taskId: string,
+      turnId: string,
+      input: string,
+      messageId: string,
+      synthesizing: boolean,
+      aggregateUsage: undefined,
+      publishInput: undefined,
+      finalComparison: () => null,
+    ) => Promise<'completed' | 'failed'>;
+
+    await complete.call(
+      router,
+      'task',
+      'turn',
+      'ordinary provider request',
+      'message',
+      false,
+      undefined,
+      undefined,
+      () => null,
+    );
+
+    expect(finishAndAdvance).not.toHaveBeenCalled();
+  });
 });
 
 describe('Turn completion when Edit Saga verification evidence is missing', () => {

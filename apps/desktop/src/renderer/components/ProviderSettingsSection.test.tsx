@@ -361,7 +361,7 @@ describe('createConnection', () => {
 describe('providerCreateErrorMessage', () => {
   it('distinguishes an expired or canceled consent from invalid input after the bridge', () => {
     for (const message of [
-      '許可の有効期限（2分）が切れました。接続先を確認し、もう一度追加して許可してください。',
+      '確認画面の操作期限（2分）が切れました。接続先を確認し、もう一度追加して許可してください。承認すると、この接続先への許可が保存されます。',
       '接続先の許可をキャンセルしました。',
       '接続先のURLを確認してください。',
     ]) {

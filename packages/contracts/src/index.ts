@@ -2735,6 +2735,8 @@ export const persistentHistoryEntrySchema = z
   );
 export type PersistentHistoryEntry = z.infer<typeof persistentHistoryEntrySchema>;
 
+// Ports and persisted turn_events still use this strict shape. Older preload
+// readers discard the entire completion when they see any new property.
 const turnCompletedSchema = z
   .object({
     type: z.literal('turn.completed'),
@@ -2743,6 +2745,7 @@ const turnCompletedSchema = z
     message: chatMessageSchema.optional(),
     failureReason: turnFailureReasonSchema.optional(),
     diff: z.array(turnDiffEntrySchema),
+    // A live resolution can include a fallback. It is never proof of a report.
     resolvedModel: z.string().min(1).max(128).optional(),
   })
   .strict();
@@ -2757,6 +2760,8 @@ export function isComparisonModelId(value: unknown): value is string {
 
 const comparisonIdSchema = z.string().refine(isComparisonModelId).nullable();
 
+// Only Main can attach a committed pair. Missing and withheld reports stay
+// null even if the legacy resolution was filled in from the selection.
 export const comparedTurnCompletionSchema = turnCompletedSchema
   .omit({ failureReason: true })
   .extend({
@@ -2885,24 +2890,7 @@ export const turnEventSchema = z.discriminatedUnion('type', [
       fragmentId: idSchema,
     })
     .strict(),
-  z
-    .object({
-      type: z.literal('turn.completed'),
-      ...turnEventBase,
-      state: z.enum(['completed', 'canceled', 'failed', 'interrupted']),
-      message: chatMessageSchema.optional(),
-      failureReason: turnFailureReasonSchema.optional(),
-      diff: z.array(turnDiffEntrySchema),
-      // Additive, optional: the concrete model id the Claude CLI actually resolved for this turn
-      // (from the stream-json `system/init` event's `model` field, captured by
-      // ClaudeJsonlNormalizer and threaded through the canonical protocol's `completed` event —
-      // see runtime-host/protocol.ts). Absent for Codex/mock turns and whenever the Claude CLI's
-      // init event didn't carry a model string. Not persisted to the turns table — this is a
-      // live, in-memory-only surface (IpcRouter.finishAndAdvance) for the Composer's model chip
-      // tooltip, not a historical record.
-      resolvedModel: z.string().min(1).max(128).optional(),
-    })
-    .strict(),
+  turnCompletedSchema,
   // The user saved their own edit to a Workspace file (issue #43).
   //
   // Task-level, with no turnId, and deliberately NOT folded into `files.changed`. That event is the
@@ -4274,6 +4262,45 @@ export const commandResultSchema = <T extends z.ZodType>(value: T) =>
       .strict(),
     z.object({ ok: z.literal(false), requestId: idSchema, error: publicErrorSchema }).strict(),
   ]);
+
+export const providerProfileConnectionCreateGuidance = {
+  PROVIDER_CONSENT_EXPIRED:
+    '確認画面の操作期限（2分）が切れました。接続先を確認し、もう一度追加して許可してください。承認すると、この接続先への許可が保存されます。',
+  USER_CANCELED: '接続先の許可をキャンセルしました。',
+  INVALID_REQUEST: '接続先のURLを確認してください。',
+} as const;
+
+const providerConsentExpiredErrorSchema = z.strictObject({
+  code: z.literal('PROVIDER_CONSENT_EXPIRED'),
+  userMessage: z.literal(providerProfileConnectionCreateGuidance.PROVIDER_CONSENT_EXPIRED),
+  retryable: z.literal(false),
+});
+
+export const providerProfileConnectionCreateGuidanceErrorSchema = z.discriminatedUnion('code', [
+  providerConsentExpiredErrorSchema,
+  z.strictObject({
+    code: z.literal('USER_CANCELED'),
+    userMessage: z.literal(providerProfileConnectionCreateGuidance.USER_CANCELED),
+    retryable: z.literal(false),
+  }),
+  z.strictObject({
+    code: z.literal('INVALID_REQUEST'),
+    userMessage: z.literal(providerProfileConnectionCreateGuidance.INVALID_REQUEST),
+    retryable: z.literal(false),
+  }),
+]);
+
+export const providerProfileConnectionCreateResultSchema = z.union([
+  commandResultSchema(providerConnectionSchema),
+  z.strictObject({
+    ok: z.literal(false),
+    requestId: idSchema,
+    error: providerConsentExpiredErrorSchema,
+  }),
+]);
+export type ProviderProfileConnectionCreateResult = z.infer<
+  typeof providerProfileConnectionCreateResultSchema
+>;
 
 export const graphRenderInputSchema = z
   .object({ taskId: idSchema, diagram: z.record(z.string(), z.unknown()) })
@@ -5911,8 +5938,8 @@ export const IPC_CHANNELS = {
   turnsStopAndSend: 'sprint-coder:turns:stop-and-send',
   turnsCancel: 'sprint-coder:turns:cancel',
   turnsSnapshot: 'sprint-coder:turns:snapshot',
-  turnsListModelComparisons: 'sprint-coder:turns:list-model-comparisons',
   turnsReadPersistentHistory: 'sprint-coder:turns:read-persistent-history',
+  turnsListModelComparisons: 'sprint-coder:turns:list-model-comparisons',
   turnsSubscribe: 'sprint-coder:turns:subscribe',
   turnsPort: 'sprint-coder:turns:port',
 } as const;

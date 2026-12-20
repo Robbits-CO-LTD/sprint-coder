@@ -148,6 +148,70 @@ describe('Task Turn subscription projection boundary', () => {
     expect(owner()).toBeUndefined();
   });
 
+  it.each([
+    ['persisted terminal, newer cached output', true],
+    ['live terminal, equal output sequence', false],
+  ])('preserves command completion on task reselection: %s', async (_, persistedTerminal) => {
+    const taskId = 'task-a';
+    const turnId = 'turn-a';
+    const running = {
+      taskId,
+      turnId,
+      id: 'cmd',
+      callId: 'call',
+      specDigest: 'a'.repeat(64),
+      executable: 'fixture',
+      argv: [],
+      cwd: '/',
+      envDelta: {},
+      purpose: 'fixture',
+      risk: 'low' as const,
+      state: 'running' as const,
+      pid: 123,
+      exitCode: null,
+      signal: null,
+      outputBytes: 8,
+      truncated: false,
+      createdAt,
+      startedAt: createdAt,
+      finishedAt: null,
+    };
+    const ended = { ...running, state: 'exited' as const, finishedAt: createdAt, exitCode: 0 };
+    const select = useAppStore.getState().selectTask;
+    const h = harness([
+      Promise.resolve(snapshot(7)),
+      Promise.resolve(snapshot(0)),
+      Promise.resolve(snapshot(8)),
+    ]);
+    let restored = false;
+    Object.assign(window.sprintCoder!, {
+      commands: {
+        list: async (id: string) =>
+          id === taskId ? [restored && persistedTerminal ? ended : running] : [],
+        outputTail: async () => {
+          if (restored && persistedTerminal) throw new Error('output unavailable');
+          return { items: [{ seq: 3, stream: 'stdout', text: 'fixture\n' }] };
+        },
+      },
+    });
+    await select(taskId);
+    if (!persistedTerminal) {
+      h.subscriptions[0]!.listener({
+        type: 'command.completed',
+        taskId,
+        turnId,
+        seq: 8,
+        command: ended,
+      });
+    }
+    await select('task-b');
+    restored = true;
+    await select(taskId);
+    const [card] = useAppStore.getState().commandsByTask[taskId]!;
+    expect(card?.command).toMatchObject({ state: 'exited', exitCode: 0, finishedAt: createdAt });
+    expect(card?.tail).toMatchObject({ lastOutputSeq: 3, lines: [{ text: 'fixture' }] });
+  });
+
   it('keeps the oldest confirmed answer beyond the bounded diagnostic lists', async () => {
     const taskId = 'task-a';
     const answers = Array.from({ length: 4097 }, (_, n) => ({
