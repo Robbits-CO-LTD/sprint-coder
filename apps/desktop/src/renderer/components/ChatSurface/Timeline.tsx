@@ -30,6 +30,8 @@ import { ApprovalCard } from '../ApprovalCard';
 import { timelineOrder } from './Timeline.order';
 import { ModelIdComparison } from './ModelIdComparison';
 import { useTurnModelComparisons } from './useTurnModelComparisons';
+import { usePersistentHistoryEntries } from '../usePersistentHistoryEntries';
+import type { PersistentStopOutcome } from '@sprint-coder/contracts';
 import { CommandCard } from '../CommandCard';
 import { ApprovalAuditRow, ApprovalCanceledRow } from '../ApprovalAuditRow';
 import { AutoDecisionAuditGroup } from '../AutoDecisionAuditRow';
@@ -292,6 +294,53 @@ export function Timeline({
   // stopped Turn's cards are left unmarked: the stop already says why they went.
   const liveTurnId = turn?.turnId;
   const liveStatus = turn?.status;
+  // Refresh when a Turn settles or history is restored, not on streaming text or approvals.
+  // A saved explicit Stop does not require any approval to have been canceled.
+  const persistentHistory = usePersistentHistoryEntries(taskId, terminals, messages.length > 0);
+  const lastEvidenceSeq = useAppStore((s) => s.lastSeqByTask[taskId] ?? 0);
+  const persistentOutcomeByMessage = useMemo(() => {
+    type Outcome = PersistentStopOutcome | 'deadline_reached';
+    const markers = new Map<string, Outcome>();
+    if (!persistentHistory.length) return markers;
+    const trusted = new Map<string, Outcome>();
+    const seen = new Set<string>();
+    for (const { acceptance, terminal } of persistentHistory) {
+      const { turnId } = acceptance;
+      if (
+        acceptance.taskId !== taskId ||
+        turnId === liveTurnId ||
+        !terminal ||
+        terminal.seq > lastEvidenceSeq
+      )
+        continue;
+      if (seen.has(turnId)) {
+        trusted.delete(turnId);
+        continue;
+      }
+      seen.add(turnId);
+      if (terminal.state === 'canceled' && terminal.stopOutcome)
+        trusted.set(turnId, terminal.stopOutcome);
+      if (
+        terminal.state === 'failed' &&
+        terminal.deadlineReached &&
+        acceptance.deadlineAtMs !== undefined &&
+        Object.hasOwn(turnFailures ?? {}, turnId)
+      )
+        trusted.set(turnId, 'deadline_reached');
+    }
+    const anchor = new Map<string, ChatMessage>();
+    for (const message of messages) {
+      if (message.turnId === null || !trusted.has(message.turnId)) continue;
+      if (
+        trusted.get(message.turnId) === 'deadline_reached' ||
+        message.author === 'assistant' ||
+        anchor.get(message.turnId)?.author !== 'assistant'
+      )
+        anchor.set(message.turnId, message);
+    }
+    for (const [id, message] of anchor) markers.set(message.id, trusted.get(id)!);
+    return markers;
+  }, [persistentHistory, lastEvidenceSeq, liveTurnId, messages, taskId, turnFailures]);
   const canceledApprovalsByMessage = useMemo(() => {
     const byMessage = new Map<string, ApprovalSummary[]>();
     const stopped = new Set(canceledTurnIds);
@@ -767,6 +816,7 @@ export function Timeline({
             const stopped =
               !(showsCurrentOutcome && turn?.status === 'canceled') &&
               historyEndMarkers.stopped.has(message.id);
+            const outcome = persistentOutcomeByMessage.get(message.id);
             const ids =
               message.author === 'assistant' ? modelComparisons.get(message.id) : undefined;
             return (
@@ -796,18 +846,29 @@ export function Timeline({
                       接続先がツール付きの送信を受け付けなかったため、ツールなしで再送しました。
                     </p>
                   )}
+                {(outcome === 'stop_confirmed' || outcome === 'stop_unconfirmed') && (
+                  <p className="sys-notice" role="note" data-testid="persistent-stop-history">
+                    {outcome === 'stop_confirmed'
+                      ? '持続モード · 停止確認済'
+                      : '持続モード · 停止未確認'}
+                  </p>
+                )}
                 {failure !== undefined && (
                   <div
                     className="turn-failure-marker"
                     role="note"
                     data-testid="turn-failure-marker"
                   >
-                    <strong>失敗</strong>
-                    <span>
-                      {failure === null
-                        ? '処理に失敗しました。原因は記録されていません。'
-                        : TURN_FAILURE_TEXT[failure]}
-                    </span>
+                    <strong>
+                      {outcome === 'deadline_reached' ? '持続モード · 期限に到達' : '失敗'}
+                    </strong>
+                    {outcome !== 'deadline_reached' && (
+                      <span>
+                        {failure === null
+                          ? '処理に失敗しました。原因は記録されていません。'
+                          : TURN_FAILURE_TEXT[failure]}
+                      </span>
+                    )}
                     {(failure === 'cli_failed' ||
                       mainTurnFailureReasonSchema.safeParse(failure).success) &&
                       message.turnId !== null && (

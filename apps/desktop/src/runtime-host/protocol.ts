@@ -366,6 +366,8 @@ export type RuntimeFailureDiagnostic = Readonly<{
   diagnosticId: string;
   runtimeKind: RuntimeKind;
   failureStage: RuntimeFailureStage;
+  /** The accepted finite persistent deadline that triggered this timeout, never a renderer estimate. */
+  persistentDeadlineAtMs?: number;
   /** Observed Grok HTTP status. Absent unless it was an integer from 100 to 599. */
   httpStatus?: number;
   /** Grok only. */
@@ -441,7 +443,7 @@ export type RuntimeCanonicalEvent =
   // ~/.ssh/id_rsa and the app would copy it into an artifact the user then opens. Verified on
   // codex-cli 0.144.4 that `thread.started`'s `thread_id` matches the directory name exactly, so
   // Main can enumerate a bounded directory and never parse a path at all.
-  | { type: 'persistent_accepted'; deadlineAtMs?: number }
+  | { type: 'persistent_accepted'; startedAtMs?: number; deadlineAtMs?: number }
   | { type: 'thread'; threadId: string };
 
 // File changes never cross this Runtime boundary. Main records them from the Managed Harness
@@ -1238,6 +1240,7 @@ export function isRuntimeFailureDiagnostic(value: unknown): value is RuntimeFail
         'diagnosticId',
         'runtimeKind',
         'failureStage',
+        'persistentDeadlineAtMs',
         'httpStatus',
         'grokProtocol',
         'elapsedMs',
@@ -1265,6 +1268,12 @@ export function isRuntimeFailureDiagnostic(value: unknown): value is RuntimeFail
       record['runtimeKind'] === 'claude' ||
       record['runtimeKind'] === 'grok') &&
     isAllowedFailureStage(record['runtimeKind'], record['failureStage']) &&
+    (!('persistentDeadlineAtMs' in record) ||
+      (record['runtimeKind'] === 'codex' &&
+        record['failureStage'] === 'total_timeout' &&
+        typeof record['persistentDeadlineAtMs'] === 'number' &&
+        Number.isSafeInteger(record['persistentDeadlineAtMs']) &&
+        record['persistentDeadlineAtMs'] > 0)) &&
     (!('httpStatus' in record) ||
       record['httpStatus'] === undefined ||
       isAllowedDiagnosticHttpStatus(record['runtimeKind'], record['httpStatus'])) &&
@@ -1576,15 +1585,23 @@ function isRuntimeCanonicalEvent(value: unknown): value is RuntimeCanonicalEvent
     );
   // Constrained to a UUID shape rather than any string: this value is interpolated into a
   // filesystem path by Main, so it must not be able to carry separators or traversal segments.
-  if (value.type === 'persistent_accepted')
+  if (value.type === 'persistent_accepted') {
+    const validTime = (time: unknown): time is number =>
+      typeof time === 'number' && Number.isSafeInteger(time) && time > 0;
+    if (
+      !Object.keys(value).every(
+        (key) => key === 'type' || key === 'startedAtMs' || key === 'deadlineAtMs',
+      )
+    )
+      return false;
+    if (!('startedAtMs' in value))
+      return !('deadlineAtMs' in value) || validTime(value.deadlineAtMs);
     return (
-      Object.keys(value).length === 1 ||
-      (Object.keys(value).length === 2 &&
-        'deadlineAtMs' in value &&
-        typeof value.deadlineAtMs === 'number' &&
-        Number.isSafeInteger(value.deadlineAtMs) &&
-        value.deadlineAtMs > 0)
+      validTime(value.startedAtMs) &&
+      (!('deadlineAtMs' in value) ||
+        (validTime(value.deadlineAtMs) && value.startedAtMs < value.deadlineAtMs))
     );
+  }
   if (value.type === 'thread')
     return (
       'threadId' in value &&

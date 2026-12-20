@@ -1,8 +1,3 @@
-import {
-  startModelReport,
-  type ModelReport,
-  type TurnModelComparison,
-} from './turn-model-comparison';
 import { localSkillRequest, type LocalSkillRequest } from '../local-skill-request';
 import { externalCliFailureDetail } from '../cli-failure-detail';
 import { matchProjectPermissionRules } from './project-permission-settings';
@@ -163,10 +158,7 @@ import {
   providerConnectionViewSchema,
   providerConnectionModelReleaseUpdateInputSchema,
   providerConnectionRateLimitLowerInputSchema,
-  providerProfileConnectionCreateGuidance,
   providerProfileConnectionCreateInputSchema,
-  providerProfileConnectionCreateResultSchema,
-  type ProviderProfileConnectionCreateResult,
   providerProfileSchema,
   projectAssignTaskInputSchema,
   projectContextManifestGetInputSchema,
@@ -285,6 +277,7 @@ import {
   xAIConnectionCreateInputSchema,
   turnQueueInputSchema,
   turnQueueResultSchema,
+  persistentHistoryEntrySchema,
   turnModelComparisonSchema,
   turnSnapshotSchema,
   turnStartInputSchema,
@@ -377,7 +370,6 @@ import {
 } from './persistence';
 import {
   AcceptanceEvidenceMissingError,
-  TurnModelComparisonWriteError,
   CanvasViewConflictError,
   InvalidCanvasViewError,
   ImageAttachmentLimitError,
@@ -598,8 +590,6 @@ class ProviderImageProbeError extends Error {
     super(code);
   }
 }
-
-class ProviderProfileCreateConsentCanceledError extends Error {}
 
 class ProviderEndpointConsentRequiredError extends Error {
   constructor() {
@@ -1023,9 +1013,7 @@ import {
   OpenAICompatibleProviderClient,
 } from './openai-compatible-provider-client';
 import {
-  ProviderBaseUrlInputError,
   ProviderEndpointConsentChallenges,
-  ProviderEndpointConsentExpiredError,
   ProviderEndpointPolicy,
   type PreparedProviderEndpoint,
 } from './provider-endpoint-policy';
@@ -1512,7 +1500,6 @@ export class IpcRouter {
   // stream-json `system/init` event by ClaudeJsonlNormalizer), keyed by turnId until
   // finishAndAdvance persists it as execution resolution and folds it into the outgoing
   // `turn.completed` event.
-  private modelComparisonGeneration = 0;
   private readonly resolvedModelByTurn = new Map<string, string>();
   private readonly resolvedProviderByTurn = new Map<string, string>();
   private readonly providerAbortByTurn = new Map<string, AbortController>();
@@ -3589,13 +3576,14 @@ export class IpcRouter {
               type: 'warning',
               title: 'ローカルProviderへの接続',
               message: 'このローカル接続先を許可しますか？',
-              detail: `${preparedEndpoint.endpoint.canonicalUrl}\n許可の有効期限は2分です。`,
+              detail: preparedEndpoint.endpoint.canonicalUrl,
               buttons: ['キャンセル', 'この接続先を許可'],
               defaultId: 0,
               cancelId: 0,
               noLink: true,
             });
-            if (confirmation.response !== 1) throw new ProviderProfileCreateConsentCanceledError();
+            if (confirmation.response !== 1)
+              throw new Error('Local Provider endpoint consent was canceled');
           }
           endpoint = this.providerEndpointChallenges.confirm(
             preparedEndpoint.challenge,
@@ -5271,14 +5259,47 @@ export class IpcRouter {
       turnCancelInputSchema,
       z.undefined(),
       async (input, event, envelope) => {
+        // runMutation checks again at commit, after the irreversible runtime call.
+        const cached = this.persistence.getOperationResult<void>(
+          principalFor(event),
+          input.taskId,
+          IPC_CHANNELS.turnsCancel,
+          envelope.operationId,
+          requestHash(input),
+        );
+        if (cached.found) {
+          await this.stopRemainingTurnWork(input.taskId, input.turnId);
+          return cached.value;
+        }
+        if (this.persistence.getActiveTurnId(input.taskId) !== input.turnId) {
+          // A successful no-op still binds this operation ID to the original Stop payload.
+          const replay = this.runMutation(
+            event,
+            envelope,
+            input.taskId,
+            IPC_CHANNELS.turnsCancel,
+            () => {
+              // Only one turn can be active per task. Verify the inactive turn belongs
+              // to this task using the same getTurn lookup as cancelTurnAndFinishGoal.
+              this.persistence.getTurnCreatedAt(input.taskId, input.turnId);
+            },
+          );
+          await this.stopRemainingTurnWork(input.taskId, input.turnId);
+          return replay.value;
+        }
         const stopNotice =
           this.githubActions.get(input.turnId)?.stopNotice ??
           persistentStopNotice(this.providerAbortByTurn?.get(input.turnId));
         this.notifyTurnEnded(input.taskId, input.turnId, 'canceled');
-        const runtimeStopped = await this.cancelRuntime(input.taskId, input.turnId);
+        const { runtimeStopped, persistentStop } = await this.cancelExplicitRuntime(
+          input.taskId,
+          input.turnId,
+          envelope.operationId,
+        );
         let canceledEvent: TurnEvent | null = null;
         let goalTask: TaskSummary | null = null;
         let next: QueueTransition = null;
+        let canceledSeq: number | undefined;
         const result = this.runMutation(
           event,
           envelope,
@@ -5291,6 +5312,36 @@ export class IpcRouter {
               stopNotice,
             );
             canceledEvent = completion.event;
+            if (
+              canceledEvent?.type === 'turn.completed' &&
+              canceledEvent.state === 'canceled' &&
+              canceledEvent.taskId === input.taskId &&
+              canceledEvent.turnId === input.turnId
+            ) {
+              canceledSeq = canceledEvent.seq;
+              try {
+                if (
+                  persistentStop?.taskId === input.taskId &&
+                  persistentStop.turnId === input.turnId &&
+                  persistentStop.requestOperationId === envelope.operationId
+                )
+                  this.persistence.recordPersistentStopOutcome?.(
+                    canceledEvent,
+                    envelope.operationId,
+                    'stop_confirmed',
+                    persistentStop.runtimeOperationId,
+                  );
+                else if (!runtimeStopped)
+                  this.persistence.recordPersistentStopOutcome?.(
+                    canceledEvent,
+                    envelope.operationId,
+                    'stop_unconfirmed',
+                  );
+              } catch {
+                // Optional display evidence must not change the established cancel result.
+                secureLogger.warn('Could not record the persistent stop outcome');
+              }
+            }
             goalTask = completion.task;
             next = shouldStartNextQueuedAfterCancel(
               input.startNextQueued,
@@ -5302,6 +5353,8 @@ export class IpcRouter {
           },
         );
         if (result.executed) {
+          if (canceledSeq !== undefined)
+            this.runtimeCancelActions.markCommitted(input.turnId, input.taskId, canceledSeq);
           if (goalTask !== null) this.pushTaskUpdated(goalTask);
           if (canceledEvent !== null) this.publish(canceledEvent);
           if (runtimeStopped) this.dispatchQueueTransition(next);
@@ -5311,10 +5364,17 @@ export class IpcRouter {
       },
     );
     this.handle(
+      IPC_CHANNELS.turnsReadPersistentHistory,
+      taskIdPayloadSchema,
+      z.array(persistentHistoryEntrySchema),
+      ({ taskId }) => this.persistence.readPersistentHistory?.(taskId) ?? [],
+    );
+    this.handle(
       IPC_CHANNELS.turnsListModelComparisons,
       taskIdPayloadSchema,
       z.array(turnModelComparisonSchema),
-      ({ taskId }) => this.persistence.listModelComparisons?.(taskId) ?? [],
+      ({ taskId }) =>
+        this.mailbox.run(taskId, () => this.persistence.listModelComparisons?.(taskId) ?? []),
     );
     this.handle(
       IPC_CHANNELS.turnsSnapshot,
@@ -5340,17 +5400,26 @@ export class IpcRouter {
         const { port1, port2 } = new MessageChannelMain();
         const binding: PortBinding = { taskId: input.taskId, port: port1 };
         this.ports.add(binding);
-        port1.on('message', ({ data }: { data: unknown }) => {
-          if (isUnsubscribeMessage(data)) this.closePort(binding);
-        });
-        port1.on('close', () => this.ports.delete(binding));
-        port1.start();
-        frame.postMessage(
-          IPC_CHANNELS.turnsPort,
-          { requestId: envelope.requestId, taskId: input.taskId },
-          [port2],
-        );
-        for (const replayed of replay) port1.postMessage(replayed);
+        try {
+          port1.on('message', ({ data }: { data: unknown }) => {
+            if (isUnsubscribeMessage(data)) this.closePort(binding);
+          });
+          port1.on('close', () => this.ports.delete(binding));
+          port1.start();
+          frame.postMessage(
+            IPC_CHANNELS.turnsPort,
+            { requestId: envelope.requestId, taskId: input.taskId },
+            [port2],
+          );
+          for (const replayed of replay) port1.postMessage(replayed);
+        } catch (error) {
+          try {
+            this.closePort(binding);
+          } catch {
+            // The binding is already removed. Preserve the original subscription failure.
+          }
+          throw error;
+        }
         return undefined;
       },
     );
@@ -5613,10 +5682,7 @@ export class IpcRouter {
     const envelopeSchema = commandEnvelopeSchema(inputSchema);
     ipcMain.handle(
       channel,
-      async (
-        event: InvokeEvent,
-        raw: unknown,
-      ): Promise<CommandResult<TOutput> | ProviderProfileConnectionCreateResult> => {
+      async (event: InvokeEvent, raw: unknown): Promise<CommandResult<TOutput>> => {
         const fallbackRequestId = getRequestId(raw);
         try {
           this.validateSender(event);
@@ -5633,15 +5699,6 @@ export class IpcRouter {
           }
           return { ok: true, requestId: envelope.requestId, value };
         } catch (error) {
-          if (channel === IPC_CHANNELS.providersCreateProfileConnection) {
-            const guidance = providerProfileCreatePublicError(error);
-            if (guidance !== undefined)
-              return providerProfileConnectionCreateResultSchema.parse({
-                ok: false,
-                requestId: fallbackRequestId,
-                error: guidance,
-              });
-          }
           const publicError = toPublicError(error);
           if (publicError.code === 'INTERNAL_ERROR')
             secureLogger.error('IPC request failed unexpectedly', {
@@ -6157,7 +6214,6 @@ export class IpcRouter {
     finalText?: string,
     failureReason?: TurnFailureReason,
     onCompleted?: () => void,
-    comparison?: TurnModelComparison,
   ): void {
     const unverified = this.unverifiedGithubCloses?.get(turnId);
     this.unverifiedGithubCloses?.delete(turnId);
@@ -6168,8 +6224,7 @@ export class IpcRouter {
     const pendingTaskTitle = this.pendingTaskTitles.get(turnId);
     this.pendingTaskTitles.delete(turnId);
     const kind = this.turnRuntimes.get(turnId);
-    const ownsComparison = comparison !== undefined && kind === 'provider' && state === 'completed';
-    if (!ownsComparison) this.turnRuntimes.delete(turnId);
+    this.turnRuntimes.delete(turnId);
     this.managedCodingHarness.finishTurn(taskId, turnId);
     void this.releaseTurnAttachmentCustody(turnId);
     // Flush the tail and stop the timer before the turn is finalised, so the last thought is not
@@ -6187,9 +6242,7 @@ export class IpcRouter {
     this.teamRequiredTurns.delete(turnId);
     this.teamSkillExpectedTurns.delete(turnId);
     this.teamSkillResolutionByTurn.delete(turnId);
-    // A completion gate may have downgraded this attempt to failed. Even then,
-    // never revive the previous request's compatibility value.
-    const resolvedModel = comparison ? undefined : this.resolvedModelByTurn.get(turnId);
+    const resolvedModel = this.resolvedModelByTurn.get(turnId);
     const resolvedProvider = this.resolvedProviderByTurn.get(turnId);
     this.resolvedModelByTurn.delete(turnId);
     this.resolvedProviderByTurn.delete(turnId);
@@ -6199,43 +6252,7 @@ export class IpcRouter {
         resolvedProvider: resolvedProvider ?? null,
         resolvedModel,
       });
-    let settled: ReturnType<IpcRouter['settleTurnCompletion']>;
-    try {
-      settled = this.settleTurnCompletion(
-        taskId,
-        turnId,
-        state,
-        finalText,
-        failureReason,
-        comparison,
-      );
-    } catch (error) {
-      if (!ownsComparison || !(error instanceof TurnModelComparisonWriteError)) {
-        if (ownsComparison) this.turnRuntimes.delete(turnId);
-        throw error;
-      }
-      // This synchronous mailbox action still owns the provider turn. Never
-      // replay the provider, tools, approval gate or success transaction.
-      try {
-        if (
-          this.turnRuntimes.get(turnId) !== 'provider' ||
-          this.persistence.getActiveTurnId(taskId) !== turnId
-        )
-          return;
-        settled = this.settleTurnCompletion(taskId, turnId, 'failed');
-      } catch {
-        // The failure itself could not be recorded. Invalidate late completions,
-        // retain the owner for Stop, and leave the queue for startup recovery.
-        this.providerExecutionIdByTurn.delete(turnId);
-        this.pendingProjectMemoriesByTurn.delete(turnId);
-        secureLogger.error(
-          'Turn termination could not be saved after comparison rollback; stop or restart for recovery',
-          { taskId, turnId },
-        );
-        return;
-      }
-    }
-    if (ownsComparison) this.turnRuntimes.delete(turnId);
+    const settled = this.settleTurnCompletion(taskId, turnId, state, finalText, failureReason);
     if (settled.refusal === 'active_command') this.commandRefusedTurnByTask?.set(taskId, turnId);
     else this.commandRefusedTurnByTask?.delete(taskId);
     // Back to idle on a clean finish. A Runtime failure already pushed its own `failed` status with
@@ -6258,18 +6275,11 @@ export class IpcRouter {
     if (settled.completion.task !== null) this.pushTaskUpdated(settled.completion.task);
     if (settled.state === 'completed') this.commitProjectMemoryCandidates(turnId);
     else this.pendingProjectMemoriesByTurn.delete(turnId);
-    if ('modelComparison' in event) {
-      // Until subscriptions negotiate comparison support, even one extra
-      // property would make legacy preload drop the entire terminal event.
-      const { modelComparison: _comparison, ...legacy } = event;
-      this.publish(legacy);
-    } else {
-      this.publish(
-        event.type === 'turn.completed' && resolvedModel !== undefined
-          ? { ...event, resolvedModel }
-          : event,
-      );
-    }
+    this.publish(
+      event.type === 'turn.completed' && resolvedModel !== undefined
+        ? { ...event, resolvedModel }
+        : event,
+    );
     if (settled.state === 'completed') onCompleted?.();
     if (!authorizationTurnIsActive(null, taskId, turnId, this.managedWorkerTurn.values()))
       this.notifyTurnEnded(taskId, turnId, 'finished');
@@ -6330,7 +6340,6 @@ export class IpcRouter {
     state: 'completed' | 'failed',
     finalText?: string,
     failureReason?: TurnFailureReason,
-    comparison?: TurnModelComparison,
   ): {
     state: 'completed' | 'failed';
     completion: ReturnType<PersistenceClient['completeTurnAndFinishGoal']>;
@@ -6353,24 +6362,15 @@ export class IpcRouter {
       return {
         state,
         completion:
-          state === 'completed' && comparison
-            ? this.persistence.completeTurnAndFinishGoal(
+          failureReason === undefined
+            ? this.persistence.completeTurnAndFinishGoal(taskId, turnId, state, finalText)
+            : this.persistence.completeTurnAndFinishGoal(
                 taskId,
                 turnId,
                 state,
                 finalText,
-                undefined,
-                comparison,
-              )
-            : failureReason === undefined
-              ? this.persistence.completeTurnAndFinishGoal(taskId, turnId, state, finalText)
-              : this.persistence.completeTurnAndFinishGoal(
-                  taskId,
-                  turnId,
-                  state,
-                  finalText,
-                  failureReason,
-                ),
+                failureReason,
+              ),
         refusal: null,
       };
     } catch (error) {
@@ -10224,7 +10224,74 @@ export class IpcRouter {
     }
   }
 
-  private async cancelRuntime(taskId: string, turnId: string): Promise<boolean> {
+  private async stopRemainingTurnWork(taskId: string, turnId: string): Promise<void> {
+    const commands = await this.runtimeCancelActions.retryCommitted(turnId, taskId, (seq) => {
+      this.updateInstallMutationGate.assertAccepting();
+      try {
+        this.persistence.getTurnCreatedAt(taskId, turnId);
+        if (this.persistence.getActiveTurnId(taskId) !== null) return false;
+        const events = this.persistence.listEventsAfter(taskId, seq - 1);
+        const saved = events[0];
+        return (
+          saved?.type === 'turn.completed' &&
+          saved.taskId === taskId &&
+          saved.turnId === turnId &&
+          saved.state === 'canceled' &&
+          saved.seq === seq &&
+          !events.some((e) => e.type === 'turn.accepted')
+        );
+      } catch (error) {
+        if (error instanceof NotFoundError) return false;
+        throw error;
+      }
+    });
+
+    // Background commands can outlive the answer. A retained host or attachment
+    // failure alone says nothing about whether this request tried to stop them.
+    if (
+      commands !== 'unattempted' ||
+      !this.managedCodingHarness.hasLiveTurnCommands(taskId, turnId)
+    )
+      return;
+    this.updateInstallMutationGate.assertAccepting();
+    this.persistence.getTurnCreatedAt(taskId, turnId);
+    if (this.persistence.getActiveTurnId(taskId) === turnId) return;
+    await runBestEffortCancellation(
+      () => this.managedCodingHarness.cancelTurnCommands(taskId, turnId),
+      (error) => {
+        this.quarantinedRuntimeTasks.add(taskId);
+        this.refreshTaskRunningWork(taskId);
+        secureLogger.warn('Background command cancellation was not confirmed', {
+          taskId,
+          turnId,
+          error,
+        });
+      },
+    );
+  }
+
+  private async cancelExplicitRuntime(taskId: string, turnId: string, requestOperationId: string) {
+    // The retry registry can run an older closure. Its callback belongs only to that
+    // invocation, even if the caller reuses the same IPC operation ID.
+    let runtimeOperationId: string | undefined;
+    const runtimeStopped = await this.cancelRuntime(taskId, turnId, (id) => {
+      runtimeOperationId = id;
+    });
+    const persistentStop =
+      runtimeStopped &&
+      runtimeOperationId &&
+      this.turnRuntimes.get(turnId) === 'codex' &&
+      this.persistence.getActiveTurnId(taskId) === turnId
+        ? { taskId, turnId, requestOperationId, runtimeOperationId }
+        : undefined;
+    return { runtimeStopped, persistentStop };
+  }
+
+  private async cancelRuntime(
+    taskId: string,
+    turnId: string,
+    onPersistentStop?: (runtimeOperationId: string) => void,
+  ): Promise<boolean> {
     // Stopping the Leader also cancels a hire it started that is still checking the Workspace
     // outside the Team's queue; otherwise that hire would create a Worker after the stop.
     this.teamCoordinator.revokePendingHires(taskId);
@@ -10232,41 +10299,90 @@ export class IpcRouter {
     const kind = this.turnRuntimes.get(turnId);
     const stopped = await runBestEffortCancellation(
       () =>
-        this.runtimeCancelActions.run(turnId, () => {
-          this.pendingTaskTitles.delete(turnId);
-          let cancelAction: () => Promise<void>;
-          if (kind === 'codex' || kind === 'claude' || kind === 'grok')
-            cancelAction = async () => {
-              await this.runtimeFor(kind).cancel(taskId, turnId);
+        this.runtimeCancelActions.run(
+          turnId,
+          () => {
+            this.pendingTaskTitles.delete(turnId);
+            let cancelAction: (saved: boolean) => Promise<void>;
+            if (kind === 'codex' || kind === 'claude' || kind === 'grok') {
+              const runtime = this.runtimeFor(kind);
+              cancelAction = async (saved) => {
+                const receipt = await runtime.cancel(taskId, turnId);
+                if (
+                  !saved &&
+                  onPersistentStop &&
+                  kind === 'codex' &&
+                  receipt.turnId === turnId &&
+                  receipt.forced === false &&
+                  receipt.persistentStop?.taskId === taskId
+                )
+                  onPersistentStop(receipt.persistentStop.operationId);
+              };
+            } else if (kind === 'provider') {
+              const controller = this.providerAbortByTurn.get(turnId);
+              const executionId = this.providerExecutionIdByTurn.get(turnId);
+              const identity = this.persistence.getTurnModelIdentity(taskId, turnId);
+              const provider =
+                identity.selection.connectionId === null
+                  ? null
+                  : this.providerRegistry.resolve(
+                      this.persistence.getProviderConnection(identity.selection.connectionId),
+                    );
+              cancelAction = async () => {
+                controller?.abort();
+                if (provider !== null && controller !== undefined && executionId !== undefined)
+                  await this.cancelProviderExecution(provider, controller, executionId);
+              };
+            } else
+              cancelAction = async () => {
+                await this.mockRuntime.cancel(turnId);
+              };
+            this.detachCanceledTurnBookkeeping(turnId);
+            const lease = this.attachmentCustodyByTurn?.get(turnId);
+            let runtimeDone = false,
+              commandsDone = false,
+              released = false;
+            return async (saved, noteCommandAttempt) => {
+              // A write rollback still uses the original active cancellation path.
+              if (!saved) runtimeDone = commandsDone = released = false;
+              await cancelRuntimeWithFinalCleanup(
+                async () => {
+                  if (!runtimeDone) {
+                    await cancelAction(saved);
+                    runtimeDone = true;
+                  }
+                },
+                async () => {
+                  if (released) return;
+                  if (onPersistentStop && this.attachmentCustodyByTurn?.get(turnId) !== lease) {
+                    released = true; // The original lease is no longer ours.
+                    return;
+                  }
+                  // Never let cleanup in finally mask either owner's stop failure.
+                  try {
+                    await this.releaseTurnAttachmentCustody(turnId);
+                  } catch (error) {
+                    if (!onPersistentStop) throw error;
+                    return;
+                  }
+                  released =
+                    !onPersistentStop ||
+                    !lease ||
+                    this.attachmentCustodyByTurn.get(turnId) !== lease;
+                },
+                async () => {
+                  if (!commandsDone) {
+                    await this.managedCodingHarness.cancelTurn(taskId, turnId, noteCommandAttempt);
+                    commandsDone = true;
+                  }
+                },
+              );
+              // A retained lease alone does not change the stop or queue decision.
+              return released ? undefined : ('cleanup-pending' as const);
             };
-          else if (kind === 'provider') {
-            const controller = this.providerAbortByTurn.get(turnId);
-            const executionId = this.providerExecutionIdByTurn.get(turnId);
-            const identity = this.persistence.getTurnModelIdentity(taskId, turnId);
-            const provider =
-              identity.selection.connectionId === null
-                ? null
-                : this.providerRegistry.resolve(
-                    this.persistence.getProviderConnection(identity.selection.connectionId),
-                  );
-            cancelAction = async () => {
-              controller?.abort();
-              if (provider !== null && controller !== undefined && executionId !== undefined)
-                await this.cancelProviderExecution(provider, controller, executionId);
-            };
-          } else
-            cancelAction = async () => {
-              await this.mockRuntime.cancel(turnId);
-            };
-          this.detachCanceledTurnBookkeeping(turnId);
-          return async () => {
-            await cancelRuntimeWithFinalCleanup(
-              cancelAction,
-              () => this.releaseTurnAttachmentCustody(turnId),
-              () => this.managedCodingHarness.cancelTurn(taskId, turnId),
-            );
-          };
-        }),
+          },
+          onPersistentStop ? taskId : undefined,
+        ),
       (error) => {
         if (
           (kind === 'codex' || kind === 'claude' || kind === 'grok') &&
@@ -10908,14 +11024,6 @@ export class IpcRouter {
       // A Team offer also sets teamTurn. Only a request or a call in this turn excludes it.
       let measureInput =
         !teamRequested && !externalCli && connection.runtimeKind === 'openai_compatible';
-      let compareModels =
-        !teamRequested &&
-        !externalCli &&
-        connection.runtimeKind === 'openai_compatible' &&
-        started.modelSelection.connectionId === connection.id &&
-        connection.id === connectionId;
-      const generation = ++this.modelComparisonGeneration;
-      let finalComparison: (() => TurnModelComparison | undefined) | undefined;
       let publishInput: (() => void) | undefined;
       let sequence = 0;
       let emptyToolRoundRetries = 0;
@@ -11102,41 +11210,20 @@ export class IpcRouter {
           ? this.modelCatalog.find(connectionId, modelId)?.contextReport
           : undefined;
         if (measureInput) this.sendContextInput({ type: 'start', ...request });
-        const execution: ProviderExecutionRequest = {
-          executionId,
-          connectionId,
-          modelId,
-          messages: dispatchRound.messages,
-          ...(dispatchRound.tools === undefined || dispatchRound.tools.length === 0
-            ? {}
-            : { tools: dispatchRound.tools }),
-        };
-        // A fresh handle per dispatch. The controller owns this execution generation,
-        // not the catalog revision used for input measurement.
-        const current = () =>
-          this.providerAbortByTurn.get(started.turnId) === controller &&
-          !controller.signal.aborted &&
-          request.sequence === sequence &&
-          this.providerExecutionIdByTurn.get(started.turnId) === executionId;
-        const capture: { report?: ModelReport } = {};
-        const events =
-          compareModels && runtime === this.compatibleRuntime
-            ? this.compatibleRuntime.execute(
-                connection,
-                execution,
-                controller.signal,
-                streamBudget,
-                () => {
-                  const report = startModelReport({ ...request, generation }, modelId);
-                  capture.report = report;
-                  if (current()) {
-                    this.resolvedModelByTurn.delete(started.turnId);
-                    this.resolvedProviderByTurn.delete(started.turnId);
-                  }
-                  return report;
-                },
-              )
-            : runtime.execute(connection, execution, controller.signal, streamBudget);
+        const events = runtime.execute(
+          connection,
+          {
+            executionId,
+            connectionId,
+            modelId,
+            messages: dispatchRound.messages,
+            ...(dispatchRound.tools === undefined || dispatchRound.tools.length === 0
+              ? {}
+              : { tools: dispatchRound.tools }),
+          },
+          controller.signal,
+          streamBudget,
+        );
         // ACP has its own bounded requests and publishes tool calls only after the CLI stops.
         const boundedEvents = externalCli
           ? events
@@ -11155,11 +11242,7 @@ export class IpcRouter {
           boundedEvents,
           connection.providerId === 'ollama' ? 'completed' : 'not_required',
         )) {
-          if (
-            this.turnRuntimes.get(started.turnId) !== 'provider' ||
-            (capture.report && !current())
-          )
-            return;
+          if (this.turnRuntimes.get(started.turnId) !== 'provider') return;
           if (providerEvent.type === 'tool_call') {
             const knownWorkspaceTool = workspaceToolSnapshot?.entries.some(
               (tool) => tool.providerName === providerEvent.name,
@@ -11169,7 +11252,6 @@ export class IpcRouter {
             const callId = uniqueProviderToolCallId(providerEvent.callId, seenProviderToolCallIds);
             seenProviderToolCallIds.add(callId);
             if (isTeamToolName(providerEvent.name)) {
-              compareModels = false;
               measureInput = false;
               publishInput = undefined;
             }
@@ -11234,7 +11316,6 @@ export class IpcRouter {
               }
               return;
             }
-            if (providerEvent.type === 'resolution' && capture.report) return;
             if (providerEvent.type !== 'usage')
               this.applyProviderTurnEvent(taskId, started.turnId, providerEvent);
             if (providerEvent.type === 'completed') roundCompleted = true;
@@ -11344,22 +11425,6 @@ export class IpcRouter {
           continue;
         }
         if (roundToolCalls.length === 0) {
-          if (capture.report && compareModels) {
-            finalComparison = () => {
-              if (!current()) return undefined;
-              const pair = capture.report?.result();
-              return (
-                pair && {
-                  taskId,
-                  turnId: started.turnId,
-                  connectionId,
-                  providerId: connection.providerId,
-                  selected: pair.selected,
-                  reported: pair.reported,
-                }
-              );
-            };
-          }
           finished = true;
           break;
         }
@@ -11517,7 +11582,6 @@ export class IpcRouter {
         synthesizing,
         aggregateUsage,
         publishInput,
-        finalComparison,
       );
     } catch (error) {
       if (error instanceof ProviderImageAttachmentError) {
@@ -11674,11 +11738,10 @@ export class IpcRouter {
       await modelLease?.release();
       if (workspaceToolSnapshot !== undefined)
         this.managedCodingHarness.finishTurn(taskId, started.turnId);
-      if (this.providerAbortByTurn.get(started.turnId) === controller) {
+      if (this.providerAbortByTurn.get(started.turnId) === controller)
         this.providerAbortByTurn.delete(started.turnId);
-        this.providerExecutionIdByTurn.delete(started.turnId);
-        this.turnMessageIds.delete(started.turnId);
-      }
+      this.providerExecutionIdByTurn.delete(started.turnId);
+      this.turnMessageIds.delete(started.turnId);
     }
   }
 
@@ -11801,7 +11864,6 @@ export class IpcRouter {
     synthesizing: boolean,
     aggregateUsage: NormalizedProviderUsage | undefined,
     publishInput?: () => void,
-    finalComparison?: () => TurnModelComparison | undefined,
   ): Promise<'completed' | 'failed'> {
     const teamRequired = requiresTeamWorkersInput(input);
     return runRequiredTeamCompletion(
@@ -11819,19 +11881,7 @@ export class IpcRouter {
             this.persistence.recordTurnProviderUsage(taskId, turnId, aggregateUsage);
           await this.mailbox.run(taskId, () => {
             if (this.turnRuntimes.get(turnId) !== 'provider') return;
-            if (finalComparison) {
-              const comparison = finalComparison();
-              if (!comparison) return;
-              this.finishAndAdvance(
-                taskId,
-                turnId,
-                'completed',
-                undefined,
-                undefined,
-                publishInput,
-                comparison,
-              );
-            } else if (publishInput)
+            if (publishInput)
               this.finishAndAdvance(
                 taskId,
                 turnId,
@@ -11901,7 +11951,7 @@ export class IpcRouter {
         if (this.turnRuntimes.get(turnId) !== kind) return;
         if (runtimeEvent.type === 'heartbeat') return;
         if (runtimeEvent.type === 'persistent_accepted') {
-          if (kind === 'codex' && this.persistence.getActiveTurnId(taskId) === turnId)
+          if (kind === 'codex' && this.persistence.getActiveTurnId(taskId) === turnId) {
             this.pushRuntimeStatus({
               kind,
               state: 'running',
@@ -11914,6 +11964,7 @@ export class IpcRouter {
               errorCode: null,
               userMessage: null,
             });
+          }
           return;
         }
         if (runtimeEvent.type === 'stage') {
@@ -12377,8 +12428,24 @@ export class IpcRouter {
     // A command gone on in the background keeps the Task moving after its Turn (issue #1225).
     else if (event.type === 'command.started' || event.type === 'command.completed')
       this.refreshTaskRunningWork(event.taskId);
+    let verifiedCompletion = false;
     for (const binding of this.ports) {
-      if (binding.taskId === event.taskId) binding.port.postMessage(event);
+      if (binding.taskId !== event.taskId) continue;
+      try {
+        binding.port.postMessage(event);
+      } catch (error) {
+        // Verify only on the first failed post, never across publish calls.
+        if (!verifiedCompletion) {
+          if (event.type !== 'turn.completed' || !this.persistence.hasPersistentCompletion(event))
+            throw error;
+          verifiedCompletion = true;
+        }
+        try {
+          this.closePort(binding);
+        } catch {
+          // Already detached. A failed close must not block the remaining ports.
+        }
+      }
     }
   }
 
@@ -13338,32 +13405,6 @@ async function projectFolderHealth(
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing';
     return 'unreadable';
-  }
-}
-
-function providerProfileCreatePublicError(
-  error: unknown,
-): Extract<ProviderProfileConnectionCreateResult, { ok: false }>['error'] | undefined {
-  const code =
-    error instanceof ProviderEndpointConsentExpiredError
-      ? 'PROVIDER_CONSENT_EXPIRED'
-      : error instanceof ProviderProfileCreateConsentCanceledError
-        ? 'USER_CANCELED'
-        : error instanceof ProviderBaseUrlInputError
-          ? 'INVALID_REQUEST'
-          : undefined;
-  switch (code) {
-    case 'PROVIDER_CONSENT_EXPIRED':
-      return {
-        code,
-        retryable: false,
-        userMessage: providerProfileConnectionCreateGuidance.PROVIDER_CONSENT_EXPIRED,
-      };
-    case 'USER_CANCELED':
-    case 'INVALID_REQUEST':
-      return { code, retryable: false, userMessage: providerProfileConnectionCreateGuidance[code] };
-    default:
-      return undefined;
   }
 }
 
