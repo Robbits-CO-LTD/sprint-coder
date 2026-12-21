@@ -31,8 +31,13 @@ import {
   isPreparedProviderEndpoint,
   type PreparedProviderEndpoint,
 } from './provider-endpoint-policy';
+import { validateWebSearchEndpointUrl } from './provider-web-search';
 
 export interface ProviderConnectionRepository {
+  updateProviderConnectionWebSearchEndpoint?(
+    connectionId: string,
+    endpointUrl: string | null,
+  ): ProviderConnection;
   listProviderConnections(): readonly ProviderConnection[];
   createProviderConnection(connection: ProviderConnection): ProviderConnection;
   setProviderConnectionSecretReference?(
@@ -54,7 +59,23 @@ export class ProviderConnectionService {
     private readonly now: () => Date = () => new Date(),
     private readonly id: () => string = randomUUID,
     private readonly profiles?: ProviderProfileRegistry,
+    private readonly webEndpointChanged?: (connectionId: string) => void,
   ) {}
+
+  setWebSearchEndpoint(connectionId: string, endpointUrl: string | null) {
+    const validated = endpointUrl === null ? null : validateWebSearchEndpointUrl(endpointUrl);
+    if (
+      (endpointUrl !== null && !validated) ||
+      !this.repository.updateProviderConnectionWebSearchEndpoint
+    )
+      throw new Error('Invalid Web search endpoint');
+    const saved = this.repository.updateProviderConnectionWebSearchEndpoint(
+      connectionId,
+      validated,
+    );
+    this.webEndpointChanged?.(connectionId);
+    return saved;
+  }
 
   list(): readonly ProviderConnection[] {
     return this.repository.listProviderConnections();

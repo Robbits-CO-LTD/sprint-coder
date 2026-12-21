@@ -406,6 +406,7 @@ function routerFixture({ client, profiles, broker }: ReturnType<typeof fixture>)
     window: { isDestroyed: () => false, webContents: { once: vi.fn() } },
     quarantinedRuntimeTasks: new Set<string>(),
     supplementAttempts: new Map(),
+    webSearchAttempts: new Map(),
     pendingPermissionChanges: new Set(),
     selectionEpoch: 1,
     modelCatalog: { revision: 1, find: () => null },
@@ -559,6 +560,17 @@ it('sends one tool-free SQLite preview despite the ordinary Skill catalog and Te
       attempt: crypto.randomUUID(),
     });
     const attempt = input.attempt;
+    router.webSearchAttempts.set(taskId, { attempt, controller: setup.controller, started: false });
+    expect(await handler(IPC_CHANNELS.modelSupplementStart)(input)).toBe('blocked');
+    router.webSearchAttempts.delete(taskId);
+    router.supplementAttempts.set(taskId, {
+      attempt,
+      controller: setup.controller,
+      started: false,
+    });
+    expect(await handler(IPC_CHANNELS.webSearchStart)(input)).toBe('blocked');
+    router.supplementAttempts.delete(taskId);
+    expect(confirmNative).not.toHaveBeenCalled();
     // Simulate an invalidation already in transit when Main commits the dispatch.
     post.mockImplementationOnce(async () => {
       cancel(modelSupplementCancelSchema.parse({ taskId, attempt, beforeStartOnly: true }));

@@ -3,7 +3,7 @@ import {
   APPROVAL_POLICY_CHANGED_MESSAGE,
 } from '../../approval-feedback';
 import { create } from 'zustand';
-import { MODEL_SUPPLEMENT_ENABLED } from '@sprint-coder/contracts';
+import { LOCAL_WEB_SEARCH_ENABLED, MODEL_SUPPLEMENT_ENABLED } from '@sprint-coder/contracts';
 import { receiveContextInput, type ContextInputState } from './context-input';
 import {
   appendDisplayEvent,
@@ -222,6 +222,8 @@ type AppState = {
     { attempt: string; stopping: boolean; requested: boolean } | undefined
   >;
   stopSupplement(taskId: string, attempt: string): void;
+  webSearchByTask: AppState['supplementByTask'];
+  stopWebSearch(taskId: string, attempt: string): void;
   draftByTask: Record<string, string>;
   // Optimistic send recovery owns a value only while its captured revision is still current.
   // Every user mutation and recovery advances the revision, so value-level ABA cannot roll back it.
@@ -462,6 +464,7 @@ type AppState = {
     attachmentIds?: readonly string[],
     officialPersistentToken?: string,
     withModelId?: boolean,
+    withWebSearch?: boolean,
   ): Promise<string | null>;
   queueMessage(
     taskId: string,
@@ -1792,6 +1795,31 @@ export const useAppStore = create<AppState>((set, get) => {
     await get().refreshDraftAttachments(taskId, drop === undefined);
   }
 
+  function stopAttempt(
+    key: 'webSearchByTask' | 'supplementByTask',
+    taskId: string,
+    attempt: string,
+  ) {
+    const active = get()[key][taskId];
+    if (!active || active.attempt !== attempt || active.stopping) return;
+    set((s) => ({ [key]: { ...s[key], [taskId]: { ...active, stopping: true } } }));
+    // Only the start promise confirms termination. During the draft write there is no IPC to cancel.
+    if (!active.requested) return;
+    const restore = () => {
+      if (get()[key][taskId]?.attempt !== attempt) return;
+      set((s) => ({
+        [key]: { ...s[key], [taskId]: active },
+        error: '停止を確認できません。もう一度停止してください。',
+      }));
+    };
+    const api =
+      key === 'webSearchByTask'
+        ? window.sprintCoder?.webSearch
+        : window.sprintCoder?.modelSupplement;
+    if (!api?.cancel) return restore();
+    void api.cancel({ taskId, attempt }).catch(restore);
+  }
+
   return {
     sprintCoderAvailable: typeof window !== 'undefined' && !!window.sprintCoder,
     initialized: false,
@@ -1817,21 +1845,11 @@ export const useAppStore = create<AppState>((set, get) => {
     sendingByTask: {},
     supplementByTask: {},
     stopSupplement(taskId, attempt) {
-      const active = get().supplementByTask[taskId];
-      if (!active || active.attempt !== attempt || active.stopping) return;
-      set((s) => ({
-        supplementByTask: { ...s.supplementByTask, [taskId]: { ...active, stopping: true } },
-      }));
-      // The start promise owns the terminal state. A cancel acknowledgement is
-      // not proof that the request has stopped.
-      if (!active.requested) return;
-      void window.sprintCoder?.modelSupplement?.cancel({ taskId, attempt }).catch(() => {
-        if (get().supplementByTask[taskId]?.attempt !== attempt) return;
-        set((s) => ({
-          supplementByTask: { ...s.supplementByTask, [taskId]: active },
-          error: '停止を確認できません。もう一度停止してください。',
-        }));
-      });
+      stopAttempt('supplementByTask', taskId, attempt);
+    },
+    webSearchByTask: {},
+    stopWebSearch(taskId, attempt) {
+      stopAttempt('webSearchByTask', taskId, attempt);
     },
     draftByTask: {},
     draftRevisionByTask: {},
@@ -3829,11 +3847,15 @@ export const useAppStore = create<AppState>((set, get) => {
       attachmentIds = [],
       officialPersistentToken,
       withModelId = false,
+      withWebSearch = false,
     ) {
       if (!text.trim() || !window.sprintCoder) return null;
-      if (get().supplementByTask[taskId]) return null;
+      const busy = () => get().supplementByTask[taskId] || get().webSearchByTask[taskId];
+      if (busy()) return null;
+      const separate = withModelId || withWebSearch;
+      const attemptKey = withWebSearch ? 'webSearchByTask' : 'supplementByTask';
       const token = get().persistentToken;
-      const supplementSelection = withModelId ? get().modelPicker.selection : null;
+      const submittedSelection = separate ? get().modelPicker.selection : null;
       const submittedRevision = get().draftRevisionByTask[taskId] ?? 0;
       const selectionRead = skillSelectionBeforeSend(taskId);
       if (selectionRead && !(await selectionRead)) return 'Skill の選択を読み込めませんでした';
@@ -3875,26 +3897,47 @@ export const useAppStore = create<AppState>((set, get) => {
             get().selectedTaskId !== taskId))
       )
         return '持続モードの設定が変わったため、送信しませんでした。再選択してください。';
+      if (busy()) return null;
+      if (withWebSearch && (withModelId || token || officialPersistentToken))
+        return 'Web検索は選択IDの補足や持続モードと併用できません。';
       if (withModelId && (token || officialPersistentToken))
         return '持続モードでは選択IDを添えられません。';
       if (token)
         set({ persistentToken: null, runtime: { ...get().runtime, persistentOffer: undefined } });
       const clearedRevision = submittedRevision + 1;
 
-      const supplement = window.sprintCoder.modelSupplement;
-      if (withModelId) {
+      if (separate) {
+        const api = withWebSearch
+          ? window.sprintCoder.webSearch
+          : window.sprintCoder.modelSupplement;
+        const unavailable = withWebSearch
+          ? 'Web検索を利用できないため、送信を中止しました。'
+          : '選択IDを添えられないため、送信を中止しました。';
         if (
-          !MODEL_SUPPLEMENT_ENABLED ||
-          !supplement ||
+          !(withWebSearch ? LOCAL_WEB_SEARCH_ENABLED : MODEL_SUPPLEMENT_ENABLED) ||
+          !api?.start ||
+          (withWebSearch && !api.cancel) ||
           selectedSkills.length ||
           selectedAttachmentIds.length
         )
-          return '選択IDを添えられないため、送信を中止しました。';
+          return unavailable;
         const state = get();
-        const selection = supplementSelection;
+        const selection = submittedSelection;
+        const searchAllowed = () => {
+          const task = get().tasks.find((t) => t.id === taskId);
+          return (
+            !task?.goal &&
+            !task?.goalState &&
+            !task?.archived &&
+            !get().permissionChangeByTask[taskId] &&
+            !get().persistentToken &&
+            get().modelPicker.taskId === taskId
+          );
+        };
         const generation = taskSelectionGeneration;
         const current = () =>
           generation === taskSelectionGeneration &&
+          (!withWebSearch || searchAllowed()) &&
           get().selectedTaskId === taskId &&
           (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision &&
           get().draftByTask[taskId] === text &&
@@ -3911,35 +3954,39 @@ export const useAppStore = create<AppState>((set, get) => {
           state.modelPicker.taskId === taskId
         ) {
           const attempt = crypto.randomUUID();
-          set({ contextInput: { taskId, sendId: attempt, rounds: new Map() } });
+          set({
+            contextInput: withWebSearch ? null : { taskId, sendId: attempt, rounds: new Map() },
+          });
           const timer = draftSaveTimers.get(taskId);
           if (timer !== undefined) clearTimeout(timer);
           draftSaveTimers.delete(taskId);
           set((s) => ({
             sendingByTask: { ...s.sendingByTask, [taskId]: true },
-            supplementByTask: {
-              ...s.supplementByTask,
+            [attemptKey]: {
+              ...s[attemptKey],
               [taskId]: { attempt, stopping: false, requested: false },
             },
           }));
           let invalid = false;
           let started = false;
-          const unsubscribeStart = window.sprintCoder.contextInput?.subscribe((event) => {
-            if (
-              event.type === 'start' &&
-              event.taskId === taskId &&
-              event.supplementAttempt === attempt
-            )
-              started = true;
-          });
+          const unsubscribeStart = withWebSearch
+            ? undefined
+            : window.sprintCoder.contextInput?.subscribe((event) => {
+                if (
+                  event.type === 'start' &&
+                  event.taskId === taskId &&
+                  event.supplementAttempt === attempt
+                )
+                  started = true;
+              });
           const unsubscribe = useAppStore.subscribe(() => {
-            const active = get().supplementByTask[taskId];
+            const active = get()[attemptKey][taskId];
             if (invalid || started) return;
             if (active?.attempt === attempt && !active.stopping && current()) return;
             invalid = true;
             if (active?.attempt === attempt && active.requested && !active.stopping)
-              void supplement.cancel({ taskId, attempt, beforeStartOnly: true }).catch(() => {
-                if (get().supplementByTask[taskId]?.attempt === attempt)
+              void api.cancel({ taskId, attempt, beforeStartOnly: true }).catch(() => {
+                if (get()[attemptKey][taskId]?.attempt === attempt)
                   set({ error: '停止を確認できません。もう一度停止してください。' });
               });
           });
@@ -3948,13 +3995,13 @@ export const useAppStore = create<AppState>((set, get) => {
             await window.sprintCoder.tasks.setDraft(taskId, text);
             if (invalid || !current()) return '選択が変わったため送信を中止しました。';
             set((s) => ({
-              supplementByTask: {
-                ...s.supplementByTask,
+              [attemptKey]: {
+                ...s[attemptKey],
                 [taskId]: { attempt, stopping: false, requested: true },
               },
             }));
             if (invalid) return '送信を中止しました。';
-            const result = await supplement.start({
+            const result = await api.start({
               taskId,
               text,
               connectionId: selection.connectionId,
@@ -3963,7 +4010,10 @@ export const useAppStore = create<AppState>((set, get) => {
               attempt,
             });
             unsubscribe();
-            if (result === 'blocked') return '送信を中止しました。';
+            if (result === 'blocked' || (withWebSearch && result === 'ordinary'))
+              return withWebSearch
+                ? 'Web検索を実行できませんでした。履歴と設定を確認してください。'
+                : '送信を中止しました。';
             if (result !== 'ordinary') {
               const accepted = typeof result === 'object' ? result.completed : undefined;
               set((s) => ({
@@ -3983,6 +4033,15 @@ export const useAppStore = create<AppState>((set, get) => {
                   ? clearSubmittedDraft(s, taskId, clearedRevision)
                   : {}),
               }));
+              if (withWebSearch) {
+                if (
+                  get().draftRevisionByTask[taskId] === clearedRevision &&
+                  get().draftByTask[taskId] === ''
+                )
+                  persistDraftDebounced(taskId, '');
+                // Main records the outcome and any next action in the separate search history.
+                return null;
+              }
               return accepted
                 ? null
                 : result === 'canceled'
@@ -3996,10 +4055,10 @@ export const useAppStore = create<AppState>((set, get) => {
             unsubscribe();
             unsubscribeStart?.();
             set((s) =>
-              s.supplementByTask[taskId]?.attempt !== attempt
+              s[attemptKey][taskId]?.attempt !== attempt
                 ? {}
                 : {
-                    supplementByTask: { ...s.supplementByTask, [taskId]: undefined },
+                    [attemptKey]: { ...s[attemptKey], [taskId]: undefined },
                     sendingByTask: { ...s.sendingByTask, [taskId]: false },
                     ...(s.contextInput?.sendId === attempt && !s.contextInput.accepted
                       ? { contextInput: null }
@@ -4007,7 +4066,7 @@ export const useAppStore = create<AppState>((set, get) => {
                   },
             );
           }
-        } else return '選択IDを添えられないため、送信を中止しました。';
+        } else return unavailable;
       }
       const optimisticId = `pending-msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const optimisticMessage: ChatMessage = {

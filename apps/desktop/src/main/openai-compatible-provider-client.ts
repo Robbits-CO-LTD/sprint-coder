@@ -77,7 +77,13 @@ export function compatibleWireRequest(
   parsed: ProviderExecutionRequest,
   protocol: ProviderProfile['protocol'],
   providerId: string,
+  outputLimit?: number,
 ) {
+  if (outputLimit !== undefined) {
+    return protocol === 'responses'
+      ? { ...openAICompatibleResponseRequest(parsed), max_output_tokens: outputLimit }
+      : { ...openAICompatibleChatCompletionRequest(parsed, providerId), max_tokens: outputLimit };
+  }
   return protocol === 'responses'
     ? openAICompatibleResponseRequest(parsed)
     : openAICompatibleChatCompletionRequest(parsed, providerId);
@@ -282,6 +288,7 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
     budget = new ProviderStreamBudget(),
     startReport?: () => ModelReport,
     supplementGuard?: SupplementGuard,
+    outputLimit?: number,
   ): AsyncIterable<CanonicalProviderEvent> {
     assertCompatibleConnection(connection);
     const parsed = providerExecutionRequestSchema.parse(request);
@@ -296,7 +303,12 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
     try {
       controller.signal.throwIfAborted();
       const path = profile.protocol === 'responses' ? '/responses' : '/chat/completions';
-      const body = compatibleWireRequest(parsed, profile.protocol, connection.providerId);
+      const body = compatibleWireRequest(
+        parsed,
+        profile.protocol,
+        connection.providerId,
+        outputLimit,
+      );
       let report: ModelReport | undefined;
       const response = await this.authenticatedFetch(
         connection,

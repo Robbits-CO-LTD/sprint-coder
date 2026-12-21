@@ -300,7 +300,7 @@ export async function fetchWithProviderEndpointPolicy(
   }
 }
 
-async function pinnedProviderTransport(
+export async function pinnedProviderTransport(
   prepared: PreparedProviderEndpoint,
   init: RequestInit,
 ): Promise<Response> {
