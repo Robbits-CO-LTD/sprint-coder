@@ -1564,6 +1564,17 @@ export const useAppStore = create<AppState>((set, get) => {
   };
   const refreshTaskWorkspace = (taskId: string) =>
     loadWorkspace(taskId, apply, get, captureWorkspaceRevision(taskId));
+  const rejectProjectChange = (taskId: string) => {
+    set((state) => ({
+      tasks: state.tasks.map((task) =>
+        task.id === taskId ? { ...task, hasConversation: true } : task,
+      ),
+      ...(state.selectedTaskId === taskId && {
+        error: 'タスクの状態が変わったため、プロジェクトを変更できません。もう一度選んでください。',
+      }),
+    }));
+    return null;
+  };
   // Snapshot of "the user is still looking at this Task". A late result or error from a Team
   // operation is dropped once the user has switched away (A -> B -> A included).
   const captureTaskView = (taskId: string) => {
@@ -3046,9 +3057,9 @@ export const useAppStore = create<AppState>((set, get) => {
         const input = { taskId, expectedProjectId: task.projectId, projectId };
         const updated =
           onlyUnstarted && MODEL_SUPPLEMENT_ENABLED && window.sprintCoder.modelSupplement
-            ? await window.sprintCoder.modelSupplement.unstarted({ ...input, projectId: projectId })
+            ? await window.sprintCoder.modelSupplement.unstarted(input)
             : await window.sprintCoder.projects.assignTask(input);
-        if (!updated) return null;
+        if (updated === null) return rejectProjectChange(taskId);
         advanceWorkspaceRevision(taskId);
         set((state) => ({
           tasks: state.tasks.map((candidate) => (candidate.id === taskId ? updated : candidate)),
@@ -3074,7 +3085,7 @@ export const useAppStore = create<AppState>((set, get) => {
           onlyUnstarted && MODEL_SUPPLEMENT_ENABLED && window.sprintCoder.modelSupplement
             ? await window.sprintCoder.modelSupplement.unstarted({ ...input, projectId: null })
             : await window.sprintCoder.projects.unassignTask(input);
-        if (!updated) return null;
+        if (updated === null) return rejectProjectChange(taskId);
         advanceWorkspaceRevision(taskId);
         set((state) => ({
           tasks: state.tasks.map((candidate) => (candidate.id === taskId ? updated : candidate)),

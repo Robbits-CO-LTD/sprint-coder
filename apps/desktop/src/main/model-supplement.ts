@@ -158,7 +158,7 @@ export async function sendModelSupplement(
   }
   if (!plan) return 'blocked';
   const { request, body, preview } = plan;
-  // previewTurn regenerates transient fragment ids/timestamps on each read.
+  // previewTurn regenerates fragment ids and capture times on each read.
   // Compare source, content, trust, persistent message id and all wire inputs.
   const identity = (value: Selection | null) =>
     value &&
@@ -166,6 +166,9 @@ export async function sendModelSupplement(
       ...value,
       context: {
         ...value.context,
+        projectItems: value.context.projectItems.map(
+          ({ capturedAt: _capturedAt, ...item }) => item,
+        ),
         fragments: value.context.fragments.map(
           ({ taskId, source, trust, content, messageId, tokenEstimate }) => ({
             taskId,

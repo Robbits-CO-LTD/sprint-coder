@@ -308,18 +308,57 @@ it.each([
   expect(post).toHaveBeenCalledTimes(kind === 'redirect' ? 1 : 0);
   expect(history.timeline('task')).toHaveLength(kind === 'redirect' ? 1 : 0);
 });
+it('appends only chunks until completion and cascades pending chunks on task deletion', () => {
+  const { history, db } = fixture();
+  const record = history.begin(owner, 'first', 'question');
+  const chunks = () => db.prepare('SELECT chunk FROM model_supplement_chunks ORDER BY seq').all();
+  record.append('one');
+  record.append('・two');
+  expect(db.prepare('SELECT answer FROM model_supplement_history').get()).toEqual({ answer: '' });
+  expect(chunks()).toEqual([{ chunk: 'one' }, { chunk: '・two' }]);
+  expect(history.timeline('task')[0]?.answer).toBe('one・two');
+  record.complete('alias-a', null);
+  expect(db.prepare('SELECT answer FROM model_supplement_history').get()).toEqual({
+    answer: 'one・two',
+  });
+  expect(chunks()).toEqual([]);
+  expect(() => record.append('late')).toThrow('Supplement no longer pending');
+  history.begin(owner, 'second', 'next').append('partial');
+  expect(chunks()).toHaveLength(1);
+  db.exec('DELETE FROM tasks');
+  expect(chunks()).toEqual([]);
+  expect(db.prepare('SELECT * FROM model_supplement_history').all()).toEqual([]);
+});
+it('recovers pending chunks if finalization fails before cleanup', () => {
+  const { history, db } = fixture();
+  const record = history.begin(owner, 'turn', 'question');
+  record.append('partial');
+  db.exec(`CREATE TRIGGER refuse_cleanup BEFORE DELETE ON model_supplement_chunks
+    BEGIN SELECT RAISE(ABORT,'cleanup failed'); END`);
+  expect(() => record.complete('alias-a', null)).toThrow('cleanup failed');
+  expect(history.timeline('task')).toMatchObject([{ state: 'pending', answer: 'partial' }]);
+  db.exec('DROP TRIGGER refuse_cleanup');
+  history.interruptPending();
+  expect(history.timeline('task')).toMatchObject([{ state: 'interrupted', answer: 'partial' }]);
+});
 it('preserves the original on interruption, never reopens a consumed turn and omits missing reports', async () => {
   const { send, history, db, audit } = fixture();
   const pending = history.begin(owner, 'interrupted', 'original');
-  pending.append('partial');
+  db.exec("UPDATE model_supplement_history SET answer='legacy '");
+  pending.append('part');
+  pending.append('ial');
   const restored = new SupplementHistory(db);
   restored.interruptPending();
+  expect(db.prepare('SELECT answer FROM model_supplement_history').get()).toEqual({
+    answer: 'legacy partial',
+  });
+  expect(db.prepare('SELECT * FROM model_supplement_chunks').all()).toEqual([]);
   expect(() => pending.complete('alias-a', 'other')).toThrow();
   expect(() => restored.begin(owner, 'interrupted', 'retry')).toThrow();
   post.mockResolvedValueOnce(events(text, end));
   expect(await send()).toBe('completed');
   expect(restored.timeline('task')).toMatchObject([
-    { question: 'original', answer: 'partial', state: 'interrupted', selected: null },
+    { question: 'original', answer: 'legacy partial', state: 'interrupted', selected: null },
     { state: 'completed', reported: null },
   ]);
   expect(audit).toHaveBeenCalled();
@@ -382,6 +421,90 @@ function routerFixture({ client, profiles, broker }: ReturnType<typeof fixture>)
     },
   });
 }
+
+it.each(['clock', 'instruction', 'memory'])(
+  'rechecks SQLite project context after confirmation: %s',
+  async (change) => {
+    const setup = fixture();
+    const homePath = mkdtempSync(join(tmpdir(), 'sc-supplement-'));
+    const persistence = new SqlitePersistenceClient(join(homePath, 'test.sqlite3'));
+    try {
+      const { id: projectId } = persistence.createProject('Project');
+      persistence.setProjectInstruction({
+        projectId,
+        expectedRevision: persistence.getProjectInstruction(projectId).revision,
+        instruction: 'Project instruction',
+      });
+      const source = persistence.createTask('Source', true, projectId);
+      const { turnId } = persistence.startTurn(source.id, 'request');
+      for (const stage of ['understanding', 'planning', 'executing', 'synthesizing'] as const)
+        persistence.changeStage(source.id, turnId, stage);
+      persistence.appendDelta(source.id, turnId, crypto.randomUUID(), 'answer');
+      persistence.completeTurn(source.id, turnId, 'completed');
+      const memory = persistence.createProjectMemoryFromTurn({
+        projectId,
+        sourceTurnId: turnId,
+        content: 'Project memory',
+      });
+      const { id: taskId } = persistence.createTask('Supplement', true, projectId);
+      const modelId = setup.state.modelId;
+      persistence.createProviderConnection(connection);
+      persistence.setTaskModelSelection(taskId, {
+        connectionId: connection.id,
+        requestedProvider: connection.providerId,
+        requestedModel: modelId,
+      });
+      persistence.setDraft(taskId, 'question');
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(now));
+      expect(
+        persistence.previewTurn(taskId, 'question', [], [], 'supplement').context.projectItems,
+      ).toMatchObject([
+        { kind: 'instruction', capturedAt: now },
+        { kind: 'memory', capturedAt: now },
+      ]);
+      confirmNative
+        .mockReset()
+        .mockResolvedValueOnce({ response: 2 })
+        .mockImplementationOnce(async () => {
+          vi.setSystemTime(Date.now() + 1000);
+          if (change === 'instruction')
+            persistence.setProjectInstruction({
+              projectId,
+              expectedRevision: persistence.getProjectInstruction(projectId).revision,
+              instruction: 'Changed',
+            });
+          if (change === 'memory')
+            persistence.updateProjectMemory({
+              memoryId: memory.id,
+              expectedRevision: memory.revision,
+              content: 'Changed',
+            });
+          return { response: 2 };
+        });
+      post.mockResolvedValueOnce(events(text, end));
+      const result = await startSupplement.call(
+        Object.assign(routerFixture(setup), { persistence }),
+        modelSupplementStartSchema.parse({
+          taskId,
+          connectionId: connection.id,
+          modelId,
+          text: 'question',
+          generation: 1,
+          attempt: crypto.randomUUID(),
+        }),
+        setup.controller,
+      );
+      expect(confirmNative).toHaveBeenCalledTimes(2);
+      expect(result).toEqual(change === 'clock' ? { completed: expect.any(String) } : 'blocked');
+      expect(post).toHaveBeenCalledTimes(change === 'clock' ? 1 : 0);
+    } finally {
+      vi.useRealTimers();
+      persistence.close();
+      rmSync(homePath, { recursive: true, force: true });
+    }
+  },
+);
 
 it('sends one tool-free SQLite preview despite the ordinary Skill catalog and Team offer', async () => {
   const setup = fixture();
@@ -474,6 +597,7 @@ it.each([
   'decline',
   'decline-second',
   'changed-connection',
+  'changed-source',
   'cloud',
   'trailing-background',
   'cancel',
@@ -486,6 +610,7 @@ it.each([
   const { history, state, controller, profiles, db, credential } = setup;
   db.exec("UPDATE tasks SET draft='question'");
   const textInput = 'question';
+  let sourceTaskId = 'original';
   let revision = 0;
   const input = modelSupplementStartSchema.parse({
     taskId: 'task',
@@ -520,6 +645,21 @@ it.each([
         teamTurn: kind === 'tools',
         context: {
           ...state.context,
+          projectItems:
+            kind === 'changed-source'
+              ? [
+                  {
+                    id: 'memory',
+                    kind: 'memory',
+                    authority: 'user',
+                    content: 'same',
+                    sealedDigest: digest,
+                    sourceTaskId,
+                    localOnly: true,
+                    capturedAt: now,
+                  },
+                ]
+              : [],
           fragments: [
             {
               id: 'preview-' + ++revision,
@@ -555,6 +695,7 @@ it.each([
       if (kind === 'late-isolation') router.quarantinedRuntimeTasks.add('task');
       if (kind === 'aba') router.selectionEpoch += 2;
       if (kind === 'changed-connection') state.connection = { ...connection, enabled: false };
+      if (kind === 'changed-source') sourceTaskId = 'other';
       return { response: kind === 'cancel' ? 0 : kind === 'decline-second' ? 1 : 2 };
     });
   const accepted = ['local', 'conflict', 'other-task', 'trailing-background'].includes(kind);

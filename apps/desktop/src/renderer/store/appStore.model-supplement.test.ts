@@ -50,6 +50,7 @@ beforeEach(() => {
   vi.stubGlobal('window', {
     sprintCoder: {
       modelSupplement: { start, cancel, unstarted },
+      projects: { assignTask: vi.fn(), unassignTask: vi.fn() },
       contextInput: {
         subscribe: (listener: typeof receive) => {
           receive = listener;
@@ -258,6 +259,28 @@ it.each(['draft', 'selection', 'task', 'project'])(
       beforeStartOnly: true,
     });
     expect(ordinary).not.toHaveBeenCalled();
+  },
+);
+it.each([
+  { expectedProjectId: null, projectId: 'next' },
+  { expectedProjectId: 'previous', projectId: null },
+])(
+  'reports a rejected project change to $projectId and marks only that task started',
+  async ({ expectedProjectId, projectId }) => {
+    const current = { ...task, projectId: expectedProjectId };
+    const other = { ...task, id: 'other' };
+    useAppStore.setState({ tasks: [current, other] });
+    unstarted.mockResolvedValue(null);
+    const store = useAppStore.getState();
+    const result =
+      projectId === null
+        ? await store.unassignTaskFromProject(taskId, true)
+        : await store.assignTaskToProject(taskId, projectId, true);
+    expect(result).toBeNull();
+    expect(unstarted).toHaveBeenCalledExactlyOnceWith({ taskId, expectedProjectId, projectId });
+    expect(useAppStore.getState().tasks).toEqual([{ ...current, hasConversation: true }, other]);
+    expect(useAppStore.getState().error).toContain('プロジェクトを変更できません');
+    expect(create).not.toHaveBeenCalled();
   },
 );
 it('creates a new task if Main no longer considers the cached task unstarted', async () => {

@@ -12,7 +12,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it('keeps open supplement history mounted while refreshing a renamed task in the same project', async () => {
+function supplementFixture() {
   const taskId = 'task';
   const createdAt = '2026-10-18T00:00:00.000Z';
   const task = {
@@ -39,6 +39,62 @@ it('keeps open supplement history mounted while refreshing a renamed task in the
     generation: 'previous',
     detached: true,
   };
+  return { taskId, task, row };
+}
+
+it('follows added and updated supplements only while reading the tail', async () => {
+  const { taskId, task, row } = supplementFixture();
+  vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const first = { ...row, detached: false };
+  const second = { ...first, turnId: 'second', answer: 'partial', state: 'pending' };
+  const history = vi.fn().mockResolvedValueOnce([first]);
+  vi.stubGlobal('sprintCoder', { modelSupplement: { history } });
+  useAppStore.setState({ selectedTaskId: taskId, tasks: [task] });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<Timeline taskId={taskId} />));
+    const port = container.querySelector<HTMLElement>('[data-testid="timeline-scroll"]')!;
+    let height = 1000;
+    Object.defineProperties(port, {
+      clientHeight: { value: 400 },
+      scrollHeight: { get: () => height },
+    });
+    port.scrollTop = 600;
+    const flushFrames = () =>
+      act(() => {
+        vi.runAllTimers();
+      });
+    flushFrames();
+    const refresh = async (rows: (typeof first)[], sending: boolean) => {
+      height += 200;
+      history.mockResolvedValueOnce(rows);
+      await act(async () => useAppStore.setState({ sendingByTask: { [taskId]: sending } }));
+      flushFrames();
+    };
+    await refresh([first, second], true);
+    expect(port.textContent).toContain('partial');
+    expect(port.scrollTop).toBe(800);
+    const completed = { ...first, turnId: 'second', answer: 'finished' };
+    await refresh([first, completed], false);
+    expect(port.textContent).toContain('finished');
+    expect(port.scrollTop).toBe(1000);
+    await act(async () => {
+      port.scrollTop = 100;
+      port.dispatchEvent(new Event('scroll'));
+    });
+    await refresh([first, completed, { ...second, turnId: 'third' }], true);
+    expect(port.textContent).toContain('partial');
+    expect(port.scrollTop).toBe(100);
+  } finally {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+  }
+});
+
+it('keeps open supplement history mounted while refreshing a renamed task in the same project', async () => {
+  const { taskId, task, row } = supplementFixture();
   let finish!: (rows: (typeof row)[]) => void;
   const pending = new Promise<(typeof row)[]>((resolve) => {
     finish = resolve;

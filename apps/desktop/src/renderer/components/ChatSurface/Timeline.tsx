@@ -85,6 +85,7 @@ const CHAT_SUGGESTIONS = [
   '説明を分かりやすくするコツを教えて',
 ];
 const NO_MESSAGES: ChatMessage[] = [];
+const NO_SUPPLEMENTS: ModelSupplementRows = [];
 const NO_APPROVALS: ApprovalSummary[] = [];
 const NO_COMMANDS: ReturnType<typeof useAppStore.getState>['commandsByTask'][string] = [];
 const NO_AUTO_DECISIONS: AutoPermissionDecision[] = [];
@@ -175,7 +176,7 @@ export function Timeline({
     supplementView?.parent?.id === parent.id &&
     supplementView.parent.projectId === parent.projectId
       ? supplementView.rows
-      : [];
+      : NO_SUPPLEMENTS;
   const hasWorkspace = useAppStore((state) => taskHasEffectiveWorkspaceRoot(taskId, state));
   const hasProject = useAppStore(
     (s) => s.tasks.find((task) => task.id === taskId)?.projectId != null,
@@ -506,6 +507,7 @@ export function Timeline({
     tailFollower,
     following,
     messages,
+    supplements,
     approvals,
     approvalHistory,
     autoDecisions,

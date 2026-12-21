@@ -14,7 +14,7 @@ type Database = {
   readonly isTransaction?: boolean;
   exec(sql: string): unknown;
   prepare(sql: string): {
-    run(...values: (string | null)[]): { changes: number | bigint };
+    run(...values: (string | number | null)[]): { changes: number | bigint };
     all(...values: string[]): unknown[];
   };
 };
@@ -28,6 +28,14 @@ export type SupplementRow = {
   selected: string | null;
   reported: string | null;
 };
+
+// Existing pending rows may already have a partial answer from an older version.
+const answerWithChunks = (row: 'h' | 'NEW') =>
+  `${row}.answer || COALESCE((
+    SELECT group_concat(chunk, '') FROM (
+      SELECT chunk FROM model_supplement_chunks WHERE turn_id=${row}.turn_id ORDER BY seq
+    )
+  ), '')`;
 
 // Separate storage is intentional. In particular, old versions build provider
 // input directly from messages and can replay the ordinary event log.
@@ -48,6 +56,17 @@ export class SupplementHistory {
       CHECK (state='completed' OR (selected IS NULL AND reported IS NULL))
     );
     CREATE INDEX IF NOT EXISTS model_supplement_by_task ON model_supplement_history(task_id, owner_generation);
+    CREATE TABLE IF NOT EXISTS model_supplement_chunks (
+      turn_id TEXT NOT NULL REFERENCES model_supplement_history(turn_id) ON DELETE CASCADE,
+      seq INTEGER NOT NULL,
+      chunk TEXT NOT NULL,
+      PRIMARY KEY (turn_id, seq)
+    ) WITHOUT ROWID;
+    CREATE TRIGGER IF NOT EXISTS finalize_supplement_answer AFTER UPDATE OF state ON model_supplement_history
+    WHEN OLD.state='pending' AND NEW.state<>'pending' BEGIN
+      UPDATE model_supplement_history SET answer=${answerWithChunks('NEW')} WHERE turn_id=NEW.turn_id;
+      DELETE FROM model_supplement_chunks WHERE turn_id=NEW.turn_id;
+    END;
     CREATE TRIGGER IF NOT EXISTS retire_supplements AFTER UPDATE OF project_id ON tasks
     WHEN OLD.project_id IS NOT NEW.project_id BEGIN
       UPDATE model_supplement_history SET retired=1 WHERE task_id=OLD.id;
@@ -107,7 +126,9 @@ export class SupplementHistory {
     if (!current) return [];
     const rows = this.db
       .prepare(
-        `SELECT turn_id AS turnId,h.created_at AS createdAt,question,answer,state,selected,reported,owner_generation AS generation
+        `SELECT turn_id AS turnId,h.created_at AS createdAt,question,
+       CASE WHEN state='pending' THEN ${answerWithChunks('h')} ELSE answer END AS answer,
+       state,selected,reported,owner_generation AS generation
        FROM model_supplement_history h JOIN tasks t ON h.task_id=t.id AND h.origin_project IS t.project_id
        WHERE h.task_id=? AND t.archived=0 ORDER BY h.rowid`,
       )
@@ -129,6 +150,11 @@ export class SupplementHistory {
     const [settings] = this.db.prepare('PRAGMA foreign_keys').all() as { foreign_keys: number }[];
     if (transactional !== false || settings?.foreign_keys !== 1)
       throw new Error('Supplement storage is not independent');
+    const pending = "task_id=? AND owner_generation=? AND turn_id=? AND state='pending'";
+    const insert = this.db.prepare(
+      `INSERT INTO model_supplement_chunks(turn_id, seq, chunk)
+       SELECT turn_id, ?, ? FROM model_supplement_history WHERE ${pending}`,
+    );
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const now = new Date().toISOString();
@@ -159,17 +185,19 @@ export class SupplementHistory {
       this.db.exec('ROLLBACK');
       throw error;
     }
+    let seq = 0;
     const update = (set: string, ...values: (string | null)[]) => {
       const changed = this.db
-        .prepare(
-          `UPDATE model_supplement_history SET ${set}
-        WHERE task_id=? AND owner_generation=? AND turn_id=? AND state='pending'`,
-        )
+        .prepare(`UPDATE model_supplement_history SET ${set} WHERE ${pending}`)
         .run(...values, taskId, generation, turnId);
       if (Number(changed.changes) !== 1) throw new Error('Supplement no longer pending');
     };
     return {
-      append: (delta: string) => update('answer=answer || ?', delta),
+      append: (delta: string) => {
+        const changed = insert.run(seq, delta, taskId, generation, turnId);
+        if (Number(changed.changes) !== 1) throw new Error('Supplement no longer pending');
+        seq++;
+      },
       usage: (usage: NormalizedProviderUsage) => update('usage_json=?', JSON.stringify(usage)),
       fail: (state: 'failed' | 'canceled') => update('state=?', state),
       complete: (selected: string, reported: string | null) =>
