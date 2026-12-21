@@ -681,6 +681,7 @@ type ProviderConnectionRow = {
   display_name: string;
   enabled: number;
   automatic_model_release: number;
+  web_search_endpoint_url: string | null;
   secret_reference: string | null;
   verification_status:
     | 'not_required'
@@ -4986,6 +4987,11 @@ const migrations = [
       );
     `,
   },
+  {
+    version: 116,
+    checksum: 'local-web-search-endpoint-v116',
+    sql: 'ALTER TABLE provider_connections ADD COLUMN web_search_endpoint_url TEXT;',
+  },
 ];
 
 /**
@@ -5613,8 +5619,15 @@ export type PreviewTurn = Pick<
   currentMessageId: string;
 };
 
+import { WebSearchHistory } from './web-search-history';
 import { SupplementHistory } from './supplement-history';
 export interface PersistenceClient {
+  readonly webSearchHistory?: WebSearchHistory;
+  ensureWebSearchHistory?(): WebSearchHistory;
+  updateProviderConnectionWebSearchEndpoint?(
+    connectionId: string,
+    endpointUrl: string | null,
+  ): ProviderConnection;
   readonly supplements?: SupplementHistory;
   ensureSupplementHistory?(): SupplementHistory;
   canStartSupplement?(taskId: string): boolean;
@@ -7381,6 +7394,17 @@ function readStoredFailureDiagnostic(serialized: string | null): PersistedFailur
 }
 
 export class SqlitePersistenceClient implements PersistenceClient {
+  webSearchHistory?: WebSearchHistory;
+  ensureWebSearchHistory() {
+    const db = this.db;
+    return (this.webSearchHistory ??= new WebSearchHistory({
+      get inTransaction() {
+        return db.inTransaction;
+      },
+      exec: (sql) => db.exec(sql),
+      prepare: (sql) => db.prepare<unknown[]>(sql),
+    }));
+  }
   supplements?: SupplementHistory;
   ensureSupplementHistory() {
     const db = this.db;
@@ -7453,6 +7477,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
       this.db.pragma('foreign_keys = ON');
       this.db.pragma('busy_timeout = 5000');
       this.runMigrations(databasePath);
+      this.ensureWebSearchHistory().interruptPending();
       if (
         this.db
           .prepare(
@@ -7618,12 +7643,12 @@ export class SqlitePersistenceClient implements PersistenceClient {
     this.db
       .prepare(
         `INSERT INTO provider_connections(
-           id, provider_id, runtime_kind, display_name, enabled, automatic_model_release,
+           id, provider_id, runtime_kind, display_name, enabled, automatic_model_release, web_search_endpoint_url,
            secret_reference,
            verification_status, verified_at, verification_expires_at, verification_message,
            rate_limit_mode, max_concurrent_requests, requests_per_minute, tokens_per_minute,
            last_observed_rate_limit_headers_json, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         parsed.id,
@@ -7632,6 +7657,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
         parsed.displayName,
         parsed.enabled ? 1 : 0,
         parsed.automaticModelRelease === true ? 1 : 0,
+        parsed.webSearchEndpointUrl ?? null,
         parsed.secretReference,
         parsed.verification.status,
         parsed.verification.verifiedAt,
@@ -7648,6 +7674,16 @@ export class SqlitePersistenceClient implements PersistenceClient {
         parsed.updatedAt,
       );
     return this.getProviderConnection(parsed.id);
+  }
+
+  updateProviderConnectionWebSearchEndpoint(connectionId: string, endpointUrl: string | null) {
+    const result = this.db
+      .prepare(
+        "UPDATE provider_connections SET web_search_endpoint_url=?,updated_at=? WHERE id=? AND runtime_kind='openai_compatible'",
+      )
+      .run(endpointUrl, new Date().toISOString(), connectionId);
+    if (result.changes !== 1) throw new NotFoundError('Compatible connection not found');
+    return this.getProviderConnection(connectionId);
   }
 
   setProviderConnectionAutomaticModelRelease(
@@ -8800,7 +8836,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
              EXISTS(
                SELECT 1 FROM messages
                WHERE messages.task_id = tasks.id AND messages.author = 'user'
-             ) ${this.supplements ? 'OR EXISTS(SELECT 1 FROM model_supplement_history WHERE task_id=tasks.id)' : ''} AS has_conversation
+             ) ${this.supplements ? 'OR EXISTS(SELECT 1 FROM model_supplement_history WHERE task_id=tasks.id)' : ''} OR EXISTS(SELECT 1 FROM local_web_search_history WHERE task_id=tasks.id) AS has_conversation
            FROM tasks
            ORDER BY pinned DESC, updated_at DESC, id`,
         )
@@ -23757,6 +23793,9 @@ ${stopNotice}`,
       this.db
         .prepare("SELECT 1 AS present FROM messages WHERE task_id = ? AND author = 'user' LIMIT 1")
         .get(taskId) !== undefined ||
+      this.db
+        .prepare('SELECT 1 FROM local_web_search_history WHERE task_id=? LIMIT 1')
+        .get(taskId) !== undefined ||
       (!!this.supplements &&
         this.db
           .prepare('SELECT 1 FROM model_supplement_history WHERE task_id=? LIMIT 1')
@@ -24896,6 +24935,7 @@ function toProviderConnection(row: ProviderConnectionRow): ProviderConnection {
     displayName: row.display_name,
     enabled: row.enabled === 1,
     automaticModelRelease: row.automatic_model_release === 1,
+    webSearchEndpointUrl: row.web_search_endpoint_url ?? null,
     secretReference: row.secret_reference,
     verification: {
       status: row.verification_status,

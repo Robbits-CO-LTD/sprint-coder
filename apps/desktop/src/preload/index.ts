@@ -141,6 +141,13 @@ import {
   taskArchivedInputSchema,
   taskCreateInputSchema,
   taskDraftInputSchema,
+  providerConnectionWebSearchEndpointUpdateInputSchema,
+  webSearchEligibilityInputSchema,
+  webSearchStartSchema,
+  webSearchCancelSchema,
+  webSearchEligibilitySchema,
+  webSearchResultSchema,
+  webSearchHistoryRowsSchema,
   modelSupplementStartSchema,
   modelSupplementCancelSchema,
   modelSupplementResultSchema,
@@ -840,6 +847,23 @@ const api: SprintCoderApi = {
         taskId,
       }),
   },
+  webSearch: {
+    eligibility: (input) =>
+      invoke(
+        IPC_CHANNELS.webSearchEligibility,
+        webSearchEligibilityInputSchema,
+        webSearchEligibilitySchema,
+        input,
+      ),
+    start: (input) =>
+      invoke(IPC_CHANNELS.webSearchStart, webSearchStartSchema, webSearchResultSchema, input),
+    cancel: (input) =>
+      invoke(IPC_CHANNELS.webSearchCancel, webSearchCancelSchema, z.undefined(), input),
+    history: (taskId) =>
+      invoke(IPC_CHANNELS.webSearchHistory, taskIdPayloadSchema, webSearchHistoryRowsSchema, {
+        taskId,
+      }),
+  },
   modelSupplement: {
     start: (input) =>
       invoke(
@@ -1336,6 +1360,13 @@ const api: SprintCoderApi = {
       invoke(
         IPC_CHANNELS.providersLowerRateLimits,
         providerConnectionRateLimitLowerInputSchema,
+        providerConnectionSchema,
+        input,
+      ),
+    setWebSearchEndpoint: (input) =>
+      invoke(
+        IPC_CHANNELS.providersSetWebSearchEndpoint,
+        providerConnectionWebSearchEndpointUpdateInputSchema,
         providerConnectionSchema,
         input,
       ),

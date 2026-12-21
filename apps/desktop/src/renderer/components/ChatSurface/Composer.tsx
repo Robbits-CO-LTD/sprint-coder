@@ -1,4 +1,8 @@
-import { MODEL_SUPPLEMENT_ENABLED } from '@sprint-coder/contracts';
+import {
+  LOCAL_WEB_SEARCH_ENABLED,
+  MODEL_SUPPLEMENT_ENABLED,
+  type WebSearchEligibility,
+} from '@sprint-coder/contracts';
 import { localSkillRequest } from '../../../local-skill-request';
 import { providerSkillGroups, skillRuntimeForConnection } from './skill-runtime';
 import {
@@ -27,6 +31,7 @@ import { ContextBar, PermissionChip, useLocalPreviewTarget } from './ContextBar'
 import { ChatContinuation } from './ChatContinuation';
 import {
   ArrowUp,
+  Search,
   Paperclip,
   Pause,
   Pencil,
@@ -154,10 +159,12 @@ export function composerActionPolicy(input: {
   actionPending: boolean;
   sendBlocked: boolean;
   supplement?: { stopping: boolean } | undefined;
+  webSearch?: { stopping: boolean } | undefined;
 }): ComposerActionPolicy {
-  if (input.supplement)
+  const separate = input.webSearch ?? input.supplement;
+  if (separate)
     return composerActionPolicy({
-      turnStatus: input.supplement.stopping ? 'canceling' : 'running',
+      turnStatus: separate.stopping ? 'canceling' : 'running',
       canCancel: true,
       canQueue: false,
       canStopAndSend: false,
@@ -314,6 +321,9 @@ export function Composer({ taskId }: { taskId: string }) {
   const stopAndSend = useAppStore((s) => s.stopAndSend);
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn);
   const supplement = useAppStore((s) => s.supplementByTask[taskId]);
+  const webSearch = useAppStore((s) => s.webSearchByTask[taskId]);
+  const [searchSelection, setSearchSelection] = useState<typeof modelQuestion>(null);
+  const webSearchRequested = searchSelection?.taskId === taskId;
   const { createTask } = useTaskBoundary();
   const currentTask = useAppStore((state) => state.tasks.find(({ id }) => id === taskId));
   const currentProjectId = currentTask?.projectId ?? null;
@@ -546,6 +556,80 @@ export function Composer({ taskId }: { taskId: string }) {
   const target = useLocalPreviewTarget(taskId);
   const supplementKey =
     target && JSON.stringify([target.connectionId, target.modelId, target.revision]);
+  const supplementSelected =
+    modelQuestion?.taskId === taskId && modelQuestion.key === supplementKey;
+  const permission = useAppStore((s) => s.permissionByTask[taskId]);
+  const searchApi = LOCAL_WEB_SEARCH_ENABLED ? window.sprintCoder?.webSearch : undefined;
+  const searchConnection = target?.connectionId;
+  const searchModel = target?.modelId;
+  // A new check also invalidates an earlier reply when the user switches back to the same model.
+  const searchCheck = useMemo(
+    () => ({
+      taskId,
+      connectionId: searchConnection,
+      modelId: searchModel,
+      revision: target?.revision,
+      supplementSelected,
+      currentTask,
+      permission,
+      permissionChanging,
+      turnActive,
+      sending,
+    }),
+    [
+      taskId,
+      searchConnection,
+      searchModel,
+      target?.revision,
+      supplementSelected,
+      currentTask,
+      permission,
+      permissionChanging,
+      turnActive,
+      sending,
+    ],
+  );
+  const [checked, setChecked] = useState<{
+    check: typeof searchCheck;
+    result: WebSearchEligibility | null;
+  }>();
+  const checkGeneration = useRef(0);
+  useEffect(() => {
+    const { taskId, connectionId, modelId, supplementSelected } = searchCheck;
+    if (!searchApi?.eligibility || !connectionId || !modelId) return;
+    let current = true;
+    void searchApi
+      .eligibility({
+        taskId,
+        connectionId,
+        modelId,
+        supplementSelected,
+        generation: ++checkGeneration.current,
+      })
+      .then((result) => {
+        if (current) setChecked({ check: searchCheck, result });
+      })
+      .catch(() => {
+        if (current) setChecked({ check: searchCheck, result: null });
+      });
+    return () => {
+      current = false;
+    };
+  }, [searchApi, searchCheck]);
+  const eligibility = checked?.check === searchCheck ? checked.result : undefined;
+  const searchReason =
+    eligibility === undefined
+      ? 'Web検索の可否を確認中です。'
+      : !eligibility
+        ? 'Web検索の可否を確認できません。接続を確認してください。'
+        : !eligibility.eligible
+          ? [eligibility.reasonMessage, eligibility.nextAction].filter(Boolean).join(' ') ||
+            'Web検索を利用できません。'
+          : supplementSelected
+            ? '選択IDの補足を解除してください。'
+            : sending || turnActive || permissionChanging
+              ? '処理が終わってから選んでください。'
+              : undefined;
   const officialAstra = useAppStore(
     (s) =>
       s.modelPicker.taskId === taskId &&
@@ -715,6 +799,7 @@ export function Composer({ taskId }: { taskId: string }) {
     !githubDraft &&
     (draftAttachments.length > 0 || selectedSkills.length > 0);
   const canOmitSkillsForIssue =
+    !webSearchRequested &&
     githubAction?.operation === 'write' &&
     githubAction.input.kind === 'create' &&
     githubAction.input.request.action === 'issue' &&
@@ -742,11 +827,32 @@ export function Composer({ taskId }: { taskId: string }) {
     projectSwitching ||
     attachmentPolicy.sendBlocked ||
     (turnActive && goalRequested);
+  const searchConflict = !webSearchRequested
+    ? null
+    : !searchApi || searchSelection.key !== supplementKey
+      ? '接続またはモデルが変わりました。Web検索を選び直してください。'
+      : selectedSkills.length ||
+          draftAttachments.length ||
+          imageRequested ||
+          goalRequested ||
+          goal ||
+          currentTask?.goal ||
+          persistentSelected ||
+          supplementSelected ||
+          githubAction ||
+          localImport ||
+          shouldOpenTeamCanvas(sendText, { goalRequested, imageRequested })
+        ? 'Web検索はほかの操作や添付と併用できません。どちらかを解除してください。'
+        : searchReason;
   const sendBlocked =
-    sendBlockedByState || (!localImport && unavailableSkill) || githubActionHasExtras;
+    !!searchConflict ||
+    sendBlockedByState ||
+    (!localImport && unavailableSkill) ||
+    githubActionHasExtras;
   const issueApprovalDisabled = sendBlockedByState || sending || turnActionPending !== null;
   const actionPolicy = composerActionPolicy({
     supplement,
+    webSearch,
     turnStatus: turn?.status === 'canceling' ? 'canceling' : turnActive ? 'running' : 'idle',
     hasDraft: sendText.trim().length > 0,
     canQueue,
@@ -1036,6 +1142,17 @@ export function Composer({ taskId }: { taskId: string }) {
     setTurnStartError(null);
     setTurnActionError(null);
     const once = modelQuestion?.taskId === taskId;
+    if (
+      webSearchRequested &&
+      (searchConflict || officialPersistentToken || skills || attachmentIds?.length)
+    ) {
+      setTurnStartError({
+        taskId,
+        message: searchConflict || 'Web検索はほかの操作と併用できません。',
+      });
+      return;
+    }
+    setSearchSelection(null);
     setModelQuestion(null);
     if (
       once &&
@@ -1050,11 +1167,13 @@ export function Composer({ taskId }: { taskId: string }) {
       });
       return;
     }
-    const sending = once
-      ? startTurn(taskId, text, skills, attachmentIds, undefined, true)
-      : officialPersistentToken
-        ? startTurn(taskId, text, skills, attachmentIds, officialPersistentToken)
-        : startTurn(taskId, text, skills, attachmentIds);
+    const sending = webSearchRequested
+      ? startTurn(taskId, text, skills, attachmentIds, undefined, false, true)
+      : once
+        ? startTurn(taskId, text, skills, attachmentIds, undefined, true)
+        : officialPersistentToken
+          ? startTurn(taskId, text, skills, attachmentIds, officialPersistentToken)
+          : startTurn(taskId, text, skills, attachmentIds);
     void sending.then((message) => {
       if (turnStartRequestRef.current === request && message !== null)
         setTurnStartError({ taskId, message });
@@ -1091,12 +1210,21 @@ export function Composer({ taskId }: { taskId: string }) {
   function handlePrimaryAction(): void {
     if (actionPolicy.primary.disabled) return;
     if (actionPolicy.primary.kind === 'cancel') {
+      if (webSearch) {
+        const state = useAppStore.getState();
+        if (state.selectedTaskId === taskId) state.stopWebSearch(taskId, webSearch.attempt);
+        return;
+      }
       if (supplement) {
         const state = useAppStore.getState();
         if (state.selectedTaskId === taskId) state.stopSupplement(taskId, supplement.attempt);
         return;
       }
-      if (useAppStore.getState().supplementByTask[taskId]) return;
+      if (
+        useAppStore.getState().supplementByTask[taskId] ||
+        useAppStore.getState().webSearchByTask[taskId]
+      )
+        return;
       runTurnAction('cancel', () => cancelActiveTurn(taskId));
       return;
     }
@@ -1104,6 +1232,7 @@ export function Composer({ taskId }: { taskId: string }) {
   }
 
   function handleInterrupt(): void {
+    if (webSearchRequested) return;
     if (attachmentDraftIsUnresolved(useAppStore.getState(), taskId)) return;
     const raw = sendText;
     if (!raw.trim() || actionPolicy.interrupt.disabled) return;
@@ -1395,6 +1524,7 @@ export function Composer({ taskId }: { taskId: string }) {
             onPreviewFocusReturn={restorePreviewFocus}
             previewText={
               !turnActive &&
+              !webSearchRequested &&
               !goalRequested &&
               !imageRequested &&
               !localImport &&
@@ -1611,6 +1741,27 @@ export function Composer({ taskId }: { taskId: string }) {
             ) : persistentSelected ? (
               <div role="status">次の直接送信のみ持続モードを指定</div>
             ) : null}
+            {webSearchRequested && (
+              <div>
+                <button
+                  type="button"
+                  className="cmp-chip goal-armed"
+                  aria-label="Web検索を解除"
+                  onClick={() => {
+                    setSearchSelection(null);
+                    textareaRef.current?.focus();
+                  }}
+                >
+                  今回のみ Web 検索を使う <X size={14} />
+                </button>
+                <small>送信前に検索先と検索語を確認します。選択IDの補足とは併用できません。</small>
+                {searchConflict && (
+                  <div className="composer-operation-error" role="alert">
+                    {searchConflict}
+                  </div>
+                )}
+              </div>
+            )}
             {operationError && (
               <div className="composer-operation-error" role="alert">
                 {operationError}
@@ -1716,6 +1867,25 @@ export function Composer({ taskId }: { taskId: string }) {
             </div>
             <div className="composer-row">
               <PlusMenu
+                searchItem={
+                  supplementKey && searchApi?.eligibility
+                    ? {
+                        id: 'web-search',
+                        label: 'Web検索',
+                        icon: <Search size={14} />,
+                        description: '今回の質問だけWebで検索する',
+                        unavailableReason:
+                          searchReason ??
+                          (webSearchRequested ? '今回の検索を選択済みです。' : undefined),
+                        onSelect: () => {
+                          setModelQuestion(null);
+                          setSearchSelection({ taskId, key: supplementKey });
+                          setTurnStartError(null);
+                          textareaRef.current?.focus();
+                        },
+                      }
+                    : null
+                }
                 capabilityReason={
                   attachmentBlocked
                     ? '画像の準備が完了してから追加してください'
@@ -1814,10 +1984,8 @@ export function Composer({ taskId }: { taskId: string }) {
                     <label>
                       <input
                         type="checkbox"
-                        disabled={sending}
-                        checked={
-                          modelQuestion?.taskId === taskId && modelQuestion.key === supplementKey
-                        }
+                        disabled={sending || webSearchRequested}
+                        checked={supplementSelected}
                         onChange={(event) =>
                           setModelQuestion(
                             event.target.checked ? { taskId, key: supplementKey } : null,
@@ -2323,6 +2491,7 @@ function ModelEffortSettings() {
 // the Runtime/Effort chips already treat an unusable option — hiding them would leave the user
 // wondering whether the feature exists at all.
 function PlusMenu({
+  searchItem,
   attachmentSupported,
   capabilityReason,
   errorId,
@@ -2331,6 +2500,7 @@ function PlusMenu({
   onRetryAttachmentCapability,
   onRequestImage,
 }: {
+  searchItem: ComposerMenuItem | null;
   attachmentSupported: boolean;
   capabilityReason: string;
   errorId?: string | undefined;
@@ -2368,6 +2538,7 @@ function PlusMenu({
     },
   ];
 
+  if (searchItem) items.push(searchItem);
   if (onRetryAttachmentCapability !== undefined) {
     items.splice(1, 0, {
       id: 'retry-attachment-capability',

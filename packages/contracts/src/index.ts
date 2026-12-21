@@ -3436,6 +3436,7 @@ export const providerConnectionSchema = z
     /** Whether Sprint Coder may release a local Provider model after its last logical use.
      * Optional while older renderer/main builds and persisted fixtures cross the upgrade boundary. */
     automaticModelRelease: z.boolean().optional(),
+    webSearchEndpointUrl: z.string().nullable().optional(),
     secretReference: z
       .string()
       .regex(
@@ -3454,6 +3455,15 @@ export const providerConnectionViewSchema = providerConnectionSchema.extend({
   computeLocation: providerComputeLocationSchema,
 });
 export type ProviderConnectionView = z.infer<typeof providerConnectionViewSchema>;
+export const providerConnectionWebSearchEndpointUpdateInputSchema = z
+  .object({
+    connectionId: connectionIdSchema,
+    webSearchEndpointUrl: z.string().nullable(),
+  })
+  .strict();
+export type ProviderConnectionWebSearchEndpointUpdateInput = z.infer<
+  typeof providerConnectionWebSearchEndpointUpdateInputSchema
+>;
 export const providerConnectionModelReleaseUpdateInputSchema = z
   .object({
     connectionId: connectionIdSchema,
@@ -5266,6 +5276,104 @@ export const modelSupplementCancelSchema = z
     beforeStartOnly: z.literal(true).optional(),
   })
   .strict();
+export const LOCAL_WEB_SEARCH_ENABLED: boolean = true;
+export const webSearchEligibilityInputSchema = z
+  .object({ ...previewIdentity, supplementSelected: z.boolean().optional() })
+  .strict();
+const webSearchReasonSchema = z.enum([
+  'eligible',
+  'disabled',
+  'unsupported_connection',
+  'not_ordinary_task',
+  'local_only',
+  'permission_denied',
+  'endpoint_unconfigured',
+  'endpoint_invalid',
+  'supplement_conflict',
+  'busy',
+  'invalid_query',
+  'declined',
+  'changed',
+  'expired',
+  'duplicate',
+  'empty',
+  'network_error',
+  'invalid_response',
+  'timeout',
+  'size',
+  'budget',
+  'canceled',
+  'interrupted',
+  'provider_error',
+  'unexpected_tool',
+]);
+const webSearchExplanation = {
+  reasonCode: webSearchReasonSchema,
+  reasonMessage: z.string().nullable(),
+  nextAction: z.string().nullable(),
+  endpointUrl: z.string().nullable(),
+};
+export const webSearchEligibilitySchema = z
+  .object({ eligible: z.boolean(), ...webSearchExplanation })
+  .strict();
+export const webSearchStartSchema = webSearchEligibilityInputSchema.extend({
+  text: turnTextInputSchema,
+  query: z.string().optional(),
+  attempt: z.string().uuid(),
+});
+export const webSearchCancelSchema = modelSupplementCancelSchema;
+const webSearchTerminalSchema = z.enum([
+  'blocked',
+  'failed',
+  'canceled',
+  'budget_exceeded',
+  'search_only',
+]);
+export const webSearchResultSchema = z.union([
+  webSearchTerminalSchema,
+  z.object({ completed: idSchema }).strict(),
+]);
+const webSource = z.object({ referenceId: idSchema, url: z.string(), quote: z.string() }).strict();
+export const webSearchHistoryRowsSchema = z.array(
+  z
+    .object({
+      turnId: idSchema,
+      createdAt: timestampSchema,
+      question: z.string(),
+      query: z.string(),
+      ...webSearchExplanation,
+      state: z.union([webSearchTerminalSchema, z.enum(['pending', 'completed', 'interrupted'])]),
+      candidates: z
+        .array(
+          z
+            .object({
+              title: z.string(),
+              originalUrl: z.string(),
+              href: z.string(),
+              snippet: z.string(),
+            })
+            .strict(),
+        )
+        .max(5),
+      reads: z
+        .array(webSource.extend({ status: z.enum(['pending', 'failed', 'succeeded']) }))
+        .max(5),
+      answer: z.string(),
+      verifiedSources: z.array(webSource),
+      unverifiedCitations: z.array(
+        z.object({ text: z.string(), referenceId: z.string(), url: z.string() }).strict(),
+      ),
+      generation: z.string().uuid(),
+      detached: z.boolean(),
+    })
+    .strict(),
+);
+export type WebSearchEligibilityInput = z.infer<typeof webSearchEligibilityInputSchema>;
+export type WebSearchEligibility = z.infer<typeof webSearchEligibilitySchema>;
+export type WebSearchStart = z.infer<typeof webSearchStartSchema>;
+export type WebSearchResult = z.infer<typeof webSearchResultSchema>;
+export type WebSearchHistoryRows = z.infer<typeof webSearchHistoryRowsSchema>;
+
 export const modelSupplementResultSchema = z.union([
   z.enum(['ordinary', 'blocked', 'failed', 'canceled']),
   z.object({ completed: idSchema }).strict(),
@@ -5716,6 +5824,12 @@ export interface SprintCoderApi {
     getEffective(taskId: string): Promise<EffectiveWorkspaceSet>;
     select(taskId: string): Promise<WorkspaceSelection>;
   };
+  webSearch?: {
+    eligibility(input: WebSearchEligibilityInput): Promise<WebSearchEligibility>;
+    start(input: WebSearchStart): Promise<WebSearchResult>;
+    cancel(input: z.infer<typeof webSearchCancelSchema>): Promise<void>;
+    history(taskId: string): Promise<WebSearchHistoryRows>;
+  };
   modelSupplement?: {
     start(input: ModelSupplementStart): Promise<z.infer<typeof modelSupplementResultSchema>>;
     cancel(input: z.infer<typeof modelSupplementCancelSchema>): Promise<void>;
@@ -5851,6 +5965,9 @@ export interface SprintCoderApi {
     ): Promise<ProviderConnection>;
     verifyConnection(connectionId: string): Promise<ProviderConnection>;
     lowerRateLimits(input: ProviderConnectionRateLimitLowerInput): Promise<ProviderConnection>;
+    setWebSearchEndpoint?(
+      input: ProviderConnectionWebSearchEndpointUpdateInput,
+    ): Promise<ProviderConnection>;
     setAutomaticModelRelease(
       input: ProviderConnectionModelReleaseUpdateInput,
     ): Promise<ProviderConnection>;
@@ -6018,6 +6135,11 @@ export const IPC_CHANNELS = {
   skillsSetCreatedEnabled: 'sprint-coder:skills:set-created-enabled',
   skillsSetActivationPolicy: 'sprint-coder:skills:set-activation-policy',
   skillsExportCreated: 'sprint-coder:skills:export-created',
+  webSearchEligibility: 'sprint-coder:web-search:eligibility',
+  webSearchStart: 'sprint-coder:web-search:start',
+  webSearchCancel: 'sprint-coder:web-search:cancel',
+  webSearchHistory: 'sprint-coder:web-search:history',
+  providersSetWebSearchEndpoint: 'sprint-coder:providers:set-web-search-endpoint',
   modelSupplementStart: 'sprint-coder:model-supplement:start',
   modelSupplementCancel: 'sprint-coder:model-supplement:cancel',
   modelSupplementHistory: 'sprint-coder:model-supplement:history',

@@ -392,12 +392,14 @@ export function isSectionBusy(state: {
   /** Optional so a caller written before the concurrency control still reads as plain idle. */
   savingRateLimitId?: string | null;
   savingModelReleaseId?: string | null;
+  savingSearchId?: string | null;
 }): boolean {
   return (
     state.loading ||
     state.submitting ||
     state.verifyingId !== null ||
     (state.savingRateLimitId ?? null) !== null ||
+    (state.savingSearchId ?? null) !== null ||
     (state.savingModelReleaseId ?? null) !== null
   );
 }
@@ -580,12 +582,86 @@ export type ConnectionModelReleaseControl = {
   onChange: (connection: ProviderConnection, enabled: boolean) => void;
 };
 
+type SearchControl = {
+  savingId: string | null;
+  onSave: (connectionId: string, endpoint: string | null) => Promise<boolean>;
+};
+
+function WebSearchEndpoint({
+  connection,
+  control,
+  disabled,
+}: {
+  connection: ProviderConnection;
+  control: SearchControl;
+  disabled: boolean;
+}) {
+  const id = `settings-search-${connection.id}`;
+  const stored = connection.webSearchEndpointUrl ?? '';
+  const [draft, setDraft] = useState<string | null>(null);
+  const saving = control.savingId === connection.id;
+  const input = useRef<HTMLInputElement>(null);
+  async function save(value: string) {
+    if (await control.onSave(connection.id, value.trim() || null)) setDraft(null);
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) input.current?.focus();
+    });
+  }
+  return (
+    <span className="settings-field" style={{ gridColumn: '1 / -1' }}>
+      <label className="settings-field-label" htmlFor={id}>
+        Web 検索先（公開 HTTPS URL）
+      </label>
+      <span className="settings-key-row">
+        <input
+          ref={input}
+          type="url"
+          id={id}
+          className="settings-text-input"
+          aria-describedby={id + '-hint'}
+          value={draft ?? stored}
+          disabled={disabled || saving}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              void save(e.currentTarget.value);
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="settings-secondary-button"
+          disabled={disabled || saving}
+          aria-label={connection.displayName + 'のWeb検索先を保存'}
+          onClick={() => void save(draft ?? stored)}
+        >
+          {saving ? '保存中' : '保存'}
+        </button>
+        <button
+          type="button"
+          className="settings-secondary-button"
+          disabled={disabled || saving || !stored}
+          aria-label={connection.displayName + 'のWeb検索を無効化'}
+          onClick={() => void save('')}
+        >
+          無効化
+        </button>
+      </span>
+      <span className="settings-hint" id={id + '-hint'}>
+        {stored ? '空欄で保存すると無効になります。' : '未設定（無効）'}
+      </span>
+    </span>
+  );
+}
+
 export function ProviderConnectionCard({
   connection,
   verifying,
   disabled,
   onRetry,
   rateLimit,
+  search,
   modelRelease,
 }: {
   connection: ProviderConnection;
@@ -594,6 +670,7 @@ export function ProviderConnectionCard({
   onRetry: (connection: ProviderConnection) => void;
   /** Omitted wherever the concurrency control is not wired; the rest of the card is unaffected. */
   rateLimit?: ConnectionRateLimitControl;
+  search?: SearchControl | undefined;
   modelRelease?: ConnectionModelReleaseControl;
 }) {
   const status = connection.verification.status;
@@ -709,6 +786,9 @@ export function ProviderConnectionCard({
                 </span>
               </span>
             )}
+            {search && connection.runtimeKind === 'openai_compatible' && (
+              <WebSearchEndpoint connection={connection} control={search} disabled={disabled} />
+            )}
             {connection.providerId === 'ollama' &&
               connection.runtimeKind === 'openai_compatible' &&
               modelRelease !== undefined && (
@@ -768,6 +848,7 @@ function ConnectionGroup({
   rateLimitSupported,
   onRetry,
   onSaveRateLimit,
+  search,
   onSetModelRelease,
 }: {
   title: string;
@@ -780,6 +861,7 @@ function ConnectionGroup({
   rateLimitSupported: boolean;
   onRetry: (connection: ProviderConnection) => void;
   onSaveRateLimit: (connection: ProviderConnection, input: string) => void;
+  search?: SearchControl;
   onSetModelRelease: (connection: ProviderConnection, enabled: boolean) => void;
 }) {
   const id = `settings-connections-${title === 'Cloud AI' ? 'cloud' : 'local'}`;
@@ -803,6 +885,12 @@ function ConnectionGroup({
               verifying={verifyingId === connection.id}
               disabled={busy}
               onRetry={onRetry}
+              search={
+                connection.computeLocation === 'local' &&
+                typeof providerApi()?.setWebSearchEndpoint === 'function'
+                  ? search
+                  : undefined
+              }
               rateLimit={{
                 supported: rateLimitSupported,
                 saving: savingRateLimitId === connection.id,
@@ -1124,6 +1212,8 @@ export function ProviderSettingsSection({ active }: { active: boolean }) {
   const [status, setStatus] = useState('');
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [savingRateLimitId, setSavingRateLimitId] = useState<string | null>(null);
+  const [savingSearchId, setSavingSearchId] = useState<string | null>(null);
+  const [searchStatus, setSearchStatus] = useState('');
   const [savingModelReleaseId, setSavingModelReleaseId] = useState<string | null>(null);
   const [form, setForm] = useState<ProviderFormValues>(EMPTY_FORM);
   const [showKey, setShowKey] = useState(false);
@@ -1143,6 +1233,7 @@ export function ProviderSettingsSection({ active }: { active: boolean }) {
     verifyingId,
     savingRateLimitId,
     savingModelReleaseId,
+    savingSearchId,
   });
   // Read at render because that is when a card has to decide whether to offer the control at all.
   const rateLimitSupported = supportsRateLimitLowering(providerApi());
@@ -1179,6 +1270,7 @@ export function ProviderSettingsSection({ active }: { active: boolean }) {
     const request = ++generation.current;
     setLoading(true);
     setLoadFailed(false);
+    setSearchStatus('');
     setError(null);
     setProfilesFailed(false);
     // Settled independently: a Profile listing that fails must not take the fixed official
@@ -1269,6 +1361,34 @@ export function ProviderSettingsSection({ active }: { active: boolean }) {
       setError(RATE_LIMIT_ERROR);
     } finally {
       setSavingRateLimitId(null);
+    }
+  }
+
+  async function saveSearch(connectionId: string, webSearchEndpointUrl: string | null) {
+    const api = providerApi();
+    if (!api?.setWebSearchEndpoint || busy || submitInFlight.current) return false;
+    submitInFlight.current = true;
+    setSavingSearchId(connectionId);
+    setError(null);
+    setSearchStatus('');
+    try {
+      const updated = await api.setWebSearchEndpoint({ connectionId, webSearchEndpointUrl });
+      setConnections(
+        (current) => current?.map((c) => (c.id === updated.id ? { ...c, ...updated } : c)) ?? null,
+      );
+      setSearchStatus(
+        updated.displayName +
+          (updated.webSearchEndpointUrl
+            ? 'のWeb検索先を保存しました。'
+            : 'のWeb検索を無効にしました。'),
+      );
+      return true;
+    } catch {
+      setError('Web検索先を保存できませんでした。公開 HTTPS URL を確認してください。');
+      return false;
+    } finally {
+      submitInFlight.current = false;
+      setSavingSearchId(null);
     }
   }
 
@@ -1410,6 +1530,7 @@ export function ProviderSettingsSection({ active }: { active: boolean }) {
                 title="外部Local AI"
                 description="Ollamaなど、このPCまたはLAN内で推論する接続"
                 connections={localConnections}
+                search={{ savingId: savingSearchId, onSave: saveSearch }}
                 busy={busy}
                 verifyingId={verifyingId}
                 savingRateLimitId={savingRateLimitId}
@@ -1424,6 +1545,11 @@ export function ProviderSettingsSection({ active }: { active: boolean }) {
             </>
           )}
 
+          {searchStatus && !error && (
+            <p className="settings-hint" role="status">
+              {searchStatus}
+            </p>
+          )}
           {error !== null && (
             <p className="settings-provider-error" role="alert">
               {error}

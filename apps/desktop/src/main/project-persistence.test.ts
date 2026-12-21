@@ -540,6 +540,7 @@ if (runsWithElectronAbi)
       legacy.pragma('foreign_keys = OFF');
       legacy.exec(`
       DROP INDEX tasks_project_activity_idx;
+      DROP TRIGGER retire_web_search;
       ALTER TABLE tasks DROP COLUMN project_id;
       DROP TABLE projects;
       DELETE FROM schema_migrations WHERE version = 55;

@@ -2,6 +2,7 @@ import {
   mainTurnFailureReasonSchema,
   type TurnFailureReason,
   type ModelSupplementRows,
+  type WebSearchHistoryRows,
 } from '@sprint-coder/contracts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
@@ -87,6 +88,100 @@ const CHAT_SUGGESTIONS = [
 ];
 const NO_MESSAGES: ChatMessage[] = [];
 const NO_SUPPLEMENTS: ModelSupplementRows = [];
+const NO_SEARCHES: WebSearchHistoryRows = [];
+type SearchRow = WebSearchHistoryRows[number];
+type SeparateRow = ModelSupplementRows[number] | SearchRow;
+const SEARCH_STATUS = {
+  pending: '検索・回答中',
+  completed: '完了',
+  search_only: '検索のみ完了',
+  blocked: '未実行',
+  failed: '失敗',
+  budget_exceeded: '入力上限超過',
+  canceled: '停止しました',
+  interrupted: '中断しました',
+} satisfies Record<SearchRow['state'], string>;
+const READ_STATUS = { succeeded: '取得成功', failed: '取得失敗', pending: '取得中' };
+
+function WebSearchResult({ item }: { item: SearchRow }) {
+  const pending = item.state === 'pending';
+  return (
+    <section
+      aria-label="Web検索の結果"
+      style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
+    >
+      <p>{item.question}</p>
+      <p>
+        <strong>検索語</strong> {item.query}
+      </p>
+      {item.endpointUrl && (
+        <p>
+          <strong>検索先</strong> {item.endpointUrl}
+        </p>
+      )}
+      <p className="sys-notice">{SEARCH_STATUS[item.state]}</p>
+      {item.reasonMessage && <p>{item.reasonMessage}</p>}
+      {item.nextAction && (
+        <p>
+          <strong>次の操作</strong> {item.nextAction}
+        </p>
+      )}
+      {item.candidates.length > 0 && (
+        <section aria-label="検索候補">
+          <h4>検索候補</h4>
+          <ul>
+            {item.candidates.map((candidate, i) => (
+              <li key={i}>
+                <strong>{candidate.title}</strong> {candidate.href}
+                <p>{candidate.snippet}</p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {item.reads.length > 0 && (
+        <section aria-label="参照したページ">
+          <h4>参照したページ</h4>
+          <ul>
+            {item.reads.map((read) => (
+              <li key={read.referenceId}>
+                <strong>{READ_STATUS[read.status]}</strong> {read.referenceId} {read.url}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {item.answer && <p>{item.answer}</p>}
+      {!pending && item.verifiedSources.length > 0 && (
+        <section aria-label="出典（取得記録と照合済み）">
+          <h4>出典（取得記録と照合済み）</h4>
+          <ol>
+            {item.verifiedSources.map((source) => (
+              <li key={source.referenceId}>
+                {source.referenceId} {source.url}
+                <blockquote>{source.quote}</blockquote>
+              </li>
+            ))}
+          </ol>
+        </section>
+      )}
+      {(pending || item.unverifiedCitations.length > 0) && (
+        <section aria-label="未確認の参照">
+          <h4>未確認の参照（取得記録と一致しないため出典に含めていません）</h4>
+          <ul>
+            {item.unverifiedCitations.map((citation, i) => (
+              <li key={i}>
+                {[...new Set([citation.text, citation.referenceId, citation.url])]
+                  .filter(Boolean)
+                  .join(' ')}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+    </section>
+  );
+}
 const NO_APPROVALS: ApprovalSummary[] = [];
 const NO_COMMANDS: ReturnType<typeof useAppStore.getState>['commandsByTask'][string] = [];
 const NO_AUTO_DECISIONS: AutoPermissionDecision[] = [];
@@ -199,6 +294,35 @@ export function Timeline({
     supplementView.parent.projectId === parent.projectId
       ? supplementView.rows
       : NO_SUPPLEMENTS;
+  const webSearch = useAppStore((s) => s.webSearchByTask[taskId]);
+  const [searchView, setSearchView] = useState<{
+    parent: typeof parent;
+    rows: WebSearchHistoryRows;
+    failed?: boolean;
+  }>();
+  useEffect(() => {
+    let current = true;
+    if (parent && !parent.archived && window.sprintCoder?.webSearch?.history)
+      void window.sprintCoder.webSearch
+        .history(taskId)
+        .then((rows) => {
+          if (current) setSearchView({ parent, rows });
+        })
+        .catch(() => {
+          if (current) setSearchView({ parent, rows: NO_SEARCHES, failed: true });
+        });
+    return () => {
+      current = false;
+    };
+  }, [taskId, parent, sending, webSearch]);
+  const searchHistory =
+    parent &&
+    !parent.archived &&
+    searchView?.parent?.id === parent.id &&
+    searchView.parent.projectId === parent.projectId
+      ? searchView
+      : undefined;
+  const searches = searchHistory?.rows ?? NO_SEARCHES;
   const hasWorkspace = useAppStore((state) => taskHasEffectiveWorkspaceRoot(taskId, state));
   const hasProject = useAppStore(
     (s) => s.tasks.find((task) => task.id === taskId)?.projectId != null,
@@ -533,6 +657,7 @@ export function Timeline({
     following,
     messages,
     supplements,
+    searches,
     approvals,
     approvalHistory,
     autoDecisions,
@@ -582,7 +707,12 @@ export function Timeline({
     [taskId, messages, commands, orders, isActive, turn, awaiting, terminals],
   );
   const isEmpty =
-    !supplements.length && messages.length === 0 && !turn && activityGroups.leading.length === 0;
+    !searchHistory?.failed &&
+    !searches.length &&
+    !supplements.length &&
+    messages.length === 0 &&
+    !turn &&
+    activityGroups.leading.length === 0;
   function draftAction(message: ChatMessage) {
     const id = message.turnId;
     const order = id ? orders?.get(id) : undefined;
@@ -676,9 +806,11 @@ export function Timeline({
     rows.push({ turnId: turn.turnId, items: ordered.live, streaming: true });
 
   // Display only: never add these rows to messages, action targets or derived history.
-  const before = new Map<number, ModelSupplementRows>();
-  const detached = new Map<string, ModelSupplementRows>();
-  for (const item of supplements) {
+  const before = new Map<number, SeparateRow[]>();
+  const detached = new Map<string, SeparateRow[]>();
+  for (const item of [...supplements, ...searches].sort((a, b) =>
+    a.createdAt.localeCompare(b.createdAt),
+  )) {
     if (item.detached) {
       const group = detached.get(item.generation) ?? [];
       group.push(item);
@@ -692,7 +824,8 @@ export function Timeline({
       before.set(position, group);
     }
   }
-  function renderSupplement(item: ModelSupplementRows[number]) {
+  function renderSeparate(item: SeparateRow) {
+    if ('query' in item) return <WebSearchResult key={item.turnId} item={item} />;
     return (
       <section
         key={item.turnId}
@@ -797,6 +930,11 @@ export function Timeline({
         onScroll={handleScroll}
       >
         <div className="timeline">
+          {searchHistory?.failed && (
+            <p role="alert" className="sys-notice">
+              Web検索の履歴を読み込めませんでした。
+            </p>
+          )}
           {isEmpty && (
             <section
               className="empty-state timeline-welcome"
@@ -852,7 +990,7 @@ export function Timeline({
           {rows.map((message, index) => {
             const turnId = message.turnId;
             // Keep OrderedReply at the same child index when a live row becomes durable.
-            const precedingSupplements = before.get(index)?.map(renderSupplement);
+            const precedingSupplements = before.get(index)?.map(renderSeparate);
             const skillNotice =
               turnId !== null && skillRowByTurn.get(turnId)?.index === index ? (
                 <p
@@ -1127,11 +1265,11 @@ export function Timeline({
               </div>
             );
           })}
-          {before.get(-1)?.map(renderSupplement)}
+          {before.get(-1)?.map(renderSeparate)}
           {[...detached].map(([id, items]) => (
             <details key={id}>
               <summary>以前の履歴（読み取り専用）</summary>
-              {items.map(renderSupplement)}
+              {items.map(renderSeparate)}
             </details>
           ))}
 
