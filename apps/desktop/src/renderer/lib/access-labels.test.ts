@@ -40,11 +40,11 @@ describe('managed access labels', () => {
     }
   });
 
-  it('describes Auto as auto-allowing Workspace file edits and reviewing the rest (issue #526)', () => {
+  it('describes Auto as running Workspace file operations without asking', () => {
     const description = accessDescription('auto', null);
-    expect(description).toContain('作業フォルダー内のファイルの作成・編集は自動で許可します');
+    expect(description).toContain('作業フォルダー内のファイルの読み取り・作成・編集は確認なしで行います');
     expect(description).toContain('コマンドは使えません');
-    expect(description).toContain('選択中のAIが操作の種類とリスクを審査します');
+    expect(description).not.toContain('審査');
   });
 
   it('describes Ask as confirming Workspace reads too (issue #842)', () => {

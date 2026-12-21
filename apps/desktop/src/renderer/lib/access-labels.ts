@@ -29,7 +29,7 @@ export function accessDescription(
     return `作業フォルダー内のファイルの読み取り・一覧も含め、許可ルールにない操作は実行前に確認します（「タスク中許可」を選ぶと、このタスクでは同じ操作を確認なしで続けます）。 ${sandbox}`;
   if (preset === 'full')
     return `作業フォルダー内のファイルの読み書きや、使えるコマンドは都度確認なしで実行します。 ${sandbox}`;
-  return `禁止ルールを優先し、作業フォルダー内のファイルの作成・編集は自動で許可します。許可ルールにない読み取りは、選択中のAIが操作の種類とリスクを審査します。 ${sandbox}`;
+  return `禁止ルールを優先し、作業フォルダー内のファイルの読み取り・作成・編集は確認なしで行います。 ${sandbox}`;
 }
 
 export function commandSandboxDescription(
