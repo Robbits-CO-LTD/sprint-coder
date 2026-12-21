@@ -25,7 +25,12 @@ import {
   type ProviderModelLease,
 } from './ollama-model-lifecycle';
 import { secureLogger } from './secure-logger';
-import { ProviderEndpointPolicy, secureProviderFetch } from './provider-endpoint-policy';
+import {
+  ProviderEndpointPolicy,
+  secureProviderFetch,
+  fetchWithProviderEndpointPolicy,
+  type PreparedProviderEndpoint,
+} from './provider-endpoint-policy';
 import { ProviderQuotaExceededError, ProviderStreamBudget } from './provider-stream-budget';
 import { digestCanonical } from './context-compiler';
 import { PROVIDER_INPUT_LIMIT_MESSAGE } from './provider-output-limit';
@@ -65,6 +70,18 @@ export class OllamaModelPreparationError extends Error {
 export type OpenAICompatibleCredentialResolver = (
   connection: ProviderConnection,
 ) => OpenAICompatibleCredential | Promise<OpenAICompatibleCredential>;
+
+type SupplementGuard = (endpoint: PreparedProviderEndpoint, body: string) => void;
+
+export function compatibleWireRequest(
+  parsed: ProviderExecutionRequest,
+  protocol: ProviderProfile['protocol'],
+  providerId: string,
+) {
+  return protocol === 'responses'
+    ? openAICompatibleResponseRequest(parsed)
+    : openAICompatibleChatCompletionRequest(parsed, providerId);
+}
 
 export class OpenAICompatibleProviderClient implements ProviderRuntime {
   private readonly executions = new Map<string, AbortController>();
@@ -264,6 +281,7 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
     signal: AbortSignal,
     budget = new ProviderStreamBudget(),
     startReport?: () => ModelReport,
+    supplementGuard?: SupplementGuard,
   ): AsyncIterable<CanonicalProviderEvent> {
     assertCompatibleConnection(connection);
     const parsed = providerExecutionRequestSchema.parse(request);
@@ -278,10 +296,7 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
     try {
       controller.signal.throwIfAborted();
       const path = profile.protocol === 'responses' ? '/responses' : '/chat/completions';
-      const body =
-        profile.protocol === 'responses'
-          ? openAICompatibleResponseRequest(parsed)
-          : openAICompatibleChatCompletionRequest(parsed, connection.providerId);
+      const body = compatibleWireRequest(parsed, profile.protocol, connection.providerId);
       let report: ModelReport | undefined;
       const response = await this.authenticatedFetch(
         connection,
@@ -297,6 +312,7 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
           if (profile.computeLocation === 'local' && body['model'] === parsed.modelId)
             report = startReport?.();
         },
+        supplementGuard,
       );
       if (!response.ok) {
         const retryAfterMs = retryAfter(response.headers.get('retry-after'), this.now());
@@ -529,6 +545,7 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
     signal: AbortSignal,
     init: RequestInit,
     onLocalDispatch?: () => void,
+    supplementGuard?: SupplementGuard,
   ): Promise<Response> {
     const credential = await this.resolveCredential(connection);
     for (const field of profile.requiredCredentialFields)
@@ -551,6 +568,28 @@ export class OpenAICompatibleProviderClient implements ProviderRuntime {
       if (credential.localConsentDigest !== endpointPolicy.digestForBaseUrl(baseUrl))
         throw new Error('Local Provider endpoint requires explicit consent');
       onLocalDispatch?.();
+    }
+    if (supplementGuard) {
+      const body = init.body;
+      if (
+        signal.aborted ||
+        this.providerFetch !== secureProviderFetch ||
+        profile.computeLocation !== 'local' ||
+        resolvedProfileEndpointTrust(profile, credential) !== 'trusted-local' ||
+        init.method !== 'POST' ||
+        typeof body !== 'string'
+      )
+        throw new Error('Supplement requires a direct local request');
+      return fetchWithProviderEndpointPolicy(
+        endpointPolicy,
+        `${baseUrl}${path}`,
+        { ...init, headers, signal },
+        undefined,
+        (prepared) => {
+          signal.throwIfAborted();
+          supplementGuard(prepared, body);
+        },
+      );
     }
     return this.providerFetch(`${baseUrl}${path}`, { ...init, headers, signal });
   }

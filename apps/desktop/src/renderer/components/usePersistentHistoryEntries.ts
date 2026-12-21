@@ -4,23 +4,36 @@ import type { PersistentHistoryEntry } from '@sprint-coder/contracts';
 const EMPTY: readonly PersistentHistoryEntry[] = [];
 
 export function usePersistentHistoryEntries(taskId: string, refresh: unknown, enabled = true) {
-  const [saved, setSaved] = useState<{ taskId: string; entries: PersistentHistoryEntry[] }>();
+  return usePersistentHistoryRead(taskId, refresh, enabled).entries;
+}
+
+export function usePersistentHistoryRead(taskId: string, refresh: unknown, enabled: boolean) {
+  const [saved, setSaved] = useState<{
+    taskId: string;
+    refresh: unknown;
+    entries: PersistentHistoryEntry[];
+  }>();
+  const read =
+    typeof window === 'undefined' ? undefined : window.sprintCoder?.turns?.readPersistentHistory;
   useEffect(() => {
-    const read = window.sprintCoder?.turns?.readPersistentHistory;
     if (!enabled || !read) return;
     let current = true;
     void read(taskId).then(
       (entries) => {
-        if (current) setSaved({ taskId, entries });
+        if (current) setSaved({ taskId, refresh, entries });
       },
       () => {
-        if (current) setSaved({ taskId, entries: [] });
+        if (current) setSaved({ taskId, refresh, entries: [] });
       },
     );
     return () => {
       current = false;
     };
-  }, [taskId, refresh, enabled]);
+  }, [taskId, refresh, enabled, read]);
 
-  return enabled && saved?.taskId === taskId ? saved.entries : EMPTY;
+  const current = enabled && saved?.taskId === taskId;
+  return {
+    entries: current ? saved.entries : EMPTY,
+    pending: enabled && !!read && (!current || saved.refresh !== refresh),
+  };
 }

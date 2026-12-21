@@ -56,8 +56,13 @@ export function ProjectPicker({ taskId }: { taskId: string }) {
     try {
       const action = projectSelectionAction(task, project);
       if (action.kind === 'reassign') {
-        const reassigned =
-          project === null ? await unassignTask(task.id) : await assignTask(task.id, project.id);
+        const reassigned = window.sprintCoder?.modelSupplement
+          ? project === null
+            ? await unassignTask(task.id, true)
+            : await assignTask(task.id, project.id, true)
+          : project === null
+            ? await unassignTask(task.id)
+            : await assignTask(task.id, project.id);
         if (reassigned === null) return;
       } else {
         const created = await createTask(project?.id);

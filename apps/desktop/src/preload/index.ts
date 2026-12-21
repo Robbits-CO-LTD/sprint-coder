@@ -141,6 +141,11 @@ import {
   taskArchivedInputSchema,
   taskCreateInputSchema,
   taskDraftInputSchema,
+  modelSupplementStartSchema,
+  modelSupplementCancelSchema,
+  modelSupplementResultSchema,
+  modelSupplementRowsSchema,
+  unstartedTaskSchema,
   taskGoalInputSchema,
   taskIdPayloadSchema,
   taskPinnedInputSchema,
@@ -834,6 +839,23 @@ const api: SprintCoderApi = {
       invoke(IPC_CHANNELS.workspaceSelect, taskIdPayloadSchema, workspaceSelectionSchema, {
         taskId,
       }),
+  },
+  modelSupplement: {
+    start: (input) =>
+      invoke(
+        IPC_CHANNELS.modelSupplementStart,
+        modelSupplementStartSchema,
+        modelSupplementResultSchema,
+        input,
+      ),
+    cancel: (input) =>
+      invoke(IPC_CHANNELS.modelSupplementCancel, modelSupplementCancelSchema, z.undefined(), input),
+    history: (taskId) =>
+      invoke(IPC_CHANNELS.modelSupplementHistory, taskIdPayloadSchema, modelSupplementRowsSchema, {
+        taskId,
+      }),
+    unstarted: (input) =>
+      invoke(IPC_CHANNELS.unstartedTask, unstartedTaskSchema, taskSummarySchema.nullable(), input),
   },
   contextPreview: {
     estimate: async (input) => {

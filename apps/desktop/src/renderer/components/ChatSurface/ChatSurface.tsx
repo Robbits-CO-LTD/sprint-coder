@@ -41,7 +41,6 @@ export function ChatSurface({
   id?: string | undefined;
   ref?: Ref<HTMLDivElement> | undefined;
 }) {
-  const stageAnnouncement = useAppStore((s) => s.stageAnnouncement);
   const error = useAppStore((s) => s.error);
   const dismissError = useAppStore((s) => s.dismissError);
   const isNode = variant === 'node';
@@ -60,11 +59,6 @@ export function ChatSurface({
       className={`surface${isNode ? ' surface--node' : ''}`}
     >
       <SurfaceHeader title={task.title} variant={variant} />
-      {/* Stage changes are announced here; streaming tokens are not sent to the live region
-          verbatim (NFR-A11Y-03). */}
-      <div aria-live="polite" className="visually-hidden">
-        {stageAnnouncement}
-      </div>
       {error !== null && (
         <div className="surface-error" role="alert" data-testid="surface-error">
           <span className="surface-error-message">{error}</span>
