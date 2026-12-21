@@ -138,7 +138,7 @@ export { STAGE_LABEL, STAGE_ORDER } from '../lib/stages';
 
 const STOPPING_ANNOUNCEMENT = '停止しています…';
 
-function finalStateLabel(status: TurnStatus): string {
+export function finalStateLabel(status: TurnStatus): string {
   switch (status) {
     case 'completed':
       return '完了しました';
