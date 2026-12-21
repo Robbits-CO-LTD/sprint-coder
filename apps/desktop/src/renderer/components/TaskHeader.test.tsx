@@ -141,6 +141,38 @@ describe('confirmed command progress (#1645)', () => {
     };
     const label = 'コマンドを実行中';
     try {
+      const waiting = { ...turn, progress: { phase: 'waiting', round: 2 } } as const;
+      const foreground = {
+        ...turn,
+        progress: {
+          phase: 'operation',
+          round: 2,
+          kind: 'command',
+          state: 'starting',
+          id: command.id,
+        },
+      } as const;
+      for (const html of progress(waiting, command)) {
+        expect(html).toContain('応答待ち');
+        expect(html).not.toContain(label);
+      }
+      expect(progress(foreground, command).every((html) => html.includes(label))).toBe(true);
+      expect(
+        progress(foreground, { ...command, pid: null, startedAt: null }).every(
+          (html) => !html.includes(label),
+        ),
+      ).toBe(true);
+      expect(
+        progress(foreground, { ...command, id: 'other' }).every(
+          (html) => html.includes('開始待ち') && !html.includes(label),
+        ),
+      ).toBe(true);
+      expect(
+        progress(
+          { ...turn, progress: { ...foreground.progress, kind: 'write', state: 'running' } },
+          command,
+        ).every((html) => html.includes('ファイルを書き込み中') && !html.includes(label)),
+      ).toBe(true);
       expect(progress(turn).every((html) => !html.includes(label))).toBe(true);
       expect(
         progress(turn, { ...command, state: 'starting' }).every((html) => !html.includes(label)),
