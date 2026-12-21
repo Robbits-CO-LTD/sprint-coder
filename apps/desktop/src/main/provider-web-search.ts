@@ -12,6 +12,7 @@ import {
   type WebSearchHistoryRows,
 } from '@sprint-coder/contracts';
 import { createToolDefinition, createToolId, ToolRegistry } from '@sprint-coder/domain';
+import { parse, type DefaultTreeAdapterMap } from 'parse5';
 import { ToolBroker, type ToolAuthorizer, ToolAuthorizationDeniedError } from './tool-broker';
 import {
   isPublicAddress,
@@ -146,7 +147,7 @@ function explain(reasonCode: Reason) {
   return { reasonCode, reasonMessage, nextAction };
 }
 
-export function validateWebSearchEndpointUrl(raw: string): string | null {
+function publicHttpsUrl(raw: string): string | null {
   if (
     Buffer.byteLength(raw) > 2048 ||
     !/^https:\/\/(?:\[[^\]]+\]|[^:/@[\]]+)(?::443)?(?:\/|$)/i.test(raw) ||
@@ -180,6 +181,14 @@ export function validateWebSearchEndpointUrl(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function validateWebSearchEndpointUrl(raw: string): string | null {
+  return publicHttpsUrl(raw);
+}
+
+function isPublicCandidate({ originalUrl, href }: Row['candidates'][number]) {
+  return publicHttpsUrl(originalUrl) === href;
 }
 
 export function evaluateLocalWebSearchEligibility(
@@ -232,6 +241,11 @@ function waitFor<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 const digest = (body: string) => createHash('sha256').update(body).digest('hex');
+
+function networkFailure(error: unknown): never {
+  if (error instanceof WebFailure || error instanceof ToolAuthorizationDeniedError) throw error;
+  throw new WebFailure('network_error');
+}
 
 // Separate, short-lived registry. The model-facing harness never sees these definitions.
 async function dispatchPublic(
@@ -293,9 +307,9 @@ async function dispatchPublic(
     execute: async (_input, _context, control) => {
       const started = Date.now();
       signal.throwIfAborted();
-      const endpoint = await new ProviderEndpointPolicy(options.lookup).prepareRequestUrl(
-        target.href,
-      );
+      const endpoint = await new ProviderEndpointPolicy(options.lookup)
+        .prepareRequestUrl(target.href)
+        .catch(networkFailure);
       if (
         endpoint.network !== 'public' ||
         endpoint.canonicalUrl !== target.href ||
@@ -330,7 +344,9 @@ async function dispatchPublic(
       if (Date.now() - started > 10_000) throw new WebFailure('timeout');
       consume(actual);
       signal.throwIfAborted();
-      const result = await (options.transport ?? pinnedProviderTransport)(endpoint, init);
+      const result = await (options.transport ?? pinnedProviderTransport)(endpoint, init).catch(
+        networkFailure,
+      );
       const contentType = result.headers.get('content-type') ?? '';
       const encoding = result.headers.get('content-encoding');
       if (
@@ -347,7 +363,7 @@ async function dispatchPublic(
       let length = 0;
       try {
         while (true) {
-          const part = await waitFor(reader.read(), signal);
+          const part = await waitFor(reader.read().catch(networkFailure), signal);
           if (Date.now() - started > 10_000) throw new WebFailure('timeout');
           if (part.done) break;
           if (part.value.length > cap - length) throw new WebFailure('size');
@@ -393,19 +409,29 @@ async function dispatchPublic(
 function extractQuote(response: { contentType: string; body: Uint8Array }) {
   if (!/^text\/(plain|html)(?:\s*;\s*charset="?utf-8"?)?$/i.test(response.contentType))
     throw new WebFailure('invalid_response');
-  let text = new TextDecoder('utf-8', { fatal: true }).decode(response.body);
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(response.body);
+  } catch {
+    throw new WebFailure('invalid_response');
+  }
   if (/^text\/html/i.test(response.contentType)) {
-    // Text only. Never instantiate a DOM, resolve links or run embedded scripts.
-    let hidden = '';
-    text = text.replace(/<[^<>]*>|[^<]+|</g, (part) => {
-      if (part.startsWith('<')) {
-        const tag = /^<(\/)?(script|style|template)\b/i.exec(part);
-        if (tag && !tag[1] && !hidden) hidden = tag[2]!.toLowerCase();
-        if (tag?.[1] && tag[2]!.toLowerCase() === hidden) hidden = '';
-        return ' ';
+    const parts: string[] = [];
+    const stack: DefaultTreeAdapterMap['node'][] = [parse(text)];
+    while (stack.length) {
+      const node = stack.pop()!;
+      if ('value' in node && node.nodeName === '#text') parts.push(node.value);
+      if (
+        !('childNodes' in node) ||
+        ['head', 'script', 'style', 'template'].includes(node.nodeName)
+      )
+        continue;
+      if ('attrs' in node && node.attrs.some((attr) => attr.name === 'hidden')) continue;
+      for (let i = node.childNodes.length - 1; i >= 0; i--) {
+        stack.push(node.childNodes[i]!);
       }
-      return hidden ? ' ' : part;
-    });
+    }
+    text = parts.join(' ');
   }
   const quote = redactSecrets(text.replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim()).slice(0, 1500);
   if (!quote) throw new WebFailure('invalid_response');
@@ -615,11 +641,15 @@ export async function runLocalWebSearchTurn(options: Options): Promise<WebSearch
   const eligibility = evaluateLocalWebSearchEligibility(selection);
   const { endpointUrl } = eligibility;
   const turnId = randomUUID();
+  const safeQuestion = assessProviderEgressDisclosure(text).classification === 'safe';
+  const safeQuery =
+    query === text ? safeQuestion : assessProviderEgressDisclosure(query).classification === 'safe';
+  const omitted = '[秘密情報を含むため保存しませんでした]';
   const row: Row = {
     turnId,
     createdAt: new Date().toISOString(),
-    question: redactSecrets(text),
-    query: redactSecrets(query),
+    question: safeQuestion ? text : omitted,
+    query: safeQuery ? query : omitted,
     endpointUrl,
     state: 'pending',
     ...explain('eligible'),
@@ -639,7 +669,7 @@ export async function runLocalWebSearchTurn(options: Options): Promise<WebSearch
   ): WebSearchResult => {
     for (const read of row.reads) if (read.status === 'pending') read.status = 'failed';
     Object.assign(row, explain(reason), { state });
-    record.save();
+    record.save(state === 'completed' || state === 'search_only' ? text : undefined);
     secureLogger.info('Web search finished', undefined, {
       event: 'web_search',
       status: state,
@@ -717,12 +747,7 @@ export async function runLocalWebSearchTurn(options: Options): Promise<WebSearch
     if (!eligibility.eligible || !endpointUrl) return finish('blocked', eligibility.reasonCode);
     if (input.supplementSelected) return finish('blocked', 'supplement_conflict');
     const body = encodeWebSearchQuery(query);
-    if (
-      !body ||
-      assessProviderEgressDisclosure(query).classification !== 'safe' ||
-      /[\p{Cf}]/u.test(query)
-    )
-      return finish('blocked', 'invalid_query');
+    if (!body || !safeQuery || /[\p{Cf}]/u.test(query)) return finish('blocked', 'invalid_query');
     if (!(await waitFor(options.confirmSearch(endpointUrl, query), signal)))
       return finish('blocked', 'declined');
     const token = approve({
@@ -745,18 +770,16 @@ export async function runLocalWebSearchTurn(options: Options): Promise<WebSearch
           : results.reason,
       );
     if (results.kind === 'empty') return finish('search_only', 'empty');
-    row.candidates = results.candidates
-      .filter((c) => validateWebSearchEndpointUrl(c.originalUrl) === c.href)
-      .map((c) => ({
-        ...c,
-        title: redactSecrets(c.title),
-        snippet: redactSecrets(c.snippet),
-      }));
+    row.candidates = results.candidates.filter(isPublicCandidate).map((c) => ({
+      ...c,
+      title: redactSecrets(c.title),
+      snippet: redactSecrets(c.snippet),
+    }));
     record.save();
     phase = 'read';
     current();
     const candidates = row.candidates;
-    if (!candidates.length) return finish('search_only', 'endpoint_invalid');
+    if (!candidates.length) return finish('search_only', 'invalid_response');
     const urls = [...(await waitFor(options.confirmRead(structuredClone(candidates)), signal))];
     if (!urls.length) return finish('search_only', 'declined');
     if (urls.some((url) => !candidates.some((c) => c.href === url)))
@@ -764,6 +787,7 @@ export async function runLocalWebSearchTurn(options: Options): Promise<WebSearch
     const reads = candidates
       .filter((c) => urls.includes(c.href))
       .map(({ originalUrl, href }) => approve({ kind: 'read', originalUrl, href }));
+    let lastFailure: Reason = 'invalid_response';
     for (const read of reads) {
       current();
       if (read.target.kind !== 'read') throw new WebFailure('changed');
@@ -773,17 +797,33 @@ export async function runLocalWebSearchTurn(options: Options): Promise<WebSearch
         quote: '',
         status: 'pending',
       };
-      const response = await dispatchPublic(options, read, (actual) => {
-        validate(read, actual);
-        row.reads.push(source);
-        record.save();
-      });
-      source.quote = extractQuote(response);
-      source.status = 'succeeded';
+      try {
+        const response = await dispatchPublic(options, read, (actual) => {
+          validate(read, actual);
+          row.reads.push(source);
+          record.save();
+        });
+        source.quote = extractQuote(response);
+        source.status = 'succeeded';
+      } catch (error) {
+        if (
+          signal.aborted ||
+          !(error instanceof WebFailure) ||
+          !['network_error', 'invalid_response', 'size', 'timeout'].includes(error.reason)
+        )
+          throw error;
+        lastFailure = error.reason;
+        // DNS and deadline failures may precede the dispatch callback.
+        if (!row.reads.includes(source)) row.reads.push(source);
+        source.status = 'failed';
+      }
       record.save();
     }
+    if (!row.reads.some((source) => source.status === 'succeeded'))
+      return finish('failed', lastFailure);
     phase = 'answer';
     current();
+    if (!safeQuestion) return finish('search_only', 'permission_denied');
     row.answer = await waitFor(
       answerWithReferences(options, selection, row, approve, validate),
       signal,

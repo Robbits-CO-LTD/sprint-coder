@@ -14719,7 +14719,13 @@ if (runsWithElectronAbi)
         { version: 113 },
         { version: 114 },
         { version: 115 },
+        { version: 116 },
       ]);
+      expect(
+        migrated
+          .prepare('SELECT web_search_endpoint_url FROM provider_connections WHERE id = ?')
+          .get('builtin:codex-cli'),
+      ).toEqual({ web_search_endpoint_url: null });
       for (const [table, columns] of [
         ['team_graph_resource_reservations', ['write_claims_json', 'write_claims_digest']],
         [

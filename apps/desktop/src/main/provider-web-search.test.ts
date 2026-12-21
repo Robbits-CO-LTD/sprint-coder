@@ -301,6 +301,7 @@ it('connects the real IPC selection, native confirmations and permission broker 
     f.controller,
   );
   expect(result).toEqual({ completed: f.row().turnId });
+  expect(f.db.getDraft(taskId)).toBe('');
   expect(confirmNative).toHaveBeenCalledTimes(3);
   expect(confirmNative.mock.calls[0]?.[1].detail).toBe(endpoint + '\n\npublic query');
   expect(f.received.map((r) => r.path)).toEqual(['/api', '/document', '/v1/chat/completions']);
@@ -356,6 +357,196 @@ it.each([true, false])(
     expect(f.row()).toEqual(row);
   },
 );
+
+it.each([
+  ['Cookie: session=', 'syntheticCookieValue'],
+  ['Authorization: Basic ', 'c3ludGhldGljOnRlc3Q='],
+  ['', 'npm_' + 'a'.repeat(36)],
+])('blocks credentials without writing them to search history (case %#)', async (prefix, value) => {
+  const f = fixture();
+  f.options.input.text = 'Question ' + prefix + value;
+  f.options.input.query = prefix + value;
+  const begin = f.options.history.begin.bind(f.options.history);
+  vi.spyOn(f.options.history, 'begin').mockImplementation((...args) => {
+    expect(JSON.stringify(args[3]).includes(value)).toBe(false);
+    return begin(...args);
+  });
+  expect(await f.run()).toBe('blocked');
+  expect(f.transport).not.toHaveBeenCalled();
+  expect(f.options.confirmSearch).not.toHaveBeenCalled();
+  f.reopen((db) => {
+    const rows = db.prepare('SELECT payload FROM local_web_search_history').all();
+    expect(rows).toHaveLength(1);
+    expect(JSON.stringify(rows).includes(value)).toBe(false);
+  });
+  expect(f.row()).toMatchObject({
+    reasonCode: 'invalid_query',
+    question: '[秘密情報を含むため保存しませんでした]',
+    query: '[秘密情報を含むため保存しませんでした]',
+  });
+});
+
+it('keeps a safe search separate from a sensitive question without sending a placeholder', async () => {
+  const f = await localServer();
+  f.options.input.text = 'Cookie: session=syntheticCookieValue';
+  expect(await f.run()).toBe('search_only');
+  expect(f.options.confirmAnswer).not.toHaveBeenCalled();
+  expect(f.received.map((r) => r.path)).toEqual(['/api', '/document']);
+  expect(f.row()).toMatchObject({
+    question: '[秘密情報を含むため保存しませんでした]',
+    query: 'public query',
+  });
+});
+
+it('only sends and verifies visible HTML text, excluding comments containing tags', async () => {
+  const f = await localServer();
+  const html =
+    '<!-- <p>SECRET_HIDDEN_INSTRUCTION</p> --><style>hidden</style>' +
+    '<template><p>hidden</p></template><script>hidden</script><p>Visible &amp; public</p>';
+  f.transport
+    .mockResolvedValueOnce(Response.json(results))
+    .mockResolvedValueOnce(new Response(html, { headers: { 'content-type': 'text/html' } }));
+  f.options.transport = f.transport;
+  expect(await f.run()).toEqual({ completed: f.row().turnId });
+  const quote = 'Visible & public';
+  expect(f.received[0]!.body).toContain(quote);
+  expect(f.received[0]!.body).not.toContain('SECRET_HIDDEN_INSTRUCTION');
+  f.reopen();
+  expect(f.row().reads).toMatchObject([{ quote }]);
+  expect(f.row().verifiedSources).toMatchObject([{ quote }]);
+});
+
+it.each([page + '?q=test', 'https://pages.internal/document'])(
+  'reports an unusable candidate as an invalid response: %s',
+  async (url) => {
+    const f = fixture();
+    f.transport.mockResolvedValueOnce(Response.json([{ ...results[0], url }]));
+    await f.run();
+    expect(f.row()).toMatchObject({ reasonCode: 'invalid_response', candidates: [] });
+    expect(f.options.confirmRead).not.toHaveBeenCalled();
+    expect(f.transport).toHaveBeenCalledOnce();
+  },
+);
+
+const otherPage = 'https://other.example.com/document';
+function selectBoth(f: ReturnType<typeof fixture>) {
+  f.options.transport = f.transport;
+  f.transport.mockResolvedValueOnce(Response.json([...results, { ...results[0], url: otherPage }]));
+  f.options.confirmRead = async () => [page, otherPage];
+}
+
+it.each(['403', 'bad UTF-8', 'network', 'DNS', 'timeout', 'PDF'])(
+  'answers from the second page after %s',
+  async (failure) => {
+    const f = await localServer();
+    selectBoth(f);
+    if (failure === '403') f.transport.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    if (failure === 'bad UTF-8')
+      f.transport.mockResolvedValueOnce(
+        new Response(new Uint8Array([255]), { headers: { 'content-type': 'text/plain' } }),
+      );
+    if (failure === 'network') f.transport.mockRejectedValueOnce(new Error('offline'));
+    if (failure === 'PDF')
+      f.transport.mockResolvedValueOnce(
+        new Response('unreadable', { headers: { 'content-type': 'application/pdf' } }),
+      );
+    if (failure === 'timeout') {
+      const timeout = new AbortController();
+      vi.spyOn(AbortSignal, 'timeout')
+        .mockReturnValueOnce(new AbortController().signal)
+        .mockReturnValueOnce(timeout.signal);
+      f.transport.mockImplementationOnce(async () => {
+        timeout.abort();
+        return new Response('late');
+      });
+    }
+    if (failure === 'DNS')
+      f.options.lookup = async (host) => {
+        if (host === 'pages.example.com') throw new Error('unresolved');
+        return [{ address: '93.184.216.34', family: 4 }];
+      };
+    expect(await f.run()).toEqual({ completed: f.row().turnId });
+    f.reopen();
+    const row = f.row();
+    expect(row.reads).toMatchObject([
+      { url: page, status: 'failed', quote: '' },
+      { url: otherPage, status: 'succeeded', quote: content },
+    ]);
+    expect(f.received[0]!.body).not.toContain(row.reads[0]!.referenceId);
+    expect(f.received[0]!.body).toContain(content);
+    expect(row.verifiedSources).toEqual([
+      { url: otherPage, quote: content, referenceId: row.reads[1]!.referenceId },
+    ]);
+  },
+);
+
+it('reports the last page failure when none succeeded', async () => {
+  const f = fixture();
+  selectBoth(f);
+  f.transport
+    .mockResolvedValueOnce(new Response(null, { status: 301 }))
+    .mockResolvedValueOnce(new Response('x'.repeat(262145)));
+  expect(await f.run()).toBe('failed');
+  expect(f.row()).toMatchObject({
+    reasonCode: 'size',
+    reads: [{ status: 'failed' }, { status: 'failed' }],
+  });
+  expect(f.options.confirmAnswer).not.toHaveBeenCalled();
+});
+
+it('stops the remaining reads when permission is denied', async () => {
+  const f = fixture();
+  selectBoth(f);
+  f.authorizeTool
+    .mockImplementationOnce(f.authorizeTool.getMockImplementation()!)
+    .mockResolvedValueOnce({ decision: 'deny', reason: 'denied' });
+  expect(await f.run()).toBe('search_only');
+  expect(f.row()).toMatchObject({ reasonCode: 'permission_denied', reads: [] });
+  expect(f.transport).toHaveBeenCalledOnce();
+  expect(f.options.confirmAnswer).not.toHaveBeenCalled();
+});
+
+it.each(['completed', 'search_only', 'edited', 'blocked', 'failed', 'canceled', 'budget_exceeded'])(
+  'persists only the appropriate draft after %s',
+  async (mode) => {
+    const f = await localServer();
+    const { taskId, text } = f.options.input;
+    f.db.setDraft(taskId, text);
+    if (mode === 'edited')
+      f.options.confirmAnswer = async () => {
+        f.db.setDraft(taskId, 'next');
+        return true;
+      };
+    if (mode === 'search_only') f.options.confirmRead = async () => [];
+    if (mode === 'blocked') f.options.confirmSearch = async () => false;
+    if (mode === 'failed') f.options.transport = async () => new Response(null, { status: 403 });
+    if (mode === 'canceled') f.controller.abort();
+    if (mode === 'budget_exceeded') f.state.contextLimit = 100;
+    await f.run();
+    expect(f.row().state).toBe(mode === 'edited' ? 'completed' : mode);
+    const expected =
+      mode === 'edited' ? 'next' : ['completed', 'search_only'].includes(mode) ? '' : text;
+    expect(f.db.getDraft(taskId)).toBe(expected);
+    expect(f.reopen().getDraft(taskId)).toBe(expected);
+  },
+);
+
+it('rolls back completion if clearing the matching draft fails', async () => {
+  const f = fixture();
+  const { taskId, text } = f.options.input;
+  f.db.setDraft(taskId, text);
+  const db = new Database(f.path);
+  try {
+    db.exec(`CREATE TRIGGER reject_clear BEFORE UPDATE OF draft ON tasks
+      WHEN NEW.draft='' BEGIN SELECT RAISE(ABORT, 'test write failure'); END`);
+  } finally {
+    db.close();
+  }
+  f.options.confirmRead = async () => [];
+  expect(await f.run()).toBe('failed');
+  expect(f.row().state).toBe('failed');
+  expect(f.db.getDraft(taskId)).toBe(text);
+});
 
 it.each([
   'http://search.example.com/',

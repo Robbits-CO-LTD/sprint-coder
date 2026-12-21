@@ -54,13 +54,29 @@ export class WebSearchHistory {
             "SELECT 1 FROM local_web_search_history WHERE turn_id=? AND retired=0 AND state='pending'",
           )
           .all(row.turnId).length === 1,
-      save: () => {
-        const updated = this.db
-          .prepare(
-            "UPDATE local_web_search_history SET state=?,payload=? WHERE turn_id=? AND state='pending'",
-          )
-          .run(row.state, JSON.stringify(row), row.turnId);
-        if (Number(updated.changes) !== 1) throw new Error('Web history changed');
+      save: (submittedDraft?: string) => {
+        if (submittedDraft !== undefined) this.db.exec('BEGIN IMMEDIATE');
+        try {
+          const updated = this.db
+            .prepare(
+              "UPDATE local_web_search_history SET state=?,payload=? WHERE turn_id=? AND state='pending'",
+            )
+            .run(row.state, JSON.stringify(row), row.turnId);
+          if (Number(updated.changes) !== 1) throw new Error('Web history changed');
+          if (submittedDraft !== undefined) {
+            this.db
+              .prepare(
+                `UPDATE tasks SET draft='', updated_at=?
+                 WHERE id=? AND project_id IS ? AND archived=0 AND draft=?
+                 AND EXISTS (SELECT 1 FROM local_web_search_history WHERE turn_id=? AND retired=0)`,
+              )
+              .run(new Date().toISOString(), taskId, projectId, submittedDraft, row.turnId);
+            this.db.exec('COMMIT');
+          }
+        } catch (error) {
+          if (submittedDraft !== undefined && this.db.inTransaction) this.db.exec('ROLLBACK');
+          throw error;
+        }
       },
     };
   }

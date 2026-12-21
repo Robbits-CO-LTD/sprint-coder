@@ -534,10 +534,16 @@ function notifyPendingPermissionChange(state: AppState, taskId: string): boolean
   return true;
 }
 
+function cancelDraftSave(taskId: string) {
+  const existing = draftSaveTimers.get(taskId);
+  if (existing === undefined) return false;
+  clearTimeout(existing);
+  return draftSaveTimers.delete(taskId);
+}
+
 function persistDraftDebounced(taskId: string, text: string) {
   if (!window.sprintCoder || typeof window.sprintCoder.tasks.setDraft !== 'function') return;
-  const existing = draftSaveTimers.get(taskId);
-  if (existing !== undefined) clearTimeout(existing);
+  cancelDraftSave(taskId);
   draftSaveTimers.set(
     taskId,
     setTimeout(() => {
@@ -4095,9 +4101,7 @@ export const useAppStore = create<AppState>((set, get) => {
           set({
             contextInput: withWebSearch ? null : { taskId, sendId: attempt, rounds: new Map() },
           });
-          const timer = draftSaveTimers.get(taskId);
-          if (timer !== undefined) clearTimeout(timer);
-          draftSaveTimers.delete(taskId);
+          cancelDraftSave(taskId);
           set((s) => ({
             sendingByTask: { ...s.sendingByTask, [taskId]: true },
             [attemptKey]: {
@@ -4154,6 +4158,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 : '送信を中止しました。';
             if (result !== 'ordinary') {
               const accepted = typeof result === 'object' ? result.completed : undefined;
+              const consumeDraft = !withWebSearch || !!accepted || result === 'search_only';
               set((s) => ({
                 ...(s.contextInput?.sendId === attempt
                   ? {
@@ -4166,18 +4171,17 @@ export const useAppStore = create<AppState>((set, get) => {
                 tasks: s.tasks.map((task) =>
                   task.id === taskId ? { ...task, hasConversation: true } : task,
                 ),
-                ...((s.draftRevisionByTask[taskId] ?? 0) === submittedRevision &&
+                ...(consumeDraft &&
+                (s.draftRevisionByTask[taskId] ?? 0) === submittedRevision &&
                 s.draftByTask[taskId] === text
                   ? clearSubmittedDraft(s, taskId, clearedRevision)
                   : {}),
               }));
               if (withWebSearch) {
-                if (
-                  get().draftRevisionByTask[taskId] === clearedRevision &&
-                  get().draftByTask[taskId] === ''
-                )
-                  persistDraftDebounced(taskId, '');
-                // Main records the outcome and any next action in the separate search history.
+                // Main already cleared the submitted draft atomically. Flush only a pending edit.
+                const draft = get().draftByTask[taskId];
+                if (cancelDraftSave(taskId) && draft !== undefined)
+                  await window.sprintCoder.tasks.setDraft(taskId, draft);
                 return null;
               }
               return accepted

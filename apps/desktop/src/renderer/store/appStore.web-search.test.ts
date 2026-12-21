@@ -7,6 +7,7 @@ const start = vi.fn(),
   cancel = vi.fn(),
   ordinary = vi.fn(),
   supplement = vi.fn(),
+  getDraft = vi.fn(),
   setDraft = vi.fn();
 const initial = useAppStore.getInitialState();
 const send = () => useAppStore.getState().startTurn(taskId, '質問', [], [], undefined, false, true);
@@ -17,8 +18,8 @@ beforeEach(() => {
   cancel.mockResolvedValue(undefined);
   vi.stubGlobal('window', {
     sprintCoder: {
-      tasks: { setDraft },
-      turns: { start: ordinary },
+      tasks: { setDraft, getDraft, messages: async () => [] },
+      turns: { start: ordinary, subscribe: () => () => undefined },
       modelSupplement: { start: supplement },
       webSearch: { start, cancel },
     },
@@ -65,12 +66,35 @@ it.each([
   expect(state.sendingByTask.task).toBe(false);
   expect(state.messagesByTask.task).toBeUndefined();
   expect(state.contextInput).toBeNull();
-  const retained = ['blocked', 'rejected'].includes(result);
-  expect(Boolean(error)).toBe(retained);
-  expect(state.draftByTask.task).toBe(retained ? '質問' : '');
-  expect(setDraft).toHaveBeenLastCalledWith(taskId, retained ? '質問' : '');
+  expect(Boolean(error)).toBe(['blocked', 'rejected'].includes(result));
+  expect(state.draftByTask.task).toBe(['completed', 'search_only'].includes(result) ? '' : '質問');
+  expect(setDraft).toHaveBeenCalledExactlyOnceWith(taskId, '質問');
   expect(ordinary).not.toHaveBeenCalled();
 });
+it.each([false, true])(
+  'restores the right draft immediately after completion, edited=%s',
+  async (edited) => {
+    let saved = '';
+    setDraft.mockImplementation(async (_id: string, text: string) => {
+      saved = text;
+    });
+    getDraft.mockImplementation(async () => saved);
+    start.mockImplementation(async () => {
+      if (edited) useAppStore.getState().setDraft(taskId, '次の質問');
+      // Main commits the matching draft and history together before start resolves.
+      if (saved === '質問') saved = '';
+      return { completed: 'turn' };
+    });
+    expect(await send()).toBeNull();
+    const expected = edited ? '次の質問' : '';
+    expect(useAppStore.getState().draftByTask.task).toBe(expected);
+    expect(vi.getTimerCount()).toBe(0);
+    useAppStore.setState(initial, true);
+    await useAppStore.getState().selectTask(taskId);
+    expect(getDraft).toHaveBeenCalledWith(taskId);
+    expect(useAppStore.getState().draftByTask.task).toBe(expected);
+  },
+);
 it('keeps the active attempt until start resolves and permits a stop retry', async () => {
   let finish!: (result: string) => void;
   start.mockReturnValue(
