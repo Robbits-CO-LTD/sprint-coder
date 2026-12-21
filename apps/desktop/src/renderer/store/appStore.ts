@@ -3,6 +3,7 @@ import {
   APPROVAL_POLICY_CHANGED_MESSAGE,
 } from '../../approval-feedback';
 import { create } from 'zustand';
+import { MODEL_SUPPLEMENT_ENABLED } from '@sprint-coder/contracts';
 import { receiveContextInput, type ContextInputState } from './context-input';
 import {
   appendDisplayEvent,
@@ -216,6 +217,11 @@ type AppState = {
   contextUsageByTask: Record<string, ContextUsage | undefined>;
   lastSeqByTask: Record<string, number>;
   sendingByTask: Record<string, boolean>;
+  supplementByTask: Record<
+    string,
+    { attempt: string; stopping: boolean; dispatched: boolean } | undefined
+  >;
+  stopSupplement(taskId: string, attempt: string): void;
   draftByTask: Record<string, string>;
   // Optimistic send recovery owns a value only while its captured revision is still current.
   // Every user mutation and recovery advances the revision, so value-level ABA cannot roll back it.
@@ -391,8 +397,12 @@ type AppState = {
     onFailure?: (message: string) => void,
   ): Promise<ProjectSummary | null>;
   selectTaskWorkspace(taskId: string): Promise<void>;
-  assignTaskToProject(taskId: string, projectId: string): Promise<TaskSummary | null>;
-  unassignTaskFromProject(taskId: string): Promise<TaskSummary | null>;
+  assignTaskToProject(
+    taskId: string,
+    projectId: string,
+    onlyUnstarted?: boolean,
+  ): Promise<TaskSummary | null>;
+  unassignTaskFromProject(taskId: string, onlyUnstarted?: boolean): Promise<TaskSummary | null>;
   renameTask(taskId: string, title: string): Promise<void>;
   setPinned(taskId: string, pinned: boolean): Promise<void>;
   /** Resolves to null when done, or to the reason Main refused (an archive of a Task still moving). */
@@ -451,6 +461,7 @@ type AppState = {
     skills?: readonly TurnSkillSelection[],
     attachmentIds?: readonly string[],
     officialPersistentToken?: string,
+    withModelId?: boolean,
   ): Promise<string | null>;
   queueMessage(
     taskId: string,
@@ -1786,6 +1797,24 @@ export const useAppStore = create<AppState>((set, get) => {
     contextInputGeneration: 0,
     lastSeqByTask: {},
     sendingByTask: {},
+    supplementByTask: {},
+    stopSupplement(taskId, attempt) {
+      const active = get().supplementByTask[taskId];
+      if (!active || active.attempt !== attempt || active.stopping) return;
+      set((s) => ({
+        supplementByTask: { ...s.supplementByTask, [taskId]: { ...active, stopping: true } },
+      }));
+      // The start promise owns the terminal state. A cancel acknowledgement is
+      // not proof that the request has stopped.
+      if (!active.dispatched) return;
+      void window.sprintCoder?.modelSupplement?.cancel({ taskId, attempt }).catch(() => {
+        if (get().supplementByTask[taskId]?.attempt !== attempt) return;
+        set((s) => ({
+          supplementByTask: { ...s.supplementByTask, [taskId]: active },
+          error: '停止を確認できません。もう一度停止してください。',
+        }));
+      });
+    },
     draftByTask: {},
     draftRevisionByTask: {},
     goalDraftRecoveryRevisionByTask: {},
@@ -2789,6 +2818,18 @@ export const useAppStore = create<AppState>((set, get) => {
         const state = get();
         const reusable = reusableTaskForCreation(state, projectId ?? null);
         if (reusable !== null) {
+          if (MODEL_SUPPLEMENT_ENABLED && window.sprintCoder.modelSupplement) {
+            const generation = taskSelectionGeneration;
+            const latest = await window.sprintCoder.modelSupplement
+              .unstarted({ taskId: reusable.id, expectedProjectId: reusable.projectId })
+              .catch(() => null);
+            if (
+              !latest ||
+              generation !== taskSelectionGeneration ||
+              get().sendingByTask[reusable.id]
+            )
+              return null;
+          }
           if (state.selectedTaskId !== reusable.id) await get().selectTask(reusable.id);
           return reusable;
         }
@@ -2991,17 +3032,18 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    async assignTaskToProject(taskId, projectId) {
+    async assignTaskToProject(taskId, projectId, onlyUnstarted = false) {
       if (!window.sprintCoder || typeof window.sprintCoder.projects?.assignTask !== 'function')
         return null;
       const task = get().tasks.find(({ id }) => id === taskId);
       if (task === undefined) return null;
       try {
-        const updated = await window.sprintCoder.projects.assignTask({
-          projectId,
-          taskId,
-          expectedProjectId: task.projectId,
-        });
+        const input = { taskId, expectedProjectId: task.projectId, projectId };
+        const updated =
+          onlyUnstarted && MODEL_SUPPLEMENT_ENABLED && window.sprintCoder.modelSupplement
+            ? await window.sprintCoder.modelSupplement.unstarted({ ...input, projectId: projectId })
+            : await window.sprintCoder.projects.assignTask(input);
+        if (!updated) return null;
         advanceWorkspaceRevision(taskId);
         set((state) => ({
           tasks: state.tasks.map((candidate) => (candidate.id === taskId ? updated : candidate)),
@@ -3016,16 +3058,18 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    async unassignTaskFromProject(taskId) {
+    async unassignTaskFromProject(taskId, onlyUnstarted = false) {
       if (!window.sprintCoder || typeof window.sprintCoder.projects?.unassignTask !== 'function')
         return null;
       const task = get().tasks.find(({ id }) => id === taskId);
       if (task === undefined) return null;
       try {
-        const updated = await window.sprintCoder.projects.unassignTask({
-          taskId,
-          expectedProjectId: task.projectId,
-        });
+        const input = { taskId, expectedProjectId: task.projectId };
+        const updated =
+          onlyUnstarted && MODEL_SUPPLEMENT_ENABLED && window.sprintCoder.modelSupplement
+            ? await window.sprintCoder.modelSupplement.unstarted({ ...input, projectId: null })
+            : await window.sprintCoder.projects.unassignTask(input);
+        if (!updated) return null;
         advanceWorkspaceRevision(taskId);
         set((state) => ({
           tasks: state.tasks.map((candidate) => (candidate.id === taskId ? updated : candidate)),
@@ -3747,8 +3791,10 @@ export const useAppStore = create<AppState>((set, get) => {
       skills,
       attachmentIds = [],
       officialPersistentToken,
+      withModelId = false,
     ) {
       if (!text.trim() || !window.sprintCoder) return null;
+      if (get().supplementByTask[taskId]) return null;
       const token = get().persistentToken;
       const submittedRevision = get().draftRevisionByTask[taskId] ?? 0;
       const selectionRead = skillSelectionBeforeSend(taskId);
@@ -3795,6 +3841,120 @@ export const useAppStore = create<AppState>((set, get) => {
         set({ persistentToken: null, runtime: { ...get().runtime, persistentOffer: undefined } });
       const clearedRevision = submittedRevision + 1;
 
+      const supplement = window.sprintCoder.modelSupplement;
+      if (
+        withModelId &&
+        MODEL_SUPPLEMENT_ENABLED &&
+        supplement &&
+        !token &&
+        !officialPersistentToken &&
+        !selectedSkills.length &&
+        !selectedAttachmentIds.length
+      ) {
+        const state = get();
+        const selection = state.modelPicker.selection;
+        const generation = taskSelectionGeneration;
+        const current = () =>
+          generation === taskSelectionGeneration &&
+          get().selectedTaskId === taskId &&
+          (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision &&
+          get().draftByTask[taskId] === text &&
+          get().modelPicker.selection === selection &&
+          !get().projectSwitchingByTask[taskId] &&
+          !get().draftAttachmentsByTask[taskId]?.length &&
+          !get().skillSelectionByTask[taskId]?.length;
+        if (state.sendingByTask[taskId] || !current())
+          return '入力または選択が変わりました。送信内容を確認してください。';
+        if (
+          selection?.connectionId &&
+          selection.requestedModel &&
+          state.modelPicker.taskId === taskId
+        ) {
+          const attempt = crypto.randomUUID();
+          set({ contextInput: { taskId, sendId: attempt, rounds: new Map() } });
+          const timer = draftSaveTimers.get(taskId);
+          if (timer !== undefined) clearTimeout(timer);
+          draftSaveTimers.delete(taskId);
+          set((s) => ({
+            sendingByTask: { ...s.sendingByTask, [taskId]: true },
+            supplementByTask: {
+              ...s.supplementByTask,
+              [taskId]: { attempt, stopping: false, dispatched: false },
+            },
+          }));
+          let invalid = false;
+          const unsubscribe = useAppStore.subscribe(() => {
+            const active = get().supplementByTask[taskId];
+            if (!invalid && (active?.attempt !== attempt || active.stopping || !current())) {
+              invalid = true;
+              get().stopSupplement(taskId, attempt);
+            }
+          });
+          try {
+            // Drain any preceding draft write before accepting this exact text.
+            await window.sprintCoder.tasks.setDraft(taskId, text);
+            if (invalid || !current()) return '選択が変わったため送信を中止しました。';
+            set((s) => ({
+              supplementByTask: {
+                ...s.supplementByTask,
+                [taskId]: { attempt, stopping: false, dispatched: true },
+              },
+            }));
+            if (invalid) return '送信を中止しました。';
+            const result = await supplement.start({
+              taskId,
+              text,
+              connectionId: selection.connectionId,
+              modelId: selection.requestedModel,
+              generation,
+              attempt,
+            });
+            unsubscribe();
+            if (result === 'blocked') return '送信を中止しました。';
+            if (result !== 'ordinary') {
+              const accepted = typeof result === 'object' ? result.completed : undefined;
+              set((s) => ({
+                ...(s.contextInput?.sendId === attempt
+                  ? {
+                      contextInput:
+                        accepted && !invalid && current()
+                          ? { ...s.contextInput, accepted, result: accepted }
+                          : null,
+                    }
+                  : {}),
+                tasks: s.tasks.map((task) =>
+                  task.id === taskId ? { ...task, hasConversation: true } : task,
+                ),
+                ...((s.draftRevisionByTask[taskId] ?? 0) === submittedRevision &&
+                s.draftByTask[taskId] === text
+                  ? clearSubmittedDraft(s, taskId, clearedRevision)
+                  : {}),
+              }));
+              return accepted
+                ? null
+                : result === 'canceled'
+                  ? '回答を停止しました。'
+                  : '回答が途中で終了しました。';
+            }
+            if (invalid || !current()) return '選択が変わったため送信を中止しました。';
+          } catch {
+            return '送信結果を確認できません。履歴を確認してください。';
+          } finally {
+            unsubscribe();
+            set((s) =>
+              s.supplementByTask[taskId]?.attempt !== attempt
+                ? {}
+                : {
+                    supplementByTask: { ...s.supplementByTask, [taskId]: undefined },
+                    sendingByTask: { ...s.sendingByTask, [taskId]: false },
+                    ...(s.contextInput?.sendId === attempt && !s.contextInput.accepted
+                      ? { contextInput: null }
+                      : {}),
+                  },
+            );
+          }
+        }
+      }
       const optimisticId = `pending-msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const optimisticMessage: ChatMessage = {
         id: optimisticId,

@@ -1,3 +1,4 @@
+import { MODEL_SUPPLEMENT_ENABLED } from '@sprint-coder/contracts';
 import { localSkillRequest } from '../../../local-skill-request';
 import { providerSkillGroups, skillRuntimeForConnection } from './skill-runtime';
 import {
@@ -152,7 +153,18 @@ export function composerActionPolicy(input: {
   canCancel: boolean;
   actionPending: boolean;
   sendBlocked: boolean;
+  supplement?: { stopping: boolean } | undefined;
 }): ComposerActionPolicy {
+  if (input.supplement)
+    return composerActionPolicy({
+      turnStatus: input.supplement.stopping ? 'canceling' : 'running',
+      canCancel: true,
+      canQueue: false,
+      canStopAndSend: false,
+      hasDraft: false,
+      actionPending: false,
+      sendBlocked: true,
+    });
   const canceling = input.turnStatus === 'canceling';
   const running = input.turnStatus === 'running';
   const queueAvailable = running && input.canQueue && !input.sendBlocked && !input.actionPending;
@@ -297,9 +309,11 @@ export function Composer({ taskId }: { taskId: string }) {
   const resumeGoal = useAppStore((s) => s.resumeGoal);
   const clearGoal = useAppStore((s) => s.clearGoal);
   const startTurn = useAppStore((s) => s.startTurn);
+  const modelQuestion = useRef<HTMLInputElement>(null);
   const queueMessage = useAppStore((s) => s.queueMessage);
   const stopAndSend = useAppStore((s) => s.stopAndSend);
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn);
+  const supplement = useAppStore((s) => s.supplementByTask[taskId]);
   const { createTask } = useTaskBoundary();
   const currentTask = useAppStore((state) => state.tasks.find(({ id }) => id === taskId));
   const currentProjectId = currentTask?.projectId ?? null;
@@ -529,6 +543,9 @@ export function Composer({ taskId }: { taskId: string }) {
   const connection = useAppStore((s) =>
     s.modelPicker.taskId === taskId ? s.modelPicker.selection?.connectionId : null,
   );
+  const currentModel = useAppStore((s) =>
+    s.modelPicker.taskId === taskId ? s.modelPicker.selection?.requestedModel : null,
+  );
   const officialAstra = useAppStore(
     (s) =>
       s.modelPicker.taskId === taskId &&
@@ -729,6 +746,7 @@ export function Composer({ taskId }: { taskId: string }) {
     sendBlockedByState || (!localImport && unavailableSkill) || githubActionHasExtras;
   const issueApprovalDisabled = sendBlockedByState || sending || turnActionPending !== null;
   const actionPolicy = composerActionPolicy({
+    supplement,
     turnStatus: turn?.status === 'canceling' ? 'canceling' : turnActive ? 'running' : 'idle',
     hasDraft: sendText.trim().length > 0,
     canQueue,
@@ -1017,9 +1035,18 @@ export function Composer({ taskId }: { taskId: string }) {
     const request = ++turnStartRequestRef.current;
     setTurnStartError(null);
     setTurnActionError(null);
-    const sending = officialPersistentToken
-      ? startTurn(taskId, text, skills, attachmentIds, officialPersistentToken)
-      : startTurn(taskId, text, skills, attachmentIds);
+    const once =
+      MODEL_SUPPLEMENT_ENABLED &&
+      modelQuestion.current?.checked === true &&
+      !officialPersistentToken &&
+      !skills &&
+      !attachmentIds?.length;
+    if (modelQuestion.current) modelQuestion.current.checked = false;
+    const sending = once
+      ? startTurn(taskId, text, skills, attachmentIds, undefined, true)
+      : officialPersistentToken
+        ? startTurn(taskId, text, skills, attachmentIds, officialPersistentToken)
+        : startTurn(taskId, text, skills, attachmentIds);
     void sending.then((message) => {
       if (turnStartRequestRef.current === request && message !== null)
         setTurnStartError({ taskId, message });
@@ -1056,6 +1083,12 @@ export function Composer({ taskId }: { taskId: string }) {
   function handlePrimaryAction(): void {
     if (actionPolicy.primary.disabled) return;
     if (actionPolicy.primary.kind === 'cancel') {
+      if (supplement) {
+        const state = useAppStore.getState();
+        if (state.selectedTaskId === taskId) state.stopSupplement(taskId, supplement.attempt);
+        return;
+      }
+      if (useAppStore.getState().supplementByTask[taskId]) return;
       runTurnAction('cancel', () => cancelActiveTurn(taskId));
       return;
     }
@@ -1760,6 +1793,25 @@ export function Composer({ taskId }: { taskId: string }) {
                     <ModelChip />
                   </>
                 )}
+                {MODEL_SUPPLEMENT_ENABLED &&
+                  window.sprintCoder?.modelSupplement &&
+                  connection &&
+                  !connection.startsWith('builtin:') &&
+                  !turnActive &&
+                  !goalRequested &&
+                  !imageRequested &&
+                  !selectedSkills.length &&
+                  !draftAttachments.length && (
+                    <label>
+                      <input
+                        type="checkbox"
+                        disabled={sending}
+                        key={JSON.stringify([taskId, connection, currentModel])}
+                        ref={modelQuestion}
+                      />
+                      選択IDを添える（今回のみ・ツールなし）
+                    </label>
+                  )}
                 <ComposerActionButtons
                   policy={
                     goalRequested && actionPolicy.primary.kind === 'send'

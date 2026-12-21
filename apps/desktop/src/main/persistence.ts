@@ -117,6 +117,7 @@ import {
   providerConnectionSchema,
   projectSummarySchema,
   taskSummarySchema,
+  MODEL_SUPPLEMENT_ENABLED,
   teamModelRestrictionSchema,
   teamBlueprintSchema,
   teamExecutionIsolationSchema,
@@ -5608,7 +5609,10 @@ export type PreviewTurn = Pick<
   currentMessageId: string;
 };
 
+import { SupplementHistory } from './supplement-history';
 export interface PersistenceClient {
+  readonly supplements?: SupplementHistory;
+  canStartSupplement?(taskId: string): boolean;
   previewTurn?(
     taskId: string,
     text: string,
@@ -7369,6 +7373,14 @@ function readStoredFailureDiagnostic(serialized: string | null): PersistedFailur
 }
 
 export class SqlitePersistenceClient implements PersistenceClient {
+  readonly supplements?: SupplementHistory;
+  canStartSupplement(taskId: string) {
+    return (
+      this.getActiveTurnId(taskId) === null &&
+      !this.hasNonTerminalTeamWork(taskId) &&
+      this.listQueued(taskId).length === 0
+    );
+  }
   private readonly openedAt = new Date().toISOString();
   private readonly db: Database.Database;
   private readonly contextLedger: ContextLedger;
@@ -7417,6 +7429,24 @@ export class SqlitePersistenceClient implements PersistenceClient {
       this.db.pragma('foreign_keys = ON');
       this.db.pragma('busy_timeout = 5000');
       this.runMigrations(databasePath);
+      if (
+        MODEL_SUPPLEMENT_ENABLED ||
+        this.db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_supplement_history'",
+          )
+          .get()
+      ) {
+        const db = this.db;
+        this.supplements = new SupplementHistory({
+          get inTransaction() {
+            return db.inTransaction;
+          },
+          exec: (sql) => db.exec(sql),
+          prepare: (sql) => db.prepare<unknown[]>(sql),
+        });
+        this.supplements.interruptPending();
+      }
       this.recoverGraphGenerations();
       this.backfillLegacyMutationScopes();
       this.backfillLegacyEditSagaBindings();
@@ -8755,7 +8785,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
              EXISTS(
                SELECT 1 FROM messages
                WHERE messages.task_id = tasks.id AND messages.author = 'user'
-             ) AS has_conversation
+             ) ${this.supplements ? 'OR EXISTS(SELECT 1 FROM model_supplement_history WHERE task_id=tasks.id)' : ''} AS has_conversation
            FROM tasks
            ORDER BY pinned DESC, updated_at DESC, id`,
         )
@@ -22658,6 +22688,7 @@ ${stopNotice}`,
         'INSERT INTO messages(id, task_id, turn_id, author, content, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       )
       .run(userMessage.id, taskId, turnId, userMessage.author, userMessage.content, now);
+    this.supplements?.bindFirstMessage(taskId, userMessage.id);
     const bindAttachment = this.db.prepare(
       `UPDATE image_attachments
        SET state = 'message', message_id = ?, message_ordinal = ?
@@ -23582,7 +23613,11 @@ ${stopNotice}`,
     return (
       this.db
         .prepare("SELECT 1 AS present FROM messages WHERE task_id = ? AND author = 'user' LIMIT 1")
-        .get(taskId) !== undefined
+        .get(taskId) !== undefined ||
+      (!!this.supplements &&
+        this.db
+          .prepare('SELECT 1 FROM model_supplement_history WHERE task_id=? LIMIT 1')
+          .get(taskId) !== undefined)
     );
   }
 

@@ -1,0 +1,247 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type * as Contracts from '@sprint-coder/contracts';
+import { useAppStore } from './appStore';
+vi.mock('@sprint-coder/contracts', async (original) => ({
+  ...(await original<typeof Contracts>()),
+  MODEL_SUPPLEMENT_ENABLED: true,
+}));
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { resolve, reject, promise };
+}
+const taskId = 'task';
+const task = {
+  id: taskId,
+  title: 'empty',
+  archived: false,
+  projectId: null,
+  workspacePath: null,
+  goal: null,
+  goalState: null,
+  localOnly: true,
+  pinned: false,
+  hasConversation: false,
+  createdAt: '2026-01-01T00:00:00Z',
+  updatedAt: '2026-01-01T00:00:00Z',
+};
+const selection = {
+  connectionId: 'example:connection',
+  requestedProvider: 'example',
+  requestedModel: 'alias-a',
+};
+const send = () => useAppStore.getState().startTurn(taskId, 'original', [], [], undefined, true);
+const start = vi.fn(),
+  cancel = vi.fn(),
+  unstarted = vi.fn(),
+  ordinary = vi.fn(),
+  setDraft = vi.fn();
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.resetAllMocks();
+  start.mockResolvedValue('completed');
+  cancel.mockResolvedValue(undefined);
+  setDraft.mockResolvedValue(undefined);
+  ordinary.mockResolvedValue({});
+  vi.stubGlobal('window', {
+    sprintCoder: {
+      modelSupplement: { start, cancel, unstarted },
+      tasks: { setDraft },
+      turns: { start: ordinary },
+    },
+  });
+  const init = useAppStore.getInitialState();
+  useAppStore.setState(
+    {
+      ...init,
+      selectedTaskId: taskId,
+      tasks: [task],
+      // restoreDraft loads only the text until the first local edit.
+      draftByTask: { [taskId]: 'original' },
+      modelPicker: { ...init.modelPicker, taskId, selection },
+    },
+    true,
+  );
+});
+afterEach(async () => {
+  await vi.runOnlyPendingTimersAsync();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+it.each(['completed', 'ordinary', 'blocked', 'failed', 'canceled', 'uncertain'])(
+  'does not duplicate a %s attempt',
+  async (result) => {
+    useAppStore.getState().setDraft(taskId, 'original');
+    if (result === 'uncertain') start.mockRejectedValue(new Error('unknown'));
+    else start.mockResolvedValue(result === 'completed' ? { completed: 'turn' } : result);
+    await send();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(ordinary).toHaveBeenCalledTimes(result === 'ordinary' ? 1 : 0);
+    if (result === 'ordinary') {
+      expect(ordinary.mock.calls[0]?.[0]).toMatchObject({ text: 'original', taskId });
+      expect(JSON.stringify(ordinary.mock.calls).includes('alias-a')).toBe(false);
+    } else {
+      expect(useAppStore.getState().messagesByTask[taskId] ?? []).toEqual([]);
+      expect(setDraft).toHaveBeenCalledTimes(1);
+      const input = useAppStore.getState().contextInput;
+      if (result === 'completed')
+        expect(input).toMatchObject({
+          accepted: 'turn',
+          result: 'turn',
+          sendId: start.mock.calls[0]?.[0].attempt,
+        });
+      else expect(input).toBeNull();
+      const consumed = !['blocked', 'uncertain'].includes(result);
+      expect(useAppStore.getState().tasks[0]?.hasConversation).toBe(consumed);
+      expect(useAppStore.getState().draftByTask[taskId]).toBe(consumed ? '' : 'original');
+    }
+  },
+);
+it.each(['completed', 'failed', 'canceled', 'blocked', 'uncertain'])(
+  'clears a restored draft only when consumed (%s)',
+  async (result) => {
+    expect(useAppStore.getState().draftRevisionByTask[taskId]).toBeUndefined();
+    if (result === 'uncertain') start.mockRejectedValue(new Error('unknown'));
+    else start.mockResolvedValue(result === 'completed' ? { completed: 'turn' } : result);
+    await send();
+    const consumed = !['blocked', 'uncertain'].includes(result);
+    const state = useAppStore.getState();
+    expect(state.draftByTask[taskId]).toBe(consumed ? '' : 'original');
+    expect(state.draftRevisionByTask[taskId]).toBe(consumed ? 1 : undefined);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(ordinary).not.toHaveBeenCalled();
+  },
+);
+it.each(['edited', 'retyped', 'other task'])(
+  'preserves a newer or unrelated draft after a restored draft is consumed (%s)',
+  async (change) => {
+    const pending = deferred<unknown>();
+    start.mockReturnValue(pending.promise);
+    const sending = send();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(start).toHaveBeenCalledTimes(1);
+    if (change === 'other task') {
+      useAppStore.setState((s) => ({
+        selectedTaskId: 'other',
+        draftByTask: { ...s.draftByTask, other: 'original' },
+      }));
+    } else {
+      const store = useAppStore.getState();
+      store.setDraft(taskId, 'edited');
+      if (change === 'retyped') store.setDraft(taskId, 'original');
+    }
+    pending.resolve('canceled');
+    await sending;
+    const state = useAppStore.getState();
+    if (change === 'other task') {
+      expect(state.draftByTask).toEqual({ [taskId]: '', other: 'original' });
+      expect(state.draftRevisionByTask.other).toBeUndefined();
+    } else {
+      expect(state.draftByTask[taskId]).toBe(change === 'edited' ? 'edited' : 'original');
+      expect(state.draftRevisionByTask[taskId]).toBe(change === 'edited' ? 1 : 2);
+    }
+    expect(ordinary).not.toHaveBeenCalled();
+  },
+);
+it.each(['draft', 'selection', 'task', 'project'])(
+  'invalidates %s A-B-A even before the fallback',
+  async (kind) => {
+    start.mockImplementation(async () => {
+      const store = useAppStore.getState();
+      if (kind === 'draft') {
+        store.setDraft(taskId, 'edited');
+        store.setDraft(taskId, 'original');
+      }
+      if (kind === 'selection') {
+        useAppStore.setState({ modelPicker: { ...store.modelPicker, selection: null } });
+        useAppStore.setState({ modelPicker: store.modelPicker });
+      }
+      if (kind === 'task') {
+        useAppStore.setState({ selectedTaskId: 'other' });
+        useAppStore.setState({ selectedTaskId: taskId });
+      }
+      if (kind === 'project') {
+        store.setProjectSwitching(taskId, true);
+        store.setProjectSwitching(taskId, false);
+      }
+      return 'ordinary';
+    });
+    await send();
+    expect(cancel).toHaveBeenCalledExactlyOnceWith({
+      taskId,
+      attempt: start.mock.calls[0]?.[0].attempt,
+    });
+    expect(ordinary).not.toHaveBeenCalled();
+  },
+);
+it('checks the selected unstarted parent with Main even if the cached list looks empty', async () => {
+  unstarted.mockResolvedValue(null);
+  expect(await useAppStore.getState().createTask()).toBeNull();
+  expect(unstarted).toHaveBeenCalledExactlyOnceWith({ taskId, expectedProjectId: null });
+});
+it.each(['completed', 'failed', 'canceled', 'ordinary', 'reject'] as const)(
+  'limits stop to one active attempt and waits for %s',
+  async (result) => {
+    const pending = deferred<unknown>();
+    start.mockReturnValue(pending.promise);
+    const sending = send();
+    await vi.advanceTimersByTimeAsync(0);
+    const store = useAppStore.getState();
+    const attempt = start.mock.calls[0]?.[0].attempt;
+    expect(store.supplementByTask[taskId]?.attempt).toBe(attempt);
+    store.stopSupplement('other', attempt);
+    store.stopSupplement(taskId, 'stale');
+    expect(cancel).not.toHaveBeenCalled();
+    store.stopSupplement(taskId, attempt);
+    store.stopSupplement(taskId, attempt);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancel).toHaveBeenCalledExactlyOnceWith({ taskId, attempt });
+    expect(useAppStore.getState().supplementByTask[taskId]?.stopping).toBe(true);
+    expect(useAppStore.getState().sendingByTask[taskId]).toBe(true);
+    if (result === 'reject') pending.reject(new Error('failed'));
+    else pending.resolve(result === 'completed' ? { completed: 'turn' } : result);
+    await sending;
+    expect(useAppStore.getState().supplementByTask[taskId]).toBeUndefined();
+    expect(useAppStore.getState().sendingByTask[taskId]).toBe(false);
+    expect(ordinary).not.toHaveBeenCalled();
+    store.stopSupplement(taskId, attempt);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  },
+);
+it('cancels while draining the draft without dispatching a request', async () => {
+  const pending = deferred<void>();
+  setDraft.mockReturnValue(pending.promise);
+  const sending = send();
+  await vi.advanceTimersByTimeAsync(0);
+  const store = useAppStore.getState();
+  store.stopSupplement(taskId, store.supplementByTask[taskId]!.attempt);
+  pending.resolve();
+  await sending;
+  expect(cancel).not.toHaveBeenCalled();
+  expect(start).not.toHaveBeenCalled();
+  expect(ordinary).not.toHaveBeenCalled();
+  expect(useAppStore.getState().draftByTask[taskId]).toBe('original');
+});
+it('offers another stop after a failed cancel without starting another turn', async () => {
+  const pending = deferred<unknown>();
+  start.mockReturnValue(pending.promise);
+  cancel.mockRejectedValueOnce(new Error('refused'));
+  const sending = send();
+  await vi.advanceTimersByTimeAsync(0);
+  const store = useAppStore.getState();
+  const attempt = store.supplementByTask[taskId]!.attempt;
+  store.stopSupplement(taskId, attempt);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(useAppStore.getState().supplementByTask[taskId]?.stopping).toBe(false);
+  store.stopSupplement(taskId, attempt);
+  expect(cancel).toHaveBeenCalledTimes(2);
+  pending.resolve('canceled');
+  await sending;
+  expect(ordinary).not.toHaveBeenCalled();
+});

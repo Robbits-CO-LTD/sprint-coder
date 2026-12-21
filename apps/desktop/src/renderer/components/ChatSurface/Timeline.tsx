@@ -1,4 +1,8 @@
-import { mainTurnFailureReasonSchema, type TurnFailureReason } from '@sprint-coder/contracts';
+import {
+  mainTurnFailureReasonSchema,
+  type TurnFailureReason,
+  type ModelSupplementRows,
+} from '@sprint-coder/contracts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ApprovalSummary,
@@ -142,6 +146,31 @@ export function Timeline({
   variant?: 'main' | 'node';
 }) {
   const messages = useAppStore((s) => s.messagesByTask[taskId]) ?? NO_MESSAGES;
+  const parent = useAppStore((s) =>
+    s.selectedTaskId === taskId ? s.tasks.find((t) => t.id === taskId) : undefined,
+  );
+  const sending = useAppStore((s) => s.sendingByTask[taskId]);
+  const [supplementView, setSupplementView] = useState<{
+    parent: typeof parent;
+    rows: ModelSupplementRows;
+  }>();
+  useEffect(() => {
+    let current = true;
+    if (parent && !parent.archived && window.sprintCoder?.modelSupplement)
+      void window.sprintCoder.modelSupplement
+        .history(taskId)
+        .then((rows) => {
+          if (current) setSupplementView({ parent, rows });
+        })
+        .catch(() => {
+          if (current) setSupplementView(undefined);
+        });
+    return () => {
+      current = false;
+    };
+  }, [taskId, parent, sending]);
+  const supplements =
+    parent && !parent.archived && supplementView?.parent === parent ? supplementView.rows : [];
   const hasWorkspace = useAppStore((state) => taskHasEffectiveWorkspaceRoot(taskId, state));
   const hasProject = useAppStore(
     (s) => s.tasks.find((task) => task.id === taskId)?.projectId != null,
@@ -520,7 +549,8 @@ export function Timeline({
       ),
     [taskId, messages, commands, orders, isActive, turn, awaiting, terminals],
   );
-  const isEmpty = messages.length === 0 && !turn && activityGroups.leading.length === 0;
+  const isEmpty =
+    !supplements.length && messages.length === 0 && !turn && activityGroups.leading.length === 0;
   function draftAction(message: ChatMessage) {
     const id = message.turnId;
     const order = id ? orders?.get(id) : undefined;
@@ -612,6 +642,50 @@ export function Timeline({
   }
   if (turn && ordered.live.length)
     rows.push({ turnId: turn.turnId, items: ordered.live, streaming: true });
+
+  // Display only: never add these rows to messages, action targets or derived history.
+  const before = new Map<number, ModelSupplementRows>();
+  const detached = new Map<string, ModelSupplementRows>();
+  for (const item of supplements) {
+    if (item.detached) {
+      const group = detached.get(item.generation) ?? [];
+      group.push(item);
+      detached.set(item.generation, group);
+    } else {
+      const position = rows.findIndex(
+        (row) => 'createdAt' in row && row.createdAt > item.createdAt,
+      );
+      const group = before.get(position) ?? [];
+      group.push(item);
+      before.set(position, group);
+    }
+  }
+  function renderSupplement(item: ModelSupplementRows[number]) {
+    return (
+      <section
+        key={item.turnId}
+        aria-label="選択IDを添えた質問"
+        style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
+      >
+        <p>{item.question}</p>
+        <p>{item.answer}</p>
+        {item.state === 'completed' ? (
+          <ModelIdComparison selected={item.selected} reported={item.reported} />
+        ) : (
+          <p className="sys-notice">
+            {
+              {
+                pending: '回答中',
+                failed: '回答に失敗しました',
+                interrupted: '中断しました',
+                canceled: 'キャンセルしました',
+              }[item.state]
+            }
+          </p>
+        )}
+      </section>
+    );
+  }
 
   // A settled Turn only has a visible RunCard if one of its requests can host it.
   // Use that same row for suppression, not merely the presence of a current Turn.
@@ -728,6 +802,8 @@ export function Timeline({
 
           {rows.map((message, index) => {
             const turnId = message.turnId;
+            // Keep OrderedReply at the same child index when a live row becomes durable.
+            const precedingSupplements = before.get(index)?.map(renderSupplement);
             const skillNotice =
               turnId !== null && skillRowByTurn.get(turnId)?.index === index ? (
                 <p
@@ -745,6 +821,7 @@ export function Timeline({
             if ('items' in message)
               return (
                 <div key={JSON.stringify([taskId, message.turnId])} style={{ display: 'contents' }}>
+                  {precedingSupplements}
                   {renderItems(message.items, message.streaming)}
                   {skillNotice}
                 </div>
@@ -851,6 +928,7 @@ export function Timeline({
                 key={projected?.length ? JSON.stringify([taskId, message.turnId]) : message.id}
                 style={{ display: 'contents' }}
               >
+                {precedingSupplements}
                 {projected ? (
                   renderItems(projected, stillRunning, message)
                 ) : (
@@ -997,6 +1075,13 @@ export function Timeline({
               </div>
             );
           })}
+          {before.get(-1)?.map(renderSupplement)}
+          {[...detached].map(([id, items]) => (
+            <details key={id}>
+              <summary>以前の履歴（読み取り専用）</summary>
+              {items.map(renderSupplement)}
+            </details>
+          ))}
 
           {savedGraph !== null && (
             <InlineGraphCard

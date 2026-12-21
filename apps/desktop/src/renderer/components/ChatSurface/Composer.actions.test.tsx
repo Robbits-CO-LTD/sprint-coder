@@ -224,3 +224,21 @@ describe('Composer action policy', () => {
     ).toEqual({ draft: sentText, rearm: false });
   });
 });
+it.each([false, true])(
+  'provides supplement stop even with a draft until confirmed (pending %s)',
+  (stopping) => {
+    const policy = composerActionPolicy({
+      turnStatus: 'idle',
+      hasDraft: true,
+      canQueue: true,
+      canStopAndSend: true,
+      canCancel: false,
+      actionPending: true,
+      sendBlocked: true,
+      supplement: { stopping },
+    });
+    expect(policy.primary.kind).toBe('cancel');
+    expect(policy.primary.disabled).toBe(stopping);
+    expect(policy.interrupt.visible).toBe(false);
+  },
+);

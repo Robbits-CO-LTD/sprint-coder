@@ -252,6 +252,13 @@ import {
   taskArchivedInputSchema,
   taskCreateInputSchema,
   taskDraftInputSchema,
+  modelSupplementStartSchema,
+  modelSupplementCancelSchema,
+  modelSupplementResultSchema,
+  modelSupplementRowsSchema,
+  unstartedTaskSchema,
+  MODEL_SUPPLEMENT_ENABLED,
+  type ModelSupplementStart,
   taskGoalInputSchema,
   taskIdPayloadSchema,
   taskPinnedInputSchema,
@@ -1294,7 +1301,12 @@ type OfficialOffer = {
   catalogRevision: number;
   expires: number;
 };
+import { sendModelSupplement } from './model-supplement';
 export class IpcRouter {
+  private readonly supplementAttempts = new Map<
+    string,
+    { attempt: string; controller: AbortController }
+  >();
   private officialOffer: OfficialOffer | undefined;
   private latestRuntimeRead?: symbol;
 
@@ -1644,6 +1656,7 @@ export class IpcRouter {
   ) {
     this.window.webContents.on('did-start-navigation', (details) => {
       if (details.isMainFrame && !details.isSameDocument) {
+        for (const { controller } of this.supplementAttempts.values()) controller.abort();
         this.settingsProposalWindowEpoch += 1;
         this.settingsProposals.dispose();
       }
@@ -4927,6 +4940,67 @@ export class IpcRouter {
     );
 
     this.handle(
+      IPC_CHANNELS.modelSupplementHistory,
+      taskIdPayloadSchema,
+      modelSupplementRowsSchema,
+      ({ taskId }) => {
+        if (this.persistence.getTask(taskId).archived) return [];
+        return this.persistence.supplements?.timeline(taskId) ?? [];
+      },
+    );
+    this.handleMutation(
+      IPC_CHANNELS.unstartedTask,
+      unstartedTaskSchema,
+      taskSummarySchema.nullable(),
+      (input, event, envelope) => {
+        const { taskId, expectedProjectId, projectId } = input;
+        const task = this.persistence.getTask(taskId);
+        if (
+          task.archived ||
+          task.hasConversation !== false ||
+          task.projectId !== expectedProjectId ||
+          this.supplementAttempts.has(taskId)
+        )
+          return null;
+        if (projectId === undefined) return task;
+        return this.runMutation(event, envelope, taskId, IPC_CHANNELS.unstartedTask, () =>
+          projectId === null
+            ? this.persistence.unassignTaskFromProject({ taskId, expectedProjectId })
+            : this.persistence.assignTaskToProject({ taskId, expectedProjectId, projectId }),
+        ).value;
+      },
+    );
+    this.handle(
+      IPC_CHANNELS.modelSupplementCancel,
+      modelSupplementCancelSchema,
+      z.undefined(),
+      ({ taskId, attempt }) => {
+        const running = this.supplementAttempts.get(taskId);
+        if (running?.attempt === attempt) running.controller.abort();
+        return undefined;
+      },
+    );
+    this.handle(
+      IPC_CHANNELS.modelSupplementStart,
+      modelSupplementStartSchema,
+      modelSupplementResultSchema,
+      async (input) => {
+        const { taskId, attempt } = input;
+        if (!MODEL_SUPPLEMENT_ENABLED) return 'ordinary' as const;
+        if (this.supplementAttempts.has(taskId) || this.pendingPermissionChanges.has(taskId))
+          return 'blocked' as const;
+        const controller = new AbortController();
+        this.supplementAttempts.set(taskId, { attempt, controller });
+        try {
+          return await this.mailbox.run(taskId, () =>
+            this.updateInstallMutationGate.run(() => this.startSupplement(input, controller)),
+          );
+        } finally {
+          this.supplementAttempts.delete(taskId);
+        }
+      },
+    );
+    this.handle(
       IPC_CHANNELS.contextPreview,
       contextPreviewInputSchema,
       contextPreviewResultSchema,
@@ -5629,6 +5703,7 @@ export class IpcRouter {
     for (const channel of new Set(Object.values(IPC_CHANNELS))) ipcMain.removeHandler(channel);
     this.closeAllPorts();
     this.teamDetailStream.clear();
+    for (const { controller } of this.supplementAttempts.values()) controller.abort();
     this.policyCleanupsByTask.clear();
     this.approvalCoordinator.dispose();
     await this.managedCodingHarness.dispose();
@@ -7657,7 +7732,7 @@ export class IpcRouter {
       return;
     }
     if (
-      this.quarantinedRuntimeTasks.has(taskId) ||
+      this.runtimeStopUnconfirmed(taskId) ||
       ((started.runtimeKind === 'codex' ||
         started.runtimeKind === 'claude' ||
         started.runtimeKind === 'grok') &&
@@ -10549,6 +10624,168 @@ export class IpcRouter {
     if (pending.transition.canceledEvent !== null) this.publish(pending.transition.canceledEvent);
     this.dispatchStarted(pending.transition.started, true);
     this.pendingStopAndSendByOperation.delete(operationKey);
+  }
+
+  private runtimeStopUnconfirmed(taskId: string) {
+    return this.quarantinedRuntimeTasks.has(taskId);
+  }
+
+  private async startSupplement(input: ModelSupplementStart, controller: AbortController) {
+    const { taskId, modelId, connectionId, text } = input;
+    if (this.runtimeStopUnconfirmed(taskId)) return 'blocked' as const;
+    const history = this.persistence.supplements;
+    const owner = history?.owner(taskId);
+    if (!history || !owner || controller.signal.aborted || this.window.isDestroyed())
+      return 'blocked' as const;
+    const current = () => {
+      // A previous runtime may enter quarantine while the native prompt is open.
+      if (this.runtimeStopUnconfirmed(taskId)) controller.abort();
+      if (
+        controller.signal.aborted ||
+        this.window.isDestroyed() ||
+        this.pendingPermissionChanges.has(taskId) ||
+        !this.persistence.canStartSupplement?.(taskId) ||
+        this.persistence.getDraft(taskId) !== text ||
+        this.persistence.getDraftSkillSelections(taskId).length ||
+        this.persistence.listDraftImageAttachments(taskId).length ||
+        localSkillRequest(text) ||
+        parseGithubChatInput(text) ||
+        isTeamScenarioInput(text) ||
+        shouldSealBuiltinTeamSkill(text, []) ||
+        bindBuiltinSkillCreatorForTurn(text, []).length
+      )
+        return null;
+      const task = this.persistence.getTask(taskId);
+      const selection = this.persistence.getTaskModelSelection(taskId);
+      if (
+        owner.projectId !== task.projectId ||
+        selection?.connectionId !== connectionId ||
+        selection.requestedModel !== modelId ||
+        builtinRuntimeForModelSelection(selection)
+      )
+        return null;
+      const connection = this.persistence.getProviderConnection(connectionId);
+      if (
+        connection.id !== connectionId ||
+        connection.providerId !== selection.requestedProvider ||
+        connection.runtimeKind !== 'openai_compatible' ||
+        !connection.secretReference ||
+        providerModelCatalogAccessType(connection, this.providerProfiles) !== 'local' ||
+        this.providerRegistry.resolve(connection) !== this.compatibleRuntime ||
+        this.providerEgressTrustForConnection(connection) !== 'trusted-local'
+      )
+        return null;
+      const profile = this.providerProfiles.get(connection.providerId);
+      const credential = parseOpenAICompatibleCredential(
+        this.providerSecrets.get(connection.secretReference),
+      );
+      const baseUrl = resolveProfileBaseUrl(profile, credential);
+      const digest = this.providerEndpointPolicy.digestForBaseUrl(baseUrl);
+      if (credential.endpointDigest !== digest || credential.localConsentDigest !== digest)
+        return null;
+      const turn = this.persistence.previewTurn?.(taskId, text, [], []);
+      if (!turn || turn.teamTurn || turn.historyUncertain || turn.skills.length) return null;
+      const { context, currentMessageId, workspaceSet } = turn;
+      const messages = providerMessagesFromContext(context.fragments, currentMessageId);
+      messages.unshift(...projectContextProviderMessages(context.projectItems));
+      this.addInitialGuidance(messages, undefined, turn, false, false, false, []);
+      if (messages.at(-1)?.content !== text) return null;
+      return {
+        owner,
+        task,
+        selectionEpoch: this.selectionEpoch,
+        connection,
+        baseUrl,
+        protocol: profile.protocol,
+        modelId,
+        messages,
+        ordinaryTask: true,
+        direct: true,
+        context: { ...context, usageEvents: [] },
+        knownWorkspaceRoots: workspaceSet.roots.map((root) => root.path),
+        knownWorkspaceLabels: workspaceRootLabels(workspaceSet.roots),
+        workspaceDigest: workspaceSet.digest,
+        policyEpoch: this.persistence.getPermissionPolicy(taskId).policyEpoch,
+        revision: this.modelCatalog.revision,
+        generation: input.generation,
+      };
+    };
+    const confirm = async (message: string, detail: string, accept: string) => {
+      const reply = await dialog.showMessageBox(this.window, {
+        type: 'question',
+        buttons: ['キャンセル', '補足なしで送信', accept],
+        defaultId: 0,
+        cancelId: 0,
+        message,
+        detail,
+        noLink: true,
+      });
+      if (reply.response !== 1 && reply.response !== 2) controller.abort();
+      return reply.response === 2;
+    };
+    const generation = this.modelCatalog.revision;
+    const epoch = this.selectionEpoch;
+    const initialReport = this.modelCatalog.find(connectionId, modelId)?.contextReport;
+    let accepted: string | undefined;
+    const result = await sendModelSupplement({
+      current,
+      measure: (turnId, stage) => {
+        const request = { taskId, turnId, generation, sequence: 1 };
+        if (stage === 'start') {
+          accepted = turnId;
+          this.sendContextInput({ type: 'start', ...request });
+          return;
+        }
+        if (
+          controller.signal.aborted ||
+          epoch !== this.selectionEpoch ||
+          this.modelCatalog.revision !== generation ||
+          stage.inputTokens === null ||
+          turnId !== accepted
+        )
+          return;
+        const selected = this.persistence.getTaskModelSelection(taskId);
+        if (selected?.connectionId !== connectionId || selected.requestedModel !== modelId) return;
+        const latest = this.modelCatalog.find(connectionId, modelId)?.contextReport;
+        this.sendContextInput({
+          type: 'complete',
+          ...request,
+          inputTokens: stage.inputTokens,
+          effectiveLimit: stage.effectiveLimit,
+          report: latest && latest.reportedLimit === initialReport?.reportedLimit ? latest : null,
+        });
+      },
+      history,
+      signal: controller.signal,
+      client: this.compatibleRuntime,
+      broker: this.permissionBroker,
+      check: ({ endpoint, modelId }) =>
+        confirm(
+          'この接続の管理者として、今回の設定を確認しましたか？',
+          endpoint +
+            '\n' +
+            modelId +
+            '\nこの端末内で推論し、外部転送と第三者プロキシが無効であることを確認してください。アプリは接続先の内部設定を検証できません。',
+          '設定を確認した',
+        ),
+      consent: ({ endpoint, question, addition, estimatedTokens }) =>
+        confirm(
+          '今回だけ選択IDを添えて送信しますか？',
+          endpoint +
+            '\nツールなし・約' +
+            estimatedTokens +
+            'トークン。このやり取りは画面に残り、次の質問には使いません。\n\n追加内容\n' +
+            addition +
+            '\n\n質問\n' +
+            question,
+          '補足して送信',
+        ),
+    });
+    return result === 'completed' && accepted
+      ? { completed: accepted }
+      : result === 'completed'
+        ? ('failed' as const)
+        : result;
   }
 
   private previewInitialRequest(input: ContextPreviewInput): ContextPreviewResult {
