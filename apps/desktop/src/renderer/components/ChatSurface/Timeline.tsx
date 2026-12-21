@@ -89,24 +89,41 @@ const NO_FILE_CHANGES: ReturnType<typeof useAppStore.getState>['fileChangesByTas
 const NO_ACTIVITIES: TeamActivitySummary[] = [];
 const NO_INTERRUPTED_TURNS: readonly string[] = [];
 
-function CliFailureDiagnostic({ taskId, turnId }: { taskId: string; turnId: string }) {
+function CliFailureDiagnostic({
+  taskId,
+  turnId,
+  hasHistoryReason,
+}: {
+  taskId: string;
+  turnId: string;
+  hasHistoryReason: boolean;
+}) {
   const [result, setResult] = useState<{ text: string; detail?: string | undefined } | null>(null);
   const request = useRef(0);
   const getDiagnostic = window.sprintCoder?.runtime?.getFailureDiagnostic;
-  if (!getDiagnostic) return null;
+  useEffect(() => {
+    return () => {
+      request.current = 0;
+    };
+  }, []);
 
   return (
     <details
       className="turn-failure-diagnostic"
       onToggle={async (event) => {
         const current = ++request.current;
-        if (!event.currentTarget.open) return;
         setResult(null);
+        if (!event.currentTarget.open || !getDiagnostic) return;
         try {
           const diagnostic = await getDiagnostic({ taskId, turnId });
           if (current !== request.current) return;
           if (diagnostic === null) {
-            setResult({ text: 'この実行には保存された失敗診断がありません。' });
+            setResult({
+              text: 'この実行には保存された失敗診断がありません。',
+              detail: hasHistoryReason
+                ? undefined
+                : '停止した工程と原因は不明です。再試行する前に、直前の操作結果と変更が残っていないかを確認してください。',
+            });
             return;
           }
           const data = JSON.parse(diagnostic) as {
@@ -129,7 +146,11 @@ function CliFailureDiagnostic({ taskId, turnId }: { taskId: string; turnId: stri
     >
       <summary>この実行の失敗診断を表示</summary>
       {result?.detail && <p>{result.detail}</p>}
-      <pre>{result?.text ?? '診断を読み込んでいます。'}</pre>
+      <pre>
+        {getDiagnostic
+          ? (result?.text ?? '診断を読み込んでいます。')
+          : 'この環境では失敗診断を取得できません。'}
+      </pre>
     </details>
   );
 }
@@ -892,17 +913,20 @@ export function Timeline({
                     {outcome !== 'deadline_reached' && (
                       <span>
                         {failure === null
-                          ? '処理に失敗しました。原因は記録されていません。'
+                          ? '処理に失敗しました。履歴には原因の記載がありません。'
                           : TURN_FAILURE_TEXT[failure]}
                       </span>
                     )}
-                    {(failure === 'cli_failed' ||
+                    {(failure === null ||
+                      failure === 'cli_failed' ||
+                      failure === 'cli_stop_unconfirmed' ||
                       mainTurnFailureReasonSchema.safeParse(failure).success) &&
                       message.turnId !== null && (
                         <CliFailureDiagnostic
                           key={JSON.stringify([taskId, message.turnId])}
                           taskId={taskId}
                           turnId={message.turnId}
+                          hasHistoryReason={failure !== null}
                         />
                       )}
                     {failure === 'api_credentials' && (
