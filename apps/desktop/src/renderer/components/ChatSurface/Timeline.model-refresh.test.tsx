@@ -12,6 +12,117 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function supplementFixture() {
+  const taskId = 'task';
+  const createdAt = '2026-10-18T00:00:00.000Z';
+  const task = {
+    id: taskId,
+    projectId: null,
+    title: 'before',
+    createdAt,
+    updatedAt: createdAt,
+    archived: false,
+    pinned: false,
+    workspacePath: null,
+    goal: null,
+    goalState: null,
+    localOnly: true,
+  };
+  const row = {
+    turnId: 'turn',
+    createdAt,
+    question: 'question',
+    answer: 'saved answer',
+    state: 'completed',
+    selected: 'chosen',
+    reported: null,
+    generation: 'previous',
+    detached: true,
+  };
+  return { taskId, task, row };
+}
+
+it('follows added and updated supplements only while reading the tail', async () => {
+  const { taskId, task, row } = supplementFixture();
+  vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const first = { ...row, detached: false };
+  const second = { ...first, turnId: 'second', answer: 'partial', state: 'pending' };
+  const history = vi.fn().mockResolvedValueOnce([first]);
+  vi.stubGlobal('sprintCoder', { modelSupplement: { history } });
+  useAppStore.setState({ selectedTaskId: taskId, tasks: [task] });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<Timeline taskId={taskId} />));
+    const port = container.querySelector<HTMLElement>('[data-testid="timeline-scroll"]')!;
+    let height = 1000;
+    Object.defineProperties(port, {
+      clientHeight: { value: 400 },
+      scrollHeight: { get: () => height },
+    });
+    port.scrollTop = 600;
+    const flushFrames = () =>
+      act(() => {
+        vi.runAllTimers();
+      });
+    flushFrames();
+    const refresh = async (rows: (typeof first)[], sending: boolean) => {
+      height += 200;
+      history.mockResolvedValueOnce(rows);
+      await act(async () => useAppStore.setState({ sendingByTask: { [taskId]: sending } }));
+      flushFrames();
+    };
+    await refresh([first, second], true);
+    expect(port.textContent).toContain('partial');
+    expect(port.scrollTop).toBe(800);
+    const completed = { ...first, turnId: 'second', answer: 'finished' };
+    await refresh([first, completed], false);
+    expect(port.textContent).toContain('finished');
+    expect(port.scrollTop).toBe(1000);
+    await act(async () => {
+      port.scrollTop = 100;
+      port.dispatchEvent(new Event('scroll'));
+    });
+    await refresh([first, completed, { ...second, turnId: 'third' }], true);
+    expect(port.textContent).toContain('partial');
+    expect(port.scrollTop).toBe(100);
+  } finally {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+  }
+});
+
+it('keeps open supplement history mounted while refreshing a renamed task in the same project', async () => {
+  const { taskId, task, row } = supplementFixture();
+  let finish!: (rows: (typeof row)[]) => void;
+  const pending = new Promise<(typeof row)[]>((resolve) => {
+    finish = resolve;
+  });
+  const history = vi.fn().mockResolvedValueOnce([row]).mockReturnValue(pending);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('sprintCoder', { modelSupplement: { history } });
+  useAppStore.setState({ selectedTaskId: taskId, tasks: [task] });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<Timeline taskId={taskId} />));
+    const details = container.querySelector('details')!;
+    expect(details.textContent).toContain('以前の履歴（読み取り専用）');
+    details.open = true;
+    await act(async () => useAppStore.setState({ tasks: [{ ...task, title: 'after' }] }));
+    expect(history).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('saved answer');
+    expect(container.querySelector('details')).toBe(details);
+    expect(details.open).toBe(true);
+    await act(async () => finish([{ ...row, answer: 'updated answer' }]));
+    expect(details.textContent).toContain('updated answer');
+    expect(details.open).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it.each([
   { reselect: false, reported: 'served-a', late: false },
   { reselect: true, reported: 'served-a', late: false },

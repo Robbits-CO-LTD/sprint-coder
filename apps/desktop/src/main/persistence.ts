@@ -5611,12 +5611,17 @@ export type PreviewTurn = Pick<
   currentMessageId: string;
 };
 
+import { SupplementHistory } from './supplement-history';
 export interface PersistenceClient {
+  readonly supplements?: SupplementHistory;
+  ensureSupplementHistory?(): SupplementHistory;
+  canStartSupplement?(taskId: string): boolean;
   previewTurn?(
     taskId: string,
     text: string,
     skills: readonly PersistedTurnSkill[],
     attachmentIds: readonly string[],
+    mode?: 'supplement',
   ): PreviewTurn;
   holdGraphIntegration(input: GraphIntegrationHoldInput): GraphIntegrationHold;
   queueGraphStep(
@@ -7374,6 +7379,24 @@ function readStoredFailureDiagnostic(serialized: string | null): PersistedFailur
 }
 
 export class SqlitePersistenceClient implements PersistenceClient {
+  supplements?: SupplementHistory;
+  ensureSupplementHistory() {
+    const db = this.db;
+    return (this.supplements ??= new SupplementHistory({
+      get inTransaction() {
+        return db.inTransaction;
+      },
+      exec: (sql) => db.exec(sql),
+      prepare: (sql) => db.prepare<unknown[]>(sql),
+    }));
+  }
+  canStartSupplement(taskId: string) {
+    return (
+      this.getActiveTurnId(taskId) === null &&
+      !this.hasNonTerminalTeamWork(taskId) &&
+      this.listQueued(taskId).length === 0
+    );
+  }
   private readonly openedAt = new Date().toISOString();
   private readonly db: Database.Database;
   // Older builds parse the entire Task history when resolving an approval. Keep
@@ -7428,6 +7451,15 @@ export class SqlitePersistenceClient implements PersistenceClient {
       this.db.pragma('foreign_keys = ON');
       this.db.pragma('busy_timeout = 5000');
       this.runMigrations(databasePath);
+      if (
+        this.db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_supplement_history'",
+          )
+          .get()
+      ) {
+        this.ensureSupplementHistory().interruptPending();
+      }
       this.recoverGraphGenerations();
       this.backfillLegacyMutationScopes();
       this.backfillLegacyEditSagaBindings();
@@ -8766,7 +8798,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
              EXISTS(
                SELECT 1 FROM messages
                WHERE messages.task_id = tasks.id AND messages.author = 'user'
-             ) AS has_conversation
+             ) ${this.supplements ? 'OR EXISTS(SELECT 1 FROM model_supplement_history WHERE task_id=tasks.id)' : ''} AS has_conversation
            FROM tasks
            ORDER BY pinned DESC, updated_at DESC, id`,
         )
@@ -22483,7 +22515,7 @@ ${stopNotice}`,
     autoSkills: PersistedTurnSkill[],
     { runtimeKind, modelSelection }: ImageAttachmentAcceptanceSelection,
     includeBuiltinTeamSkill: boolean,
-    omitOptionalTeamOffer: boolean,
+    options: { omitOptionalTeamOffer: boolean; omitSkillCatalog?: boolean },
   ) {
     const usageMode = this.getTeamUsageMode();
     const teamRequested =
@@ -22504,16 +22536,18 @@ ${stopNotice}`,
         selection.ref.source === 'builtin' && selection.ref.skillId === BUILTIN_SKILL_CREATOR_ID,
     );
     const teamUsageOffer =
-      teamRequested || skillCreatorTurn || omitOptionalTeamOffer
+      teamRequested || skillCreatorTurn || options.omitOptionalTeamOffer
         ? null
         : this.teamUsageOfferFor({ taskId, runtimeKind, modelSelection }, usageMode);
     const shouldSealBuiltinTeamSkill = teamRequested || teamUsageOffer !== null;
-    const skillCatalogContent = this.skillCatalogContextProvider?.(
-      parsedSkills.map(({ selection }) => selection),
-      shouldSealBuiltinTeamSkill,
-      parsedSkills,
-      autoSkills.map(({ selection }) => selection),
-    );
+    const skillCatalogContent = options.omitSkillCatalog
+      ? undefined
+      : this.skillCatalogContextProvider?.(
+          parsedSkills.map(({ selection }) => selection),
+          shouldSealBuiltinTeamSkill,
+          parsedSkills,
+          autoSkills.map(({ selection }) => selection),
+        );
     return {
       usageMode,
       teamRequested,
@@ -22577,6 +22611,7 @@ ${stopNotice}`,
     text: string,
     skills: readonly PersistedTurnSkill[],
     attachmentIds: readonly string[],
+    mode?: 'supplement',
   ): PreviewTurn {
     return this.db.transaction(() => {
       this.assertTaskNotMutationQuarantined(taskId);
@@ -22591,7 +22626,10 @@ ${stopNotice}`,
       }
       const selection = this.getImageAttachmentAcceptanceSelection(taskId);
       const parsedSkills = validatePersistedTurnSkills(skills);
-      const autoSkills = this.selectAutoSkills(taskId, text, parsedSkills, selection);
+      const toolFree = mode === 'supplement';
+      const autoSkills = toolFree
+        ? []
+        : this.selectAutoSkills(taskId, text, parsedSkills, selection);
       const catalog = this.selectTurnCatalog(
         taskId,
         text,
@@ -22599,7 +22637,7 @@ ${stopNotice}`,
         autoSkills,
         selection,
         false,
-        false,
+        { omitOptionalTeamOffer: toolFree, omitSkillCatalog: toolFree },
       );
       if (catalog.teamRequested) throw new Error('Team request');
       const task = this.getTaskRow(taskId);
@@ -22712,7 +22750,7 @@ ${stopNotice}`,
       autoSkills,
       selection,
       includeBuiltinTeamSkill,
-      omitOptionalTeamOffer,
+      { omitOptionalTeamOffer },
     );
     const { shouldSealBuiltinTeamSkill, teamUsageOffer } = catalog;
     const userMessage = chatMessageSchema.parse({
@@ -22729,6 +22767,7 @@ ${stopNotice}`,
         'INSERT INTO messages(id, task_id, turn_id, author, content, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       )
       .run(userMessage.id, taskId, turnId, userMessage.author, userMessage.content, now);
+    this.supplements?.bindFirstMessage(taskId, userMessage.id);
     const bindAttachment = this.db.prepare(
       `UPDATE image_attachments
        SET state = 'message', message_id = ?, message_ordinal = ?
@@ -23654,7 +23693,11 @@ ${stopNotice}`,
     return (
       this.db
         .prepare("SELECT 1 AS present FROM messages WHERE task_id = ? AND author = 'user' LIMIT 1")
-        .get(taskId) !== undefined
+        .get(taskId) !== undefined ||
+      (!!this.supplements &&
+        this.db
+          .prepare('SELECT 1 FROM model_supplement_history WHERE task_id=? LIMIT 1')
+          .get(taskId) !== undefined)
     );
   }
 

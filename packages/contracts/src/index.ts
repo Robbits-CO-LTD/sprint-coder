@@ -3603,7 +3603,13 @@ const inputRequest = {
 };
 export const contextInputEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('invalidate'), generation: inputRequest.generation }).strict(),
-  z.object({ type: z.literal('start'), ...inputRequest }).strict(),
+  z
+    .object({
+      type: z.literal('start'),
+      ...inputRequest,
+      supplementAttempt: z.string().uuid().optional(),
+    })
+    .strict(),
   z
     .object({
       type: z.literal('complete'),
@@ -5174,6 +5180,48 @@ const previewConditions = {
   separateReservation: previewCount.nullable(),
   desiredOutput: previewCount.nullable(),
 };
+// Each supplemented send still requires opt-in and both confirmations.
+export const MODEL_SUPPLEMENT_ENABLED: boolean = true;
+// Explicit opt-in only. Keep the ordinary strict send and preview contracts intact.
+export const modelSupplementStartSchema = z
+  .object({ ...previewIdentity, text: turnTextInputSchema, attempt: z.string().uuid() })
+  .strict();
+export const modelSupplementCancelSchema = z
+  .object({
+    taskId: idSchema,
+    attempt: z.string().uuid(),
+    beforeStartOnly: z.literal(true).optional(),
+  })
+  .strict();
+export const modelSupplementResultSchema = z.union([
+  z.enum(['ordinary', 'blocked', 'failed', 'canceled']),
+  z.object({ completed: idSchema }).strict(),
+]);
+export const modelSupplementRowsSchema = z.array(
+  z
+    .object({
+      turnId: idSchema,
+      createdAt: timestampSchema,
+      question: z.string(),
+      answer: z.string(),
+      state: z.enum(['pending', 'completed', 'failed', 'interrupted', 'canceled']),
+      selected: comparisonIdSchema,
+      reported: comparisonIdSchema,
+      generation: z.string().uuid(),
+      detached: z.boolean(),
+    })
+    .strict(),
+);
+export const unstartedTaskSchema = z
+  .object({
+    taskId: idSchema,
+    expectedProjectId: idSchema.nullable(),
+    projectId: idSchema.nullable().optional(),
+  })
+  .strict();
+export type ModelSupplementStart = z.infer<typeof modelSupplementStartSchema>;
+export type ModelSupplementRows = z.infer<typeof modelSupplementRowsSchema>;
+
 export const contextPreviewInputSchema = z
   .object({
     ...previewIdentity,
@@ -5595,6 +5643,12 @@ export interface SprintCoderApi {
     getEffective(taskId: string): Promise<EffectiveWorkspaceSet>;
     select(taskId: string): Promise<WorkspaceSelection>;
   };
+  modelSupplement?: {
+    start(input: ModelSupplementStart): Promise<z.infer<typeof modelSupplementResultSchema>>;
+    cancel(input: z.infer<typeof modelSupplementCancelSchema>): Promise<void>;
+    history(taskId: string): Promise<ModelSupplementRows>;
+    unstarted(input: z.infer<typeof unstartedTaskSchema>): Promise<TaskSummary | null>;
+  };
   contextPreview?: { estimate(input: ContextPreviewInput): Promise<ContextPreviewResult> };
   contextInput?: { subscribe(listener: (event: ContextInputEvent) => void): () => void };
   reasoning: {
@@ -5891,8 +5945,12 @@ export const IPC_CHANNELS = {
   skillsSetCreatedEnabled: 'sprint-coder:skills:set-created-enabled',
   skillsSetActivationPolicy: 'sprint-coder:skills:set-activation-policy',
   skillsExportCreated: 'sprint-coder:skills:export-created',
-  /** Push-only (webContents.send), never bound to an ipcMain.handle input schema. */
+  modelSupplementStart: 'sprint-coder:model-supplement:start',
+  modelSupplementCancel: 'sprint-coder:model-supplement:cancel',
+  modelSupplementHistory: 'sprint-coder:model-supplement:history',
+  unstartedTask: 'sprint-coder:tasks:unstarted',
   contextPreview: 'sprint-coder:turns:context-preview',
+  /** Push-only (webContents.send), never bound to an ipcMain.handle input schema. */
   contextInputEvent: 'sprint-coder:turns:context-input',
   reasoningEvent: 'sprint-coder:turns:reasoning',
   fileEditEvent: 'sprint-coder:turns:file-edit',

@@ -30,17 +30,24 @@ const WARNING_THRESHOLD_PCT = 80;
 
 // ContextBar: Project / usage (§4.2). Access mode lives beside the Composer's plus button because
 // it configures the next send; keeping it in this row made that action look like Project metadata.
-export function ContextBar({ taskId, ...preview }: PreviewProps) {
+export function ContextBar({
+  taskId,
+  target,
+  ...preview
+}: PreviewProps & {
+  target?: ReturnType<typeof useLocalPreviewTarget>;
+}) {
   const hasWorkspace = useAppStore((state) => taskHasEffectiveWorkspaceRoot(taskId, state));
   return (
     <div className="context-bar">
       <ProjectPicker taskId={taskId} />
       <FileEditorDialog key={taskId} taskId={taskId} hasWorkspace={hasWorkspace} />
       <span className="ctx-spacer" />
-      {preview.previewAttachmentIds &&
+      {target &&
+        preview.previewAttachmentIds &&
         typeof window !== 'undefined' &&
         window.sprintCoder?.contextPreview?.estimate && (
-          <PreviewTarget key={taskId} taskId={taskId} {...preview} />
+          <PreviewChip key={`preview:${taskId}`} taskId={taskId} {...preview} {...target} />
         )}
       <ContextUsageChip taskId={taskId} />
     </div>
@@ -112,12 +119,7 @@ function conditions(fields: PreviewFields) {
 
 // Read only Main's local registry. No catalog refresh, CLI detection or provider probe.
 // Endpoint replacement creates a connection. Retire a changed revision conservatively too.
-function PreviewTarget({
-  taskId,
-  previewText,
-  previewAttachmentIds,
-  onPreviewFocusReturn,
-}: PreviewProps) {
+export function useLocalPreviewTarget(taskId: string) {
   const picker = useAppStore((s) => s.modelPicker);
   const selected = useAppStore((s) => s.selectedTaskId === taskId);
   const runtime = useAppStore((s) => s.runtime);
@@ -182,18 +184,7 @@ function PreviewTarget({
     };
   }, [lookup, connectionId, modelId, providerId]);
   if (!connectionId || !modelId || verified?.lookup !== lookup) return null;
-  return (
-    <PreviewChip
-      taskId={taskId}
-      onPreviewFocusReturn={onPreviewFocusReturn}
-      previewText={previewText}
-      previewAttachmentIds={previewAttachmentIds}
-      connectionId={connectionId}
-      modelId={modelId}
-      revision={verified.revision}
-      connectionName={verified.name}
-    />
-  );
+  return { connectionId, modelId, revision: verified.revision, connectionName: verified.name };
 }
 
 let previewGeneration = 0;
