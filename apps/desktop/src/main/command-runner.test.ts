@@ -3023,7 +3023,7 @@ describe('desktop control outside the command sandbox', () => {
         ).resolves.toMatchObject({ exitCode: 0 });
         const desktop = report(desktopChunks);
         started.push(desktop.pid);
-        // The approved spec keeps its PATH; only the launch leaves out the Workspace folder.
+        // The approved spec already leaves out the Workspace folder, and so does the launch.
         expect(desktopSpec.envDelta['PATH']?.toLowerCase()).not.toContain(
           insideFolder.toLowerCase(),
         );
@@ -3039,7 +3039,8 @@ describe('desktop control outside the command sandbox', () => {
         await new Promise((resolve) => setTimeout(resolve, 1_000));
         expect(() => process.kill(desktop.pid, 0)).not.toThrow();
 
-        // Any other command still ends with everything it started, and keeps its PATH.
+        // Any other command still ends with everything it started. Its PATH has no Workspace folder
+        // either, so a namesake built there is never picked up.
         const plainChunks: CommandOutputChunk[] = [];
         await expect(
           new CommandRunner().run(await prepare(), {
@@ -3051,7 +3052,8 @@ describe('desktop control outside the command sandbox', () => {
         ).resolves.toMatchObject({ exitCode: 0 });
         const plain = report(plainChunks);
         started.push(plain.pid);
-        expect(plain.path.toLowerCase()).toContain(insideFolder.toLowerCase());
+        expect(plain.path.toLowerCase()).not.toContain(insideFolder.toLowerCase());
+        expect(plain.path.toLowerCase()).toContain('system32');
         expect(plain.image).toBeUndefined();
         expect(plain.host).toBeUndefined();
         expect(plain.refused).toBeUndefined();
