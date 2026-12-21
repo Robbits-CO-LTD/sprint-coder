@@ -2521,6 +2521,15 @@ it('restores an explicit Stop result once on its own historical reply or request
   });
   useAppStore.setState({
     lastSeqByTask: { 'task-1': 10 },
+    turnOutcomesByTask: {
+      'task-1': new Map([
+        ['a', 'canceled'],
+        ['b', 'canceled'],
+        ['c', 'canceled'],
+        ['d', 'canceled'],
+        ['old', 'canceled'],
+      ]),
+    },
     messagesByTask: {
       'task-1': [
         message({ id: 'a1', turnId: 'a', content: 'First request' }),
@@ -2543,6 +2552,12 @@ it('restores an explicit Stop result once on its own historical reply or request
     ]);
     expect(markers[0]?.previousElementSibling?.textContent).toContain('Saved reply');
     expect(markers[1]?.previousElementSibling?.textContent).toContain('Latest request');
+    const generic = [...container.querySelectorAll('[data-testid="turn-stopped-marker"]')];
+    expect(generic.map((item) => item.previousElementSibling?.textContent)).toEqual([
+      'Not this task',
+      'Future evidence',
+      'Legacy cancellation',
+    ]);
   });
 });
 
@@ -2595,7 +2610,11 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
           expect(markers[0]?.previousElementSibling?.textContent).toContain(
             'Explicit persistent Stop request',
           );
-          expect(container.textContent).toContain('Ordinary canceled request');
+          const generic = container.querySelectorAll('[data-testid="turn-stopped-marker"]');
+          expect(generic).toHaveLength(1);
+          expect(generic[0]?.previousElementSibling?.textContent).toContain(
+            'Ordinary canceled request',
+          );
           expect(container.querySelector('[data-testid="run-card"]')).toBeNull();
         },
         false,
@@ -2626,6 +2645,12 @@ it('shows a verified finite deadline in history without relabeling a different f
   useAppStore.setState({
     lastSeqByTask: { 'task-1': 4 },
     turnFailuresByTask: { 'task-1': { timer: 'cli_failed', ordinary: 'cli_failed' } },
+    turnOutcomesByTask: {
+      'task-1': new Map([
+        ['timer', 'failed'],
+        ['ordinary', 'failed'],
+      ]),
+    },
     messagesByTask: {
       'task-1': [
         message({ id: 'timer-message', turnId: 'timer', content: 'Deadline fixture' }),
@@ -2674,3 +2699,47 @@ it('renders the confirmed model IDs at their matching answer and refreshes after
   });
   expect(listModelComparisons.mock.calls).toEqual([['task-1'], ['task-1']]);
 });
+
+it.each([
+  ['canceled', { state: 'canceled', seq: 2, stopOutcome: 'stop_confirmed' }, '停止確認済'],
+  ['failed', { state: 'failed', seq: 2, deadlineReached: true }, '期限に到達'],
+] as const)(
+  'shares one terminal history read with the visible RunCard (%s)',
+  async (state, terminal, label) => {
+    const taskId = 'task-1';
+    const turnId = 'turn-1';
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          acceptance: { taskId, turnId, seq: 1, deadlineAtMs: 3000 },
+          terminal,
+        },
+      ])
+      .mockRejectedValue(new Error('A second independent read failed'));
+    vi.stubGlobal('sprintCoder', { turns: { readPersistentHistory: read } });
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    send({
+      type: 'turn.accepted',
+      taskId,
+      turnId,
+      seq: 1,
+      userMessage: message({ id: 'u', content: 'Current persistent request' }),
+    });
+    send({
+      type: 'turn.completed',
+      taskId,
+      turnId,
+      seq: 2,
+      state,
+      diff: [],
+      ...(state === 'failed' && { failureReason: 'cli_failed' as const }),
+    });
+    useAppStore.setState({ lastSeqByTask: { [taskId]: 2 } });
+    await render((root) => {
+      expect(read).toHaveBeenCalledExactlyOnceWith(taskId);
+      expect(root.textContent?.split(label)).toHaveLength(2);
+      expect(root.querySelector('[data-testid="run-card"]')).not.toBeNull();
+    });
+  },
+);
