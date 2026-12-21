@@ -2792,11 +2792,34 @@ export type ComparedTurnCompletion = z.infer<typeof comparedTurnCompletionSchema
 export const turnModelComparisonSchema = comparedTurnCompletionSchema.shape.modelComparison;
 export type TurnModelComparisonView = z.infer<typeof turnModelComparisonSchema>;
 
+// Display metadata only. Neither Provider call IDs nor user content belong in this stream.
+export const turnProgressSchema = z.discriminatedUnion('phase', [
+  z
+    .object({
+      round: z.number().int().positive(),
+      phase: z.enum(['waiting', 'generating', 'idle']),
+    })
+    .strict(),
+  z
+    .object({
+      round: z.number().int().positive(),
+      phase: z.literal('operation'),
+      id: z.string().uuid(),
+      kind: z.enum(['read', 'write', 'command', 'other']),
+      state: z.enum(['requested', 'starting', 'running']),
+    })
+    .strict(),
+]);
+export type TurnProgress = z.infer<typeof turnProgressSchema>;
+
 export const turnEventSchema = z.discriminatedUnion('type', [
   z
     .object({ type: z.literal('turn.accepted'), ...turnEventBase, userMessage: chatMessageSchema })
     .strict(),
   z.object({ type: z.literal('stage.changed'), ...turnEventBase, stage: turnStageSchema }).strict(),
+  z
+    .object({ type: z.literal('turn.progress'), ...turnEventBase, progress: turnProgressSchema })
+    .strict(),
   persistentAcceptanceSchema,
   z.object({ type: z.literal('turn.tools_disabled'), ...turnEventBase }).strict(),
   z
@@ -3152,6 +3175,9 @@ export const turnSnapshotSchema = z
       .object({
         turnId: idSchema,
         stage: z.union([turnStageSchema, z.literal('waiting_approval')]),
+        // 受理直後と最初のステージはどちらも understanding。旧スナップショットでは省略。
+        runtimeStarting: z.boolean().optional(),
+        progress: turnProgressSchema.optional(),
         startedAtEpochMs: z.number().int().nonnegative(),
         streamedText: z.string(),
         messageId: idSchema.nullable(),

@@ -1,6 +1,6 @@
 import { useEffect, useId, useState } from 'react';
 import { STAGE_LABEL, useAppStore, type TurnRuntimeState } from '../store/appStore';
-import { COMMAND_RUNNING_LABEL, hasRunningCommand } from '../lib/stages';
+import { activityLabel } from '../lib/stages';
 import { formatWorkElapsed } from '../lib/format';
 import { teamRunProgress } from '../lib/team-progress';
 import { ChevronDown, Sparkles } from './icons';
@@ -52,7 +52,7 @@ export function RunCard({
   const reasoning = useAppStore((s) => s.reasoningSeenByTurn[turn.turnId]);
   const team = useAppStore((s) => s.teamByTask[taskId]);
   const persistent = usePersistentRunEvidence(taskId, turn, now);
-  const commandRunning = useAppStore((s) => hasRunningCommand(turn, s.commandsByTask[taskId]));
+  const progress = useAppStore((s) => activityLabel(turn, s.commandsByTask[taskId]));
 
   useEffect(() => {
     if (!isActive) return;
@@ -81,14 +81,17 @@ export function RunCard({
     : (teamProgress?.label ??
       (isRunning && turn.stage === 'waiting_approval' ? '承認待ち' : TITLE_BY_STATUS[turn.status]));
   const persistentParts = persistentRunParts(persistent, ordinaryLabel);
-  const label = detailsOnly ? '実行の詳細' : (persistentParts?.label ?? ordinaryLabel);
+  const providerLabel = !teamProgress && !persistentParts && turn.progress ? progress : undefined;
+  const label = detailsOnly
+    ? '実行の詳細'
+    : (persistentParts?.label ?? providerLabel ?? ordinaryLabel);
   const stageLabel = runtimeStarting
     ? 'Runtime起動待ち'
     : (teamProgress?.detail ??
       (isRunning
-        ? commandRunning
-          ? COMMAND_RUNNING_LABEL
-          : STAGE_LABEL[turn.stage]
+        ? providerLabel
+          ? null
+          : (progress ?? STAGE_LABEL[turn.stage])
         : turn.status === 'completed' || turn.status === 'canceling'
           ? null
           : turn.streamingContent.trim() === ''

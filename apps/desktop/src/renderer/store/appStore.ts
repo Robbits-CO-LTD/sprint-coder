@@ -53,7 +53,7 @@ import type {
   TurnEvent,
   TurnSnapshot,
 } from '../types/sprint-coder';
-import { COMMAND_RUNNING_LABEL, hasRunningCommand, STAGE_LABEL } from '../lib/stages';
+import { runningAnnouncement, STAGE_LABEL } from '../lib/stages';
 import { appendReasoning, pruneReasoning } from '../lib/reasoning-buffer';
 import { applyFileEditFrame, clearFileEdits } from '../lib/file-edit-buffer';
 import {
@@ -1021,13 +1021,45 @@ function commandProgressUpdate(
   const commands = upsertCommand(previous, command);
   const turn = state.turnByTask[taskId];
   const update = { commandsByTask: { ...state.commandsByTask, [taskId]: commands } };
-  if (state.selectedTaskId !== taskId || turn?.turnId !== turnId) return update;
-  const wasRunning = hasRunningCommand(turn, previous);
-  const isRunning = hasRunningCommand(turn, commands);
-  if (wasRunning === isRunning) return update;
+  if (state.selectedTaskId !== taskId || turn?.turnId !== turnId || turn.status !== 'running')
+    return update;
+  const stageAnnouncement = runningAnnouncement(turn, commands);
+  return runningAnnouncement(turn, previous) === stageAnnouncement
+    ? update
+    : { ...update, stageAnnouncement };
+}
+
+/** The invoke result and the port event may arrive in either order. Only the
+ * first one that actually removes this Turn's last card can resume its stage. */
+function closeApprovalCard(
+  state: AppState,
+  taskId: string,
+  turnId: string,
+  approvalId: string,
+): Partial<AppState> {
+  const approvals = state.approvalsByTask[taskId] ?? [];
+  const pending = approvals.filter((card) => card.id !== approvalId || card.turnId !== turnId);
+  const update = { approvalsByTask: { ...state.approvalsByTask, [taskId]: pending } };
+  const turn = state.turnByTask[taskId];
+  if (
+    pending.length === approvals.length ||
+    pending.some((card) => card.turnId === turnId) ||
+    turn?.turnId !== turnId ||
+    turn.stage !== 'waiting_approval' ||
+    (turn.status !== 'running' && turn.status !== 'canceling')
+  )
+    return update;
+  const resumed = { ...turn, stage: 'executing' as const };
+  if (turn.progress?.phase === 'operation' && turn.progress.state === 'requested') {
+    resumed.progress = { round: turn.progress.round, phase: 'idle' };
+  }
   return {
     ...update,
-    stageAnnouncement: isRunning ? COMMAND_RUNNING_LABEL : STAGE_LABEL[turn.stage],
+    turnByTask: { ...state.turnByTask, [taskId]: resumed },
+    ...(state.selectedTaskId === taskId &&
+      turn.status === 'running' && {
+        stageAnnouncement: runningAnnouncement(resumed, state.commandsByTask[taskId]),
+      }),
   };
 }
 
@@ -1093,21 +1125,19 @@ export function handleTurnEvent(
       });
       break;
     }
+    case 'turn.progress':
     case 'stage.changed': {
       apply((state) => {
         const turn = state.turnByTask[taskId];
         if (!turn || turn.turnId !== ev.turnId) return {};
         const next = taskTurnEventUpdate(state, taskId, ev, Date.now());
+        const projected = next.turnByTask[taskId];
+        if (!projected || projected === turn) return {};
         return {
           ...next,
           ...(state.selectedTaskId === taskId &&
             turn.status === 'running' && {
-              stageAnnouncement: hasRunningCommand(
-                next.turnByTask[taskId],
-                state.commandsByTask[taskId],
-              )
-                ? COMMAND_RUNNING_LABEL
-                : STAGE_LABEL[ev.stage],
+              stageAnnouncement: runningAnnouncement(projected, state.commandsByTask[taskId]),
             }),
         };
       });
@@ -1136,31 +1166,8 @@ export function handleTurnEvent(
     case 'approval.stale':
     case 'approval.expired': {
       apply((state) => {
-        const approvals = state.approvalsByTask[taskId] ?? [];
-        const pending = approvals.filter(({ id }) => id !== ev.approvalId);
-        const turn = state.turnByTask[taskId];
-        // Closing the last card resumes the saved Turn's neutral stage. It is not
-        // evidence that any tool started, and an older card cannot resume a different Turn.
-        const resumed =
-          turn?.turnId === ev.turnId &&
-          (turn.status === 'running' || turn.status === 'canceling') &&
-          turn.stage === 'waiting_approval' &&
-          approvals.some(({ id, turnId }) => id === ev.approvalId && turnId === ev.turnId) &&
-          !pending.some(({ turnId }) => turnId === ev.turnId);
         return {
-          approvalsByTask: { ...state.approvalsByTask, [taskId]: pending },
-          ...(resumed && {
-            turnByTask: { ...state.turnByTask, [taskId]: { ...turn, stage: 'executing' } },
-            ...(state.selectedTaskId === taskId &&
-              turn.status === 'running' && {
-                stageAnnouncement: hasRunningCommand(
-                  { ...turn, stage: 'executing' },
-                  state.commandsByTask[taskId],
-                )
-                  ? COMMAND_RUNNING_LABEL
-                  : STAGE_LABEL.executing,
-              }),
-          }),
+          ...closeApprovalCard(state, taskId, ev.turnId, ev.approvalId),
           // A withdrawn card also belongs in history; it was left unanswered, not run.
           approvalHistoryByTask:
             ev.type === 'approval.resolved' || ev.type === 'approval.canceled'
@@ -2446,10 +2453,7 @@ export const useAppStore = create<AppState>((set, get) => {
           challenge: approval.challenge,
         });
         set((state) => ({
-          approvalsByTask: {
-            ...state.approvalsByTask,
-            [taskId]: (state.approvalsByTask[taskId] ?? []).filter(({ id }) => id !== approvalId),
-          },
+          ...closeApprovalCard(state, taskId, approval.turnId, approvalId),
           approvalHistoryByTask: {
             ...state.approvalHistoryByTask,
             [taskId]: upsertApprovalHistory(state.approvalHistoryByTask[taskId] ?? [], resolved),
@@ -2626,7 +2630,26 @@ export const useAppStore = create<AppState>((set, get) => {
           },
         }),
       });
-      if (!snapshot) apply(restoreHistory);
+      if (!snapshot)
+        apply((state) => {
+          const history = restoreHistory(state);
+          const turn = state.turnByTask[taskId];
+          if (!turn?.progress || (turn.status !== 'running' && turn.status !== 'canceling'))
+            return history;
+          // Replay may not have a next event. A cached operation is no longer confirmed.
+          const neutral: TurnRuntimeState = {
+            ...turn,
+            progress: { round: turn.progress.round, phase: 'idle' },
+          };
+          return {
+            ...history,
+            turnByTask: { ...state.turnByTask, [taskId]: neutral },
+            ...(turn.status === 'running' &&
+              state.stageAnnouncement && {
+                stageAnnouncement: runningAnnouncement(neutral, history.commandsByTask?.[taskId]),
+              }),
+          };
+        });
 
       if (approvalHistoryResult.ok) {
         apply((state) => ({
@@ -2686,9 +2709,7 @@ export const useAppStore = create<AppState>((set, get) => {
           stageAnnouncement =
             turn.status === 'canceling'
               ? STOPPING_ANNOUNCEMENT
-              : hasRunningCommand(turn, history.commandsByTask?.[taskId])
-                ? COMMAND_RUNNING_LABEL
-                : STAGE_LABEL[turn.stage];
+              : runningAnnouncement(turn, history.commandsByTask?.[taskId]);
         }
         apply((state) => ({
           ...history,
@@ -4091,12 +4112,10 @@ export const useAppStore = create<AppState>((set, get) => {
               : state.turnByTask,
             ...(restoreTurn &&
               state.selectedTaskId === taskId && {
-                stageAnnouncement: hasRunningCommand(
+                stageAnnouncement: runningAnnouncement(
                   { ...currentTurn, status: 'running' },
                   state.commandsByTask[taskId],
-                )
-                  ? COMMAND_RUNNING_LABEL
-                  : STAGE_LABEL[currentTurn.stage],
+                ),
               }),
             error: describeError(err),
           };
@@ -4135,12 +4154,10 @@ export const useAppStore = create<AppState>((set, get) => {
               : state.turnByTask,
             ...(shouldRestore &&
               state.selectedTaskId === taskId && {
-                stageAnnouncement: hasRunningCommand(
+                stageAnnouncement: runningAnnouncement(
                   { ...current, status: 'running' },
                   state.commandsByTask[taskId],
-                )
-                  ? COMMAND_RUNNING_LABEL
-                  : STAGE_LABEL[current.stage],
+                ),
               }),
             error: describeError(err),
           };
