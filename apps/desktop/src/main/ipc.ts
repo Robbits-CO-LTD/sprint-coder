@@ -252,6 +252,15 @@ import {
   taskArchivedInputSchema,
   taskCreateInputSchema,
   taskDraftInputSchema,
+  type WebSearchEligibilityInput,
+  type WebSearchStart,
+  providerConnectionWebSearchEndpointUpdateInputSchema,
+  webSearchEligibilityInputSchema,
+  webSearchStartSchema,
+  webSearchCancelSchema,
+  webSearchEligibilitySchema,
+  webSearchResultSchema,
+  webSearchHistoryRowsSchema,
   modelSupplementStartSchema,
   modelSupplementCancelSchema,
   modelSupplementResultSchema,
@@ -949,6 +958,7 @@ import {
   PROVIDER_TOOL_RETRY_GUIDANCE,
   providerTurnToolGuidance,
   PROVIDER_WORKSPACE_GUIDANCE,
+  isMainOnlyWebTool,
   ManagedCodingHarness,
   providerDisclosureAuthorizationFacts,
   externalReadAuthorizationFacts,
@@ -1303,8 +1313,13 @@ type OfficialOffer = {
   catalogRevision: number;
   expires: number;
 };
+import { evaluateLocalWebSearchEligibility, runLocalWebSearchTurn } from './provider-web-search';
 import { sendModelSupplement } from './model-supplement';
 export class IpcRouter {
+  private readonly webSearchAttempts = new Map<
+    string,
+    { attempt: string; controller: AbortController; started: boolean }
+  >();
   private readonly supplementAttempts = new Map<
     string,
     { attempt: string; controller: AbortController; started: boolean }
@@ -1658,6 +1673,7 @@ export class IpcRouter {
   ) {
     this.window.webContents.on('did-start-navigation', (details) => {
       if (details.isMainFrame && !details.isSameDocument) {
+        for (const { controller } of this.webSearchAttempts.values()) controller.abort();
         for (const { controller } of this.supplementAttempts.values()) controller.abort();
         this.settingsProposalWindowEpoch += 1;
         this.settingsProposals.dispose();
@@ -1814,6 +1830,10 @@ export class IpcRouter {
       undefined,
       undefined,
       this.providerProfiles,
+      () => {
+        this.invalidatePersistentOffer();
+        this.sendContextInput({ type: 'invalidate', generation: this.modelCatalog.revision });
+      },
     );
     this.skillSettings = new SkillSettingsService({
       homePath: process.env['SPRINT_CODER_SKILL_HOME'] ?? app.getPath('home'),
@@ -3690,6 +3710,18 @@ export class IpcRouter {
       },
     );
     this.handleMutation(
+      IPC_CHANNELS.providersSetWebSearchEndpoint,
+      providerConnectionWebSearchEndpointUpdateInputSchema,
+      providerConnectionSchema,
+      (input, event, envelope) =>
+        this.runMutation(event, envelope, '', IPC_CHANNELS.providersSetWebSearchEndpoint, () =>
+          this.providerConnections.setWebSearchEndpoint(
+            input.connectionId,
+            input.webSearchEndpointUrl,
+          ),
+        ).value,
+    );
+    this.handleMutation(
       IPC_CHANNELS.providersSetAutomaticModelRelease,
       providerConnectionModelReleaseUpdateInputSchema,
       providerConnectionSchema,
@@ -4942,6 +4974,56 @@ export class IpcRouter {
     );
 
     this.handle(
+      IPC_CHANNELS.webSearchEligibility,
+      webSearchEligibilityInputSchema,
+      webSearchEligibilitySchema,
+      (input) => evaluateLocalWebSearchEligibility(this.webSelection(input)),
+    );
+    this.handle(
+      IPC_CHANNELS.webSearchHistory,
+      taskIdPayloadSchema,
+      webSearchHistoryRowsSchema,
+      ({ taskId }) => {
+        if (this.persistence.getTask(taskId).archived) return [];
+        return this.persistence.webSearchHistory?.timeline(taskId) ?? [];
+      },
+    );
+    this.handle(
+      IPC_CHANNELS.webSearchCancel,
+      webSearchCancelSchema,
+      z.undefined(),
+      ({ taskId, attempt, beforeStartOnly }) => {
+        const running = this.webSearchAttempts.get(taskId);
+        if (running?.attempt === attempt && !(beforeStartOnly && running.started))
+          running.controller.abort();
+        return undefined;
+      },
+    );
+    this.handle(
+      IPC_CHANNELS.webSearchStart,
+      webSearchStartSchema,
+      webSearchResultSchema,
+      async (input) => {
+        const { taskId, attempt } = input;
+        if (
+          this.webSearchAttempts.has(taskId) ||
+          this.supplementAttempts.has(taskId) ||
+          this.pendingPermissionChanges.has(taskId) ||
+          this.taskRunningWork(taskId) !== null
+        )
+          return 'blocked' as const;
+        const controller = new AbortController();
+        this.webSearchAttempts.set(taskId, { attempt, controller, started: false });
+        try {
+          return await this.mailbox.run(taskId, () =>
+            this.updateInstallMutationGate.run(() => this.startWebSearch(input, controller)),
+          );
+        } finally {
+          this.webSearchAttempts.delete(taskId);
+        }
+      },
+    );
+    this.handle(
       IPC_CHANNELS.modelSupplementHistory,
       taskIdPayloadSchema,
       modelSupplementRowsSchema,
@@ -4961,6 +5043,7 @@ export class IpcRouter {
           task.archived ||
           task.hasConversation !== false ||
           task.projectId !== expectedProjectId ||
+          this.webSearchAttempts.has(taskId) ||
           this.supplementAttempts.has(taskId)
         )
           return null;
@@ -4991,7 +5074,11 @@ export class IpcRouter {
       async (input) => {
         const { taskId, attempt } = input;
         if (!MODEL_SUPPLEMENT_ENABLED) return 'blocked' as const;
-        if (this.supplementAttempts.has(taskId) || this.pendingPermissionChanges.has(taskId))
+        if (
+          this.webSearchAttempts.has(taskId) ||
+          this.supplementAttempts.has(taskId) ||
+          this.pendingPermissionChanges.has(taskId)
+        )
           return 'blocked' as const;
         const controller = new AbortController();
         this.supplementAttempts.set(taskId, { attempt, controller, started: false });
@@ -5707,6 +5794,7 @@ export class IpcRouter {
     for (const channel of new Set(Object.values(IPC_CHANNELS))) ipcMain.removeHandler(channel);
     this.closeAllPorts();
     this.teamDetailStream.clear();
+    for (const { controller } of this.webSearchAttempts.values()) controller.abort();
     for (const { controller } of this.supplementAttempts.values()) controller.abort();
     this.policyCleanupsByTask.clear();
     this.approvalCoordinator.dispose();
@@ -6153,6 +6241,7 @@ export class IpcRouter {
     onScreenshotPicture?: (picture: ScreenshotPicture) => void,
     onProgress?: ToolDispatchRequest['onProgress'],
   ): Promise<unknown> {
+    if (isMainOnlyWebTool(request.toolName)) throw new Error('Main-only Web operation');
     if (request.toolName === 'view_image' && providerImageBridge === undefined) {
       signal.throwIfAborted();
       return Object.freeze({
@@ -6810,6 +6899,7 @@ export class IpcRouter {
     // so there is nothing for the reviewer to decide either (the ApprovalCoordinator allows it).
     // So is a read of a protected place outside the Workspace, one read at a time.
     const autoPreset =
+      !isMainOnlyWebTool(request.entry.providerName) &&
       preset === 'auto' &&
       !requiresPerCallHumanApproval(capability) &&
       !isProtectedExternalReadAsk(capability, facts.resource) &&
@@ -10635,6 +10725,140 @@ export class IpcRouter {
 
   private runtimeStopUnconfirmed(taskId: string) {
     return this.quarantinedRuntimeTasks.has(taskId);
+  }
+
+  private webSelection(input: WebSearchEligibilityInput, controller?: AbortController) {
+    const { taskId, connectionId, modelId } = input;
+    try {
+      const task = this.persistence.getTask(taskId);
+      const selection = this.persistence.getTaskModelSelection(taskId);
+      if (
+        this.window.isDestroyed() ||
+        selection?.connectionId !== connectionId ||
+        selection.requestedModel !== modelId ||
+        builtinRuntimeForModelSelection(selection)
+      )
+        return null;
+      const connection = this.persistence.getProviderConnection(connectionId);
+      if (
+        connection.id !== connectionId ||
+        connection.providerId !== selection.requestedProvider ||
+        !connection.secretReference ||
+        connection.runtimeKind !== 'openai_compatible' ||
+        providerModelCatalogAccessType(connection, this.providerProfiles) !== 'local' ||
+        this.providerRegistry.resolve(connection) !== this.compatibleRuntime
+      )
+        return null;
+      const profile = this.providerProfiles.get(connection.providerId);
+      const credential = parseOpenAICompatibleCredential(
+        this.providerSecrets.get(connection.secretReference),
+      );
+      const baseUrl = resolveProfileBaseUrl(profile, credential);
+      const digest = this.providerEndpointPolicy.digestForBaseUrl(baseUrl);
+      if (
+        credential.endpointDigest !== digest ||
+        credential.localConsentDigest !== digest ||
+        this.providerEndpointPolicy.trustForBaseUrl(baseUrl) !== 'trusted-local'
+      )
+        return null;
+      const policy = this.persistence.getPermissionPolicy(taskId);
+      const model = this.modelCatalog.find(connectionId, modelId);
+      if (!model?.available || model.providerId !== connection.providerId) return null;
+      const running = this.webSearchAttempts.get(taskId);
+      return {
+        task,
+        connection,
+        computeLocation: profile.computeLocation ?? 'unknown',
+        trust: this.providerEgressTrustForConnection(connection),
+        policyEpoch: policy.policyEpoch,
+        revokedCapabilities: policy.revokedCapabilities,
+        supplementSelected: !!input.supplementSelected || this.supplementAttempts.has(taskId),
+        busy:
+          this.taskRunningWork(taskId) !== null ||
+          !!(running && running.controller !== controller) ||
+          this.pendingPermissionChanges.has(taskId) ||
+          !this.persistence.canStartSupplement?.(taskId),
+        settingsGeneration: this.selectionEpoch,
+        revision: this.modelCatalog.revision,
+        generation: input.generation,
+        baseUrl,
+        protocol: profile.protocol,
+        modelId,
+        contextLimit: model.contextReport
+          ? Math.min(model.contextReport.reportedLimit, model.contextWindow.value ?? Infinity)
+          : model.contextWindow.value,
+        outputLimit: model.maxOutputTokens.value,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async startWebSearch(input: WebSearchStart, controller: AbortController) {
+    const { taskId, text } = input;
+    const history =
+      this.persistence.webSearchHistory ?? this.persistence.ensureWebSearchHistory?.();
+    if (
+      !history ||
+      this.runtimeStopUnconfirmed(taskId) ||
+      this.persistence.getDraft(taskId) !== text ||
+      this.persistence.getDraftSkillSelections(taskId).length ||
+      this.persistence.listDraftImageAttachments(taskId).length ||
+      localSkillRequest(text) ||
+      parseGithubChatInput(text) ||
+      isTeamScenarioInput(text) ||
+      shouldSealBuiltinTeamSkill(text, []) ||
+      bindBuiltinSkillCreatorForTurn(text, []).length
+    )
+      return 'blocked' as const;
+    const confirm = async (message: string, detail: string, buttons: string[]) => {
+      controller.signal.throwIfAborted();
+      const reply = await dialog.showMessageBox(this.window, {
+        type: 'question',
+        message,
+        detail,
+        buttons: ['キャンセル', ...buttons],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+        signal: controller.signal,
+      });
+      return reply.response;
+    };
+    return runLocalWebSearchTurn({
+      input,
+      history,
+      signal: controller.signal,
+      current: () =>
+        this.persistence.getDraft(taskId) === text ? this.webSelection(input, controller) : null,
+      broker: this.permissionBroker,
+      client: this.compatibleRuntime,
+      authorizeTool: (request, control) =>
+        this.evaluateToolPermission(request, 'network.fetch', control?.signal),
+      onStart: () => {
+        const running = this.webSearchAttempts.get(taskId);
+        if (running?.controller === controller) running.started = true;
+      },
+      confirmSearch: async (endpoint, query) =>
+        (await confirm('この検索語を今回だけ送信しますか？', endpoint + '\n\n' + query, [
+          '検索する',
+        ])) === 1,
+      confirmRead: async (candidates) => {
+        const index = await confirm(
+          '読み取るページを選んでください。',
+          candidates.map(({ href }, i) => i + 1 + '　' + href).join('\n\n'),
+          candidates.map((_, i) => i + 1 + ' を読み取る'),
+        );
+        const selected = candidates[index - 1];
+        return selected ? [selected.href] : [];
+      },
+      confirmAnswer: async (endpoint, model, question, references) =>
+        (await confirm(
+          '質問と引用をこのモデルに送信しますか？',
+          endpoint + '\n' + model + '\n\n' + question + '\n\n' + references,
+          ['今回だけ送信'],
+        )) === 1,
+    });
   }
 
   private async startSupplement(input: ModelSupplementStart, controller: AbortController) {

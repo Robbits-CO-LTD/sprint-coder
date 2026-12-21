@@ -337,6 +337,21 @@ async function harness(
   return { root, tools, context, snapshot, authorizationGuards, disclosureFacts };
 }
 
+it.each(['web_search', 'web_read'])('never exposes or dispatches %s', async (providerName) => {
+  const { tools, context, snapshot, authorizationGuards } = await harness();
+  try {
+    const fake = { ...snapshot.entries[0]!, providerName };
+    expect(providerToolsFromSnapshot({ ...snapshot, entries: [fake] })).toEqual([]);
+    expect(snapshot.entries.some((entry) => entry.providerName === providerName)).toBe(false);
+    await expect(
+      tools.broker.dispatch({ ...context, callId: 'web', providerName, input: {} }),
+    ).rejects.toThrow();
+    expect(authorizationGuards).toEqual([]);
+  } finally {
+    await tools.dispose();
+  }
+});
+
 describe('managed create_file results', () => {
   const context = { taskId: 'r', turnId: 'turn', workspaceId: 'b'.repeat(64), policyEpoch: 1 };
   const owner = {
