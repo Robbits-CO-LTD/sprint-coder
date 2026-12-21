@@ -144,6 +144,8 @@ export const WORKSPACE_CREATE_FILE_TOOL: ToolDefinition = createToolDefinition({
     version: '1',
   }),
   providerName: 'create_file',
+  description:
+    'Create one new UTF-8 file at path with content (up to 1 MiB, optional rootId). The parent must exist. Never overwrites an existing file.',
   kind: 'fileWrite',
   schemaVersion: 1,
   inputSchema: {
@@ -175,6 +177,8 @@ export const WORKSPACE_CREATE_DIRECTORY_TOOL: ToolDefinition = createToolDefinit
     version: '1',
   }),
   providerName: 'create_directory',
+  description:
+    'Create one directory at path (optional rootId) under an existing parent. No recursive creation or replacement.',
   kind: 'fileWrite',
   schemaVersion: 1,
   inputSchema: {

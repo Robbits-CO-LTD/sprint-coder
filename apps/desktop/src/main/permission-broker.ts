@@ -55,8 +55,6 @@ export interface PolicyRevocationCoordinator {
 
 type PermissionEvaluationInput = {
   taskId: string;
-  /** Ask the selected AI about a managed read unless an explicit rule or grant already covers it. */
-  reviewWorkspaceRead?: boolean;
   turnId?: string;
   request: PermissionRequest;
   basePolicy: PermissionPolicyBase;
@@ -544,14 +542,7 @@ export class PermissionBroker {
         rememberedGrants: grants,
         allowRules: [
           ...(input.basePolicy.allowRules ?? []),
-          ...expanded.allowRules.filter(
-            (rule) =>
-              !(
-                stored.preset === 'auto' &&
-                input.reviewWorkspaceRead &&
-                rule.auditReason === 'preset_auto_safe'
-              ),
-          ),
+          ...expanded.allowRules,
           ...(projectDecision === 'allow' ? [projectRule] : []),
         ],
         immutableDeny: [
