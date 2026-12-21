@@ -99,6 +99,7 @@ export type PrepareExecutionSpecInput = Readonly<{
   argv: readonly string[];
   cwd?: string | undefined;
   allowOutboundNetwork?: boolean;
+  allowProtectedWindowsSingleLinkGitVersionProbe?: boolean;
 }>;
 
 type PreparedIdentity = {
@@ -107,6 +108,7 @@ type PreparedIdentity = {
   workspaceRoots: readonly string[];
   trustedExecutableName?: string;
   allowOutboundNetwork: boolean;
+  requireSandboxedSingleLinkGitVersionProbe?: true;
 };
 
 const issuedSpecs = new WeakMap<object, PreparedIdentity>();
@@ -202,12 +204,34 @@ export async function prepareExecutionSpec(
     process.platform === 'win32'
       ? [...new Set([input.workspacePath, ...(input.workspaceRoots ?? [])])]
       : [...(input.workspaceRoots ?? [input.workspacePath])];
-  // Only images that would otherwise be refused launch in place (Git for Windows). Single-link
-  // programs such as node.exe keep the sealed-copy launch.
-  const protectedWindowsImage =
+  let protectedWindowsImage =
     process.platform === 'win32' && executableStats.nlink !== 1n && !allowSourceHardlinks
       ? await sealProtectedWindowsInstallationImage(executableCanonicalPath, workspaceRoots)
       : undefined;
+  // Git の cmd ラッパーは自分の位置から mingw の実行ファイルを探す。
+  if (
+    process.platform === 'win32' &&
+    input.allowProtectedWindowsSingleLinkGitVersionProbe === true &&
+    input.allowOutboundNetwork !== true &&
+    workspaceRoots.length === 1 &&
+    (input.workspaceRoots?.length ?? 0) <= 1 &&
+    executableStats.nlink === 1n &&
+    !allowSourceHardlinks &&
+    input.argv.length === 1 &&
+    input.argv[0] === '--version' &&
+    namedPath === executableCanonicalPath &&
+    ['git', 'git.exe'].includes(lookupName.toLowerCase()) &&
+    windowsPath.normalize(executablePath).toLowerCase() === executableCanonicalPath.toLowerCase() &&
+    !executablePath.split(/[\\/]/u).includes('..') &&
+    trustedWindowsSystemDirectory !== undefined &&
+    isStandardWindowsGitWrapper(executableCanonicalPath, trustedWindowsSystemDirectory)
+  ) {
+    protectedWindowsImage = await sealProtectedWindowsInstallationImage(
+      executableCanonicalPath,
+      workspaceRoots,
+      { allowMainHardlinks: false, includeGitAuxiliaries: true },
+    );
+  }
   if (executableStats.nlink !== 1n && !allowSourceHardlinks && protectedWindowsImage === undefined)
     throw new CommandRunnerError('EXECUTION_SPEC_INVALID', 'Executable must have one link');
   const pathGuard = await createPathGuard({
@@ -226,6 +250,9 @@ export async function prepareExecutionSpec(
     pathGuard,
     executable: executableIdentity,
     workspaceRoots,
+    ...(protectedWindowsImage?.allowSourceHardlinks === false
+      ? { requireSandboxedSingleLinkGitVersionProbe: true as const }
+      : {}),
     ...(namedPath === executableCanonicalPath ? { trustedExecutableName: lookupName } : {}),
     allowOutboundNetwork: input.allowOutboundNetwork === true,
   };
@@ -255,6 +282,10 @@ export async function prepareExecutionSpec(
 
 function commandExecutionIdentityDigest(identity: PreparedIdentity): string {
   const executableDigest = sealedExecutableIdentityDigest(identity.executable);
+  if (identity.requireSandboxedSingleLinkGitVersionProbe)
+    return createHash('sha256')
+      .update(`protected-windows-single-link-git-version-probe:${executableDigest}`)
+      .digest('hex');
   return identity.allowOutboundNetwork
     ? createHash('sha256').update(`workspace-network:${executableDigest}`).digest('hex')
     : executableDigest;
@@ -317,6 +348,20 @@ export async function resolveBareExecutable(
   if (name === 'gh') message = GITHUB_CLI_INSTALL_GUIDANCE;
   if (checked && !uncertain) throw new CommandExecutableNotFoundError(message);
   throw new CommandRunnerError('EXECUTION_SPEC_INVALID', message);
+}
+
+export function isStandardWindowsGitWrapper(path: string, systemDirectory: string): boolean {
+  const root = windowsPath.parse(systemDirectory).root.toLowerCase();
+  if (!/^[a-z]:\\$/u.test(root) || windowsPath.parse(path).root.toLowerCase() !== root)
+    return false;
+  const parts = path.slice(root.length).toLowerCase().split('\\');
+  return (
+    parts.length === 4 &&
+    (parts[0] === 'program files' || parts[0] === 'program files (x86)') &&
+    parts[1] === 'git' &&
+    parts[2] === 'cmd' &&
+    parts[3] === 'git.exe'
+  );
 }
 
 export function isWindowsVersionProbe(
@@ -1028,6 +1073,11 @@ export class CommandRunner {
           executionImage.digest,
           options.desktopControlWorkspaceRoots,
         );
+      if (desktopControl && preparedIdentity.requireSandboxedSingleLinkGitVersionProbe)
+        throw new CommandRunnerError(
+          'EXECUTION_IDENTITY_CHANGED',
+          'Git probe requires the command sandbox',
+        );
       const maxOutputBytes =
         this.maxOutputBytes ??
         (desktopControl && options.privateScreenshotOutput && isDesktopControlScreenshot(spec.argv)
@@ -1663,6 +1713,20 @@ export class CommandRunner {
         'ExecutionSpec was not sealed by CommandRunner preparation',
       );
     try {
+      if (
+        identity.requireSandboxedSingleLinkGitVersionProbe &&
+        (process.platform !== 'win32' ||
+          this.sandboxed !== true ||
+          desktopControlWorkspaceRoots !== undefined ||
+          identity.allowOutboundNetwork !== false ||
+          identity.workspaceRoots.length !== 1 ||
+          spec.argv.length !== 1 ||
+          spec.argv[0] !== '--version' ||
+          identity.executable.protectedWindowsInstallation !== true ||
+          identity.executable.allowSourceHardlinks !== false ||
+          !identity.executable.auxiliaryExecutables?.length)
+      )
+        throw new Error('Git probe requires the original sandbox and execution identity');
       await revalidatePathGuard(identity.pathGuard);
       if (spec.executionIdentityDigest !== commandExecutionIdentityDigest(identity))
         throw new Error('Approved execution identity changed');

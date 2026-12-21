@@ -14,6 +14,39 @@ afterEach(async () => {
 });
 
 describe('Managed command Workspace observation', () => {
+  it.runIf(process.platform === 'win32')(
+    'keeps a user stop when the process then exits zero',
+    async () => {
+      const workspacePath = await mkdtemp(join(tmpdir(), 'sc-late-exit-'));
+      roots.push(workspacePath);
+      const spec = await prepareExecutionSpec({
+        workspacePath,
+        executable: process.execPath,
+        argv: ['-e', 'process.stdin.once("data", () => process.exit(0))'],
+      });
+      const owner = { taskId: 'stop-task', turnId: 'stop-turn' };
+      const sessions = new ManagedCommandSessions(
+        new CommandRunner({ sandboxed: true, cancelGraceMs: 5000 }),
+      );
+      const settled = vi.fn();
+      sessions.onSessionSettled(settled);
+      try {
+        const { sessionId, state } = await sessions.start(spec, owner);
+        expect(state).toBe('running');
+        const stopped = sessions.terminateTaskCommands(owner.taskId);
+        expect(sessions.writeStdin(sessionId, owner, 'finish\n', true)).toBe(true);
+        await stopped;
+        const terminal = { sessionId, state: 'canceled', result: { exitCode: 0, canceled: true } };
+        expect(await sessions.wait(sessionId, owner)).toMatchObject(terminal);
+        expect(sessions.poll(sessionId, owner)).toMatchObject(terminal);
+        expect(sessions.activeTaskSessionCount(owner.taskId)).toBe(0);
+        expect(settled).toHaveBeenCalledExactlyOnceWith(owner.taskId);
+      } finally {
+        await sessions.dispose();
+      }
+    },
+  );
+
   it('pins the root before startup and observes nested or renamed roots without blocking siblings', async () => {
     const parent = await mkdtemp(join(tmpdir(), 'sprint-coder-session-roots-'));
     roots.push(parent);
