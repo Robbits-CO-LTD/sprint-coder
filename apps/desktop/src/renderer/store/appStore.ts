@@ -727,8 +727,8 @@ function subscribeToTask(
       : window.sprintCoder.turns.subscribe(taskId, listener);
 }
 
-// A cancellation binds a snapshot to the messages read in that selection. Drop only
-// those orders before showing cached rows, even if the next snapshot never arrives.
+// A cancellation binds a snapshot to the messages read in that selection. A same-Task
+// refresh keeps that pair on screen until it can replace both together.
 function invalidateCancellationOrders(state: AppState, taskId: string) {
   const orders = state.displayOrdersByTask[taskId];
   if (!orders) return state.displayOrdersByTask;
@@ -2608,8 +2608,10 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       set((state) => ({
         selectedTaskId: taskId,
-        displayOrdersByTask: invalidateCancellationOrders(state, taskId),
-        ...(state.selectedTaskId !== taskId && { stageAnnouncement: '' }),
+        ...(state.selectedTaskId !== taskId && {
+          displayOrdersByTask: invalidateCancellationOrders(state, taskId),
+          stageAnnouncement: '',
+        }),
         terminalTurnsByTask: { ...state.terminalTurnsByTask, [taskId]: new Map() },
         contextInput: null,
         loadingMessages: true,
@@ -2666,7 +2668,10 @@ export const useAppStore = create<AppState>((set, get) => {
       void get().loadGraphVersions(taskId);
 
       if (!window.sprintCoder) {
-        set({ loadingMessages: false });
+        set((state) => ({
+          loadingMessages: false,
+          displayOrdersByTask: invalidateCancellationOrders(state, taskId),
+        }));
         return;
       }
       const sprintCoder = window.sprintCoder;
@@ -2754,7 +2759,10 @@ export const useAppStore = create<AppState>((set, get) => {
       });
       if (!snapshot)
         apply((state) => {
-          const history = restoreHistory(state);
+          const history = {
+            ...restoreHistory(state),
+            displayOrdersByTask: invalidateCancellationOrders(state, taskId),
+          };
           const turn = state.turnByTask[taskId];
           if (!turn?.progress || (turn.status !== 'running' && turn.status !== 'canceling'))
             return history;

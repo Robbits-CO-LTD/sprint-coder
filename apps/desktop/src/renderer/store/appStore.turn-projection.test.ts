@@ -505,6 +505,44 @@ describe('Task Turn subscription projection boundary', () => {
     }
   });
 
+  it('drops a cached cancellation before switching back, even while the snapshot is pending', async () => {
+    const { row, order, saved, taskId, turnId } = canceledHistory();
+    const pending = deferred<TurnSnapshot>();
+    harness([Promise.resolve(saved), Promise.resolve(snapshot(0)), pending.promise]);
+    vi.mocked(window.sprintCoder!.tasks.messages)
+      .mockResolvedValueOnce([row])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([row]);
+    const select = useAppStore.getState().selectTask;
+    const current = () => useAppStore.getState().displayOrdersByTask[taskId]?.get(turnId);
+    await select(taskId);
+    await select('task-b');
+    expect(current()).toBe(order);
+    const returning = select(taskId);
+    const pendingOrder = current();
+    pending.resolve(saved);
+    await returning;
+    expect(pendingOrder).toBeUndefined();
+    expect(current()).toBe(order);
+  });
+
+  it('drops a verified cancellation when the same Task message read fails', async () => {
+    const { row, order, saved, taskId, turnId } = canceledHistory();
+    harness([Promise.resolve(saved), Promise.resolve(saved)]);
+    vi.mocked(window.sprintCoder!.tasks.messages)
+      .mockResolvedValueOnce([row])
+      .mockRejectedValueOnce(new Error('messages unavailable'));
+    const select = useAppStore.getState().selectTask;
+    await select(taskId);
+    const refresh = select(taskId);
+    const pending = useAppStore.getState();
+    await refresh;
+    expect(pending.displayOrdersByTask[taskId]?.get(turnId)).toBe(order);
+    const state = useAppStore.getState();
+    expect(state.messagesByTask[taskId]).toEqual([row]);
+    expect(state.displayOrdersByTask[taskId]?.get(turnId)).toBeUndefined();
+  });
+
   it.each(['missing', 'rejected', 'replaced', 'changed', 'reselected'])(
     'does not commit a stale or unverifiable cancellation (%s)',
     async (mode) => {

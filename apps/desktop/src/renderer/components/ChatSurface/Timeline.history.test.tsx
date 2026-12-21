@@ -1216,20 +1216,16 @@ function transfer(root: HTMLElement) {
   );
 }
 
-it('isolates rejected history reads on selection', async () => {
+function mockCanceledHistory() {
   const taskId = 'task-1';
   const turnId = 'turn-1';
-  const select = useAppStore.getState().selectTask;
   const base = {
     activeTurn: null,
     queued: [],
     contextUsage: { usedTokens: 0, hardCapTokens: 100, fragments: [] },
   };
-  const writeText = vi.fn().mockResolvedValue(undefined);
-  vi.stubGlobal('navigator', { clipboard: { writeText } });
   vi.stubGlobal('crypto', webcrypto);
 
-  // Only the second snapshot of A fails. Both list reads still return fresh, identical rows.
   const prefix = '前置き説明\n\n~~~text\n記録\n~~~';
   const notice =
     'GitHubから結果を確認できませんでした。二重投稿を避けるため、再送する前にリポジトリのIssue一覧を確認してください。';
@@ -1258,23 +1254,116 @@ it('isolates rejected history reads on selection', async () => {
       contentSha256: createHash('sha256').update(content, 'utf16le').digest('hex'),
     },
   };
-  const snapshot = vi.fn(async (id: string) =>
-    turnSnapshotSchema.parse(
-      id === taskId
-        ? { ...base, lastSeq: 5, knownTurnIds: [turnId], displayOrders: [order], terminalTurns: [] }
-        : { ...base, lastSeq: 0 },
-    ),
+  const saved = {
+    ...base,
+    lastSeq: 5,
+    knownTurnIds: [turnId],
+    displayOrders: [order],
+    terminalTurns: [],
+  };
+  const snapshot = vi.fn(async (id: string): Promise<TurnSnapshot | null> =>
+    turnSnapshotSchema.parse(id === taskId ? saved : { ...base, lastSeq: 0 }),
   );
   const messages = vi.fn(async (id: string) =>
     id === taskId ? replyRows.map((row) => ({ ...row })) : [],
   );
   const list = vi.fn(async (id: string) => (id === taskId ? [{ ...finished }] : []));
-  const subscribe = () => () => undefined;
+  const subscribe = vi.fn((_id: string, _listener: (event: TurnEvent) => void) => () => undefined);
   vi.stubGlobal('sprintCoder', {
     turns: { snapshot, subscribe },
     tasks: { messages, getDraft: async () => '' },
-    commands: { list, outputTail: async () => ({ items: [] }) },
+    commands: {
+      list,
+      outputTail: async () => ({ items: [] }),
+      outputPage: async () => ({
+        items: [{ seq: 1, stream: 'stdout', text: '出力\n'.repeat(40) }],
+        nextAfterSeq: 1,
+        eof: true,
+      }),
+    },
   });
+  return { base, saved, order, notice, replyRows, snapshot, messages, list, subscribe };
+}
+
+function canceledRows(root: HTMLElement) {
+  return Array.from(
+    root.querySelectorAll('.msg-assistant p, .msg-assistant pre, .command-card__purpose'),
+    (node) => node.textContent,
+  );
+}
+
+it('keeps an expanded cancellation card in place across a sequence gap', async () => {
+  const { saved, order, notice, snapshot, subscribe } = mockCanceledHistory();
+  const { taskId } = order;
+  await useAppStore.getState().selectTask(taskId);
+  let finishSnapshot!: (value: TurnSnapshot) => void;
+  snapshot.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finishSnapshot = resolve;
+    }),
+  );
+  await render(async (root) => {
+    const card = root.querySelector('.command-card')!;
+    await act(async () =>
+      card.querySelector<HTMLButtonElement>('footer button:last-child')!.click(),
+    );
+    const expanded = () => root.querySelector<HTMLElement>('.command-card__expanded [role=log]');
+    const log = expanded()!;
+    expect(log.textContent).toContain('出力');
+    log.scrollTop = 12;
+    const check = () => {
+      expect(canceledRows(root)).toEqual(['前置き説明', '記録\n', 'one', notice]);
+      expect(root.querySelector('.command-card')).toBe(card);
+      expect(expanded()).toBe(log);
+      expect(log.scrollTop).toBe(12);
+      expect(transfer(root)).toBeUndefined();
+    };
+    check();
+    const listener = subscribe.mock.calls[0]![1];
+    await act(async () => listener({ type: 'queue.changed', taskId, seq: 7, queued: [] }));
+    expect(useAppStore.getState().loadingMessages).toBe(true);
+    check();
+    await act(async () => {
+      finishSnapshot(turnSnapshotSchema.parse({ ...saved, lastSeq: 7 }));
+      await vi.waitFor(() => expect(useAppStore.getState().lastSeqByTask[taskId]).toBe(7));
+    });
+    check();
+  });
+});
+
+it.each(['null', 'rejected', 'changed'])(
+  'falls back on an unverified same-Task cancellation (%s)',
+  async (mode) => {
+    const { order, notice, snapshot, messages, replyRows } = mockCanceledHistory();
+    const { taskId, turnId } = order;
+    const select = useAppStore.getState().selectTask;
+    await select(taskId);
+    expect(useAppStore.getState().displayOrdersByTask[taskId]?.get(turnId)).toEqual(order);
+    if (mode === 'null') snapshot.mockResolvedValueOnce(null);
+    if (mode === 'rejected') snapshot.mockRejectedValueOnce(new Error('snapshot unavailable'));
+    if (mode === 'changed')
+      messages.mockResolvedValueOnce(
+        replyRows.map((row) => ({ ...row, content: row.content.replace('前置き', '差替え') })),
+      );
+    await select(taskId);
+    expect(useAppStore.getState().displayOrdersByTask[taskId]?.get(turnId)).toBeUndefined();
+    await render((root) => {
+      const text = mode === 'changed' ? '差替え説明' : '前置き説明';
+      expect(canceledRows(root)).toEqual(['one', text, '記録\n', notice]);
+      expect(transfer(root)).toBeUndefined();
+    });
+  },
+);
+
+it('isolates rejected history reads on selection', async () => {
+  const { base, order, notice, replyRows, snapshot, messages, list, subscribe } =
+    mockCanceledHistory();
+  const { taskId, turnId } = order;
+  const select = useAppStore.getState().selectTask;
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+
+  // Only the second snapshot of A fails. Both list reads still return fresh, identical rows.
   async function readCanceled(reject: boolean) {
     if (reject) snapshot.mockRejectedValueOnce(new Error('snapshot unavailable'));
     const selection = select(taskId);
@@ -1288,14 +1377,11 @@ it('isolates rejected history reads on selection', async () => {
     }
     const state = useAppStore.getState();
     expect(state.messagesByTask[taskId]).toEqual(replyRows);
-    expect(state.commandsByTask[taskId]?.map((row) => row.command.id)).toEqual([card.id]);
+    expect(state.commandsByTask[taskId]?.map((row) => row.command.id)).toEqual(['one']);
     expect(state.lastSeqByTask[taskId]).toBe(5);
     const proof = state.displayOrdersByTask[taskId]?.get(turnId)?.conclusion;
     await render(async (root) => {
-      const nodes = root.querySelectorAll(
-        '.msg-assistant p, .msg-assistant pre, .command-card__purpose',
-      );
-      const rows = Array.from(nodes, (node) => node.textContent);
+      const rows = canceledRows(root);
       const text = ['前置き説明', '記録\n'];
       if (reject) {
         expect.soft({ proof, rows }).toEqual({ proof: undefined, rows: ['one', ...text, notice] });
