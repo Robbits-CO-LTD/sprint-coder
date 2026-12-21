@@ -108,7 +108,10 @@ function makeRouter({
   Object.assign(router, {
     handle: register,
     handleMutation: register,
-    window: { webContents: { once: vi.fn() } },
+    window: {
+      isDestroyed: () => false,
+      webContents: { once: vi.fn(), isDestroyed: () => false, send: vi.fn() },
+    },
     codexRuntime: { probe },
     claudeRuntime: { probe },
     grokRuntime: { probe },

@@ -484,6 +484,8 @@ it.each([
           expect.any(String),
           true,
           undefined,
+          undefined,
+          undefined,
         );
         expect(persistence.recordRuntimeFailureDiagnostic).toHaveBeenCalledOnce();
       }

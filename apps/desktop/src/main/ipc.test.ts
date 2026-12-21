@@ -5195,12 +5195,13 @@ describe('Main image attachment dispatch boundary', () => {
         expect(cards[0]).toMatchObject({ turnId: 'turn-parent', capability: 'workspace.write' });
         expect(applied).not.toHaveBeenCalled();
         decide(cards[0]!, 'allow_task');
-        await expect(first).rejects.toThrow('edit applied (test stub)');
+        // A failed create reports only that it failed; `applied` is what shows the write got through.
+        await expect(first).rejects.toThrow('Workspace tool execution failed');
         expect(applied).toHaveBeenCalledTimes(1);
         expect(grants).toHaveLength(1);
 
         // The same operation again in this Task goes through without a card, on the Task grant.
-        await expect(write('call-2', 'a.txt')).rejects.toThrow('edit applied (test stub)');
+        await expect(write('call-2', 'a.txt')).rejects.toThrow('Workspace tool execution failed');
         expect(cards).toHaveLength(1);
         expect(applied).toHaveBeenCalledTimes(2);
         expect(evaluations).toEqual(['approval_policy_ask', 'remembered_grant']);
