@@ -663,9 +663,9 @@ export function PermissionChip({ taskId }: { taskId: string }) {
                 {hasWorkspace &&
                   '作業フォルダー内のファイルの読み書きは確認なしで行います。読み取った内容は、秘密情報を伏せる処理を経て接続先のAIに送ります。'}
                 {enforcement === 'os-sandbox' &&
-                  `コマンドの実行と、実行中のコマンドへの入力も確認なしで行います。${commandSandboxDescription(commandSandbox, 'full')}`}
+                  `${commandSandboxDescription(commandSandbox, 'full')}実行中のコマンドへの入力も確認なしで行います。`}
                 ほかのアプリの画面を読み、クリックや入力を行い、アプリを開く操作も確認なしで行います。
-                ファイルやコマンドに適用する秘密情報の保護や禁止ルールは、開いている画面（端末、
+                ファイル操作に適用する秘密情報の保護や禁止ルールは、開いている画面（端末、
                 {fileManagerName}
                 、パスワード管理アプリ、ログイン済みのブラウザーやメールなど）を操作する場合には適用されません。
                 撮影した画面の画像は接続先のAIに送ります。画像の送信、保護された場所（.codex

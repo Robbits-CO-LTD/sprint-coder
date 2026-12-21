@@ -608,3 +608,76 @@ describe.runIf(process.platform === 'darwin' || process.platform === 'linux')(
     });
   },
 );
+
+describe('managed command polling', () => {
+  it('bounds both streams, keeps the tail, advances past omitted chunks and stops waiting immediately', async () => {
+    const workspacePath = await mkdtemp(join(tmpdir(), 'sc-poll-'));
+    roots.push(workspacePath);
+    const spec = await prepareExecutionSpec({
+      workspacePath,
+      executable: process.execPath,
+      argv: [],
+      mode: 'sandboxed',
+    });
+    const runner = new CommandRunner({ sandboxed: true });
+    let finish = () => {};
+    const waiting = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.spyOn(runner, 'run').mockImplementation(async (_, options) => {
+      const chunks = Array.from({ length: 2020 }, (_, i) => {
+        const text = i === 0 ? 'FIRST' : i === 2019 ? 'LAST' : '日本語'.repeat(15);
+        return { seq: i + 1, stream: 'stdout' as const, text, byteLength: Buffer.byteLength(text) };
+      });
+      const error = 'EPERM';
+      await options?.onBatch?.([
+        ...chunks,
+        { seq: 2021, stream: 'stderr', text: error, byteLength: error.length },
+      ]);
+      options?.onStarted?.({
+        executionId: 'exec',
+        pid: 1,
+        startedAt: 1,
+        processStartIdentity: 'p',
+        executionImageDigest: 'a'.repeat(64),
+        executionImageIdentity: 'i',
+      });
+      await waiting;
+      return {
+        executionId: 'exec',
+        exitCode: 1,
+        canceled: false,
+        termination: 'natural',
+        signal: null,
+        durationMs: 1,
+        truncated: false,
+        outputBytes: 1,
+      };
+    });
+    const sessions = new ManagedCommandSessions(runner);
+    const owner = { taskId: 'task', turnId: 'turn' };
+    const { sessionId } = await sessions.start(spec, owner);
+    try {
+      const stop = new AbortController();
+      const pending = sessions.waitFor(sessionId, owner, 600000, 0, stop.signal);
+      stop.abort(new Error('stopped'));
+      await expect(pending).rejects.toThrow('stopped');
+      const completed = sessions.waitFor(sessionId, owner, 600000);
+      finish();
+      const snapshot = (await completed)!;
+      const output = snapshot.chunks.map((c) => c.text).join('');
+      expect(output).toMatch(/^FIRST.*bytes omitted.*LASTEPERM$/su);
+      expect(output).not.toContain('�');
+      expect(Buffer.byteLength(output)).toBeLessThanOrEqual(65536);
+      expect(Buffer.byteLength(output)).toBeGreaterThan(65000);
+      expect(snapshot.nextCursor).toBe(2021);
+      expect(snapshot.hint).toContain('escalate:true');
+      expect(sessions.poll(sessionId, owner, snapshot.nextCursor).chunks).toEqual([]);
+      expect(sessions.poll(sessionId, owner, 2020).chunks.map((c) => c.text)).toEqual(['EPERM']);
+      expect(sessions.commandIdentity(sessionId, owner).mode).toBe('sandboxed');
+    } finally {
+      finish();
+      await sessions.dispose();
+    }
+  });
+});

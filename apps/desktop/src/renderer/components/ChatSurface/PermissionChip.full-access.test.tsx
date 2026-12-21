@@ -118,6 +118,6 @@ it('discloses network and filesystem access for Windows full-access chat command
   });
   await renderWith('win32');
   expect(await openFullAccessImpact()).toContain(
-    '通常チャットでは、コマンドによる外部接続と指定した作業フォルダー外への書き込みも許可します。',
+    'コマンドは確認なしでサンドボックスの外で実行します。作業フォルダーの外も含め、あなたが読み書きできるすべてのファイルにアクセスし、外部と通信できます。',
   );
 });

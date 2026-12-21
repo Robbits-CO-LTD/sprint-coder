@@ -3676,3 +3676,38 @@ describe('ApprovalCoordinator desktop control card', () => {
     }
   });
 });
+
+it.each(['ask', 'auto'] as const)(
+  'asks once and explicitly names outside execution for escalation under %s',
+  async (accessPreset) => {
+    const workspacePath = await mkdtemp(join(tmpdir(), 'sc-approval-'));
+    try {
+      const { prepareExecutionSpec } = await import('./command-runner');
+      const { MANAGED_EXEC_COMMAND_TOOL } = await import('./default-tools');
+      const registry = new ToolRegistry();
+      registry.register(MANAGED_EXEC_COMMAND_TOOL);
+      const entry = registry.createSnapshot({ providerId: 'mock', workspaceId: 'workspace-1' })
+        .entries[0]!;
+      const input = await prepareExecutionSpec({
+        workspacePath,
+        executable: process.execPath,
+        argv: ['--version'],
+        mode: 'escalated',
+      });
+      const harness = createHarness({ accessPreset });
+      const pending = harness.coordinator.authorizeTool({
+        context: toolContext,
+        callId: 'call-outside',
+        entry,
+        input,
+      });
+      const card = await waitForPublished(harness);
+      expect(card.display?.impact).toContain('サンドボックスの外');
+      harness.coordinator.resolve(resolveCommand(card, 'allow_once'));
+      expect(await pending).toMatchObject({ decision: 'allow', approvalDecision: 'allow_once' });
+      expect(harness.published).toHaveLength(1);
+    } finally {
+      await rm(workspacePath, { recursive: true, force: true });
+    }
+  },
+);

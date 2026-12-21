@@ -654,6 +654,7 @@ describe('Main PermissionBroker', () => {
       workspacePath: selectedWorkspacePath,
       executable,
       argv,
+      mode: 'sandboxed',
     });
     const projectCommand = projectCommandFacts(spec)!;
     expect(projectCommand.target.trustedExecutableName).toBe(executable);

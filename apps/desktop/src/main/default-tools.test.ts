@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   MANAGED_EXEC_COMMAND_TOOL,
+  managedCommandDescription,
   POLL_COMMAND_TOOL,
   TERMINATE_COMMAND_TOOL,
   WRITE_STDIN_TOOL,
@@ -15,14 +16,31 @@ vi.mock('./windows-pe-version', () => ({ readWindowsExecutableFileVersion: vi.fn
 
 describe('managed exec command guidance', () => {
   it('explains the Windows sealed-executable and Node test constraints', () => {
-    expect(MANAGED_EXEC_COMMAND_TOOL.description).toContain('absolute .exe path');
-    expect(MANAGED_EXEC_COMMAND_TOOL.description).toContain('direct file I/O');
-    expect(MANAGED_EXEC_COMMAND_TOOL.description).toContain('--test-isolation=none');
-    expect(MANAGED_EXEC_COMMAND_TOOL.description).toContain('--experimental-test-isolation=none');
-    expect(MANAGED_EXEC_COMMAND_TOOL.description).not.toContain('launches a blocked child process');
-    expect(MANAGED_EXEC_COMMAND_TOOL.description).toContain('must not repeat executable');
-    expect(MANAGED_EXEC_COMMAND_TOOL.description).toContain('no network access');
-    expect(MANAGED_EXEC_COMMAND_TOOL.description).toContain('never creates Edit Saga assurance');
+    const windows = managedCommandDescription('win32');
+    for (const text of [
+      'PowerShell',
+      'absolute .exe path',
+      'direct file I/O',
+      '--test-isolation=none',
+      '--experimental-test-isolation=none',
+      'AppContainer',
+    ])
+      expect(windows).toContain(text);
+    for (const platform of ['darwin', 'linux'] as const) {
+      const description = managedCommandDescription(platform);
+      expect(description).not.toContain('AppContainer');
+      for (const text of [
+        'command',
+        'escalate:true',
+        'waitMs',
+        '120000',
+        'background:true',
+        'poll_command',
+        'must not repeat executable',
+      ])
+        expect(description).toContain(text);
+    }
+    expect(managedCommandDescription('linux')).toContain('no network access');
     expect(
       (MANAGED_EXEC_COMMAND_TOOL.inputSchema as { properties?: Record<string, unknown> })
         .properties,

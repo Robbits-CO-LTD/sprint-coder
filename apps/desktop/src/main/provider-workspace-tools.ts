@@ -906,7 +906,7 @@ export class ManagedCodingHarness {
         deps.command,
         MANAGED_EXEC_COMMAND_TOOL,
         sessions,
-        10_000,
+        undefined,
         false,
       );
       registerCommandRunnerTool(

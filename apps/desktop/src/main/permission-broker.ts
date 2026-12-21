@@ -1,7 +1,9 @@
+import type { CommandSandboxMode } from './command-runner';
 import { externalReadAuthorizationFacts } from './provider-workspace-tools';
 import {
   evaluatePermissionPolicy,
   evaluateShellSegments,
+  parseShellSegments,
   revalidateExecutionPermit,
   type AccessPreset,
   type Capability,
@@ -53,6 +55,76 @@ export interface PolicyRevocationCoordinator {
   policyEpochChanged(taskId: string, policyEpoch: number): Promise<void> | void;
 }
 
+type BashTarget = Extract<ProjectPermissionTarget, { tool: 'Bash' }>;
+
+// Unsupported shell syntax can supply evidence for a deny, never for an allow.
+function fallbackSegments(line: string): string[][] {
+  const segments: string[][] = [];
+  let words: string[] = [];
+  let word = '';
+  let quote = '';
+  let escaped = false;
+  const flush = () => {
+    if (word) words.push(word);
+    word = '';
+  };
+  for (const c of line) {
+    if (escaped) {
+      word += c;
+      escaped = false;
+    } else if (c === '\\' && quote !== "'") escaped = true;
+    else if (quote && c === quote) quote = '';
+    else if (quote) word += c;
+    else if (c === '"' || c === "'") quote = c;
+    else if (/[;&|\n\r()]/u.test(c)) {
+      flush();
+      if (words.length) segments.push(words);
+      words = [];
+    } else if (/\s/u.test(c)) flush();
+    else word += c;
+  }
+  flush();
+  if (words.length) segments.push(words);
+  return segments;
+}
+
+function projectShellDecision(
+  settings: ProjectPermissionSettings,
+  line: string,
+  shell: BashTarget,
+) {
+  if (!settings.valid) return 'deny';
+  if (
+    ![...settings.allow, ...settings.deny].some(
+      (rule) => rule === 'Bash' || rule.startsWith('Bash('),
+    )
+  )
+    return null;
+  if (matchProjectPermissionRules(settings, shell) === 'deny') return 'deny';
+  const parsed = parseShellSegments(line);
+  const segments = parsed.ok
+    ? parsed.segments.map(({ executable, argv }) => [executable, ...argv])
+    : fallbackSegments(line);
+  let allowed = parsed.ok && segments.length > 0;
+  for (const words of segments) {
+    const first = words.findIndex((word) => !/^[a-zA-Z_][a-zA-Z_0-9]*=/u.test(word));
+    const executable = words[first];
+    if (!executable) {
+      allowed = false;
+      continue;
+    }
+    const decision = matchProjectPermissionRules(settings, {
+      tool: 'Bash',
+      executable,
+      argv: words.slice(first + 1),
+      trustedExecutableName: executable,
+    });
+    if (decision === 'deny') return 'deny';
+    if (decision !== 'allow') allowed = false;
+  }
+  return allowed ? 'allow' : null;
+}
+
 type PermissionEvaluationInput = {
   taskId: string;
   /** Ask the selected AI about a managed read unless an explicit rule or grant already covers it. */
@@ -65,10 +137,16 @@ type PermissionEvaluationInput = {
   externalRead?: unknown;
   projectGuards?: readonly PathGuard[];
   projectReadTree?: boolean;
-  projectCommand?: { guard: PathGuard; target: Extract<ProjectPermissionTarget, { tool: 'Bash' }> };
+  projectCommand?: {
+    mode?: CommandSandboxMode;
+    guard: PathGuard;
+    target: BashTarget;
+    shellLine?: string | undefined;
+  };
   projectStdin?: {
     rootId: string | undefined;
-    target: Extract<ProjectPermissionTarget, { tool: 'Bash' }>;
+    target: BashTarget;
+    shellLine?: string | undefined;
   };
   /** A sealed, execution-specific Workspace such as a Team Worker isolation root. */
   workspace?: EffectiveWorkspaceSet;
@@ -456,21 +534,30 @@ export class PermissionBroker {
       const settings = this.settingsForRoot(workspace, projectCommand.guard.rootId);
       if (!settings || !workspace) return 'deny';
       const target = projectCommand.target;
+      const mayAllow = projectCommand.mode === 'sandboxed';
+      if (projectCommand.shellLine !== undefined) {
+        const decision = projectShellDecision(settings, projectCommand.shellLine, target);
+        return decision === 'allow' && !mayAllow ? null : decision;
+      }
       // A PATH entry can be a Workspace folder on Windows. A project-built namesake must not
       // inherit an allow written for an installed program on the machine.
       const inWorkspace = workspace.roots.some((root) => {
         const name = relative(root.path, target.executable);
         return !isAbsolute(name) && name !== '..' && !name.startsWith('..' + sep);
       });
-      return matchProjectPermissionRules(
+      const decision = matchProjectPermissionRules(
         settings,
         inWorkspace ? { ...target, trustedExecutableName: undefined } : target,
       );
+      return decision === 'allow' && !mayAllow ? null : decision;
     }
     if (projectStdin) {
       // stdin carries new instructions for an existing process. Its parent's allow never grants it.
       const settings = this.settingsForRoot(workspace, projectStdin.rootId);
-      return !settings || matchProjectPermissionRules(settings, projectStdin.target) === 'deny'
+      return !settings ||
+        (projectStdin.shellLine === undefined
+          ? matchProjectPermissionRules(settings, projectStdin.target)
+          : projectShellDecision(settings, projectStdin.shellLine, projectStdin.target)) === 'deny'
         ? 'deny'
         : null;
     }

@@ -43,7 +43,7 @@ import {
   type DesktopAppGrantKey,
 } from './desktop-control-app-grant';
 import { APPROVAL_DISPLAY_UNDISPLAYABLE_CHARACTERS } from './approval-display-characters';
-import { executionSpecContentDigest } from './command-runner';
+import { executionSpecContentDigest, executionSpecSandboxMode } from './command-runner';
 import {
   pathGuardIdentityDigest,
   externalPermissionResourceFromGuard,
@@ -391,7 +391,12 @@ export class ApprovalCoordinator {
         (!desktopControl || desktopTaskGrant)
       ) {
         revalidators.push(evaluation.decision.beforeExecute ?? (() => false));
-        if (desktopTaskGrant) approvalDecision ??= 'allow_task';
+        if (
+          desktopTaskGrant ||
+          (evaluation.decision.reason === 'remembered_grant' &&
+            executionSpecSandboxMode(request.input) === 'escalated')
+        )
+          approvalDecision ??= 'allow_task';
         continue;
       }
       if (evaluation.decision.beforeExecute !== undefined)
@@ -627,7 +632,10 @@ export class ApprovalCoordinator {
       reasonUntrusted: `Tool ${request.entry.providerName} requests ${capability}`,
       display: {
         target: perCallSubject?.label ?? displayTarget(request.input),
-        impact: request.entry.sideEffect,
+        impact:
+          executionSpecSandboxMode(request.input) === 'escalated'
+            ? 'サンドボックスの外で実行します。作業フォルダー外の読み書きや外部との通信ができます。'
+            : request.entry.sideEffect,
         execution: perCallSubject?.execution ?? safeApprovalExecution(request),
         ...(protectedPlace === undefined ? {} : { protectedPlace }),
         // What the run does, for the card only. Nothing decides on it: it is built after the

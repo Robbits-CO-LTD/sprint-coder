@@ -76,6 +76,10 @@ export function createManagedStdinRequest(
         ? {}
         : {
             rootId: input.command.rootId,
+            ...(input.command.mode === undefined ? {} : { mode: input.command.mode }),
+            ...(input.command.shellLine === undefined
+              ? {}
+              : { shellLine: input.command.shellLine }),
             trustedExecutableName: input.command.trustedExecutableName,
           }),
     }),
