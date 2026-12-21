@@ -96,9 +96,42 @@ describe('shell line read for deny rules', () => {
     'cmd /c "if errorlevel 1 @git push"',
     'cmd /c "for %i in (a b) do call git push"',
     'iex "git push"',
+    'iex -c "git push"',
+    'Invoke-Expression -Command "git push"',
+    'Invoke-Expression -Command:"git push"',
+    'powershell -NoProfile -Com "git push"',
+    'powershell -NoProfile "git push"',
+    'powershell "git push"',
+    'powershell -WorkingDirectory "C:\\a b" -Command "git push"',
+    'cmd /c "@if exist a @git push"',
     `cmd /c "echo don't # & g^it push"`,
   ])('sees git push in the Windows line %j', (line) => {
     expect(shellDenySegments(line, true)).toContainEqual(['git', 'push']);
+  });
+
+  it.each([
+    ['ssh', 'deploy@prod'],
+    ['npm', 'install', '@scope/pkg'],
+    ['git', 'stash', 'drop', 'stash@{0}'],
+    ['git', 'commit', '-m', "don't#1"],
+  ])('keeps the arguments cmd passes on: %s %s', (...argv) => {
+    const text = argv.join(' ');
+    expect(shellDenySegments(`cmd /c "${text}"`, true)).toContainEqual(argv);
+    expect(shellDenySegments(`cmd /c "@${text} && a"`, true)).toContainEqual(argv);
+  });
+
+  it.each([
+    'xargs sh -c a '.repeat(3000),
+    'start call '.repeat(3000) + 'cmd /c x',
+    'cmd /c "if a '.repeat(3000),
+    '{ '.repeat(20000),
+    'eval if '.repeat(3000),
+  ])('stays quick on a deeply nested line', (line) => {
+    for (const windows of [true, false]) {
+      const start = performance.now();
+      shellDenySegments(line, windows);
+      expect(performance.now() - start).toBeLessThan(5000);
+    }
   });
 
   it('keeps the words around PowerShell braces', () => {

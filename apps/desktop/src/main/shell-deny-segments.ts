@@ -26,9 +26,16 @@ const programName = (word: string) =>
  */
 export function shellDenySegments(
   line: string,
-  windows = process.platform === 'win32',
+  // `true` reads PowerShell, `'cmd'` the text after `cmd /c`, `false` a POSIX shell.
+  windows: boolean | 'cmd' = process.platform === 'win32',
   depth = 0,
+  seen = new Set<string>(),
 ): string[][] {
+  // Nested wrappers name the same inner line many times over; once is enough.
+  const key = `${depth} ${windows} ${line}`;
+  if (seen.has(key)) return [];
+  seen.add(key);
+  const cmd = windows === 'cmd';
   const segments: string[][] = [];
   const stack: Frame[] = [];
   const heredocs: { end: string; tabs: boolean }[] = [];
@@ -58,11 +65,17 @@ export function shellDenySegments(
     frame = stack.pop() ?? newFrame();
   };
   const nested = (text: string) => {
-    if (depth < 4) segments.push(...shellDenySegments(text, windows, depth + 1));
+    if (depth < 4)
+      for (const segment of shellDenySegments(text, windows, depth + 1, seen))
+        segments.push(segment);
   };
   for (let i = 0; i < line.length; i++) {
     const c = line[i]!;
-    if (frame.quote === "'") {
+    if (cmd && !/[\s"^&|;()<>]/u.test(c)) {
+      // Everything else, `'`, `#`, `@` and braces included, is plain text to cmd.
+      frame.word += c;
+    } else if (cmd && frame.quote && c !== '"') frame.word += c;
+    else if (frame.quote === "'") {
       if (c === "'") frame.quote = '';
       else frame.word += c;
     } else if (!windows && !frame.quote && c === '$' && /["']/u.test(line[i + 1] ?? '')) {
@@ -83,7 +96,7 @@ export function shellDenySegments(
             ? ({ n: '\n', r: '\n', t: '\t' }[escape.slice(1)] ?? escape.slice(1))
             : String.fromCodePoint(Math.min(point, 0x10ffff));
       }
-    } else if (c === (windows ? '`' : '\\')) {
+    } else if (c === (cmd ? '^' : windows ? '`' : '\\')) {
       const next = line[++i];
       if (next === '\r' && line[i + 1] === '\n') i++;
       else if (next !== undefined && next !== '\n') frame.word += next;
@@ -161,7 +174,11 @@ export function shellDenySegments(
   // An unclosed quote means this reading went wrong; look at the lines one by one as well.
   if (unclosed && line.includes('\n')) for (const text of line.split('\n')) nested(text);
 
-  return segments.flatMap((words) => {
+  return segments.flatMap((segment) => {
+    // `@` before a command only stops cmd from printing it.
+    const unmuted = (words: string[]) =>
+      cmd ? [words[0]!.replace(/^@+/u, ''), ...words.slice(1)].filter((word) => word) : words;
+    const words = unmuted(segment);
     let first = 0;
     let condition = false;
     while (first < words.length) {
@@ -186,28 +203,35 @@ export function shellDenySegments(
     // Their own options differ too much to parse, so each later word may be the command.
     // Nor does cmd mark where the condition of `if exist dist git push` ends.
     if (condition || wrappers.has(name))
-      for (let i = 1; i < command.length; i++) result.push(command.slice(i));
-    const inner = result.flatMap((words) => {
-      const program = programName(words[0]!);
-      if (['eval', 'iex', 'invoke-expression'].includes(program))
-        return [{ text: words.slice(1).join(' '), windows }];
+      for (let i = 1; i < command.length; i++) result.push(unmuted(command.slice(i, i + 256)));
+    const inner = result.flatMap((words): { text: string; windows: boolean | 'cmd' }[] => {
+      if (!words[0]) return [];
+      const program = programName(words[0]);
+      if (program === 'eval') return [{ text: words.slice(1).join(' '), windows }];
+      if (program === 'iex' || program === 'invoke-expression') {
+        const text = words.slice(1).join(' ');
+        return [{ text: text.replace(/^-c[a-z]*(?::|\s|$)/iu, ''), windows: true }];
+      }
       if (program === 'cmd') {
         const at = words.findIndex((word, i) => i > 0 && /^\/(?:[^/]*\/)*[ck]/iu.test(word));
         if (at < 0) return [];
         const text = [words[at]!.replace(/^\/(?:[^/]*\/)*[ck]/iu, ''), ...words.slice(at + 1)];
-        // These are plain text to cmd (`^` is its escape), but would hide the rest from this reader.
-        return [{ text: text.join(' ').replace(/[\^`'#{}@]/gu, ''), windows: true }];
+        return [{ text: text.join(' '), windows: 'cmd' }];
       }
       if (!posixShells.has(program) && !powerShells.has(program)) return [];
-      const flag = words.findIndex((word, i) => i > 0 && /^-(?:[a-z]*c|command)$/iu.test(word));
+      const powerShell = powerShells.has(program);
+      // Any clear start of `-Command` works, and Windows PowerShell also runs a bare line.
+      const option = powerShell ? /^[-/]c(?:o|om|omm|omma|omman|ommand)?$/iu : /^-[a-z]*c$/iu;
+      const flag = words.findIndex((word, i) => i > 0 && option.test(word));
+      const bare = powerShell ? words.findIndex((word, i) => i > 0 && /\s/u.test(word)) : -1;
+      const start = flag < 0 ? bare : flag + 1;
       // The called shell's own syntax applies inside, whichever shell this line is for.
-      return flag < 0
-        ? []
-        : [{ text: words.slice(flag + 1).join(' '), windows: powerShells.has(program) }];
+      return start < 0 ? [] : [{ text: words.slice(start).join(' '), windows: powerShell }];
     });
     if (depth < 4)
       for (const { text, windows } of inner)
-        result.push(...shellDenySegments(text, windows, depth + 1));
+        for (const segment of shellDenySegments(text, windows, depth + 1, seen))
+          result.push(segment);
     return result;
   });
 }
