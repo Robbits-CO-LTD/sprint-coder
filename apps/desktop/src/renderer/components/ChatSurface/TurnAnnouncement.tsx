@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { PersistentStopOutcome } from '@sprint-coder/contracts';
-import { COMMAND_RUNNING_LABEL, hasRunningCommand, STAGE_LABEL } from '../../lib/stages';
+import { runningAnnouncement, STAGE_LABEL } from '../../lib/stages';
 import {
   finalStateLabel,
   useAppStore,
@@ -37,11 +37,9 @@ export function TurnAnnouncement({
   const loading = useAppStore((s) => s.loadingMessages);
   const stage =
     turn?.status === 'running'
-      ? turn.runtimeStarting && turn.stage !== 'waiting_approval'
-        ? 'Runtime起動待ち'
-        : hasRunningCommand(turn, commands)
-          ? COMMAND_RUNNING_LABEL
-          : STAGE_LABEL[turn.stage]
+      ? turn.stage === 'waiting_approval'
+        ? STAGE_LABEL.waiting_approval
+        : runningAnnouncement(turn, commands)
       : '';
   const region = useRef<HTMLDivElement>(null);
   const last = useRef<{

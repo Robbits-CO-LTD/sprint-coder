@@ -131,14 +131,60 @@ async function mount(persistent = true) {
     resolve: deliver,
     reject: fail,
   } = deferred<PersistentHistoryEntry[]>();
-  const finish = async (state: 'failed' | 'canceled') => {
+  const finish = async (state: 'failed' | 'canceled', seq = 4) => {
     read.mockReturnValueOnce(response);
-    await act(async () =>
-      emit({ type: 'turn.completed', taskId, turnId, seq: 4, state, diff: [] }),
-    );
+    await act(async () => emit({ type: 'turn.completed', taskId, turnId, seq, state, diff: [] }));
   };
   return { region, changes, finish, read, deliver, fail, root };
 }
+
+it('resumes the latest progress after a failed stop and announces the persistent result once', async () => {
+  const { region, changes, read, finish, deliver } = await mount();
+  const failure = deferred<void>();
+  vi.stubGlobal('sprintCoder', {
+    turns: { readPersistentHistory: read, cancel: () => failure.promise },
+  });
+  const base = { type: 'turn.progress', taskId, turnId } as const;
+  const operation = {
+    phase: 'operation',
+    round: 1,
+    id: '4d202f2d-fc19-4532-9e6c-1b8242b2d72f',
+    kind: 'read',
+  } as const;
+  await act(async () => emit({ ...base, seq: 4, progress: { round: 1, phase: 'waiting' } }));
+  await act(async () => emit({ ...base, seq: 5, progress: { round: 1, phase: 'generating' } }));
+  await act(async () => emit({ ...base, seq: 6, progress: { ...operation, state: 'requested' } }));
+  await act(async () => emit({ ...base, seq: 7, progress: { ...operation, state: 'starting' } }));
+  expect(changes).toEqual(['応答待ち', '回答を生成中', '操作を要求中', '開始待ち']);
+
+  let stopping!: Promise<boolean>;
+  await act(async () => {
+    stopping = useAppStore.getState().cancelActiveTurn(taskId);
+  });
+  await act(async () => emit({ ...base, seq: 8, progress: { ...operation, state: 'running' } }));
+  expect(region.textContent).toBe('');
+  await act(async () => {
+    failure.reject(new Error('synthetic cancellation failure'));
+    expect(await stopping).toBe(false);
+  });
+  expect(region.textContent).toBe('ファイルを読み取り中');
+  await act(async () =>
+    emit({ type: 'stage.changed', taskId, turnId, seq: 9, stage: 'synthesizing' }),
+  );
+  expect(region.textContent).toBe('回答をまとめ中');
+  await finish('failed', 10);
+  expect(region.textContent).toBe('');
+  await act(async () =>
+    deliver([{ acceptance, terminal: { state: 'failed', seq: 10, deadlineReached: true } }]),
+  );
+  expect(changes.slice(4)).toEqual([
+    '',
+    'ファイルを読み取り中',
+    '回答をまとめ中',
+    '',
+    '持続モード · 期限に到達',
+  ]);
+});
 
 it.each([
   ['canceled', { stopOutcome: 'stop_confirmed' }, '持続モード · 停止確認済み'],
