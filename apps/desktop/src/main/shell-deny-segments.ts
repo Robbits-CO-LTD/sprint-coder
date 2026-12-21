@@ -2,7 +2,7 @@ const assignment = /^[a-zA-Z_][a-zA-Z_0-9]*\+?=/u;
 const keywords = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '{', '!', 'time']);
 // Programs that run the command named in their own arguments.
 const wrappers = new Set(
-  'command builtin exec env nohup nice timeout sudo xargs find watch'.split(' '),
+  'command builtin exec env nohup nice timeout sudo xargs find watch call start'.split(' '),
 );
 const posixShells = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']);
 const powerShells = new Set(['powershell', 'pwsh']);
@@ -70,7 +70,19 @@ export function shellDenySegments(
       frame.quote = line[++i] === "'" ? "$'" : '"';
     } else if (frame.quote === "$'") {
       if (c === "'") frame.quote = '';
-      else frame.word += c === '\\' ? (line[++i] ?? '') : c;
+      else if (c !== '\\') frame.word += c;
+      else {
+        const [escape, code, octal] =
+          /^\\(?:(x[\da-fA-F]{1,2}|u[\da-fA-F]{1,4}|U[\da-fA-F]{1,6})|([0-7]{1,3})|[^])/u.exec(
+            line.slice(i, i + 8),
+          ) ?? ['\\'];
+        i += escape.length - 1;
+        const point = code ? parseInt(code.slice(1), 16) : octal ? parseInt(octal, 8) : undefined;
+        frame.word +=
+          point === undefined
+            ? ({ n: '\n', r: '\n', t: '\t' }[escape.slice(1)] ?? escape.slice(1))
+            : String.fromCodePoint(Math.min(point, 0x10ffff));
+      }
     } else if (c === (windows ? '`' : '\\')) {
       const next = line[++i];
       if (next === '\r' && line[i + 1] === '\n') i++;
@@ -151,8 +163,13 @@ export function shellDenySegments(
 
   return segments.flatMap((words) => {
     let first = 0;
-    while (first < words.length && (assignment.test(words[first]!) || keywords.has(words[first]!)))
+    let condition = false;
+    while (first < words.length) {
+      const word = windows ? words[first]!.toLowerCase() : words[first]!;
+      if (!assignment.test(word) && !keywords.has(word)) break;
+      condition ||= windows && word === 'if';
       first++;
+    }
     let command = words.slice(first);
     if (windows) {
       // `$out = git push`, `[string]$out=git push`, `return git push`
@@ -167,16 +184,19 @@ export function shellDenySegments(
     const name = programName(command[0]);
     const result = [command];
     // Their own options differ too much to parse, so each later word may be the command.
-    if (wrappers.has(name)) for (let i = 1; i < command.length; i++) result.push(command.slice(i));
+    // Nor does cmd mark where the condition of `if exist dist git push` ends.
+    if (condition || wrappers.has(name))
+      for (let i = 1; i < command.length; i++) result.push(command.slice(i));
     const inner = result.flatMap((words) => {
       const program = programName(words[0]!);
-      if (program === 'eval') return [{ text: words.slice(1).join(' '), windows }];
+      if (['eval', 'iex', 'invoke-expression'].includes(program))
+        return [{ text: words.slice(1).join(' '), windows }];
       if (program === 'cmd') {
         const at = words.findIndex((word, i) => i > 0 && /^\/(?:[^/]*\/)*[ck]/iu.test(word));
         if (at < 0) return [];
         const text = [words[at]!.replace(/^\/(?:[^/]*\/)*[ck]/iu, ''), ...words.slice(at + 1)];
         // These are plain text to cmd (`^` is its escape), but would hide the rest from this reader.
-        return [{ text: text.join(' ').replace(/[\^`'#{}]/gu, ''), windows: true }];
+        return [{ text: text.join(' ').replace(/[\^`'#{}@]/gu, ''), windows: true }];
       }
       if (!posixShells.has(program) && !powerShells.has(program)) return [];
       const flag = words.findIndex((word, i) => i > 0 && /^-(?:[a-z]*c|command)$/iu.test(word));

@@ -40,6 +40,8 @@ describe('shell line read for deny rules', () => {
     '/bin/rm x',
     "git commit -m $'Don\\'t retry' && rm x",
     '$"rm" x',
+    "bash -c $'npm test\\nrm x'",
+    "$'\\x72\\155' x",
   ])('sees the command in %j', (line) => {
     expect(names(line).length).toBeGreaterThan(0);
   });
@@ -89,6 +91,11 @@ describe('shell line read for deny rules', () => {
     'cmd.exe /C git push',
     'cmd /d/s/c "cd a & git push"',
     'cmd /cgit push',
+    'cmd /c "if exist dist git push"',
+    'cmd /c "IF NOT EXIST dist (npm test) ELSE git push"',
+    'cmd /c "if errorlevel 1 @git push"',
+    'cmd /c "for %i in (a b) do call git push"',
+    'iex "git push"',
     `cmd /c "echo don't # & g^it push"`,
   ])('sees git push in the Windows line %j', (line) => {
     expect(shellDenySegments(line, true)).toContainEqual(['git', 'push']);
