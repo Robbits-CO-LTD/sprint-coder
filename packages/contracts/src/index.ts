@@ -2980,20 +2980,48 @@ export const turnDisplayOrderSchema = z
     conclusion: z
       .object({ retained: z.number().int().nonnegative(), summary: z.boolean() })
       .strict()
+      .or(
+        z
+          .object({
+            kind: z.literal('cancel'),
+            // Legacy snapshots and live matches lack a digest. Only the latter
+            // can rely on a direct comparison against the current stream.
+            contentSha256: z
+              .string()
+              .regex(/^[0-9a-f]{64}$/u)
+              .optional(),
+            messageId: idSchema,
+            seq: z.number().int().positive(),
+          })
+          .strict(),
+      )
       .optional(),
   })
   .strict()
-  .refine(
-    ({ parts, conclusion }) =>
-      !conclusion ||
-      (parts.some((p) => p.kind === 'command') &&
-        parts.filter((p) => p.kind === 'text').reduce((n, p) => n + p.length, 0) >
-          conclusion.retained),
-  )
+  .refine(({ parts, conclusion, throughSeq }) => {
+    if (!conclusion) return true;
+    if (!parts.some((part) => part.kind === 'command')) return false;
+    if ('kind' in conclusion)
+      return (
+        conclusion.seq > throughSeq &&
+        parts.every((part) => part.kind !== 'text' || part.messageId === conclusion.messageId)
+      );
+    return (
+      parts.filter((p) => p.kind === 'text').reduce((n, p) => n + p.length, 0) > conclusion.retained
+    );
+  })
   .refine(({ parts, throughSeq }) =>
     parts.every((part, index) => part.seq <= throughSeq && part.seq > (parts[index - 1]?.seq ?? 0)),
   );
 export type TurnDisplayOrder = z.infer<typeof turnDisplayOrderSchema>;
+
+/** Preserve JS code units, including unpaired surrogates, without a BOM. */
+export function cancellationContentBytes(content: string) {
+  const bytes = new Uint8Array(content.length * 2);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < content.length; i++) view.setUint16(i * 2, content.charCodeAt(i), true);
+  return bytes;
+}
 
 // Match the saved answer against the original, ordered deltas. Keep references to
 // the two columns, counters for whitespace, and at most one bounded report per
@@ -3051,7 +3079,7 @@ export function displayConclusionMatcher(messageId: string, work: string, answer
       }
       if (!command || total !== length || !answer || length <= work.length + answer.length)
         return order;
-      let conclusion: TurnDisplayOrder['conclusion'];
+      let conclusion: Extract<TurnDisplayOrder['conclusion'], { retained: number }> | undefined;
       for (const c of candidates) {
         if (!c.valid || !c.report.startsWith(fence) || c.report.includes('\n' + fence)) continue;
         const parsed = parseGoalConclusion(c.report, order.turnId);
@@ -3064,6 +3092,51 @@ export function displayConclusionMatcher(messageId: string, work: string, answer
         conclusion = { retained, summary: c.summary };
       }
       return conclusion ? { ...order, conclusion } : order;
+    },
+  };
+}
+
+/** A canceled Turn can have a final notice without a delta. Validate the
+ * entire prefix against the saved answer, without retaining a second body. */
+export function cancellationMatcher(messageId: string, content: string) {
+  let length = 0;
+  let valid = true;
+  return {
+    append(delta: string) {
+      if (!content.startsWith(delta, length)) valid = false;
+      length += delta.length;
+    },
+    finish(order: TurnDisplayOrder, terminal: TurnEvent): TurnDisplayOrder {
+      if (
+        !valid ||
+        order.conclusion ||
+        terminal.type !== 'turn.completed' ||
+        terminal.state !== 'canceled' ||
+        terminal.taskId !== order.taskId ||
+        terminal.turnId !== order.turnId ||
+        terminal.seq <= order.throughSeq ||
+        terminal.message?.id !== messageId ||
+        terminal.message.taskId !== order.taskId ||
+        terminal.message.turnId !== order.turnId ||
+        terminal.message.author !== 'assistant' ||
+        terminal.message.workContent != null ||
+        terminal.message.content !== content ||
+        !content ||
+        (length > 0 && (!content.startsWith('\n\n', length) || content.length <= length + 2))
+      )
+        return order;
+      let covered = 0;
+      let card = false;
+      for (const part of order.parts) {
+        if (part.kind === 'command') card = true;
+        else {
+          if (part.messageId !== messageId) return order;
+          covered += part.length;
+        }
+      }
+      return card && covered === length
+        ? { ...order, conclusion: { kind: 'cancel', messageId, seq: terminal.seq } }
+        : order;
     },
   };
 }

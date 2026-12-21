@@ -13240,7 +13240,7 @@ if (runsWithElectronAbi)
         persistence.appendDelta(taskId, turnId, messageId, report);
         persistence.completeTurnAndFinishGoal(taskId, turnId, 'completed', report);
         const before = persistence.snapshot(taskId);
-        expect(before.displayOrders?.[0]?.conclusion?.summary).toBe(true);
+        expect(before.displayOrders?.[0]?.conclusion).toMatchObject({ summary: true });
         expect(before.terminalTurns).toHaveLength(2);
         const messages = persistence.listMessages(taskId);
         expect(messages.find((m) => m.id === messageId)?.content).toBe(summary);
@@ -13342,6 +13342,80 @@ if (runsWithElectronAbi)
         );
         expect(snapshot.canceledTurnIds).toEqual([]);
         expect(snapshot.turnFailures).toEqual([]);
+      } finally {
+        reopened.close();
+      }
+    });
+
+    it.each([true, false])('restores cancellation order with a notice (body: %s)', (body) => {
+      const { persistence, path } = createPersistence();
+      const { id: taskId } = persistence.createTask();
+      const { turnId } = startExecutingTurn(persistence, taskId);
+      const id = randomUUID();
+      const at = '2026-07-23T00:00:01.000Z';
+      if (body) persistence.appendDelta(taskId, turnId, randomUUID(), '通知');
+      persistence.prepareCommand({
+        id,
+        taskId,
+        turnId,
+        callId: id,
+        risk: 'low',
+        purpose: 'test',
+        createdAt: at,
+        spec: createExecutionSpec({
+          absoluteExecutable: process.execPath,
+          executionIdentityDigest: 'c'.repeat(64),
+          argv: ['--version'],
+          cwdIdentity: { canonicalPath: process.cwd(), identityDigest: 'a'.repeat(64) },
+          envDelta: {},
+          stdinMode: 'closed',
+          shell: 'none',
+        }),
+      });
+      persistence.beginCommand(id);
+      persistence.startCommand({ commandId: id, pid: 123, processStartTime: id, startedAt: at });
+      persistence.completeCommand({
+        commandId: id,
+        state: 'exited',
+        exitCode: 0,
+        signal: null,
+        outputBytes: 0,
+        truncated: false,
+        finishedAt: at,
+      });
+      const { event } = persistence.cancelTurnAndFinishGoal(taskId, turnId, '通知');
+      const reply = persistence.listMessages(taskId).at(-1)!;
+      expect(reply.content).toBe(body ? '通知\n\n通知' : '通知');
+      const before = persistence.snapshot(taskId);
+      expect(before.terminalTurns).toEqual([]);
+      expect(before.displayOrders?.[0]?.conclusion).toEqual({
+        kind: 'cancel',
+        contentSha256: createHash('sha256').update(reply.content, 'utf16le').digest('hex'),
+        messageId: reply.id,
+        seq: event!.seq,
+      });
+      expect(persistence.cancelTurnAndFinishGoal(taskId, turnId, '別通知').event).toBeNull();
+      expect(() => persistence.appendDelta(taskId, turnId, reply.id, '別本文')).toThrow(
+        /Turn is not streaming/,
+      );
+      expect(persistence.snapshot(taskId).displayOrders).toEqual(before.displayOrders);
+      persistence.close();
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.snapshot(taskId).displayOrders).toEqual(before.displayOrders);
+        const db = reopened['db'];
+        for (const missing of ['turn.completed', 'turn.accepted', 'command.completed']) {
+          db.exec(
+            "CREATE TEMP VIEW turn_events AS SELECT * FROM main.turn_events WHERE type <> '" +
+              missing +
+              "'",
+          );
+          try {
+            expect(reopened.snapshot(taskId).displayOrders?.[0]?.conclusion).toBeUndefined();
+          } finally {
+            db.exec('DROP VIEW temp.turn_events');
+          }
+        }
       } finally {
         reopened.close();
       }

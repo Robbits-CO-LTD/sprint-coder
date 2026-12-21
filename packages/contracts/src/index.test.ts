@@ -2329,6 +2329,83 @@ it('checks display ownership fields, increasing seq and compact payloads', () =>
   }
 });
 
+it('encodes cancellation content as exact little-endian UTF-16 code units', () => {
+  const text = '\n\r\n\r  😀e\u0301\ud800x\udfff';
+  expect([...contracts.cancellationContentBytes(text)]).toEqual([
+    10, 0, 13, 0, 10, 0, 13, 0, 32, 0, 32, 0, 61, 216, 0, 222, 101, 0, 1, 3, 0, 216, 120, 0, 255,
+    223,
+  ]);
+  expect(contracts.cancellationContentBytes('文'.repeat(1_000_000)).byteLength).toBe(2_000_000);
+});
+
+it('requires a matching terminal and original stream for a cancellation suffix', () => {
+  const order: contracts.TurnDisplayOrder = {
+    taskId: 'task',
+    turnId: 't',
+    throughSeq: 3,
+    parts: [
+      { kind: 'text', messageId: 'a', seq: 2, length: 2 },
+      { kind: 'command', commandId: 'cmd', seq: 3 },
+    ],
+  };
+  const content = '説明\n\n通知';
+  const terminal: contracts.TurnEvent = {
+    type: 'turn.completed',
+    taskId: 'task',
+    turnId: 't',
+    seq: 4,
+    state: 'canceled',
+    diff: [],
+    message: {
+      id: 'a',
+      taskId: 'task',
+      turnId: 't',
+      author: 'assistant',
+      content,
+      workContent: null,
+      createdAt: '2026-07-23T00:00:01.000Z',
+      attachments: [],
+    },
+  };
+  const matcher = contracts.cancellationMatcher('a', content);
+  matcher.append('説明');
+  const verified = matcher.finish(order, terminal);
+  const proof = { kind: 'cancel', messageId: 'a', seq: 4 };
+  expect(verified.conclusion).toEqual(proof);
+  expect(contracts.turnDisplayOrderSchema.parse(verified)).toEqual(verified);
+  const current = { ...proof, contentSha256: 'ab'.repeat(32) };
+  expect(
+    contracts.turnDisplayOrderSchema.parse({ ...order, conclusion: current }).conclusion,
+  ).toEqual(current);
+  for (const contentSha256 of [
+    null,
+    42,
+    '',
+    'a'.repeat(63),
+    'a'.repeat(65),
+    'A'.repeat(64),
+    'g'.repeat(64),
+  ])
+    expect(
+      contracts.turnDisplayOrderSchema.safeParse({
+        ...order,
+        conclusion: { ...proof, contentSha256 },
+      }).success,
+    ).toBe(false);
+  for (const changes of [{ seq: 3 }, { messageId: 'b' }, { summary: false, retained: 1 }])
+    expect(
+      contracts.turnDisplayOrderSchema.safeParse({ ...order, conclusion: { ...proof, ...changes } })
+        .success,
+    ).toBe(false);
+  for (const wrong of ['別文', '説', '説明\n\n通知']) {
+    const corrupted = contracts.cancellationMatcher('a', content);
+    corrupted.append(wrong);
+    expect(corrupted.finish(order, terminal)).toBe(order);
+  }
+  expect(matcher.finish(order, { ...terminal, turnId: 'other' })).toBe(order);
+  expect(matcher.finish(order, { ...terminal, state: 'completed' })).toBe(order);
+});
+
 it('requires the entire matching stream and bound report for display evidence', () => {
   const turnId = 't';
   const report =

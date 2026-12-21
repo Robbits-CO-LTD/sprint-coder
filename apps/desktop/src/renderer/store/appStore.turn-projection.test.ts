@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TurnEvent, TurnSnapshot } from '../types/sprint-coder';
 import { timelineOrder } from '../components/ChatSurface/Timeline.order';
@@ -211,6 +212,109 @@ describe('Task Turn subscription projection boundary', () => {
     expect(card?.command).toMatchObject({ state: 'exited', exitCode: 0, finishedAt: createdAt });
     expect(card?.tail).toMatchObject({ lastOutputSeq: 3, lines: [{ text: 'fixture' }] });
   });
+
+  function canceledHistory() {
+    const content = '前置き説明\n\n通知';
+    const taskId = 'task-a';
+    const turnId = 'turn-a';
+    const row = {
+      id: 'reply',
+      taskId,
+      turnId,
+      author: 'assistant' as const,
+      content,
+      attachments: [],
+      createdAt,
+    };
+    const order = {
+      taskId,
+      turnId,
+      throughSeq: 3,
+      parts: [
+        { kind: 'text' as const, messageId: row.id, seq: 2, length: 5 },
+        { kind: 'command' as const, commandId: 'cmd', seq: 3 },
+      ],
+      conclusion: {
+        kind: 'cancel' as const,
+        messageId: row.id,
+        seq: 4,
+        contentSha256: createHash('sha256').update(content, 'utf16le').digest('hex'),
+      },
+    };
+    const saved = {
+      ...snapshot(5),
+      activeTurn: null,
+      knownTurnIds: [turnId],
+      terminalTurns: [],
+      displayOrders: [order],
+    };
+    return { row, order, saved, taskId, turnId };
+  }
+
+  it('binds a cancellation to the exact second read without modifying the displayed row', async () => {
+    const { row, order, saved, taskId, turnId } = canceledHistory();
+    const { contentSha256, ...legacy } = order.conclusion;
+    const cases = [
+      { answer: row, snapshot: saved, valid: true },
+      { answer: { ...row, content: '差替え説明\n\n通知' }, snapshot: saved },
+      { answer: { ...row, content: '前置き説明\n\n変更' }, snapshot: saved },
+      { answer: { ...row, content: '前置き説明\r\n通知' }, snapshot: saved },
+      { answer: { ...row, workContent: '' }, snapshot: saved },
+      { answer: { ...row, id: 'other' }, snapshot: saved },
+      { answer: row, snapshot: { ...saved, displayOrders: [{ ...order, conclusion: legacy }] } },
+      { answer: row, snapshot: { ...saved, displayOrders: [order, order] } },
+      { answer: row, snapshot: { ...saved, lastSeq: 3 } },
+      { answer: row, snapshot: saved, valid: true },
+    ];
+    expect(contentSha256).toHaveLength(64);
+    const h = harness(cases.map((c) => Promise.resolve(c.snapshot)));
+    for (const item of cases) {
+      vi.mocked(window.sprintCoder!.tasks.messages).mockResolvedValueOnce([item.answer]);
+      await useAppStore.getState().selectTask(taskId);
+      const state = useAppStore.getState();
+      expect(state.messagesByTask[taskId]?.[0]).toBe(item.answer);
+      expect(state.displayOrdersByTask[taskId]?.get(turnId)).toBe(item.valid ? order : undefined);
+      expect(state.terminalTurnsByTask[taskId]?.get(turnId)).toBeUndefined();
+      expect(h.subscriptions.at(-1)?.afterSeq).toBe(item.snapshot.lastSeq);
+    }
+  });
+
+  it.each(['missing', 'rejected', 'replaced', 'changed', 'reselected'])(
+    'does not commit a stale or unverifiable cancellation (%s)',
+    async (mode) => {
+      const { row, saved, taskId, turnId } = canceledHistory();
+      const h = harness([Promise.resolve(saved), Promise.resolve(snapshot(10))]);
+      const rows = [row];
+      const original = row.content;
+      vi.mocked(window.sprintCoder!.tasks.messages).mockResolvedValueOnce(rows);
+      const pending = deferred<ArrayBuffer>();
+      const started = deferred<void>();
+      const digest = vi.fn(() => {
+        started.resolve();
+        return pending.promise;
+      });
+      vi.stubGlobal('crypto', mode === 'missing' ? {} : { subtle: { digest } });
+      const first = useAppStore.getState().selectTask(taskId);
+      if (mode !== 'missing') {
+        await started.promise;
+        expect(useAppStore.getState().displayOrdersByTask[taskId]?.get(turnId)).toBeUndefined();
+        if (mode === 'reselected') await useAppStore.getState().selectTask(taskId);
+        if (mode === 'replaced') rows[0] = { ...row };
+        if (mode === 'changed') row.content = '差替え説明\n\n通知';
+        if (mode === 'rejected') pending.reject(new Error('digest unavailable'));
+        else
+          pending.resolve(
+            Uint8Array.from(createHash('sha256').update(original, 'utf16le').digest()).buffer,
+          );
+      }
+      await first;
+      const state = useAppStore.getState();
+      expect(state.displayOrdersByTask[taskId]?.get(turnId)).toBeUndefined();
+      expect(h.subscriptions).toHaveLength(1);
+      expect(h.subscriptions[0]?.afterSeq).toBe(mode === 'reselected' ? 10 : 5);
+      expect(state.messagesByTask[taskId]).toEqual(mode === 'reselected' ? [] : rows);
+    },
+  );
 
   it('keeps the oldest confirmed answer beyond the bounded diagnostic lists', async () => {
     const taskId = 'task-a';

@@ -6,6 +6,8 @@ import { create } from 'zustand';
 import { receiveContextInput, type ContextInputState } from './context-input';
 import {
   appendDisplayEvent,
+  cancellationContentBytes,
+  cancellationMatcher,
   displayConclusionMatcher,
   type DisplayEvent,
   type TurnDisplayOrder,
@@ -553,7 +555,7 @@ async function restoreDraft(
       apply((state) => ({ draftByTask: { ...state.draftByTask, [taskId]: draft } }));
     }
   } catch {
-    // Non-fatal: leave the draft empty rather than blocking task selection.
+    // Keep the draft unread so a later selection can retry without overwriting saved text.
   }
 }
 
@@ -719,6 +721,105 @@ function subscribeToTask(
     afterSeq !== undefined
       ? window.sprintCoder.turns.subscribe(taskId, listener, { afterSeq })
       : window.sprintCoder.turns.subscribe(taskId, listener);
+}
+
+// A cancellation binds a snapshot to the messages read in that selection. Drop only
+// those orders before showing cached rows, even if the next snapshot never arrives.
+function invalidateCancellationOrders(state: AppState, taskId: string) {
+  const orders = state.displayOrdersByTask[taskId];
+  if (!orders) return state.displayOrdersByTask;
+  let remaining: Map<string, TurnDisplayOrder> | undefined;
+  for (const [turnId, { conclusion }] of orders) {
+    if (!conclusion || !('kind' in conclusion)) continue;
+    remaining ??= new Map(orders);
+    remaining.delete(turnId);
+  }
+  if (!remaining) return state.displayOrdersByTask;
+  return { ...state.displayOrdersByTask, [taskId]: remaining };
+}
+
+// Snapshot and messages are separate reads. Index each once, including
+// duplicate IDs, so checking many canceled turns never rescans the history.
+function cancellationCandidates(
+  taskId: string,
+  snapshot: TurnSnapshot,
+  messages: readonly ChatMessage[],
+) {
+  const rows = new Map<string, ChatMessage | null>();
+  for (const row of messages) rows.set(row.id, rows.has(row.id) ? null : row);
+  const unique = new Map<string, TurnDisplayOrder | null>();
+  for (const order of snapshot.displayOrders ?? [])
+    unique.set(order.turnId, unique.has(order.turnId) ? null : order);
+  const known = new Set(snapshot.knownTurnIds);
+  const excluded = new Set([
+    snapshot.activeTurn?.turnId,
+    snapshot.latestFailedTurnId,
+    ...(snapshot.terminalTurns ?? []).map((row) => row.turnId),
+    ...(snapshot.interruptedTurnIds ?? []),
+    ...(snapshot.turnFailures ?? []).map((failure) => failure.turnId),
+  ]);
+  const candidates = new Map<TurnDisplayOrder, ChatMessage>();
+  for (const order of unique.values()) {
+    const proof = order?.conclusion;
+    if (!order || !proof || !('kind' in proof) || !proof.contentSha256) continue;
+    const row = rows.get(proof.messageId);
+    if (
+      order.taskId === taskId &&
+      known.has(order.turnId) &&
+      !excluded.has(order.turnId) &&
+      proof.seq <= snapshot.lastSeq &&
+      proof.seq > order.throughSeq &&
+      order.parts.some((part) => part.kind === 'command') &&
+      row?.taskId === taskId &&
+      row.turnId === order.turnId &&
+      row.author === 'assistant' &&
+      row.workContent == null
+    )
+      candidates.set(order, row);
+  }
+  return candidates;
+}
+
+// Keep only selection-local references. Encode one answer at a time, and
+// recheck both the exact row and its display range at the atomic commit.
+async function verifyCancellationOrders(
+  taskId: string,
+  snapshot: TurnSnapshot,
+  messages: readonly ChatMessage[],
+  isCurrent: () => boolean,
+) {
+  const { lastSeq } = snapshot;
+  const verified = new Map<TurnDisplayOrder, (row: ChatMessage) => boolean>();
+  for (const [order, row] of cancellationCandidates(taskId, snapshot, messages)) {
+    if (!isCurrent()) break;
+    const proof = order.conclusion;
+    if (!proof || !('kind' in proof)) continue;
+    const { content } = row;
+    const range = JSON.stringify(order);
+    try {
+      const digest = await crypto.subtle.digest('SHA-256', cancellationContentBytes(content));
+      if (!isCurrent()) break;
+      const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join(
+        '',
+      );
+      if (hex === proof.contentSha256 && row.content === content)
+        verified.set(
+          order,
+          (current) =>
+            current === row && row.content === content && JSON.stringify(order) === range,
+        );
+    } catch {
+      // Missing Web Crypto or a rejected digest leaves this row in legacy placement.
+    }
+  }
+
+  return () => {
+    const accepted = new Set<TurnDisplayOrder>();
+    if (isCurrent() && snapshot.lastSeq === lastSeq)
+      for (const [order, row] of cancellationCandidates(taskId, snapshot, messages))
+        if (verified.get(order)?.(row)) accepted.add(order);
+    return accepted;
+  };
 }
 
 function restoredTerminals(
@@ -1269,6 +1370,19 @@ export function handleTurnEvent(
           );
           matcher.append(turn.streamingContent);
           resolved = matcher.finish(original);
+        }
+        if (
+          ev.state === 'canceled' &&
+          current &&
+          prior === undefined &&
+          original &&
+          answer &&
+          (turn.streamingMessageId === answer.id ||
+            (turn.streamingMessageId === null && !turn.streamingContent))
+        ) {
+          const matcher = cancellationMatcher(answer.id, answer.content);
+          matcher.append(turn.streamingContent);
+          resolved = matcher.finish(original, ev);
         }
         const terminalUpdate = {
           ...(resolved && resolved !== original
@@ -2437,6 +2551,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       set((state) => ({
         selectedTaskId: taskId,
+        displayOrdersByTask: invalidateCancellationOrders(state, taskId),
         terminalTurnsByTask: { ...state.terminalTurnsByTask, [taskId]: new Map() },
         contextInput: null,
         loadingMessages: true,
@@ -2540,6 +2655,13 @@ export const useAppStore = create<AppState>((set, get) => {
       // back while the newer selection's subscription has already resumed after its own lastSeq.
       if (!isCurrentSelection()) return;
 
+      const verifyAtCommit =
+        messagesResult.ok &&
+        snapshot?.displayOrders?.some((o) => o.conclusion && 'kind' in o.conclusion)
+          ? await verifyCancellationOrders(taskId, snapshot, messagesResult.v, isCurrentSelection)
+          : undefined;
+      if (!isCurrentSelection()) return;
+
       // Commit messages, cards and their sequence evidence together. Otherwise a
       // subscriber can render newer rows using the previous selection's order.
       // A queued Turn can start between snapshot() and the two list reads.
@@ -2615,6 +2737,8 @@ export const useAppStore = create<AppState>((set, get) => {
       if (snapshot) {
         afterSeq = snapshot.lastSeq;
         const projection = hydrateTaskTurn(snapshot);
+        if (!isCurrentSelection()) return;
+        const verifiedCancellations = verifyAtCommit?.();
         apply((state) => ({
           ...restoreHistory(state),
           terminalTurnsByTask: {
@@ -2629,7 +2753,14 @@ export const useAppStore = create<AppState>((set, get) => {
             ...state.displayOrdersByTask,
             [taskId]: new Map(
               snapshot.displayOrders
-                ?.filter((order) => order.taskId === taskId && order.throughSeq <= snapshot.lastSeq)
+                ?.filter(
+                  (order) =>
+                    order.taskId === taskId &&
+                    order.throughSeq <= snapshot.lastSeq &&
+                    (!order.conclusion ||
+                      !('kind' in order.conclusion) ||
+                      verifiedCancellations?.has(order)),
+                )
                 .map((order) => [order.turnId, order]),
             ),
           },
