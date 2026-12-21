@@ -201,7 +201,7 @@ it('upgrades v114 without losing model evidence or relabeling old cancellations'
       expect(
         migrated
           .prepare(
-            'SELECT version, checksum FROM schema_migrations WHERE version >= 114 ORDER BY version',
+            'SELECT version, checksum FROM schema_migrations WHERE version IN (114, 115) ORDER BY version',
           )
           .all(),
       ).toEqual([
