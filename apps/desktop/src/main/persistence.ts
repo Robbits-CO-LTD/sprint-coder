@@ -128,6 +128,8 @@ import {
   type ComparedTurnCompletion,
   turnSnapshotSchema,
   appendDisplayEvent,
+  cancellationContentBytes,
+  cancellationMatcher,
   displayConclusionMatcher,
   type TurnDisplayOrder,
   workerReportSchema,
@@ -20638,6 +20640,7 @@ ${stopNotice}`,
     taskId: string,
     activeId: string | null,
     completed: ReadonlyMap<string, string>,
+    canceled: ReadonlyMap<string, string>,
   ): { orders: TurnDisplayOrder[]; invalid: ReadonlySet<string> } {
     // Group the existing event cursor by Turn so only one completed answer is
     // needed at a time. Never join a full answer onto every token row.
@@ -20649,32 +20652,72 @@ ${stopNotice}`,
     );
     let current: string | undefined;
     let matcher: ReturnType<typeof displayConclusionMatcher> | undefined;
+    let cancellation: ReturnType<typeof cancellationMatcher> | undefined;
+    let accepted = 0;
+    let terminal: TurnEvent | undefined;
+    // The unique (task_id, seq) index includes events omitted from the
+    // projection. Check only the affected interval, never replay the Task.
+    const count = this.db.prepare<[string, number, number], { n: number }>(
+      'SELECT COUNT(*) AS n FROM turn_events WHERE task_id = ? AND seq BETWEEN ? AND ?',
+    );
     const rows = this.db
       .prepare<
-        [string, string | null, string],
-        { turn_id: string; seq: number; payload_json: string }
+        [string, string, string | null, string],
+        { turn_id: string; seq: number; type: string; payload_json: string }
       >(
-        `SELECT turn_id, seq, payload_json FROM turn_events
-       WHERE task_id = ? AND type IN ('message.delta','command.started','command.completed')
+        `SELECT turn_id, seq, type, payload_json FROM turn_events
+       WHERE task_id = ? AND (type IN ('message.delta','command.started','command.completed')
+         OR (type IN ('turn.accepted','turn.completed') AND turn_id IN
+           (SELECT id FROM turns WHERE task_id = ? AND state = 'canceled'
+              AND assistant_message_id IS NOT NULL)))
          AND (turn_id = ? OR turn_id IN (SELECT turn_id FROM command_runs WHERE task_id = ?))
        ORDER BY turn_id, seq`,
       )
-      .iterate(taskId, activeId, taskId);
+      .iterate(taskId, taskId, activeId, taskId);
     const orders = new Map<string, TurnDisplayOrder>();
     const invalid = new Set<string>();
     function finish() {
       const order = current && orders.get(current);
       if (order && matcher) orders.set(order.turnId, matcher.finish(order));
+      if (order && cancellation && terminal && accepted) {
+        const verified = cancellation.finish(order, terminal);
+        if (
+          verified !== order &&
+          verified.conclusion &&
+          'kind' in verified.conclusion &&
+          terminal.type === 'turn.completed' &&
+          terminal.message &&
+          count.get(taskId, accepted, terminal.seq)?.n === terminal.seq - accepted + 1
+        ) {
+          // finish checked this entire terminal body against the saved row.
+          // Bind only verified cancellation suffixes to the later messages read.
+          try {
+            verified.conclusion.contentSha256 = createHash('sha256')
+              .update(cancellationContentBytes(terminal.message.content))
+              .digest('hex');
+          } catch {
+            return; // Keep the original order without a correction.
+          }
+          orders.set(order.turnId, verified);
+        }
+      }
     }
     for (const row of rows) {
       if (row.turn_id !== current) {
         finish();
         current = row.turn_id;
         matcher = undefined;
-        const id = completed.get(current);
+        cancellation = undefined;
+        accepted = 0;
+        terminal = undefined;
+        const id = completed.get(current) ?? canceled.get(current);
         const saved = id && answer.get(id, taskId, current);
-        if (saved && id)
-          matcher = displayConclusionMatcher(id, saved.work_content ?? '', saved.content);
+        if (saved && id) {
+          if (completed.has(current))
+            matcher = displayConclusionMatcher(id, saved.work_content ?? '', saved.content);
+          else if (saved.work_content === null)
+            cancellation = cancellationMatcher(id, saved.content);
+        }
       }
       if (invalid.has(row.turn_id)) continue;
       let payload: unknown;
@@ -20686,9 +20729,12 @@ ${stopNotice}`,
       const event = turnEventSchema.safeParse(payload).data;
       if (
         !event ||
+        event.type !== row.type ||
         (event.type !== 'message.delta' &&
           event.type !== 'command.started' &&
-          event.type !== 'command.completed') ||
+          event.type !== 'command.completed' &&
+          event.type !== 'turn.accepted' &&
+          event.type !== 'turn.completed') ||
         event.taskId !== taskId ||
         event.turnId !== row.turn_id ||
         event.seq !== row.seq
@@ -20697,7 +20743,20 @@ ${stopNotice}`,
         orders.delete(row.turn_id);
         continue;
       }
-      if (event.type === 'message.delta') matcher?.append(event.delta);
+      if (event.type === 'turn.accepted') {
+        if (accepted || terminal || orders.has(event.turnId)) cancellation = undefined;
+        accepted = event.seq;
+        continue;
+      }
+      if (event.type === 'turn.completed') {
+        if (!accepted || terminal) cancellation = undefined;
+        terminal = event;
+        continue;
+      }
+      if (event.type === 'message.delta') {
+        matcher?.append(event.delta);
+        cancellation?.append(event.delta);
+      }
       const order = appendDisplayEvent(orders.get(event.turnId), event);
       if (order) orders.set(event.turnId, order);
     }
@@ -20851,7 +20910,10 @@ ${stopNotice}`,
       )
       .all(taskId);
     const completed = new Map<string, string>();
+    const canceled = new Map<string, string>();
     for (const row of turns) {
+      if (row.state === 'canceled' && row.assistant_message_id)
+        canceled.set(row.id, row.assistant_message_id);
       if (row.state === 'completed' && row.assistant_message_id)
         completed.set(row.id, row.assistant_message_id);
     }
@@ -20859,6 +20921,7 @@ ${stopNotice}`,
       taskId,
       active?.id ?? null,
       completed,
+      canceled,
     );
     return turnSnapshotSchema.parse({
       lastSeq,

@@ -33,7 +33,8 @@ import { MessageBubble, OrderedReply } from '../MessageBubble';
 import { RunCard } from '../RunCard';
 import { ApprovalCard } from '../ApprovalCard';
 import { timelineOrder } from './Timeline.order';
-import { usePersistentHistoryEntries } from '../usePersistentHistoryEntries';
+import { usePersistentHistoryRead } from '../usePersistentHistoryEntries';
+import { TurnAnnouncement } from './TurnAnnouncement';
 import type { PersistentStopOutcome } from '@sprint-coder/contracts';
 import { ModelIdComparison } from './ModelIdComparison';
 import { useTurnModelComparisons } from './useTurnModelComparisons';
@@ -308,7 +309,10 @@ export function Timeline({
   const commandsAvailable = useAppStore((state) => state.commandSandbox?.available === true);
   const turn = useAppStore((s) => s.turnByTask[taskId]);
   const setDraft = useAppStore((s) => s.setDraft);
-  const draftIsEmpty = useAppStore((s) => !s.draftByTask[taskId]);
+  // An unread draft can look blank in the composer even when there is saved text.
+  const hasEmptyDraft = (state: ReturnType<typeof useAppStore.getState>) =>
+    state.draftByTask[taskId] === '';
+  const draftIsEmpty = useAppStore(hasEmptyDraft);
   const selected = useAppStore((s) => s.selectedTaskId === taskId);
   const terminals = useAppStore((s) => s.terminalTurnsByTask[taskId]);
   function isDraftCurrent(message: ChatMessage): boolean {
@@ -319,7 +323,7 @@ export function Timeline({
       !id ||
       variant !== 'main' ||
       current.selectedTaskId !== taskId ||
-      current.draftByTask[taskId] ||
+      !hasEmptyDraft(current) ||
       current.terminalTurnsByTask[taskId] !== terminals ||
       terminals?.get(id) !== message ||
       current.messagesByTask[taskId] !== messages ||
@@ -468,17 +472,17 @@ export function Timeline({
     () => ({ selected, terminals, persistentAcceptedTurnId, settledTurnId, settledStatus }),
     [selected, terminals, persistentAcceptedTurnId, settledTurnId, settledStatus],
   );
-  const persistentHistory = usePersistentHistoryEntries(
+  const { entries: persistentHistory, pending: historyPending } = usePersistentHistoryRead(
     taskId,
     persistentRefresh,
     messages.length > 0,
   );
   const lastEvidenceSeq = useAppStore((s) => s.lastSeqByTask[taskId] ?? 0);
-  const persistentOutcomeByMessage = useMemo(() => {
+  const { markers: persistentOutcomeByMessage, trusted } = useMemo(() => {
     type Outcome = PersistentStopOutcome | 'deadline_reached';
     const markers = new Map<string, Outcome>();
-    if (!persistentHistory.length) return markers;
     const trusted = new Map<string, Outcome>();
+    if (!persistentHistory.length) return { markers, trusted };
     const seen = new Set<string>();
     for (const { acceptance, terminal } of persistentHistory) {
       const { turnId } = acceptance;
@@ -512,7 +516,7 @@ export function Timeline({
         anchor.set(message.turnId, message);
     }
     for (const [id, message] of anchor) markers.set(message.id, trusted.get(id)!);
-    return markers;
+    return { markers, trusted };
   }, [persistentHistory, lastEvidenceSeq, messages, taskId, turnFailures, turnOutcomes]);
   const canceledApprovalsByMessage = useMemo(() => {
     const byMessage = new Map<string, ApprovalSummary[]>();
@@ -701,7 +705,7 @@ export function Timeline({
       awaiting?.has(id) ||
       terminals?.get(id) !== message ||
       ordered.replies.get(id) !== message ||
-      order?.conclusion?.summary ||
+      (order?.conclusion && ('kind' in order.conclusion || order.conclusion.summary)) ||
       (order &&
         (order.conclusion ||
           ordered.cardTurns.has(id) ||
@@ -880,6 +884,23 @@ export function Timeline({
 
   return (
     <GraphTaskContext.Provider value={taskId}>
+      <TurnAnnouncement
+        taskId={selected ? taskId : undefined}
+        turn={selected ? turn : undefined}
+        commands={commands}
+        persistent={
+          !!liveTurnId &&
+          (persistentAcceptedTurnId === liveTurnId ||
+            persistentHistory.some(
+              ({ acceptance }) =>
+                acceptance.taskId === taskId &&
+                acceptance.turnId === liveTurnId &&
+                acceptance.seq <= lastEvidenceSeq,
+            ))
+        }
+        pending={historyPending}
+        outcome={liveTurnId ? trusted.get(liveTurnId) : undefined}
+      />
       <div
         className="timeline-scroll"
         data-testid="timeline-scroll"
