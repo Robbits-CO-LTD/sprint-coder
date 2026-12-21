@@ -122,6 +122,8 @@ export type RuntimeState = {
 export type CommandCardState = Readonly<{
   command: CommandSummary;
   tail: CommandTailProjection;
+  /** The last restore could not confirm this cached running row. Keep it for history only. */
+  unconfirmedRunning?: true;
 }>;
 
 /** The Model Picker slice's shape (UI slice U1b). Declared in lib/model-picker-parity.ts alongside
@@ -777,8 +779,16 @@ function upsertCommand(
   command: CommandSummary,
 ): CommandCardState[] {
   const existing = cards.find((card) => card.command.id === command.id);
-  // A later list() read may already include the terminal state of a replayed start.
-  if (command.state === 'running' && existing?.command.finishedAt != null) return [...cards];
+  // A command ID starts once. Replaying its old start cannot override a terminal row
+  // or confirm a cached start that was absent from the latest list.
+  if (
+    command.state === 'running' &&
+    existing &&
+    (existing.unconfirmedRunning ||
+      existing.command.finishedAt != null ||
+      isTerminalCommand(existing.command))
+  )
+    return [...cards];
   const next: CommandCardState = {
     command,
     tail: existing?.tail ?? { lines: Object.freeze([]), lastOutputSeq: 0 },
@@ -802,16 +812,19 @@ function mergeRestoredCommands(
   for (const card of live) {
     const persisted = merged.get(card.command.id);
     if (persisted === undefined) {
-      merged.set(card.command.id, card);
+      merged.set(
+        card.command.id,
+        card.command.state === 'running' ? { ...card, unconfirmedRunning: true } : card,
+      );
       continue;
     }
     const newerTail = card.tail.lastOutputSeq > persisted.tail.lastOutputSeq ? card : persisted;
-    // An unavailable output tail must not roll back a known terminal state.
-    const command = isTerminalCommand(persisted.command)
-      ? persisted.command
-      : isTerminalCommand(card.command)
+    // A longer cached tail does not attest process liveness. Use the list for
+    // current state, but never roll back a known terminal command on replay.
+    const command =
+      isTerminalCommand(card.command) && !isTerminalCommand(persisted.command)
         ? card.command
-        : newerTail.command;
+        : persisted.command;
     merged.set(card.command.id, { command, tail: newerTail.tail });
   }
   return [...merged.values()].sort((left, right) =>
@@ -2603,11 +2616,11 @@ export const useAppStore = create<AppState>((set, get) => {
         ...(messagesResult.ok
           ? { messagesByTask: { ...state.messagesByTask, [taskId]: messagesResult.v } }
           : { error: describeError(messagesResult.err) }),
-        ...(commandsResult.ok && {
+        ...((commandsResult.ok || snapshot) && {
           commandsByTask: {
             ...state.commandsByTask,
             [taskId]: mergeRestoredCommands(
-              commandsResult.cards,
+              commandsResult.ok ? commandsResult.cards : [],
               state.commandsByTask[taskId] ?? [],
             ),
           },
@@ -2670,17 +2683,10 @@ export const useAppStore = create<AppState>((set, get) => {
         // view in the same update, without announcing history on a Task switch.
         let stageAnnouncement = '';
         if (turn && current.stageAnnouncement) {
-          // History also retains cached cards missing from the latest command list.
-          const restoredIds = new Set(
-            commandsResult.ok ? commandsResult.cards.map(({ command }) => command.id) : [],
-          );
-          const confirmed = history.commandsByTask?.[taskId]?.filter(({ command }) =>
-            restoredIds.has(command.id),
-          );
           stageAnnouncement =
             turn.status === 'canceling'
               ? STOPPING_ANNOUNCEMENT
-              : hasRunningCommand(turn, confirmed)
+              : hasRunningCommand(turn, history.commandsByTask?.[taskId])
                 ? COMMAND_RUNNING_LABEL
                 : STAGE_LABEL[turn.stage];
         }

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TurnEvent, TurnSnapshot } from '../types/sprint-coder';
 import { timelineOrder } from '../components/ChatSurface/Timeline.order';
+import { hasRunningCommand } from '../lib/stages';
 import { handleTurnEvent, STAGE_LABEL, useAppStore } from './appStore';
 
 const createdAt = '2026-10-20T01:02:03.000Z';
@@ -417,6 +418,77 @@ describe('Task Turn subscription projection boundary', () => {
         await expect(stopping).resolves.toBe(false);
         expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.executing);
       }
+    },
+  );
+
+  it.each(['empty', 'failed'] as const)(
+    'keeps cached output without reviving command progress when the list read is %s',
+    async (result) => {
+      const taskId = 'task-a';
+      const turnId = 'turn-a';
+      const command = runningCommand(taskId, turnId);
+      const h = harness([1, 5, 13].map((seq) => Promise.resolve(snapshot(seq))));
+      const select = () => useAppStore.getState().selectTask(taskId);
+      const running = () => {
+        const state = useAppStore.getState();
+        return hasRunningCommand(state.turnByTask[taskId], state.commandsByTask[taskId]);
+      };
+      const announcement = () => useAppStore.getState().stageAnnouncement;
+      await select();
+      const first = h.subscriptions[0]!.listener;
+      const start = { type: 'command.started' as const, taskId, turnId, seq: 2, command };
+      first(start);
+      first({
+        type: 'command.output',
+        taskId,
+        turnId,
+        seq: 3,
+        commandId: command.id,
+        outputSeq: 1,
+        stream: 'stdout',
+        text: 'old',
+        byteLength: 3,
+      });
+      expect(running()).toBe(true);
+      const list = vi.fn().mockResolvedValue([command]);
+      if (result === 'failed') list.mockRejectedValueOnce(new Error('list unavailable'));
+      else list.mockResolvedValueOnce([]);
+      Object.assign(window.sprintCoder!, {
+        commands: { list, outputTail: async () => ({ items: [] }) },
+      });
+      first({ type: 'queue.changed', taskId, seq: 5, queued: [] });
+      await vi.waitFor(() => expect(h.subscriptions).toHaveLength(2));
+      const send = h.subscriptions[1]!.listener;
+      expect(announcement()).toBe(STAGE_LABEL.executing);
+      expect.soft(running()).toBe(false);
+      send({ type: 'stage.changed', taskId, turnId, seq: 6, stage: 'synthesizing' });
+      expect.soft(announcement()).toBe(STAGE_LABEL.synthesizing);
+      h.cancel.mockRejectedValueOnce(new Error('stop failed'));
+      await expect(useAppStore.getState().cancelActiveTurn(taskId)).resolves.toBe(false);
+      expect.soft(announcement()).toBe(STAGE_LABEL.synthesizing);
+
+      first(start);
+      send({ ...start, seq: 7 });
+      expect.soft(running()).toBe(false);
+      const other = { ...command, id: 'other', callId: 'new-call' };
+      send({ ...start, seq: 8, command: other });
+      expect(announcement()).toBe('コマンドを実行中');
+      send({
+        type: 'command.completed',
+        taskId,
+        turnId,
+        seq: 9,
+        command: { ...other, state: 'exited', finishedAt: createdAt, exitCode: 0 },
+      });
+      send({ ...start, seq: 10, command: other });
+      expect.soft(announcement()).toBe(STAGE_LABEL.synthesizing);
+      expect.soft(running()).toBe(false);
+      await select();
+      expect(running()).toBe(true);
+      expect(announcement()).toBe('コマンドを実行中');
+      const [card] = useAppStore.getState().commandsByTask[taskId]!;
+      expect(card?.command).toEqual(command);
+      expect(card?.tail.lastOutputSeq).toBe(1);
     },
   );
 

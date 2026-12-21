@@ -35,7 +35,8 @@ export function hasRunningCommand(
     !turn.runtimeStarting &&
     turn.stage !== 'waiting_approval' &&
     (commands?.some(
-      ({ command }) =>
+      ({ command, unconfirmedRunning }) =>
+        !unconfirmedRunning &&
         command.turnId === turn.turnId &&
         command.state === 'running' &&
         command.finishedAt === null &&
