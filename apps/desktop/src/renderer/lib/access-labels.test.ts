@@ -20,21 +20,33 @@ describe('managed access labels', () => {
       probedAt: '2026-08-18T00:00:00.000Z',
     };
     expect(accessEnforcement(capability)).toBe('os-sandbox');
-    expect(accessDescription('auto', capability)).toContain('未許可のコマンドは実行前に確認します');
-    expect(commandSandboxDescription(capability)).toBe(
-      '作業フォルダーで実行するコマンドは外部と通信できません。',
-    );
-    expect(commandSandboxDescription(capability, 'full')).toContain('コマンドによる外部接続');
-    expect(
-      commandSandboxDescription({ ...capability, backend: 'windows-appcontainer' }, 'full'),
-    ).toContain('指定した作業フォルダー外への書き込み');
+    const auto = accessDescription('auto', capability);
+    for (const text of [
+      'サンドボックス内で確認なし',
+      '一時フォルダー',
+      'キャッシュ',
+      'ネットワーク',
+      '認証情報',
+      '外で実行するときは許可',
+    ])
+      expect(auto).toContain(text);
+    expect(accessDescription('ask', capability)).toContain('コマンドは実行前に確認');
+    const linux = { ...capability, backend: 'linux-bubblewrap-landlock-seccomp' };
+    expect(accessDescription('auto', linux)).toContain('外部と通信できません');
+    for (const backend of [capability.backend, 'windows-appcontainer', linux.backend]) {
+      const full = commandSandboxDescription({ ...capability, backend }, 'full');
+      expect(full).toContain('確認なしでサンドボックスの外');
+      expect(full).toContain('作業フォルダーの外');
+    }
   });
 
-  it('describes Auto as auto-allowing Workspace file edits and reviewing the rest (issue #526)', () => {
+  it('describes Auto as running Workspace file operations without asking', () => {
     const description = accessDescription('auto', null);
-    expect(description).toContain('作業フォルダー内のファイルの作成・編集は自動で許可します');
+    expect(description).toContain(
+      '作業フォルダー内のファイルの読み取り・作成・編集は確認なしで行います',
+    );
     expect(description).toContain('コマンドは使えません');
-    expect(description).toContain('選択中のAIが操作の種類とリスクを審査します');
+    expect(description).not.toContain('審査');
   });
 
   it('describes Ask as confirming Workspace reads too (issue #842)', () => {

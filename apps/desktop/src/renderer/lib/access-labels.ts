@@ -29,21 +29,32 @@ export function accessDescription(
     return `作業フォルダー内のファイルの読み取り・一覧も含め、許可ルールにない操作は実行前に確認します（「タスク中許可」を選ぶと、このタスクでは同じ操作を確認なしで続けます）。 ${sandbox}`;
   if (preset === 'full')
     return `作業フォルダー内のファイルの読み書きや、使えるコマンドは都度確認なしで実行します。 ${sandbox}`;
-  const commandApproval = capability?.available ? '未許可のコマンドは実行前に確認します。' : '';
-  return `禁止ルールを優先し、作業フォルダー内のファイルの作成・編集は自動で許可します。許可ルールにない読み取りは、選択中のAIが操作の種類とリスクを審査します。${commandApproval} ${sandbox}`;
+  return `禁止ルールを優先し、作業フォルダー内のファイルの読み取り・作成・編集は確認なしで行います。 ${sandbox}`;
 }
 
 export function commandSandboxDescription(
   capability: CommandSandboxCapability | null,
   preset?: AccessPreset,
 ): string {
-  if (
-    preset === 'full' &&
-    capability?.available &&
-    (capability.backend === 'macos-seatbelt' || capability.backend === 'windows-appcontainer')
-  )
-    return '通常チャットでは、コマンドによる外部接続と指定した作業フォルダー外への書き込みも許可します。';
-  if (capability?.available) return '作業フォルダーで実行するコマンドは外部と通信できません。';
+  if (capability?.available) {
+    if (preset === 'full')
+      return 'コマンドは確認なしでサンドボックスの外で実行します。作業フォルダーの外も含め、あなたが読み書きできるすべてのファイルにアクセスし、外部と通信できます。';
+    if (capability.backend.startsWith('linux'))
+      return '許可されていないコマンドは実行前に確認します。サンドボックス内では外部と通信できません。外で実行するときは別途許可が必要です。';
+    const approval =
+      preset === 'auto'
+        ? 'コマンドはサンドボックス内で確認なしで実行します。'
+        : '許可されていないコマンドは実行前に確認し、通常はサンドボックス内で実行します。';
+    const scope =
+      capability.backend === 'windows-appcontainer'
+        ? '作業フォルダーへの書き込みとネットワーク通信ができます。Windows の制限で使えない機能があります。'
+        : '作業フォルダー、一時フォルダー、パッケージのキャッシュに書き込めます。ネットワーク通信やローカルサーバーの起動もできます。';
+    return (
+      approval +
+      scope +
+      '保護された認証情報は読めません。サンドボックスの外で実行するときは許可を求めます。'
+    );
+  }
   if (capability === null || capability.reason === 'not_probed')
     return '安全に実行できるか確認が済んでいないため、コマンドは使えません。';
   if (capability.reason === 'unsupported_platform')

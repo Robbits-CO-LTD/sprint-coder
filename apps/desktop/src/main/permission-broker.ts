@@ -1,7 +1,9 @@
+import type { CommandSandboxMode } from './command-runner';
 import { externalReadAuthorizationFacts } from './provider-workspace-tools';
 import {
   evaluatePermissionPolicy,
   evaluateShellSegments,
+  parseShellSegments,
   revalidateExecutionPermit,
   type AccessPreset,
   type Capability,
@@ -22,6 +24,7 @@ import {
 } from './project-permission-settings';
 import type { ProjectPermissionTrust } from './project-permission-trust';
 import type { PermissionPolicyRecord, PersistenceClient } from './persistence';
+import { shellDenySegments } from './shell-deny-segments';
 import { LocalGithubPushError, readLocalGithubPush } from './local-github-push';
 import {
   pathGuardIdentityDigest,
@@ -53,10 +56,42 @@ export interface PolicyRevocationCoordinator {
   policyEpochChanged(taskId: string, policyEpoch: number): Promise<void> | void;
 }
 
+type BashTarget = Extract<ProjectPermissionTarget, { tool: 'Bash' }>;
+
+function projectShellDecision(
+  settings: ProjectPermissionSettings,
+  line: string,
+  shell: BashTarget,
+) {
+  if (!settings.valid) return 'deny';
+  if (
+    ![...settings.allow, ...settings.deny].some(
+      (rule) => rule === 'Bash' || rule.startsWith('Bash('),
+    )
+  )
+    return null;
+  if (matchProjectPermissionRules(settings, shell) === 'deny') return 'deny';
+  const decide = (executable: string, argv: readonly string[]) =>
+    matchProjectPermissionRules(settings, {
+      tool: 'Bash',
+      executable,
+      argv: [...argv],
+      trustedExecutableName: executable,
+    });
+  if (shellDenySegments(line).some(([executable, ...argv]) => decide(executable!, argv) === 'deny'))
+    return 'deny';
+  // An allow covers the exact words the person approved: a leading `NAME=value` or shell keyword
+  // changes what runs, so it is compared as written and matches no narrower rule.
+  const parsed = parseShellSegments(line);
+  const allowed =
+    parsed.ok &&
+    parsed.segments.length > 0 &&
+    parsed.segments.every(({ executable, argv }) => decide(executable, argv) === 'allow');
+  return allowed ? 'allow' : null;
+}
+
 type PermissionEvaluationInput = {
   taskId: string;
-  /** Ask the selected AI about a managed read unless an explicit rule or grant already covers it. */
-  reviewWorkspaceRead?: boolean;
   turnId?: string;
   request: PermissionRequest;
   basePolicy: PermissionPolicyBase;
@@ -65,10 +100,16 @@ type PermissionEvaluationInput = {
   externalRead?: unknown;
   projectGuards?: readonly PathGuard[];
   projectReadTree?: boolean;
-  projectCommand?: { guard: PathGuard; target: Extract<ProjectPermissionTarget, { tool: 'Bash' }> };
+  projectCommand?: {
+    mode?: CommandSandboxMode;
+    guard: PathGuard;
+    target: BashTarget;
+    shellLine?: string | undefined;
+  };
   projectStdin?: {
     rootId: string | undefined;
-    target: Extract<ProjectPermissionTarget, { tool: 'Bash' }>;
+    target: BashTarget;
+    shellLine?: string | undefined;
   };
   /** A sealed, execution-specific Workspace such as a Team Worker isolation root. */
   workspace?: EffectiveWorkspaceSet;
@@ -456,21 +497,30 @@ export class PermissionBroker {
       const settings = this.settingsForRoot(workspace, projectCommand.guard.rootId);
       if (!settings || !workspace) return 'deny';
       const target = projectCommand.target;
+      const mayAllow = projectCommand.mode === 'sandboxed';
+      if (projectCommand.shellLine !== undefined) {
+        const decision = projectShellDecision(settings, projectCommand.shellLine, target);
+        return decision === 'allow' && !mayAllow ? null : decision;
+      }
       // A PATH entry can be a Workspace folder on Windows. A project-built namesake must not
       // inherit an allow written for an installed program on the machine.
       const inWorkspace = workspace.roots.some((root) => {
         const name = relative(root.path, target.executable);
         return !isAbsolute(name) && name !== '..' && !name.startsWith('..' + sep);
       });
-      return matchProjectPermissionRules(
+      const decision = matchProjectPermissionRules(
         settings,
         inWorkspace ? { ...target, trustedExecutableName: undefined } : target,
       );
+      return decision === 'allow' && !mayAllow ? null : decision;
     }
     if (projectStdin) {
       // stdin carries new instructions for an existing process. Its parent's allow never grants it.
       const settings = this.settingsForRoot(workspace, projectStdin.rootId);
-      return !settings || matchProjectPermissionRules(settings, projectStdin.target) === 'deny'
+      return !settings ||
+        (projectStdin.shellLine === undefined
+          ? matchProjectPermissionRules(settings, projectStdin.target)
+          : projectShellDecision(settings, projectStdin.shellLine, projectStdin.target)) === 'deny'
         ? 'deny'
         : null;
     }
@@ -544,14 +594,7 @@ export class PermissionBroker {
         rememberedGrants: grants,
         allowRules: [
           ...(input.basePolicy.allowRules ?? []),
-          ...expanded.allowRules.filter(
-            (rule) =>
-              !(
-                stored.preset === 'auto' &&
-                input.reviewWorkspaceRead &&
-                rule.auditReason === 'preset_auto_safe'
-              ),
-          ),
+          ...expanded.allowRules,
           ...(projectDecision === 'allow' ? [projectRule] : []),
         ],
         immutableDeny: [

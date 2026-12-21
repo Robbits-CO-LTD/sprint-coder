@@ -323,6 +323,7 @@ describe('Turn text through the registered IPC handler', () => {
         teamTurn,
         [],
         expect.any(Function),
+        undefined,
       );
     },
   );

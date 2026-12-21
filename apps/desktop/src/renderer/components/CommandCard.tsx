@@ -6,6 +6,7 @@ import { WorkerAvatar } from './WorkerAvatar';
 import {
   commandDurationMs,
   exactArgvDisplay,
+  shellLineOf,
   projectCommandLines,
 } from '../store/command-projection';
 
@@ -44,9 +45,10 @@ export function CommandCard({
   const loadingRef = useRef(false);
   const targetOutputSeqRef = useRef(tail.lastOutputSeq);
   targetOutputSeqRef.current = tail.lastOutputSeq;
+  const shellLine = shellLineOf(command.executable, command.argv);
   const exactCommand = useMemo(
-    () => exactArgvDisplay(command.executable, command.argv),
-    [command.argv, command.executable],
+    () => shellLine ?? exactArgvDisplay(command.executable, command.argv),
+    [command.argv, command.executable, shellLine],
   );
 
   useEffect(() => {
@@ -118,7 +120,7 @@ export function CommandCard({
         <code>{command.cwd}</code>
       </div>
       <div className="command-card__fact">
-        <span>argv</span>
+        <span>{shellLine === null ? 'argv' : 'cmd'}</span>
         <code>{exactCommand}</code>
         <button
           type="button"

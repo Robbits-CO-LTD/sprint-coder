@@ -88,6 +88,41 @@ fn main() -> ExitCode {
             images,
         );
     }
+    #[cfg(target_os = "macos")]
+    if args.len() >= 10
+        && args[1] == "--exec"
+        && matches!(
+            args[2].as_str(),
+            "workspace-write" | "workspace-write-network"
+        )
+        && args[4] == "--protected-home"
+        && args[6] == "--workspace-root"
+    {
+        let mut roots = Vec::new();
+        let mut index = 6;
+        while args.get(index).map(String::as_str) == Some("--workspace-root") {
+            let Some(path) = args.get(index + 1).map(Path::new) else {
+                return ExitCode::from(64);
+            };
+            // Main supplies canonical directories. Never follow a replacement symlink here.
+            if !valid_workspace_root(path) {
+                return ExitCode::from(66);
+            }
+            roots.push(path.to_owned());
+            index += 2;
+        }
+        if index + 1 >= args.len() || args[index] != "--" {
+            return ExitCode::from(64);
+        }
+        return execute_macos_workspace_command(
+            Path::new(&args[3]),
+            Path::new(&args[5]),
+            &args[index + 1],
+            &args[index + 2..],
+            args[2] == "workspace-write-network",
+            &roots,
+        );
+    }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if args.len() >= 8
         && args[1] == "--exec"
@@ -233,7 +268,7 @@ fn execute_workspace_command(
     executable: &str,
     argv: &[String],
 ) -> ExitCode {
-    execute_macos_workspace_command(root, protected_home, executable, argv, false)
+    execute_macos_workspace_command(root, protected_home, executable, argv, false, &[])
 }
 
 #[cfg(target_os = "macos")]
@@ -243,14 +278,34 @@ fn execute_network_workspace_command(
     executable: &str,
     argv: &[String],
 ) -> ExitCode {
-    execute_macos_workspace_command(root, protected_home, executable, argv, true)
+    execute_macos_workspace_command(root, protected_home, executable, argv, true, &[])
 }
+
+/// Seatbelt regex filters do not honor inline ignore-case flags. Spell out ASCII case
+/// variants for the names, including on case-insensitive filesystems.
+#[cfg(target_os = "macos")]
+fn any_case(names: &str) -> String {
+    names
+        .chars()
+        .map(|character| {
+            if character.is_ascii_lowercase() {
+                format!("[{character}{}]", character.to_ascii_uppercase())
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Files that match a credential name but hold nothing secret. OpenSSL, Homebrew's Node and
+/// Python's certifi keep their public CA list in a `.pem`; without it every HTTPS request fails.
+#[cfg(target_os = "macos")]
+const PUBLIC_FILES: &str = "(cert|certs|cacert|cacerts|ca|ca-certs?|ca-certificates|ca-bundle|tls-ca-bundle|roots?)[.]pem|[.]env[.](example|sample|template)";
 
 #[cfg(target_os = "macos")]
 fn macos_credential_deny_rules() -> String {
     let mut policy = String::new();
-    // Seatbelt regex filters do not honor inline ignore-case flags. Spell out ASCII case
-    // variants for the credential names, including on case-insensitive filesystems.
+    let public = any_case(PUBLIC_FILES);
     for (names, directory) in [
         (
             "[.]ssh|[.]aws|[.]gnupg|[.]kube|[.]codex|[.]claude|[.]vite-user-data|[.]config/(gcloud|gh)|library/keychains",
@@ -269,16 +324,7 @@ fn macos_credential_deny_rules() -> String {
             false,
         ),
     ] {
-        let pattern: String = names
-            .chars()
-            .map(|character| {
-                if character.is_ascii_lowercase() {
-                    format!("[{character}{}]", character.to_ascii_uppercase())
-                } else {
-                    character.to_string()
-                }
-            })
-            .collect();
+        let pattern = any_case(names);
         if directory {
             policy.push_str(&format!(
                 " (deny file-read* file-write* (regex #\"(^|/)({pattern})(/|$)\"))"
@@ -286,7 +332,7 @@ fn macos_credential_deny_rules() -> String {
         } else {
             // Names like "token" can also be ordinary source directories.
             policy.push_str(&format!(
-                " (deny file-read* file-write* (require-all (vnode-type REGULAR-FILE) (regex #\"(^|/)({pattern})$\")))"
+                " (deny file-read* file-write* (require-all (vnode-type REGULAR-FILE) (regex #\"(^|/)({pattern})$\") (require-not (regex #\"(^|/)({public})$\"))))"
             ));
         }
     }
@@ -294,35 +340,89 @@ fn macos_credential_deny_rules() -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn execute_macos_workspace_command(
+fn macos_workspace_policy(
     root: &Path,
+    extra_roots: &[std::path::PathBuf],
     protected_home: &Path,
-    executable: &str,
-    argv: &[String],
     allow_network: bool,
-) -> ExitCode {
-    use std::os::unix::process::CommandExt;
-    let Ok(root) = fs::canonicalize(root) else {
-        return ExitCode::from(66);
-    };
-    let Ok(protected_home) = fs::canonicalize(protected_home) else {
-        return ExitCode::from(66);
-    };
-    let mut policy = format!(
-        "(version 1) (allow default) (deny file-write* (require-all (require-not (subpath {:?})) (require-not (literal \"/dev/null\")) (require-not (literal \"/dev/tty\"))))",
-        root
+) -> String {
+    let mut policy = String::from(
+        r#"(version 1) (allow default) (deny file-write*)
+        (allow file-write* (literal "/dev/null") (literal "/dev/tty")
+          (subpath "/private/tmp") (subpath "/private/var/folders"))
+        (deny lsopen) (deny appleevent-send) (deny job-creation)
+        (deny mach-lookup (global-name "com.apple.coreservices.appleevents"))"#,
     );
-    policy.push_str(&macos_credential_deny_rules());
     if allow_network {
-        policy.push_str(" (deny network-inbound)");
-        policy.push_str(&format!(
-            " (deny file-read* file-write* (require-all (subpath {:?}) (require-not (subpath {:?}))))",
-            protected_home.join(".sprintcoder"),
-            protected_home.join(".sprintcoder/skills/created")
-        ));
+        policy.push_str(
+            r#" (allow network-outbound network-bind network-inbound)
+            (deny network-outbound (remote unix-socket))
+            (allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+            (allow network-outbound (remote unix-socket (subpath "/private/var/folders")))"#,
+        );
     } else {
         policy.push_str(" (deny network*)");
     }
+    for path in std::iter::once(root).chain(extra_roots.iter().map(|p| p.as_path())) {
+        policy.push_str(&format!(" (allow file-write* (subpath {path:?}))"));
+        if allow_network {
+            policy.push_str(&format!(
+                " (allow network-outbound (remote unix-socket (subpath {path:?})))"
+            ));
+        }
+    }
+    // Only downloads and build state. A folder on the person's PATH (~/Library/pnpm, ~/.yarn/bin)
+    // or one read as startup scripts (~/.gradle/init.d) would let a sandboxed command leave code
+    // that later runs outside the sandbox. ~/.cache holds both kinds (prompt scripts, Corepack), so
+    // only the package caches in it are listed.
+    for cache in [
+        ".npm",
+        ".cache/deno",
+        ".cache/electron",
+        ".cache/go-build",
+        ".cache/huggingface",
+        ".cache/node-gyp",
+        ".cache/pip",
+        ".cache/pnpm",
+        ".cache/prisma",
+        ".cache/puppeteer",
+        ".cache/pypoetry",
+        ".cache/torch",
+        ".cache/uv",
+        ".cache/yarn",
+        ".yarn/berry",
+        ".pnpm-store",
+        ".bun/install/cache",
+        ".cargo/registry",
+        ".cargo/git",
+        ".gradle/caches",
+        ".gradle/daemon",
+        ".gradle/native",
+        ".gradle/notifications",
+        ".gradle/wrapper/dists",
+        ".m2/repository",
+        ".m2/wrapper/dists",
+        ".ivy2/cache",
+        "go/pkg",
+        ".local/share/pnpm/store",
+        ".local/state/pnpm",
+        "Library/Caches",
+        "Library/pnpm/store",
+        ".node-gyp",
+        ".electron-gyp",
+    ] {
+        policy.push_str(&format!(
+            " (allow file-write* (subpath {:?}))",
+            protected_home.join(cache)
+        ));
+    }
+    // Seatbelt uses the last matching rule, even inside writable workspaces and caches.
+    policy.push_str(&macos_credential_deny_rules());
+    policy.push_str(&format!(
+        " (deny file-read* file-write* (require-all (subpath {:?}) (require-not (subpath {:?}))))",
+        protected_home.join(".sprintcoder"),
+        protected_home.join(".sprintcoder/skills/created")
+    ));
     for protected in [
         ".ssh",
         ".aws",
@@ -351,6 +451,36 @@ fn execute_macos_workspace_command(
             " (deny file-read* file-write* (literal {protected:?}))"
         ));
     }
+    policy
+}
+
+#[cfg(target_os = "macos")]
+fn valid_workspace_root(path: &Path) -> bool {
+    path.is_absolute()
+        && path.parent().is_some()
+        && path.is_dir()
+        && fs::canonicalize(path).is_ok_and(|canonical| canonical == path)
+}
+
+#[cfg(target_os = "macos")]
+fn execute_macos_workspace_command(
+    root: &Path,
+    protected_home: &Path,
+    executable: &str,
+    argv: &[String],
+    allow_network: bool,
+    extra_roots: &[std::path::PathBuf],
+) -> ExitCode {
+    use std::os::unix::process::CommandExt;
+    if !valid_workspace_root(root) {
+        return ExitCode::from(66);
+    }
+    let Ok(protected_home) = fs::canonicalize(protected_home) else {
+        return ExitCode::from(66);
+    };
+    // The policy allows only folders inside it, so a tool could not make it on a new Mac.
+    let _ = fs::create_dir(protected_home.join(".cache"));
+    let policy = macos_workspace_policy(root, extra_roots, &protected_home, allow_network);
     let error = Command::new("/usr/bin/sandbox-exec")
         .args(["-p", &policy, "--", executable])
         .args(argv)
@@ -1082,6 +1212,129 @@ mod tests {
     }
 
     #[test]
+    fn policy_keeps_denies_after_writable_roots() {
+        let home = Path::new("/Users/fixture");
+        assert!(!valid_workspace_root(Path::new("/")));
+        assert!(!valid_workspace_root(Path::new(".")));
+        for network in [true, false] {
+            let policy =
+                macos_workspace_policy(Path::new("/first"), &["/second".into()], home, network);
+            for required in [
+                "(deny lsopen)",
+                "(deny appleevent-send)",
+                "(deny job-creation)",
+                "com.apple.coreservices.appleevents",
+                "/second",
+                "/private/tmp",
+                "/private/var/folders",
+                ".cargo/registry",
+                ".npm",
+                "Library/Caches",
+            ] {
+                assert!(policy.contains(required), "missing {required}");
+            }
+            assert!(
+                policy.find(".m2/settings.xml").unwrap()
+                    > policy.rfind("(allow file-write*").unwrap()
+            );
+            assert_eq!(policy.contains("(deny network*)"), !network);
+            assert_eq!(
+                policy.contains("(deny network-outbound (remote unix-socket))"),
+                network
+            );
+            assert_eq!(policy.contains("mDNSResponder"), network);
+        }
+    }
+
+    #[test]
+    fn workspace_policy_allows_temp_and_denies_credentials_in_both_modes() {
+        let dir = std::env::temp_dir().join(format!("sprint-coder-policy-{}", std::process::id()));
+        fs::create_dir_all(dir.join(".ssh")).unwrap();
+        fs::write(dir.join(".ssh/fixture"), b"fixture").unwrap();
+        for network in [true, false] {
+            let policy = macos_workspace_policy(&dir, &[], &dir, network);
+            let result = Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &policy, "--", "/bin/sh", "-c",
+                r#"f=$(/usr/bin/mktemp) && /bin/rm "$f" && ! /bin/cat "$1/.ssh/fixture" >/dev/null"#, "test"])
+                .arg(&dir).output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn caches_are_writable_but_not_the_folders_that_run_later() {
+        // Not a temp folder the policy makes writable, nor the checkout: its own path may hold a
+        // name the credential rules deny (`.claude/worktrees`).
+        let home =
+            Path::new("/private/var/tmp").join(format!("sprint-coder-home-{}", std::process::id()));
+        let root = home.join("work");
+        fs::create_dir_all(&root).unwrap();
+        let policy = macos_workspace_policy(&root, &[], &home, true);
+        let run = |script: &str| {
+            let output = Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &policy, "--", "/bin/sh", "-c", script])
+                .current_dir(&home)
+                .output()
+                .unwrap();
+            // Shown only when the test fails.
+            eprintln!("{script}: {}", String::from_utf8_lossy(&output.stderr));
+            output.status.success()
+        };
+        for parent in [
+            "Library/pnpm",
+            ".local/share/pnpm",
+            ".gradle",
+            ".gradle/wrapper",
+            ".m2",
+            ".yarn",
+            ".cache/node",
+        ] {
+            fs::create_dir_all(home.join(parent)).unwrap();
+        }
+        for cache in [
+            "Library/pnpm/store",
+            ".local/share/pnpm/store",
+            ".gradle/caches",
+            ".gradle/wrapper/dists",
+            ".m2/repository",
+            ".npm",
+            ".cache/uv",
+            ".cache/pip",
+        ] {
+            assert!(
+                run(&format!("/bin/mkdir {cache} && /usr/bin/touch {cache}/a")),
+                "{cache} must be writable"
+            );
+        }
+        for file in [
+            "Library/pnpm/git",
+            ".local/share/pnpm/node",
+            ".gradle/init.gradle",
+            ".gradle/gradle.properties",
+            ".m2/extensions.xml",
+            ".zshrc",
+            ".cache/p10k-instant-prompt-user.zsh",
+        ] {
+            assert!(!run(&format!("/usr/bin/touch {file}")), "{file}");
+        }
+        for folder in [
+            ".gradle/init.d",
+            ".yarn/bin",
+            ".local/share/uv",
+            ".local/bin",
+            ".cache/node/corepack",
+        ] {
+            assert!(!run(&format!("/bin/mkdir {folder}")), "{folder}");
+        }
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn credential_files_are_unreadable_without_network() {
         let dir = std::env::temp_dir().join(format!("sprint-coder-cred-{}", std::process::id()));
         fs::create_dir_all(dir.join(".config/gh")).unwrap();
@@ -1090,10 +1343,19 @@ mod tests {
             dir.join(".git-credentials"),
             dir.join(".npmrc"),
             dir.join(".env"),
+            dir.join(".env.local"),
+            dir.join("key.pem"),
+            dir.join("privkey.pem"),
+            dir.join("server.key"),
             dir.join(".config/gh/hosts.yml"),
         ];
-        let allowed = dir.join("notes.txt");
-        for file in denied.iter().chain(std::iter::once(&allowed)) {
+        let allowed = [
+            dir.join("notes.txt"),
+            dir.join("cert.pem"),
+            dir.join("cacert.pem"),
+            dir.join(".env.example"),
+        ];
+        for file in denied.iter().chain(&allowed) {
             fs::write(file, "secret").unwrap();
         }
         // Same shape as the no-network policy built in execute_macos_workspace_command.
@@ -1104,7 +1366,12 @@ mod tests {
         for file in &denied {
             assert!(!read_under_policy(&policy, file), "{file:?} must be denied");
         }
-        assert!(read_under_policy(&policy, &allowed));
+        for file in &allowed {
+            assert!(
+                read_under_policy(&policy, file),
+                "{file:?} must be readable"
+            );
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

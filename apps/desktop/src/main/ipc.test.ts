@@ -135,6 +135,7 @@ import {
 import { assistantPreferencesPromptContent } from './assistant-preferences-prompt';
 import {
   confirmFullAccessOnce,
+  commandPermissions,
   contextFragmentsForRuntime,
   cancelRuntimeWithFinalCleanup,
   fileEditTrackingKey,
@@ -999,6 +1000,23 @@ describe('Project protected-folder warning (issue #830)', () => {
 });
 
 describe('Full Access confirmation', () => {
+  it('asks existing users once on the next explicit Full selection, even with the previous database acknowledgement', async () => {
+    const profile = await mkdtemp(join(tmpdir(), 'sc-risk-'));
+    const persistence = {
+      hasAcknowledgedFullAccessRisk: () => true,
+      acknowledgeFullAccessRisk: vi.fn(),
+    };
+    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    try {
+      await expect(confirmFullAccessOnce(persistence, confirm, profile)).rejects.toThrow();
+      await confirmFullAccessOnce(persistence, confirm, profile);
+      await confirmFullAccessOnce(persistence, confirm, profile);
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(persistence.acknowledgeFullAccessRisk).toHaveBeenCalledOnce();
+    } finally {
+      await rm(profile, { recursive: true, force: true });
+    }
+  });
   it('asks once and remembers the confirmation for later Tasks', async () => {
     let acknowledged = false;
     const persistence = {
@@ -4259,9 +4277,9 @@ describe('Main image attachment dispatch boundary', () => {
     }
   });
 
-  it('publishes a durable approval request when an Auto workspace read review times out', async () => {
-    const root = await realpath(await mkdtemp(join(process.cwd(), '.review-timeout-')));
-    const abort = new AbortController();
+  it('dispatches ordinary Auto workspace reads without a reviewer or an approval card', async () => {
+    const root = await realpath(await mkdtemp(join(process.cwd(), '.auto-read-')));
+    const review = vi.fn().mockRejectedValue(new Error('unexpected review'));
     try {
       await writeFile(join(root, 'fixture.txt'), 'fixture');
       const workspace: EffectiveWorkspaceSet = {
@@ -4284,10 +4302,7 @@ describe('Main image attachment dispatch boundary', () => {
       const publish = vi.fn();
       Object.assign(router, {
         managedWorkerCall: new Map(),
-        autoReviewer: AutoReviewer.createForTesting({
-          model: () => new Promise(() => undefined),
-          timeoutMs: 5,
-        }),
+        autoReviewer: { review },
         publish: vi.fn(),
         permissionBroker: new PermissionBroker({
           getPermissionPolicy: () => ({
@@ -4298,28 +4313,18 @@ describe('Main image attachment dispatch boundary', () => {
           }),
           listPermissionGrants: () => [],
           readTurnWorkspaceSetForTask: () => workspace,
+          recordPermissionAudit: vi.fn(),
           commitPermissionEvaluation,
         } as never),
       });
       const coordinator = new ApprovalCoordinator({
         persistence: {
-          requestApproval: (input) => ({
-            approval: {
-              id: input.id,
-              taskId: input.taskId,
-              turnId: input.turnId,
-              callId: input.callId,
-              policyEpoch: input.policyEpoch,
-              challenge: input.challenge,
-              revision: 0,
-              state: 'pending',
-              decision: null,
-            },
-            event: { type: 'approval.requested', taskId: input.taskId, turnId: input.turnId },
-          }),
+          requestApproval: () => {
+            throw new Error('unexpected card');
+          },
           getApproval: () => undefined,
           resolveApproval: () => {
-            throw new Error('This fixture leaves the approval unanswered');
+            throw new Error('unexpected card');
           },
           cancelPendingApprovalForCall: () => null,
         },
@@ -4344,34 +4349,23 @@ describe('Main image attachment dispatch boundary', () => {
         policyEpoch: 1,
       };
       harness.startTurn(context, 'codex');
-      const pending = harness.broker
-        .dispatch({
-          ...context,
-          callId: 'read-call',
-          providerName: 'read_file',
-          input: { path: 'fixture.txt' },
-          signal: abort.signal,
-        })
-        .then(
-          (value) => ({ value }),
-          (error: unknown) => ({ error }),
-        );
       try {
-        await vi.waitFor(() =>
-          expect(publish).toHaveBeenCalledWith(expect.objectContaining({ state: 'pending' }), {
-            type: 'approval.requested',
-            taskId: 'task',
-            turnId: 'parent-turn',
-          }),
-        );
-        expect(commitPermissionEvaluation.mock.calls[0]?.[2]).toMatchObject({
-          decision: 'approval_required',
-          reason: 'reviewer_escalated_timeout',
-          reviewerAudit: { decision: 'timeout' },
-        });
+        for (const [providerName, input, expected] of [
+          ['read_file', { path: 'fixture.txt' }, { content: 'fixture' }],
+          ['list_workspace', {}, { entries: [{ name: 'fixture.txt' }] }],
+          ['search_workspace', { query: 'fixture' }, { matches: [{ path: 'fixture.txt' }] }],
+        ] as const) {
+          await expect(
+            harness.broker.dispatch({ ...context, callId: providerName, providerName, input }),
+          ).resolves.toMatchObject(expected);
+        }
+        expect(review).not.toHaveBeenCalled();
+        expect(publish).not.toHaveBeenCalled();
+        expect(commitPermissionEvaluation).toHaveBeenCalledTimes(3);
+        for (const call of commitPermissionEvaluation.mock.calls) {
+          expect(call[2]).toMatchObject({ decision: 'allow', reason: 'preset_auto_safe' });
+        }
       } finally {
-        abort.abort();
-        expect(await pending).toHaveProperty('error');
         await harness.dispose();
       }
     } finally {
@@ -5205,12 +5199,13 @@ describe('Main image attachment dispatch boundary', () => {
         expect(cards[0]).toMatchObject({ turnId: 'turn-parent', capability: 'workspace.write' });
         expect(applied).not.toHaveBeenCalled();
         decide(cards[0]!, 'allow_task');
-        await expect(first).rejects.toThrow('edit applied (test stub)');
+        // A failed create reports only that it failed; `applied` is what shows the write got through.
+        await expect(first).rejects.toThrow('Workspace tool execution failed');
         expect(applied).toHaveBeenCalledTimes(1);
         expect(grants).toHaveLength(1);
 
         // The same operation again in this Task goes through without a card, on the Task grant.
-        await expect(write('call-2', 'a.txt')).rejects.toThrow('edit applied (test stub)');
+        await expect(write('call-2', 'a.txt')).rejects.toThrow('Workspace tool execution failed');
         expect(cards).toHaveLength(1);
         expect(applied).toHaveBeenCalledTimes(2);
         expect(evaluations).toEqual(['approval_policy_ask', 'remembered_grant']);
@@ -11366,5 +11361,198 @@ describe('completed file edit frames', () => {
       expect(quarantined.startNextQueued).not.toHaveBeenCalled();
       expect(installing.startNextQueued).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('managed command permission boundary', () => {
+  it('does not use Full or escalation to restore revoked network or external write access', () => {
+    const permissions = (preset: AccessPreset, ...revokedCapabilities: Capability[]) =>
+      commandPermissions({ preset, revokedCapabilities, policyEpoch: 1 }, 1);
+    for (const preset of ['ask', 'auto'] as const) {
+      expect(permissions(preset)).toEqual({ network: true, full: false, escalation: 'ask' });
+      expect(permissions(preset, 'network.fetch')).toEqual({
+        network: false,
+        full: false,
+        escalation: 'deny',
+      });
+    }
+    expect(permissions('full').full).toBe(true);
+    for (const revoked of [
+      'network.fetch',
+      'filesystem.external.write',
+      'shell.execute',
+    ] as const) {
+      expect(permissions('full', revoked)).toEqual({
+        full: false,
+        network: false,
+        escalation: 'ignore',
+      });
+    }
+  });
+
+  it('uses the sealed mode for auto, project rules, stdin and revocation without invoking the reviewer', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'sc-permission-')));
+    try {
+      const { createManagedStdinRequest } = await import('./managed-command-stdin');
+      const { WRITE_STDIN_TOOL } = await import('./default-tools');
+      const registry = new ToolRegistry();
+      registry.register(MANAGED_EXEC_COMMAND_TOOL);
+      registry.register(WRITE_STDIN_TOOL);
+      const entries = registry.createSnapshot({
+        providerId: 'mock',
+        workspaceId: 'workspace',
+      }).entries;
+      const router = Object.create(IpcRouter.prototype) as {
+        evaluateToolPermission(
+          request: ToolAuthorizationRequest,
+          capability: Capability,
+        ): Promise<ToolAuthorizationDecision>;
+      };
+      let preset: AccessPreset = 'auto';
+      let epoch = 1;
+      const revoked: Capability[] = [];
+      const review = vi.fn(async () => {
+        throw new Error('unexpected reviewer');
+      });
+      const rules = {
+        valid: true,
+        digest: 'digest',
+        allow: ['Bash(echo *)'],
+        deny: ['Bash(rm *)'],
+      };
+      Object.assign(router, {
+        managedWorkerCall: new Map(),
+        commandSandboxCapability: { available: true },
+        autoReviewer: { review },
+        permissionBroker: new PermissionBroker(
+          {
+            getPermissionPolicy: () => ({
+              preset,
+              policyEpoch: epoch,
+              expandedPolicy: expandAccessPreset(preset),
+              revokedCapabilities: revoked,
+            }),
+            listPermissionGrants: () => [],
+            commitPermissionEvaluation: vi.fn(),
+            recordPermissionAudit: vi.fn(),
+            readTurnWorkspaceSetForTask: () => ({
+              primaryRootId: 'root',
+              roots: [{ rootId: 'root', path: root }],
+            }),
+          } as never,
+          undefined,
+          { snapshot: () => rules, snapshotGlobal: () => rules },
+        ),
+      });
+      const authorize = (input: unknown, providerName = 'exec_command') =>
+        router.evaluateToolPermission(
+          {
+            context: { taskId: 'task', turnId: 'turn', workspaceId: 'workspace', policyEpoch: 1 },
+            callId: 'call',
+            entry: entries.find((e) => e.providerName === providerName)!,
+            input,
+          },
+          'shell.execute',
+        );
+      const prepare = (shellLine: string, mode: 'sandboxed' | 'escalated' | 'full' = 'sandboxed') =>
+        prepareExecutionSpec({
+          workspacePath: root,
+          executable: process.execPath,
+          argv: ['-c', shellLine],
+          shellLine,
+          mode,
+        });
+      const spec = await prepare('echo ok');
+      const result = await authorize(spec);
+      expect(result.reason).toBe(
+        process.platform === 'linux' ? 'project_settings_allow' : 'preset_auto_sandboxed_command',
+      );
+      expect(result.beforeExecute?.()).toBe(true);
+      expect(result.checkProjectSettings?.()).toBe(true);
+      epoch++;
+      expect(result.checkProjectSettings?.()).toBe(false);
+      expect(result.beforeExecute?.()).toBe(false);
+      epoch--;
+      if (process.platform !== 'linux') {
+        const stdin = createManagedStdinRequest({
+          chars: 'abc',
+          close: false,
+          command: {
+            mode: 'sandboxed',
+            rootId: 'root',
+            sessionId: 'test',
+            executable: spec.absoluteExecutable,
+            argv: spec.argv,
+            cwd: root,
+          },
+        });
+        expect(await authorize(stdin, 'write_stdin')).toMatchObject({
+          decision: 'allow',
+          reason: 'preset_auto_sandboxed_command',
+        });
+      }
+      for (const line of [
+        'a && rm x',
+        'echo ok; X=value rm *.tmp',
+        'echo ok | (rm "a b")',
+        'echo ok\nrm x',
+        'a & rm x',
+        'if true; then rm x; fi',
+        'for f in a; do rm "$f"; done',
+        'out="$(rm x)"',
+        // PowerShell reads a backtick as an escape, so nothing runs there.
+        ...(process.platform === 'win32' ? [] : ['echo `rm x`']),
+        '{ rm x; }',
+      ])
+        expect(await authorize(await prepare(line))).toMatchObject({
+          decision: 'deny',
+          reason: 'project_settings_deny',
+        });
+      revoked.push('shell.execute');
+      expect(await authorize(spec)).toMatchObject({
+        decision: 'deny',
+        reason: 'capability_revoked',
+      });
+      revoked.pop();
+      for (const value of ['auto', 'ask'] as const) {
+        preset = value;
+        expect(await authorize(await prepare('echo ok', 'escalated'))).toMatchObject({
+          decision: 'approval_required',
+        });
+        expect(await authorize(await prepare('a && rm x', 'escalated'))).toMatchObject({
+          decision: 'deny',
+        });
+      }
+      expect(await authorize(await prepare('echo a && echo b'))).toMatchObject({
+        decision: 'allow',
+        reason: 'project_settings_allow',
+      });
+      for (const line of [
+        'echo *',
+        'echo a && unknown',
+        'echo $(unknown)',
+        'PATH=. echo a',
+        'if echo a; then echo b; fi',
+      ])
+        expect(await authorize(await prepare(line))).toMatchObject({
+          decision: 'approval_required',
+        });
+      preset = 'full';
+      for (const line of [
+        'a && rm x',
+        'if true; then rm x; fi',
+        'for f in a; do rm "$f"; done',
+        'out="$(rm x)"',
+        // PowerShell reads a backtick as an escape, so nothing runs there.
+        ...(process.platform === 'win32' ? [] : ['echo `rm x`']),
+      ])
+        expect(await authorize(await prepare(line, 'full'))).toMatchObject({
+          decision: 'deny',
+          reason: 'project_settings_deny',
+        });
+      expect(review).not.toHaveBeenCalled();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

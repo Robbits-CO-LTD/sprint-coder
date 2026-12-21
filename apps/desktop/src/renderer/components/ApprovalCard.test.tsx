@@ -70,6 +70,33 @@ describe('ApprovalCard user input mode', () => {
   });
 });
 
+describe('ApprovalCard of a shell command', () => {
+  it('shows the typed line and folder, and keeps the raw record one click away', () => {
+    const html = renderToStaticMarkup(
+      <ApprovalCard
+        approval={{
+          ...approval,
+          toolName: 'exec_command',
+          capability: 'shell.execute',
+          reason: 'Tool exec_command requests shell.execute',
+          execution: JSON.stringify({
+            argv: ['-c', 'cp a.txt ../out.txt'],
+            cwd: '/work/app',
+            executable: '/bin/zsh',
+          }),
+        }}
+        busy={false}
+        onDecision={() => undefined}
+      />,
+    );
+    expect(html).toContain('data-testid="approval-shell-command">cp a.txt ../out.txt</code>');
+    expect(html).toContain('<code>/work/app</code>');
+    expect(html).toContain('実行内容をすべて表示');
+    expect(html).not.toContain('argv');
+    expect(html).not.toContain('requests shell.execute');
+  });
+});
+
 describe('ApprovalCard of a Team Worker’s call', () => {
   const write: ApprovalSummary = {
     ...approval,

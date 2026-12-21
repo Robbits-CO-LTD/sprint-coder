@@ -61,7 +61,9 @@ it.each(['body', 'add-action'] as const)(
 
     const textarea = container.querySelector('textarea')!;
     const content = textarea.value;
-    const addAction = container.querySelector<HTMLButtonElement>('button[aria-label="操作を追加"]')!;
+    const addAction = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="操作を追加"]',
+    )!;
     textarea.focus();
     expect(document.activeElement).toBe(textarea);
     await send();

@@ -4,6 +4,7 @@ import {
   COMMAND_VISUAL_ROW_CHAR_LIMIT,
   commandDurationMs,
   exactArgvDisplay,
+  shellLineOf,
   projectCommandLines,
 } from './command-projection';
 import type { CommandTailProjection } from './command-projection';
@@ -102,6 +103,23 @@ describe('Command Card projection', () => {
       { text: '20%', complete: false },
     ]);
     expect(projectCommandLines(outputs).map(({ text }) => text)).toEqual(['10%', '↵ 20%']);
+  });
+
+  it('shows a shell command as the line that was typed, and nothing else that way', () => {
+    expect(shellLineOf('/bin/zsh', ['-c', 'npm install && npm test'])).toBe(
+      'npm install && npm test',
+    );
+    expect(
+      shellLineOf('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        'npm test',
+      ]),
+    ).toBe('npm test');
+    expect(shellLineOf('/bin/zsh', ['-c', 'echo "$0"', 'extra'])).toBeNull();
+    expect(shellLineOf('/usr/bin/git', ['-c', 'x'])).toBeNull();
   });
 
   it('renders exact argv as an unambiguous JSON array and computes bounded duration', () => {

@@ -1,4 +1,5 @@
 import { accessToolLabel } from '../lib/access-labels';
+import { shellLineOf } from '../store/command-projection';
 import { APPROVAL_DECISION_FAILED_MESSAGE } from '../../approval-feedback';
 import { useEffect, useId, useRef, useState } from 'react';
 import { Monitor, TriangleAlert } from './icons';
@@ -155,6 +156,7 @@ function CommandApprovalCard({
   const userInput =
     approval.toolName === 'request_user_input' ? parseUserInput(approval.execution) : null;
   const stdinNote = standardInputNote(approval);
+  const shellCommand = approvalShellLine(approval);
   // A per-call approval covers everything it keeps, so it cannot be allowed while part of the
   // content is folded away: the rest of a long memory, or a later file of a draft, is exactly where
   // something unread would sit. Deny stays available throughout.
@@ -198,7 +200,9 @@ function CommandApprovalCard({
         </div>
         <span className={`approval-card__risk risk-${approval.risk}`}>{approval.risk}</span>
       </div>
-      {userInput === null && perCall === null ? <p>{approval.reason}</p> : null}
+      {userInput === null && perCall === null && shellCommand === null ? (
+        <p>{approval.reason}</p>
+      ) : null}
       {approval.protectedPlace === undefined ? null : (
         <p className="approval-card__warning" role="note" data-testid="approval-protected-place">
           保護された場所（{approval.protectedPlace}
@@ -239,13 +243,33 @@ function CommandApprovalCard({
           <dt>影響</dt>
           <dd>{perCall?.impact ?? approval.impact}</dd>
         </div>
+        {shellCommand === null ? null : (
+          <>
+            <div>
+              <dt>コマンド</dt>
+              <dd>
+                <code data-testid="approval-shell-command">{shellCommand.line}</code>
+              </dd>
+            </div>
+            {shellCommand.cwd === null ? null : (
+              <div>
+                <dt>実行場所</dt>
+                <dd>
+                  <code>{shellCommand.cwd}</code>
+                </dd>
+              </div>
+            )}
+          </>
+        )}
         <div>
           <dt>{perCall?.contentLabel ?? '実行内容'}</dt>
           <dd>
-            <code className={executionIsLong && !executionExpanded ? 'is-collapsed' : undefined}>
-              {executionIsLong && !executionExpanded ? `${execution.slice(0, 512)}…` : execution}
-            </code>
-            {executionIsLong ? (
+            {shellCommand !== null && !executionExpanded ? null : (
+              <code className={executionIsLong && !executionExpanded ? 'is-collapsed' : undefined}>
+                {executionIsLong && !executionExpanded ? `${execution.slice(0, 512)}…` : execution}
+              </code>
+            )}
+            {executionIsLong || shellCommand !== null ? (
               <button
                 type="button"
                 className="approval-card__disclosure"
@@ -557,6 +581,28 @@ function DesktopStepFacts({
       )}
     </dl>
   );
+}
+
+/** The shell line of a command approval, so the person reads it as typed and not as JSON. */
+function approvalShellLine(approval: ApprovalSummary): { line: string; cwd: string | null } | null {
+  if (approval.capability !== 'shell.execute' || approval.toolName === 'write_stdin') return null;
+  try {
+    const { executable, argv, cwd } = JSON.parse(approval.execution) as {
+      cwd?: unknown;
+      executable?: unknown;
+      argv?: unknown;
+    };
+    if (
+      typeof executable !== 'string' ||
+      !Array.isArray(argv) ||
+      !argv.every((value) => typeof value === 'string')
+    )
+      return null;
+    const line = shellLineOf(executable, argv);
+    return line === null ? null : { line, cwd: typeof cwd === 'string' ? cwd : null };
+  } catch {
+    return null;
+  }
 }
 
 /**

@@ -91,7 +91,7 @@ import {
 } from '@sprint-coder/contracts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { GraphRenderService } from './graph-render';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import {
   basename,
@@ -369,7 +369,7 @@ import {
   type ProviderImageAttachmentCapabilitySnapshot,
 } from './image-attachment-capability';
 import { digestCanonical } from './context-compiler';
-import { createEmptyToolCatalogSnapshot } from './default-tools';
+import { commandResultScope, createEmptyToolCatalogSnapshot } from './default-tools';
 import {
   capturePromptWorkspace,
   discoverWorkspaceRules,
@@ -418,7 +418,7 @@ import { RuntimeHostClient, toRuntimeContextFragment } from './runtime-host';
 import { clampCodexEffort } from './codex-effort';
 import { PermissionBroker, protectedWorkspaceRootDenialReason } from './permission-broker';
 import { ProjectPermissionTrust, projectRuleReviewPages } from './project-permission-trust';
-import { projectCommandFacts } from './command-runner';
+import { projectCommandFacts, warmCommandEnvironment } from './command-runner';
 import { managedStdinAuthorizationFacts } from './managed-command-stdin';
 import {
   ApprovalCoordinator,
@@ -948,9 +948,10 @@ import {
   type TeamMcpToolCapabilities,
 } from '../runtime-host/team-mcp-tool-contract';
 import {
-  PROJECT_MEMORY_MCP_GUIDANCE,
   appendProjectMemoryCandidate,
+  isProjectMemoryGuidance,
   parseProjectMemoryCandidate,
+  projectMemoryGuidance,
 } from './project-memory-guidance';
 import type { RuntimeManagedToolDefinition, RuntimeTeamMcpOption } from '../runtime-host/protocol';
 import { ModelCatalogService, teamModelIdentityKey } from './model-catalog-service';
@@ -1395,6 +1396,7 @@ export class IpcRouter {
   private readonly mailbox = new TaskMailbox();
   private readonly pendingPermissionChanges = new Set<string>();
   private readonly fullAccessConfirmation = new FullAccessConfirmation();
+  private readonly fullAccessRiskDirectory = app.getPath('userData');
   private readonly mockRuntime: MockRuntimeAdapter;
   private readonly codexRuntime: RuntimeHostClient;
   private persistentOffer: { taskId: string; token: string; revision: string } | undefined;
@@ -2309,6 +2311,7 @@ export class IpcRouter {
       },
       this.projectPermissionTrust,
     );
+    void warmCommandEnvironment();
     this.managedCodingHarness = new ManagedCodingHarness({
       revokedCapabilitiesFor: (taskId) =>
         this.persistence.getPermissionPolicy(taskId).revokedCapabilities,
@@ -2373,15 +2376,12 @@ export class IpcRouter {
       command: {
         persistence: this.persistence,
         publish: (event) => this.publish(event),
-        canUseFullAccessCommand: ({ taskId, policyEpoch }) => {
-          const policy = this.persistence.getPermissionPolicy(taskId);
-          return (
-            policy.preset === 'full' &&
-            policy.policyEpoch === policyEpoch &&
-            !policy.revokedCapabilities.includes('network.fetch') &&
-            !policy.revokedCapabilities.includes('filesystem.external.write')
-          );
-        },
+        canUseCommandNetwork: ({ taskId, policyEpoch }) =>
+          commandPermissions(this.persistence.getPermissionPolicy(taskId), policyEpoch).network,
+        commandEscalation: ({ taskId, policyEpoch }) =>
+          commandPermissions(this.persistence.getPermissionPolicy(taskId), policyEpoch).escalation,
+        canUseFullAccessCommand: ({ taskId, policyEpoch }) =>
+          commandPermissions(this.persistence.getPermissionPolicy(taskId), policyEpoch).full,
         workerFor: (turnId, callId) => this.managedWorkerOf(turnId, callId),
         workerSideEffect: (turnId, callId) => this.recordManagedWorkerSideEffect(turnId, callId),
       },
@@ -4109,21 +4109,24 @@ export class IpcRouter {
         if (current.policyEpoch !== input.expectedPolicyEpoch)
           throw new StalePermissionPolicyError();
         if (input.preset === 'full') {
-          await confirmFullAccessOnce(this.persistence, () =>
-            this.fullAccessConfirmation.confirm(async (signal) => {
-              const confirmation = await dialog.showMessageBox(this.window, {
-                signal,
-                type: 'warning',
-                title: 'フルアクセスを有効にしますか？',
-                message: 'フルアクセスはタスクのWorkspace操作を拡張します。',
-                detail: fullAccessConfirmationDetail(process.platform),
-                buttons: ['キャンセル', 'フルアクセスを有効化'],
-                defaultId: 0,
-                cancelId: 0,
-                noLink: true,
-              });
-              return confirmation.response === 1;
-            }),
+          await confirmFullAccessOnce(
+            this.persistence,
+            () =>
+              this.fullAccessConfirmation.confirm(async (signal) => {
+                const confirmation = await dialog.showMessageBox(this.window, {
+                  signal,
+                  type: 'warning',
+                  title: 'フルアクセスを有効にしますか？',
+                  message: 'コマンドが確認なしでサンドボックスの外で実行されます。',
+                  detail: fullAccessConfirmationDetail(process.platform),
+                  buttons: ['キャンセル', 'フルアクセスを有効化'],
+                  defaultId: 0,
+                  cancelId: 0,
+                  noLink: true,
+                });
+                return confirmation.response === 1;
+              }),
+            this.fullAccessRiskDirectory,
           );
         }
         const confirmed = this.permissionBroker.getPolicy(input.taskId);
@@ -6322,7 +6325,9 @@ export class IpcRouter {
         input: request.arguments,
         ...(worker === undefined && onProgress ? { onProgress } : {}),
         // The validated host binding identifies this runtime; provider arguments cannot pick it.
-        ...(worker === undefined ? {} : { resultOrderScope: worker }),
+        ...(worker === undefined
+          ? commandResultScope(request.toolName)
+          : { resultOrderScope: worker }),
         // A Worker call also ends with its Worker Turn (issue #525). The Team MCP signal aborts only
         // when the bridge registration ends (issue #753), and a write can wait on an Approval Card
         // past the Worker's end, so the Worker's own release must cancel it too.
@@ -6817,12 +6822,31 @@ export class IpcRouter {
       executionSpecDigest: facts.specDigest,
       risk: request.entry.risk,
     };
+    const preset = this.permissionBroker.getPolicy(request.context.taskId).preset;
+    const commandMode =
+      request.entry.providerName === 'exec_command'
+        ? projectCommand?.mode
+        : request.entry.providerName === 'write_stdin'
+          ? stdin?.command.mode
+          : undefined;
+    const automaticCommand =
+      preset === 'auto' &&
+      commandMode === 'sandboxed' &&
+      process.platform !== 'linux' &&
+      this.commandSandboxCapability?.available === true &&
+      !this.managedWorkerCall.has(JSON.stringify([request.context.turnId, request.callId])) &&
+      !isDesktopControlCall(request);
+    // Auto reads the disk as freely as its sandboxed commands already do, so asking a reviewer that
+    // sees neither the path nor the reason only produced chance cards. Protected places, deny rules
+    // and a revoked capability are still decided before this grant.
+    const automaticExternalRead =
+      preset === 'auto' &&
+      capability === 'filesystem.external.read' &&
+      externalReadAuthorizationFacts(request.input) !== undefined &&
+      facts.resource.kind === 'external-path' &&
+      facts.resource.classification === 'external';
     const evaluationInput: Parameters<PermissionBroker['evaluate']>[0] = {
       taskId: request.context.taskId,
-      reviewWorkspaceRead:
-        capability === 'workspace.read' &&
-        facts.resource.kind === 'workspace-path' &&
-        request.entry.sideEffect === 'read',
       turnId: request.context.turnId,
       request: {
         ...permissionRequestBase,
@@ -6833,6 +6857,18 @@ export class IpcRouter {
         }),
       },
       basePolicy: {
+        ...(automaticCommand || automaticExternalRead
+          ? {
+              allowRules: [
+                {
+                  capability,
+                  resourceSet: facts.resourceSet,
+                  operations: [facts.operation],
+                  auditReason: automaticCommand ? AUTO_SANDBOX_COMMAND : AUTO_EXTERNAL_READ,
+                },
+              ],
+            }
+          : {}),
         managedDeny: [],
         projectDeny: [],
         parentCeiling: { entries: [ceilingEntry], maxWorkerDepth: 0, maxConcurrentWorkers: 0 },
@@ -6849,6 +6885,7 @@ export class IpcRouter {
         : {
             projectStdin: {
               rootId: stdin.command.rootId,
+              shellLine: stdin.command.shellLine,
               target: {
                 tool: 'Bash' as const,
                 executable: stdin.command.executable,
@@ -6892,7 +6929,6 @@ export class IpcRouter {
     };
     let evaluation = evaluate();
     let reviewerDecision: Awaited<ReturnType<AutoReviewer['review']>> | undefined;
-    const preset = this.permissionBroker.getPolicy(request.context.taskId).preset;
     // A per-call capability is decided by the person on its card outside Full access, so the Auto
     // reviewer is never consulted and no Auto decision is recorded for it (Issue #546).
     // A desktop-control run that only prints its guides, help, version or status needs no card,
@@ -6901,11 +6937,12 @@ export class IpcRouter {
     const autoPreset =
       !isMainOnlyWebTool(request.entry.providerName) &&
       preset === 'auto' &&
+      commandMode !== 'escalated' &&
       !requiresPerCallHumanApproval(capability) &&
       !isProtectedExternalReadAsk(capability, facts.resource) &&
       !isInertDesktopControlCall(request);
     const reviewRequestId = randomUUID();
-    if (evaluation.decision === 'approval_required' && autoPreset) {
+    if (evaluation.decision === 'approval_required' && autoPreset && !automaticCommand) {
       reviewerDecision = await this.autoReviewer.review(
         {
           reviewRequestId,
@@ -6967,6 +7004,16 @@ export class IpcRouter {
     );
     if (committedEvent !== undefined) this.publish(committedEvent);
     const checkProjectSettings = () => {
+      if (commandMode !== undefined) {
+        const currentPolicy = this.permissionBroker.getPolicy(request.context.taskId);
+        if (
+          currentPolicy.policyEpoch !== request.context.policyEpoch ||
+          currentPolicy.preset !== preset ||
+          currentPolicy.revokedCapabilities.includes('shell.execute') ||
+          (automaticCommand && !this.commandSandboxCapability.available)
+        )
+          return false;
+      }
       const current = this.permissionBroker.projectDecision(evaluationInput);
       return evaluation.reason === 'project_settings_allow'
         ? current === 'allow'
@@ -7020,16 +7067,19 @@ export class IpcRouter {
       // The person's own Task grant for this exact desktop-control command, given on its card. The
       // ApprovalCoordinator accepts no other allow for it but the Full preset's own, so it is kept
       // instead of asking again.
-      if (evaluation.reason === 'remembered_grant' && isDesktopControlCall(request))
+      if (
+        evaluation.reason === 'remembered_grant' &&
+        (isDesktopControlCall(request) ||
+          automaticCommand ||
+          (request.entry.providerName === 'exec_command' && commandMode === 'escalated'))
+      )
         return {
           decision: 'allow' as const,
           reason: evaluation.reason,
           beforeExecute: disclosureBoundBeforeExecute,
           checkProjectSettings,
         };
-      // Outside the Full preset, Provider-issued processes are never covered by a preset-wide
-      // silent grant. A policy deny still wins above; only an evaluated allow is upgraded to an
-      // explicit user approval, and the Full preset keeps that allow as the user chose it.
+      // Keep only the evaluated process allows admitted by this preset.
       return requireExplicitProviderCommandApproval(
         {
           decision: 'allow' as const,
@@ -8976,7 +9026,9 @@ export class IpcRouter {
       options.skillCreatorTurn
         ? 'skill-creatorが選択されています。依頼されたSkillをskill_installで直接登録し、結果を伝えてください。team_*ツールは使用しません。'
         : null,
-      options.memoryTurn ? PROJECT_MEMORY_MCP_GUIDANCE : null,
+      options.memoryTurn
+        ? projectMemoryGuidance(this.persistence.getPermissionPolicy(taskId).preset)
+        : null,
     ]
       .filter((item): item is string => item !== null)
       .join('\n\n');
@@ -10924,7 +10976,7 @@ export class IpcRouter {
       const messages = providerMessagesFromContext(context.fragments, currentMessageId);
       const question = messages[index]!;
       messages.unshift(...projectContextProviderMessages(context.projectItems));
-      this.addInitialGuidance(messages, undefined, turn, false, false, false, []);
+      this.addInitialGuidance(messages, undefined, turn, false, false, false, [], () => 'ask');
       return {
         owner,
         task,
@@ -11128,6 +11180,7 @@ export class IpcRouter {
         choice.options.githubSkillInstall,
         toolCalling,
         autoSkills,
+        () => (full ? 'full' : 'auto'),
       );
       const categories = context.fragments.map((fragment) => {
         if (fragment.messageId === currentMessageId) return 'text' as const;
@@ -11242,6 +11295,7 @@ export class IpcRouter {
     githubSkillInstall: boolean,
     toolCalling: boolean | null | undefined,
     autoSkills: readonly PersistedTurnSkill[],
+    preset: () => AccessPreset,
   ) {
     if (!teamRequested && toolCalling !== false && !githubSkillInstall)
       messages.unshift({ role: 'system', content: SKILL_REQUEST_GUIDANCE });
@@ -11256,8 +11310,10 @@ export class IpcRouter {
         ? []
         : providerToolsFromSnapshot(workspaceToolSnapshot)),
     ]);
-    if (roundTools.some((tool) => tool.name === 'project_memory_remember'))
-      messages.unshift({ role: 'system', content: PROJECT_MEMORY_MCP_GUIDANCE });
+    const memoryGuidance = roundTools.some((tool) => tool.name === 'project_memory_remember')
+      ? projectMemoryGuidance(preset())
+      : null;
+    if (memoryGuidance !== null) messages.unshift({ role: 'system', content: memoryGuidance });
     const externalReadText = externalReadGuidance(roundTools);
     if (externalReadText !== null) messages.unshift({ role: 'system', content: externalReadText });
     const workspaceGuidance = providerTurnToolGuidance({
@@ -11399,6 +11455,7 @@ export class IpcRouter {
         options.githubSkillInstall,
         toolCalling,
         autoSkills,
+        () => this.permissionBroker.getPolicy(taskId).preset,
       );
       const { workspaceGuidance, githubGuidance } = guidance;
       let roundTools = guidance.roundTools;
@@ -11977,7 +12034,7 @@ export class IpcRouter {
             for (let index = messages.length - 1; index >= 0; index -= 1)
               if (
                 messages[index]?.content === githubGuidance ||
-                messages[index]?.content === PROJECT_MEMORY_MCP_GUIDANCE ||
+                isProjectMemoryGuidance(messages[index]?.content) ||
                 messages[index]?.content === SKILL_REQUEST_GUIDANCE ||
                 messages[index]?.content === EXTERNAL_READ_GUIDANCE
               )
@@ -13510,16 +13567,46 @@ class FullAccessConfirmationDeclinedError extends Error {}
 class PermissionChangePendingError extends Error {}
 class SteerUnsupportedError extends Error {}
 
+export function commandPermissions(
+  policy: { preset: AccessPreset; policyEpoch: number; revokedCapabilities: readonly Capability[] },
+  epoch: number,
+) {
+  const current =
+    policy.policyEpoch === epoch && !policy.revokedCapabilities.includes('shell.execute');
+  const network = current && !policy.revokedCapabilities.includes('network.fetch');
+  const outside = network && !policy.revokedCapabilities.includes('filesystem.external.write');
+  return {
+    full: policy.preset === 'full' && outside,
+    network: policy.preset !== 'full' && network,
+    escalation:
+      policy.preset === 'full'
+        ? ('ignore' as const)
+        : outside
+          ? ('ask' as const)
+          : ('deny' as const),
+  };
+}
+
 export async function confirmFullAccessOnce(
   persistence: Pick<
     PersistenceClient,
     'hasAcknowledgedFullAccessRisk' | 'acknowledgeFullAccessRisk'
   >,
   confirm: () => Promise<boolean>,
+  profileDirectory?: string,
 ): Promise<void> {
-  if (persistence.hasAcknowledgedFullAccessRisk()) return;
+  // The DB acknowledgement also gates Skill imports for existing Full tasks. Version the
+  // command warning independently so only an explicit selection prompts for it again.
+  const marker =
+    profileDirectory === undefined
+      ? undefined
+      : join(profileDirectory, 'permissions.full-access-risk-acknowledged.v3');
+  const current = () =>
+    marker === undefined || lstatSync(marker, { throwIfNoEntry: false })?.isFile() === true;
+  if (persistence.hasAcknowledgedFullAccessRisk() && current()) return;
   if (!(await confirm())) throw new FullAccessConfirmationDeclinedError();
   persistence.acknowledgeFullAccessRisk();
+  if (marker && !current()) writeFileSync(marker, '3', { flag: 'wx', mode: 0o600 });
 }
 
 function principalFor(_event: InvokeEvent): string {
@@ -13687,7 +13774,7 @@ export function toolPermissionFacts(
 
 /**
  * 「自動モード」の判定を監査に残すときの出どころ。自動レビューを経たものは `reviewer`、
- * プリセットの限定許可ルール（Workspace の読み取りと、issue #526 からの Workspace 内のファイルの
+ * プリセットの限定許可ルール（Workspace と外部の読み取り、サンドボックス内のコマンド、issue #526 からの Workspace 内のファイルの
  * 作成・編集）で許可したものは `narrow_allow`、それ以外は `policy`。
  */
 export function autoPermissionDecisionSource(input: {
@@ -13695,7 +13782,9 @@ export function autoPermissionDecisionSource(input: {
   evaluationReason: string;
 }): 'policy' | 'narrow_allow' | 'reviewer' {
   if (input.reviewed) return 'reviewer';
-  return input.evaluationReason === 'preset_auto_safe' ||
+  return input.evaluationReason === AUTO_SANDBOX_COMMAND ||
+    input.evaluationReason === AUTO_EXTERNAL_READ ||
+    input.evaluationReason === 'preset_auto_safe' ||
     input.evaluationReason === AUTO_PRESET_WORKSPACE_EDIT_AUDIT_REASON
     ? 'narrow_allow'
     : 'policy';
@@ -13720,10 +13809,11 @@ export function providerDisclosureRequiresExplicitApproval(input: {
 }
 
 /**
- * Ask and Auto require a card for process access unless a confirmed project rule admits
- * the sealed command. Full also accepts preset grants. A command rule applies only to launch;
- * writing new instructions to a running process has its own permission evaluation.
+ * The automatic grant belongs only to a sealed sandboxed command or its stdin.
+ * A project rule applies only to launch, never to writing new instructions.
  */
+const AUTO_SANDBOX_COMMAND = 'preset_auto_sandboxed_command';
+const AUTO_EXTERNAL_READ = 'preset_auto_external_read';
 export function requireExplicitProviderCommandApproval(
   decision: ToolAuthorizationDecision,
   providerProcessAuthority: boolean,
@@ -13733,6 +13823,7 @@ export function requireExplicitProviderCommandApproval(
     !providerProcessAuthority ||
     decision.decision !== 'allow' ||
     preset === 'full' ||
+    (preset === 'auto' && decision.reason === AUTO_SANDBOX_COMMAND) ||
     decision.reason === 'project_settings_allow'
   )
     return decision;

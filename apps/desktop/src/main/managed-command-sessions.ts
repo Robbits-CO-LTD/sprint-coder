@@ -4,9 +4,11 @@ import type { ExecutionSpec } from '@sprint-coder/domain';
 import { canonicalizeExistingPath, pathComparisonKey } from '../path-comparison';
 import {
   CommandRunner,
+  CommandToolOutput,
   CommandRunnerError,
   executionSpecPathGuard,
   projectCommandFacts,
+  type CommandSandboxMode,
   type CommandOutputChunk,
   type CommandResult,
   type RunOptions,
@@ -18,6 +20,7 @@ export type ManagedCommandSnapshot = Readonly<{
   executionId: string | null;
   chunks: readonly CommandOutputChunk[];
   nextCursor: number;
+  hint?: string;
   result: CommandResult | null;
   error: string | null;
 }>;
@@ -34,6 +37,8 @@ export type ManagedCommandIdentity = Readonly<{
   cwd: string;
   rootId?: string;
   trustedExecutableName?: string | undefined;
+  mode?: CommandSandboxMode;
+  shellLine?: string | undefined;
 }>;
 
 type Session = {
@@ -43,6 +48,7 @@ type Session = {
   spec: ExecutionSpec;
   controller: AbortController;
   chunks: CommandOutputChunk[];
+  output: CommandToolOutput;
   result: CommandResult | null;
   error: string | null;
   terminationUnconfirmed: boolean;
@@ -65,6 +71,10 @@ export class ManagedCommandSessions {
     private readonly maxChunks = 2_000,
   ) {}
 
+  get isSandboxed(): boolean {
+    return this.runner.isSandboxed;
+  }
+
   async start(
     spec: ExecutionSpec,
     owner: Readonly<{ taskId: string; turnId: string }>,
@@ -75,6 +85,7 @@ export class ManagedCommandSessions {
       | 'onStarted'
       | 'onChunk'
       | 'onBatch'
+      | 'onOverflow'
       | 'privateScreenshotOutput'
       | 'desktopControlWorkspaceRoots'
       | 'desktopControlExpectedWindowOwner'
@@ -112,6 +123,7 @@ export class ManagedCommandSessions {
       spec,
       controller: new AbortController(),
       chunks: [],
+      output: new CommandToolOutput(),
       result: null,
       error: null,
       terminationUnconfirmed: false,
@@ -130,6 +142,7 @@ export class ManagedCommandSessions {
       hooks.wrapRun === undefined
         ? this.runner
         : { run: hooks.wrapRun((runSpec, options) => this.runner.run(runSpec, options)) };
+    let startupError: CommandRunnerError | undefined;
     session.completion = runner
       .run(spec, {
         signal: session.controller.signal,
@@ -153,9 +166,20 @@ export class ManagedCommandSessions {
           session.resolveStarted();
           hooks.onStarted?.(startedProcess);
         },
+        onOverflow: (chunk) => {
+          if (hooks.keepOutput === false) return;
+          session.output.append(chunk);
+          session.chunks.push(chunk);
+          if (session.chunks.length > this.maxChunks)
+            session.chunks.splice(0, session.chunks.length - this.maxChunks);
+          hooks.onOverflow?.(chunk);
+        },
         onBatch: async (chunks) => {
           for (const chunk of chunks) {
-            if (hooks.keepOutput !== false) session.chunks.push(chunk);
+            if (hooks.keepOutput !== false) {
+              session.output.append(chunk);
+              session.chunks.push(chunk);
+            }
             await hooks.onChunk?.(chunk);
           }
           if (session.chunks.length > this.maxChunks)
@@ -168,6 +192,8 @@ export class ManagedCommandSessions {
         session.state = result.canceled ? 'canceled' : 'exited';
       })
       .catch((error: unknown) => {
+        if (error instanceof CommandRunnerError && session.state === 'starting')
+          startupError = error;
         session.state = 'failed';
         session.terminationUnconfirmed =
           error instanceof CommandRunnerError && error.code === 'PROCESS_TREE_TERMINATION_FAILED';
@@ -185,6 +211,7 @@ export class ManagedCommandSessions {
         }
       });
     await session.started;
+    if (startupError) throw startupError;
     if (session.state === 'failed') throw new Error(session.error ?? 'Managed command failed');
     return this.snapshot(session, 0);
   }
@@ -218,6 +245,8 @@ export class ManagedCommandSessions {
         ? {}
         : {
             rootId: project.guard.rootId,
+            mode: project.mode,
+            shellLine: project.shellLine,
             trustedExecutableName: project.target.trustedExecutableName,
           }),
     });
@@ -256,15 +285,32 @@ export class ManagedCommandSessions {
     owner: Readonly<{ taskId: string; turnId: string }>,
     timeoutMs: number,
     afterSeq = 0,
+    signal?: AbortSignal,
   ): Promise<ManagedCommandSnapshot | null> {
     const session = this.require(sessionId, owner);
     if (session.state !== 'starting' && session.state !== 'running')
       return this.snapshot(session, afterSeq);
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(null), timeoutMs);
-      timer.unref?.();
-      void session.completion.then(() => {
+    signal?.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const finish = () => {
+        done = true;
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+      };
+      const abort = () => {
+        finish();
+        reject(signal?.reason);
+      };
+      const timer = setTimeout(() => {
+        finish();
+        resolve(null);
+      }, timeoutMs);
+      timer.unref?.();
+      signal?.addEventListener('abort', abort, { once: true });
+      void session.completion.then(() => {
+        if (done) return;
+        finish();
         resolve(this.snapshot(session, afterSeq));
       });
     });
@@ -412,13 +458,18 @@ export class ManagedCommandSessions {
   }
 
   private snapshot(session: Session, afterSeq: number): ManagedCommandSnapshot {
-    const chunks = session.chunks.filter(({ seq }) => seq > afterSeq);
+    let chunks = session.chunks.filter(({ seq }) => seq > afterSeq);
+    const output = afterSeq === 0 ? session.output : new CommandToolOutput();
+    if (afterSeq !== 0) for (const chunk of chunks) output.append(chunk);
+    if (output.truncated || chunks.length > 128 || (afterSeq === 0 && (chunks[0]?.seq ?? 0) > 1))
+      chunks = output.chunks();
     return Object.freeze({
       sessionId: session.id,
       state: session.state,
       executionId: session.executionId,
       chunks: Object.freeze(chunks.map((chunk) => Object.freeze({ ...chunk }))),
-      nextCursor: session.chunks.at(-1)?.seq ?? afterSeq,
+      nextCursor: Math.max(afterSeq, session.chunks.at(-1)?.seq ?? 0),
+      ...session.output.hint(session.spec, session.result),
       result: session.result,
       error: session.error,
     });

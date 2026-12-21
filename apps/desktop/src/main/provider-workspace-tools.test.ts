@@ -39,7 +39,12 @@ import {
   workspaceToolAuthorizationGuard,
   workspaceToolAuthorizationGuards,
 } from './provider-workspace-tools';
-import { handoffOperationId, type HandoffCreateRequest } from './workspace-patch-tool';
+import {
+  WORKSPACE_CREATE_FILE_TOOL,
+  WORKSPACE_CREATE_DIRECTORY_TOOL,
+  handoffOperationId,
+  type HandoffCreateRequest,
+} from './workspace-patch-tool';
 import type { EditSagaApplyRequest, EditSagaSnapshot } from './edit-saga';
 import { FileRevisionRegistry } from './file-revision';
 import { REQUEST_USER_INPUT_TOOL, commandToolTruncated } from './default-tools';
@@ -93,7 +98,10 @@ it('tells the model to save a handoff as a new file, or that it cannot be saved 
   expect(readOnly).not.toContain(HANDOFF_FILE_GUIDANCE);
   expect(guidance([], false)).not.toContain(HANDOFF_WITHOUT_FILE_GUIDANCE);
 });
-const searchRace = vi.hoisted(() => ({ beforeReaddir: null as (() => void) | null }));
+const searchRace = vi.hoisted(() => ({
+  simulatedFiles: 0,
+  beforeReaddir: null as (() => void) | null,
+}));
 vi.mock('node:fs/promises', async (importOriginal) => {
   const original = await importOriginal<typeof FsPromises>();
   return {
@@ -102,6 +110,13 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       const callback = searchRace.beforeReaddir;
       searchRace.beforeReaddir = null;
       callback?.();
+      if (searchRace.simulatedFiles)
+        return Array.from({ length: searchRace.simulatedFiles }, (_, i) => ({
+          name: 'item-' + i + '.txt',
+          isFile: () => true,
+          isDirectory: () => false,
+          isSymbolicLink: () => false,
+        }));
       return original.readdir(...args);
     },
   };
@@ -1026,6 +1041,43 @@ describe('Provider workspace read tools', () => {
       }),
     ).rejects.toMatchObject({ code: 'IDENTITY_CHANGED' });
   });
+  it.each(['replaced', 'unreadable'])(
+    'keeps the other matches and says so when one file is %s during a search',
+    async (kind) => {
+      const { root, tools, context } = await harness();
+      await writeFile(join(root, 'a.txt'), 'needle a\n');
+      await writeFile(join(root, 'b.txt'), 'needle b\n');
+      const originalRead = FileRevisionRegistry.prototype.readGuarded;
+      const read = vi
+        .spyOn(FileRevisionRegistry.prototype, 'readGuarded')
+        .mockImplementation(async function (this: FileRevisionRegistry, input) {
+          if (input.guard.resolvedPath.endsWith('a.txt')) {
+            if (kind === 'unreadable')
+              throw Object.assign(new Error('read failed'), { code: 'EIO' });
+            await writeFile(join(root, 'new'), 'needle new\n');
+            renameSync(join(root, 'new'), join(root, 'a.txt'));
+          }
+          return originalRead.call(this, input);
+        });
+      try {
+        await expect(
+          tools.broker.dispatch({
+            ...context,
+            callId: `search-${kind}`,
+            providerName: 'search_workspace',
+            input: { query: 'needle' },
+          }),
+        ).resolves.toMatchObject({
+          matches: [{ path: 'b.txt', line: 1 }],
+          unreadableFiles: 1,
+          truncated: true,
+          reason: 'some files could not be read',
+        });
+      } finally {
+        read.mockRestore();
+      }
+    },
+  );
   it('exposes legacy Mock fixtures only to the exact Mock fixture Turn', async () => {
     const tools = new ProviderWorkspaceTools({
       workspaceFor: () => null,
@@ -1437,6 +1489,11 @@ describe('Provider workspace read tools', () => {
     );
     expect(available.entries.map(({ providerName }) => providerName)).toContain('exec_command');
     expect(available.entries.map(({ providerName }) => providerName)).not.toContain('run_command');
+    const description = providerToolsFromSnapshot(available).find(
+      ({ name }) => name === 'exec_command',
+    )?.description;
+    for (const word of ['command', 'waitMs', 'escalate']) expect(description).toContain(word);
+    expect(description).not.toContain('Shell syntax');
     commandTools.finishTurn(context.taskId, 'turn-command-available');
     const mockFixture = commandTools.startTurn(
       { ...context, turnId: 'turn-command-mock-fixture' },
@@ -1840,19 +1897,42 @@ describe('Provider workspace read tools', () => {
     );
   });
 
-  it('states the high-impact and honesty constraints in the Provider system guidance', () => {
-    expect(PROVIDER_WORKSPACE_GUIDANCE).toMatch(/Never delete or\s+overwrite data/);
-    expect(PROVIDER_WORKSPACE_GUIDANCE).toMatch(/send data over a network/);
-    expect(PROVIDER_WORKSPACE_GUIDANCE).toMatch(/report that accurately/);
+  it('describes the five workspace tools in both the catalog and Provider projection', async () => {
+    const { snapshot } = await harness();
+    for (const [name, hint] of [
+      ['list_workspace', '500'],
+      ['read_file', 'nextLineStart'],
+      ['search_workspace', 'caseSensitive'],
+    ]) {
+      const entry = snapshot.entries.find((tool) => tool.providerName === name);
+      expect(entry?.description).toContain(hint);
+      expect(
+        providerToolsFromSnapshot(snapshot).find((tool) => tool.name === name)?.description,
+      ).toBe(entry?.description);
+    }
+    expect(WORKSPACE_CREATE_FILE_TOOL.description).toContain('1 MiB');
+    expect(WORKSPACE_CREATE_DIRECTORY_TOOL.description).toContain('existing parent');
   });
 
-  it('tells Provider API models to use Windows command semantics on Windows', () => {
-    const guidance = providerWorkspaceGuidance('win32');
-    expect(guidance).toContain('The host OS is Windows');
-    expect(guidance).toContain('Never\nguess /bin/bash');
-    expect(guidance).toContain('never pass Unix flags such as -e');
-    expect(guidance).toContain('cmd.exe echo writes CRLF');
-    expect(guidance).toContain('absolute node.exe with -e and node:fs');
+  it('guides autonomous verification within host permissions on all platforms', () => {
+    const guidance = PROVIDER_WORKSPACE_GUIDANCE.replace(/\s+/gu, ' ');
+    for (const phrase of [
+      'Search and read first',
+      'preserve uncommitted work',
+      'read_file',
+      'lineStart: 1',
+      'Never expose secrets',
+      'Full access runs without sandbox or confirmation',
+      'no network on Linux',
+      'escalate:true',
+      'Team Workers',
+      'Never claim unobserved results',
+      'lint and build',
+      'try another approach',
+    ])
+      expect(guidance).toContain(phrase);
+    expect(guidance).not.toMatch(/do not call a tool|unknown or downloaded code/iu);
+    expect(providerWorkspaceGuidance('win32')).toContain('Windows shell syntax');
     expect(providerWorkspaceGuidance('linux')).toBe(PROVIDER_WORKSPACE_GUIDANCE);
   });
 
@@ -1982,6 +2062,61 @@ describe('Provider workspace read tools', () => {
       range: { unit: 'byte', start: 0, end: Buffer.byteLength('こんにちは\n') },
       revision: { version: 1, tokenId: expect.any(String) },
     });
+  });
+
+  it('continues a bounded default UTF-8 read on a whole line and permits a full evidence read', async () => {
+    const { root, tools, context } = await harness();
+    const prefix = ('日'.repeat(100) + '\n').repeat(870);
+    const tail = '続'.repeat(500) + '\nend';
+    await writeFile(join(root, 'large.txt'), prefix + tail);
+    const read = (callId: string, lineStart?: number) =>
+      tools.broker.dispatch({
+        ...context,
+        callId,
+        providerName: 'read_file',
+        input: { path: 'large.txt', ...(lineStart ? { lineStart } : {}) },
+      });
+    await expect(read('first')).resolves.toMatchObject({
+      content: prefix,
+      truncated: true,
+      nextLineStart: 871,
+      byteLength: Buffer.byteLength(prefix + tail),
+      range: { unit: 'byte', end: Buffer.byteLength(prefix) },
+    });
+    await expect(read('more', 871)).resolves.toMatchObject({ content: tail });
+    await expect(read('full', 1)).resolves.toMatchObject({
+      content: prefix + tail,
+      truncated: false,
+    });
+  });
+
+  it('continues beyond a serialized MiB without losing whole lines to the broker limit', async () => {
+    const { root, tools, context } = await harness();
+    const line = '"'.repeat(1000) + '\n';
+    await writeFile(join(root, 'escaped.txt'), line.repeat(1300));
+    const result = await tools.broker.dispatch({
+      ...context,
+      callId: 'escaped',
+      providerName: 'read_file',
+      input: { path: 'escaped.txt', lineStart: 2 },
+    });
+    expect(result).toMatchObject({ truncated: true, nextLineStart: expect.any(Number) });
+    expect(runtimeToolResultFits(result)).toBe(true);
+    const { content, nextLineStart } = result as { content: string; nextLineStart: number };
+    expect(content + '\n' + line.repeat(1301 - nextLineStart)).toBe(line.repeat(1299));
+  });
+
+  it('offers byte continuation when even the first line exceeds the default limit', async () => {
+    const { root, tools, context } = await harness();
+    await writeFile(join(root, 'long.txt'), '行'.repeat(100_000));
+    await expect(
+      tools.broker.dispatch({
+        ...context,
+        callId: 'long',
+        providerName: 'read_file',
+        input: { path: 'long.txt' },
+      }),
+    ).resolves.toMatchObject({ truncated: true, nextLineStart: 1, nextByteStart: 262143 });
   });
 
   it('returns explicit line and UTF-8 byte ranges with truncation metadata', async () => {
@@ -2216,6 +2351,202 @@ describe('Provider workspace read tools', () => {
       expect(grew).toBe(true);
     } finally {
       readSpy.mockRestore();
+    }
+  });
+
+  it('skips generated trees once by name and allows explicit paths and brace globs', async () => {
+    const { root, tools, context } = await harness();
+    const names = [
+      '.git',
+      'node_modules',
+      'dist',
+      'build',
+      'out',
+      '.next',
+      '.venv',
+      'venv',
+      '__pycache__',
+      'target',
+      '.turbo',
+      'coverage',
+      'vendor/bundle',
+      '.gradle',
+      'Pods',
+      'DerivedData',
+    ];
+    for (const name of [...names, 'src/dist', 'src']) {
+      await mkdir(join(root, name), { recursive: true });
+      await writeFile(join(root, name, 'a.ts'), 'needle');
+    }
+    await writeFile(join(root, 'b.js'), 'needle');
+    const search = (callId: string, input: Record<string, unknown>) =>
+      tools.broker.dispatch({
+        ...context,
+        callId,
+        providerName: 'search_workspace',
+        input: { query: '.', mode: 'files', ...input },
+      });
+    await expect(search('base', { glob: '?.{ts,js}' })).resolves.toMatchObject({
+      files: ['b.js', 'src/a.ts'],
+      skippedDirectories: names.sort(),
+      truncated: false,
+    });
+    await expect(search('glob', { glob: '**/{dist,build}/?.ts' })).resolves.toMatchObject({
+      files: ['build/a.ts', 'dist/a.ts', 'src/dist/a.ts'],
+    });
+    await expect(search('path', { path: 'vendor/bundle', glob: '**/*.ts' })).resolves.toMatchObject(
+      {
+        files: ['vendor/bundle/a.ts'],
+      },
+    );
+    await expect(search('root', { glob: '**/b.js' })).resolves.toMatchObject({ files: ['b.js'] });
+    await expect(
+      search('names', { query: '^SRC/A[.]TS$', regex: true, caseSensitive: false }),
+    ).resolves.toMatchObject({ files: ['src/a.ts'] });
+  });
+
+  it('matches literal or regex lines, limits context, and withholds denied paths', async () => {
+    const { root, tools, context } = await harness({
+      mayRead: (path) => !path.endsWith('blocked.txt'),
+    });
+    for (const name of ['allowed.txt', 'blocked.txt'])
+      await writeFile(join(root, name), 'before\r\nNeedle 42\r\nafter\r\nlast');
+    const search = (callId: string, input: Record<string, unknown>) =>
+      tools.broker.dispatch({
+        ...context,
+        callId,
+        providerName: 'search_workspace',
+        input: { query: 'needle', ...input },
+      });
+    await expect(search('case', {})).resolves.toMatchObject({ matches: [] });
+    await expect(search('literal', { caseSensitive: false })).resolves.toMatchObject({
+      matches: [{ line: 2 }],
+    });
+    await expect(
+      search('regex', { query: '^needle \\d+$', caseSensitive: false, regex: true, context: 1 }),
+    ).resolves.toMatchObject({
+      matches: [
+        { path: 'allowed.txt', line: 2, text: 'Needle 42', before: ['before'], after: ['after'] },
+      ],
+    });
+    await expect(search('invalid', { query: '[', regex: true })).rejects.toThrow(/regex/u);
+    await expect(search('range', { context: 11 })).rejects.toThrow();
+    await expect(search('negative', { context: -1 })).rejects.toThrow();
+  });
+
+  it('terminates pathological regex work off Main and retains earlier matches', async () => {
+    const { root, tools, context } = await harness();
+    await writeFile(join(root, 'a.txt'), 'aaa');
+    await writeFile(join(root, 'b.txt'), 'a'.repeat(1000) + '!');
+    await expect(
+      tools.broker.dispatch({
+        ...context,
+        callId: 'regex',
+        providerName: 'search_workspace',
+        input: { query: '^(a+)+$', regex: true },
+      }),
+    ).resolves.toMatchObject({
+      truncated: true,
+      reason: expect.stringContaining('regex'),
+      matches: [{ path: 'a.txt' }],
+    });
+  });
+
+  it('honors abort while the regex worker is busy', async () => {
+    const controller = new AbortController();
+    const { root, tools, context } = await harness({
+      mayRead: () => {
+        setTimeout(() => controller.abort(new Error('stop search')), 50);
+        return true;
+      },
+    });
+    await writeFile(join(root, 'test.txt'), 'a'.repeat(1000) + '!');
+    await expect(
+      tools.broker.dispatch({
+        ...context,
+        callId: 'abort',
+        providerName: 'search_workspace',
+        signal: controller.signal,
+        input: { query: '^(a+)+$', regex: true },
+      }),
+    ).rejects.toThrow('stop search');
+  });
+
+  it('visits up to 20,000 candidates and reports the file limit', async () => {
+    const { tools, context } = await harness();
+    searchRace.simulatedFiles = 20_001;
+    try {
+      await expect(
+        tools.broker.dispatch({
+          ...context,
+          callId: 'limits',
+          providerName: 'search_workspace',
+          input: { mode: 'files', query: 'never-matches' },
+        }),
+      ).resolves.toMatchObject({
+        searchedFiles: 20_000,
+        truncated: true,
+        reason: '20,000 file limit',
+      });
+    } finally {
+      searchRace.simulatedFiles = 0;
+    }
+  });
+
+  it('returns partial results on deadline even during traversal', async () => {
+    let delayed = false;
+    const now = performance.now();
+    const clock = vi
+      .spyOn(performance, 'now')
+      .mockImplementation(() => now + (delayed ? 11_000 : 0));
+    try {
+      const { root, tools, context } = await harness({
+        mayRead: (path) => {
+          if (path.endsWith('b.txt')) delayed = true;
+          return true;
+        },
+      });
+      await writeFile(join(root, 'a.txt'), 'needle');
+      await writeFile(join(root, 'b.txt'), 'needle');
+      await expect(
+        tools.broker.dispatch({
+          ...context,
+          callId: 'deadline',
+          providerName: 'search_workspace',
+          input: { query: 'needle' },
+        }),
+      ).resolves.toMatchObject({
+        truncated: true,
+        reason: expect.stringContaining('time budget'),
+        matches: [{ path: 'a.txt' }],
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('bounds serialized results including escaped context and skips heavy binary and oversize reads', async () => {
+    const { root, tools, context } = await harness();
+    await writeFile(join(root, 'a.bin'), Buffer.alloc(100_000));
+    await writeFile(join(root, 'b.txt'), Buffer.alloc(4 * 1024 * 1024 + 1, 65));
+    await writeFile(join(root, 'c.txt'), ('needle' + '日"'.repeat(800) + '\n').repeat(100));
+    const read = vi.spyOn(FileRevisionRegistry.prototype, 'readGuarded');
+    try {
+      const result = await tools.broker.dispatch({
+        ...context,
+        callId: 'cap',
+        providerName: 'search_workspace',
+        input: { query: 'needle', context: 2 },
+      });
+      expect(result).toMatchObject({
+        truncated: true,
+        reason: expect.stringContaining('64 KiB'),
+        searchedFiles: 1,
+      });
+      expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(65536);
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      read.mockRestore();
     }
   });
 
@@ -2698,7 +3029,7 @@ describe('Provider workspace read tools', () => {
   it('dispatches a revision-bound multi-file apply_patch batch through one Saga', async () => {
     const root = await mkdtemp(join(tmpdir(), 'sprint-coder-provider-batch-'));
     roots.push(root);
-    await writeFile(join(root, 'one.txt'), 'before\n');
+    await writeFile(join(root, 'one.txt'), 'prefix\n'.repeat(40000) + 'before\n');
     const workspace: EffectiveWorkspaceSet = {
       source: 'task',
       projectId: null,
@@ -2748,6 +3079,7 @@ describe('Provider workspace read tools', () => {
       providerName: 'read_file',
       input: { path: 'one.txt' },
     })) as { revision: { version: 1; tokenId: string } };
+    expect(read).toMatchObject({ truncated: true });
     await expect(
       tools.broker.dispatch({
         ...context,

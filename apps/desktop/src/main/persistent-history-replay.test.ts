@@ -32,6 +32,7 @@ function registerSubscription(db: Database.Database) {
   const snapshot = vi.fn();
   const persistence = Object.assign(Object.create(SqlitePersistenceClient.prototype), {
     db,
+    liveProgress: new Map(),
     getTask: (id: string) => ({ id }),
     startNextQueued,
     snapshot,

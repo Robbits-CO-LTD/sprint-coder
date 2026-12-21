@@ -2769,7 +2769,7 @@ if (runsWithElectronAbi)
               measured,
               () =>
                 !router.providerExecutionIdByTurn.has(turnId)
-                  ? undefined
+                  ? null
                   : mode === 'owner'
                     ? { ...comparison, connectionId: 'wrong' }
                     : comparison,

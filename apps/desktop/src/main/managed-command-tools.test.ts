@@ -1,5 +1,5 @@
 import { existsSync, statSync, symlinkSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, parse } from 'node:path';
@@ -17,6 +17,7 @@ import {
   POLL_COMMAND_TOOL,
   TERMINATE_COMMAND_TOOL,
   WRITE_STDIN_TOOL,
+  commandResultScope,
   desktopControlWorkerWaitMs,
   registerCommandRunnerTool,
   registerManagedCommandControlTools,
@@ -242,7 +243,6 @@ describe('managed command delivery and Windows Git approval (#1625)', () => {
             { ...single.roots[0]!, path: external, rootId: 'b', role: 'secondary' },
           ],
         });
-      const full = mode === 'full' || mode === 'external cwd';
       const prepare = vi
         .spyOn(commandRunnerModule, 'prepareExecutionSpec')
         .mockRejectedValueOnce(new Error('observed prepare'));
@@ -258,7 +258,8 @@ describe('managed command delivery and Windows Git approval (#1625)', () => {
         expect(
           prepare.mock.calls[0]![0].allowProtectedWindowsSingleLinkGitVersionProbe,
         ).toBeUndefined();
-        expect(prepare.mock.calls[0]![0].allowOutboundNetwork).toBe(full);
+        // Network is part of the sandbox; a run outside it needs no such grant.
+        expect(prepare.mock.calls[0]![0].allowOutboundNetwork).toBe(mode === 'multiple roots');
       } finally {
         prepare.mockRestore();
         await sessions.dispose();
@@ -454,7 +455,7 @@ describe('managed command delivery and Windows Git approval (#1625)', () => {
 
 describe('managed command policy changes (issue #885)', () => {
   it.skipIf(process.platform !== 'win32')(
-    'writes to the selected external directory in the Windows Full Access AppContainer',
+    'writes across directories outside AppContainer in Windows Full Access',
     async () => {
       expect((await probeSandboxRunner()).available).toBe(true);
       // On Windows the OS temporary directory is normally inside protected AppData.
@@ -504,9 +505,8 @@ describe('managed command policy changes (issue #885)', () => {
         });
         expect(await readFile(join(external, 'scoped.txt'), 'utf8')).toBe('scope-ok');
         const sibling = join(workspace, 'unscoped.txt');
-        const blocked = await execute('sibling-denied', sibling);
-        expect(blocked).not.toMatchObject({ exitCode: 0 });
-        await expect(readFile(sibling)).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(await execute('sibling-allowed', sibling)).toMatchObject({ exitCode: 0 });
+        expect(await readFile(sibling, 'utf8')).toBe('scope-ok');
       } finally {
         await tools.dispose();
       }
@@ -514,7 +514,7 @@ describe('managed command policy changes (issue #885)', () => {
   );
 
   it.skipIf(process.platform !== 'darwin')(
-    'allows external directory writes and outbound requests only in Full Access',
+    'permits sandbox network but keeps credential denies until Full Access',
     async () => {
       expect((await probeSandboxRunner()).available).toBe(true);
       const fixture = await mkdtemp(join(tmpdir(), 'sprint-coder-full-command-'));
@@ -576,13 +576,19 @@ describe('managed command policy changes (issue #885)', () => {
       const curlArgs = ['--silent', '--show-error', '--max-time', '3', url];
       try {
         await expect(execute('outside-denied', external, '/bin/cp', copyArgs)).rejects.toThrow();
-        const blockedNetwork = await execute(
-          'network-denied',
-          workspace,
-          '/usr/bin/curl',
-          curlArgs,
-        );
-        expect(blockedNetwork).not.toMatchObject({ exitCode: 0 });
+        await expect(
+          execute('network-sandbox', workspace, '/usr/bin/curl', curlArgs),
+        ).resolves.toMatchObject({ exitCode: 0, stdout: 'network-ok' });
+        for (const [index, path] of credentialFixtures.entries()) {
+          const blocked = await execute(`credential-denied-${index}`, workspace, '/bin/cat', [
+            path,
+          ]);
+          expect(blocked).not.toMatchObject({ exitCode: 0 });
+          expect(blocked).toMatchObject({
+            stdout: '',
+            hint: expect.stringContaining('escalate:true'),
+          });
+        }
         fullAccess = true;
         await expect(
           execute('outside-allowed', external, '/bin/cp', copyArgs),
@@ -594,11 +600,9 @@ describe('managed command policy changes (issue #885)', () => {
           exitCode: 0,
           stdout: 'network-ok',
         });
-        for (const [index, path] of credentialFixtures.entries()) {
-          const blocked = await execute(`credential-denied-${index}`, external, '/bin/cat', [path]);
-          expect(blocked).not.toMatchObject({ exitCode: 0 });
-          expect(blocked).toMatchObject({ stdout: '' });
-        }
+        await expect(
+          execute('credential-full', external, '/bin/cat', [credentialFixtures[0]!]),
+        ).resolves.toMatchObject({ exitCode: 0, stdout: 'Synthetic protected file' });
         await expect(
           execute('dependency-allowed', external, '/bin/cat', ['node_modules/js-tokens/index.js']),
         ).resolves.toMatchObject({ exitCode: 0, stdout: 'Dependency fixture' });
@@ -612,16 +616,14 @@ describe('managed command policy changes (issue #885)', () => {
           ]),
         ).resolves.toMatchObject({ exitCode: 0 });
         await expect(
-          execute('protected-denied', protectedDirectory, '/bin/cp', copyArgs),
-        ).rejects.toThrow();
-        const siblingWrite = await execute('sibling-denied', external, '/bin/cp', [
+          execute('protected-allowed', protectedDirectory, '/bin/cp', copyArgs),
+        ).resolves.toMatchObject({ exitCode: 0 });
+        const siblingWrite = await execute('sibling-allowed', external, '/bin/cp', [
           'copied.txt',
           join(workspace, 'unscoped.txt'),
         ]);
-        expect(siblingWrite).not.toMatchObject({ exitCode: 0 });
-        await expect(readFile(join(workspace, 'unscoped.txt'))).rejects.toMatchObject({
-          code: 'ENOENT',
-        });
+        expect(siblingWrite).toMatchObject({ exitCode: 0 });
+        expect(await readFile(join(workspace, 'unscoped.txt'), 'utf8')).toBe('Skill fixture');
       } finally {
         await tools.dispose();
         await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -3057,6 +3059,239 @@ describe('a desktop-control run the Full access preset allowed, judged again as 
       desktop.mockRestore();
       resetDesktopControlSessions();
       await t.cleanup();
+    }
+  });
+});
+
+describe('Stage A command dispatch', () => {
+  async function setup(overrides: Partial<CommandToolBoundary> = {}) {
+    const workspace = await mkdtemp(join(tmpdir(), 'sc-stage-a-'));
+    roots.push(workspace);
+    const { boundary } = createCommandBoundary(workspace);
+    const prepare = vi.spyOn(boundary.persistence, 'prepareCommand');
+    const runner = new CommandRunner({ sandboxed: true });
+    const registry = new ToolRegistry();
+    registry.register(MANAGED_EXEC_COMMAND_TOOL);
+    registry.register(POLL_COMMAND_TOOL);
+    registry.register(WRITE_STDIN_TOOL);
+    registry.register(TERMINATE_COMMAND_TOOL);
+    registry.register(COMMAND_RUNNER_TOOL);
+    const owner = { taskId: 'task', turnId: 'turn', policyEpoch: 1, workspaceId: 'a'.repeat(64) };
+    const sessions = new ManagedCommandSessions(runner);
+    const broker = new ToolBroker(
+      registry,
+      () => 1,
+      () => ({
+        decision: 'allow',
+        reason: 'test',
+        approvalDecision: 'allow_once',
+        beforeExecute: () => true,
+      }),
+    );
+    registerCommandRunnerTool(
+      broker,
+      runner,
+      { ...boundary, ...overrides },
+      MANAGED_EXEC_COMMAND_TOOL,
+      sessions,
+    );
+    registerManagedCommandControlTools(broker, sessions);
+    const edit = vi.fn(() => ({}));
+    broker.registerImplementation({
+      toolId: COMMAND_RUNNER_TOOL.toolId,
+      implementationKind: 'command-runner',
+      execute: edit,
+    });
+    broker.startTurn(owner, 'codex');
+    let ordinal = 0;
+    const call = (input: unknown, providerName = 'exec_command', signal?: AbortSignal) =>
+      broker.dispatch({
+        ...owner,
+        ...(signal ? { signal } : {}),
+        ...commandResultScope(providerName),
+        callId: 'command-' + ++ordinal,
+        providerName,
+        input,
+      });
+    const result = {
+      executionId: 'exec',
+      exitCode: 0,
+      signal: null,
+      canceled: false,
+      termination: 'natural' as const,
+      durationMs: 0,
+      outputBytes: 0,
+      truncated: false,
+    };
+    return { call, runner, broker, prepare, workspace, sessions, edit, result };
+  }
+
+  it('resolves relative Full cwd from the selected Workspace even outside its root', async () => {
+    const { call, workspace, runner, broker, result } = await setup({
+      canUseFullAccessCommand: () => true,
+    });
+    const run = vi.spyOn(runner, 'run').mockResolvedValue(result);
+    try {
+      await call({ command: 'echo here', cwd: '..' });
+      expect(run.mock.calls[0]![0].cwdIdentity.canonicalPath).toBe(
+        await realpath(dirname(workspace)),
+      );
+    } finally {
+      await broker.dispose();
+    }
+  });
+
+  it('validates both command forms and seals Full, sandboxed and escalated runs before dispatch', async () => {
+    let full = true;
+    let revoke = false;
+    const { call, runner, broker, prepare, result } = await setup({
+      canUseFullAccessCommand: () => full,
+    });
+    const run = vi.spyOn(runner, 'run').mockImplementation(async (_, hooks) => {
+      if (revoke) full = false;
+      hooks?.beforeSpawn?.();
+      return result;
+    });
+    const line = 'echo test';
+    try {
+      for (const input of [
+        {},
+        { command: ' ' },
+        { argv: [] },
+        { executable: 'echo' },
+        { command: line, argv: [] },
+        { command: line, executable: 'echo' },
+      ])
+        await expect(call(input)).rejects.toThrow('exactly one form');
+      for (const waitMs of [-1, 0.5, 600001])
+        await expect(call({ command: line, waitMs })).rejects.toThrow();
+      await call({
+        command: line,
+        escalate: true,
+        cwd: process.platform === 'win32' ? tmpdir() : '/',
+      });
+      const spec = run.mock.calls[0]![0];
+      expect(prepare.mock.calls[0]![0].purpose).toMatch(/[ぁ-ん]/u);
+      expect(commandRunnerModule.executionSpecSandboxMode(spec)).toBe('full');
+      expect(spec.shell).toBe('none');
+      expect(spec.argv).toEqual(
+        process.platform === 'win32'
+          ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', line]
+          : ['-c', line],
+      );
+      expect(commandRunnerModule.projectCommandFacts(spec)?.shellLine).toBe(line);
+      revoke = true;
+      await expect(call({ command: line })).rejects.toThrow('フルアクセス');
+      revoke = false;
+      await call({ command: line, waitMs: 600000 });
+      expect(commandRunnerModule.executionSpecSandboxMode(run.mock.calls[2]![0])).toBe('sandboxed');
+      await call({ executable: process.execPath, argv: ['--version'], escalate: true });
+      expect(commandRunnerModule.executionSpecSandboxMode(run.mock.calls[3]![0])).toBe('escalated');
+    } finally {
+      await broker.dispose();
+    }
+  });
+
+  it('refuses Worker escalation before creating a command', async () => {
+    const { call, prepare, broker } = await setup({
+      workerFor: () => ({ workerId: 'worker', roots: [] }),
+    });
+    try {
+      await expect(call({ command: 'echo ok', escalate: true })).rejects.toThrow('Worker');
+      expect(prepare).not.toHaveBeenCalled();
+    } finally {
+      await broker.dispose();
+    }
+  });
+
+  it('releases the foreground wait on Stop while the session still owns termination', async () => {
+    const { call, runner, broker, sessions, result } = await setup();
+    const stop = new AbortController();
+    const wait = vi.spyOn(sessions, 'waitFor');
+    let finish = () => {};
+    const stopped = vi.fn();
+    vi.spyOn(runner, 'run').mockImplementation(async (_, hooks) => {
+      hooks?.beforeSpawn?.();
+      hooks?.signal?.addEventListener('abort', stopped);
+      hooks?.onStarted?.({
+        executionId: 'exec',
+        pid: 1,
+        startedAt: 1,
+        processStartIdentity: 'p',
+        executionImageDigest: 'a'.repeat(64),
+        executionImageIdentity: 'i',
+      });
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return { ...result, exitCode: null, canceled: true };
+    });
+    try {
+      const pending = call({ command: 'echo ok', waitMs: 600000 }, 'exec_command', stop.signal);
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledOnce());
+      stop.abort(new Error('Stop'));
+      await expect(pending).rejects.toThrow('Stop');
+      expect(stopped).toHaveBeenCalledOnce();
+      expect(sessions.activeTaskSessionCount('task')).toBe(1);
+    } finally {
+      finish();
+      await broker.dispose();
+    }
+  });
+
+  it('keeps reads flowing, serializes edits, bounds foreground output and honors waitMs', async () => {
+    const { call, runner, broker, edit, sessions, result } = await setup();
+    let finish = () => {};
+    const wait = vi.spyOn(sessions, 'waitFor');
+    vi.spyOn(runner, 'run').mockImplementation(async (_, hooks) => {
+      hooks?.beforeSpawn?.();
+      hooks?.onStarted?.({
+        executionId: 'exec',
+        pid: 1,
+        startedAt: 1,
+        processStartIdentity: 'p',
+        executionImageDigest: 'a'.repeat(64),
+        executionImageIdentity: 'i',
+      });
+      const text = 'HEAD' + 'あ'.repeat(30000) + 'EPERM TAIL';
+      await hooks?.onBatch?.([
+        { stream: 'stdout', seq: 1, text, byteLength: Buffer.byteLength(text) },
+      ]);
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return { ...result, exitCode: 1 };
+    });
+    try {
+      const pending = call({ command: 'echo ok' });
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledOnce());
+      expect(wait.mock.calls[0]![2]).toBe(120000);
+      const sessionId = wait.mock.calls[0]![0];
+      expect(await call({ sessionId }, 'poll_command')).toMatchObject({
+        state: 'running',
+        nextCursor: 1,
+      });
+      const editing = call({ executable: 'echo', argv: [], purpose: 'write' }, 'run_command');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(edit).not.toHaveBeenCalled();
+      finish();
+      expect(await pending).toMatchObject({
+        stdout: expect.stringMatching(/^HEAD.*bytes omitted.*TAIL$/su),
+        hint: expect.stringContaining('escalate:true'),
+        truncated: true,
+      });
+      await editing;
+      expect(edit).toHaveBeenCalledOnce();
+      const background = await call({ command: 'echo ok', waitMs: 0 });
+      expect(background).toMatchObject({ state: 'running' });
+      expect(wait.mock.calls.at(-1)![2]).toBe(0);
+      finish();
+      await expect(
+        call({ sessionId: wait.mock.calls.at(-1)![0], waitMs: 600000 }, 'poll_command'),
+      ).resolves.toMatchObject({ state: 'exited' });
+    } finally {
+      finish();
+      await broker.dispose();
     }
   });
 });

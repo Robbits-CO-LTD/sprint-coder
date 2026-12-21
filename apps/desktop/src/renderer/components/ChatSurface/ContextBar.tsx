@@ -546,9 +546,12 @@ const PRESET_LABEL: Record<AccessPreset, string> = {
 
 const PRESET_DESC: Record<AccessPreset, string> = {
   ask: '作業フォルダー内の読み取りも含め、許可ルールにない操作は実行前に確認します',
-  auto: '禁止ルールを優先し、許可済みの操作は自動で進めます。その他のファイル読み取りは選択中のAIが審査します',
+  auto: '作業フォルダー内のファイル操作と、サンドボックス内のコマンドを確認なしで進めます。サンドボックスの外での実行やデスクトップ操作は確認します',
   full: 'ほかのアプリの画面を読む、クリックする、入力する、アプリを開く操作も確認なしで行います',
 };
+
+const AUTO_DESC_LINUX =
+  '作業フォルダー内のファイル操作を確認なしで進めます。許可されていないコマンドやデスクトップ操作は確認します';
 
 export function PermissionChip({ taskId }: { taskId: string }) {
   const permission = useAppStore((state) => state.permissionByTask[taskId]) ?? {
@@ -663,9 +666,9 @@ export function PermissionChip({ taskId }: { taskId: string }) {
                 {hasWorkspace &&
                   '作業フォルダー内のファイルの読み書きは確認なしで行います。読み取った内容は、秘密情報を伏せる処理を経て接続先のAIに送ります。'}
                 {enforcement === 'os-sandbox' &&
-                  `コマンドの実行と、実行中のコマンドへの入力も確認なしで行います。${commandSandboxDescription(commandSandbox, 'full')}`}
+                  `${commandSandboxDescription(commandSandbox, 'full')}実行中のコマンドへの入力も確認なしで行います。`}
                 ほかのアプリの画面を読み、クリックや入力を行い、アプリを開く操作も確認なしで行います。
-                ファイルやコマンドに適用する秘密情報の保護や禁止ルールは、開いている画面（端末、
+                ファイル操作に適用する秘密情報の保護や禁止ルールは、開いている画面（端末、
                 {fileManagerName}
                 、パスワード管理アプリ、ログイン済みのブラウザーやメールなど）を操作する場合には適用されません。
                 撮影した画面の画像は接続先のAIに送ります。画像の送信、保護された場所（.codex
@@ -704,7 +707,13 @@ export function PermissionChip({ taskId }: { taskId: string }) {
                   onClick={() => choose(preset)}
                 >
                   <span className="runtime-menu-title">{PRESET_LABEL[preset]}</span>
-                  <span className="runtime-menu-desc">{PRESET_DESC[preset]}</span>
+                  <span className="runtime-menu-desc">
+                    {preset === 'auto' &&
+                    commandSandbox?.available &&
+                    commandSandbox.backend.startsWith('linux')
+                      ? AUTO_DESC_LINUX
+                      : PRESET_DESC[preset]}
+                  </span>
                 </button>
               ))}
               <button

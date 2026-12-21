@@ -23,6 +23,7 @@ import {
 } from '@sprint-coder/domain';
 import {
   createPathGuard,
+  currentWorkspaceRootIdentityDigest,
   pathGuardIdentityDigest,
   revalidatePathGuard,
   type PathGuard,
@@ -31,6 +32,7 @@ import {
   desktopControlArgvIsInert,
   desktopControlArgvMode,
   isDesktopControlScreenshot,
+  isDesktopControlExecutable,
   desktopControlArgvRefusal,
   desktopControlEnvironment,
   desktopControlOwnWindowOwner,
@@ -79,6 +81,98 @@ export type CommandOutputChunk = Readonly<{
   byteLength: number;
 }>;
 
+const outputLimit = 64 * 1024;
+
+function utf8Prefix(data: Buffer, size: number) {
+  let end = Math.min(data.length, size);
+  while (end > 0 && end < data.length && (data[end]! & 0xc0) === 0x80) end--;
+  return data.subarray(0, end);
+}
+function utf8Suffix(data: Buffer, size: number) {
+  let start = Math.max(0, data.length - size);
+  while (start < data.length && (data[start]! & 0xc0) === 0x80) start++;
+  return data.subarray(start);
+}
+
+class OutputStream {
+  bytes = 0;
+  seq = 0;
+  private data = Buffer.alloc(0);
+  private recent = '';
+  denied = false;
+
+  append(chunk: CommandOutputChunk) {
+    this.seq = chunk.seq;
+    this.bytes += chunk.byteLength;
+    const scan = this.recent + chunk.text;
+    this.denied ||= /not permitted|EPERM|sandbox|Permission denied/iu.test(scan);
+    this.recent = scan.slice(-32);
+    const data = Buffer.concat([this.data, Buffer.from(chunk.text)]);
+    this.data =
+      data.length <= outputLimit
+        ? data
+        : Buffer.concat([
+            utf8Prefix(data, outputLimit / 4),
+            utf8Suffix(data, (3 * outputLimit) / 4),
+          ]);
+  }
+
+  text(limit: number) {
+    if (this.bytes <= limit) return this.data.toString();
+    const head = utf8Prefix(this.data, Math.floor(limit / 4));
+    const tail = utf8Suffix(this.data, limit - head.length - 64);
+    return (
+      head.toString() +
+      '\n[… ' +
+      (this.bytes - head.length - tail.length) +
+      ' bytes omitted …]\n' +
+      tail.toString()
+    );
+  }
+}
+
+/** Bound memory independently of the durable stream. A quiet stream lends its unused space. */
+export class CommandToolOutput {
+  private readonly stdout = new OutputStream();
+  private readonly stderr = new OutputStream();
+  append(chunk: CommandOutputChunk) {
+    this[chunk.stream].append(chunk);
+  }
+  get truncated() {
+    return this.stdout.bytes + this.stderr.bytes > outputLimit;
+  }
+  hint(spec: ExecutionSpec, result: CommandResult | null) {
+    return executionSpecSandboxMode(spec) === 'sandboxed' &&
+      result?.exitCode != null &&
+      result.exitCode !== 0 &&
+      !result.canceled &&
+      (this.stdout.denied || this.stderr.denied)
+      ? {
+          hint: 'The sandbox may have denied this operation. If needed, retry exec_command with escalate:true to request permission outside the sandbox.',
+        }
+      : {};
+  }
+  text() {
+    const share = (other: OutputStream) => outputLimit - Math.min(outputLimit / 2, other.bytes);
+    return {
+      stdout: this.stdout.text(share(this.stderr)),
+      stderr: this.stderr.text(share(this.stdout)),
+    };
+  }
+  chunks() {
+    const output = this.text();
+    return (['stdout', 'stderr'] as const)
+      .filter((stream) => this[stream].bytes > 0)
+      .map((stream) => ({
+        seq: this[stream].seq,
+        stream,
+        text: output[stream],
+        byteLength: Buffer.byteLength(output[stream]),
+      }))
+      .sort((a, b) => a.seq - b.seq);
+  }
+}
+
 export type CommandResult = Readonly<{
   executionId: string;
   exitCode: number | null;
@@ -94,11 +188,15 @@ export type PrepareExecutionSpecInput = Readonly<{
   rootId?: string | undefined;
   workspacePath: string;
   workspaceRoots?: readonly string[];
+  expectedWorkspaceRoots?: readonly { path: string; digest: string | undefined }[];
   expectedRootIdentityDigest?: string | undefined;
   executable: string;
   argv: readonly string[];
   cwd?: string | undefined;
   allowOutboundNetwork?: boolean;
+  mode?: Exclude<CommandSandboxMode, 'desktop'>;
+  shellLine?: string;
+  resolveEnvironment?: ShellEnvironmentResolver;
   allowProtectedWindowsSingleLinkGitVersionProbe?: boolean;
 }>;
 
@@ -106,8 +204,11 @@ type PreparedIdentity = {
   pathGuard: PathGuard;
   executable: SealedExecutableIdentity;
   workspaceRoots: readonly string[];
+  rootIdentities: readonly { path: string; digest: string }[];
   trustedExecutableName?: string;
   allowOutboundNetwork: boolean;
+  mode: CommandSandboxMode;
+  shellLine?: string;
   requireSandboxedSingleLinkGitVersionProbe?: true;
 };
 
@@ -169,20 +270,236 @@ export class CommandExecutableNotFoundError extends CommandRunnerError {
   }
 }
 
+const developmentVariables = [
+  'NVM_DIR',
+  'PYENV_ROOT',
+  'CARGO_HOME',
+  'RUSTUP_HOME',
+  'GOPATH',
+  'GOROOT',
+  'JAVA_HOME',
+  'ANDROID_HOME',
+  'ANDROID_SDK_ROOT',
+  'BUN_INSTALL',
+  'PNPM_HOME',
+  'VOLTA_HOME',
+  'HOMEBREW_PREFIX',
+  'DEVELOPER_DIR',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'SSH_AUTH_SOCK',
+] as const;
+
+type ShellEnvironmentResolver = () => Promise<Readonly<NodeJS.ProcessEnv>>;
+const environments = new WeakMap<ShellEnvironmentResolver, ReturnType<ShellEnvironmentResolver>>();
+
+export async function commandShell(): Promise<string> {
+  if (process.platform === 'win32')
+    return windowsPath.join(
+      getTrustedWindowsSystemDirectory(),
+      'WindowsPowerShell',
+      'v1.0',
+      'powershell.exe',
+    );
+  const preferred = process.env['SHELL'];
+  // macOS starts only the system's own binaries directly, so a Homebrew shell falls back to
+  // /bin/zsh. The login environment still comes from the person's own shell.
+  const candidates =
+    preferred &&
+    isAbsolute(preferred) &&
+    ['bash', 'zsh'].includes(basename(preferred)) &&
+    (process.platform !== 'darwin' || (await isRootOwnedSystemExecutable(preferred)))
+      ? [preferred]
+      : [];
+  for (const path of [...candidates, '/bin/zsh', '/bin/bash', '/bin/sh'])
+    if (
+      await stat(path).then(
+        (s) => s.isFile(),
+        () => false,
+      )
+    )
+      return path;
+  throw new CommandRunnerError('EXECUTION_SPEC_INVALID', 'No supported command shell found');
+}
+
+async function readLoginEnvironment(): Promise<NodeJS.ProcessEnv> {
+  if (process.platform === 'win32' || process.env['VITEST']) return {};
+  const preferred = process.env['SHELL'];
+  const shell =
+    preferred &&
+    isAbsolute(preferred) &&
+    (await stat(preferred).then(
+      (s) => s.isFile(),
+      () => false,
+    ))
+      ? preferred
+      : await commandShell();
+  return probeLoginEnvironment(shell);
+}
+
+export async function probeLoginEnvironment(shell: string): Promise<NodeJS.ProcessEnv> {
+  const keys = ['PATH', ...developmentVariables];
+  const marker = randomUUID();
+  const args = keys.map((key) => '"$' + key + '"').join(' ');
+  // Only consume the NUL-delimited record, never startup banners, traces or stderr.
+  const script = `printf '%s\\0' '${marker}' ${args} '${marker}'`;
+  return new Promise((resolve) => {
+    const child = spawn(shell, ['-ilc', 'exec /bin/sh -c "$SPRINT_CODER_ENVIRONMENT_PROBE"'], {
+      cwd: homedir(),
+      stdio: ['ignore', 'pipe', 'ignore'],
+      detached: true,
+      env: {
+        HOME: homedir(),
+        USER: process.env['USER'],
+        LOGNAME: process.env['LOGNAME'],
+        SHELL: shell,
+        // The login shell only exports; sh prints. fish joins its own "$PATH" with spaces.
+        SPRINT_CODER_ENVIRONMENT_PROBE: script,
+        PATH: buildControlledEnvironment()['PATH'],
+        SSH_AUTH_SOCK: process.env['SSH_AUTH_SOCK'],
+      },
+    });
+    const output: Buffer[] = [];
+    let size = 0;
+    const stop = () => {
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          /* already exited */
+        }
+      }
+      child.stdout.destroy();
+      resolve({});
+    };
+    const timer = setTimeout(stop, 10_000);
+    child.stdout.on('data', (data: Buffer) => {
+      size += data.length;
+      if (size > 256 * 1024) stop();
+      else output.push(data);
+    });
+    child.once('error', () => {
+      clearTimeout(timer);
+      resolve({});
+    });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      const record = Buffer.concat(output)
+        .toString()
+        .split(marker + '\0');
+      if (code !== 0 || record.length !== 3 || Buffer.byteLength(record[1]!) > 64 * 1024)
+        return resolve({});
+      const values = record[1]!.split('\0');
+      if (values.length !== keys.length + 1 || !values[0] || values.at(-1) !== '')
+        return resolve({});
+      resolve(Object.fromEntries(keys.map((key, i) => [key, values[i]])));
+    });
+  });
+}
+
+export function warmCommandEnvironment(resolver: ShellEnvironmentResolver = readLoginEnvironment) {
+  const current = environments.get(resolver);
+  if (current) return current;
+  const pending: ReturnType<ShellEnvironmentResolver> = Promise.resolve()
+    .then(resolver)
+    // One slow or failed shell start (common right after login) must not hide the person's tools
+    // for the rest of the session.
+    .then((env) => (env['PATH'] ? env : resolver()))
+    .catch(() => ({}));
+  environments.set(resolver, pending);
+  return pending;
+}
+
+async function commandEnvironmentFor(
+  roots: readonly string[],
+  resolver?: ShellEnvironmentResolver,
+): Promise<Record<string, string>> {
+  const base = buildControlledEnvironment();
+  const login = await warmCommandEnvironment(resolver);
+  const env: Record<string, string> = { ...base };
+  for (const key of developmentVariables) {
+    const value =
+      login[key] ??
+      (process.platform === 'win32' || ['USER', 'LOGNAME', 'SHELL', 'SSH_AUTH_SOCK'].includes(key)
+        ? process.env[key]
+        : undefined);
+    if (value && !value.includes('\0') && value.length < 8192) env[key] = value;
+  }
+  if (process.platform !== 'win32' && !env['HOME']) env['HOME'] = homedir();
+  const path = new Set<string>();
+  for (const entry of [login['PATH'], base['PATH']].flatMap((p) => p?.split(delimiter) ?? [])) {
+    if (!isAbsolute(entry) || entry.includes('\0') || !outsideWorkspaceRoots(entry, roots))
+      continue;
+    path.add(entry);
+  }
+  env['PATH'] = [...path].join(delimiter);
+  if (
+    process.platform === 'darwin' &&
+    !(await resolveBareExecutable('node', env).catch(() => null))
+  ) {
+    const bundled = await bundledMacNodePath();
+    if (bundled && outsideWorkspaceRoots(dirname(bundled), roots)) {
+      path.add(dirname(bundled));
+      env['PATH'] = [...path].join(delimiter);
+    }
+  }
+  return env;
+}
+
+export type CommandSandboxMode = 'sandboxed' | 'full' | 'escalated' | 'desktop' | 'runner';
+
+export function executionSpecSandboxMode(input: unknown): CommandSandboxMode | undefined {
+  return typeof input === 'object' && input !== null ? issuedSpecs.get(input)?.mode : undefined;
+}
+
 export async function prepareExecutionSpec(
   input: PrepareExecutionSpecInput,
 ): Promise<ExecutionSpec> {
-  const controlledEnvironment = buildControlledEnvironment();
+  const roots =
+    input.mode === 'full' || input.mode === 'escalated'
+      ? (input.workspaceRoots ?? [input.workspacePath])
+      : [input.workspacePath, ...(input.workspaceRoots ?? [])];
+  const workspaceRoots = [
+    ...new Set(
+      process.platform === 'darwin' && input.mode !== 'full' && input.mode !== 'escalated'
+        ? await Promise.all(roots.map((root) => realpath(root)))
+        : roots,
+    ),
+  ];
+  const rootIdentities = (input.expectedWorkspaceRoots ?? []).map(({ path, digest }) => {
+    if (
+      !digest ||
+      !workspaceRoots.includes(path) ||
+      currentWorkspaceRootIdentityDigest(path) !== digest
+    )
+      throw new CommandRunnerError(
+        'EXECUTION_IDENTITY_CHANGED',
+        '作業フォルダーが変更されたため、コマンドを実行しませんでした。',
+      );
+    return { path, digest };
+  });
+  const controlledEnvironment = await commandEnvironmentFor(
+    workspaceRoots,
+    input.resolveEnvironment,
+  );
+  // A shell line gets the person's own Node through PATH. Started directly, macOS accepts only the
+  // bundled one.
+  const resolveDirect = async (name: string): Promise<string> => {
+    const bundled =
+      process.platform === 'darwin' && name === 'node' ? await bundledMacNodePath() : null;
+    return bundled && outsideWorkspaceRoots(dirname(bundled), workspaceRoots)
+      ? bundled
+      : resolveBareExecutable(name, controlledEnvironment);
+  };
   const absolute = isAbsolute(input.executable);
-  const executablePath = absolute
-    ? input.executable
-    : await resolveBareExecutable(input.executable, controlledEnvironment);
+  const executablePath = absolute ? input.executable : await resolveDirect(input.executable);
   const executableCanonicalPath = await realpath(executablePath);
   const lookupName = basename(input.executable);
   // An absolute spelling gains a bare-name rule only when a fresh controlled PATH lookup
   // independently identifies this executable. A same-named file in the workspace never does.
   const namedPath = absolute
-    ? await resolveBareExecutable(lookupName, controlledEnvironment)
+    ? await resolveDirect(lookupName)
         .then((path) => realpath(path))
         .catch(() => null)
     : executableCanonicalPath;
@@ -200,10 +517,6 @@ export async function prepareExecutionSpec(
     (process.platform === 'darwin' &&
       executableStats.nlink > 1n &&
       (await isRootOwnedSystemExecutable(executableCanonicalPath)));
-  const workspaceRoots =
-    process.platform === 'win32'
-      ? [...new Set([input.workspacePath, ...(input.workspaceRoots ?? [])])]
-      : [...(input.workspaceRoots ?? [input.workspacePath])];
   let protectedWindowsImage =
     process.platform === 'win32' && executableStats.nlink !== 1n && !allowSourceHardlinks
       ? await sealProtectedWindowsInstallationImage(executableCanonicalPath, workspaceRoots)
@@ -246,15 +559,31 @@ export async function prepareExecutionSpec(
   const executableIdentity =
     protectedWindowsImage ??
     (await sealExecutablePath(executableCanonicalPath, allowSourceHardlinks));
+  const mode =
+    input.mode &&
+    isDesktopControlExecutable(
+      executableCanonicalPath,
+      executableIdentity.interpreter ? null : executableIdentity.digest,
+    )
+      ? 'desktop'
+      : (input.mode ?? 'runner');
+  if (mode !== 'full' && mode !== 'escalated') delete controlledEnvironment['SSH_AUTH_SOCK'];
   const identity: PreparedIdentity = {
+    mode,
+    ...(input.shellLine === undefined ? {} : { shellLine: input.shellLine }),
     pathGuard,
     executable: executableIdentity,
     workspaceRoots,
+    rootIdentities,
+    ...(namedPath === executableCanonicalPath &&
+    outsideWorkspaceRoots(executableCanonicalPath, workspaceRoots)
+      ? { trustedExecutableName: lookupName }
+      : {}),
+    allowOutboundNetwork:
+      (mode === 'sandboxed' || mode === 'runner') && input.allowOutboundNetwork === true,
     ...(protectedWindowsImage?.allowSourceHardlinks === false
       ? { requireSandboxedSingleLinkGitVersionProbe: true as const }
       : {}),
-    ...(namedPath === executableCanonicalPath ? { trustedExecutableName: lookupName } : {}),
-    allowOutboundNetwork: input.allowOutboundNetwork === true,
   };
   const spec = createExecutionSpec({
     absoluteExecutable: executableCanonicalPath,
@@ -272,7 +601,7 @@ export async function prepareExecutionSpec(
     // The spawn below keeps stdio[0] as a pipe so an approved `write_stdin` can reach the
     // process. Declaring `closed` here would have been a lie about the approved subject
     // (Issue #473); `approved-writes` says what is true: stdin stays writable, and every write
-    // is approved on its own.
+    // passes through permission evaluation on its own.
     stdinMode: 'approved-writes',
     shell: 'none',
   });
@@ -282,13 +611,19 @@ export async function prepareExecutionSpec(
 
 function commandExecutionIdentityDigest(identity: PreparedIdentity): string {
   const executableDigest = sealedExecutableIdentityDigest(identity.executable);
-  if (identity.requireSandboxedSingleLinkGitVersionProbe)
-    return createHash('sha256')
-      .update(`protected-windows-single-link-git-version-probe:${executableDigest}`)
-      .digest('hex');
-  return identity.allowOutboundNetwork
-    ? createHash('sha256').update(`workspace-network:${executableDigest}`).digest('hex')
-    : executableDigest;
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        identity.mode,
+        identity.allowOutboundNetwork,
+        identity.shellLine !== undefined,
+        identity.workspaceRoots,
+        identity.rootIdentities,
+        executableDigest,
+        identity.requireSandboxedSingleLinkGitVersionProbe === true,
+      ]),
+    )
+    .digest('hex');
 }
 
 export async function resolveBareExecutable(
@@ -306,10 +641,6 @@ export async function resolveBareExecutable(
       'EXECUTION_SPEC_INVALID',
       'Executable must be absolute or one sanitized bare name',
     );
-  if (executable === 'node') {
-    const bundled = await bundledMacNodePath();
-    if (bundled !== null) return bundled;
-  }
   const searchPath = environment['PATH'];
   if (searchPath === undefined)
     throw new CommandRunnerError('EXECUTION_SPEC_INVALID', 'Sanitized executable PATH is empty');
@@ -840,6 +1171,8 @@ export function projectCommandFacts(input: unknown) {
   const spec = input as ExecutionSpec;
   return {
     guard: identity.pathGuard,
+    mode: identity.mode,
+    ...(identity.shellLine === undefined ? {} : { shellLine: identity.shellLine }),
     target: {
       tool: 'Bash' as const,
       executable: spec.absoluteExecutable,
@@ -887,8 +1220,8 @@ export type RunOptions = Readonly<{
   /**
    * The Turn's Workspace roots. Given, a sandboxed runner starts this one command outside the
    * sandbox when the sealed image about to start is the shipped desktop-control binary, by its
-   * bytes, and it lives outside every root (see `runsOutsideCommandSandbox`); every other command stays
-   * inside. Callers pass it only for a call prepared as desktop control and allowed on its card,
+   * bytes, and it lives outside every root (see `runsOutsideCommandSandbox`).
+   * Callers pass it only for a call prepared as desktop control and allowed on its card,
    * or one that only prints the bundled guides, help, the version or its own status.
    */
   desktopControlWorkspaceRoots?: readonly string[];
@@ -905,6 +1238,8 @@ export type RunOptions = Readonly<{
   desktopControlSession?: DesktopControlSessionVariables;
   beforeSpawn?: () => void;
   onChunk?: (chunk: CommandOutputChunk) => void | Promise<void>;
+  /** Sanitized model-only tail after the durable output quota has been reached. */
+  onOverflow?: (chunk: CommandOutputChunk) => void;
   onBatch?: (chunks: readonly CommandOutputChunk[]) => void | Promise<void>;
   onStarted?: (
     process: Readonly<{
@@ -1064,6 +1399,7 @@ export class CommandRunner {
       // the bytes sealed at prepare. An image with an argv prefix runs through an interpreter and
       // never qualifies.
       const desktopControl =
+        (preparedIdentity.mode === 'desktop' || preparedIdentity.mode === 'runner') &&
         this.sandboxed &&
         options.desktopControlWorkspaceRoots !== undefined &&
         executionImage.argvPrefix.length === 0 &&
@@ -1108,6 +1444,16 @@ export class CommandRunner {
           endDesktopControlActivity = this.desktopControlActivity.begin();
       }
       const startedAt = Date.now();
+      if (
+        preparedIdentity.mode === 'sandboxed' &&
+        preparedIdentity.rootIdentities.some(
+          ({ path, digest }) => currentWorkspaceRootIdentityDigest(path) !== digest,
+        )
+      )
+        throw new CommandRunnerError(
+          'EXECUTION_IDENTITY_CHANGED',
+          '作業フォルダーが変更されたため、コマンドを実行しませんでした。',
+        );
       options.beforeSpawn?.();
       let child: ChildProcess;
       if (desktopControl)
@@ -1120,7 +1466,9 @@ export class CommandRunner {
           },
           { event: 'command_desktop_control_unsandboxed' },
         );
-      const sandboxExecutable = !this.sandboxed || desktopControl ? null : sandboxRunnerPath();
+      const outside = preparedIdentity.mode === 'full' || preparedIdentity.mode === 'escalated';
+      const sandboxExecutable =
+        !this.sandboxed || desktopControl || outside ? null : sandboxRunnerPath();
       // Outside the sandbox the desktop-control binary starts in its own folder, which is outside
       // every Workspace root, so neither it nor an app it launches can pick up a file the agent wrote
       // there (a bare launch name or a DLL). This differs from the cwd shown on the approval card
@@ -1183,6 +1531,11 @@ export class CommandRunner {
                         preparedIdentity.pathGuard.workspacePath,
                         '--protected-home',
                         homedir(),
+                        ...(process.platform === 'darwin'
+                          ? preparedIdentity.workspaceRoots
+                              .filter((root) => root !== preparedIdentity.pathGuard.workspacePath)
+                              .flatMap((root) => ['--workspace-root', root])
+                          : []),
                         ...launchImage.sandboxArguments,
                         '--',
                       ]),
@@ -1488,13 +1841,16 @@ export class CommandRunner {
         });
         return flushChain;
       };
+      const overflow = { stdout: new OutputStream(), stderr: new OutputStream() };
       const queueText = (stream: 'stdout' | 'stderr', text: string): void => {
-        if (text.length === 0 || truncated) return;
+        if (text.length === 0 || (truncated && !options.onOverflow)) return;
         for (const part of splitUtf8(text, this.maxBatchBytes)) {
           const byteLength = Buffer.byteLength(part);
-          if (outputBytes + byteLength > maxOutputBytes) {
+          if (truncated || outputBytes + byteLength > maxOutputBytes) {
             truncated = true;
-            break;
+            if (!options.onOverflow) break;
+            overflow[stream].append({ seq: 0, stream, text: part, byteLength });
+            continue;
           }
           outputBytes += byteLength;
           pendingBytes += byteLength;
@@ -1546,6 +1902,18 @@ export class CommandRunner {
           ) + redactors.stderr.end(),
         );
         await flush();
+        // No more durable chunks can follow. Give each remaining stream one cursor so polls
+        // after the last persisted batch can still return the final diagnostics exactly once.
+        for (const stream of ['stdout', 'stderr'] as const) {
+          const tail = overflow[stream];
+          if (tail.bytes)
+            options.onOverflow?.({
+              seq: nextSeq++,
+              stream,
+              text: tail.text(outputLimit),
+              byteLength: tail.bytes,
+            });
+        }
       };
 
       let forceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1713,6 +2081,8 @@ export class CommandRunner {
         'ExecutionSpec was not sealed by CommandRunner preparation',
       );
     try {
+      if (identity.mode === 'sandboxed' && !this.sandboxed)
+        throw new Error('Sandboxed command requires the OS sandbox');
       if (
         identity.requireSandboxedSingleLinkGitVersionProbe &&
         (process.platform !== 'win32' ||

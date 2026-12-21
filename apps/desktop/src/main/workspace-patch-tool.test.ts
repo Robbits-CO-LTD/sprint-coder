@@ -96,7 +96,8 @@ async function renameDirectoryAway(from: string, to: string): Promise<void> {
 }
 
 async function harness(content = SOURCE) {
-  const workspace = await mkdtemp(join(tmpdir(), 'sprint-coder-patch-tool-'));
+  // A project root is stored canonical; macOS's tmpdir is a symlink into /private.
+  const workspace = await realpath(await mkdtemp(join(tmpdir(), 'sprint-coder-patch-tool-')));
   roots.push(workspace);
   await mkdir(join(workspace, 'src'));
   await writeFile(join(workspace, 'src', 'a.txt'), content);

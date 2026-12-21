@@ -9,8 +9,7 @@ import {
 } from '@sprint-coder/domain';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { dirname, isAbsolute, relative, sep } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { ToolBroker, type ToolAuthorizer, type BackgroundToolCompletionState } from './tool-broker';
 import {
   desktopControlArgvIsInert,
@@ -44,7 +43,10 @@ import {
   screenshotCallKey,
 } from './desktop-control-screenshot';
 import {
+  commandShell,
+  executionSpecSandboxMode,
   CommandRunner,
+  CommandToolOutput,
   CommandRunnerError,
   executionSpecContentDigest,
   prepareExecutionSpec,
@@ -71,7 +73,6 @@ import {
 import { registerTeamTools, TEAM_TOOLS } from './team-tools';
 import { resolveWorkspaceToolRoot } from './workspace-root-resolution';
 import { secureLogger } from './secure-logger';
-import { protectedWorkspaceRootClassification } from './path-guard';
 
 export const MOCK_ECHO_TOOL = createToolDefinition({
   toolId: createToolId({ provider: 'builtin', namespace: 'mock', name: 'echo', version: '1' }),
@@ -123,6 +124,33 @@ export const COMMAND_RUNNER_TOOL = createToolDefinition({
   providerCompatibility: ['*'],
 });
 
+// Long command waits must not hold the Turn's ordered result queue behind them.
+// Worker results retain their host-owned order scope.
+export function commandResultScope(name: string) {
+  return name === 'exec_command' || name === 'poll_command' ? { resultOrderScope: {} } : {};
+}
+
+export function managedCommandDescription(platform: NodeJS.Platform): string {
+  const shell = platform === 'win32' ? 'Windows PowerShell' : 'zsh/bash/sh';
+  const sandbox =
+    platform === 'linux'
+      ? 'Sandboxed commands have no network access and require approval.'
+      : 'Sandboxed commands can write the Workspace and normally use the network. Auto runs them without asking.';
+  const windows =
+    platform === 'win32'
+      ? ' AppContainer can block PATH children and piped child stdio. Use an absolute .exe path and direct file I/O. For node --test put --experimental-test-isolation=none (22.8–23.5) or --test-isolation=none (23.6+) first.'
+      : '';
+  return `Use command (one ${shell} line), or executable + argv (arguments only, must not repeat executable). ${sandbox} Use escalate:true to request one run outside the sandbox. Full Access already runs outside. Set waitMs (0–600000, default 120000) before backgrounding, or background:true to return immediately. If running, use poll_command with sessionId and afterSeq=nextCursor until exit. Process success never creates Edit Saga assurance.${windows}`;
+}
+
+function validateWaitMs(value: number | undefined): void {
+  if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 600_000))
+    throw new CommandRunnerError(
+      'EXECUTION_SPEC_INVALID',
+      'waitMs must be an integer from 0 to 600000',
+    );
+}
+
 export const MANAGED_EXEC_COMMAND_TOOL = createToolDefinition({
   ...COMMAND_RUNNER_TOOL,
   toolId: createToolId({
@@ -132,8 +160,7 @@ export const MANAGED_EXEC_COMMAND_TOOL = createToolDefinition({
     version: '1',
   }),
   providerName: 'exec_command',
-  description:
-    "Execute one sealed executable and argv in the managed OS sandbox. In primary macOS and Windows Full Access turns, outbound network is available. Other managed command modes have no network access. To write outside the Workspace, use the existing destination directory as absolute cwd and omit rootId. The sandbox permits writes within that directory; verify external writes with a second command. argv must contain arguments only and must not repeat executable. Command success is process evidence only and never creates Edit Saga assurance evidence; use trusted workspace reads for that. If state is running, poll the same sessionId with poll_command (optional waitMs 0-5000) for the exit code and output before starting dependent work. On Windows, launch developer executables directly with an absolute .exe path: cmd.exe or PowerShell cannot start PATH child programs inside the AppContainer. When native write tools are unavailable, use an installed runtime with direct file I/O (for example Node fs) and absolute Workspace file paths. Windows PowerShell filesystem cmdlets may fall back to the drive root even when process cwd is correct; do not infer Workspace paths from those errors. Inside the Windows AppContainer, a Node.js process cannot give a child piped stdin/stdout/stderr: Node retries the pipe creation forever, so Node code that captures a child's output (execFileSync, execSync, spawn with piped stdio) never finishes, while children with inherited or ignored stdio work. Run Node tests in-process by putting the isolation flag first: node.exe --experimental-test-isolation=none --test on Node 22.8 to 23.5 or node.exe --test-isolation=none --test on Node 23.6 and later, or run one test file directly with node.exe <file>; the default process isolation is rejected before approval.",
+  description: managedCommandDescription(process.platform),
   parallelism: 'serial',
   maxOutputBytes: 2 * 1024 * 1024,
   supportsCancellation: true,
@@ -141,6 +168,9 @@ export const MANAGED_EXEC_COMMAND_TOOL = createToolDefinition({
   inputSchema: {
     type: 'object',
     properties: {
+      command: { type: 'string' },
+      escalate: { type: 'boolean' },
+      waitMs: { type: 'integer', minimum: 0, maximum: 600000 },
       executable: { type: 'string' },
       argv: { type: 'array', items: { type: 'string' } },
       rootId: { type: 'string' },
@@ -148,7 +178,7 @@ export const MANAGED_EXEC_COMMAND_TOOL = createToolDefinition({
       purpose: { type: 'string' },
       background: { type: 'boolean' },
     },
-    required: ['executable', 'argv', 'purpose'],
+    required: [],
     additionalProperties: false,
   },
 });
@@ -187,7 +217,7 @@ export const POLL_COMMAND_TOOL = managedCommandControlTool(
   {
     sessionId: { type: 'string' },
     afterSeq: { type: 'integer', minimum: 0 },
-    waitMs: { type: 'integer', minimum: 0, maximum: 5000 },
+    waitMs: { type: 'integer', minimum: 0, maximum: 600000 },
   },
   ['sessionId'],
 );
@@ -203,7 +233,7 @@ export const TERMINATE_COMMAND_TOOL = managedCommandControlTool(
  * become part of what the process does, and for `tee`, `python3`, `node`, `sh -s` or `xargs` they
  * are the instructions themselves. Ownership of the session is therefore not the boundary
  * (Issue #473) — the write carries the same `shell.execute` authority as the command it feeds, so
- * `ask` shows a card, `auto` refuses it as high risk with an audit row, and `full` allows it.
+ * Auto grants it only for a sealed sandboxed session.
  */
 export const WRITE_STDIN_TOOL = createToolDefinition({
   toolId: createToolId({
@@ -351,6 +381,8 @@ export function registerManagedControlTools(
 }
 
 export type CommandToolBoundary = Readonly<{
+  canUseCommandNetwork?: (context: ToolExecutionContext) => boolean;
+  commandEscalation?: (context: ToolExecutionContext) => 'ask' | 'ignore' | 'deny';
   canUseFullAccessCommand?: (context: ToolExecutionContext, callId: string) => boolean;
   persistence: Pick<
     PersistenceClient,
@@ -568,7 +600,7 @@ export function registerCommandRunnerTool(
   command?: CommandToolBoundary,
   definition = COMMAND_RUNNER_TOOL,
   sessions?: ManagedCommandSessions,
-  foregroundToBackgroundMs = 10_000,
+  foregroundToBackgroundMs = 120_000,
   disposeSessions = true,
 ): void {
   const commandIds = new WeakMap<object, string>();
@@ -583,6 +615,7 @@ export function registerCommandRunnerTool(
   >();
   // For a Team Worker's call: the Worker whose cursor the run moves.
   const desktopControlWorkers = new WeakMap<object, DesktopControlWorker>();
+  const waits = new WeakMap<object, number>();
   const backgroundSpecs = new WeakSet<object>();
   broker.registerImplementation({
     toolId: definition.toolId,
@@ -597,44 +630,72 @@ export function registerCommandRunnerTool(
       if (command === undefined)
         throw new Error('CommandRunner execution boundary is not configured');
       const request = input as {
-        executable: string;
-        argv: string[];
+        command?: string;
+        executable?: string;
+        argv?: string[];
         rootId?: string;
         cwd?: string;
-        purpose: string;
+        purpose?: string;
         background?: boolean;
+        escalate?: boolean;
+        waitMs?: number;
       };
+      validateWaitMs(request.waitMs);
+      const line = request.command;
+      if (
+        line !== undefined
+          ? !line.trim() || request.executable !== undefined || request.argv !== undefined
+          : !request.executable?.trim() || request.argv === undefined
+      )
+        throw new CommandRunnerError(
+          'EXECUTION_SPEC_INVALID',
+          'Supply exactly one form: command (a non-empty shell line), or executable and argv (use [] for no arguments). Remove the other form.',
+        );
+      const executable = line === undefined ? request.executable! : await commandShell();
+      const args =
+        line === undefined
+          ? request.argv!
+          : process.platform === 'win32'
+            ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', line]
+            : ['-c', line];
       const workspace = command.persistence.readTurnWorkspaceSet(context.turnId);
       if (workspace === null)
         throw new Error('CommandRunner requires a sealed Turn Workspace snapshot');
       const caller = command.workerFor?.(context.turnId, control.callId);
+      const managed = definition.toolId === MANAGED_EXEC_COMMAND_TOOL.toolId;
+      if (caller && request.escalate)
+        throw new CommandRunnerError(
+          'EXECUTION_SPEC_INVALID',
+          'Team の Worker はサンドボックス外での実行を要求できません。',
+        );
       const fullAccess =
-        caller === undefined &&
-        ['darwin', 'win32'].includes(process.platform) &&
-        definition.toolId === MANAGED_EXEC_COMMAND_TOOL.toolId &&
-        command.canUseFullAccessCommand?.(context, control.callId) === true;
+        managed && !caller && command.canUseFullAccessCommand?.(context, control.callId) === true;
+      const escalation =
+        managed && !fullAccess && request.escalate === true
+          ? (command.commandEscalation?.(context) ?? 'ask')
+          : 'ignore';
+      const escalated = escalation === 'ask';
+      if (escalation === 'deny')
+        throw new CommandRunnerError(
+          'EXECUTION_SPEC_INVALID',
+          '取り消された権限があるため、サンドボックス外では実行できません。',
+        );
+      const sandboxed = commandRunner.isSandboxed && (sessions?.isSandboxed ?? true);
+      const mode = fullAccess
+        ? 'full'
+        : escalated
+          ? 'escalated'
+          : sandboxed
+            ? 'sandboxed'
+            : 'runner';
       const cwd = request.cwd;
-      let externalCwd: string | undefined;
-      if (
-        fullAccess &&
-        request.rootId === undefined &&
-        cwd !== undefined &&
-        isAbsolute(cwd) &&
-        !workspace.roots.some(({ path }) => containsCommandPath(path, cwd))
-      ) {
-        externalCwd = await realpath(cwd);
-        if (
-          protectedWorkspaceRootClassification(externalCwd) !== null ||
-          dirname(externalCwd) === externalCwd ||
-          containsCommandPath(externalCwd, await realpath(homedir()))
-        )
-          throw new Error('Full Access command cwd must be an ordinary directory');
-      }
-      const root =
-        externalCwd === undefined
-          ? resolveWorkspaceToolRoot(workspace, request.rootId, [cwd])
-          : { path: externalCwd, rootId: undefined };
-      if (root === null) throw new Error('CommandRunner requires a valid Workspace rootId');
+      const selected = resolveWorkspaceToolRoot(workspace, request.rootId, [cwd]);
+      if (selected === null) throw new Error('CommandRunner requires a valid Workspace rootId');
+      const absoluteCwd =
+        (fullAccess || escalated) && cwd ? await realpath(resolve(selected.path, cwd)) : undefined;
+      const externalCwd =
+        absoluteCwd && !containsCommandPath(selected.path, absoluteCwd) ? absoluteCwd : undefined;
+      const root = externalCwd === undefined ? selected : { path: externalCwd, rootId: undefined };
       const expectedRootIdentityDigest =
         workspace.source === 'project' && root.rootId !== undefined
           ? command.persistence.getTurnWorkspaceRootIdentities(context.turnId).get(root.rootId)
@@ -652,43 +713,74 @@ export function registerCommandRunnerTool(
       const roots = [
         ...new Set([
           ...workspace.roots.map(({ path }) => path),
-          ...(externalCwd === undefined ? [] : [externalCwd]),
           ...(caller === undefined ? [] : caller.roots),
         ]),
       ];
+      const rootIdentities =
+        mode === 'sandboxed' && process.platform === 'darwin' && workspace.source === 'project'
+          ? command.persistence.getTurnWorkspaceRootIdentities(context.turnId)
+          : undefined;
+      // The Windows Git version check runs only without network; every other sandboxed command has it.
+      const gitVersionProbe = (argv: readonly string[]) =>
+        process.platform === 'win32' &&
+        definition.toolId === MANAGED_EXEC_COMMAND_TOOL.toolId &&
+        commandRunner.isSandboxed === true &&
+        !fullAccess &&
+        !escalated &&
+        caller === undefined &&
+        externalCwd === undefined &&
+        workspace.roots.length === 1 &&
+        roots.length === 1 &&
+        argv.length === 1 &&
+        argv[0] === '--version' &&
+        /(?:^|[\\/])git(?:[.]exe)?$/iu.test(executable);
       const prepareSpec = (argv: readonly string[], initial = false) =>
         prepareExecutionSpec({
-          rootId: root.rootId,
+          rootId: selected.rootId,
           workspacePath: root.path,
           workspaceRoots: roots,
+          ...(rootIdentities
+            ? {
+                expectedWorkspaceRoots: workspace.roots.map((other) => ({
+                  path: other.path,
+                  digest: rootIdentities.get(other.rootId),
+                })),
+              }
+            : {}),
           ...(expectedRootIdentityDigest === undefined ? {} : { expectedRootIdentityDigest }),
-          executable: request.executable,
+          executable,
+          mode,
+          ...(line === undefined ? {} : { shellLine: line }),
           argv: [...argv],
-          cwd: externalCwd === undefined ? cwd : undefined,
-          allowOutboundNetwork: fullAccess,
-          ...(initial &&
-          definition.toolId === MANAGED_EXEC_COMMAND_TOOL.toolId &&
-          commandRunner.isSandboxed === true &&
-          !fullAccess &&
-          caller === undefined &&
-          externalCwd === undefined &&
-          workspace.roots.length === 1 &&
-          roots.length === 1
+          cwd: externalCwd === undefined ? (absoluteCwd ?? cwd) : undefined,
+          allowOutboundNetwork:
+            managed &&
+            mode === 'sandboxed' &&
+            !caller &&
+            !(initial && gitVersionProbe(argv)) &&
+            process.platform !== 'linux' &&
+            command.canUseCommandNetwork?.(context) !== false,
+          ...(initial && gitVersionProbe(argv)
             ? { allowProtectedWindowsSingleLinkGitVersionProbe: true }
             : {}),
         });
-      let spec = await prepareSpec(request.argv, true);
+      let spec = await prepareSpec(args, true);
       await rejectWindowsSandboxedNodeTestIsolationWithVersion(
         spec.absoluteExecutable,
         spec.argv,
-        commandRunner.isSandboxed,
+        sandboxed && !fullAccess && !escalated,
       );
       // Judged on the bytes sealed into this ExecutionSpec, as the card and the run are. Refused
-      // before a card exists, so nothing the person could approve would escape the sandbox.
+      // before a card exists so desktop-control refusals cannot be overridden by approval.
       const desktopControl = isDesktopControlExecutable(
         spec.absoluteExecutable,
         executionSpecContentDigest(spec),
       );
+      if (desktopControl && escalated)
+        throw new CommandRunnerError(
+          'EXECUTION_SPEC_INVALID',
+          'デスクトップ操作には escalate を付けずに実行してください。',
+        );
       if (desktopControl && externalCwd !== undefined)
         throw new CommandRunnerError(
           'EXECUTION_SPEC_INVALID',
@@ -764,11 +856,12 @@ export function registerCommandRunnerTool(
         turnId: context.turnId,
         callId: control.callId,
         spec,
-        purpose: request.purpose,
+        purpose: request.purpose?.trim() || '作業に必要なコマンドを実行します。',
         risk: definition.risk,
         createdAt: new Date().toISOString(),
       });
       commandIds.set(spec, persisted.id);
+      if (request.waitMs !== undefined) waits.set(spec, request.waitMs);
       // With the Task's cursors on, a desktop-control run takes its turn in Main's order for the
       // Task's session (`desktop-control-queue.ts`), which bounds the wait and says so to the agent.
       // It writes no Workspace file (it starts in its own folder, a screenshot path or a launch in
@@ -790,9 +883,19 @@ export function registerCommandRunnerTool(
       if (request.background === true) backgroundSpecs.add(spec);
       return spec;
     },
-    resourceClaims: (input) => [
-      { key: resourceKeys.get(input as object) ?? 'workspace:unbound', mode: 'write' },
-    ],
+    resourceClaims: (input) => {
+      const key = resourceKeys.get(input as object) ?? 'workspace:unbound';
+      if (
+        desktopControlRoots.has(input as object) ||
+        definition.toolId !== MANAGED_EXEC_COMMAND_TOOL.toolId
+      )
+        return [{ key, mode: 'write' }];
+      // Share the Workspace with readers. Edits take its write lock and commands also exclude each other.
+      return [
+        { key, mode: 'read' },
+        { key: `command:${key}`, mode: 'write' },
+      ];
+    },
     authorizationDenied: (input) => {
       if (command === undefined) return;
       const commandId = commandIds.get(input as object);
@@ -816,7 +919,7 @@ export function registerCommandRunnerTool(
       const spec = input as ExecutionSpec;
       const commandId = commandIds.get(spec);
       if (commandId === undefined) throw new Error('Command ExecutionSpec has no durable identity');
-      const toolOutput = { stdout: '', stderr: '', truncated: false };
+      const toolOutput = new CommandToolOutput();
       // A desktop-control screenshot prints its whole picture as base64. That output is held here
       // instead of being stored and shown as it arrives; when the run ends, only what the picture
       // is gets stored and shown (`finishScreenshot`), and the picture goes with the tool result.
@@ -851,9 +954,8 @@ export function registerCommandRunnerTool(
       // Full access preset (the ApprovalCoordinator's `access_preset_full`, the owner's decision of
       // 2026-11-15), may start outside the command sandbox, and the runner checks the bytes again
       // before it starts. So may one that only prints the bundled guides, help, the version or its
-      // own status, which the ApprovalCoordinator allows without a card; that is judged again here
-      // on the same sealed argv. Every other command, explicitly allowed or not, gets no roots and
-      // stays inside. Any other preset or policy allow never does; the Stop stays the same.
+      // own status, which the ApprovalCoordinator allows without a card. Other commands never
+      // receive desktop authority and follow their own sealed sandbox mode.
       const roots =
         control.authorizationDecision === 'allow_once' ||
         control.authorizationDecision === 'allow_task' ||
@@ -949,7 +1051,7 @@ export function registerCommandRunnerTool(
       // windows on the Task's later cards (display only).
       const rememberWindows = (): void => {
         if (roots !== undefined)
-          rememberDesktopControlWindows(_context.taskId, spec.argv, toolOutput.stdout);
+          rememberDesktopControlWindows(_context.taskId, spec.argv, toolOutput.text().stdout);
       };
       const hooks = {
         ...(screenshotRun ? { privateScreenshotOutput: true as const } : {}),
@@ -961,6 +1063,25 @@ export function registerCommandRunnerTool(
           : { desktopControlExpectedWindowOwner: control.desktopControlExpectedWindowOwner }),
         ...(desktopSession === undefined ? {} : { desktopControlSession: desktopSession }),
         beforeSpawn: () => {
+          const sandboxMode = executionSpecSandboxMode(spec);
+          if (
+            sandboxMode === 'full' &&
+            command.canUseFullAccessCommand?.(_context, control.callId) !== true
+          )
+            throw new CommandRunnerError(
+              'EXECUTION_SPEC_INVALID',
+              'フルアクセスの権限が変更されたため、コマンドを実行しませんでした。',
+            );
+          if (
+            sandboxMode === 'escalated' &&
+            ((command.commandEscalation?.(_context) ?? 'ask') !== 'ask' ||
+              (control.authorizationDecision !== 'allow_once' &&
+                control.authorizationDecision !== 'allow_task'))
+          )
+            throw new CommandRunnerError(
+              'EXECUTION_SPEC_INVALID',
+              'サンドボックス外での実行許可を確認できませんでした。',
+            );
           if (control.checkProjectSettings?.() === false)
             throw new CommandRunnerError(
               'EXECUTION_SPEC_INVALID',
@@ -1007,12 +1128,15 @@ export function registerCommandRunnerTool(
           });
           command.publish(persisted.event);
         },
+        ...(screenshotRun
+          ? {}
+          : { onOverflow: (chunk: CommandOutputChunk) => toolOutput.append(chunk) }),
         onBatch: (chunks: readonly CommandOutputChunk[]) => {
           if (screenshotRun) {
             for (const chunk of chunks) printed[chunk.stream].push(chunk.text);
             return;
           }
-          for (const chunk of chunks) appendCommandToolOutput(toolOutput, chunk);
+          for (const chunk of chunks) toolOutput.append(chunk);
           const events = command.persistence.appendCommandOutputBatch({
             commandId,
             chunks,
@@ -1173,6 +1297,7 @@ export function registerCommandRunnerTool(
                 })
               : completePersistedCommand(command.persistence, commandId, snapshot.result);
           command.publish(persisted.event);
+          if (!backgroundPersisted) return;
           if (snapshot.state === 'canceled')
             cancelBackgroundActivity(command.persistence, sessionId);
           else
@@ -1213,15 +1338,35 @@ export function registerCommandRunnerTool(
         // A screenshot run is waited for to the end in the same way: its picture is made fit for
         // the model only as it ends, and its output is never left to `poll_command`.
         const workerRun = desktopControlWorkers.has(spec);
-        let completed = await sessions.waitFor(
-          started.sessionId,
-          owner,
-          screenshotRun
-            ? SCREENSHOT_WAIT_MS
-            : workerRun
-              ? desktopControlWorkerWaitMs(spec.argv)
-              : foregroundToBackgroundMs,
-        );
+        let completed = await sessions
+          .waitFor(
+            started.sessionId,
+            owner,
+            screenshotRun
+              ? SCREENSHOT_WAIT_MS
+              : workerRun
+                ? desktopControlWorkerWaitMs(spec.argv)
+                : (waits.get(spec) ?? foregroundToBackgroundMs),
+            0,
+            desktopControlRoots.has(spec) ? undefined : control.signal,
+          )
+          .catch((error: unknown) => {
+            // Stop already signaled the owned process tree. Release this tool's wait immediately,
+            // but retain the command record until the supervisor confirms termination.
+            if (control.signal?.aborted) {
+              void sessions
+                .wait(started.sessionId, owner)
+                .then(finalize)
+                .catch(() =>
+                  secureLogger.warn(
+                    'Canceled command finalization failed',
+                    {},
+                    { event: 'command_cancel_finalize_failed' },
+                  ),
+                );
+            }
+            throw error;
+          });
         let overran = false;
         if (completed === null && (workerRun || screenshotRun)) {
           overran = true;
@@ -1276,7 +1421,8 @@ export function registerCommandRunnerTool(
         rememberWindows();
         return {
           ...completed.result,
-          ...toolOutput,
+          ...toolOutput.text(),
+          ...toolOutput.hint(spec, completed.result),
           truncated: commandToolTruncated(completed.result.truncated, toolOutput.truncated),
         };
       }
@@ -1295,7 +1441,8 @@ export function registerCommandRunnerTool(
         rememberWindows();
         return {
           ...result,
-          ...toolOutput,
+          ...toolOutput.text(),
+          ...toolOutput.hint(spec, result),
           truncated: commandToolTruncated(result.truncated, toolOutput.truncated),
         };
       } catch (error) {
@@ -1331,14 +1478,21 @@ export function registerManagedCommandControlTools(
   broker.registerImplementation({
     toolId: POLL_COMMAND_TOOL.toolId,
     implementationKind: 'built-in',
-    execute: async (input, context) => {
+    execute: async (input, context, control) => {
       const {
         sessionId,
         afterSeq = 0,
         waitMs = 0,
       } = input as { sessionId: string; afterSeq?: number; waitMs?: number };
+      validateWaitMs(waitMs);
       if (waitMs > 0) {
-        const completed = await sessions.waitFor(sessionId, context, waitMs, afterSeq);
+        const completed = await sessions.waitFor(
+          sessionId,
+          context,
+          waitMs,
+          afterSeq,
+          control.signal,
+        );
         if (completed !== null) return completed;
       }
       return sessions.poll(sessionId, context, afterSeq);
@@ -1411,24 +1565,6 @@ function cancelBackgroundActivity(
       { event: 'managed_command.background_activity_already_ended' },
     );
   }
-}
-
-const MAX_COMMAND_TOOL_OUTPUT_BYTES = 64 * 1024;
-
-function appendCommandToolOutput(
-  output: { stdout: string; stderr: string; truncated: boolean },
-  chunk: CommandOutputChunk,
-): void {
-  const used = Buffer.byteLength(output.stdout, 'utf8') + Buffer.byteLength(output.stderr, 'utf8');
-  const remaining = MAX_COMMAND_TOOL_OUTPUT_BYTES - used;
-  if (remaining <= 0) {
-    output.truncated = true;
-    return;
-  }
-  const bytes = Buffer.from(chunk.text, 'utf8');
-  const text = bytes.subarray(0, remaining).toString('utf8');
-  output[chunk.stream] += text;
-  if (bytes.byteLength > remaining) output.truncated = true;
 }
 
 export function commandToolTruncated(

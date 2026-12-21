@@ -554,20 +554,13 @@ describe('Main PermissionBroker', () => {
     );
   });
 
-  it('admits an Auto workspace read once after the selected model approves its bound facts', async () => {
+  it('allows ordinary Auto reads through preset policy while respecting revocations and denials', () => {
     const { broker } = fixture();
-    const tool = { kind: 'fileRead', sideEffect: 'read', risk: 'low' } as const;
-    const facts = { ...request, risk: 'low' as const };
-    const reviewedRequest = {
-      ...facts,
-      reviewerInputDigest: autoReviewerInputDigest({ request: facts, tool, policyEpoch: 2 }),
-    };
     const input = {
       taskId: request.taskId,
-      request: reviewedRequest,
+      request: { ...request, risk: 'low' as const },
       now: NOW,
       pathGuard,
-      reviewWorkspaceRead: true,
       basePolicy: {
         managedDeny: [],
         projectDeny: [],
@@ -576,23 +569,17 @@ describe('Main PermissionBroker', () => {
         sandbox: { feasible: true, profile: 'read-only' as const },
       },
     };
-    expect(broker.preview(input).decision).toBe('approval_required');
-    const reviewerDecision = await AutoReviewer.createProduction(() => ({
-      name: 'test-selected',
-      generate: async () => 'ALLOW_ONCE',
-    })).review({
-      reviewRequestId: 'review-bound-read',
-      turnId: 'turn-1',
-      callId: 'call-1',
-      request: reviewedRequest,
-      tool,
-      policyEpoch: 2,
+    const evaluation = broker.evaluate(input);
+    expect(evaluation).toMatchObject({ decision: 'allow', reason: 'preset_auto_safe' });
+    expect(broker.revalidate({ ...input, permit: evaluation.permit! }).valid).toBe(true);
+    expect(fixture(undefined, ['workspace.read']).broker.preview(input)).toMatchObject({
+      decision: 'deny',
+      reason: 'capability_revoked',
     });
-    const approved = { ...input, basePolicy: { ...input.basePolicy, reviewerDecision } };
-    const evaluation = broker.evaluate(approved);
-    expect(evaluation.decision).toBe('allow_once');
-    expect(broker.revalidate({ ...approved, permit: evaluation.permit! }).valid).toBe(true);
-    expect(broker.revalidate({ ...approved, permit: evaluation.permit! }).valid).toBe(false);
+    const denied = fixture(undefined, [], {
+      snapshot: () => ({ ...emptySettings, deny: ['Read(src/**)'] }),
+    });
+    expect(denied.broker.preview(input).decision).toBe('deny');
   });
 
   it('checks every path of a batch and refuses a previously allowed read after the rules change', async () => {
@@ -654,6 +641,7 @@ describe('Main PermissionBroker', () => {
       workspacePath: selectedWorkspacePath,
       executable,
       argv,
+      mode: 'sandboxed',
     });
     const projectCommand = projectCommandFacts(spec)!;
     expect(projectCommand.target.trustedExecutableName).toBe(executable);

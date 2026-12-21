@@ -141,6 +141,8 @@ it.each([false, true])(
       'pendingTaskTitles',
       'attachmentCustodyByTurn',
       'attachmentCapabilityByTurn',
+      'supplementAttempts',
+      'webSearchAttempts',
     ])
       state[key] = new Map();
     state['providerAbortByTurn'] = new Map([['turn-stream', providerAbort]]);

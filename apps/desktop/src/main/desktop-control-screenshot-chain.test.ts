@@ -455,7 +455,7 @@ describe('a primary Codex CLI Turn’s screenshot, through Main’s real handler
     30_000,
   );
 
-  it('keeps the picture while an earlier call of the Turn holds the result back past 120 s', async () => {
+  it('returns the picture without waiting for an earlier call of the Turn', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     try {
       const { dispatch, releaseSlow, client, sessions } = await setUp(true, false);
@@ -465,16 +465,13 @@ describe('a primary Codex CLI Turn’s screenshot, through Main’s real handler
         argv: ['screenshot', '--window-id', 'w-1'],
         purpose: 'look at the window',
       });
-      // The screenshot ran and its picture is held, waiting for the earlier call's result.
-      await vi.waitUntil(() => heldScreenshotPictureCount() === 1, { timeout: 20_000 });
-      vi.advanceTimersByTime(130_000);
-      expect(heldScreenshotPictureCount()).toBe(1);
-      releaseSlow();
-      await earlier;
+      // A command keeps its own result order, so a slow earlier call never holds it back.
       const result = (await screenshot) as Record<string, unknown>;
       expect(result['picture']).toBe(SCREENSHOT_PICTURE_ATTACHED);
       expect(result['dataUrl']).toMatch(/^data:image\/png;base64,/u);
       expect(heldScreenshotPictureCount()).toBe(0);
+      releaseSlow();
+      await earlier;
       client.dispose();
       await sessions.dispose();
     } finally {

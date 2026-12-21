@@ -31,8 +31,11 @@ import { dirname, join, win32 as windowsPath } from 'node:path';
 import {
   CommandRunner,
   CommandRunnerError,
+  CommandToolOutput,
   buildControlledEnvironment,
   executionSpecContentDigest,
+  executionSpecSandboxMode,
+  projectCommandFacts,
   executionSpecPathGuard,
   isWindowsVersionProbe,
   isStandardWindowsGitWrapper,
@@ -41,14 +44,17 @@ import {
   posixGroupSignalIsAuthorized,
   argvRepeatsExecutable,
   prepareExecutionSpec,
+  probeLoginEnvironment,
   rejectWindowsSandboxedNodeTestIsolation,
   shouldRejectWindowsSandboxedNodeTestIsolation,
   waitForOutcomeOrTerminationFailure,
   windowsCommandEnvironment,
   type CommandOutputChunk,
+  commandShell,
 } from './command-runner';
 import { probeSandboxRunner } from './sandbox-runner';
 import * as sandboxRunnerModule from './sandbox-runner';
+import * as bundledNodeModule from './macos-bundled-node';
 import * as desktopControlModule from './desktop-control';
 import * as windowsProcessJobModule from './windows-process-job';
 import { sandboxNodeOptions } from './sandbox-node-pipe-guard';
@@ -1049,7 +1055,7 @@ describe('CommandRunner', () => {
   );
 
   it.runIf(process.platform === 'darwin' || process.platform === 'linux')(
-    'enforces workspace-write through the packaged sandbox helper',
+    'enforces workspace-write including the platform temporary directory policy',
     async () => {
       if (process.platform === 'linux' && !(await probeSandboxRunner()).available) return;
       const workspace = await mkdtemp(join(tmpdir(), 'sprint-coder-sandbox-command-'));
@@ -1067,8 +1073,13 @@ describe('CommandRunner', () => {
         ],
       });
       const result = await new CommandRunner({ sandboxed: true }).run(spec);
-      expect(result.exitCode).not.toBe(0);
       await expect(readFile(join(workspace, 'inside.txt'), 'utf8')).resolves.toBe('inside');
+      if (process.platform === 'darwin') {
+        expect(result.exitCode).toBe(0);
+        expect(await readFile(join(outside, 'outside.txt'), 'utf8')).toBe('outside');
+        return;
+      }
+      expect(result.exitCode).not.toBe(0);
       await expect(readFile(join(outside, 'outside.txt'), 'utf8')).rejects.toMatchObject({
         code: 'ENOENT',
       });
@@ -1303,14 +1314,15 @@ describe('CommandRunner', () => {
     },
   );
 
-  executionIt(
-    'cooperatively cancels then terminates a stubborn process tree after the grace period',
-    async () => {
+  executionIt.each(['runner', 'full', 'escalated'] as const)(
+    'cooperatively cancels then terminates a stubborn process tree after the grace period (%s)',
+    async (mode) => {
       const root = await workspace();
       const dispatchMarker = join(root, 'dispatches.txt');
       const controller = new AbortController();
       const spec = await prepareTestExecutionSpec({
         workspacePath: root,
+        mode,
         executable: process.execPath,
         argv: [
           '-e',
@@ -1318,7 +1330,7 @@ describe('CommandRunner', () => {
         ],
         cwd: '.',
       });
-      const runner = new CommandRunner({ cancelGraceMs: 30 });
+      const runner = new CommandRunner({ cancelGraceMs: 30, sandboxed: mode !== 'runner' });
       const chunks: CommandOutputChunk[] = [];
       const running = runner.run(spec, {
         signal: controller.signal,
@@ -3000,7 +3012,9 @@ describe('desktop control outside the command sandbox', () => {
       try {
         const desktopChunks: CommandOutputChunk[] = [];
         const desktopSpec = await prepare();
-        expect(desktopSpec.envDelta['PATH']?.toLowerCase()).toContain(insideFolder.toLowerCase());
+        expect(desktopSpec.envDelta['PATH']?.toLowerCase()).not.toContain(
+          insideFolder.toLowerCase(),
+        );
         await expect(
           new CommandRunner({ sandboxed: true }).run(desktopSpec, {
             desktopControlWorkspaceRoots: [root],
@@ -3011,8 +3025,10 @@ describe('desktop control outside the command sandbox', () => {
         ).resolves.toMatchObject({ exitCode: 0 });
         const desktop = report(desktopChunks);
         started.push(desktop.pid);
-        // The approved spec keeps its PATH; only the launch leaves out the Workspace folder.
-        expect(desktopSpec.envDelta['PATH']?.toLowerCase()).toContain(insideFolder.toLowerCase());
+        // The approved spec already leaves out the Workspace folder, and so does the launch.
+        expect(desktopSpec.envDelta['PATH']?.toLowerCase()).not.toContain(
+          insideFolder.toLowerCase(),
+        );
         expect(desktop.path.toLowerCase()).not.toContain(insideFolder.toLowerCase());
         expect(desktop.path.toLowerCase()).toContain('system32');
         // The cursor renderer starts from the approved executable, not the private copy the run
@@ -3025,7 +3041,8 @@ describe('desktop control outside the command sandbox', () => {
         await new Promise((resolve) => setTimeout(resolve, 1_000));
         expect(() => process.kill(desktop.pid, 0)).not.toThrow();
 
-        // Any other command still ends with everything it started, and keeps its PATH.
+        // Any other command still ends with everything it started. Its PATH has no Workspace folder
+        // either, so a namesake built there is never picked up.
         const plainChunks: CommandOutputChunk[] = [];
         await expect(
           new CommandRunner().run(await prepare(), {
@@ -3037,7 +3054,8 @@ describe('desktop control outside the command sandbox', () => {
         ).resolves.toMatchObject({ exitCode: 0 });
         const plain = report(plainChunks);
         started.push(plain.pid);
-        expect(plain.path.toLowerCase()).toContain(insideFolder.toLowerCase());
+        expect(plain.path.toLowerCase()).not.toContain(insideFolder.toLowerCase());
+        expect(plain.path.toLowerCase()).toContain('system32');
         expect(plain.image).toBeUndefined();
         expect(plain.host).toBeUndefined();
         expect(plain.refused).toBeUndefined();
@@ -3463,3 +3481,196 @@ async function readPidWhenReady(path: string): Promise<number> {
   }
   throw new Error('Background process did not publish its PID');
 }
+
+describe('managed command identity and PATH', () => {
+  it('binds network and execution mode and refuses a copied identity', async () => {
+    const workspacePath = await workspace();
+    const input = { workspacePath, executable: process.execPath, argv: ['--version'] };
+    const inside = await prepareExecutionSpec({ ...input, mode: 'sandboxed' });
+    const network = await prepareExecutionSpec({
+      ...input,
+      mode: 'sandboxed',
+      allowOutboundNetwork: true,
+    });
+    const outside = await prepareExecutionSpec({ ...input, mode: 'escalated' });
+    const full = await prepareExecutionSpec({ ...input, mode: 'full' });
+    expect(
+      new Set([inside, network, outside, full].map((s) => s.executionIdentityDigest)).size,
+    ).toBe(4);
+    expect(executionSpecSandboxMode({ ...inside })).toBeUndefined();
+    expect(executionSpecSandboxMode(inside)).toBe('sandboxed');
+    await expect(new CommandRunner().run(inside)).rejects.toThrow('requires the OS sandbox');
+  });
+
+  it.runIf(process.platform === 'darwin')(
+    'starts only a system shell and the bundled Node directly, whatever the person installed',
+    async () => {
+      const root = await workspace();
+      const tools = await realpath(await workspace());
+      for (const name of ['bash', 'node'])
+        await writeFile(join(tools, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const bundled = join(await realpath(await workspace()), 'node');
+      await writeFile(bundled, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const lookup = vi.spyOn(bundledNodeModule, 'bundledMacNodePath').mockResolvedValue(bundled);
+      vi.stubEnv('SHELL', join(tools, 'bash'));
+      try {
+        expect(await commandShell()).toBe('/bin/zsh');
+        for (const mode of ['sandboxed', 'full'] as const) {
+          const spec = await prepareExecutionSpec({
+            workspacePath: root,
+            executable: 'node',
+            argv: ['--version'],
+            mode,
+            resolveEnvironment: async () => ({ PATH: `${tools}:/bin` }),
+          });
+          expect(spec.absoluteExecutable).toBe(bundled);
+          // A shell line still finds the person's own Node.
+          expect(spec.envDelta['PATH']!.split(':')[0]).toBe(tools);
+        }
+        vi.stubEnv('SHELL', '/bin/bash');
+        expect(await commandShell()).toBe('/bin/bash');
+      } finally {
+        lookup.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'prefers terminal Node, filters workspace aliases and passes only approved development variables',
+    async () => {
+      const root = await workspace();
+      const tools = await workspace();
+      const alias = join(tools, 'workspace');
+      symlinkSync(root, alias);
+      const local = join(root, 'localtool');
+      await writeFile(local, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      symlinkSync(local, join(tools, 'localtool'));
+      const node = join(tools, 'node');
+      await writeFile(node, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const resolveEnvironment = vi.fn(async () => ({
+        PATH: [root, tools, alias, tools, 'relative', '/bin'].join(':'),
+        NVM_DIR: tools,
+        SSH_AUTH_SOCK: '/fixture/socket',
+        SECRET_TOKEN: 'private',
+        NODE_OPTIONS: '--no-warnings',
+      }));
+      const input = { workspacePath: root, executable: 'node', argv: [], resolveEnvironment };
+      const spec = await prepareExecutionSpec({ ...input, mode: 'sandboxed' });
+      expect(spec.absoluteExecutable).toBe(await realpath(node));
+      const path = spec.envDelta['PATH']!.split(':');
+      expect(path.slice(0, 2)).toEqual([tools, '/bin']);
+      expect(path).not.toContain(root);
+      expect(path).not.toContain(alias);
+      expect(path).not.toContain('relative');
+      expect(path.length).toBe(new Set(path).size);
+      expect(spec.envDelta['NVM_DIR']).toBe(tools);
+      for (const key of ['SECRET_TOKEN', 'NODE_OPTIONS', 'SSH_AUTH_SOCK'])
+        expect(spec.envDelta).not.toHaveProperty(key);
+      for (const mode of ['full', 'escalated'] as const)
+        expect((await prepareExecutionSpec({ ...input, mode })).envDelta['SSH_AUTH_SOCK']).toBe(
+          '/fixture/socket',
+        );
+      const namesake = await prepareExecutionSpec({ ...input, executable: 'localtool' });
+      expect(projectCommandFacts(namesake)?.target.trustedExecutableName).toBeUndefined();
+      expect(resolveEnvironment).toHaveBeenCalledOnce();
+      const fallback = await prepareExecutionSpec({
+        ...input,
+        executable: '/bin/sh',
+        resolveEnvironment: async () => {
+          throw new Error('offline');
+        },
+      });
+      expect(fallback.envDelta['PATH']).toContain('/usr/bin');
+    },
+  );
+
+  it.runIf(process.platform === 'darwin')(
+    'allows loopback servers, mktemp and secondary roots while denying home writes and SSH reads',
+    async () => {
+      const primary = await workspace();
+      const secondary = await workspace();
+      await mkdir(join(primary, '.ssh'));
+      await writeFile(join(primary, '.ssh', 'fixture'), 'fixture');
+      const script = `
+      const fs = require('node:fs'), net = require('node:net');
+      const homeFile = require('node:path').join(require('node:os').homedir(),'.sc-test-'+process.pid);
+      try { fs.writeFileSync(homeFile,'',{flag:'wx'}); fs.unlinkSync(homeFile); process.exit(2); }
+      catch(e) { if(!['EPERM','EACCES'].includes(e.code)) throw e; }
+      try { fs.readFileSync('.ssh/fixture'); process.exit(3); }
+      catch(e) { if(!['EPERM','EACCES'].includes(e.code)) throw e; }
+      fs.writeFileSync(process.argv[1],'yes');
+      const server=net.createServer(s=>s.end('ok'));
+      server.listen(0,'127.0.0.1',()=>net.connect(server.address().port,'127.0.0.1').on('data',()=>server.close()));
+      setTimeout(()=>process.exit(4),3000).unref();
+    `;
+      const spec = await prepareExecutionSpec({
+        workspacePath: primary,
+        workspaceRoots: [primary, secondary],
+        mode: 'sandboxed',
+        executable: '/bin/sh',
+        argv: [
+          '-c',
+          'f=$(/usr/bin/mktemp) && /bin/rm "$f" && exec "$@"',
+          'test',
+          process.execPath,
+          '-e',
+          script,
+          join(secondary, 'written'),
+        ],
+        allowOutboundNetwork: true,
+      });
+      expect(await new CommandRunner({ sandboxed: true }).run(spec)).toMatchObject({ exitCode: 0 });
+      expect(await readFile(join(secondary, 'written'), 'utf8')).toBe('yes');
+    },
+    15000,
+  );
+});
+
+it('keeps the actual final error for the model beyond the durable output limit', async () => {
+  const root = await workspace();
+  const spec = await prepareTestExecutionSpec({
+    workspacePath: root,
+    executable: process.execPath,
+    argv: ['-e', "process.stdout.write('first'+'界'.repeat(50000)+'final')"],
+    mode: 'full',
+  });
+  const output = new CommandToolOutput();
+  const result = await new CommandRunner({
+    sandboxed: true,
+    maxOutputBytes: 1024,
+    maxBatchBytes: 256,
+  }).run(spec, {
+    onChunk: (chunk) => output.append(chunk),
+    onOverflow: (chunk) => output.append(chunk),
+  });
+  expect(result.truncated).toBe(true);
+  expect(result.outputBytes).toBeLessThanOrEqual(1024);
+  const { stdout } = output.text();
+  expect(stdout).toMatch(/^first.*bytes omitted.*final$/su);
+  expect(stdout).not.toContain('�');
+  expect(Buffer.byteLength(stdout)).toBeLessThanOrEqual(65536);
+});
+
+it.skipIf(process.platform === 'win32')(
+  'reads an exported PATH from a login shell whose own "$PATH" is a list',
+  async () => {
+    const root = await workspace();
+    const shell = join(root, 'fish');
+    // Stands in for fish: it exports PATH with colons but expands "$PATH" with spaces.
+    await writeFile(
+      shell,
+      `#!/bin/sh
+export PATH=/fixture/one:/fixture/two CARGO_HOME=/fixture/cargo
+script=$(printf %s "$2" | /usr/bin/sed 's|"$PATH"|"/fixture/one /fixture/two"|g')
+echo banner
+eval "$script"
+`,
+    );
+    await chmod(shell, 0o755);
+    expect(await probeLoginEnvironment(shell)).toMatchObject({
+      PATH: '/fixture/one:/fixture/two',
+      CARGO_HOME: '/fixture/cargo',
+    });
+  },
+);
