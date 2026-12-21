@@ -1131,6 +1131,7 @@ export function ProviderSettingsSection({ active }: { active: boolean }) {
   // occasional act. The form is unmounted while closed, so no plaintext key survives a close.
   const [formOpen, setFormOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const submitInFlight = useRef(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const addToggleRef = useRef<HTMLButtonElement>(null);
   const generation = useRef(0);
@@ -1304,10 +1305,12 @@ export function ProviderSettingsSection({ active }: { active: boolean }) {
       setSupported(false);
       return;
     }
-    if (!canSubmitProviderForm(form, busy, profiles)) return;
-    setSubmitting(true);
-    setError(null);
+    if (submitInFlight.current || !canSubmitProviderForm(form, busy, profiles)) return;
+    // Another submit can arrive before React renders the disabled button.
+    submitInFlight.current = true;
     try {
+      setSubmitting(true);
+      setError(null);
       const created = await createConnection(api, form, profiles);
       // Main now owns the encrypted secret; clear the renderer copy immediately. Only the
       // Provider choice survives, so adding a second Connection to the same one stays quick.
@@ -1326,6 +1329,7 @@ export function ProviderSettingsSection({ active }: { active: boolean }) {
     } catch (error) {
       setError(providerCreateErrorMessage(error));
     } finally {
+      submitInFlight.current = false;
       setSubmitting(false);
     }
   }
