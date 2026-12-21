@@ -1011,7 +1011,7 @@ export function Timeline({
                           key={JSON.stringify([taskId, message.turnId])}
                           taskId={taskId}
                           turnId={message.turnId}
-                          hasHistoryReason={failure !== null}
+                          hasHistoryReason={failure !== null || outcome === 'deadline_reached'}
                         />
                       )}
                     {failure === 'api_credentials' && (

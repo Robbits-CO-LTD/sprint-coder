@@ -2905,6 +2905,34 @@ it('shows a verified finite deadline in history without relabeling a different f
   });
 });
 
+it('keeps the deadline as the known cause without a failure reason or saved diagnostic', async () => {
+  const taskId = 'task-1';
+  const turnId = 'timer';
+  vi.stubGlobal('sprintCoder', {
+    runtime: { getFailureDiagnostic: vi.fn().mockResolvedValue(null) },
+    turns: {
+      readPersistentHistory: vi.fn().mockResolvedValue([
+        {
+          acceptance: { taskId, turnId, seq: 1, deadlineAtMs: 3000 },
+          terminal: { state: 'failed', seq: 2, deadlineReached: true },
+        },
+      ]),
+    },
+  });
+  useAppStore.setState({
+    lastSeqByTask: { [taskId]: 2 },
+    turnOutcomesByTask: { [taskId]: new Map([[turnId, 'failed']]) },
+    messagesByTask: { [taskId]: [message({ id: 'timer-message', turnId })] },
+  });
+  await render(async (container) => {
+    expect(container.textContent).toContain('持続モード · 期限に到達');
+    const details = container.querySelector<HTMLDetailsElement>('details.turn-failure-diagnostic')!;
+    await toggleDiagnostic(details);
+    expect(details.textContent).toContain('保存された失敗診断がありません');
+    expect(details.textContent).not.toContain('停止した工程と原因は不明');
+  });
+});
+
 it('renders the confirmed model IDs at their matching answer and refreshes after completion', async () => {
   const first = {
     taskId: 'task-1',
