@@ -281,11 +281,31 @@ fn execute_network_workspace_command(
     execute_macos_workspace_command(root, protected_home, executable, argv, true, &[])
 }
 
+/// Seatbelt regex filters do not honor inline ignore-case flags. Spell out ASCII case
+/// variants for the names, including on case-insensitive filesystems.
+#[cfg(target_os = "macos")]
+fn any_case(names: &str) -> String {
+    names
+        .chars()
+        .map(|character| {
+            if character.is_ascii_lowercase() {
+                format!("[{character}{}]", character.to_ascii_uppercase())
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Files that match a credential name but hold nothing secret. OpenSSL, Homebrew's Node and
+/// Python's certifi keep their public CA list in a `.pem`; without it every HTTPS request fails.
+#[cfg(target_os = "macos")]
+const PUBLIC_FILES: &str = "(cert|certs|cacert|cacerts|ca|ca-certs?|ca-certificates|ca-bundle|tls-ca-bundle|roots?)[.]pem|[.]env[.](example|sample|template)";
+
 #[cfg(target_os = "macos")]
 fn macos_credential_deny_rules() -> String {
     let mut policy = String::new();
-    // Seatbelt regex filters do not honor inline ignore-case flags. Spell out ASCII case
-    // variants for the credential names, including on case-insensitive filesystems.
+    let public = any_case(PUBLIC_FILES);
     for (names, directory) in [
         (
             "[.]ssh|[.]aws|[.]gnupg|[.]kube|[.]codex|[.]claude|[.]vite-user-data|[.]config/(gcloud|gh)|library/keychains",
@@ -304,16 +324,7 @@ fn macos_credential_deny_rules() -> String {
             false,
         ),
     ] {
-        let pattern: String = names
-            .chars()
-            .map(|character| {
-                if character.is_ascii_lowercase() {
-                    format!("[{character}{}]", character.to_ascii_uppercase())
-                } else {
-                    character.to_string()
-                }
-            })
-            .collect();
+        let pattern = any_case(names);
         if directory {
             policy.push_str(&format!(
                 " (deny file-read* file-write* (regex #\"(^|/)({pattern})(/|$)\"))"
@@ -321,7 +332,7 @@ fn macos_credential_deny_rules() -> String {
         } else {
             // Names like "token" can also be ordinary source directories.
             policy.push_str(&format!(
-                " (deny file-read* file-write* (require-all (vnode-type REGULAR-FILE) (regex #\"(^|/)({pattern})$\")))"
+                " (deny file-read* file-write* (require-all (vnode-type REGULAR-FILE) (regex #\"(^|/)({pattern})$\") (require-not (regex #\"(^|/)({public})$\"))))"
             ));
         }
     }
@@ -1242,10 +1253,19 @@ mod tests {
             dir.join(".git-credentials"),
             dir.join(".npmrc"),
             dir.join(".env"),
+            dir.join(".env.local"),
+            dir.join("key.pem"),
+            dir.join("privkey.pem"),
+            dir.join("server.key"),
             dir.join(".config/gh/hosts.yml"),
         ];
-        let allowed = dir.join("notes.txt");
-        for file in denied.iter().chain(std::iter::once(&allowed)) {
+        let allowed = [
+            dir.join("notes.txt"),
+            dir.join("cert.pem"),
+            dir.join("cacert.pem"),
+            dir.join(".env.example"),
+        ];
+        for file in denied.iter().chain(&allowed) {
             fs::write(file, "secret").unwrap();
         }
         // Same shape as the no-network policy built in execute_macos_workspace_command.
@@ -1256,7 +1276,12 @@ mod tests {
         for file in &denied {
             assert!(!read_under_policy(&policy, file), "{file:?} must be denied");
         }
-        assert!(read_under_policy(&policy, &allowed));
+        for file in &allowed {
+            assert!(
+                read_under_policy(&policy, file),
+                "{file:?} must be readable"
+            );
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }
