@@ -48,6 +48,7 @@ export function TurnAnnouncement({
     persistent: boolean;
     pending: boolean;
     settled: boolean;
+    cachedTurn?: TurnRuntimeState | undefined;
   } | null>(null);
   // The store clears acceptance at completion. Preserve it for the current
   // turn if both updates arrive before React renders again.
@@ -78,9 +79,20 @@ export function TurnAnnouncement({
       if (node.textContent !== text) node.textContent = text;
     };
     const previous = last.current;
-    // 切替先のキャッシュは復元まで使わない。同じタスクの再同期では案内を保つ。
+    // 復元失敗でも loading は解除される。切替時のキャッシュが更新されるまで案内を待つ。
     if (loading && previous?.taskId !== taskId) {
-      last.current = null;
+      last.current = {
+        taskId,
+        turnId: undefined,
+        persistent: false,
+        pending: false,
+        settled: false,
+        cachedTurn: turn,
+      };
+      announce('');
+      return;
+    }
+    if (turn !== undefined && turn === previous?.cachedTurn) {
       announce('');
       return;
     }
@@ -109,7 +121,7 @@ export function TurnAnnouncement({
     last.current = { ...current, settled: true };
     const matches = outcome === 'deadline_reached' ? status === 'failed' : status === 'canceled';
     announce(outcome && matches ? results[outcome] : status ? finalStateLabel(status) : '');
-  }, [taskId, turnId, status, finishedAt, stage, persistent, pending, outcome, loading]);
+  }, [taskId, turn, turnId, status, finishedAt, stage, persistent, pending, outcome, loading]);
 
   return <div ref={region} aria-live="polite" className="visually-hidden" />;
 }

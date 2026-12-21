@@ -259,12 +259,18 @@ it.each([
   },
 );
 
-it.each(['executing', 'waiting_approval'] as const)(
-  'does not announce a cached %s turn that ended while away',
-  async (stage) => {
+it.each([
+  ['executing', 'restored'],
+  ['waiting_approval', 'restored'],
+  ['executing', 'rejected'],
+  ['waiting_approval', 'rejected'],
+] as const)(
+  'suppresses cached %s until confirmed by a snapshot (%s) or replay',
+  async (stage, result) => {
     const { region, changes, root, read } = await mount(false);
     const target = 'task-b';
     const ready = deferred<void>();
+    const subscribe = vi.fn((_id: string, _listener: (event: TurnEvent) => void) => () => {});
     vi.stubGlobal('sprintCoder', {
       tasks: { messages: async () => [] },
       turns: {
@@ -272,7 +278,7 @@ it.each(['executing', 'waiting_approval'] as const)(
           await ready.promise;
           return { ...snapshot('turn-b'), activeTurn: null, canceledTurnIds: ['turn-b'] };
         },
-        subscribe: () => () => {},
+        subscribe,
         readPersistentHistory: read,
       },
     });
@@ -289,14 +295,32 @@ it.each(['executing', 'waiting_approval'] as const)(
     });
     expect(useAppStore.getState().loadingMessages).toBe(true);
     expect(region.textContent).toBe('');
+    const cachedTurn = useAppStore.getState().turnByTask[target];
+    expect(cachedTurn?.stage).toBe(stage);
     await act(async () => {
-      ready.resolve();
+      if (result === 'rejected') ready.reject(new Error('snapshot unavailable'));
+      else ready.resolve();
       await selection;
     });
     expect(useAppStore.getState().loadingMessages).toBe(false);
-    expect(useAppStore.getState().turnByTask[target]).toBeUndefined();
     expect(region.textContent).toBe('');
     expect(changes).toEqual(['']);
+    if (result === 'restored') {
+      expect(useAppStore.getState().turnByTask[target]).toBeUndefined();
+      return;
+    }
+    expect(useAppStore.getState().turnByTask[target]).toBe(cachedTurn);
+    const event = { taskId: target, turnId: 'turn-b', seq: 1 };
+    await act(async () =>
+      subscribe.mock.calls[0]![1](
+        stage === 'executing'
+          ? { ...event, type: 'stage.changed', stage }
+          : { ...event, type: 'turn.completed', state: 'completed', diff: [] },
+      ),
+    );
+    const expected = stage === 'executing' ? '処理中' : '完了しました';
+    expect(region.textContent).toBe(expected);
+    expect(changes).toEqual(['', expected]);
   },
 );
 
