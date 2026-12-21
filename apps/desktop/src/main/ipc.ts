@@ -6748,10 +6748,6 @@ export class IpcRouter {
       !isDesktopControlCall(request);
     const evaluationInput: Parameters<PermissionBroker['evaluate']>[0] = {
       taskId: request.context.taskId,
-      reviewWorkspaceRead:
-        capability === 'workspace.read' &&
-        facts.resource.kind === 'workspace-path' &&
-        request.entry.sideEffect === 'read',
       turnId: request.context.turnId,
       request: {
         ...permissionRequestBase,

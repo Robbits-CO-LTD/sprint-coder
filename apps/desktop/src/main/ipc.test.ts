@@ -4209,9 +4209,9 @@ describe('Main image attachment dispatch boundary', () => {
     }
   });
 
-  it('publishes a durable approval request when an Auto workspace read review times out', async () => {
-    const root = await realpath(await mkdtemp(join(process.cwd(), '.review-timeout-')));
-    const abort = new AbortController();
+  it('dispatches ordinary Auto workspace reads without a reviewer or an approval card', async () => {
+    const root = await realpath(await mkdtemp(join(process.cwd(), '.auto-read-')));
+    const review = vi.fn().mockRejectedValue(new Error('unexpected review'));
     try {
       await writeFile(join(root, 'fixture.txt'), 'fixture');
       const workspace: EffectiveWorkspaceSet = {
@@ -4234,10 +4234,7 @@ describe('Main image attachment dispatch boundary', () => {
       const publish = vi.fn();
       Object.assign(router, {
         managedWorkerCall: new Map(),
-        autoReviewer: AutoReviewer.createForTesting({
-          model: () => new Promise(() => undefined),
-          timeoutMs: 5,
-        }),
+        autoReviewer: { review },
         publish: vi.fn(),
         permissionBroker: new PermissionBroker({
           getPermissionPolicy: () => ({
@@ -4248,28 +4245,18 @@ describe('Main image attachment dispatch boundary', () => {
           }),
           listPermissionGrants: () => [],
           readTurnWorkspaceSetForTask: () => workspace,
+          recordPermissionAudit: vi.fn(),
           commitPermissionEvaluation,
         } as never),
       });
       const coordinator = new ApprovalCoordinator({
         persistence: {
-          requestApproval: (input) => ({
-            approval: {
-              id: input.id,
-              taskId: input.taskId,
-              turnId: input.turnId,
-              callId: input.callId,
-              policyEpoch: input.policyEpoch,
-              challenge: input.challenge,
-              revision: 0,
-              state: 'pending',
-              decision: null,
-            },
-            event: { type: 'approval.requested', taskId: input.taskId, turnId: input.turnId },
-          }),
+          requestApproval: () => {
+            throw new Error('unexpected card');
+          },
           getApproval: () => undefined,
           resolveApproval: () => {
-            throw new Error('This fixture leaves the approval unanswered');
+            throw new Error('unexpected card');
           },
           cancelPendingApprovalForCall: () => null,
         },
@@ -4294,34 +4281,23 @@ describe('Main image attachment dispatch boundary', () => {
         policyEpoch: 1,
       };
       harness.startTurn(context, 'codex');
-      const pending = harness.broker
-        .dispatch({
-          ...context,
-          callId: 'read-call',
-          providerName: 'read_file',
-          input: { path: 'fixture.txt' },
-          signal: abort.signal,
-        })
-        .then(
-          (value) => ({ value }),
-          (error: unknown) => ({ error }),
-        );
       try {
-        await vi.waitFor(() =>
-          expect(publish).toHaveBeenCalledWith(expect.objectContaining({ state: 'pending' }), {
-            type: 'approval.requested',
-            taskId: 'task',
-            turnId: 'parent-turn',
-          }),
-        );
-        expect(commitPermissionEvaluation.mock.calls[0]?.[2]).toMatchObject({
-          decision: 'approval_required',
-          reason: 'reviewer_escalated_timeout',
-          reviewerAudit: { decision: 'timeout' },
-        });
+        for (const [providerName, input, expected] of [
+          ['read_file', { path: 'fixture.txt' }, { content: 'fixture' }],
+          ['list_workspace', {}, { entries: [{ name: 'fixture.txt' }] }],
+          ['search_workspace', { query: 'fixture' }, { matches: [{ path: 'fixture.txt' }] }],
+        ] as const) {
+          await expect(
+            harness.broker.dispatch({ ...context, callId: providerName, providerName, input }),
+          ).resolves.toMatchObject(expected);
+        }
+        expect(review).not.toHaveBeenCalled();
+        expect(publish).not.toHaveBeenCalled();
+        expect(commitPermissionEvaluation).toHaveBeenCalledTimes(3);
+        for (const call of commitPermissionEvaluation.mock.calls) {
+          expect(call[2]).toMatchObject({ decision: 'allow', reason: 'preset_auto_safe' });
+        }
       } finally {
-        abort.abort();
-        expect(await pending).toHaveProperty('error');
         await harness.dispose();
       }
     } finally {

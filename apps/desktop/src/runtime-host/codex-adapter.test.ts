@@ -1257,6 +1257,19 @@ describe('Codex runtime probe', () => {
 
   it('directs Codex to the managed edit tool when provided', () => {
     const guidance = CODEX_MANAGED_TOOL_GUIDANCE.replace(/\s+/gu, ' ');
+    for (const phrase of [
+      'read_file',
+      'complete read-back',
+      'escalate:true',
+      'except on Linux',
+      'Full access has no sandbox or confirmation',
+      'Read-only agents cannot edit',
+      'Team Workers',
+      'Never expose secrets',
+      'try alternatives',
+      'Never claim unobserved results',
+    ])
+      expect(guidance).toContain(phrase);
     expect(guidance).toContain('The built-in apply_patch always fails');
     expect(guidance).toContain(
       'When the sprint_apply_patch host tool is provided, use it to edit files, with a JSON object matching its input schema (no raw patch string).',

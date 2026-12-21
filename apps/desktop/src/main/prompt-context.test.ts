@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { link, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -91,6 +91,85 @@ describe('prompt context compiler', () => {
       expect(await discoverWorkspaceRules(configured, () => false)).toEqual([]);
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps redacted instructions, trims on UTF-8 line boundaries and names oversized files even above 64 KiB', async () => {
+    const root = await realpath(
+      await mkdtemp(join(process.platform === 'win32' ? process.cwd() : tmpdir(), 'rules-prefix-')),
+    );
+    const configured = { ...workspace, roots: [{ ...workspace.roots[0]!, path: root }] };
+    try {
+      const path = join(root, 'AGENTS.md');
+      await writeFile(
+        path,
+        'Use Vitest\npassword=fixture-only\n' + '仕様を読む\n'.repeat(6000) + 'end',
+      );
+      await writeFile(join(root, 'CLAUDE.md'), 'Keep this\ntoken=fixture-only\nAnd this');
+      const { context } = compilePromptGuidance({
+        workspace: configured,
+        toolCatalog: catalog([]),
+      });
+      expect(context.workspaceRules).toHaveLength(2);
+      const content = context.workspaceRules[0]!.content;
+      expect(content).toContain('Use Vitest\npassword=[REDACTED]\n');
+      expect(content).toContain('仕様を読む\n[Truncated: use read_file on ' + JSON.stringify(path));
+      expect(content).not.toContain('fixture-only');
+      expect(Buffer.byteLength(content)).toBeLessThanOrEqual(32 * 1024);
+      expect(context.workspaceRules[1]?.content).toBe('Keep this\ntoken=[REDACTED]\nAnd this');
+      await link(path, join(root, 'linked'));
+      expect(
+        compilePromptGuidance({
+          workspace: configured,
+          toolCatalog: catalog([]),
+        }).context.workspaceRules.map((rule) => rule.path),
+      ).toEqual([join(root, 'CLAUDE.md')]);
+      if (process.platform !== 'win32') {
+        await rm(path);
+        await symlink(join(root, 'linked'), path);
+        const linked = compilePromptGuidance({ workspace: configured, toolCatalog: catalog([]) });
+        expect(linked.context.workspaceRules.map((rule) => rule.path)).toEqual([
+          join(root, 'CLAUDE.md'),
+        ]);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('budgets 96 KiB across roots before nested scopes and does not expose a split private block', async () => {
+    const base = await realpath(
+      await mkdtemp(join(process.platform === 'win32' ? process.cwd() : tmpdir(), 'rules-total-')),
+    );
+    const roots = ['a', 'b'].map((name) => ({
+      ...workspace.roots[0]!,
+      rootId: name,
+      path: join(base, name),
+    }));
+    const list = vi.spyOn(safeGit, 'safeGitExecFile').mockResolvedValue('aaa/AGENTS.md\0');
+    try {
+      for (const { path } of roots) {
+        await mkdir(join(path, 'aaa'), { recursive: true });
+        await writeFile(join(path, 'AGENTS.md'), 'a\n'.repeat(18000));
+        await writeFile(join(path, 'aaa', 'AGENTS.md'), 'nested\n'.repeat(5200));
+      }
+      await writeFile(
+        join(base, 'a', 'CLAUDE.md'),
+        'first\n-----BEGIN PRIVATE KEY-----\n' +
+          'hidden\n'.repeat(10000) +
+          '-----END PRIVATE KEY-----',
+      );
+      const rules = await discoverWorkspaceRules({ ...workspace, roots, primaryRootId: 'a' });
+      expect(rules.map((rule) => rule.depth)).toEqual([0, 0, 0, 1]);
+      expect(rules[1]!.content).toContain('first\n[REDACTED_PRIVATE_KEY]');
+      expect(rules[1]!.content).not.toContain('hidden');
+      expect(rules[3]!.content).toContain('Truncated');
+      const bytes = rules.reduce((n, rule) => n + Buffer.byteLength(rule.content), 0);
+      expect(bytes).toBeLessThanOrEqual(96 * 1024);
+      expect(bytes).toBeGreaterThan(95 * 1024);
+    } finally {
+      list.mockRestore();
+      await rm(base, { recursive: true, force: true });
     }
   });
 
@@ -255,6 +334,8 @@ describe('prompt context compiler', () => {
     expect(withCeiling.context.tools.map(({ name }) => name)).toEqual(['read_file']);
     expect(withCeiling.content).toContain('親にない能力やツールを子が持つものとして扱わない');
     expect(withCeiling.content).not.toContain('write_file');
+    expect(withCeiling.content).toContain('読み取り専用。ファイルを変更しない');
+    expect(withCeiling.content).not.toContain('escalate:true');
   });
 
   it('tells an agent whose writes wait on approval cards that it can still write (issue #826)', () => {
@@ -299,6 +380,28 @@ describe('prompt context compiler', () => {
     expect(auto.context.agent).toEqual({ role: 'primary', mode: 'write-capable' });
     expect(auto.content).not.toContain('承認が必要');
     expect(auto.digest).not.toBe(ask.digest);
+    expect(auto.content).toContain('自動では通常のコマンドを確認なし');
+    expect(auto.content).toContain('escalate:true');
+    expect(auto.content).not.toContain('フルアクセスでは');
+    expect(ask.content).toContain('確認する設定では許可を得て');
+    expect(ask.content).not.toContain('自動では通常のコマンド');
+    const full = compilePromptGuidance({ ...input, writeScope: 'full' });
+    expect(full.digest).not.toBe(auto.digest);
+    expect(full.content).toContain('フルアクセスではサンドボックスも確認もなく');
+    expect(full.content).not.toContain('escalate:true');
+    const unknown = compilePromptGuidance({ ...input, platform: 'linux' });
+    expect(unknown.content).toContain('Linuxのサンドボックスではネットワークは使えない');
+    expect(unknown.content).toContain('フルアクセスでは');
+    for (const phrase of [
+      'AGENTS.md',
+      'read_file',
+      'テスト・lint・ビルド',
+      '根本原因',
+      '未確認事項',
+      '秘密を開示しない',
+      '自分で調べられることは調べ',
+    ])
+      expect(unknown.content).toContain(phrase);
   });
 
   it.each(['codex', 'claude', 'ollama'])(
@@ -331,6 +434,8 @@ describe('prompt context compiler', () => {
       expect(compiled.content).toContain(commandName);
       expect(compiled.content).toContain(`- ${patchName} [id=workspace.patch;`);
       expect(compiled.content).toContain('Workerのコマンドは外部と通信できない');
+      expect(compiled.content).toContain('個別に許可されたデスクトップ操作だけ');
+      expect(compiled.content).not.toContain('escalate:true');
       expect(compiled.content).not.toContain('write_stdin');
       expect(compiled.context.tools.find(({ name }) => name === commandName)?.id).toBe(
         'command.exec',
