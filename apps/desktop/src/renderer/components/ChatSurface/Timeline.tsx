@@ -394,15 +394,24 @@ export function Timeline({
     return summaries;
   }, [fileChanges, liveFileEdits]);
 
-  const latestAssistantMessageId = useMemo(() => {
+  const latestAssistant = useMemo(() => {
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const message = messages[index];
-      if (message?.author === 'assistant') return message.id;
+      if (message?.author === 'assistant') return message;
     }
     return null;
   }, [messages]);
 
-  const modelComparisons = useTurnModelComparisons(taskId, latestAssistantMessageId);
+  const latestAssistantMessageId = latestAssistant?.id ?? null;
+  // Reselecting a streaming task can load the partial row with its final ID.
+  const latestConfirmed =
+    latestAssistant?.turnId != null &&
+    terminals?.get(latestAssistant.turnId)?.id === latestAssistant.id;
+  const modelComparisons = useTurnModelComparisons(
+    taskId,
+    latestAssistantMessageId,
+    latestConfirmed,
+  );
   const isActive = turn ? turn.status === 'running' || turn.status === 'canceling' : false;
 
   // Autoscroll follows the live tail only while the reader is actually parked at the bottom
