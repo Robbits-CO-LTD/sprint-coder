@@ -1041,6 +1041,43 @@ describe('Provider workspace read tools', () => {
       }),
     ).rejects.toMatchObject({ code: 'IDENTITY_CHANGED' });
   });
+  it.each(['replaced', 'unreadable'])(
+    'keeps the other matches and says so when one file is %s during a search',
+    async (kind) => {
+      const { root, tools, context } = await harness();
+      await writeFile(join(root, 'a.txt'), 'needle a\n');
+      await writeFile(join(root, 'b.txt'), 'needle b\n');
+      const originalRead = FileRevisionRegistry.prototype.readGuarded;
+      const read = vi
+        .spyOn(FileRevisionRegistry.prototype, 'readGuarded')
+        .mockImplementation(async function (this: FileRevisionRegistry, input) {
+          if (input.guard.resolvedPath.endsWith('a.txt')) {
+            if (kind === 'unreadable')
+              throw Object.assign(new Error('read failed'), { code: 'EIO' });
+            await writeFile(join(root, 'new'), 'needle new\n');
+            renameSync(join(root, 'new'), join(root, 'a.txt'));
+          }
+          return originalRead.call(this, input);
+        });
+      try {
+        await expect(
+          tools.broker.dispatch({
+            ...context,
+            callId: `search-${kind}`,
+            providerName: 'search_workspace',
+            input: { query: 'needle' },
+          }),
+        ).resolves.toMatchObject({
+          matches: [{ path: 'b.txt', line: 1 }],
+          unreadableFiles: 1,
+          truncated: true,
+          reason: 'some files could not be read',
+        });
+      } finally {
+        read.mockRestore();
+      }
+    },
+  );
   it('exposes legacy Mock fixtures only to the exact Mock fixture Turn', async () => {
     const tools = new ProviderWorkspaceTools({
       workspaceFor: () => null,
@@ -1452,6 +1489,11 @@ describe('Provider workspace read tools', () => {
     );
     expect(available.entries.map(({ providerName }) => providerName)).toContain('exec_command');
     expect(available.entries.map(({ providerName }) => providerName)).not.toContain('run_command');
+    const description = providerToolsFromSnapshot(available).find(
+      ({ name }) => name === 'exec_command',
+    )?.description;
+    for (const word of ['command', 'waitMs', 'escalate']) expect(description).toContain(word);
+    expect(description).not.toContain('Shell syntax');
     commandTools.finishTurn(context.taskId, 'turn-command-available');
     const mockFixture = commandTools.startTurn(
       { ...context, turnId: 'turn-command-mock-fixture' },

@@ -303,8 +303,13 @@ export async function commandShell(): Promise<string> {
       'powershell.exe',
     );
   const preferred = process.env['SHELL'];
+  // macOS starts only the system's own binaries directly, so a Homebrew shell falls back to
+  // /bin/zsh. The login environment still comes from the person's own shell.
   const candidates =
-    preferred && isAbsolute(preferred) && ['bash', 'zsh'].includes(basename(preferred))
+    preferred &&
+    isAbsolute(preferred) &&
+    ['bash', 'zsh'].includes(basename(preferred)) &&
+    (process.platform !== 'darwin' || (await isRootOwnedSystemExecutable(preferred)))
       ? [preferred]
       : [];
   for (const path of [...candidates, '/bin/zsh', '/bin/bash', '/bin/sh'])
@@ -478,16 +483,23 @@ export async function prepareExecutionSpec(
     workspaceRoots,
     input.resolveEnvironment,
   );
+  // A shell line gets the person's own Node through PATH. Started directly, macOS accepts only the
+  // bundled one.
+  const resolveDirect = async (name: string): Promise<string> => {
+    const bundled =
+      process.platform === 'darwin' && name === 'node' ? await bundledMacNodePath() : null;
+    return bundled && outsideWorkspaceRoots(dirname(bundled), workspaceRoots)
+      ? bundled
+      : resolveBareExecutable(name, controlledEnvironment);
+  };
   const absolute = isAbsolute(input.executable);
-  const executablePath = absolute
-    ? input.executable
-    : await resolveBareExecutable(input.executable, controlledEnvironment);
+  const executablePath = absolute ? input.executable : await resolveDirect(input.executable);
   const executableCanonicalPath = await realpath(executablePath);
   const lookupName = basename(input.executable);
   // An absolute spelling gains a bare-name rule only when a fresh controlled PATH lookup
   // independently identifies this executable. A same-named file in the workspace never does.
   const namedPath = absolute
-    ? await resolveBareExecutable(lookupName, controlledEnvironment)
+    ? await resolveDirect(lookupName)
         .then((path) => realpath(path))
         .catch(() => null)
     : executableCanonicalPath;

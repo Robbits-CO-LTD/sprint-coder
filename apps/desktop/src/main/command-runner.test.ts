@@ -50,9 +50,11 @@ import {
   waitForOutcomeOrTerminationFailure,
   windowsCommandEnvironment,
   type CommandOutputChunk,
+  commandShell,
 } from './command-runner';
 import { probeSandboxRunner } from './sandbox-runner';
 import * as sandboxRunnerModule from './sandbox-runner';
+import * as bundledNodeModule from './macos-bundled-node';
 import * as desktopControlModule from './desktop-control';
 import * as windowsProcessJobModule from './windows-process-job';
 import { sandboxNodeOptions } from './sandbox-node-pipe-guard';
@@ -3499,6 +3501,40 @@ describe('managed command identity and PATH', () => {
     expect(executionSpecSandboxMode(inside)).toBe('sandboxed');
     await expect(new CommandRunner().run(inside)).rejects.toThrow('requires the OS sandbox');
   });
+
+  it.runIf(process.platform === 'darwin')(
+    'starts only a system shell and the bundled Node directly, whatever the person installed',
+    async () => {
+      const root = await workspace();
+      const tools = await realpath(await workspace());
+      for (const name of ['bash', 'node'])
+        await writeFile(join(tools, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const bundled = join(await realpath(await workspace()), 'node');
+      await writeFile(bundled, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const lookup = vi.spyOn(bundledNodeModule, 'bundledMacNodePath').mockResolvedValue(bundled);
+      vi.stubEnv('SHELL', join(tools, 'bash'));
+      try {
+        expect(await commandShell()).toBe('/bin/zsh');
+        for (const mode of ['sandboxed', 'full'] as const) {
+          const spec = await prepareExecutionSpec({
+            workspacePath: root,
+            executable: 'node',
+            argv: ['--version'],
+            mode,
+            resolveEnvironment: async () => ({ PATH: `${tools}:/bin` }),
+          });
+          expect(spec.absoluteExecutable).toBe(bundled);
+          // A shell line still finds the person's own Node.
+          expect(spec.envDelta['PATH']!.split(':')[0]).toBe(tools);
+        }
+        vi.stubEnv('SHELL', '/bin/bash');
+        expect(await commandShell()).toBe('/bin/bash');
+      } finally {
+        lookup.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 
   it.skipIf(process.platform === 'win32')(
     'prefers terminal Node, filters workspace aliases and passes only approved development variables',

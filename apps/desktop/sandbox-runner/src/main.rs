@@ -373,10 +373,23 @@ fn macos_workspace_policy(
     }
     // Only downloads and build state. A folder on the person's PATH (~/Library/pnpm, ~/.yarn/bin)
     // or one read as startup scripts (~/.gradle/init.d) would let a sandboxed command leave code
-    // that later runs outside the sandbox.
+    // that later runs outside the sandbox. ~/.cache holds both kinds (prompt scripts, Corepack), so
+    // only the package caches in it are listed.
     for cache in [
         ".npm",
-        ".cache",
+        ".cache/deno",
+        ".cache/electron",
+        ".cache/go-build",
+        ".cache/huggingface",
+        ".cache/node-gyp",
+        ".cache/pip",
+        ".cache/pnpm",
+        ".cache/prisma",
+        ".cache/puppeteer",
+        ".cache/pypoetry",
+        ".cache/torch",
+        ".cache/uv",
+        ".cache/yarn",
         ".yarn/berry",
         ".pnpm-store",
         ".bun/install/cache",
@@ -465,6 +478,8 @@ fn execute_macos_workspace_command(
     let Ok(protected_home) = fs::canonicalize(protected_home) else {
         return ExitCode::from(66);
     };
+    // The policy allows only folders inside it, so a tool could not make it on a new Mac.
+    let _ = fs::create_dir(protected_home.join(".cache"));
     let policy = macos_workspace_policy(root, extra_roots, &protected_home, allow_network);
     let error = Command::new("/usr/bin/sandbox-exec")
         .args(["-p", &policy, "--", executable])
@@ -1277,6 +1292,7 @@ mod tests {
             ".gradle/wrapper",
             ".m2",
             ".yarn",
+            ".cache/node",
         ] {
             fs::create_dir_all(home.join(parent)).unwrap();
         }
@@ -1287,6 +1303,8 @@ mod tests {
             ".gradle/wrapper/dists",
             ".m2/repository",
             ".npm",
+            ".cache/uv",
+            ".cache/pip",
         ] {
             assert!(
                 run(&format!("/bin/mkdir {cache} && /usr/bin/touch {cache}/a")),
@@ -1300,6 +1318,7 @@ mod tests {
             ".gradle/gradle.properties",
             ".m2/extensions.xml",
             ".zshrc",
+            ".cache/p10k-instant-prompt-user.zsh",
         ] {
             assert!(!run(&format!("/usr/bin/touch {file}")), "{file}");
         }
@@ -1308,6 +1327,7 @@ mod tests {
             ".yarn/bin",
             ".local/share/uv",
             ".local/bin",
+            ".cache/node/corepack",
         ] {
             assert!(!run(&format!("/bin/mkdir {folder}")), "{folder}");
         }

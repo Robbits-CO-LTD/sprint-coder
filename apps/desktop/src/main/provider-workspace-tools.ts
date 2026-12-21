@@ -601,10 +601,7 @@ const descriptions = new Map([
   [WORKSPACE_CREATE_FILE_TOOL.providerName, WORKSPACE_CREATE_FILE_TOOL.description],
   [WORKSPACE_CREATE_DIRECTORY_TOOL.providerName, WORKSPACE_CREATE_DIRECTORY_TOOL.description],
   [WORKSPACE_PATCH_TOOL.providerName, WORKSPACE_PATCH_TOOL.description],
-  [
-    MANAGED_EXEC_COMMAND_TOOL.providerName,
-    'Run one executable by absolute path inside the selected workspace. Shell syntax and command-name lookup are not accepted; execution requires approval.',
-  ],
+  [MANAGED_EXEC_COMMAND_TOOL.providerName, MANAGED_EXEC_COMMAND_TOOL.description],
   [
     POLL_COMMAND_TOOL.providerName,
     'Poll new output and terminal state for one owned background command session.',
@@ -1876,7 +1873,8 @@ export class ManagedCodingHarness {
         const guard = await createPathGuard({
           rootId: root.rootId,
           workspacePath: root.path,
-          expectedRootIdentityDigest,
+          // The folder this search began in, so one swapped in and back is never read.
+          expectedRootIdentityDigest: input.guard.rootIdentityDigest,
           targetPath: relativePath,
           operation: 'read',
         });
@@ -1892,6 +1890,7 @@ export class ManagedCodingHarness {
     const matches: SearchMatch[] = [];
     const files: string[] = [];
     const skipped = new Set<string>();
+    let unreadableFiles = 0;
     const result = {
       rootId: input.rootId,
       rootLabel: input.rootLabel,
@@ -1969,8 +1968,12 @@ export class ManagedCodingHarness {
           content = read.content;
         } catch (error) {
           signal?.throwIfAborted();
-          if (error instanceof PathGuardError && error.code === 'IDENTITY_CHANGED') throw error;
-          // Disappearing, invalid UTF-8 and binary files do not yield matches.
+          // An editor or build may replace one file meanwhile. Only a changed search root ends it.
+          await assertSameSearchRoot(input.guard);
+          // Files that are gone or not text have no matches; any other failure leaves a gap.
+          const code = error instanceof Error && 'code' in error ? error.code : undefined;
+          if (!['ENOENT', 'PATH_NOT_FOUND', 'NON_TEXT_FILE'].includes(String(code)))
+            unreadableFiles++;
           continue;
         }
         result.searchedFiles++;
@@ -2018,9 +2021,11 @@ export class ManagedCodingHarness {
       await regex?.close();
     }
     signal?.throwIfAborted();
-    await revalidatePathGuard(input.guard);
+    await assertSameSearchRoot(input.guard);
+    if (unreadableFiles > 0) reason ??= 'some files could not be read';
     return {
       ...result,
+      ...(unreadableFiles > 0 ? { unreadableFiles } : {}),
       skippedDirectories: [...skipped].sort(),
       truncated: reason !== undefined,
       ...(reason ? { reason } : {}),
@@ -2929,6 +2934,30 @@ async function hasBinaryPrefix(guard: PathGuard): Promise<boolean> {
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * A search changes nothing and gives no edit token, so saving a file next to it is fine: unlike
+ * `revalidatePathGuard`, only another folder at the same path is refused, not a new modified time.
+ */
+async function assertSameSearchRoot(guard: PathGuard): Promise<void> {
+  const current = await createPathGuard({
+    rootId: guard.rootId,
+    workspacePath: guard.workspacePath,
+    expectedRootIdentityDigest: guard.rootIdentityDigest,
+    targetPath: guard.originalTargetPath,
+    operation: 'read',
+  }).catch((error: unknown) => {
+    if (error instanceof PathGuardError && error.code === 'PATH_ESCAPE') throw error;
+    return null;
+  });
+  if (
+    current === null ||
+    current.resolvedPath !== guard.resolvedPath ||
+    current.targetIdentity?.dev !== guard.targetIdentity?.dev ||
+    current.targetIdentity?.ino !== guard.targetIdentity?.ino
+  )
+    throw new PathGuardError('IDENTITY_CHANGED', 'Search folder changed during the search');
 }
 
 class SearchRegexTimeout extends Error {}

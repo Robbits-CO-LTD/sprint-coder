@@ -546,9 +546,12 @@ const PRESET_LABEL: Record<AccessPreset, string> = {
 
 const PRESET_DESC: Record<AccessPreset, string> = {
   ask: '作業フォルダー内の読み取りも含め、許可ルールにない操作は実行前に確認します',
-  auto: '作業フォルダー内のファイル操作とコマンドを確認なしで進めます。サンドボックスの外で実行するときだけ確認します',
+  auto: '作業フォルダー内のファイル操作と、サンドボックス内のコマンドを確認なしで進めます。サンドボックスの外での実行やデスクトップ操作は確認します',
   full: 'ほかのアプリの画面を読む、クリックする、入力する、アプリを開く操作も確認なしで行います',
 };
+
+const AUTO_DESC_LINUX =
+  '作業フォルダー内のファイル操作を確認なしで進めます。許可されていないコマンドやデスクトップ操作は確認します';
 
 export function PermissionChip({ taskId }: { taskId: string }) {
   const permission = useAppStore((state) => state.permissionByTask[taskId]) ?? {
@@ -704,7 +707,13 @@ export function PermissionChip({ taskId }: { taskId: string }) {
                   onClick={() => choose(preset)}
                 >
                   <span className="runtime-menu-title">{PRESET_LABEL[preset]}</span>
-                  <span className="runtime-menu-desc">{PRESET_DESC[preset]}</span>
+                  <span className="runtime-menu-desc">
+                    {preset === 'auto' &&
+                    commandSandbox?.available &&
+                    commandSandbox.backend.startsWith('linux')
+                      ? AUTO_DESC_LINUX
+                      : PRESET_DESC[preset]}
+                  </span>
                 </button>
               ))}
               <button

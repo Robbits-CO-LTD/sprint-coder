@@ -7,7 +7,15 @@ const wrappers = new Set(
 const posixShells = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']);
 const powerShells = new Set(['powershell', 'pwsh']);
 
-type Frame = { words: string[]; word: string; quote: string; close: string };
+// `blocks` holds where each PowerShell `{ … }` ended: a new command may start there.
+type Frame = { words: string[]; word: string; quote: string; close: string; blocks: number[] };
+const newFrame = (close = ''): Frame => ({ words: [], word: '', quote: '', close, blocks: [] });
+const programName = (word: string) =>
+  word
+    .split(/[\\/]/u)
+    .at(-1)!
+    .replace(/\.(?:exe|com)$/iu, '')
+    .toLowerCase();
 
 /**
  * Every command a shell line visibly names, as argv, to compare with the person's deny rules.
@@ -24,7 +32,7 @@ export function shellDenySegments(
   const segments: string[][] = [];
   const stack: Frame[] = [];
   const heredocs: { end: string; tabs: boolean }[] = [];
-  let frame: Frame = { words: [], word: '', quote: '', close: '' };
+  let frame = newFrame();
   let redirect = false;
   const flush = () => {
     if (!frame.word) return;
@@ -35,17 +43,19 @@ export function shellDenySegments(
   const end = () => {
     flush();
     redirect = false;
-    if (frame.words.length) segments.push(frame.words);
+    for (const start of [0, ...frame.blocks])
+      if (start < frame.words.length) segments.push(frame.words.slice(start));
     frame.words = [];
+    frame.blocks = [];
   };
   const open = (close: string) => {
     redirect = false;
     stack.push(frame);
-    frame = { words: [], word: '', quote: '', close };
+    frame = newFrame(close);
   };
   const close = () => {
     end();
-    frame = stack.pop() ?? { words: [], word: '', quote: '', close: '' };
+    frame = stack.pop() ?? newFrame();
   };
   const nested = (text: string) => {
     if (depth < 4) segments.push(...shellDenySegments(text, windows, depth + 1));
@@ -55,6 +65,12 @@ export function shellDenySegments(
     if (frame.quote === "'") {
       if (c === "'") frame.quote = '';
       else frame.word += c;
+    } else if (!windows && !frame.quote && c === '$' && /["']/u.test(line[i + 1] ?? '')) {
+      // `$'…'` lets a backslash escape its quote; `$"…"` reads like `"…"`.
+      frame.quote = line[++i] === "'" ? "$'" : '"';
+    } else if (frame.quote === "$'") {
+      if (c === "'") frame.quote = '';
+      else frame.word += c === '\\' ? (line[++i] ?? '') : c;
     } else if (c === (windows ? '`' : '\\')) {
       const next = line[++i];
       if (next === '\r' && line[i + 1] === '\n') i++;
@@ -82,6 +98,22 @@ export function shellDenySegments(
     } else if (c === ')') {
       if (frame.close === ')') close();
       else end();
+    } else if (windows && c === '{') {
+      // `${name}` and `stash@{0}` are part of a word; any other brace opens a script block.
+      const name =
+        /[$@]$/u.test(frame.word) && frame.word !== '@' && line.slice(i).match(/^\{[^{}]*\}/u);
+      if (name) {
+        frame.word += name[0];
+        i += name[0].length - 1;
+      } else {
+        flush();
+        open('}');
+      }
+    } else if (windows && c === '}') {
+      if (frame.close === '}') {
+        close();
+        frame.blocks.push(frame.words.length);
+      } else end();
     } else if (c === '<' || c === '>') {
       if (/^\d+$/u.test(frame.word)) frame.word = '';
       flush();
@@ -121,23 +153,31 @@ export function shellDenySegments(
     let first = 0;
     while (first < words.length && (assignment.test(words[first]!) || keywords.has(words[first]!)))
       first++;
-    const command = words.slice(first);
-    const name = command[0]
-      ?.split(/[\\/]/u)
-      .at(-1)!
-      .replace(/\.exe$/iu, '')
-      .toLowerCase();
-    if (name === undefined) return [];
+    let command = words.slice(first);
+    if (windows) {
+      // `$out = git push`, `[string]$out=git push`, `return git push`
+      const target = /^(?:\[[^\]]*\])*\$[^=]*=?/u.exec(command[0] ?? '')?.[0];
+      if (target?.endsWith('=')) command = [command[0]!.slice(target.length), ...command.slice(1)];
+      else if (target && /^[-+*/%?]*=/u.test(command[1] ?? ''))
+        command = [command[1]!.replace(/^[^=]*=/u, ''), ...command.slice(2)];
+      else if (/^return$/iu.test(command[0] ?? '')) command = command.slice(1);
+      if (command[0] === '') command = command.slice(1);
+    }
+    if (!command[0]) return [];
+    const name = programName(command[0]);
     const result = [command];
     // Their own options differ too much to parse, so each later word may be the command.
     if (wrappers.has(name)) for (let i = 1; i < command.length; i++) result.push(command.slice(i));
     const inner = result.flatMap((words) => {
-      const program = words[0]!
-        .split(/[\\/]/u)
-        .at(-1)!
-        .replace(/\.exe$/iu, '')
-        .toLowerCase();
+      const program = programName(words[0]!);
       if (program === 'eval') return [{ text: words.slice(1).join(' '), windows }];
+      if (program === 'cmd') {
+        const at = words.findIndex((word, i) => i > 0 && /^\/(?:[^/]*\/)*[ck]/iu.test(word));
+        if (at < 0) return [];
+        const text = [words[at]!.replace(/^\/(?:[^/]*\/)*[ck]/iu, ''), ...words.slice(at + 1)];
+        // These are plain text to cmd (`^` is its escape), but would hide the rest from this reader.
+        return [{ text: text.join(' ').replace(/[\^`'#{}]/gu, ''), windows: true }];
+      }
       if (!posixShells.has(program) && !powerShells.has(program)) return [];
       const flag = words.findIndex((word, i) => i > 0 && /^-(?:[a-z]*c|command)$/iu.test(word));
       // The called shell's own syntax applies inside, whichever shell this line is for.

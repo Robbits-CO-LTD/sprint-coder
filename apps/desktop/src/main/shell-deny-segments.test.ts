@@ -38,6 +38,8 @@ describe('shell line read for deny rules', () => {
     'env bash -c "rm x"',
     "eval 'rm x'",
     '/bin/rm x',
+    "git commit -m $'Don\\'t retry' && rm x",
+    '$"rm" x',
   ])('sees the command in %j', (line) => {
     expect(names(line).length).toBeGreaterThan(0);
   });
@@ -69,5 +71,38 @@ describe('shell line read for deny rules', () => {
     expect(names('echo `rm x`', true)).toEqual([]);
     expect(names("bash -c 'echo `rm x`'", true)).toHaveLength(1);
     expect(names('if ($true) { rm x }', true)).toHaveLength(1);
+  });
+
+  it.each([
+    '1 | ForEach-Object { git push }',
+    '1|%{git push}',
+    'try { git push } catch {}',
+    'if ($x) { npm test } else { git push }',
+    'if ($x) { npm test } git push',
+    'foreach ($a in $b) { if ($a) { git -C ${dir} status }; git push }',
+    '& { git stash drop stash@{0}; git push }',
+    '$out = git push',
+    '$out=git push',
+    '[string]$out = git push',
+    'function f { return git push }',
+    'cmd /c "git push"',
+    'cmd.exe /C git push',
+    'cmd /d/s/c "cd a & git push"',
+    'cmd /cgit push',
+    `cmd /c "echo don't # & g^it push"`,
+  ])('sees git push in the Windows line %j', (line) => {
+    expect(shellDenySegments(line, true)).toContainEqual(['git', 'push']);
+  });
+
+  it('keeps the words around PowerShell braces', () => {
+    expect(shellDenySegments('git -C ${dir} push', true)).toEqual([
+      ['git', '-C', '${dir}', 'push'],
+    ]);
+    expect(shellDenySegments('Invoke-Command { a } -ComputerName b', true)).toContainEqual([
+      'Invoke-Command',
+      '-ComputerName',
+      'b',
+    ]);
+    expect(names("Write-Output '{ rm x }'", true)).toEqual([]);
   });
 });

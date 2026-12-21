@@ -46,7 +46,7 @@
 
 自動モードのサンドボックス（macOS）:
 
-- 書ける場所: 作業フォルダー、`/private/tmp`、`/private/var/folders`、パッケージのキャッシュ（`~/.npm`・`~/.cache`・`~/Library/Caches`・`~/.cargo/registry` など）
+- 書ける場所: 作業フォルダー、`/private/tmp`、`/private/var/folders`、パッケージのキャッシュ（`~/.npm`・`~/.cache` の中のパッケージ用フォルダー・`~/Library/Caches`・`~/.cargo/registry` など）
 - 外部への接続と、手元のサーバーの待ち受けを許可
 - 読めないまま: `.ssh`・`.aws`・キーチェーン・`.env` などの認証情報、Sprint Coder 自身のデータ
 - 新しく塞ぐ脱出経路（カードなしで動くようになるため）: アプリの起動（lsopen）、Apple Events、ジョブの登録、作業フォルダーと一時フォルダー以外の unix socket（docker・ssh-agent・tmux）
