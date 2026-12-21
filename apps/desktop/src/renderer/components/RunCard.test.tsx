@@ -39,6 +39,33 @@ describe('RunCard terminal status', () => {
     expect(html).not.toContain('run-card-stop-button');
   });
 
+  it('uses only the current Provider round, keeping a read distinct from a command and from approval', () => {
+    const active = { ...terminalTurn, status: 'running', stage: 'executing' } as const;
+    const operation = {
+      phase: 'operation',
+      round: 2,
+      id: '4d202f2d-fc19-4532-9e6c-1b8242b2d72f',
+      kind: 'read',
+      state: 'running',
+    } as const;
+    const wait = renderRunCard({ ...active, progress: { round: 2, phase: 'waiting' } });
+    expect(wait).toContain('応答待ち');
+    expect(wait).not.toMatch(/思考中|生成中|読み取り中|コマンド/);
+    const read = renderRunCard({ ...active, progress: operation });
+    expect(read.match(/ファイルを読み取り中/g)).toHaveLength(1);
+    expect(read).not.toMatch(/思考中|コマンド/);
+    expect(renderRunCard({ ...active, progress: { ...operation, kind: 'write' } })).toContain(
+      'ファイルを書き込み中',
+    );
+    for (const turn of [
+      { ...active, stage: 'waiting_approval' as const },
+      { ...active, status: 'canceling' as const },
+      { ...active, stage: 'synthesizing' as const },
+      terminalTurn,
+    ])
+      expect(renderRunCard({ ...turn, progress: operation })).not.toContain('読み取り中');
+  });
+
   it('settles a failed Turn without content as incomplete', () => {
     const html = renderRunCard({
       ...terminalTurn,

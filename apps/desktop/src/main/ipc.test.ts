@@ -119,6 +119,8 @@ import {
   turnSubscriptionInputSchema,
   xAIConnectionCreateInputSchema,
   type EffectiveWorkspaceSet,
+  type TurnProgress,
+  type TurnEvent,
   type CodexModelOption,
   type ProviderModel,
   DEFAULT_ASSISTANT_PREFERENCES,
@@ -205,7 +207,7 @@ import { SPRINT_CODER_IDENTITY_PROMPT } from './context-ledger';
 import { SkillSettingsError, skillSettingsPublicError } from './skill-settings-service';
 import { SkillStoreError } from './skill-store';
 import { CommandRunner, CommandRunnerError, prepareExecutionSpec } from './command-runner';
-import { ManagedCodingHarness } from './provider-workspace-tools';
+import { ManagedCodingHarness, READ_FILE_TOOL } from './provider-workspace-tools';
 import type { RuntimeTeamMcpOption } from '../runtime-host/protocol';
 import { ManagedCommandSessions } from './managed-command-sessions';
 import { workspaceMutationBinding } from './path-guard';
@@ -217,6 +219,7 @@ import {
   type ToolAuthorizationDecision,
   type ToolAuthorizationRequest,
   type ToolAuthorizer,
+  type ToolDispatchRequest,
 } from './tool-broker';
 import {
   ToolRegistry,
@@ -5795,6 +5798,7 @@ describe('Provider Team completion and model errors', () => {
         getActiveTurnId: () => turnId,
         readTurnWorkspaceSetForTask: () => null,
         changeStage: vi.fn(() => ({ type: 'stage.changed' })),
+        recordTurnProgress: vi.fn(() => null),
         appendDelta,
         recordRuntimeFailureDiagnostic,
       },
@@ -6094,6 +6098,7 @@ describe('Provider Team completion and model errors', () => {
         readTurnWorkspaceSetForTask: () => null,
         recordWorkspaceReadVerification: recordReadVerification,
         changeStage: vi.fn(() => ({ type: 'stage.changed' })),
+        recordTurnProgress: vi.fn(() => null),
         appendDelta: vi.fn(() => ({ type: 'message.delta' })),
       },
       mailbox: { run: async (_taskId: string, action: () => unknown) => action() },
@@ -6369,6 +6374,7 @@ describe('Provider Team completion and model errors', () => {
         getActiveTurnId: () => turnId,
         readTurnWorkspaceSetForTask: () => null,
         changeStage: vi.fn(() => ({ type: 'stage.changed' })),
+        recordTurnProgress: vi.fn(() => null),
         appendDelta,
       },
       mailbox: { run: async (_taskId: string, action: () => unknown) => action() },
@@ -6632,6 +6638,7 @@ describe('Provider Team completion and model errors', () => {
           getActiveTurnId: () => turnId,
           readTurnWorkspaceSetForTask: () => null,
           changeStage: vi.fn(() => ({ type: 'stage.changed' })),
+          recordTurnProgress: vi.fn(() => null),
           appendDelta: vi.fn(() => ({ type: 'message.delta' })),
         },
         mailbox: { run: async (_taskId: string, action: () => unknown) => action() },
@@ -7392,9 +7399,13 @@ describe('Provider Team completion and model errors', () => {
         verificationCalls += 1;
         return verificationCalls === 1 ? executionConnection : connection;
       });
+      const observed: TurnProgress[] = [];
       const brokerDispatch = vi.fn(
-        async (_request: unknown, consume: (value: unknown) => Promise<unknown>) =>
-          consume(toolResult),
+        async (request: ToolDispatchRequest, consume: (value: unknown) => Promise<unknown>) => {
+          for (const state of ['requested', 'starting', 'running', 'finished'] as const)
+            request.onProgress?.(state, 'fileRead');
+          return consume(toolResult);
+        },
       );
       const evaluate = vi.fn((_input: Record<string, unknown>) => ({
         decision: 'allow',
@@ -7449,6 +7460,10 @@ describe('Provider Team completion and model errors', () => {
           getPermissionPolicy: () => ({ policyEpoch: 1, revokedCapabilities: [] }),
           getActiveTurnId: () => turnId,
           changeStage: vi.fn(() => ({ type: 'stage.changed' })),
+          recordTurnProgress: (_task: string, _turn: string, progress: TurnProgress) => {
+            observed.push(progress);
+            return null;
+          },
           appendDelta,
         },
         mailbox: { run: async (_taskId: string, action: () => unknown) => action() },
@@ -7611,11 +7626,21 @@ describe('Provider Team completion and model errors', () => {
         ).not.toMatch(/PROBE_EXCEPTION_SECRET|data:image\//u);
         expect(completeProviderTeamTurn, name).toHaveBeenCalledOnce();
       } else {
+        expect(observed.at(-2), name).toMatchObject({
+          phase: 'operation',
+          kind: 'read',
+          state: 'running',
+        });
+        expect(observed.at(-1), name).toEqual({ round: 1, phase: 'idle' });
         expect(appendDelta, name).toHaveBeenCalledWith(
           taskId,
           turnId,
           expect.any(String),
-          '画像入力の準備状況が変わったため、Providerへ画像を送信しませんでした。もう一度添付してください。',
+          [
+            'このターンで実行した操作（1件）は終了しましたが、結果を受けたAIの回答は完了していません。',
+            '画像入力の準備状況が変わったため、Providerへ画像を送信しませんでした。もう一度添付してください。',
+            '終了した操作の結果は上の操作カードで確認できます。続きを頼むときは、同じ操作をやり直す必要があるかを確かめてから依頼してください。',
+          ].join('\n\n'),
         );
         expect(finishAndAdvance, name).toHaveBeenCalledWith(taskId, turnId, 'failed');
         expect(completeProviderTeamTurn, name).not.toHaveBeenCalled();
@@ -8163,6 +8188,181 @@ describe('Provider Team completion and model errors', () => {
     expect(finishAndAdvance).toHaveBeenLastCalledWith('task-586', 'turn-586', 'failed');
   });
 
+  it('isolates only a failed progress post while keeping the other port and data errors live', () => {
+    const taskId = 'task-progress',
+      turnId = 'turn-progress';
+    const broken = vi.fn(() => {
+      throw new Error('port unavailable');
+    });
+    const delivered = vi.fn();
+    const router = {
+      recordTurnDiagnosticEvent: vi.fn(),
+      ports: new Set([
+        { taskId, port: { postMessage: broken } },
+        { taskId, port: { postMessage: delivered } },
+      ]),
+    };
+    const publish = Reflect.get(IpcRouter.prototype, 'publish') as (event: TurnEvent) => void;
+    const event = {
+      type: 'turn.progress',
+      taskId,
+      turnId,
+      seq: 1,
+      progress: { round: 1, phase: 'waiting' },
+    } as const;
+    publish.call(router, event);
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(event);
+    expect(() =>
+      publish.call(router, {
+        type: 'message.delta',
+        taskId,
+        turnId,
+        seq: 2,
+        messageId: 'answer',
+        delta: 'done',
+      }),
+    ).toThrow('port unavailable');
+    expect(broken).toHaveBeenCalledTimes(2);
+  });
+
+  it('binds Provider progress to the current dispatch and never publishes external call IDs or treats shell entry as launch', async () => {
+    const taskId = 'task-provider',
+      turnId = 'turn-provider';
+    const commandId = '4d202f2d-fc19-4532-9e6c-1b8242b2d72f';
+    const emitted: TurnProgress[] = [];
+    let allow!: () => void, finish!: () => void;
+    const authorization = new Promise<void>((resolve) => {
+      allow = resolve;
+    });
+    const reading = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const registry = new ToolRegistry();
+    registry.register(READ_FILE_TOOL);
+    const broker = new ToolBroker(
+      registry,
+      () => 3,
+      async () => {
+        await authorization;
+        return { decision: 'allow', reason: 'fixture' };
+      },
+    );
+    const execute = vi.fn(async () => {
+      await reading;
+      return {};
+    });
+    broker.registerImplementation({
+      toolId: READ_FILE_TOOL.toolId,
+      implementationKind: 'built-in',
+      execute,
+    });
+    broker.startTurn({ taskId, turnId, workspaceId: 'workspace', policyEpoch: 3 }, 'mock');
+    const router = {
+      turnRuntimes: new Map([[turnId, 'provider']]),
+      managedWorkerTurn: new Map(),
+      managedCodingHarness: { broker },
+      managedBrokerCall: Reflect.get(IpcRouter.prototype, 'managedBrokerCall'),
+      persistence: {
+        readTurnWorkspaceSetForTask: () => null,
+        recordTurnProgress: (task: string, turn: string, progress: TurnProgress) => ({
+          type: 'turn.progress',
+          taskId: task,
+          turnId: turn,
+          progress,
+          seq: emitted.length + 1,
+        }),
+        preparedCommandId: vi.fn(() => commandId),
+      },
+      publish: (event: TurnEvent) => {
+        expect(event).toMatchObject({ taskId, turnId, type: 'turn.progress' });
+        if (event.type === 'turn.progress') emitted.push(event.progress);
+      },
+    };
+    const begin = Reflect.get(IpcRouter.prototype, 'beginProviderRoundProgress') as (
+      this: typeof router,
+      taskId: string,
+      turnId: string,
+      round: number,
+      current: () => boolean,
+    ) => {
+      body(): void;
+      operation(id: string): NonNullable<ToolDispatchRequest['onProgress']>;
+    };
+    let sequence = 1;
+    const first = begin.call(router, taskId, turnId, 1, () => sequence === 1);
+    expect(emitted).toEqual([{ round: 1, phase: 'waiting' }]);
+    first.body();
+    const read = first.operation('provider-private');
+    const dispatch = Reflect.get(IpcRouter.prototype, 'dispatchManagedRuntimeTool') as (
+      this: typeof router,
+      task: string,
+      turn: string,
+      request: { callId: string; toolName: string; arguments: unknown },
+      signal: AbortSignal,
+      bridge: undefined,
+      publish: undefined,
+      picture: undefined,
+      onProgress: typeof read,
+    ) => Promise<unknown>;
+    const result = dispatch.call(
+      router,
+      taskId,
+      turnId,
+      {
+        callId: 'provider-private',
+        toolName: 'read_file',
+        arguments: { path: 'provider-secret.txt' },
+      },
+      new AbortController().signal,
+      undefined,
+      undefined,
+      undefined,
+      read,
+    );
+    await vi.waitFor(() => expect(emitted).toHaveLength(3));
+    expect(execute).not.toHaveBeenCalled();
+    const identity = emitted[2];
+    expect(identity).toMatchObject({
+      phase: 'operation',
+      kind: 'read',
+      id: expect.any(String),
+      state: 'requested',
+    });
+    allow();
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce());
+    expect(emitted[3]).toEqual({ ...identity, state: 'starting' });
+    expect(emitted[4]).toEqual({ ...identity, state: 'running' });
+    finish();
+    await result;
+    expect(emitted.at(-1)).toEqual({ round: 1, phase: 'idle' });
+    sequence++;
+    const second = begin.call(router, taskId, turnId, 2, () => sequence === 2);
+    first.body();
+    read('running', 'fileRead');
+    expect(emitted.at(-1)).toEqual({ round: 2, phase: 'waiting' });
+    const shell = second.operation('provider-shell');
+    shell('requested', 'shell');
+    shell('starting', 'shell');
+    shell('running', 'shell');
+    expect(router.persistence.preparedCommandId).toHaveBeenCalledWith(
+      taskId,
+      turnId,
+      'provider-shell',
+    );
+    expect(emitted.at(-1)).toEqual({
+      round: 2,
+      phase: 'operation',
+      kind: 'command',
+      id: commandId,
+      state: 'starting',
+    });
+    shell('finished', 'shell');
+    router.turnRuntimes.clear();
+    second.body();
+    expect(emitted.at(-1)).toEqual({ round: 2, phase: 'idle' });
+    expect(JSON.stringify(emitted)).not.toContain('provider-');
+  });
+
   it('enters Provider synthesis only at the final tool-free boundary', async () => {
     const changeStage = vi.fn(() => ({ type: 'stage.changed' }));
     const publish = vi.fn();
@@ -8592,6 +8792,7 @@ describe('Provider workspace tool capability fallback', () => {
           getActiveTurnId: () => turnId,
           readTurnWorkspaceSetForTask: () => null,
           changeStage: vi.fn(() => ({ type: 'stage.changed' })),
+          recordTurnProgress: vi.fn(() => null),
           appendDelta,
           recordTurnToolsDisabled,
           recordRuntimeFailureDiagnostic: diagnostic,
@@ -9795,6 +9996,15 @@ describe('empty Ollama tool-round recovery', () => {
 });
 
 describe('Ollama empty-round integration', () => {
+  const failures = [
+    'none',
+    'record-waiting',
+    'publish-waiting',
+    'record-generating',
+    'publish-generating',
+    'append',
+    'complete',
+  ] as const;
   const offered = {
     providerId: 'localai',
     emptyRounds: 0,
@@ -9814,7 +10024,17 @@ describe('Ollama empty-round integration', () => {
     teamTurn?: boolean;
     offer?: 'explicit' | 'auto';
     teamCall?: number;
+    failure?: (typeof failures)[number];
   }>([
+    ...failures.map((failure) => ({
+      providerId: 'ollama',
+      emptyRounds: 0,
+      calls: 2,
+      completes: true,
+      partial: false,
+      images: false,
+      failure,
+    })),
     { ...offered, calls: 1 },
     { ...offered, calls: 2 },
     { ...offered, calls: 2, offer: 'auto', teamCall: 1 },
@@ -9877,7 +10097,7 @@ describe('Ollama empty-round integration', () => {
       images: true,
     },
   ])(
-    'bounds recovery without repeating prior tools: $providerId / empty=$emptyRounds / partial=$partial / images=$images / team=$teamTurn / offer=$offer / teamCall=$teamCall / calls=$calls',
+    'bounds recovery without repeating prior tools: $providerId / empty=$emptyRounds / partial=$partial / images=$images / team=$teamTurn / offer=$offer / teamCall=$teamCall / calls=$calls / fault=$failure',
     async ({
       providerId,
       emptyRounds,
@@ -9888,8 +10108,20 @@ describe('Ollama empty-round integration', () => {
       teamTurn = false,
       offer,
       teamCall,
+      failure,
     }) => {
       const taskId = 'empty-recovery-task';
+      const progress: TurnProgress[] = [];
+      let injected = false;
+      const inject = (at: string) => {
+        if (failure !== at || injected) return;
+        injected = true;
+        throw new Error('one-shot fault');
+      };
+      const appendDelta = vi.fn((_task: string, _turn: string, _message: string, text: string) => {
+        inject('append');
+        return { type: 'message.delta', text };
+      });
       const turnId = 'empty-recovery-turn';
       const connection = {
         id: 'empty-recovery-connection',
@@ -10006,6 +10238,7 @@ describe('Ollama empty-round integration', () => {
       });
       const send = vi.fn();
       const complete = vi.fn(async (...args: unknown[]) => {
+        inject('complete');
         const read = args[7];
         if (typeof read === 'function') comparison = read();
         const publish = args[6];
@@ -10050,11 +10283,19 @@ describe('Ollama empty-round integration', () => {
           getActiveTurnId: () => turnId,
           readTurnWorkspaceSetForTask: () => null,
           changeStage: vi.fn(() => ({ type: 'stage.changed' })),
-          appendDelta: vi.fn(() => ({ type: 'message.delta' })),
+          recordTurnProgress: (_task: string, _turn: string, value: TurnProgress) => {
+            progress.push(value);
+            inject(`record-${value.phase}`);
+            return { type: 'turn.progress', taskId, turnId, seq: progress.length, progress: value };
+          },
+          appendDelta,
           recordWorkspaceReadVerification: vi.fn(),
         },
         mailbox: { run: async (_id: string, action: () => unknown) => action() },
-        publish: vi.fn(),
+        publish: vi.fn((event: TurnEvent) => {
+          if (event.type === 'turn.progress') inject(`publish-${event.progress.phase}`);
+        }),
+        finishAndAdvance: vi.fn(),
         ensureProviderEndpointConsent: vi.fn().mockResolvedValue(undefined),
         prepareContext: () => ({
           fragments: [
@@ -10222,7 +10463,33 @@ describe('Ollama empty-round integration', () => {
         }
       }
       await start.call(router, started, connection.id, teamTurn);
+      if (failure) {
+        expect(injected).toBe(failure !== 'none');
+        expect(router.finishAndAdvance).not.toHaveBeenCalled();
+        expect(execute).toHaveBeenCalledTimes(2);
+        expect(dispatch).toHaveBeenCalledOnce();
+        expect(appendDelta).toHaveBeenCalledExactlyOnceWith(
+          taskId,
+          turnId,
+          expect.any(String),
+          'done',
+        );
+        if (failure === 'append' || failure === 'complete') {
+          expect(complete).toHaveBeenCalledTimes(failure === 'append' ? 0 : 1);
+          expect(fail).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ taskId, turnId, completedToolResults: 1 }),
+          );
+          return;
+        }
+        expect(router.publish).toHaveBeenCalledWith({ type: 'message.delta', text: 'done' });
+      }
       expect(execute).toHaveBeenCalledTimes(calls);
+      if (!teamTurn) {
+        expect(progress.filter((value) => value.phase === 'waiting')).toEqual(
+          Array.from({ length: calls }, (_, index) => ({ round: index + 1, phase: 'waiting' })),
+        );
+        if (completes) expect(progress.at(-1)).toEqual({ round: calls, phase: 'generating' });
+      }
       if (projected) {
         const actual = execute.mock.calls[0]![1] as Parameters<
           typeof openAICompatibleChatCompletionRequest

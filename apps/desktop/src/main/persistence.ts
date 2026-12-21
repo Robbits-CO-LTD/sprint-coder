@@ -198,6 +198,7 @@ import {
   type TurnSnapshot,
   type TurnSkillSelection,
   type TurnStage,
+  type TurnProgress,
 } from '@sprint-coder/contracts';
 import {
   capabilities,
@@ -1271,11 +1272,13 @@ type WorkspaceMutationRow = {
   last_observed_at: string;
   quarantine_reason: string | null;
 };
-type EventWithoutSeq = TurnEvent extends infer Event
-  ? Event extends TurnEvent
-    ? Omit<Event, 'seq'>
-    : never
-  : never;
+type ProgressEvent = Extract<TurnEvent, { type: 'turn.progress' }>;
+type EventWithoutSeq =
+  Exclude<TurnEvent, ProgressEvent> extends infer Event
+    ? Event extends TurnEvent
+      ? Omit<Event, 'seq'>
+      : never
+    : never;
 type UserFileSaveIntentRow = {
   principal: string;
   task_id: string;
@@ -6588,6 +6591,8 @@ export interface PersistenceClient {
   getActiveTurnId(taskId: string): string | null;
   isTurnAwaitingSettingsProposal(taskId: string, turnId: string): boolean;
   changeStage(taskId: string, turnId: string, stage: TurnStage): TurnEvent;
+  recordTurnProgress(taskId: string, turnId: string, progress: TurnProgress): TurnEvent | null;
+  preparedCommandId(taskId: string, turnId: string, callId: string): string | undefined;
   appendDelta(taskId: string, turnId: string, messageId: string, delta: string): TurnEvent;
   assistantMessageIdFor(taskId: string, turnId: string): string | null;
   completeTurn(
@@ -7371,6 +7376,12 @@ function readStoredFailureDiagnostic(serialized: string | null): PersistedFailur
 export class SqlitePersistenceClient implements PersistenceClient {
   private readonly openedAt = new Date().toISOString();
   private readonly db: Database.Database;
+  // Older builds parse the entire Task history when resolving an approval. Keep
+  // display details only for a live Turn; its durable rows use the existing stage.
+  private readonly liveProgress = new Map<
+    string,
+    { latest: ProgressEvent; bySeq: Map<number, ProgressEvent> }
+  >();
   private readonly contextLedger: ContextLedger;
   private nativeMutationAuthorityDisabled = false;
   private skillCatalogContextProvider:
@@ -20414,6 +20425,58 @@ ${stopNotice}`,
     })();
   }
 
+  preparedCommandId(taskId: string, turnId: string, callId: string): string | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT id FROM command_runs WHERE task_id = ? AND turn_id = ? AND call_id = ? AND state = 'prepared'",
+      )
+      .get(taskId, turnId, callId) as { id: string } | undefined;
+    return row?.id;
+  }
+
+  recordTurnProgress(taskId: string, turnId: string, progress: TurnProgress): TurnEvent | null {
+    const previous = this.liveProgress.get(turnId);
+    try {
+      const event = this.db.transaction(() => {
+        if (this.getTurn(taskId, turnId).state !== 'executing') return null;
+        if (previous && previous.latest.progress.round > progress.round) return null;
+        // Record the actual current stage without making a state transition.
+        // Only the more specific view of this seq is delivered while the Turn is live.
+        const { seq } = this.appendEvent({
+          type: 'stage.changed',
+          taskId,
+          turnId,
+          stage: 'executing',
+        });
+        return turnEventSchema.parse({ type: 'turn.progress', taskId, turnId, seq, progress });
+      })();
+      if (event?.type !== 'turn.progress') return null;
+      const bySeq = previous?.bySeq ?? new Map<number, ProgressEvent>();
+      bySeq.set(event.seq, event);
+      this.liveProgress.set(turnId, { latest: event, bySeq });
+      return event;
+    } catch (error) {
+      // A missed finish must not leave the previous operation in a restored view.
+      if (previous?.latest.taskId === taskId) this.liveProgress.delete(turnId);
+      throw error;
+    }
+  }
+
+  private latestTurnProgress(taskId: string, turn: TurnRow): TurnProgress | undefined {
+    if (
+      turn.state !== 'executing' &&
+      turn.state !== 'waiting_approval' &&
+      turn.state !== 'synthesizing'
+    )
+      return undefined;
+    const event = this.liveProgress.get(turn.id)?.latest;
+    if (event?.taskId !== taskId) return undefined;
+    // Final synthesis no longer owns a tool, even when a command continued in the background.
+    return turn.state === 'synthesizing'
+      ? { phase: 'idle', round: event.progress.round }
+      : event.progress;
+  }
+
   /**
    * The assistant message a Turn has streamed into so far, or null before its first delta. Lets a
    * runtime that picks its message id late (the Mock runtime, after its tool loop) continue in a
@@ -20627,6 +20690,8 @@ ${stopNotice}`,
         : {
             turnId: active.id,
             stage: stateToStage(active.state),
+            runtimeStarting: active.state === 'queued',
+            progress: this.latestTurnProgress(taskId, active),
             startedAtEpochMs: new Date(active.created_at).getTime(),
             streamedText:
               active.assistant_message_id === null
@@ -21062,7 +21127,12 @@ ${stopNotice}`,
            ORDER BY seq`,
         )
         .all(taskId, afterSeq, ...NON_REPLAYED_TURN_EVENT_TYPES) as { payload_json: string }[]
-    ).map((row) => turnEventSchema.parse(JSON.parse(row.payload_json)));
+    ).map((row) => {
+      const event = turnEventSchema.parse(JSON.parse(row.payload_json));
+      if (event.type !== 'stage.changed' || event.stage !== 'executing') return event;
+      const live = this.liveProgress.get(event.turnId)?.bySeq.get(event.seq);
+      return live?.taskId === taskId ? live : event;
+    });
   }
 
   private recordAutoPermissionDecision(decision: AutoPermissionDecision): TurnEvent {
@@ -21637,6 +21707,7 @@ ${stopNotice}`,
     } catch {
       // Best effort: the timer already recorded a recent time, and closing must not fail on this.
     } finally {
+      this.liveProgress.clear();
       this.db.close();
     }
   }
@@ -23270,6 +23341,7 @@ ${stopNotice}`,
       ...(row === undefined ? {} : { message: toMessage(row) }),
       ...(state === 'failed' && failureReason !== undefined ? { failureReason } : {}),
     });
+    this.liveProgress.delete(turnId);
     return { event, goalReport: conclusion?.report ?? null };
   }
 
