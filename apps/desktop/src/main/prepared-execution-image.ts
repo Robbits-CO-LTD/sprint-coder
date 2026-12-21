@@ -32,6 +32,7 @@ export type SealedExecutableIdentity = Readonly<{
   digest: string;
   allowSourceHardlinks?: boolean;
   protectedWindowsInstallation?: true;
+  auxiliaryExecutables?: readonly SealedExecutableIdentity[];
   importName?: string;
   interpreter?: SealedExecutableIdentity;
   dependencies?: readonly SealedExecutableIdentity[];
@@ -105,6 +106,12 @@ export function sealedExecutableIdentityDigest(identity: SealedExecutableIdentit
           : sealedExecutableIdentityDigest(identity.interpreter),
         (identity.dependencies ?? []).map(sealedExecutableIdentityDigest).sort(),
         ...(identity.protectedWindowsInstallation ? ['protected-windows-installation'] : []),
+        ...(identity.auxiliaryExecutables === undefined
+          ? []
+          : [
+              'auxiliary-executables',
+              identity.auxiliaryExecutables.map(sealedExecutableIdentityDigest),
+            ]),
       ]),
       'utf8',
     ),
@@ -163,9 +170,13 @@ export async function prepareExecutionImage(
     const current =
       installationRoots === undefined
         ? undefined
-        : await sealProtectedWindowsInstallationImage(expected.canonicalPath, installationRoots);
+        : await sealProtectedWindowsInstallationImage(expected.canonicalPath, installationRoots, {
+            allowMainHardlinks: expected.allowSourceHardlinks === true,
+            includeGitAuxiliaries: expected.auxiliaryExecutables !== undefined,
+          });
     if (
       current === undefined ||
+      current.allowSourceHardlinks !== expected.allowSourceHardlinks ||
       sealedExecutableIdentityDigest(current) !== sealedExecutableIdentityDigest(expected)
     )
       throw new Error('Windows installation image protection or identity changed');
@@ -247,6 +258,26 @@ export async function prepareExecutionImage(
           installationRoots !== undefined,
         )),
       );
+      if (installationRoots !== undefined) {
+        for (const auxiliary of expected.auxiliaryExecutables ?? []) {
+          const bytes = await readExpectedWindowsImage(auxiliary, 'Git auxiliary executable');
+          const prepared = windowsAddon().holdPreparedExecutionImage(
+            auxiliary.canonicalPath,
+            auxiliary.allowSourceHardlinks === true,
+          );
+          windowsDependencyIds.push(prepared.id);
+          if (!prepared.bytes.equals(bytes))
+            throw new Error('Git auxiliary executable changed while pinned');
+          assertExpectedStats(await stat(auxiliary.canonicalPath, { bigint: true }), auxiliary);
+          windowsDependencyIds.push(
+            ...(await prepareWindowsSideBySideImages(
+              dirname(auxiliary.canonicalPath),
+              auxiliary.dependencies ?? [],
+              true,
+            )),
+          );
+        }
+      }
     }
     if (process.platform === 'win32' && !trustedWindowsPath)
       windowsRuntimeReadRoots = await prepareWindowsPythonRuntime(imageDirectory, expected);
@@ -839,11 +870,50 @@ class UnprotectedWindowsInstallationError extends Error {}
 export async function sealProtectedWindowsInstallationImage(
   path: string,
   workspaceRoots: readonly string[],
+  options: Readonly<{ allowMainHardlinks?: boolean; includeGitAuxiliaries?: boolean }> = {},
 ): Promise<SealedExecutableIdentity | undefined> {
-  if (!(await isProtectedWindowsInstallationImage(path, workspaceRoots))) return undefined;
+  const allowMainHardlinks = options.allowMainHardlinks ?? true;
+  const strict = !allowMainHardlinks || options.includeGitAuxiliaries === true;
+  if (!(await isProtectedWindowsInstallationImage(path, workspaceRoots, strict))) return undefined;
   try {
-    const sealed = await sealExecutablePathInternal(path, true, false, new Set(), workspaceRoots);
-    return Object.freeze({ ...sealed, protectedWindowsInstallation: true });
+    const sealed = await sealExecutablePathInternal(
+      path,
+      allowMainHardlinks,
+      false,
+      new Set(),
+      workspaceRoots,
+      strict,
+    );
+    if (!options.includeGitAuxiliaries)
+      return Object.freeze({ ...sealed, protectedWindowsInstallation: true });
+
+    // 承認後に別のアーキテクチャの実行ファイルが追加された場合も検出する。
+    const auxiliaryExecutables: SealedExecutableIdentity[] = [];
+    for (const arch of ['mingw64', 'mingw32']) {
+      const auxiliary = join(dirname(dirname(path)), arch, 'bin', 'git.exe');
+      let entry;
+      try {
+        entry = await lstat(auxiliary);
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') continue;
+        throw error;
+      }
+      if (
+        !entry.isFile() ||
+        entry.isSymbolicLink() ||
+        !(await isProtectedWindowsInstallationImage(auxiliary, workspaceRoots, true))
+      )
+        throw new UnprotectedWindowsInstallationError();
+      auxiliaryExecutables.push(
+        await sealExecutablePathInternal(auxiliary, true, false, new Set(), workspaceRoots, true),
+      );
+    }
+    if (auxiliaryExecutables.length === 0) return undefined;
+    return Object.freeze({
+      ...sealed,
+      protectedWindowsInstallation: true,
+      auxiliaryExecutables: Object.freeze(auxiliaryExecutables),
+    });
   } catch (error) {
     if (error instanceof UnprotectedWindowsInstallationError) return undefined;
     throw error;
@@ -853,6 +923,7 @@ export async function sealProtectedWindowsInstallationImage(
 async function isProtectedWindowsInstallationImage(
   path: string,
   workspaceRoots: readonly string[],
+  strict: boolean,
 ): Promise<boolean> {
   if (process.platform !== 'win32' || workspaceRoots.length === 0) return false;
   try {
@@ -868,7 +939,8 @@ async function isProtectedWindowsInstallationImage(
       }
     }
     return true;
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     return false;
   }
 }
@@ -879,6 +951,7 @@ async function sealExecutablePathInternal(
   allowScript: boolean,
   seen: Set<string>,
   installationRoots?: readonly string[],
+  strict = false,
 ): Promise<SealedExecutableIdentity> {
   const canonicalPath = await realpath(path);
   if (canonicalPath.split('/').at(-1) === 'env')
@@ -929,8 +1002,10 @@ async function sealExecutablePathInternal(
         if (
           installationRoots !== undefined &&
           !(error instanceof Error && 'code' in error && error.code === 'ENOENT')
-        )
+        ) {
+          if (strict) throw error;
           throw new UnprotectedWindowsInstallationError();
+        }
         localDependency = false;
       }
       if (!localDependency) {
@@ -940,7 +1015,7 @@ async function sealExecutablePathInternal(
       }
       if (
         installationRoots !== undefined &&
-        !(await isProtectedWindowsInstallationImage(dependencyPath, installationRoots))
+        !(await isProtectedWindowsInstallationImage(dependencyPath, installationRoots, strict))
       )
         throw new UnprotectedWindowsInstallationError();
       const dependencyCanonicalPath = await realpath(dependencyPath);
@@ -951,6 +1026,7 @@ async function sealExecutablePathInternal(
         false,
         seen,
         installationRoots,
+        strict,
       );
       dependencies.push(Object.freeze({ ...dependency, importName: name.toLowerCase() }));
     }

@@ -1,11 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+import { deflateSync } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   readFileSync,
   realpathSync,
   renameSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -33,6 +35,7 @@ import {
   executionSpecContentDigest,
   executionSpecPathGuard,
   isWindowsVersionProbe,
+  isStandardWindowsGitWrapper,
   windowsSandboxRunnerArguments,
   posixSupervisorCommand,
   posixGroupSignalIsAuthorized,
@@ -119,6 +122,209 @@ const testInstalledWindowsGit =
   process.platform === 'win32' &&
   process.env['SPRINT_CODER_TEST_PROTECTED_WINDOWS_GIT'] === '1' &&
   installedWindowsGit !== undefined;
+const gitWrapper = join(installedWindowsGit ?? '', 'cmd', 'git.exe');
+const singleLinkGit = testInstalledWindowsGit && statSync(gitWrapper).nlink === 1;
+const multiLinkGit = testInstalledWindowsGit && statSync(gitWrapper).nlink > 1;
+
+async function isolateVersionProbes() {
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  for (const key of ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'GH_CONFIG_DIR', 'TEMP'])
+    vi.stubEnv(key, await workspace());
+  vi.stubEnv('TMP', process.env['TEMP']);
+  vi.stubEnv('HOMEDRIVE', process.env['USERPROFILE']!.slice(0, 2));
+  vi.stubEnv('HOMEPATH', process.env['USERPROFILE']!.slice(2));
+  vi.stubEnv('PATH', `${dirname(gitWrapper)};${process.env['PATH'] ?? ''}`);
+}
+
+// 空ツリーのコミットを直接作り、端末の Git 設定やフックを使わない。
+async function oneCommitRepository(root: string) {
+  const git = join(root, '.git');
+  const object = async (type: string, value: string) => {
+    const bytes = Buffer.from(`${type} ${Buffer.byteLength(value)}\0${value}`);
+    const id = createHash('sha1').update(bytes).digest('hex');
+    const directory = join(git, 'objects', id.slice(0, 2));
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, id.slice(2)), deflateSync(bytes));
+    return id;
+  };
+  const tree = await object('tree', '');
+  const author = 'Test <test@example.invalid> 1700000000 +0000';
+  const head = await object(
+    'commit',
+    `tree ${tree}\nauthor ${author}\ncommitter ${author}\n\nfixture\n`,
+  );
+  await mkdir(join(git, 'refs', 'heads'), { recursive: true });
+  await writeFile(join(git, 'refs', 'heads', 'main'), head + '\n');
+  await writeFile(join(git, 'HEAD'), 'ref: refs/heads/main\n');
+}
+
+describe('standard Windows Git wrapper', () => {
+  const check = (path: string) => isStandardWindowsGitWrapper(path, 'C:\\Windows\\System32');
+  it('uses only exact components on the trusted system drive', () => {
+    vi.stubEnv('ProgramFiles', 'D:\\Fake');
+    try {
+      expect(check('C:\\Program Files\\Git\\cmd\\git.exe')).toBe(true);
+      expect(check('c:\\Program Files (x86)\\GIT\\cmd\\GIT.EXE')).toBe(true);
+      for (const path of [
+        'D:/Fake/Git/cmd/git.exe',
+        'D:/Program Files/Git/cmd/git.exe',
+        'C:/Program Files/Other/Git/cmd/git.exe',
+        'C:/Program Files/Git/mingw64/bin/git.exe',
+        'C:/Program Files/Git/bin/git.exe',
+        'C:/Program Files/Git/bin/../cmd/git.exe',
+        ...['gh', 'python', 'node', 'alias'].map((name) => `C:/Program Files/Git/cmd/${name}.exe`),
+      ])
+        expect(check(path.replaceAll('/', '\\')), path).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe.runIf(singleLinkGit)('single-link Git probe', () => {
+  beforeEach(isolateVersionProbes);
+  const probe = (workspacePath: string) => ({
+    workspacePath,
+    executable: 'git',
+    argv: ['--version'],
+    allowProtectedWindowsSingleLinkGitVersionProbe: true,
+  });
+
+  it('separates the approved wrapper from copies and refuses runner changes before preparation', async () => {
+    const root = await workspace();
+    const input = probe(root);
+    const spec = await prepareExecutionSpec(input);
+    const path = await realpath(gitWrapper);
+    const sealed = (await preparedExecutionImageModule.sealProtectedWindowsInstallationImage(
+      path,
+      [root],
+      { allowMainHardlinks: false, includeGitAuxiliaries: true },
+    ))!;
+    const digest = preparedExecutionImageModule.sealedExecutableIdentityDigest(sealed);
+    const held = await preparedExecutionImageModule.prepareExecutionImage(sealed, true, {
+      windowsInstallationWorkspaceRoots: [root],
+    });
+    try {
+      expect(held.launchPath).toBe(path);
+      expect(held.digest).toBe(executionSpecContentDigest(spec));
+      expect(sealed.auxiliaryExecutables?.length).toBeGreaterThan(0);
+    } finally {
+      await held.close();
+    }
+    expect(spec.executionIdentityDigest).toBe(
+      createHash('sha256')
+        .update(`protected-windows-single-link-git-version-probe:${digest}`)
+        .digest('hex'),
+    );
+    for (const executable of ['git.exe', path]) {
+      expect((await prepareExecutionSpec({ ...input, executable })).executionIdentityDigest).toBe(
+        spec.executionIdentityDigest,
+      );
+    }
+    const ordinary = await prepareExecutionSpec({
+      workspacePath: root,
+      executable: 'git',
+      argv: input.argv,
+    });
+    const copy = await preparedExecutionImageModule.sealExecutablePath(path);
+    expect(ordinary.executionIdentityDigest).toBe(
+      preparedExecutionImageModule.sealedExecutableIdentityDigest(copy),
+    );
+    const prepared = await preparedExecutionImageModule.prepareExecutionImage(copy);
+    try {
+      expect(prepared.launchPath).not.toBe(path);
+      expect(windowsPath.basename(prepared.launchPath)).toMatch(/^image-.*\.exe$/u);
+    } finally {
+      await prepared.close();
+    }
+    const prepare = vi.spyOn(preparedExecutionImageModule, 'prepareExecutionImage');
+    const beforeSpawn = vi.fn();
+    try {
+      for (const sandboxed of [false, true]) {
+        const runner = new CommandRunner({ sandboxed });
+        await expect(
+          runner.run(spec, {
+            beforeSpawn,
+            ...(sandboxed ? { desktopControlWorkspaceRoots: [root] } : {}),
+          }),
+        ).rejects.toMatchObject({ code: 'EXECUTION_IDENTITY_CHANGED' });
+      }
+      expect(prepare).not.toHaveBeenCalled();
+      expect(beforeSpawn).not.toHaveBeenCalled();
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
+  it('keeps extra arguments, other roots, aliases and PATH mismatches on the copy path', async () => {
+    const root = await workspace();
+    const input = probe(root);
+    const directory = await workspace();
+    const fake = join(directory, 'git.exe');
+    const alias = join(directory, 'alias.exe');
+    await copyFile(gitWrapper, fake);
+    await copyFile(gitWrapper, alias);
+    const protect = vi.spyOn(preparedExecutionImageModule, 'sealProtectedWindowsInstallationImage');
+    try {
+      for (const overrides of [
+        { allowProtectedWindowsSingleLinkGitVersionProbe: false },
+        { executable: fake },
+        { executable: alias },
+        { allowOutboundNetwork: true },
+        { workspaceRoots: [root, directory] },
+        { workspaceRoots: [root, root] },
+        ...[[], ['--version', 'HEAD'], ['-VV'], ['rev-parse', 'HEAD']].map((argv) => ({ argv })),
+      ])
+        await prepareExecutionSpec({ ...input, ...overrides });
+      vi.stubEnv('PATH', directory);
+      await prepareExecutionSpec({ ...input, executable: gitWrapper });
+      await prepareExecutionSpec(input);
+      expect(protect).not.toHaveBeenCalled();
+    } finally {
+      protect.mockRestore();
+    }
+  });
+
+  describe('managed sandbox with one commit', () => {
+    let root: string;
+    beforeAll(async () => {
+      root = await mkdtemp(join(tmpdir(), 'sc-version-repo-'));
+      await oneCommitRepository(root);
+      return () => rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+    const version = /^git version \d.+\.windows\./u;
+    it.each([
+      ['git', version],
+      [gitWrapper, version],
+      ['python', /^Python \d/u],
+      ['gh', /^gh version \d/u],
+    ] as const)('runs %s --version with its approved image', async (executable, pattern) => {
+      const runner = new CommandRunner({ sandboxed: true });
+      const spec = await prepareExecutionSpec({ ...probe(root), executable });
+      const onStarted = vi.fn();
+      let stdout = '';
+      let stderr = '';
+      const result = await runner
+        .run(spec, {
+          onStarted,
+          onChunk(chunk) {
+            if (chunk.stream === 'stdout') stdout += chunk.text;
+            else stderr += chunk.text;
+          },
+        })
+        .finally(() => runner.dispose());
+      expect(onStarted).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          executionImageDigest: executionSpecContentDigest(spec),
+        }),
+      );
+      expect(result.exitCode, stderr).toBe(0);
+      expect(stdout).toMatch(pattern);
+    });
+  });
+});
 
 describe('CommandRunner', () => {
   it.runIf(process.platform === 'win32')(
@@ -153,16 +359,21 @@ describe('CommandRunner', () => {
 
   for (const directory of ['cmd', 'mingw64/bin']) {
     const executable = join(installedWindowsGit ?? '', directory, 'git.exe');
-    it.runIf(testInstalledWindowsGit && existsSync(executable)).each([false, true])(
+    it
+      .runIf(
+        testInstalledWindowsGit && existsSync(executable) && (directory !== 'cmd' || multiLinkGit),
+      )
+      .each([false, true])(
       `runs installed ${directory}/git.exe with sandboxed=%s`,
       async (sandboxed) => {
         const root = await workspace();
+        await isolateVersionProbes();
         vi.stubEnv('PATH', `${dirname(executable)};${process.env['PATH'] ?? ''}`);
         const spec = await prepareExecutionSpec({
           workspacePath: root,
           executable: 'git',
           argv: ['--version'],
-        }).finally(() => vi.unstubAllEnvs());
+        });
         expect(spec.absoluteExecutable).toBe(await realpath(executable));
         let stdout = '';
         let stderr = '';
@@ -200,7 +411,7 @@ describe('CommandRunner', () => {
     }
   });
 
-  it.runIf(testInstalledWindowsGit)(
+  it.runIf(multiLinkGit)(
     'refuses installed multi-link Git when Workspace containment cannot be verified',
     async () => {
       const root = await workspace();
@@ -216,20 +427,17 @@ describe('CommandRunner', () => {
     },
   );
 
-  it.runIf(testInstalledWindowsGit)(
-    'refuses installed multi-link Git in a Workspace root',
-    async () => {
-      const root = await workspace();
-      await expect(
-        prepareExecutionSpec({
-          workspacePath: root,
-          workspaceRoots: [root, installedWindowsGit!],
-          executable: join(installedWindowsGit!, 'cmd', 'git.exe'),
-          argv: ['--version'],
-        }),
-      ).rejects.toThrow('Executable must have one link');
-    },
-  );
+  it.runIf(multiLinkGit)('refuses installed multi-link Git in a Workspace root', async () => {
+    const root = await workspace();
+    await expect(
+      prepareExecutionSpec({
+        workspacePath: root,
+        workspaceRoots: [root, installedWindowsGit!],
+        executable: join(installedWindowsGit!, 'cmd', 'git.exe'),
+        argv: ['--version'],
+      }),
+    ).rejects.toThrow('Executable must have one link');
+  });
 
   it.runIf(process.platform === 'win32')(
     'refuses writable multi-link images under forged Program Files',

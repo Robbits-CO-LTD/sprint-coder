@@ -1,13 +1,19 @@
-import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { existsSync } from 'node:fs';
+import { beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import type * as nodeModule from 'node:module';
+import type * as imageModule from './prepared-execution-image';
+import { existsSync, linkSync, readFileSync } from 'node:fs';
 import {
   appendFile,
   copyFile,
+  link,
   mkdir,
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -24,6 +30,234 @@ import {
   windowsPythonVenvConfig,
 } from './prepared-execution-image';
 import * as desktopControlModule from './desktop-control';
+
+const installation = vi.hoisted(() => ({
+  protected: vi.fn((_path: string) => true),
+  read: vi.fn((path: string, _allow: boolean) => readFileSync(path)),
+  hold: vi.fn((path: string, _allow: boolean) => ({ id: path, bytes: readFileSync(path) })),
+  close: vi.fn((_id: string) => undefined),
+}));
+
+describe.runIf(process.platform === 'win32')('protected Windows Git images', () => {
+  let images: typeof imageModule;
+  beforeAll(async () => {
+    vi.resetModules();
+    vi.doMock('node:module', async (importOriginal) => {
+      const original = await importOriginal<typeof nodeModule>();
+      return {
+        ...original,
+        createRequire: (file: string | URL) =>
+          String(file).endsWith('prepared-execution-image-loader.cjs')
+            ? () => ({
+                getTrustedSystemDirectory: () => join(process.env['SystemRoot']!, 'System32'),
+                isProtectedInstallationImage: installation.protected,
+                readNoReparseImageFile: installation.read,
+                holdPreparedExecutionImage: installation.hold,
+                closePreparedExecutionImage: installation.close,
+              })
+            : original.createRequire(file),
+      };
+    });
+    images = await import('./prepared-execution-image');
+    return () => {
+      vi.doUnmock('node:module');
+      vi.resetModules();
+    };
+  });
+  async function fixture() {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'sc-protected-')));
+    onTestFinished(async () => {
+      await rm(root, { recursive: true, force: true });
+    });
+    const workspace = join(root, 'workspace');
+    const main = join(root, 'cmd', 'git.exe');
+    const dll = join(root, 'cmd', 'local.dll');
+    const auxiliary = join(root, 'mingw64', 'bin', 'git.exe');
+    const nested = join(dirname(auxiliary), 'nested.dll');
+    const other = join(root, 'mingw32', 'bin', 'git.exe');
+    for (const dir of [workspace, dirname(main), dirname(auxiliary), dirname(other)])
+      await mkdir(dir, { recursive: true });
+    await writeFile(main, peWithImport('local.dll'));
+    await writeFile(dll, peWithImport('kernel32.dll'));
+    await writeFile(auxiliary, peWithImport('local.dll'));
+    await writeFile(join(dirname(auxiliary), 'local.dll'), peWithImport('nested.dll'));
+    await writeFile(nested, peWithImport('kernel32.dll'));
+    for (const spy of Object.values(installation)) spy.mockReset();
+    const seal = () =>
+      images.sealProtectedWindowsInstallationImage(main, [workspace], {
+        allowMainHardlinks: false,
+        includeGitAuxiliaries: true,
+      });
+    const sealed = (await seal())!;
+    expect(sealed.allowSourceHardlinks).toBe(false);
+    expect(sealed.auxiliaryExecutables?.map((image) => image.canonicalPath)).toEqual([auxiliary]);
+    const prepare = () =>
+      images.prepareExecutionImage(sealed, true, {
+        windowsInstallationWorkspaceRoots: [workspace],
+      });
+    return { main, dll, auxiliary, nested, other, workspace, seal, prepare, images };
+  }
+
+  it.each([
+    'new link',
+    'same bytes',
+    'parent reparse',
+    'protection lost',
+    'new DLL',
+    'replaced DLL',
+    'helper',
+    'nested DLL',
+    'added helper',
+    'missing helper',
+    'helper protection',
+    'DLL protection',
+  ] as const)('rejects a change after approval: %s', async (change) => {
+    const { main, dll, auxiliary, nested, other, prepare } = await fixture();
+    switch (change) {
+      case 'new link':
+        await link(main, main + '.link');
+        break;
+      case 'same bytes':
+        await rename(main, main + '.old');
+        await copyFile(main + '.old', main);
+        break;
+      case 'parent reparse': {
+        const parent = dirname(main);
+        await rename(parent, parent + '.old');
+        await symlink(parent + '.old', parent, 'junction');
+        break;
+      }
+      case 'protection lost':
+        installation.protected.mockReturnValue(false);
+        break;
+      case 'new DLL':
+        await writeFile(join(dirname(main), 'kernel32.dll'), peWithImport('user32.dll'));
+        break;
+      case 'replaced DLL':
+        await writeFile(dll, peWithImport('user32.dll'));
+        break;
+      case 'helper':
+        await writeFile(auxiliary, peWithImport('user32.dll'));
+        break;
+      case 'nested DLL':
+        await writeFile(nested, peWithImport('user32.dll'));
+        break;
+      case 'added helper':
+        await writeFile(other, peWithImport('user32.dll'));
+        break;
+      case 'missing helper':
+        await rm(auxiliary);
+        break;
+      case 'helper protection':
+        installation.protected.mockImplementation((path) => path !== auxiliary);
+        break;
+      case 'DLL protection':
+        installation.protected.mockImplementation((path) => path !== nested);
+        break;
+    }
+    await expect(prepare()).rejects.toThrow(
+      /protection or identity changed|permitted regular file/u,
+    );
+    expect(installation.hold).not.toHaveBeenCalled();
+  });
+
+  it('holds both helper trees separately and releases each handle once', async () => {
+    const { main, dll, auxiliary, nested, other, seal, workspace, images } = await fixture();
+    await writeFile(other, peWithImport('kernel32.dll'));
+    const prepared = await images.prepareExecutionImage((await seal())!, true, {
+      windowsInstallationWorkspaceRoots: [workspace],
+    });
+    await prepared.close();
+    await prepared.close();
+    expect(installation.hold.mock.calls).toEqual([
+      [main, false],
+      [dll, true],
+      [auxiliary, true],
+      [join(dirname(auxiliary), 'local.dll'), true],
+      [nested, true],
+      [other, true],
+    ]);
+    expect(installation.read.mock.calls.filter(([path]) => path === main)).toEqual(
+      Array(4).fill([main, false]),
+    );
+    expect(installation.close.mock.calls).toEqual(installation.hold.mock.calls.map(([id]) => [id]));
+  });
+
+  it('rechecks the link count after holding the wrapper and releases it on failure', async () => {
+    const { main, prepare } = await fixture();
+    installation.hold.mockImplementationOnce((path) => {
+      linkSync(path, path + '.link');
+      return { id: path, bytes: readFileSync(path) };
+    });
+    await expect(prepare()).rejects.toThrow('Executable identity changed');
+    expect(installation.close).toHaveBeenCalledExactlyOnceWith(main);
+  });
+
+  it('releases partial holds when a nested helper dependency fails', async () => {
+    const { nested, prepare } = await fixture();
+    installation.hold.mockImplementation((path) => {
+      if (path === nested) throw new Error('hold failed');
+      return { id: path, bytes: readFileSync(path) };
+    });
+    await expect(prepare()).rejects.toThrow('hold failed');
+    expect(installation.close.mock.calls.map(([id]) => id).sort()).toEqual(
+      installation.hold.mock.calls
+        .slice(0, -1)
+        .map(([id]) => id)
+        .sort(),
+    );
+  });
+
+  it('requires a valid helper and propagates validation errors', async () => {
+    const { auxiliary, seal } = await fixture();
+    await rm(auxiliary);
+    await expect(seal()).resolves.toBeUndefined();
+    await writeFile(auxiliary, 'invalid');
+    await expect(seal()).rejects.toThrow('invalid PE');
+    installation.protected.mockImplementation(() => {
+      throw new Error('inspection failed');
+    });
+    await expect(seal()).rejects.toThrow('inspection failed');
+  });
+
+  it('preserves the default multi-link identity and v1 digest without helpers', async () => {
+    const { main, workspace, images } = await fixture();
+    await link(main, main + '.link');
+    await expect(
+      images.sealProtectedWindowsInstallationImage(main, [workspace], {
+        allowMainHardlinks: false,
+      }),
+    ).rejects.toThrow('permitted regular file');
+    const legacy = (await images.sealProtectedWindowsInstallationImage(main, [workspace]))!;
+    expect(legacy.allowSourceHardlinks).toBe(true);
+    expect(legacy.auxiliaryExecutables).toBeUndefined();
+    const digest = createHash('sha256')
+      .update(
+        JSON.stringify([
+          'sealed-executable-identity-v1',
+          main,
+          legacy.dev,
+          legacy.ino,
+          legacy.size,
+          legacy.mtimeNs,
+          legacy.ctimeNs,
+          legacy.mode,
+          legacy.digest,
+          null,
+          null,
+          legacy.dependencies!.map(sealedExecutableIdentityDigest),
+          'protected-windows-installation',
+        ]),
+      )
+      .digest('hex');
+    expect(sealedExecutableIdentityDigest(legacy)).toBe(digest);
+    const prepared = await images.prepareExecutionImage(legacy, true, {
+      windowsInstallationWorkspaceRoots: [workspace],
+    });
+    await prepared.close();
+    expect(installation.hold).toHaveBeenCalledWith(main, true);
+  });
+});
 
 const identity = (digest: string) => ({
   canonicalPath: '/approved/image',

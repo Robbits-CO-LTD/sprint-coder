@@ -656,7 +656,7 @@ export function registerCommandRunnerTool(
           ...(caller === undefined ? [] : caller.roots),
         ]),
       ];
-      const prepareSpec = (argv: readonly string[]) =>
+      const prepareSpec = (argv: readonly string[], initial = false) =>
         prepareExecutionSpec({
           rootId: root.rootId,
           workspacePath: root.path,
@@ -666,8 +666,18 @@ export function registerCommandRunnerTool(
           argv: [...argv],
           cwd: externalCwd === undefined ? cwd : undefined,
           allowOutboundNetwork: fullAccess,
+          ...(initial &&
+          definition.toolId === MANAGED_EXEC_COMMAND_TOOL.toolId &&
+          commandRunner.isSandboxed === true &&
+          !fullAccess &&
+          caller === undefined &&
+          externalCwd === undefined &&
+          workspace.roots.length === 1 &&
+          roots.length === 1
+            ? { allowProtectedWindowsSingleLinkGitVersionProbe: true }
+            : {}),
         });
-      let spec = await prepareSpec(request.argv);
+      let spec = await prepareSpec(request.argv, true);
       await rejectWindowsSandboxedNodeTestIsolationWithVersion(
         spec.absoluteExecutable,
         spec.argv,
