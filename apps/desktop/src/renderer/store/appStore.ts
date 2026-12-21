@@ -3,6 +3,7 @@ import {
   APPROVAL_POLICY_CHANGED_MESSAGE,
 } from '../../approval-feedback';
 import { create } from 'zustand';
+import { MODEL_SUPPLEMENT_ENABLED } from '@sprint-coder/contracts';
 import { receiveContextInput, type ContextInputState } from './context-input';
 import {
   appendDisplayEvent,
@@ -53,7 +54,7 @@ import type {
   TurnEvent,
   TurnSnapshot,
 } from '../types/sprint-coder';
-import { COMMAND_RUNNING_LABEL, hasRunningCommand, STAGE_LABEL } from '../lib/stages';
+import { runningAnnouncement, STAGE_LABEL } from '../lib/stages';
 import { appendReasoning, pruneReasoning } from '../lib/reasoning-buffer';
 import { applyFileEditFrame, clearFileEdits } from '../lib/file-edit-buffer';
 import {
@@ -216,6 +217,11 @@ type AppState = {
   contextUsageByTask: Record<string, ContextUsage | undefined>;
   lastSeqByTask: Record<string, number>;
   sendingByTask: Record<string, boolean>;
+  supplementByTask: Record<
+    string,
+    { attempt: string; stopping: boolean; requested: boolean } | undefined
+  >;
+  stopSupplement(taskId: string, attempt: string): void;
   draftByTask: Record<string, string>;
   // Optimistic send recovery owns a value only while its captured revision is still current.
   // Every user mutation and recovery advances the revision, so value-level ABA cannot roll back it.
@@ -391,8 +397,12 @@ type AppState = {
     onFailure?: (message: string) => void,
   ): Promise<ProjectSummary | null>;
   selectTaskWorkspace(taskId: string): Promise<void>;
-  assignTaskToProject(taskId: string, projectId: string): Promise<TaskSummary | null>;
-  unassignTaskFromProject(taskId: string): Promise<TaskSummary | null>;
+  assignTaskToProject(
+    taskId: string,
+    projectId: string,
+    onlyUnstarted?: boolean,
+  ): Promise<TaskSummary | null>;
+  unassignTaskFromProject(taskId: string, onlyUnstarted?: boolean): Promise<TaskSummary | null>;
   renameTask(taskId: string, title: string): Promise<void>;
   setPinned(taskId: string, pinned: boolean): Promise<void>;
   /** Resolves to null when done, or to the reason Main refused (an archive of a Task still moving). */
@@ -451,6 +461,7 @@ type AppState = {
     skills?: readonly TurnSkillSelection[],
     attachmentIds?: readonly string[],
     officialPersistentToken?: string,
+    withModelId?: boolean,
   ): Promise<string | null>;
   queueMessage(
     taskId: string,
@@ -1021,13 +1032,45 @@ function commandProgressUpdate(
   const commands = upsertCommand(previous, command);
   const turn = state.turnByTask[taskId];
   const update = { commandsByTask: { ...state.commandsByTask, [taskId]: commands } };
-  if (state.selectedTaskId !== taskId || turn?.turnId !== turnId) return update;
-  const wasRunning = hasRunningCommand(turn, previous);
-  const isRunning = hasRunningCommand(turn, commands);
-  if (wasRunning === isRunning) return update;
+  if (state.selectedTaskId !== taskId || turn?.turnId !== turnId || turn.status !== 'running')
+    return update;
+  const stageAnnouncement = runningAnnouncement(turn, commands);
+  return runningAnnouncement(turn, previous) === stageAnnouncement
+    ? update
+    : { ...update, stageAnnouncement };
+}
+
+/** The invoke result and the port event may arrive in either order. Only the
+ * first one that actually removes this Turn's last card can resume its stage. */
+function closeApprovalCard(
+  state: AppState,
+  taskId: string,
+  turnId: string,
+  approvalId: string,
+): Partial<AppState> {
+  const approvals = state.approvalsByTask[taskId] ?? [];
+  const pending = approvals.filter((card) => card.id !== approvalId || card.turnId !== turnId);
+  const update = { approvalsByTask: { ...state.approvalsByTask, [taskId]: pending } };
+  const turn = state.turnByTask[taskId];
+  if (
+    pending.length === approvals.length ||
+    pending.some((card) => card.turnId === turnId) ||
+    turn?.turnId !== turnId ||
+    turn.stage !== 'waiting_approval' ||
+    (turn.status !== 'running' && turn.status !== 'canceling')
+  )
+    return update;
+  const resumed = { ...turn, stage: 'executing' as const };
+  if (turn.progress?.phase === 'operation' && turn.progress.state === 'requested') {
+    resumed.progress = { round: turn.progress.round, phase: 'idle' };
+  }
   return {
     ...update,
-    stageAnnouncement: isRunning ? COMMAND_RUNNING_LABEL : STAGE_LABEL[turn.stage],
+    turnByTask: { ...state.turnByTask, [taskId]: resumed },
+    ...(state.selectedTaskId === taskId &&
+      turn.status === 'running' && {
+        stageAnnouncement: runningAnnouncement(resumed, state.commandsByTask[taskId]),
+      }),
   };
 }
 
@@ -1093,21 +1136,19 @@ export function handleTurnEvent(
       });
       break;
     }
+    case 'turn.progress':
     case 'stage.changed': {
       apply((state) => {
         const turn = state.turnByTask[taskId];
         if (!turn || turn.turnId !== ev.turnId) return {};
         const next = taskTurnEventUpdate(state, taskId, ev, Date.now());
+        const projected = next.turnByTask[taskId];
+        if (!projected || projected === turn) return {};
         return {
           ...next,
           ...(state.selectedTaskId === taskId &&
             turn.status === 'running' && {
-              stageAnnouncement: hasRunningCommand(
-                next.turnByTask[taskId],
-                state.commandsByTask[taskId],
-              )
-                ? COMMAND_RUNNING_LABEL
-                : STAGE_LABEL[ev.stage],
+              stageAnnouncement: runningAnnouncement(projected, state.commandsByTask[taskId]),
             }),
         };
       });
@@ -1136,31 +1177,8 @@ export function handleTurnEvent(
     case 'approval.stale':
     case 'approval.expired': {
       apply((state) => {
-        const approvals = state.approvalsByTask[taskId] ?? [];
-        const pending = approvals.filter(({ id }) => id !== ev.approvalId);
-        const turn = state.turnByTask[taskId];
-        // Closing the last card resumes the saved Turn's neutral stage. It is not
-        // evidence that any tool started, and an older card cannot resume a different Turn.
-        const resumed =
-          turn?.turnId === ev.turnId &&
-          (turn.status === 'running' || turn.status === 'canceling') &&
-          turn.stage === 'waiting_approval' &&
-          approvals.some(({ id, turnId }) => id === ev.approvalId && turnId === ev.turnId) &&
-          !pending.some(({ turnId }) => turnId === ev.turnId);
         return {
-          approvalsByTask: { ...state.approvalsByTask, [taskId]: pending },
-          ...(resumed && {
-            turnByTask: { ...state.turnByTask, [taskId]: { ...turn, stage: 'executing' } },
-            ...(state.selectedTaskId === taskId &&
-              turn.status === 'running' && {
-                stageAnnouncement: hasRunningCommand(
-                  { ...turn, stage: 'executing' },
-                  state.commandsByTask[taskId],
-                )
-                  ? COMMAND_RUNNING_LABEL
-                  : STAGE_LABEL.executing,
-              }),
-          }),
+          ...closeApprovalCard(state, taskId, ev.turnId, ev.approvalId),
           // A withdrawn card also belongs in history; it was left unanswered, not run.
           approvalHistoryByTask:
             ev.type === 'approval.resolved' || ev.type === 'approval.canceled'
@@ -1553,6 +1571,17 @@ export const useAppStore = create<AppState>((set, get) => {
   };
   const refreshTaskWorkspace = (taskId: string) =>
     loadWorkspace(taskId, apply, get, captureWorkspaceRevision(taskId));
+  const rejectProjectChange = (taskId: string) => {
+    set((state) => ({
+      tasks: state.tasks.map((task) =>
+        task.id === taskId ? { ...task, hasConversation: true } : task,
+      ),
+      ...(state.selectedTaskId === taskId && {
+        error: 'タスクの状態が変わったため、プロジェクトを変更できません。もう一度選んでください。',
+      }),
+    }));
+    return null;
+  };
   // Snapshot of "the user is still looking at this Task". A late result or error from a Team
   // operation is dropped once the user has switched away (A -> B -> A included).
   const captureTaskView = (taskId: string) => {
@@ -1786,6 +1815,24 @@ export const useAppStore = create<AppState>((set, get) => {
     contextInputGeneration: 0,
     lastSeqByTask: {},
     sendingByTask: {},
+    supplementByTask: {},
+    stopSupplement(taskId, attempt) {
+      const active = get().supplementByTask[taskId];
+      if (!active || active.attempt !== attempt || active.stopping) return;
+      set((s) => ({
+        supplementByTask: { ...s.supplementByTask, [taskId]: { ...active, stopping: true } },
+      }));
+      // The start promise owns the terminal state. A cancel acknowledgement is
+      // not proof that the request has stopped.
+      if (!active.requested) return;
+      void window.sprintCoder?.modelSupplement?.cancel({ taskId, attempt }).catch(() => {
+        if (get().supplementByTask[taskId]?.attempt !== attempt) return;
+        set((s) => ({
+          supplementByTask: { ...s.supplementByTask, [taskId]: active },
+          error: '停止を確認できません。もう一度停止してください。',
+        }));
+      });
+    },
     draftByTask: {},
     draftRevisionByTask: {},
     goalDraftRecoveryRevisionByTask: {},
@@ -2446,10 +2493,7 @@ export const useAppStore = create<AppState>((set, get) => {
           challenge: approval.challenge,
         });
         set((state) => ({
-          approvalsByTask: {
-            ...state.approvalsByTask,
-            [taskId]: (state.approvalsByTask[taskId] ?? []).filter(({ id }) => id !== approvalId),
-          },
+          ...closeApprovalCard(state, taskId, approval.turnId, approvalId),
           approvalHistoryByTask: {
             ...state.approvalHistoryByTask,
             [taskId]: upsertApprovalHistory(state.approvalHistoryByTask[taskId] ?? [], resolved),
@@ -2626,7 +2670,26 @@ export const useAppStore = create<AppState>((set, get) => {
           },
         }),
       });
-      if (!snapshot) apply(restoreHistory);
+      if (!snapshot)
+        apply((state) => {
+          const history = restoreHistory(state);
+          const turn = state.turnByTask[taskId];
+          if (!turn?.progress || (turn.status !== 'running' && turn.status !== 'canceling'))
+            return history;
+          // Replay may not have a next event. A cached operation is no longer confirmed.
+          const neutral: TurnRuntimeState = {
+            ...turn,
+            progress: { round: turn.progress.round, phase: 'idle' },
+          };
+          return {
+            ...history,
+            turnByTask: { ...state.turnByTask, [taskId]: neutral },
+            ...(turn.status === 'running' &&
+              state.stageAnnouncement && {
+                stageAnnouncement: runningAnnouncement(neutral, history.commandsByTask?.[taskId]),
+              }),
+          };
+        });
 
       if (approvalHistoryResult.ok) {
         apply((state) => ({
@@ -2686,9 +2749,7 @@ export const useAppStore = create<AppState>((set, get) => {
           stageAnnouncement =
             turn.status === 'canceling'
               ? STOPPING_ANNOUNCEMENT
-              : hasRunningCommand(turn, history.commandsByTask?.[taskId])
-                ? COMMAND_RUNNING_LABEL
-                : STAGE_LABEL[turn.stage];
+              : runningAnnouncement(turn, history.commandsByTask?.[taskId]);
         }
         apply((state) => ({
           ...history,
@@ -2787,7 +2848,24 @@ export const useAppStore = create<AppState>((set, get) => {
         // Pressing "新規タスク" again must not pile up empty Tasks in the DB: an unstarted Task in
         // the same place is opened as it is. Its draft, title, workspace and access preset stay.
         const state = get();
-        const reusable = reusableTaskForCreation(state, projectId ?? null);
+        let reusable = reusableTaskForCreation(state, projectId ?? null);
+        if (reusable && MODEL_SUPPLEMENT_ENABLED && window.sprintCoder.modelSupplement) {
+          const generation = taskSelectionGeneration;
+          try {
+            reusable = await window.sprintCoder.modelSupplement.unstarted({
+              taskId: reusable.id,
+              expectedProjectId: reusable.projectId,
+            });
+          } catch (err) {
+            if (generation === taskSelectionGeneration) set({ error: describeError(err) });
+            return null;
+          }
+          if (
+            generation !== taskSelectionGeneration ||
+            (reusable && get().sendingByTask[reusable.id])
+          )
+            return null;
+        }
         if (reusable !== null) {
           if (state.selectedTaskId !== reusable.id) await get().selectTask(reusable.id);
           return reusable;
@@ -2991,17 +3069,18 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    async assignTaskToProject(taskId, projectId) {
+    async assignTaskToProject(taskId, projectId, onlyUnstarted = false) {
       if (!window.sprintCoder || typeof window.sprintCoder.projects?.assignTask !== 'function')
         return null;
       const task = get().tasks.find(({ id }) => id === taskId);
       if (task === undefined) return null;
       try {
-        const updated = await window.sprintCoder.projects.assignTask({
-          projectId,
-          taskId,
-          expectedProjectId: task.projectId,
-        });
+        const input = { taskId, expectedProjectId: task.projectId, projectId };
+        const updated =
+          onlyUnstarted && MODEL_SUPPLEMENT_ENABLED && window.sprintCoder.modelSupplement
+            ? await window.sprintCoder.modelSupplement.unstarted(input)
+            : await window.sprintCoder.projects.assignTask(input);
+        if (updated === null) return rejectProjectChange(taskId);
         advanceWorkspaceRevision(taskId);
         set((state) => ({
           tasks: state.tasks.map((candidate) => (candidate.id === taskId ? updated : candidate)),
@@ -3016,16 +3095,18 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    async unassignTaskFromProject(taskId) {
+    async unassignTaskFromProject(taskId, onlyUnstarted = false) {
       if (!window.sprintCoder || typeof window.sprintCoder.projects?.unassignTask !== 'function')
         return null;
       const task = get().tasks.find(({ id }) => id === taskId);
       if (task === undefined) return null;
       try {
-        const updated = await window.sprintCoder.projects.unassignTask({
-          taskId,
-          expectedProjectId: task.projectId,
-        });
+        const input = { taskId, expectedProjectId: task.projectId };
+        const updated =
+          onlyUnstarted && MODEL_SUPPLEMENT_ENABLED && window.sprintCoder.modelSupplement
+            ? await window.sprintCoder.modelSupplement.unstarted({ ...input, projectId: null })
+            : await window.sprintCoder.projects.unassignTask(input);
+        if (updated === null) return rejectProjectChange(taskId);
         advanceWorkspaceRevision(taskId);
         set((state) => ({
           tasks: state.tasks.map((candidate) => (candidate.id === taskId ? updated : candidate)),
@@ -3747,9 +3828,12 @@ export const useAppStore = create<AppState>((set, get) => {
       skills,
       attachmentIds = [],
       officialPersistentToken,
+      withModelId = false,
     ) {
       if (!text.trim() || !window.sprintCoder) return null;
+      if (get().supplementByTask[taskId]) return null;
       const token = get().persistentToken;
+      const supplementSelection = withModelId ? get().modelPicker.selection : null;
       const submittedRevision = get().draftRevisionByTask[taskId] ?? 0;
       const selectionRead = skillSelectionBeforeSend(taskId);
       if (selectionRead && !(await selectionRead)) return 'Skill の選択を読み込めませんでした';
@@ -3791,10 +3875,140 @@ export const useAppStore = create<AppState>((set, get) => {
             get().selectedTaskId !== taskId))
       )
         return '持続モードの設定が変わったため、送信しませんでした。再選択してください。';
+      if (withModelId && (token || officialPersistentToken))
+        return '持続モードでは選択IDを添えられません。';
       if (token)
         set({ persistentToken: null, runtime: { ...get().runtime, persistentOffer: undefined } });
       const clearedRevision = submittedRevision + 1;
 
+      const supplement = window.sprintCoder.modelSupplement;
+      if (withModelId) {
+        if (
+          !MODEL_SUPPLEMENT_ENABLED ||
+          !supplement ||
+          selectedSkills.length ||
+          selectedAttachmentIds.length
+        )
+          return '選択IDを添えられないため、送信を中止しました。';
+        const state = get();
+        const selection = supplementSelection;
+        const generation = taskSelectionGeneration;
+        const current = () =>
+          generation === taskSelectionGeneration &&
+          get().selectedTaskId === taskId &&
+          (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision &&
+          get().draftByTask[taskId] === text &&
+          get().modelPicker.selection === selection &&
+          !get().projectSwitchingByTask[taskId] &&
+          !get().draftAttachmentsByTask[taskId]?.length &&
+          !get().skillSelectionByTask[taskId]?.length;
+        if (state.sendingByTask[taskId] || !current())
+          return '入力または選択が変わりました。送信内容を確認してください。';
+        if (
+          selection?.connectionId &&
+          !selection.connectionId.startsWith('builtin:') &&
+          selection.requestedModel &&
+          state.modelPicker.taskId === taskId
+        ) {
+          const attempt = crypto.randomUUID();
+          set({ contextInput: { taskId, sendId: attempt, rounds: new Map() } });
+          const timer = draftSaveTimers.get(taskId);
+          if (timer !== undefined) clearTimeout(timer);
+          draftSaveTimers.delete(taskId);
+          set((s) => ({
+            sendingByTask: { ...s.sendingByTask, [taskId]: true },
+            supplementByTask: {
+              ...s.supplementByTask,
+              [taskId]: { attempt, stopping: false, requested: false },
+            },
+          }));
+          let invalid = false;
+          let started = false;
+          const unsubscribeStart = window.sprintCoder.contextInput?.subscribe((event) => {
+            if (
+              event.type === 'start' &&
+              event.taskId === taskId &&
+              event.supplementAttempt === attempt
+            )
+              started = true;
+          });
+          const unsubscribe = useAppStore.subscribe(() => {
+            const active = get().supplementByTask[taskId];
+            if (invalid || started) return;
+            if (active?.attempt === attempt && !active.stopping && current()) return;
+            invalid = true;
+            if (active?.attempt === attempt && active.requested && !active.stopping)
+              void supplement.cancel({ taskId, attempt, beforeStartOnly: true }).catch(() => {
+                if (get().supplementByTask[taskId]?.attempt === attempt)
+                  set({ error: '停止を確認できません。もう一度停止してください。' });
+              });
+          });
+          try {
+            // Drain any preceding draft write before accepting this exact text.
+            await window.sprintCoder.tasks.setDraft(taskId, text);
+            if (invalid || !current()) return '選択が変わったため送信を中止しました。';
+            set((s) => ({
+              supplementByTask: {
+                ...s.supplementByTask,
+                [taskId]: { attempt, stopping: false, requested: true },
+              },
+            }));
+            if (invalid) return '送信を中止しました。';
+            const result = await supplement.start({
+              taskId,
+              text,
+              connectionId: selection.connectionId,
+              modelId: selection.requestedModel,
+              generation,
+              attempt,
+            });
+            unsubscribe();
+            if (result === 'blocked') return '送信を中止しました。';
+            if (result !== 'ordinary') {
+              const accepted = typeof result === 'object' ? result.completed : undefined;
+              set((s) => ({
+                ...(s.contextInput?.sendId === attempt
+                  ? {
+                      contextInput:
+                        accepted && !invalid && current()
+                          ? { ...s.contextInput, accepted, result: accepted }
+                          : null,
+                    }
+                  : {}),
+                tasks: s.tasks.map((task) =>
+                  task.id === taskId ? { ...task, hasConversation: true } : task,
+                ),
+                ...((s.draftRevisionByTask[taskId] ?? 0) === submittedRevision &&
+                s.draftByTask[taskId] === text
+                  ? clearSubmittedDraft(s, taskId, clearedRevision)
+                  : {}),
+              }));
+              return accepted
+                ? null
+                : result === 'canceled'
+                  ? '回答を停止しました。'
+                  : '回答が途中で終了しました。';
+            }
+            if (started || invalid || !current()) return '選択が変わったため送信を中止しました。';
+          } catch {
+            return '送信結果を確認できません。履歴を確認してください。';
+          } finally {
+            unsubscribe();
+            unsubscribeStart?.();
+            set((s) =>
+              s.supplementByTask[taskId]?.attempt !== attempt
+                ? {}
+                : {
+                    supplementByTask: { ...s.supplementByTask, [taskId]: undefined },
+                    sendingByTask: { ...s.sendingByTask, [taskId]: false },
+                    ...(s.contextInput?.sendId === attempt && !s.contextInput.accepted
+                      ? { contextInput: null }
+                      : {}),
+                  },
+            );
+          }
+        } else return '選択IDを添えられないため、送信を中止しました。';
+      }
       const optimisticId = `pending-msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const optimisticMessage: ChatMessage = {
         id: optimisticId,
@@ -4091,12 +4305,10 @@ export const useAppStore = create<AppState>((set, get) => {
               : state.turnByTask,
             ...(restoreTurn &&
               state.selectedTaskId === taskId && {
-                stageAnnouncement: hasRunningCommand(
+                stageAnnouncement: runningAnnouncement(
                   { ...currentTurn, status: 'running' },
                   state.commandsByTask[taskId],
-                )
-                  ? COMMAND_RUNNING_LABEL
-                  : STAGE_LABEL[currentTurn.stage],
+                ),
               }),
             error: describeError(err),
           };
@@ -4135,12 +4347,10 @@ export const useAppStore = create<AppState>((set, get) => {
               : state.turnByTask,
             ...(shouldRestore &&
               state.selectedTaskId === taskId && {
-                stageAnnouncement: hasRunningCommand(
+                stageAnnouncement: runningAnnouncement(
                   { ...current, status: 'running' },
                   state.commandsByTask[taskId],
-                )
-                  ? COMMAND_RUNNING_LABEL
-                  : STAGE_LABEL[current.stage],
+                ),
               }),
             error: describeError(err),
           };

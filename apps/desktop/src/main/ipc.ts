@@ -252,6 +252,13 @@ import {
   taskArchivedInputSchema,
   taskCreateInputSchema,
   taskDraftInputSchema,
+  modelSupplementStartSchema,
+  modelSupplementCancelSchema,
+  modelSupplementResultSchema,
+  modelSupplementRowsSchema,
+  unstartedTaskSchema,
+  MODEL_SUPPLEMENT_ENABLED,
+  type ModelSupplementStart,
   taskGoalInputSchema,
   taskIdPayloadSchema,
   taskPinnedInputSchema,
@@ -316,6 +323,7 @@ import {
   type TaskRunningWork,
   type TaskSummary,
   type TurnEvent,
+  type TurnProgress,
   type TurnFailureReason,
   type MainTurnFailureReason,
   mainTurnFailureReasonSchema,
@@ -785,6 +793,7 @@ import {
   type ApprovalWaitObserver,
   type ToolAuthorizationDecision,
   type ToolAuthorizationRequest,
+  type ToolDispatchRequest,
 } from './tool-broker';
 import type {
   RuntimeCanonicalEvent,
@@ -1294,7 +1303,12 @@ type OfficialOffer = {
   catalogRevision: number;
   expires: number;
 };
+import { sendModelSupplement } from './model-supplement';
 export class IpcRouter {
+  private readonly supplementAttempts = new Map<
+    string,
+    { attempt: string; controller: AbortController; started: boolean }
+  >();
   private officialOffer: OfficialOffer | undefined;
   private latestRuntimeRead?: symbol;
 
@@ -1644,6 +1658,7 @@ export class IpcRouter {
   ) {
     this.window.webContents.on('did-start-navigation', (details) => {
       if (details.isMainFrame && !details.isSameDocument) {
+        for (const { controller } of this.supplementAttempts.values()) controller.abort();
         this.settingsProposalWindowEpoch += 1;
         this.settingsProposals.dispose();
       }
@@ -4927,6 +4942,69 @@ export class IpcRouter {
     );
 
     this.handle(
+      IPC_CHANNELS.modelSupplementHistory,
+      taskIdPayloadSchema,
+      modelSupplementRowsSchema,
+      ({ taskId }) => {
+        if (this.persistence.getTask(taskId).archived) return [];
+        return this.persistence.supplements?.timeline(taskId) ?? [];
+      },
+    );
+    this.handleMutation(
+      IPC_CHANNELS.unstartedTask,
+      unstartedTaskSchema,
+      taskSummarySchema.nullable(),
+      (input, event, envelope) => {
+        const { taskId, expectedProjectId, projectId } = input;
+        const task = this.persistence.getTask(taskId);
+        if (
+          task.archived ||
+          task.hasConversation !== false ||
+          task.projectId !== expectedProjectId ||
+          this.supplementAttempts.has(taskId)
+        )
+          return null;
+        if (projectId === undefined) return task;
+        return this.runMutation(event, envelope, taskId, IPC_CHANNELS.unstartedTask, () =>
+          projectId === null
+            ? this.persistence.unassignTaskFromProject({ taskId, expectedProjectId })
+            : this.persistence.assignTaskToProject({ taskId, expectedProjectId, projectId }),
+        ).value;
+      },
+    );
+    this.handle(
+      IPC_CHANNELS.modelSupplementCancel,
+      modelSupplementCancelSchema,
+      z.undefined(),
+      ({ taskId, attempt, beforeStartOnly }) => {
+        const running = this.supplementAttempts.get(taskId);
+        // The start event can still be in transit when the Renderer invalidates a draft.
+        if (running?.attempt === attempt && !(beforeStartOnly && running.started))
+          running.controller.abort();
+        return undefined;
+      },
+    );
+    this.handle(
+      IPC_CHANNELS.modelSupplementStart,
+      modelSupplementStartSchema,
+      modelSupplementResultSchema,
+      async (input) => {
+        const { taskId, attempt } = input;
+        if (!MODEL_SUPPLEMENT_ENABLED) return 'blocked' as const;
+        if (this.supplementAttempts.has(taskId) || this.pendingPermissionChanges.has(taskId))
+          return 'blocked' as const;
+        const controller = new AbortController();
+        this.supplementAttempts.set(taskId, { attempt, controller, started: false });
+        try {
+          return await this.mailbox.run(taskId, () =>
+            this.updateInstallMutationGate.run(() => this.startSupplement(input, controller)),
+          );
+        } finally {
+          this.supplementAttempts.delete(taskId);
+        }
+      },
+    );
+    this.handle(
       IPC_CHANNELS.contextPreview,
       contextPreviewInputSchema,
       contextPreviewResultSchema,
@@ -5629,6 +5707,7 @@ export class IpcRouter {
     for (const channel of new Set(Object.values(IPC_CHANNELS))) ipcMain.removeHandler(channel);
     this.closeAllPorts();
     this.teamDetailStream.clear();
+    for (const { controller } of this.supplementAttempts.values()) controller.abort();
     this.policyCleanupsByTask.clear();
     this.approvalCoordinator.dispose();
     await this.managedCodingHarness.dispose();
@@ -6072,6 +6151,7 @@ export class IpcRouter {
     providerImageBridge?: ToolImageBridge,
     publishProviderImageBinding?: () => void,
     onScreenshotPicture?: (picture: ScreenshotPicture) => void,
+    onProgress?: ToolDispatchRequest['onProgress'],
   ): Promise<unknown> {
     if (request.toolName === 'view_image' && providerImageBridge === undefined) {
       signal.throwIfAborted();
@@ -6118,6 +6198,7 @@ export class IpcRouter {
             providerName: request.toolName,
             input: request.arguments,
             signal: callSignal,
+            ...(worker === undefined && onProgress ? { onProgress } : {}),
             ...(worker === undefined ? {} : { resultOrderScope: worker }),
           },
           (result) =>
@@ -6150,6 +6231,7 @@ export class IpcRouter {
         callId: brokerCallId,
         providerName: request.toolName,
         input: request.arguments,
+        ...(worker === undefined && onProgress ? { onProgress } : {}),
         // The validated host binding identifies this runtime; provider arguments cannot pick it.
         ...(worker === undefined ? {} : { resultOrderScope: worker }),
         // A Worker call also ends with its Worker Turn (issue #525). The Team MCP signal aborts only
@@ -7657,7 +7739,7 @@ export class IpcRouter {
       return;
     }
     if (
-      this.quarantinedRuntimeTasks.has(taskId) ||
+      this.runtimeStopUnconfirmed(taskId) ||
       ((started.runtimeKind === 'codex' ||
         started.runtimeKind === 'claude' ||
         started.runtimeKind === 'grok') &&
@@ -10551,6 +10633,175 @@ export class IpcRouter {
     this.pendingStopAndSendByOperation.delete(operationKey);
   }
 
+  private runtimeStopUnconfirmed(taskId: string) {
+    return this.quarantinedRuntimeTasks.has(taskId);
+  }
+
+  private async startSupplement(input: ModelSupplementStart, controller: AbortController) {
+    const { taskId, modelId, connectionId, text } = input;
+    if (this.runtimeStopUnconfirmed(taskId)) return 'blocked' as const;
+    const history = this.persistence.supplements ?? this.persistence.ensureSupplementHistory?.();
+    const owner = history?.owner(taskId);
+    if (!history || !owner || controller.signal.aborted || this.window.isDestroyed())
+      return 'blocked' as const;
+    const current = () => {
+      // A previous runtime may enter quarantine while the native prompt is open.
+      if (this.runtimeStopUnconfirmed(taskId)) controller.abort();
+      if (
+        controller.signal.aborted ||
+        this.window.isDestroyed() ||
+        this.pendingPermissionChanges.has(taskId) ||
+        !this.persistence.canStartSupplement?.(taskId) ||
+        this.persistence.getDraft(taskId) !== text ||
+        this.persistence.getDraftSkillSelections(taskId).length ||
+        this.persistence.listDraftImageAttachments(taskId).length ||
+        localSkillRequest(text) ||
+        parseGithubChatInput(text) ||
+        isTeamScenarioInput(text) ||
+        shouldSealBuiltinTeamSkill(text, []) ||
+        bindBuiltinSkillCreatorForTurn(text, []).length
+      )
+        return null;
+      const task = this.persistence.getTask(taskId);
+      const selection = this.persistence.getTaskModelSelection(taskId);
+      if (
+        owner.projectId !== task.projectId ||
+        selection?.connectionId !== connectionId ||
+        selection.requestedModel !== modelId ||
+        builtinRuntimeForModelSelection(selection)
+      )
+        return null;
+      const connection = this.persistence.getProviderConnection(connectionId);
+      if (
+        connection.id !== connectionId ||
+        connection.providerId !== selection.requestedProvider ||
+        connection.runtimeKind !== 'openai_compatible' ||
+        !connection.secretReference ||
+        providerModelCatalogAccessType(connection, this.providerProfiles) !== 'local' ||
+        this.providerRegistry.resolve(connection) !== this.compatibleRuntime ||
+        this.providerEgressTrustForConnection(connection) !== 'trusted-local'
+      )
+        return null;
+      const profile = this.providerProfiles.get(connection.providerId);
+      const credential = parseOpenAICompatibleCredential(
+        this.providerSecrets.get(connection.secretReference),
+      );
+      const baseUrl = resolveProfileBaseUrl(profile, credential);
+      const digest = this.providerEndpointPolicy.digestForBaseUrl(baseUrl);
+      if (credential.endpointDigest !== digest || credential.localConsentDigest !== digest)
+        return null;
+      const turn = this.persistence.previewTurn?.(taskId, text, [], [], 'supplement');
+      if (!turn || turn.teamTurn || turn.historyUncertain || turn.skills.length) return null;
+      const { context, currentMessageId, workspaceSet } = turn;
+      const index = context.fragments.findIndex((f) => f.messageId === currentMessageId);
+      const fragment = context.fragments[index];
+      if (fragment?.source !== 'history' || fragment.trust !== 'user' || fragment.content !== text)
+        return null;
+      const messages = providerMessagesFromContext(context.fragments, currentMessageId);
+      const question = messages[index]!;
+      messages.unshift(...projectContextProviderMessages(context.projectItems));
+      this.addInitialGuidance(messages, undefined, turn, false, false, false, []);
+      return {
+        owner,
+        task,
+        selectionEpoch: this.selectionEpoch,
+        connection,
+        baseUrl,
+        protocol: profile.protocol,
+        modelId,
+        messages,
+        questionIndex: messages.indexOf(question),
+        ordinaryTask: true,
+        direct: true,
+        context: { ...context, usageEvents: [] },
+        knownWorkspaceRoots: workspaceSet.roots.map((root) => root.path),
+        knownWorkspaceLabels: workspaceRootLabels(workspaceSet.roots),
+        workspaceDigest: workspaceSet.digest,
+        policyEpoch: this.persistence.getPermissionPolicy(taskId).policyEpoch,
+        revision: this.modelCatalog.revision,
+        generation: input.generation,
+      };
+    };
+    const confirm = async (message: string, detail: string, accept: string) => {
+      const reply = await dialog.showMessageBox(this.window, {
+        type: 'question',
+        buttons: ['キャンセル', '補足なしで送信', accept],
+        defaultId: 0,
+        cancelId: 0,
+        message,
+        detail,
+        noLink: true,
+      });
+      if (reply.response === 1) return 'ordinary' as const;
+      return reply.response === 2;
+    };
+    const generation = this.modelCatalog.revision;
+    const epoch = this.selectionEpoch;
+    const initialReport = this.modelCatalog.find(connectionId, modelId)?.contextReport;
+    let accepted: string | undefined;
+    const result = await sendModelSupplement({
+      current,
+      measure: (turnId, stage) => {
+        const request = { taskId, turnId, generation, sequence: 1 };
+        if (stage === 'start') {
+          accepted = turnId;
+          const running = this.supplementAttempts.get(taskId);
+          if (running?.attempt === input.attempt) running.started = true;
+          this.sendContextInput({ type: 'start', ...request, supplementAttempt: input.attempt });
+          return;
+        }
+        if (
+          controller.signal.aborted ||
+          epoch !== this.selectionEpoch ||
+          this.modelCatalog.revision !== generation ||
+          stage.inputTokens === null ||
+          turnId !== accepted
+        )
+          return;
+        const selected = this.persistence.getTaskModelSelection(taskId);
+        if (selected?.connectionId !== connectionId || selected.requestedModel !== modelId) return;
+        const latest = this.modelCatalog.find(connectionId, modelId)?.contextReport;
+        this.sendContextInput({
+          type: 'complete',
+          ...request,
+          inputTokens: stage.inputTokens,
+          effectiveLimit: stage.effectiveLimit,
+          report: latest && latest.reportedLimit === initialReport?.reportedLimit ? latest : null,
+        });
+      },
+      history,
+      signal: controller.signal,
+      client: this.compatibleRuntime,
+      broker: this.permissionBroker,
+      check: ({ endpoint, modelId }) =>
+        confirm(
+          'この接続の管理者として、今回の設定を確認しましたか？',
+          endpoint +
+            '\n' +
+            modelId +
+            '\nこの端末内で推論し、外部転送と第三者プロキシが無効であることを確認してください。アプリは接続先の内部設定を検証できません。',
+          '設定を確認した',
+        ),
+      consent: ({ endpoint, question, addition, estimatedTokens }) =>
+        confirm(
+          '今回だけ選択IDを添えて送信しますか？',
+          endpoint +
+            '\nツールなし・約' +
+            estimatedTokens +
+            'トークン。このやり取りは画面に残り、次の質問には使いません。\n\n追加内容\n' +
+            addition +
+            '\n\n質問\n' +
+            question,
+          '補足して送信',
+        ),
+    });
+    return result === 'completed' && accepted
+      ? { completed: accepted }
+      : result === 'completed'
+        ? ('failed' as const)
+        : result;
+  }
+
   private previewInitialRequest(input: ContextPreviewInput): ContextPreviewResult {
     const { taskId, connectionId, modelId, text } = input;
     const unavailable = { ...previewIdentity(input), status: 'unavailable' as const };
@@ -11334,6 +11585,10 @@ export class IpcRouter {
                 },
               )
             : runtime.execute(connection, execution, controller.signal, streamBudget);
+        const progress =
+          externalCli || teamRequested
+            ? undefined
+            : this.beginProviderRoundProgress(taskId, started.turnId, request.sequence, current);
         // ACP has its own bounded requests and publishes tool calls only after the CLI stops.
         const boundedEvents = externalCli
           ? events
@@ -11423,6 +11678,7 @@ export class IpcRouter {
               // The Turn event contract rejects empty and over-long deltas, so an empty fragment is
               // dropped and an oversized one is split instead of failing the whole Turn.
               for (const piece of splitProviderOutputDelta(providerEvent.text)) {
+                if (roundOutput.length === 0) progress?.body();
                 roundOutput.push(piece);
                 synthesizing = true;
                 this.publish(
@@ -11632,6 +11888,7 @@ export class IpcRouter {
                     picture = taken;
                   }
                 : undefined,
+              progress?.operation(toolCall.callId),
             );
             if (picture && !pendingToolImageBinding && matchesScreenshotPicture(result, picture)) {
               const local = await this.captureProviderToolImageBinding(
@@ -11981,6 +12238,60 @@ export class IpcRouter {
       if (failureReason === undefined) this.finishAndAdvance(input.taskId, input.turnId, 'failed');
       else this.finishAndAdvance(input.taskId, input.turnId, 'failed', undefined, failureReason);
     });
+  }
+
+  private beginProviderRoundProgress(
+    taskId: string,
+    turnId: string,
+    round: number,
+    current: () => boolean,
+  ) {
+    // sequence belongs to this dispatch, even if a retry reuses an execution ID.
+    const emit = (progress: TurnProgress) => {
+      if (!current() || this.turnRuntimes.get(turnId) !== 'provider') return;
+      try {
+        const event = this.persistence.recordTurnProgress(taskId, turnId, progress);
+        if (event) this.publish(event);
+      } catch {
+        // Display only. A failed update must not discard the Provider's next
+        // delta or retry completed work. Normal message and terminal writes still throw.
+      }
+    };
+    emit({ round, phase: 'waiting' });
+    return {
+      body: () => emit({ round, phase: 'generating' }),
+      operation: (callId: string): NonNullable<ToolDispatchRequest['onProgress']> => {
+        let active: Extract<TurnProgress, { phase: 'operation' }> | undefined;
+        return (state, toolKind) => {
+          if (state === 'requested') {
+            // A shell has already reserved an internal command UUID during prepare.
+            // A Provider's call ID is never a progress ID or a process start signal.
+            const commandId =
+              toolKind === 'shell'
+                ? this.persistence.preparedCommandId(taskId, turnId, callId)
+                : undefined;
+            const kind =
+              toolKind === 'fileRead'
+                ? 'read'
+                : toolKind === 'fileWrite'
+                  ? 'write'
+                  : commandId
+                    ? 'command'
+                    : 'other';
+            active = { round, phase: 'operation', id: commandId ?? randomUUID(), kind, state };
+            emit(active);
+          } else if (!active) {
+            return;
+          } else if (state === 'finished') {
+            active = undefined;
+            emit({ round, phase: 'idle' });
+          } else if (!(active.kind === 'command' && state === 'running')) {
+            // For a command only command.started proves launch, not entering execute().
+            emit({ ...active, state });
+          }
+        };
+      },
+    };
   }
 
   private async beginProviderSynthesis(taskId: string, turnId: string): Promise<void> {
@@ -12595,6 +12906,9 @@ export class IpcRouter {
       try {
         binding.port.postMessage(event);
       } catch (error) {
+        // Other subscribers still get their progress. A missed seq is recovered
+        // by snapshot on the next event; do not detach the port or swallow data errors.
+        if (event.type === 'turn.progress') continue;
         // Verify only on the first failed post, never across publish calls.
         if (!verifiedCompletion) {
           if (event.type !== 'turn.completed' || !this.persistence.hasPersistentCompletion(event))

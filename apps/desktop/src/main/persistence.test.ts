@@ -1994,6 +1994,192 @@ function startExecutingTurn(persistence: SqlitePersistenceClient, taskId: string
   return started;
 }
 
+it('binds a prepared command to its Task, Turn and call without starting it', () => {
+  const { persistence } = createPersistence();
+  try {
+    const taskId = persistence.createTask('Progress').id;
+    const { turnId } = startExecutingTurn(persistence, taskId);
+    const id = '4d202f2d-fc19-4532-9e6c-1b8242b2d72f';
+    const callId = 'external-fixture';
+    persistence.prepareCommand({
+      id,
+      taskId,
+      turnId,
+      callId,
+      spec: createExecutionSpec({
+        absoluteExecutable: process.execPath,
+        executionIdentityDigest: 'd'.repeat(64),
+        argv: ['--version'],
+        cwdIdentity: { canonicalPath: tmpdir(), identityDigest: 'e'.repeat(64) },
+        envDelta: {},
+        stdinMode: 'closed',
+        shell: 'none',
+      }),
+      purpose: 'fixture',
+      risk: 'low',
+      createdAt: '2026-07-23T00:00:01.000Z',
+    });
+    expect(persistence.preparedCommandId(taskId, turnId, callId)).toBe(id);
+    expect(persistence.preparedCommandId('other', turnId, callId)).toBeUndefined();
+    expect(persistence.preparedCommandId(taskId, 'old', callId)).toBeUndefined();
+    expect(persistence.preparedCommandId(taskId, turnId, 'different')).toBeUndefined();
+    expect(persistence.getCommand(id)).toMatchObject({ state: 'prepared', pid: null });
+  } finally {
+    persistence.close();
+  }
+});
+
+it('restores Provider progress at the event cut without interpreting earlier text or another task', () => {
+  const { persistence } = createPersistence();
+  try {
+    const taskId = persistence.createTask('Progress').id;
+    const { turnId } = startExecutingTurn(persistence, taskId);
+    const other = persistence.createTask('Other').id;
+    startExecutingTurn(persistence, other);
+    expect(persistence.snapshot(taskId).activeTurn?.progress).toBeUndefined();
+    const cut = persistence.snapshot(taskId).lastSeq;
+    persistence.recordTurnProgress(taskId, turnId, { round: 1, phase: 'waiting' });
+    persistence.recordTurnProgress(taskId, turnId, { round: 1, phase: 'generating' });
+    persistence.appendDelta(taskId, turnId, 'message', 'before');
+    const operation = {
+      phase: 'operation',
+      round: 1,
+      kind: 'read',
+      id: '4d202f2d-fc19-4532-9e6c-1b8242b2d72f',
+      state: 'running',
+    } as const;
+    persistence.recordTurnProgress(taskId, turnId, operation);
+    expect(persistence.snapshot(taskId).activeTurn?.progress).toEqual(operation);
+    persistence.recordTurnProgress(taskId, turnId, { round: 1, phase: 'idle' });
+    const next = persistence.recordTurnProgress(taskId, turnId, { round: 2, phase: 'waiting' });
+    const saved = persistence.snapshot(taskId);
+    expect(saved.lastSeq).toBe(next?.seq);
+    expect(saved.activeTurn).toMatchObject({
+      streamedText: 'before',
+      progress: { round: 2, phase: 'waiting' },
+    });
+    expect(persistence.snapshot(other).activeTurn?.progress).toBeUndefined();
+    const events = persistence.listEventsAfter(taskId, cut);
+    expect(events.map((e) => e.type)).toEqual([
+      'turn.progress',
+      'turn.progress',
+      'message.delta',
+      'turn.progress',
+      'turn.progress',
+      'turn.progress',
+    ]);
+    expect(events.at(-1)).toEqual(next);
+    expect(persistence.recordTurnProgress(taskId, turnId, operation)).toBeNull();
+    expect(persistence.snapshot(taskId)).toEqual(saved);
+    expect(persistence.listEventsAfter(taskId, saved.lastSeq - 1)).toEqual([next]);
+    persistence.changeStage(taskId, turnId, 'synthesizing');
+    expect(persistence.recordTurnProgress(taskId, turnId, operation)).toBeNull();
+    expect(persistence.snapshot(taskId).activeTurn?.stage).toBe('synthesizing');
+    persistence.completeTurn(taskId, turnId, 'completed');
+    expect(persistence.recordTurnProgress(taskId, turnId, operation)).toBeNull();
+    expect(persistence.snapshot(taskId).activeTurn).toBeNull();
+    expect(persistence.listEventsAfter(taskId, cut).some((e) => e.type === 'turn.progress')).toBe(
+      false,
+    );
+  } finally {
+    persistence.close();
+  }
+});
+
+it('invalidates a failed progress record without advancing the sequence or overriding approval', () => {
+  const { persistence } = createPersistence();
+  try {
+    const taskId = persistence.createTask().id;
+    const { turnId } = startExecutingTurn(persistence, taskId);
+    const current = persistence.recordTurnProgress(taskId, turnId, {
+      phase: 'operation',
+      round: 1,
+      id: randomUUID(),
+      kind: 'read',
+      state: 'running',
+    });
+    expect(current?.type).toBe('turn.progress');
+    // Invalid at schema validation, but not an older round that would be ignored.
+    expect(() =>
+      persistence.recordTurnProgress(taskId, turnId, { phase: 'idle', round: 1.5 }),
+    ).toThrow();
+    expect(persistence.snapshot(taskId).activeTurn?.progress).toBeUndefined();
+    expect(persistence.snapshot(taskId).lastSeq).toBe(current?.seq);
+    const { event } = persistence.requestApproval(approvalRequest(taskId, turnId));
+    expect(
+      persistence.recordTurnProgress(taskId, turnId, { round: 2, phase: 'waiting' }),
+    ).toBeNull();
+    expect(persistence.snapshot(taskId).activeTurn?.stage).toBe('waiting_approval');
+    expect(persistence.listEventsAfter(taskId, current!.seq)).toEqual([event]);
+  } finally {
+    persistence.close();
+  }
+});
+
+it.each(['allow_once', 'deny'] as const)(
+  'preserves the old event format and the next approval after a Provider turn: %s',
+  async (decision) => {
+    const { persistence, path } = createPersistence();
+    const taskId = persistence.createTask('Progress rollback').id;
+    const { turnId } = startExecutingTurn(persistence, taskId);
+    const cut = persistence.snapshot(taskId).lastSeq;
+    try {
+      const waiting = persistence.recordTurnProgress(taskId, turnId, {
+        round: 1,
+        phase: 'waiting',
+      });
+      const generating = persistence.recordTurnProgress(taskId, turnId, {
+        round: 1,
+        phase: 'generating',
+      });
+      expect(persistence.listEventsAfter(taskId, cut)).toEqual([waiting, generating]);
+      persistence.appendDelta(taskId, turnId, 'message', 'answer');
+      persistence.changeStage(taskId, turnId, 'synthesizing');
+      persistence.completeTurn(taskId, turnId, 'completed');
+    } finally {
+      persistence.close();
+    }
+
+    const reopened = new SqlitePersistenceClient(path, verifyTestNativeSession);
+    try {
+      const next = startExecutingTurn(reopened, taskId);
+      const fixture = turnApprovalFixture(reopened, taskId, next.turnId);
+      const pending = fixture.call('next').then(
+        () => true,
+        () => false,
+      );
+      const card = await fixture.cardFor('next');
+      expect(reopened.snapshot(taskId).activeTurn?.progress).toBeUndefined();
+      fixture.decide(card, decision);
+      // approvals.resolve reads the entire history after settling the pending authorization.
+      const history = reopened.listEventsAfter(taskId, 0);
+      expect(await pending).toBe(decision === 'allow_once');
+      expect(fixture.executions()).toBe(decision === 'allow_once' ? 1 : 0);
+      expect(reopened.getApproval(taskId, card.id)).toMatchObject({ state: 'resolved', decision });
+      expect(history.filter((e) => e.type === 'approval.resolved')).toEqual([
+        expect.objectContaining({ approvalId: card.id, decision }),
+      ]);
+      expect(history.find((e) => e.type === 'turn.completed')).toMatchObject({
+        turnId,
+        state: 'completed',
+        message: { content: 'answer' },
+      });
+      expect(history.filter((e) => e.seq > cut && e.seq <= cut + 2)).toEqual(
+        [cut + 1, cut + 2].map((seq) => ({
+          type: 'stage.changed',
+          taskId,
+          turnId,
+          seq,
+          stage: 'executing',
+        })),
+      );
+      expect(history.some((e) => e.type === 'turn.progress')).toBe(false);
+    } finally {
+      reopened.close();
+    }
+  },
+);
+
 function approvalRequest(taskId: string, turnId: string, overrides: Record<string, unknown> = {}) {
   return {
     id: 'approval-1',
@@ -2365,6 +2551,26 @@ if (runsWithElectronAbi)
         ),
       ).toThrow(OperationConflictError);
       persistence.close();
+    });
+
+    it('distinguishes Runtime startup from the first understanding stage at the snapshot cut', () => {
+      const { persistence } = createPersistence();
+      try {
+        const taskId = persistence.createTask().id;
+        const { turnId } = persistence.startTurn(taskId, 'first');
+        const queued = persistence.queueInput(taskId, 'second', 'queue-op');
+        expect(persistence.snapshot(taskId)).toMatchObject({
+          lastSeq: queued.event.seq,
+          activeTurn: { turnId, stage: 'understanding', runtimeStarting: true },
+        });
+        const stage = persistence.changeStage(taskId, turnId, 'understanding');
+        expect(persistence.snapshot(taskId)).toMatchObject({
+          lastSeq: stage.seq,
+          activeTurn: { turnId, stage: 'understanding', runtimeStarting: false },
+        });
+      } finally {
+        persistence.close();
+      }
     });
 
     it('uses one monotonic sequence for all task events and replays strictly after afterSeq', () => {

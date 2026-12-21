@@ -198,6 +198,7 @@ import {
   type TurnSnapshot,
   type TurnSkillSelection,
   type TurnStage,
+  type TurnProgress,
 } from '@sprint-coder/contracts';
 import {
   capabilities,
@@ -1271,11 +1272,13 @@ type WorkspaceMutationRow = {
   last_observed_at: string;
   quarantine_reason: string | null;
 };
-type EventWithoutSeq = TurnEvent extends infer Event
-  ? Event extends TurnEvent
-    ? Omit<Event, 'seq'>
-    : never
-  : never;
+type ProgressEvent = Extract<TurnEvent, { type: 'turn.progress' }>;
+type EventWithoutSeq =
+  Exclude<TurnEvent, ProgressEvent> extends infer Event
+    ? Event extends TurnEvent
+      ? Omit<Event, 'seq'>
+      : never
+    : never;
 type UserFileSaveIntentRow = {
   principal: string;
   task_id: string;
@@ -5608,12 +5611,17 @@ export type PreviewTurn = Pick<
   currentMessageId: string;
 };
 
+import { SupplementHistory } from './supplement-history';
 export interface PersistenceClient {
+  readonly supplements?: SupplementHistory;
+  ensureSupplementHistory?(): SupplementHistory;
+  canStartSupplement?(taskId: string): boolean;
   previewTurn?(
     taskId: string,
     text: string,
     skills: readonly PersistedTurnSkill[],
     attachmentIds: readonly string[],
+    mode?: 'supplement',
   ): PreviewTurn;
   holdGraphIntegration(input: GraphIntegrationHoldInput): GraphIntegrationHold;
   queueGraphStep(
@@ -6588,6 +6596,8 @@ export interface PersistenceClient {
   getActiveTurnId(taskId: string): string | null;
   isTurnAwaitingSettingsProposal(taskId: string, turnId: string): boolean;
   changeStage(taskId: string, turnId: string, stage: TurnStage): TurnEvent;
+  recordTurnProgress(taskId: string, turnId: string, progress: TurnProgress): TurnEvent | null;
+  preparedCommandId(taskId: string, turnId: string, callId: string): string | undefined;
   appendDelta(taskId: string, turnId: string, messageId: string, delta: string): TurnEvent;
   assistantMessageIdFor(taskId: string, turnId: string): string | null;
   completeTurn(
@@ -7369,8 +7379,32 @@ function readStoredFailureDiagnostic(serialized: string | null): PersistedFailur
 }
 
 export class SqlitePersistenceClient implements PersistenceClient {
+  supplements?: SupplementHistory;
+  ensureSupplementHistory() {
+    const db = this.db;
+    return (this.supplements ??= new SupplementHistory({
+      get inTransaction() {
+        return db.inTransaction;
+      },
+      exec: (sql) => db.exec(sql),
+      prepare: (sql) => db.prepare<unknown[]>(sql),
+    }));
+  }
+  canStartSupplement(taskId: string) {
+    return (
+      this.getActiveTurnId(taskId) === null &&
+      !this.hasNonTerminalTeamWork(taskId) &&
+      this.listQueued(taskId).length === 0
+    );
+  }
   private readonly openedAt = new Date().toISOString();
   private readonly db: Database.Database;
+  // Older builds parse the entire Task history when resolving an approval. Keep
+  // display details only for a live Turn; its durable rows use the existing stage.
+  private readonly liveProgress = new Map<
+    string,
+    { latest: ProgressEvent; bySeq: Map<number, ProgressEvent> }
+  >();
   private readonly contextLedger: ContextLedger;
   private nativeMutationAuthorityDisabled = false;
   private skillCatalogContextProvider:
@@ -7417,6 +7451,15 @@ export class SqlitePersistenceClient implements PersistenceClient {
       this.db.pragma('foreign_keys = ON');
       this.db.pragma('busy_timeout = 5000');
       this.runMigrations(databasePath);
+      if (
+        this.db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_supplement_history'",
+          )
+          .get()
+      ) {
+        this.ensureSupplementHistory().interruptPending();
+      }
       this.recoverGraphGenerations();
       this.backfillLegacyMutationScopes();
       this.backfillLegacyEditSagaBindings();
@@ -8755,7 +8798,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
              EXISTS(
                SELECT 1 FROM messages
                WHERE messages.task_id = tasks.id AND messages.author = 'user'
-             ) AS has_conversation
+             ) ${this.supplements ? 'OR EXISTS(SELECT 1 FROM model_supplement_history WHERE task_id=tasks.id)' : ''} AS has_conversation
            FROM tasks
            ORDER BY pinned DESC, updated_at DESC, id`,
         )
@@ -20414,6 +20457,58 @@ ${stopNotice}`,
     })();
   }
 
+  preparedCommandId(taskId: string, turnId: string, callId: string): string | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT id FROM command_runs WHERE task_id = ? AND turn_id = ? AND call_id = ? AND state = 'prepared'",
+      )
+      .get(taskId, turnId, callId) as { id: string } | undefined;
+    return row?.id;
+  }
+
+  recordTurnProgress(taskId: string, turnId: string, progress: TurnProgress): TurnEvent | null {
+    const previous = this.liveProgress.get(turnId);
+    try {
+      const event = this.db.transaction(() => {
+        if (this.getTurn(taskId, turnId).state !== 'executing') return null;
+        if (previous && previous.latest.progress.round > progress.round) return null;
+        // Record the actual current stage without making a state transition.
+        // Only the more specific view of this seq is delivered while the Turn is live.
+        const { seq } = this.appendEvent({
+          type: 'stage.changed',
+          taskId,
+          turnId,
+          stage: 'executing',
+        });
+        return turnEventSchema.parse({ type: 'turn.progress', taskId, turnId, seq, progress });
+      })();
+      if (event?.type !== 'turn.progress') return null;
+      const bySeq = previous?.bySeq ?? new Map<number, ProgressEvent>();
+      bySeq.set(event.seq, event);
+      this.liveProgress.set(turnId, { latest: event, bySeq });
+      return event;
+    } catch (error) {
+      // A missed finish must not leave the previous operation in a restored view.
+      if (previous?.latest.taskId === taskId) this.liveProgress.delete(turnId);
+      throw error;
+    }
+  }
+
+  private latestTurnProgress(taskId: string, turn: TurnRow): TurnProgress | undefined {
+    if (
+      turn.state !== 'executing' &&
+      turn.state !== 'waiting_approval' &&
+      turn.state !== 'synthesizing'
+    )
+      return undefined;
+    const event = this.liveProgress.get(turn.id)?.latest;
+    if (event?.taskId !== taskId) return undefined;
+    // Final synthesis no longer owns a tool, even when a command continued in the background.
+    return turn.state === 'synthesizing'
+      ? { phase: 'idle', round: event.progress.round }
+      : event.progress;
+  }
+
   /**
    * The assistant message a Turn has streamed into so far, or null before its first delta. Lets a
    * runtime that picks its message id late (the Mock runtime, after its tool loop) continue in a
@@ -20627,6 +20722,8 @@ ${stopNotice}`,
         : {
             turnId: active.id,
             stage: stateToStage(active.state),
+            runtimeStarting: active.state === 'queued',
+            progress: this.latestTurnProgress(taskId, active),
             startedAtEpochMs: new Date(active.created_at).getTime(),
             streamedText:
               active.assistant_message_id === null
@@ -21062,7 +21159,12 @@ ${stopNotice}`,
            ORDER BY seq`,
         )
         .all(taskId, afterSeq, ...NON_REPLAYED_TURN_EVENT_TYPES) as { payload_json: string }[]
-    ).map((row) => turnEventSchema.parse(JSON.parse(row.payload_json)));
+    ).map((row) => {
+      const event = turnEventSchema.parse(JSON.parse(row.payload_json));
+      if (event.type !== 'stage.changed' || event.stage !== 'executing') return event;
+      const live = this.liveProgress.get(event.turnId)?.bySeq.get(event.seq);
+      return live?.taskId === taskId ? live : event;
+    });
   }
 
   private recordAutoPermissionDecision(decision: AutoPermissionDecision): TurnEvent {
@@ -21637,6 +21739,7 @@ ${stopNotice}`,
     } catch {
       // Best effort: the timer already recorded a recent time, and closing must not fail on this.
     } finally {
+      this.liveProgress.clear();
       this.db.close();
     }
   }
@@ -22412,7 +22515,7 @@ ${stopNotice}`,
     autoSkills: PersistedTurnSkill[],
     { runtimeKind, modelSelection }: ImageAttachmentAcceptanceSelection,
     includeBuiltinTeamSkill: boolean,
-    omitOptionalTeamOffer: boolean,
+    options: { omitOptionalTeamOffer: boolean; omitSkillCatalog?: boolean },
   ) {
     const usageMode = this.getTeamUsageMode();
     const teamRequested =
@@ -22433,16 +22536,18 @@ ${stopNotice}`,
         selection.ref.source === 'builtin' && selection.ref.skillId === BUILTIN_SKILL_CREATOR_ID,
     );
     const teamUsageOffer =
-      teamRequested || skillCreatorTurn || omitOptionalTeamOffer
+      teamRequested || skillCreatorTurn || options.omitOptionalTeamOffer
         ? null
         : this.teamUsageOfferFor({ taskId, runtimeKind, modelSelection }, usageMode);
     const shouldSealBuiltinTeamSkill = teamRequested || teamUsageOffer !== null;
-    const skillCatalogContent = this.skillCatalogContextProvider?.(
-      parsedSkills.map(({ selection }) => selection),
-      shouldSealBuiltinTeamSkill,
-      parsedSkills,
-      autoSkills.map(({ selection }) => selection),
-    );
+    const skillCatalogContent = options.omitSkillCatalog
+      ? undefined
+      : this.skillCatalogContextProvider?.(
+          parsedSkills.map(({ selection }) => selection),
+          shouldSealBuiltinTeamSkill,
+          parsedSkills,
+          autoSkills.map(({ selection }) => selection),
+        );
     return {
       usageMode,
       teamRequested,
@@ -22506,6 +22611,7 @@ ${stopNotice}`,
     text: string,
     skills: readonly PersistedTurnSkill[],
     attachmentIds: readonly string[],
+    mode?: 'supplement',
   ): PreviewTurn {
     return this.db.transaction(() => {
       this.assertTaskNotMutationQuarantined(taskId);
@@ -22520,7 +22626,10 @@ ${stopNotice}`,
       }
       const selection = this.getImageAttachmentAcceptanceSelection(taskId);
       const parsedSkills = validatePersistedTurnSkills(skills);
-      const autoSkills = this.selectAutoSkills(taskId, text, parsedSkills, selection);
+      const toolFree = mode === 'supplement';
+      const autoSkills = toolFree
+        ? []
+        : this.selectAutoSkills(taskId, text, parsedSkills, selection);
       const catalog = this.selectTurnCatalog(
         taskId,
         text,
@@ -22528,7 +22637,7 @@ ${stopNotice}`,
         autoSkills,
         selection,
         false,
-        false,
+        { omitOptionalTeamOffer: toolFree, omitSkillCatalog: toolFree },
       );
       if (catalog.teamRequested) throw new Error('Team request');
       const task = this.getTaskRow(taskId);
@@ -22641,7 +22750,7 @@ ${stopNotice}`,
       autoSkills,
       selection,
       includeBuiltinTeamSkill,
-      omitOptionalTeamOffer,
+      { omitOptionalTeamOffer },
     );
     const { shouldSealBuiltinTeamSkill, teamUsageOffer } = catalog;
     const userMessage = chatMessageSchema.parse({
@@ -22658,6 +22767,7 @@ ${stopNotice}`,
         'INSERT INTO messages(id, task_id, turn_id, author, content, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       )
       .run(userMessage.id, taskId, turnId, userMessage.author, userMessage.content, now);
+    this.supplements?.bindFirstMessage(taskId, userMessage.id);
     const bindAttachment = this.db.prepare(
       `UPDATE image_attachments
        SET state = 'message', message_id = ?, message_ordinal = ?
@@ -23270,6 +23380,7 @@ ${stopNotice}`,
       ...(row === undefined ? {} : { message: toMessage(row) }),
       ...(state === 'failed' && failureReason !== undefined ? { failureReason } : {}),
     });
+    this.liveProgress.delete(turnId);
     return { event, goalReport: conclusion?.report ?? null };
   }
 
@@ -23582,7 +23693,11 @@ ${stopNotice}`,
     return (
       this.db
         .prepare("SELECT 1 AS present FROM messages WHERE task_id = ? AND author = 'user' LIMIT 1")
-        .get(taskId) !== undefined
+        .get(taskId) !== undefined ||
+      (!!this.supplements &&
+        this.db
+          .prepare('SELECT 1 FROM model_supplement_history WHERE task_id=? LIMIT 1')
+          .get(taskId) !== undefined)
     );
   }
 
