@@ -117,7 +117,6 @@ import {
   providerConnectionSchema,
   projectSummarySchema,
   taskSummarySchema,
-  MODEL_SUPPLEMENT_ENABLED,
   teamModelRestrictionSchema,
   teamBlueprintSchema,
   teamExecutionIsolationSchema,
@@ -5612,6 +5611,7 @@ export type PreviewTurn = Pick<
 import { SupplementHistory } from './supplement-history';
 export interface PersistenceClient {
   readonly supplements?: SupplementHistory;
+  ensureSupplementHistory?(): SupplementHistory;
   canStartSupplement?(taskId: string): boolean;
   previewTurn?(
     taskId: string,
@@ -7373,7 +7373,17 @@ function readStoredFailureDiagnostic(serialized: string | null): PersistedFailur
 }
 
 export class SqlitePersistenceClient implements PersistenceClient {
-  readonly supplements?: SupplementHistory;
+  supplements?: SupplementHistory;
+  ensureSupplementHistory() {
+    const db = this.db;
+    return (this.supplements ??= new SupplementHistory({
+      get inTransaction() {
+        return db.inTransaction;
+      },
+      exec: (sql) => db.exec(sql),
+      prepare: (sql) => db.prepare<unknown[]>(sql),
+    }));
+  }
   canStartSupplement(taskId: string) {
     return (
       this.getActiveTurnId(taskId) === null &&
@@ -7430,22 +7440,13 @@ export class SqlitePersistenceClient implements PersistenceClient {
       this.db.pragma('busy_timeout = 5000');
       this.runMigrations(databasePath);
       if (
-        MODEL_SUPPLEMENT_ENABLED ||
         this.db
           .prepare(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_supplement_history'",
           )
           .get()
       ) {
-        const db = this.db;
-        this.supplements = new SupplementHistory({
-          get inTransaction() {
-            return db.inTransaction;
-          },
-          exec: (sql) => db.exec(sql),
-          prepare: (sql) => db.prepare<unknown[]>(sql),
-        });
-        this.supplements.interruptPending();
+        this.ensureSupplementHistory().interruptPending();
       }
       this.recoverGraphGenerations();
       this.backfillLegacyMutationScopes();

@@ -5148,8 +5148,8 @@ const previewConditions = {
   separateReservation: previewCount.nullable(),
   desiredOutput: previewCount.nullable(),
 };
-// Keep dispatch off until the integration and recovery gates have been verified.
-export const MODEL_SUPPLEMENT_ENABLED: boolean = false;
+// Each supplemented send still requires opt-in and both confirmations.
+export const MODEL_SUPPLEMENT_ENABLED: boolean = true;
 // Explicit opt-in only. Keep the ordinary strict send and preview contracts intact.
 export const modelSupplementStartSchema = z
   .object({ ...previewIdentity, text: turnTextInputSchema, attempt: z.string().uuid() })
@@ -5909,12 +5909,12 @@ export const IPC_CHANNELS = {
   skillsSetCreatedEnabled: 'sprint-coder:skills:set-created-enabled',
   skillsSetActivationPolicy: 'sprint-coder:skills:set-activation-policy',
   skillsExportCreated: 'sprint-coder:skills:export-created',
-  /** Push-only (webContents.send), never bound to an ipcMain.handle input schema. */
   modelSupplementStart: 'sprint-coder:model-supplement:start',
   modelSupplementCancel: 'sprint-coder:model-supplement:cancel',
   modelSupplementHistory: 'sprint-coder:model-supplement:history',
   unstartedTask: 'sprint-coder:tasks:unstarted',
   contextPreview: 'sprint-coder:turns:context-preview',
+  /** Push-only (webContents.send), never bound to an ipcMain.handle input schema. */
   contextInputEvent: 'sprint-coder:turns:context-input',
   reasoningEvent: 'sprint-coder:turns:reasoning',
   fileEditEvent: 'sprint-coder:turns:file-edit',

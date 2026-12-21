@@ -1,10 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type * as Contracts from '@sprint-coder/contracts';
 import { useAppStore } from './appStore';
-vi.mock('@sprint-coder/contracts', async (original) => ({
-  ...(await original<typeof Contracts>()),
-  MODEL_SUPPLEMENT_ENABLED: true,
-}));
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -72,6 +67,12 @@ afterEach(async () => {
   await vi.runOnlyPendingTimersAsync();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+it('sends only the ordinary turn without explicit opt-in', async () => {
+  await useAppStore.getState().startTurn(taskId, 'original', [], []);
+  expect(start).not.toHaveBeenCalled();
+  expect(ordinary).toHaveBeenCalledTimes(1);
+  expect(ordinary.mock.calls[0]?.[0]).toMatchObject({ text: 'original', taskId });
 });
 it.each(['completed', 'ordinary', 'blocked', 'failed', 'canceled', 'uncertain'])(
   'does not duplicate a %s attempt',

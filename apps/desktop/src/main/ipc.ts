@@ -10633,7 +10633,7 @@ export class IpcRouter {
   private async startSupplement(input: ModelSupplementStart, controller: AbortController) {
     const { taskId, modelId, connectionId, text } = input;
     if (this.runtimeStopUnconfirmed(taskId)) return 'blocked' as const;
-    const history = this.persistence.supplements;
+    const history = this.persistence.supplements ?? this.persistence.ensureSupplementHistory?.();
     const owner = history?.owner(taskId);
     if (!history || !owner || controller.signal.aborted || this.window.isDestroyed())
       return 'blocked' as const;
