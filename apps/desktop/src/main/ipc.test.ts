@@ -11500,7 +11500,8 @@ describe('managed command permission boundary', () => {
         'if true; then rm x; fi',
         'for f in a; do rm "$f"; done',
         'out="$(rm x)"',
-        'echo `rm x`',
+        // PowerShell reads a backtick as an escape, so nothing runs there.
+        ...(process.platform === 'win32' ? [] : ['echo `rm x`']),
         '{ rm x; }',
       ])
         expect(await authorize(await prepare(line))).toMatchObject({
@@ -11542,7 +11543,8 @@ describe('managed command permission boundary', () => {
         'if true; then rm x; fi',
         'for f in a; do rm "$f"; done',
         'out="$(rm x)"',
-        'echo `rm x`',
+        // PowerShell reads a backtick as an escape, so nothing runs there.
+        ...(process.platform === 'win32' ? [] : ['echo `rm x`']),
       ])
         expect(await authorize(await prepare(line, 'full'))).toMatchObject({
           decision: 'deny',

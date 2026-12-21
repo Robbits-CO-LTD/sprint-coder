@@ -65,5 +65,9 @@ describe('shell line read for deny rules', () => {
       ['C:\\tools\\rm.exe', 'a;b'],
     ]);
     expect(names('powershell -Command "rm x"', true)).toHaveLength(1);
+    // A backtick is an escape in PowerShell and a substitution in the bash it starts.
+    expect(names('echo `rm x`', true)).toEqual([]);
+    expect(names("bash -c 'echo `rm x`'", true)).toHaveLength(1);
+    expect(names('if ($true) { rm x }', true)).toHaveLength(1);
   });
 });

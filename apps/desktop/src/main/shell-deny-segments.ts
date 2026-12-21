@@ -4,7 +4,8 @@ const keywords = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', 
 const wrappers = new Set(
   'command builtin exec env nohup nice timeout sudo xargs find watch'.split(' '),
 );
-const shells = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'powershell', 'pwsh']);
+const posixShells = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']);
+const powerShells = new Set(['powershell', 'pwsh']);
 
 type Frame = { words: string[]; word: string; quote: string; close: string };
 
@@ -136,13 +137,17 @@ export function shellDenySegments(
         .at(-1)!
         .replace(/\.exe$/iu, '')
         .toLowerCase();
-      if (program === 'eval') return [words.slice(1).join(' ')];
-      if (!shells.has(program)) return [];
+      if (program === 'eval') return [{ text: words.slice(1).join(' '), windows }];
+      if (!posixShells.has(program) && !powerShells.has(program)) return [];
       const flag = words.findIndex((word, i) => i > 0 && /^-(?:[a-z]*c|command)$/iu.test(word));
-      return flag < 0 ? [] : [words.slice(flag + 1).join(' ')];
+      // The called shell's own syntax applies inside, whichever shell this line is for.
+      return flag < 0
+        ? []
+        : [{ text: words.slice(flag + 1).join(' '), windows: powerShells.has(program) }];
     });
     if (depth < 4)
-      for (const text of inner) result.push(...shellDenySegments(text, windows, depth + 1));
+      for (const { text, windows } of inner)
+        result.push(...shellDenySegments(text, windows, depth + 1));
     return result;
   });
 }
