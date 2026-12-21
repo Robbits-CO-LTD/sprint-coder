@@ -1,9 +1,14 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { useAppStore } from '../../store/appStore';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { isTeamScenarioInput, requiresTeamWorkersInput } from '../../../main/team-tools';
 import { isImageGenerationTurn } from '../../../main/imagegen-builtin';
 import { IMAGEGEN_PREFIX } from './imagegen';
 import {
+  Composer,
   ComposerActionButtons,
   composerActionPolicy,
   composerMessageText,
@@ -16,6 +21,72 @@ const available = {
   canStopAndSend: true,
   canCancel: true,
 };
+
+it('offers the opt-in only on a local compatible connection and blocks a changed target', async () => {
+  const initial = useAppStore.getInitialState();
+  const taskId = 'task';
+  const start = vi.fn();
+  const selection = {
+    connectionId: 'example:api',
+    requestedProvider: 'example',
+    requestedModel: 'alias-a',
+  };
+  let computeLocation = 'cloud';
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('sprintCoder', {
+    tasks: {},
+    turns: { start },
+    modelSupplement: { start },
+    providers: {
+      listConnections: async () => [
+        {
+          id: selection.connectionId,
+          providerId: 'example',
+          enabled: true,
+          runtimeKind: 'openai_compatible',
+          computeLocation,
+        },
+      ],
+    },
+  });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const render = async (connectionId: string) =>
+    act(async () => {
+      useAppStore.setState({
+        selectedTaskId: taskId,
+        draftByTask: { [taskId]: 'question' },
+        modelPicker: { ...initial.modelPicker, taskId, selection: { ...selection, connectionId } },
+      });
+      root.render(<Composer taskId={taskId} />);
+    });
+  const checkbox = () =>
+    Array.from(container.querySelectorAll('label'))
+      .find((label) => label.textContent?.includes('選択IDを添える'))
+      ?.querySelector('input');
+  try {
+    await render(selection.connectionId);
+    expect(checkbox()).toBeUndefined();
+    computeLocation = 'local';
+    await render(selection.connectionId);
+    await act(async () => checkbox()!.click());
+    expect(checkbox()?.checked).toBe(true);
+    computeLocation = 'cloud';
+    await render(selection.connectionId);
+    expect(checkbox()).toBeUndefined();
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[data-testid="composer-send-button"]')!.click(),
+    );
+    expect(start).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('入力または選択が変わりました');
+    await render('builtin:codex-cli');
+    expect(checkbox()).toBeUndefined();
+  } finally {
+    await act(async () => root.unmount());
+    useAppStore.setState(initial, true);
+    vi.unstubAllGlobals();
+  }
+});
 
 describe('Composer action policy', () => {
   it.each([

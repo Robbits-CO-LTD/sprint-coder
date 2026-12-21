@@ -3577,7 +3577,13 @@ const inputRequest = {
 };
 export const contextInputEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('invalidate'), generation: inputRequest.generation }).strict(),
-  z.object({ type: z.literal('start'), ...inputRequest }).strict(),
+  z
+    .object({
+      type: z.literal('start'),
+      ...inputRequest,
+      supplementAttempt: z.string().uuid().optional(),
+    })
+    .strict(),
   z
     .object({
       type: z.literal('complete'),
@@ -5155,7 +5161,11 @@ export const modelSupplementStartSchema = z
   .object({ ...previewIdentity, text: turnTextInputSchema, attempt: z.string().uuid() })
   .strict();
 export const modelSupplementCancelSchema = z
-  .object({ taskId: idSchema, attempt: z.string().uuid() })
+  .object({
+    taskId: idSchema,
+    attempt: z.string().uuid(),
+    beforeStartOnly: z.literal(true).optional(),
+  })
   .strict();
 export const modelSupplementResultSchema = z.union([
   z.enum(['ordinary', 'blocked', 'failed', 'canceled']),

@@ -44,6 +44,7 @@ type Selection = Pick<
   modelId: string;
   // Fresh, text-only initial messages from the ordinary builder, never a previous supplement.
   messages: ProviderExecutionRequest['messages'];
+  questionIndex: number;
   ordinaryTask: boolean;
   direct: boolean;
 };
@@ -59,10 +60,9 @@ type Options = {
   client: OpenAICompatibleProviderClient;
   history: SupplementHistory;
   signal: AbortSignal;
-  // Main-only, single invocation. Both answers start unset. Neither grants
-  // permission to make an ordinary request or bypasses provider egress checks.
-  check: (target: Target) => Promise<boolean>;
-  consent: (preview: SupplementPreview) => Promise<boolean>;
+  // Only the explicit native "send without supplement" button authorizes a fallback.
+  check: (target: Target) => Promise<boolean | 'ordinary'>;
+  consent: (preview: SupplementPreview) => Promise<boolean | 'ordinary'>;
   broker: ProviderEgressInput['broker'];
 };
 
@@ -108,10 +108,10 @@ function prepare(selection: Selection, executionId: string) {
     policy.trustForBaseUrl(baseUrl) !== 'trusted-local'
   )
     return;
-  const last = messages.at(-1);
+  const question = messages[selection.questionIndex];
   if (
-    last?.role !== 'user' ||
-    !last.content.trim() ||
+    question?.role !== 'user' ||
+    !question.content.trim() ||
     messages.some(
       (m) => m.role === 'tool' || m.toolCalls !== undefined || m.inlineImages !== undefined,
     )
@@ -132,7 +132,7 @@ function prepare(selection: Selection, executionId: string) {
   const preview = {
     endpoint,
     modelId,
-    question: last.content,
+    question: question.content,
     addition,
     estimatedTokens: estimateTokens(body),
   };
@@ -148,16 +148,15 @@ export async function sendModelSupplement(
   if (signal.aborted) return 'blocked';
   const executionId = randomUUID();
   const selection = structuredClone(options.current());
-  if (signal.aborted) return 'blocked';
-  if (!selection) return 'ordinary';
+  if (signal.aborted || !selection) return 'blocked';
   if (!verifiedForSupplement(selection.connection)) return 'blocked';
   let plan;
   try {
     plan = prepare(selection, executionId);
   } catch {
-    return 'ordinary';
+    return 'blocked';
   }
-  if (!plan) return 'ordinary';
+  if (!plan) return 'blocked';
   const { request, body, preview } = plan;
   // previewTurn regenerates transient fragment ids/timestamps on each read.
   // Compare source, content, trust, persistent message id and all wire inputs.
@@ -180,7 +179,6 @@ export async function sendModelSupplement(
       },
     });
   const original = identity(selection);
-  let denied = false;
   const current = () => {
     if (signal.aborted) return false;
     const next = options.current();
@@ -188,8 +186,8 @@ export async function sendModelSupplement(
       !verifiedForSupplement(selection.connection) ||
       (next && !verifiedForSupplement(next.connection))
     )
-      denied = true;
-    return !denied && !signal.aborted && identity(next) === original;
+      return false;
+    return !signal.aborted && identity(next) === original;
   };
   const { context, task, knownWorkspaceLabels, knownWorkspaceRoots } = selection;
   const prompt = JSON.stringify({
@@ -223,16 +221,12 @@ export async function sendModelSupplement(
   } catch {
     return 'blocked';
   }
-  const fallback = () => {
-    current();
-    return signal.aborted || denied ? ('blocked' as const) : ('ordinary' as const);
-  };
-  if (
-    (await options.check({ endpoint: preview.endpoint, modelId: preview.modelId })) !== true ||
-    !current()
-  )
-    return fallback();
-  if ((await options.consent({ ...preview })) !== true || !current()) return fallback();
+  const check = await options.check({ endpoint: preview.endpoint, modelId: preview.modelId });
+  if (!current()) return 'blocked';
+  if (check !== true) return check === 'ordinary' ? 'ordinary' : 'blocked';
+  const consent = await options.consent({ ...preview });
+  if (!current()) return 'blocked';
+  if (consent !== true) return consent === 'ordinary' ? 'ordinary' : 'blocked';
   const { owner, connection, selectionEpoch, modelId } = selection;
   const report = startModelReport(
     { taskId: owner.taskId, turnId: executionId, generation: selectionEpoch, sequence: 1 },
@@ -250,9 +244,7 @@ export async function sendModelSupplement(
       !current()
     )
       throw new Error('Stale supplement');
-    denied = true;
     if (!permitted()) throw new Error('Request denied');
-    denied = false;
     if (!current()) throw new Error('Selection changed');
     record = history.begin(owner, executionId, preview.question);
     if (!verifiedForSupplement(connection) || signal.aborted)
@@ -317,7 +309,7 @@ export async function sendModelSupplement(
     }
     return 'completed';
   } catch {
-    if (!record) return denied ? 'blocked' : fallback();
+    if (!record) return 'blocked';
     const state = signal.aborted ? 'canceled' : 'failed';
     // A write failure leaves a non-replayable pending row for exclusive recovery.
     try {

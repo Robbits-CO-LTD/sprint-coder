@@ -1,6 +1,16 @@
 import type * as Undici from 'undici';
-import { IpcRouter } from './ipc';
-import { modelSupplementRowsSchema, modelSupplementStartSchema } from '@sprint-coder/contracts';
+import { IpcRouter, teamUsageOfferAvailable } from './ipc';
+import { SqlitePersistenceClient } from './persistence';
+import { SkillSettingsService } from './skill-settings-service';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  IPC_CHANNELS,
+  modelSupplementCancelSchema,
+  modelSupplementRowsSchema,
+  modelSupplementStartSchema,
+} from '@sprint-coder/contracts';
 const { confirmNative } = vi.hoisted(() => ({ confirmNative: vi.fn() }));
 vi.mock('electron', () => ({ dialog: { showMessageBox: confirmNative } }));
 import { DatabaseSync } from 'node:sqlite';
@@ -124,6 +134,7 @@ function fixture(protocol: ProviderProfile['protocol'] = 'chat_completions') {
     protocol,
     modelId: 'alias-a',
     messages: [{ role: 'user' as const, content: 'question' }],
+    questionIndex: 0,
     ordinaryTask: true,
     direct: true,
   };
@@ -236,7 +247,7 @@ it.each([
   const result = await send();
   expect(post).not.toHaveBeenCalled();
   if (kind === 'management') expect(consent).not.toHaveBeenCalled();
-  expect(result).toBe(['ordinary', 'cancel'].includes(kind) ? 'blocked' : 'ordinary');
+  expect(result).toBe('blocked');
 });
 it('keeps partial text on failure without a comparison or second request', async () => {
   const { send, history } = fixture();
@@ -293,13 +304,7 @@ it.each([
   post.mockResolvedValueOnce(
     new Response(null, { status: 307, headers: { Location: '/elsewhere' } }),
   );
-  expect(await send()).toBe(
-    kind === 'redirect'
-      ? 'failed'
-      : ['unverified', 'denied', 'secret'].includes(kind)
-        ? 'blocked'
-        : 'ordinary',
-  );
+  expect(await send()).toBe(kind === 'redirect' ? 'failed' : 'blocked');
   expect(post).toHaveBeenCalledTimes(kind === 'redirect' ? 1 : 0);
   expect(history.timeline('task')).toHaveLength(kind === 'redirect' ? 1 : 0);
 });
@@ -352,6 +357,113 @@ it('rolls back draft consumption when provenance cannot be committed', () => {
   expect(db.prepare('SELECT draft FROM tasks').get()).toMatchObject({ draft: 'original' });
   expect(history.timeline('task')).toEqual([]);
 });
+const startSupplement = Reflect.get(IpcRouter.prototype, 'startSupplement') as (
+  input: unknown,
+  controller: AbortController,
+) => Promise<unknown>;
+
+function routerFixture({ client, profiles, broker }: ReturnType<typeof fixture>) {
+  return Object.assign(Object.create(IpcRouter.prototype) as Record<string, unknown>, {
+    window: { isDestroyed: () => false, webContents: { once: vi.fn() } },
+    quarantinedRuntimeTasks: new Set<string>(),
+    supplementAttempts: new Map(),
+    pendingPermissionChanges: new Set(),
+    selectionEpoch: 1,
+    modelCatalog: { revision: 1, find: () => null },
+    sendContextInput: vi.fn(),
+    providerRegistry: { resolve: () => client },
+    compatibleRuntime: client,
+    providerProfiles: profiles,
+    permissionBroker: broker,
+    providerEndpointPolicy: new ProviderEndpointPolicy(),
+    providerEgressTrustForConnection: () => 'trusted-local',
+    providerSecrets: {
+      get: () => JSON.stringify({ endpointDigest: digest, localConsentDigest: digest }),
+    },
+  });
+}
+
+it('sends one tool-free SQLite preview despite the ordinary Skill catalog and Team offer', async () => {
+  const setup = fixture();
+  const { state } = setup;
+  const homePath = mkdtempSync(join(tmpdir(), 'sc-supplement-'));
+  const persistence = new SqlitePersistenceClient(join(homePath, 'test.sqlite3'));
+  try {
+    const { id: taskId } = persistence.createTask('Supplement');
+    persistence.createProviderConnection(connection);
+    persistence.setTaskModelSelection(taskId, {
+      connectionId: connection.id,
+      requestedProvider: connection.providerId,
+      requestedModel: state.modelId,
+    });
+    persistence.setDraft(taskId, 'question');
+    const skills = new SkillSettingsService({ homePath });
+    // Main's built-in startup catalog needs no user Skill store on disk.
+    skills.markContextCatalogUnavailable();
+    persistence.setSkillCatalogContextProvider(skills.contextCatalogForTurn.bind(skills));
+    persistence.setTeamUsageMode('auto');
+    persistence.setTeamUsageOfferProvider((runtime) =>
+      teamUsageOfferAvailable({
+        ...runtime,
+        providerToolsAvailable: true,
+        leaderMcpEnabled: true,
+        teamSkillReady: true,
+        teamMcpBridgeReady: true,
+        workspaceRepositoryReady: true,
+      }),
+    );
+    const ordinary = persistence.previewTurn(taskId, 'question', [], []);
+    expect(ordinary.teamUsageOffer).toBe('auto');
+    expect(ordinary.context.fragments.at(-1)?.id).toBe('turn:preview:skill-catalog');
+    const handle = vi.fn();
+    const router = Object.assign(routerFixture(setup), {
+      persistence,
+      handle,
+      handleMutation: vi.fn(),
+      mailbox: { run: (_id: string, run: () => unknown) => run() },
+      updateInstallMutationGate: { run: (run: () => unknown) => run() },
+    });
+    IpcRouter.prototype.register.call(router);
+    const handler = (name: string) => handle.mock.calls.find(([channel]) => channel === name)![3];
+    const cancel = handler(IPC_CHANNELS.modelSupplementCancel);
+    confirmNative.mockReset().mockResolvedValue({ response: 2 });
+    const input = modelSupplementStartSchema.parse({
+      taskId,
+      connectionId: connection.id,
+      modelId: state.modelId,
+      text: 'question',
+      generation: 1,
+      attempt: crypto.randomUUID(),
+    });
+    const attempt = input.attempt;
+    // Simulate an invalidation already in transit when Main commits the dispatch.
+    post.mockImplementationOnce(async () => {
+      cancel(modelSupplementCancelSchema.parse({ taskId, attempt, beforeStartOnly: true }));
+      return events(text, end);
+    });
+    const result = await handler(IPC_CHANNELS.modelSupplementStart)(input);
+    expect(result).toEqual({ completed: expect.any(String) });
+    expect(router.supplementAttempts.has(taskId)).toBe(false);
+    expect(router.sendContextInput).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'start', taskId, supplementAttempt: input.attempt }),
+    );
+    expect(confirmNative).toHaveBeenCalledTimes(2);
+    expect(confirmNative.mock.calls[1]?.[1].detail).toMatch(/質問\nquestion$/);
+    expect(post).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(post.mock.calls[0]![1].body);
+    expect(body.tools).toBeUndefined();
+    expect(body.messages.filter((m: { role: string }) => m.role === 'user')).toEqual([
+      { role: 'user', content: 'question' },
+    ]);
+    expect(persistence.supplements?.timeline(taskId)).toMatchObject([
+      { question: 'question', state: 'completed' },
+    ]);
+  } finally {
+    persistence.close();
+    rmSync(homePath, { recursive: true, force: true });
+  }
+});
+
 it.each([
   'isolated',
   'late-isolation',
@@ -360,13 +472,18 @@ it.each([
   'local',
   'conflict',
   'decline',
+  'decline-second',
+  'changed-connection',
+  'cloud',
+  'trailing-background',
   'cancel',
   'aba',
   'unsafe',
   'tools',
   'retired',
 ] as const)('binds the Router preview and confirmation to one request: %s', async (kind) => {
-  const { history, state, client, broker, controller, profiles, db, credential } = fixture();
+  const setup = fixture();
+  const { history, state, controller, profiles, db, credential } = setup;
   db.exec("UPDATE tasks SET draft='question'");
   const textInput = 'question';
   let revision = 0;
@@ -379,22 +496,9 @@ it.each([
     attempt: crypto.randomUUID(),
   });
   expect(modelSupplementStartSchema.safeParse({ ...input, confirmed: true }).success).toBe(false);
-  const router = Object.assign(Object.create(IpcRouter.prototype) as Record<string, unknown>, {
-    window: { isDestroyed: () => false },
+  const router = Object.assign(routerFixture(setup), {
     quarantinedRuntimeTasks: new Set(kind === 'isolated' ? ['task'] : ['other']),
-    pendingPermissionChanges: new Set(),
-    selectionEpoch: 1,
-    modelCatalog: { revision: 1, find: () => null },
-    sendContextInput: vi.fn(),
-    providerRegistry: { resolve: () => client },
-    compatibleRuntime: client,
-    providerProfiles: profiles,
-    permissionBroker: broker,
-    providerEndpointPolicy: new ProviderEndpointPolicy(),
     providerEgressTrustForConnection: () => (kind === 'retired' ? 'untrusted' : 'trusted-local'),
-    providerSecrets: {
-      get: () => JSON.stringify({ endpointDigest: digest, localConsentDigest: digest }),
-    },
     persistence: {
       supplements: history,
       canStartSupplement: () => true,
@@ -425,6 +529,9 @@ it.each([
               content: textInput,
               createdAt: new Date().toISOString(),
             },
+            ...(kind === 'trailing-background'
+              ? [{ source: 'background', messageId: null, content: 'other' }]
+              : []),
           ],
         },
       }),
@@ -436,15 +543,21 @@ it.each([
       return { endpointDigest: digest, localConsentDigest: digest };
     });
   if (kind === 'unsafe') state.modelId = 'auto' + '-different';
+  if (kind === 'cloud')
+    vi.spyOn(profiles, 'get').mockReturnValue({
+      ...profiles.get(connection.providerId),
+      computeLocation: 'cloud',
+    });
   confirmNative
     .mockReset()
     .mockResolvedValueOnce({ response: kind === 'decline' ? 1 : 2 })
     .mockImplementationOnce(async () => {
       if (kind === 'late-isolation') router.quarantinedRuntimeTasks.add('task');
       if (kind === 'aba') router.selectionEpoch += 2;
-      return { response: kind === 'cancel' ? 0 : 2 };
+      if (kind === 'changed-connection') state.connection = { ...connection, enabled: false };
+      return { response: kind === 'cancel' ? 0 : kind === 'decline-second' ? 1 : 2 };
     });
-  const accepted = kind === 'local' || kind === 'conflict' || kind === 'other-task';
+  const accepted = ['local', 'conflict', 'other-task', 'trailing-background'].includes(kind);
   post.mockResolvedValueOnce(
     events(kind === 'conflict' ? { ...text, model: 'served' } : text, {
       ...end,
@@ -452,24 +565,25 @@ it.each([
       usage: { prompt_tokens: 27, completion_tokens: 3 },
     }),
   );
-  const start = Reflect.get(IpcRouter.prototype, 'startSupplement') as (
-    input: unknown,
-    controller: AbortController,
-  ) => Promise<unknown>;
-  const result = await start.call(router, input, controller);
+  const result = await startSupplement.call(router, input, controller);
   expect(result).toEqual(
     accepted
       ? { completed: history.timeline('task')[0]?.turnId }
-      : ['cancel', 'isolated', 'late-isolation', 'credential-isolation'].includes(kind)
-        ? 'blocked'
-        : 'ordinary',
+      : ['decline', 'decline-second'].includes(kind)
+        ? 'ordinary'
+        : 'blocked',
   );
   expect(post).toHaveBeenCalledTimes(accepted ? 1 : 0);
   expect(confirmNative).toHaveBeenCalledTimes(
-    ['isolated', 'unsafe', 'tools', 'retired'].includes(kind) ? 0 : kind === 'decline' ? 1 : 2,
+    ['isolated', 'unsafe', 'tools', 'retired', 'cloud'].includes(kind)
+      ? 0
+      : kind === 'decline'
+        ? 1
+        : 2,
   );
   expect(router.sendContextInput).toHaveBeenCalledTimes(kind === 'conflict' ? 1 : accepted ? 2 : 0);
   if (accepted) {
+    expect(history.timeline('task')[0]?.question).toBe(textInput);
     const stored = db.prepare('SELECT usage_json FROM model_supplement_history').get();
     const usage = JSON.parse(String(stored?.usage_json));
     expect(usage.inputTokens).toBe(27);

@@ -1305,7 +1305,7 @@ import { sendModelSupplement } from './model-supplement';
 export class IpcRouter {
   private readonly supplementAttempts = new Map<
     string,
-    { attempt: string; controller: AbortController }
+    { attempt: string; controller: AbortController; started: boolean }
   >();
   private officialOffer: OfficialOffer | undefined;
   private latestRuntimeRead?: symbol;
@@ -4974,9 +4974,11 @@ export class IpcRouter {
       IPC_CHANNELS.modelSupplementCancel,
       modelSupplementCancelSchema,
       z.undefined(),
-      ({ taskId, attempt }) => {
+      ({ taskId, attempt, beforeStartOnly }) => {
         const running = this.supplementAttempts.get(taskId);
-        if (running?.attempt === attempt) running.controller.abort();
+        // The start event can still be in transit when the Renderer invalidates a draft.
+        if (running?.attempt === attempt && !(beforeStartOnly && running.started))
+          running.controller.abort();
         return undefined;
       },
     );
@@ -4986,11 +4988,11 @@ export class IpcRouter {
       modelSupplementResultSchema,
       async (input) => {
         const { taskId, attempt } = input;
-        if (!MODEL_SUPPLEMENT_ENABLED) return 'ordinary' as const;
+        if (!MODEL_SUPPLEMENT_ENABLED) return 'blocked' as const;
         if (this.supplementAttempts.has(taskId) || this.pendingPermissionChanges.has(taskId))
           return 'blocked' as const;
         const controller = new AbortController();
-        this.supplementAttempts.set(taskId, { attempt, controller });
+        this.supplementAttempts.set(taskId, { attempt, controller, started: false });
         try {
           return await this.mailbox.run(taskId, () =>
             this.updateInstallMutationGate.run(() => this.startSupplement(input, controller)),
@@ -10683,13 +10685,17 @@ export class IpcRouter {
       const digest = this.providerEndpointPolicy.digestForBaseUrl(baseUrl);
       if (credential.endpointDigest !== digest || credential.localConsentDigest !== digest)
         return null;
-      const turn = this.persistence.previewTurn?.(taskId, text, [], []);
+      const turn = this.persistence.previewTurn?.(taskId, text, [], [], 'supplement');
       if (!turn || turn.teamTurn || turn.historyUncertain || turn.skills.length) return null;
       const { context, currentMessageId, workspaceSet } = turn;
+      const index = context.fragments.findIndex((f) => f.messageId === currentMessageId);
+      const fragment = context.fragments[index];
+      if (fragment?.source !== 'history' || fragment.trust !== 'user' || fragment.content !== text)
+        return null;
       const messages = providerMessagesFromContext(context.fragments, currentMessageId);
+      const question = messages[index]!;
       messages.unshift(...projectContextProviderMessages(context.projectItems));
       this.addInitialGuidance(messages, undefined, turn, false, false, false, []);
-      if (messages.at(-1)?.content !== text) return null;
       return {
         owner,
         task,
@@ -10699,6 +10705,7 @@ export class IpcRouter {
         protocol: profile.protocol,
         modelId,
         messages,
+        questionIndex: messages.indexOf(question),
         ordinaryTask: true,
         direct: true,
         context: { ...context, usageEvents: [] },
@@ -10720,7 +10727,7 @@ export class IpcRouter {
         detail,
         noLink: true,
       });
-      if (reply.response !== 1 && reply.response !== 2) controller.abort();
+      if (reply.response === 1) return 'ordinary' as const;
       return reply.response === 2;
     };
     const generation = this.modelCatalog.revision;
@@ -10733,7 +10740,9 @@ export class IpcRouter {
         const request = { taskId, turnId, generation, sequence: 1 };
         if (stage === 'start') {
           accepted = turnId;
-          this.sendContextInput({ type: 'start', ...request });
+          const running = this.supplementAttempts.get(taskId);
+          if (running?.attempt === input.attempt) running.started = true;
+          this.sendContextInput({ type: 'start', ...request, supplementAttempt: input.attempt });
           return;
         }
         if (

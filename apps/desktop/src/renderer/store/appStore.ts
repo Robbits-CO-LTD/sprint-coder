@@ -219,7 +219,7 @@ type AppState = {
   sendingByTask: Record<string, boolean>;
   supplementByTask: Record<
     string,
-    { attempt: string; stopping: boolean; dispatched: boolean } | undefined
+    { attempt: string; stopping: boolean; requested: boolean } | undefined
   >;
   stopSupplement(taskId: string, attempt: string): void;
   draftByTask: Record<string, string>;
@@ -1806,7 +1806,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
       // The start promise owns the terminal state. A cancel acknowledgement is
       // not proof that the request has stopped.
-      if (!active.dispatched) return;
+      if (!active.requested) return;
       void window.sprintCoder?.modelSupplement?.cancel({ taskId, attempt }).catch(() => {
         if (get().supplementByTask[taskId]?.attempt !== attempt) return;
         set((s) => ({
@@ -2816,20 +2816,25 @@ export const useAppStore = create<AppState>((set, get) => {
         // Pressing "新規タスク" again must not pile up empty Tasks in the DB: an unstarted Task in
         // the same place is opened as it is. Its draft, title, workspace and access preset stay.
         const state = get();
-        const reusable = reusableTaskForCreation(state, projectId ?? null);
-        if (reusable !== null) {
-          if (MODEL_SUPPLEMENT_ENABLED && window.sprintCoder.modelSupplement) {
-            const generation = taskSelectionGeneration;
-            const latest = await window.sprintCoder.modelSupplement
-              .unstarted({ taskId: reusable.id, expectedProjectId: reusable.projectId })
-              .catch(() => null);
-            if (
-              !latest ||
-              generation !== taskSelectionGeneration ||
-              get().sendingByTask[reusable.id]
-            )
-              return null;
+        let reusable = reusableTaskForCreation(state, projectId ?? null);
+        if (reusable && MODEL_SUPPLEMENT_ENABLED && window.sprintCoder.modelSupplement) {
+          const generation = taskSelectionGeneration;
+          try {
+            reusable = await window.sprintCoder.modelSupplement.unstarted({
+              taskId: reusable.id,
+              expectedProjectId: reusable.projectId,
+            });
+          } catch (err) {
+            if (generation === taskSelectionGeneration) set({ error: describeError(err) });
+            return null;
           }
+          if (
+            generation !== taskSelectionGeneration ||
+            (reusable && get().sendingByTask[reusable.id])
+          )
+            return null;
+        }
+        if (reusable !== null) {
           if (state.selectedTaskId !== reusable.id) await get().selectTask(reusable.id);
           return reusable;
         }
@@ -3796,6 +3801,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!text.trim() || !window.sprintCoder) return null;
       if (get().supplementByTask[taskId]) return null;
       const token = get().persistentToken;
+      const supplementSelection = withModelId ? get().modelPicker.selection : null;
       const submittedRevision = get().draftRevisionByTask[taskId] ?? 0;
       const selectionRead = skillSelectionBeforeSend(taskId);
       if (selectionRead && !(await selectionRead)) return 'Skill の選択を読み込めませんでした';
@@ -3837,22 +3843,23 @@ export const useAppStore = create<AppState>((set, get) => {
             get().selectedTaskId !== taskId))
       )
         return '持続モードの設定が変わったため、送信しませんでした。再選択してください。';
+      if (withModelId && (token || officialPersistentToken))
+        return '持続モードでは選択IDを添えられません。';
       if (token)
         set({ persistentToken: null, runtime: { ...get().runtime, persistentOffer: undefined } });
       const clearedRevision = submittedRevision + 1;
 
       const supplement = window.sprintCoder.modelSupplement;
-      if (
-        withModelId &&
-        MODEL_SUPPLEMENT_ENABLED &&
-        supplement &&
-        !token &&
-        !officialPersistentToken &&
-        !selectedSkills.length &&
-        !selectedAttachmentIds.length
-      ) {
+      if (withModelId) {
+        if (
+          !MODEL_SUPPLEMENT_ENABLED ||
+          !supplement ||
+          selectedSkills.length ||
+          selectedAttachmentIds.length
+        )
+          return '選択IDを添えられないため、送信を中止しました。';
         const state = get();
-        const selection = state.modelPicker.selection;
+        const selection = supplementSelection;
         const generation = taskSelectionGeneration;
         const current = () =>
           generation === taskSelectionGeneration &&
@@ -3867,6 +3874,7 @@ export const useAppStore = create<AppState>((set, get) => {
           return '入力または選択が変わりました。送信内容を確認してください。';
         if (
           selection?.connectionId &&
+          !selection.connectionId.startsWith('builtin:') &&
           selection.requestedModel &&
           state.modelPicker.taskId === taskId
         ) {
@@ -3879,16 +3887,29 @@ export const useAppStore = create<AppState>((set, get) => {
             sendingByTask: { ...s.sendingByTask, [taskId]: true },
             supplementByTask: {
               ...s.supplementByTask,
-              [taskId]: { attempt, stopping: false, dispatched: false },
+              [taskId]: { attempt, stopping: false, requested: false },
             },
           }));
           let invalid = false;
+          let started = false;
+          const unsubscribeStart = window.sprintCoder.contextInput?.subscribe((event) => {
+            if (
+              event.type === 'start' &&
+              event.taskId === taskId &&
+              event.supplementAttempt === attempt
+            )
+              started = true;
+          });
           const unsubscribe = useAppStore.subscribe(() => {
             const active = get().supplementByTask[taskId];
-            if (!invalid && (active?.attempt !== attempt || active.stopping || !current())) {
-              invalid = true;
-              get().stopSupplement(taskId, attempt);
-            }
+            if (invalid || started) return;
+            if (active?.attempt === attempt && !active.stopping && current()) return;
+            invalid = true;
+            if (active?.attempt === attempt && active.requested && !active.stopping)
+              void supplement.cancel({ taskId, attempt, beforeStartOnly: true }).catch(() => {
+                if (get().supplementByTask[taskId]?.attempt === attempt)
+                  set({ error: '停止を確認できません。もう一度停止してください。' });
+              });
           });
           try {
             // Drain any preceding draft write before accepting this exact text.
@@ -3897,7 +3918,7 @@ export const useAppStore = create<AppState>((set, get) => {
             set((s) => ({
               supplementByTask: {
                 ...s.supplementByTask,
-                [taskId]: { attempt, stopping: false, dispatched: true },
+                [taskId]: { attempt, stopping: false, requested: true },
               },
             }));
             if (invalid) return '送信を中止しました。';
@@ -3936,11 +3957,12 @@ export const useAppStore = create<AppState>((set, get) => {
                   ? '回答を停止しました。'
                   : '回答が途中で終了しました。';
             }
-            if (invalid || !current()) return '選択が変わったため送信を中止しました。';
+            if (started || invalid || !current()) return '選択が変わったため送信を中止しました。';
           } catch {
             return '送信結果を確認できません。履歴を確認してください。';
           } finally {
             unsubscribe();
+            unsubscribeStart?.();
             set((s) =>
               s.supplementByTask[taskId]?.attempt !== attempt
                 ? {}
@@ -3953,7 +3975,7 @@ export const useAppStore = create<AppState>((set, get) => {
                   },
             );
           }
-        }
+        } else return '選択IDを添えられないため、送信を中止しました。';
       }
       const optimisticId = `pending-msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const optimisticMessage: ChatMessage = {

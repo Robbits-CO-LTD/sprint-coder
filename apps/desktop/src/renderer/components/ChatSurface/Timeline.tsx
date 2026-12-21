@@ -170,7 +170,12 @@ export function Timeline({
     };
   }, [taskId, parent, sending]);
   const supplements =
-    parent && !parent.archived && supplementView?.parent === parent ? supplementView.rows : [];
+    parent &&
+    !parent.archived &&
+    supplementView?.parent?.id === parent.id &&
+    supplementView.parent.projectId === parent.projectId
+      ? supplementView.rows
+      : [];
   const hasWorkspace = useAppStore((state) => taskHasEffectiveWorkspaceRoot(taskId, state));
   const hasProject = useAppStore(
     (s) => s.tasks.find((task) => task.id === taskId)?.projectId != null,

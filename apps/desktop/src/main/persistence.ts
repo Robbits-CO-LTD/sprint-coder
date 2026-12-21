@@ -5618,6 +5618,7 @@ export interface PersistenceClient {
     text: string,
     skills: readonly PersistedTurnSkill[],
     attachmentIds: readonly string[],
+    mode?: 'supplement',
   ): PreviewTurn;
   holdGraphIntegration(input: GraphIntegrationHoldInput): GraphIntegrationHold;
   queueGraphStep(
@@ -22443,7 +22444,7 @@ ${stopNotice}`,
     autoSkills: PersistedTurnSkill[],
     { runtimeKind, modelSelection }: ImageAttachmentAcceptanceSelection,
     includeBuiltinTeamSkill: boolean,
-    omitOptionalTeamOffer: boolean,
+    options: { omitOptionalTeamOffer: boolean; omitSkillCatalog?: boolean },
   ) {
     const usageMode = this.getTeamUsageMode();
     const teamRequested =
@@ -22464,16 +22465,18 @@ ${stopNotice}`,
         selection.ref.source === 'builtin' && selection.ref.skillId === BUILTIN_SKILL_CREATOR_ID,
     );
     const teamUsageOffer =
-      teamRequested || skillCreatorTurn || omitOptionalTeamOffer
+      teamRequested || skillCreatorTurn || options.omitOptionalTeamOffer
         ? null
         : this.teamUsageOfferFor({ taskId, runtimeKind, modelSelection }, usageMode);
     const shouldSealBuiltinTeamSkill = teamRequested || teamUsageOffer !== null;
-    const skillCatalogContent = this.skillCatalogContextProvider?.(
-      parsedSkills.map(({ selection }) => selection),
-      shouldSealBuiltinTeamSkill,
-      parsedSkills,
-      autoSkills.map(({ selection }) => selection),
-    );
+    const skillCatalogContent = options.omitSkillCatalog
+      ? undefined
+      : this.skillCatalogContextProvider?.(
+          parsedSkills.map(({ selection }) => selection),
+          shouldSealBuiltinTeamSkill,
+          parsedSkills,
+          autoSkills.map(({ selection }) => selection),
+        );
     return {
       usageMode,
       teamRequested,
@@ -22537,6 +22540,7 @@ ${stopNotice}`,
     text: string,
     skills: readonly PersistedTurnSkill[],
     attachmentIds: readonly string[],
+    mode?: 'supplement',
   ): PreviewTurn {
     return this.db.transaction(() => {
       this.assertTaskNotMutationQuarantined(taskId);
@@ -22551,7 +22555,10 @@ ${stopNotice}`,
       }
       const selection = this.getImageAttachmentAcceptanceSelection(taskId);
       const parsedSkills = validatePersistedTurnSkills(skills);
-      const autoSkills = this.selectAutoSkills(taskId, text, parsedSkills, selection);
+      const toolFree = mode === 'supplement';
+      const autoSkills = toolFree
+        ? []
+        : this.selectAutoSkills(taskId, text, parsedSkills, selection);
       const catalog = this.selectTurnCatalog(
         taskId,
         text,
@@ -22559,7 +22566,7 @@ ${stopNotice}`,
         autoSkills,
         selection,
         false,
-        false,
+        { omitOptionalTeamOffer: toolFree, omitSkillCatalog: toolFree },
       );
       if (catalog.teamRequested) throw new Error('Team request');
       const task = this.getTaskRow(taskId);
@@ -22672,7 +22679,7 @@ ${stopNotice}`,
       autoSkills,
       selection,
       includeBuiltinTeamSkill,
-      omitOptionalTeamOffer,
+      { omitOptionalTeamOffer },
     );
     const { shouldSealBuiltinTeamSkill, teamUsageOffer } = catalog;
     const userMessage = chatMessageSchema.parse({

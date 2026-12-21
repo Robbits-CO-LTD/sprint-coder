@@ -23,7 +23,7 @@ import {
   useAppStore,
 } from '../../store/appStore';
 import type { RuntimeState } from '../../store/appStore';
-import { ContextBar, PermissionChip } from './ContextBar';
+import { ContextBar, PermissionChip, useLocalPreviewTarget } from './ContextBar';
 import { ChatContinuation } from './ChatContinuation';
 import {
   ArrowUp,
@@ -309,7 +309,7 @@ export function Composer({ taskId }: { taskId: string }) {
   const resumeGoal = useAppStore((s) => s.resumeGoal);
   const clearGoal = useAppStore((s) => s.clearGoal);
   const startTurn = useAppStore((s) => s.startTurn);
-  const modelQuestion = useRef<HTMLInputElement>(null);
+  const [modelQuestion, setModelQuestion] = useState<{ taskId: string; key: string } | null>(null);
   const queueMessage = useAppStore((s) => s.queueMessage);
   const stopAndSend = useAppStore((s) => s.stopAndSend);
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn);
@@ -543,9 +543,9 @@ export function Composer({ taskId }: { taskId: string }) {
   const connection = useAppStore((s) =>
     s.modelPicker.taskId === taskId ? s.modelPicker.selection?.connectionId : null,
   );
-  const currentModel = useAppStore((s) =>
-    s.modelPicker.taskId === taskId ? s.modelPicker.selection?.requestedModel : null,
-  );
+  const target = useLocalPreviewTarget(taskId);
+  const supplementKey =
+    target && JSON.stringify([target.connectionId, target.modelId, target.revision]);
   const officialAstra = useAppStore(
     (s) =>
       s.modelPicker.taskId === taskId &&
@@ -1035,13 +1035,21 @@ export function Composer({ taskId }: { taskId: string }) {
     const request = ++turnStartRequestRef.current;
     setTurnStartError(null);
     setTurnActionError(null);
-    const once =
-      MODEL_SUPPLEMENT_ENABLED &&
-      modelQuestion.current?.checked === true &&
-      !officialPersistentToken &&
-      !skills &&
-      !attachmentIds?.length;
-    if (modelQuestion.current) modelQuestion.current.checked = false;
+    const once = modelQuestion?.taskId === taskId;
+    setModelQuestion(null);
+    if (
+      once &&
+      (modelQuestion.key !== supplementKey ||
+        officialPersistentToken ||
+        skills ||
+        attachmentIds?.length)
+    ) {
+      setTurnStartError({
+        taskId,
+        message: '入力または選択が変わりました。送信内容を確認してください。',
+      });
+      return;
+    }
     const sending = once
       ? startTurn(taskId, text, skills, attachmentIds, undefined, true)
       : officialPersistentToken
@@ -1383,6 +1391,7 @@ export function Composer({ taskId }: { taskId: string }) {
         <div className="composer-panel">
           <ContextBar
             taskId={taskId}
+            target={target}
             onPreviewFocusReturn={restorePreviewFocus}
             previewText={
               !turnActive &&
@@ -1795,8 +1804,8 @@ export function Composer({ taskId }: { taskId: string }) {
                 )}
                 {MODEL_SUPPLEMENT_ENABLED &&
                   window.sprintCoder?.modelSupplement &&
-                  connection &&
-                  !connection.startsWith('builtin:') &&
+                  supplementKey &&
+                  !persistentSelected &&
                   !turnActive &&
                   !goalRequested &&
                   !imageRequested &&
@@ -1806,8 +1815,14 @@ export function Composer({ taskId }: { taskId: string }) {
                       <input
                         type="checkbox"
                         disabled={sending}
-                        key={JSON.stringify([taskId, connection, currentModel])}
-                        ref={modelQuestion}
+                        checked={
+                          modelQuestion?.taskId === taskId && modelQuestion.key === supplementKey
+                        }
+                        onChange={(event) =>
+                          setModelQuestion(
+                            event.target.checked ? { taskId, key: supplementKey } : null,
+                          )
+                        }
                       />
                       選択IDを添える（今回のみ・ツールなし）
                     </label>

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { contextInputEventSchema, type ContextInputEvent } from '@sprint-coder/contracts';
 import { useAppStore } from './appStore';
 
 function deferred<T>() {
@@ -31,10 +32,13 @@ const selection = {
   requestedModel: 'alias-a',
 };
 const send = () => useAppStore.getState().startTurn(taskId, 'original', [], [], undefined, true);
+let receive: (event: ContextInputEvent) => void;
+const unsubscribe = vi.fn();
 const start = vi.fn(),
   cancel = vi.fn(),
   unstarted = vi.fn(),
   ordinary = vi.fn(),
+  create = vi.fn(),
   setDraft = vi.fn();
 beforeEach(() => {
   vi.useFakeTimers();
@@ -46,7 +50,13 @@ beforeEach(() => {
   vi.stubGlobal('window', {
     sprintCoder: {
       modelSupplement: { start, cancel, unstarted },
-      tasks: { setDraft },
+      contextInput: {
+        subscribe: (listener: typeof receive) => {
+          receive = listener;
+          return unsubscribe;
+        },
+      },
+      tasks: { setDraft, create },
       turns: { start: ordinary },
     },
   });
@@ -74,6 +84,28 @@ it('sends only the ordinary turn without explicit opt-in', async () => {
   expect(ordinary).toHaveBeenCalledTimes(1);
   expect(ordinary.mock.calls[0]?.[0]).toMatchObject({ text: 'original', taskId });
 });
+it.each(['missing', 'builtin', 'attachment', 'unavailable', 'cloud'])(
+  'never falls through to a regular turn for an ineligible opt-in (%s)',
+  async (kind) => {
+    if (kind === 'unavailable') Reflect.deleteProperty(window.sprintCoder!, 'modelSupplement');
+    if (kind === 'missing' || kind === 'builtin')
+      useAppStore.setState((state) => ({
+        modelPicker: {
+          ...state.modelPicker,
+          selection:
+            kind === 'missing' ? null : { ...selection, connectionId: 'builtin:codex-cli' },
+        },
+      }));
+    start.mockResolvedValue('blocked');
+    const error = await useAppStore
+      .getState()
+      .startTurn(taskId, 'original', [], kind === 'attachment' ? ['image'] : [], undefined, true);
+    expect(error).toBeTruthy();
+    expect(start).toHaveBeenCalledTimes(kind === 'cloud' ? 1 : 0);
+    expect(ordinary).not.toHaveBeenCalled();
+    expect(useAppStore.getState().draftByTask[taskId]).toBe('original');
+  },
+);
 it.each(['completed', 'ordinary', 'blocked', 'failed', 'canceled', 'uncertain'])(
   'does not duplicate a %s attempt',
   async (result) => {
@@ -150,10 +182,56 @@ it.each(['edited', 'retyped', 'other task'])(
     expect(ordinary).not.toHaveBeenCalled();
   },
 );
+it.each(['draft', 'task', 'stop'])(
+  'only explicit stop cancels after dispatch (%s)',
+  async (change) => {
+    const pending = deferred<unknown>();
+    start.mockReturnValue(pending.promise);
+    const sending = send();
+    await vi.advanceTimersByTimeAsync(0);
+    const attempt = start.mock.calls[0]![0].attempt;
+    receive(
+      contextInputEventSchema.parse({
+        type: 'start',
+        taskId,
+        turnId: 'turn',
+        sequence: 1,
+        generation: 1,
+        supplementAttempt: attempt,
+      }),
+    );
+    const store = useAppStore.getState();
+    if (change === 'stop') {
+      store.stopSupplement(taskId, attempt);
+      expect(cancel).toHaveBeenCalledExactlyOnceWith({ taskId, attempt });
+      pending.resolve('canceled');
+      expect(await sending).toBe('回答を停止しました。');
+    } else {
+      if (change === 'task') useAppStore.setState({ selectedTaskId: 'other', contextInput: null });
+      const editedTask = change === 'task' ? 'other' : taskId;
+      store.setDraft(editedTask, 'edited');
+      pending.resolve({ completed: 'turn' });
+      expect(await sending).toBeNull();
+      expect(cancel).not.toHaveBeenCalled();
+      expect(useAppStore.getState().draftByTask[editedTask]).toBe('edited');
+      expect(useAppStore.getState().tasks[0]?.hasConversation).toBe(true);
+    }
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(ordinary).not.toHaveBeenCalled();
+  },
+);
 it.each(['draft', 'selection', 'task', 'project'])(
   'invalidates %s A-B-A even before the fallback',
   async (kind) => {
     start.mockImplementation(async () => {
+      receive({
+        type: 'start',
+        taskId,
+        turnId: 'stale',
+        sequence: 1,
+        generation: 1,
+        supplementAttempt: crypto.randomUUID(),
+      });
       const store = useAppStore.getState();
       if (kind === 'draft') {
         store.setDraft(taskId, 'edited');
@@ -177,14 +255,28 @@ it.each(['draft', 'selection', 'task', 'project'])(
     expect(cancel).toHaveBeenCalledExactlyOnceWith({
       taskId,
       attempt: start.mock.calls[0]?.[0].attempt,
+      beforeStartOnly: true,
     });
     expect(ordinary).not.toHaveBeenCalled();
   },
 );
-it('checks the selected unstarted parent with Main even if the cached list looks empty', async () => {
+it('creates a new task if Main no longer considers the cached task unstarted', async () => {
+  const next = { ...task, id: 'new' };
+  const selectTask = vi.fn().mockResolvedValue(undefined);
+  useAppStore.setState({ selectTask });
+  create.mockResolvedValue(next);
   unstarted.mockResolvedValue(null);
-  expect(await useAppStore.getState().createTask()).toBeNull();
+  expect(await useAppStore.getState().createTask()).toEqual(next);
   expect(unstarted).toHaveBeenCalledExactlyOnceWith({ taskId, expectedProjectId: null });
+  expect(create).toHaveBeenCalledOnce();
+  expect(selectTask).toHaveBeenCalledExactlyOnceWith(next.id);
+  expect(useAppStore.getState().error).toBeNull();
+});
+it('reports a failed unstarted check without creating a task', async () => {
+  unstarted.mockRejectedValue(new Error('check failed'));
+  expect(await useAppStore.getState().createTask()).toBeNull();
+  expect(useAppStore.getState().error).toBe('check failed');
+  expect(create).not.toHaveBeenCalled();
 });
 it.each(['completed', 'failed', 'canceled', 'ordinary', 'reject'] as const)(
   'limits stop to one active attempt and waits for %s',
