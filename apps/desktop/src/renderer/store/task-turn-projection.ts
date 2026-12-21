@@ -178,10 +178,21 @@ export function projectDisplaySlices(
   if (remaining.size) return null;
   const work = message?.workContent ?? '';
   const answer = message?.content ?? '';
-  const proof = order.conclusion;
+  const conclusion = order.conclusion;
+  const cancel = conclusion && 'kind' in conclusion ? conclusion : undefined;
+  const proof = conclusion && 'summary' in conclusion ? conclusion : undefined;
+  if (
+    cancel &&
+    (message?.id !== cancel.messageId ||
+      message.workContent != null ||
+      cancel.seq <= order.throughSeq ||
+      !answer ||
+      (length > 0 && (!answer.startsWith('\n\n', length) || answer.length <= length + 2)))
+  )
+    return null;
   // A replacement summary has no source seq. The row renders it after the
   // last card as a separate block, without assigning it a stream offset.
-  const kept = proof?.summary ? '' : answer;
+  const kept = cancel ? answer.slice(0, length) : proof?.summary ? '' : answer;
   const limit = proof?.retained ?? length;
   if (proof && (!message || !answer || limit >= length || (proof.summary && limit !== work.length)))
     return null;
@@ -209,5 +220,6 @@ export function projectDisplaySlices(
     result.push(part);
   }
   if (offset > emitted) result.push({ kind: 'text', seq: startSeq, content: text.slice(emitted) });
+  if (cancel) result.push({ kind: 'text', seq: cancel.seq, content: answer.slice(length) });
   return result;
 }

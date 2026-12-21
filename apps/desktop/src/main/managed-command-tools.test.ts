@@ -1,8 +1,8 @@
-import { symlinkSync } from 'node:fs';
+import { existsSync, statSync, symlinkSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, parse } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ToolBroker, type ManagedToolLifecycleEvent } from './tool-broker';
 import {
@@ -159,6 +159,299 @@ function createCommandBoundary(workspace: string) {
   } as unknown as CommandToolBoundary;
   return { boundary, commandRows, backgroundTransitions, backgroundCompletions, publish };
 }
+
+describe('managed command delivery and Windows Git approval (#1625)', () => {
+  const owner = { taskId: 'task', turnId: 'turn', workspaceId: 'workspace', policyEpoch: 1 };
+  async function setup(mode = 'managed', executionRunner?: CommandRunner) {
+    const workspace = await mkdtemp(join(tmpdir(), 'sc-managed-'));
+    roots.push(workspace);
+    const fixture = createCommandBoundary(workspace);
+    const boundary: CommandToolBoundary = {
+      ...fixture.boundary,
+      canUseFullAccessCommand: () => mode === 'full' || mode === 'external cwd',
+      workerFor: () => (mode === 'worker' ? { workerId: 'worker', roots: [workspace] } : undefined),
+    };
+    const prepare = vi.spyOn(boundary.persistence, 'prepareCommand');
+    const append = vi.spyOn(boundary.persistence, 'appendCommandOutputBatch');
+    const runner = new CommandRunner({ sandboxed: mode !== 'unsandboxed' });
+    const sessions = new ManagedCommandSessions(executionRunner ?? runner);
+    const start = vi.spyOn(sessions, 'start');
+    const registry = new ToolRegistry();
+    registry.register(MANAGED_EXEC_COMMAND_TOOL);
+    registry.register(COMMAND_RUNNER_TOOL);
+    const approvals = new Map<string, unknown>();
+    const events: ManagedToolLifecycleEvent[] = [];
+    const broker = new ToolBroker(
+      registry,
+      () => 1,
+      ({ input, callId }) => {
+        approvals.set(callId, input);
+        return { decision: 'allow', reason: 'test' };
+      },
+      (event) => events.push(event),
+    );
+    registerCommandRunnerTool(broker, runner, boundary, MANAGED_EXEC_COMMAND_TOOL, sessions);
+    registerCommandRunnerTool(broker, runner, boundary, COMMAND_RUNNER_TOOL);
+    broker.startTurn(owner, 'grok');
+    const dispatch = (
+      callId: string,
+      executable: string,
+      argv: string[],
+      providerName = 'exec_command',
+      cwd?: string,
+    ) => {
+      const consume = vi.fn((output: unknown) => output);
+      const result = broker.dispatch(
+        {
+          ...owner,
+          callId,
+          providerName,
+          input: { executable, argv, purpose: 'test', ...(cwd ? { cwd } : {}) },
+        },
+        consume,
+      );
+      return { result, consume };
+    };
+    return {
+      ...fixture,
+      workspace,
+      runner,
+      sessions,
+      approvals,
+      prepare,
+      append,
+      start,
+      events,
+      dispatch,
+    };
+  }
+
+  it
+    .runIf(process.platform === 'win32')
+    .each(['direct', 'unsandboxed', 'full', 'multiple roots', 'worker', 'external cwd'])(
+    'does not issue the opt-in for %s',
+    async (mode) => {
+      const { boundary, sessions, dispatch } = await setup(mode);
+      const external = await mkdtemp(join(process.cwd(), '.sc-external-'));
+      roots.push(external);
+      const single = boundary.persistence.readTurnWorkspaceSet('turn')!;
+      if (mode === 'multiple roots')
+        boundary.persistence.readTurnWorkspaceSet = () => ({
+          ...single,
+          roots: [
+            ...single.roots,
+            { ...single.roots[0]!, path: external, rootId: 'b', role: 'secondary' },
+          ],
+        });
+      const prepare = vi
+        .spyOn(commandRunnerModule, 'prepareExecutionSpec')
+        .mockRejectedValueOnce(new Error('observed prepare'));
+      try {
+        const { result } = dispatch(
+          mode,
+          'git',
+          ['--version'],
+          mode === 'direct' ? 'run_command' : 'exec_command',
+          mode === 'external cwd' ? external : undefined,
+        );
+        await expect(result).rejects.toThrow('observed prepare');
+        expect(
+          prepare.mock.calls[0]![0].allowProtectedWindowsSingleLinkGitVersionProbe,
+        ).toBeUndefined();
+        // Network is part of the sandbox; a run outside it needs no such grant.
+        expect(prepare.mock.calls[0]![0].allowOutboundNetwork).toBe(mode === 'multiple roots');
+      } finally {
+        prepare.mockRestore();
+        await sessions.dispose();
+      }
+    },
+  );
+
+  it('does not opt in on a desktop launch prepared again by name', async () => {
+    const { dispatch, sessions } = await setup();
+    const original = commandRunnerModule.prepareExecutionSpec;
+    const prepare = vi.spyOn(commandRunnerModule, 'prepareExecutionSpec');
+    const desktop = vi
+      .spyOn(desktopControlModule, 'isDesktopControlExecutable')
+      .mockReturnValue(true);
+    const launch = vi
+      .spyOn(desktopControlModule, 'desktopControlLaunchByName')
+      .mockReturnValue({ argv: ['launch', process.execPath] });
+    try {
+      prepare
+        .mockImplementationOnce(original)
+        .mockRejectedValueOnce(new Error('observed second prepare'));
+      await expect(
+        dispatch('desktop', process.execPath, ['launch', 'Test']).result,
+      ).rejects.toThrow('observed second prepare');
+      expect(
+        prepare.mock.calls[1]![0].allowProtectedWindowsSingleLinkGitVersionProbe,
+      ).toBeUndefined();
+    } finally {
+      prepare.mockRestore();
+      desktop.mockRestore();
+      launch.mockRestore();
+      await sessions.dispose();
+    }
+  });
+
+  const installed =
+    process.platform === 'win32' && process.env['SPRINT_CODER_TEST_PROTECTED_WINDOWS_GIT'] === '1'
+      ? ['Program Files', 'Program Files (x86)']
+          .map((dir) =>
+            join(parse(getTrustedWindowsSystemDirectory()).root, dir, 'Git', 'cmd', 'git.exe'),
+          )
+          .find((path) => existsSync(path) && statSync(path).nlink === 1)
+      : undefined;
+  it.runIf(installed !== undefined).each(['git', installed!] as const)(
+    'binds the approval for %s and refuses non-sandboxed sessions before launch',
+    async (executable) => {
+      const other = new CommandRunner({ sandboxed: false });
+      const { workspace, boundary, approvals, prepare, sessions, dispatch, start } = await setup(
+        'managed',
+        other,
+      );
+      vi.stubEnv('PATH', dirname(installed!));
+      const begin = vi.spyOn(boundary.persistence, 'beginCommand');
+      try {
+        const base = { executable, argv: ['--version'], workspacePath: workspace };
+        const ordinary = await commandRunnerModule.prepareExecutionSpec(base);
+        const probe = await commandRunnerModule.prepareExecutionSpec({
+          ...base,
+          allowProtectedWindowsSingleLinkGitVersionProbe: true,
+        });
+        expect(probe.executionIdentityDigest).not.toBe(ordinary.executionIdentityDigest);
+        await expect(dispatch('version', executable, base.argv).result).rejects.toThrow(
+          'original sandbox',
+        );
+        const approved = approvals.get('version');
+        expect(approved).toBe(prepare.mock.calls[0]![0].spec);
+        expect(approved).toBe(start.mock.calls[0]![0]);
+        expect(approved).toMatchObject({ executionIdentityDigest: probe.executionIdentityDigest });
+        expect(begin).not.toHaveBeenCalled();
+        expect(boundary.persistence.startCommand).not.toHaveBeenCalled();
+        expect(sessions.activeTaskSessionCount(owner.taskId)).toBe(0);
+      } finally {
+        vi.unstubAllEnvs();
+        await sessions.dispose();
+      }
+    },
+  );
+
+  it('delivers each foreground result once and keeps queued, running, canceled and failed calls distinct', async () => {
+    const {
+      runner,
+      sessions,
+      prepare,
+      start,
+      dispatch,
+      append,
+      publish,
+      commandRows,
+      events,
+      boundary,
+    } = await setup();
+    const settled = vi.fn();
+    sessions.onSessionSettled(settled);
+    let finish = () => {};
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.spyOn(runner, 'run').mockImplementation(async (spec, options = {}) => {
+      const id = spec.argv[1]!;
+      if (id === 'failure') throw new Error('launch failed');
+      options.beforeSpawn?.();
+      options.onStarted?.({
+        executionId: id,
+        pid: 123,
+        startedAt: Date.now(),
+        processStartIdentity: id,
+        executionImageDigest: 'a'.repeat(64),
+        executionImageIdentity: id,
+      });
+      if (id === 'stop') await gate;
+      const text = id === 'empty' ? '' : id;
+      if (text)
+        await options.onBatch?.([{ seq: 1, stream: 'stdout', text, byteLength: text.length }]);
+      const canceled = options.signal?.aborted === true;
+      return {
+        executionId: id,
+        exitCode: id === 'nonzero' ? 7 : 0,
+        signal: null,
+        canceled,
+        termination: canceled ? 'cooperative' : 'natural',
+        durationMs: 1,
+        outputBytes: text.length,
+        truncated: false,
+      };
+    });
+    const run = (id: string) => dispatch(id, process.execPath, ['-e', id]);
+    const verify = (id: string, state: string, exitCode: number | null, stdout: string) => {
+      const row = prepare.mock.calls.find(([input]) => input.callId === id)![0];
+      const sessionId = start.mock.calls.find(([spec]) => spec === row.spec)![3]!;
+      expect(sessions.poll(sessionId, owner).state).toBe(state);
+      expect(commandRows.get(row.id)?.state).toBe(state);
+      expect(
+        append.mock.calls
+          .filter(([batch]) => batch.commandId === row.id)
+          .flatMap(([batch]) => batch.chunks.map((chunk) => chunk.text))
+          .join(''),
+      ).toBe(stdout);
+      const complete = vi.mocked(boundary.persistence.completeCommand).mock;
+      const index = complete.calls.findIndex(([input]) => input.commandId === row.id);
+      expect(complete.calls[index]![0]).toMatchObject({
+        state,
+        exitCode,
+        outputBytes: stdout.length,
+      });
+      const event = complete.results[index]!.value.event;
+      expect(event.type).toBe('command.completed');
+      expect(publish.mock.calls.filter(([published]) => published === event)).toHaveLength(1);
+    };
+    try {
+      for (const id of ['version', 'second', 'nonzero', 'empty']) {
+        const { result, consume } = run(id);
+        const exitCode = id === 'nonzero' ? 7 : 0;
+        const stdout = id === 'empty' ? '' : id;
+        await expect(result).resolves.toMatchObject({ stdout, exitCode, canceled: false });
+        expect(consume).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ stdout, exitCode }),
+        );
+        verify(id, 'exited', exitCode, stdout);
+        expect(sessions.activeTaskSessionCount(owner.taskId)).toBe(0);
+      }
+      const stopping = run('stop');
+      await vi.waitFor(() => expect(boundary.persistence.startCommand).toHaveBeenCalledTimes(5));
+      const failure = run('failure');
+      const failed = expect(failure.result).rejects.toThrow('launch failed');
+      await vi.waitFor(() =>
+        expect(events).toContainEqual(
+          expect.objectContaining({ callId: 'failure', state: 'queued' }),
+        ),
+      );
+      expect(commandRows.get(prepare.mock.calls[4]![0].id)?.state).toBe('running');
+      expect(commandRows.get(prepare.mock.calls[5]![0].id)?.state).toBe('prepared');
+      expect(start).toHaveBeenCalledTimes(5);
+      const stopped = sessions.terminateTaskCommands(owner.taskId);
+      finish();
+      await stopped;
+      await expect(stopping.result).resolves.toMatchObject({ canceled: true, exitCode: 0 });
+      expect(stopping.consume).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ canceled: true, stdout: 'stop' }),
+      );
+      await failed;
+      verify('stop', 'canceled', 0, 'stop');
+      verify('failure', 'failed', null, '');
+      expect(failure.consume).not.toHaveBeenCalled();
+      expect(settled).toHaveBeenCalledTimes(6);
+      expect(boundary.persistence.completeCommand).toHaveBeenCalledTimes(6);
+      expect(sessions.activeTaskSessionCount(owner.taskId)).toBe(0);
+    } finally {
+      finish();
+      await sessions.dispose();
+    }
+  });
+});
 
 describe('managed command policy changes (issue #885)', () => {
   it.skipIf(process.platform !== 'win32')(

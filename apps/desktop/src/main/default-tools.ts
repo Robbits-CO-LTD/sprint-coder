@@ -720,7 +720,21 @@ export function registerCommandRunnerTool(
         mode === 'sandboxed' && process.platform === 'darwin' && workspace.source === 'project'
           ? command.persistence.getTurnWorkspaceRootIdentities(context.turnId)
           : undefined;
-      const prepareSpec = (argv: readonly string[]) =>
+      // The Windows Git version check runs only without network; every other sandboxed command has it.
+      const gitVersionProbe = (argv: readonly string[]) =>
+        process.platform === 'win32' &&
+        definition.toolId === MANAGED_EXEC_COMMAND_TOOL.toolId &&
+        commandRunner.isSandboxed === true &&
+        !fullAccess &&
+        !escalated &&
+        caller === undefined &&
+        externalCwd === undefined &&
+        workspace.roots.length === 1 &&
+        roots.length === 1 &&
+        argv.length === 1 &&
+        argv[0] === '--version' &&
+        /(?:^|[\\/])git(?:[.]exe)?$/iu.test(executable);
+      const prepareSpec = (argv: readonly string[], initial = false) =>
         prepareExecutionSpec({
           rootId: selected.rootId,
           workspacePath: root.path,
@@ -743,10 +757,14 @@ export function registerCommandRunnerTool(
             managed &&
             mode === 'sandboxed' &&
             !caller &&
+            !(initial && gitVersionProbe(argv)) &&
             process.platform !== 'linux' &&
             command.canUseCommandNetwork?.(context) !== false,
+          ...(initial && gitVersionProbe(argv)
+            ? { allowProtectedWindowsSingleLinkGitVersionProbe: true }
+            : {}),
         });
-      let spec = await prepareSpec(args);
+      let spec = await prepareSpec(args, true);
       await rejectWindowsSandboxedNodeTestIsolationWithVersion(
         spec.absoluteExecutable,
         spec.argv,

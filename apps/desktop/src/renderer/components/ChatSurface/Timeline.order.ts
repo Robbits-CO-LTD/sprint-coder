@@ -85,7 +85,9 @@ export function timelineOrder(
         (!running &&
           reply &&
           replies.get(turnId) === reply &&
-          (!terminals || terminals.get(turnId) === reply)))
+          ('kind' in order.conclusion
+            ? !terminals?.get(turnId)
+            : !terminals || terminals.get(turnId) === reply)))
         ? projectDisplaySlices(order, owner, ids, () => (offset) => offset)
         : null;
     if (!parts) {
@@ -107,7 +109,7 @@ export function timelineOrder(
       if (part.kind === 'command') return { kind: 'command', card: group.get(part.commandId)! };
       return part;
     });
-    if (order?.conclusion?.summary && reply)
+    if (order?.conclusion && 'summary' in order.conclusion && order.conclusion.summary && reply)
       items.push({ kind: 'summary', content: reply.content });
     if (owner && assistants.get(owner.id)?.turnId === turnId) byReply.set(owner.id, items);
     else if (running) live = items;

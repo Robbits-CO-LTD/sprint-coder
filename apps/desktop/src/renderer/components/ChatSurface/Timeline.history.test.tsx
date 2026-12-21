@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
+import { createHash, webcrypto } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   formatGraphInlineMarker,
+  turnSnapshotSchema,
   type TurnEvent,
   type TurnSnapshot,
 } from '@sprint-coder/contracts';
@@ -726,6 +728,7 @@ function orderedReply(first: string, second: string, last: string, split = false
   });
   useAppStore.setState({
     selectedTaskId: taskId,
+    draftByTask: { [taskId]: '' },
     messagesByTask: { [taskId]: [message({ id: 'u' }), answer] },
     terminalTurnsByTask: { [taskId]: new Map([[turnId, answer]]) },
     commandsByTask: { [taskId]: [commandCard('one'), commandCard('two')] },
@@ -931,6 +934,52 @@ describe.each(['normal', 'legacy', 'ordered', 'split'])('bound draft %s', (kind)
     }, true);
   });
 
+  it.each(['', '\n\n[internal]: https://example.org/private'])(
+    'shows the complete actionable body with suffix %s',
+    async (suffix) => {
+      const raw = draftSource.replace('[参照][guide]', '確認') + suffix;
+      draftRow(kind, raw);
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal('navigator', { clipboard: { writeText } });
+      await render(async (root) => {
+        const wrap = root.querySelector('.md-pre-wrap')!;
+        expect(wrap.textContent).toContain('team/repo');
+        expect(wrap.textContent).toContain('配色ボタン');
+        expect(wrap.textContent).toContain('確認');
+        expect.soft(wrap.textContent).toContain('確認' + suffix);
+        await act(async () => wrap.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+        expect(writeText).toHaveBeenCalledExactlyOnceWith(raw);
+        await act(async () => transfer(root)!.click());
+        expect(root.querySelector('textarea')?.value).toBe(raw);
+      }, true);
+    },
+  );
+
+  it('shows the unused definition before either draft action', async () => {
+    const raw = draftSource + '\n\n[internal]: https://example.org/private';
+    draftRow(kind, raw);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    await render(async (root) => {
+      expect(root.querySelector('pre code')?.textContent).toBe(raw);
+      expect(root.textContent?.split('配色ボタン')).toHaveLength(2);
+      expect(root.textContent?.split('個別の承認')).toHaveLength(2);
+      await toggleDraft(root, 'プレビューを表示');
+      expect(root.textContent).not.toContain('個別の承認');
+      expect(root.textContent).not.toContain('[internal]');
+      expect(transfer(root)).toBeUndefined();
+      expect(root.querySelector('.md-copy-btn')).toBeNull();
+      await toggleDraft(root, '起票案の原文を表示');
+      expect(root.textContent?.split('個別の承認')).toHaveLength(2);
+      expect(writeText).not.toHaveBeenCalled();
+      expect(root.querySelector('textarea')?.value).toBe('');
+      await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
+      await act(async () => transfer(root)!.click());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(raw);
+      expect(root.querySelector('textarea')?.value).toBe(raw);
+    }, true);
+  });
+
   it('keeps both proposals visible without a combined action', async () => {
     draftRow(kind, draftSource + '\n' + draftSource);
     await render((root) => {
@@ -940,7 +989,7 @@ describe.each(['normal', 'legacy', 'ordered', 'split'])('bound draft %s', (kind)
     });
   });
 
-  it.each(['switch', 'typed', 'lost', 'generation', 'answer'])(
+  it.each(['switch', 'typed', 'unread', 'lost', 'generation', 'answer'])(
     'invalidates both actions before render: %s',
     async (change) => {
       draftRow(kind);
@@ -954,6 +1003,7 @@ describe.each(['normal', 'legacy', 'ordered', 'split'])('bound draft %s', (kind)
         const state = useAppStore.getState();
         await act(async () => {
           if (change === 'typed') useAppStore.setState({ draftByTask: { 'task-1': '既入力' } });
+          if (change === 'unread') useAppStore.setState({ draftByTask: {} });
           if (change === 'switch') useAppStore.setState({ selectedTaskId: 'other' });
           if (change === 'lost') useAppStore.setState({ terminalTurnsByTask: {} });
           if (change === 'generation')
@@ -965,9 +1015,9 @@ describe.each(['normal', 'legacy', 'ordered', 'split'])('bound draft %s', (kind)
           apply.click();
         });
         expect(writeText).not.toHaveBeenCalled();
-        expect(useAppStore.getState().draftByTask['task-1'] ?? '').toBe(
-          change === 'typed' ? '既入力' : '',
-        );
+        const draft = useAppStore.getState().draftByTask['task-1'];
+        if (change === 'unread') expect(draft).toBeUndefined();
+        else expect(draft).toBe(change === 'typed' ? '既入力' : '');
         expect(root.textContent).not.toContain('コピーしました');
       }, true);
     },
@@ -996,6 +1046,7 @@ it.each([true, false])('bound draft resolves its own note once (shared %s)', asy
   const writeText = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal('navigator', { clipboard: { writeText } });
   await render(async (root) => {
+    await toggleDraft(root, 'プレビューを表示');
     const refs = Array.from(root.querySelectorAll('.md-body > p sup'));
     const tail = '本文: [参照][guide] 参照1';
     expect(refs.map((n) => n.parentElement?.textContent)).toEqual(
@@ -1004,6 +1055,9 @@ it.each([true, false])('bound draft resolves its own note once (shared %s)', asy
     expect(refs.map((n) => n.textContent)).toEqual(shared ? ['1', '1'] : ['1']);
     expect(root.querySelectorAll('[data-footnotes] li')).toHaveLength(1);
     expect(root.textContent?.split('固有補足')).toHaveLength(2);
+    expect(transfer(root)).toBeUndefined();
+    await toggleDraft(root, '起票案の原文を表示');
+    expect(root.querySelector('pre code')?.textContent).toBe(value);
     await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
     expect(writeText).toHaveBeenCalledExactlyOnceWith(value);
     await act(async () => transfer(root)!.click());
@@ -1032,18 +1086,20 @@ it.each(['reject', 'missing', 'late'])('bound draft never confirms a %s copy', a
       });
     expect(root.textContent).not.toContain('コピーしました');
     expect(root.textContent).toContain('配色ボタン');
-    expect(useAppStore.getState().draftByTask['task-1'] ?? '').toBe('');
+    expect(useAppStore.getState().draftByTask['task-1']).toBe('');
   });
 });
 
-it('binds a dedicated copy to the original, even if the displayed text changes', async () => {
+it('rejects both actions if the visible source has changed', async () => {
   draftRow('normal');
   const writeText = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal('navigator', { clipboard: { writeText } });
   await render(async (root) => {
     root.querySelector('pre code')!.textContent = '表示だけ変更';
     await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
-    expect(writeText).toHaveBeenCalledExactlyOnceWith(draftSource);
+    await act(async () => transfer(root)!.click());
+    expect(writeText).not.toHaveBeenCalled();
+    expect(useAppStore.getState().draftByTask['task-1']).toBe('');
   });
 });
 
@@ -1082,12 +1138,351 @@ it('withholds the action while the projected tail is streaming', async () => {
     expect(transfer(root)).toBeUndefined();
   });
 });
+it.each(['', '通知', '通知\n\n[送信先](https://example.org)'])(
+  'keeps the same card after cancellation (%s)',
+  async (notice) => {
+    const taskId = 'task-1',
+      turnId = 'turn-1';
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    useAppStore.setState({ selectedTaskId: taskId });
+    send({ type: 'turn.accepted', taskId, turnId, seq: 1, userMessage: message({ id: 'u' }) });
+    send({ type: 'message.delta', taskId, turnId, seq: 2, messageId: 'a', delta: '説明通知' });
+    send({
+      type: 'command.started',
+      taskId,
+      turnId,
+      seq: 3,
+      command: { ...commandCard('one').command, state: 'running' },
+    });
+    send({
+      type: 'command.completed',
+      taskId,
+      turnId,
+      seq: 4,
+      command: { ...commandCard('one').command, state: 'exited', exitCode: 0 },
+    });
+    await render(async (root) => {
+      const card = root.querySelector('.command-card')!;
+      expect(card).toBeTruthy();
+      await act(async () =>
+        card.querySelector<HTMLButtonElement>('footer button:last-child')!.click(),
+      );
+      const log = card.querySelector<HTMLElement>('[role=log]')!;
+      log.scrollTop = 12;
+      await act(async () => {
+        send({
+          type: 'turn.completed',
+          taskId,
+          turnId,
+          seq: 5,
+          state: 'canceled',
+          diff: [],
+          message: message({
+            id: 'a',
+            author: 'assistant',
+            content: '説明通知' + (notice ? '\n\n' + notice : ''),
+          }),
+        });
+      });
+      expect(root.querySelectorAll('.command-card')).toHaveLength(1);
+      const current = root.querySelector('.command-card')!;
+      expect.soft(current === card).toBe(true);
+      expect.soft(current.querySelector('[role=log]') === log).toBe(true);
+      expect.soft(current.querySelector<HTMLElement>('[role=log]')?.scrollTop).toBe(12);
+      const rows = Array.from(root.querySelectorAll('.msg-assistant,.command-card'));
+      expect(rows.map((row) => (row === current ? 'card' : row.textContent))).toEqual(
+        notice
+          ? ['説明通知', 'card', notice === '通知' ? '通知' : '通知送信先']
+          : ['説明通知', 'card'],
+      );
+      if (notice.includes('[送信先]')) {
+        expect(rows[2]?.querySelector('a')?.textContent).toBe('送信先');
+      }
+      expect(transfer(root)).toBeUndefined();
+    });
+  },
+);
+
 const fencedDraft = [fence + 'text', draftSource, fence].join('\n');
+async function toggleDraft(root: HTMLElement, label: string) {
+  const button = Array.from(root.querySelectorAll('button')).find((b) => b.textContent === label);
+  expect(button).toBeDefined();
+  await act(async () => button!.click());
+}
+
 function transfer(root: HTMLElement) {
   return Array.from(root.querySelectorAll('button')).find(
     (button) => button.textContent === '起票案を入力欄に入れる',
   );
 }
+
+function mockCanceledHistory() {
+  const taskId = 'task-1';
+  const turnId = 'turn-1';
+  const base = {
+    activeTurn: null,
+    queued: [],
+    contextUsage: { usedTokens: 0, hardCapTokens: 100, fragments: [] },
+  };
+  vi.stubGlobal('crypto', webcrypto);
+
+  const prefix = '前置き説明\n\n~~~text\n記録\n~~~';
+  const notice =
+    'GitHubから結果を確認できませんでした。二重投稿を避けるため、再送する前にリポジトリのIssue一覧を確認してください。';
+  const content = prefix + '\n\n' + notice;
+  const card = commandCard('one').command;
+  const replyRows = [message({ id: 'u' }), message({ id: 'a', author: 'assistant', content })];
+  const finished = {
+    ...card,
+    state: 'exited',
+    exitCode: 0,
+    startedAt: card.createdAt,
+    finishedAt: card.createdAt,
+  };
+  const order = {
+    taskId,
+    turnId,
+    throughSeq: 3,
+    parts: [
+      { kind: 'text', seq: 2, messageId: 'a', length: prefix.length },
+      { kind: 'command', seq: 3, commandId: card.id },
+    ],
+    conclusion: {
+      kind: 'cancel',
+      messageId: 'a',
+      seq: 5,
+      contentSha256: createHash('sha256').update(content, 'utf16le').digest('hex'),
+    },
+  };
+  const saved = {
+    ...base,
+    lastSeq: 5,
+    knownTurnIds: [turnId],
+    displayOrders: [order],
+    terminalTurns: [],
+  };
+  const snapshot = vi.fn(async (id: string): Promise<TurnSnapshot | null> =>
+    turnSnapshotSchema.parse(id === taskId ? saved : { ...base, lastSeq: 0 }),
+  );
+  const messages = vi.fn(async (id: string) =>
+    id === taskId ? replyRows.map((row) => ({ ...row })) : [],
+  );
+  const list = vi.fn(async (id: string) => (id === taskId ? [{ ...finished }] : []));
+  const subscribe = vi.fn((_id: string, _listener: (event: TurnEvent) => void) => () => undefined);
+  vi.stubGlobal('sprintCoder', {
+    turns: { snapshot, subscribe },
+    tasks: { messages, getDraft: async () => '' },
+    commands: {
+      list,
+      outputTail: async () => ({ items: [] }),
+      outputPage: async () => ({
+        items: [{ seq: 1, stream: 'stdout', text: '出力\n'.repeat(40) }],
+        nextAfterSeq: 1,
+        eof: true,
+      }),
+    },
+  });
+  return { base, saved, order, notice, replyRows, snapshot, messages, list, subscribe };
+}
+
+function canceledRows(root: HTMLElement) {
+  return Array.from(
+    root.querySelectorAll('.msg-assistant p, .msg-assistant pre, .command-card__purpose'),
+    (node) => node.textContent,
+  );
+}
+
+it('keeps an expanded cancellation card in place across a sequence gap', async () => {
+  const { saved, order, notice, snapshot, subscribe } = mockCanceledHistory();
+  const { taskId } = order;
+  await useAppStore.getState().selectTask(taskId);
+  let finishSnapshot!: (value: TurnSnapshot) => void;
+  snapshot.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finishSnapshot = resolve;
+    }),
+  );
+  await render(async (root) => {
+    const card = root.querySelector('.command-card')!;
+    await act(async () =>
+      card.querySelector<HTMLButtonElement>('footer button:last-child')!.click(),
+    );
+    const expanded = () => root.querySelector<HTMLElement>('.command-card__expanded [role=log]');
+    const log = expanded()!;
+    expect(log.textContent).toContain('出力');
+    log.scrollTop = 12;
+    const check = () => {
+      expect(canceledRows(root)).toEqual(['前置き説明', '記録\n', 'one', notice]);
+      expect(root.querySelector('.command-card')).toBe(card);
+      expect(expanded()).toBe(log);
+      expect(log.scrollTop).toBe(12);
+      expect(transfer(root)).toBeUndefined();
+    };
+    check();
+    const listener = subscribe.mock.calls[0]![1];
+    await act(async () => listener({ type: 'queue.changed', taskId, seq: 7, queued: [] }));
+    expect(useAppStore.getState().loadingMessages).toBe(true);
+    check();
+    await act(async () => {
+      finishSnapshot(turnSnapshotSchema.parse({ ...saved, lastSeq: 7 }));
+      await vi.waitFor(() => expect(useAppStore.getState().lastSeqByTask[taskId]).toBe(7));
+    });
+    check();
+  });
+});
+
+it.each(['null', 'rejected', 'changed'])(
+  'falls back on an unverified same-Task cancellation (%s)',
+  async (mode) => {
+    const { order, notice, snapshot, messages, replyRows } = mockCanceledHistory();
+    const { taskId, turnId } = order;
+    const select = useAppStore.getState().selectTask;
+    await select(taskId);
+    expect(useAppStore.getState().displayOrdersByTask[taskId]?.get(turnId)).toEqual(order);
+    if (mode === 'null') snapshot.mockResolvedValueOnce(null);
+    if (mode === 'rejected') snapshot.mockRejectedValueOnce(new Error('snapshot unavailable'));
+    if (mode === 'changed')
+      messages.mockResolvedValueOnce(
+        replyRows.map((row) => ({ ...row, content: row.content.replace('前置き', '差替え') })),
+      );
+    await select(taskId);
+    expect(useAppStore.getState().displayOrdersByTask[taskId]?.get(turnId)).toBeUndefined();
+    await render((root) => {
+      const text = mode === 'changed' ? '差替え説明' : '前置き説明';
+      expect(canceledRows(root)).toEqual(['one', text, '記録\n', notice]);
+      expect(transfer(root)).toBeUndefined();
+    });
+  },
+);
+
+it('isolates rejected history reads on selection', async () => {
+  const { base, order, notice, replyRows, snapshot, messages, list, subscribe } =
+    mockCanceledHistory();
+  const { taskId, turnId } = order;
+  const select = useAppStore.getState().selectTask;
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+
+  // Only the second snapshot of A fails. Both list reads still return fresh, identical rows.
+  async function readCanceled(reject: boolean) {
+    if (reject) snapshot.mockRejectedValueOnce(new Error('snapshot unavailable'));
+    const selection = select(taskId);
+    const pending = useAppStore.getState();
+    await selection;
+    if (reject) {
+      expect.soft(pending.loadingMessages).toBe(true);
+      expect.soft(pending.messagesByTask[taskId]).toEqual(replyRows);
+      expect.soft(pending.lastSeqByTask[taskId]).toBe(5);
+      expect.soft(pending.displayOrdersByTask[taskId]?.get(turnId)?.conclusion).toBeUndefined();
+    }
+    const state = useAppStore.getState();
+    expect(state.messagesByTask[taskId]).toEqual(replyRows);
+    expect(state.commandsByTask[taskId]?.map((row) => row.command.id)).toEqual(['one']);
+    expect(state.lastSeqByTask[taskId]).toBe(5);
+    const proof = state.displayOrdersByTask[taskId]?.get(turnId)?.conclusion;
+    await render(async (root) => {
+      const rows = canceledRows(root);
+      const text = ['前置き説明', '記録\n'];
+      if (reject) {
+        expect.soft({ proof, rows }).toEqual({ proof: undefined, rows: ['one', ...text, notice] });
+      } else {
+        expect(proof).toEqual(order.conclusion);
+        expect(rows).toEqual([...text, 'one', notice]);
+      }
+      expect(root.querySelectorAll('[data-testid="command-card"]')).toHaveLength(1);
+      expect(transfer(root)).toBeUndefined();
+      const copies = root.querySelectorAll<HTMLButtonElement>('.msg-assistant .md-copy-btn');
+      expect(copies).toHaveLength(1);
+      writeText.mockClear();
+      await act(async () => copies[0]!.click());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith('記録\n');
+    });
+  }
+  await readCanceled(false);
+  await select('other');
+  await readCanceled(true);
+  await readCanceled(false);
+  for (const read of [snapshot, messages, list])
+    expect(read.mock.calls).toEqual([[taskId], ['other'], [taskId], [taskId]]);
+
+  // Each first selection starts with an unread draft. Persist only into this in-memory backend.
+  async function readDraft(saved: string, reject = false) {
+    useAppStore.setState(initial, true);
+    const getDraft = vi.fn(async () => saved);
+    if (reject) getDraft.mockRejectedValueOnce(new Error('draft unavailable'));
+    const setDraft = vi.fn(async (id: string, value: string) => {
+      if (id === taskId) saved = value;
+    });
+    const reply = message({ id: 'a', author: 'assistant', content: draftSource });
+    vi.stubGlobal('sprintCoder', {
+      tasks: { messages: async () => [message({ id: 'u' }), reply], getDraft, setDraft },
+      commands: { list: async () => [] },
+      turns: {
+        subscribe,
+        snapshot: async () =>
+          turnSnapshotSchema.parse({
+            ...base,
+            lastSeq: 3,
+            knownTurnIds: [turnId],
+            terminalTurns: [{ turnId, state: 'completed', assistantMessageId: reply.id }],
+          }),
+      },
+    });
+    await select(taskId);
+    expect(getDraft).toHaveBeenCalledExactlyOnceWith(taskId);
+    expect(useAppStore.getState().terminalTurnsByTask[taskId]?.get(turnId)).toBe(reply);
+    const before = saved;
+    const allowed = !reject && before === '';
+    const expected = allowed ? draftSource : before;
+    const draft = () => useAppStore.getState().draftByTask[taskId];
+    await render(async (root) => {
+      const input = () => root.querySelector('textarea')!.value;
+      expect(draft()).toBe(reject ? undefined : before);
+      expect(input()).toBe(reject ? '' : before);
+      expect(root.textContent?.split('配色ボタン')).toHaveLength(2);
+      const copies = root.querySelectorAll<HTMLButtonElement>('.msg-assistant .md-copy-btn');
+      const buttons = Array.from(root.querySelectorAll('button')).filter(
+        (button) => button.textContent === '起票案を入力欄に入れる',
+      );
+      writeText.mockClear();
+      if (copies[0]) await act(async () => copies[0]!.click());
+      const button = buttons[0];
+      if (button && !button.disabled) await act(async () => button.click());
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(401);
+      });
+      const after = { store: draft(), input: input(), saved, writes: setDraft.mock.calls.slice() };
+      await act(async () => select(taskId));
+      const recovered = {
+        store: draft(),
+        input: input(),
+        saved,
+        reads: getDraft.mock.calls.length,
+      };
+      const actions = { copies: copies.length, copied: writeText.mock.calls, uses: buttons.length };
+      expect.soft({ ...actions, after, recovered }, reject ? 'unread' : 'read').toEqual({
+        copies: allowed ? 1 : 0,
+        copied: allowed ? [[draftSource]] : [],
+        uses: allowed ? 1 : 0,
+        after: {
+          store: reject ? undefined : expected,
+          input: reject ? '' : expected,
+          saved: expected,
+          writes: allowed ? [[taskId, draftSource]] : [],
+        },
+        recovered: { store: expected, input: expected, saved: expected, reads: reject ? 2 : 1 },
+      });
+    }, true);
+  }
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    await readDraft('既入力');
+    await readDraft('');
+    await readDraft('既入力', true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it.each([true, false])(
   'requires positive completion after restore (ordered %s)',
@@ -1127,7 +1522,7 @@ it.each([true, false])(
         previous.click();
         await pending;
       });
-      expect(useAppStore.getState().draftByTask[taskId] ?? '').toBe('');
+      expect(useAppStore.getState().draftByTask[taskId]).toBe('');
       expect(transfer(root)).toBeDefined();
       for (terminalTurns of [
         [],
@@ -1220,7 +1615,7 @@ it.each([
         });
       } else expect(button).toBeUndefined();
       const expected = ['typed', 'existing'].includes(mode) ? '既入力' : '';
-      expect(useAppStore.getState().draftByTask['task-1'] ?? '').toBe(expected);
+      expect(useAppStore.getState().draftByTask['task-1']).toBe(expected);
       expect(root.querySelector('textarea')?.value).toBe(expected);
     },
     true,
@@ -1243,6 +1638,7 @@ describe.each(['normal', 'ordered'])('single fence line endings in %s', (kind) =
     await render(async (root) => {
       const code = body + '\n';
       expect(root.querySelector('pre')?.textContent).toBe(code);
+      expect(root.textContent).not.toContain('個別の承認');
       await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
       expect(writeText).toHaveBeenCalledExactlyOnceWith(code);
       expect(transfer(root)).toBeDefined();
@@ -1253,6 +1649,32 @@ describe.each(['normal', 'ordered'])('single fence line endings in %s', (kind) =
       expect(root.querySelector('textarea')?.value).toBe(original.replace(/\r\n?/g, '\n'));
     }, true);
   });
+});
+
+describe.each(['normal', 'ordered'])('fenced transfer in %s', (kind) => {
+  it.each(['changed', 'missing', 'duplicate', 'line-ending', 'occupied'])(
+    'rechecks the visible code and draft at click time (%s)',
+    async (change) => {
+      draftRow(kind, fencedDraft);
+      await render(async (root) => {
+        const button = transfer(root)!;
+        const pre = root.querySelector('pre')!;
+        const code = pre.querySelector('code')!;
+        expect(pre.textContent).toBe(draftSource + '\n');
+        const input = change === 'occupied' ? '入力済み' : '';
+        await act(async () => {
+          if (change === 'missing') code.remove();
+          if (change === 'duplicate') pre.after(pre.cloneNode(true));
+          if (change === 'changed') code.textContent = draftSource.replace('配色', '変更') + '\n';
+          if (change === 'line-ending') code.textContent = draftSource.replace('\n', '\r\n') + '\n';
+          if (input) useAppStore.setState({ draftByTask: { 'task-1': input } });
+          button.click();
+        });
+        expect(useAppStore.getState().draftByTask['task-1']).toBe(input);
+        expect(root.querySelector('textarea')?.value).toBe(input);
+      }, true);
+    },
+  );
 });
 
 it('transfers the single fenced draft and leaves the copy action on its original code', async () => {
@@ -1950,7 +2372,7 @@ function goalCardAnswer(
   const taskId = 'task-1',
     turnId = 'turn-1';
   const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
-  useAppStore.setState({ selectedTaskId: taskId });
+  useAppStore.setState({ selectedTaskId: taskId, draftByTask: { [taskId]: '' } });
   const summary = mode === 'summary' || mode === 'corrupt';
   const report =
     fence +
@@ -1997,7 +2419,7 @@ function goalCardAnswer(
   });
   const order = useAppStore.getState().displayOrdersByTask[taskId]!.get(turnId)!;
   if (mode === 'corrupt') expect(order.conclusion).toBeUndefined();
-  else expect(order.conclusion?.summary).toBe(summary);
+  else expect(order.conclusion).toMatchObject({ summary });
   return order;
 }
 
@@ -2013,7 +2435,11 @@ it.each(['normal', 'ordered', 'split'])(
         Array.from(root.querySelectorAll('.msg-assistant'), (row) => row.textContent).join('');
       expect(text()).toContain('team/__private');
       expect(text()).not.toContain('team/private');
-      expect(root.querySelector('.md-pre-wrap strong')?.textContent).toBe('確認');
+      await toggleDraft(root, 'プレビューを表示');
+      expect(root.querySelector('strong')?.textContent).toBe('確認');
+      expect(transfer(root)).toBeUndefined();
+      await toggleDraft(root, '起票案の原文を表示');
+      expect(root.querySelector('pre code')?.textContent).toBe(value);
       await act(async () => root.querySelector<HTMLButtonElement>('.md-copy-btn')!.click());
       expect(writeText).toHaveBeenCalledExactlyOnceWith(value);
       await act(async () => transfer(root)!.click());
@@ -2071,7 +2497,7 @@ it.each(['valid', 'omitted', 'corrupt'] as const)(
     const order = goalCardAnswer('説明', literalDraft, mode === 'corrupt' ? 'corrupt' : 'summary');
     if (mode === 'omitted') {
       const { conclusion, ...without } = order;
-      expect(conclusion?.summary).toBe(true);
+      expect(conclusion).toMatchObject({ summary: true });
       useAppStore.setState({ displayOrdersByTask: { 'task-1': new Map([['turn-1', without]]) } });
     }
     await render((root) => {
@@ -2102,7 +2528,7 @@ it('rejects stale draft actions when an order stops matching its answer', async 
       copy.click();
     });
     expect(writeText).not.toHaveBeenCalled();
-    expect(useAppStore.getState().draftByTask['task-1'] ?? '').toBe('');
+    expect(useAppStore.getState().draftByTask['task-1']).toBe('');
     expect(transfer(root)).toBeUndefined();
   });
 });
@@ -2337,6 +2763,215 @@ it('keeps recorded stop and reasonless failure beside the historical Turn', asyn
   });
 });
 
+async function toggleDiagnostic(details: HTMLDetailsElement, open = true) {
+  await act(async () => {
+    const toggled = new Promise<void>((resolve) =>
+      details.addEventListener('toggle', () => resolve(), { once: true }),
+    );
+    details.open = open;
+    await toggled;
+  });
+}
+
+it('looks up an older failure without a history reason after a retry and a successful Turn', async () => {
+  const taskId = 'task-1';
+  const getFailureDiagnostic = vi.fn(async ({ turnId }: { turnId: string }) =>
+    turnId === 'older' ? JSON.stringify({ providerCode: 'request_timeout' }) : null,
+  );
+  vi.stubGlobal('sprintCoder', { runtime: { getFailureDiagnostic } });
+  useAppStore.setState({
+    messagesByTask: {
+      [taskId]: [
+        message({ id: 'first', turnId: 'older', content: 'first request' }),
+        message({ id: 'retry-request', turnId: 'retry', content: 'retry request' }),
+      ],
+    },
+    turnOutcomesByTask: {
+      [taskId]: new Map([
+        ['older', 'failed'],
+        ['retry', 'failed'],
+      ]),
+    },
+  });
+  await render(async (container) => {
+    const send = (event: TurnEvent) => handleTurnEvent(taskId, event, useAppStore.setState);
+    await act(async () => {
+      send({
+        type: 'turn.accepted',
+        taskId,
+        turnId: 'ok',
+        seq: 1,
+        userMessage: message({ id: 'ok-request', turnId: 'ok' }),
+      });
+      send({
+        type: 'turn.completed',
+        taskId,
+        turnId: 'ok',
+        seq: 2,
+        state: 'completed',
+        diff: [],
+        message: message({
+          id: 'ok-answer',
+          turnId: 'ok',
+          author: 'assistant',
+          content: 'finished',
+        }),
+      });
+    });
+    const details = container.querySelectorAll<HTMLDetailsElement>(
+      'details.turn-failure-diagnostic',
+    );
+    expect(details).toHaveLength(2);
+    expect(container.textContent).toContain('finished');
+    expect(getFailureDiagnostic).not.toHaveBeenCalled();
+    await toggleDiagnostic(details[1]!);
+    await toggleDiagnostic(details[0]!);
+    expect(getFailureDiagnostic.mock.calls).toEqual([
+      [{ taskId, turnId: 'retry' }],
+      [{ taskId, turnId: 'older' }],
+    ]);
+    expect(details[0]!.textContent).toContain('request_timeout');
+    expect(details[1]!.textContent).not.toContain('request_timeout');
+    expect(details[1]!.textContent).toContain('保存された失敗診断がありません');
+    expect(details[1]!.textContent).not.toContain('取得できません');
+    expect(details[1]!.textContent).toContain('直前の操作結果');
+  });
+});
+
+it('distinguishes unavailable diagnostic retrieval from a missing record', async () => {
+  const taskId = 'task-1';
+  const turnId = 'failed';
+  vi.stubGlobal('sprintCoder', { runtime: {} });
+  useAppStore.setState({
+    messagesByTask: { [taskId]: [message({ id: 'failed', turnId })] },
+    turnOutcomesByTask: { [taskId]: new Map([[turnId, 'failed']]) },
+  });
+  await render(async (container) => {
+    const details = container.querySelector<HTMLDetailsElement>('details.turn-failure-diagnostic');
+    expect(details).not.toBeNull();
+    await toggleDiagnostic(details!);
+    expect(details!.textContent).toContain('この環境では失敗診断を取得できません');
+    expect(details!.textContent).not.toContain('保存された失敗診断がありません');
+  });
+});
+
+it('retries diagnostic retrieval for the same failed Turn rather than claiming no record', async () => {
+  const taskId = 'task-1';
+  const turnId = 'failed';
+  const getFailureDiagnostic = vi
+    .fn()
+    .mockRejectedValueOnce(new Error('fixture unavailable'))
+    .mockResolvedValueOnce(JSON.stringify({ providerCode: 'request_timeout' }));
+  vi.stubGlobal('sprintCoder', { runtime: { getFailureDiagnostic } });
+  useAppStore.setState({
+    messagesByTask: { [taskId]: [message({ id: 'failed', turnId })] },
+    turnOutcomesByTask: { [taskId]: new Map([[turnId, 'failed']]) },
+  });
+  await render(async (container) => {
+    const details = container.querySelector<HTMLDetailsElement>('details.turn-failure-diagnostic')!;
+    await toggleDiagnostic(details);
+    expect(details.textContent).toContain('失敗診断を取得できませんでした');
+    expect(details.textContent).toContain('閉じて開くと再試行');
+    expect(details.textContent).not.toContain('fixture unavailable');
+    expect(details.textContent).not.toContain('保存された失敗診断がありません');
+    await toggleDiagnostic(details, false);
+    await toggleDiagnostic(details);
+    expect(details.textContent).toContain('request_timeout');
+    expect(details.textContent).not.toContain('取得できませんでした');
+    expect(getFailureDiagnostic.mock.calls).toEqual([[{ taskId, turnId }], [{ taskId, turnId }]]);
+  });
+});
+
+it.each(['resolve', 'reject'])('ignores a late diagnostic %s after reopening', async (outcome) => {
+  let settle!: () => void;
+  const pending = new Promise<string>((resolve, reject) => {
+    settle = () =>
+      outcome === 'resolve'
+        ? resolve('{"providerCode":"incomplete_response"}')
+        : reject(new Error('late'));
+  });
+  const getFailureDiagnostic = vi
+    .fn()
+    .mockReturnValueOnce(pending)
+    .mockResolvedValueOnce('{"providerCode":"request_timeout"}');
+  vi.stubGlobal('sprintCoder', { runtime: { getFailureDiagnostic } });
+  useAppStore.setState({
+    messagesByTask: { 'task-1': [message({ id: 'failed' })] },
+    turnFailuresByTask: { 'task-1': { 'turn-1': 'cli_failed' } },
+  });
+  await render(async (container) => {
+    const details = container.querySelector<HTMLDetailsElement>('details.turn-failure-diagnostic')!;
+    await toggleDiagnostic(details);
+    expect(details.textContent).toContain('診断を読み込んでいます');
+    await toggleDiagnostic(details, false);
+    await toggleDiagnostic(details);
+    expect(details.textContent).toContain('request_timeout');
+    await act(async () => settle());
+    expect(details.textContent).toContain('request_timeout');
+    expect(getFailureDiagnostic).toHaveBeenCalledTimes(2);
+  });
+});
+
+it('isolates an in-flight diagnostic across Task switches and reloads it on return', async () => {
+  const turnId = 'shared';
+  let resolveFirst!: (value: string) => void;
+  const getFailureDiagnostic = vi
+    .fn()
+    .mockReturnValueOnce(
+      new Promise<string>((resolve) => {
+        resolveFirst = resolve;
+      }),
+    )
+    .mockResolvedValueOnce('{"providerCode":"incomplete_response"}')
+    .mockResolvedValueOnce('{"providerCode":"request_timeout"}');
+  vi.stubGlobal('sprintCoder', {
+    runtime: { getFailureDiagnostic },
+    tasks: {
+      messages: async (taskId: string) => [
+        message({ taskId, turnId, id: 'same', content: taskId }),
+      ],
+    },
+    turns: {
+      snapshot: async () => ({
+        lastSeq: 2,
+        activeTurn: null,
+        queued: [],
+        turnOutcomes: [{ turnId, state: 'failed' }],
+      }),
+      subscribe: () => () => undefined,
+    },
+  });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  async function select(taskId: string) {
+    await act(async () => {
+      await useAppStore.getState().selectTask(taskId);
+      root.render(<Timeline taskId={taskId} />);
+    });
+    expect(container.textContent).toContain(taskId);
+    const details = container.querySelector<HTMLDetailsElement>('details.turn-failure-diagnostic')!;
+    expect(details.open).toBe(false);
+    expect(details.textContent).not.toContain('providerCode');
+    await toggleDiagnostic(details);
+  }
+  try {
+    await select('task-a');
+    await select('task-b');
+    await act(async () => resolveFirst('{"providerCode":"free_limit"}'));
+    expect(container.textContent).toContain('incomplete_response');
+    expect(container.textContent).not.toContain('free_limit');
+    await select('task-a');
+    expect(container.textContent).toContain('request_timeout');
+    expect(container.textContent).not.toContain('incomplete_response');
+    expect(getFailureDiagnostic.mock.calls).toEqual(
+      ['task-a', 'task-b', 'task-a'].map((taskId) => [{ taskId, turnId }]),
+    );
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it('shows each recorded outcome again after reselecting a saved history', async () => {
   const taskId = 'task-1';
   const msgs = [
@@ -2423,7 +3058,7 @@ it.each([
       expect(card?.querySelector('.run-stage-inline')?.textContent).toBe('未完了');
       expect(card?.querySelector('.run-elapsed')?.textContent).toBeTruthy();
       expect(root.textContent).toContain(
-        failureReason === undefined ? '原因は記録されていません' : '接続設定を開く',
+        failureReason === undefined ? '履歴には原因の記載がありません' : '接続設定を開く',
       );
     });
   },
@@ -2497,7 +3132,7 @@ it.each(['canceled', 'interrupted'] as const)(
   },
 );
 
-it('restores an explicit Stop result once on its own historical reply or request', async () => {
+it('keeps CLI stop failures separate from confirmed, unconfirmed and legacy cancellations', async () => {
   const entries = [
     {
       acceptance: { taskId: 'task-1', turnId: 'a', seq: 1 },
@@ -2516,11 +3151,18 @@ it('restores an explicit Stop result once on its own historical reply or request
       terminal: { state: 'canceled', seq: 12, stopOutcome: 'stop_confirmed' },
     },
   ];
+  const getFailureDiagnostic = vi.fn(async ({ turnId }: { turnId: string }) =>
+    turnId === 'saved' ? JSON.stringify({ failureStage: 'abnormal_exit' }) : null,
+  );
   vi.stubGlobal('sprintCoder', {
     turns: { readPersistentHistory: vi.fn().mockResolvedValue(entries) },
+    runtime: { getFailureDiagnostic },
   });
   useAppStore.setState({
     lastSeqByTask: { 'task-1': 10 },
+    turnFailuresByTask: {
+      'task-1': { saved: 'cli_stop_unconfirmed', missing: 'cli_stop_unconfirmed' },
+    },
     turnOutcomesByTask: {
       'task-1': new Map([
         ['a', 'canceled'],
@@ -2528,6 +3170,8 @@ it('restores an explicit Stop result once on its own historical reply or request
         ['c', 'canceled'],
         ['d', 'canceled'],
         ['old', 'canceled'],
+        ['saved', 'failed'],
+        ['missing', 'failed'],
       ]),
     },
     messagesByTask: {
@@ -2539,10 +3183,12 @@ it('restores an explicit Stop result once on its own historical reply or request
         message({ id: 'c1', turnId: 'c', content: 'Not this task' }),
         message({ id: 'd1', turnId: 'd', content: 'Future evidence' }),
         message({ id: 'old1', turnId: 'old', content: 'Legacy cancellation' }),
+        message({ id: 's', turnId: 'saved', content: 'Failed stop' }),
+        message({ id: 'm', turnId: 'missing', content: 'Failed stop without diagnostic' }),
       ],
     },
   });
-  await render((container) => {
+  await render(async (container) => {
     const markers = Array.from(
       container.querySelectorAll('[data-testid="persistent-stop-history"]'),
     );
@@ -2557,6 +3203,24 @@ it('restores an explicit Stop result once on its own historical reply or request
       'Not this task',
       'Future evidence',
       'Legacy cancellation',
+    ]);
+    const failures = container.querySelectorAll('[data-testid="turn-failure-marker"]');
+    expect(failures).toHaveLength(2);
+    for (const failure of failures) {
+      expect(failure.textContent).toContain('CLIが止まったか確認できませんでした');
+      expect(failure.textContent).toContain('アプリを再起動');
+    }
+    const details = container.querySelectorAll<HTMLDetailsElement>(
+      'details.turn-failure-diagnostic',
+    );
+    expect(details).toHaveLength(2);
+    for (const item of details) await toggleDiagnostic(item);
+    expect(details[0]!.textContent).toContain('abnormal_exit');
+    expect(details[1]!.textContent).toContain('保存された失敗診断がありません');
+    expect(details[1]!.textContent).not.toContain('停止した工程と原因は不明');
+    expect(getFailureDiagnostic.mock.calls).toEqual([
+      [{ taskId: 'task-1', turnId: 'saved' }],
+      [{ taskId: 'task-1', turnId: 'missing' }],
     ]);
   });
 });
@@ -2664,6 +3328,34 @@ it('shows a verified finite deadline in history without relabeling a different f
       '持続モード · 期限に到達',
       '失敗',
     ]);
+  });
+});
+
+it('keeps the deadline as the known cause without a failure reason or saved diagnostic', async () => {
+  const taskId = 'task-1';
+  const turnId = 'timer';
+  vi.stubGlobal('sprintCoder', {
+    runtime: { getFailureDiagnostic: vi.fn().mockResolvedValue(null) },
+    turns: {
+      readPersistentHistory: vi.fn().mockResolvedValue([
+        {
+          acceptance: { taskId, turnId, seq: 1, deadlineAtMs: 3000 },
+          terminal: { state: 'failed', seq: 2, deadlineReached: true },
+        },
+      ]),
+    },
+  });
+  useAppStore.setState({
+    lastSeqByTask: { [taskId]: 2 },
+    turnOutcomesByTask: { [taskId]: new Map([[turnId, 'failed']]) },
+    messagesByTask: { [taskId]: [message({ id: 'timer-message', turnId })] },
+  });
+  await render(async (container) => {
+    expect(container.textContent).toContain('持続モード · 期限に到達');
+    const details = container.querySelector<HTMLDetailsElement>('details.turn-failure-diagnostic')!;
+    await toggleDiagnostic(details);
+    expect(details.textContent).toContain('保存された失敗診断がありません');
+    expect(details.textContent).not.toContain('停止した工程と原因は不明');
   });
 });
 

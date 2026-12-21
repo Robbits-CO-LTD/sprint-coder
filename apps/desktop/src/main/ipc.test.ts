@@ -423,6 +423,7 @@ describe('Main runtime failure diagnostics', () => {
           turnId: string,
           error: { code: string; userMessage: string; retryable: boolean },
           diagnostic?: ReturnType<RuntimeFailureDiagnosticCollector['snapshot']>,
+          mainFailure?: unknown,
         ): void;
       },
       recordRuntimeFailureDiagnostic,
@@ -546,6 +547,69 @@ describe('Main runtime failure diagnostics', () => {
     expect(
       exportTurnFailureDiagnostic({ ...db, getMainTurnFailure: () => null }, input),
     ).toBeNull();
+  });
+
+  it('rejects mismatched adapter diagnostics without falling back to Main', () => {
+    const input = { taskId: 'task-1', turnId: 'turn-1' };
+    const adapter = {
+      ...new RuntimeFailureDiagnosticCollector('codex', '0.2.3', null, true).snapshot(
+        'abnormal_exit',
+      ),
+      ...input,
+    };
+    const worker = { ...adapter, attemptId: 'attempt-1' };
+    const getMainTurnFailure = vi.fn(() => 'team_workers_missing' as const);
+    const db = { getRuntimeFailureDiagnostic: () => adapter, getMainTurnFailure };
+    expect(exportTurnFailureDiagnostic(db, { ...input, taskId: 'task-2' })).toBeNull();
+    expect(exportTurnFailureDiagnostic(db, { ...input, turnId: 'turn-2' })).toBeNull();
+    expect(exportTurnFailureDiagnostic(db, { ...input, diagnosticId: 'other' })).toBeNull();
+    expect(exportTurnFailureDiagnostic(db, { ...input, workerOnly: true })).toBeNull();
+    const workerDb = { ...db, getRuntimeFailureDiagnostic: () => worker };
+    expect(exportTurnFailureDiagnostic(workerDb, input)).toBeNull();
+    expect(
+      exportTurnFailureDiagnostic(workerDb, {
+        ...input,
+        workerOnly: true,
+        diagnosticId: worker.diagnosticId,
+      }),
+    ).toBe(JSON.stringify(worker, null, 2));
+    expect(getMainTurnFailure).not.toHaveBeenCalled();
+  });
+
+  it('keeps untrusted failure context out of storage and finishes even if the diagnostic write fails', async () => {
+    const harness = createRuntimeFailureHarness();
+    const marker = 'SYNTHETIC_SECRET_1632';
+    harness.recordRuntimeFailureDiagnostic.mockImplementationOnce(() => {
+      throw new Error('fixture unavailable');
+    });
+    harness.probe.handleRuntimeFailure(
+      'codex',
+      'task-protocol',
+      'turn-protocol',
+      { code: 'RUNTIME_PROTOCOL_ERROR', userMessage: marker, retryable: true },
+      undefined,
+      {
+        reasonCode: 'team_workers_missing',
+        prompt: marker,
+        response: marker,
+        argv: [marker],
+        env: { KEY: marker },
+        error: marker,
+      },
+    );
+    await vi.waitFor(() => expect(harness.finishAndAdvance).toHaveBeenCalledOnce());
+    expect(harness.recordRuntimeFailureDiagnostic).toHaveBeenCalledOnce();
+    expect(JSON.stringify(harness.recordRuntimeFailureDiagnostic.mock.calls)).not.toContain(marker);
+    expect(harness.finishAndAdvance).toHaveBeenCalledWith(
+      'task-protocol',
+      'turn-protocol',
+      'failed',
+      undefined,
+      'cli_failed',
+    );
+    expect(harness.pushRuntimeStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ diagnosticId: null }),
+    );
   });
 
   it('records the Team completion failure on the owning turn without a CLI diagnostic', async () => {
