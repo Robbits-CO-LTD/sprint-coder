@@ -185,7 +185,10 @@ export function Timeline({
   const commandsAvailable = useAppStore((state) => state.commandSandbox?.available === true);
   const turn = useAppStore((s) => s.turnByTask[taskId]);
   const setDraft = useAppStore((s) => s.setDraft);
-  const draftIsEmpty = useAppStore((s) => !s.draftByTask[taskId]);
+  // An unread draft can look blank in the composer even when there is saved text.
+  const hasEmptyDraft = (state: ReturnType<typeof useAppStore.getState>) =>
+    state.draftByTask[taskId] === '';
+  const draftIsEmpty = useAppStore(hasEmptyDraft);
   const selected = useAppStore((s) => s.selectedTaskId === taskId);
   const terminals = useAppStore((s) => s.terminalTurnsByTask[taskId]);
   function isDraftCurrent(message: ChatMessage): boolean {
@@ -196,7 +199,7 @@ export function Timeline({
       !id ||
       variant !== 'main' ||
       current.selectedTaskId !== taskId ||
-      current.draftByTask[taskId] ||
+      !hasEmptyDraft(current) ||
       current.terminalTurnsByTask[taskId] !== terminals ||
       terminals?.get(id) !== message ||
       current.messagesByTask[taskId] !== messages ||
@@ -572,7 +575,7 @@ export function Timeline({
       awaiting?.has(id) ||
       terminals?.get(id) !== message ||
       ordered.replies.get(id) !== message ||
-      order?.conclusion?.summary ||
+      (order?.conclusion && ('kind' in order.conclusion || order.conclusion.summary)) ||
       (order &&
         (order.conclusion ||
           ordered.cardTurns.has(id) ||

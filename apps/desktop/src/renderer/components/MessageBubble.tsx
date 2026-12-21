@@ -187,24 +187,33 @@ function ReplyDocument({
               section && (
                 <AssistantBubble key={'body-' + i} isStreaming={isStreaming}>
                   {match && !match.fenced ? (
-                    <DraftBody key={match.text} text={match.text} isDraftCurrent={isDraftCurrent}>
-                      {match.plain ? (
-                        <pre>
-                          <code>{match.text}</code>
-                        </pre>
-                      ) : (
-                        section
-                      )}
+                    <DraftBody
+                      key={match.text}
+                      text={match.text}
+                      onUseIssueDraft={onUseIssueDraft}
+                      isDraftCurrent={isDraftCurrent}
+                    >
+                      {match.plain ? null : section}
                     </DraftBody>
                   ) : (
                     section
                   )}
-                  {match && onUseIssueDraft && (
+                  {match?.fenced && onUseIssueDraft && (
                     <button
                       type="button"
                       className="secondary-button"
-                      onClick={() => {
-                        if (!isDraftCurrent || isDraftCurrent()) onUseIssueDraft(match.text);
+                      onClick={(event) => {
+                        const pres = event.currentTarget.parentElement?.querySelectorAll('pre');
+                        const pre = pres?.length === 1 ? pres[0] : null;
+                        const code = pre?.querySelectorAll('code');
+                        if (
+                          code?.length === 1 &&
+                          code[0]?.parentElement === pre &&
+                          code[0]?.textContent === pre?.textContent &&
+                          pre?.textContent === match.displayCode &&
+                          (!isDraftCurrent || isDraftCurrent())
+                        )
+                          onUseIssueDraft(match.text);
                       }}
                     >
                       起票案を入力欄に入れる
@@ -221,8 +230,8 @@ function ReplyDocument({
   );
 }
 
-// Preserve the verbatim presentation only for plain paragraphs. A definition
-// removed by remark leaves a source gap. Never print it beside its resolved use.
+// Plain paragraphs need no preview switch. A definition removed by remark
+// leaves a source gap even when every remaining paragraph is plain.
 function isPlainDraft(block: Element, source: string, start: number) {
   let cursor = start;
   for (const paragraph of block.children) {
@@ -271,15 +280,16 @@ function resolveDraft(block: Element, source: string, start: number, draft: Draf
   }
   visit(block);
   if (code.length > 1) return null;
+  let displayCode: string | undefined;
   if (draft.fenced) {
     const pre = code[0];
     if (!pre || !block.children.includes(pre)) return null;
     const child = pre.children[0];
     const value = child?.type === 'element' ? child.children[0] : null;
-    // The legacy extraction leaves the CR of a closing CRLF in the transfer.
-    // Restore the LF before normalizing for comparison only.
+    // Restore the LF consumed by extraction only for the parser comparison.
     const expected = (draft.text + '\n').replaceAll('\r\n', '\n');
     if (value?.type !== 'text' || value.value.replaceAll('\r\n', '\n') !== expected) return null;
+    displayCode = value.value;
   }
   const plain = !draft.fenced && isPlainDraft(block, source, start);
   if (!draft.fenced && !plain) {
@@ -301,14 +311,19 @@ function resolveDraft(block: Element, source: string, start: number, draft: Draf
     )
       return null;
   }
-  return { ...draft, plain };
+  return { ...draft, plain, displayCode };
 }
 
 function DraftBody({
   text,
   isDraftCurrent,
   children,
-}: { text: string; children: ReactNode } & Pick<Props, 'isDraftCurrent'>) {
+  onUseIssueDraft,
+}: { text: string; children: ReactNode } & DraftActions) {
+  const [preview, setPreview] = useState(false);
+  const original = useRef<HTMLElement>(null);
+  const readable = () =>
+    original.current?.textContent === text && (!isDraftCurrent || isDraftCurrent());
   const [copied, setCopied] = useState(false);
   const attempt = useRef(0);
   useEffect(
@@ -318,13 +333,13 @@ function DraftBody({
     [],
   );
   async function copy() {
-    if (isDraftCurrent && !isDraftCurrent()) return;
+    if (!readable()) return;
     const id = ++attempt.current;
     setCopied(false);
     try {
       if (!navigator.clipboard?.writeText) return;
       await navigator.clipboard.writeText(text);
-      if (id !== attempt.current || (isDraftCurrent && !isDraftCurrent())) return;
+      if (id !== attempt.current || !readable()) return;
       setCopied(true);
       window.setTimeout(() => {
         if (id === attempt.current) setCopied(false);
@@ -335,13 +350,45 @@ function DraftBody({
   }
   return (
     <>
-      <p>この下書きをコピーして送ると、投稿先と内容を確認して承認できます。</p>
-      <div className="md-pre-wrap">
-        <button type="button" className="md-copy-btn" onClick={() => void copy()}>
-          {copied ? 'コピーしました' : 'コピー'}
+      {children && (
+        <button
+          type="button"
+          className="secondary-button"
+          onClick={() => {
+            attempt.current++;
+            setCopied(false);
+            setPreview(!preview);
+          }}
+        >
+          {preview ? '起票案の原文を表示' : 'プレビューを表示'}
         </button>
-        {children}
-      </div>
+      )}
+      {preview && children ? (
+        children
+      ) : (
+        <>
+          <p>送信先と内容を確認してください。フルアクセスでは個別の承認を省略します。</p>
+          <div className="md-pre-wrap">
+            <button type="button" className="md-copy-btn" onClick={() => void copy()}>
+              {copied ? 'コピーしました' : 'コピー'}
+            </button>
+            <pre>
+              <code ref={original}>{text}</code>
+            </pre>
+          </div>
+          {onUseIssueDraft && (
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => {
+                if (readable()) onUseIssueDraft(text);
+              }}
+            >
+              起票案を入力欄に入れる
+            </button>
+          )}
+        </>
+      )}
     </>
   );
 }
