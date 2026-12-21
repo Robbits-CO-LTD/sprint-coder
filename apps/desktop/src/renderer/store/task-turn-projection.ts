@@ -1,4 +1,4 @@
-import type { TurnDisplayOrder } from '@sprint-coder/contracts';
+import type { TurnDisplayOrder, TurnProgress } from '@sprint-coder/contracts';
 import type { QueuedInput, TurnEvent, TurnSnapshot, TurnStage } from '../types/sprint-coder';
 import { advanceStageIndex } from '../lib/turn-progress';
 
@@ -8,7 +8,10 @@ export type TurnStatus =
 export type TurnRuntimeState = {
   turnId: string;
   stage: TurnStage;
-  /** Transient only: true after Main accepts the Turn and before the Runtime emits its first stage. */
+  progress?: TurnProgress;
+  /** A restored launch wait also needs the command list; a missed start may precede this cut. */
+  restoredCommandId?: string;
+  /** Main が Turn を受理してから Runtime が最初のステージを通知するまで。 */
   runtimeStarting: boolean;
   /** Highest stage index reached, clamped so it never decreases (issue #16). `stage` alone is not
    * enough: `waiting_approval` sits between `executing` and `synthesizing` in STAGE_ORDER, so a turn
@@ -26,7 +29,7 @@ export type TurnRuntimeState = {
 };
 
 /** One Task's Turn/queue display. Sequence recovery, Task selection and effects belong to the store.
- * runtimeStarting, reachedStageIndex, finishedAt and optimistic canceling are not persisted facts. */
+ * reachedStageIndex, finishedAt and optimistic canceling are not persisted facts. */
 export type TaskTurnProjection = {
   turn: TurnRuntimeState | undefined;
   queued: QueuedInput[];
@@ -38,6 +41,7 @@ export type TaskTurnEvent = Extract<
     type:
       | 'turn.accepted'
       | 'stage.changed'
+      | 'turn.progress'
       | 'approval.requested'
       | 'message.delta'
       | 'turn.completed'
@@ -54,7 +58,10 @@ export function hydrateTaskTurn(
       ? {
           turnId: active.turnId,
           stage: active.stage,
-          runtimeStarting: false,
+          ...(active.progress && { progress: active.progress }),
+          ...(active.progress?.phase === 'operation' &&
+            active.progress.kind === 'command' && { restoredCommandId: active.progress.id }),
+          runtimeStarting: active.runtimeStarting ?? false,
           // A snapshot cannot recover the highest stage visited before its current stage.
           reachedStageIndex: advanceStageIndex(0, active.stage),
           status: 'running',
@@ -97,8 +104,20 @@ export function applyTaskTurnEvent(
         },
       };
     case 'approval.requested':
-      // Preserve the existing Task-level approval projection, including its transient fields.
-      return turn ? { ...current, turn: { ...turn, stage: 'waiting_approval' } } : current;
+      // A pending stop can fail; keep the matching Turn's stage ready to restore.
+      return turn?.turnId === event.turnId &&
+        (turn.status === 'running' || turn.status === 'canceling')
+        ? { ...current, turn: { ...turn, stage: 'waiting_approval' } }
+        : current;
+    case 'turn.progress':
+      if (
+        turn?.turnId !== event.turnId ||
+        (turn.status !== 'running' && turn.status !== 'canceling') ||
+        (turn.stage !== 'executing' && turn.stage !== 'waiting_approval') ||
+        (turn.progress && turn.progress.round > event.progress.round)
+      )
+        return current;
+      return { ...current, turn: { ...turn, progress: event.progress } };
     case 'stage.changed':
       return turn?.turnId === event.turnId
         ? {
@@ -106,6 +125,10 @@ export function applyTaskTurnEvent(
             turn: {
               ...turn,
               stage: event.stage,
+              ...(event.stage !== 'executing' &&
+                turn.progress && {
+                  progress: { phase: 'idle' as const, round: turn.progress.round },
+                }),
               runtimeStarting: false,
               reachedStageIndex: advanceStageIndex(turn.reachedStageIndex, event.stage),
             },
@@ -122,11 +145,12 @@ export function applyTaskTurnEvent(
             },
           }
         : current;
-    case 'turn.completed':
+    case 'turn.completed': {
       // Keep terminal UI data for RunCard/Timeline even though snapshots have no active Turn.
-      return turn?.turnId === event.turnId
-        ? { ...current, turn: { ...turn, status: event.state, finishedAt: receivedAt } }
-        : current;
+      if (turn?.turnId !== event.turnId) return current;
+      const { progress: _progress, restoredCommandId: _commandId, ...settled } = turn;
+      return { ...current, turn: { ...settled, status: event.state, finishedAt: receivedAt } };
+    }
   }
 }
 

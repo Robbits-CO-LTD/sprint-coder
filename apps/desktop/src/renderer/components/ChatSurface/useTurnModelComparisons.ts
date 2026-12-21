@@ -4,7 +4,11 @@ import type { TurnModelComparisonView } from '@sprint-coder/contracts';
 const EMPTY = new Map<string, TurnModelComparisonView>();
 
 // The task's current model selection is never evidence about an earlier answer.
-export function useTurnModelComparisons(taskId: string, lastAnswerId: string | null) {
+export function useTurnModelComparisons(
+  taskId: string,
+  lastAnswerId: string | null,
+  lastAnswerConfirmed: boolean,
+) {
   const [saved, setSaved] = useState<{
     taskId: string;
     byAnswer: Map<string, TurnModelComparisonView>;
@@ -39,6 +43,6 @@ export function useTurnModelComparisons(taskId: string, lastAnswerId: string | n
     return () => {
       current = false;
     };
-  }, [taskId, lastAnswerId]);
+  }, [taskId, lastAnswerId, lastAnswerConfirmed]);
   return saved?.taskId === taskId && lastAnswerId !== null ? saved.byAnswer : EMPTY;
 }

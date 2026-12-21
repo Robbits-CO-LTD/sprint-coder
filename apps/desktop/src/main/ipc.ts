@@ -316,6 +316,7 @@ import {
   type TaskRunningWork,
   type TaskSummary,
   type TurnEvent,
+  type TurnProgress,
   type TurnFailureReason,
   type MainTurnFailureReason,
   mainTurnFailureReasonSchema,
@@ -785,6 +786,7 @@ import {
   type ApprovalWaitObserver,
   type ToolAuthorizationDecision,
   type ToolAuthorizationRequest,
+  type ToolDispatchRequest,
 } from './tool-broker';
 import type {
   RuntimeCanonicalEvent,
@@ -6072,6 +6074,7 @@ export class IpcRouter {
     providerImageBridge?: ToolImageBridge,
     publishProviderImageBinding?: () => void,
     onScreenshotPicture?: (picture: ScreenshotPicture) => void,
+    onProgress?: ToolDispatchRequest['onProgress'],
   ): Promise<unknown> {
     if (request.toolName === 'view_image' && providerImageBridge === undefined) {
       signal.throwIfAborted();
@@ -6118,6 +6121,7 @@ export class IpcRouter {
             providerName: request.toolName,
             input: request.arguments,
             signal: callSignal,
+            ...(worker === undefined && onProgress ? { onProgress } : {}),
             ...(worker === undefined ? {} : { resultOrderScope: worker }),
           },
           (result) =>
@@ -6150,6 +6154,7 @@ export class IpcRouter {
         callId: brokerCallId,
         providerName: request.toolName,
         input: request.arguments,
+        ...(worker === undefined && onProgress ? { onProgress } : {}),
         // The validated host binding identifies this runtime; provider arguments cannot pick it.
         ...(worker === undefined ? {} : { resultOrderScope: worker }),
         // A Worker call also ends with its Worker Turn (issue #525). The Team MCP signal aborts only
@@ -11334,6 +11339,10 @@ export class IpcRouter {
                 },
               )
             : runtime.execute(connection, execution, controller.signal, streamBudget);
+        const progress =
+          externalCli || teamRequested
+            ? undefined
+            : this.beginProviderRoundProgress(taskId, started.turnId, request.sequence, current);
         // ACP has its own bounded requests and publishes tool calls only after the CLI stops.
         const boundedEvents = externalCli
           ? events
@@ -11423,6 +11432,7 @@ export class IpcRouter {
               // The Turn event contract rejects empty and over-long deltas, so an empty fragment is
               // dropped and an oversized one is split instead of failing the whole Turn.
               for (const piece of splitProviderOutputDelta(providerEvent.text)) {
+                if (roundOutput.length === 0) progress?.body();
                 roundOutput.push(piece);
                 synthesizing = true;
                 this.publish(
@@ -11632,6 +11642,7 @@ export class IpcRouter {
                     picture = taken;
                   }
                 : undefined,
+              progress?.operation(toolCall.callId),
             );
             if (picture && !pendingToolImageBinding && matchesScreenshotPicture(result, picture)) {
               const local = await this.captureProviderToolImageBinding(
@@ -11981,6 +11992,60 @@ export class IpcRouter {
       if (failureReason === undefined) this.finishAndAdvance(input.taskId, input.turnId, 'failed');
       else this.finishAndAdvance(input.taskId, input.turnId, 'failed', undefined, failureReason);
     });
+  }
+
+  private beginProviderRoundProgress(
+    taskId: string,
+    turnId: string,
+    round: number,
+    current: () => boolean,
+  ) {
+    // sequence belongs to this dispatch, even if a retry reuses an execution ID.
+    const emit = (progress: TurnProgress) => {
+      if (!current() || this.turnRuntimes.get(turnId) !== 'provider') return;
+      try {
+        const event = this.persistence.recordTurnProgress(taskId, turnId, progress);
+        if (event) this.publish(event);
+      } catch {
+        // Display only. A failed update must not discard the Provider's next
+        // delta or retry completed work. Normal message and terminal writes still throw.
+      }
+    };
+    emit({ round, phase: 'waiting' });
+    return {
+      body: () => emit({ round, phase: 'generating' }),
+      operation: (callId: string): NonNullable<ToolDispatchRequest['onProgress']> => {
+        let active: Extract<TurnProgress, { phase: 'operation' }> | undefined;
+        return (state, toolKind) => {
+          if (state === 'requested') {
+            // A shell has already reserved an internal command UUID during prepare.
+            // A Provider's call ID is never a progress ID or a process start signal.
+            const commandId =
+              toolKind === 'shell'
+                ? this.persistence.preparedCommandId(taskId, turnId, callId)
+                : undefined;
+            const kind =
+              toolKind === 'fileRead'
+                ? 'read'
+                : toolKind === 'fileWrite'
+                  ? 'write'
+                  : commandId
+                    ? 'command'
+                    : 'other';
+            active = { round, phase: 'operation', id: commandId ?? randomUUID(), kind, state };
+            emit(active);
+          } else if (!active) {
+            return;
+          } else if (state === 'finished') {
+            active = undefined;
+            emit({ round, phase: 'idle' });
+          } else if (!(active.kind === 'command' && state === 'running')) {
+            // For a command only command.started proves launch, not entering execute().
+            emit({ ...active, state });
+          }
+        };
+      },
+    };
   }
 
   private async beginProviderSynthesis(taskId: string, turnId: string): Promise<void> {
@@ -12595,6 +12660,9 @@ export class IpcRouter {
       try {
         binding.port.postMessage(event);
       } catch (error) {
+        // Other subscribers still get their progress. A missed seq is recovered
+        // by snapshot on the next event; do not detach the port or swallow data errors.
+        if (event.type === 'turn.progress') continue;
         // Verify only on the first failed post, never across publish calls.
         if (!verifiedCompletion) {
           if (event.type !== 'turn.completed' || !this.persistence.hasPersistentCompletion(event))

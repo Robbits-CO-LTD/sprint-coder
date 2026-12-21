@@ -38,6 +38,11 @@ export type ToolDispatchRequest = {
   onApprovalWait?: ApprovalWaitObserver;
   /** Host-owned runtime identity; separates delivery order without changing Turn authority. */
   resultOrderScope?: object;
+  /** Display only. Never part of authorization, the audit facts or the Tool input. */
+  onProgress?: (
+    state: 'requested' | 'starting' | 'running' | 'finished',
+    kind: ToolCatalogEntry['kind'],
+  ) => void;
 };
 
 /**
@@ -294,6 +299,17 @@ export class ToolBroker {
     let backgroundCompletionState: BackgroundToolCompletionState | undefined;
     let backgrounded = false;
     let backgroundCompletionRecorded = false;
+    let progressKind: ToolCatalogEntry['kind'] | undefined;
+    const report = (state: Parameters<NonNullable<ToolDispatchRequest['onProgress']>>[0]) => {
+      if (progressKind === undefined) return;
+      const kind = progressKind;
+      if (state === 'finished') progressKind = undefined;
+      try {
+        request.onProgress?.(state, kind);
+      } catch {
+        // A display failure must not change authorization, execution or result delivery.
+      }
+    };
     const transition = (state: ManagedToolCallState): void => {
       this.lifecycle?.({
         taskId: request.taskId,
@@ -382,6 +398,8 @@ export class ToolBroker {
       if (!isDeeplyFrozen(pinnedInput))
         throw new Error('Tool implementation returned a mutable prepared input');
       transition('prepared');
+      progressKind = entry.kind;
+      report('requested');
       transition('awaiting_approval');
       let authorization: ToolAuthorizationDecision;
       try {
@@ -442,6 +460,7 @@ export class ToolBroker {
           : new Error('Tool dispatch was canceled before execution');
       }
       transition('queued');
+      report('starting');
       const claims = normalizeResourceClaims(
         implementation.resourceClaims?.(pinnedInput, bound.context) ?? [
           {
@@ -467,6 +486,7 @@ export class ToolBroker {
           });
         }
         transition('running');
+        report('running');
         output = await implementation.execute(pinnedInput, bound.context, {
           callId: request.callId,
           ...(authorization.checkProjectSettings === undefined
@@ -498,6 +518,7 @@ export class ToolBroker {
         });
       } finally {
         release();
+        report('finished');
       }
       // A protected read can outlive its authorization. Check the same binding
       // before handing bytes to a consumer and after any ordered delivery wait.
@@ -549,6 +570,7 @@ export class ToolBroker {
         transition(request.signal?.aborted ? 'canceled' : 'failed');
       throw error;
     } finally {
+      report('finished');
       if (!resultGateStarted) await resultGate.complete(resultOrdinal);
     }
   }

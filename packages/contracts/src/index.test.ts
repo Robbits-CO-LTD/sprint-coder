@@ -94,6 +94,54 @@ const pendingApproval = {
 } as const;
 
 describe('public contracts', () => {
+  it('permits only bounded, internal progress metadata on events and snapshots', () => {
+    const operation = {
+      phase: 'operation',
+      round: 2,
+      id: '4d202f2d-fc19-4532-9e6c-1b8242b2d72f',
+      kind: 'read',
+      state: 'running',
+    };
+    const event = {
+      type: 'turn.progress',
+      taskId: 'task',
+      turnId: 'turn',
+      seq: 4,
+      progress: operation,
+    };
+    const active = {
+      turnId: 'turn',
+      stage: 'executing',
+      startedAtEpochMs: 0,
+      messageId: null,
+      streamedText: '',
+    };
+    const schema = turnSnapshotSchema.shape.activeTurn;
+    expect(schema.safeParse(active).success).toBe(true);
+    for (const progress of [
+      operation,
+      { round: 1, phase: 'waiting' },
+      { round: 2, phase: 'generating' },
+      { round: 2, phase: 'idle' },
+    ]) {
+      expect(turnEventSchema.safeParse({ ...event, progress }).success).toBe(true);
+      expect(schema.safeParse({ ...active, progress }).success).toBe(true);
+    }
+    for (const change of [
+      { callId: 'external' },
+      { text: 'raw' },
+      { arguments: {} },
+      { kind: 'arbitrary' },
+      { id: 'external' },
+      { round: 0 },
+      { state: 'unknown' },
+    ]) {
+      const progress = { ...operation, ...change };
+      expect(turnEventSchema.safeParse({ ...event, progress }).success).toBe(false);
+      expect(schema.safeParse({ ...active, progress }).success).toBe(false);
+    }
+  });
+
   const teamPolicy = {
     maxAgentDepth: 4,
     maxConcurrentExecutions: 8,

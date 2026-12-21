@@ -343,6 +343,89 @@ describe('Main background tool lifecycle', () => {
 });
 
 describe('Main ToolBroker', () => {
+  it('leaves an authorized call waiting for its claim and ends a read even when execution rejects', async () => {
+    const { registry, echo } = createRegistry();
+    const phases: string[] = [];
+    let finish!: () => void;
+    const blocker = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const broker = new ToolBroker(registry, () => 3, authorizeAll);
+    broker.registerImplementation({
+      toolId: echo.toolId,
+      implementationKind: 'built-in',
+      resourceClaims: () => [{ key: 'fixture', mode: 'write' }],
+      execute: async (input, _context, control) => {
+        if (control.callId === 'first') {
+          await blocker;
+          return input;
+        }
+        expect(phases.at(-1)).toBe('running');
+        throw new Error('synthetic failure');
+      },
+    });
+    broker.startTurn(context, 'mock');
+    const request = {
+      taskId: context.taskId,
+      turnId: context.turnId,
+      providerName: 'mock_echo',
+      input: { text: 'test' },
+    };
+    const first = broker.dispatch({ ...request, callId: 'first' });
+    const second = broker.dispatch({
+      ...request,
+      callId: 'second',
+      onProgress: (state) => {
+        phases.push(state);
+      },
+    });
+    await vi.waitFor(() => expect(phases).toEqual(['requested', 'starting']));
+    finish();
+    await Promise.all([first, expect(second).rejects.toThrow('synthetic failure')]);
+    expect(phases).toEqual(['requested', 'starting', 'running', 'finished']);
+  });
+
+  it('observes only prepared calls, separating authorization and actual execution from their results', async () => {
+    const { registry, echo } = createRegistry();
+    const phases: string[] = [];
+    let allow = false;
+    const broker = new ToolBroker(
+      registry,
+      () => 3,
+      () => {
+        expect(phases).toEqual(['requested']);
+        return { decision: allow ? 'allow' : 'deny', reason: 'fixture' };
+      },
+    );
+    const execute = vi.fn(async (input: unknown) => {
+      expect(phases).toEqual(['requested', 'starting', 'running']);
+      return input;
+    });
+    broker.registerImplementation({ toolId: echo.toolId, implementationKind: 'built-in', execute });
+    broker.startTurn(context, 'mock');
+    const send = (callId: string, input: unknown) =>
+      broker.dispatch({
+        taskId: context.taskId,
+        turnId: context.turnId,
+        callId,
+        providerName: 'mock_echo',
+        input,
+        onProgress: (state) => {
+          phases.push(state);
+        },
+      });
+    await expect(send('invalid', {})).rejects.toThrow();
+    expect(phases).toEqual([]);
+    await expect(send('denied', { text: 'test' })).rejects.toThrow();
+    expect(phases).toEqual(['requested', 'finished']);
+    expect(execute).not.toHaveBeenCalled();
+    phases.length = 0;
+    allow = true;
+    await send('allowed', { text: 'test' });
+    expect(phases).toEqual(['requested', 'starting', 'running', 'finished']);
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
   it('continues audit ordinals after a persisted Mission session is rebound', async () => {
     const { registry, echo } = createRegistry();
     const requested: number[] = [];

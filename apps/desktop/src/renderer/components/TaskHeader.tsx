@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAppStore } from '../store/appStore';
-import { COMMAND_RUNNING_LABEL, hasRunningCommand } from '../lib/stages';
+import { activityLabel } from '../lib/stages';
 import { PanelLeft } from './icons';
 import { TeamGraphButton } from './TeamGraphPanel';
 import { SIDEBAR_SHORTCUT_ARIA, SIDEBAR_SHORTCUT_LABEL } from '../lib/sidebar-preference';
@@ -68,13 +68,12 @@ export function TaskHeader({
       : approvals;
   const approvalCount = visibleApprovals.length;
   const status = approvalCount > 0 ? 'waiting' : activity;
-  const commandRunning = useAppStore(
-    (s) =>
-      (!task.activeTurnId || task.activeTurnId === turn?.turnId) &&
-      hasRunningCommand(turn, s.commandsByTask[task.id]),
+  const progress = useAppStore((s) =>
+    !task.activeTurnId || task.activeTurnId === turn?.turnId
+      ? activityLabel(turn, s.commandsByTask[task.id])
+      : undefined,
   );
-  const statusLabel =
-    status === 'running' && commandRunning ? COMMAND_RUNNING_LABEL : statusLabels[status];
+  const statusLabel = status === 'running' && progress ? progress : statusLabels[status];
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState(task.title);
   const [syncedTitle, setSyncedTitle] = useState(task.title);
