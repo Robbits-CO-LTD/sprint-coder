@@ -2655,9 +2655,38 @@ export const useAppStore = create<AppState>((set, get) => {
       let afterSeq: number | undefined;
       if (snapshot) {
         afterSeq = snapshot.lastSeq;
+        if (!isCurrentSelection()) return;
         const projection = hydrateTaskTurn(snapshot);
+        const current = get();
+        const history = restoreHistory(current);
+        const previous = current.turnByTask[taskId];
+        const turn = projection.turn;
+        // A pending stop is local. Keep it only if the snapshot still has that same Turn,
+        // so a failed stop can resume from the recovered stage and command cards.
+        if (turn && previous?.turnId === turn.turnId && previous.status === 'canceling') {
+          turn.status = 'canceling';
+        }
+        // A gap can cover the last event. Reconcile the live region with the restored
+        // view in the same update, without announcing history on a Task switch.
+        let stageAnnouncement = '';
+        if (turn && current.stageAnnouncement) {
+          // History also retains cached cards missing from the latest command list.
+          const restoredIds = new Set(
+            commandsResult.ok ? commandsResult.cards.map(({ command }) => command.id) : [],
+          );
+          const confirmed = history.commandsByTask?.[taskId]?.filter(({ command }) =>
+            restoredIds.has(command.id),
+          );
+          stageAnnouncement =
+            turn.status === 'canceling'
+              ? STOPPING_ANNOUNCEMENT
+              : hasRunningCommand(turn, confirmed)
+                ? COMMAND_RUNNING_LABEL
+                : STAGE_LABEL[turn.stage];
+        }
         apply((state) => ({
-          ...restoreHistory(state),
+          ...history,
+          stageAnnouncement,
           terminalTurnsByTask: {
             ...state.terminalTurnsByTask,
             [taskId]: restoredTerminals(
