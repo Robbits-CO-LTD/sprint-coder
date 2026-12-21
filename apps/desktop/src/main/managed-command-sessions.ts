@@ -170,6 +170,8 @@ export class ManagedCommandSessions {
           if (hooks.keepOutput === false) return;
           session.output.append(chunk);
           session.chunks.push(chunk);
+          if (session.chunks.length > this.maxChunks)
+            session.chunks.splice(0, session.chunks.length - this.maxChunks);
           hooks.onOverflow?.(chunk);
         },
         onBatch: async (chunks) => {

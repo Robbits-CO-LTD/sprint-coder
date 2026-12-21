@@ -44,6 +44,7 @@ import {
   posixGroupSignalIsAuthorized,
   argvRepeatsExecutable,
   prepareExecutionSpec,
+  probeLoginEnvironment,
   rejectWindowsSandboxedNodeTestIsolation,
   shouldRejectWindowsSandboxedNodeTestIsolation,
   waitForOutcomeOrTerminationFailure,
@@ -3612,3 +3613,26 @@ it('keeps the actual final error for the model beyond the durable output limit',
   expect(stdout).not.toContain('�');
   expect(Buffer.byteLength(stdout)).toBeLessThanOrEqual(65536);
 });
+
+it.skipIf(process.platform === 'win32')(
+  'reads an exported PATH from a login shell whose own "$PATH" is a list',
+  async () => {
+    const root = await workspace();
+    const shell = join(root, 'fish');
+    // Stands in for fish: it exports PATH with colons but expands "$PATH" with spaces.
+    await writeFile(
+      shell,
+      `#!/bin/sh
+export PATH=/fixture/one:/fixture/two CARGO_HOME=/fixture/cargo
+script=$(printf %s "$2" | /usr/bin/sed 's|"$PATH"|"/fixture/one /fixture/two"|g')
+echo banner
+eval "$script"
+`,
+    );
+    await chmod(shell, 0o755);
+    expect(await probeLoginEnvironment(shell)).toMatchObject({
+      PATH: '/fixture/one:/fixture/two',
+      CARGO_HOME: '/fixture/cargo',
+    });
+  },
+);

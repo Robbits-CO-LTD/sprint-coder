@@ -204,6 +204,32 @@ it('keeps captured unconfirmed sessions without canceling later commands', async
   }
 });
 
+it('bounds the kept chunks of a command whose output went past the durable limit', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'sprint-coder-managed-overflow-'));
+  roots.push(workspace);
+  const spec = await prepareExecutionSpec({
+    workspacePath: workspace,
+    executable: process.execPath,
+    argv: ['-e', ''],
+  });
+  const runner = new CommandRunner();
+  const run = vi.spyOn(runner, 'run').mockImplementation(async (_spec, options) => {
+    options?.onStarted?.({ executionId: 'run' } as never);
+    for (let seq = 1; seq <= 10; seq++)
+      options?.onOverflow?.({ seq, stream: 'stdout', text: String(seq) } as never);
+    return { exitCode: 0, canceled: false } as never;
+  });
+  const owner = { taskId: 'task', turnId: 'turn' };
+  const sessions = new ManagedCommandSessions(runner, 100, 3);
+  try {
+    const { sessionId } = await sessions.start(spec, owner);
+    expect(sessions.poll(sessionId, owner, 1).chunks.map(({ seq }) => seq)).toEqual([8, 9, 10]);
+  } finally {
+    await sessions.dispose();
+    run.mockRestore();
+  }
+});
+
 describe('stopping a Task’s desktop-control runs (when the Task is archived)', () => {
   /** Whether the process with this id is still there. */
   const alive = (pid: number): boolean => {

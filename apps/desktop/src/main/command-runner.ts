@@ -330,13 +330,17 @@ async function readLoginEnvironment(): Promise<NodeJS.ProcessEnv> {
     ))
       ? preferred
       : await commandShell();
+  return probeLoginEnvironment(shell);
+}
+
+export async function probeLoginEnvironment(shell: string): Promise<NodeJS.ProcessEnv> {
   const keys = ['PATH', ...developmentVariables];
   const marker = randomUUID();
   const args = keys.map((key) => '"$' + key + '"').join(' ');
   // Only consume the NUL-delimited record, never startup banners, traces or stderr.
   const script = `printf '%s\\0' '${marker}' ${args} '${marker}'`;
   return new Promise((resolve) => {
-    const child = spawn(shell, ['-ilc', script], {
+    const child = spawn(shell, ['-ilc', 'exec /bin/sh -c "$SPRINT_CODER_ENVIRONMENT_PROBE"'], {
       cwd: homedir(),
       stdio: ['ignore', 'pipe', 'ignore'],
       detached: true,
@@ -345,6 +349,8 @@ async function readLoginEnvironment(): Promise<NodeJS.ProcessEnv> {
         USER: process.env['USER'],
         LOGNAME: process.env['LOGNAME'],
         SHELL: shell,
+        // The login shell only exports; sh prints. fish joins its own "$PATH" with spaces.
+        SPRINT_CODER_ENVIRONMENT_PROBE: script,
         PATH: buildControlledEnvironment()['PATH'],
         SSH_AUTH_SOCK: process.env['SSH_AUTH_SOCK'],
       },

@@ -11497,6 +11497,11 @@ describe('managed command permission boundary', () => {
         'echo ok | (rm "a b")',
         'echo ok\nrm x',
         'a & rm x',
+        'if true; then rm x; fi',
+        'for f in a; do rm "$f"; done',
+        'out="$(rm x)"',
+        'echo `rm x`',
+        '{ rm x; }',
       ])
         expect(await authorize(await prepare(line))).toMatchObject({
           decision: 'deny',
@@ -11521,14 +11526,28 @@ describe('managed command permission boundary', () => {
         decision: 'allow',
         reason: 'project_settings_allow',
       });
-      for (const line of ['echo *', 'echo a && unknown', 'echo $(unknown)'])
+      for (const line of [
+        'echo *',
+        'echo a && unknown',
+        'echo $(unknown)',
+        'PATH=. echo a',
+        'if echo a; then echo b; fi',
+      ])
         expect(await authorize(await prepare(line))).toMatchObject({
           decision: 'approval_required',
         });
       preset = 'full';
-      expect(await authorize(await prepare('a && rm x', 'full'))).toMatchObject({
-        decision: 'deny',
-      });
+      for (const line of [
+        'a && rm x',
+        'if true; then rm x; fi',
+        'for f in a; do rm "$f"; done',
+        'out="$(rm x)"',
+        'echo `rm x`',
+      ])
+        expect(await authorize(await prepare(line, 'full'))).toMatchObject({
+          decision: 'deny',
+          reason: 'project_settings_deny',
+        });
       expect(review).not.toHaveBeenCalled();
     } finally {
       await rm(root, { recursive: true, force: true });

@@ -24,6 +24,7 @@ import {
 } from './project-permission-settings';
 import type { ProjectPermissionTrust } from './project-permission-trust';
 import type { PermissionPolicyRecord, PersistenceClient } from './persistence';
+import { shellDenySegments } from './shell-deny-segments';
 import { LocalGithubPushError, readLocalGithubPush } from './local-github-push';
 import {
   pathGuardIdentityDigest,
@@ -57,37 +58,6 @@ export interface PolicyRevocationCoordinator {
 
 type BashTarget = Extract<ProjectPermissionTarget, { tool: 'Bash' }>;
 
-// Unsupported shell syntax can supply evidence for a deny, never for an allow.
-function fallbackSegments(line: string): string[][] {
-  const segments: string[][] = [];
-  let words: string[] = [];
-  let word = '';
-  let quote = '';
-  let escaped = false;
-  const flush = () => {
-    if (word) words.push(word);
-    word = '';
-  };
-  for (const c of line) {
-    if (escaped) {
-      word += c;
-      escaped = false;
-    } else if (c === '\\' && quote !== "'") escaped = true;
-    else if (quote && c === quote) quote = '';
-    else if (quote) word += c;
-    else if (c === '"' || c === "'") quote = c;
-    else if (/[;&|\n\r()]/u.test(c)) {
-      flush();
-      if (words.length) segments.push(words);
-      words = [];
-    } else if (/\s/u.test(c)) flush();
-    else word += c;
-  }
-  flush();
-  if (words.length) segments.push(words);
-  return segments;
-}
-
 function projectShellDecision(
   settings: ProjectPermissionSettings,
   line: string,
@@ -101,27 +71,22 @@ function projectShellDecision(
   )
     return null;
   if (matchProjectPermissionRules(settings, shell) === 'deny') return 'deny';
-  const parsed = parseShellSegments(line);
-  const segments = parsed.ok
-    ? parsed.segments.map(({ executable, argv }) => [executable, ...argv])
-    : fallbackSegments(line);
-  let allowed = parsed.ok && segments.length > 0;
-  for (const words of segments) {
-    const first = words.findIndex((word) => !/^[a-zA-Z_][a-zA-Z_0-9]*=/u.test(word));
-    const executable = words[first];
-    if (!executable) {
-      allowed = false;
-      continue;
-    }
-    const decision = matchProjectPermissionRules(settings, {
+  const decide = (executable: string, argv: readonly string[]) =>
+    matchProjectPermissionRules(settings, {
       tool: 'Bash',
       executable,
-      argv: words.slice(first + 1),
+      argv: [...argv],
       trustedExecutableName: executable,
     });
-    if (decision === 'deny') return 'deny';
-    if (decision !== 'allow') allowed = false;
-  }
+  if (shellDenySegments(line).some(([executable, ...argv]) => decide(executable!, argv) === 'deny'))
+    return 'deny';
+  // An allow covers the exact words the person approved: a leading `NAME=value` or shell keyword
+  // changes what runs, so it is compared as written and matches no narrower rule.
+  const parsed = parseShellSegments(line);
+  const allowed =
+    parsed.ok &&
+    parsed.segments.length > 0 &&
+    parsed.segments.every(({ executable, argv }) => decide(executable, argv) === 'allow');
   return allowed ? 'allow' : null;
 }
 

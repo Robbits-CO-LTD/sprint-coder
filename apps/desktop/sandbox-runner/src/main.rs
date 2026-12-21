@@ -371,23 +371,30 @@ fn macos_workspace_policy(
             ));
         }
     }
+    // Only downloads and build state. A folder on the person's PATH (~/Library/pnpm, ~/.yarn/bin)
+    // or one read as startup scripts (~/.gradle/init.d) would let a sandboxed command leave code
+    // that later runs outside the sandbox.
     for cache in [
         ".npm",
         ".cache",
-        ".yarn",
+        ".yarn/berry",
         ".pnpm-store",
         ".bun/install/cache",
         ".cargo/registry",
         ".cargo/git",
-        ".gradle",
-        ".m2",
-        ".ivy2",
+        ".gradle/caches",
+        ".gradle/daemon",
+        ".gradle/native",
+        ".gradle/notifications",
+        ".gradle/wrapper/dists",
+        ".m2/repository",
+        ".m2/wrapper/dists",
+        ".ivy2/cache",
         "go/pkg",
-        ".local/share/uv",
-        ".local/share/pnpm",
+        ".local/share/pnpm/store",
         ".local/state/pnpm",
         "Library/Caches",
-        "Library/pnpm",
+        "Library/pnpm/store",
         ".node-gyp",
         ".electron-gyp",
     ] {
@@ -1242,6 +1249,69 @@ mod tests {
             );
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn caches_are_writable_but_not_the_folders_that_run_later() {
+        // Not a temp folder the policy makes writable, nor the checkout: its own path may hold a
+        // name the credential rules deny (`.claude/worktrees`).
+        let home =
+            Path::new("/private/var/tmp").join(format!("sprint-coder-home-{}", std::process::id()));
+        let root = home.join("work");
+        fs::create_dir_all(&root).unwrap();
+        let policy = macos_workspace_policy(&root, &[], &home, true);
+        let run = |script: &str| {
+            let output = Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &policy, "--", "/bin/sh", "-c", script])
+                .current_dir(&home)
+                .output()
+                .unwrap();
+            // Shown only when the test fails.
+            eprintln!("{script}: {}", String::from_utf8_lossy(&output.stderr));
+            output.status.success()
+        };
+        for parent in [
+            "Library/pnpm",
+            ".local/share/pnpm",
+            ".gradle",
+            ".gradle/wrapper",
+            ".m2",
+            ".yarn",
+        ] {
+            fs::create_dir_all(home.join(parent)).unwrap();
+        }
+        for cache in [
+            "Library/pnpm/store",
+            ".local/share/pnpm/store",
+            ".gradle/caches",
+            ".gradle/wrapper/dists",
+            ".m2/repository",
+            ".npm",
+        ] {
+            assert!(
+                run(&format!("/bin/mkdir {cache} && /usr/bin/touch {cache}/a")),
+                "{cache} must be writable"
+            );
+        }
+        for file in [
+            "Library/pnpm/git",
+            ".local/share/pnpm/node",
+            ".gradle/init.gradle",
+            ".gradle/gradle.properties",
+            ".m2/extensions.xml",
+            ".zshrc",
+        ] {
+            assert!(!run(&format!("/usr/bin/touch {file}")), "{file}");
+        }
+        for folder in [
+            ".gradle/init.d",
+            ".yarn/bin",
+            ".local/share/uv",
+            ".local/bin",
+        ] {
+            assert!(!run(&format!("/bin/mkdir {folder}")), "{folder}");
+        }
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
