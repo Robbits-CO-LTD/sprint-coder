@@ -120,7 +120,7 @@ export function CommandCard({
         <code>{command.cwd}</code>
       </div>
       <div className="command-card__fact">
-        <span>{shellLine === null ? 'argv' : 'command'}</span>
+        <span>{shellLine === null ? 'argv' : 'cmd'}</span>
         <code>{exactCommand}</code>
         <button
           type="button"

@@ -42,7 +42,9 @@ describe('managed access labels', () => {
 
   it('describes Auto as running Workspace file operations without asking', () => {
     const description = accessDescription('auto', null);
-    expect(description).toContain('作業フォルダー内のファイルの読み取り・作成・編集は確認なしで行います');
+    expect(description).toContain(
+      '作業フォルダー内のファイルの読み取り・作成・編集は確認なしで行います',
+    );
     expect(description).toContain('コマンドは使えません');
     expect(description).not.toContain('審査');
   });
