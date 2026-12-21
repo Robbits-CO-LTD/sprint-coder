@@ -294,9 +294,26 @@ export function Timeline({
   // stopped Turn's cards are left unmarked: the stop already says why they went.
   const liveTurnId = turn?.turnId;
   const liveStatus = turn?.status;
-  // Refresh when a Turn settles or history is restored, not on streaming text or approvals.
-  // A saved explicit Stop does not require any approval to have been canceled.
-  const persistentHistory = usePersistentHistoryEntries(taskId, terminals, messages.length > 0);
+  // The row and its Run Card must use the same read, including when one request would fail.
+  // Refresh for restored history, a new acceptance, and a settled turn, not for streamed text.
+  const persistentAcceptedTurnId = useAppStore((s) => s.persistentTurnByTask[taskId]);
+  const settledTurnId =
+    liveStatus === 'completed' ||
+    liveStatus === 'canceled' ||
+    liveStatus === 'failed' ||
+    liveStatus === 'interrupted'
+      ? liveTurnId
+      : undefined;
+  const settledStatus = settledTurnId === undefined ? undefined : liveStatus;
+  const persistentRefresh = useMemo(
+    () => ({ selected, terminals, persistentAcceptedTurnId, settledTurnId, settledStatus }),
+    [selected, terminals, persistentAcceptedTurnId, settledTurnId, settledStatus],
+  );
+  const persistentHistory = usePersistentHistoryEntries(
+    taskId,
+    persistentRefresh,
+    messages.length > 0,
+  );
   const lastEvidenceSeq = useAppStore((s) => s.lastSeqByTask[taskId] ?? 0);
   const persistentOutcomeByMessage = useMemo(() => {
     type Outcome = PersistentStopOutcome | 'deadline_reached';
@@ -306,41 +323,38 @@ export function Timeline({
     const seen = new Set<string>();
     for (const { acceptance, terminal } of persistentHistory) {
       const { turnId } = acceptance;
-      if (
-        acceptance.taskId !== taskId ||
-        turnId === liveTurnId ||
-        !terminal ||
-        terminal.seq > lastEvidenceSeq
-      )
-        continue;
+      if (acceptance.taskId !== taskId || !terminal || terminal.seq > lastEvidenceSeq) continue;
       if (seen.has(turnId)) {
         trusted.delete(turnId);
         continue;
       }
       seen.add(turnId);
+      const recorded = turnOutcomes?.get(turnId);
+      if (recorded !== undefined && recorded !== terminal.state) continue;
       if (terminal.state === 'canceled' && terminal.stopOutcome)
         trusted.set(turnId, terminal.stopOutcome);
       if (
         terminal.state === 'failed' &&
         terminal.deadlineReached &&
         acceptance.deadlineAtMs !== undefined &&
-        Object.hasOwn(turnFailures ?? {}, turnId)
+        (recorded === 'failed' || Object.hasOwn(turnFailures ?? {}, turnId))
       )
         trusted.set(turnId, 'deadline_reached');
     }
     const anchor = new Map<string, ChatMessage>();
     for (const message of messages) {
-      if (message.turnId === null || !trusted.has(message.turnId)) continue;
       if (
-        trusted.get(message.turnId) === 'deadline_reached' ||
-        message.author === 'assistant' ||
-        anchor.get(message.turnId)?.author !== 'assistant'
+        message.turnId === null ||
+        !trusted.has(message.turnId) ||
+        (message.author !== 'user' && message.author !== 'assistant')
       )
+        continue;
+      if (message.author === 'assistant' || anchor.get(message.turnId)?.author !== 'assistant')
         anchor.set(message.turnId, message);
     }
     for (const [id, message] of anchor) markers.set(message.id, trusted.get(id)!);
     return markers;
-  }, [persistentHistory, lastEvidenceSeq, liveTurnId, messages, taskId, turnFailures]);
+  }, [persistentHistory, lastEvidenceSeq, messages, taskId, turnFailures, turnOutcomes]);
   const canceledApprovalsByMessage = useMemo(() => {
     const byMessage = new Map<string, ApprovalSummary[]>();
     const stopped = new Set(canceledTurnIds);
@@ -821,11 +835,15 @@ export function Timeline({
               showsCurrentOutcome && turn?.status === 'interrupted'
                 ? null
                 : (interruptedMarkerByMessage.get(message.id) ?? null);
+            const outcome = persistentOutcomeByMessage.get(message.id);
             const failure = historyEndMarkers.failure.get(message.id);
+            const persistentStop = outcome === 'stop_confirmed' || outcome === 'stop_unconfirmed';
+            const showPersistentStop =
+              persistentStop && !(showsCurrentOutcome && turn?.status === 'canceled');
             const stopped =
+              !persistentStop &&
               !(showsCurrentOutcome && turn?.status === 'canceled') &&
               historyEndMarkers.stopped.has(message.id);
-            const outcome = persistentOutcomeByMessage.get(message.id);
             const ids =
               message.author === 'assistant' ? modelComparisons.get(message.id) : undefined;
             return (
@@ -855,7 +873,7 @@ export function Timeline({
                       接続先がツール付きの送信を受け付けなかったため、ツールなしで再送しました。
                     </p>
                   )}
-                {(outcome === 'stop_confirmed' || outcome === 'stop_unconfirmed') && (
+                {showPersistentStop && (
                   <p className="sys-notice" role="note" data-testid="persistent-stop-history">
                     {outcome === 'stop_confirmed'
                       ? '持続モード · 停止確認済'
@@ -929,6 +947,7 @@ export function Timeline({
                     variant={variant}
                     onStop={() => void cancelActiveTurn(taskId)}
                     failureShownInHistory={currentFailureInHistory}
+                    persistentHistory={persistentHistory}
                   />
                 )}
                 {approvalRows.map((approval) => (

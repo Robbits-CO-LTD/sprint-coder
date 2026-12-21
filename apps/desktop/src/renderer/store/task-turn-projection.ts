@@ -97,8 +97,11 @@ export function applyTaskTurnEvent(
         },
       };
     case 'approval.requested':
-      // Preserve the existing Task-level approval projection, including its transient fields.
-      return turn ? { ...current, turn: { ...turn, stage: 'waiting_approval' } } : current;
+      // A pending stop can fail; keep the matching Turn's stage ready to restore.
+      return turn?.turnId === event.turnId &&
+        (turn.status === 'running' || turn.status === 'canceling')
+        ? { ...current, turn: { ...turn, stage: 'waiting_approval' } }
+        : current;
     case 'stage.changed':
       return turn?.turnId === event.turnId
         ? {

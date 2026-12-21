@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TurnEvent, TurnSnapshot } from '../types/sprint-coder';
 import { timelineOrder } from '../components/ChatSurface/Timeline.order';
+import { hasRunningCommand } from '../lib/stages';
 import { handleTurnEvent, STAGE_LABEL, useAppStore } from './appStore';
 
 const createdAt = '2026-10-20T01:02:03.000Z';
@@ -62,6 +63,29 @@ function harness(snapshots: Promise<TurnSnapshot>[]) {
 }
 function delta(seq: number, text: string, taskId = 'task-a', turnId = 'turn-a'): TurnEvent {
   return { type: 'message.delta', taskId, turnId, seq, messageId: 'reply', delta: text };
+}
+
+function lateApproval(taskId: string, turnId: string) {
+  return {
+    id: 'old-approval',
+    taskId,
+    turnId,
+    callId: 'old-call',
+    state: 'pending' as const,
+    decision: null,
+    revision: 0,
+    policyEpoch: 0,
+    toolName: 'read_file',
+    reason: 'test',
+    target: 'fixture.txt',
+    impact: 'read',
+    execution: 'fixture',
+    risk: 'low' as const,
+    capability: 'workspace.read' as const,
+    challenge: 'old-challenge',
+    createdAt,
+    expiresAt: createdAt,
+  };
 }
 
 describe('Task Turn subscription projection boundary', () => {
@@ -148,13 +172,8 @@ describe('Task Turn subscription projection boundary', () => {
     expect(owner()).toBeUndefined();
   });
 
-  it.each([
-    ['persisted terminal, newer cached output', true],
-    ['live terminal, equal output sequence', false],
-  ])('preserves command completion on task reselection: %s', async (_, persistedTerminal) => {
-    const taskId = 'task-a';
-    const turnId = 'turn-a';
-    const running = {
+  function runningCommand(taskId: string, turnId: string) {
+    return {
       taskId,
       turnId,
       id: 'cmd',
@@ -176,6 +195,15 @@ describe('Task Turn subscription projection boundary', () => {
       startedAt: createdAt,
       finishedAt: null,
     };
+  }
+
+  it.each([
+    ['persisted terminal, newer cached output', true],
+    ['live terminal, equal output sequence', false],
+  ])('preserves command completion on task reselection: %s', async (_, persistedTerminal) => {
+    const taskId = 'task-a';
+    const turnId = 'turn-a';
+    const running = runningCommand(taskId, turnId);
     const ended = { ...running, state: 'exited' as const, finishedAt: createdAt, exitCode: 0 };
     const select = useAppStore.getState().selectTask;
     const h = harness([
@@ -336,6 +364,134 @@ describe('Task Turn subscription projection boundary', () => {
     });
   });
 
+  it.each([
+    ['terminal', ''],
+    ['exited', STAGE_LABEL.executing],
+    ['running', 'コマンドを実行中'],
+    ['canceling', '停止しています…'],
+    ['different turn', STAGE_LABEL.executing],
+    ['missing from list', STAGE_LABEL.executing],
+  ] as const)(
+    'reconciles the live announcement after a same-task sequence gap: %s',
+    async (outcome, expected) => {
+      const taskId = 'task-a';
+      const turnId = 'turn-a';
+      const command = runningCommand(taskId, turnId);
+      const recovered = deferred<TurnSnapshot>();
+      const h = harness([Promise.resolve(snapshot(1)), recovered.promise]);
+      await useAppStore.getState().selectTask(taskId);
+      const first = h.subscriptions[0]!;
+      first.listener({ type: 'command.started', taskId, turnId, seq: 2, command });
+      expect(useAppStore.getState().stageAnnouncement).toBe('コマンドを実行中');
+
+      const failure = deferred<void>();
+      h.cancel.mockReturnValueOnce(failure.promise);
+      const stopping = outcome === 'canceling' && useAppStore.getState().cancelActiveTurn(taskId);
+      const restored =
+        outcome === 'terminal' || outcome === 'exited' || stopping
+          ? { ...command, state: 'exited' as const, finishedAt: createdAt, exitCode: 0 }
+          : command;
+      Object.assign(window.sprintCoder!, {
+        commands: {
+          list: async () => (outcome === 'missing from list' ? [] : [restored]),
+          outputTail: async () => ({ items: [] }),
+        },
+      });
+      first.listener({ type: 'queue.changed', taskId, seq: 5, queued: [] });
+      expect(first.unsubscribe).toHaveBeenCalledOnce();
+      const next = snapshot(5, outcome === 'different turn' ? 'new-turn' : turnId);
+      recovered.resolve({
+        ...next,
+        activeTurn: outcome === 'terminal' ? null : next.activeTurn,
+        queued: [],
+      });
+      await vi.waitFor(() => expect(h.subscriptions).toHaveLength(2));
+      expect(h.subscriptions[1]!.afterSeq).toBe(5);
+      const state = useAppStore.getState();
+      expect(state.commandsByTask[taskId]?.[0]?.command.state).toBe(restored.state);
+      expect(state.turnByTask[taskId]?.turnId).toBe(
+        outcome === 'terminal' ? undefined : next.activeTurn!.turnId,
+      );
+      expect(state.stageAnnouncement).toBe(expected);
+      if (stopping) {
+        failure.reject(new Error('synthetic cancellation failure'));
+        await expect(stopping).resolves.toBe(false);
+        expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.executing);
+      }
+    },
+  );
+
+  it.each(['empty', 'failed'] as const)(
+    'keeps cached output without reviving command progress when the list read is %s',
+    async (result) => {
+      const taskId = 'task-a';
+      const turnId = 'turn-a';
+      const command = runningCommand(taskId, turnId);
+      const h = harness([1, 5, 13].map((seq) => Promise.resolve(snapshot(seq))));
+      const select = () => useAppStore.getState().selectTask(taskId);
+      const running = () => {
+        const state = useAppStore.getState();
+        return hasRunningCommand(state.turnByTask[taskId], state.commandsByTask[taskId]);
+      };
+      const announcement = () => useAppStore.getState().stageAnnouncement;
+      await select();
+      const first = h.subscriptions[0]!.listener;
+      const start = { type: 'command.started' as const, taskId, turnId, seq: 2, command };
+      first(start);
+      first({
+        type: 'command.output',
+        taskId,
+        turnId,
+        seq: 3,
+        commandId: command.id,
+        outputSeq: 1,
+        stream: 'stdout',
+        text: 'old',
+        byteLength: 3,
+      });
+      expect(running()).toBe(true);
+      const list = vi.fn().mockResolvedValue([command]);
+      if (result === 'failed') list.mockRejectedValueOnce(new Error('list unavailable'));
+      else list.mockResolvedValueOnce([]);
+      Object.assign(window.sprintCoder!, {
+        commands: { list, outputTail: async () => ({ items: [] }) },
+      });
+      first({ type: 'queue.changed', taskId, seq: 5, queued: [] });
+      await vi.waitFor(() => expect(h.subscriptions).toHaveLength(2));
+      const send = h.subscriptions[1]!.listener;
+      expect(announcement()).toBe(STAGE_LABEL.executing);
+      expect.soft(running()).toBe(false);
+      send({ type: 'stage.changed', taskId, turnId, seq: 6, stage: 'synthesizing' });
+      expect.soft(announcement()).toBe(STAGE_LABEL.synthesizing);
+      h.cancel.mockRejectedValueOnce(new Error('stop failed'));
+      await expect(useAppStore.getState().cancelActiveTurn(taskId)).resolves.toBe(false);
+      expect.soft(announcement()).toBe(STAGE_LABEL.synthesizing);
+
+      first(start);
+      send({ ...start, seq: 7 });
+      expect.soft(running()).toBe(false);
+      const other = { ...command, id: 'other', callId: 'new-call' };
+      send({ ...start, seq: 8, command: other });
+      expect(announcement()).toBe('コマンドを実行中');
+      send({
+        type: 'command.completed',
+        taskId,
+        turnId,
+        seq: 9,
+        command: { ...other, state: 'exited', finishedAt: createdAt, exitCode: 0 },
+      });
+      send({ ...start, seq: 10, command: other });
+      expect.soft(announcement()).toBe(STAGE_LABEL.synthesizing);
+      expect.soft(running()).toBe(false);
+      await select();
+      expect(running()).toBe(true);
+      expect(announcement()).toBe('コマンドを実行中');
+      const [card] = useAppStore.getState().commandsByTask[taskId]!;
+      expect(card?.command).toEqual(command);
+      expect(card?.tail.lastOutputSeq).toBe(1);
+    },
+  );
+
   it('deduplicates through the actual listener and recovers a gap before applying any suffix', async () => {
     const recovered = deferred<TurnSnapshot>();
     const h = harness([Promise.resolve(snapshot(4)), recovered.promise]);
@@ -387,13 +543,21 @@ describe('Task Turn subscription projection boundary', () => {
       if (viaB) await useAppStore.getState().selectTask('task-b');
       await useAppStore.getState().selectTask('task-a');
       h.subscriptions.at(-1)!.listener(delta(11, '+live', 'task-a', 'new-a'));
+      h.subscriptions.at(-1)!.listener({
+        type: 'stage.changed',
+        taskId: 'task-a',
+        turnId: 'new-a',
+        seq: 12,
+        stage: 'planning',
+      });
       const current = useAppStore.getState().turnByTask['task-a'];
       older.resolve(snapshot(3, 'old-a', 'obsolete'));
       await pending;
       expect(useAppStore.getState().turnByTask['task-a']).toBe(current);
       expect(current?.streamingContent).toBe('new+live');
       expect(useAppStore.getState().queuedByTask['task-a']).toEqual(snapshot(10).queued);
-      expect(useAppStore.getState().lastSeqByTask['task-a']).toBe(11);
+      expect(useAppStore.getState().lastSeqByTask['task-a']).toBe(12);
+      expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.planning);
       expect(h.subscriptions).toHaveLength(viaB ? 2 : 1);
     },
   );
@@ -702,6 +866,183 @@ describe('Task Turn subscription projection boundary', () => {
       ).toHaveLength(1);
     },
   );
+
+  it('keeps live progress with the selected task through background stages and completion', async () => {
+    const h = harness([Promise.resolve(snapshot(1, 'turn-b')), Promise.resolve(snapshot(1))]);
+    await useAppStore.getState().selectTask('task-b');
+    const oldTurn = useAppStore.getState().turnByTask['task-b'];
+    await useAppStore.getState().selectTask('task-a');
+    const send = h.subscriptions.at(-1)!.listener;
+    send({ type: 'stage.changed', taskId: 'task-a', turnId: 'turn-a', stage: 'planning', seq: 2 });
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.planning);
+    useAppStore.setState((state) => ({ turnByTask: { ...state.turnByTask, 'task-b': oldTurn } }));
+    handleTurnEvent(
+      'task-b',
+      { type: 'stage.changed', taskId: 'task-b', turnId: 'turn-b', stage: 'executing', seq: 2 },
+      useAppStore.setState,
+    );
+    expect(useAppStore.getState().turnByTask['task-b']?.stage).toBe('executing');
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.planning);
+    handleTurnEvent(
+      'task-b',
+      {
+        type: 'turn.completed',
+        taskId: 'task-b',
+        turnId: 'turn-b',
+        seq: 3,
+        state: 'completed',
+        diff: [],
+      },
+      useAppStore.setState,
+    );
+    expect(useAppStore.getState().turnByTask['task-b']?.status).toBe('completed');
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.planning);
+  });
+
+  it('clears the previous announcement when selecting a different task', async () => {
+    const h = harness([Promise.resolve(snapshot(1)), Promise.resolve(snapshot(1, 'turn-b'))]);
+    await useAppStore.getState().selectTask('task-a');
+    h.subscriptions.at(-1)!.listener({
+      type: 'stage.changed',
+      taskId: 'task-a',
+      turnId: 'turn-a',
+      stage: 'planning',
+      seq: 2,
+    });
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.planning);
+    await useAppStore.getState().selectTask('task-b');
+    expect(useAppStore.getState().stageAnnouncement).toBe('');
+  });
+
+  it('announces only actual commands on the foreground turn and clears the label on the final exit', async () => {
+    const taskId = 'task-progress';
+    const turnId = 'turn-current';
+    const h = harness([Promise.resolve(snapshot(1, turnId))]);
+    await useAppStore.getState().selectTask(taskId);
+    const send = h.subscriptions[0]!.listener;
+    const command = {
+      taskId,
+      turnId,
+      id: 'first',
+      callId: 'test-call',
+      specDigest: 'a'.repeat(64),
+      executable: 'sample',
+      argv: [],
+      cwd: '/',
+      envDelta: {},
+      purpose: 'sample',
+      risk: 'low' as const,
+      state: 'running' as const,
+      pid: 123,
+      exitCode: null,
+      signal: null,
+      outputBytes: 0,
+      truncated: false,
+      createdAt,
+      startedAt: createdAt,
+      finishedAt: null,
+    };
+    const announcement = () => useAppStore.getState().stageAnnouncement;
+    const runningLabel = 'コマンドを実行中';
+    send({ type: 'stage.changed', taskId, turnId, stage: 'executing', seq: 2 });
+    const old = { ...command, id: 'old', turnId: 'previous' };
+    send({ type: 'command.started', taskId, turnId: old.turnId, seq: 3, command: old });
+    expect(announcement()).toBe(STAGE_LABEL.executing);
+    send({ type: 'command.started', taskId, turnId, seq: 4, command });
+    expect(announcement()).toBe(runningLabel);
+    send({ type: 'stage.changed', taskId, turnId, stage: 'synthesizing', seq: 5 });
+    expect(announcement()).toBe(runningLabel);
+    const second = { ...command, id: 'second', callId: 'second-call' };
+    send({ type: 'command.started', taskId, turnId, seq: 6, command: second });
+    const exited = { state: 'exited' as const, finishedAt: createdAt, exitCode: 0 };
+    send({ type: 'command.completed', taskId, turnId, seq: 7, command: { ...command, ...exited } });
+    expect(announcement()).toBe(runningLabel);
+    send({ type: 'command.completed', taskId, turnId, seq: 8, command: { ...second, ...exited } });
+    expect(announcement()).toBe(STAGE_LABEL.synthesizing);
+
+    const third = { ...command, id: 'third', callId: 'third-call' };
+    send({ type: 'command.started', taskId, turnId, seq: 9, command: third });
+    expect(announcement()).toBe(runningLabel);
+    await expect(useAppStore.getState().cancelActiveTurn(taskId)).resolves.toBe(true);
+    expect(announcement()).toBe('停止しています…');
+    send({ type: 'command.completed', taskId, turnId, seq: 10, command: { ...third, ...exited } });
+    expect(announcement()).toBe('停止しています…');
+    send({ type: 'turn.completed', taskId, turnId, seq: 11, state: 'canceled', diff: [] });
+    expect(announcement()).toBe('中止しました');
+  });
+
+  it('does not project a late approval onto a different live turn', async () => {
+    const taskId = 'task-progress';
+    const turnId = 'turn-current';
+    const h = harness([Promise.resolve(snapshot(1, turnId, ''))]);
+    await useAppStore.getState().selectTask(taskId);
+    const send = h.subscriptions[0]!.listener;
+    send({ type: 'stage.changed', seq: 2, taskId, turnId, stage: 'planning' });
+    const approval = lateApproval(taskId, 'turn-old');
+    send({
+      type: 'approval.requested',
+      seq: 3,
+      taskId,
+      turnId: approval.turnId,
+      approvalId: approval.id,
+      approval,
+    });
+    expect(useAppStore.getState().turnByTask[taskId]?.stage).toBe('planning');
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.planning);
+    expect(useAppStore.getState().approvalsByTask[taskId]).toContainEqual(approval);
+  });
+
+  it('restores the current approval stage if stopping fails after the request arrives', async () => {
+    const taskId = 'task-progress';
+    const turnId = 'turn-current';
+    const h = harness([Promise.resolve(snapshot(1, turnId, ''))]);
+    const failure = deferred<void>();
+    h.cancel.mockReturnValueOnce(failure.promise);
+    await useAppStore.getState().selectTask(taskId);
+    const send = h.subscriptions[0]!.listener;
+    const canceling = useAppStore.getState().cancelActiveTurn(taskId);
+    const approval = lateApproval(taskId, turnId);
+    send({ type: 'approval.requested', seq: 2, taskId, turnId, approvalId: approval.id, approval });
+    expect(useAppStore.getState().turnByTask[taskId]?.status).toBe('canceling');
+    expect(useAppStore.getState().stageAnnouncement).not.toBe(STAGE_LABEL.waiting_approval);
+    failure.reject(new Error('synthetic cancellation failure'));
+    await expect(canceling).resolves.toBe(false);
+    expect(useAppStore.getState().turnByTask[taskId]).toMatchObject({
+      status: 'running',
+      stage: 'waiting_approval',
+    });
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.waiting_approval);
+  });
+
+  it('does not restore a resolved approval when stopping fails', async () => {
+    const taskId = 'task-a';
+    const turnId = 'turn-a';
+    const h = harness([Promise.resolve(snapshot(1))]);
+    const failure = deferred<void>();
+    h.cancel.mockReturnValueOnce(failure.promise);
+    await useAppStore.getState().selectTask(taskId);
+    const send = h.subscriptions[0]!.listener;
+    const approval = lateApproval(taskId, turnId);
+    send({ type: 'approval.requested', seq: 2, taskId, turnId, approvalId: approval.id, approval });
+    expect(useAppStore.getState().stageAnnouncement).toBe(STAGE_LABEL.waiting_approval);
+    const canceling = useAppStore.getState().cancelActiveTurn(taskId);
+    send({
+      type: 'approval.resolved',
+      seq: 3,
+      taskId,
+      turnId,
+      approvalId: approval.id,
+      decision: 'deny',
+      approval: { ...approval, state: 'resolved', decision: 'deny' },
+    });
+    expect(useAppStore.getState().stageAnnouncement).toBe('停止しています…');
+    failure.reject(new Error('synthetic cancellation failure'));
+    await expect(canceling).resolves.toBe(false);
+    const state = useAppStore.getState();
+    expect(state.approvalsByTask[taskId]).toEqual([]);
+    expect(state.turnByTask[taskId]).toMatchObject({ status: 'running', stage: 'executing' });
+    expect(state.stageAnnouncement).toBe(STAGE_LABEL.executing);
+  });
 
   it('keeps approval waiting only while this turn has another pending card', async () => {
     const taskId = 'task-progress';

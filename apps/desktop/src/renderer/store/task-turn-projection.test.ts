@@ -229,16 +229,39 @@ describe('Task active-Turn and queue projection', () => {
     expect(hydrateTaskTurn(savedFields(terminal)).turn).toBeUndefined();
   });
 
-  it('retains existing approval semantics without resetting transient progress or adding a turn-id guard', () => {
-    const current = applyTaskTurnEvent({ turn: undefined, queued: [] }, history[0]!, secondAt);
-    const waiting = applyTaskTurnEvent(current, { ...approval, turnId: 'older' }, secondAt);
-    expect(waiting.turn).toMatchObject({
-      turnId: 'a',
-      stage: 'waiting_approval',
-      runtimeStarting: true,
-      reachedStageIndex: 0,
-    });
-  });
+  it.each(['running', 'canceling'] as const)(
+    'projects approval only onto the matching %s Turn without resetting transient progress',
+    (status) => {
+      const accepted = applyTaskTurnEvent({ turn: undefined, queued: [] }, history[0]!, secondAt);
+      const current = { ...accepted, turn: { ...accepted.turn!, status } };
+      const older = { ...approval, turnId: 'older' };
+      expect(applyTaskTurnEvent(current, older, secondAt)).toBe(current);
+      expect(
+        applyTaskTurnEvent(
+          current,
+          { ...older, approval: { ...approval.approval, turnId: 'older' } },
+          secondAt,
+        ),
+      ).toBe(current);
+      const waiting = applyTaskTurnEvent(current, approval, secondAt);
+      expect(waiting.turn).toMatchObject({
+        turnId: 'a',
+        status,
+        stage: 'waiting_approval',
+        runtimeStarting: true,
+        reachedStageIndex: 0,
+      });
+    },
+  );
+
+  it.each(['completed', 'canceled', 'failed', 'interrupted'] as const)(
+    'ignores a matching approval after the Turn is %s',
+    (status) => {
+      const done = replay({ turn: undefined, queued: [] }, history.slice(0, 8));
+      const current = { ...done, turn: { ...done.turn!, status } };
+      expect(applyTaskTurnEvent(current, approval, secondAt)).toBe(current);
+    },
+  );
 
   it('ignores other-Turn stages/deltas/completion and keeps the first streaming message id', () => {
     const current = replay({ turn: undefined, queued: [] }, history.slice(0, 4));
