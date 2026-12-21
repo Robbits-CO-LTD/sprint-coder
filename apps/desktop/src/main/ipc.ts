@@ -6747,6 +6747,15 @@ export class IpcRouter {
       this.commandSandboxCapability?.available === true &&
       !this.managedWorkerCall.has(JSON.stringify([request.context.turnId, request.callId])) &&
       !isDesktopControlCall(request);
+    // Auto reads the disk as freely as its sandboxed commands already do, so asking a reviewer that
+    // sees neither the path nor the reason only produced chance cards. Protected places, deny rules
+    // and a revoked capability are still decided before this grant.
+    const automaticExternalRead =
+      preset === 'auto' &&
+      capability === 'filesystem.external.read' &&
+      externalReadAuthorizationFacts(request.input) !== undefined &&
+      facts.resource.kind === 'external-path' &&
+      facts.resource.classification === 'external';
     const evaluationInput: Parameters<PermissionBroker['evaluate']>[0] = {
       taskId: request.context.taskId,
       turnId: request.context.turnId,
@@ -6759,14 +6768,14 @@ export class IpcRouter {
         }),
       },
       basePolicy: {
-        ...(automaticCommand
+        ...(automaticCommand || automaticExternalRead
           ? {
               allowRules: [
                 {
                   capability,
                   resourceSet: facts.resourceSet,
                   operations: [facts.operation],
-                  auditReason: AUTO_SANDBOX_COMMAND,
+                  auditReason: automaticCommand ? AUTO_SANDBOX_COMMAND : AUTO_EXTERNAL_READ,
                 },
               ],
             }
@@ -13541,7 +13550,7 @@ export function toolPermissionFacts(
 
 /**
  * 「自動モード」の判定を監査に残すときの出どころ。自動レビューを経たものは `reviewer`、
- * プリセットの限定許可ルール（Workspace の読み取りと、issue #526 からの Workspace 内のファイルの
+ * プリセットの限定許可ルール（Workspace と外部の読み取り、サンドボックス内のコマンド、issue #526 からの Workspace 内のファイルの
  * 作成・編集）で許可したものは `narrow_allow`、それ以外は `policy`。
  */
 export function autoPermissionDecisionSource(input: {
@@ -13550,6 +13559,7 @@ export function autoPermissionDecisionSource(input: {
 }): 'policy' | 'narrow_allow' | 'reviewer' {
   if (input.reviewed) return 'reviewer';
   return input.evaluationReason === AUTO_SANDBOX_COMMAND ||
+    input.evaluationReason === AUTO_EXTERNAL_READ ||
     input.evaluationReason === 'preset_auto_safe' ||
     input.evaluationReason === AUTO_PRESET_WORKSPACE_EDIT_AUDIT_REASON
     ? 'narrow_allow'
@@ -13579,6 +13589,7 @@ export function providerDisclosureRequiresExplicitApproval(input: {
  * A project rule applies only to launch, never to writing new instructions.
  */
 const AUTO_SANDBOX_COMMAND = 'preset_auto_sandboxed_command';
+const AUTO_EXTERNAL_READ = 'preset_auto_external_read';
 export function requireExplicitProviderCommandApproval(
   decision: ToolAuthorizationDecision,
   providerProcessAuthority: boolean,

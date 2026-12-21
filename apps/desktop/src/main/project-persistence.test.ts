@@ -256,7 +256,8 @@ if (runsWithElectronAbi)
             await expect(pending).resolves.toMatchObject({ content: 'ordinary external notes' });
             expect(persistence.listPendingApprovals(task.id)).toEqual([]);
           }
-          expect(h.reviewModel).toHaveBeenCalledTimes(preset === 'auto' ? 1 : 0);
+          // Auto decides by rule: a reviewer that hesitates would put a card on a plain read.
+          expect(h.reviewModel).not.toHaveBeenCalled();
         } finally {
           vi.unstubAllEnvs();
           h.approvals.dispose();
