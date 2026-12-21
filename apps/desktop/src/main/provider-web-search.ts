@@ -147,13 +147,23 @@ function explain(reasonCode: Reason) {
   return { reasonCode, reasonMessage, nextAction };
 }
 
+const omitted = '[秘密情報を含むため保存しませんでした]';
+
+function safeWebText(text: string): string {
+  const { classification, redactedContent } = assessProviderEgressDisclosure(text);
+  if (classification === 'safe') return text;
+  return assessProviderEgressDisclosure(redactedContent).classification === 'safe'
+    ? redactedContent
+    : omitted;
+}
+
 function publicHttpsUrl(raw: string): string | null {
   if (
     Buffer.byteLength(raw) > 2048 ||
     !/^https:\/\/(?:\[[^\]]+\]|[^:/@[\]]+)(?::443)?(?:\/|$)/i.test(raw) ||
     /[\s\p{Cc}\p{Cf}\p{Cs}\\?#]|%(?![\da-f]{2})/iu.test(raw) ||
     raw.split('/').some((part) => /^(?:\.|%2e){1,2}$/i.test(part)) ||
-    redactSecrets(raw) !== raw
+    assessProviderEgressDisclosure(raw).classification !== 'safe'
   )
     return null;
   try {
@@ -163,7 +173,8 @@ function publicHttpsUrl(raw: string): string | null {
       url.port ||
       url.username ||
       url.password ||
-      url.href.length > 2048
+      url.href.length > 2048 ||
+      (url.href !== raw && assessProviderEgressDisclosure(url.href).classification !== 'safe')
     )
       return null;
     const host = url.hostname.replace(/^\[|\]$/g, '');
@@ -406,6 +417,13 @@ async function dispatchPublic(
   }
 }
 
+const quoteBlocks = new Set(
+  (
+    'address article aside blockquote br dd div dl dt fieldset figcaption figure footer form ' +
+    'h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section table tbody td tfoot th thead tr ul'
+  ).split(' '),
+);
+
 function extractQuote(response: { contentType: string; body: Uint8Array }) {
   if (!/^text\/(plain|html)(?:\s*;\s*charset="?utf-8"?)?$/i.test(response.contentType))
     throw new WebFailure('invalid_response');
@@ -417,9 +435,13 @@ function extractQuote(response: { contentType: string; body: Uint8Array }) {
   }
   if (/^text\/html/i.test(response.contentType)) {
     const parts: string[] = [];
-    const stack: DefaultTreeAdapterMap['node'][] = [parse(text)];
+    const stack: (DefaultTreeAdapterMap['node'] | ' ')[] = [parse(text)];
     while (stack.length) {
       const node = stack.pop()!;
+      if (node === ' ') {
+        parts.push(node);
+        continue;
+      }
       if ('value' in node && node.nodeName === '#text') parts.push(node.value);
       if (
         !('childNodes' in node) ||
@@ -427,13 +449,17 @@ function extractQuote(response: { contentType: string; body: Uint8Array }) {
       )
         continue;
       if ('attrs' in node && node.attrs.some((attr) => attr.name === 'hidden')) continue;
+      if (quoteBlocks.has(node.nodeName)) {
+        parts.push(' ');
+        stack.push(' ');
+      }
       for (let i = node.childNodes.length - 1; i >= 0; i--) {
         stack.push(node.childNodes[i]!);
       }
     }
-    text = parts.join(' ');
+    text = parts.join('');
   }
-  const quote = redactSecrets(text.replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim()).slice(0, 1500);
+  const quote = safeWebText(text.replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim()).slice(0, 1500);
   if (!quote) throw new WebFailure('invalid_response');
   return quote;
 }
@@ -441,7 +467,7 @@ function extractQuote(response: { contentType: string; body: Uint8Array }) {
 function finalizeSources(taskId: string, row: Row) {
   const { turnId, reads, answer } = row;
   const citations = Array.from(
-    answer.matchAll(/\[ref:([^\]\r\n]*)\]|https?:\/\/[^\s<>\])"']+/gi),
+    answer.matchAll(/\[ref:([^\]\r\n]*)\]|https?:\/\/[^\s<>[\])"']+/gi),
     ([text, id]) => {
       const read = id ? reads.find((item) => item.referenceId === id) : undefined;
       return {
@@ -644,7 +670,6 @@ export async function runLocalWebSearchTurn(options: Options): Promise<WebSearch
   const safeQuestion = assessProviderEgressDisclosure(text).classification === 'safe';
   const safeQuery =
     query === text ? safeQuestion : assessProviderEgressDisclosure(query).classification === 'safe';
-  const omitted = '[秘密情報を含むため保存しませんでした]';
   const row: Row = {
     turnId,
     createdAt: new Date().toISOString(),
@@ -772,8 +797,8 @@ export async function runLocalWebSearchTurn(options: Options): Promise<WebSearch
     if (results.kind === 'empty') return finish('search_only', 'empty');
     row.candidates = results.candidates.filter(isPublicCandidate).map((c) => ({
       ...c,
-      title: redactSecrets(c.title),
-      snippet: redactSecrets(c.snippet),
+      title: safeWebText(c.title),
+      snippet: safeWebText(c.snippet),
     }));
     record.save();
     phase = 'read';

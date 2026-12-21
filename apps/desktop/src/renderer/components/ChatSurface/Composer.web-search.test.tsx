@@ -136,6 +136,32 @@ it('supports arrow navigation and removal, and excludes model ID in both directi
   expect(item().getAttribute('aria-disabled')).toBe('true');
   expect(item().textContent).toContain('選択ID');
 });
+it('allows search on a new model after selecting the previous model ID', async () => {
+  start.mockResolvedValue('search_only');
+  await render();
+  await click(checkbox());
+  expect(checkbox().checked).toBe(true);
+  await act(async () =>
+    useAppStore.setState({
+      modelPicker: {
+        taskId: task.id,
+        enabled: true,
+        selection: { ...selection, requestedModel: 'other' },
+      },
+    }),
+  );
+  expect(checkbox().checked).toBe(false);
+  await click(button('plus'));
+  expect(eligibility).toHaveBeenLastCalledWith(
+    expect.objectContaining({ modelId: 'other', supplementSelected: false }),
+  );
+  expect(item().getAttribute('aria-disabled')).not.toBe('true');
+  await click(item());
+  await click(button('send-button'));
+  expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ modelId: 'other' }));
+  expect(ordinary).not.toHaveBeenCalled();
+});
+
 it('sends once without tool calling or workspace and stops only that attempt', async () => {
   let finish!: (value: string) => void;
   start.mockReturnValue(

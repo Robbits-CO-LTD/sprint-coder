@@ -4098,11 +4098,21 @@ export const useAppStore = create<AppState>((set, get) => {
           state.modelPicker.taskId === taskId
         ) {
           const attempt = crypto.randomUUID();
+          const emptyTask = withWebSearch
+            ? state.tasks.find((task) => task.id === taskId && task.hasConversation === false)
+            : undefined;
+          const pendingTask = emptyTask && { ...emptyTask, hasConversation: true };
+          let searchRequested = false;
+          let searchRecorded = false;
           set({
             contextInput: withWebSearch ? null : { taskId, sendId: attempt, rounds: new Map() },
           });
           cancelDraftSave(taskId);
           set((s) => ({
+            // Keep the first search reachable from the sidebar while Main awaits approval.
+            ...(pendingTask && {
+              tasks: s.tasks.map((task) => (task === emptyTask ? pendingTask : task)),
+            }),
             sendingByTask: { ...s.sendingByTask, [taskId]: true },
             [attemptKey]: {
               ...s[attemptKey],
@@ -4143,6 +4153,7 @@ export const useAppStore = create<AppState>((set, get) => {
               },
             }));
             if (invalid) return '送信を中止しました。';
+            searchRequested = withWebSearch;
             const result = await api.start({
               taskId,
               text,
@@ -4157,6 +4168,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 ? 'Web検索を実行できませんでした。履歴と設定を確認してください。'
                 : '送信を中止しました。';
             if (result !== 'ordinary') {
+              searchRecorded = withWebSearch;
               const accepted = typeof result === 'object' ? result.completed : undefined;
               const consumeDraft = !withWebSearch || !!accepted || result === 'search_only';
               set((s) => ({
@@ -4196,10 +4208,21 @@ export const useAppStore = create<AppState>((set, get) => {
           } finally {
             unsubscribe();
             unsubscribeStart?.();
+            // A declined approval has history. A refusal before Main starts does not.
+            if (pendingTask && searchRequested && !searchRecorded) {
+              const rows = await window.sprintCoder.webSearch
+                ?.history?.(taskId)
+                .catch(() => undefined);
+              searchRecorded = rows?.length !== 0;
+            }
             set((s) =>
               s[attemptKey][taskId]?.attempt !== attempt
                 ? {}
                 : {
+                    ...(emptyTask &&
+                      !searchRecorded && {
+                        tasks: s.tasks.map((task) => (task === pendingTask ? emptyTask : task)),
+                      }),
                     [attemptKey]: { ...s[attemptKey], [taskId]: undefined },
                     sendingByTask: { ...s.sendingByTask, [taskId]: false },
                     ...(s.contextInput?.sendId === attempt && !s.contextInput.accepted

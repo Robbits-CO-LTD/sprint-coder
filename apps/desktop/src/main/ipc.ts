@@ -5008,7 +5008,8 @@ export class IpcRouter {
         if (
           this.webSearchAttempts.has(taskId) ||
           this.supplementAttempts.has(taskId) ||
-          this.pendingPermissionChanges.has(taskId)
+          this.pendingPermissionChanges.has(taskId) ||
+          this.taskRunningWork(taskId) !== null
         )
           return 'blocked' as const;
         const controller = new AbortController();
@@ -10773,7 +10774,7 @@ export class IpcRouter {
         revokedCapabilities: policy.revokedCapabilities,
         supplementSelected: !!input.supplementSelected || this.supplementAttempts.has(taskId),
         busy:
-          this.runtimeStopUnconfirmed(taskId) ||
+          this.taskRunningWork(taskId) !== null ||
           !!(running && running.controller !== controller) ||
           this.pendingPermissionChanges.has(taskId) ||
           !this.persistence.canStartSupplement?.(taskId),

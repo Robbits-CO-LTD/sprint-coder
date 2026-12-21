@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, it, expect, vi } from 'vitest';
 import {
+  IPC_CHANNELS,
   webSearchStartSchema,
   webSearchHistoryRowsSchema,
   type ProviderConnection,
@@ -184,7 +185,7 @@ function fixture(baseUrl = 'http://127.0.0.1:1/v1') {
   };
 }
 
-async function localServer(tool = false) {
+async function localServer(tool = false, answerPrefix = 'Result ') {
   const received: { path: string; body: string; headers: Record<string, unknown> }[] = [];
   const server = createServer(async (req, res) => {
     let body = '';
@@ -214,7 +215,8 @@ async function localServer(tool = false) {
         }
       : {
           content:
-            'Result [ref:' +
+            answerPrefix +
+            '[ref:' +
             id +
             '] [ref:unknown] [ref:web-ref-other-turn] https://unread.example.com/',
         };
@@ -243,8 +245,7 @@ async function localServer(tool = false) {
   return { ...test, received };
 }
 
-it('connects the real IPC selection, native confirmations and permission broker without tools or workspace', async () => {
-  const f = await localServer();
+function webRouter(f: ReturnType<typeof fixture>) {
   const { taskId, connectionId, modelId, text } = f.options.input;
   f.db.setTaskModelSelection(taskId, {
     connectionId,
@@ -254,8 +255,10 @@ it('connects the real IPC selection, native confirmations and permission broker 
   f.db.setDraft(taskId, text);
   const digest = new ProviderEndpointPolicy().digestForBaseUrl(f.state.baseUrl);
   const supplementAttempts = new Map<string, unknown>();
-  const router = Object.assign(f.router, {
-    window: { isDestroyed: () => false },
+  return Object.assign(f.router, {
+    window: { isDestroyed: () => false, webContents: { once: vi.fn() } },
+    managedCodingHarness: { activeTaskCommandCount: vi.fn(() => 0) },
+    cliTeamWorkerRuntime: { unsettledWorkerCount: () => 0 },
     quarantinedRuntimeTasks: new Set(),
     pendingPermissionChanges: new Set(),
     supplementAttempts,
@@ -282,6 +285,36 @@ it('connects the real IPC selection, native confirmations and permission broker 
       }),
     },
   });
+}
+
+it('blocks search before entering the task mailbox while a background command runs', async () => {
+  const f = fixture();
+  const handle = vi.fn();
+  const router = Object.assign(webRouter(f), {
+    handle,
+    handleMutation: vi.fn(),
+    mailbox: { run: vi.fn() },
+  });
+  IpcRouter.prototype.register.call(router);
+  const invoke = (name: string) =>
+    handle.mock.calls.find(([channel]) => channel === name)![3](f.options.input);
+  expect(invoke(IPC_CHANNELS.webSearchEligibility)).toMatchObject({ eligible: true });
+  router.managedCodingHarness.activeTaskCommandCount.mockReturnValue(1);
+  expect(invoke(IPC_CHANNELS.webSearchEligibility)).toMatchObject({
+    eligible: false,
+    reasonCode: 'busy',
+  });
+  expect(await invoke(IPC_CHANNELS.webSearchStart)).toBe('blocked');
+  expect(router.mailbox.run).not.toHaveBeenCalled();
+  expect(router.webSearchAttempts.size).toBe(0);
+  expect(f.db.getTask(f.task.id).hasConversation).toBe(false);
+});
+
+it('connects the real IPC selection, native confirmations and permission broker without tools or workspace', async () => {
+  const f = await localServer();
+  const { taskId } = f.options.input;
+  const router = webRouter(f);
+  const { supplementAttempts } = router;
   const eligibility = () =>
     evaluateLocalWebSearchEligibility(
       IpcRouter.prototype['webSelection'].call(router, f.options.input),
@@ -396,6 +429,77 @@ it('keeps a safe search separate from a sensitive question without sending a pla
     question: '[秘密情報を含むため保存しませんでした]',
     query: 'public query',
   });
+});
+
+it('rejects service credentials in search endpoints before saving settings or history', async () => {
+  const f = fixture();
+  const url = endpoint + '/npm_' + 'a'.repeat(36);
+  const service = new ProviderConnectionService(f.db, { put: vi.fn(), delete: vi.fn() });
+  expect(validateWebSearchEndpointUrl(url)).toBeNull();
+  expect(() => service.setWebSearchEndpoint(f.state.connection.id, url)).toThrow();
+  f.state.connection.webSearchEndpointUrl = url;
+  expect(await f.run()).toBe('blocked');
+  expect(f.options.confirmSearch).not.toHaveBeenCalled();
+  expect(f.transport).not.toHaveBeenCalled();
+  f.reopen();
+  expect(f.row()).toMatchObject({ endpointUrl: null, reasonCode: 'endpoint_invalid' });
+});
+
+it('removes service tokens and credentials before saving candidates and sending quotes', async () => {
+  const f = await localServer();
+  const token = 'npm_' + 'a'.repeat(36);
+  const basic = 'c3ludGhldGljOnRlc3Q=';
+  const header = 'Authorization: Basic ' + basic;
+  const candidates = [
+    { title: 'Title ' + token, snippet: header + ' ' + token, url: page },
+    { title: 'Cookie: session=syntheticCookieValue', snippet: '', url: page + '/other' },
+    { title: 'Hidden', snippet: '', url: page + '/' + token },
+  ];
+  f.options.transport = f.transport;
+  f.transport
+    .mockResolvedValueOnce(Response.json(candidates))
+    .mockResolvedValueOnce(new Response('Visible ' + token + ' ' + header));
+  expect(await f.run()).toEqual({ completed: f.row().turnId });
+  expect(f.received.map((r) => r.path)).toEqual(['/v1/chat/completions']);
+  expect(f.received[0]!.body).toContain('Visible [REDACTED_TOKEN]');
+  f.reopen((db) => {
+    const rows = db.prepare('SELECT payload FROM local_web_search_history').all();
+    expect(rows).toHaveLength(1);
+    for (const value of [token, basic, 'syntheticCookieValue']) {
+      expect(JSON.stringify(rows).includes(value)).toBe(false);
+      expect(f.received[0]!.body.includes(value)).toBe(false);
+    }
+  });
+  expect(f.row().candidates).toMatchObject([
+    { title: 'Title [REDACTED_TOKEN]', snippet: expect.stringContaining('[REDACTED_TOKEN]') },
+    { title: '[秘密情報を含むため保存しませんでした]' },
+  ]);
+});
+
+it('preserves inline digits and separates blocks in verified HTML quotes', async () => {
+  const f = await localServer();
+  const html = '<p>1<span>5</span> GB</p><p>1<!--c-->5 GB</p><p>foo</p><p>bar</p>';
+  f.options.transport = f.transport;
+  f.transport
+    .mockResolvedValueOnce(Response.json(results))
+    .mockResolvedValueOnce(new Response(html, { headers: { 'content-type': 'text/html' } }));
+  expect(await f.run()).toEqual({ completed: f.row().turnId });
+  const quote = '15 GB 15 GB foo bar';
+  expect(f.received[0]!.body).toContain(quote);
+  expect(f.row().reads).toMatchObject([{ quote }]);
+  expect(f.row().verifiedSources).toMatchObject([{ quote }]);
+});
+
+it('verifies a reference immediately following a bare URL', async () => {
+  const url = 'https://example.com';
+  const f = await localServer(false, url);
+  expect(await f.run()).toEqual({ completed: f.row().turnId });
+  const row = f.row();
+  expect(row.answer).toContain(url + '[ref:' + row.reads[0]!.referenceId + ']');
+  expect(row.verifiedSources).toMatchObject([
+    { url: page, referenceId: row.reads[0]!.referenceId },
+  ]);
+  expect(row.unverifiedCitations[0]?.text).toBe(url);
 });
 
 it('only sends and verifies visible HTML text, excluding comments containing tags', async () => {

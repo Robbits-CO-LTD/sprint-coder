@@ -324,7 +324,6 @@ export function Composer({ taskId }: { taskId: string }) {
   const webSearch = useAppStore((s) => s.webSearchByTask[taskId]);
   const [searchSelection, setSearchSelection] = useState<typeof modelQuestion>(null);
   const webSearchRequested = searchSelection?.taskId === taskId;
-  const supplementSelected = modelQuestion?.taskId === taskId;
   const { createTask } = useTaskBoundary();
   const currentTask = useAppStore((state) => state.tasks.find(({ id }) => id === taskId));
   const currentProjectId = currentTask?.projectId ?? null;
@@ -557,6 +556,8 @@ export function Composer({ taskId }: { taskId: string }) {
   const target = useLocalPreviewTarget(taskId);
   const supplementKey =
     target && JSON.stringify([target.connectionId, target.modelId, target.revision]);
+  const supplementSelected =
+    modelQuestion?.taskId === taskId && modelQuestion.key === supplementKey;
   const permission = useAppStore((s) => s.permissionByTask[taskId]);
   const searchApi = LOCAL_WEB_SEARCH_ENABLED ? window.sprintCoder?.webSearch : undefined;
   const searchConnection = target?.connectionId;
@@ -1877,6 +1878,7 @@ export function Composer({ taskId }: { taskId: string }) {
                           searchReason ??
                           (webSearchRequested ? '今回の検索を選択済みです。' : undefined),
                         onSelect: () => {
+                          setModelQuestion(null);
                           setSearchSelection({ taskId, key: supplementKey });
                           setTurnStartError(null);
                           textareaRef.current?.focus();
@@ -1983,9 +1985,7 @@ export function Composer({ taskId }: { taskId: string }) {
                       <input
                         type="checkbox"
                         disabled={sending || webSearchRequested}
-                        checked={
-                          modelQuestion?.taskId === taskId && modelQuestion.key === supplementKey
-                        }
+                        checked={supplementSelected}
                         onChange={(event) =>
                           setModelQuestion(
                             event.target.checked ? { taskId, key: supplementKey } : null,
