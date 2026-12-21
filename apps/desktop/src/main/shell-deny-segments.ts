@@ -2,7 +2,9 @@ const assignment = /^[a-zA-Z_][a-zA-Z_0-9]*\+?=/u;
 const keywords = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '{', '!', 'time']);
 // Programs that run the command named in their own arguments.
 const wrappers = new Set(
-  'command builtin exec env nohup nice timeout sudo xargs find watch call start'.split(' '),
+  'command builtin exec env nohup nice timeout sudo xargs find watch call start powershell pwsh'.split(
+    ' ',
+  ),
 );
 const posixShells = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']);
 const powerShells = new Set(['powershell', 'pwsh']);
@@ -69,6 +71,9 @@ export function shellDenySegments(
       for (const segment of shellDenySegments(text, windows, depth + 1, seen))
         segments.push(segment);
   };
+  // `for /f %i in ('git push')` runs what is quoted; cmd keeps these quotes anywhere else.
+  if (cmd)
+    for (const [, , text] of line.matchAll(/\(\s*(['`])([^]{1,4096}?)\1\s*\)/gu)) nested(text!);
   for (let i = 0; i < line.length; i++) {
     const c = line[i]!;
     if (cmd && !/[\s"^&|;()<>]/u.test(c)) {

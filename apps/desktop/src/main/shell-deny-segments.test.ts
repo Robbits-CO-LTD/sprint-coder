@@ -104,6 +104,11 @@ describe('shell line read for deny rules', () => {
     'powershell "git push"',
     'powershell -WorkingDirectory "C:\\a b" -Command "git push"',
     'cmd /c "@if exist a @git push"',
+    `cmd /c "for /f %i in ('git push') do echo %i"`,
+    'cmd /c \'for /f "usebackq tokens=*" %i in (`git push`) do echo %i\'',
+    'powershell git push',
+    'powershell -NoProfile -ExecutionPolicy Bypass git push',
+    'pwsh.exe git push',
     `cmd /c "echo don't # & g^it push"`,
   ])('sees git push in the Windows line %j', (line) => {
     expect(shellDenySegments(line, true)).toContainEqual(['git', 'push']);
@@ -126,6 +131,8 @@ describe('shell line read for deny rules', () => {
     'cmd /c "if a '.repeat(3000),
     '{ '.repeat(20000),
     'eval if '.repeat(3000),
+    `cmd /c "${"('a ".repeat(6000)}"`,
+    'powershell '.repeat(3000),
   ])('stays quick on a deeply nested line', (line) => {
     for (const windows of [true, false]) {
       const start = performance.now();
