@@ -2,9 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   appendProjectMemoryCandidate,
   parseProjectMemoryCandidate,
+  projectMemoryGuidance,
 } from './project-memory-guidance';
 
 describe('Project Memory candidate policy', () => {
+  it('saves unrequested notes only in Full access, where no card stops the work', () => {
+    expect(projectMemoryGuidance('full')).toContain('自分で記憶してください');
+    for (const preset of ['ask', 'auto'] as const) {
+      expect(projectMemoryGuidance(preset)).toContain('記憶を頼んだ場合だけ');
+      expect(projectMemoryGuidance(preset)).not.toContain('自分で記憶してください');
+    }
+  });
+
   it('normalizes a self-contained candidate and rejects secrets or extra fields', () => {
     expect(parseProjectMemoryCandidate({ content: '  Stable decision.  ' })).toBe(
       'Stable decision.',

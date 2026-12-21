@@ -145,6 +145,22 @@ export function projectCommandTail(outputs: readonly CommandOutputRecord[]): Com
   });
 }
 
+/**
+ * The line typed into a shell, when the run is exactly the shell form of exec_command
+ * (`zsh -c <line>` or PowerShell `-Command <line>`). Anything else returns null and keeps its argv.
+ */
+export function shellLineOf(executable: string, argv: readonly string[]): string | null {
+  const shell = /(?:^|[\\/])(zsh|bash|sh|powershell\.exe)$/iu.exec(executable)?.[1]?.toLowerCase();
+  const prefix =
+    shell === undefined
+      ? null
+      : shell === 'powershell.exe'
+        ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command']
+        : ['-c'];
+  if (prefix === null || argv.length !== prefix.length + 1) return null;
+  return prefix.every((flag, index) => argv[index] === flag) ? argv[prefix.length]! : null;
+}
+
 export function exactArgvDisplay(executable: string, argv: readonly string[]): string {
   return JSON.stringify([executable, ...argv]);
 }

@@ -939,9 +939,10 @@ import {
   type TeamMcpToolCapabilities,
 } from '../runtime-host/team-mcp-tool-contract';
 import {
-  PROJECT_MEMORY_MCP_GUIDANCE,
   appendProjectMemoryCandidate,
+  isProjectMemoryGuidance,
   parseProjectMemoryCandidate,
+  projectMemoryGuidance,
 } from './project-memory-guidance';
 import type { RuntimeManagedToolDefinition, RuntimeTeamMcpOption } from '../runtime-host/protocol';
 import { ModelCatalogService, teamModelIdentityKey } from './model-catalog-service';
@@ -8926,7 +8927,9 @@ export class IpcRouter {
       options.skillCreatorTurn
         ? 'skill-creatorが選択されています。依頼されたSkillをskill_installで直接登録し、結果を伝えてください。team_*ツールは使用しません。'
         : null,
-      options.memoryTurn ? PROJECT_MEMORY_MCP_GUIDANCE : null,
+      options.memoryTurn
+        ? projectMemoryGuidance(this.persistence.getPermissionPolicy(taskId).preset)
+        : null,
     ]
       .filter((item): item is string => item !== null)
       .join('\n\n');
@@ -10740,7 +10743,7 @@ export class IpcRouter {
       const messages = providerMessagesFromContext(context.fragments, currentMessageId);
       const question = messages[index]!;
       messages.unshift(...projectContextProviderMessages(context.projectItems));
-      this.addInitialGuidance(messages, undefined, turn, false, false, false, []);
+      this.addInitialGuidance(messages, undefined, turn, false, false, false, [], () => 'ask');
       return {
         owner,
         task,
@@ -10944,6 +10947,7 @@ export class IpcRouter {
         choice.options.githubSkillInstall,
         toolCalling,
         autoSkills,
+        () => (full ? 'full' : 'auto'),
       );
       const categories = context.fragments.map((fragment) => {
         if (fragment.messageId === currentMessageId) return 'text' as const;
@@ -11058,6 +11062,7 @@ export class IpcRouter {
     githubSkillInstall: boolean,
     toolCalling: boolean | null | undefined,
     autoSkills: readonly PersistedTurnSkill[],
+    preset: () => AccessPreset,
   ) {
     if (!teamRequested && toolCalling !== false && !githubSkillInstall)
       messages.unshift({ role: 'system', content: SKILL_REQUEST_GUIDANCE });
@@ -11072,8 +11077,10 @@ export class IpcRouter {
         ? []
         : providerToolsFromSnapshot(workspaceToolSnapshot)),
     ]);
-    if (roundTools.some((tool) => tool.name === 'project_memory_remember'))
-      messages.unshift({ role: 'system', content: PROJECT_MEMORY_MCP_GUIDANCE });
+    const memoryGuidance = roundTools.some((tool) => tool.name === 'project_memory_remember')
+      ? projectMemoryGuidance(preset())
+      : null;
+    if (memoryGuidance !== null) messages.unshift({ role: 'system', content: memoryGuidance });
     const externalReadText = externalReadGuidance(roundTools);
     if (externalReadText !== null) messages.unshift({ role: 'system', content: externalReadText });
     const workspaceGuidance = providerTurnToolGuidance({
@@ -11215,6 +11222,7 @@ export class IpcRouter {
         options.githubSkillInstall,
         toolCalling,
         autoSkills,
+        () => this.permissionBroker.getPolicy(taskId).preset,
       );
       const { workspaceGuidance, githubGuidance } = guidance;
       let roundTools = guidance.roundTools;
@@ -11793,7 +11801,7 @@ export class IpcRouter {
             for (let index = messages.length - 1; index >= 0; index -= 1)
               if (
                 messages[index]?.content === githubGuidance ||
-                messages[index]?.content === PROJECT_MEMORY_MCP_GUIDANCE ||
+                isProjectMemoryGuidance(messages[index]?.content) ||
                 messages[index]?.content === SKILL_REQUEST_GUIDANCE ||
                 messages[index]?.content === EXTERNAL_READ_GUIDANCE
               )

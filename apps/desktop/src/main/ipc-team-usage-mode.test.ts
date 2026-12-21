@@ -739,6 +739,7 @@ describe('what an offered Leader is given', () => {
       persistence: {
         getTeamModelResearchBeforeHiring: () => false,
         getTeamModelSelectionGuidance: () => '',
+        getPermissionPolicy: () => ({ preset: 'auto' }),
       },
     });
     const offeredMcp = router.registerLeaderMcp('turn-1', 'task-1', {
