@@ -1,3 +1,4 @@
+import { TEAM_AUTO_CONTINUE_REQUEST } from '@sprint-coder/contracts';
 import { describe, expect, it } from 'vitest';
 import type {
   ApprovalSummary,
@@ -519,6 +520,47 @@ describe('buildLiveStage with a Team', () => {
       }),
     );
     expect(next.lanes.map(({ id }) => id)).toEqual(['leader']);
+  });
+
+  it('keeps the whole work when the app has the Leader go on, until the user asks again', () => {
+    const wake = (turnId: string, minute: number) => ({
+      ...message(turnId, minute),
+      content: TEAM_AUTO_CONTINUE_REQUEST,
+    });
+    const detail = team(
+      [worker('old', { state: 'done', createdAt: iso(-59) }), worker('a', { state: 'done' })],
+      [
+        execution('old', { ...done(-30), assignedAt: iso(-59), startedAt: iso(-58) }),
+        execution('a', done(5)),
+      ],
+    );
+    const messages = [message('turn-0', -60), message('turn-1', 0), wake('turn-2', 10)];
+    const live = turn({ turnId: 'turn-3', startedAt: ms(20) });
+    const going = buildLiveStage(
+      input({
+        messages: [...messages, wake('turn-3', 20)],
+        turn: live,
+        commands: [command('c')],
+        team: detail,
+      }),
+    );
+    expect(going.startedAt).toBe(ms(0));
+    expect(going.phase).toBe('running');
+    expect(going.lanes.map(({ id }) => id)).toEqual(['leader', 'a']);
+    expect(going.artifacts).toHaveLength(1);
+    const ended = buildLiveStage(
+      input({
+        messages: [...messages, wake('turn-3', 20)],
+        turnOutcomes: new Map([['turn-3', 'failed']]),
+        team: detail,
+      }),
+    );
+    expect(ended.phase).toBe('failed');
+    expect(ended.lanes.map(({ id }) => id)).toEqual(['leader', 'a']);
+    const asked = buildLiveStage(
+      input({ messages: [...messages, message('turn-3', 20)], turn: live, team: detail }),
+    );
+    expect(asked.lanes.map(({ id }) => id)).toEqual(['leader']);
   });
 
   it('stays unfinished after the Leader ends while work waits, but not for an idle Worker', () => {

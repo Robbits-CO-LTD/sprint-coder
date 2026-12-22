@@ -1,4 +1,4 @@
-import type { TurnFailureReason } from '@sprint-coder/contracts';
+import { TEAM_AUTO_CONTINUE_REQUEST, type TurnFailureReason } from '@sprint-coder/contracts';
 import type { useAppStore } from '../store/appStore';
 import { shellLineOf } from '../store/command-projection';
 import type { TurnRuntimeState } from '../store/task-turn-projection';
@@ -263,9 +263,12 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       ? (turns.find(({ id }) => id === input.turn?.turnId) ?? latestTurn)
       : latestTurn;
   const { parked, behind } = heldExecutions(team, executions);
+  const requests = turns.filter(({ continues }) => !continues);
+  const request =
+    current === undefined ? undefined : requests.filter(({ at }) => at <= current.at).at(-1);
   const windowStart = stageWindowStart(
-    current?.at ?? null,
-    turns,
+    (request ?? current)?.at ?? null,
+    requests,
     // Work parked for a resume can be weeks old; it joins the stage without stretching it, and so
     // does what waits behind it.
     executions.filter(({ id, state }) => state !== 'waiting_resume' && !behind.has(id)),
@@ -486,7 +489,8 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
   };
 }
 
-type KnownTurn = { id: string; at: number };
+/** `continues`: the app had the Leader go on with the same work; the user asked for nothing new. */
+type KnownTurn = { id: string; at: number; continues: boolean };
 
 /**
  * Every Turn a person asked for with a known start, oldest first. A Turn begins with the first
@@ -495,19 +499,23 @@ type KnownTurn = { id: string; at: number };
  */
 function knownTurns({ messages, turn }: LiveStageInput): KnownTurn[] {
   const starts = new Map<string, number>();
-  for (const { turnId, author, createdAt } of messages) {
+  const continued = new Set<string>();
+  for (const { turnId, author, content, createdAt } of messages) {
     const at = epoch(createdAt);
     // The reply's row is written when it starts to stream, so it dates neither end of the Turn.
     if (turnId === null || author !== 'user' || at === null) continue;
     starts.set(turnId, Math.min(starts.get(turnId) ?? at, at));
+    if (content === TEAM_AUTO_CONTINUE_REQUEST) continued.add(turnId);
   }
   const live = epoch(turn?.startedAt);
   if (turn !== undefined && live !== null) starts.set(turn.turnId, live);
-  return [...starts].map(([id, at]) => ({ id, at })).sort((a, b) => a.at - b.at);
+  return [...starts]
+    .map(([id, at]) => ({ id, at, continues: continued.has(id) }))
+    .sort((a, b) => a.at - b.at);
 }
 
 /**
- * Where the stage begins: the current Turn, moved back to the Turn that assigned any work still
+ * Where the stage begins: the request the current Turn answers, moved back to the Turn that assigned any work still
  * going on when the window opens, until nothing more overlaps. Null when no Turn is known.
  */
 function stageWindowStart(
