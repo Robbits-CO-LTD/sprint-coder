@@ -1,4 +1,9 @@
-import { accessToolLabel } from '../lib/access-labels';
+import {
+  approvalImpactLabel,
+  approvalRiskLabel,
+  approvalRiskLevel,
+  approvalToolLine,
+} from '../lib/approval-labels';
 import { shellLineOf } from '../store/command-projection';
 import { APPROVAL_DECISION_FAILED_MESSAGE } from '../../approval-feedback';
 import { useEffect, useId, useRef, useState } from 'react';
@@ -195,10 +200,12 @@ function CommandApprovalCard({
                 : userInput.question}
           </strong>
           <div className="approval-card__tool">
-            {accessToolLabel(approval.toolName)} · {approval.capability}
+            {approvalToolLine(approval.toolName, approval.capability)}
           </div>
         </div>
-        <span className={`approval-card__risk risk-${approval.risk}`}>{approval.risk}</span>
+        <span className={`approval-card__risk risk-${approval.risk}`}>
+          {approvalRiskLabel(approval.risk)}
+        </span>
       </div>
       {userInput === null && perCall === null && shellCommand === null ? (
         <p>{approval.reason}</p>
@@ -241,7 +248,7 @@ function CommandApprovalCard({
         </div>
         <div>
           <dt>影響</dt>
-          <dd>{perCall?.impact ?? approval.impact}</dd>
+          <dd>{perCall?.impact ?? approvalImpactLabel(approval.impact)}</dd>
         </div>
         {shellCommand === null ? null : (
           <>
@@ -283,7 +290,12 @@ function CommandApprovalCard({
         </div>
       </dl>
       <ApprovalDecisionFeedback expired={expired} decisionError={decisionError} />
-      <div className="approval-card__actions">
+      {/* A question's answers are the AI's own sentences, of any length: marked, so a layout can
+          give each one a line of its own. */}
+      <div
+        className="approval-card__actions"
+        data-answers={userInput === null ? undefined : 'choices'}
+      >
         {/* Each button is named with the card's heading (and target), so two cards side by side
             read apart to a screen reader. */}
         <button
@@ -442,7 +454,7 @@ function DesktopControlApprovalCard({
           </div>
           <div>
             <dt>影響</dt>
-            <dd>{approval.impact}</dd>
+            <dd>{approvalImpactLabel(approval.impact)}</dd>
           </div>
           <div>
             <dt>実行内容</dt>
@@ -452,13 +464,11 @@ function DesktopControlApprovalCard({
           </div>
           <div>
             <dt>道具</dt>
-            <dd>
-              {accessToolLabel(approval.toolName)} · {approval.capability}
-            </dd>
+            <dd>{approvalToolLine(approval.toolName, approval.capability)}</dd>
           </div>
           <div>
             <dt>危険度</dt>
-            <dd>{approval.risk}</dd>
+            <dd>{approvalRiskLevel(approval.risk)}</dd>
           </div>
         </dl>
       </details>

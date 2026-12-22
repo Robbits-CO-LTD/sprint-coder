@@ -28,6 +28,7 @@ const lane = (id: string, overrides: Partial<LiveStageLane> = {}): LiveStageLane
   startedAt: t0,
   endedAt: null,
   latest: `${id} の作業`,
+  quietSince: null,
   marks: [],
   ...overrides,
 });
@@ -48,6 +49,7 @@ function stage(phase: LiveStagePhase, overrides: Partial<LiveStageState> = {}): 
       by: '通知',
       at: t0 + 30 * MINUTE,
       ok: null,
+      exitCode: null,
     },
     {
       id: 'check:1',
@@ -56,6 +58,7 @@ function stage(phase: LiveStagePhase, overrides: Partial<LiveStageState> = {}): 
       by: null,
       at: t0 + 40 * MINUTE,
       ok: true,
+      exitCode: 0,
     },
   ];
   return {
@@ -63,6 +66,8 @@ function stage(phase: LiveStagePhase, overrides: Partial<LiveStageState> = {}): 
     startedAt: t0,
     endedAt: null,
     phase,
+    failureReason: null,
+    deadlineReached: false,
     lanes,
     artifacts,
     approvals: [],
@@ -246,15 +251,17 @@ describe('LiveStage', () => {
     render(stage('running', { lanes: [lane('leader')] }));
     expect(container.querySelector('.ls-log')).not.toBeNull();
     expect(text()).toContain('空は、作業が終わると明けます');
-    expect(text()).toContain('実行したコマンド1すべて合格');
+    expect(text()).toContain('実行したコマンド1すべて正常終了');
   });
 
   it('sums up completed work and offers the way back', () => {
     render(stage('completed', { endedAt: t0 + 96 * MINUTE }));
     expect(text()).toContain('完了 · 14:56');
     expect(text()).toContain('かかった時間1時間36分');
-    expect(text()).toContain('確認（実行したコマンド）1件すべて合格');
-    expect(text()).toContain('合格npm test');
+    expect(text()).toContain('実行したコマンド1件すべて正常終了');
+    expect(text()).toContain('npm test正常終了');
+    // A command that ran is a fact about the command: the stage passes no verdict on the work.
+    expect(text()).not.toMatch(/合格|確認の結果|確認（/u);
     click('.ls-nexts .ls-btn:not(.is-primary)');
     expect(handlers.onContinue).toHaveBeenCalledTimes(1);
     click('.ls-nexts .ls-btn.is-primary');
@@ -278,13 +285,24 @@ describe('LiveStage', () => {
             by: null,
             at: t0 + 49 * MINUTE,
             ok: false,
+            exitCode: 1,
           },
         ],
       }),
     );
     expect(text()).toContain('失敗で停止 · 14:10');
-    expect(text()).toContain('Leader、確認が失敗して終わりました。');
-    expect(text()).toContain('npm test\n不合格');
+    // No reason is on record: the stage says so, and does not offer the failed command as one.
+    const why = container.querySelector('.ls-card.is-why')!;
+    expect(why.textContent).toContain(
+      '止まった理由処理に失敗しました。履歴には原因の記載がありません。',
+    );
+    expect(why.textContent).toContain('失敗で終わった担当：確認');
+    expect(why.textContent).not.toContain('npm test');
+    // The command is a fact of its own, in its own place.
+    expect(container.querySelector('[data-testid="live-stage-commands"]')!.textContent).toBe(
+      '実行したコマンド1件npm testエラー終了（コード 1）',
+    );
+    expect(text()).not.toMatch(/合格/u);
     expect(text()).toContain('確認失敗テストが落ちました');
     expect(text()).toContain('終わった担当1 / 2');
     click('[data-testid="live-stage-resume"]');
@@ -292,6 +310,323 @@ describe('LiveStage', () => {
 
     render(stage('stopped'));
     expect(text()).toContain('この作業は、終わる前に止まりました。');
+  });
+
+  it('gives the recorded reason of a failure in the words the conversation uses', () => {
+    render(
+      stage('failed', {
+        failureReason: 'cli_missing',
+        lanes: [lane('leader', { status: 'failed' })],
+        artifacts: [],
+      }),
+    );
+    expect(container.querySelector('[data-testid="live-stage-failure"]')!.textContent).toBe(
+      '選択したCLIが見つかりません。CLIをインストールして、もう一度お試しください。',
+    );
+    expect(text()).toContain('実行したコマンドの記録はありません。');
+
+    // Workers failed and the Leader's Turn did not: nothing is recorded as the reason.
+    render(
+      stage('failed', {
+        lanes: [lane('leader', { status: null }), lane('確認', { status: 'failed' })],
+        artifacts: [],
+      }),
+    );
+    expect(container.querySelector('[data-testid="live-stage-failure"]')!.textContent).toBe(
+      '止まった理由は記録にありません。',
+    );
+  });
+
+  it('tells a persistent-mode deadline as the conversation does, not as a failure without a cause', () => {
+    render(
+      stage('failed', {
+        deadlineReached: true,
+        lanes: [lane('leader', { status: 'failed' })],
+        artifacts: [],
+      }),
+    );
+    expect(container.querySelector('.ls-eyebrow')!.textContent).toContain(
+      '持続モード · 期限に到達',
+    );
+    expect(container.querySelector('[data-testid="live-stage-failure"]')!.textContent).toBe(
+      '持続モードの期限に到達しました。',
+    );
+    expect(container.querySelector('[role="status"]')!.textContent).toBe(
+      '持続モード · 期限に到達。',
+    );
+    expect(text()).not.toContain('失敗で停止');
+    expect(text()).not.toContain('履歴には原因の記載がありません');
+  });
+
+  it('shows what the app failed to do over any view, where it is read out, and lets it be closed', () => {
+    const onDismissError = vi.fn();
+    render(stage('running'));
+    expect(container.querySelector('[data-testid="live-stage-error"]')).toBeNull();
+    for (const phase of ['running', 'completed', 'failed'] as const) {
+      render(stage(phase), { error: '停止できませんでした。', onDismissError });
+      const bar = container.querySelector<HTMLElement>('[data-testid="live-stage-error"]')!;
+      expect(bar.getAttribute('role')).toBe('alert');
+      expect(bar.textContent).toContain('停止できませんでした。');
+      // On the stage itself, which is neither hidden nor inert.
+      expect(bar.closest('[data-testid="live-stage"]')).not.toBeNull();
+    }
+    click('[data-testid="live-stage-error"] button');
+    expect(onDismissError).toHaveBeenCalledTimes(1);
+    render(stage('failed'), { error: null, onDismissError });
+    expect(container.querySelector('[data-testid="live-stage-error"]')).toBeNull();
+  });
+
+  it('says a lane has gone silent on its row, above the lanes and to a screen reader', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(t0 + 30 * MINUTE);
+      render(
+        stage('running', {
+          lanes: [
+            lane('leader'),
+            lane('読み取り', { quietSince: t0 + 25 * MINUTE }),
+            lane('通知', { quietSince: t0 + 18 * MINUTE }),
+          ],
+        }),
+      );
+      // The longest silence speaks at the top, in the words the conversation uses for a Worker.
+      expect(container.querySelector('[data-testid="live-stage-quiet"]')!.textContent).toBe(
+        'Worker「通知」から12分間、新しい反応がありません。待つことも、Team画面で止めることもできます。',
+      );
+      const rows = [...container.querySelectorAll<HTMLElement>('[data-stage-row]')];
+      expect(rows.map((row) => row.classList.contains('is-quiet'))).toEqual([false, true, true]);
+      expect(rows[1]!.textContent).toContain('5分間、新しい反応がありません。');
+      expect(rows[2]!.textContent).toContain('12分間、新しい反応がありません。');
+      // A silent lane is not said to be going on.
+      expect(rows[2]!.querySelector('.ls-now em')!.textContent).not.toContain('進行中');
+      expect(container.querySelector('[role="status"]')!.textContent).toContain(
+        'Workerから新しい反応がしばらくありません。待つことも、Team画面で止めることもできます。',
+      );
+
+      render(stage('running', { lanes: [lane('leader', { quietSince: t0 + 27 * MINUTE })] }));
+      expect(container.querySelector('[data-testid="live-stage-quiet"]')!.textContent).toBe(
+        '3分間、新しい反応がありません。待つことも、停止することもできます。',
+      );
+      expect(container.querySelector('[role="status"]')!.textContent).toContain(
+        '新しい反応がしばらくありません。待つことも、停止することもできます。',
+      );
+
+      // A lane that waits on an approval waits on the person: its row says that, not silence.
+      render(
+        stage('waiting', {
+          lanes: [
+            lane('leader'),
+            lane('通知', { status: 'waiting', quietSince: t0 + 18 * MINUTE }),
+          ],
+          approvals: [
+            {
+              id: 'approval-1',
+              by: '通知',
+              requester: '通知',
+              label: approval.reason,
+              target: approval.target,
+              at: t0 + 20 * MINUTE,
+              expiresAt: null,
+            },
+          ],
+        }),
+        { approvals: [approval] },
+      );
+      expect(container.querySelector('[data-testid="live-stage-quiet"]')).toBeNull();
+      expect(
+        container.querySelectorAll('[data-stage-row]')[1]!.querySelector('.ls-now em')!.textContent,
+      ).toBe('承認待ち');
+
+      render(stage('running'));
+      expect(container.querySelector('[data-testid="live-stage-quiet"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('takes the focus back when answering an approval or a change of view drops it', () => {
+    const waiting = stage('waiting', {
+      approvals: [
+        {
+          id: 'approval-1',
+          by: '通知',
+          requester: '通知',
+          label: approval.reason,
+          target: approval.target,
+          at: t0 + 44 * MINUTE,
+          expiresAt: null,
+        },
+      ],
+    });
+    render(waiting, { approvals: [approval] });
+    const root = () => container.querySelector<HTMLElement>('[data-testid="live-stage"]')!;
+    const allow = container.querySelector<HTMLElement>('[data-testid="approval-allow-once"]')!;
+    allow.focus();
+    expect(document.activeElement).toBe(allow);
+    // The answered card leaves the screen, and the focus with it.
+    render(stage('running'));
+    expect(document.activeElement).toBe(root());
+    act(() => {
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+      );
+    });
+    expect(handlers.onBack).toHaveBeenCalledTimes(1);
+
+    // The work ends under a focused control of the running view.
+    container.querySelector<HTMLElement>('[data-testid="live-stage-stop"]')!.focus();
+    render(stage('completed', { endedAt: t0 + 96 * MINUTE }));
+    expect(document.activeElement).toBe(root());
+
+    // A control that still holds the focus keeps it.
+    const back = container.querySelector<HTMLElement>('[data-testid="live-stage-back"]')!;
+    back.focus();
+    render(stage('completed', { endedAt: t0 + 97 * MINUTE }));
+    expect(document.activeElement).toBe(back);
+  });
+
+  it('takes the focus back while an answer or a stop is being saved, and after it failed', () => {
+    const waiting = stage('waiting', {
+      approvals: [
+        {
+          id: 'approval-1',
+          by: '通知',
+          requester: '通知',
+          label: approval.reason,
+          target: approval.target,
+          at: t0 + 44 * MINUTE,
+          expiresAt: null,
+        },
+      ],
+    });
+    const root = () => container.querySelector<HTMLElement>('[data-testid="live-stage"]')!;
+    const escape = () =>
+      act(() => {
+        document.activeElement!.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+        );
+      });
+    render(waiting, { approvals: [approval] });
+    const deny = container.querySelector<HTMLButtonElement>('[data-testid="approval-deny"]')!;
+    deny.focus();
+    // Pressed: the button is disabled while the answer is saved. Neither the phase nor the
+    // approval has changed.
+    render(waiting, { approvals: [approval], resolving: { 'approval-1': true } });
+    expect(deny.disabled).toBe(true);
+    expect(document.activeElement).toBe(root());
+    // The save failed: the same card is back, and the focus is still on the stage.
+    render(waiting, { approvals: [approval], resolving: {} });
+    expect(deny.disabled).toBe(false);
+    expect(document.activeElement).toBe(root());
+    escape();
+    expect(handlers.onBack).toHaveBeenCalledTimes(1);
+
+    // The same for the stop: disabled while it stops, back when stopping failed.
+    const stop = container.querySelector<HTMLButtonElement>('[data-testid="live-stage-stop"]')!;
+    stop.focus();
+    render(waiting, { approvals: [approval], canStop: false });
+    expect(stop.disabled).toBe(true);
+    expect(document.activeElement).toBe(root());
+    // A browser drops the focus of a disabled control to the document.
+    act(() => (document.activeElement as HTMLElement).blur());
+    expect(document.activeElement).toBe(document.body);
+    render(waiting, { approvals: [approval], canStop: true, error: '停止できませんでした。' });
+    expect(document.activeElement).toBe(root());
+    escape();
+    expect(handlers.onBack).toHaveBeenCalledTimes(2);
+
+    // Nothing is taken from a control outside the stage.
+    const outside = document.createElement('input');
+    document.body.append(outside);
+    try {
+      outside.focus();
+      render(waiting, { approvals: [approval], canStop: false });
+      expect(document.activeElement).toBe(outside);
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it('makes what was made the subject of finished work: files under each lane, images first', () => {
+    const file = (by: string, label: string) => ({
+      id: `file:${by}::${label}`,
+      kind: 'file' as const,
+      label,
+      by,
+      at: t0 + 30 * MINUTE,
+      ok: null,
+      exitCode: null,
+    });
+    const done = [
+      lane('leader', { status: 'completed' }),
+      lane('読み取り', { status: 'completed', endedAt: t0 + 52 * MINUTE }),
+      lane('通知', { status: 'completed', endedAt: t0 + 60 * MINUTE }),
+    ];
+    render(
+      stage('completed', {
+        endedAt: t0 + 96 * MINUTE,
+        lanes: done,
+        artifacts: [
+          file('読み取り', 'src/receipt/scan.ts'),
+          file('通知', 'src/mail/approval.ts'),
+          file('読み取り', 'src/receipt/parse.ts'),
+          {
+            id: 'image:img-1',
+            kind: 'image',
+            label: '画像',
+            by: 'leader',
+            at: t0,
+            ok: null,
+            exitCode: null,
+          },
+        ],
+      }),
+    );
+    const made = container.querySelector('[data-testid="live-stage-made"]')!;
+    expect(made.classList.contains('has-images')).toBe(true);
+    // The image comes before the files in the view.
+    expect(made.firstElementChild!.classList.contains('ls-made-images')).toBe(true);
+    expect(
+      [...made.querySelectorAll('.ls-group')].map((group) => [
+        group.querySelector('h4 b')!.textContent,
+        [...group.querySelectorAll('li')].map((item) => item.getAttribute('title')),
+      ]),
+    ).toEqual([
+      ['読み取り', ['src/receipt/scan.ts', 'src/receipt/parse.ts']],
+      ['通知', ['src/mail/approval.ts']],
+    ]);
+    expect(made.querySelector('.ls-group code')!.textContent).toBe('scan.ts');
+    // The sun keeps a strip of sky of its own under what was made.
+    expect(container.querySelector('.ls-sunroom[data-stage-sun]')).not.toBeNull();
+
+    // Nothing made: said plainly, with no empty frame and no invented result.
+    render(stage('completed', { lanes: done, artifacts: [] }));
+    expect(container.querySelector('[data-testid="live-stage-made"]')!.textContent).toBe(
+      '変わったファイルと画像の記録はありません',
+    );
+
+    // One file by a solo Turn: no lane heading to repeat.
+    render(
+      stage('completed', {
+        lanes: [lane('leader', { status: 'completed' })],
+        artifacts: [file('leader', 'README.md')],
+      }),
+    );
+    expect(container.querySelectorAll('.ls-group')).toHaveLength(1);
+    expect(container.querySelector('.ls-group h4')).toBeNull();
+
+    // A hundred lanes with a file each: every one is there, as short cards.
+    const many = Array.from({ length: 100 }, (_, index) =>
+      lane(`担当-${index}`, { status: 'completed' }),
+    );
+    render(
+      stage('completed', {
+        lanes: [lane('leader', { status: 'completed' }), ...many],
+        artifacts: many.map(({ id }) => file(id, `src/pages/${id}.tsx`)),
+      }),
+    );
+    expect(container.querySelectorAll('.ls-group')).toHaveLength(100);
+    expect(container.querySelector('.ls-groups')!.classList.contains('is-dense')).toBe(true);
   });
 
   it('says which Workers fell short of a completed Turn', () => {
@@ -367,6 +702,70 @@ describe('LiveStage', () => {
     );
     expect(container.querySelectorAll('[data-stage-row]')).toHaveLength(101);
     expect(container.querySelector('.ls-rows')!.classList.contains('is-compact')).toBe(true);
+  });
+
+  it('leads a hundred lanes with the ones at work, and keeps every name whole in its title', () => {
+    const name = (index: number) => `画面 ${String(index).padStart(3, '0')} の文言を見直す`;
+    render(
+      stage('running', {
+        lanes: [
+          lane('leader'),
+          ...Array.from({ length: 100 }, (_, index) =>
+            lane(`w${index}`, {
+              name: name(index),
+              model: 'gpt-5.6-terra',
+              status: index === 61 || index === 88 ? 'running' : 'completed',
+            }),
+          ),
+        ],
+      }),
+    );
+    const rows = [...container.querySelectorAll<HTMLElement>('[data-stage-row]')];
+    expect(rows.slice(0, 4).map((row) => row.querySelector('.ls-who b')!.textContent)).toEqual([
+      'Leader',
+      name(61),
+      name(88),
+      name(0),
+    ]);
+    expect(rows[1]!.classList.contains('is-running')).toBe(true);
+    expect(rows[1]!.querySelector('.ls-who')!.getAttribute('title')).toBe(
+      `${name(61)}（担当 · gpt-5.6-terra）`,
+    );
+    // How each lane stands is written on its line, not only drawn.
+    expect(rows[1]!.querySelector('.ls-now em')!.textContent).toBe('進行中');
+    expect(rows[3]!.querySelector('.ls-now em')!.textContent).toBe('終了');
+  });
+
+  it('writes the approval card in Japanese, and an unknown value as it came', () => {
+    const waiting = stage('waiting');
+    render(waiting, {
+      approvals: [
+        {
+          ...approval,
+          toolName: 'exec_command',
+          capability: 'shell.execute',
+          impact: 'process',
+          risk: 'high',
+        } as unknown as ApprovalSummary,
+      ],
+    });
+    const card = () => container.querySelector('[data-testid="approval-card"]')!;
+    expect(card().querySelector('.approval-card__tool')!.textContent).toBe(
+      'コマンドを実行 · コマンドの実行',
+    );
+    expect(card().querySelector('.approval-card__risk')!.textContent).toBe('危険度 高');
+    expect(card().querySelector('.approval-card__risk')!.classList.contains('risk-high')).toBe(
+      true,
+    );
+    expect(card().textContent).toContain('影響プロセスの実行');
+    expect(card().textContent).not.toMatch(/exec_command|shell\.execute|process|high/u);
+
+    render(waiting, { approvals: [approval] });
+    expect(card().querySelector('.approval-card__tool')!.textContent).toBe(
+      'コマンドを実行 · command.run',
+    );
+    expect(card().querySelector('.approval-card__risk')!.textContent).toBe('危険度 中');
+    expect(card().textContent).toContain('影響作業フォルダー');
   });
 });
 

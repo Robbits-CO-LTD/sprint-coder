@@ -24,8 +24,6 @@ const listeners = new Set<() => void>();
 let motion: StageMotion | null = null;
 let closed: string[] | null = null;
 const opened = new Set<string>();
-/** Tasks whose work is going on right now, as the stage last reported. */
-const working = new Set<string>();
 
 function emit(): void {
   for (const listener of listeners) listener();
@@ -134,23 +132,12 @@ export function closeStage(taskId: string): void {
   emit();
 }
 
-/** Told by the stage itself, so leaving it can tell "not now" from "not for this Task". */
-export function setStageWorking(taskId: string, isWorking: boolean): void {
-  if (isWorking) working.add(taskId);
-  else working.delete(taskId);
-}
-
 /**
- * Leaves the stage. While work is going on this is a choice and is remembered (`closeStage`);
- * after the work it is only going back, and the next Team work opens on the stage again.
+ * Leaves the stage. Leaving is a choice whenever it is made, during the work or after it, and is
+ * remembered (`closeStage`): the next Team work in this Task does not open the stage by itself.
  */
 export function dismissStage(taskId: string): void {
-  if (working.has(taskId)) {
-    closeStage(taskId);
-    return;
-  }
-  if (!opened.delete(taskId)) return;
-  emit();
+  closeStage(taskId);
 }
 
 /** Opens the stage where the person has not chosen yet; never against a remembered close. */
@@ -168,6 +155,5 @@ export function resetStagePreferenceForTest(): void {
   motion = null;
   closed = null;
   opened.clear();
-  working.clear();
   emit();
 }

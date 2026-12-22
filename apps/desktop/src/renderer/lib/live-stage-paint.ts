@@ -1,5 +1,5 @@
 import type { LiveStage, LiveStageLane } from './live-stage';
-import { axisSpan, mixRgb, stageSkyStops } from './live-stage-view';
+import { TRACK_PAD, TRACK_TAIL, axisSpan, mixRgb, stageSkyStops } from './live-stage-view';
 import type { Rgb, StageScheme, StageSkyPalette } from './live-stage-view';
 
 // The live stage's picture: the sky, and one line per lane on the time axis. Everything here draws
@@ -213,10 +213,6 @@ const LANE_INK: Record<StageScheme, LaneInk> = {
   },
 };
 
-/** The inset of a lane's line inside its track, and the room kept right of the present. */
-const TRACK_PAD = 6;
-const TRACK_TAIL = 10;
-
 export function laneTimeX(
   lanes: Pick<StageLaneGeometry, 'trackX' | 'trackWidth'>,
   axis: { start: number; end: number },
@@ -289,19 +285,24 @@ export function paintStageLanes(
     const startX = x(lane.startedAt);
     const endX = Math.max(startX + 0.01, x(end));
     const since = lane.status === 'waiting' ? waitingSince.get(lane.id) : undefined;
+    // A silent lane is drawn as far as its last reaction; from there on nothing is known to move.
+    const quiet = lane.quietSince !== null && since === undefined;
+    const dashedFrom = quiet ? lane.quietSince : since;
     const solidEndX =
-      since === undefined ? endX : Math.max(startX + 0.01, Math.min(endX, x(since)));
+      dashedFrom === undefined || dashedFrom === null
+        ? endX
+        : Math.max(startX + 0.01, Math.min(endX, x(dashedFrom)));
 
-    ctx.globalAlpha = lane.status === 'completed' ? 0.72 : 1;
+    ctx.globalAlpha = lane.status === 'completed' ? (compact ? 0.5 : 0.72) : 1;
     ctx.strokeStyle = lane.status === 'stopped' ? ink.still : color;
-    ctx.lineWidth = compact ? 1.6 : 2.6;
+    ctx.lineWidth = compact ? (lane.status === 'completed' ? 1.4 : 2.2) : 2.6;
     ctx.beginPath();
     ctx.moveTo(startX, y);
     ctx.lineTo(solidEndX, y);
     ctx.stroke();
     ctx.globalAlpha = 1;
     if (solidEndX < endX) {
-      ctx.strokeStyle = ink.wait;
+      ctx.strokeStyle = quiet ? ink.still : ink.wait;
       ctx.setLineDash([2, 5]);
       ctx.beginPath();
       ctx.moveTo(solidEndX, y);
@@ -354,7 +355,7 @@ export function paintStageLanes(
           ctx.fill();
         }
       }
-      if (motion.time !== null && lane.status === 'running' && endX - startX > 30) {
+      if (motion.time !== null && lane.status === 'running' && !quiet && endX - startX > 30) {
         const sparkX = startX + (((motion.time / 1000) * 46 + index * 53) % (endX - startX));
         ctx.fillStyle = ink.spark;
         ctx.beginPath();
@@ -363,12 +364,19 @@ export function paintStageLanes(
       }
     }
 
-    const head = compact ? 2.4 : 4.6;
+    const head = compact ? 3.2 : 4.6;
     if (lane.status === 'completed') {
       ctx.fillStyle = compact ? color : ink.ok;
       ctx.beginPath();
       ctx.arc(endX, y, compact ? 2 : 4, 0, TAU);
       ctx.fill();
+    } else if (quiet) {
+      // No pulse and no spark: an open ring where the present is, in the colour of things at rest.
+      ctx.strokeStyle = ink.still;
+      ctx.lineWidth = compact ? 1.5 : 2;
+      ctx.beginPath();
+      ctx.arc(endX, y, compact ? 3 : 5, 0, TAU);
+      ctx.stroke();
     } else if (lane.status === 'running') {
       ctx.fillStyle = color;
       ctx.beginPath();

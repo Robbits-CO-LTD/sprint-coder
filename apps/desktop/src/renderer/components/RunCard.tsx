@@ -3,7 +3,12 @@ import { useEffect, useId, useState } from 'react';
 import { STAGE_LABEL, useAppStore, type TurnRuntimeState } from '../store/appStore';
 import { activityLabel } from '../lib/stages';
 import { formatWorkElapsed } from '../lib/format';
-import { quietMinutes, quietWorker } from '../lib/quiet-worker';
+import {
+  quietMinutes,
+  quietTurnText,
+  quietWorker,
+  quietWorkerElsewhereText,
+} from '../lib/quiet-worker';
 import { teamRunProgress } from '../lib/team-progress';
 import { ChevronDown, Sparkles } from './icons';
 import { ReasoningPanel } from './ReasoningPanel';
@@ -169,14 +174,15 @@ export function RunCard({
       {/* Not a live region: TurnAnnouncement says it once, without the ticking minutes. */}
       {quietSinceMs !== null && (
         <p className="run-quiet" data-testid="run-card-quiet-notice">
-          {quietMinutes(quietSinceMs, now)}
-          分間、新しい反応がありません。待つことも、停止することもできます。
+          {quietTurnText(quietMinutes(quietSinceMs, now))}
         </p>
       )}
       {silentWorker !== null && (
         <p className="run-quiet" data-testid="run-card-quiet-worker">
-          Worker「{silentWorker.role}」から{quietMinutes(silentWorker.quietSinceMs, now)}
-          分間、新しい反応がありません。待つことも、Team画面で止めることもできます。
+          {quietWorkerElsewhereText(
+            silentWorker.role,
+            quietMinutes(silentWorker.quietSinceMs, now),
+          )}
         </p>
       )}
       {expanded && hasReasoning && (

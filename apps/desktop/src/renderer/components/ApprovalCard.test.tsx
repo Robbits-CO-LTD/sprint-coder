@@ -53,6 +53,10 @@ describe('ApprovalCard user input mode', () => {
     expect(html).toContain('Fast');
     expect(html).toContain('Compatible');
     expect(html).not.toContain('実行の承認が必要です');
+    // Answering opens nothing: the permission the question was filed under is not shown as one.
+    expect(html).toContain('<div class="approval-card__tool">AIからの確認</div>');
+    expect(html).not.toContain('外部のアプリで開く');
+    expect(html).toContain('data-answers="choices"');
   });
 
   it('renders exactly two buttons for a two-choice question', () => {
@@ -373,7 +377,8 @@ describe('ApprovalCard Project memory and Skill package approvals (Issue #546)',
     expect(html).toContain('Use pnpm for installs');
     // The saved text is shown on its own, not as the raw JSON it arrived in.
     expect(html).not.toContain('&quot;content&quot;');
-    expect(html).toContain('project.memory.write');
+    // The permission it asks for is named, in the card's own words.
+    expect(html).toContain('プロジェクトメモリへの書き込み');
     expect(html).not.toContain('実行の承認が必要です');
     expect(html).not.toContain('requests project.memory.write');
     expect(html).toContain('data-testid="approval-allow-once"');

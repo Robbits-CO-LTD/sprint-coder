@@ -1,20 +1,28 @@
 import { describe, expect, it } from 'vitest';
 import { contrastRatio, parseHexColor } from './contrast';
-import type { LiveStage, LiveStageLane, LiveStagePhase } from './live-stage';
+import type { LiveStage, LiveStageArtifact, LiveStageLane, LiveStagePhase } from './live-stage';
 import { stageBandTop, laneTimeX } from './live-stage-paint';
 import {
   STAGE_EXAMPLES,
   STAGE_INK,
   STAGE_SKY,
+  activeLanesText,
+  axisLabelBox,
+  axisLabels,
   axisTicks,
   clockText,
+  commandCountsText,
+  commandResultText,
   laneRowHeight,
   laneStatusText,
   laneTimeText,
   mixRgb,
   spanText,
   shortfallText,
+  splitPath,
   stageAxisEnd,
+  stageFileGroups,
+  stageInViewOrder,
   stageShortfall,
   stageSkyLight,
   stageSkyStops,
@@ -35,6 +43,7 @@ const lane = (id: string, overrides: Partial<LiveStageLane> = {}): LiveStageLane
   startedAt: t0,
   endedAt: null,
   latest: null,
+  quietSince: null,
   marks: [],
   ...overrides,
 });
@@ -44,6 +53,8 @@ const stage = (phase: LiveStagePhase, lanes: LiveStageLane[]): LiveStage => ({
   startedAt: t0,
   endedAt: null,
   phase,
+  failureReason: null,
+  deadlineReached: false,
   lanes,
   artifacts: [],
   approvals: [],
@@ -238,5 +249,169 @@ describe('the words and the axis of the live stage', () => {
         expect(text.length).toBeGreaterThan(10);
       }
     }
+  });
+});
+
+describe('the labels along the time axis', () => {
+  const lengths = [
+    0, 0.5, 1, 3, 7, 9.5, 10, 12, 20, 33, 47, 59, 60, 61, 90, 135, 240, 600, 1500, 4000,
+  ];
+  const widths = [0, 30, 60, 90, 120, 150, 200, 260, 320, 480, 700, 1100];
+  const starts = [t0, t0 + 7 * MINUTE, new Date(2026, 11, 22, 23, 51).getTime()];
+
+  it('never lets two labels touch, or one leave the track, whatever the length and the width', () => {
+    for (const start of starts)
+      for (const minutes of lengths)
+        for (const width of widths) {
+          const labels = axisLabels(start, start + minutes * MINUTE, width);
+          const boxes = labels
+            .map((label) => axisLabelBox(label, width))
+            .sort((a, b) => a.left - b.left);
+          const where = `${minutes}分 / ${width}px: ${labels.map(({ text }) => text).join(' | ')}`;
+          for (const box of boxes) {
+            expect(box.left, where).toBeGreaterThanOrEqual(0);
+            expect(box.right, where).toBeLessThanOrEqual(width);
+          }
+          for (let index = 1; index < boxes.length; index += 1)
+            expect(boxes[index]!.left - boxes[index - 1]!.right, where).toBeGreaterThanOrEqual(12);
+        }
+  });
+
+  it('is the approval screen that used to overlap: 47 minutes on a 200px track', () => {
+    const start = new Date(2026, 11, 22, 20, 24).getTime();
+    const labels = axisLabels(start, start + 47 * MINUTE, 200);
+    expect(labels.map(({ text }) => text)).toEqual(['20:24 開始', 'いま 21:11']);
+    // The same work with room: round times come back between the two ends.
+    expect(axisLabels(start, start + 47 * MINUTE, 520).map(({ text }) => text)).toEqual([
+      '20:24 開始',
+      '20:40',
+      '20:50',
+      '21:00',
+      'いま 21:11',
+    ]);
+  });
+
+  it('keeps the present before the start when only one of them fits', () => {
+    const start = new Date(2026, 11, 22, 20, 24).getTime();
+    expect(axisLabels(start, start + 47 * MINUTE, 140).map(({ text }) => text)).toEqual([
+      '20:24',
+      'いま 21:11',
+    ]);
+    expect(axisLabels(start, start + 47 * MINUTE, 90).map(({ text }) => text)).toEqual([
+      'いま 21:11',
+    ]);
+    expect(axisLabels(start, start + 47 * MINUTE, 40)).toEqual([]);
+    // In the first minutes the present is near the left edge: it is written right of its line.
+    expect(axisLabels(start, start + MINUTE, 400)).toEqual([
+      { kind: 'now', text: 'いま 20:25', fraction: 0.1, align: 'start' },
+    ]);
+  });
+});
+
+describe('what was made, and who is at work', () => {
+  const file = (id: string, by: string | null, label: string): LiveStageArtifact => ({
+    id,
+    kind: 'file',
+    label,
+    by,
+    at: null,
+    ok: null,
+    exitCode: null,
+  });
+
+  it("gathers the changed files under the lane that changed them, in the lanes' order", () => {
+    const made = {
+      ...stage('completed', [lane('leader', { role: 'leader' }), lane('a'), lane('b'), lane('c')]),
+      artifacts: [
+        file('1', 'b', 'src/b.ts'),
+        file('2', 'a', 'src/a.ts'),
+        { ...file('3', null, 'npm test'), kind: 'check' as const },
+        file('4', 'b', 'src/b2.ts'),
+        file('5', null, 'loose.ts'),
+        file('6', 'gone', 'old.ts'),
+      ],
+    };
+    expect(
+      stageFileGroups(made).map(({ by, files }) => [by, files.map(({ label }) => label)]),
+    ).toEqual([
+      ['a', ['src/a.ts']],
+      ['b', ['src/b.ts', 'src/b2.ts']],
+      [null, ['loose.ts', 'old.ts']],
+    ]);
+    expect(stageFileGroups(stage('completed', [lane('leader', { role: 'leader' })]))).toEqual([]);
+    expect(splitPath('src/pages/Form.tsx')).toEqual({ dir: 'src/pages/', name: 'Form.tsx' });
+    expect(splitPath('C:\\w\\a.ts')).toEqual({ dir: 'C:\\w\\', name: 'a.ts' });
+    expect(splitPath('README.md')).toEqual({ dir: '', name: 'README.md' });
+  });
+
+  it('leads many lanes with the ones that need eyes, and leaves few lanes where they are', () => {
+    const few = stage('running', [
+      lane('leader', { role: 'leader' }),
+      lane('a', { status: 'completed' }),
+      lane('b'),
+    ]);
+    expect(stageInViewOrder(few)).toBe(few);
+
+    const many = {
+      ...stage('waiting', [
+        lane('leader', { role: 'leader' }),
+        ...Array.from({ length: 20 }, (_, index) => lane(`done-${index}`, { status: 'completed' })),
+        lane('failed', { status: 'failed' }),
+        lane('running-1'),
+        lane('silent', { quietSince: t0 }),
+        lane('running-2'),
+        lane('asking', { status: 'waiting' }),
+      ]),
+      approvals: [
+        {
+          id: 'x',
+          by: 'asking',
+          requester: 'asking',
+          label: '',
+          target: '',
+          at: t0,
+          expiresAt: null,
+        },
+      ],
+    };
+    const ordered = stageInViewOrder(many);
+    expect(ordered.lanes.slice(0, 7).map(({ id }) => id)).toEqual([
+      'leader',
+      'asking',
+      'silent',
+      'running-1',
+      'running-2',
+      'failed',
+      'done-0',
+    ]);
+    expect(ordered.lanes).toHaveLength(many.lanes.length);
+    expect(new Set(ordered.lanes)).toEqual(new Set(many.lanes));
+    // Already in order: the same object, so nothing is rebuilt for it.
+    expect(stageInViewOrder(ordered)).toBe(ordered);
+  });
+
+  it('says how a command ended as a fact, never as a verdict on the work', () => {
+    expect(commandResultText(true, 0)).toBe('正常終了');
+    expect(commandResultText(false, 2)).toBe('エラー終了（コード 2）');
+    expect(commandResultText(false, null)).toBe('エラー終了');
+    expect(commandResultText(null, null)).toBe('結果なし');
+    const counted = (checks: number, checksPassed: number, checksFailed: number) => {
+      const base = stage('running', [lane('leader', { role: 'leader' })]);
+      return commandCountsText({
+        ...base,
+        counts: { ...base.counts, checks, checksPassed, checksFailed },
+      });
+    };
+    expect(counted(0, 0, 0)).toBe('');
+    expect(counted(3, 3, 0)).toBe('すべて正常終了');
+    expect(counted(3, 2, 0)).toBe('正常終了 2');
+    expect(counted(3, 1, 2)).toBe('エラー終了 2');
+    for (const text of [counted(3, 3, 0), counted(3, 1, 2), commandResultText(true, 0)])
+      expect(text).not.toMatch(/合格|確認/u);
+    const base = stage('running', [lane('leader', { role: 'leader' })]);
+    expect(activeLanesText({ ...base, counts: { ...base.counts, running: 3, waiting: 1 } })).toBe(
+      '進行中 3 · 待機中 1',
+    );
+    expect(activeLanesText(base)).toBe('');
   });
 });

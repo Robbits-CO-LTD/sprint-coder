@@ -3,6 +3,7 @@ import type { ComponentProps } from 'react';
 import './live-stage.css';
 import { LiveStage } from './LiveStage';
 import { useAppStore } from '../../store/appStore';
+import { usePersistentHistoryEntries } from '../usePersistentHistoryEntries';
 import { buildLiveStage, liveStageInput } from '../../lib/live-stage';
 import type { LiveStage as LiveStageState } from '../../lib/live-stage';
 import {
@@ -11,43 +12,63 @@ import {
   effectiveStageMotion,
   openStage,
   openStageByDefault,
-  setStageWorking,
   useStageMotion,
 } from '../../lib/live-stage-preference';
 import { isLivePhase } from '../../lib/live-stage-view';
+import { trustedPersistentOutcomes } from '../../lib/persistent-outcome';
 import { canStopAllTeamWork } from '../../lib/team-progress';
 import { useTheme } from '../../lib/theme';
 import type { ApprovalSummary } from '../../types/sprint-coder';
 
 const NO_APPROVALS: readonly ApprovalSummary[] = [];
 
-/** The Task's stage, rebuilt only when one of the records it is made from changes. */
-function useLiveStage(taskId: string): LiveStageState {
-  const tasks = useAppStore((s) => s.tasks);
-  const turn = useAppStore((s) => s.turnByTask[taskId]);
+/**
+ * The Task's stage, rebuilt only when one of the records it is made from changes.
+ *
+ * `outline` is for the way in above the conversation, which shows a phase and a few counts. It
+ * does not follow the reply as it streams — the Turn's record changes with every piece of text —
+ * only the fields that say how the Turn stands, and it leaves each lane's text unread.
+ */
+function useLiveStage(
+  taskId: string,
+  outline: boolean,
+  deadlineTurns?: ReadonlySet<string>,
+): LiveStageState {
+  const title = useAppStore((s) => s.tasks.find(({ id }) => id === taskId)?.title);
+  const turn = useAppStore((s) => {
+    const turn = s.turnByTask[taskId];
+    if (!outline || turn === undefined) return turn;
+    return `${turn.turnId}\n${turn.status}\n${turn.stage}\n${turn.startedAt}\n${turn.finishedAt ?? ''}`;
+  });
   const messages = useAppStore((s) => s.messagesByTask[taskId]);
   const turnOutcomes = useAppStore((s) => s.turnOutcomesByTask[taskId]);
   const interrupted = useAppStore((s) => s.interruptedTurnIdsByTask[taskId]);
   const canceled = useAppStore((s) => s.canceledTurnIdsByTask[taskId]);
   const failed = useAppStore((s) => s.latestFailedTurnIdByTask[taskId]);
+  const failures = useAppStore((s) => s.turnFailuresByTask[taskId]);
+  const quiet = useAppStore((s) => s.quietTurnByTask[taskId]);
   const commands = useAppStore((s) => s.commandsByTask[taskId]);
   const images = useAppStore((s) => s.imagesByTask[taskId]);
   const fileChanges = useAppStore((s) => s.fileChangesByTask[taskId]);
   const approvals = useAppStore((s) => s.approvalsByTask[taskId]);
   const team = useAppStore((s) => s.teamByTask[taskId]);
   return useMemo(
-    () => buildLiveStage(liveStageInput(useAppStore.getState(), taskId)),
+    () => buildLiveStage(liveStageInput(useAppStore.getState(), taskId, deadlineTurns), outline),
     // The store is read whole inside; these are the parts of it the stage is made from.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       taskId,
-      tasks,
+      outline,
+      deadlineTurns,
+      title,
       turn,
       messages,
       turnOutcomes,
       interrupted,
       canceled,
       failed,
+      failures,
+      quiet,
       commands,
       images,
       fileChanges,
@@ -57,6 +78,38 @@ function useLiveStage(taskId: string): LiveStageState {
   );
 }
 
+const NO_TURNS: ReadonlySet<string> = new Set();
+
+/**
+ * The Turns of the Task that ended at a persistent-mode deadline, read the way the conversation
+ * reads them: the history is fetched when the stage opens, and again when its Turn changes how it
+ * stands — not for the text that streams in between.
+ */
+function useDeadlineTurns(taskId: string): ReadonlySet<string> {
+  const settled = useAppStore((s) => {
+    const turn = s.turnByTask[taskId];
+    return turn === undefined ? '' : `${turn.turnId}\n${turn.status}`;
+  });
+  const entries = usePersistentHistoryEntries(taskId, settled);
+  // A string, so the events that keep arriving do not make a new set of the same Turns.
+  const ids = useAppStore((s) =>
+    entries.length === 0
+      ? ''
+      : [
+          ...trustedPersistentOutcomes(
+            entries,
+            taskId,
+            s.lastSeqByTask[taskId] ?? 0,
+            s.turnOutcomesByTask[taskId],
+            s.turnFailuresByTask[taskId],
+          ),
+        ]
+          .flatMap(([id, outcome]) => (outcome === 'deadline_reached' ? [id] : []))
+          .join('\n'),
+  );
+  return useMemo(() => (ids === '' ? NO_TURNS : new Set(ids.split('\n'))), [ids]);
+}
+
 function focusSoon(selector: string): void {
   requestAnimationFrame(() =>
     document.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true }),
@@ -64,6 +117,18 @@ function focusSoon(selector: string): void {
 }
 
 const COMPOSER = '[data-testid="composer-textarea"]';
+
+/**
+ * Whether the person is writing. Putting the stage over the conversation then would take the
+ * focus from the input: an IME composition ends there and the keys that follow are lost.
+ */
+function isWriting(): boolean {
+  const active = document.activeElement;
+  return (
+    active instanceof HTMLElement &&
+    active.matches('textarea, input, select, [contenteditable]:not([contenteditable="false"])')
+  );
+}
 
 /**
  * The stage with the theme and the motion in force. Only mounted while the stage is on screen, so
@@ -79,7 +144,8 @@ function ShownStage(props: Omit<ComponentProps<typeof LiveStage>, 'theme' | 'mot
 /**
  * The live stage of the selected Task, or — while it is closed and work is going on — the way into
  * it above the conversation. It never takes the screen from a conversation by itself, with one
- * exception the person can switch off by closing it: Team work opens on the stage.
+ * exception the person can switch off by closing it: Team work opens on the stage, unless the
+ * person is writing at that moment.
  */
 export function LiveStageHost({
   taskId,
@@ -91,7 +157,19 @@ export function LiveStageHost({
   showing: boolean;
   onOpenTeam: () => void;
 }) {
-  const stage = useLiveStage(taskId);
+  return showing ? (
+    <OpenStage taskId={taskId} onOpenTeam={onOpenTeam} />
+  ) : (
+    <StageEntry taskId={taskId} />
+  );
+}
+
+function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => void }) {
+  const stage = useLiveStage(taskId, false, useDeadlineTurns(taskId));
+  // An action that failed is told on the stage itself: the conversation under it, where the app
+  // otherwise shows it, is out of sight and out of reach.
+  const error = useAppStore((s) => s.error);
+  const dismissError = useAppStore((s) => s.dismissError);
   const approvals = useAppStore((s) => s.approvalsByTask[taskId]) ?? NO_APPROVALS;
   const pending = useMemo(() => approvals.filter(({ state }) => state === 'pending'), [approvals]);
   const resolving = useAppStore((s) => s.resolvingApprovalIds);
@@ -101,14 +179,6 @@ export function LiveStageHost({
   const team = useAppStore((s) => s.teamByTask[taskId]);
   const teamBusy = useAppStore((s) => s.teamBusy);
   const turnStatus = useAppStore((s) => s.turnByTask[taskId]?.status);
-
-  const live = isLivePhase(stage.phase);
-  const teamWork = live && stage.lanes.some(({ role }) => role !== 'leader');
-  useEffect(() => {
-    setStageWorking(taskId, live);
-    if (teamWork) openStageByDefault(taskId);
-    return () => setStageWorking(taskId, false);
-  }, [live, teamWork, taskId]);
 
   // The same stops the conversation and the Team views use: the whole Team when there is one, the
   // Task's own Turn otherwise.
@@ -139,23 +209,35 @@ export function LiveStageHost({
     );
   }, [taskId]);
 
-  if (showing)
-    return (
-      <ShownStage
-        stage={stage}
-        approvals={pending}
-        resolving={resolving}
-        onDecision={(approvalId, decision, userInputSelection, grantScope) =>
-          resolveApproval(taskId, approvalId, decision, userInputSelection, grantScope)
-        }
-        canStop={canStop}
-        onStop={stop}
-        onBack={back}
-        onContinue={toComposer}
-        onResume={toResume}
-        onOpenTeam={team != null ? onOpenTeam : undefined}
-      />
-    );
+  return (
+    <ShownStage
+      stage={stage}
+      approvals={pending}
+      resolving={resolving}
+      onDecision={(approvalId, decision, userInputSelection, grantScope) =>
+        resolveApproval(taskId, approvalId, decision, userInputSelection, grantScope)
+      }
+      canStop={canStop}
+      onStop={stop}
+      error={error}
+      onDismissError={dismissError}
+      onBack={back}
+      onContinue={toComposer}
+      onResume={toResume}
+      onOpenTeam={team != null ? onOpenTeam : undefined}
+    />
+  );
+}
+
+/** The way in above the conversation, while the stage is closed and work is going on. */
+function StageEntry({ taskId }: { taskId: string }) {
+  const stage = useLiveStage(taskId, true);
+  const live = isLivePhase(stage.phase);
+  const teamWork = live && stage.lanes.some(({ role }) => role !== 'leader');
+  useEffect(() => {
+    if (teamWork && !isWriting()) openStageByDefault(taskId);
+  }, [teamWork, taskId]);
+
   if (!live) return null;
   const finished = stage.lanes.filter(
     ({ role, status }) => role !== 'leader' && status === 'completed',

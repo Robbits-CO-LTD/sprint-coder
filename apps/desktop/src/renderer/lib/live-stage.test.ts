@@ -20,6 +20,9 @@ const input = (overrides: Partial<LiveStageInput> = {}): LiveStageInput => ({
   turn: undefined,
   messages: [],
   turnOutcomes: new Map(),
+  turnFailures: {},
+  deadlineTurns: new Set(),
+  quiet: undefined,
   commands: [],
   images: [],
   fileChanges: [],
@@ -697,6 +700,8 @@ describe('liveStageInput', () => {
       interruptedTurnIdsByTask: { task: ['turn-1'] },
       canceledTurnIdsByTask: {},
       latestFailedTurnIdByTask: {},
+      turnFailuresByTask: { task: { 'turn-1': 'cli_missing' }, other: { 'turn-9': 'api_timeout' } },
+      quietTurnByTask: {},
       commandsByTask: {},
       imagesByTask: {},
       fileChangesByTask: {},
@@ -705,6 +710,171 @@ describe('liveStageInput', () => {
     } as unknown as Parameters<typeof liveStageInput>[0];
     const read = liveStageInput(state, 'task');
     expect(read).toMatchObject({ title: '題', team: null });
-    expect(buildLiveStage(read)).toMatchObject({ phase: 'failed', startedAt: ms(0) });
+    expect(buildLiveStage(read)).toMatchObject({
+      phase: 'failed',
+      startedAt: ms(0),
+      failureReason: 'cli_missing',
+    });
+  });
+});
+
+describe('what the stage says about a failure, a silence and a command', () => {
+  it('gives a failed Turn its recorded reason, and no reason when none is recorded', () => {
+    const failed = input({
+      turn: turn({ status: 'failed', finishedAt: ms(9) }),
+      messages: [message('turn-1', 0)],
+      // A command that ended in an error is not the reason: only the record of the Turn is.
+      commands: [command('bad', { exitCode: 2, finishedAt: iso(8) })],
+    });
+    expect(buildLiveStage(failed)).toMatchObject({ phase: 'failed', failureReason: null });
+    expect(
+      buildLiveStage({ ...failed, turnFailures: { 'turn-1': 'api_timeout', old: 'cli_failed' } })
+        .failureReason,
+    ).toBe('api_timeout');
+    // Another Turn's reason, and a reason on a Turn that did not fail, are not this stage's.
+    expect(buildLiveStage({ ...failed, turnFailures: { old: 'cli_failed' } }).failureReason).toBe(
+      null,
+    );
+    expect(
+      buildLiveStage(
+        input({
+          turn: turn(),
+          messages: [message('turn-1', 0)],
+          turnFailures: { 'turn-1': 'cli_failed' },
+        }),
+      ).failureReason,
+    ).toBe(null);
+  });
+
+  it('says a persistent-mode Turn ended at its deadline only for the failed Turn on stage', () => {
+    const failed = input({
+      turn: turn({ status: 'failed', finishedAt: ms(9) }),
+      messages: [message('turn-1', 0)],
+    });
+    expect(buildLiveStage(failed).deadlineReached).toBe(false);
+    expect(buildLiveStage({ ...failed, deadlineTurns: new Set(['turn-1']) })).toMatchObject({
+      phase: 'failed',
+      deadlineReached: true,
+    });
+    // Another Turn's deadline is not this one's, and a Turn still at work has not reached its own.
+    expect(buildLiveStage({ ...failed, deadlineTurns: new Set(['old']) }).deadlineReached).toBe(
+      false,
+    );
+    expect(
+      buildLiveStage(
+        input({
+          turn: turn(),
+          messages: [message('turn-1', 0)],
+          deadlineTurns: new Set(['turn-1']),
+        }),
+      ).deadlineReached,
+    ).toBe(false);
+    // The store holds no such history: the caller hands it in.
+    const state = {
+      tasks: [],
+      turnByTask: { task: turn({ status: 'failed', finishedAt: ms(9) }) },
+      messagesByTask: { task: [message('turn-1', 0)] },
+      turnOutcomesByTask: {},
+      interruptedTurnIdsByTask: {},
+      canceledTurnIdsByTask: {},
+      latestFailedTurnIdByTask: {},
+      turnFailuresByTask: {},
+      quietTurnByTask: {},
+      commandsByTask: {},
+      imagesByTask: {},
+      fileChangesByTask: {},
+      approvalsByTask: {},
+      teamByTask: {},
+    } as unknown as Parameters<typeof liveStageInput>[0];
+    expect(buildLiveStage(liveStageInput(state, 'task')).deadlineReached).toBe(false);
+    expect(buildLiveStage(liveStageInput(state, 'task', new Set(['turn-1']))).deadlineReached).toBe(
+      true,
+    );
+  });
+
+  it('keeps the exit code of a command as its record has it', () => {
+    const stage = buildLiveStage(
+      input({
+        turn: turn(),
+        messages: [message('turn-1', 0)],
+        commands: [
+          command('ok'),
+          command('bad', { exitCode: 3, finishedAt: iso(4) }),
+          command('lost', { state: 'failed', exitCode: null, finishedAt: iso(5) }),
+        ],
+      }),
+    );
+    expect(stage.artifacts.map(({ ok, exitCode }) => [ok, exitCode])).toEqual([
+      [true, 0],
+      [false, 3],
+      [false, null],
+    ]);
+  });
+
+  it('marks the silent lanes: the Leader from the Turn, a Worker from its own record', () => {
+    const silent = input({
+      turn: turn(),
+      messages: [message('turn-1', 0)],
+      quiet: { turnId: 'turn-1', sinceMs: ms(6) },
+      team: team(
+        [
+          worker('a', { quietSinceMs: ms(4) }),
+          worker('b'),
+          worker('c', { state: 'done', quietSinceMs: ms(3) }),
+        ],
+        [execution('a'), execution('b'), execution('c', done(5))],
+      ),
+    });
+    const stage = buildLiveStage(silent);
+    expect(lane(stage, LEADER_LANE_ID)?.quietSince).toBe(ms(6));
+    expect(lane(stage, 'a')?.quietSince).toBe(ms(4));
+    expect(lane(stage, 'b')?.quietSince).toBe(null);
+    // A lane that is no longer at work is not silent, whatever its row still carries.
+    expect(lane(stage, 'c')?.quietSince).toBe(null);
+    // The silence of another Turn is not this one's.
+    expect(
+      lane(
+        buildLiveStage({ ...silent, quiet: { turnId: 'turn-0', sinceMs: ms(6) } }),
+        LEADER_LANE_ID,
+      )?.quietSince,
+    ).toBe(null);
+  });
+
+  it('gives the outline the same phase, statuses, artifacts and counts as the full stage', () => {
+    const full = input({
+      turn: turn(),
+      messages: [message('turn-1', 0)],
+      commands: [command('ok'), command('bad', { exitCode: 1, finishedAt: iso(4) })],
+      approvals: [approval('approval-1', '担当 a')],
+      quiet: { turnId: 'turn-1', sinceMs: ms(6) },
+      team: team(
+        [
+          worker('a', {
+            activityLog: [{ kind: 'fileChange', label: '作成 src/a.ts', at: iso(4) }],
+          }),
+          worker('b', { state: 'done' }),
+        ],
+        [execution('a'), execution('b', done(5))],
+        [activity(1, 'worker_reported', 'b', 5)],
+      ),
+    });
+    const stage = buildLiveStage(full);
+    const outline = buildLiveStage(full, true);
+    expect(outline).toMatchObject({
+      phase: stage.phase,
+      startedAt: stage.startedAt,
+      endedAt: stage.endedAt,
+      counts: stage.counts,
+      artifacts: stage.artifacts,
+      approvals: stage.approvals,
+    });
+    expect(outline.lanes.map(({ id, status, quietSince }) => [id, status, quietSince])).toEqual(
+      stage.lanes.map(({ id, status, quietSince }) => [id, status, quietSince]),
+    );
+    // What only the open stage shows is left unread.
+    expect(stage.lanes.some(({ marks, latest }) => marks.length > 0 || latest !== null)).toBe(true);
+    expect(outline.lanes.every(({ marks, latest }) => marks.length === 0 && latest === null)).toBe(
+      true,
+    );
   });
 });

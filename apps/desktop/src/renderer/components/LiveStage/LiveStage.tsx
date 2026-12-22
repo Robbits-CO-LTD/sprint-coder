@@ -18,9 +18,11 @@ import {
   COMPACT_LANES,
   FEW_LANES,
   STAGE_INK,
-  axisSpan,
-  axisTicks,
+  activeLanesText,
+  axisLabels,
   clockText,
+  commandCountsText,
+  commandResultText,
   isLivePhase,
   laneModelText,
   laneRowHeight,
@@ -28,10 +30,23 @@ import {
   laneTimeText,
   shortfallText,
   spanText,
+  splitPath,
   stageAxisEnd,
+  stageFileGroups,
+  stageInViewOrder,
   stageShortfall,
   stageSkyLight,
 } from '../../lib/live-stage-view';
+import {
+  QUIET_TURN_ANNOUNCEMENT,
+  QUIET_WORKER_ANNOUNCEMENT,
+  quietMinutes,
+  quietSinceText,
+  quietTurnText,
+  quietWorkerElsewhereText,
+} from '../../lib/quiet-worker';
+import { PERSISTENT_DEADLINE_TEXT } from '../../lib/persistent-outcome';
+import { TURN_FAILURE_TEXT, TURN_FAILURE_UNRECORDED_TEXT } from '../../lib/turn-failure-text';
 import type { ApprovalDecision, ApprovalSummary } from '../../types/sprint-coder';
 
 // The live stage: one Task's latest piece of work as a picture of who is working since when, what
@@ -55,6 +70,12 @@ export type LiveStageProps = {
   motion: StageMotion;
   canStop: boolean;
   onStop: () => void;
+  /**
+   * What the app last failed to do (a stop that did not stop, an answer that was not saved), in
+   * its own words. The conversation shows it too, but not while the stage covers it.
+   */
+  error?: string | null | undefined;
+  onDismissError?: (() => void) | undefined;
   /** Back to the conversation. */
   onBack: () => void;
   /** Back to the conversation, ready to write the next request. */
@@ -93,7 +114,7 @@ function markText(mark: LiveStageMark): string {
           ? '失敗'
           : '中止'
       : mark.kind === 'check' && mark.ok !== null
-        ? `コマンド（${mark.ok ? '合格' : '不合格'}）`
+        ? `コマンド（${commandResultText(mark.ok, null)}）`
         : MARK_WORD[mark.kind];
   return [word, mark.label ?? ''].filter(Boolean).join(' ');
 }
@@ -183,7 +204,9 @@ function measureStage(root: HTMLElement): StageGeometry {
 }
 
 export function LiveStage(props: LiveStageProps) {
-  const { stage, theme, motion, onBack } = props;
+  const { theme, motion, onBack } = props;
+  // The picture and the rows are the same lanes in the same order.
+  const stage = useMemo(() => stageInViewOrder(props.stage), [props.stage]);
   const rootRef = useRef<HTMLElement>(null);
   const canvasRef = useRef<StageCanvasHandle>(null);
   const live = isLivePhase(stage.phase);
@@ -205,6 +228,24 @@ export function LiveStage(props: LiveStageProps) {
     '--ls-wait': ink.wait,
     '--ls-ng': ink.ng,
   } as CSSProperties;
+
+  // The control that held the focus can go at any time: an answered approval leaves, a view gives
+  // way to the next, and a button pressed is disabled while its action is saved (and stays so, or
+  // comes back, when the action fails). The focus then falls to the document, and Escape and Tab
+  // would no longer reach the stage. So after every render it is taken back in — never from a
+  // control that still has it, and never from anything outside the stage that does.
+  useEffect(() => {
+    const root = rootRef.current;
+    const active = document.activeElement;
+    if (
+      root !== null &&
+      (active === null ||
+        active === document.body ||
+        // The browser lets go of a disabled control a moment later; it is already lost.
+        (root.contains(active) && active.matches(':disabled')))
+    )
+      root.focus({ preventScroll: true });
+  });
 
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
     if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing) return;
@@ -236,14 +277,29 @@ export function LiveStage(props: LiveStageProps) {
         measure={measure}
       />
       <div className="ls-ui">
+        {props.error != null && props.error !== '' && (
+          <div className="ls-error" role="alert" data-testid="live-stage-error">
+            <span>{props.error}</span>
+            {props.onDismissError !== undefined && (
+              <button
+                type="button"
+                className="ls-btn"
+                aria-label="エラーを閉じる"
+                onClick={props.onDismissError}
+              >
+                閉じる
+              </button>
+            )}
+          </div>
+        )}
         {stage.phase === 'idle' ? (
           <IdleView onBack={onBack} />
         ) : live ? (
-          <RunView {...props} now={now} small={small} onLayout={invalidate} />
+          <RunView {...props} stage={stage} now={now} small={small} onLayout={invalidate} />
         ) : stage.phase === 'completed' ? (
-          <DoneView {...props} now={now} small={small} />
+          <DoneView {...props} stage={stage} now={now} small={small} />
         ) : (
-          <StoppedView {...props} now={now} />
+          <StoppedView {...props} stage={stage} now={now} />
         )}
       </div>
     </section>
@@ -277,12 +333,6 @@ function laneNames(stage: LiveStageState): Map<string, string> {
   return new Map(
     stage.lanes.map((lane) => [lane.id, solo && lane.role === 'leader' ? '担当' : lane.name]),
   );
-}
-
-function checkCounts({ counts }: LiveStageState): string {
-  if (counts.checks === 0) return '';
-  if (counts.checksFailed > 0) return `不合格 ${counts.checksFailed}`;
-  return counts.checksPassed === counts.checks ? 'すべて合格' : `合格 ${counts.checksPassed}`;
 }
 
 function RunView({
@@ -339,14 +389,43 @@ function RunView({
     (id: string) => setChosenLane((current) => (current === id ? null : id)),
     [],
   );
-  const ticks = start === null ? [] : axisTicks(start, axisEnd, small ? 2 : 5);
-  const nowFraction = start === null ? 1 : (axisEnd - start) / axisSpan(start, axisEnd);
+  const ticksRef = useRef<HTMLDivElement>(null);
+  const ticksWidth = useElementSize(ticksRef).width;
+  // Before the track is measured, a width any window has room for.
+  const labels = start === null ? [] : axisLabels(start, axisEnd, ticksWidth || 240);
+  // The lane silent the longest speaks for all of them at the top; each silent lane says so itself.
+  // A lane waiting on an approval is waiting on the person: that is what its row says.
+  const silentSince = useCallback(
+    (lane: LiveStageLane) => (waitingLanes.has(lane.id) ? null : lane.quietSince),
+    [waitingLanes],
+  );
+  const quietest = stage.lanes.reduce<{ lane: LiveStageLane; since: number } | null>(
+    (longest, lane) => {
+      const since = silentSince(lane);
+      return since !== null && (longest === null || since < longest.since)
+        ? { lane, since }
+        : longest;
+    },
+    null,
+  );
+  const quietNotice =
+    quietest === null
+      ? null
+      : quietest.lane.role === 'leader'
+        ? quietTurnText(quietMinutes(quietest.since, now))
+        : quietWorkerElsewhereText(quietest.lane.name, quietMinutes(quietest.since, now));
+  const active = stage.lanes.length > 1 ? activeLanesText(stage) : '';
   const announcement =
     (waiting ? `承認待ち ${approvals.length}件。` : '進行中。') +
     (sky.finished === null
       ? ''
       : `担当 ${sky.finished.total} のうち ${sky.finished.done} が終了。`) +
-    `届いた成果 ${stage.artifacts.length}件。`;
+    `届いた成果 ${stage.artifacts.length}件。` +
+    (quietest === null
+      ? ''
+      : quietest.lane.role === 'leader'
+        ? QUIET_TURN_ANNOUNCEMENT
+        : QUIET_WORKER_ANNOUNCEMENT);
 
   return (
     <div className={`ls-view ls-run${waiting ? ' has-approval' : ''}`}>
@@ -358,6 +437,7 @@ function RunView({
           <h2>{stage.title || '無題のタスク'}</h2>
           <p>
             担当 {stage.lanes.length}
+            {active === '' ? '' : ` · ${active}`}
             {start === null ? '' : ` · ${clockText(start)} 開始`}
           </p>
         </div>
@@ -374,7 +454,7 @@ function RunView({
               <dt>実行したコマンド</dt>
               <dd>
                 {stage.counts.checks}
-                <i>{checkCounts(stage)}</i>
+                <i>{commandCountsText(stage)}</i>
               </dd>
             </div>
           ) : (
@@ -409,35 +489,25 @@ function RunView({
           </button>
         </div>
       </header>
+      {quietNotice !== null && (
+        <p className="ls-quiet-bar" role="note" data-testid="live-stage-quiet">
+          {quietNotice}
+        </p>
+      )}
       <div className={`ls-work${few ? ' is-few' : ''}`}>
         <div className="ls-lanes" ref={lanesRef}>
           <div className="ls-axis" aria-hidden="true">
             <span className="ls-axis-hint" />
-            <div className="ls-ticks">
-              {start !== null && (
-                <>
-                  <span className="ls-tick is-start" style={{ '--f': 0 } as CSSProperties}>
-                    {clockText(start)} 開始
-                  </span>
-                  {ticks.map(({ at, fraction }) => (
-                    <span
-                      key={at}
-                      className="ls-tick"
-                      style={{ '--f': fraction.toFixed(4) } as CSSProperties}
-                    >
-                      {clockText(at)}
-                    </span>
-                  ))}
-                  {nowFraction > 0.3 && (
-                    <span
-                      className="ls-tick is-now"
-                      style={{ '--f': nowFraction.toFixed(4) } as CSSProperties}
-                    >
-                      いま {clockText(axisEnd)}
-                    </span>
-                  )}
-                </>
-              )}
+            <div className="ls-ticks" ref={ticksRef}>
+              {labels.map((label) => (
+                <span
+                  key={`${label.kind}:${label.text}`}
+                  className={`ls-tick is-${label.kind} at-${label.align}`}
+                  style={{ '--f': label.fraction.toFixed(4) } as CSSProperties}
+                >
+                  {label.text}
+                </span>
+              ))}
             </div>
           </div>
           <ul
@@ -457,6 +527,7 @@ function RunView({
                 status={lane.status}
                 statusText={laneStatusText(lane, waitingLanes.has(lane.id))}
                 timeText={laneTimeText(lane, axisEnd)}
+                quiet={quietText(silentSince(lane), now)}
                 latest={lane.latest}
                 lastMark={rowHeight >= 88 ? lastMarkText(lane) : ''}
                 tall={rowHeight >= 72}
@@ -509,7 +580,8 @@ function RunView({
       <div className="ls-foot">
         {!compact && (
           <span className="ls-note" aria-hidden="true">
-            {'線の印：｜ファイル\u3000●コマンド（×は不合格）\u3000◆画像'}
+            {'線の印：｜ファイル\u3000●コマンド（×はエラー終了）\u3000◆画像' +
+              (quietest === null ? '' : '\u3000点線は反応のない間')}
           </span>
         )}
         {motion !== 'none' && (
@@ -524,6 +596,10 @@ function RunView({
   );
 }
 
+function quietText(since: number | null, now: number): string {
+  return since === null ? '' : quietSinceText(quietMinutes(since, now));
+}
+
 function lastMarkText(lane: LiveStageLane): string {
   const mark = lane.marks.at(-1);
   return mark === undefined ? '' : `${clockText(mark.at)} ${markText(mark)}`;
@@ -536,6 +612,7 @@ const LaneRow = memo(function LaneRow({
   status,
   statusText,
   timeText,
+  quiet,
   latest,
   lastMark,
   tall,
@@ -548,6 +625,8 @@ const LaneRow = memo(function LaneRow({
   status: LiveStageLane['status'];
   statusText: string;
   timeText: string;
+  /** Says the lane has been silent, and for how long. Empty while it responds. */
+  quiet: string;
   latest: string | null;
   lastMark: string;
   tall: boolean;
@@ -558,21 +637,24 @@ const LaneRow = memo(function LaneRow({
     <li>
       <button
         type="button"
-        className={`ls-row is-${status ?? 'unknown'}${tall ? ' is-tall' : ''}`}
+        className={`ls-row is-${status ?? 'unknown'}${tall ? ' is-tall' : ''}${quiet === '' ? '' : ' is-quiet'}`}
         data-stage-row
         aria-expanded={open}
         onClick={() => onToggle(id)}
       >
-        <span className="ls-who">
+        {/* The name comes first and takes the room; cut short, it is whole in its title. */}
+        <span className="ls-who" title={`${name}（${model}）`}>
           <b>{name}</b>
           <span>{model}</span>
         </span>
         <span className="ls-track" data-stage-track aria-hidden="true" />
         <span className="ls-now">
-          <span className="ls-latest">{latest ?? '記録はまだありません'}</span>
-          <small>
-            <em>{statusText}</em>
-            {timeText}
+          <span className="ls-latest" title={latest ?? undefined}>
+            {latest ?? '記録はまだありません'}
+          </span>
+          <small title={quiet === '' ? undefined : quiet}>
+            <em>{quiet === '' ? statusText : quiet}</em>
+            {quiet === '' && <span className="ls-when">{timeText}</span>}
           </small>
           {lastMark !== '' && <small className="ls-last">{lastMark}</small>}
         </span>
@@ -589,10 +671,11 @@ function artifactWord(artifact: LiveStageArtifact): string {
       : '画像';
 }
 
-function CheckResult({ ok }: { ok: boolean | null }) {
+/** How a command ended. A fact about the command, not a verdict on the work. */
+function CommandResult({ artifact: { ok, exitCode } }: { artifact: LiveStageArtifact }) {
   return (
     <span className={`ls-res${ok === true ? ' is-ok' : ok === false ? ' is-ng' : ''}`}>
-      {ok === true ? '合格' : ok === false ? '不合格' : '結果なし'}
+      {commandResultText(ok, exitCode)}
     </span>
   );
 }
@@ -621,7 +704,7 @@ function Records({
       {artifacts.map((artifact) => (
         <li key={artifact.id} className={fresh?.has(artifact.id) ? 'is-new' : undefined}>
           <code>{artifact.label}</code>
-          {artifact.kind === 'check' ? <CheckResult ok={artifact.ok} /> : <span />}
+          {artifact.kind === 'check' ? <CommandResult artifact={artifact} /> : <span />}
           <small>{recordMeta(artifact, names)}</small>
         </li>
       ))}
@@ -755,7 +838,7 @@ function StageFrame({
 function Stats({ stage, axisEnd }: { stage: LiveStageState; axisEnd: number }) {
   const { counts } = stage;
   const sky = stageSkyLight(stage);
-  const checks = checkCounts(stage);
+  const commands = commandCountsText(stage);
   // Completed work counts its Workers; any other end, and a completion some Worker fell short of,
   // says how many of them finished.
   const allFinished = stage.phase === 'completed' && stageShortfall(stage) === null;
@@ -784,16 +867,106 @@ function Stats({ stage, axisEnd }: { stage: LiveStageState; axisEnd: number }) {
         <dt>変わったファイル</dt>
         <dd>{counts.files}</dd>
       </div>
+      {counts.images > 0 && (
+        <div>
+          <dt>画像</dt>
+          <dd>{counts.images}</dd>
+        </div>
+      )}
       <div>
-        <dt>確認（実行したコマンド）</dt>
+        <dt>実行したコマンド</dt>
         <dd>
           {counts.checks}件
-          {checks !== '' && (
-            <small className={counts.checksFailed > 0 ? 'is-ng' : 'is-ok'}>{checks}</small>
+          {commands !== '' && (
+            <small className={counts.checksFailed > 0 ? 'is-ng' : undefined}>{commands}</small>
           )}
         </dd>
       </div>
     </dl>
+  );
+}
+
+/** The commands that ran, newest first, each with how it ended. */
+function CommandList({ commands }: { commands: readonly LiveStageArtifact[] }) {
+  return (
+    <ul className="ls-chk">
+      {commands.map((artifact) => (
+        <li key={artifact.id}>
+          <code title={artifact.label}>{artifact.label}</code>
+          <CommandResult artifact={artifact} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Groups beyond this many are one short card each. */
+const DENSE_GROUPS = 8;
+const GROUP_LIMIT = 120;
+
+function fileLimit(groups: number): number {
+  return groups <= 2 ? 10 : groups <= 4 ? 6 : groups <= DENSE_GROUPS ? 4 : 2;
+}
+
+/** What was made, under who made it: the changed files of each lane. */
+function FileGroups({
+  stage,
+  names,
+  roomy,
+}: {
+  stage: LiveStageState;
+  names: ReadonlyMap<string, string>;
+  /** Whether the files have the stage to themselves (no image beside them). */
+  roomy: boolean;
+}) {
+  const groups = useMemo(() => stageFileGroups(stage), [stage]);
+  if (groups.length === 0) return null;
+  const solo = stage.lanes.length === 1;
+  const limit = fileLimit(groups.length);
+  const shown = groups.slice(0, GROUP_LIMIT);
+  const hidden = groups.slice(GROUP_LIMIT);
+  return (
+    <div className="ls-made-files">
+      <h3 className="ls-made-title">
+        変わったファイル
+        {!solo && <span>担当ごと</span>}
+      </h3>
+      <div
+        className={`ls-groups${groups.length > DENSE_GROUPS ? ' is-dense' : roomy && groups.length <= 4 ? ' is-roomy' : ''}`}
+      >
+        {shown.map(({ by, files }) => {
+          const name = by === null ? '担当の記録なし' : (names.get(by) ?? '担当の記録なし');
+          return (
+            <section key={by ?? ''} className="ls-group">
+              {!solo && (
+                <h4 title={name}>
+                  <b>{name}</b>
+                  <span>{files.length}</span>
+                </h4>
+              )}
+              <ul>
+                {files.slice(-limit).map((file) => {
+                  const path = splitPath(file.label);
+                  return (
+                    <li key={file.id} title={file.label}>
+                      <code>{path.name}</code>
+                      {path.dir !== '' && <small>{path.dir}</small>}
+                    </li>
+                  );
+                })}
+              </ul>
+              {files.length > limit && <p className="ls-more">ほか {files.length - limit}件</p>}
+            </section>
+          );
+        })}
+      </div>
+      {hidden.length > 0 && (
+        <p className="ls-more">
+          ほか 担当 {hidden.length}（ファイル{' '}
+          {hidden.reduce((sum, { files }) => sum + files.length, 0)}件）
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -807,11 +980,14 @@ function DoneView({
 }: ViewProps & { small: boolean }) {
   const axisEnd = stageAxisEnd(stage, now);
   const names = useMemo(() => laneNames(stage), [stage]);
-  const images = stage.artifacts.filter(({ kind }) => kind === 'image').slice(-(small ? 2 : 3));
-  const checks = stage.artifacts.filter(({ kind }) => kind === 'check');
-  const shownChecks = checks.slice(-5);
+  // The newest image leads, and is the largest thing on the stage.
+  const allImages = stage.artifacts.filter(({ kind }) => kind === 'image').reverse();
+  const images = allImages.slice(0, small ? 1 : 3);
+  const commands = stage.artifacts.filter(({ kind }) => kind === 'check').reverse();
+  const shownCommands = commands.slice(0, 5);
   const shortfall = stageShortfall(stage);
   const short = shortfall === null ? '' : shortfallText(shortfall);
+  const nothingMade = stage.counts.files === 0 && allImages.length === 0;
   // The Workers that fell short lead the list, so none of them is cut off its end.
   const crew = useMemo(
     () =>
@@ -849,54 +1025,65 @@ function DoneView({
         )}
         <Stats stage={stage} axisEnd={axisEnd} />
       </header>
-      <div className="ls-gallery" data-stage-sun>
-        {images.length > 0 ? (
-          images.map((artifact) => (
-            <StageFrame key={artifact.id} artifact={artifact} names={names} />
-          ))
-        ) : (
-          <div className="ls-plate">
-            <b>届いた成果 {stage.artifacts.length}件</b>
-            <span>
-              変わったファイル {stage.counts.files} · 実行したコマンド {stage.counts.checks}件
-            </span>
+      {/* What was made is the subject of this view: the images largest, then each lane's files. */}
+      <section
+        className={`ls-made${images.length > 0 ? ' has-images' : ''}`}
+        aria-label="できた物"
+        data-testid="live-stage-made"
+        data-stage-text
+      >
+        {images.length > 0 && (
+          <div className="ls-made-images" data-count={images.length}>
+            {images.map((artifact) => (
+              <StageFrame key={artifact.id} artifact={artifact} names={names} />
+            ))}
+            {allImages.length > images.length && (
+              <p className="ls-more">ほか 画像 {allImages.length - images.length}</p>
+            )}
           </div>
         )}
-      </div>
+        <FileGroups stage={stage} names={names} roomy={images.length === 0} />
+        {nothingMade && (
+          <div className="ls-plate">
+            <b>変わったファイルと画像の記録はありません</b>
+            {stage.counts.checks > 0 && (
+              <span>実行したコマンド {stage.counts.checks}件の記録があります。</span>
+            )}
+          </div>
+        )}
+      </section>
+      <div className="ls-sunroom" data-stage-sun aria-hidden="true" />
       <div className="ls-ground" data-stage-horizon>
         <section>
           <h3>
-            確認の結果
-            {checks.length > shownChecks.length
-              ? `（新しい ${shownChecks.length}件 / ${checks.length}件）`
+            実行したコマンド
+            {commands.length > shownCommands.length
+              ? `（新しい ${shownCommands.length}件 / ${commands.length}件）`
               : ''}
           </h3>
-          {shownChecks.length === 0 ? (
+          {shownCommands.length === 0 ? (
             <p className="ls-empty">実行したコマンドの記録はありません。</p>
           ) : (
-            <ul className="ls-chk">
-              {shownChecks.map((artifact) => (
-                <li key={artifact.id}>
-                  <CheckResult ok={artifact.ok} />
-                  <code>{artifact.label}</code>
-                </li>
-              ))}
-            </ul>
+            <CommandList commands={shownCommands} />
           )}
         </section>
         <section>
           <h3>担当 {stage.lanes.length}</h3>
           <ul className={`ls-crew${crew.length > 4 ? ' is-two' : ''}`}>
-            {crew.map((lane) => (
-              <li key={lane.id}>
-                <b>{names.get(lane.id) ?? lane.name}</b>
-                <em className={`is-${lane.status ?? 'unknown'}`}>{laneStatusText(lane, false)}</em>
-                <span>{laneModelText(lane)}</span>
-                {lane.startedAt !== null && lane.endedAt !== null && (
-                  <small>{spanText(lane.endedAt - lane.startedAt)}</small>
-                )}
-              </li>
-            ))}
+            {crew.map((lane) => {
+              const name = names.get(lane.id) ?? lane.name;
+              return (
+                <li key={lane.id} title={`${name}（${laneModelText(lane)}）`}>
+                  <b>{name}</b>
+                  <em className={`is-${lane.status ?? 'unknown'}`}>
+                    {laneStatusText(lane, false)}
+                  </em>
+                  {lane.startedAt !== null && lane.endedAt !== null && (
+                    <small>{spanText(lane.endedAt - lane.startedAt)}</small>
+                  )}
+                </li>
+              );
+            })}
           </ul>
           {stage.lanes.length > crew.length && (
             <p className="ls-more">ほか {stage.lanes.length - crew.length}</p>
@@ -922,17 +1109,25 @@ function StoppedView({ stage, onBack, onResume, onOpenTeam, now }: ViewProps) {
   const axisEnd = stageAxisEnd(stage, now);
   const names = useMemo(() => laneNames(stage), [stage]);
   const failed = stage.phase === 'failed';
+  // A persistent-mode Turn that ran to its deadline: recorded as a failure, told as what it is.
+  const deadline = failed && stage.deadlineReached;
   // Parked work: nothing is going on, and nothing will until a person resumes it.
   const paused = stage.phase === 'paused';
   const pausedLanes = stage.lanes.filter(({ status }) => status === 'paused');
-  const failedLanes = stage.lanes.filter(({ status }) => status === 'failed');
-  const failedCheck = stage.artifacts
-    .filter(({ kind, ok }) => kind === 'check' && ok === false)
-    .at(-1);
+  const leaderFailed = stage.lanes.some(
+    ({ role, status }) => role === 'leader' && status === 'failed',
+  );
+  const failedWorkers = stage.lanes.filter(
+    ({ role, status }) => role !== 'leader' && status === 'failed',
+  );
   const rest = stage.lanes.filter(({ status }) => status !== 'completed');
-  const records = stage.artifacts
-    .filter(({ kind }) => kind !== 'image')
-    .slice(-4)
+  const commands = stage.artifacts
+    .filter(({ kind }) => kind === 'check')
+    .slice(-5)
+    .reverse();
+  const files = stage.artifacts
+    .filter(({ kind }) => kind === 'file')
+    .slice(-8)
     .reverse();
   const waitingLanes = new Set(stage.approvals.map(({ by }) => by));
   return (
@@ -940,14 +1135,22 @@ function StoppedView({ stage, onBack, onResume, onOpenTeam, now }: ViewProps) {
       <p className="sr-only" role="status">
         {paused
           ? '再開を待っています。再開されるまで進みません。'
-          : failed
-            ? '失敗して止まりました。'
-            : '途中で止まりました。'}
+          : deadline
+            ? `${PERSISTENT_DEADLINE_TEXT}。`
+            : failed
+              ? '失敗して止まりました。'
+              : '途中で止まりました。'}
       </p>
       <header className="ls-head">
         <div className="ls-head-row">
           <b className={`ls-eyebrow ${paused ? 'is-wait' : 'is-ng'}`}>
-            {paused ? '再開待ち' : failed ? '失敗で停止' : '停止'}
+            {paused
+              ? '再開待ち'
+              : deadline
+                ? PERSISTENT_DEADLINE_TEXT
+                : failed
+                  ? '失敗で停止'
+                  : '停止'}
             {stage.endedAt === null ? '' : ` · ${clockText(stage.endedAt)}`}
           </b>
           <div className="ls-actions">
@@ -972,19 +1175,25 @@ function StoppedView({ stage, onBack, onResume, onOpenTeam, now }: ViewProps) {
               の画面で、止まった所を確かめて再開できます。
             </p>
           ) : failed ? (
+            // Only a recorded reason is called the reason. A command that ended in an error is
+            // listed with the other commands: nothing says the work stopped because of it.
             <>
-              <p>
-                {failedLanes.length === 0
-                  ? '作業が失敗して終わりました。'
-                  : `${failedLanes.map((lane) => names.get(lane.id) ?? lane.name).join('、')}が失敗して終わりました。`}
-                くわしい内容は会話に残っています。
+              <p data-testid="live-stage-failure">
+                {deadline
+                  ? '持続モードの期限に到達しました。'
+                  : stage.failureReason !== null
+                    ? TURN_FAILURE_TEXT[stage.failureReason]
+                    : leaderFailed
+                      ? TURN_FAILURE_UNRECORDED_TEXT
+                      : '止まった理由は記録にありません。'}
               </p>
-              {failedCheck !== undefined && (
-                <pre>
-                  <b>{failedCheck.label}</b>
-                  {'\n'}不合格
-                </pre>
+              {failedWorkers.length > 0 && (
+                <p className="ls-fact">
+                  失敗で終わった担当：
+                  {failedWorkers.map((lane) => names.get(lane.id) ?? lane.name).join('、')}
+                </p>
               )}
+              <p className="ls-fact">くわしい内容は会話に残っています。</p>
             </>
           ) : (
             <p>この作業は、終わる前に止まりました。会話とファイルの変更は残っています。</p>
@@ -1011,14 +1220,30 @@ function StoppedView({ stage, onBack, onResume, onOpenTeam, now }: ViewProps) {
           )}
           {rest.length > 6 && <p className="ls-more">ほか {rest.length - 6}</p>}
         </section>
-        <section className="ls-card">
+        <section className="ls-card" data-testid="live-stage-commands">
           <h3>
-            ここまでに届いた成果<small>{stage.artifacts.length}件</small>
+            実行したコマンド<small>{stage.counts.checks}件</small>
           </h3>
-          {records.length === 0 ? (
-            <p>届いた成果はありません。</p>
+          {commands.length === 0 ? (
+            <p>実行したコマンドの記録はありません。</p>
           ) : (
-            <Records artifacts={records} names={names} />
+            <CommandList commands={commands} />
+          )}
+          {stage.counts.checks > commands.length && (
+            <p className="ls-more">新しい {commands.length}件を表示しています</p>
+          )}
+        </section>
+        <section className="ls-card is-wide">
+          <h3>
+            ここまでに変わったファイル<small>{stage.counts.files}件</small>
+          </h3>
+          {files.length === 0 ? (
+            <p>変わったファイルの記録はありません。</p>
+          ) : (
+            <Records artifacts={files} names={names} />
+          )}
+          {stage.counts.files > files.length && (
+            <p className="ls-more">新しい {files.length}件を表示しています</p>
           )}
         </section>
       </div>

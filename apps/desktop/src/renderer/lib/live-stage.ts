@@ -1,3 +1,4 @@
+import type { TurnFailureReason } from '@sprint-coder/contracts';
 import type { useAppStore } from '../store/appStore';
 import { shellLineOf } from '../store/command-projection';
 import type { TurnRuntimeState } from '../store/task-turn-projection';
@@ -75,6 +76,11 @@ export type LiveStageLane = {
   /** Null while unfinished, and also when it finished at an unrecorded time: read `status`. */
   endedAt: number | null;
   latest: string | null;
+  /**
+   * Since when the lane's live CLI has shown no new reaction, as Main reports it. Null while it
+   * responds, and once the lane is no longer at work.
+   */
+  quietSince: number | null;
   marks: LiveStageMark[];
 };
 
@@ -87,6 +93,8 @@ export type LiveStageArtifact = {
   by: string | null;
   at: number | null;
   ok: boolean | null;
+  /** A command's recorded exit code. Null for anything else, and for a command without one. */
+  exitCode: number | null;
 };
 
 export type LiveStageApproval = {
@@ -125,6 +133,16 @@ export type LiveStage = {
   startedAt: number | null;
   endedAt: number | null;
   phase: LiveStagePhase;
+  /**
+   * Why the Leader's Turn failed, as the store recorded it. Null when it did not fail, and also
+   * when it failed without a recorded reason: nothing else here is offered as the reason.
+   */
+  failureReason: TurnFailureReason | null;
+  /**
+   * Whether the Leader's failed Turn is a persistent-mode Turn that ended at its deadline, as its
+   * history records it. The conversation says so in place of a failure.
+   */
+  deadlineReached: boolean;
   lanes: LiveStageLane[];
   artifacts: LiveStageArtifact[];
   approvals: LiveStageApproval[];
@@ -137,6 +155,15 @@ export type LiveStageInput = {
   messages: readonly ChatMessage[];
   /** How a Turn ended when it did not succeed. */
   turnOutcomes: ReadonlyMap<string, 'canceled' | 'failed' | 'interrupted'>;
+  /** The recorded reason of each failed Turn that has one. */
+  turnFailures: Readonly<Record<string, TurnFailureReason>>;
+  /**
+   * The Turns whose persistent-mode history says they ended at their deadline
+   * (`trustedPersistentOutcomes`). The store does not hold that history: the caller reads it.
+   */
+  deadlineTurns: ReadonlySet<string>;
+  /** The Turn Main reports as silent, and since when. */
+  quiet: { turnId: string; sinceMs: number } | undefined;
   commands: AppState['commandsByTask'][string];
   images: readonly GeneratedImage[];
   fileChanges: readonly { seq: number; turnId: string; changes: readonly FileChange[] }[];
@@ -153,6 +180,8 @@ type LiveStageStore = Pick<
   | 'interruptedTurnIdsByTask'
   | 'canceledTurnIdsByTask'
   | 'latestFailedTurnIdByTask'
+  | 'turnFailuresByTask'
+  | 'quietTurnByTask'
   | 'commandsByTask'
   | 'imagesByTask'
   | 'fileChangesByTask'
@@ -160,8 +189,15 @@ type LiveStageStore = Pick<
   | 'teamByTask'
 >;
 
+const NO_FAILURES: Readonly<Record<string, TurnFailureReason>> = {};
+const NO_TURNS: ReadonlySet<string> = new Set();
+
 /** Builds a new object every time: memoize it on these fields rather than selecting it directly. */
-export function liveStageInput(state: LiveStageStore, taskId: string): LiveStageInput {
+export function liveStageInput(
+  state: LiveStageStore,
+  taskId: string,
+  deadlineTurns: ReadonlySet<string> = NO_TURNS,
+): LiveStageInput {
   const turnOutcomes = new Map<string, 'canceled' | 'failed' | 'interrupted'>();
   // Snapshots of an older Main carry only these lists; the recorded outcomes win.
   for (const id of state.canceledTurnIdsByTask[taskId] ?? []) turnOutcomes.set(id, 'canceled');
@@ -175,6 +211,9 @@ export function liveStageInput(state: LiveStageStore, taskId: string): LiveStage
     turn: state.turnByTask[taskId],
     messages: state.messagesByTask[taskId] ?? [],
     turnOutcomes,
+    turnFailures: state.turnFailuresByTask[taskId] ?? NO_FAILURES,
+    deadlineTurns,
+    quiet: state.quietTurnByTask[taskId],
     commands: state.commandsByTask[taskId] ?? [],
     images: state.imagesByTask[taskId] ?? [],
     fileChanges: state.fileChangesByTask[taskId] ?? [],
@@ -183,7 +222,12 @@ export function liveStageInput(state: LiveStageStore, taskId: string): LiveStage
   };
 }
 
-export function buildLiveStage(input: LiveStageInput): LiveStage {
+/**
+ * `outline` leaves out what only the open stage shows — each lane's latest line and its marks —
+ * and with them the reading of every Worker's messages and work log. The phase, the lanes'
+ * statuses, the artifacts and the counts are the same either way.
+ */
+export function buildLiveStage(input: LiveStageInput, outline = false): LiveStage {
   const { team } = input;
   const executions = team === null ? [] : uniqueById(team.executions);
   const agents = team === null ? [] : uniqueById(team.workers);
@@ -213,9 +257,10 @@ export function buildLiveStage(input: LiveStageInput): LiveStage {
     ({ subjectAgentId }) => subjectAgentId,
   );
   const messagesByWorker = new Map<string, TeamMessageSummary[]>();
-  for (const message of team?.messages ?? [])
-    for (const id of new Set([message.sourceAgentId, message.targetAgentId]))
-      push(messagesByWorker, id, message);
+  if (!outline)
+    for (const message of team?.messages ?? [])
+      for (const id of new Set([message.sourceAgentId, message.targetAgentId]))
+        push(messagesByWorker, id, message);
 
   const laneWorkers = workers.filter(
     (worker) =>
@@ -267,15 +312,22 @@ export function buildLiveStage(input: LiveStageInput): LiveStage {
               (recorded === 'stopped' ? stoppedAt : null),
             startedAt,
           ),
-      latest:
-        workerGlance(
-          worker,
-          workerThread(messagesByWorker.get(worker.id) ?? [], worker.activityLog ?? []),
-          execution,
-        ).line || null,
-      marks: orderedMarks(workerMarks(worker, own, activities, stoppedAt)).filter(({ at }) =>
-        inWindow(at),
-      ),
+      latest: outline
+        ? null
+        : workerGlance(
+            worker,
+            workerThread(messagesByWorker.get(worker.id) ?? [], worker.activityLog ?? []),
+            execution,
+          ).line || null,
+      quietSince:
+        (status === 'running' || status === 'waiting') && worker.quietSinceMs !== undefined
+          ? worker.quietSinceMs
+          : null,
+      marks: outline
+        ? []
+        : orderedMarks(workerMarks(worker, own, activities, stoppedAt)).filter(({ at }) =>
+            inWindow(at),
+          ),
     };
     // A Worker merely standing by is waiting too, but it is no reason to call the work unfinished.
     const unfinished =
@@ -310,14 +362,23 @@ export function buildLiveStage(input: LiveStageInput): LiveStage {
       startedAt: leaderStart,
       endedAt: leaderEnd,
       latest:
-        input.turn !== undefined && input.turn.turnId === current?.id && isLive(input.turn)
+        !outline &&
+        input.turn !== undefined &&
+        input.turn.turnId === current?.id &&
+        isLive(input.turn)
           ? runningAnnouncement(input.turn, input.commands)
           : null,
-      marks: orderedMarks(
-        artifacts.flatMap(({ kind, by, at, label, ok }) =>
-          by === LEADER_LANE_ID && at !== null ? [{ kind, at, label, ok }] : [],
-        ),
-      ),
+      quietSince:
+        leaderStatus === 'running' && input.quiet?.turnId === current?.id
+          ? (input.quiet?.sinceMs ?? null)
+          : null,
+      marks: outline
+        ? []
+        : orderedMarks(
+            artifacts.flatMap(({ kind, by, at, label, ok }) =>
+              by === LEADER_LANE_ID && at !== null ? [{ kind, at, label, ok }] : [],
+            ),
+          ),
     });
 
   const phase = stagePhase(
@@ -338,6 +399,14 @@ export function buildLiveStage(input: LiveStageInput): LiveStage {
         ? null
         : notBefore(stageEnd(leaderStatus, leaderEnd, lanes), startedAt),
     phase,
+    failureReason:
+      leaderStatus === 'failed' &&
+      current !== undefined &&
+      Object.hasOwn(input.turnFailures, current.id)
+        ? (input.turnFailures[current.id] ?? null)
+        : null,
+    deadlineReached:
+      leaderStatus === 'failed' && current !== undefined && input.deadlineTurns.has(current.id),
     lanes,
     artifacts,
     approvals,
@@ -591,7 +660,7 @@ function stageArtifacts(
   const addFile = (by: string, key: string, label: string, at: number | null) => {
     const id = `file:${by}:${key}`;
     files.delete(id);
-    files.set(id, { id, kind: 'file', label, by, at, ok: null });
+    files.set(id, { id, kind: 'file', label, by, at, ok: null, exitCode: null });
   };
   // Only the Leader's own edits are recorded here; a deleted file is not something that was made.
   for (const { turnId, changes } of [...input.fileChanges].sort((a, b) => a.seq - b.seq)) {
@@ -649,6 +718,7 @@ function stageArtifacts(
           : command.state === 'exited' && command.exitCode !== null
             ? command.exitCode === 0
             : null,
+      exitCode: command.exitCode,
     });
   }
   const images = uniqueById(input.images)
@@ -660,6 +730,7 @@ function stageArtifacts(
       by: LEADER_LANE_ID,
       at: epoch(image.createdAt),
       ok: null,
+      exitCode: null,
     }));
   // Undated files lead, in the order they were changed; the rest follow in time order.
   return [...files.values(), ...checks.values(), ...images].sort(

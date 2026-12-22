@@ -1,4 +1,10 @@
-import type { LiveStage, LiveStageLane, LiveStageLaneStatus, LiveStagePhase } from './live-stage';
+import type {
+  LiveStage,
+  LiveStageArtifact,
+  LiveStageLane,
+  LiveStageLaneStatus,
+  LiveStagePhase,
+} from './live-stage';
 
 // What the live stage shows, worked out from its state: the words, the time axis and how light the
 // sky is. Pure functions, so the picture and the text can be checked without a window.
@@ -67,6 +73,131 @@ export function axisTicks(
   return ticks;
 }
 
+/** The inset of a lane's line inside its track, and the room kept right of the present. */
+export const TRACK_PAD = 6;
+export const TRACK_TAIL = 10;
+
+export type AxisLabel = {
+  kind: 'start' | 'tick' | 'now';
+  text: string;
+  /** Where on the axis the label belongs, as a fraction of it. */
+  fraction: number;
+  /** Which edge of the label sits there. */
+  align: 'start' | 'center' | 'end';
+};
+
+/** How far past its point an end-aligned label reaches, so "いま" sits over the present's line. */
+export const AXIS_END_OVERHANG = 8;
+const AXIS_LABEL_GAP = 12;
+
+/**
+ * A cautious width for a label in the axis's 12px type: no narrower than any font it can fall back
+ * to draws it, so labels that fit by this measure do not touch on screen.
+ */
+export function axisLabelWidth(text: string): number {
+  let width = 0;
+  for (const char of text)
+    width += char === ' ' ? 4.5 : char === ':' ? 5 : char.charCodeAt(0) < 0x80 ? 8 : 13;
+  return Math.ceil(width);
+}
+
+/** The span on the track a label covers, in pixels from the track's left edge. */
+export function axisLabelBox(
+  label: AxisLabel,
+  trackWidth: number,
+): { left: number; right: number } {
+  const x = TRACK_PAD + label.fraction * Math.max(0, trackWidth - 2 * TRACK_PAD - TRACK_TAIL);
+  const width = axisLabelWidth(label.text);
+  if (label.align === 'start') return { left: x, right: x + width };
+  if (label.align === 'end')
+    return { left: x + AXIS_END_OVERHANG - width, right: x + AXIS_END_OVERHANG };
+  return { left: x - width / 2, right: x + width / 2 };
+}
+
+/**
+ * What is written along the time axis of work going on, for a track this wide: the present first,
+ * then the start, then as many round clock times as fit between them. A label that would touch
+ * another, or leave the track, is shortened or left out, so whatever the length of the work and
+ * the width of the window, no two of them overlap. The start is also in the stage's heading.
+ */
+export function axisLabels(start: number, end: number, trackWidth: number): AxisLabel[] {
+  const placed: { label: AxisLabel; left: number; right: number }[] = [];
+  const place = (label: AxisLabel): boolean => {
+    const { left, right } = axisLabelBox(label, trackWidth);
+    if (left < 0 || right > trackWidth) return false;
+    if (
+      placed.some(
+        (other) => left < other.right + AXIS_LABEL_GAP && other.left < right + AXIS_LABEL_GAP,
+      )
+    )
+      return false;
+    placed.push({ label, left, right });
+    return true;
+  };
+  const span = axisSpan(start, end);
+  const now = {
+    kind: 'now',
+    text: `いま ${clockText(end)}`,
+    fraction: (end - start) / span,
+  } as const;
+  // Left of the present's line where there is room, right of it in the work's first minutes.
+  if (!place({ ...now, align: 'end' })) place({ ...now, align: 'start' });
+  const first = { kind: 'start', fraction: 0, align: 'start' } as const;
+  if (!place({ ...first, text: `${clockText(start)} 開始` }))
+    place({ ...first, text: clockText(start) });
+  // A round time with neither end beside it says little: a track that narrow stays bare.
+  if (placed.length === 0) return [];
+  const usable = Math.max(0, trackWidth - 2 * TRACK_PAD - TRACK_TAIL);
+  for (const { at, fraction } of axisTicks(start, end, Math.max(1, Math.floor(usable / 72))))
+    place({ kind: 'tick', text: clockText(at), fraction, align: 'center' });
+  return placed.map(({ label }) => label).sort((a, b) => a.fraction - b.fraction);
+}
+
+/** How a command ended, as its record says it. Not a verdict on the work. */
+export function commandResultText(ok: boolean | null, exitCode: number | null): string {
+  if (ok === true) return '正常終了';
+  if (ok === false) return exitCode === null ? 'エラー終了' : `エラー終了（コード ${exitCode}）`;
+  return '結果なし';
+}
+
+/** `エラー終了 1`, `すべて正常終了`. Empty when no command ran. */
+export function commandCountsText({ counts }: LiveStage): string {
+  if (counts.checks === 0) return '';
+  if (counts.checksFailed > 0) return `エラー終了 ${counts.checksFailed}`;
+  return counts.checksPassed === counts.checks
+    ? 'すべて正常終了'
+    : `正常終了 ${counts.checksPassed}`;
+}
+
+export type StageFileGroup = {
+  /** A lane id; null gathers the files no record credits to a lane. */
+  by: string | null;
+  files: LiveStageArtifact[];
+};
+
+/** The changed files under the lane that changed them, in the lanes' order. Uncredited ones last. */
+export function stageFileGroups(stage: LiveStage): StageFileGroup[] {
+  const groups = new Map<string | null, LiveStageArtifact[]>();
+  for (const lane of stage.lanes) groups.set(lane.id, []);
+  const loose: LiveStageArtifact[] = [];
+  for (const artifact of stage.artifacts) {
+    if (artifact.kind !== 'file') continue;
+    (groups.get(artifact.by) ?? loose).push(artifact);
+  }
+  return [
+    ...[...groups].flatMap(([by, files]) => (files.length > 0 ? [{ by, files }] : [])),
+    ...(loose.length > 0 ? [{ by: null, files: loose }] : []),
+  ];
+}
+
+/** `src/pages/` and `Form.tsx`: the name is what is read first, so it is shown apart. */
+export function splitPath(path: string): { dir: string; name: string } {
+  const cut = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  return cut < 0 || cut === path.length - 1
+    ? { dir: '', name: path }
+    : { dir: path.slice(0, cut + 1), name: path.slice(cut + 1) };
+}
+
 const LANE_STATUS_TEXT: Record<LiveStageLaneStatus, string> = {
   running: '進行中',
   waiting: '待機中',
@@ -89,6 +220,53 @@ export function laneTimeText(lane: LiveStageLane, axisEnd: number): string {
   if (lane.status === 'running' || lane.status === 'waiting')
     return `${clockText(lane.startedAt)} から · ${spanText(axisEnd - lane.startedAt)}`;
   return `${clockText(lane.startedAt)} から`;
+}
+
+/**
+ * Many lanes scroll, so the ones that need eyes lead: the Leader, then a lane waiting on an
+ * approval, a silent one, the ones at work, and the finished ones last. Each group keeps its own
+ * order. Few lanes stay as they are: all of them are in view, and a row that moves is harder to
+ * follow than one that stays.
+ */
+export function stageInViewOrder(stage: LiveStage): LiveStage {
+  if (stage.lanes.length <= COMPACT_LANES) return stage;
+  const approving = new Set(stage.approvals.map(({ by }) => by));
+  const rank = (lane: LiveStageLane): number => {
+    if (lane.role === 'leader') return 0;
+    if (approving.has(lane.id)) return 1;
+    if (lane.quietSince !== null) return 2;
+    switch (lane.status) {
+      case 'running':
+        return 3;
+      case 'waiting':
+        return 4;
+      case 'paused':
+        return 5;
+      case 'failed':
+        return 6;
+      case 'stopped':
+        return 7;
+      case 'completed':
+        return 9;
+      default:
+        return 8;
+    }
+  };
+  const lanes = stage.lanes
+    .map((lane, index) => ({ lane, index, rank: rank(lane) }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map(({ lane }) => lane);
+  return lanes.every((lane, index) => lane === stage.lanes[index]) ? stage : { ...stage, lanes };
+}
+
+/** `進行中 3 · 待機中 1`: how many lanes are at work now. Empty when none is. */
+export function activeLanesText({ counts }: LiveStage): string {
+  return [
+    counts.running > 0 ? `進行中 ${counts.running}` : '',
+    counts.waiting > 0 ? `待機中 ${counts.waiting}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 export function laneModelText(lane: LiveStageLane): string {

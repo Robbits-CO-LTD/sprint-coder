@@ -9,7 +9,6 @@ import {
   openStageByDefault,
   resetStagePreferenceForTest,
   setStageMotion,
-  setStageWorking,
   stageChoice,
   stageMotion,
 } from './live-stage-preference';
@@ -37,17 +36,18 @@ describe('the live stage preferences', () => {
     expect(stageChoice('task')).toBeUndefined();
   });
 
-  it('treats leaving during work as a choice, and leaving after it as only going back', () => {
-    openStage('task');
-    setStageWorking('task', false);
-    dismissStage('task');
-    expect(stageChoice('task')).toBeUndefined();
-
-    openStage('task');
-    setStageWorking('task', true);
+  it('remembers leaving the stage as a choice, whenever it is made', () => {
+    openStageByDefault('task');
     dismissStage('task');
     expect(stageChoice('task')).toBe('closed');
     expect(stageChoice('other')).toBeUndefined();
+
+    // The next Team work in the same Task, in this launch or a later one, does not reopen it.
+    openStageByDefault('task');
+    expect(stageChoice('task')).toBe('closed');
+    resetStagePreferenceForTest();
+    openStageByDefault('task');
+    expect(stageChoice('task')).toBe('closed');
   });
 
   it('keeps the chosen motion, and lets the OS setting win over it', () => {

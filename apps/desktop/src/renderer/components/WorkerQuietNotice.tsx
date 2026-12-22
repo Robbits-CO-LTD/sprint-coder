@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { quietMinutes } from '../lib/quiet-worker';
+import { quietMinutes, quietWorkerText } from '../lib/quiet-worker';
 import type { WorkerSummary } from '../types/sprint-coder';
 
 /**
@@ -20,8 +20,7 @@ function QuietClock({ sinceMs }: { sinceMs: number }) {
   }, []);
   return (
     <p className="run-quiet" data-testid="team-worker-quiet">
-      {quietMinutes(sinceMs, now)}
-      分間、新しい反応がありません。待つことも、解雇して止めることもできます。
+      {quietWorkerText(quietMinutes(sinceMs, now))}
     </p>
   );
 }
