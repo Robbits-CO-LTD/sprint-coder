@@ -142,6 +142,31 @@ export function blockedExecutions(
   return blocked;
 }
 
+/**
+ * The jobs the stage beginning at `start` covers: handed over since, ended since, or still going on.
+ * One that cannot begin (`blocked`, told from all the records) does not go on: it belongs to the
+ * request it was handed over for, and stays off the next one. Null covers everything.
+ */
+export function executionsOnStage(
+  executions: readonly TeamExecutionSummary[],
+  start: number | null,
+  agents: readonly WorkerSummary[],
+  blocked: { has(id: string): boolean },
+): TeamExecutionSummary[] {
+  if (start === null) return [...executions];
+  const agentById = new Map(agents.map((agent) => [agent.id, agent]));
+  return executions.filter((execution) => {
+    const assigned = epoch(execution.assignedAt);
+    if (assigned !== null && assigned >= start) return true;
+    if (blocked.has(execution.id)) return false;
+    if (isTerminalExecutionState(execution.state))
+      return (epoch(execution.completedAt) ?? 0) > start;
+    // An execution its stopped Worker never closed is over, whatever its row still says.
+    const worker = agentById.get(execution.assigneeAgentId);
+    return worker?.state !== 'stopped' || (epoch(worker.lifecycle?.stoppedAt) ?? 0) > start;
+  });
+}
+
 function completionStatus(content: string): 'succeeded' | 'failed' | 'partial' | null {
   try {
     const parsed = workerCompletionSchema.safeParse(JSON.parse(content));

@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { TeamAutoContinueHold, TeamAutoContinueState } from '@sprint-coder/contracts';
 import { useAppStore } from '../../store/appStore';
+import { SETTLE_MS } from '../ApprovalCard';
 
 const HELD: Record<TeamAutoContinueHold, string> = {
   user_stop: '停止したので、自動では続けません。',
@@ -87,6 +88,27 @@ export function offersAutoContinue(state: TeamAutoContinueState | null): boolean
 }
 
 /**
+ * 「続ける」が、止める操作に続けて押されたものか。止めると、同じ場所のボタンが「続ける」に変わる。
+ * 2 回目の押下をそのまま受けると、止めたはずの作業が始まる。
+ */
+function useHastyContinue(taskId: string, stop: 'stop' | 'stop-all' | null) {
+  const stopLeftAt = useRef(-Infinity);
+  useLayoutEffect(() => {
+    if (stop === null) return;
+    return () => {
+      stopLeftAt.current = performance.now();
+    };
+  }, [taskId, stop]);
+  return (detail: number): boolean => {
+    const now = performance.now();
+    const settling = now - stopLeftAt.current < SETTLE_MS;
+    // 連打の間は、最後の押下から数え直す。
+    if (settling) stopLeftAt.current = now;
+    return settling || detail > 1;
+  };
+}
+
+/**
  * 担当の作業が終わった後の自動の続きを、始まる前に止めるか、止まっている時に続ける。
  * 会話と進行画面が同じ部品を使う。進行画面は、置く場所に合わせた見た目の名前だけを渡す。
  */
@@ -106,6 +128,14 @@ export function TeamAutoContinueNotice({
   const [failed, setFailed] = useState(false);
   // `disabled` が描かれる前に、2 回目の押下が届くことがある。
   const inFlight = useRef(false);
+  const isHasty = useHastyContinue(
+    state?.taskId ?? '',
+    state?.view === 'soon'
+      ? 'stop'
+      : state?.view === 'held' && state.runningWorkers > 0
+        ? 'stop-all'
+        : null,
+  );
   if (state === null || state.view === 'idle') return null;
   const { taskId, runningWorkers } = state;
 
@@ -157,7 +187,16 @@ export function TeamAutoContinueNotice({
         type="button"
         className={buttonClassName}
         disabled={pending}
-        onClick={() => control(state.view === 'soon' ? 'stop' : 'continue')}
+        onKeyDown={(event) => {
+          // Enter を押したままにすると、離すまで click が続く。
+          if (state.view !== 'soon' && event.key === 'Enter' && event.repeat)
+            event.preventDefault();
+        }}
+        onClick={({ detail }) => {
+          // 止める操作は、いつ押されても受ける。
+          if (state.view === 'soon') control('stop');
+          else if (!isHasty(detail)) control('continue');
+        }}
       >
         {state.view === 'soon' ? '止める' : '続ける'}
       </button>

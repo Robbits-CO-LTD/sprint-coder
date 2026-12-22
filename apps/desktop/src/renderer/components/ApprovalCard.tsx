@@ -37,7 +37,7 @@ type ApprovalCardViewProps = Omit<ApprovalCardProps, 'onDecision'> & {
 };
 
 /** How long a card has to have stood where it is before a pointer can allow what it asks. */
-const SETTLE_MS = 500;
+export const SETTLE_MS = 500;
 const PLACE_CHECK_MS = 100;
 /** A shift smaller than this leaves the pointer on the button it was on. */
 const SETTLED_PX = 8;

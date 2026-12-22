@@ -486,6 +486,26 @@ describe('buildStageGraph', () => {
       },
     );
 
+    it('is drawn with the request it belongs to, and not with the next one', () => {
+      const { executions, workers, after } = ended('canceled');
+      const next = (content: string, extra: TeamExecutionSummary[] = []) =>
+        graphOf(
+          team(workers, [...executions, ...extra], { missions: [mission(executions, after)] }),
+          {
+            turn: { ...turn, turnId: 'turn-2', startedAt: ms(20) },
+            messages: [ask, { ...ask, id: 'next', turnId: 'turn-2', content, createdAt: iso(20) }],
+          },
+        );
+      expect(next('別の依頼').nodes.map(({ id }) => id)).toEqual(['request', 'leader']);
+      // A Worker of that plan at work on this request is drawn with this work alone.
+      const fresh = execution('new', 'w-s2', { assignedAt: iso(21), startedAt: iso(22) });
+      const reused = next('別の依頼', [fresh]);
+      expect(reused.nodes.map(({ id }) => id)).toEqual(['request', 'leader', 'w-s2']);
+      expect(at(reused, 'w-s2')).toMatchObject({ state: 'running', executionIds: ['new'] });
+      const same = next(TEAM_AUTO_CONTINUE_REQUEST);
+      expect(at(same, 'job:s4')).toMatchObject({ state: 'queued', blockedBy: 'canceled' });
+    });
+
     it('says so only where the records are certain of it', () => {
       const { executions, workers, after } = ended('failed');
       // A plan that does not carry what waits for what says nothing.

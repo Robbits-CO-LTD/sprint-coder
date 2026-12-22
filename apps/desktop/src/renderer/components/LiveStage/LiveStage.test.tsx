@@ -1026,6 +1026,22 @@ describe('LiveStage between the Workers and the continuation the app begins by i
     expect(onAutoContinueChange).toHaveBeenCalledWith(pending('idle'));
   });
 
+  it('stays held when the stop is pressed twice, though the same button now goes on', async () => {
+    const show = (autoContinue: TeamAutoContinueState) =>
+      render(done(), { autoContinue, onAutoContinueChange: show });
+    control.mockResolvedValue(pending('held', 'user_stop'));
+    show(pending('soon'));
+    for (const detail of [1, 2])
+      await act(async () =>
+        notice()!
+          .querySelector('button')!
+          .dispatchEvent(new MouseEvent('click', { bubbles: true, detail })),
+      );
+    expect(control.mock.calls).toEqual([[{ taskId: 'task', action: 'stop' }]]);
+    expect(notice()!.textContent).toContain('停止したので、自動では続けません。');
+    expect(root().getAttribute('data-phase')).toBe('paused');
+  });
+
   it.each([
     ['user_stop', '停止したので、自動では続けません。'],
     ['restart', 'アプリを開き直したので、自動では続けていません。'],

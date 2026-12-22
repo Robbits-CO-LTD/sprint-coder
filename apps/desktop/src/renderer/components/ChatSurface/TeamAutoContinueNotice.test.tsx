@@ -2,7 +2,7 @@
 import { TEAM_AUTO_CONTINUE_REQUEST, type TeamAutoContinueState } from '@sprint-coder/contracts';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAppStore } from '../../store/appStore';
 import { MessageBubble } from '../MessageBubble';
 import { TeamAutoContinueSetting } from '../TeamAutoContinueSetting';
@@ -96,6 +96,94 @@ it('待ちの間は「まもなく続けます」と「止める」を出す', a
   await act(async () => button('止める')!.click());
   expect(control).toHaveBeenCalledExactlyOnceWith({ taskId: 'task-a', action: 'stop' });
   expect(notice()?.textContent).toContain('停止したので、自動では続けません');
+});
+
+describe('「止める」から「続ける」に変わった直後', () => {
+  const held: TeamAutoContinueState = { ...idle, view: 'held', hold: 'user_stop' };
+  const stop = { taskId: 'task-a', action: 'stop' };
+  let now = 10_000;
+  beforeEach(() => {
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    control.mockResolvedValue(held);
+  });
+  afterEach(() => vi.restoreAllMocks());
+  /** `detail` は、続けて押した回数。キーボードで押した時は 0。 */
+  const press = (text: string, detail: number) =>
+    act(async () =>
+      button(text)!.dispatchEvent(new MouseEvent('click', { bubbles: true, detail })),
+    );
+
+  it('ダブルクリックしても、止めたまま再開しない', async () => {
+    await renderComposer();
+    await show({ view: 'soon' });
+    await press('止める', 1);
+    await press('続ける', 2);
+    // 間が空いても、同じ続けての押下のうちは再開しない。
+    now += 600;
+    await press('続ける', 3);
+    expect(control.mock.calls).toEqual([[stop]]);
+    expect(notice()?.textContent).toContain('停止したので、自動では続けません');
+  });
+
+  it.each([
+    ['少しずれたクリック', 1],
+    ['Enter の連打', 0],
+  ])('%sでは再開せず、間を空けた 1 回で再開する', async (_name, detail) => {
+    await renderComposer();
+    await show({ view: 'soon' });
+    await press('止める', detail);
+    for (let count = 0; count < 5; count += 1) {
+      now += 200;
+      await press('続ける', detail);
+    }
+    expect(control.mock.calls).toEqual([[stop]]);
+    now += 500;
+    await press('続ける', detail);
+    expect(control).toHaveBeenLastCalledWith({ taskId: 'task-a', action: 'continue' });
+  });
+
+  it('Enter の押しっぱなしでは、どれだけ続いても再開しない', async () => {
+    await renderComposer();
+    await show({ view: 'soon' });
+    const key = (text: string, repeat: boolean) => {
+      const event = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        repeat,
+        bubbles: true,
+        cancelable: true,
+      });
+      act(() => void button(text)!.dispatchEvent(event));
+      // ブラウザーは、keydown が取り消されなければ click を起こす。
+      return !event.defaultPrevented;
+    };
+    expect(key('止める', true)).toBe(true);
+    await press('止める', 0);
+    now += 5_000;
+    expect(key('続ける', true)).toBe(false);
+    expect(key('続ける', false)).toBe(true);
+  });
+
+  it('「全部止める」が消えて「続ける」が同じ場所に来た時も、続けての押下では再開しない', async () => {
+    const stopAllTeamWorkers = vi.fn(async () => push(held));
+    await renderComposer({ stopAllTeamWorkers });
+    await show({ ...held, runningWorkers: 1 });
+    await press('全部止める', 1);
+    now += 200;
+    await press('続ける', 1);
+    expect(stopAllTeamWorkers).toHaveBeenCalledOnce();
+    expect(control).not.toHaveBeenCalled();
+  });
+
+  it('止める操作は、変わった直後でも、続けての押下でも無視しない', async () => {
+    const stopAllTeamWorkers = vi.fn().mockResolvedValue(undefined);
+    control.mockResolvedValue({ ...held, runningWorkers: 1 });
+    await renderComposer({ stopAllTeamWorkers });
+    await show({ view: 'soon' });
+    await press('止める', 2);
+    expect(control.mock.calls).toEqual([[stop]]);
+    await press('全部止める', 3);
+    expect(stopAllTeamWorkers).toHaveBeenCalledExactlyOnceWith('task-a');
+  });
 });
 
 it('保留中は理由と「続ける」を出し、同じ意味の「続きから再開」を並べない', async () => {

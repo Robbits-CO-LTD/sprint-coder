@@ -13,6 +13,7 @@ import {
   currentDirectWork,
   directWork,
   epoch,
+  executionsOnStage,
   uniqueById,
   type BlockedBy,
   type DirectWork,
@@ -223,7 +224,15 @@ export function buildStageGraph(
   request: StageRequest | null = null,
 ): StageGraph {
   const leader = stage.lanes.find(({ role }) => role === 'leader');
-  const executions = executionsOnStage(team, leader?.startedAt ?? null);
+  const recorded = uniqueById(team?.executions ?? []);
+  const blocked = blockedExecutions(team, recorded);
+  // The Leader's lane begins where the stage does.
+  const executions = executionsOnStage(
+    recorded,
+    leader?.startedAt ?? null,
+    team?.workers ?? [],
+    blocked,
+  );
   const steps = missionSteps(team);
   const workerLanes = stage.lanes.filter(({ role }) => role !== 'leader');
   const mode: StageGraphMode =
@@ -298,7 +307,6 @@ export function buildStageGraph(
       stoppedWorkers.has(execution.assigneeAgentId),
     );
   const reportLines = lastReports(team, byId);
-  const blocked = blockedExecutions(team, executions);
   const directs = directWork(team, leader.startedAt);
   /**
    * How a Worker stands. An unfinished job speaks for it: nothing else can be asked of it meanwhile.
@@ -849,23 +857,6 @@ function inPlanOrder(
   return [...executions].sort(
     (a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity) || 0,
   );
-}
-
-/**
- * The work the stage covers, by the same rule `buildLiveStage` picks its lanes with. The Leader's
- * lane begins where the stage does.
- */
-function executionsOnStage(team: TeamDetail | null, start: number | null): TeamExecutionSummary[] {
-  const workers = new Map(team?.workers.map((worker) => [worker.id, worker]));
-  return uniqueById(team?.executions ?? []).filter((execution) => {
-    if (start === null) return true;
-    const assigned = epoch(execution.assignedAt);
-    if (assigned !== null && assigned >= start) return true;
-    if (isTerminalExecutionState(execution.state))
-      return (epoch(execution.completedAt) ?? 0) > start;
-    const worker = workers.get(execution.assigneeAgentId);
-    return worker?.state !== 'stopped' || (epoch(worker.lifecycle?.stoppedAt) ?? 0) > start;
-  });
 }
 
 /** The newest report of each job, which its message ties to that job and no other. */

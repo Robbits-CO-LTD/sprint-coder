@@ -756,6 +756,83 @@ describe('buildLiveStage with a Team', () => {
       expect(stageSkyLight(stage).light).toBeLessThan(1);
     });
 
+    it.each([
+      ['graph', failed],
+      ['graph', canceled],
+      ['sequential', canceled],
+    ] as const)('leaves the next request alone: a %s plan of an earlier one (%o)', (mode, end) => {
+      const detail = plan(mode, end);
+      const messages = [message('turn-1', 0), message('turn-2', 20)];
+      const next = turn({
+        turnId: 'turn-2',
+        startedAt: ms(20),
+        status: 'completed',
+        finishedAt: ms(30),
+      });
+      const stage = buildLiveStage(input({ messages, turn: next, team: detail }));
+      expect(stage).toMatchObject({ phase: 'completed', startedAt: ms(20) });
+      expect(stage.lanes.map(({ id }) => id)).toEqual(['leader']);
+      expect(stage.counts.assignments).toBe(0);
+      expect(stageShortfall(stage)).toBeNull();
+      // A Worker of that plan with work of this request is judged by this work alone.
+      const reused = buildLiveStage(
+        input({
+          messages,
+          turn: next,
+          team: {
+            ...detail,
+            executions: [
+              ...detail.executions,
+              execution('b', { ...done(25), id: 'new', assignedAt: iso(21), startedAt: iso(22) }),
+            ],
+          },
+        }),
+      );
+      expect(reused.lanes.map(({ id }) => id)).toEqual(['leader', 'b']);
+      expect(lane(reused, 'b')).toMatchObject({ status: 'completed', startedAt: ms(22) });
+      expect(stageShortfall(reused)).toBeNull();
+    });
+
+    it.each([TEAM_AUTO_CONTINUE_REQUEST, GOAL_AUTO_CONTINUE_REQUEST, RESUME_TURN_REQUEST])(
+      'is still part of the work when it goes on: %s',
+      (content) => {
+        const stage = buildLiveStage(
+          input({
+            messages: [message('turn-1', 0), { ...message('turn-2', 20), content }],
+            turn: turn({
+              turnId: 'turn-2',
+              startedAt: ms(20),
+              status: 'completed',
+              finishedAt: ms(30),
+            }),
+            team: plan('graph', canceled),
+          }),
+        );
+        expect(stage.startedAt).toBe(ms(0));
+        expect(stageShortfall(stage)).toMatchObject({ stopped: 1, blocked: 2 });
+      },
+    );
+
+    it('is still part of the work while another job of its plan goes on into the next request', () => {
+      const detail = plan('graph', canceled, { b: ['execution-a'] });
+      const stage = buildLiveStage(
+        input({
+          messages: [message('turn-1', 0), message('turn-2', 20)],
+          turn: turn({ turnId: 'turn-2', startedAt: ms(20) }),
+          team: {
+            ...detail,
+            executions: detail.executions.map((item) =>
+              item.id === 'c' ? { ...item, state: 'running', startedAt: iso(3) } : item,
+            ),
+          },
+        }),
+      );
+      expect(stage.startedAt).toBe(ms(0));
+      expect(stage.lanes.map(({ id }) => id)).toEqual(['leader', 'a', 'b', 'c']);
+      expect(lane(stage, 'b')?.blocked).toBe(true);
+      expect(lane(stage, 'c')?.status).toBe('running');
+    });
+
     it('does not count a Worker as finished that still has a job it cannot begin', () => {
       const detail = plan('graph', failed);
       const stage = buildLiveStage(
@@ -1429,14 +1506,42 @@ describe('the changed files', () => {
       expect(stage.counts.files).toBe(2);
     });
 
+    it('does not count a collected file again that a later step may have changed unnamed', () => {
+      const count = (label: string, listed = ['a.ts', 'b.ts']) => {
+        const { counts, unnamedFiles } = both([changedAt(12, label)], [first(listed), second()]);
+        return [counts.files, unnamedFiles];
+      };
+      // The one it does not name can be b.ts: two are certain, three are possible.
+      expect(count('編集 a.ts ほか1件')).toEqual([2, [{ by: 'w', count: 0, atLeast: true }]]);
+      expect(count('作成 c.ts ほか1件')).toEqual([3, [{ by: 'w', count: 0, atLeast: true }]]);
+      // Four at once are two more than the two there are, at the least.
+      expect(count('編集 a.ts ほか3件')).toEqual([4, [{ by: 'w', count: 2, atLeast: true }]]);
+      // The only collected file is the one it names: the other one is certain, and is all.
+      expect(count('編集 a.ts ほか1件', ['a.ts'])).toEqual([
+        2,
+        [{ by: 'w', count: 1, atLeast: false }],
+      ]);
+    });
+
+    it('takes the same name in two folders for the two files it can be', () => {
+      const two = [...app, { label: 'lib', sourcePath: 'C:\\repo2', ordinal: 2 }];
+      const stage = both(
+        [changedAt(12, '編集 a.ts ほか1件')],
+        [first([], { isolation: isolation(two, { 1: ['a.ts'], 2: ['a.ts'] }) }), second()],
+      );
+      expect(stage.counts.files).toBe(2);
+      expect(stage.unnamedFiles).toEqual([{ by: 'w', count: 0, atLeast: true }]);
+    });
+
     it('keeps the counts of the job that is not collected, and only those', () => {
       // The first job's own step counted two more: its collected result names them all.
       const stage = both(
-        [changedAt(4, '編集 a.ts ほか2件'), changedAt(12, '作成 d.ts ほか2件')],
+        [changedAt(4, '編集 a.ts ほか2件'), changedAt(12, '作成 d.ts ほか5件')],
         [first(['a.ts', 'b.ts', 'c.ts']), second()],
       );
       expect(named(stage)).toEqual(['app › a.ts', 'app › b.ts', 'app › c.ts', 'app › d.ts']);
-      expect(stage.unnamedFiles).toEqual([{ by: 'w', count: 2, atLeast: false }]);
+      // Of the five more, three can be the collected ones.
+      expect(stage.unnamedFiles).toEqual([{ by: 'w', count: 2, atLeast: true }]);
       expect(stage.counts.files).toBe(6);
     });
 

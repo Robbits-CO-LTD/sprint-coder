@@ -23,6 +23,7 @@ import {
   leaderFiles,
   loggedFiles,
   removedInLog,
+  type ListedFiles,
   type StageFile,
   type UnnamedFiles,
 } from './live-stage-files';
@@ -32,6 +33,7 @@ import {
   directWork,
   directWorkStatus,
   epoch,
+  executionsOnStage,
   uniqueById,
 } from './live-stage-records';
 import { WORKER_ACTIVITY_LOG_LIMIT } from '../../worker-activity-log-limit';
@@ -297,6 +299,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
     // does what waits behind it.
     executions.filter(({ id, state }) => state !== 'waiting_resume' && !behind.has(id)),
     agents,
+    blocked,
   );
   const inWindow = (at: number | null) =>
     windowStart === null || (at !== null && at >= windowStart);
@@ -309,7 +312,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
   const waitingLanes = new Set(approvals.map(({ by }) => by));
 
   const executionsByWorker = groupBy(
-    executions.filter((execution) => overlapsWindow(execution, windowStart, agents)),
+    executionsOnStage(executions, windowStart, agents, blocked),
     ({ assigneeAgentId }) => assigneeAgentId,
   );
   const activitiesByWorker = groupBy(
@@ -568,14 +571,15 @@ function stageWindowStart(
   turns: readonly KnownTurn[],
   executions: readonly TeamExecutionSummary[],
   agents: readonly WorkerSummary[],
+  blocked: ReadonlySet<string>,
 ): number | null {
   let start = currentStart;
   while (start !== null) {
     const open: number = start;
     const assigned = min(
-      executions
-        .filter((execution) => overlapsWindow(execution, open, agents))
-        .map(({ assignedAt }) => epoch(assignedAt)),
+      executionsOnStage(executions, open, agents, blocked).map(({ assignedAt }) =>
+        epoch(assignedAt),
+      ),
     );
     if (assigned === null || assigned >= open) break;
     start = turns.filter(({ at }) => at <= assigned).at(-1)?.at ?? assigned;
@@ -645,20 +649,6 @@ function heldExecutions(
     }
   }
   return { parked, behind, blocked };
-}
-
-function overlapsWindow(
-  execution: TeamExecutionSummary,
-  start: number | null,
-  agents: readonly WorkerSummary[],
-): boolean {
-  if (start === null) return true;
-  const assigned = epoch(execution.assignedAt);
-  if (assigned !== null && assigned >= start) return true;
-  if (isTerminalExecutionState(execution.state)) return (epoch(execution.completedAt) ?? 0) > start;
-  // An execution its stopped Worker never closed is over, whatever its row still says.
-  const worker = agents.find(({ id }) => id === execution.assigneeAgentId);
-  return worker?.state !== 'stopped' || (epoch(worker.lifecycle?.stoppedAt) ?? 0) > start;
 }
 
 function isLive(turn: TurnRuntimeState): boolean {
@@ -872,7 +862,7 @@ function stageArtifacts(
     const logged =
       collected.length === 0
         ? loggedFiles(worker, own, inWindow)
-        : uncollectedFiles(worker, own, collected, paths, inWindow);
+        : uncollectedFiles(worker, own, collected, { count: listed.size, paths }, inWindow);
     for (const file of logged.files) addFile(worker.id, file);
     if (logged.unnamed.count > 0 || logged.unnamed.atLeast)
       unnamedFiles.push({ by: worker.id, ...logged.unnamed });
@@ -941,7 +931,7 @@ function uncollectedFiles(
   worker: WorkerSummary,
   own: readonly TeamExecutionSummary[],
   collected: readonly TeamExecutionSummary[],
-  listedPaths: ReadonlySet<string>,
+  listed: ListedFiles,
   inWindow: (at: number | null) => boolean,
 ): ReturnType<typeof loggedFiles> {
   const spans = collected.map(({ startedAt, completedAt }) => ({
@@ -957,8 +947,9 @@ function uncollectedFiles(
     worker,
     own,
     (at) => inWindow(at) && at !== null && !spans.some(({ from, to }) => at >= from! && at <= to!),
+    listed,
   );
-  const files = logged.files.filter(({ key }) => !listedPaths.has(key));
+  const files = logged.files.filter(({ key }) => !listed.paths.has(key));
   // Of several folders the same path can be two files: the one left out may be another file.
   const folders = new Set(
     own.flatMap(({ isolation }) => (isolation?.roots ?? []).map(({ rootId }) => rootId)),
