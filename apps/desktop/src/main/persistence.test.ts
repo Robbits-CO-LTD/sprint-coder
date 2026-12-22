@@ -13059,6 +13059,31 @@ if (runsWithElectronAbi)
       db.close();
     });
 
+    it('knows who wrote each part of a compaction, also after a restart', () => {
+      const { persistence, path } = createPersistence();
+      const task = persistence.createTask();
+      const first = startExecutingTurn(persistence, task.id);
+      persistence.appendDelta(task.id, first.turnId, 'answer', 'answer of the model');
+      persistence.changeStage(task.id, first.turnId, 'synthesizing');
+      persistence.completeTurn(task.id, first.turnId, 'completed');
+      const started = persistence.startTurn(task.id, 'x'.repeat(76_803));
+      const compactionOf = (from: typeof persistence) =>
+        from
+          .prepareContext(task.id, started.turnId)
+          .fragments.find(({ source }) => source === 'compaction')!;
+      const compaction = compactionOf(persistence);
+      expect(compaction.parts?.filter(({ trust }) => trust !== 'system')).toEqual([
+        { trust: 'user', content: expect.any(String) },
+        { trust: 'assistant', content: 'answer of the model' },
+        { trust: 'user', content: 'x'.repeat(80) },
+      ]);
+      expect(compaction.parts?.map(({ content }) => content).join('')).toBe(compaction.content);
+      persistence.close();
+      const reopened = new SqlitePersistenceClient(path);
+      expect(compactionOf(reopened)).toEqual(compaction);
+      reopened.close();
+    });
+
     it('delivers a restart-durable background completion exactly once at a safe Turn boundary', () => {
       const { persistence, path } = createPersistence();
       const task = persistence.createTask();

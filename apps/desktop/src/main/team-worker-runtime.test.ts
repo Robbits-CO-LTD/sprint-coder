@@ -7,6 +7,7 @@ import {
   type ToolDefinition,
 } from '@sprint-coder/domain';
 import type { AgentRecord } from './persistence';
+import type { PreparedContext } from './context-ledger';
 import { assessProviderEgressDisclosure } from './provider-disclosure-classifier';
 import { authorizeCodexProviderEgress } from './provider-egress';
 import type * as PromptContextModule from './prompt-context';
@@ -539,6 +540,7 @@ describe('RuntimeHostTeamWorkerRuntime Manager MCP', () => {
                 trust: 'assistant',
                 tokenEstimate: 1,
                 content: texts.summary,
+                parts: [{ trust: 'assistant', content: texts.summary }],
                 createdAt: '2026-09-10T00:00:00.000Z',
                 messageId: null,
               },
@@ -2126,6 +2128,130 @@ describe('RuntimeHostTeamWorkerRuntime Manager MCP', () => {
     expect(inherited.fragments).toEqual([]);
     expect(inherited.projectItems).toEqual(sealed.projectItems);
     expect(inherited.projectSnapshotDigest).toBe(sealed.projectSnapshotDigest);
+  });
+
+  describe('a summary of the parent conversation', () => {
+    const from = (
+      messages: readonly (readonly ['user' | 'assistant', string])[],
+    ): PreparedContext => ({
+      fragments: messages.map(([trust, content], index) => ({
+        id: `message-${index}`,
+        taskId: 'task-1',
+        source: 'history',
+        trust,
+        tokenEstimate: 1,
+        content,
+        createdAt: '2026-09-10T00:00:00.000Z',
+        messageId: `message-${index}`,
+      })),
+      projectItems: [],
+      projectSnapshotDigest: null,
+      usageEvents: [],
+      compacted: false,
+    });
+    const value = 'DB_PASSWORD=changeme で試す';
+    const broker = {
+      evaluate: ({ request }: { request: { resource: { secretScan: string } } }) =>
+        request.resource.secretScan === 'clean'
+          ? { decision: 'allow', permit: {} }
+          : { decision: 'deny' },
+      revalidate: () => ({ valid: true }),
+    } as never;
+    const run = async (
+      context: PreparedContext,
+      contentParts: readonly string[] = ['続ける'],
+    ): Promise<string> => {
+      runtimeHostMock.starts.length = 0;
+      const subject = runtime({
+        contextFor: () => context,
+        authorizeEgress: (_kind, _taskId, turnId, prompt, inherited, _roots, _labels, scanText) =>
+          authorizeCodexProviderEgress({
+            broker,
+            task: { id: 'task-1', localOnly: false } as never,
+            turnId,
+            prompt,
+            scanText,
+            context: inherited,
+            now: '2026-09-10T00:00:00.000Z',
+          }).allowed,
+      });
+      try {
+        await subject.execute({
+          worker: worker(false),
+          envelope,
+          content: contentParts.join('\n\n'),
+          contentParts,
+        });
+        return (runtimeHostMock.starts[0]!.args[11] as { text: string }).text;
+      } finally {
+        subject.dispose();
+      }
+    };
+
+    it('hands the request over whole, whatever the report of an earlier step holds', async () => {
+      const steps = [
+        [
+          'DB_PASSWORD=changeme で接続できます。',
+          'Add password: string to Login and update the serializer. Then run the tests.',
+        ],
+        ['password: 必須、8文字以上', 'ログイン画面に password の入力欄を足し、確認ボタンも置く'],
+        ['次に直すのは token:', 'ログインの検証を実装し、テストを足す'],
+        [
+          '検査を password: に変えました（途中',
+          '`src/login.ts` を直す\n- auth: 期限切れの検査を足す',
+        ],
+      ] as const;
+      for (const [report, request] of steps) {
+        const sent = await run(from([]), [report, request]);
+        expect(sent).toContain(request);
+        expect(sent).not.toContain('changeme');
+      }
+    });
+
+    it("goes on with the model's value masked, and stops for the user's", async () => {
+      const sent = await run(
+        from([
+          ['user', '直して'],
+          ['assistant', value],
+        ]),
+      );
+      expect(sent).toContain('DB_PASSWORD=[REDACTED]');
+      expect(sent).not.toContain('changeme');
+      await expect(
+        run(
+          from([
+            ['user', value],
+            ['assistant', '直しました'],
+          ]),
+        ),
+      ).rejects.toThrow(WorkerEgressDeniedError);
+      // The same words are harmless only where the model wrote them.
+      const typed = 'password: string を足す';
+      expect(
+        await run(
+          from([
+            ['user', '直して'],
+            ['assistant', typed],
+          ]),
+        ),
+      ).toContain(typed);
+      await expect(run(from([['user', typed]]))).rejects.toThrow(WorkerEgressDeniedError);
+    });
+
+    it('does not part a value from its name where the summary is cut', async () => {
+      const long = `${value}${'あ'.repeat(8_000 - 9)}`;
+      expect(await run(from([['assistant', long]]))).not.toContain('geme');
+      await expect(run(from([['user', long]]))).rejects.toThrow(WorkerEgressDeniedError);
+      // What is not sent at all does not stop the Worker.
+      expect(
+        await run(
+          from([
+            ['user', value],
+            ['assistant', 'あ'.repeat(8_000)],
+          ]),
+        ),
+      ).not.toContain('changeme');
+    });
   });
 
   it("keeps the notice of the Leader's withdrawn calls from a forked Worker (issue #1303)", () => {

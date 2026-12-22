@@ -304,6 +304,9 @@ import {
   type PersistedFragment,
   type PreparedContext,
   type ProjectContextItem,
+  type ContextPart,
+  compactionParts,
+  joinParts,
 } from './context-ledger';
 import { BUILTIN_TEAM_SKILL_CONTENT, BUILTIN_TEAM_SKILL_FRAGMENT_ID } from './team-skill';
 import { BUILTIN_SKILL_CREATOR_ID } from './skill-creator-builtin';
@@ -22900,6 +22903,27 @@ ${stopNotice}`,
     return this.contextSealManifestFromRow(this.contextSealRow('team_execution', executionId)!);
   }
 
+  /**
+   * Who wrote each part of a compaction, from the messages it stands for. Nothing when they no longer
+   * give its text: `partsOf` then reads all of it as the user's.
+   */
+  private compactionAuthors(
+    taskId: string,
+    compactionId: string,
+    content: string,
+  ): Pick<ContextFragment, 'parts'> {
+    const messages = this.db
+      .prepare(
+        `SELECT m.author AS trust, m.content
+         FROM context_fragments f JOIN messages m ON m.id = f.message_id
+         WHERE f.task_id = ? AND f.superseded_by_compaction_id = ?
+         ORDER BY m.created_at, m.rowid`,
+      )
+      .all(taskId, compactionId) as ContextPart[];
+    const parts = compactionParts(messages);
+    return joinParts(parts) === content ? { parts } : {};
+  }
+
   private preparedContextFromSeal(seal: ContextSealRow): PreparedContext {
     const rows = this.db
       .prepare('SELECT * FROM context_seal_fragments WHERE seal_id = ? ORDER BY ordinal')
@@ -22935,6 +22959,9 @@ ${stopNotice}`,
         content: row.content,
         createdAt: row.created_at,
         messageId: row.message_id,
+        ...(row.source === 'compaction'
+          ? this.compactionAuthors(seal.task_id, row.fragment_id, row.content)
+          : {}),
       })),
       projectItems,
       projectSnapshotDigest: seal.candidate_snapshot_digest,
@@ -24062,6 +24089,11 @@ ${stopNotice}`,
         content: readCompactionSummary(fragment.payload_json),
         createdAt: fragment.created_at,
         messageId: fragment.message_id,
+        ...this.compactionAuthors(
+          taskId,
+          fragment.id,
+          readCompactionSummary(fragment.payload_json),
+        ),
       })),
       background: background.map((fragment) => {
         if (!timingSafeDigestEqual(fragment.payload_digest, sha256(fragment.payload)))

@@ -234,7 +234,11 @@ export type PreparedWorkspaceBoundary = Readonly<{
  * Workspace or a failed Saga is not something it can fix by rewording.
  */
 export class WorkspacePatchRejection extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    /** What to say instead where the lines of the file in `message` cannot be sent as they are. */
+    readonly withoutFileText?: string,
+  ) {
     super(message);
     this.name = 'WorkspacePatchRejection';
   }
@@ -320,7 +324,13 @@ export async function executeWorkspacePatch(
       const described = describeAnchorFailure(
         withoutHiddenText(error, revision.content, request.path),
       );
-      throw new WorkspacePatchRejection(described ?? error.message);
+      const line = error.recovery?.nearest?.line;
+      throw new WorkspacePatchRejection(
+        described ?? error.message,
+        line === undefined
+          ? undefined
+          : `編集する場所が見つかりません。ファイルの内容が、指定した文と違っています。${line} 行目の近くを read_file で読み直し、今の文で指定し直してください。`,
+      );
     }
     throw error;
   }
@@ -481,39 +491,36 @@ function assertNoRedactionWrittenBack(
       .split(/\r?\n/u)
       .filter((line) => line.includes('[REDACTED'))
       .map((line) => line.trim());
-  const hidden = (preImage: string, path: string): boolean =>
-    assessProviderDisclosure(preImage, path).classification !== 'safe';
+  const hidden = (preImage: string | null, path: string): boolean =>
+    preImage !== null && assessProviderDisclosure(preImage, path).classification !== 'safe';
   const deleted = plan.operations.flatMap(({ path, preImage, postImage }) =>
-    preImage !== null && postImage === null && hidden(preImage, path) ? [preImage] : [],
+    postImage === null && hidden(preImage, path) ? [preImage!] : [],
   );
   /** The lines of `lines` that `held` does not have, each of its lines counted once. */
   const missing = (lines: readonly string[], held: readonly string[]): string[] => {
-    const left = [...held];
+    const left = new Map<string, number>();
+    for (const line of held) left.set(line, (left.get(line) ?? 0) + 1);
     return lines.filter((line) => {
-      const index = left.indexOf(line);
-      if (index >= 0) left.splice(index, 1);
-      return index < 0;
+      const count = left.get(line) ?? 0;
+      if (count > 0) left.set(line, count - 1);
+      return count === 0;
     });
   };
-  const added = plan.operations.flatMap(({ path, preImage, postImage }) =>
-    postImage === null
-      ? []
-      : missing(masked(postImage), masked(preImage ?? '')).map((line) => ({
-          line,
-          path,
-          preImage,
-        })),
-  );
+  const added = plan.operations.map(({ path, preImage, postImage }) => ({
+    path,
+    preImage,
+    lines: postImage === null ? [] : missing(masked(postImage), masked(preImage ?? '')),
+  }));
   const refused = new Set(
     missing(
-      added.map(({ line }) => line),
+      added.flatMap(({ lines }) => lines),
       deleted.flatMap(masked),
     ),
   );
   if (
     added.some(
-      ({ line, path, preImage }) =>
-        refused.has(line) && preImage !== null && hidden(preImage, path),
+      ({ lines, path, preImage }) =>
+        lines.some((line) => refused.has(line)) && hidden(preImage, path),
     )
   )
     throw new WorkspacePatchRejection(HIDDEN_LINE_MESSAGE);

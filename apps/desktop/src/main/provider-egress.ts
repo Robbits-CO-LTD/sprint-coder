@@ -2,10 +2,12 @@ import { Buffer } from 'node:buffer';
 import type { ProviderExecutionRequest, TaskSummary } from '@sprint-coder/contracts';
 import type { PermissionEvaluation, PermissionRequest, ProviderEgress } from '@sprint-coder/domain';
 import { digestCanonical } from './context-compiler';
-import type { PreparedContext } from './context-ledger';
+import { joinParts, partsOf, type ContextFragment, type PreparedContext } from './context-ledger';
 import type { PermissionBroker } from './permission-broker';
 import {
   assessProviderEgressDisclosure,
+  mapStrings,
+  teamTextForEgressScan,
   textForEgressScan,
 } from './provider-disclosure-classifier';
 import { isCodeFile, type CredentialText } from './code-credential-values';
@@ -60,17 +62,15 @@ export function describeProviderEgressDenial(
 }
 
 /** Tools whose text Main classified, and masked where needed, before the model received it. */
-const JUDGED_TEXT_TOOLS: ReadonlySet<string> = new Set(['read_file', 'search_workspace']);
+export const JUDGED_TEXT_TOOLS: ReadonlySet<string> = new Set([
+  'read_file',
+  'read_external_file',
+  'search_workspace',
+]);
+/** What these tools hand over was written by models: messages, reports, tasks, graphs and Skills. */
+export const isModelTextTool = (toolName: string | undefined): boolean =>
+  toolName !== undefined && /^(?:(?:team|graph)_|read_skill_reference$)/u.test(toolName);
 const VERBATIM_TEXT = '\n\nUntrusted file content (verbatim except secret redaction):\n';
-
-export function mapStrings(value: unknown, map: (text: string) => string): unknown {
-  if (typeof value === 'string') return map(value);
-  if (Array.isArray(value)) return value.map((entry) => mapStrings(entry, map));
-  if (typeof value !== 'object' || value === null) return value;
-  return Object.fromEntries(
-    Object.entries(value).map(([key, entry]) => [key, mapStrings(entry, map)]),
-  );
-}
 
 /**
  * Text of files Main already judged, with the way to read it: in a code file a word may be a name,
@@ -101,7 +101,13 @@ export function toolResultForEgressScan(toolName: string | undefined, content: s
   try {
     const parsed: unknown = JSON.parse(json);
     if (!judged)
-      return JSON.stringify(mapStrings(parsed, (value) => textForEgressScan(value, 'plain')));
+      return JSON.stringify(
+        mapStrings(parsed, (value) =>
+          isModelTextTool(toolName)
+            ? teamTextForEgressScan(value)
+            : textForEgressScan(value, 'plain'),
+        ),
+      );
     // The header of a verbatim text names its file.
     const file = text === undefined ? parsed : { ...(parsed as { result: object }).result, text };
     return JSON.stringify(mapFileText(file, textForEgressScan));
@@ -301,13 +307,13 @@ function knownRootsDigest(
  * summary, a background result), and code quoted there is judged as code: in their own fragments, and
  * in the prompt only where the payload carries the whole text as one JSON string, or as the `data`
  * of a background message. The user's words are scanned as they are, even where
- * they repeat an answer (`DB_PASSWORD=` filled in with a real value).
+ * they repeat an answer (`DB_PASSWORD=` filled in with a real value), and in the parts of a joined text.
  */
 function contentForSecretScan({ prompt, scanText, context }: ProviderEgressInput): string {
   let scanned = scanText ?? prompt;
-  const fragments = context.fragments.map(({ trust, content }) => {
-    if (trust !== 'assistant') return content;
-    const judged = textForEgressScan(content, 'model');
+  const fragments = context.fragments.map((fragment) => {
+    const { content } = fragment;
+    const judged = fragmentForEgressScan(fragment);
     if (judged !== content)
       scanned = scanned
         .replaceAll(JSON.stringify(content), () => JSON.stringify(judged))
@@ -315,6 +321,17 @@ function contentForSecretScan({ prompt, scanText, context }: ProviderEgressInput
     return judged;
   });
   return [scanned, ...fragments, ...context.projectItems.map((item) => item.content)].join('\n');
+}
+
+/** A fragment as the secret scan reads it: each part by who wrote it. */
+export function fragmentForEgressScan(fragment: ContextFragment): string {
+  return joinParts(
+    partsOf(fragment).map((part) =>
+      part.trust === 'assistant'
+        ? { ...part, content: textForEgressScan(part.content, 'model') }
+        : part,
+    ),
+  );
 }
 
 /** `{"data":…}` inside a message, which is escaped once more in the request. */

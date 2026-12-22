@@ -1,5 +1,5 @@
 import type { WorkerCompletion } from '@sprint-coder/contracts';
-import { losesValue, sendableTeamText } from './provider-disclosure-classifier';
+import { losesValue, redactForSend, sendableTeamText } from './provider-disclosure-classifier';
 
 // A Worker's success is proven one done criterion at a time (issue #550). Each runtime asks the
 // Worker to end its final answer with a per-criterion report, reads that report strictly, and Main
@@ -31,13 +31,70 @@ export const REPORT_ONLY_WORKER_ANSWER = 'Workerは完了条件ごとの報告�
 export const MASKED_CRITERION_REASON =
   'この完了条件は値を含むため、一部を伏せて渡しました。値を書かずに条件を書き直してください。';
 
-/** Refuses criteria the Worker could not be told in full, before anything is started for them. */
-export function assertCriteriaHoldNoValue(doneCriteria: readonly string[]): void {
-  const hidden = doneCriteria.filter(losesValue);
-  if (hidden.length > 0)
-    throw new Error(
-      `この完了条件は値を含むため、担当に一部を伏せて渡すことになります。値を書かずに条件を書き直してください: ${hidden.map((text) => `「${clip(sendableTeamText(text))}」`).join('、')}`,
+/** A text for a Worker that would reach it with a part masked. The message never repeats a value. */
+export class TeamTextHoldsValueError extends Error {
+  readonly code = 'text_holds_value';
+  constructor(places: readonly string[]) {
+    const shown = places.slice(0, MAX_NAMED_PLACES).join('、');
+    const more = places.length - MAX_NAMED_PLACES;
+    super(
+      `秘密の値とみなされる部分があり、担当にはそこが欠けて届くため、始めていません: ${shown}${more > 0 ? `、ほか${more}か所` : ''}。その部分を、値を書かずに書き直してから送ってください。型や条件の説明なら、その名前のすぐ後ろに「:」や「=」を置かず、「login」と「password」を続けて並べず、文にします（例: password は string 型で8文字以上）。本当の値が要る作業なら、値の代わりに置き場所（ファイル名や環境変数の名前）を書きます。同じ文のままでは、何度送っても断られます。`,
     );
+    this.name = 'TeamTextHoldsValueError';
+  }
+}
+
+const MAX_NAMED_PLACES = 8;
+/**
+ * A mask with the name before it, which is all of the text around it that is repeated. A `.netrc` entry
+ * and a cookie are named without their mask: the send would take what follows for a value again.
+ */
+const MASKED_PLACE =
+  /(?:login\s\S{1,64}\spassword\s|[\w$.-]{1,64}["'`]?\]?\s?[:=]\s?)?["'`]?\[REDACTED[A-Z_]*\]/giu;
+
+/**
+ * Refuses texts the Worker could not be told in full, before anything is started for them. The names
+ * are those of the tool's arguments.
+ */
+export function assertTextsHoldNoValue(texts: Readonly<Record<string, string | undefined>>): void {
+  const places = Object.entries(texts).flatMap(([name, text]) => {
+    if (text === undefined || !losesValue(text)) return [];
+    // Only what the send stops for: the wider masks would name places that need no change.
+    const lines = redactForSend(text, 'model', undefined, false).split('\n');
+    const found = lines.flatMap((line, index) =>
+      [...line.matchAll(MASKED_PLACE)]
+        .map(([place]) => place)
+        .filter((place) => !text.includes(place))
+        .map(
+          (place) =>
+            `${name} の${index + 1}行目の「${place.replace(/(\spassword|cookie["'`]?\]?)\s?[\s:=]\s?\S+$/iu, '$1')}」`,
+        ),
+    );
+    return found.length > 0 ? found : [name];
+  });
+  if (places.length > 0) throw new TeamTextHoldsValueError(places);
+}
+
+/** A task as the tools take it: its objective and its done criteria. */
+export function assertTaskHoldsNoValue(
+  task: Readonly<{ objective: string; doneCriteria: readonly string[] }>,
+  at = '',
+): void {
+  assertTextsHoldNoValue({
+    [`${at}objective`]: task.objective,
+    ...Object.fromEntries(
+      task.doneCriteria.map((text, index) => [`${at}doneCriteria[${index}]`, text]),
+    ),
+  });
+}
+
+/** The same for every step of a Mission, linear or graph. */
+export function assertMissionHoldsNoValue(
+  mission: Parameters<typeof assertTaskHoldsNoValue>[0] &
+    Readonly<{ steps: readonly Parameters<typeof assertTaskHoldsNoValue>[0][] }>,
+): void {
+  assertTaskHoldsNoValue(mission);
+  mission.steps.forEach((step, index) => assertTaskHoldsNoValue(step, `steps[${index}].`));
 }
 
 export type WorkerCriterionReport = NonNullable<WorkerCompletion['criteria']>[number];

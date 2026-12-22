@@ -1294,6 +1294,28 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<voi
   }
 }
 
+describe('priorConversationForAgent, cut', () => {
+  it('does not part a value from its name', () => {
+    const [item] = priorConversationForAgent(
+      {
+        agents: [{ id: 'leader', role: 'Leader' }],
+        messages: [
+          {
+            seq: 1,
+            sourceAgentId: 'leader',
+            targetAgentId: 'worker-a',
+            content: `DB_PASSWORD=changeme\n${'あ'.repeat(16_000 - 5)}`,
+          },
+        ],
+      } as never,
+      'worker-a',
+      4,
+    );
+    expect(item!.content).toHaveLength(16_000);
+    expect(item!.content).not.toContain('geme');
+  });
+});
+
 describe('priorConversationForAgent', () => {
   it('includes only the addressed Agent conversation and preserves its order', () => {
     const snapshot = {
@@ -2694,6 +2716,56 @@ if (runsWithElectronAbi)
         sqlite: 'ok',
         inconsistencies: [],
       });
+      persistence.close();
+    }, 55_000);
+
+    it('hands the report of an earlier step and the request over as texts of their own', async () => {
+      const persistence = createPersistence();
+      const task = persistence.createTask('Mission with a value in a report');
+      const runtime = new BlockingWorkerRuntime();
+      const inputs: Parameters<TeamWorkerRuntime['execute']>[0][] = [];
+      const execute = runtime.execute.bind(runtime);
+      vi.spyOn(runtime, 'execute').mockImplementation(async (input) => {
+        inputs.push(input);
+        const result = await execute(input);
+        return {
+          ...result,
+          completion: { ...(result.completion as object), summary: '次に直すのは token:' },
+        };
+      });
+      const coordinator = new TeamCoordinator(persistence, runtime);
+      const hire = (role: string) =>
+        coordinator.hireWorker({
+          taskId: task.id,
+          role,
+          objective: 'inspect',
+          contextInheritancePolicy: 'none',
+          writeCapable: false,
+        });
+      const step = (workerId: string, objective: string) => ({
+        workerId,
+        objective,
+        doneCriteria: ['reported'],
+        access: 'read-only' as const,
+      });
+      const request = 'ログインの検証を実装し、テストを足す';
+      const mission = await coordinator.assignMission({
+        taskId: task.id,
+        objective: 'login',
+        doneCriteria: ['done'],
+        steps: [step((await hire('a')).id, '調べる'), step((await hire('b')).id, request)],
+      });
+      await waitFor(() => runtime.releases.length === 1, 15_000);
+      runtime.releases.shift()!();
+      await waitFor(() => runtime.releases.length === 1, 15_000);
+      expect(inputs[0]!.contentParts).toEqual(['調べる']);
+      expect(inputs[1]!.contentParts).toEqual([
+        '工程1チェックポイント: 次に直すのは token:',
+        request,
+      ]);
+      expect(inputs[1]!.content).toBe(inputs[1]!.contentParts!.join('\n\n'));
+      runtime.releases.shift()!();
+      await waitFor(() => persistence.getTeamMission(mission.id).state === 'completed', 15_000);
       persistence.close();
     }, 55_000);
 

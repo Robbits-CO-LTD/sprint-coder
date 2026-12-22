@@ -73,6 +73,17 @@ const HARMLESS_TEXT = new RegExp(
   `(?:${TYPE}(?:\\[\\]|\\?)*(?:\\s*\\|\\s*${TYPE})*|(?:await )?(?:[A-Za-z_$]+\\.)*(?:[a-z]+[A-Z][A-Za-z]*|(?<=\\.)[a-z]+)\\(\\)|(?:process|import\\.meta)\\.env\\.[A-Z_]+|(?:[A-Za-z_$]+\\??\\.)+[A-Za-z_$]*(?:[Kk]ey|[Tt]oken|[Pp]assword|[Ss]ecret|[Cc]ookie)|(["'\`])\\1(?!\\1))(?=[ \\t]*(?:[\\r\\n]|$)|[ \\t]?(?:[;,:)}>\\]"'\`]+(?:[^\\x21-\\x7e]|$)|[ぁ-ん]))`,
   'uy',
 );
+/** A type alone. `any`, `never` and `true` are left out: they are words a passphrase may start with. */
+const TYPE_NAME = '(?:string|number|boolean|bool|str|String|Boolean|null|undefined)(?:\\[\\]|\\?)*';
+const NAMED_TYPE = new RegExp(
+  `${TYPE_NAME}(?:\\s*\\|\\s*${TYPE_NAME})*(?![\\w$\\\\-]|\\.\\w)`,
+  'uy',
+);
+/** `(default "x")`, `e.g. 'x'` */
+const NAMED_VALUE =
+  /(?:\b(?:default|value|e\.g|example|such as)|既定|初期値|値|例)[^"'`\n]{0,20}(["'`])[^"'`\n]{4,}\1/iu;
+/** What closes the field, the code span or the sentence of a type. */
+const TYPE_CLOSED = /^(?:["'`](?!\w)|[)\]}>;,.*])*/u;
 /** `const token = foo` is code even in a file where other lines are text. */
 const DECLARED = /(?:\b(?:const|let|var|val|mut)\s+|\b(?:this|self)\.)$/u;
 
@@ -251,6 +262,29 @@ function isHarmlessText(
   return next !== '' || valueEnd(source, from, before, as, false, limit) >= 0;
 }
 
+/**
+ * Whether the value is the name of a type in what the model wrote (`Add password: string to Login`).
+ * Words may follow it, but no operator, string or likely value that could be the value itself.
+ */
+function isNamedType(text: string, from: number): boolean {
+  const type = at(NAMED_TYPE, text, from);
+  if (type === undefined) return false;
+  const line = at(/.{0,1000}/uy, text, from + type.length)!;
+  const closed = TYPE_CLOSED.exec(line)![0];
+  const rest = line.slice(closed.length).trimStart();
+  // At the end of its line `isHarmlessText` tells whether the value goes on.
+  if (rest === '' || /^(?:[=:|&?+<[{@\\→]|\/(?![/*]))/u.test(rest)) return false;
+  if (/^["'`]/u.test(rest) && closed === '') return false;
+  const near = /^(?:\/[/*]|#).*|^\S+/u.exec(rest)![0];
+  const words = near.replace(NUMBERED, '').match(/[\w-]{5,}/gu) ?? [];
+  return (
+    !NAMED_VALUE.test(rest) &&
+    // Right beside the type a short one counts as well (`string hunter2`).
+    !words.some((word) => /[a-z]\d|\d[a-z]/iu.test(word) && !ORDINARY.test(word)) &&
+    maskLikelyValues(rest, false) === rest
+  );
+}
+
 /** Whether some line leaves a string, a comment or markup open, so that a later line may be text. */
 function holdsText(text: string, path: string): boolean {
   if (/\.(?:[jt]sx|js)$/iu.test(path)) return true;
@@ -299,7 +333,11 @@ export function findCredentialLabels(
       (!inText && (DECLARED.test(line) || !(mixed ??= holdsText(text, path))))
     )
       harmless ||= isNames(source, from, line, label);
-    else if (kind !== 'plain') harmless ||= isHarmlessText(source, from, line, as);
+    else if (kind !== 'plain')
+      harmless ||=
+        isHarmlessText(source, from, line, as) ||
+        // Once a text is known to hold a secret, only the narrower shapes are left alone.
+        (kind === 'model' && names === LABELS && isNamedType(text, from));
     // A cookie that is not a quoted field goes on to the end of its line.
     const whole = kind === 'code' || /cookie\s*[:=]/iu.test(label);
     const field = whole ? undefined : at(CLOSED_FIELD, text, from);

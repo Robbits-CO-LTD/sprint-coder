@@ -24,7 +24,7 @@ import {
   type WorkerRuntimeResult,
 } from './team-coordinator';
 import type { AgentRecord } from './persistence';
-import type { PreparedContext } from './context-ledger';
+import { joinParts, partsOf, type ContextPart, type PreparedContext } from './context-ledger';
 import { serializeCliExecutionPayload } from '../runtime-host/execution-payload';
 import {
   runtimeWorkspaceSetFromLegacyPath,
@@ -401,9 +401,9 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
         : 'read-only';
     const writeScope = requestedWriteScope === 'full' ? 'workspace-write' : requestedWriteScope;
     const context = reserveTeamWorkerContext(
-      sendableContext(
-        applyWorkerContextInheritance(
-          input.worker,
+      applyWorkerContextInheritance(
+        input.worker,
+        sendableContext(
           this.deps.contextFor?.(input.worker, input.executionId) ?? emptyPreparedContext(),
         ),
       ),
@@ -1209,7 +1209,8 @@ function isLeaderOnlyFragment(fragment: { id: string }): boolean {
  * Leader says to the user, while a Worker's report is read by the Leader; and the 「Team の使い方」
  * guidance lets the Leader decide on Team by itself, which must not widen a Worker's own hiring.
  * The seal itself is left untouched, so its digest and fragment rows still describe exactly what
- * was sealed.
+ * was sealed. It must be the `sendableContext`: a summary joins and cuts its texts, and after that a
+ * value could no longer be told from its name.
  */
 export function applyWorkerContextInheritance(
   worker: AgentRecord,
@@ -1235,13 +1236,22 @@ export function applyWorkerContextInheritance(
       (source === 'history' || source === 'compaction') &&
       (trust === 'user' || trust === 'assistant'),
   );
-  const content = relevant
-    .slice(-6)
-    .map(
-      ({ trust, content: fragment }) => `${trust === 'user' ? 'User' : 'Assistant'}: ${fragment}`,
-    )
-    .join('\n')
-    .slice(-8_000);
+  const parts = relevant.slice(-6).flatMap((fragment, index): ContextPart[] => [
+    {
+      trust: 'system',
+      content: `${index === 0 ? '' : '\n'}${fragment.trust === 'user' ? 'User' : 'Assistant'}: `,
+    },
+    ...partsOf(fragment),
+  ]);
+  const heading = '親Taskの直近要約コンテキスト:\n';
+  const content = joinParts(parts).slice(-8_000);
+  // The part the cut goes through stays whole for the secret scan. Those before it are not sent.
+  let sent = content.length;
+  const sentParts = parts.reduceRight<ContextPart[]>((kept, part) => {
+    if (sent > 0) kept.unshift(part);
+    sent -= part.content.length;
+    return kept;
+  }, []);
   return {
     ...sealed,
     fragments:
@@ -1255,7 +1265,8 @@ export function applyWorkerContextInheritance(
               source: 'compaction',
               trust: 'assistant',
               tokenEstimate: Math.max(1, Math.ceil(content.length / 4)),
-              content: `親Taskの直近要約コンテキスト:\n${content}`,
+              content: `${heading}${content}`,
+              parts: [{ trust: 'system', content: heading }, ...sentParts],
               createdAt: relevant.at(-1)?.createdAt ?? worker.createdAt,
               messageId: null,
             },
@@ -1301,7 +1312,7 @@ function buildWorkerPrompt(
     '以下のLeaderからの依頼に対応し、結果を日本語で簡潔に報告してください。',
     formatPriorTeamConversation(input.priorConversation, teamText),
     '',
-    `依頼: ${teamText(input.content)}`,
+    `依頼: ${(input.contentParts ?? [input.content]).map(teamText).join('\n\n')}`,
     workerCriteriaPrompt(input.doneCriteria ?? [], teamText),
   ]
     .filter((line) => line !== '')
@@ -1324,6 +1335,7 @@ export function formatPriorTeamConversation(
   ].join('\n\n');
 }
 
+/** The messages a Worker may inherit. `applyWorkerContextInheritance` makes a summary of them. */
 export function buildInheritedWorkerContext(
   worker: AgentRecord,
   messages: readonly ChatMessage[],
@@ -1340,41 +1352,6 @@ export function buildInheritedWorkerContext(
       usageEvents: [],
       compacted: false,
     };
-  if (worker.contextInheritancePolicy === 'summary') {
-    const content = relevant
-      .slice(-6)
-      .map(
-        ({ author, content: message }) => `${author === 'user' ? 'User' : 'Assistant'}: ${message}`,
-      )
-      .join('\n')
-      .slice(-8_000);
-    if (content.length === 0)
-      return {
-        fragments: [],
-        projectItems: [],
-        projectSnapshotDigest: null,
-        usageEvents: [],
-        compacted: false,
-      };
-    return {
-      projectItems: [],
-      projectSnapshotDigest: null,
-      fragments: [
-        {
-          id: `team-context-summary:${worker.id}`,
-          taskId: worker.taskId,
-          source: 'compaction',
-          trust: 'assistant',
-          tokenEstimate: Math.max(1, Math.ceil(content.length / 4)),
-          content: `親Taskの直近要約コンテキスト:\n${content}`,
-          createdAt: relevant.at(-1)?.createdAt ?? worker.createdAt,
-          messageId: null,
-        },
-      ],
-      usageEvents: [],
-      compacted: true,
-    };
-  }
   return {
     projectItems: [],
     projectSnapshotDigest: null,

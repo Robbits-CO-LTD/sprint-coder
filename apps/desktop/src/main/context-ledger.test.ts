@@ -3,6 +3,7 @@ import {
   CONTEXT_SYSTEM_PROMPT,
   SPRINT_CODER_IDENTITY_PROMPT,
   aggregateContextUsage,
+  compactionParts,
   estimateTokens,
   selectHistoryForCompaction,
   type ContextFragment,
@@ -22,6 +23,18 @@ describe('ContextLedger calculations', () => {
     expect(estimateTokens('abcd')).toBe(2);
     expect(estimateTokens('あいうえ')).toBe(2);
     expect(estimateTokens('😀😀😀😀')).toBe(2);
+  });
+
+  it('keeps who wrote each part of a compaction', () => {
+    const parts = compactionParts([
+      { trust: 'user', content: 'x'.repeat(90) },
+      { trust: 'assistant', content: 'answer' },
+    ]);
+    expect(parts).toEqual([
+      { trust: 'user', content: 'x'.repeat(80) },
+      { trust: 'system', content: '\n---\n' },
+      { trust: 'assistant', content: 'answer' },
+    ]);
   });
 
   it('compacts only when history is over eighty percent of the cap', () => {

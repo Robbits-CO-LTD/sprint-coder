@@ -2,11 +2,13 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   formatProviderToolResult,
   providerToolErrorContent,
+  sendable,
   sendableContext,
   sendableModelRound,
   redactProviderCommandFailure,
   providerWorkspaceToolFailure,
 } from './provider-tool-result';
+import { WorkspacePatchRejection } from './workspace-patch-tool';
 import { GraphRenderFailure } from './graph-render-failure';
 import {
   assessProviderDisclosure,
@@ -440,6 +442,174 @@ describe('a tool result carried by the next API send', () => {
     }
   });
 
+  it('hands a Worker the messages of the other models as they wrote them', () => {
+    const result = (content: string) => JSON.stringify({ ok: true, messages: [{ content }] });
+    const typed = result('Add password: string to Login');
+    expect(sendable('team_read_messages', typed)).toBe(typed);
+    expect(sendable('team_read_messages', result('password: hunter22'))).toContain(
+      '"content":"password: [REDACTED]"',
+    );
+    expect(sendable('exec_command', typed)).toContain('[REDACTED]');
+  });
+
+  describe('what models wrote for each other', () => {
+    const report = (summary: string) =>
+      JSON.stringify({
+        status: 'succeeded',
+        summary,
+        artifacts: [],
+        verification: [{ name: 'npm test', outcome: 'pass' }],
+        risks: ['auth: 期限切れの検査は未確認'],
+      });
+    const reports = (...summaries: string[]) => ({
+      ok: true,
+      reports: summaries.map((summary, seq) => ({ seq, content: report(summary) })),
+    });
+    const audit =
+      '監査しました。auth: 期限切れの検査が抜けています。src/a.ts:42 を直してください。';
+    const tools = ['team_wait_reports', 'team_wait_events', 'team_read_messages'];
+
+    it.each(tools)('reaches the reader of %s whole where only a type is named', (tool) => {
+      const result = reports('Login に password: string を足しました。残りは検査です。', audit);
+      expect(JSON.parse(formatProviderToolResult('openai', tool, result))).toEqual({
+        ok: true,
+        result,
+      });
+      expect(sendable(tool, JSON.stringify(result))).toBe(JSON.stringify(result));
+    });
+
+    it.each(tools)('loses only the value, in %s', (tool) => {
+      const result = reports('DB_PASSWORD=Kx93mQ2pLw8z', audit, 'Kx93mQ2pLw8z で入れました。');
+      const masked = {
+        ...reports('DB_PASSWORD=[REDACTED]', audit, '[REDACTED] で入れました。'),
+      };
+      masked.reports[0]!.content = masked.reports[0]!.content.replace(
+        'auth: 期限切れの検査は未確認',
+        'auth: [REDACTED]',
+      );
+      expect(JSON.parse(formatProviderToolResult('openai', tool, result))).toEqual({
+        ok: true,
+        result: masked,
+        outputRedacted: true,
+      });
+      expect(JSON.parse(sendable(tool, JSON.stringify(result)))).toEqual({
+        ...masked,
+        outputRedacted: true,
+      });
+    });
+
+    it('keeps a report whose summary ends with a name', () => {
+      const result = reports('次に直すのは token:');
+      expect(sendable('team_wait_reports', JSON.stringify(result))).toBe(JSON.stringify(result));
+      expect(sendableTeamText(report('次に直すのは token:'))).toBe(report('次に直すのは token:'));
+    });
+
+    it('finds a value that a repeated field would hide', () => {
+      const twice = '{"summary":"DB_PASSWORD=changeme","summary":"ok"}';
+      expect(sendableTeamText(twice)).not.toContain('changeme');
+      expect(
+        sendable('team_wait_reports', JSON.stringify({ ok: true, reports: [{ content: twice }] })),
+      ).not.toContain('changeme');
+    });
+
+    it.each([
+      [
+        'graph_read_document',
+        { document: { diagram: { nodes: [{ label: 'password: string を足す' }] } } },
+      ],
+      ['read_skill_reference', { content: 'Use `password: string`. Then:\n1. build\n2. deploy' }],
+      [
+        'read_external_file',
+        { path: 'C:/other/a.ts', content: 'type A = {\n  password: string;\n  b: 1;\n};' },
+      ],
+    ])('hands over the text of %s as it is', (tool, result) => {
+      expect(JSON.parse(formatProviderToolResult('openai', tool, result))).toEqual({
+        ok: true,
+        result,
+      });
+    });
+
+    it('says so when a command shows less than it printed', () => {
+      const output = formatProviderToolResult('openai', 'exec_command', {
+        stdout: '  password: string;\n',
+      });
+      expect(JSON.parse(output)).toMatchObject({ outputRedacted: true });
+    });
+  });
+
+  it('does not tell the model to use a masked line as it is', () => {
+    const told = (text: string) =>
+      JSON.parse(
+        providerWorkspaceToolFailure(new WorkspacePatchRejection(text, '3 行目を読み直す')),
+      ).error.message as string;
+    expect(told('Here is line 3:\n  password: string;\n  Use that text verbatim')).toBe(
+      '3 行目を読み直す',
+    );
+    expect(told('Here is line 3:\n  let a;\n  Use that text verbatim')).toContain('let a;');
+  });
+
+  it('reads each part of a joined text as its author wrote it', () => {
+    const joined = (parts: readonly (readonly ['assistant' | 'user', string])[]) => ({
+      fragments: [
+        {
+          id: 'summary',
+          taskId: 'task',
+          source: 'compaction' as const,
+          trust: 'assistant' as const,
+          tokenEstimate: 1,
+          content: parts.map(([, content]) => content).join(''),
+          parts: parts.map(([trust, content]) => ({ trust, content })),
+          createdAt: '2026-09-10T00:00:00.000Z',
+          messageId: null,
+        },
+      ],
+      projectItems: [],
+      projectSnapshotDigest: null,
+      usageEvents: [],
+      compacted: true,
+    });
+    const allowed = (context: Parameters<typeof sendableContext>[0]) =>
+      authorizeOfficialApiProviderEgress(
+        {
+          broker: {
+            evaluate: ({ request }: { request: { resource: { secretScan: string } } }) =>
+              request.resource.secretScan === 'clean'
+                ? { decision: 'allow', permit: {} }
+                : { decision: 'deny' },
+            revalidate: () => ({ valid: true }),
+          } as never,
+          task: { id: 'task', localOnly: false } as never,
+          turnId: 'turn',
+          prompt: JSON.stringify(context.fragments[0]!.content),
+          context,
+          now: '2026-09-10T00:00:00.000Z',
+        },
+        'openai',
+      ).allowed;
+    const own = sendableContext(
+      joined([
+        ['user', '直して\n'],
+        ['assistant', 'DB_PASSWORD=changeme と `password: string`'],
+      ]),
+    );
+    expect(own.fragments[0]!.content).toBe('直して\nDB_PASSWORD=[REDACTED]');
+    expect(allowed(own)).toBe(true);
+    const user = sendableContext(
+      joined([
+        ['user', 'DB_PASSWORD=changeme\n'],
+        ['assistant', '直しました'],
+      ]),
+    );
+    expect(user.fragments[0]!.content).toContain('DB_PASSWORD=changeme');
+    expect(allowed(user)).toBe(false);
+    // A joined text whose authors are unknown is read as the user's.
+    const { parts: _parts, ...unknown } = joined([['assistant', 'DB_PASSWORD=changeme']])
+      .fragments[0]!;
+    const old = sendableContext({ ...joined([]), fragments: [unknown] });
+    expect(old.fragments[0]!.content).toContain('changeme');
+    expect(allowed(old)).toBe(false);
+  });
+
   it("sends the model's own texts of a context as they are, however the send carries them", () => {
     const text = '「`password: string`」を足す。\n"Login" の型\ntoken: string\n';
     const fragment = (
@@ -447,6 +617,7 @@ describe('a tool result carried by the next API send', () => {
       trust: 'assistant' | 'user',
       content: string,
     ) => ({
+      ...(source === 'compaction' ? { parts: [{ trust, content }] } : {}),
       id: `${source}:${trust}`,
       taskId: 'task',
       source,

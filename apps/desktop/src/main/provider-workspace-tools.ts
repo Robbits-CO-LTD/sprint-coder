@@ -41,6 +41,7 @@ import {
 } from './path-guard';
 import {
   assessProviderDisclosure,
+  WITHHELD_FILE,
   type ProviderDisclosureAssessment,
 } from './provider-disclosure-classifier';
 import {
@@ -1825,7 +1826,7 @@ export class ManagedCodingHarness {
         : {
             redacted: true as const,
             redactionNote:
-              assessed.classification === 'uncertain' ? WITHHELD_FILE_NOTE : REDACTED_FILE_NOTE,
+              assessed.redactedContent === WITHHELD_FILE ? WITHHELD_FILE_NOTE : REDACTED_FILE_NOTE,
           }),
     };
   }

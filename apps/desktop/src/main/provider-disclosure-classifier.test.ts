@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import {
   assessProviderDisclosure,
   assessProviderEgressDisclosure,
+  carried,
   isStopped,
   redactForSend,
   textForEgressScan,
@@ -341,6 +342,15 @@ describe('provider disclosure classifier', () => {
     expect(
       assessProviderDisclosure('export const greeting = "hello";\n', 'src/index.ts'),
     ).toMatchObject({ classification: 'safe', reasons: [] });
+  });
+
+  it('hands over nothing of a credential file, also where it finds one of its values', () => {
+    const found = assessProviderDisclosure(
+      '{"db_password":"changeme","mailer":"correcthorse"}',
+      'service.account.json',
+    );
+    expect(found.classification).toBe('sensitive');
+    expect(found.redactedContent).toBe('[REDACTED_UNCERTAIN_CREDENTIAL_FILE]');
   });
 
   it('redacts a complete quoted credential value including spaces', () => {
@@ -757,6 +767,55 @@ describe('text judged for the send once more', () => {
       'login(password=password, token=access_token)',
     ])
       expect(scan(content), content).toBe('sensitive');
+  });
+});
+
+describe('a type the model names after a label', () => {
+  const stopped = (text: string, kind: 'model' | 'plain' = 'model') =>
+    assessProviderEgressDisclosure(textForEgressScan(text, kind)).classification !== 'safe';
+
+  it.each([
+    'Add password: string to Login and update the serializer',
+    '`password: string` を "Login" に足す',
+    'password: stringを足す',
+    '- **token: string** — the session of the user',
+    'secret: string (at least 8 characters), then run the tests.',
+    'type A = { password: string; // min 8 chars',
+    'apiKey: string | undefined when the user is signed out',
+    'password: number. "Login" も直す',
+    'token: null when signed out',
+    'password: string を login2.ts と sha256 の検査に足す',
+  ])('is not a value, whatever ordinary text follows (%#)', (text) => {
+    expect(stopped(text)).toBe(false);
+    expect(carried(text, 'model')).toBe(text);
+    // What the user wrote is read as strictly as before.
+    expect(stopped(text, 'plain')).toBe(true);
+  });
+
+  it.each([
+    'password: string, token: hunter22 にする',
+    'Add password: string to Login. password: hunter22',
+    'password: string = "hunter2"',
+    "password: string | 'hunter2'",
+    'password: string "hunter2" にする',
+    'password: string hunter22x',
+    'password: string // hunter22',
+    'password: string123 to Login',
+    'password: string-hunter to Login',
+    'password: never gonna give',
+    'password: true love waits',
+    'password: strong horse',
+    'password: string hunter2',
+    'password: string // hunter2',
+    'password: string (default hunter22x)',
+    'password: string (default "hunterxx")',
+    'password: string with value hunter22x',
+    'password: string. The real one is hunter22x',
+    'password: string → hunterxx',
+    'token: undefined yet, use hunter22x instead',
+  ])('still stops a value beside it (%#)', (text) => {
+    expect(stopped(text)).toBe(true);
+    expect(carried(text, 'model')).not.toMatch(/hunter|gonna|love|horse/u);
   });
 });
 

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { basename } from 'node:path';
 import {
   BLOCK_VALUE,
+  WIDE_KEY,
   findCredentialLabels,
   hideHarmlessLabels,
   isCodeFile,
@@ -31,6 +32,8 @@ export type ProviderDisclosureAssessment = Readonly<{
   classifierVersion: typeof PROVIDER_DISCLOSURE_CLASSIFIER_VERSION;
 }>;
 
+/** What stands for a file that is not handed over at all. */
+export const WITHHELD_FILE = '[REDACTED_UNCERTAIN_CREDENTIAL_FILE]';
 const CREDENTIAL_FILENAME =
   /^(?:\.env(?:\..+)?|\.npmrc|\.pypirc|\.netrc|credentials?|secrets?(?:\..+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|service[-_.]?account(?:\.json)?)$/iu;
 // A user name this app already masked (`://[REDACTED]@`) is not one.
@@ -128,7 +131,10 @@ export const carried = (text: string, kind: CredentialText): string =>
  * inside its prompt: unchanged, unless it holds a value, which is masked.
  */
 export function sendableTeamText(text: string): string {
-  return carried(text, 'model');
+  const report = reportIn(text);
+  if (report === undefined) return carried(text, 'model');
+  const masked = maskFields(report, 'model');
+  return masked === report ? text : JSON.stringify(masked);
 }
 
 /**
@@ -136,12 +142,83 @@ export function sendableTeamText(text: string): string {
  * wrote, so a prompt is built a second time from these, for the scan alone. It is never sent.
  */
 export function scannedTeamText(text: string): string {
-  return textForEgressScan(sendableTeamText(text), 'model');
+  return teamTextForEgressScan(sendableTeamText(text));
+}
+
+/** A text of the Team as the secret scan reads it: in a report, each field ends where it ends. */
+export function teamTextForEgressScan(text: string): string {
+  const report = reportIn(text);
+  return textForEgressScan(
+    report === undefined
+      ? text
+      : JSON.stringify(mapStrings(report, (field) => textForEgressScan(field, 'model'))),
+    'model',
+  );
+}
+
+/**
+ * The report of a Worker, which is the JSON of its fields. Masked as one text, a value in its summary
+ * took everything after it along. Only the exact form Main writes counts: no field can hide in it.
+ */
+function reportIn(text: string): Record<string, unknown> | undefined {
+  if (!text.startsWith('{')) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isRecord(parsed) && JSON.stringify(parsed) === text ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Whether a text of the Team loses a value on its way to a Worker (`sendableTeamText`). */
 export function losesValue(text: string): boolean {
-  return isStopped(text, 'model');
+  return isStopped(text, 'model') || sendableTeamText(text) !== text;
+}
+
+export function mapStrings(value: unknown, map: (text: string) => string): unknown {
+  if (typeof value === 'string') return map(value);
+  if (Array.isArray(value)) return value.map((entry) => mapStrings(entry, map));
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [key, mapStrings(entry, map)]),
+  );
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const CREDENTIAL_KEY = new RegExp(`${CREDENTIAL_NAME}$`, 'iu');
+
+/**
+ * Every text of a result or a call, masked when the send would stop any of them: they belong
+ * together, so a value that is only known by its field or by the text beside it goes as well.
+ */
+export function maskFields(value: unknown, kind: CredentialText): unknown {
+  const isValue = (name: RegExp, key: string, entry: unknown): boolean =>
+    name.test(key) && entry !== null && typeof entry !== 'boolean';
+  const holds = (entry: unknown): boolean => {
+    if (typeof entry === 'string') return isStopped(entry, kind);
+    if (Array.isArray(entry)) return entry.some(holds);
+    if (!isRecord(entry)) return false;
+    return Object.entries(entry).some(
+      ([key, field]) => isValue(CREDENTIAL_KEY, key, field) || holds(field),
+    );
+  };
+  const mask = (entry: unknown): unknown => {
+    if (typeof entry === 'string') return redactForSend(entry, kind);
+    if (Array.isArray(entry)) return entry.map(mask);
+    if (!isRecord(entry)) return entry;
+    return Object.fromEntries(
+      Object.entries(entry).map(([key, field]) => [
+        key,
+        isValue(CREDENTIAL_KEY, key, field) || (typeof field === 'string' && WIDE_KEY.test(key))
+          ? '[REDACTED]'
+          : mask(field),
+      ]),
+    );
+  };
+  return holds(value) ? mask(value) : value;
 }
 
 /**
@@ -257,7 +334,8 @@ function assessDisclosure(
   // A credential-prone file with no recognized token is precisely the case where regex-based
   // redaction cannot establish that any preview or Provider payload is safe. Disclose only an
   // explicit placeholder until the classifier can prove which bytes are non-secret.
-  if (classification === 'uncertain') redactedContent = '[REDACTED_UNCERTAIN_CREDENTIAL_FILE]';
+  // One value found in it says nothing about the rest, which is handed over without a card.
+  if (reasons.has('credential-prone-filename')) redactedContent = WITHHELD_FILE;
   const sourceDigest = sha256(content);
   const disclosedDigest = sha256(redactedContent);
   return Object.freeze({

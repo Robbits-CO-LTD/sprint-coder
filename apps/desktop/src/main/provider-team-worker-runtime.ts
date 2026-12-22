@@ -37,7 +37,7 @@ import {
   type WorkerRuntimeResult,
 } from './team-coordinator';
 import type { AgentRecord } from './persistence';
-import type { PreparedContext } from './context-ledger';
+import type { ContextFragment, PreparedContext } from './context-ledger';
 import type { RuntimeWorkspaceSet } from '../runtime-host/protocol';
 import { projectContextProviderMessages } from './project-context-delivery';
 import {
@@ -64,7 +64,11 @@ import {
   type ScreenshotPicture,
 } from './desktop-control-screenshot';
 import { ProviderStreamBudget } from './provider-stream-budget';
-import { providerMessagesForEgressPolicy, providerMessagesForEgressScan } from './provider-egress';
+import {
+  fragmentForEgressScan,
+  providerMessagesForEgressPolicy,
+  providerMessagesForEgressScan,
+} from './provider-egress';
 import { readWorkerCriteriaReport, workerCriteriaPrompt } from './team-worker-criteria';
 
 export type ProviderTeamWorkerRuntimeDeps = Readonly<{
@@ -172,6 +176,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
     worker: AgentRecord;
     envelope: TeamEnvelope;
     content: string;
+    contentParts?: readonly string[];
     accessMode?: TeamExecutionAccess;
     executionId?: string;
     workspacePath?: string | null;
@@ -233,9 +238,9 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
       throw new Error('Provider Worker Connection does not match its requested Provider');
     const executionId = input.executionId ?? input.envelope.deliveryId;
     const inheritedContext = reserveTeamWorkerContext(
-      sendableContext(
-        applyWorkerContextInheritance(
-          input.worker,
+      applyWorkerContextInheritance(
+        input.worker,
+        sendableContext(
           this.deps.contextFor?.(input.worker, input.executionId) ?? emptyPreparedContext(),
         ),
       ),
@@ -247,7 +252,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
     const promptWith = (teamText: (text: string) => string): string =>
       workerPrompt(
         input.worker,
-        input.content,
+        input.contentParts ?? [input.content],
         input.priorConversation,
         input.doneCriteria,
         input.accessMode === 'workspace-write' && !externalCli,
@@ -257,6 +262,37 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
     const prompt = promptWith(sendableTeamText);
     const scannedPrompt = promptWith(scannedTeamText);
     const promptMessage = { role: 'user' as const, content: prompt };
+    const inheritedMessage = (fragment: ContextFragment, content: string) => ({
+      role:
+        fragment.source === 'system'
+          ? ('system' as const)
+          : fragment.source === 'background'
+            ? ('user' as const)
+            : fragment.trust === 'assistant'
+              ? ('assistant' as const)
+              : ('user' as const),
+      content:
+        fragment.source === 'background'
+          ? `[継承コンテキスト:untrusted-background]\n${JSON.stringify({ data: content })}`
+          : `[継承コンテキスト:${fragment.source}]\n${content}`,
+    });
+    const inheritedMessages = inheritedContext.fragments.map((fragment) =>
+      inheritedMessage(fragment, fragment.content),
+    );
+    /** The texts above as the secret scan reads them, by the message they are sent in. */
+    const scannedMessages = new Map<
+      unknown,
+      { role: 'system' | 'user' | 'assistant'; content: string }
+    >([
+      [promptMessage, { ...promptMessage, content: scannedPrompt }],
+      ...inheritedContext.fragments.map(
+        (fragment, index) =>
+          [
+            inheritedMessages[index],
+            inheritedMessage(fragment, fragmentForEgressScan(fragment)),
+          ] as const,
+      ),
+    ]);
 
     const controller = new AbortController();
     const abortFromCaller = (): void => controller.abort(input.signal?.reason);
@@ -322,20 +358,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
         ? [{ role: 'system' as const, content: effectiveToolGuidance }]
         : []),
       ...projectContextProviderMessages(inheritedContext.projectItems),
-      ...inheritedContext.fragments.map((fragment) => ({
-        role:
-          fragment.source === 'system'
-            ? ('system' as const)
-            : fragment.source === 'background'
-              ? ('user' as const)
-              : fragment.trust === 'assistant'
-                ? ('assistant' as const)
-                : ('user' as const),
-        content:
-          fragment.source === 'background'
-            ? `[継承コンテキスト:untrusted-background]\n${JSON.stringify({ data: fragment.content })}`
-            : `[継承コンテキスト:${fragment.source}]\n${fragment.content}`,
-      })),
+      ...inheritedMessages,
       promptMessage,
     ];
     input.onEvent?.({ type: 'accepted', at: new Date().toISOString() });
@@ -391,9 +414,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
           prompt: payloadText(providerMessagesForEgressPolicy(sentMessages)),
           scanText: payloadText(
             providerMessagesForEgressScan(
-              sentMessages.map((message) =>
-                message === promptMessage ? { ...message, content: scannedPrompt } : message,
-              ),
+              sentMessages.map((message) => scannedMessages.get(message) ?? message),
             ),
           ),
           context: inheritedContext,
@@ -729,7 +750,7 @@ function addNullable(left: number | null, right: number | null): number | null {
 
 function workerPrompt(
   worker: AgentRecord,
-  content: string,
+  contentParts: readonly string[],
   priorConversation: readonly TeamRuntimeConversationItem[] | undefined,
   doneCriteria: readonly string[] | undefined,
   writeRequested: boolean,
@@ -749,7 +770,7 @@ function workerPrompt(
     '以下の依頼を実行し、結果を日本語で簡潔に報告してください。',
     formatPriorTeamConversation(priorConversation, teamText),
     '',
-    `依頼: ${teamText(content)}`,
+    `依頼: ${contentParts.map(teamText).join('\n\n')}`,
     workerCriteriaPrompt(doneCriteria ?? [], teamText),
   ]
     .filter((line) => line !== '')

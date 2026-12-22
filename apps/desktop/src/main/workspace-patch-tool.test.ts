@@ -27,6 +27,12 @@ import {
 } from './edit-saga';
 import { createEditArtifactReference } from './edit-artifact-store';
 import { createPathGuard, workspaceMutationBinding } from './path-guard';
+import * as classifier from './provider-disclosure-classifier';
+
+vi.mock('./provider-disclosure-classifier', async (importOriginal) => {
+  const actual = await importOriginal<typeof classifier>();
+  return { ...actual, assessProviderDisclosure: vi.fn(actual.assessProviderDisclosure) };
+});
 
 const roots: string[] = [];
 const context = { taskId: 'task-1', turnId: 'turn-1' } as const;
@@ -907,6 +913,7 @@ describe('what the model is told when a patch is rejected', () => {
     ).catch((error: unknown) => error);
     expect((failure as Error).message).toContain('return input + 1;');
     expect((failure as Error).message).toContain('verbatim');
+    expect((failure as WorkspacePatchRejection).withoutFileText).toMatch(/\d+ 行目.*read_file/u);
   });
 
   it('tells the model why the Saga refused a change it could not undo, for a patch and a batch', async () => {
@@ -1238,6 +1245,36 @@ describe('writing a mask back', () => {
     expect([...outcomes]).toEqual([
       count === 1 ? 'applied' : expect.stringMatching(/^WorkspacePatchRejection: .*削除/u),
     ]);
+  });
+
+  it.each([
+    ['a safe file', 'region=tokyo\n', 1],
+    ['a file with a secret', SECRET, 0],
+  ])('judges %s once, however many lines are added', async (_label, content, count) => {
+    const calls: number[] = [];
+    for (const lines of [1, 300]) {
+      const { deps, applied, patchWriteGuard, patchReadGuard } = await harness(content);
+      const judge = vi.mocked(classifier.assessProviderDisclosure);
+      judge.mockClear();
+      await executeWorkspacePatch(
+        {
+          path: 'src/a.txt',
+          edits: [
+            {
+              oldText: 'region=tokyo',
+              newText: Array.from({ length: lines }, (_, at) => `${at} [REDACTED]`).join('\n'),
+            },
+          ],
+        },
+        context,
+        deps,
+        patchWriteGuard,
+        patchReadGuard,
+      ).catch(() => undefined);
+      expect(applied).toHaveLength(count);
+      calls.push(judge.mock.calls.length);
+    }
+    expect(calls).toEqual([1, 1]);
   });
 
   it('still creates a new file that holds the text', async () => {

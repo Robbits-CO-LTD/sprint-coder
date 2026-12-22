@@ -1,16 +1,21 @@
-import { CREDENTIAL_NAME, redactSecrets } from './secret-redactor';
+import { redactSecrets } from './secret-redactor';
 import {
   assessProviderDisclosure,
   assessProviderEgressDisclosure,
   carried,
+  isRecord,
   isStopped,
-  redactForSend,
-} from './provider-disclosure-classifier';
-import { WIDE_KEY, type CredentialText } from './code-credential-values';
-import type { PreparedContext } from './context-ledger';
-import {
-  mapFileText,
   mapStrings,
+  maskFields,
+  redactForSend,
+  sendableTeamText,
+} from './provider-disclosure-classifier';
+import { maskLikelyValues, type CredentialText } from './code-credential-values';
+import { joinParts, partsOf, type PreparedContext } from './context-ledger';
+import {
+  isModelTextTool,
+  JUDGED_TEXT_TOOLS,
+  mapFileText,
   modelOutputForEgressScan,
   toolResultForEgressScan,
 } from './provider-egress';
@@ -28,6 +33,7 @@ import { SkillSettingsError } from './skill-settings-service';
 import { clipPublicMessage } from './zod-issue-message';
 import { secureLogger } from './secure-logger';
 import { GraphRenderFailure } from './graph-render-failure';
+import { TeamTextHoldsValueError } from './team-worker-criteria';
 
 export function formatUntrustedWebReferences(
   reads: readonly { referenceId: string; url: string; quote: string }[],
@@ -56,8 +62,10 @@ export function sendable(toolName: string | undefined, content: string): string 
   if (!stopped(content)) return content;
   try {
     const parsed: unknown = JSON.parse(content);
-    const masked = JSON.stringify(maskFields(parsed, 'plain'));
-    if (!stopped(masked)) return masked;
+    for (const mask of isModelTextTool(toolName) ? [maskModelTexts, maskPlain] : [maskPlain]) {
+      const masked = JSON.stringify(marked(parsed, mask(parsed)));
+      if (!stopped(masked)) return masked;
+    }
     // A refused call stays refused: only its message is left out.
     if (isRecord(parsed) && parsed.ok === false && isRecord(parsed.error))
       return JSON.stringify({
@@ -69,6 +77,31 @@ export function sendable(toolName: string | undefined, content: string): string 
     if (!stopped(masked)) return masked;
   }
   return JSON.stringify({ ok: true, outputRedacted: true, result: '[REDACTED_TOOL_OUTPUT]' });
+}
+
+const maskPlain = (value: unknown): unknown => maskFields(value, 'plain');
+
+/** The model is told that a result is not whole: a mask may stand for all that followed a value. */
+const marked = (value: unknown, masked: unknown): unknown =>
+  masked === value || !isRecord(masked) ? masked : { ...masked, outputRedacted: true };
+
+/**
+ * What models wrote, each text by itself: a value in one report must not take along what another
+ * Worker reported. Only the value itself goes from the other texts too.
+ */
+function maskModelTexts(value: unknown): unknown {
+  const values = new Set<string>();
+  const masked = mapStrings(value, (text) => {
+    const sent = sendableTeamText(text);
+    if (sent !== text)
+      for (const [word] of text.matchAll(/[\w-]{8,}/gu))
+        if (!sent.includes(word) && maskLikelyValues(word, false) !== word) values.add(word);
+    return sent;
+  });
+  if (JSON.stringify(masked) === JSON.stringify(value)) return value;
+  return mapStrings(masked, (text) =>
+    [...values].reduce((rest, word) => rest.replaceAll(word, '[REDACTED]'), text),
+  );
 }
 
 export function formatProviderToolResult(
@@ -84,50 +117,23 @@ export function formatProviderToolResult(
 const carriedFileText = (text: string, kind: CredentialText): string =>
   isStopped(text, kind) ? redactForSend(text, kind, undefined, false) : text;
 
-const CREDENTIAL_KEY = new RegExp(`${CREDENTIAL_NAME}$`, 'iu');
-
-/**
- * Every text of a result or a call, masked when the send would stop any of them: they belong
- * together, so a value that is only known by its field or by the text beside it goes as well.
- */
-function maskFields(value: unknown, kind: CredentialText): unknown {
-  const isValue = (name: RegExp, key: string, entry: unknown): boolean =>
-    name.test(key) && entry !== null && typeof entry !== 'boolean';
-  const holds = (entry: unknown): boolean => {
-    if (typeof entry === 'string') return isStopped(entry, kind);
-    if (Array.isArray(entry)) return entry.some(holds);
-    if (!isRecord(entry)) return false;
-    return Object.entries(entry).some(
-      ([key, field]) => isValue(CREDENTIAL_KEY, key, field) || holds(field),
-    );
-  };
-  const mask = (entry: unknown): unknown => {
-    if (typeof entry === 'string') return redactForSend(entry, kind);
-    if (Array.isArray(entry)) return entry.map(mask);
-    if (!isRecord(entry)) return entry;
-    return Object.fromEntries(
-      Object.entries(entry).map(([key, field]) => [
-        key,
-        isValue(CREDENTIAL_KEY, key, field) || (typeof field === 'string' && WIDE_KEY.test(key))
-          ? '[REDACTED]'
-          : mask(field),
-      ]),
-    );
-  };
-  return holds(value) ? mask(value) : value;
-}
 /**
  * A Turn's context with the model's own earlier answers in that form. An answer that quoted a value
- * stopped every later Turn of its Task. What the user wrote is left as it is, and still stops one.
+ * stopped every later Turn of its Task. What the user wrote is left as it is, and still stops one,
+ * also inside a compaction. A Worker's summary is joined, and cut, only after this.
  */
 export function sendableContext(context: PreparedContext): PreparedContext {
   return {
     ...context,
-    fragments: context.fragments.map((fragment) =>
-      fragment.trust === 'assistant'
-        ? { ...fragment, content: carried(fragment.content, 'model') }
-        : fragment,
-    ),
+    fragments: context.fragments.map((fragment) => {
+      const parts = partsOf(fragment).map((part) =>
+        part.trust === 'assistant' ? { ...part, content: carried(part.content, 'model') } : part,
+      );
+      const content = joinParts(parts);
+      return content === fragment.content
+        ? fragment
+        : { ...fragment, content, ...(fragment.parts === undefined ? {} : { parts }) };
+    }),
   };
 }
 
@@ -182,10 +188,12 @@ function formatToolResult(
     );
   }
   // Main classified this text with its path when it read the file, so code is judged as code.
-  if (toolName === 'read_file' || toolName === 'search_workspace')
+  if (JUDGED_TEXT_TOOLS.has(toolName))
     return JSON.stringify({ ok: true, result: mapFileText(result, carriedFileText) });
   // Each text is masked before it is escaped: inside JSON, `\\"` hides where a quoted value ends.
-  return JSON.stringify(maskFields(JSON.parse(JSON.stringify({ ok: true, result })), 'plain'));
+  const plain: unknown = JSON.parse(JSON.stringify({ ok: true, result }));
+  const mask = isModelTextTool(toolName) ? maskModelTexts : maskPlain;
+  return JSON.stringify(marked(plain, mask(plain)));
 }
 
 export function redactProviderCommandFailure(
@@ -246,10 +254,14 @@ export function providerWorkspaceToolFailure(error: unknown): string {
   // call instead of seeing an opaque failure (issue #870).
   if (error instanceof ToolInputSchemaMismatchError)
     return providerToolErrorContent(error.code, error.message);
-  if (error instanceof WorkspaceToolRejection)
+  if (error instanceof WorkspaceToolRejection || error instanceof TeamTextHoldsValueError)
     return providerToolErrorContent(error.code, error.message);
   if (error instanceof WorkspacePatchRejection)
-    return providerToolErrorContent('PATCH_REJECTED', error.message);
+    return providerToolErrorContent(
+      'PATCH_REJECTED',
+      // A masked line must not come with the advice to use it as it is.
+      (isStopped(error.message, 'plain') ? error.withoutFileText : undefined) ?? error.message,
+    );
   if (error instanceof CommandRunnerError)
     return providerToolErrorContent(error.code, error.message);
   // A desktop operation that did not get its turn was not run: the model is told so, and that it
@@ -275,10 +287,6 @@ export function providerToolErrorContent(code: string, message: string): string 
 
 function isOllamaCommand(providerId: string, toolName: string): boolean {
   return providerId === 'ollama' && ['exec_command', 'poll_command'].includes(toolName);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function redactCommandText(text: string, knownWorkspaceRoots: readonly string[]): string {
