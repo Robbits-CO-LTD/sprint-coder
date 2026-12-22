@@ -157,8 +157,9 @@ if (runsWithElectronAbi && process.env['SPRINT_CODER_BRIDGE_GAP_FILE'])
 // The bridge runs the full SQLite integration suite in a child Electron process. Native startup,
 // the Windows-only Job Object case, and hosted-runner contention can exceed a short timeout: the
 // suite passed the 60 s mark on hosted macOS and Linux runners once it grew past ~190 cases
-// (PR #471 / #474), so every platform gets the same generous budget.
-const persistenceBridgeTimeoutMs = 180_000;
+// (PR #471 / #474), so every platform gets the same generous budget. By 2026-12 it took 149-173 s
+// on hosted runners, and one Windows run was killed at the 180 s limit.
+const persistenceBridgeTimeoutMs = 300_000;
 const artifactIt = it.skipIf(process.platform === 'win32');
 const commandExecutionIt = it.skipIf(process.platform === 'win32');
 const windowsCommandGateIt = it.runIf(process.platform === 'win32');
