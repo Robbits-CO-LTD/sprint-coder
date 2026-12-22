@@ -46,8 +46,9 @@ describe('builtin Team skill', () => {
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('poll_command');
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('同じsessionId');
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('計画のみ');
-    expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('team_send_message');
-    expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('team_read_messages');
+    // Leader には渡していない道具なので、案内しない（Manager と Worker の手順にだけ残す）。
+    expect(BUILTIN_TEAM_SKILL_CONTENT).not.toContain('team_send_message');
+    expect(BUILTIN_TEAM_SKILL_CONTENT).not.toContain('team_read_messages');
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('team_hire_worker');
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('writeCapable: true');
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('agentKind: "manager"');
@@ -61,7 +62,7 @@ describe('builtin Team skill', () => {
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('全execution ID');
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('終端済みの旧Workerは再利用できない');
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain(
-      'Team状態がfailedなどcompleted以外なら再形成できると判断せず',
+      'failedのTeamも、未完了の作業が無ければ採用で作り直される',
     );
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain(
       '新しいWorkerの採用によって完了済みTeamは安全に再形成される',

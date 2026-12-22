@@ -34,6 +34,7 @@ class TeamMcpBridge extends ProductionTeamMcpBridge {
 function fakeCoordinator(): TeamCoordinator {
   return {
     get: vi.fn(() => null),
+    latestTeamSeqs: vi.fn(() => ({ messageSeq: 0, activitySeq: 0 })),
     hireWorker: vi.fn(async () => ({ id: 'worker-1', role: 'role', state: 'ready' })),
     hireWorkerAs: vi.fn(async () => ({ id: 'worker-1', role: 'role', state: 'ready' })),
     assignTask: vi.fn(async () => ({ executionId: 'execution-1', state: 'queued' })),

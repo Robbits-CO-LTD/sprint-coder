@@ -162,7 +162,7 @@ function providerTurnHarness() {
     teamTurn: boolean,
     autoSkills: readonly unknown[],
   ) => Promise<void>;
-  const run = async (turnId: string, script: readonly Round[]) => {
+  const run = async (turnId: string, script: readonly Round[], teamTurn = false) => {
     rounds.push(...script);
     activeTurn = turnId;
     turnRuntimes.set(turnId, 'provider');
@@ -195,7 +195,7 @@ function providerTurnHarness() {
         },
       },
       connection.id,
-      false,
+      teamTurn,
       [],
     );
   };
@@ -316,6 +316,31 @@ describe('Provider tool-call continuation (issue #1647)', () => {
     });
     expect(harness.dispatchManagedRuntimeTool).toHaveBeenCalledOnce();
     expect(harness.textOf('turn-next')).toContain('別の質問への回答です。');
+    expect(harness.router.completeProviderTeamTurn).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['人の再開を待つだけ', false, 1],
+    ['担当が動いている', true, 2],
+  ] as const)('完了の関門: %s（差し戻し %s）', async (_name, progressing, requests) => {
+    const harness = providerTurnHarness();
+    // 再開待ちも含めた「未完」は true のまま。関門は、進んでいる作業だけを見る。
+    const hasUnfinishedTeamWork = vi
+      .fn<(taskId: string, options?: { progressingOnly?: boolean }) => boolean>()
+      .mockReturnValue(false)
+      .mockImplementationOnce((_taskId, options) =>
+        options?.progressingOnly === true ? progressing : true,
+      );
+    harness.router.teamCoordinator = { hasUnfinishedTeamWork } as never;
+    await harness.run(
+      'turn-team',
+      [
+        [text('再開待ちの理由をまとめました。'), completed],
+        ...(progressing ? [[text('まとめ直しました。'), completed] as const] : []),
+      ],
+      true,
+    );
+    expect(harness.requests).toHaveLength(requests);
     expect(harness.router.completeProviderTeamTurn).toHaveBeenCalledOnce();
   });
 });

@@ -665,6 +665,11 @@ export type TeamWaitReportsCursor = Readonly<{
   advance(seq: number): void;
 }>;
 
+/** Leader に見せた、最大の報告の番号と出来事の番号。Turn が完了した時に、ここまでを処理済みにする。 */
+export type TeamOutcomesSurfaced = (
+  seqs: Readonly<{ messageSeq: number; activitySeq: number }>,
+) => void;
+
 export type ExecuteTeamToolOptions = Readonly<{
   /** Trusted caller identity supplied by the token registration, never by model arguments. */
   requesterAgentId?: string;
@@ -681,6 +686,7 @@ export type ExecuteTeamToolOptions = Readonly<{
    * the storage: the mock path keys it off the ToolBroker's per-Turn context object (a WeakMap),
    * the MCP bridge keys it off the registered turnId. */
   waitReportsCursor?: TeamWaitReportsCursor;
+  onOutcomesSurfaced?: TeamOutcomesSurfaced;
   longPollTimeoutMs?: number;
   longPollIntervalMs?: number;
   /** Abort of the owning tool call/Turn. A long-poll stops waiting immediately (Issue #753) by
@@ -788,7 +794,11 @@ async function executeWaitReports(
     const after = cursor?.read() ?? 0;
     const reports = coordinator.listWorkerReports(taskId, after, options.requesterAgentId);
     if (reports.length > 0) {
-      cursor?.advance(Math.max(after, cursor.read(), ...reports.map((report) => report.seq)));
+      const surfaced = Math.max(...reports.map((report) => report.seq));
+      cursor?.advance(Math.max(after, cursor.read(), surfaced));
+      // Manager や Worker が自分宛ての報告を読んでも、Leader が扱ったことにはしない。
+      if (options.requesterAgentId === undefined)
+        options.onOutcomesSurfaced?.({ messageSeq: surfaced, activitySeq: 0 });
       return { ok: true, reports: reports.map(reportPayload) };
     }
     // Executions parked for a person's resume already reported and will not report again until
@@ -1353,6 +1363,9 @@ export async function executeTeamTool(
     }
     case 'team_get_status': {
       getStatusArgsSchema.parse(args);
+      // 状態には、ここまでの作業の結果が全部入る。読むのと同じ同期の処理で番号を取る。
+      if (options.requesterAgentId === undefined && options.onOutcomesSurfaced !== undefined)
+        options.onOutcomesSurfaced(coordinator.latestTeamSeqs(taskId));
       return {
         ok: true,
         team:
@@ -1399,9 +1412,32 @@ export function registerTeamTools(
   coordinator: TeamCoordinator,
   options: Pick<ExecuteTeamToolOptions, 'listModelCandidates'> & {
     modelSelectionRequired?: (context: ToolExecutionContext) => boolean;
+    /** この Turn の Leader が最後に扱った報告の番号。待ちは、その後の報告から渡す。 */
+    initialWaitCursor?: (context: ToolExecutionContext) => number;
+    onOutcomesSurfaced?: (
+      context: ToolExecutionContext,
+      seqs: Readonly<{ messageSeq: number; activitySeq: number }>,
+    ) => void;
   } = {},
 ): void {
   const modelCatalogQueried = new WeakSet<object>();
+  const reportCursors = new WeakMap<object, number>();
+  const waitCursorFor = (context: ToolExecutionContext): TeamWaitReportsCursor => ({
+    read: () => {
+      const saved = reportCursors.get(context);
+      if (saved !== undefined) return saved;
+      const initial = options.initialWaitCursor?.(context) ?? 0;
+      reportCursors.set(context, initial);
+      return initial;
+    },
+    advance: (seq) => {
+      reportCursors.set(context, seq);
+    },
+  });
+  const surfacedFor = (context: ToolExecutionContext) => ({
+    onOutcomesSurfaced: (seqs: Readonly<{ messageSeq: number; activitySeq: number }>) =>
+      options.onOutcomesSurfaced?.(context, seqs),
+  });
   // Issue #753: real (non-fixture) Turns reach these implementations through the managed tool
   // catalog (the MCP bridge dispatches a managed `team_wait_*` via the ToolBroker, never via
   // executeTeamTool's own bridge branch), so long-polling must be requested here too. Without it a
@@ -1497,7 +1533,7 @@ export function registerTeamTools(
     implementationKind: 'built-in',
     ...observesTeamOnly,
     execute: (input, context) =>
-      executeTeamTool(coordinator, context.taskId, 'team_get_status', input),
+      executeTeamTool(coordinator, context.taskId, 'team_get_status', input, surfacedFor(context)),
   });
 
   broker.registerImplementation({
@@ -1514,19 +1550,16 @@ export function registerTeamTools(
       executeTeamTool(coordinator, context.taskId, 'team_wait_events', input, {
         longPoll: longPollFor(context),
         ...(control.signal === undefined ? {} : { signal: control.signal }),
-        waitReportsCursor: {
-          read: () => reportCursors.get(context) ?? 0,
-          advance: (seq) => reportCursors.set(context, seq),
-        },
+        ...surfacedFor(context),
+        waitReportsCursor: waitCursorFor(context),
       }),
   });
 
-  // Per-Turn read cursor: `context` is the exact same frozen object for every dispatch within one
+  // Per-Turn read cursor (`waitCursorFor`): `context` is the exact same frozen object for every dispatch within one
   // Turn (see ToolBroker.startTurn), so keying a WeakMap by it scopes "already surfaced reports"
   // without new persistence state — the same technique default-tools.ts uses for command ids.
   // longPoll is false unless the Turn is a real one (see longPollFor), preserving the exact
   // synchronous, replay-since-cursor behavior the mock fixture tests pin.
-  const reportCursors = new WeakMap<object, number>();
   broker.registerImplementation({
     toolId: TEAM_WAIT_REPORTS_TOOL.toolId,
     implementationKind: 'built-in',
@@ -1535,10 +1568,8 @@ export function registerTeamTools(
       executeTeamTool(coordinator, context.taskId, 'team_wait_reports', input, {
         longPoll: longPollFor(context),
         ...(control.signal === undefined ? {} : { signal: control.signal }),
-        waitReportsCursor: {
-          read: () => reportCursors.get(context) ?? 0,
-          advance: (seq) => reportCursors.set(context, seq),
-        },
+        ...surfacedFor(context),
+        waitReportsCursor: waitCursorFor(context),
       }),
   });
 

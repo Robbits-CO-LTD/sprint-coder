@@ -33,7 +33,13 @@ const REGISTERED_TOOL_NAMES = TEAM_TOOLS.map((tool) => tool.providerName);
  * front — and describing them inline invites their use as substitutes for the sequence that makes
  * completion legible. Adding a name here should be as considered as documenting it.
  */
-const INTENTIONALLY_UNDOCUMENTED = new Set(['team_send_to_worker', 'team_wait_events']);
+const INTENTIONALLY_UNDOCUMENTED = new Set([
+  // 送信元の Agent が決まっている Manager・Worker だけに渡す道具。Leader には渡していない。
+  'team_read_messages',
+  'team_send_message',
+  'team_send_to_worker',
+  'team_wait_events',
+]);
 
 /**
  * A ceiling, not a target. The guidance is injected into every Team turn, so growth is paid on each

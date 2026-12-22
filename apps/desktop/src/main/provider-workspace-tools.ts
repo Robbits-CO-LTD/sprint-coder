@@ -683,6 +683,11 @@ type WorkspaceToolDeps = Readonly<{
   team?: {
     coordinator: TeamCoordinator;
     listModelCandidates?: ExecuteTeamToolOptions['listModelCandidates'];
+    initialWaitCursor?(context: ToolExecutionContext): number;
+    onOutcomesSurfaced?(
+      context: ToolExecutionContext,
+      seqs: Readonly<{ messageSeq: number; activitySeq: number }>,
+    ): void;
   };
   auxiliary?: Readonly<{
     /**
@@ -918,6 +923,12 @@ export class ManagedCodingHarness {
         ...(deps.team.listModelCandidates === undefined
           ? {}
           : { listModelCandidates: deps.team.listModelCandidates }),
+        ...(deps.team.initialWaitCursor === undefined
+          ? {}
+          : { initialWaitCursor: deps.team.initialWaitCursor }),
+        ...(deps.team.onOutcomesSurfaced === undefined
+          ? {}
+          : { onOutcomesSurfaced: deps.team.onOutcomesSurfaced }),
         modelSelectionRequired: (context) => {
           const key = JSON.stringify([context.taskId, context.turnId]);
           return !(
