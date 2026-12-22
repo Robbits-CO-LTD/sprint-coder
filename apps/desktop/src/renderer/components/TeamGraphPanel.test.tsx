@@ -144,6 +144,74 @@ describe('Team graph panel', () => {
     host.remove();
     vi.useRealTimers();
   });
+  it('uses shared icons in both panel sizes', () => {
+    function checkIcons() {
+      expect(document.querySelectorAll('.hive-toggle svg')).toHaveLength(1);
+      expect(document.querySelector('.hive-cell small svg')).not.toBeNull();
+      for (const icon of document.querySelectorAll(
+        '.hive-toggle svg, .hive-panel svg:not(.hive-lines)',
+      )) {
+        expect(icon.classList.contains('icon')).toBe(true);
+        expect(['14', '16']).toContain(icon.getAttribute('width'));
+        expect(icon.getAttribute('height')).toBe(icon.getAttribute('width'));
+        expect(icon.getAttribute('stroke-width')).toBe('1.5');
+        expect(icon.getAttribute('aria-hidden')).toBe('true');
+      }
+    }
+    checkIcons();
+    click('大きく表示');
+    checkIcons();
+  });
+  it('cycles the same theme colours across cells, links and log entries', () => {
+    const workers = Array.from({ length: 4 }, (_, i) => ({ ...worker, id: String(i) }));
+    const activities = workers.map(({ id }, i) => ({
+      ...hire,
+      id,
+      seq: i + 1,
+      subjectAgentId: id,
+    }));
+    act(() => useAppStore.setState({ teamByTask: { task: { ...detail, workers, activities } } }));
+    const colours = (selector: string) =>
+      [...document.querySelectorAll<HTMLElement | SVGElement>(selector)].map(
+        (el) => el.style.color,
+      );
+    const palette = [
+      'var(--text-secondary)',
+      'var(--info)',
+      'var(--ai-accent)',
+      'var(--text-secondary)',
+    ];
+    expect(colours('.hive-cell')).toEqual(['var(--text-primary)', ...palette]);
+    expect(colours('.hive-link')).toEqual(palette);
+    expect(colours('.hive-log li').reverse()).toEqual(palette);
+  });
+  it('signals busy workers only while following a healthy live subscription', () => {
+    vi.useFakeTimers();
+    const live: TeamDetail = {
+      ...detail,
+      team: { ...detail.team, state: 'active' },
+      workers: detail.workers.map((w) => (w.id === worker.id ? { ...w, state: 'busy' } : w)),
+    };
+    const running = () =>
+      [...document.querySelectorAll<SVGGElement>('.hive-link')].map((link) => link.dataset.running);
+    act(() => useAppStore.setState({ teamByTask: { task: live } }));
+    expect(running()).toEqual(['true', 'false']);
+    act(() => useAppStore.setState({ teamLoadFailedByTask: { task: true } }));
+    expect(running()).toEqual(['false', 'false']);
+    act(() => useAppStore.setState({ teamLoadFailedByTask: {} }));
+    expect(running()).toEqual(['true', 'false']);
+    click('前の記録');
+    expect(button('調査、作業中')).toBeDefined();
+    expect(running()).toEqual(['false']);
+    click('作業履歴を再生');
+    expect(running()).toEqual(['false']);
+    click('一時停止');
+    expect(running()).toEqual(['false']);
+    click('最新');
+    expect(running()).toEqual(['true', 'false']);
+    act(() => useAppStore.setState({ teamByTask: { task: detail } }));
+    expect(running()).toEqual(['false', 'false']);
+  });
   it('shows delegated work, filters the log and gives focus back on Escape', () => {
     expect(document.activeElement).toBe(button('作業グラフを閉じる'));
     expect(document.querySelectorAll('.hive-link')).toHaveLength(2);

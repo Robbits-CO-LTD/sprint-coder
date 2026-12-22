@@ -106,6 +106,25 @@ describe('colours written outside the themes', () => {
     expect(literalsOutsideThemes(sidebarCss)).toEqual([]);
   });
 
+  it('team-graph-panel.css and TeamGraphPanel.tsx have no literal colours or glow rules', () => {
+    const teamGraphCss = readFileSync(
+      join(rendererDir, 'components', 'team-graph-panel.css'),
+      'utf8',
+    );
+    const teamGraphTsx = readFileSync(
+      join(rendererDir, 'components', 'TeamGraphPanel.tsx'),
+      'utf8',
+    );
+    const plainCss = withoutComments(teamGraphCss);
+    expect(literalsOutsideThemes(teamGraphCss)).toEqual([]);
+    expect(plainCss).not.toMatch(
+      /(?<![-\w])(?:white|black)(?![-\w])|data:image\/svg\+xml|drop-shadow|hive-rotate|linear-gradient|radial-gradient/i,
+    );
+    const boxShadows = [...plainCss.matchAll(/box-shadow\s*:[^;]+;/gi)].map((m) => m[0].trim());
+    expect(boxShadows).toEqual(['box-shadow: var(--shadow-2);']);
+    expect(teamGraphTsx).not.toMatch(/['"]#[0-9a-fA-F]{3,8}['"]/);
+  });
+
   it('themes.css holds only theme blocks', () => {
     const rest = withoutComments(themesCss).replace(/\[data-theme='[a-z0-9-]+'\]\s*\{[^}]*\}/g, '');
     expect(rest.trim()).toBe('');
