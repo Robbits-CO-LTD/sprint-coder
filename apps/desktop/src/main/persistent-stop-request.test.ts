@@ -87,7 +87,7 @@ function fixture(kind = 'codex') {
       listEventsAfter: history,
       getTurnCreatedAt: turns.getTurnCreatedAt.bind(turns),
       getActiveTurnId: (taskId: string) => (taskId === input.taskId ? active : null),
-      isTeamWakeTurn: () => false,
+      isAutoStartedTurn: () => false,
       getOperationResult: lookup,
       executeOperation(
         _who: string,
