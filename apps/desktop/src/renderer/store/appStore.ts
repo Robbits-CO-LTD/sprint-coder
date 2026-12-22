@@ -1811,19 +1811,12 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         streamDetail = detail;
         lastTeamEventSeq = event.seq;
-        set((state) => {
-          // First team appearance for the selected task (leader-driven auto-promotion)
-          // pulls the user into the canvas; later updates never fight a manual close.
-          const firstAppearance =
-            state.teamByTask[taskId] == null &&
-            state.selectedTaskId === taskId &&
-            !state.teamViewOpen;
-          return {
-            teamByTask: { ...state.teamByTask, [taskId]: detail },
-            teamLoadFailedByTask: { ...state.teamLoadFailedByTask, [taskId]: false },
-            ...(firstAppearance ? { teamViewOpen: true } : {}),
-          };
-        });
+        // A Team's first appearance no longer opens the Team view by itself: Team work opens on
+        // the live stage (LiveStageHost), and the Team view stays one press away from there.
+        set((state) => ({
+          teamByTask: { ...state.teamByTask, [taskId]: detail },
+          teamLoadFailedByTask: { ...state.teamLoadFailedByTask, [taskId]: false },
+        }));
       },
       () => {
         if (live())

@@ -33,7 +33,12 @@ type AppState = ReturnType<typeof useAppStore.getState>;
 /** The Leader's lane keeps this id when a solo Turn turns into a Team, so its lane does not jump. */
 export const LEADER_LANE_ID = 'leader';
 
-export type LiveStagePhase = 'idle' | 'running' | 'waiting' | 'completed' | 'failed' | 'stopped';
+/**
+ * `running` and `waiting` are work going on. `paused` is work that only moves again when a person
+ * resumes it (after a restart of the app, or an integration that stopped): nothing is going on.
+ */
+export type LiveStagePhase =
+  'idle' | 'running' | 'waiting' | 'paused' | 'completed' | 'failed' | 'stopped';
 export type LiveStageLaneStatus = Exclude<LiveStagePhase, 'idle'>;
 
 export type LiveStageMark = {
@@ -100,6 +105,7 @@ export type LiveStageCounts = {
   lanes: number;
   running: number;
   waiting: number;
+  paused: number;
   completed: number;
   failed: number;
   stopped: number;
@@ -218,10 +224,20 @@ export function buildLiveStage(input: LiveStageInput): LiveStage {
       inWindow(epoch(worker.createdAt)),
   );
   const laneIds = new Set(laneWorkers.map(({ id }) => id));
+  // A step resumed by hand keeps its `waiting_resume` row until the scheduler admits it.
+  const resumeAdmitted = new Set(
+    (team?.missions ?? []).flatMap(({ steps }) =>
+      steps.flatMap((step) => (step.graph?.stepResumePending === true ? [step.executionId] : [])),
+    ),
+  );
   const built = laneWorkers.map((worker) => {
     const own = executionsByWorker.get(worker.id) ?? [];
     const execution = latestExecutionForWorker(own, worker.id);
-    const recorded = workerStatus(worker, execution);
+    const recorded = workerStatus(
+      worker,
+      execution,
+      execution !== null && resumeAdmitted.has(execution.id),
+    );
     const status =
       recorded === 'running' && waitingLanes.has(worker.id) ? ('waiting' as const) : recorded;
     const activities = activitiesByWorker.get(worker.id) ?? [];
@@ -243,7 +259,7 @@ export function buildLiveStage(input: LiveStageInput): LiveStage {
       model: worker.requestedModel,
       status,
       startedAt,
-      endedAt: isUnfinished(status)
+      endedAt: !hasEnded(status)
         ? null
         : notBefore(
             // The stop can be much later than the work: re-forming a Team archives its old Workers.
@@ -264,7 +280,7 @@ export function buildLiveStage(input: LiveStageInput): LiveStage {
     // A Worker merely standing by is waiting too, but it is no reason to call the work unfinished.
     const unfinished =
       status === 'running' ||
-      (isUnfinished(status) && execution !== null && !isTerminalExecutionState(execution.state));
+      (status === 'waiting' && execution !== null && !isTerminalExecutionState(execution.state));
     return { lane, unfinished };
   });
 
@@ -307,6 +323,7 @@ export function buildLiveStage(input: LiveStageInput): LiveStage {
   const phase = stagePhase(
     leaderStatus,
     built.map(({ lane, unfinished }) => ({ status: lane.status, unfinished })),
+    approvals.length > 0,
   );
   const startedAt = windowStart ?? min(lanes.map((lane) => lane.startedAt));
   const assignments = [...executionsByWorker.values()].flat();
@@ -317,7 +334,7 @@ export function buildLiveStage(input: LiveStageInput): LiveStage {
     title: input.title,
     startedAt,
     endedAt:
-      phase === 'idle' || isUnfinished(phase)
+      phase === 'idle' || !hasEnded(phase)
         ? null
         : notBefore(stageEnd(leaderStatus, leaderEnd, lanes), startedAt),
     phase,
@@ -328,6 +345,7 @@ export function buildLiveStage(input: LiveStageInput): LiveStage {
       lanes: lanes.length,
       running: laneCount('running'),
       waiting: laneCount('waiting'),
+      paused: laneCount('paused'),
       completed: laneCount('completed'),
       failed: laneCount('failed'),
       stopped: laneCount('stopped'),
@@ -405,8 +423,8 @@ function isLive(turn: TurnRuntimeState): boolean {
   return turn.status === 'running' || turn.status === 'canceling';
 }
 
-function isUnfinished(status: LiveStageLaneStatus): boolean {
-  return status === 'running' || status === 'waiting';
+function hasEnded(status: LiveStageLaneStatus): boolean {
+  return status === 'completed' || status === 'failed' || status === 'stopped';
 }
 
 function turnStatus(
@@ -428,7 +446,10 @@ function turnStatus(
     : null;
 }
 
-function executionStatus(execution: TeamExecutionSummary): LiveStageLaneStatus {
+function executionStatus(
+  execution: TeamExecutionSummary,
+  resumeAdmitted: boolean,
+): LiveStageLaneStatus {
   switch (execution.state) {
     case 'completed':
     case 'failed':
@@ -436,37 +457,43 @@ function executionStatus(execution: TeamExecutionSummary): LiveStageLaneStatus {
     case 'canceled':
       return 'stopped';
     default:
-      return execution.state === 'running' || executionWorkPhase(execution) !== null
-        ? 'running'
-        : 'waiting';
+      if (execution.state === 'running' || executionWorkPhase(execution) !== null) return 'running';
+      // Parked until a person resumes it. Once resumed it only waits for its turn.
+      return execution.state === 'waiting_resume' && !resumeAdmitted ? 'paused' : 'waiting';
   }
 }
 
 function workerStatus(
   worker: WorkerSummary,
   execution: TeamExecutionSummary | null,
+  resumeAdmitted: boolean,
 ): LiveStageLaneStatus {
   if (worker.state === 'failed') return 'failed';
   if (worker.state === 'done') return 'completed';
   // A Worker dismissed after its work finished still finished it.
   if (worker.state === 'stopped')
     return execution !== null && isTerminalExecutionState(execution.state)
-      ? executionStatus(execution)
+      ? executionStatus(execution, resumeAdmitted)
       : 'stopped';
   if (execution === null || isTerminalExecutionState(execution.state)) {
     if (worker.state === 'busy') return 'running';
-    return execution === null ? 'waiting' : executionStatus(execution);
+    return execution === null ? 'waiting' : executionStatus(execution, resumeAdmitted);
   }
-  return executionStatus(execution);
+  return executionStatus(execution, resumeAdmitted);
 }
 
 function stagePhase(
   leader: LiveStageLaneStatus | null,
   workers: readonly { status: LiveStageLaneStatus | null; unfinished: boolean }[],
+  awaitingApproval: boolean,
 ): LiveStagePhase {
   if (leader === 'running' || workers.some(({ status }) => status === 'running')) return 'running';
-  if (leader === 'waiting' || leader === 'failed' || leader === 'stopped') return leader;
-  if (workers.some(({ unfinished }) => unfinished)) return 'waiting';
+  // However the Leader's Turn ended, work is still going on while a Worker has some left or an
+  // approval is open: a Worker's approval belongs to its own Turn and outlives the Leader's.
+  if (awaitingApproval || leader === 'waiting' || workers.some(({ unfinished }) => unfinished))
+    return 'waiting';
+  if (leader === 'failed' || leader === 'stopped') return leader;
+  if (workers.some(({ status }) => status === 'paused')) return 'paused';
   if (leader !== null) return leader;
   for (const status of ['failed', 'completed', 'stopped'] as const)
     if (workers.some((worker) => worker.status === status)) return status;

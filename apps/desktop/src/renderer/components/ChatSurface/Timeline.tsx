@@ -28,7 +28,7 @@ import {
   WORK_PHASE_LABELS,
 } from '../../lib/team-execution-display';
 import { TeamActivityCard, TeamActivityGroup } from '../TeamActivityCard';
-import { ArrowDown, ArrowUp } from '../icons';
+import { ArrowDown } from '../icons';
 import { MessageBubble, OrderedReply } from '../MessageBubble';
 import { RunCard } from '../RunCard';
 import { ApprovalCard } from '../ApprovalCard';
@@ -50,7 +50,7 @@ import {
   summarizeRuntimeChanges,
   type WorkspaceChangeSummary,
 } from '../../lib/workspace-change-summary';
-import sprintCoderIcon from '../../../../assets/sprint-coder-icon-master-v1.png';
+import { StageStart } from '../LiveStage/StageStart';
 import { GraphTaskContext } from '../GraphTaskContext';
 import { InlineGraphCard } from '../InlineGraphCard';
 import { requestOpenProviderSettings } from '../../lib/settings-navigation';
@@ -81,11 +81,6 @@ const TURN_FAILURE_TEXT: Record<TurnFailureReason, string> = {
     '選択したCLIで処理を完了できませんでした。CLIの動作を確認して、もう一度お試しください。',
 };
 
-const WORKSPACE_SUGGESTIONS = ['変更をテストして、結果を要約して', 'このリポジトリの構成を教えて'];
-const CHAT_SUGGESTIONS = [
-  '仕事の優先順位を整理する方法を教えて',
-  '説明を分かりやすくするコツを教えて',
-];
 const NO_MESSAGES: ChatMessage[] = [];
 const NO_SUPPLEMENTS: ModelSupplementRows = [];
 const NO_SEARCHES: WebSearchHistoryRows = [];
@@ -936,51 +931,34 @@ export function Timeline({
             </p>
           )}
           {isEmpty && (
-            <section
-              className="empty-state timeline-welcome"
-              aria-labelledby="timeline-welcome-title"
+            <StageStart
+              kind={hasWorkspace ? 'workspace' : 'chat'}
+              lead={
+                hasWorkspace
+                  ? '相談のほか、作業フォルダーのファイルを調べたり編集したりできます。作業が始まると、進み具合を進行画面で追えます。操作の確認は権限の設定に従います。'
+                  : '文章の下書きや考えの整理など、ファイルを使わない相談ができます。'
+              }
+              onPick={(text) => {
+                setDraft(taskId, text);
+                requestAnimationFrame(() =>
+                  scrollRef.current
+                    ?.closest('.surface')
+                    ?.querySelector<HTMLElement>('[data-testid="composer-textarea"]')
+                    ?.focus(),
+                );
+              }}
             >
-              <div className="timeline-welcome-content">
-                <div className="timeline-welcome-mark" aria-hidden="true">
-                  <img src={sprintCoderIcon} alt="" draggable={false} />
-                </div>
-                <div className="timeline-welcome-copy">
-                  <p className="timeline-welcome-kicker">Sprint Coder</p>
-                  <h2 id="timeline-welcome-title">コードの調査や編集を依頼する</h2>
+              {!hasWorkspace && (
+                <>
                   <p>
-                    {hasWorkspace
-                      ? '相談のほか、作業フォルダーのファイルを調べたり編集したりできます。操作の確認は権限の設定に従います。'
-                      : '文章の下書きや考えの整理など、ファイルを使わない相談ができます。'}
+                    {commandsAvailable
+                      ? '作業フォルダーを選ぶと、ファイルとコマンドを使えます。'
+                      : '作業フォルダーを選ぶと、ファイルを使えます。'}
                   </p>
-                  {!hasWorkspace && (
-                    <>
-                      <p>
-                        {commandsAvailable
-                          ? '作業フォルダーを選ぶと、ファイルとコマンドを使えます。'
-                          : '作業フォルダーを選ぶと、ファイルを使えます。'}
-                      </p>
-                      {hasProject && <WorkspaceFolderButton taskId={taskId} />}
-                    </>
-                  )}
-                </div>
-                <div className="timeline-welcome-actions" aria-label="入力例">
-                  <span className="timeline-welcome-actions-label">入力例</span>
-                  <div className="timeline-welcome-suggestions">
-                    {(hasWorkspace ? WORKSPACE_SUGGESTIONS : CHAT_SUGGESTIONS).map((s) => (
-                      <button
-                        key={s}
-                        type="button"
-                        className="timeline-welcome-suggestion"
-                        onClick={() => setDraft(taskId, s)}
-                      >
-                        <span>{s}</span>
-                        <ArrowUp size={16} className="timeline-welcome-suggestion-arrow" />
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </section>
+                  {hasProject && <WorkspaceFolderButton taskId={taskId} />}
+                </>
+              )}
+            </StageStart>
           )}
 
           {activityGroups.leading.map((activity) => (

@@ -520,9 +520,9 @@ describe('buildLiveStage with a Team', () => {
 
   it('stays unfinished after the Leader ends while work waits, but not for an idle Worker', () => {
     const finished = turn({ status: 'completed', finishedAt: ms(9) });
-    const parked = execution('w', { state: 'waiting_resume' });
+    const queued = execution('w', { state: 'queued', startedAt: null });
     const idle = worker('w', { state: 'ready' });
-    expect(buildLiveStage(input({ turn: finished, team: team([idle], [parked]) }))).toMatchObject({
+    expect(buildLiveStage(input({ turn: finished, team: team([idle], [queued]) }))).toMatchObject({
       phase: 'waiting',
       endedAt: null,
     });
@@ -532,6 +532,105 @@ describe('buildLiveStage with a Team', () => {
     expect(
       buildLiveStage(input({ turn: finished, team: team([worker('w')], [execution('w')]) })).phase,
     ).toBe('running');
+  });
+
+  it('keeps an open approval answerable however the Leader ended', () => {
+    // A Worker's approval belongs to its own Turn, so it outlives a Leader that failed or stopped.
+    const waiting = team([worker('w1')], [execution('w1')]);
+    for (const [outcome, status] of [
+      ['failed', 'failed'],
+      ['canceled', 'stopped'],
+    ] as const) {
+      const stage = buildLiveStage(
+        input({
+          turn: turn({ status: outcome, finishedAt: ms(9) }),
+          approvals: [approval('a', '担当 w1')],
+          team: waiting,
+        }),
+      );
+      expect(stage).toMatchObject({ phase: 'waiting', endedAt: null });
+      expect(stage.approvals).toHaveLength(1);
+      expect(lane(stage, LEADER_LANE_ID)?.status).toBe(status);
+      expect(lane(stage, 'w1')?.status).toBe('waiting');
+    }
+    // Also when the approval names no lane on stage, and when the Worker left only queued work.
+    expect(
+      buildLiveStage(
+        input({
+          turn: turn({ status: 'failed', finishedAt: ms(9) }),
+          approvals: [approval('a', '別の担当')],
+          team: team([worker('w1', { state: 'done' })], [execution('w1', done(5))]),
+        }),
+      ).phase,
+    ).toBe('waiting');
+    expect(
+      buildLiveStage(
+        input({
+          turn: turn({ status: 'failed', finishedAt: ms(9) }),
+          team: team([worker('w1', { state: 'ready' })], [execution('w1', { state: 'queued' })]),
+        }),
+      ).phase,
+    ).toBe('waiting');
+    // With nothing left open, the Leader's own end is the stage's.
+    expect(
+      buildLiveStage(
+        input({
+          turn: turn({ status: 'failed', finishedAt: ms(9) }),
+          team: team([worker('w1', { state: 'done' })], [execution('w1', done(5))]),
+        }),
+      ).phase,
+    ).toBe('failed');
+  });
+
+  it('counts the Workers that fell short when the Leader ends well', () => {
+    const lost = { state: 'failed', completedAt: iso(6) } as const;
+    const stage = buildLiveStage(
+      input({
+        turn: turn({ status: 'completed', finishedAt: ms(9) }),
+        team: team(
+          [worker('w1', { state: 'failed' }), worker('w2', { state: 'failed' })],
+          [execution('w1', lost), execution('w2', lost)],
+        ),
+      }),
+    );
+    expect(stage.phase).toBe('completed');
+    expect(stage.counts).toMatchObject({ failed: 2, completed: 1, assignmentsCompleted: 0 });
+    expect(lane(stage, 'w1')?.status).toBe('failed');
+  });
+
+  it('calls work parked for a resume paused, not going on', () => {
+    const finished = turn({ status: 'completed', finishedAt: ms(9) });
+    const parked = execution('w', { state: 'waiting_resume' });
+    const idle = worker('w', { state: 'ready' });
+    const stage = buildLiveStage(input({ turn: finished, team: team([idle], [parked]) }));
+    expect(stage).toMatchObject({ phase: 'paused', endedAt: null });
+    expect(lane(stage, 'w')).toMatchObject({ status: 'paused', endedAt: null });
+    expect(stage.counts).toMatchObject({ paused: 1, waiting: 0, running: 0 });
+    // A Worker that still appears busy is parked all the same: its execution is the record.
+    expect(
+      buildLiveStage(input({ turn: finished, team: team([worker('w')], [parked]) })).phase,
+    ).toBe('paused');
+    // The Leader's own failure or stop is the bigger news; the parked Worker stays on its lane.
+    const failed = buildLiveStage(
+      input({ turn: turn({ status: 'failed', finishedAt: ms(9) }), team: team([idle], [parked]) }),
+    );
+    expect(failed.phase).toBe('failed');
+    expect(lane(failed, 'w')?.status).toBe('paused');
+    // An integration going on is work, and so is a step a person has already resumed.
+    const integrating = execution('w', {
+      state: 'waiting_resume',
+      isolation: { phase: 'integrating' } as TeamExecutionSummary['isolation'],
+    });
+    expect(buildLiveStage(input({ turn: finished, team: team([idle], [integrating]) })).phase).toBe(
+      'running',
+    );
+    const resumed: TeamDetail = {
+      ...team([idle], [parked]),
+      missions: [
+        { steps: [{ executionId: parked.id, graph: { stepResumePending: true } }] },
+      ] as unknown as TeamDetail['missions'],
+    };
+    expect(buildLiveStage(input({ turn: finished, team: resumed })).phase).toBe('waiting');
   });
 
   it('credits a Worker with its files, and nobody with a command that has no name on it', () => {

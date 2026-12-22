@@ -65,9 +65,16 @@ it('offers conversation starters without a separate folder button when no Projec
   await act(async () => root.render(<Timeline taskId={task.id} />));
 
   expect(container.textContent).toContain('作業フォルダーを選ぶと、ファイルとコマンドを使えます');
-  expect(container.textContent).not.toContain('このリポジトリの構成を教えて');
-  await act(async () => button('仕事の優先順位を整理する方法を教えて')?.click());
-  expect(useAppStore.getState().draftByTask[task.id]).toBe('仕事の優先順位を整理する方法を教えて');
+  expect(container.textContent).not.toContain('このリポジトリの構成');
+  const examples = [...container.querySelectorAll<HTMLElement>('[data-testid="stage-example"]')];
+  expect(examples).toHaveLength(4);
+  const example = examples.find((candidate) => candidate.textContent?.includes('文章を整える'));
+  await act(async () => example?.click());
+  // An example only fills the input; sending stays with the person.
+  expect(useAppStore.getState().draftByTask[task.id]).toBe(
+    '次の文章を、意味を変えずに読みやすく直して。\n文章: ',
+  );
+  expect(useAppStore.getState().messagesByTask[task.id] ?? []).toHaveLength(0);
 
   expect(button('作業フォルダーを選ぶ')).toBeUndefined();
 });

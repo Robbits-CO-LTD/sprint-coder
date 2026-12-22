@@ -1,0 +1,347 @@
+import type { LiveStage, LiveStageLane, LiveStageLaneStatus, LiveStagePhase } from './live-stage';
+
+// What the live stage shows, worked out from its state: the words, the time axis and how light the
+// sky is. Pure functions, so the picture and the text can be checked without a window.
+
+const MINUTE = 60_000;
+
+export type Rgb = readonly [number, number, number];
+
+/** `13:05`, in the person's own time zone. */
+export function clockText(at: number): string {
+  const date = new Date(at);
+  return `${date.getHours()}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
+export function spanText(ms: number): string {
+  const minutes = Math.floor(Math.max(0, ms) / MINUTE);
+  if (minutes < 1) return '1分未満';
+  const hours = Math.floor(minutes / 60);
+  return hours > 0 ? `${hours}時間${minutes % 60}分` : `${minutes}分`;
+}
+
+export function isLivePhase(phase: LiveStagePhase): boolean {
+  return phase === 'running' || phase === 'waiting';
+}
+
+/**
+ * The right end of the time axis: the clock while work goes on, the recorded end after it. Work
+ * that ended at an unrecorded time ends, on the axis, at the last thing any record dates.
+ */
+export function stageAxisEnd(stage: LiveStage, now: number): number {
+  if (isLivePhase(stage.phase)) return Math.max(now, stage.startedAt ?? now);
+  if (stage.endedAt !== null) return stage.endedAt;
+  let last = stage.startedAt ?? now;
+  for (const lane of stage.lanes) {
+    if (lane.endedAt !== null) last = Math.max(last, lane.endedAt);
+    const mark = lane.marks.at(-1);
+    if (mark !== undefined) last = Math.max(last, mark.at);
+  }
+  return last;
+}
+
+/** The axis never covers less than this, so the first minutes do not stretch across the screen. */
+export const MIN_AXIS_SPAN = 10 * MINUTE;
+
+export function axisSpan(start: number, end: number): number {
+  return Math.max(end - start, MIN_AXIS_SPAN);
+}
+
+/** Round clock times between the two ends, as fractions of the axis. At most `limit` of them. */
+export function axisTicks(
+  start: number,
+  end: number,
+  limit: number,
+): { at: number; fraction: number }[] {
+  const span = axisSpan(start, end);
+  const step =
+    [5, 10, 15, 30, 60, 120, 240, 480].find((minutes) => span / (minutes * MINUTE) <= limit) ??
+    1440;
+  const first = new Date(start);
+  first.setSeconds(0, 0);
+  first.setMinutes(Math.ceil((first.getMinutes() + 1) / step) * step);
+  const ticks: { at: number; fraction: number }[] = [];
+  // Kept clear of both ends, where the start and the present are written.
+  for (let at = first.getTime(); at < end - span * 0.2; at += step * MINUTE)
+    if (at > start + span * 0.22) ticks.push({ at, fraction: (at - start) / span });
+  return ticks;
+}
+
+const LANE_STATUS_TEXT: Record<LiveStageLaneStatus, string> = {
+  running: '進行中',
+  waiting: '待機中',
+  paused: '再開待ち',
+  completed: '終了',
+  failed: '失敗',
+  stopped: '停止',
+};
+
+export function laneStatusText(lane: LiveStageLane, awaitingApproval: boolean): string {
+  if (lane.status === null) return '記録なし';
+  return lane.status === 'waiting' && awaitingApproval ? '承認待ち' : LANE_STATUS_TEXT[lane.status];
+}
+
+/** When the lane worked, as far as the records say. Empty when nothing is dated. */
+export function laneTimeText(lane: LiveStageLane, axisEnd: number): string {
+  if (lane.startedAt === null) return '';
+  if (lane.endedAt !== null)
+    return `${clockText(lane.startedAt)}–${clockText(lane.endedAt)} · ${spanText(lane.endedAt - lane.startedAt)}`;
+  if (lane.status === 'running' || lane.status === 'waiting')
+    return `${clockText(lane.startedAt)} から · ${spanText(axisEnd - lane.startedAt)}`;
+  return `${clockText(lane.startedAt)} から`;
+}
+
+export function laneModelText(lane: LiveStageLane): string {
+  const role =
+    lane.role === 'leader' ? 'まとめ役' : lane.role === 'manager' ? '取りまとめ' : '担当';
+  return lane.model === null ? role : `${role} · ${lane.model}`;
+}
+
+const COMPACT_ROW = 34;
+/** Lanes beyond this many are drawn as one short line each. */
+export const COMPACT_LANES = 12;
+/** Up to this many lanes, the stage has room to spare and shows everything larger. */
+export const FEW_LANES = 3;
+
+/**
+ * How tall one lane's row is. Few lanes share the height they are given, up to a row that still
+ * reads as a row; many lanes become short lines and scroll.
+ */
+export function laneRowHeight(count: number, available: number): number {
+  if (count > COMPACT_LANES) return COMPACT_ROW;
+  // One to three lanes get the tallest rows: there is the room, and each lane says more in it.
+  const tallest = count <= FEW_LANES ? 128 : 104;
+  return Math.max(52, Math.min(tallest, Math.floor(available / Math.max(1, count))));
+}
+
+export type StageSkyLight = {
+  /** 0 is night and 1 is full daylight. */
+  light: number;
+  /** 1 only once the work is complete and no Worker fell short: the sun is up. */
+  sun: number;
+  /** Workers that finished, out of the Workers on stage. Null without a Team. */
+  finished: { done: number; total: number } | null;
+};
+
+export type StageShortfall = { failed: number; stopped: number; paused: number };
+
+/**
+ * The Workers that did not finish their work. The Leader's Turn can end well all the same, so a
+ * completed stage has to say this itself. Null when there is none.
+ */
+export function stageShortfall(stage: LiveStage): StageShortfall | null {
+  const count = (status: LiveStageLaneStatus) =>
+    stage.lanes.filter((lane) => lane.role !== 'leader' && lane.status === status).length;
+  const shortfall = { failed: count('failed'), stopped: count('stopped'), paused: count('paused') };
+  return shortfall.failed + shortfall.stopped + shortfall.paused > 0 ? shortfall : null;
+}
+
+/** `失敗した担当 2 · 止まった担当 1`. */
+export function shortfallText({ failed, stopped, paused }: StageShortfall): string {
+  return [
+    failed > 0 ? `失敗した担当 ${failed}` : '',
+    stopped > 0 ? `止まった担当 ${stopped}` : '',
+    paused > 0 ? `再開待ちの担当 ${paused}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+const NIGHT = 0.06;
+
+/**
+ * How light the sky is. It follows the one fraction the records hold: how many of the Workers have
+ * finished. It is not an estimate of how much work is left, and a solo Turn has no such fraction,
+ * so its sky stays dark until the Turn is over. Half the Workers done is already past half the way
+ * to dawn, so the change shows early.
+ */
+export function stageSkyLight(stage: LiveStage): StageSkyLight {
+  const workers = stage.lanes.filter(({ role }) => role !== 'leader');
+  const done = workers.filter(({ status }) => status === 'completed').length;
+  const finished = workers.length > 0 ? { done, total: workers.length } : null;
+  const rising =
+    finished === null ? NIGHT : NIGHT + 0.8 * Math.pow(finished.done / finished.total, 0.8);
+  // Full daylight and the sun say "all of it is done": not over a Worker that failed or stopped.
+  if (stage.phase === 'completed')
+    return stageShortfall(stage) === null
+      ? { light: 1, sun: 1, finished }
+      : { light: rising, sun: 0, finished };
+  if (stage.phase === 'idle') return { light: NIGHT, sun: 0, finished };
+  // Work that stopped short keeps the sky it had reached, dimmed.
+  const light = isLivePhase(stage.phase) ? rising : Math.max(NIGHT, rising * 0.55);
+  return { light, sun: 0, finished };
+}
+
+export type StageScheme = 'dark' | 'light';
+export type StageSkyTheme = 'black' | 'gray' | 'white';
+
+/** The stage's own text colours. Chosen with the sky below, and checked against it by a test. */
+export const STAGE_INK: Record<
+  StageScheme,
+  Readonly<{
+    ink: string;
+    mute: string;
+    run: string;
+    ok: string;
+    wait: string;
+    ng: string;
+  }>
+> = {
+  dark: {
+    ink: '#eef1fb',
+    mute: '#c3cbe0',
+    run: '#9bd8ff',
+    ok: '#8fe3b7',
+    wait: '#ffcf8a',
+    ng: '#ffa8a8',
+  },
+  light: {
+    ink: '#131a2c',
+    mute: '#414a63',
+    run: '#0a568a',
+    ok: '#0b6039',
+    wait: '#6f4300',
+    ng: '#96201a',
+  },
+};
+
+type SkyStops = Readonly<{ top: Rgb; mid: Rgb; low: Rgb; horizon: Rgb; ground: Rgb }>;
+
+export type StageSkyPalette = Readonly<{
+  scheme: StageScheme;
+  night: SkyStops;
+  dawn: SkyStops;
+  sun: Rgb;
+  glow: Rgb;
+  stars: boolean;
+}>;
+
+const DARK_DAWN: SkyStops = {
+  top: [30, 36, 96],
+  mid: [66, 54, 128],
+  low: [92, 60, 132],
+  horizon: [246, 150, 92],
+  ground: [18, 18, 34],
+};
+
+/**
+ * The sky of each theme, night and dawn. `top`, `mid` and `low` are painted behind text, so every
+ * mix of them keeps the stage's text at WCAG AA; `horizon` is brighter and is only ever painted
+ * below the last line of text.
+ */
+export const STAGE_SKY: Record<StageSkyTheme, StageSkyPalette> = {
+  black: {
+    scheme: 'dark',
+    night: {
+      top: [9, 10, 18],
+      mid: [13, 15, 30],
+      low: [20, 22, 48],
+      horizon: [34, 34, 74],
+      ground: [10, 10, 15],
+    },
+    dawn: DARK_DAWN,
+    sun: [255, 228, 176],
+    glow: [255, 170, 96],
+    stars: true,
+  },
+  gray: {
+    scheme: 'dark',
+    night: {
+      top: [36, 37, 46],
+      mid: [38, 40, 56],
+      low: [44, 44, 70],
+      horizon: [58, 56, 92],
+      ground: [32, 32, 38],
+    },
+    dawn: DARK_DAWN,
+    sun: [255, 228, 176],
+    glow: [255, 170, 96],
+    stars: true,
+  },
+  white: {
+    scheme: 'light',
+    night: {
+      top: [226, 230, 238],
+      mid: [220, 224, 234],
+      low: [212, 217, 229],
+      horizon: [204, 209, 222],
+      ground: [208, 213, 224],
+    },
+    dawn: {
+      top: [206, 222, 250],
+      mid: [234, 226, 244],
+      low: [255, 214, 186],
+      horizon: [255, 176, 110],
+      ground: [236, 228, 216],
+    },
+    sun: [255, 250, 235],
+    glow: [255, 170, 84],
+    stars: false,
+  },
+};
+
+export function mixRgb(from: Rgb, to: Rgb, amount: number): Rgb {
+  return [
+    from[0] + (to[0] - from[0]) * amount,
+    from[1] + (to[1] - from[1]) * amount,
+    from[2] + (to[2] - from[2]) * amount,
+  ];
+}
+
+/** The sky's colours at one lightness. */
+export function stageSkyStops(palette: StageSkyPalette, light: number): SkyStops {
+  const amount = Math.max(0, Math.min(1, light));
+  const { night, dawn } = palette;
+  return {
+    top: mixRgb(night.top, dawn.top, amount),
+    mid: mixRgb(night.mid, dawn.mid, amount),
+    low: mixRgb(night.low, dawn.low, amount),
+    horizon: mixRgb(night.horizon, dawn.horizon, amount),
+    ground: mixRgb(night.ground, dawn.ground, amount),
+  };
+}
+
+export type StageExample = { title: string; text: string };
+
+/**
+ * Ways to ask, for the empty stage. Choosing one only puts its text in the input: nothing is sent.
+ * They are everyday requests on purpose, the same for a product at work and for a hobby project.
+ */
+export const STAGE_EXAMPLES: Record<'workspace' | 'chat', readonly StageExample[]> = {
+  workspace: [
+    {
+      title: '不具合を直す',
+      text: '次の不具合を直して。原因を調べてから直し、関係するテストを走らせて結果を教えて。\n不具合: ',
+    },
+    {
+      title: '機能を足す',
+      text: '次の機能を足して。先に進め方を示し、実装の後に型の検査とテストを走らせて。\n機能: ',
+    },
+    {
+      title: '調べてまとめる',
+      text: 'このリポジトリの構成と、主な処理の流れを調べて、要点をまとめて。',
+    },
+    {
+      title: 'テストして見直す',
+      text: '直近の変更を見直して、足りないテストを足し、テストを走らせて結果を要約して。',
+    },
+  ],
+  chat: [
+    {
+      title: '文章を整える',
+      text: '次の文章を、意味を変えずに読みやすく直して。\n文章: ',
+    },
+    {
+      title: '考えを整理する',
+      text: '次の件について、選択肢と、それぞれの良い点・悪い点を整理して。\n件: ',
+    },
+    {
+      title: '手順を作る',
+      text: '次の作業の手順を、抜けのないチェックリストにして。\n作業: ',
+    },
+    {
+      title: '説明してもらう',
+      text: '次の言葉を、前提の知識がない人にも分かるように説明して。\n言葉: ',
+    },
+  ],
+};
