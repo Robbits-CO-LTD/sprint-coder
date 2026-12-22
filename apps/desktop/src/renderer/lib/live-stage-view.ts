@@ -1,3 +1,4 @@
+import type { UnnamedFiles } from './live-stage-files';
 import type {
   LiveStage,
   LiveStageArtifact,
@@ -169,10 +170,41 @@ export function commandCountsText({ counts }: LiveStage): string {
     : `正常終了 ${counts.checksPassed}`;
 }
 
+/** `3件`, or `3件以上` where the record says there may be more than what is certain. */
+export function amountText(count: number, atLeast: boolean, unit = ''): string {
+  return `${count}${unit}${atLeast ? '以上' : ''}`;
+}
+
+/** What a changed file is called. A file that is gone is one, and is said to be gone. */
+export function fileWord({ deleted }: Pick<LiveStageArtifact, 'deleted'>): string {
+  return deleted === true ? '削除したファイル' : '変わったファイル';
+}
+
+/** Whether there may be more changed files than `counts.files`. */
+export function filesAtLeast({ unnamedFiles }: LiveStage): boolean {
+  return unnamedFiles.some(({ atLeast }) => atLeast);
+}
+
+/** Everything that has arrived, the files that are only counted included. */
+export function arrivedText(stage: LiveStage, unit = ''): string {
+  const unnamed = stage.unnamedFiles.reduce((sum, { count }) => sum + count, 0);
+  return amountText(stage.artifacts.length + unnamed, filesAtLeast(stage), unit);
+}
+
+/** The line under a list of files for those its record counts without naming. */
+export function unnamedFilesText(unnamed: readonly UnnamedFiles[]): string {
+  const count = unnamed.reduce((sum, item) => sum + item.count, 0);
+  const atLeast = unnamed.some((item) => item.atLeast);
+  if (count > 0) return `ほか、名前の記録がないファイル ${amountText(count, atLeast, '件')}`;
+  return atLeast ? 'ほかにも、名前の記録がないファイルがあるかもしれません' : '';
+}
+
 export type StageFileGroup = {
   /** A lane id; null gathers the files no record credits to a lane. */
   by: string | null;
   files: LiveStageArtifact[];
+  /** Those of the same lane its record only counts. */
+  unnamed: UnnamedFiles | null;
 };
 
 /** The changed files under the lane that changed them, in the lanes' order. Uncredited ones last. */
@@ -185,17 +217,24 @@ export function stageFileGroups(stage: LiveStage): StageFileGroup[] {
     (groups.get(artifact.by) ?? loose).push(artifact);
   }
   return [
-    ...[...groups].flatMap(([by, files]) => (files.length > 0 ? [{ by, files }] : [])),
-    ...(loose.length > 0 ? [{ by: null, files: loose }] : []),
+    ...[...groups].flatMap(([by, files]) => {
+      const unnamed = stage.unnamedFiles.find((item) => item.by === by) ?? null;
+      return files.length > 0 || unnamed !== null ? [{ by, files, unnamed }] : [];
+    }),
+    ...(loose.length > 0 ? [{ by: null, files: loose, unnamed: null }] : []),
   ];
 }
 
-/** `src/pages/` and `Form.tsx`: the name is what is read first, so it is shown apart. */
+/**
+ * `src/pages/` and `Form.tsx`: the name is what is read first, so it is shown apart. The workspace
+ * folder a path may begin with (`formatWorkspaceDisplayPath`) stands with the folders.
+ */
 export function splitPath(path: string): { dir: string; name: string } {
-  const cut = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  const folder = path.lastIndexOf(' › ');
+  const cut = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'), folder < 0 ? -1 : folder + 2);
   return cut < 0 || cut === path.length - 1
     ? { dir: '', name: path }
-    : { dir: path.slice(0, cut + 1), name: path.slice(cut + 1) };
+    : { dir: path.slice(0, cut + 1).trimEnd(), name: path.slice(cut + 1) };
 }
 
 const LANE_STATUS_TEXT: Record<LiveStageLaneStatus, string> = {

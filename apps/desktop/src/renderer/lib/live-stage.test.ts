@@ -278,7 +278,7 @@ describe('buildLiveStage without a Team', () => {
       latest: expect.any(String),
     });
     expect(stage.artifacts.map(({ kind, label, at, ok }) => [kind, label, at, ok])).toEqual([
-      ['file', 'a.ts', null, null],
+      ['file', 'R › a.ts', null, null],
       ['check', 'npm.cmd test', ms(2), true],
       ['image', '画像', ms(3), null],
       ['check', 'npm.cmd test', ms(4), false],
@@ -622,7 +622,11 @@ describe('buildLiveStage with a Team', () => {
     // An integration going on is work, and so is a step a person has already resumed.
     const integrating = execution('w', {
       state: 'waiting_resume',
-      isolation: { phase: 'integrating' } as TeamExecutionSummary['isolation'],
+      isolation: {
+        phase: 'integrating',
+        repositories: [],
+        roots: [],
+      } as unknown as TeamExecutionSummary['isolation'],
     });
     expect(buildLiveStage(input({ turn: finished, team: team([idle], [integrating]) })).phase).toBe(
       'running',
@@ -904,7 +908,8 @@ describe('buildLiveStage with a Team', () => {
     );
     expect(stage.artifacts.map(({ label, by, at }) => [label, by, at])).toEqual([
       ['npm.cmd test', null, ms(2)],
-      ['src/a.ts ほか2件', 'log', ms(4)],
+      ['src/a.ts', 'log', ms(4)],
+      ['src/b.ts', 'log', ms(5)],
       ['src/c.ts', 'git', ms(8)],
     ]);
     expect(lane(stage, 'log')?.latest).toBe('削除 src/b.ts');
@@ -926,6 +931,271 @@ describe('buildLiveStage with a Team', () => {
     expect(lane(stage, 'w')).toMatchObject({ startedAt: ms(5), endedAt: ms(5) });
     expect(stage.counts.assignments).toBe(1);
     expect(JSON.parse(JSON.stringify(stage))).toEqual(stage);
+  });
+});
+
+describe('the changed files', () => {
+  type Change = LiveStageInput['fileChanges'][number]['changes'][number];
+  const change = (path: string, kind: Change['kind'], root = 'R'): Change => ({
+    rootId: root,
+    rootLabel: root,
+    path,
+    kind,
+  });
+  const solo = (...steps: Change[][]) =>
+    buildLiveStage(
+      input({
+        turn: turn(),
+        fileChanges: steps.map((changes, seq) => ({ seq, turnId: 'turn-1', changes })),
+      }),
+    );
+  const named = (stage: ReturnType<typeof buildLiveStage>) =>
+    stage.artifacts
+      .filter(({ kind }) => kind === 'file')
+      .map(({ label, deleted }) => (deleted ? `削除 ${label}` : label));
+  const isolation = (
+    roots: { label: string; sourcePath: string; ordinal: number }[],
+    changed: Record<number, string[]>,
+  ) =>
+    ({
+      phase: 'completed',
+      resumeKind: null,
+      repositories: Object.entries(changed).map(([ordinal, changedFiles]) => ({
+        ordinal: Number(ordinal),
+        repoPath: `C:\\repo${ordinal}`,
+        worktreePath: `C:\\t${ordinal}`,
+        baseHead: 'a'.repeat(40),
+        workerHead: null,
+        integratedHead: null,
+        state: 'integrated',
+        changedFiles,
+      })),
+      roots: roots.map(({ label, sourcePath, ordinal }, index) => ({
+        rootId: `root-${index}`,
+        rootLabel: label,
+        role: index === 0 ? 'primary' : 'secondary',
+        repositoryOrdinal: ordinal,
+        sourcePath,
+        isolatedPath: 'C:\\t',
+        identity: 'i',
+        mutationKey: 'm',
+        isolatedIdentity: null,
+        isolatedMutationKey: null,
+      })),
+      reason: null,
+    }) as unknown as TeamExecutionSummary['isolation'];
+  const log = (...labels: string[]) => ({
+    activityLog: labels.map((label, index) => ({
+      kind: 'fileChange' as const,
+      label,
+      at: iso(3 + index),
+    })),
+  });
+  const byWorker = (
+    labels: string[],
+    execute: Partial<TeamExecutionSummary> = {},
+  ): ReturnType<typeof buildLiveStage> =>
+    buildLiveStage(
+      input({
+        turn: turn(),
+        team: team([worker('w', log(...labels))], [execution('w', execute)]),
+      }),
+    );
+
+  it('counts the removal of a file that was there before, as the conversation does', () => {
+    const stage = solo([change('old.ts', 'delete')]);
+    expect(named(stage)).toEqual(['削除 R › old.ts']);
+    expect(stage.counts.files).toBe(1);
+    // Changed first, then removed: one file, gone.
+    expect(named(solo([change('old.ts', 'update')], [change('old.ts', 'delete')]))).toEqual([
+      '削除 R › old.ts',
+    ]);
+    // Removed and written again: it is there.
+    expect(named(solo([change('old.ts', 'delete')], [change('old.ts', 'add')]))).toEqual([
+      'R › old.ts',
+    ]);
+    // ... and removed after all.
+    expect(
+      named(
+        solo([change('old.ts', 'delete')], [change('old.ts', 'add')], [change('old.ts', 'delete')]),
+      ),
+    ).toEqual(['削除 R › old.ts']);
+  });
+
+  it('has nothing to tell of a file this work both made and removed', () => {
+    const made = [change('tmp.ts', 'add'), change('tmp.ts', 'update')];
+    expect(named(solo(made, [change('tmp.ts', 'delete')]))).toEqual([]);
+    expect(named(solo(made, [change('tmp.ts', 'delete')], [change('tmp.ts', 'add')]))).toEqual([
+      'R › tmp.ts',
+    ]);
+    expect(byWorker(['作成 tmp.ts', '編集 tmp.ts', '削除 tmp.ts'])).toMatchObject({
+      artifacts: [],
+      unnamedFiles: [],
+      counts: { files: 0 },
+    });
+  });
+
+  it('tells apart the same name in two folders, and only there keeps both', () => {
+    expect(
+      named(solo([change('src/index.ts', 'update', 'web'), change('src/index.ts', 'add', 'api')])),
+    ).toEqual(['web › src/index.ts', 'api › src/index.ts']);
+    const roots = [
+      { label: 'app', sourcePath: 'C:\\repo1\\packages\\web', ordinal: 1 },
+      { label: 'app', sourcePath: 'C:\\repo2', ordinal: 2 },
+    ];
+    const collected = byWorker([], {
+      ...done(8),
+      isolation: isolation(roots, { 1: ['packages/web/a.ts', 'README.md'], 2: ['a.ts'] }),
+    });
+    // Two folders of one name are numbered, as Main numbers them for the conversation.
+    expect(named(collected)).toEqual(['app [01] › a.ts', 'README.md', 'app [02] › a.ts']);
+    // The log of a Worker with one folder can only mean that one.
+    const one = isolation([roots[1]!], { 2: [] });
+    expect(named(byWorker(['編集 a.ts'], { isolation: one }))).toEqual(['app › a.ts']);
+    // With two, the same name twice can be two files: neither is said to be gone.
+    const two = byWorker(['作成 a.ts', '削除 a.ts'], { isolation: isolation(roots, { 1: [] }) });
+    expect(named(two)).toEqual(['a.ts']);
+    expect(two.unnamedFiles).toEqual([{ by: 'w', count: 0, atLeast: true }]);
+  });
+
+  it('says which file of a collected result is gone, where the log says so for certain', () => {
+    const result = (labels: string[]) =>
+      named(
+        byWorker(labels, {
+          ...done(8),
+          isolation: isolation([{ label: 'app', sourcePath: 'C:\\repo1', ordinal: 1 }], {
+            1: ['a.ts', 'old.ts'],
+          }),
+        }),
+      );
+    expect(result(['編集 a.ts', '削除 old.ts'])).toEqual(['app › a.ts', '削除 app › old.ts']);
+    expect(result(['削除 old.ts', '作成 old.ts'])).toEqual(['app › a.ts', 'app › old.ts']);
+    // A later step may have written it again without naming it.
+    expect(result(['削除 old.ts', '編集 a.ts ほか1件'])).toEqual(['app › a.ts', 'app › old.ts']);
+  });
+
+  it('names the first file of a step once, and counts the rest without inventing names', () => {
+    const one = byWorker(['作成 a.ts ほか2件']);
+    expect(named(one)).toEqual(['a.ts']);
+    expect(one.unnamedFiles).toEqual([{ by: 'w', count: 2, atLeast: false }]);
+    expect(one.counts.files).toBe(3);
+
+    const again = byWorker(['作成 a.ts ほか2件', '編集 a.ts']);
+    expect(named(again)).toEqual(['a.ts']);
+    expect(again.counts.files).toBe(3);
+
+    // b.ts may be one of the two: three is certain, four is possible.
+    const more = byWorker(['作成 a.ts ほか2件', '編集 b.ts']);
+    expect(named(more)).toEqual(['a.ts', 'b.ts']);
+    expect(more.unnamedFiles).toEqual([{ by: 'w', count: 1, atLeast: true }]);
+    expect(more.counts.files).toBe(3);
+
+    // Two counted steps can count the same files: only the names are certain.
+    const twice = byWorker(['作成 a.ts ほか2件', '編集 b.ts ほか1件']);
+    expect(twice.unnamedFiles).toEqual([{ by: 'w', count: 0, atLeast: true }]);
+    expect(twice.counts.files).toBe(2);
+
+    // A name that only looks like a count keeps it.
+    expect(named(byWorker(['編集 a ほか2件.ts']))).toEqual(['a ほか2件.ts']);
+    // Nothing the log does not name is made up once the result is there.
+    const collected = byWorker(['作成 a.ts ほか2件'], {
+      ...done(8),
+      isolation: isolation([{ label: 'app', sourcePath: 'C:\\repo1', ordinal: 1 }], {
+        1: ['a.ts', 'b.ts', 'c.ts'],
+      }),
+    });
+    expect(collected).toMatchObject({ unnamedFiles: [], counts: { files: 3 } });
+  });
+
+  it('says there may be more files once the log has let go of its first entries', () => {
+    const steps = (count: number, label = (index: number) => `src/${index}.ts を読む`) =>
+      Array.from({ length: count }, (_, index) => ({
+        kind: 'activity' as const,
+        label: label(index),
+        at: iso(3 + index / 10),
+      }));
+    const stage = (
+      activityLog: NonNullable<WorkerSummary['activityLog']>,
+      accessMode: TeamExecutionSummary['accessMode'],
+    ) =>
+      buildLiveStage(
+        input({
+          turn: turn(),
+          team: team([worker('w', { activityLog })], [execution('w', { accessMode })]),
+        }),
+      );
+    const more = [{ by: 'w', count: 0, atLeast: true }];
+    // Main keeps the newest 30: the files changed before them are not on it any more.
+    expect(stage(steps(30), 'workspace-write').unnamedFiles).toEqual(more);
+    expect(stage(steps(29), 'workspace-write').unnamedFiles).toEqual([]);
+    // One that may not write has changed nothing, however long it read.
+    expect(stage(steps(30), 'read-only').unnamedFiles).toEqual([]);
+    // Whether a file it removed was there before is not on record any more either.
+    const removed = stage(
+      [...steps(29), { kind: 'fileChange', label: '削除 tmp.ts', at: iso(7) }],
+      'workspace-write',
+    );
+    expect(named(removed)).toEqual([]);
+    expect(removed.unnamedFiles).toEqual(more);
+  });
+});
+
+describe('the Turn Main opens for a plan', () => {
+  // `ensureGraphMissionSessionTurn` / `ensureSequentialMissionSessionTurn`: a Turn of its own, begun
+  // by a `system` message, that carries what the Workers of the plan run.
+  const session = (minute: number, id = 'mission') =>
+    message(`graph-mission:${id}`, minute, 'system');
+  const asked = [message('turn-1', 0), message('turn-1', 1, 'assistant')];
+  const steps = (last: Partial<TeamExecutionSummary>) =>
+    team(
+      [worker('a', { state: 'done' }), worker('b', { state: 'stopped' })],
+      [execution('a', done(9)), execution('b', { ...last, completedAt: iso(10) })],
+    );
+
+  it.each(['canceled', 'failed', 'interrupted'] as const)(
+    'does not turn work that ended as %s into finished work once the Task is opened again',
+    (outcome) => {
+      const ended = {
+        team: steps({ state: 'canceled' }),
+        turnOutcomes: new Map([['turn-1', outcome]]),
+      };
+      const before = buildLiveStage(input({ ...ended, messages: asked }));
+      const reopened = buildLiveStage(input({ ...ended, messages: [...asked, session(2)] }));
+      expect(before.phase).toBe(outcome === 'failed' ? 'failed' : 'stopped');
+      expect(reopened).toEqual(before);
+    },
+  );
+
+  it('does not turn a finished Leader into a failed one either', () => {
+    const work = { team: steps({ state: 'failed' }) };
+    const before = buildLiveStage(input({ ...work, messages: asked }));
+    expect(before.phase).toBe('completed');
+    expect(buildLiveStage(input({ ...work, messages: [...asked, session(2)] }))).toEqual(before);
+  });
+
+  it('leaves what an earlier plan ran and drew out of the next request', () => {
+    const ran = (id: string, turnId: string, minute: number) =>
+      command(id, { turnId, createdAt: iso(minute), finishedAt: iso(minute + 0.5) });
+    const drew = (id: string, turnId: string, minute: number) =>
+      ({ id, turnId, createdAt: iso(minute) }) as LiveStageInput['images'][number];
+    const records = {
+      commands: [
+        ran('old', 'graph-mission:old', 3),
+        ran('now', 'graph-mission:new', 23),
+        ran('own', 'turn-2', 21),
+      ],
+      images: [drew('old', 'graph-mission:old', 4), drew('now', 'graph-mission:new', 24)],
+    };
+    const expected = ['check:own', 'check:now', 'image:now'];
+    const ids = (messages: ChatMessage[], live?: TurnRuntimeState) =>
+      buildLiveStage(input({ ...records, messages, turn: live })).artifacts.map(({ id }) => id);
+    // While it runs the session's message has not reached the conversation; reopened, it has.
+    expect(
+      ids([...asked, message('turn-2', 20)], turn({ turnId: 'turn-2', startedAt: ms(20) })),
+    ).toEqual(expected);
+    expect(ids([...asked, session(2, 'old'), message('turn-2', 20), session(22, 'new')])).toEqual(
+      expected,
+    );
   });
 });
 

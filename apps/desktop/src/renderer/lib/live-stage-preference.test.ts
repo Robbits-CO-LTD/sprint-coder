@@ -7,6 +7,9 @@ import {
   effectiveStageMotion,
   openStage,
   openStageByDefault,
+  settleStage,
+  stageOverInput,
+  stepStageAside,
   resetStagePreferenceForTest,
   setStageMotion,
   stageChoice,
@@ -19,6 +22,20 @@ beforeEach(() => {
 });
 
 describe('the live stage preferences', () => {
+  it('steps aside only while it came up by itself, and remembers no choice for it', () => {
+    openStageByDefault('task');
+    expect(stageOverInput('task')).toBe(true);
+    stepStageAside('task');
+    expect(stageChoice('task')).toBeUndefined();
+    openStageByDefault('task');
+    settleStage('task');
+    stepStageAside('task'); // the focus has moved on: writing elsewhere does not close it
+    expect(stageChoice('task')).toBe('open');
+    dismissStage('task');
+    openStage('task'); // the person's own press
+    expect(stageOverInput('task')).toBe(false);
+  });
+
   it('remembers a closed stage across launches and never reopens it by default', () => {
     openStageByDefault('task');
     expect(stageChoice('task')).toBe('open');

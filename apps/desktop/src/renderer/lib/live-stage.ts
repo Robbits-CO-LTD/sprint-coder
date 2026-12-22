@@ -15,6 +15,14 @@ import type {
   WorkerSummary,
 } from '../types/sprint-coder';
 import {
+  executionFiles,
+  leaderFiles,
+  loggedFiles,
+  removedInLog,
+  type StageFile,
+  type UnnamedFiles,
+} from './live-stage-files';
+import {
   currentDirectWork,
   directWork,
   directWorkStatus,
@@ -107,6 +115,8 @@ export type LiveStageArtifact = {
   ok: boolean | null;
   /** A command's recorded exit code. Null for anything else, and for a command without one. */
   exitCode: number | null;
+  /** Set on a file that was there before the work, and that the work removed. */
+  deleted?: true;
 };
 
 export type LiveStageApproval = {
@@ -132,6 +142,7 @@ export type LiveStageCounts = {
   /** Assignments handed to Workers, and how many of them completed. 0 without a Team. */
   assignments: number;
   assignmentsCompleted: number;
+  /** The changed files, those only counted (`unnamedFiles`) included. */
   files: number;
   checks: number;
   checksPassed: number;
@@ -157,6 +168,8 @@ export type LiveStage = {
   deadlineReached: boolean;
   lanes: LiveStageLane[];
   artifacts: LiveStageArtifact[];
+  /** By lane, the changed files its record counts without naming. No artifact stands for them. */
+  unnamedFiles: ({ by: string } & UnnamedFiles)[];
   approvals: LiveStageApproval[];
   counts: LiveStageCounts;
 };
@@ -368,10 +381,19 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
   });
 
   const leaderAgent = agents.find(({ kind }) => kind === 'leader');
-  const earlierTurns = new Set(
-    turns.filter(({ at }) => windowStart !== null && at < windowStart).map(({ id }) => id),
+  // A record of a Turn that is not known, such as a plan's own, is told by its own time.
+  const turnStarts = new Map(turns.map(({ id, at }) => [id, at]));
+  const isEarlier = (turnId: string, recordedAt: number | null) => {
+    const at = turnStarts.get(turnId) ?? recordedAt;
+    return windowStart !== null && at !== null && at < windowStart;
+  };
+  const { artifacts, unnamedFiles } = stageArtifacts(
+    input,
+    isEarlier,
+    laneWorkers,
+    executionsByWorker,
+    inWindow,
   );
-  const artifacts = stageArtifacts(input, earlierTurns, laneWorkers, executionsByWorker, inWindow);
   const leaderStatus = current === undefined ? null : turnStatus(input, current.id, waitingLanes);
   const leaderStart = windowStart ?? current?.at ?? null;
   const leaderEnd =
@@ -440,6 +462,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       leaderStatus === 'failed' && current !== undefined && input.deadlineTurns.has(current.id),
     lanes,
     artifacts,
+    unnamedFiles,
     approvals,
     counts: {
       lanes: lanes.length,
@@ -451,7 +474,9 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       stopped: laneCount('stopped'),
       assignments: assignments.length,
       assignmentsCompleted: assignments.filter(({ state }) => state === 'completed').length,
-      files: artifacts.filter(({ kind }) => kind === 'file').length,
+      files:
+        artifacts.filter(({ kind }) => kind === 'file').length +
+        unnamedFiles.reduce((sum, { count }) => sum + count, 0),
       checks: checks.length,
       checksPassed: checks.filter(({ ok }) => ok === true).length,
       checksFailed: checks.filter(({ ok }) => ok === false).length,
@@ -463,13 +488,17 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
 
 type KnownTurn = { id: string; at: number };
 
-/** Every Turn with a known start, oldest first. A Turn begins with the first message it carries. */
+/**
+ * Every Turn a person asked for with a known start, oldest first. A Turn begins with the first
+ * message it carries. The Turn Main opens for a plan (`ensureGraphMissionSessionTurn`) is not one:
+ * a `system` message begins it, and it is recorded as completed however the work goes.
+ */
 function knownTurns({ messages, turn }: LiveStageInput): KnownTurn[] {
   const starts = new Map<string, number>();
   for (const { turnId, author, createdAt } of messages) {
     const at = epoch(createdAt);
     // The reply's row is written when it starts to stream, so it dates neither end of the Turn.
-    if (turnId === null || author === 'assistant' || at === null) continue;
+    if (turnId === null || author !== 'user' || at === null) continue;
     starts.set(turnId, Math.min(starts.get(turnId) ?? at, at));
   }
   const live = epoch(turn?.startedAt);
@@ -742,49 +771,46 @@ function orderedMarks(candidates: readonly MarkCandidate[]): LiveStageMark[] {
 
 function stageArtifacts(
   input: LiveStageInput,
-  earlierTurns: ReadonlySet<string>,
+  isEarlier: (turnId: string, recordedAt: number | null) => boolean,
   workers: readonly WorkerSummary[],
   executionsByWorker: ReadonlyMap<string | null, TeamExecutionSummary[]>,
   inWindow: (at: number | null) => boolean,
-): LiveStageArtifact[] {
-  const files = new Map<string, LiveStageArtifact>();
-  const addFile = (by: string, key: string, label: string, at: number | null) => {
-    const id = `file:${by}:${key}`;
-    files.delete(id);
-    files.set(id, { id, kind: 'file', label, by, at, ok: null, exitCode: null });
-  };
-  // Only the Leader's own edits are recorded here; a deleted file is not something that was made.
-  for (const { turnId, changes } of [...input.fileChanges].sort((a, b) => a.seq - b.seq)) {
-    if (earlierTurns.has(turnId)) continue;
-    for (const { rootId, path, kind } of changes) {
-      const key = `${rootId}:${path}`;
-      if (kind === 'delete') files.delete(`file:${LEADER_LANE_ID}:${key}`);
-      else addFile(LEADER_LANE_ID, key, path, null);
-    }
-  }
+): Pick<LiveStage, 'artifacts' | 'unnamedFiles'> {
+  const files: LiveStageArtifact[] = [];
+  const unnamedFiles: LiveStage['unnamedFiles'] = [];
+  const addFile = (by: string, { key, label, deleted, at }: StageFile) =>
+    files.push({
+      id: stageFileId(by, key),
+      kind: 'file',
+      label,
+      by,
+      at,
+      ok: null,
+      exitCode: null,
+      ...(deleted ? { deleted: true } : {}),
+    });
+  // Only the Leader's own edits are recorded here.
+  for (const file of leaderFiles(
+    input.fileChanges.filter(({ turnId }) => !isEarlier(turnId, null)),
+  ))
+    addFile(LEADER_LANE_ID, file);
   for (const worker of workers) {
     const own = executionsByWorker.get(worker.id) ?? [];
-    let listed = false;
-    for (const execution of own) {
-      const at = epoch(execution.completedAt);
-      for (const { repoPath, changedFiles } of execution.isolation?.repositories ?? [])
-        for (const path of changedFiles) {
-          listed = true;
-          addFile(worker.id, `${repoPath}:${path}`, path, at);
-        }
-      for (const path of execution.worktree?.changedFiles ?? []) {
-        listed = true;
-        addFile(worker.id, `:${path}`, path, at);
+    const removed = removedInLog(worker, own);
+    const listed = new Map<string, StageFile>();
+    for (const execution of own)
+      for (const { key, label, inRoot } of executionFiles(execution)) {
+        listed.delete(key);
+        const at = epoch(execution.completedAt);
+        listed.set(key, { key, label, deleted: removed.has(inRoot), at });
       }
-    }
-    // Until a Worker's result is collected, its work log is the only record of its files. One entry
-    // names the first file of a step and counts the rest (`作成 a.ts ほか2件`).
-    if (listed) continue;
-    for (const { kind, label, at } of worker.activityLog ?? []) {
-      const path = /^(?:作成|編集) (.+)$/u.exec(label)?.[1];
-      if (kind === 'fileChange' && path !== undefined && inWindow(epoch(at)))
-        addFile(worker.id, path, path, epoch(at));
-    }
+    for (const file of listed.values()) addFile(worker.id, file);
+    // Until a Worker's result is collected, its work log is the only record of its files.
+    if (listed.size > 0) continue;
+    const logged = loggedFiles(worker, own, inWindow);
+    for (const file of logged.files) addFile(worker.id, file);
+    if (logged.unnamed.count > 0 || logged.unnamed.atLeast)
+      unnamedFiles.push({ by: worker.id, ...logged.unnamed });
   }
 
   // A Worker's command is recorded under the Leader's Turn without its name, so with Workers on
@@ -794,7 +820,11 @@ function stageArtifacts(
   for (const { command } of input.commands) {
     const at = epoch(command.finishedAt);
     // A desktop operation proves nothing about the work, and a running command has no result yet.
-    if (earlierTurns.has(command.turnId) || command.desktopAction !== undefined || at === null)
+    if (
+      at === null ||
+      command.desktopAction !== undefined ||
+      isEarlier(command.turnId, epoch(command.createdAt) ?? at)
+    )
       continue;
     const id = `check:${command.id}`;
     checks.set(id, {
@@ -813,7 +843,7 @@ function stageArtifacts(
     });
   }
   const images = uniqueById(input.images)
-    .filter(({ turnId }) => !earlierTurns.has(turnId))
+    .filter(({ turnId, createdAt }) => !isEarlier(turnId, epoch(createdAt)))
     .map((image): LiveStageArtifact => ({
       id: `image:${image.id}`,
       kind: 'image',
@@ -824,9 +854,14 @@ function stageArtifacts(
       exitCode: null,
     }));
   // Undated files lead, in the order they were changed; the rest follow in time order.
-  return [...files.values(), ...checks.values(), ...images].sort(
-    (a, b) => (a.at ?? 0) - (b.at ?? 0),
-  );
+  return {
+    artifacts: [...files, ...checks.values(), ...images].sort((a, b) => (a.at ?? 0) - (b.at ?? 0)),
+    unnamedFiles,
+  };
+}
+
+export function stageFileId(laneId: string, key: string): string {
+  return `file:${laneId}:${key}`;
 }
 
 const COMMAND_LABEL_CHARS = 160;

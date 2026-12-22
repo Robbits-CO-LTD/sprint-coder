@@ -24,6 +24,12 @@ const listeners = new Set<() => void>();
 let motion: StageMotion | null = null;
 let closed: string[] | null = null;
 const opened = new Set<string>();
+/**
+ * The Task whose stage came up by itself and has not taken the keyboard. The conversation's input
+ * may hold the focus then, so it keeps it: a letter goes where the person has been writing, and the
+ * stage gives way to it. Null once the focus is anywhere else.
+ */
+let overInput: string | null = null;
 
 function emit(): void {
   for (const listener of listeners) listener();
@@ -120,6 +126,7 @@ export function stageChoice(taskId: string): StageChoice | undefined {
 export function openStage(taskId: string): void {
   if (stageChoice(taskId) === 'open') return;
   if (closedTasks().includes(taskId)) writeClosed(closedTasks().filter((id) => id !== taskId));
+  if (overInput === taskId) overInput = null;
   opened.add(taskId);
   emit();
 }
@@ -128,6 +135,7 @@ export function openStage(taskId: string): void {
 export function closeStage(taskId: string): void {
   if (stageChoice(taskId) === 'closed') return;
   opened.delete(taskId);
+  if (overInput === taskId) overInput = null;
   writeClosed([...closedTasks().filter((id) => id !== taskId), taskId]);
   emit();
 }
@@ -142,7 +150,34 @@ export function dismissStage(taskId: string): void {
 
 /** Opens the stage where the person has not chosen yet; never against a remembered close. */
 export function openStageByDefault(taskId: string): void {
-  if (stageChoice(taskId) === undefined) openStage(taskId);
+  if (stageChoice(taskId) !== undefined) return;
+  opened.add(taskId);
+  overInput = taskId;
+  emit();
+}
+
+export function stageOverInput(taskId: string | null): boolean {
+  return taskId !== null && overInput === taskId;
+}
+
+export function useStageOverInput(taskId: string | null): boolean {
+  const snapshot = useCallback(() => stageOverInput(taskId), [taskId]);
+  return useSyncExternalStore(subscribe, snapshot, () => false);
+}
+
+/** The input does not hold the focus (any more): the stage covers the conversation wholly. */
+export function settleStage(taskId: string): void {
+  if (overInput !== taskId) return;
+  overInput = null;
+  emit();
+}
+
+/** Makes room for what the person began to write. It is not a choice: nothing is remembered. */
+export function stepStageAside(taskId: string): void {
+  if (overInput !== taskId) return;
+  overInput = null;
+  opened.delete(taskId);
+  emit();
 }
 
 export function useStageChoice(taskId: string | null): StageChoice | undefined {
@@ -154,6 +189,7 @@ export function useStageChoice(taskId: string | null): StageChoice | undefined {
 export function resetStagePreferenceForTest(): void {
   motion = null;
   closed = null;
+  overInput = null;
   opened.clear();
   emit();
 }

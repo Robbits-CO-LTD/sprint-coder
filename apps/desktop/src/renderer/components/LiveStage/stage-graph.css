@@ -388,6 +388,10 @@ button.sg-rest:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* A file the work removed. The word beside it says so too. */
+.sg-file.is-gone > b {
+  text-decoration: line-through;
+}
 .sg-file > small {
   overflow: hidden;
   color: var(--text-secondary);

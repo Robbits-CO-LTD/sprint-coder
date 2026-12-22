@@ -256,6 +256,45 @@ describe('StageGraph', () => {
     }
   });
 
+  it('says on the box and in the details that a file is gone, and what is only counted', () => {
+    const files = {
+      total: 4,
+      shown: ['app › old.ts', 'app › a.ts'],
+      removed: ['app › old.ts'],
+      partial: true,
+      atLeast: true as const,
+    };
+    const nodes = [...base(), node('job:s1', 'job', { who: '申請画面', files })];
+    render(graphOf(nodes, [...baseEdges(), assigned('leader', 'job:s1')]), {
+      selectedId: 'job:s1',
+    });
+    const detail = host.querySelector('[data-testid="stage-graph-detail"]')!;
+    expect(detail.querySelector('h4')!.textContent).toBe('変わったファイル 4以上途中の記録');
+    expect(all('.sg-filelist li').map((item) => item.textContent)).toEqual([
+      'old.ts削除 · app ›',
+      'a.tsapp ›',
+      'ほか 2 件以上',
+    ]);
+    // One AI alone: the file stands on the picture itself.
+    const alone = node('file:leader:r:old.ts', 'artifact', {
+      title: 'app › old.ts',
+      artifact: {
+        id: 'file:leader:r:old.ts',
+        kind: 'file',
+        label: 'app › old.ts',
+        by: 'leader',
+        at: null,
+        ok: null,
+        exitCode: null,
+        deleted: true,
+      },
+    });
+    render(graphOf([...base().slice(0, 2), alone], [baseEdges()[0]!], { mode: 'solo' }));
+    expect(host.querySelector('[data-node="file:leader:r:old.ts"] em')!.textContent).toBe(
+      '削除したファイル',
+    );
+  });
+
   it('says in the details what a box has no room for: three files, then how many more', () => {
     const files = { total: 5, shown: ['src/pages/Form.tsx', 'src/a.ts', 'b.ts'], partial: false };
     const long = '経費の申請画面に、領収書を付ける欄を足す。'.repeat(20);

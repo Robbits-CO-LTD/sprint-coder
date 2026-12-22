@@ -16,7 +16,12 @@ import { TeamListView } from './components/TeamListView';
 import { LiveStageHost } from './components/LiveStage/LiveStageHost';
 import { offerExampleDraft } from './components/LiveStage/example-draft';
 import { StageStart } from './components/LiveStage/StageStart';
-import { dismissStage, openStage, useStageChoice } from './lib/live-stage-preference';
+import {
+  dismissStage,
+  openStage,
+  useStageChoice,
+  useStageOverInput,
+} from './lib/live-stage-preference';
 import { SettingsDialog } from './components/SettingsDialog';
 import { OPEN_PROVIDER_SETTINGS_EVENT } from './lib/settings-navigation';
 import { TaskBoundaryProvider } from './components/TaskBoundary';
@@ -303,6 +308,9 @@ export default function App() {
   const stageChoice = useStageChoice(selectedTaskId);
   const stageShowing =
     selectedTask !== null && stageChoice === 'open' && !teamCanvasActive && !exiting;
+  // A stage that came up by itself leaves the input under it the focus it has, and with it every
+  // key, until the person moves on (`useInputUnderStage`). Only then is the conversation shut off.
+  const stageCovering = useStageOverInput(selectedTaskId) ? false : stageShowing;
   const toggleStage = useCallback(() => {
     if (selectedTaskId === null) return;
     if (stageShowing) dismissStage(selectedTaskId);
@@ -310,13 +318,13 @@ export default function App() {
   }, [selectedTaskId, stageShowing]);
   // The stage hides the conversation it covers from the keyboard too, so the focus follows: into
   // the stage when it opens, and back to something visible when it closes under the focus.
-  const stageShowingRef = useRef(stageShowing);
+  const stageCoveringRef = useRef(stageCovering);
   useEffect(() => {
-    const was = stageShowingRef.current;
-    stageShowingRef.current = stageShowing;
-    if (was === stageShowing) return;
+    const was = stageCoveringRef.current;
+    stageCoveringRef.current = stageCovering;
+    if (was === stageCovering) return;
     const active = document.activeElement;
-    if (stageShowing) {
+    if (stageCovering) {
       if (active === document.body || active?.closest('.surface') != null)
         document.querySelector<HTMLElement>('.live-stage')?.focus({ preventScroll: true });
     } else if (active === document.body) {
@@ -325,7 +333,7 @@ export default function App() {
         document.querySelector<HTMLElement>('[data-testid="composer-textarea"]')
       )?.focus({ preventScroll: true });
     }
-  }, [stageShowing]);
+  }, [stageCovering]);
   // An example on the start screen opens a Task and puts its text in the input. Nothing is sent,
   // and text already waiting in that Task's input, or written while it opens, is left as it is.
   const startTaskFromExample = useCallback(
@@ -565,7 +573,7 @@ export default function App() {
             />
           )}
           <div
-            className={`main ${showSetupWizard ? 'main--setup' : ''}${stageShowing ? ' main--stage' : ''}`}
+            className={`main ${showSetupWizard ? 'main--setup' : ''}${stageShowing ? ' main--stage' : ''}${stageShowing && !stageCovering ? ' main--stage-over-input' : ''}`}
           >
             {showSetupWizard ? (
               <SetupWizard onOpenSettings={openSettings} />
@@ -593,7 +601,7 @@ export default function App() {
                 above and SurfaceLayer.tsx. This is also where the Chat lives in List mode: List
                 view (below) is only ever an additional panel alongside the normal Chat layout,
                 never a replacement for it — see the `teamListActive` decision above. */}
-                <div className="surface-anchor" ref={mainAnchorRef} inert={stageShowing} />
+                <div className="surface-anchor" ref={mainAnchorRef} inert={stageCovering} />
               </>
             ) : (
               <StageStart

@@ -330,7 +330,7 @@ describe('buildStageGraph', () => {
           seq: 1,
           turnId: 'turn-1',
           changes: [
-            { rootId: 'r', path: 'a.ts', kind: 'add' },
+            { rootId: 'r', rootLabel: 'R', path: 'a.ts', kind: 'add' },
           ] as unknown as LiveStageInput['fileChanges'][number]['changes'],
         },
       ],
@@ -620,7 +620,12 @@ describe('buildStageGraph', () => {
         inOrder([one, two], { state: 'waiting_resume', currentStepOrdinal: 2 }),
       ]),
     ).toBeNull();
-    const isolation = { phase: 'waiting_resume', resumeKind: 'integration', repositories: [] };
+    const isolation = {
+      phase: 'waiting_resume',
+      resumeKind: 'integration',
+      repositories: [],
+      roots: [],
+    };
     expect(
       how({ isolation: isolation as unknown as TeamExecutionSummary['isolation'] }, () => []),
     ).toBe('execution-integration');
@@ -915,6 +920,84 @@ describe('buildStageGraph', () => {
   });
 });
 
+describe('the changed files on the picture', () => {
+  const work = (labels: string[], execute: Partial<TeamExecutionSummary> = {}) => {
+    const executions = [execution('one', 'a', { missionId: 'mission', ...execute })];
+    const workers = [
+      worker('a', {
+        activityLog: labels.map((label, index) => ({
+          kind: 'fileChange' as const,
+          label,
+          at: iso(3 + index),
+        })),
+      }),
+    ];
+    return at(
+      graphOf(team(workers, executions, { missions: [mission(executions, { one: [] })] })),
+      'job:one',
+    )?.files;
+  };
+
+  it('says which file is gone, on the AI alone and on a job', () => {
+    const graph = graphOf(null, {
+      fileChanges: [
+        {
+          seq: 1,
+          turnId: 'turn-1',
+          changes: [{ rootId: 'r', rootLabel: 'R', path: 'old.ts', kind: 'delete' }],
+        },
+      ],
+    });
+    expect(at(graph, 'file:leader:r:old.ts')?.artifact).toMatchObject({
+      label: 'R › old.ts',
+      deleted: true,
+    });
+    expect(work(['編集 a.ts', '削除 old.ts'])).toEqual({
+      total: 2,
+      shown: ['a.ts', 'old.ts'],
+      removed: ['old.ts'],
+      partial: true,
+    });
+  });
+
+  it('counts on a job what the log only counts, and never more than is certain', () => {
+    expect(work(['作成 a.ts ほか2件', '編集 a.ts'])).toEqual({
+      total: 3,
+      shown: ['a.ts'],
+      partial: true,
+    });
+    expect(work(['作成 a.ts ほか2件', '編集 b.ts'])).toMatchObject({ total: 3, atLeast: true });
+  });
+
+  it('keeps the same name in two folders as two files of a job', () => {
+    const repository = (ordinal: number) => ({
+      ordinal,
+      repoPath: `C:\\repo${ordinal}`,
+      changedFiles: ['src/index.ts'],
+    });
+    const root = (ordinal: number, rootLabel: string) => ({
+      rootId: rootLabel,
+      rootLabel,
+      repositoryOrdinal: ordinal,
+      sourcePath: `C:\\repo${ordinal}`,
+    });
+    const files = work([], {
+      state: 'completed',
+      completedAt: iso(9),
+      isolation: {
+        phase: 'completed',
+        repositories: [repository(1), repository(2)],
+        roots: [root(1, 'web'), root(2, 'api')],
+      } as unknown as TeamExecutionSummary['isolation'],
+    });
+    expect(files).toEqual({
+      total: 2,
+      shown: ['web [01] › src/index.ts', 'api [02] › src/index.ts'],
+      partial: false,
+    });
+  });
+});
+
 describe('layoutStageGraph', () => {
   it.each(Object.entries(ROOMS))('keeps a straight run of 12 readable in %s', (_name, room) => {
     const { executions, workers, after } = chain(12);
@@ -955,7 +1038,12 @@ describe('layoutStageGraph', () => {
   });
 
   it.each(Object.entries(ROOMS))('joins what one AI made by its kind in %s', (_name, room) => {
-    const files = range(60).map((index) => ({ rootId: 'r', path: `f${index}.ts`, kind: 'add' }));
+    const files = range(60).map((index) => ({
+      rootId: 'r',
+      rootLabel: 'R',
+      path: `f${index}.ts`,
+      kind: 'add',
+    }));
     const images = range(3).map((index) => ({
       id: `i${index}`,
       turnId: 'turn-1',

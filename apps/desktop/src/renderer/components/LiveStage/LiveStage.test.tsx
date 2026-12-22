@@ -73,6 +73,7 @@ function stage(phase: LiveStagePhase, overrides: Partial<LiveStageState> = {}): 
     deadlineReached: false,
     lanes,
     artifacts,
+    unnamedFiles: [],
     approvals: [],
     counts: {
       lanes: lanes.length,
@@ -684,6 +685,59 @@ describe('LiveStage', () => {
     } finally {
       outside.remove();
     }
+  });
+
+  it('says on every view what was removed, and counts what the record does not name', () => {
+    const file = (by: string, label: string, deleted = false) => ({
+      id: `file:${by}::${label}`,
+      kind: 'file' as const,
+      label,
+      by,
+      at: t0 + 30 * MINUTE,
+      ok: null,
+      exitCode: null,
+      ...(deleted ? { deleted: true as const } : {}),
+    });
+    const solo = (phase: LiveStageState['phase'], overrides: Partial<LiveStageState>) => {
+      const base = stage(phase, {
+        lanes: [lane('leader', { status: phase === 'completed' ? 'completed' : 'failed' })],
+        artifacts: [file('leader', 'app › old.ts', true)],
+        ...overrides,
+      });
+      render({ ...base, counts: { ...base.counts, files: 1 } });
+    };
+    // Finished: the file, said to be gone, and one change.
+    solo('completed', {});
+    const made = container.querySelector('[data-testid="live-stage-made"]')!;
+    expect(made.textContent).not.toContain('記録はありません');
+    expect(made.querySelector('li')!.title).toBe('app › old.ts（削除）');
+    expect(made.querySelector('li')!.textContent).toBe('old.ts削除 · app ›');
+    expect(container.querySelector('.ls-stats')!.textContent).toContain('変わったファイル1');
+    // Stopped: the same in its list.
+    solo('failed', {});
+    expect(container.querySelector('.ls-recs')!.textContent).toContain('app › old.ts');
+    expect(container.querySelector('.ls-recs')!.textContent).toContain('削除したファイル');
+    // Running: read out too.
+    solo('running', { lanes: [lane('leader', { role: 'leader' })] });
+    expect(container.querySelector('[role="status"]')!.textContent).toContain(
+      '届いた成果 1件（削除したファイル 1件を含む）。',
+    );
+
+    // Counted without a name: in the number, on a line of its own, and never as a file.
+    const lanes = [lane('leader', { status: 'completed' }), lane('通知', { status: 'completed' })];
+    const counted = stage('completed', {
+      lanes,
+      artifacts: [file('通知', 'a.ts')],
+      unnamedFiles: [{ by: '通知', count: 2, atLeast: true }],
+    });
+    render({ ...counted, counts: { ...counted.counts, files: 3 } });
+    const group = container.querySelector('.ls-group')!;
+    expect(group.querySelector('h4 span')!.textContent).toBe('3以上');
+    expect(group.querySelectorAll('li')).toHaveLength(1);
+    expect(group.querySelector('.ls-more')!.textContent).toBe(
+      'ほか、名前の記録がないファイル 2件以上',
+    );
+    expect(container.querySelector('.ls-stats')!.textContent).toContain('変わったファイル3以上');
   });
 
   it('makes what was made the subject of finished work: files under each lane, images first', () => {

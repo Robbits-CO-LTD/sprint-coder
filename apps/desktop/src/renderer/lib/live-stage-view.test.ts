@@ -57,6 +57,7 @@ const stage = (phase: LiveStagePhase, lanes: LiveStageLane[]): LiveStage => ({
   deadlineReached: false,
   lanes,
   artifacts: [],
+  unnamedFiles: [],
   approvals: [],
   counts: {
     lanes: lanes.length,
@@ -347,6 +348,9 @@ describe('what was made, and who is at work', () => {
     expect(stageFileGroups(stage('completed', [lane('leader', { role: 'leader' })]))).toEqual([]);
     expect(splitPath('src/pages/Form.tsx')).toEqual({ dir: 'src/pages/', name: 'Form.tsx' });
     expect(splitPath('C:\\w\\a.ts')).toEqual({ dir: 'C:\\w\\', name: 'a.ts' });
+    // The workspace folder stands with the folders, also over a file at its top.
+    expect(splitPath('web › src/a.ts')).toEqual({ dir: 'web › src/', name: 'a.ts' });
+    expect(splitPath('web › a.ts')).toEqual({ dir: 'web ›', name: 'a.ts' });
     expect(splitPath('README.md')).toEqual({ dir: '', name: 'README.md' });
   });
 

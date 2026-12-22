@@ -1,11 +1,13 @@
 import type { TeamDetail, TeamExecutionSummary, TeamMissionSummary } from '../types/sprint-coder';
 import {
   LEADER_LANE_ID,
+  stageFileId,
   type LiveStage,
   type LiveStageArtifact,
   type LiveStageInput,
   type LiveStageLane,
 } from './live-stage';
+import { executionFiles, type UnnamedFiles } from './live-stage-files';
 import {
   currentDirectWork,
   directWork,
@@ -47,6 +49,10 @@ export type StageNodeFiles = {
   shown: string[];
   /** Read from the work log of a job whose result is not collected yet: there may be more. */
   partial: boolean;
+  /** Those of `shown` that the work removed. */
+  removed?: string[];
+  /** Set where the record cannot tell the exact number: `total` is what is certain. */
+  atLeast?: true;
 };
 
 /**
@@ -613,7 +619,6 @@ function node(
 
 function laneNode(lane: LiveStageLane, stage: LiveStage, parentId: string | null): StageGraphNode {
   const approvalIds = stage.approvals.filter(({ by }) => by === lane.id).map(({ id }) => id);
-  const files = stage.artifacts.filter(({ by, kind }) => by === lane.id && kind === 'file');
   return node(lane.id, lane.role === 'leader' ? 'leader' : 'agent', lane.name, {
     laneId: lane.id,
     role: lane.role,
@@ -624,10 +629,7 @@ function laneNode(lane: LiveStageLane, stage: LiveStage, parentId: string | null
     line: lane.latest,
     quietSince: lane.quietSince,
     approvalIds,
-    files: filesOf(
-      files.map(({ label }) => label),
-      lane.role !== 'leader' && lane.endedAt === null,
-    ),
+    files: laneFiles(stage, lane.id, lane.role !== 'leader' && lane.endedAt === null),
     parentId,
   });
 }
@@ -644,16 +646,12 @@ function jobNode(
   const approvalIds = current
     ? stage.approvals.filter(({ by }) => by !== null && by === lane?.id).map(({ id }) => id)
     : [];
-  const recorded = [
-    ...(execution.isolation?.repositories ?? []).flatMap(({ changedFiles }) => changedFiles),
-    ...(execution.worktree?.changedFiles ?? []),
-  ];
-  const logged =
-    recorded.length === 0 && known.only && lane !== undefined
-      ? stage.artifacts
-          .filter(({ by, kind }) => by === lane.id && kind === 'file')
-          .map(({ label }) => label)
-      : [];
+  // Named as the lane's own list names them: the same record says it on both.
+  const gone = new Set(stage.artifacts.filter(({ deleted }) => deleted).map(({ id }) => id));
+  const recorded = executionFiles(execution).map(({ key, label }) => ({
+    label,
+    deleted: gone.has(stageFileId(execution.assigneeAgentId, key)),
+  }));
   return node(jobId(execution.id), 'job', titleOf(text), {
     text,
     laneId: lane?.id ?? null,
@@ -667,7 +665,12 @@ function jobNode(
     line: known.only && current ? unlessInstruction(lane?.latest ?? null, text) : known.report,
     quietSince: current ? (lane?.quietSince ?? null) : null,
     approvalIds,
-    files: recorded.length > 0 ? filesOf([...new Set(recorded)], false) : filesOf(logged, true),
+    files:
+      recorded.length > 0
+        ? filesOf(recorded, undefined, false)
+        : known.only && lane !== undefined
+          ? laneFiles(stage, lane.id, true)
+          : null,
     waitReason: planned?.step.graph?.waitReason ?? null,
     queueReason: queueReasonOf(execution, known.state),
     resume: known.state === 'resume' ? resumeOf(execution, planned) : null,
@@ -679,10 +682,30 @@ function jobId(executionId: string): string {
   return `job:${executionId}`;
 }
 
-function filesOf(labels: string[], partial: boolean): StageNodeFiles | null {
-  return labels.length === 0
-    ? null
-    : { total: labels.length, shown: labels.slice(0, SHOWN_FILES), partial };
+function laneFiles(stage: LiveStage, laneId: string, partial: boolean): StageNodeFiles | null {
+  return filesOf(
+    stage.artifacts.filter(({ by, kind }) => by === laneId && kind === 'file'),
+    stage.unnamedFiles.find(({ by }) => by === laneId),
+    partial,
+  );
+}
+
+function filesOf(
+  files: readonly { label: string; deleted?: boolean | undefined }[],
+  unnamed: UnnamedFiles | undefined,
+  partial: boolean,
+): StageNodeFiles | null {
+  const total = files.length + (unnamed?.count ?? 0);
+  if (total === 0) return null;
+  const first = files.slice(0, SHOWN_FILES);
+  const removed = first.filter(({ deleted }) => deleted === true).map(({ label }) => label);
+  return {
+    total,
+    shown: first.map(({ label }) => label),
+    partial,
+    ...(removed.length > 0 ? { removed } : {}),
+    ...(unnamed?.atLeast === true ? { atLeast: true } : {}),
+  };
 }
 
 /** A planned job's first activity is its whole instruction, which the title already shows. */

@@ -13,6 +13,12 @@
 .main--stage .surface {
   visibility: hidden;
 }
+/* A hidden input cannot keep the focus. Under a stage that came up by itself it still has it. */
+.main--stage-over-input .surface {
+  visibility: visible;
+  opacity: 0;
+  pointer-events: none;
+}
 
 .live-stage {
   --ls-panel: var(--bg-elevated);
@@ -880,6 +886,11 @@
   font-size: 12.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* A file the work removed. The word beside it says so too. */
+.ls-recs .is-gone code,
+.ls-group .is-gone code {
+  text-decoration: line-through;
 }
 .ls-recs small {
   grid-column: 1 / -1;

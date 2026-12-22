@@ -27,10 +27,14 @@ import {
   FEW_LANES,
   STAGE_INK,
   activeLanesText,
+  amountText,
+  arrivedText,
   axisLabels,
   clockText,
   commandCountsText,
   commandResultText,
+  fileWord,
+  filesAtLeast,
   isLivePhase,
   laneModelText,
   laneRowHeight,
@@ -44,6 +48,7 @@ import {
   stageInViewOrder,
   stageShortfall,
   stageSkyLight,
+  unnamedFilesText,
 } from '../../lib/live-stage-view';
 import {
   QUIET_TURN_ANNOUNCEMENT,
@@ -581,6 +586,7 @@ function FlowView({
         ? quietTurnText(quietMinutes(quietest.since, now))
         : quietWorkerElsewhereText(quietest.lane.name, quietMinutes(quietest.since, now));
   const active = stage.lanes.length > 1 && ended === null ? activeLanesText(stage) : '';
+  const gone = stage.artifacts.filter(({ deleted }) => deleted === true).length;
   const announcement =
     (ended !== null
       ? `${ended.word}。`
@@ -590,7 +596,7 @@ function FlowView({
     (sky.finished === null
       ? ''
       : `担当 ${sky.finished.total} のうち ${sky.finished.done} が終了。`) +
-    `届いた成果 ${stage.artifacts.length}件。` +
+    `届いた成果 ${arrivedText(stage, '件')}${gone === 0 ? '' : `（削除したファイル ${gone}件を含む）`}。` +
     (quietest === null
       ? ''
       : quietest.lane.role === 'leader'
@@ -693,7 +699,7 @@ function FlowView({
           aria-expanded={shelfOpen}
           onClick={() => setShelfOpen((open) => !open)}
         >
-          届いた成果 <b>{stage.artifacts.length}</b>
+          届いた成果 <b>{arrivedText(stage)}</b>
         </button>
       )}
     </>
@@ -759,7 +765,7 @@ function FlowView({
             )}
             <div>
               <dt>届いた成果</dt>
-              <dd>{stage.artifacts.length}</dd>
+              <dd>{arrivedText(stage)}</dd>
             </div>
           </dl>
         </div>
@@ -1024,7 +1030,7 @@ const LaneRow = memo(function LaneRow({
 
 function artifactWord(artifact: LiveStageArtifact): string {
   return artifact.kind === 'file'
-    ? '変わったファイル'
+    ? fileWord(artifact)
     : artifact.kind === 'check'
       ? '実行したコマンド'
       : '画像';
@@ -1061,8 +1067,15 @@ function Records({
   return (
     <ul className="ls-recs">
       {artifacts.map((artifact) => (
-        <li key={artifact.id} className={fresh?.has(artifact.id) ? 'is-new' : undefined}>
-          <code>{artifact.label}</code>
+        <li
+          key={artifact.id}
+          className={
+            [fresh?.has(artifact.id) ? 'is-new' : '', artifact.deleted ? 'is-gone' : '']
+              .filter(Boolean)
+              .join(' ') || undefined
+          }
+        >
+          <code title={artifact.label}>{artifact.label}</code>
           {artifact.kind === 'check' ? <CommandResult artifact={artifact} /> : <span />}
           <small>{recordMeta(artifact, names)}</small>
         </li>
@@ -1103,10 +1116,11 @@ function Shelf({
     <section className={`ls-shelf${large ? ' is-large' : ''}`} aria-label="届いた成果">
       <header>
         <h3>
-          届いた成果<b>{artifacts.length}</b>
+          届いた成果<b>{arrivedText(stage)}</b>
         </h3>
         <span>
-          画像 {counts.images} · ファイル {counts.files} · コマンド {counts.checks}
+          画像 {counts.images} · ファイル {amountText(counts.files, filesAtLeast(stage))} · コマンド{' '}
+          {counts.checks}
         </span>
         {onClose !== undefined && (
           <button type="button" className="ls-btn ls-shelf-close" onClick={onClose}>
@@ -1139,16 +1153,26 @@ function Shelf({
               新しい {RECORD_LIMIT}件を表示しています（全 {records.length}件）
             </p>
           )}
+          <UnnamedFilesLine unnamed={stage.unnamedFiles} />
         </>
       ) : (
-        artifacts.length === 0 && (
+        artifacts.length === 0 &&
+        (stage.unnamedFiles.length > 0 ? (
+          <UnnamedFilesLine unnamed={stage.unnamedFiles} />
+        ) : (
           <p className="ls-empty">
             まだ届いていません。変わったファイルと実行したコマンドが、ここに並びます。
           </p>
-        )
+        ))
       )}
     </section>
   );
+}
+
+/** The files a record counts without naming, under those it names. */
+function UnnamedFilesLine({ unnamed }: { unnamed: LiveStageState['unnamedFiles'] }) {
+  const text = unnamedFilesText(unnamed);
+  return text === '' ? null : <p className="ls-more">{text}</p>;
 }
 
 type LoadedImage = { id: string; url: string | null };
@@ -1244,7 +1268,7 @@ function Stats({ stage, axisEnd }: { stage: LiveStageState; axisEnd: number }) {
       )}
       <div>
         <dt>変わったファイル</dt>
-        <dd>{counts.files}</dd>
+        <dd>{amountText(counts.files, filesAtLeast(stage))}</dd>
       </div>
       {counts.images > 0 && (
         <div>
@@ -1313,28 +1337,36 @@ function FileGroups({
       <div
         className={`ls-groups${groups.length > DENSE_GROUPS ? ' is-dense' : roomy && groups.length <= 2 ? ' is-roomy' : ''}`}
       >
-        {shown.map(({ by, files }) => {
+        {shown.map(({ by, files, unnamed }) => {
           const name = by === null ? '担当の記録なし' : (names.get(by) ?? '担当の記録なし');
           return (
             <section key={by ?? ''} className="ls-group">
               {!solo && (
                 <h4 title={name}>
                   <b>{name}</b>
-                  <span>{files.length}</span>
+                  <span>
+                    {amountText(files.length + (unnamed?.count ?? 0), unnamed?.atLeast === true)}
+                  </span>
                 </h4>
               )}
               <ul>
                 {files.slice(-limit).map((file) => {
                   const path = splitPath(file.label);
+                  const under = [file.deleted ? '削除' : '', path.dir].filter(Boolean).join(' · ');
                   return (
-                    <li key={file.id} title={file.label}>
+                    <li
+                      key={file.id}
+                      title={file.deleted ? `${file.label}（削除）` : file.label}
+                      className={file.deleted ? 'is-gone' : undefined}
+                    >
                       <code>{path.name}</code>
-                      {path.dir !== '' && <small>{path.dir}</small>}
+                      {under !== '' && <small>{under}</small>}
                     </li>
                   );
                 })}
               </ul>
               {files.length > limit && <p className="ls-more">ほか {files.length - limit}件</p>}
+              {unnamed !== null && <UnnamedFilesLine unnamed={[{ by: by ?? '', ...unnamed }]} />}
             </section>
           );
         })}
@@ -1342,7 +1374,15 @@ function FileGroups({
       {hidden.length > 0 && (
         <p className="ls-more">
           ほか 担当 {hidden.length}（ファイル{' '}
-          {hidden.reduce((sum, { files }) => sum + files.length, 0)}件）
+          {amountText(
+            hidden.reduce(
+              (sum, { files, unnamed }) => sum + files.length + (unnamed?.count ?? 0),
+              0,
+            ),
+            hidden.some(({ unnamed }) => unnamed?.atLeast === true),
+            '件',
+          )}
+          ）
         </p>
       )}
     </div>
@@ -1367,7 +1407,8 @@ function DoneView({
   const shownCommands = commands.slice(0, 5);
   const shortfall = stageShortfall(stage);
   const short = shortfall === null ? '' : shortfallText(shortfall);
-  const nothingMade = stage.counts.files === 0 && allImages.length === 0;
+  const nothingMade =
+    stage.counts.files === 0 && stage.unnamedFiles.length === 0 && allImages.length === 0;
   // The Workers that fell short lead the list, so none of them is cut off its end.
   const crew = useMemo(
     () =>
@@ -1513,10 +1554,8 @@ function StoppedView({
     .filter(({ kind }) => kind === 'check')
     .slice(-5)
     .reverse();
-  const files = stage.artifacts
-    .filter(({ kind }) => kind === 'file')
-    .slice(-8)
-    .reverse();
+  const allFiles = stage.artifacts.filter(({ kind }) => kind === 'file');
+  const files = allFiles.slice(-8).reverse();
   const waitingLanes = new Set(stage.approvals.map(({ by }) => by));
   return (
     <div className="ls-view ls-stopped">
@@ -1624,16 +1663,18 @@ function StoppedView({
         </section>
         <section className="ls-card is-wide">
           <h3>
-            ここまでに変わったファイル<small>{stage.counts.files}件</small>
+            ここまでに変わったファイル
+            <small>{amountText(stage.counts.files, filesAtLeast(stage), '件')}</small>
           </h3>
-          {files.length === 0 ? (
+          {files.length === 0 && stage.unnamedFiles.length === 0 ? (
             <p>変わったファイルの記録はありません。</p>
           ) : (
             <Records artifacts={files} names={names} />
           )}
-          {stage.counts.files > files.length && (
+          {allFiles.length > files.length && (
             <p className="ls-more">新しい {files.length}件を表示しています</p>
           )}
+          <UnnamedFilesLine unnamed={stage.unnamedFiles} />
         </section>
       </div>
       <div className="ls-acts" data-stage-text>

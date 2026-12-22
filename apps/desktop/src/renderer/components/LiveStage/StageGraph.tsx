@@ -32,8 +32,16 @@ import {
   type StageResumeHow,
   type StageWaitReason,
 } from '../../lib/live-stage-graph';
+import type { LiveStageArtifact } from '../../lib/live-stage';
 import type { StageMotion } from '../../lib/live-stage-preference';
-import { clockText, commandResultText, spanText, splitPath } from '../../lib/live-stage-view';
+import {
+  amountText,
+  clockText,
+  commandResultText,
+  fileWord,
+  spanText,
+  splitPath,
+} from '../../lib/live-stage-view';
 import { quietMinutes } from '../../lib/quiet-worker';
 import './stage-graph.css';
 
@@ -161,6 +169,14 @@ const ARTIFACT_WORD = {
   image: '画像',
 } as const;
 
+function artifactWord(artifact: LiveStageArtifact): string {
+  return artifact.kind === 'file' ? fileWord(artifact) : ARTIFACT_WORD[artifact.kind];
+}
+
+function madeWord(artifact: LiveStageArtifact | null): string {
+  return artifact === null ? ARTIFACT_WORD.file : artifactWord(artifact);
+}
+
 type Mark = ShownState | 'quiet' | 'request' | 'file' | 'check' | 'check-ng' | 'image' | 'none';
 
 function isQuiet(node: StageGraphNode): boolean {
@@ -186,7 +202,7 @@ function stateWord(node: StageGraphNode, now: number): string {
   if (node.artifact !== null)
     return node.artifact.kind === 'check'
       ? commandResultText(node.artifact.ok, node.artifact.exitCode)
-      : ARTIFACT_WORD[node.artifact.kind];
+      : artifactWord(node.artifact);
   const state = shownState(node);
   if (state === null) return '記録なし';
   if (node.state === 'approval' && node.approvalIds.length > 1)
@@ -215,7 +231,7 @@ function roleWord(node: StageGraphNode): string {
     case 'job':
       return '仕事';
     case 'artifact':
-      return node.artifact === null ? '' : ARTIFACT_WORD[node.artifact.kind];
+      return node.artifact === null ? '' : artifactWord(node.artifact);
     default:
       return node.role === 'manager' ? '担当（ほかの担当に任せられる）' : '担当';
   }
@@ -224,6 +240,13 @@ function roleWord(node: StageGraphNode): string {
 /** The name on the box. The Leader's recorded name is the product's own word for it. */
 function nameOf(node: StageGraphNode, solo = false): string {
   return node.kind === 'leader' ? (solo ? '担当' : 'まとめ役') : node.title;
+}
+
+/** A file in a list of names: its own name first, which is what a short row has room for. */
+function rowName(node: StageGraphNode): string {
+  if (node.artifact?.kind !== 'file') return nameOf(node);
+  const { dir, name } = splitPath(node.title);
+  return dir === '' ? name : `${name} · ${dir}`;
 }
 
 /** What the box says under its name: what it does, or why it waits. */
@@ -286,12 +309,13 @@ function MarkIcon({ mark }: { mark: Mark }) {
   );
 }
 
-function FileName({ path }: { path: string }) {
+function FileName({ path, deleted = false }: { path: string; deleted?: boolean | undefined }) {
   const { dir, name } = splitPath(path);
+  const under = [deleted ? '削除' : '', dir].filter(Boolean).join(' · ');
   return (
-    <span className="sg-file">
+    <span className={`sg-file${deleted ? ' is-gone' : ''}`}>
       <b>{name}</b>
-      {dir !== '' && <small>{dir}</small>}
+      {under !== '' && <small>{under}</small>}
     </span>
   );
 }
@@ -514,9 +538,15 @@ const NodeBox = memo(function NodeBox({
   const first = files?.shown[0];
   // One AI alone has each file it changed beside it already.
   const changed =
-    solo || files === null || first === undefined
+    solo || files === null
       ? null
-      : `${splitPath(first).name}${files.total > 1 ? ` ほか ${files.total - 1} 件` : ''}`;
+      : first === undefined
+        ? `変わったファイル ${amountText(files.total, files.atLeast === true, ' 件')}`
+        : `${splitPath(first).name}${files.removed?.includes(first) ? '（削除）' : ''}${
+            files.total > 1
+              ? ` ほか ${amountText(files.total - 1, files.atLeast === true, ' 件')}`
+              : ''
+          }`;
   const large = box.form === 'large';
   const full = large || box.form === 'full';
   // A Worker's box is named by its role: what it was asked to do stands under the name.
@@ -530,6 +560,7 @@ const NodeBox = memo(function NodeBox({
   const said =
     line !== null &&
     files?.total === 1 &&
+    files.removed === undefined &&
     first !== undefined &&
     line.includes(splitPath(first).name);
   const fileLine = (crowded && line !== null) || said ? null : changed;
@@ -715,7 +746,7 @@ const GroupBox = memo(function GroupBox({
             >
               <MarkIcon mark={markOf(node)} />
               <em>{stateWord(node, now)}</em>
-              <span>{nameOf(node)}</span>
+              <span>{rowName(node)}</span>
             </button>
           ))}
         </>
@@ -762,9 +793,7 @@ function linksOf(graph: StageGraphModel, id: string): Link[] {
               ? 'これが終わったら始まる'
               : 'これが終わってから始まる'
             : outward
-              ? ARTIFACT_WORD[
-                  graph.nodes.find((node) => node.id === otherId)?.artifact?.kind ?? 'file'
-                ]
+              ? madeWord(graph.nodes.find((node) => node.id === otherId)?.artifact ?? null)
               : '行った';
     return [{ key: edge.id, text, when: last === null ? '' : clockText(last), otherId, other }];
   });
@@ -813,7 +842,7 @@ function Detail({
               <button type="button" className="sg-named" onClick={() => onSelect(node.id)}>
                 <MarkIcon mark={markOf(node)} />
                 <em>{stateWord(node, now)}</em>
-                <span>{nameOf(node)}</span>
+                <span>{rowName(node)}</span>
               </button>
             </li>
           ))}
@@ -835,7 +864,13 @@ function Detail({
         <span className="sg-eyebrow">{roleWord(node)}</span>
         {close}
       </header>
-      <h3>{node.artifact?.kind === 'file' ? <FileName path={node.title} /> : name}</h3>
+      <h3>
+        {node.artifact?.kind === 'file' ? (
+          <FileName path={node.title} deleted={node.artifact.deleted} />
+        ) : (
+          name
+        )}
+      </h3>
       {node.who !== null && <p className="sg-who">{node.who}</p>}
       {node.kind !== 'request' && node.artifact?.kind !== 'file' && (
         <p
@@ -881,17 +916,24 @@ function Detail({
       {node.files !== null && (
         <>
           <h4>
-            変わったファイル {node.files.total}
+            変わったファイル {amountText(node.files.total, node.files.atLeast === true)}
             {node.files.partial && <small>途中の記録</small>}
           </h4>
           <ul className="sg-filelist">
             {node.files.shown.map((path) => (
               <li key={path}>
-                <FileName path={path} />
+                <FileName path={path} deleted={node.files?.removed?.includes(path)} />
               </li>
             ))}
             {node.files.total > node.files.shown.length && (
-              <li className="sg-more">ほか {node.files.total - node.files.shown.length} 件</li>
+              <li className="sg-more">
+                ほか{' '}
+                {amountText(
+                  node.files.total - node.files.shown.length,
+                  node.files.atLeast === true,
+                  ' 件',
+                )}
+              </li>
             )}
           </ul>
         </>

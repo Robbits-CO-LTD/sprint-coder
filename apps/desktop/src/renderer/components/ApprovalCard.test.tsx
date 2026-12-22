@@ -3,7 +3,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DESKTOP_CONTROL_WORKER_ACCENTS,
   desktopControlWorkerAccent,
@@ -759,3 +759,119 @@ it.each([
     }
   },
 );
+
+describe('ApprovalCard under a pointer that was meant for something else', () => {
+  const command: ApprovalSummary = {
+    ...approval,
+    toolName: 'exec_command',
+    capability: 'shell.execute',
+    execution: JSON.stringify({ executable: '/bin/sh', argv: ['-c', 'ls'] }),
+  };
+  let top = 0;
+  const place = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect');
+  let root: ReturnType<typeof createRoot> | null = null;
+  const onDecision = vi.fn();
+  const mount = (value: ApprovalSummary) => {
+    const host = document.body.appendChild(document.createElement('div'));
+    root = createRoot(host);
+    act(() => root!.render(<ApprovalCard approval={value} busy={false} onDecision={onDecision} />));
+  };
+  const press = (testId: string, detail = 1) =>
+    act(() => {
+      document
+        .querySelector(`[data-testid="${testId}"]`)!
+        .dispatchEvent(new MouseEvent('click', { bubbles: true, detail }));
+    });
+  const wait = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    top = 100;
+    onDecision.mockReset();
+    place.mockImplementation(() => new DOMRect(0, top, 300, 40));
+  });
+  afterEach(() => {
+    act(() => root?.unmount());
+    root = null;
+    vi.useRealTimers();
+  });
+  afterAll(() => place.mockRestore());
+
+  it('does not allow what has only just appeared, and does once it can have been read', () => {
+    mount(command);
+    wait(120);
+    press('approval-allow-once');
+    press('approval-allow-task');
+    expect(onDecision).not.toHaveBeenCalled();
+    wait(500);
+    press('approval-allow-once');
+    expect(onDecision).toHaveBeenCalledExactlyOnceWith('allow_once', undefined);
+  });
+
+  it('does not allow what has just moved under the pointer', () => {
+    mount(command);
+    wait(2_000);
+    // The card above it went away: this one takes its place, seen by the clock or not yet.
+    top = 20;
+    press('approval-allow-once');
+    wait(300);
+    press('approval-allow-once');
+    expect(onDecision).not.toHaveBeenCalled();
+    wait(500);
+    press('approval-allow-once');
+    expect(onDecision).toHaveBeenCalledOnce();
+  });
+
+  it('is not held up by a shift of a few pixels', () => {
+    mount(command);
+    wait(2_000);
+    top += 3;
+    press('approval-allow-once');
+    expect(onDecision).toHaveBeenCalledOnce();
+  });
+
+  it('does not take the second press of a double click as an answer', () => {
+    mount(command);
+    wait(2_000);
+    press('approval-allow-once', 2);
+    expect(onDecision).not.toHaveBeenCalled();
+  });
+
+  it('denies at any time, and answers the keyboard at any time', () => {
+    mount(command);
+    press('approval-deny', 2);
+    expect(onDecision).toHaveBeenLastCalledWith('deny', undefined);
+    // A press of a key goes to the button that has the focus, wherever it is on the screen.
+    press('approval-allow-once', 0);
+    expect(onDecision).toHaveBeenLastCalledWith('allow_once', undefined);
+  });
+
+  it('holds back every answer to a question: the last one is an answer too, not a refusal', () => {
+    mount(approval);
+    for (const id of ['approval-allow-once', 'approval-allow-task', 'approval-deny']) press(id);
+    expect(onDecision).not.toHaveBeenCalled();
+    wait(600);
+    press('approval-deny');
+    expect(onDecision).toHaveBeenCalledExactlyOnceWith('deny', 2);
+  });
+
+  it('guards a desktop operation the same way', () => {
+    mount({
+      ...command,
+      desktopAction: {
+        kind: 'click',
+        mode: 'background',
+        title: 'クリックします',
+        notes: [],
+        openDetails: false,
+        allowTaskGrant: true,
+        appGrant: { app: 'メモ帳' },
+      } as unknown as NonNullable<ApprovalSummary['desktopAction']>,
+    });
+    for (const id of ['approval-allow-once', 'approval-allow-task', 'approval-allow-app-task'])
+      press(id);
+    expect(onDecision).not.toHaveBeenCalled();
+    press('approval-deny');
+    expect(onDecision).toHaveBeenCalledExactlyOnceWith('deny');
+  });
+});

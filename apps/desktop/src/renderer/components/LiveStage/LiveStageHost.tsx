@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ComponentProps } from 'react';
 import './live-stage.css';
 import { LiveStage } from './LiveStage';
@@ -14,9 +14,15 @@ import {
   effectiveStageMotion,
   openStage,
   openStageByDefault,
+  settleStage,
+  stageChoice,
+  stepStageAside,
   useStageMotion,
+  useStageOverInput,
 } from '../../lib/live-stage-preference';
-import { isLivePhase } from '../../lib/live-stage-view';
+import { arrivedText, isLivePhase } from '../../lib/live-stage-view';
+import { COMPOSER, composerField, watchWriting } from '../../lib/stage-writing';
+import type { WritingWatch } from '../../lib/stage-writing';
 import { trustedPersistentOutcomes } from '../../lib/persistent-outcome';
 import { canStopAllTeamWork } from '../../lib/team-progress';
 import { useTheme } from '../../lib/theme';
@@ -118,20 +124,6 @@ function focusSoon(selector: string): void {
   );
 }
 
-const COMPOSER = '[data-testid="composer-textarea"]';
-
-/**
- * Whether the person is writing. Putting the stage over the conversation then would take the
- * focus from the input: an IME composition ends there and the keys that follow are lost.
- */
-function isWriting(): boolean {
-  const active = document.activeElement;
-  return (
-    active instanceof HTMLElement &&
-    active.matches('textarea, input, select, [contenteditable]:not([contenteditable="false"])')
-  );
-}
-
 /**
  * The stage with the theme and the motion in force. Only mounted while the stage is on screen, so
  * a conversation with the stage closed asks nothing of the OS's motion setting.
@@ -146,8 +138,9 @@ function ShownStage(props: Omit<ComponentProps<typeof LiveStage>, 'theme' | 'mot
 /**
  * The live stage of the selected Task, or — while it is closed and work is going on — the way into
  * it above the conversation. It never takes the screen from a conversation by itself, with one
- * exception the person can switch off by closing it: Team work opens on the stage, unless the
- * person is writing at that moment.
+ * exception the person can switch off by closing it: Team work opens on the stage. While the
+ * person is writing it waits, and comes when they are done — sent, or erased and left at that —
+ * since the work it shows still goes on, and nothing else would tell them of it.
  */
 export function LiveStageHost({
   taskId,
@@ -159,15 +152,72 @@ export function LiveStageHost({
   showing: boolean;
   onOpenTeam: () => void;
 }) {
+  // Kept across the stage's coming and going: an IME may be composing through both.
+  const [writing] = useState(() => watchWriting(taskId));
+  useEffect(() => writing.start(), [writing]);
   return showing ? (
     <OpenStage taskId={taskId} onOpenTeam={onOpenTeam} />
   ) : (
-    <StageEntry taskId={taskId} />
+    <StageEntry taskId={taskId} writing={writing} />
   );
+}
+
+/**
+ * While the stage lies over an input that has the focus, the input keeps every key. What writes —
+ * a letter, an IME, a paste — makes the stage give way at once, with the text already in the
+ * input: moving the focus instead would lose the first key, and an IME would miss its beginning.
+ * Tab leads into the stage and Escape leaves it, as they do on the stage itself.
+ */
+function useInputUnderStage(taskId: string): void {
+  const overInput = useStageOverInput(taskId);
+  useEffect(() => {
+    if (!overInput) return;
+    const field = composerField();
+    if (field === null || document.activeElement !== field) {
+      settleStage(taskId);
+      return;
+    }
+    const aside = () => stepStageAside(taskId);
+    let leaving: ReturnType<typeof setTimeout> | undefined;
+    // Another window taking the focus is not leaving: the input is still the page's own.
+    const onFocusOut = () => {
+      clearTimeout(leaving);
+      leaving = setTimeout(() => {
+        if (document.activeElement !== field) settleStage(taskId);
+      }, 0);
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      if (event.target !== field) settleStage(taskId);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.target !== field || event.isComposing) return;
+      if (event.key !== 'Tab' && event.key !== 'Escape') return;
+      // A dialog on top takes its own keys.
+      if (document.querySelector('dialog[open]') !== null) return;
+      // Before the input's own handling: what it would do cannot be seen under the stage.
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Escape') dismissStage(taskId);
+      else document.querySelector<HTMLElement>('.live-stage')?.focus({ preventScroll: true });
+    };
+    const writes = ['input', 'compositionstart', 'paste'] as const;
+    for (const type of writes) field.addEventListener(type, aside);
+    field.addEventListener('focusout', onFocusOut);
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      clearTimeout(leaving);
+      for (const type of writes) field.removeEventListener(type, aside);
+      field.removeEventListener('focusout', onFocusOut);
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [overInput, taskId]);
 }
 
 function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => void }) {
   const stage = useLiveStage(taskId, false, useDeadlineTurns(taskId));
+  useInputUnderStage(taskId);
   // An action that failed is told on the stage itself: the conversation under it, where the app
   // otherwise shows it, is out of sight and out of reach.
   const error = useAppStore((s) => s.error);
@@ -266,15 +316,28 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
 }
 
 /** The way in above the conversation, while the stage is closed and work is going on. */
-function StageEntry({ taskId }: { taskId: string }) {
+function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch }) {
   const stage = useLiveStage(taskId, true);
   const stale = useAppStore((s) => s.teamLoadFailedByTask[taskId] === true);
   const retryTeamUpdates = useAppStore((s) => s.retryTeamUpdates);
   const live = isLivePhase(stage.phase);
   const teamWork = live && stage.lanes.some(({ role }) => role !== 'leader');
   useEffect(() => {
-    if (teamWork && !isWriting()) openStageByDefault(taskId);
-  }, [teamWork, taskId]);
+    if (!teamWork || stageChoice(taskId) !== undefined) return;
+    let pause: ReturnType<typeof setTimeout> | undefined;
+    const open = () => {
+      clearTimeout(pause);
+      const hold = writing.holdMs();
+      if (hold === 0) openStageByDefault(taskId);
+      else if (Number.isFinite(hold)) pause = setTimeout(open, hold);
+    };
+    const stop = writing.onChange(open);
+    open();
+    return () => {
+      clearTimeout(pause);
+      stop();
+    };
+  }, [teamWork, taskId, writing]);
 
   if (!live) return null;
   const finished = stage.lanes.filter(
@@ -303,7 +366,7 @@ function StageEntry({ taskId }: { taskId: string }) {
         <span>
           {stale ? '最後に届いた時点 · ' : ''}
           {workers > 0 ? `担当 ${finished} / ${workers} 終了 · ` : ''}
-          届いた成果 {stage.artifacts.length}
+          届いた成果 {arrivedText(stage)}
         </span>
       </span>
       <span className="stage-entry-actions">
