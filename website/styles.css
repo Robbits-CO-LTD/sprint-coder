@@ -26,7 +26,6 @@
   --ink-3: #8a938a;
   --lime: #ceff52;
   --lime-ink: #0f1309;
-  --lime-glow: rgba(206, 255, 82, 0.35);
   --sky: #7cc4ff;
   --amber: #ffb547;
   --red: #ff6b5e;
@@ -38,7 +37,7 @@
   --player: 64px;
   --radius: 14px;
   --ease: cubic-bezier(0.2, 0.7, 0.1, 1);
-  --slam: cubic-bezier(0.16, 1.4, 0.3, 1);
+  --slam: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 *,
@@ -179,7 +178,7 @@ a {
   gap: 10px;
   min-height: 48px;
   padding: 0 22px;
-  border-radius: 999px;
+  border-radius: 10px;
   border: 1px solid var(--line);
   background: rgba(255, 255, 255, 0.04);
   color: var(--ink);
@@ -189,8 +188,7 @@ a {
   transition:
     transform 0.2s var(--ease),
     background 0.2s,
-    border-color 0.2s,
-    box-shadow 0.2s;
+    border-color 0.2s;
 }
 .btn:hover {
   transform: translateY(-1px);
@@ -210,16 +208,15 @@ a {
   background: var(--lime);
   border-color: var(--lime);
   color: var(--lime-ink);
-  box-shadow: 0 0 0 0 var(--lime-glow);
 }
 .btn-primary:hover {
   background: #dbff7f;
   border-color: #dbff7f;
-  box-shadow: 0 10px 40px -8px var(--lime-glow);
 }
 .btn-sm {
   min-height: 38px;
   padding: 0 16px;
+  border-radius: 8px;
   font-size: 13px;
 }
 
@@ -228,8 +225,7 @@ a {
 .chapter-tag,
 .rec {
   font-family: var(--mono);
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 .eyebrow {
   font-size: 12px;
@@ -237,21 +233,21 @@ a {
 }
 .display {
   margin: 0;
-  font-weight: 900;
+  font-weight: 600;
   font-size: clamp(44px, 8.6vw, 132px);
   line-height: 1.02;
   letter-spacing: -0.02em;
 }
 .headline {
   margin: 0;
-  font-weight: 900;
+  font-weight: 600;
   font-size: clamp(34px, 5.4vw, 80px);
   line-height: 1.08;
   letter-spacing: -0.01em;
 }
 .title {
   margin: 0;
-  font-weight: 800;
+  font-weight: 600;
   font-size: clamp(24px, 3vw, 40px);
   line-height: 1.25;
 }
@@ -453,20 +449,18 @@ html:not(.js) .scene[data-dim] .footage-layer video {
   gap: 8px;
   padding: 6px 10px;
   border-radius: 6px;
-  background: rgba(0, 0, 0, 0.62);
-  backdrop-filter: blur(6px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--bg-2);
+  border: 1px solid var(--line);
   font-size: 11px;
   color: var(--ink);
 }
 .rec::before {
   content: '';
+  flex: none;
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--red);
-  box-shadow: 0 0 10px var(--red);
-  animation: blink 1.6s steps(2, start) infinite;
 }
 .rec b {
   color: var(--lime);
@@ -476,7 +470,6 @@ html:not(.js) .scene[data-dim] .footage-layer video {
   top: auto;
   bottom: 12px;
   right: 12px;
-  text-transform: none;
   letter-spacing: 0.02em;
 }
 .rec.after::before {
@@ -485,11 +478,6 @@ html:not(.js) .scene[data-dim] .footage-layer video {
 .stage > .rec {
   top: calc(var(--header) + 12px);
   right: max(24px, calc((100vw - 1200px) / 2));
-}
-@keyframes blink {
-  to {
-    visibility: hidden;
-  }
 }
 
 /* 章の札 */
@@ -518,21 +506,20 @@ html:not(.js) .scene[data-dim] .footage-layer video {
   max-width: 760px;
   padding: clamp(24px, 3vw, 40px);
   border-radius: 18px;
-  background: rgba(10, 12, 10, 0.72);
-  border: 1px solid rgba(206, 255, 82, 0.18);
-  backdrop-filter: blur(16px);
+  background: var(--panel);
+  border: 1px solid var(--line);
   box-shadow: 0 40px 100px -30px rgba(0, 0, 0, 0.9);
 }
 .kcard .label {
-  font: 700 12px/1 var(--mono);
-  letter-spacing: 0.16em;
+  font: 500 12px/1 var(--mono);
+  letter-spacing: 0.04em;
   color: var(--lime);
   margin-bottom: 14px;
 }
 .kcard blockquote {
   margin: 0;
   font-size: clamp(20px, 2.4vw, 32px);
-  font-weight: 800;
+  font-weight: 500;
   line-height: 1.5;
 }
 .kcard blockquote span {
@@ -572,7 +559,7 @@ html:not(.js) .on-lime {
   position: absolute;
   z-index: 0;
   inset: auto -2vw 6vh auto;
-  font: 900 clamp(120px, 24vw, 380px) / 0.8 var(--sans);
+  font: 600 clamp(120px, 24vw, 380px) / 0.8 var(--sans);
   letter-spacing: -0.04em;
   color: transparent;
   -webkit-text-stroke: 1px rgba(206, 255, 82, 0.16);
@@ -641,6 +628,7 @@ html:not(.js) .on-lime {
 }
 .definition b {
   color: var(--ink);
+  font-weight: 600;
 }
 .hero-actions {
   display: flex;
@@ -661,20 +649,6 @@ html:not(.js) .on-lime {
   width: 1px;
   height: 36px;
   background: linear-gradient(var(--lime), transparent);
-  animation: cue 1.8s var(--ease) infinite;
-  transform-origin: top;
-}
-@keyframes cue {
-  0% {
-    transform: scaleY(0);
-  }
-  60% {
-    transform: scaleY(1);
-  }
-  100% {
-    transform: scaleY(1);
-    opacity: 0;
-  }
 }
 
 /* 大きな数字 */
@@ -682,14 +656,14 @@ html:not(.js) .on-lime {
   display: flex;
   align-items: baseline;
   gap: 0.15em;
-  font-weight: 900;
+  font-weight: 600;
   line-height: 0.9;
 }
 .bignum b {
   font-size: clamp(120px, 20vw, 300px);
   letter-spacing: -0.05em;
   color: var(--lime);
-  text-shadow: 0 0 80px var(--lime-glow);
+  font-weight: 700;
 }
 .bignum span {
   font-size: clamp(28px, 4vw, 56px);
@@ -705,13 +679,12 @@ html:not(.js) .on-lime {
   padding: 24px;
   border-radius: 16px;
   border: 1px solid var(--line);
-  background: rgba(10, 12, 10, 0.78);
-  backdrop-filter: blur(10px);
+  background: var(--panel);
 }
 .mix-col h3 {
   margin: 0 0 6px;
   font-size: clamp(20px, 2.2vw, 28px);
-  font-weight: 900;
+  font-weight: 600;
   line-height: 1.3;
 }
 .mix-col p {
@@ -776,6 +749,7 @@ html:not(.js) .on-lime {
 .flow li b {
   display: block;
   font-size: clamp(16px, 1.6vw, 21px);
+  font-weight: 600;
   line-height: 1.35;
 }
 .flow li small {
@@ -825,7 +799,7 @@ html:not(.js) .on-lime {
 .stat b {
   display: block;
   font-size: clamp(30px, 3.6vw, 52px);
-  font-weight: 900;
+  font-weight: 600;
   line-height: 1;
   letter-spacing: -0.02em;
 }
@@ -881,7 +855,7 @@ a.card:hover {
 .card h3 {
   margin: 10px 0 8px;
   font-size: 21px;
-  font-weight: 900;
+  font-weight: 600;
   line-height: 1.35;
 }
 .card p {
@@ -894,7 +868,7 @@ a.card:hover {
   display: inline-block;
   margin-top: 14px;
   font-size: 13px;
-  font-weight: 700;
+  font-weight: 600;
   color: var(--lime);
 }
 
@@ -954,7 +928,7 @@ a.card:hover {
   justify-self: start;
   margin-top: 6px;
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: 6px;
   background: var(--lime);
   color: var(--lime-ink);
   font-size: 11px;
@@ -1002,7 +976,6 @@ a.card:hover {
   background: var(--lime)
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M9 6l9 6-9 6z' fill='%230f1309'/%3E%3C/svg%3E")
     center / 22px no-repeat;
-  box-shadow: 0 0 30px var(--lime-glow);
 }
 .watch b {
   display: block;
@@ -1118,7 +1091,6 @@ a.card:hover {
   border-radius: 2px;
   width: calc(var(--t, 0) * 100%);
   background: var(--lime);
-  box-shadow: 0 0 10px var(--lime-glow);
 }
 .p-tick {
   position: absolute;
@@ -1226,12 +1198,6 @@ a.card:hover {
 .page-hero .footage-layer video,
 .page-hero .footage-layer img {
   transform: scale(1.06);
-  animation: drift 24s ease-in-out infinite alternate;
-}
-@keyframes drift {
-  to {
-    transform: scale(1.14) translate(-1.5%, -1%);
-  }
 }
 .page-hero .beat > * + * {
   margin-top: 20px;
@@ -1281,7 +1247,7 @@ a.card:hover {
 .prose h2 {
   margin: 56px 0 14px;
   font-size: clamp(22px, 2.4vw, 30px);
-  font-weight: 900;
+  font-weight: 600;
   line-height: 1.35;
 }
 .prose h2:first-child {
@@ -1290,7 +1256,10 @@ a.card:hover {
 .prose h3 {
   margin: 32px 0 10px;
   font-size: 18px;
-  font-weight: 800;
+  font-weight: 600;
+}
+.prose strong {
+  font-weight: 600;
 }
 .prose p,
 .prose li {
@@ -1331,7 +1300,7 @@ td {
 }
 th {
   background: var(--panel);
-  font-weight: 700;
+  font-weight: 600;
 }
 /* 列の見出しだけ折り返さない（行の見出しは折り返して、ほかの列の幅を残す） */
 thead th {
@@ -1353,7 +1322,7 @@ td {
   gap: 10px;
   margin-bottom: 28px;
   font: 12px var(--mono);
-  letter-spacing: 0.16em;
+  letter-spacing: 0.04em;
   color: var(--ink-3);
 }
 .details-label::before {
@@ -1563,12 +1532,6 @@ td {
   color: var(--lime);
   border-color: rgba(206, 255, 82, 0.5);
 }
-.motion-off .rec::before,
-.motion-off .scroll-cue i,
-.motion-off .page-hero .footage-layer video,
-.motion-off .page-hero .footage-layer img {
-  animation: none;
-}
 @media (max-width: 640px) {
   .motion-btn {
     min-height: 32px;
@@ -1605,7 +1568,9 @@ td {
 }
 /* 録画ラベルは本文の流れに入れ、見出しの上に置く（長いラベルが見出しに重ならないように） */
 .js.fit-off .stage > .rec,
-.js.fit-off .stage > .tag-fig {
+.js.fit-off .stage > .tag-fig,
+html:not(.js) .stage > .rec,
+html:not(.js) .stage > .tag-fig {
   position: relative;
   top: auto;
   right: auto;
@@ -1646,7 +1611,10 @@ td {
   border-radius: 20px;
   background: var(--lime);
 }
-.js.fit-off .footage-layer[data-show]:not(:first-of-type) {
+.js.fit-off .footage-layer[data-show]:not(:first-of-type),
+html:not(.js) .footage-layer[data-show]:not(:first-of-type),
+.js.fit-off #ch-check .stage > .rec + .rec,
+html:not(.js) #ch-check .stage > .rec + .rec {
   display: none;
 }
 .fit-off .scene .footage-layer video {
@@ -1671,7 +1639,7 @@ td {
 }
 
 /* ============================================================ 図と実演の札（README の honesty rules）
- * 実画面には .rec（赤い点が点滅）、記録から描いた図には .tag-fig（灰色の点・破線）を同じ画面に置く。
+ * 実画面には .rec（静止した赤い点）、記録から描いた図には .tag-fig（灰色の点・破線）を同じ画面に置く。
  * 2 つを同じ絵に重ねない */
 
 /* 図の札: .rec と同じ大きさ・位置。点は灰色で点滅させず、枠は破線 */
@@ -1685,10 +1653,10 @@ td {
   gap: 8px;
   padding: 6px 10px;
   border-radius: 6px;
-  background: rgba(0, 0, 0, 0.62);
+  background: var(--bg-2);
   border: 1px dashed rgba(255, 255, 255, 0.22);
   font: 11px/1.5 var(--mono);
-  letter-spacing: 0.14em;
+  letter-spacing: 0.04em;
   color: var(--ink);
 }
 .tag-fig::before {
@@ -1713,7 +1681,7 @@ td {
   color: var(--lime);
   font-size: 10px;
   line-height: 1.4;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.04em;
 }
 
 .flash {
@@ -1791,7 +1759,7 @@ html:not(.js) .swap > * + * {
   border-radius: 10px;
   border: 1px solid var(--line);
   background: rgba(10, 12, 10, 0.72);
-  font-weight: 700;
+  font-weight: 500;
   font-size: clamp(14px, 1.3vw, 17px);
   line-height: 1.5;
 }
@@ -1806,8 +1774,10 @@ html:not(.js) .swap > * + * {
   background: var(--lime);
 }
 .points li.is-local::before {
+  border-radius: 50%;
   background: var(--local);
-  box-shadow: 0 0 10px var(--lime-glow);
+  outline: 1px solid var(--ink);
+  outline-offset: 1px;
 }
 
 /* 2 列の場面の見出しは、列の幅に合わせて一回り小さく */
@@ -1824,7 +1794,7 @@ html:not(.js) .swap > * + * {
 }
 .h-kick {
   font-size: clamp(22px, min(3.2vw, 4.6svh), 44px);
-  font-weight: 900;
+  font-weight: 500;
   line-height: 1.1;
   color: var(--ink-2);
 }
@@ -1840,7 +1810,7 @@ html:not(.js) .swap > * + * {
   line-height: 0.82;
   letter-spacing: -0.04em;
   font-variant-numeric: tabular-nums;
-  text-shadow: 0 0 60px var(--lime-glow);
+  font-weight: 700;
 }
 .h-line {
   color: var(--ink);
@@ -1894,17 +1864,16 @@ html:not(.js) .swap > * + * {
   padding: 10px 14px 11px;
   border-radius: 12px;
   border: 1px solid var(--line);
-  background: rgba(10, 12, 10, 0.78);
-  backdrop-filter: blur(8px);
+  background: var(--panel);
 }
 .proof4 small {
-  font: 700 11px/1.3 var(--mono);
+  font: 500 11px/1.3 var(--mono);
   letter-spacing: 0.1em;
   color: var(--ink-3);
 }
 .proof4 b {
   font-size: clamp(26px, min(3vw, 4.2svh), 40px);
-  font-weight: 900;
+  font-weight: 600;
   line-height: 1;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
@@ -1952,7 +1921,7 @@ html:not(.js) .swap > * + * {
 .chart-title b {
   color: var(--ink);
   font-size: clamp(22px, 2.4vw, 32px);
-  font-weight: 900;
+  font-weight: 600;
 }
 .vendor-legend {
   display: flex;
@@ -2002,13 +1971,13 @@ html:not(.js) .swap > * + * {
   padding: 4px 12px;
   border-radius: 8px;
   border: 1.5px solid var(--v);
-  font-weight: 800;
+  font-weight: 600;
   font-size: 14px;
   white-space: nowrap;
 }
 .o-lead small {
   margin-left: 6px;
-  font: 700 11px var(--mono);
+  font: 500 11px var(--mono);
   color: var(--v);
 }
 .o-hud {
@@ -2022,19 +1991,19 @@ html:not(.js) .swap > * + * {
   justify-items: end;
 }
 .o-hud small {
-  font: 700 10px/1.2 var(--mono);
+  font: 500 10px/1.2 var(--mono);
   letter-spacing: 0.12em;
   color: var(--ink-3);
 }
 .o-hud b {
   font-size: clamp(22px, 2.6vw, 36px);
-  font-weight: 900;
+  font-weight: 600;
   line-height: 1;
 }
 .o-hud em {
   font-style: normal;
   font-size: clamp(12px, 1.2vw, 17px);
-  font-weight: 800;
+  font-weight: 500;
   margin-left: 2px;
 }
 .o-hud > span:has(em) {
@@ -2070,7 +2039,7 @@ html:not(.js) .swap > * + * {
   border-radius: 7px;
   border: 1.5px solid var(--v);
   font-size: clamp(9px, 0.95vw, 13px);
-  font-weight: 800;
+  font-weight: 600;
   text-align: center;
   white-space: nowrap;
   overflow: hidden;
@@ -2097,19 +2066,29 @@ html:not(.js) .swap > * + * {
   opacity: clamp(0, calc((var(--r) - var(--h)) * 40), 1);
   transform: scale(clamp(0.4, calc(0.4 + (var(--r) - var(--h)) * 30), 1));
 }
-.hire .o-cells i {
-  box-shadow: 0 0 calc(12px * clamp(0, calc(1 - (var(--r) - var(--h)) * 12), 1)) var(--v);
+.hire.is-full .o-dept,
+.hire.is-full .o-cells i,
+html:not(.js) .hire .o-dept,
+html:not(.js) .hire .o-cells i {
+  opacity: 1;
+  transform: scale(1);
 }
-/* 稼働: 開始前は輪郭だけ、実行中は光り、完了すると描いた絵に変わる */
+/* 稼働: 開始前は輪郭だけ、実行中は内側が塗りつぶされ、完了すると描いた絵に変わる */
 .run .o-cells i,
 .run .o-mg {
   --on: clamp(0, calc((var(--r) - var(--s)) * 300), 1);
   --off: clamp(0, calc((var(--r) - var(--e)) * 300), 1);
 }
+.run.is-full .o-cells i,
+.run.is-full .o-mg,
+html:not(.js) .run .o-cells i,
+html:not(.js) .run .o-mg {
+  --on: 1;
+  --off: 1;
+}
 .run .o-cells i {
   background: transparent;
   opacity: calc(0.35 + 0.65 * var(--on));
-  box-shadow: 0 0 calc(14px * var(--on) * (1 - var(--off))) var(--v);
 }
 .run .o-cells i::before {
   content: '';
@@ -2134,8 +2113,19 @@ html:not(.js) .swap > * + * {
   border-color: color-mix(in srgb, var(--v) calc(100% - 60% * var(--off)), transparent);
 }
 .run .o-mg {
-  box-shadow: 0 0 calc(12px * var(--on) * (1 - var(--off))) var(--v);
-  background: color-mix(in srgb, var(--v) calc(22% * var(--off)), transparent);
+  position: relative;
+  z-index: 0;
+  --active: calc(var(--on) * (1 - var(--off)));
+}
+.run .o-mg::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--v);
+  opacity: calc(0.32 * var(--active) + 0.12 * var(--off));
+  pointer-events: none;
 }
 
 /* ------------------------------------------------------------ 02 混成 */
@@ -2157,19 +2147,19 @@ html:not(.js) .swap > * + * {
   margin: 0;
   display: grid;
   font-size: clamp(24px, 2.6vw, 38px);
-  font-weight: 900;
+  font-weight: 600;
   line-height: 1.1;
   color: var(--v);
 }
 .m-kind small {
-  font: 700 11px/1.4 var(--mono);
+  font: 500 11px/1.4 var(--mono);
   letter-spacing: 0.1em;
   color: var(--ink-3);
 }
 .m-num {
   margin: 4px 0 0;
   font-size: clamp(56px, 7vw, 104px);
-  font-weight: 900;
+  font-weight: 600;
   line-height: 1;
   letter-spacing: -0.03em;
   font-variant-numeric: tabular-nums;
@@ -2192,7 +2182,8 @@ html:not(.js) .swap > * + * {
   background: var(--v);
 }
 .local .m-dots i {
-  box-shadow: 0 0 12px var(--v);
+  outline: 1px solid var(--ink);
+  outline-offset: 1px;
 }
 .m-models {
   display: grid;
@@ -2208,7 +2199,7 @@ html:not(.js) .swap > * + * {
   padding: 5px 10px;
   border-left: 2px solid var(--v);
   background: rgba(255, 255, 255, 0.03);
-  font: 700 12px/1.5 var(--mono);
+  font: 500 12px/1.5 var(--mono);
 }
 .m-models span {
   color: var(--ink-3);
@@ -2233,9 +2224,8 @@ html:not(.js) .swap > * + * {
   height: var(--fh);
   border: 2px solid var(--local);
   border-radius: 10px;
-  box-shadow:
-    0 0 0 4px rgba(206, 255, 82, 0.15),
-    0 0 30px var(--lime-glow);
+  outline: 1px solid var(--bg);
+  outline-offset: 0;
 }
 .focus b {
   position: absolute;
@@ -2250,7 +2240,7 @@ html:not(.js) .swap > * + * {
 }
 .meter-label {
   margin: 0 0 6px;
-  font-weight: 800;
+  font-weight: 600;
   font-size: clamp(16px, 1.6vw, 22px);
 }
 .meter-label small {
@@ -2267,7 +2257,6 @@ html:not(.js) .swap > * + * {
 .meter .bignum b {
   font-size: clamp(120px, min(19vw, 30svh), 280px);
   color: var(--hot);
-  text-shadow: 0 0 80px rgba(255, 181, 71, 0.35);
   font-variant-numeric: tabular-nums;
 }
 .meter .bignum span {
@@ -2350,12 +2339,13 @@ html:not(.js) .swap > * + * {
   bottom: calc(100% + 10px);
   margin: 0;
   font-size: 14px;
-  font-weight: 800;
+  font-weight: 500;
   color: var(--ink-2);
   font-variant-numeric: tabular-nums;
 }
 .mosaic-count b {
   font-size: clamp(24px, 2.6vw, 36px);
+  font-weight: 600;
   color: var(--lime);
 }
 .gallery-beat .note {
@@ -2388,7 +2378,7 @@ html:not(.js) .swap > * + * {
 }
 .check-result b {
   font-size: clamp(20px, 2.2vw, 28px);
-  font-weight: 900;
+  font-weight: 600;
   color: var(--lime);
 }
 .check-result span {
@@ -2532,6 +2522,7 @@ html:not(.js) .swap > * + * {
   .hero .hero-actions .btn {
     min-height: 38px;
     padding: 0 14px;
+    border-radius: 8px;
     font-size: 13px;
   }
   .hero .btn-ghost {
@@ -2934,7 +2925,7 @@ h3,
 .on-lime .lead {
   margin-top: 16px;
   color: #2b3315;
-  font-weight: 700;
+  font-weight: 600;
 }
 /* 見出しの拍では、後ろの実画面を暗くして文字と重ならないようにする */
 #ch-done[data-step='0'] .footage-layer video {
@@ -2946,9 +2937,6 @@ h3,
 }
 #ch-check[data-step='4'] .footage-layer.dim video {
   filter: brightness(0.26) saturate(0.6);
-}
-.stage > .rec {
-  background: rgba(0, 0, 0, 0.78);
 }
 /* film.js が読み込めなかったとき（.js も .rm もない）: ヘッダーに背景を付け、実画面はポスターを背景で見せる */
 html:not(.js):not(.rm) body:not(.no-film) .site-header {
@@ -2962,6 +2950,9 @@ html:not(.js):not(.rm) .film .screen {
 /* JS がないと動画は読み込まれず、ブラウザが空のプレーヤーを出すので隠す（下のポスターを見せる） */
 html:not(.js):not(.rm) .film video {
   visibility: hidden;
+}
+html:not(.js):not(.rm) .focus {
+  display: none;
 }
 html:not(.js):not(.rm) #top .footage-layer {
   background-image: url('/media/c100-cards.jpg');
