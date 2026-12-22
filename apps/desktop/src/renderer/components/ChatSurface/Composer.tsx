@@ -29,7 +29,7 @@ import {
 import type { RuntimeState } from '../../store/appStore';
 import { ContextBar, PermissionChip, useLocalPreviewTarget } from './ContextBar';
 import { ChatContinuation } from './ChatContinuation';
-import { ResumeTurn } from './ResumeTurn';
+import { ResumeImagesNotice, ResumeTurn } from './ResumeTurn';
 import {
   ArrowUp,
   Search,
@@ -1644,10 +1644,17 @@ export function Composer({ taskId }: { taskId: string }) {
                         key={`resume-${taskId}`}
                         taskId={taskId}
                         onResume={startMessage}
+                        onEdit={(text) => {
+                          setDraft(taskId, text);
+                          requestAnimationFrame(() =>
+                            textareaRef.current?.focus({ preventScroll: true }),
+                          );
+                        }}
                       />
                     )}
                 </>
               )}
+            <ResumeImagesNotice taskId={taskId} />
             {officialOffer && (
               <details
                 key={officialOffer.token}

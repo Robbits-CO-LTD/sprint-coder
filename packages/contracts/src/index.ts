@@ -693,6 +693,14 @@ export const desktopControlMarkSchema = z
   .strict();
 export type DesktopControlMark = z.infer<typeof desktopControlMarkSchema>;
 
+/**
+ * What a resumed Turn is asked. The next Turn already receives the Task's conversation and works in
+ * the same folder, so the text only has to keep it from doing finished work a second time. Main
+ * recognizes this exact text as a continuation, so a resumed Team request stays one.
+ */
+export const RESUME_TURN_REQUEST =
+  '途中で終わった直前の作業を、続きから再開してください。まず、これまでの会話と作業フォルダーの今の状態（途中までのファイル変更を含む）を確かめ、終わっている作業は繰り返さず、残りだけを進めてください。送信・公開・削除など取り消せない操作は、すでに実行されていないことを確かめてから行ってください。';
+
 export const workerSummarySchema = z
   .object({
     id: idSchema,

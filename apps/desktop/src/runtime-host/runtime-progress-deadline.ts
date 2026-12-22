@@ -19,7 +19,7 @@ type RuntimeProgressDeadlineOptions = Readonly<{
 /**
  * Bounds the startup of a CLI and, when the user set one, the whole Turn. Silence after the first
  * event is reported through `onQuiet`, with the time of the last event, and taken back with `null`
- * once the CLI speaks again or a tool call takes over: waiting or stopping is the user's decision.
+ * once the CLI speaks again or a host tool takes over: waiting or stopping is the user's decision.
  */
 export class RuntimeProgressDeadline {
   private clearActivityTimer: (() => void) | null = null;
@@ -29,6 +29,7 @@ export class RuntimeProgressDeadline {
   private startedAt = 0;
   private totalMs: number | undefined;
   private readonly activityHolds = new Set<symbol>();
+  private resumeAfterHostTools: (() => void) | null = null;
 
   constructor(
     private readonly options: RuntimeProgressDeadlineOptions,
@@ -88,6 +89,19 @@ export class RuntimeProgressDeadline {
       if (!this.activityHolds.delete(hold) || !this.running || this.activityHolds.size > 0) return;
       this.watchSilence();
     };
+  }
+
+  /**
+   * For a CLI that reaches the host tools through its MCP server. Main, which runs them, says when
+   * they start and end (a wait for approval is inside), so a CLI that never reports the result it
+   * was given is silent again. What the CLI does by itself is not waited for here.
+   */
+  setHostToolsRunning(running: boolean): void {
+    if (running) this.resumeAfterHostTools ??= this.pauseActivity();
+    else {
+      this.resumeAfterHostTools?.();
+      this.resumeAfterHostTools = null;
+    }
   }
 
   stop(): void {

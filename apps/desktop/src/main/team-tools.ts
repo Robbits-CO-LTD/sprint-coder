@@ -11,6 +11,7 @@ import { z } from 'zod';
 import {
   contextInheritancePolicySchema,
   modelSelectionSchema,
+  RESUME_TURN_REQUEST,
   type ModelSelection,
   type ProviderTool,
 } from '@sprint-coder/contracts';
@@ -1906,7 +1907,7 @@ export function isTeamScenarioFixtureInput(input: string): boolean {
 
 export function isTeamContinuationInput(input: string): boolean {
   const trimmed = input.trim();
-  if (TEAM_CONTINUATION.test(trimmed)) return true;
+  if (trimmed === RESUME_TURN_REQUEST || TEAM_CONTINUATION.test(trimmed)) return true;
   if (TEAM_CONSULTATION_ENDING.test(trimmed)) return false;
   if (!TEAM_MEMBER_CHANGE_ACTION.test(trimmed)) return false;
   if (TEAM_MEMBER_CHANGE_TARGET.test(trimmed)) return true;

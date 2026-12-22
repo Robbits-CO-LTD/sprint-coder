@@ -337,6 +337,15 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
     return created;
   }
 
+  /** See RuntimeHostClient.hostToolStarted: the same for a Turn of a Worker. */
+  hostToolStarted(turnId: string): (() => void) | undefined {
+    for (const client of this.clients.values()) {
+      const finished = client.hostToolStarted(turnId);
+      if (finished !== undefined) return finished;
+    }
+    return undefined;
+  }
+
   async start(worker: AgentRecord): Promise<{ pid: null }> {
     void worker;
     return { pid: null };

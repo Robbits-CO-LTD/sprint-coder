@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
+import { RESUME_TURN_REQUEST } from '@sprint-coder/contracts';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Composer } from './Composer';
-import { RESUME_TURN_REQUEST } from './ResumeTurn';
 import { useAppStore } from '../../store/appStore';
 
 let root: Root;
@@ -91,4 +91,56 @@ it('offers nothing after a completed Turn, over a draft, or while a message is b
   expect(button()).toBeNull();
   await render({ ...ended('failed'), sendingByTask: { 'task-a': true } });
   expect(button()).toBeNull();
+});
+
+const imageMessage = {
+  id: 'message-1',
+  taskId: 'task-a',
+  turnId: 'turn-1',
+  author: 'user' as const,
+  content: 'この画面を直して',
+  attachments: [
+    {
+      id: 'image-1',
+      fileName: '画面.png',
+      mimeType: 'image/png' as const,
+      byteLength: 10,
+      createdAt: '2026-12-22T00:00:00.000Z',
+    },
+  ],
+  createdAt: '2026-12-22T00:00:00.000Z',
+};
+const imagesNotice = () => container.querySelector('[data-testid="resume-images-notice"]');
+
+it('puts the request in the input, unsent, when the Turn had images', async () => {
+  await render({
+    ...ended('failed'),
+    messagesByTask: {
+      'task-a': [
+        imageMessage,
+        { ...imageMessage, id: 'message-2', author: 'assistant', content: '途中', attachments: [] },
+      ],
+    },
+  });
+  expect(imagesNotice()).toBeNull();
+  await act(async () => button()!.click());
+  expect(startTurn).not.toHaveBeenCalled();
+  expect(useAppStore.getState().draftByTask['task-a']).toBe(RESUME_TURN_REQUEST);
+  expect(imagesNotice()?.textContent).toContain('画像を付け直してから');
+  expect(button()).toBeNull();
+  await act(async () =>
+    useAppStore.setState({ draftAttachmentsByTask: { 'task-a': imageMessage.attachments } }),
+  );
+  expect(imagesNotice()).toBeNull();
+});
+
+it('keeps a draft that arrives just before the click', async () => {
+  await render({ ...ended('failed'), messagesByTask: { 'task-a': [imageMessage] } });
+  const target = button()!;
+  await act(async () => {
+    useAppStore.setState({ draftByTask: { 'task-a': '書きかけ' } });
+    target.click();
+  });
+  expect(startTurn).not.toHaveBeenCalled();
+  expect(useAppStore.getState().draftByTask['task-a']).toBe('書きかけ');
 });

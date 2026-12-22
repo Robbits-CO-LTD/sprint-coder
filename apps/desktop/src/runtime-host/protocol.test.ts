@@ -122,6 +122,15 @@ describe('Runtime Host protocol', () => {
     expect(isRuntimeToMainEnvelope({ ...envelope, event: { ...event, extra: true } })).toBe(false);
   });
 
+  it('accepts whether host tools run only as a boolean', () => {
+    const hostTools = (fields: Record<string, unknown>) =>
+      isMainToRuntimeEnvelope({ ...startEnvelope(), type: 'host_tools', ...fields });
+    expect(hostTools({ running: true })).toBe(true);
+    expect(hostTools({ running: false })).toBe(true);
+    for (const fields of [{}, { running: 1 }, { running: null }])
+      expect(hostTools(fields)).toBe(false);
+  });
+
   it('accepts a silence notice with a time, or null when it is over', () => {
     const quiet = (event: Record<string, unknown>) =>
       isRuntimeToMainEnvelope({

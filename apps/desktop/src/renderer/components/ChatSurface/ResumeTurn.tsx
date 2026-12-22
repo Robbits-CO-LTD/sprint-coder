@@ -1,12 +1,6 @@
 import { useRef, useState } from 'react';
+import { RESUME_TURN_REQUEST } from '@sprint-coder/contracts';
 import { useAppStore } from '../../store/appStore';
-
-/**
- * What a resumed Turn is asked. The next Turn already receives the Task's conversation and works in
- * the same folder, so the text only has to keep it from doing finished work a second time.
- */
-export const RESUME_TURN_REQUEST =
-  '途中で終わった直前の作業を、続きから再開してください。まず、これまでの会話と作業フォルダーの今の状態（途中までのファイル変更を含む）を確かめ、終わっている作業は繰り返さず、残りだけを進めてください。送信・公開・削除など取り消せない操作は、すでに実行されていないことを確かめてから行ってください。';
 
 const ENDED = {
   failed: '直前の作業は、失敗して途中で終わりました。',
@@ -14,13 +8,44 @@ const ENDED = {
   canceled: '直前の作業は、途中で停止しました。',
 };
 
-/** One click to continue the Task's latest Turn when it ended before it was done. */
+/** A new Turn gets only the images attached to it, never those of an earlier message. */
+function lastRequestHadImages(
+  state: ReturnType<typeof useAppStore.getState>,
+  taskId: string,
+): boolean {
+  const request = state.messagesByTask[taskId]?.filter(({ author }) => author === 'user').at(-1);
+  return (request?.attachments.length ?? 0) > 0;
+}
+
+/** Shown while the resume text waits in the input for the images it was sent with. */
+export function ResumeImagesNotice({ taskId }: { taskId: string }) {
+  const waiting = useAppStore(
+    (s) =>
+      (s.draftByTask[taskId]?.includes(RESUME_TURN_REQUEST) ?? false) &&
+      !s.draftAttachmentsByTask[taskId]?.length &&
+      lastRequestHadImages(s, taskId),
+  );
+  return waiting ? (
+    <div className="chat-continuation" role="status" data-testid="resume-images-notice">
+      <span className="chat-continuation-text">
+        前の画像は引き継がれません。画像を付け直してから送信してください。
+      </span>
+    </div>
+  ) : null;
+}
+
+/**
+ * One click to continue the Task's latest Turn when it ended before it was done. A request that had
+ * images is put in the input instead of being sent, so the user can attach them again.
+ */
 export function ResumeTurn({
   taskId,
   onResume,
+  onEdit,
 }: {
   taskId: string;
   onResume: (text: string) => Promise<void> | undefined;
+  onEdit: (text: string) => void;
 }) {
   const turnId = useAppStore((s) => s.messagesByTask[taskId]?.at(-1)?.turnId);
   const ended = useAppStore((s) =>
@@ -45,6 +70,12 @@ export function ResumeTurn({
         disabled={resuming}
         onClick={() => {
           if (started.current) return;
+          const state = useAppStore.getState();
+          if (lastRequestHadImages(state, taskId)) {
+            // A draft can arrive before this button is taken away; it is the user's, so it stays.
+            if (!state.draftByTask[taskId]?.trim()) onEdit(RESUME_TURN_REQUEST);
+            return;
+          }
           started.current = true;
           setResuming(true);
           void Promise.resolve(onResume(RESUME_TURN_REQUEST)).finally(() => {

@@ -49,6 +49,7 @@ type Control = {
   child: ChildProcessWithoutNullStreams;
   canceled: boolean;
   stop: () => Promise<boolean>;
+  deadline?: RuntimeProgressDeadline;
 };
 export type GrokProbe = {
   available: boolean;
@@ -588,7 +589,6 @@ export class GrokRuntimeAdapter {
     const trace = new GrokProtocolTrace();
     const messageId = randomUUID();
     const pendingTools = new Set<string>();
-    let resumeTools: (() => void) | undefined;
     let stopPromise: Promise<boolean> | undefined;
     const stopTiming = new GrokStopTimingRecorder();
     const control: Control = {
@@ -670,6 +670,7 @@ export class GrokRuntimeAdapter {
         if (!failed && !completed && !control.canceled) emit({ type: 'quiet', sinceMs });
       },
     );
+    control.deadline = deadline;
     const applyUpdate = (raw: unknown, frame: number): void => {
       const params = grokRecord(raw);
       if (params['sessionId'] !== sessionId)
@@ -704,11 +705,6 @@ export class GrokRuntimeAdapter {
         else if (type === 'tool_call' || status === 'in_progress') pendingTools.add(id);
         if (pendingTools.size > 128)
           throw new GrokProtocolFailure('too_many_tools', 'Too many Grok tools');
-        if (pendingTools.size > 0) resumeTools ??= deadline.pauseActivity();
-        else {
-          resumeTools?.();
-          resumeTools = undefined;
-        }
         // Arbitrary CLI titles/rawInput contain user data; only emit fixed metadata.
         if (type === 'tool_call')
           emit({
@@ -912,6 +908,10 @@ export class GrokRuntimeAdapter {
         abort(sessionId === null ? 'startup_error' : 'protocol_error', error);
       }
     })();
+  }
+
+  setHostToolsRunning(turnId: string, running: boolean): void {
+    this.active.get(turnId)?.deadline?.setHostToolsRunning(running);
   }
 
   async cancel(turnId: string): Promise<boolean> {

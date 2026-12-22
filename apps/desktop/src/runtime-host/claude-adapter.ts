@@ -76,6 +76,7 @@ type ActiveProcess = {
   canceled: boolean;
   cleanup: () => void;
   stop: () => Promise<boolean>;
+  deadline?: RuntimeProgressDeadline;
 };
 type EmitEvent = (event: RuntimeCanonicalEvent) => void;
 type EmitError = (error: PublicError, diagnostic?: RuntimeFailureDiagnostic) => void;
@@ -458,6 +459,7 @@ export class ClaudeRuntimeAdapter {
         if (!failed && !control.canceled) emit({ type: 'quiet', sinceMs });
       },
     );
+    control.deadline = deadline;
     deadline.start();
     let exitTimer: ReturnType<typeof setTimeout> | undefined;
     // A CLI that finished, or can no longer be heard, must not outlive its Turn.
@@ -482,7 +484,6 @@ export class ClaudeRuntimeAdapter {
       boundExit(RUNTIME_DISCONNECT_GRACE_MS);
     };
     child.stdout.once('close', disconnected);
-    let resumeToolWait: (() => void) | null = null;
     child.stdin.on('error', () => {
       if (failed || control.canceled || sawCompletion) return;
       failed = true;
@@ -504,11 +505,6 @@ export class ClaudeRuntimeAdapter {
         if (sawCompletion) {
           deadline.stop();
           boundExit(CLAUDE_EXIT_AFTER_COMPLETION_MS);
-        } else if (normalizer.hasPendingManagedTools()) {
-          resumeToolWait ??= deadline.pauseActivity();
-        } else {
-          resumeToolWait?.();
-          resumeToolWait = null;
         }
       } catch (error) {
         failed = true;
@@ -584,6 +580,10 @@ export class ClaudeRuntimeAdapter {
     child.stdin.end(
       nativeSkillInvocation === '' ? prompt : `${nativeSkillInvocation}\n\n${prompt}`,
     );
+  }
+
+  setHostToolsRunning(turnId: string, running: boolean): void {
+    this.active.get(turnId)?.deadline?.setHostToolsRunning(running);
   }
 
   async cancel(turnId: string): Promise<boolean> {
