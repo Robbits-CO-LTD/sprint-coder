@@ -97,6 +97,10 @@ parentPort.on('message', ({ data }: Electron.MessageEvent) => {
     clearTimeout(pending.timer);
     pendingToolCalls.delete(key);
     pending.resolve({ success: data.success, output: data.output });
+  } else if (data.type === 'host_tools') {
+    // Codex asks for its tools itself, so its adapter already knows when they end.
+    if (!(adapter instanceof CodexRuntimeAdapter))
+      adapter.setHostToolsRunning(data.turnId, data.running);
   } else if (data.type === 'prepare_images') {
     void prepareImages(data);
   } else if (data.type === 'commit_images') {

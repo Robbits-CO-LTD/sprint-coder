@@ -2271,6 +2271,10 @@ export class IpcRouter {
       undefined,
       undefined,
       genericManagedRuntimeTools.teamMcp,
+      (turnId) =>
+        [this.claudeRuntime, this.grokRuntime, this.cliTeamWorkerRuntime]
+          .map((runtime) => runtime.hostToolStarted(turnId))
+          .find((ended) => ended !== undefined),
     );
     this.approvalCoordinator = new ApprovalCoordinator({
       persistence,

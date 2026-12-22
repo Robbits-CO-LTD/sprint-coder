@@ -352,6 +352,8 @@ export class TeamMcpBridge {
         signal: AbortSignal;
       },
     ) => Promise<unknown>,
+    /** Called as a tool starts; what it returns is called once the tool has ended. */
+    private readonly onToolStarted?: (turnId: string) => (() => void) | undefined,
   ) {}
 
   get socketPath(): string | null {
@@ -770,6 +772,7 @@ export class TeamMcpBridge {
       return;
     }
     const registration = peerRegistration;
+    const toolEnded = this.onToolStarted?.(turnId);
     try {
       // Checked before either path, managed or native: a Turn not given Team never runs a Team
       // tool, even one attached to its catalog or named without being listed.
@@ -885,6 +888,8 @@ export class TeamMcpBridge {
       respond({ ok: true, result });
     } catch (error) {
       respond({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    } finally {
+      toolEnded?.();
     }
     void turnId;
   }

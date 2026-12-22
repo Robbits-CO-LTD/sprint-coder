@@ -489,6 +489,8 @@ export type MainToRuntimeEnvelope =
         manifestDigest: string;
       })
   | (EnvelopeBase & { type: 'cancel' })
+  /** Whether Main is running a tool this Turn's CLI called through the MCP bridge. */
+  | (EnvelopeBase & { type: 'host_tools'; running: boolean })
   | (EnvelopeBase & {
       type: 'tool_result';
       callId: string;
@@ -623,6 +625,7 @@ function isWithinStartRejectionInspectionBudget(record: Record<string, unknown>)
 export function isMainToRuntimeEnvelope(value: unknown): value is MainToRuntimeEnvelope {
   if (!hasValidBase(value)) return false;
   if (value.type === 'hello' || value.type === 'cancel') return true;
+  if (value.type === 'host_tools') return 'running' in value && typeof value.running === 'boolean';
   if (value.type === 'tool_result')
     return (
       'callId' in value &&

@@ -170,12 +170,14 @@ describe('Claude runtime probe', () => {
             throw new Error('Fixture exited before its managed tool wait');
           }),
         ]);
+        adapter.setHostToolsRunning('quiet-tool', true);
         // The result is gated so even a delayed parent observes the full quiet-wait interval.
         vi.advanceTimersByTime(120);
         expect(failures).toEqual([]);
         expect(events).not.toContainEqual({ type: 'completed' });
         expect(events).not.toContainEqual(expect.objectContaining({ type: 'quiet' }));
         restoreClock();
+        adapter.setHostToolsRunning('quiet-tool', false);
         await writeFile(releaseTool, 'release');
         await exited;
         expect(failures).toEqual([]);
@@ -800,6 +802,26 @@ describe('Claude Turn temporary folders', () => {
       await t.close(1);
       expect(await stopped).toBe(false);
       expect(t.exit).toHaveBeenCalledWith(1, true);
+      expect(t.fail).not.toHaveBeenCalled();
+    });
+
+    it('is not silent during a host tool, and is when it never reports the result', async () => {
+      const t = await launch('team');
+      await t.send({
+        type: 'assistant',
+        message: { content: [{ type: 'tool_use', id: 'call-1', name: 'mcp__team__exec_command' }] },
+      });
+      t.adapter.setHostToolsRunning('long', true);
+      await vi.advanceTimersByTimeAsync(90 * minute);
+      expect(t.quiet()).toEqual([]);
+      t.adapter.setHostToolsRunning('long', false);
+      const since = Date.now();
+      await vi.advanceTimersByTimeAsync(10 * minute);
+      expect(t.quiet()).toEqual([since]);
+      expect(t.fail).not.toHaveBeenCalled();
+      expect(t.exit).not.toHaveBeenCalled();
+      await t.send({ type: 'result', is_error: false });
+      await t.close(0);
       expect(t.fail).not.toHaveBeenCalled();
     });
 

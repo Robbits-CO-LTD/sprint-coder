@@ -605,6 +605,27 @@ describe('a long Grok Turn', () => {
     expect(turn.failures).toEqual([]);
   });
 
+  it('is not silent during a host tool, and is when it never reports the result', async () => {
+    const turn = await startTurn();
+    await turn.waitForPrompt();
+    turn.deliver(update({ sessionUpdate: 'tool_call', toolCallId: 't', status: 'in_progress' }));
+    turn.adapter.setHostToolsRunning('turn', true);
+    await vi.advanceTimersByTimeAsync(90 * minute);
+    expect(quiet(turn)).toEqual([]);
+    turn.adapter.setHostToolsRunning('turn', false);
+    const since = Date.now();
+    await vi.advanceTimersByTimeAsync(10 * minute);
+    expect(quiet(turn)).toEqual([since]);
+    expect(turn.failures).toEqual([]);
+    turn.deliver(
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 't', status: 'completed' }) +
+        chunk('done') +
+        turn.result(),
+    );
+    await turn.settled();
+    expect(turn.completions()).toHaveLength(1);
+  });
+
   it('fails when the process dies, even if a descendant keeps its pipes open', async () => {
     const turn = await startTurn();
     await turn.waitForPrompt();
