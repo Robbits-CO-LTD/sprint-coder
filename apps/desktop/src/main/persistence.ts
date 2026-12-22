@@ -53,6 +53,7 @@ import {
   type GraphDocument,
   type GraphGeneration,
   type WorkerActivityEntry,
+  type WorkerLifecycle,
 } from '@sprint-coder/contracts';
 import {
   ASSISTANT_PREFERENCES_FRAGMENT_ID_PREFIX,
@@ -6038,6 +6039,7 @@ export interface PersistenceClient {
     limit?: number,
   ): readonly TeamV2ActivityRecord[];
   listLatestTeamV2Activity(teamId: string, limit?: number): readonly TeamV2ActivityRecord[];
+  listTeamWorkerLifecycles(teamId: string): ReadonlyMap<string, WorkerLifecycle>;
   setWorkerCurrentActivity(agentId: string, activity: string | null, now: string): AgentRecord;
   createTeamMessage(input: {
     teamId: string;
@@ -13903,6 +13905,23 @@ export class SqlitePersistenceClient implements PersistenceClient {
         )
         .all(teamId, limit) as TeamV2ActivityRow[]
     ).map(toTeamV2Activity);
+  }
+
+  /** Read from the whole activity log, so the oldest Workers of a large Team keep theirs. */
+  listTeamWorkerLifecycles(teamId: string): ReadonlyMap<string, WorkerLifecycle> {
+    const rows = this.db
+      .prepare(
+        `SELECT subject_agent_id AS agentId,
+                MAX(CASE WHEN type = 'attempt_started' THEN recorded_at END) AS lastResumedAt,
+                MAX(CASE WHEN type = 'worker_stopped' THEN recorded_at END) AS stoppedAt
+         FROM team_v2_activity_events
+         WHERE team_id = ? AND subject_agent_id IS NOT NULL
+           AND (type = 'worker_stopped'
+             OR (type = 'attempt_started' AND json_extract(payload_json, '$.ordinal') > 1))
+         GROUP BY subject_agent_id`,
+      )
+      .all(teamId) as ({ agentId: string } & WorkerLifecycle)[];
+    return new Map(rows.map(({ agentId, ...lifecycle }) => [agentId, lifecycle]));
   }
 
   createTeamMessage(input: {

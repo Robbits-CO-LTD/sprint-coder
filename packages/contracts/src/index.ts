@@ -693,6 +693,21 @@ export const desktopControlMarkSchema = z
   .strict();
 export type DesktopControlMark = z.infer<typeof desktopControlMarkSchema>;
 
+/**
+ * Moments of a Worker's life that only the Team activity log records. A detail carries just the
+ * log's newest entries, so in a large Team these would be lost with the older ones. When its work
+ * was assigned, started and finished is already on every execution, which a detail carries whole.
+ */
+export const workerLifecycleSchema = z
+  .object({
+    /** The start of the newest attempt that was not its execution's first. */
+    lastResumedAt: timestampSchema.nullable(),
+    /** Null also for a Worker Main stopped while recovering from a restart: it left no record. */
+    stoppedAt: timestampSchema.nullable(),
+  })
+  .strict();
+export type WorkerLifecycle = z.infer<typeof workerLifecycleSchema>;
+
 export const workerSummarySchema = z
   .object({
     id: idSchema,
@@ -722,6 +737,8 @@ export const workerSummarySchema = z
      * the hidden team-cursors opt-in is on. Absent otherwise, and for older producers.
      */
     desktopControl: desktopControlMarkSchema.optional(),
+    /** Absent for the Leader, for a Worker never resumed nor stopped, and for older producers. */
+    lifecycle: workerLifecycleSchema.optional(),
     usage: teamUsageTotalsSchema,
     createdAt: timestampSchema,
     updatedAt: timestampSchema,
