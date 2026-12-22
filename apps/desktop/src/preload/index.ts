@@ -181,6 +181,9 @@ import {
   teamConcurrencySettingsSetInputSchema,
   teamModelSelectionGuidanceSchema,
   teamModelSelectionGuidanceSetInputSchema,
+  teamAutoContinueControlInputSchema,
+  teamAutoContinueSettingSchema,
+  teamAutoContinueStateSchema,
   teamUsageModeStateSchema,
   teamModelRestrictionSetInputSchema,
   teamModelSettingsSchema,
@@ -776,6 +779,25 @@ const api: SprintCoderApi = {
       invoke(IPC_CHANNELS.teamsStopWorker, teamWorkerRefSchema, workerSummarySchema, input),
     stopAll: (taskId) =>
       invoke(IPC_CHANNELS.teamsStopAll, taskIdPayloadSchema, teamDetailSchema, { taskId }),
+    getAutoContinue: (taskId) =>
+      invoke(IPC_CHANNELS.teamsAutoContinueGet, taskIdPayloadSchema, teamAutoContinueStateSchema, {
+        taskId,
+      }),
+    controlAutoContinue: (input) =>
+      invoke(
+        IPC_CHANNELS.teamsAutoContinueControl,
+        teamAutoContinueControlInputSchema,
+        teamAutoContinueStateSchema,
+        input,
+      ),
+    onAutoContinueChanged: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, raw: unknown) => {
+        const state = teamAutoContinueStateSchema.safeParse(raw);
+        if (state.success) listener(state.data);
+      };
+      ipcRenderer.on(IPC_CHANNELS.teamsAutoContinueChanged, handler);
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.teamsAutoContinueChanged, handler);
+    },
     subscribe: (taskId, listener, onError) => {
       const subscriptionId = globalThis.crypto.randomUUID();
       const input = { taskId, subscriptionId };
@@ -1132,6 +1154,20 @@ const api: SprintCoderApi = {
         IPC_CHANNELS.settingsSetTeamUsageMode,
         teamUsageModeStateSchema,
         teamUsageModeStateSchema,
+        input,
+      ),
+    getTeamAutoContinue: () =>
+      invoke(
+        IPC_CHANNELS.settingsGetTeamAutoContinue,
+        emptyPayloadSchema,
+        teamAutoContinueSettingSchema,
+        {},
+      ),
+    setTeamAutoContinue: (input) =>
+      invoke(
+        IPC_CHANNELS.settingsSetTeamAutoContinue,
+        teamAutoContinueSettingSchema,
+        teamAutoContinueSettingSchema,
         input,
       ),
     getSprintCoderPrePrompt: () =>

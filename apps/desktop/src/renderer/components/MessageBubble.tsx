@@ -1,4 +1,5 @@
 import { parseGithubActionInput } from '../../github-issue-request';
+import { TEAM_AUTO_CONTINUE_REQUEST } from '@sprint-coder/contracts';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Element } from 'hast';
 import type { ChatMessage } from '../types/sprint-coder';
@@ -30,6 +31,14 @@ export function MessageBubble({
       </div>
     );
   }
+
+  // アプリが始めた Turn の固定の発言。利用者が書いた物ではないので、吹き出しにしない。
+  if (author === 'user' && content === TEAM_AUTO_CONTINUE_REQUEST && attachments.length === 0)
+    return (
+      <p className="sys-notice" role="note" data-testid="team-auto-continue-row">
+        担当の作業が終わったので、自動で続けました
+      </p>
+    );
 
   if (author === 'user') {
     // User content is always rendered as plain text — never passed through Markdown.
