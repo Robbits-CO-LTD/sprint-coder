@@ -746,6 +746,50 @@ describe('buildStageGraph', () => {
         for (const room of Object.values(ROOMS)) check(graph, layoutStageGraph(graph, room));
     });
 
+    it.each(['workers', 'jobs'] as const)(
+      'does not call an answer that did part of it a failure: %s',
+      (mode) => {
+        const ended = [
+          execution('one', 'a', { missionId: mode === 'jobs' ? 'mission' : null, ...done }),
+        ];
+        const graph = graphOf(
+          team([worker('a', { state: 'failed' })], ended, {
+            missions: mode === 'jobs' ? [mission(ended, {})] : [],
+            messages: [asked, loose(2, 'a', 'lead', completion('partial', '半分できました'), 9)],
+          }),
+        );
+        expect(graph.mode).toBe(mode);
+        expect(at(graph, 'a')).toMatchObject({
+          state: 'completed',
+          partial: true,
+          line: '一部まで：半分できました',
+          endedAt: ms(9),
+        });
+        expect(graph.edges.find(({ kind }) => kind === 'reported')?.records).toMatchObject([
+          { source: 'direct-message', status: 'partial' },
+        ]);
+      },
+    );
+
+    it.each([
+      ['done', 'succeeded', 'completed'],
+      ['failed', 'failed', 'failed'],
+    ] as const)('keeps a Worker hired before the present work: %s', (state, status, expected) => {
+      const graph = graphOf(
+        team([worker('a', { state, createdAt: iso(-60) })], [], {
+          messages: [asked, loose(2, 'a', 'lead', completion(status, '読みました'), 9)],
+        }),
+      );
+      expect(at(graph, 'a')).toMatchObject({
+        state: expected,
+        startedAt: ms(6),
+        endedAt: ms(9),
+        line: '読みました',
+      });
+      expect(lines(graph, 'assigned')).toContain('leader>a');
+      expect(lines(graph, 'reported')).toEqual(['a>leader']);
+    });
+
     it('does not show a failed job twice', () => {
       const ended = [
         execution('one', 'a', { missionId: 'mission', state: 'failed', completedAt: iso(4) }),

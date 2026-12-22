@@ -107,24 +107,29 @@ const FLOAT_WIDTH = 300;
 /** How far from the boxes a line that passes them runs. */
 const RAIL = 12;
 
-const STATE_WORD: Record<StageNodeState, string> = {
+/** What a box shows: its state, with an answer that did part of the work told apart. */
+type ShownState = StageNodeState | 'partial';
+
+const STATE_WORD: Record<ShownState, string> = {
   approval: '承認待ち',
   running: '進行中',
   queued: '順番待ち',
   standby: '待機中',
   resume: '再開待ち',
   completed: '終了',
+  partial: '一部まで',
   failed: '失敗',
   stopped: '停止',
 };
 /** The order in which a box that holds several says who is in it. */
-const STATE_ORDER: readonly StageNodeState[] = [
+const STATE_ORDER: readonly ShownState[] = [
   'approval',
   'failed',
   'resume',
   'running',
   'queued',
   'standby',
+  'partial',
   'stopped',
   'completed',
 ];
@@ -156,10 +161,14 @@ const ARTIFACT_WORD = {
   image: '画像',
 } as const;
 
-type Mark = StageNodeState | 'quiet' | 'request' | 'file' | 'check' | 'check-ng' | 'image' | 'none';
+type Mark = ShownState | 'quiet' | 'request' | 'file' | 'check' | 'check-ng' | 'image' | 'none';
 
 function isQuiet(node: StageGraphNode): boolean {
   return node.quietSince !== null && node.state === 'running';
+}
+
+function shownState({ state, partial }: StageGraphNode): ShownState | null {
+  return state === 'completed' && partial === true ? 'partial' : state;
 }
 
 function markOf(node: StageGraphNode): Mark {
@@ -169,7 +178,7 @@ function markOf(node: StageGraphNode): Mark {
       ? 'check-ng'
       : node.artifact.kind;
   if (isQuiet(node)) return 'quiet';
-  return node.state ?? 'none';
+  return shownState(node) ?? 'none';
 }
 
 function stateWord(node: StageGraphNode, now: number): string {
@@ -178,12 +187,13 @@ function stateWord(node: StageGraphNode, now: number): string {
     return node.artifact.kind === 'check'
       ? commandResultText(node.artifact.ok, node.artifact.exitCode)
       : ARTIFACT_WORD[node.artifact.kind];
-  if (node.state === null) return '記録なし';
+  const state = shownState(node);
+  if (state === null) return '記録なし';
   if (node.state === 'approval' && node.approvalIds.length > 1)
     return `承認待ち ${node.approvalIds.length}件`;
   if (isQuiet(node) && node.quietSince !== null)
     return `反応なし ${quietMinutes(node.quietSince, now)}分`;
-  return STATE_WORD[node.state];
+  return STATE_WORD[state];
 }
 
 function timeWord(node: StageGraphNode, now: number): string {
@@ -241,6 +251,12 @@ function MarkIcon({ mark }: { mark: Mark }) {
       <>
         <circle cx="8" cy="8" r="7" stroke="none" />
         <path d="M4.6 8.2 7 10.6 11.4 5.8" fill="none" className="sg-mark-cut" />
+      </>
+    ),
+    partial: (
+      <>
+        <circle cx="8" cy="8" r="6" fill="none" />
+        <path d="M8 2a6 6 0 0 0 0 12Z" stroke="none" />
       </>
     ),
     failed: (
@@ -521,7 +537,7 @@ const NodeBox = memo(function NodeBox({
   return (
     <button
       type="button"
-      className={`sg-node is-${box.form} is-${node.state ?? 'plain'} kind-${node.kind}${
+      className={`sg-node is-${box.form} is-${shownState(node) ?? 'plain'} kind-${node.kind}${
         isQuiet(node) ? ' is-quiet' : ''
       }${selected ? ' is-selected' : ''}${appear === null ? '' : ' is-new'}`}
       style={
@@ -579,7 +595,7 @@ function countsText(members: readonly StageGraphNode[]): string {
   const quiet = members.filter(isQuiet).length;
   const parts: string[] = [];
   for (const state of STATE_ORDER) {
-    const count = members.filter((item) => item.state === state).length;
+    const count = members.filter((item) => shownState(item) === state).length;
     if (count > 0) parts.push(`${STATE_WORD[state]} ${count}`);
     if (state === 'approval' && quiet > 0) parts.push(`反応なし ${quiet}`);
   }
@@ -671,7 +687,7 @@ const GroupBox = memo(function GroupBox({
               <button
                 key={node.id}
                 type="button"
-                className={`sg-dot is-${node.state ?? 'plain'}${isQuiet(node) ? ' is-quiet' : ''}${
+                className={`sg-dot is-${shownState(node) ?? 'plain'}${isQuiet(node) ? ' is-quiet' : ''}${
                   node.id === selectedId ? ' is-selected' : ''
                 }${fresh.has(node.id) ? ' is-new' : ''}`}
                 data-node={node.id}
@@ -689,7 +705,7 @@ const GroupBox = memo(function GroupBox({
             <button
               key={node.id}
               type="button"
-              className={`sg-named is-${node.state ?? 'plain'}${isQuiet(node) ? ' is-quiet' : ''}${
+              className={`sg-named is-${shownState(node) ?? 'plain'}${isQuiet(node) ? ' is-quiet' : ''}${
                 node.id === selectedId ? ' is-selected' : ''
               }`}
               aria-pressed={node.id === selectedId}
@@ -822,7 +838,9 @@ function Detail({
       <h3>{node.artifact?.kind === 'file' ? <FileName path={node.title} /> : name}</h3>
       {node.who !== null && <p className="sg-who">{node.who}</p>}
       {node.kind !== 'request' && node.artifact?.kind !== 'file' && (
-        <p className={`sg-state is-${node.state ?? 'plain'}${isQuiet(node) ? ' is-quiet' : ''}`}>
+        <p
+          className={`sg-state is-${shownState(node) ?? 'plain'}${isQuiet(node) ? ' is-quiet' : ''}`}
+        >
           <MarkIcon mark={markOf(node)} />
           <em>{stateWord(node, now)}</em>
           {time !== '' && <time>{time}</time>}
@@ -1328,7 +1346,7 @@ export function StageGraph({
       key={node.id}
       type="button"
       className={`sg-chip is-${
-        node.approvalIds.length > 0 ? 'approval' : (node.state ?? 'plain')
+        node.approvalIds.length > 0 ? 'approval' : (shownState(node) ?? 'plain')
       }${isQuiet(node) ? ' is-quiet' : ''}`}
       aria-pressed={node.id === selectedId}
       onClick={() => {

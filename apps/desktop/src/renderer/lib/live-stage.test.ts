@@ -636,6 +636,245 @@ describe('buildLiveStage with a Team', () => {
     expect(buildLiveStage(input({ turn: finished, team: resumed })).phase).toBe('waiting');
   });
 
+  describe('work behind a step that is parked for a person', () => {
+    const finished = turn({ status: 'completed', finishedAt: ms(9) });
+    const parked = execution('a', { state: 'waiting_resume' });
+    const next = execution('b', { state: 'assigned', queuedAt: null, startedAt: null });
+    const workers = [worker('a', { state: 'waiting' }), worker('b', { state: 'ready' })];
+    type Step = { execution: TeamExecutionSummary; dependsOn?: string[]; pending?: boolean };
+    const planned = (
+      mode: 'sequential' | 'graph',
+      steps: Step[],
+      extra: { workers?: WorkerSummary[]; executions?: TeamExecutionSummary[] } = {},
+      state = mode === 'sequential' ? 'waiting_resume' : 'running',
+    ): TeamDetail => ({
+      ...team(extra.workers ?? workers, [
+        ...steps.map((step) => step.execution),
+        ...(extra.executions ?? []),
+      ]),
+      missions: [
+        {
+          id: 'mission',
+          mode,
+          state,
+          currentStepOrdinal: 1,
+          steps: steps.map(({ execution: item, dependsOn, pending }, index) => ({
+            executionId: item.id,
+            workerId: item.assigneeAgentId,
+            ordinal: index + 1,
+            state: item.state,
+            ...(mode === 'graph'
+              ? { graph: { key: item.id, dependsOn, stepResumePending: pending ?? false } }
+              : {}),
+          })),
+        },
+      ] as unknown as TeamDetail['missions'],
+    });
+    const phaseOf = (detail: TeamDetail) =>
+      buildLiveStage(input({ turn: finished, team: detail })).phase;
+
+    it('is not going on: nothing after the parked step of a sequence can begin', () => {
+      const stage = buildLiveStage(
+        input({
+          turn: finished,
+          team: planned('sequential', [{ execution: parked }, { execution: next }]),
+        }),
+      );
+      expect(stage).toMatchObject({ phase: 'paused', endedAt: null });
+      expect(lane(stage, 'b')).toMatchObject({ status: 'waiting', endedAt: null });
+      // Resumed: the sequence moves by itself again.
+      expect(
+        phaseOf(planned('sequential', [{ execution: parked }, { execution: next }], {}, 'running')),
+      ).toBe('waiting');
+    });
+
+    it('is paused also when one Worker holds the parked step and a later one', () => {
+      const later = execution('a', {
+        ...next,
+        id: 'later',
+        assigneeAgentId: 'a',
+        updatedAt: iso(8),
+      });
+      const stage = buildLiveStage(
+        input({
+          turn: finished,
+          team: planned('sequential', [{ execution: parked }, { execution: later }], {
+            workers: [workers[0]!],
+          }),
+        }),
+      );
+      expect(stage.phase).toBe('paused');
+      expect(lane(stage, 'a')?.status).toBe('paused');
+    });
+
+    it('follows what each step of a graph waits for, and no more', () => {
+      const last = { ...next, id: 'last', assigneeAgentId: 'c', state: 'queued' as const };
+      const three = [...workers, worker('c', { state: 'ready' })];
+      const graph = (after: string[] | undefined, pending = false) =>
+        planned(
+          'graph',
+          [
+            { execution: parked, pending },
+            { execution: next, dependsOn: [parked.id] },
+            { execution: last, ...(after === undefined ? {} : { dependsOn: after }) },
+          ],
+          { workers: three },
+        );
+      expect(phaseOf(graph([next.id]))).toBe('paused');
+      // A step that waits for none of it can still begin, and so can one whose plan is not told.
+      expect(phaseOf(graph([]))).toBe('waiting');
+      expect(phaseOf(graph(undefined))).toBe('waiting');
+      expect(phaseOf(graph([next.id], true))).toBe('waiting');
+    });
+
+    it('does not hide other work that goes on', () => {
+      const steps = [{ execution: parked }, { execution: next }];
+      const other = (state: TeamExecutionSummary['state'], id = 'c') =>
+        planned('sequential', steps, {
+          workers: id === 'c' ? [...workers, worker('c', { state: 'ready' })] : workers,
+          executions: [execution(id, { id: 'other', state })],
+        });
+      expect(phaseOf(other('running'))).toBe('running');
+      expect(phaseOf(other('queued'))).toBe('waiting');
+      // Also when the Worker it is handed to holds a step behind the parked one.
+      expect(phaseOf(other('queued', 'b'))).toBe('waiting');
+    });
+
+    it('joins the stage without stretching it', () => {
+      const stage = buildLiveStage(
+        input({
+          turn: turn({ turnId: 'turn-2', startedAt: ms(60) }),
+          messages: [message('turn-1', 0), message('turn-2', 60)],
+          team: planned('sequential', [{ execution: parked }, { execution: next }]),
+        }),
+      );
+      expect(stage.startedAt).toBe(ms(60));
+      expect(stage.lanes.map(({ id }) => id)).toEqual(['leader', 'a', 'b']);
+    });
+  });
+
+  describe('what the Leader asked a Worker directly', () => {
+    const finished = turn({ status: 'completed', finishedAt: ms(9) });
+    const direct = (seq: number, from: string, to: string, content: string, minute: number) =>
+      ({
+        id: `direct-${seq}`,
+        teamId: 'team',
+        sourceAgentId: from,
+        targetAgentId: to,
+        sourceKind: from === 'lead' ? 'leader' : 'worker',
+        targetKind: to === 'lead' ? 'leader' : 'worker',
+        seq,
+        state: 'delivered',
+        content,
+        executionId: null,
+        attemptId: null,
+        deliveryState: null,
+        attempt: 1,
+        createdAt: iso(minute),
+        updatedAt: iso(minute),
+      }) satisfies TeamDetail['messages'][number];
+    const answer = (status: string, minute: number) =>
+      direct(
+        2,
+        'w',
+        'lead',
+        JSON.stringify({
+          status,
+          summary: '読みました',
+          artifacts: [],
+          verification: [],
+          risks: [],
+        }),
+        minute,
+      );
+    const asked = direct(1, 'lead', 'w', '教えてください', 3);
+    const build = (
+      state: WorkerSummary['state'],
+      messages: TeamDetail['messages'],
+      executions: TeamExecutionSummary[] = [],
+      overrides: Partial<WorkerSummary> = {},
+    ) =>
+      buildLiveStage(
+        input({
+          turn: finished,
+          team: {
+            ...team([worker('w', { state, createdAt: iso(-60), ...overrides })], executions),
+            messages,
+          },
+        }),
+      );
+
+    it.each([
+      ['done', 'succeeded', 'completed'],
+      ['failed', 'failed', 'failed'],
+      // Dismissed after it answered: it still answered.
+      ['stopped', 'succeeded', 'completed'],
+    ] as const)('keeps a Worker hired earlier: %s after %s is %s', (state, status, expected) => {
+      const stage = build(state, [asked, answer(status, 12)]);
+      expect(lane(stage, 'w')).toMatchObject({
+        status: expected,
+        startedAt: ms(3),
+        endedAt: ms(12),
+      });
+      expect(stage.counts[expected]).toBe(expected === 'completed' ? 2 : 1);
+      // The Worker outlived the Leader's Turn, and its answer is on record.
+      expect(stage).toMatchObject({ phase: 'completed', endedAt: ms(12) });
+    });
+
+    it('keeps a Worker that failed without an answer, or answers in a later Turn', () => {
+      expect(lane(build('failed', [asked]), 'w')).toMatchObject({
+        status: 'failed',
+        endedAt: null,
+      });
+      const early = direct(1, 'lead', 'w', '教えてください', -5);
+      expect(lane(build('done', [early, answer('succeeded', 4)]), 'w')?.status).toBe('completed');
+      // Asked and answered before the present work: none of its business.
+      expect(lane(build('done', [early, answer('succeeded', -2)]), 'w')).toBeUndefined();
+    });
+
+    it('tells an answer that did part of it from a failure and from a whole one', () => {
+      // Main keeps no more than done or failed for the Worker; the answer itself says which.
+      const stage = build('failed', [asked, answer('partial', 12)]);
+      expect(lane(stage, 'w')).toMatchObject({ status: 'completed', partial: true });
+      expect(stage.counts.failed).toBe(0);
+      expect(lane(build('done', [asked, answer('succeeded', 12)]), 'w')).not.toHaveProperty(
+        'partial',
+      );
+    });
+
+    it('lets a job handed out after the answer speak for the Worker', () => {
+      const later = execution('w', {
+        assignedAt: iso(14),
+        startedAt: iso(15),
+        state: 'failed',
+        completedAt: iso(20),
+      });
+      const stage = build('failed', [asked, answer('partial', 12)], [later]);
+      expect(lane(stage, 'w')).toMatchObject({ status: 'failed', endedAt: ms(20) });
+      expect(lane(stage, 'w')).not.toHaveProperty('partial');
+    });
+
+    it('gives no end to work whose end is not on record', () => {
+      // No execution and no answer: the Leader's earlier end would pass for the whole work's.
+      const lost = buildLiveStage(
+        input({ turn: finished, team: team([worker('w', { state: 'done' })], []) }),
+      );
+      expect(lost).toMatchObject({ phase: 'completed', endedAt: null });
+      expect(lane(lost, LEADER_LANE_ID)?.endedAt).toBe(ms(9));
+      // The end of the job before it is not the end of an unanswered request.
+      const before = execution('w', { ...done(2), startedAt: iso(1) });
+      const open = build('failed', [asked], [before]);
+      expect(lane(open, 'w')).toMatchObject({ status: 'failed', endedAt: null });
+      expect(open.endedAt).toBeNull();
+      const lifecycle = { lastResumedAt: null, stoppedAt: iso(11) };
+      expect(build('stopped', [asked], [before], { lifecycle })).toMatchObject({
+        endedAt: ms(11),
+      });
+      // A Worker that merely stands by has no end to wait for.
+      expect(build('ready', [], [], { createdAt: iso(1) }).endedAt).toBe(ms(9));
+    });
+  });
+
   it('credits a Worker with its files, and nobody with a command that has no name on it', () => {
     const logged = worker('log', {
       activityLog: [

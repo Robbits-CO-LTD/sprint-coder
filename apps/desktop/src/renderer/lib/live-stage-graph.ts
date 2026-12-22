@@ -1,10 +1,4 @@
-import { workerCompletionSchema } from '@sprint-coder/contracts';
-import type {
-  TeamDetail,
-  TeamExecutionSummary,
-  TeamMessageSummary,
-  TeamMissionSummary,
-} from '../types/sprint-coder';
+import type { TeamDetail, TeamExecutionSummary, TeamMissionSummary } from '../types/sprint-coder';
 import {
   LEADER_LANE_ID,
   type LiveStage,
@@ -12,6 +6,13 @@ import {
   type LiveStageInput,
   type LiveStageLane,
 } from './live-stage';
+import {
+  currentDirectWork,
+  directWork,
+  epoch,
+  uniqueById,
+  type DirectWork,
+} from './live-stage-records';
 import {
   executionWorkPhase,
   isTerminalExecutionState,
@@ -85,6 +86,8 @@ export type StageGraphNode = {
   role: LiveStageLane['role'] | null;
   /** Null when no record says. A request and an artifact have none. */
   state: StageNodeState | null;
+  /** Set on a `completed` node whose Worker answered that it did part of what it was asked. */
+  partial?: true;
   assignedAt: number | null;
   startedAt: number | null;
   endedAt: number | null;
@@ -285,18 +288,13 @@ export function buildStageGraph(
   const directs = directWork(team, leader.startedAt);
   /**
    * How a Worker stands. An unfinished job speaks for it: nothing else can be asked of it meanwhile.
-   * With none, its own state does, for a direct request leaves no job behind.
+   * With none its lane does, which also knows what it was asked directly.
    */
   const workerState = (
     lane: LiveStageLane,
     latest: TeamExecutionSummary | null,
-  ): StageNodeState | null => {
-    if (latest !== null && !isTerminalExecutionState(latest.state)) return stateOf(latest);
-    // Stopped before it answered: that its job before ended well says nothing about this.
-    if (stoppedWorkers.has(lane.id) && directs.get(lane.id)?.at(-1)?.answer === null)
-      return 'stopped';
-    return laneState(lane);
-  };
+  ): StageNodeState | null =>
+    latest !== null && !isTerminalExecutionState(latest.state) ? stateOf(latest) : laneState(lane);
 
   if (mode === 'workers')
     for (const lane of lanes) {
@@ -306,8 +304,7 @@ export function buildStageGraph(
       const last = direct.at(-1);
       const base = laneNode(lane, stage, lane.parentId);
       const state = withApproval(workerState(lane, latest), base.approvalIds);
-      const isDirect =
-        last !== undefined && (latest === null || isTerminalExecutionState(latest.state));
+      const current = currentDirectWork(direct, own);
       nodes.push({
         ...base,
         state,
@@ -315,15 +312,8 @@ export function buildStageGraph(
           own.length + direct.length === 1
             ? (own[0]?.instructionPreview ?? last?.request.content ?? null)
             : null,
-        assignedAt: isDirect
-          ? epoch(last.request.createdAt)
-          : latest === null
-            ? null
-            : epoch(latest.assignedAt),
-        startedAt: base.startedAt ?? (isDirect ? epoch(last.request.createdAt) : null),
-        // The lane's end is its last job's, which a direct request outlives.
-        endedAt:
-          isDirect && base.endedAt !== null ? epoch(last.answer?.message.createdAt) : base.endedAt,
+        assignedAt: epoch(current?.request.createdAt ?? latest?.assignedAt),
+        line: partialLine(current) ?? base.line,
         queueReason: latest === null ? null : queueReasonOf(latest, state),
         resume: state === 'resume' && latest !== null ? resumeOf(latest, undefined) : null,
         executionIds: own.map(({ id }) => id),
@@ -366,21 +356,23 @@ export function buildStageGraph(
         ...base,
         state: withApproval(
           answered !== null
-            ? answered.status === 'succeeded'
-              ? 'completed'
-              : 'failed'
+            ? answered.status === 'failed'
+              ? 'failed'
+              : 'completed'
             : free
               ? workerState(lane, latest)
               : null,
           approvalIds,
         ),
+        // The lane may speak of a later job: this node is the request's own.
+        ...(answered?.status === 'partial' ? { partial: true } : {}),
         text: last?.request.content ?? null,
         assignedAt: epoch(last?.request.createdAt),
         startedAt: epoch(last?.request.createdAt),
         endedAt: epoch(answered?.message.createdAt),
         line:
           answered !== null
-            ? reportLine(answered.message.content)
+            ? (partialLine(last) ?? reportLine(answered.message.content))
             : free
               ? unlessInstruction(lane.latest, last?.request.content ?? '')
               : null,
@@ -626,6 +618,7 @@ function laneNode(lane: LiveStageLane, stage: LiveStage, parentId: string | null
     laneId: lane.id,
     role: lane.role,
     state: withApproval(laneState(lane), approvalIds),
+    ...(lane.partial === true ? { partial: true } : {}),
     startedAt: lane.startedAt,
     endedAt: lane.endedAt,
     line: lane.latest,
@@ -858,6 +851,13 @@ function reportLine(content: string): string | null {
   return titleOf(workerReportText(content)).slice(0, LINE_CHARS) || null;
 }
 
+/** What an answer that did part of the work reported, said to be that. Null for any other. */
+function partialLine(work: DirectWork | null | undefined): string | null {
+  if (work?.answer?.status !== 'partial') return null;
+  const line = reportLine(work.answer.message.content);
+  return line === null ? '一部まで' : `一部まで：${line}`;
+}
+
 function reportStatus(content: string): StageReportStatus {
   try {
     const { status } = JSON.parse(content) as { status?: unknown };
@@ -865,71 +865,6 @@ function reportStatus(content: string): StageReportStatus {
   } catch {
     return null;
   }
-}
-
-type DirectWork = {
-  request: TeamMessageSummary;
-  answer: { message: TeamMessageSummary; status: NonNullable<StageReportStatus> } | null;
-};
-
-/**
- * What the Leader asked each Worker directly, oldest first, with the answer to each. Neither has an
- * execution. Such a message from the Leader is always a request (Main lets it send no other), and
- * one to the Leader is an answer when it is a whole completion, the rule Main itself reads it by:
- * anything else a Worker writes is just a message.
- */
-function directWork(team: TeamDetail | null, start: number | null): Map<string, DirectWork[]> {
-  const found = new Map<string, DirectWork[]>();
-  if (team === null) return found;
-  const { leaderAgentId } = team.team;
-  const loose = uniqueById(team.messages)
-    .filter(({ executionId }) => executionId === null)
-    .sort((a, b) => a.seq - b.seq);
-  for (const message of loose) {
-    if (message.sourceAgentId === leaderAgentId) {
-      const own = found.get(message.targetAgentId);
-      if (own === undefined) found.set(message.targetAgentId, [{ request: message, answer: null }]);
-      else own.push({ request: message, answer: null });
-    } else if (message.targetAgentId === leaderAgentId) {
-      const open = found.get(message.sourceAgentId)?.at(-1);
-      if (open === undefined || open.answer !== null) continue;
-      const status = completionStatus(message.content);
-      if (status !== null) open.answer = { message, status };
-    }
-  }
-  const busy = new Set(team.workers.flatMap(({ id, state }) => (state === 'busy' ? [id] : [])));
-  const inWindow = (at: number | null) => start === null || (at !== null && at >= start);
-  for (const [workerId, items] of found) {
-    const kept = items.filter(
-      ({ request, answer }, index) =>
-        inWindow(epoch(request.createdAt)) ||
-        (answer === null
-          ? index === items.length - 1 && busy.has(workerId)
-          : inWindow(epoch(answer.message.createdAt))),
-    );
-    if (kept.length === 0) found.delete(workerId);
-    else found.set(workerId, kept);
-  }
-  return found;
-}
-
-function completionStatus(content: string): NonNullable<StageReportStatus> | null {
-  try {
-    const parsed = workerCompletionSchema.safeParse(JSON.parse(content));
-    return parsed.success ? parsed.data.status : null;
-  } catch {
-    return null;
-  }
-}
-
-function epoch(value: string | number | null | undefined): number | null {
-  if (value == null) return null;
-  const at = typeof value === 'number' ? value : Date.parse(value);
-  return Number.isFinite(at) ? at : null;
-}
-
-function uniqueById<T extends { id: string }>(items: readonly T[]): T[] {
-  return [...new Map(items.map((item) => [item.id, item])).values()];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1259,7 +1194,7 @@ export function stageGroupMembers(graph: StageGraph, box: StageGraphBox): StageG
     .map(({ item }) => item);
 }
 
-function urgency({ state, quietSince }: StageGraphNode): number {
+function urgency({ state, partial, quietSince }: StageGraphNode): number {
   if (state === 'approval') return 0;
   if (quietSince !== null) return 1;
   const order: (StageNodeState | null)[] = [
@@ -1272,7 +1207,7 @@ function urgency({ state, quietSince }: StageGraphNode): number {
     null,
     'completed',
   ];
-  return 2 + order.indexOf(state);
+  return 2 + order.indexOf(state === 'completed' && partial === true ? 'stopped' : state);
 }
 
 function usable(value: number): number {

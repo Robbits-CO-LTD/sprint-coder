@@ -54,6 +54,7 @@ import {
   quietWorkerElsewhereText,
 } from '../../lib/quiet-worker';
 import { PERSISTENT_DEADLINE_TEXT } from '../../lib/persistent-outcome';
+import { stageImageCache } from './stage-image-cache';
 import { TURN_FAILURE_TEXT, TURN_FAILURE_UNRECORDED_TEXT } from '../../lib/turn-failure-text';
 import type { ApprovalDecision, ApprovalSummary, TeamDetail } from '../../types/sprint-coder';
 
@@ -84,6 +85,13 @@ export type LiveStageProps = {
    */
   error?: string | null | undefined;
   onDismissError?: (() => void) | undefined;
+  /**
+   * The Team's updates have stopped arriving: what the stage shows is what arrived last, and may
+   * no longer be how the work stands. Said on the stage until updates arrive again.
+   */
+  stale?: boolean | undefined;
+  /** Asks for the Team's updates again. */
+  onRefresh?: (() => void) | undefined;
   /** Back to the conversation. */
   onBack: () => void;
   /** Back to the conversation, ready to write the next request. */
@@ -101,6 +109,9 @@ export type LiveStageProps = {
   /** Resume a job that waits for a person. Without it the picture offers no resume. */
   onResumeJob?: ((resume: StageNodeResume & { how: StageResumeHow }) => void) | undefined;
 };
+
+/** Said wherever the Team's updates have stopped arriving: nothing shown is claimed to be current. */
+export const STALE_TEXT = 'Team の更新が届いていません。画面は最後に届いた時点のものです。';
 
 /** The strip of ground under the horizon. */
 const GROUND = 34;
@@ -275,6 +286,9 @@ export function LiveStage(props: LiveStageProps) {
   );
   const invalidate = useCallback(() => canvasRef.current?.invalidate(), []);
   const ink = STAGE_INK[scheme];
+  const hasError = props.error != null && props.error !== '';
+  const stale = props.stale === true;
+  const overPicture = (live || ended !== null) && mode === 'graph';
   const style = {
     '--ls-ink': ink.ink,
     '--ls-mute': ink.mute,
@@ -334,25 +348,46 @@ export function LiveStage(props: LiveStageProps) {
         measure={measure}
       />
       <div className="ls-ui">
-        {props.error != null && props.error !== '' && (
-          <div
-            // Above the picture it lies over its foot: a bar in the flow would move every box.
-            className={`ls-error${
-              (live || ended !== null) && mode === 'graph' ? ' is-over-picture' : ''
-            }`}
-            role="alert"
-            data-testid="live-stage-error"
-          >
-            <span>{props.error}</span>
-            {props.onDismissError !== undefined && (
-              <button
-                type="button"
-                className="ls-btn"
-                aria-label="エラーを閉じる"
-                onClick={props.onDismissError}
+        {(hasError || stale) && (
+          // Above the picture the bars lie over its foot: a bar in the flow would move every box.
+          <div className={`ls-bars${overPicture ? ' is-over-picture' : ''}`}>
+            {stale && (
+              <div
+                className={`ls-error is-stale${overPicture ? ' is-over-picture' : ''}`}
+                role="alert"
+                data-testid="live-stage-stale"
               >
-                閉じる
-              </button>
+                <span>{STALE_TEXT}</span>
+                {props.onRefresh !== undefined && (
+                  <button
+                    type="button"
+                    className="ls-btn"
+                    data-testid="live-stage-refresh"
+                    onClick={props.onRefresh}
+                  >
+                    取り直す
+                  </button>
+                )}
+              </div>
+            )}
+            {hasError && (
+              <div
+                className={`ls-error${overPicture ? ' is-over-picture' : ''}`}
+                role="alert"
+                data-testid="live-stage-error"
+              >
+                <span>{props.error}</span>
+                {props.onDismissError !== undefined && (
+                  <button
+                    type="button"
+                    className="ls-btn"
+                    aria-label="エラーを閉じる"
+                    onClick={props.onDismissError}
+                  >
+                    閉じる
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -690,36 +725,44 @@ function FlowView({
             {start === null ? '' : ` · ${clockText(start)} 開始`}
           </p>
         </div>
-        {waiting && <span className="ls-pill">承認待ち {approvals.length}件</span>}
-        <dl className="ls-meters">
-          {start !== null && (ended === null || stage.endedAt !== null) && (
-            <div>
-              <dt>{ended === null ? '経過' : 'かかった時間'}</dt>
-              <dd>{spanText(axisEnd - start)}</dd>
-            </div>
+        {/* The count of approvals and the meters move together: beside the title in a wide stage,
+            onto a line of their own in a narrow one. The actions keep their room at any width. */}
+        <div className="ls-facts">
+          {waiting && (
+            <span className="ls-pill" data-testid="live-stage-approval-count">
+              承認待ち {approvals.length}件
+            </span>
           )}
-          {sky.finished === null ? (
+          <dl className="ls-meters">
+            {start !== null && (ended === null || stage.endedAt !== null) && (
+              <div>
+                <dt>{ended === null ? '経過' : 'かかった時間'}</dt>
+                <dd>{spanText(axisEnd - start)}</dd>
+              </div>
+            )}
+            {sky.finished === null ? (
+              <div>
+                <dt>実行したコマンド</dt>
+                <dd>
+                  {stage.counts.checks}
+                  <i>{commandCountsText(stage)}</i>
+                </dd>
+              </div>
+            ) : (
+              <div>
+                <dt>終わった担当</dt>
+                <dd>
+                  {sky.finished.done}
+                  <i>/ {sky.finished.total}</i>
+                </dd>
+              </div>
+            )}
             <div>
-              <dt>実行したコマンド</dt>
-              <dd>
-                {stage.counts.checks}
-                <i>{commandCountsText(stage)}</i>
-              </dd>
+              <dt>届いた成果</dt>
+              <dd>{stage.artifacts.length}</dd>
             </div>
-          ) : (
-            <div>
-              <dt>終わった担当</dt>
-              <dd>
-                {sky.finished.done}
-                <i>/ {sky.finished.total}</i>
-              </dd>
-            </div>
-          )}
-          <div>
-            <dt>届いた成果</dt>
-            <dd>{stage.artifacts.length}</dd>
-          </div>
-        </dl>
+          </dl>
+        </div>
         <div className="ls-actions">
           {ended !== null && (
             <button
@@ -1108,7 +1151,12 @@ function Shelf({
   );
 }
 
-const imageCache = new Map<string, string>();
+type LoadedImage = { id: string; url: string | null };
+
+function keptImage(id: string): LoadedImage | null {
+  const url = stageImageCache.get(id);
+  return url === undefined ? null : { id, url };
+}
 
 /** A generated image, read the way the conversation's own image card reads it (bytes over IPC). */
 function StageFrame({
@@ -1121,17 +1169,24 @@ function StageFrame({
   fresh?: boolean;
 }) {
   const imageId = artifact.id.slice('image:'.length);
-  const [loaded, setLoaded] = useState<{ id: string; url: string | null } | null>(null);
-  const url = imageCache.get(imageId) ?? (loaded?.id === imageId ? loaded.url : undefined);
+  // The frame holds its own picture while it is on screen, whatever the cache lets go of.
+  const [loaded, setLoaded] = useState(() => keptImage(imageId));
+  // Another image in the same frame starts from what is kept of it.
+  if (loaded !== null && loaded.id !== imageId) setLoaded(keptImage(imageId));
+  const url = loaded?.id === imageId ? loaded.url : undefined;
+  const unread = loaded === null;
   useEffect(() => {
-    if (imageCache.has(imageId)) return;
+    if (!unread) return;
     const read = window.sprintCoder?.images?.read;
     let cancelled = false;
     void (typeof read === 'function' ? read(imageId) : Promise.reject(new Error('no images')))
       .then((bytes) => {
+        // A read that answers after the frame has left is let go: nothing is kept for a picture
+        // nobody is looking at.
+        if (cancelled) return;
         const dataUrl = `data:${bytes.mimeType};base64,${bytes.base64}`;
-        imageCache.set(imageId, dataUrl);
-        if (!cancelled) setLoaded({ id: imageId, url: dataUrl });
+        stageImageCache.set(imageId, dataUrl);
+        setLoaded({ id: imageId, url: dataUrl });
       })
       .catch(() => {
         if (!cancelled) setLoaded({ id: imageId, url: null });
@@ -1139,7 +1194,7 @@ function StageFrame({
     return () => {
       cancelled = true;
     };
-  }, [imageId]);
+  }, [imageId, unread]);
   return (
     <figure className={`ls-frame${fresh ? ' is-new' : ''}`}>
       <span className="ls-glass">

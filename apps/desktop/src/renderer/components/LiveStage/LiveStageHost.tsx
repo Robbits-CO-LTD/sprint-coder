@@ -183,6 +183,10 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
   const turnStatus = useAppStore((s) => s.turnByTask[taskId]?.status);
   const resumeTeamMission = useAppStore((s) => s.resumeTeamMission);
   const resumeTeamExecutionIntegration = useAppStore((s) => s.resumeTeamExecutionIntegration);
+  // The Team's updates stopped arriving: the stage says so until a new one clears it.
+  const stale = useAppStore((s) => s.teamLoadFailedByTask[taskId] === true);
+  const retryTeamUpdates = useAppStore((s) => s.retryTeamUpdates);
+  const refresh = useCallback(() => retryTeamUpdates(taskId), [retryTeamUpdates, taskId]);
   // The message that opened this work. It only changes when the stage does: the stage is built
   // from the same Turn and the same messages.
   const request = useMemo(() => {
@@ -251,6 +255,8 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
       onStop={stop}
       error={error}
       onDismissError={dismissError}
+      stale={stale}
+      onRefresh={refresh}
       onBack={back}
       onContinue={toComposer}
       onResume={toResume}
@@ -262,6 +268,8 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
 /** The way in above the conversation, while the stage is closed and work is going on. */
 function StageEntry({ taskId }: { taskId: string }) {
   const stage = useLiveStage(taskId, true);
+  const stale = useAppStore((s) => s.teamLoadFailedByTask[taskId] === true);
+  const retryTeamUpdates = useAppStore((s) => s.retryTeamUpdates);
   const live = isLivePhase(stage.phase);
   const teamWork = live && stage.lanes.some(({ role }) => role !== 'leader');
   useEffect(() => {
@@ -280,23 +288,44 @@ function StageEntry({ taskId }: { taskId: string }) {
       aria-label="進行画面への入口"
       data-testid="stage-entry"
       data-phase={stage.phase}
+      data-stale={stale ? '' : undefined}
     >
       <span className="stage-entry-dot" aria-hidden="true" />
       <span className="stage-entry-text">
-        <b>{stage.approvals.length > 0 ? '承認を待っています' : '作業が進んでいます'}</b>
+        {/* Without updates nothing here is claimed to be going on now. */}
+        <b role={stale ? 'alert' : undefined} data-testid={stale ? 'stage-entry-stale' : undefined}>
+          {stale
+            ? 'Team の更新が届いていません'
+            : stage.approvals.length > 0
+              ? '承認を待っています'
+              : '作業が進んでいます'}
+        </b>
         <span>
+          {stale ? '最後に届いた時点 · ' : ''}
           {workers > 0 ? `担当 ${finished} / ${workers} 終了 · ` : ''}
           届いた成果 {stage.artifacts.length}
         </span>
       </span>
-      <button
-        type="button"
-        className="stage-entry-open"
-        data-testid="stage-entry-open"
-        onClick={() => openStage(taskId)}
-      >
-        進行画面を開く
-      </button>
+      <span className="stage-entry-actions">
+        {stale && (
+          <button
+            type="button"
+            className="stage-entry-refresh"
+            data-testid="stage-entry-refresh"
+            onClick={() => retryTeamUpdates(taskId)}
+          >
+            取り直す
+          </button>
+        )}
+        <button
+          type="button"
+          className="stage-entry-open"
+          data-testid="stage-entry-open"
+          onClick={() => openStage(taskId)}
+        >
+          進行画面を開く
+        </button>
+      </span>
     </div>
   );
 }

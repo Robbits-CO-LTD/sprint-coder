@@ -209,6 +209,7 @@ const LANE_STATUS_TEXT: Record<LiveStageLaneStatus, string> = {
 
 export function laneStatusText(lane: LiveStageLane, awaitingApproval: boolean): string {
   if (lane.status === null) return '記録なし';
+  if (lane.partial === true) return '一部まで';
   return lane.status === 'waiting' && awaitingApproval ? '承認待ち' : LANE_STATUS_TEXT[lane.status];
 }
 
@@ -247,7 +248,7 @@ export function stageInViewOrder(stage: LiveStage): LiveStage {
       case 'stopped':
         return 7;
       case 'completed':
-        return 9;
+        return lane.partial === true ? 7 : 9;
       default:
         return 8;
     }
@@ -302,7 +303,13 @@ export type StageSkyLight = {
   finished: { done: number; total: number } | null;
 };
 
-export type StageShortfall = { failed: number; stopped: number; paused: number };
+export type StageShortfall = {
+  failed: number;
+  stopped: number;
+  /** Ended with an answer that did part of the work. */
+  partial: number;
+  paused: number;
+};
 
 /**
  * The Workers that did not finish their work. The Leader's Turn can end well all the same, so a
@@ -311,15 +318,21 @@ export type StageShortfall = { failed: number; stopped: number; paused: number }
 export function stageShortfall(stage: LiveStage): StageShortfall | null {
   const count = (status: LiveStageLaneStatus) =>
     stage.lanes.filter((lane) => lane.role !== 'leader' && lane.status === status).length;
-  const shortfall = { failed: count('failed'), stopped: count('stopped'), paused: count('paused') };
-  return shortfall.failed + shortfall.stopped + shortfall.paused > 0 ? shortfall : null;
+  const shortfall = {
+    failed: count('failed'),
+    stopped: count('stopped'),
+    partial: stage.lanes.filter(({ partial }) => partial === true).length,
+    paused: count('paused'),
+  };
+  return Object.values(shortfall).some((value) => value > 0) ? shortfall : null;
 }
 
 /** `失敗した担当 2 · 止まった担当 1`. */
-export function shortfallText({ failed, stopped, paused }: StageShortfall): string {
+export function shortfallText({ failed, stopped, partial, paused }: StageShortfall): string {
   return [
     failed > 0 ? `失敗した担当 ${failed}` : '',
     stopped > 0 ? `止まった担当 ${stopped}` : '',
+    partial > 0 ? `一部まで終えた担当 ${partial}` : '',
     paused > 0 ? `再開待ちの担当 ${paused}` : '',
   ]
     .filter(Boolean)

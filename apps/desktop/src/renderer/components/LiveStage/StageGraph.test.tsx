@@ -486,6 +486,52 @@ describe('StageGraph', () => {
     expect(all('.sg-members li')).toHaveLength(100);
   });
 
+  it('tells who did part of the work apart from who finished, in every size of box', () => {
+    const partial = { state: 'completed', partial: true, endedAt: t0 + MINUTE } as const;
+    const half = node('半分', 'agent', { ...partial, line: '一部まで：半分できました' });
+    const edges = [...baseEdges(), assigned('leader', '半分')];
+    const few = graphOf([...base(), half], edges);
+    const shows = (selector: string, state: string, word: string) => {
+      const box = host.querySelector(selector);
+      expect(box?.classList.contains(`is-${state}`)).toBe(true);
+      expect(box?.querySelector(`.sg-mark.is-${state}`)).not.toBeNull();
+      expect(box?.querySelector('em')?.textContent).toBe(word);
+    };
+    for (const [form, size] of [
+      ['large', SIZE],
+      ['compact', { width: 420, height: 300 }],
+    ] as const) {
+      render(few, { size });
+      shows(`.sg-node.is-${form}[data-node="半分"]`, 'partial', '一部まで');
+      shows('.sg-node[data-node="判定"]', 'completed', '終了');
+    }
+    render(few, { selectedId: '半分' });
+    shows('.sg-detail .sg-state', 'partial', '一部まで');
+
+    // An approval that waits is said first, whatever was answered before.
+    render(graphOf([...base(), { ...half, state: 'approval', approvalIds: ['ap'] }], edges));
+    shows('.sg-node[data-node="半分"]', 'approval', '承認待ち');
+
+    const crowd = Array.from({ length: 40 }, (_, index) =>
+      node(
+        `w${index}`,
+        'agent',
+        index === 30 ? partial : { state: 'completed', endedAt: t0 + MINUTE },
+      ),
+    );
+    const many = graphOf(
+      [...base().slice(0, 2), ...crowd],
+      [assigned('request', 'leader'), ...crowd.map(({ id }) => assigned('leader', id))],
+    );
+    render(many, { size: { width: 868, height: 520 } });
+    expect(host.querySelector('.sg-group-head > span')?.textContent).toBe('一部まで 1 · 終了 39');
+    shows('.sg-group > .sg-named', 'partial', '一部まで');
+    const dot = (id: string) => host.querySelector(`.sg-dot[data-node="${id}"]`);
+    expect(dot('w30')?.getAttribute('aria-label')).toBe('一部まで、w30');
+    expect(dot('w30')?.querySelector('.sg-mark.is-partial')).not.toBeNull();
+    expect(dot('w1')?.getAttribute('aria-label')).toBe('終了、w1');
+  });
+
   it('keeps to the records: no promise of an end, and no word of its own making', () => {
     const nodes = [
       ...base(),

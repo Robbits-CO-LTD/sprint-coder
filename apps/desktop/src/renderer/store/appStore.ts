@@ -427,6 +427,11 @@ type AppState = {
   resumeGoal(taskId: string): Promise<void>;
   clearGoal(taskId: string): Promise<void>;
   toggleTeamView(taskId: string): Promise<void>;
+  /**
+   * Asks again for the updates of the selected Task's Team after they stopped arriving. The mark
+   * that they stopped stays until an update does arrive, and is set again when this fails too.
+   */
+  retryTeamUpdates(taskId: string): void;
   // No hireTeamWorker/sendTeamMessage actions here: the Leader hires and dispatches Workers on
   // its own during its Turn (FR-TEAM-06/13, main/team-tools.ts) — the user only ever converses
   // with the Leader through the normal Turn actions below. `window.sprintCoder.teams.hireWorker`/
@@ -3478,6 +3483,33 @@ export const useAppStore = create<AppState>((set, get) => {
       } finally {
         finishTeamOperation(taskId);
       }
+    },
+
+    retryTeamUpdates(taskId: string) {
+      const teams = window.sprintCoder?.teams;
+      if (!teams || get().selectedTaskId !== taskId) return;
+      const isCurrentSelection = captureTaskView(taskId);
+      if (typeof teams.subscribe === 'function') {
+        // A new stream replaces the lost one; its snapshot clears the mark.
+        subscribeToTeam(taskId, isCurrentSelection);
+        return;
+      }
+      if (typeof teams.get !== 'function') return;
+      void teams
+        .get(taskId)
+        .then((fresh) => {
+          if (isCurrentSelection())
+            set((state) => ({
+              teamByTask: { ...state.teamByTask, [taskId]: fresh },
+              teamLoadFailedByTask: { ...state.teamLoadFailedByTask, [taskId]: false },
+            }));
+        })
+        .catch(() => {
+          if (isCurrentSelection())
+            set((state) => ({
+              teamLoadFailedByTask: { ...state.teamLoadFailedByTask, [taskId]: true },
+            }));
+        });
     },
 
     async stopTeamWorker(taskId: string, agentId: string) {

@@ -14,6 +14,13 @@ import type {
   TeamMessageSummary,
   WorkerSummary,
 } from '../types/sprint-coder';
+import {
+  currentDirectWork,
+  directWork,
+  directWorkStatus,
+  epoch,
+  uniqueById,
+} from './live-stage-records';
 import { runningAnnouncement } from './stages';
 import {
   executionWorkPhase,
@@ -71,6 +78,11 @@ export type LiveStageLane = {
   model: string | null;
   /** Null when no record says how the Leader's Turn stands. */
   status: LiveStageLaneStatus | null;
+  /**
+   * Set on a `completed` lane whose Worker answered that it did part of what it was asked: it has
+   * ended, and is neither a failure nor the whole of the work.
+   */
+  partial?: true;
   /** May precede the stage's own start: a Worker resumed from earlier work. */
   startedAt: number | null;
   /** Null while unfinished, and also when it finished at an unrecorded time: read `status`. */
@@ -224,7 +236,7 @@ export function liveStageInput(
 
 /**
  * `outline` leaves out what only the open stage shows — each lane's latest line and its marks —
- * and with them the reading of every Worker's messages and work log. The phase, the lanes'
+ * and with them the reading of every Worker's thread and work log. The phase, the lanes'
  * statuses, the artifacts and the counts are the same either way.
  */
 export function buildLiveStage(input: LiveStageInput, outline = false): LiveStage {
@@ -237,7 +249,15 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
     input.turn !== undefined && isLive(input.turn)
       ? (turns.find(({ id }) => id === input.turn?.turnId) ?? latestTurn)
       : latestTurn;
-  const windowStart = stageWindowStart(current?.at ?? null, turns, executions, agents);
+  const { parked, behind } = heldExecutions(team, executions);
+  const windowStart = stageWindowStart(
+    current?.at ?? null,
+    turns,
+    // Work parked for a resume can be weeks old; it joins the stage without stretching it, and so
+    // does what waits behind it.
+    executions.filter(({ id, state }) => state !== 'waiting_resume' && !behind.has(id)),
+    agents,
+  );
   const inWindow = (at: number | null) =>
     windowStart === null || (at !== null && at >= windowStart);
 
@@ -262,32 +282,36 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       for (const id of new Set([message.sourceAgentId, message.targetAgentId]))
         push(messagesByWorker, id, message);
 
+  const directs = directWork(team, windowStart);
   const laneWorkers = workers.filter(
     (worker) =>
       executionsByWorker.has(worker.id) ||
+      directs.has(worker.id) ||
       worker.state === 'busy' ||
       inWindow(epoch(worker.createdAt)),
   );
   const laneIds = new Set(laneWorkers.map(({ id }) => id));
-  // A step resumed by hand keeps its `waiting_resume` row until the scheduler admits it.
-  const resumeAdmitted = new Set(
-    (team?.missions ?? []).flatMap(({ steps }) =>
-      steps.flatMap((step) => (step.graph?.stepResumePending === true ? [step.executionId] : [])),
-    ),
-  );
   const built = laneWorkers.map((worker) => {
     const own = executionsByWorker.get(worker.id) ?? [];
-    const execution = latestExecutionForWorker(own, worker.id);
-    const recorded = workerStatus(
-      worker,
-      execution,
-      execution !== null && resumeAdmitted.has(execution.id),
-    );
+    // What waits behind a parked step says how its Worker stands only when nothing else does.
+    const execution =
+      latestExecutionForWorker(
+        own.filter(({ id, state }) => !isTerminalExecutionState(state) && !behind.has(id)),
+        worker.id,
+      ) ?? latestExecutionForWorker(own, worker.id);
+    const direct = currentDirectWork(directs.get(worker.id), own);
+    const recorded =
+      direct === null
+        ? workerStatus(worker, execution, parked)
+        : directWorkStatus(direct, worker.state);
     const status =
       recorded === 'running' && waitingLanes.has(worker.id) ? ('waiting' as const) : recorded;
     const activities = activitiesByWorker.get(worker.id) ?? [];
     const stoppedAt = workerStoppedAt(worker, activities);
-    const startedAt = min(own.map((item) => epoch(item.startedAt)));
+    const startedAt = min([
+      ...own.map((item) => epoch(item.startedAt)),
+      ...(directs.get(worker.id) ?? []).map(({ request }) => epoch(request.createdAt)),
+    ]);
     const lane: LiveStageLane = {
       id: worker.id,
       parentId:
@@ -303,12 +327,15 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       provider: worker.requestedProvider,
       model: worker.requestedModel,
       status,
+      ...(status === 'completed' && direct?.answer?.status === 'partial' ? { partial: true } : {}),
       startedAt,
       endedAt: !hasEnded(status)
         ? null
         : notBefore(
             // The stop can be much later than the work: re-forming a Team archives its old Workers.
-            max(own.map((item) => epoch(item.completedAt))) ??
+            (direct === null
+              ? max(own.map((item) => epoch(item.completedAt)))
+              : epoch(direct.answer?.message.createdAt)) ??
               (recorded === 'stopped' ? stoppedAt : null),
             startedAt,
           ),
@@ -329,10 +356,14 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
             inWindow(at),
           ),
     };
-    // A Worker merely standing by is waiting too, but it is no reason to call the work unfinished.
+    // Work that moves on by itself. A Worker merely standing by is waiting too, and so is one whose
+    // step comes after a parked one, but neither is a reason to call the work unfinished.
     const unfinished =
       status === 'running' ||
-      (status === 'waiting' && execution !== null && !isTerminalExecutionState(execution.state));
+      (!hasEnded(status) &&
+        own.some(
+          ({ id, state }) => !isTerminalExecutionState(state) && !parked.has(id) && !behind.has(id),
+        ));
     return { lane, unfinished };
   });
 
@@ -461,17 +492,75 @@ function stageWindowStart(
     const open: number = start;
     const assigned = min(
       executions
-        // Work parked for a resume can be weeks old; it joins the stage without stretching it.
-        .filter(
-          (execution) =>
-            execution.state !== 'waiting_resume' && overlapsWindow(execution, open, agents),
-        )
+        .filter((execution) => overlapsWindow(execution, open, agents))
         .map(({ assignedAt }) => epoch(assignedAt)),
     );
     if (assigned === null || assigned >= open) break;
     start = turns.filter(({ at }) => at <= assigned).at(-1)?.at ?? assigned;
   }
   return start;
+}
+
+/**
+ * The executions only a person can move on: those `parked` until someone resumes them, and those
+ * `behind` one, which the plan does not begin before it. A sequence waits as a whole; in a graph
+ * only what depends on the parked step does, and a plan that does not tell holds nothing back.
+ */
+function heldExecutions(
+  team: TeamDetail | null,
+  executions: readonly TeamExecutionSummary[],
+): { parked: ReadonlySet<string>; behind: ReadonlySet<string> } {
+  const missions = team?.missions ?? [];
+  // A step resumed by hand keeps its `waiting_resume` row until the scheduler admits it.
+  const admitted = new Set(
+    missions.flatMap(({ steps }) =>
+      steps.flatMap((step) => (step.graph?.stepResumePending === true ? [step.executionId] : [])),
+    ),
+  );
+  const parked = new Set(
+    executions
+      .filter(
+        (execution) =>
+          execution.state === 'waiting_resume' &&
+          executionWorkPhase(execution) === null &&
+          !admitted.has(execution.id),
+      )
+      .map(({ id }) => id),
+  );
+  const behind = new Set<string>();
+  const idle = new Set(
+    executions
+      .filter(
+        (execution) =>
+          execution.state !== 'running' &&
+          !isTerminalExecutionState(execution.state) &&
+          executionWorkPhase(execution) === null &&
+          !parked.has(execution.id),
+      )
+      .map(({ id }) => id),
+  );
+  for (const mission of missions) {
+    if (mission.mode === 'sequential') {
+      const current = mission.steps.find(({ ordinal }) => ordinal === mission.currentStepOrdinal);
+      if (mission.state !== 'waiting_resume' || !parked.has(current?.executionId ?? '')) continue;
+      for (const { ordinal, executionId } of mission.steps)
+        if (ordinal > mission.currentStepOrdinal && idle.has(executionId)) behind.add(executionId);
+      continue;
+    }
+    // A plan has at most a dozen steps: go over them until no more are found.
+    const held = new Set<string>();
+    let found = -1;
+    while (found !== held.size) {
+      found = held.size;
+      for (const { executionId, graph } of mission.steps) {
+        if (graph === undefined) continue;
+        const waits = idle.has(executionId) && (graph.dependsOn ?? []).some((key) => held.has(key));
+        if (waits) behind.add(executionId);
+        if (waits || parked.has(executionId)) held.add(graph.key);
+      }
+    }
+  }
+  return { parked, behind };
 }
 
 function overlapsWindow(
@@ -517,7 +606,7 @@ function turnStatus(
 
 function executionStatus(
   execution: TeamExecutionSummary,
-  resumeAdmitted: boolean,
+  parked: ReadonlySet<string>,
 ): LiveStageLaneStatus {
   switch (execution.state) {
     case 'completed':
@@ -528,27 +617,27 @@ function executionStatus(
     default:
       if (execution.state === 'running' || executionWorkPhase(execution) !== null) return 'running';
       // Parked until a person resumes it. Once resumed it only waits for its turn.
-      return execution.state === 'waiting_resume' && !resumeAdmitted ? 'paused' : 'waiting';
+      return parked.has(execution.id) ? 'paused' : 'waiting';
   }
 }
 
 function workerStatus(
   worker: WorkerSummary,
   execution: TeamExecutionSummary | null,
-  resumeAdmitted: boolean,
+  parked: ReadonlySet<string>,
 ): LiveStageLaneStatus {
   if (worker.state === 'failed') return 'failed';
   if (worker.state === 'done') return 'completed';
   // A Worker dismissed after its work finished still finished it.
   if (worker.state === 'stopped')
     return execution !== null && isTerminalExecutionState(execution.state)
-      ? executionStatus(execution, resumeAdmitted)
+      ? executionStatus(execution, parked)
       : 'stopped';
   if (execution === null || isTerminalExecutionState(execution.state)) {
     if (worker.state === 'busy') return 'running';
-    return execution === null ? 'waiting' : executionStatus(execution, resumeAdmitted);
+    return execution === null ? 'waiting' : executionStatus(execution, parked);
   }
-  return executionStatus(execution, resumeAdmitted);
+  return executionStatus(execution, parked);
 }
 
 function stagePhase(
@@ -576,6 +665,8 @@ function stageEnd(
   lanes: readonly LiveStageLane[],
 ): number | null {
   if (leaderStatus !== null && leaderEnd === null) return null;
+  if (lanes.some(({ status, endedAt }) => status !== null && hasEnded(status) && endedAt === null))
+    return null;
   return max([leaderEnd, ...lanes.map(({ endedAt }) => endedAt)]);
 }
 
@@ -777,12 +868,6 @@ function stageApproval(
   };
 }
 
-function epoch(value: string | number | null | undefined): number | null {
-  if (value == null) return null;
-  const at = typeof value === 'number' ? value : Date.parse(value);
-  return Number.isFinite(at) ? at : null;
-}
-
 function extreme(
   pick: (a: number, b: number) => number,
   values: readonly (number | null)[],
@@ -798,11 +883,6 @@ const max = (values: readonly (number | null)[]) => extreme(Math.max, values);
 /** A clock set back between the two records must not give a negative length. */
 function notBefore(end: number | null, start: number | null): number | null {
   return end === null || start === null ? end : Math.max(end, start);
-}
-
-/** Keeps the last of each id, in first-seen order. */
-function uniqueById<T extends { id: string }>(items: readonly T[]): T[] {
-  return [...new Map(items.map((item) => [item.id, item])).values()];
 }
 
 function push<K, T>(groups: Map<K, T[]>, key: K, item: T): void {

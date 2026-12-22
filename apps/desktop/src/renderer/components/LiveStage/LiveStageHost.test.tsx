@@ -447,4 +447,49 @@ describe('LiveStageHost', () => {
     expect(commits).toBeGreaterThan(before);
     expect(find('stage-entry')!.textContent).toContain('承認を待っています');
   });
+  it('says on the stage when the Team stops sending updates, and clears it when they arrive again', () => {
+    const retryTeamUpdates = vi.fn();
+    useAppStore.setState({ teamByTask: { [taskId]: team }, retryTeamUpdates });
+    act(() => root.render(<StageOnly />));
+    expect(find('live-stage-stale')).toBeNull();
+
+    // The stream is lost: the store keeps the last Team it had and marks the Task.
+    act(() => useAppStore.setState({ teamLoadFailedByTask: { [taskId]: true } }));
+    expect(find('live-stage-stale')!.textContent).toContain('Team の更新が届いていません');
+    // Stopping stays in reach.
+    expect((find('live-stage-stop') as HTMLButtonElement).disabled).toBe(false);
+    act(() => find('live-stage-refresh')!.click());
+    expect(retryTeamUpdates).toHaveBeenCalledWith(taskId);
+    // Still said while the answer is on its way.
+    expect(find('live-stage-stale')).not.toBeNull();
+
+    // A new snapshot arrives: the store clears the mark with it.
+    act(() =>
+      useAppStore.setState({
+        teamByTask: { [taskId]: { ...team } },
+        teamLoadFailedByTask: { [taskId]: false },
+      }),
+    );
+    expect(find('live-stage-stale')).toBeNull();
+  });
+
+  it('says so on the way in too, without claiming that work is going on', () => {
+    const retryTeamUpdates = vi.fn();
+    useAppStore.setState({ retryTeamUpdates, teamLoadFailedByTask: { [taskId]: true } });
+    act(() => root.render(<Harness />));
+    const entry = find('stage-entry')!;
+    expect(entry.textContent).toContain('Team の更新が届いていません');
+    expect(entry.textContent).toContain('最後に届いた時点');
+    expect(entry.textContent).not.toContain('作業が進んでいます');
+    expect(find('stage-entry-stale')!.getAttribute('role')).toBe('alert');
+    act(() => find('stage-entry-refresh')!.click());
+    expect(retryTeamUpdates).toHaveBeenCalledWith(taskId);
+    // The stage itself stays one press away.
+    expect(find('stage-entry-open')).not.toBeNull();
+
+    act(() => useAppStore.setState({ teamLoadFailedByTask: { [taskId]: false } }));
+    expect(find('stage-entry-stale')).toBeNull();
+    expect(find('stage-entry-refresh')).toBeNull();
+    expect(find('stage-entry')!.textContent).toContain('作業が進んでいます');
+  });
 });

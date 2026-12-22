@@ -14,6 +14,7 @@ import { TeamCanvas } from './components/TeamCanvas/TeamCanvas';
 import type { TeamCanvasHandle } from './components/TeamCanvas/TeamCanvas';
 import { TeamListView } from './components/TeamListView';
 import { LiveStageHost } from './components/LiveStage/LiveStageHost';
+import { offerExampleDraft } from './components/LiveStage/example-draft';
 import { StageStart } from './components/LiveStage/StageStart';
 import { dismissStage, openStage, useStageChoice } from './lib/live-stage-preference';
 import { SettingsDialog } from './components/SettingsDialog';
@@ -326,20 +327,14 @@ export default function App() {
     }
   }, [stageShowing]);
   // An example on the start screen opens a Task and puts its text in the input. Nothing is sent,
-  // and text already waiting in that Task's input is left as it is.
+  // and text already waiting in that Task's input, or written while it opens, is left as it is.
   const startTaskFromExample = useCallback(
     async (text: string) => {
       const task = await createTask();
       if (task === null) return;
-      let draft = useAppStore.getState().draftByTask[task.id];
-      if (draft === undefined) {
-        try {
-          draft = await window.sprintCoder?.tasks.getDraft?.(task.id);
-        } catch {
-          return;
-        }
-      }
-      if ((draft ?? '') === '') useAppStore.getState().setDraft(task.id, text);
+      await offerExampleDraft(task.id, text);
+      // The person may have moved on while the Task opened: the focus stays where they are.
+      if (useAppStore.getState().selectedTaskId !== task.id) return;
       requestAnimationFrame(() =>
         document.querySelector<HTMLElement>('[data-testid="composer-textarea"]')?.focus(),
       );

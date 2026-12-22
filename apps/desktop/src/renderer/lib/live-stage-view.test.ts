@@ -153,7 +153,7 @@ describe('the sky of the live stage', () => {
     const failed = (id: string) => lane(id, { status: 'failed' });
     const none = stage('completed', [leader, failed('a'), failed('b')]);
     expect(stageSkyLight(none)).toEqual({ light: 0.06, sun: 0, finished: { done: 0, total: 2 } });
-    expect(stageShortfall(none)).toEqual({ failed: 2, stopped: 0, paused: 0 });
+    expect(stageShortfall(none)).toEqual({ failed: 2, stopped: 0, partial: 0, paused: 0 });
     const some = stage('completed', [
       leader,
       lane('a', { status: 'completed' }),
@@ -163,6 +163,12 @@ describe('the sky of the live stage', () => {
     expect(stageSkyLight(some).sun).toBe(0);
     expect(stageSkyLight(some).light).toBeLessThan(0.6);
     expect(shortfallText(stageShortfall(some)!)).toBe('止まった担当 1 · 再開待ちの担当 1');
+    // An answer that did part of it has ended, and is neither a failure nor the whole of it.
+    const part = lane('a', { status: 'completed', partial: true });
+    const partly = stage('completed', [leader, part]);
+    expect(stageSkyLight(partly).sun).toBe(0);
+    expect(shortfallText(stageShortfall(partly)!)).toBe('一部まで終えた担当 1');
+    expect(laneStatusText(part, false)).toBe('一部まで');
     // A Worker standing by with nothing to do takes nothing from the completion.
     const idle = stage('completed', [
       leader,

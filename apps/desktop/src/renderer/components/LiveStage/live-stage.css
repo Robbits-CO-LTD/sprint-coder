@@ -23,6 +23,7 @@
   --ls-shadow: rgba(var(--shade-rgb), calc(0.4 * var(--shadow-k)));
   --ls-num: 'Bahnschrift', var(--font-sans);
   position: absolute;
+  container: ls-stage / inline-size;
   inset: 44px 0 0;
   z-index: 1;
   overflow: hidden;
@@ -74,10 +75,25 @@
   flex-direction: column;
   min-height: 0;
 }
-/* An action that failed (a stop that did not stop): above every view, never under the picture. */
-.live-stage .ls-error {
+/* What the person has to know whatever the view shows: an action that failed (a stop that did not
+   stop), updates that no longer arrive. Above every view, never under the picture. */
+.ls-bars {
   position: relative;
   z-index: 2;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+}
+.ls-bars.is-over-picture {
+  position: absolute;
+  bottom: 46px;
+  left: 18px;
+  z-index: 4;
+  gap: 8px;
+  width: max-content;
+  max-width: min(480px, calc(100% - 36px));
+}
+.live-stage .ls-error {
   display: flex;
   flex: none;
   align-items: center;
@@ -93,13 +109,11 @@
   line-height: 1.6;
 }
 .live-stage .ls-error.is-over-picture {
-  position: absolute;
-  bottom: 46px;
-  left: 18px;
-  z-index: 4;
-  max-width: min(480px, calc(100% - 36px));
   margin: 0;
   box-shadow: 0 10px 30px var(--ls-shadow);
+}
+.live-stage .ls-error.is-stale {
+  border-color: var(--ls-wait);
 }
 .ls-error > span {
   flex: 1 1 auto;
@@ -206,6 +220,13 @@
   font-size: 12.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.ls-facts {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 22px;
+  min-width: 0;
 }
 .ls-meters {
   display: flex;
@@ -1300,6 +1321,8 @@
   grid-template-columns: 1.1fr 1fr 1fr;
   gap: 16px;
   align-items: start;
+  /* A row keeps the height of its cards; more than fits scrolls instead of being cut. */
+  grid-auto-rows: max-content;
   min-height: 0;
   padding: 20px 40px 0;
   overflow: auto;
@@ -1427,6 +1450,7 @@
   height: 60px;
   padding: 0 16px;
 }
+.is-small .ls-facts,
 .is-small .ls-meters {
   gap: 16px;
 }
@@ -1509,6 +1533,159 @@
   padding: 10px 24px 0;
 }
 
+/* ---------- 進行画面の幅に合わせる ---------- */
+/* The stage's own width decides, not the window's: the sidebar and the Team's list take room from
+   it. Stopping and going back keep their room at every width; the count of approvals and the
+   meters give way to them, onto a line of their own. */
+@container ls-stage (max-width: 1000px) {
+  .live-stage .ls-top {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'title actions'
+      'facts facts';
+    gap: 8px 14px;
+    height: auto;
+    padding: 10px 16px 8px;
+  }
+  .ls-top .ls-title {
+    grid-area: title;
+  }
+  .ls-top .ls-actions {
+    grid-area: actions;
+  }
+  .ls-top .ls-facts {
+    grid-area: facts;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+  }
+  .ls-top .ls-meters {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    gap: 2px 18px;
+    min-width: 0;
+  }
+  .ls-top .ls-meters > div {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .live-stage .ls-top .ls-meters dd {
+    font-size: 16px;
+  }
+  .ls-top .ls-pill {
+    padding: 3px 10px;
+    font-size: 12px;
+  }
+  /* Here the panel with the approvals reaches over most of the picture: the bars stand in the
+     flow, where they cover neither an approval nor its answers. */
+  .ls-bars.is-over-picture {
+    position: relative;
+    bottom: auto;
+    left: auto;
+    z-index: 2;
+    gap: 0;
+    width: auto;
+    max-width: none;
+  }
+  .live-stage .ls-error.is-over-picture {
+    margin: 8px 16px 0;
+    box-shadow: none;
+  }
+}
+@container ls-stage (max-width: 600px) {
+  .live-stage .ls-top {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      'title'
+      'facts'
+      'actions';
+    padding: 10px 12px 8px;
+  }
+  .ls-top .ls-actions,
+  .ls-head-row .ls-actions,
+  .live-stage .ls-acts {
+    flex-wrap: wrap;
+  }
+  .ls-top .ls-actions .ls-btn,
+  .ls-head-row .ls-actions .ls-btn,
+  .ls-acts .ls-btn {
+    flex: 1 1 auto;
+    padding: 0 10px;
+  }
+  .live-stage .ls-error {
+    margin: 8px 12px 0;
+  }
+  .live-stage .ls-error.is-over-picture {
+    margin: 8px 12px 0;
+  }
+  /* 完成 / 失敗・停止 */
+  .live-stage .ls-head {
+    padding: 12px 16px 0;
+  }
+  .ls-head-row {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .ls-head-row .ls-eyebrow {
+    white-space: nowrap;
+  }
+  .ls-head-row .ls-actions {
+    flex: 1 1 100%;
+  }
+  .live-stage .ls-head h2 {
+    margin-top: 8px;
+    font-size: 20px;
+  }
+  .live-stage .ls-stats {
+    flex-wrap: wrap;
+    gap: 6px 20px;
+    margin-top: 8px;
+  }
+  .live-stage .ls-stats dd {
+    font-size: 18px;
+  }
+  .live-stage .ls-made {
+    margin-top: 10px;
+    padding: 0 16px 24px;
+  }
+  .live-stage .ls-made.has-images {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .live-stage .ls-sunroom {
+    flex-basis: 40px;
+    min-height: 40px;
+  }
+  .live-stage .ls-ground {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 12px 16px;
+    padding: 14px 16px 12px;
+  }
+  .ls-ground > section:last-child {
+    grid-column: 1 / -1;
+  }
+  .ls-ground .ls-nexts {
+    grid-template-columns: 1fr 1fr;
+  }
+  .ls-ground .ls-crew.is-two {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ls-ground .ls-crew,
+  .ls-ground .ls-chk {
+    max-height: 100px;
+    overflow: hidden auto;
+    scrollbar-color: var(--ls-line2) transparent;
+    scrollbar-width: thin;
+  }
+  .live-stage .ls-cols {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px 16px 0;
+  }
+  .live-stage .ls-acts {
+    padding: 10px 16px 12px;
+  }
+}
+
 /* ---------- 進行画面への入口（会話の上） ---------- */
 .stage-entry {
   display: flex;
@@ -1534,8 +1711,45 @@
   border-radius: 50%;
   background: var(--accent);
 }
-.stage-entry[data-phase='waiting'] .stage-entry-dot {
+.stage-entry[data-phase='waiting'] .stage-entry-dot,
+.stage-entry[data-stale] .stage-entry-dot {
   background: var(--warning);
+}
+/* Without updates the way in says so, and nothing on it moves as if work were going on. */
+.stage-entry[data-stale] {
+  border-color: var(--warning);
+  background: var(--bg-elevated);
+}
+.stage-entry[data-stale] .stage-entry-dot {
+  animation: none;
+}
+/* What it says is never cut short: in a narrow conversation the buttons go under the words. */
+.stage-entry[data-stale] {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.stage-entry[data-stale] .stage-entry-text {
+  flex: 1 1 200px;
+  line-height: 1.5;
+  white-space: normal;
+}
+.stage-entry[data-stale] .stage-entry-text b {
+  display: inline-block;
+}
+.stage-entry-refresh {
+  flex: none;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong, var(--accent-line));
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.stage-entry-refresh:hover {
+  background: var(--bg-hover);
 }
 .stage-entry-text {
   flex: 1;
@@ -1552,6 +1766,12 @@
 }
 .stage-entry-text span {
   color: var(--text-secondary);
+}
+.stage-entry-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  margin-left: auto;
 }
 .stage-entry-open {
   flex: none;

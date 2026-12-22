@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +13,7 @@ import type {
 import type { ApprovalSummary } from '../../types/sprint-coder';
 import { LiveStage, type LiveStageProps } from './LiveStage';
 import { StageStart } from './StageStart';
+import { STAGE_IMAGE_CACHE_LIMIT, stageImageCache } from './stage-image-cache';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -920,5 +923,144 @@ describe('StageStart', () => {
     expect(text()).toContain('選ぶと入力欄に入ります。送信はされません。');
     // The product's own mark, not a redrawn one.
     expect(container.querySelector('.stage-start-mark img')).not.toBeNull();
+  });
+});
+
+describe('LiveStage at any width', () => {
+  it('keeps stopping, going back and the count of approvals as parts of their own in the head', () => {
+    render(stage('waiting', { approvals: [{ id: 'approval-1', by: '通知' }] as never }), {
+      approvals: [approval],
+    });
+    const top = container.querySelector('.ls-top')!;
+    // The actions are one group that the style sheet gives room first; the count of approvals
+    // moves with the meters, and is never dropped for them.
+    const actions = top.querySelector('.ls-actions')!;
+    expect(actions.querySelector('[data-testid="live-stage-stop"]')).not.toBeNull();
+    expect(actions.querySelector('[data-testid="live-stage-back"]')).not.toBeNull();
+    const facts = top.querySelector('.ls-facts')!;
+    expect(facts.querySelector('[data-testid="live-stage-approval-count"]')!.textContent).toBe(
+      '承認待ち 1件',
+    );
+    expect(facts.querySelector('.ls-meters')).not.toBeNull();
+    expect([...top.children].map(({ className }) => className)).toEqual([
+      'ls-title',
+      'ls-facts',
+      'ls-actions',
+    ]);
+  });
+
+  it('lays the head out by the width of the stage itself, never by the width of the window', () => {
+    const css = readFileSync(resolve(__dirname, 'live-stage.css'), 'utf8');
+    expect(css).toMatch(/\.live-stage \{[^}]*container: ls-stage \/ inline-size;/u);
+    const narrow = /@container ls-stage \(max-width: (\d+)px\)/gu;
+    const widths = [...css.matchAll(narrow)].map(([, width]) => Number(width));
+    // A stage of 520px or less (the width reported as cut off) is in the narrowest layout.
+    expect(Math.min(...widths)).toBeGreaterThanOrEqual(520);
+    expect(css).not.toMatch(/@media[^{]*\b(?:max|min)-width/u);
+    // In it the actions wrap instead of running out of the stage.
+    const block = css.slice(
+      css.indexOf(`@container ls-stage (max-width: ${Math.min(...widths)}px)`),
+    );
+    expect(block).toMatch(/\.ls-top \.ls-actions,[^{]*\{\s*flex-wrap: wrap;/u);
+  });
+});
+
+describe('LiveStage when the updates stop', () => {
+  it.each(['running', 'waiting', 'completed', 'failed', 'paused'] as const)(
+    'says on the %s stage that it shows what arrived last, and offers to ask again',
+    (phase) => {
+      const onRefresh = vi.fn();
+      render(stage(phase), { stale: true, onRefresh });
+      const bar = container.querySelector<HTMLElement>('[data-testid="live-stage-stale"]')!;
+      expect(bar.getAttribute('role')).toBe('alert');
+      expect(bar.textContent).toContain('Team の更新が届いていません');
+      expect(bar.textContent).toContain('最後に届いた時点');
+      click('[data-testid="live-stage-refresh"]');
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+      // Stopping stays in reach while the stage is not sure of what it shows.
+      if (phase === 'running' || phase === 'waiting')
+        expect(
+          container.querySelector<HTMLButtonElement>('[data-testid="live-stage-stop"]')!.disabled,
+        ).toBe(false);
+
+      render(stage(phase), { stale: false, onRefresh });
+      expect(container.querySelector('[data-testid="live-stage-stale"]')).toBeNull();
+    },
+  );
+
+  it('shows it together with an action that failed', () => {
+    render(stage('running'), { stale: true, error: '停止できませんでした。' });
+    expect(container.querySelector('[data-testid="live-stage-stale"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="live-stage-error"]')!.textContent).toContain(
+      '停止できませんでした。',
+    );
+  });
+});
+
+describe('LiveStage images', () => {
+  const image = (id: string) => ({
+    id: `image:${id}`,
+    kind: 'image' as const,
+    label: '画像',
+    by: 'leader',
+    at: t0,
+    ok: null,
+    exitCode: null,
+  });
+  const done = (ids: string[]) =>
+    stage('completed', {
+      endedAt: t0 + 96 * MINUTE,
+      lanes: [lane('leader', { status: 'completed' })],
+      artifacts: ids.map(image),
+    });
+  const flush = () => act(async () => void (await Promise.resolve()));
+
+  beforeEach(() => stageImageCache.clear());
+  afterEach(() => stageImageCache.clear());
+
+  it('keeps nothing of an image whose read answers after the stage was left', async () => {
+    let answer!: (bytes: { mimeType: string; base64: string }) => void;
+    const read = vi.fn(() => new Promise((resolve) => (answer = resolve)));
+    vi.stubGlobal('sprintCoder', { images: { read } });
+    render(done(['late']));
+    expect(read).toHaveBeenCalledWith('late');
+    act(() => root.unmount());
+    root = createRoot(container);
+    await act(async () => answer({ mimeType: 'image/png', base64: 'AAAA' }));
+    expect(stageImageCache.size()).toBe(0);
+    expect(stageImageCache.get('late')).toBeUndefined();
+  });
+
+  it('reads an image once while it is kept, and shows it again from what is kept', async () => {
+    const read = vi.fn(async () => ({ mimeType: 'image/png', base64: 'AAAA' }));
+    vi.stubGlobal('sprintCoder', { images: { read } });
+    render(done(['one']));
+    await flush();
+    expect(container.querySelector('.ls-frame img')!.getAttribute('src')).toBe(
+      'data:image/png;base64,AAAA',
+    );
+    act(() => root.unmount());
+    root = createRoot(container);
+    render(done(['one']));
+    expect(container.querySelector('.ls-frame img')).not.toBeNull();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(stageImageCache.size()).toBe('data:image/png;base64,AAAA'.length);
+  });
+
+  it('holds no more than its limit across the images of many Tasks', async () => {
+    const big = 'A'.repeat(STAGE_IMAGE_CACHE_LIMIT / 4);
+    const read = vi.fn(async () => ({ mimeType: 'image/png', base64: big }));
+    vi.stubGlobal('sprintCoder', { images: { read } });
+    for (const id of ['t1', 't2', 't3', 't4', 't5', 't6']) {
+      render(done([id]));
+      await flush();
+      expect(container.querySelector('.ls-frame img')).not.toBeNull();
+      act(() => root.unmount());
+      root = createRoot(container);
+      expect(stageImageCache.size()).toBeLessThanOrEqual(STAGE_IMAGE_CACHE_LIMIT);
+    }
+    expect(read).toHaveBeenCalledTimes(6);
+    expect(stageImageCache.get('t1')).toBeUndefined();
+    expect(stageImageCache.get('t6')).toBeDefined();
   });
 });
