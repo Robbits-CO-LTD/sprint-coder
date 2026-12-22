@@ -5571,20 +5571,26 @@ export class TeamCoordinator {
    * counted either: they cannot start until it is resumed.
    */
   hasBusyWorkers(taskId: string, options: { progressingOnly?: boolean } = {}): boolean {
+    return this.workersAtWork(taskId, options.progressingOnly === true).size > 0;
+  }
+
+  /**
+   * 終わっていない作業を持つ担当と、直接の会話で busy の担当。`progressingOnly` では、終わっていない
+   * 実行がすべて再開待ちの担当を、busy でも数えない。
+   */
+  private workersAtWork(taskId: string, progressingOnly: boolean): ReadonlySet<string> {
+    const atWork = new Set<string>();
     const team = this.persistence.getTeamByTask(taskId);
-    if (team === null) return false;
-    if (
-      this.persistence
-        .listTeamExecutions(team.id)
-        .some(
-          (execution) =>
-            !['completed', 'failed', 'canceled'].includes(execution.state) &&
-            !(options.progressingOnly === true && this.isParkedForResume(execution)),
-        )
-    )
-      return true;
-    const snapshot = this.persistence.getTeamSnapshot(team.id);
-    return snapshot.agents.some(({ kind, state }) => kind === 'worker' && state === 'busy');
+    if (team === null) return atWork;
+    const parked = new Set<string>();
+    for (const execution of this.persistence.listTeamExecutions(team.id)) {
+      if (['completed', 'failed', 'canceled'].includes(execution.state)) continue;
+      const waits = progressingOnly && this.isParkedForResume(execution);
+      (waits ? parked : atWork).add(execution.assigneeAgentId);
+    }
+    for (const { id, kind, state } of this.persistence.getTeamSnapshot(team.id).agents)
+      if (kind === 'worker' && state === 'busy' && !parked.has(id)) atWork.add(id);
+    return atWork;
   }
 
   /** 人が再開するまで動かない実行か。Mission では、再開待ちの工程の後ろで待つ工程も含む。 */
@@ -5620,21 +5626,7 @@ export class TeamCoordinator {
 
   /** 今動いている担当の人数。停止の後に「担当 n 人は動いています」と知らせるため。 */
   countRunningWorkers(taskId: string): number {
-    const team = this.persistence.getTeamByTask(taskId);
-    if (team === null) return 0;
-    const running = new Set(
-      this.persistence
-        .listTeamExecutions(team.id)
-        .filter(
-          (execution) =>
-            !['completed', 'failed', 'canceled'].includes(execution.state) &&
-            !this.isParkedForResume(execution),
-        )
-        .map(({ assigneeAgentId }) => assigneeAgentId),
-    );
-    for (const { id, kind, state } of this.persistence.getTeamSnapshot(team.id).agents)
-      if (kind === 'worker' && state === 'busy') running.add(id);
-    return running.size;
+    return this.workersAtWork(taskId, true).size;
   }
 
   /**

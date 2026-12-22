@@ -135,6 +135,22 @@ it('ほかの Task の知らせは出さず、操作に失敗したら知らせ�
   expect(notice()?.querySelector('[role="alert"]')?.textContent).toContain('操作できませんでした');
 });
 
+it('操作の返事が Task の切り替え後に届いても、今の Task のお知らせと操作は残る', async () => {
+  await renderComposer();
+  await act(async () => root.render(<Composer taskId="task-a" />));
+  await show({ view: 'soon' });
+  let reply!: (state: TeamAutoContinueState) => void;
+  control.mockReturnValueOnce(new Promise((resolve) => (reply = resolve)));
+  await act(async () => button('止める')!.click());
+  expect(button('止める')!.disabled).toBe(true);
+  await act(async () => root.render(<Composer taskId="task-b" />));
+  await show({ taskId: 'task-b', view: 'soon' });
+  expect(button('止める')!.disabled).toBe(false);
+  await act(async () => reply({ ...idle, view: 'held', hold: 'user_stop' }));
+  expect(notice()?.textContent).toContain('まもなく続けます');
+  expect(button('止める')!.disabled).toBe(false);
+});
+
 it('アプリの固定の発言は、利用者の吹き出しではなく細い行にする', async () => {
   await act(async () =>
     root.render(<MessageBubble author="user" content={TEAM_AUTO_CONTINUE_REQUEST} />),

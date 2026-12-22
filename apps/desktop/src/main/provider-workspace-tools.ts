@@ -89,6 +89,7 @@ import {
   TEAM_TOOL_DESCRIPTIONS,
   registerTeamTools,
   type ExecuteTeamToolOptions,
+  type TeamOutcomesSurfaced,
 } from './team-tools';
 import type { TeamCoordinator, TeamResultReadSource } from './team-coordinator';
 import { canonicalizeProviderToolImage } from './image-attachment-store';
@@ -686,7 +687,7 @@ type WorkspaceToolDeps = Readonly<{
     initialWaitCursor?(context: ToolExecutionContext): number;
     onOutcomesSurfaced?(
       context: ToolExecutionContext,
-      seqs: Readonly<{ messageSeq: number; activitySeq: number }>,
+      seqs: Parameters<TeamOutcomesSurfaced>[0],
     ): void;
   };
   auxiliary?: Readonly<{

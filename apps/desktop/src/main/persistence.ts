@@ -724,9 +724,15 @@ type TeamRow = {
   /** Leader の Turn が完了して、扱い終えた出来事の番号。 */
   leader_woken_activity_seq: number;
   auto_continue_hold: TeamAutoContinueHold | null;
-  /** 「続ける」が押された時の最後の Turn。それより前の Turn は、始める条件に数えない。 */
+  /**
+   * 「続ける」が押された時の「最後の Turn の ID:その時の設定の digest」。それより前の Turn は、始める
+   * 条件に数えない。確認済みになるのはこの設定だけで、後で変えた設定は含まない。
+   */
   auto_continue_base_turn_id: string | null;
 };
+function teamAutoContinueSettingsDigest(settings: readonly (string | null)[]): string {
+  return createHash('sha256').update(JSON.stringify(settings)).digest('hex');
+}
 /** 何が Turn を始めたか。利用者の発言だけが、自動の続きの保留を解く。 */
 type TurnStart = 'user' | 'goal_continue' | 'team_wake';
 /** 担当の作業が片付いた後に、Leader の Turn を自動で始めてよいか。`idle` は何もする事が無い。 */
@@ -16592,8 +16598,9 @@ ${stopNotice}`,
   /**
    * Leader が作った作業のうち、結果をまだ扱っていないもの。
    *
-   * 報告は、実行と試行に結び付いた物だけを数える。人が担当へ直接話した返事と、Manager の配下の
-   * 報告は入らない。人の取り消し（`canceled`）も数えない。報告を出さずに止まった作業（接続の
+   * 報告は、実行と試行に結び付いた物だけを数える。試行を作る前に失敗した実行の報告には試行が
+   * 無いので、実行が `failed` ならそれも数える。人が担当へ直接話した返事と、Manager の配下の報告は
+   * 入らない。人の取り消し（`canceled`）も数えない。報告を出さずに止まった作業（接続の
    * 容量不足など）は、止まった出来事の番号で拾う。報告が届いている作業は報告だけで判定し、Leader が
    * 自分の Turn の中で扱った失敗を、出来事の番号でもう一度数えない。
    */
@@ -16608,11 +16615,14 @@ ${stopNotice}`,
            AND (
              EXISTS (
                SELECT 1 FROM team_messages m
-               JOIN team_attempts a ON a.id = m.attempt_id AND a.execution_id = e.id
+               LEFT JOIN team_attempts a ON a.id = m.attempt_id AND a.execution_id = e.id
                WHERE m.execution_id = e.id
                  AND m.source_agent_id = e.assignee_agent_id
                  AND m.target_agent_id = @leaderId
-                 AND a.state IN ('completed', 'failed', 'canceled', 'interrupted')
+                 AND (
+                   a.state IN ('completed', 'failed', 'canceled', 'interrupted')
+                   OR (m.attempt_id IS NULL AND e.state = 'failed')
+                 )
                  AND m.seq > @handled
              )
              OR (
@@ -16684,23 +16694,25 @@ ${stopNotice}`,
       hold,
       pending,
     });
-    // 「続ける」が押された後は、それより前の Turn の終わり方・モデル・回数を問わない。
-    if (previous.id !== team.auto_continue_base_turn_id) {
+    // 「続ける」が押された後は、それより前の Turn の終わり方・回数を問わず、設定は押した時と比べる。
+    const [baseTurnId, confirmedSettings] = team.auto_continue_base_turn_id?.split(':') ?? [];
+    const continued = previous.id === baseTurnId;
+    if (!continued) {
       if (previous.origin === 'team_wake' && previous.state === 'failed') return held('failed');
       if (previous.state !== 'completed' && previous.state !== 'failed') return idle;
-      if (
-        selection.runtimeKind !== previous.runtime_kind ||
-        selection.modelSelection.connectionId !== previous.connection_id ||
-        selection.modelSelection.requestedProvider !== previous.requested_provider ||
-        selection.modelSelection.requestedModel !== previous.requested_model ||
-        this.getEffectiveWorkspaceSet(taskId).digest !==
-          this.readTurnWorkspaceSetForTask(taskId, previous.id)?.digest
-      )
-        return { state: 'changed', hold: null, pending };
     }
-    const end = turns.findIndex(
-      ({ id, origin }) => origin !== 'team_wake' || id === team.auto_continue_base_turn_id,
-    );
+    const expectedSettings = continued
+      ? confirmedSettings
+      : teamAutoContinueSettingsDigest([
+          previous.runtime_kind,
+          previous.connection_id,
+          previous.requested_provider,
+          previous.requested_model,
+          this.readTurnWorkspaceSetForTask(taskId, previous.id)?.digest ?? null,
+        ]);
+    if (this.currentTeamAutoContinueSettings(taskId) !== expectedSettings)
+      return { state: 'changed', hold: null, pending };
+    const end = turns.findIndex(({ id, origin }) => origin !== 'team_wake' || id === baseTurnId);
     const wakes = end === -1 ? turns : turns.slice(0, end);
     if (wakes.length >= TEAM_AUTO_CONTINUE_TURN_LIMIT) return held('limit');
     const since = wakes[TEAM_AUTO_CONTINUE_IDLE_TURN_LIMIT - 1];
@@ -16760,13 +16772,25 @@ ${stopNotice}`,
     this.db
       .prepare(
         `UPDATE teams SET auto_continue_hold = NULL, auto_continue_base_turn_id = (
-           SELECT t.id FROM turns t
+           SELECT t.id || ':' || ? FROM turns t
            JOIN messages m ON m.id = t.user_message_id AND m.author = 'user'
            WHERE t.task_id = teams.task_id
            ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1
          ) WHERE task_id = ?`,
       )
-      .run(taskId);
+      .run(this.currentTeamAutoContinueSettings(taskId), taskId);
+  }
+
+  /** 次の Turn が使う接続・モデル・作業フォルダー。 */
+  private currentTeamAutoContinueSettings(taskId: string): string {
+    const { runtimeKind, modelSelection } = this.getImageAttachmentAcceptanceSelection(taskId);
+    return teamAutoContinueSettingsDigest([
+      runtimeKind,
+      modelSelection.connectionId,
+      modelSelection.requestedProvider,
+      modelSelection.requestedModel,
+      this.getEffectiveWorkspaceSet(taskId).digest,
+    ]);
   }
 
   holdTeamAutoContinueAfterRestart(): void {

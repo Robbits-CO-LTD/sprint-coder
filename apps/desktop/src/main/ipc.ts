@@ -808,6 +808,7 @@ import {
   type ToolAuthorizationRequest,
   type ToolDispatchRequest,
 } from './tool-broker';
+import { toolResultDelivered } from './tool-result-delivery';
 import type {
   RuntimeCanonicalEvent,
   RuntimeContextFragment,
@@ -12303,6 +12304,7 @@ export class IpcRouter {
           );
           if (!workspaceTool) throw new Error('Provider tool escaped the managed catalog');
           let content: string;
+          let delivered: unknown;
           try {
             const imageBinding =
               toolCall.name === 'view_image' && !pendingScreenshot
@@ -12378,6 +12380,7 @@ export class IpcRouter {
                 result,
                 started.workspaceSet.roots.map((root) => root.path),
               );
+            delivered = result;
           } catch (error) {
             if (controller.signal.aborted) throw error;
             content = redactProviderCommandFailure(
@@ -12394,6 +12397,7 @@ export class IpcRouter {
             toolCallId: toolCall.callId,
             toolName: toolCall.name,
           });
+          toolResultDelivered(delivered);
           completedToolResults += 1;
         }
       }

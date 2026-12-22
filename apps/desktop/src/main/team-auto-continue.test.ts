@@ -14,6 +14,7 @@ import { SqlitePersistenceClient } from './persistence';
 import { TeamAutoContinue } from './team-auto-continue';
 import { DeterministicTeamWorkerRuntime, TeamCoordinator } from './team-coordinator';
 import { executeTeamTool } from './team-tools';
+import { toolResultDelivered } from './tool-result-delivery';
 import { UpdateInstallMutationGate } from './update-install-mutation-gate';
 
 vi.mock('electron', () => ({
@@ -444,6 +445,7 @@ if (runsWithElectronAbi)
           onOutcomesSurfaced: (seqs) => h.auto.noteSurfaced(turnId, seqs),
         },
       );
+      toolResultDelivered(read);
       expect((read as { reports: unknown[] }).reports).toHaveLength(2);
       streaming(persistence, t.taskId, turnId);
       h.router.finishAndAdvance(t.taskId, turnId, 'completed');
@@ -472,19 +474,102 @@ if (runsWithElectronAbi)
         now: now(),
       });
       const h = routerFor(persistence);
-      await executeTeamTool(
-        h.coordinator,
-        t.taskId,
-        'team_get_status',
-        {},
-        {
-          onOutcomesSurfaced: (seqs) => h.auto.noteSurfaced(turnId, seqs),
-        },
+      toolResultDelivered(
+        await executeTeamTool(
+          h.coordinator,
+          t.taskId,
+          'team_get_status',
+          {},
+          {
+            onOutcomesSurfaced: (seqs) => h.auto.noteSurfaced(turnId, seqs),
+          },
+        ),
       );
       streaming(persistence, t.taskId, turnId);
       h.router.finishAndAdvance(t.taskId, turnId, 'completed');
       await wait(60_000);
       expect(wakes(h)).toBe(0);
+    });
+
+    it.each(['team_get_status', 'team_wait_reports'])(
+      '%s の結果が Leader に届かなければ、Turn が完了しても未処理のまま残る',
+      async (tool) => {
+        fakeTimers();
+        const persistence = openPersistence();
+        const t = team(persistence);
+        const { turnId } = persistence.startTurn(t.taskId, 'Teamで進めて', [], true);
+        settle(persistence, t, running(persistence, t));
+        const h = routerFor(persistence);
+        await executeTeamTool(
+          h.coordinator,
+          t.taskId,
+          tool,
+          {},
+          {
+            onOutcomesSurfaced: (seqs) => h.auto.noteSurfaced(turnId, seqs),
+          },
+        );
+        streaming(persistence, t.taskId, turnId);
+        h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+        expect(persistence.getLeaderHandledMessageSeq(t.taskId)).toBe(0);
+        await wait();
+        expect(wakes(h)).toBe(1);
+      },
+    );
+
+    it('先の報告が届かず後の報告だけ届いた時は、先の報告を処理済みにしない', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence);
+      const { turnId } = persistence.startTurn(t.taskId, 'Teamで進めて', [], true);
+      const h = routerFor(persistence);
+      let cursor = 0;
+      const read = () =>
+        executeTeamTool(
+          h.coordinator,
+          t.taskId,
+          'team_wait_reports',
+          {},
+          {
+            waitReportsCursor: { read: () => cursor, advance: (seq) => (cursor = seq) },
+            onOutcomesSurfaced: (seqs) => h.auto.noteSurfaced(turnId, seqs),
+          },
+        );
+      settle(persistence, t, running(persistence, t, 0));
+      const lost = await read();
+      settle(persistence, t, running(persistence, t, 1));
+      const delivered = await read();
+      expect([lost, delivered]).toMatchObject([{ reports: [{}] }, { reports: [{}] }]);
+      toolResultDelivered(delivered);
+      streaming(persistence, t.taskId, turnId);
+      h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+      expect(
+        h.coordinator.listWorkerReports(t.taskId, persistence.getLeaderHandledMessageSeq(t.taskId)),
+      ).toHaveLength(2);
+      await wait();
+      expect(wakes(h)).toBe(1);
+    });
+
+    it('再開待ちの実行だけを持つ busy の担当は、動いていると数えない', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence);
+      userTurn(persistence, t.taskId);
+      ready(persistence, t);
+      const h = routerFor(persistence);
+      persistence.transitionWorkerState(t.workerIds[0]!, 'busy');
+      settle(persistence, t, running(persistence, t, 0), 'waiting_resume');
+      expect(h.coordinator.countRunningWorkers(t.taskId)).toBe(0);
+      expect(h.coordinator.hasBusyWorkers(t.taskId, { progressingOnly: true })).toBe(false);
+      expect(h.coordinator.hasBusyWorkers(t.taskId)).toBe(true);
+      // 直接の会話で動いている担当には実行が無い。終わるまで待つ。
+      persistence.transitionWorkerState(t.workerIds[1]!, 'busy');
+      expect(h.coordinator.countRunningWorkers(t.taskId)).toBe(1);
+      expect(h.coordinator.hasBusyWorkers(t.taskId, { progressingOnly: true })).toBe(true);
+      persistence.transitionWorkerState(t.workerIds[1]!, 'waiting');
+      h.auto.refresh(t.taskId);
+      await wait();
+      expect(wakes(h)).toBe(1);
     });
 
     it('3. Turn が失敗したら、渡した報告は未処理のまま残り、次の Turn の待ちで届く', async () => {
@@ -1129,6 +1214,143 @@ if (runsWithElectronAbi)
       expect(wakes(h)).toBe(1);
     });
 
+    /** 試行を作る前（文脈の確定）で失敗する、直接の割り当て。 */
+    async function failBeforeAttempt(
+      persistence: SqlitePersistenceClient,
+      h: ReturnType<typeof routerFor>,
+      t: Team,
+    ) {
+      vi.spyOn(persistence, 'sealTeamExecutionContext').mockImplementation(() => {
+        throw new Error('preflight failed');
+      });
+      await h.coordinator.assignTask({
+        taskId: t.taskId,
+        targetAgentId: t.workerIds[0]!,
+        content: '進めて',
+        doneCriteria: ['終わる'],
+      } as never);
+      await settled(h, t);
+      const [execution] = persistence.listTeamExecutions(t.teamId);
+      expect(execution!.state).toBe('failed');
+      expect(persistence.listTeamAttempts(execution!.id)).toEqual([]);
+      expect(h.coordinator.listWorkerReports(t.taskId, 0)).toHaveLength(1);
+      return execution!.id;
+    }
+
+    it('試行を作る前に失敗した作業でも、知らせだけで 1 回起き、案内の「失敗」に数える', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence, 1);
+      ready(persistence, t);
+      userTurn(persistence, t.taskId);
+      const h = routerFor(persistence);
+      const executionId = await failBeforeAttempt(persistence, h, t);
+      await wait(60_000);
+      expect(wakes(h)).toBe(1);
+      const started = h.startSelectedRuntime.mock.calls[0]![0] as { sealId: string };
+      const raw = new Database(paths.get(persistence)!, { readonly: true });
+      const sealed = JSON.stringify(
+        raw.prepare('SELECT * FROM context_seal_fragments WHERE seal_id = ?').all(started.sealId),
+      );
+      raw.close();
+      expect(sealed).toContain('完了 0件、失敗 1件、再開待ち 0件');
+      expect(sealed).toContain(`${executionId}: failed`);
+    });
+
+    it('試行を作る前の失敗を Leader が自分の Turn の中で読んで完了したら、起きない', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence, 1);
+      ready(persistence, t);
+      const { turnId } = persistence.startTurn(t.taskId, 'Teamで進めて', [], true);
+      const h = routerFor(persistence);
+      await failBeforeAttempt(persistence, h, t);
+      expect(persistence.getTeamAutoContinueStatus(t.taskId).state).toBe('idle');
+      const read = await executeTeamTool(
+        h.coordinator,
+        t.taskId,
+        'team_wait_reports',
+        {},
+        { onOutcomesSurfaced: (seqs) => h.auto.noteSurfaced(turnId, seqs) },
+      );
+      toolResultDelivered(read);
+      streaming(persistence, t.taskId, turnId);
+      h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+      await wait(60_000);
+      expect(wakes(h)).toBe(0);
+    });
+
+    it('試行を作る前の失敗が残ったまま開き直すと保留になり、「続ける」で始まる', async () => {
+      fakeTimers();
+      const before = openPersistence();
+      const t = team(before, 1);
+      ready(before, t);
+      userTurn(before, t.taskId);
+      const first = routerFor(before);
+      await failBeforeAttempt(before, first, t);
+      first.auto.dispose();
+      const path = paths.get(before)!;
+      before.close();
+      const persistence = reopen(path);
+      const h = routerFor(persistence);
+      h.coordinator.recoverOnStartup();
+      persistence.holdTeamAutoContinueAfterRestart();
+      h.auto.refresh(t.taskId);
+      await wait(120_000);
+      expect(wakes(h)).toBe(0);
+      expect(h.auto.state(t.taskId)).toMatchObject({ view: 'held', hold: 'restart' });
+      await h.call(IPC_CHANNELS.teamsAutoContinueControl, {
+        taskId: t.taskId,
+        action: 'continue',
+      } as never);
+      expect(wakes(h)).toBe(1);
+    });
+
+    const otherModel = {
+      connectionId: 'builtin:claude-cli',
+      requestedProvider: 'anthropic',
+      requestedModel: 'claude-opus-5-5',
+    } as const;
+
+    it.each([
+      ['変えなければ、片付いた後に 1 回起きる', 'none', 'ready'],
+      ['押す前に変えた設定は確認済みで、1 回起きる', 'before', 'ready'],
+      ['押した後に接続とモデルを変えたら、起きずに理由を出す', 'after', 'changed'],
+      ['押した後に作業フォルダーを変えたら、起きずに理由を出す', 'folder', 'changed'],
+    ] as const)('担当が動いている間の「続ける」: %s', async (_name, change, expected) => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence);
+      userTurn(persistence, t.taskId);
+      const work = running(persistence, t);
+      const h = routerFor(persistence);
+      const proceed = () =>
+        h.call(IPC_CHANNELS.teamsAutoContinueControl, {
+          taskId: t.taskId,
+          action: 'continue',
+        } as never);
+      h.auto.hold(t.taskId, 'user_stop');
+      if (change === 'before') persistence.setTaskModelSelection(t.taskId, otherModel);
+      await proceed();
+      expect(wakes(h)).toBe(0);
+      if (change === 'after') persistence.setTaskModelSelection(t.taskId, otherModel);
+      if (change === 'folder') {
+        const folder = mkdtempSync(join(tmpdir(), 'sprint-coder-team-auto-continue-folder-'));
+        cleanup.push(() => rmSync(folder, { recursive: true, force: true }));
+        persistence.setWorkspace(t.taskId, folder);
+      }
+      settle(persistence, t, work);
+      h.auto.refresh(t.taskId);
+      await wait(120_000);
+      if (expected === 'changed') {
+        expect(wakes(h)).toBe(0);
+        expect(h.auto.state(t.taskId).view).toBe('changed');
+        // 変えた後にもう一度押せば、すぐ始まる。
+        await proceed();
+      }
+      expect(wakes(h)).toBe(1);
+    });
+
     it('設定を切ると始まらない', async () => {
       fakeTimers();
       const persistence = openPersistence();
@@ -1172,6 +1394,7 @@ describe('Team の自動の続き（保存の失敗）', () => {
     const failure = new Error('database is locked');
     const autoContinue = new TeamAutoContinue({
       persistence: {
+        getLeaderHandledMessageSeq: () => 0,
         markLeaderHandledTeamOutcomes: () => {
           throw failure;
         },

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { IpcRouter } from './ipc';
 import { LIST_WORKSPACE_TOOL } from './provider-workspace-tools';
+import { whenToolResultDelivered } from './tool-result-delivery';
 
 vi.mock('electron', () => ({
   app: { isPackaged: false },
@@ -240,14 +241,16 @@ describe('Provider tool-call continuation (issue #1647)', () => {
     const directory = await mkdtemp(join(tmpdir(), 'sc-1645-fixture-'));
     try {
       await writeFile(join(directory, 'sample.txt'), 'Fixture only', 'utf8');
-      harness.dispatchManagedRuntimeTool.mockImplementationOnce(async () => ({
-        entries: await readdir(directory),
-      }));
+      const delivered = vi.fn();
+      harness.dispatchManagedRuntimeTool.mockImplementationOnce(async () =>
+        whenToolResultDelivered({ entries: await readdir(directory) }, delivered),
+      );
       await harness.run('turn-listing', [
         [listCall('only-read'), completed],
         [text('Done'), completed],
       ]);
       expect(harness.dispatchManagedRuntimeTool).toHaveBeenCalledOnce();
+      expect(delivered).toHaveBeenCalledOnce();
       expect(harness.requests).toHaveLength(2);
       expect(JSON.stringify(harness.requests[1]!.messages)).toContain('sample.txt');
       expect(harness.textOf('turn-listing')).toBe('Done');

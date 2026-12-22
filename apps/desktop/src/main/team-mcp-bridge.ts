@@ -21,6 +21,7 @@ import {
 } from './team-tools';
 import type { TeamCoordinator } from './team-coordinator';
 import { secureLogger } from './secure-logger';
+import { toolResultDelivered } from './tool-result-delivery';
 import {
   TEAM_BRIDGE_MAX_REQUEST_BYTES,
   teamMcpToolNamesForCapabilities,
@@ -892,6 +893,7 @@ export class TeamMcpBridge {
                 },
               );
       respond({ ok: true, result });
+      if (!socket.destroyed) toolResultDelivered(result);
     } catch (error) {
       respond({ ok: false, error: error instanceof Error ? error.message : String(error) });
     } finally {

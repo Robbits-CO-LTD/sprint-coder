@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { TeamAutoContinueHold, TeamAutoContinueState } from '@sprint-coder/contracts';
 import { useAppStore } from '../../store/appStore';
 
@@ -15,7 +15,9 @@ export function useTeamAutoContinue(taskId: string): {
   update: (state: TeamAutoContinueState) => void;
 } {
   const [state, setState] = useState<TeamAutoContinueState | null>(null);
+  const shownTaskId = useRef(taskId);
   useEffect(() => {
+    shownTaskId.current = taskId;
     const teams = window.sprintCoder?.teams;
     if (
       typeof teams?.getAutoContinue !== 'function' ||
@@ -41,7 +43,11 @@ export function useTeamAutoContinue(taskId: string): {
       unsubscribe();
     };
   }, [taskId]);
-  return { state: state?.taskId === taskId ? state : null, update: setState };
+  // 操作の返事は、Task を切り替えた後に届くことがある。押した時ではなく、今の Task と比べる。
+  const update = useCallback((next: TeamAutoContinueState) => {
+    if (next.taskId === shownTaskId.current) setState(next);
+  }, []);
+  return { state: state?.taskId === taskId ? state : null, update };
 }
 
 /** 「続ける」を押すとすぐ始まる時。同じ意味の「続きから再開」は並べない。 */

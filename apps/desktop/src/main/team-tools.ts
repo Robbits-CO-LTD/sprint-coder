@@ -24,6 +24,7 @@ import {
   type ToolDefinition,
 } from '@sprint-coder/domain';
 import type { ToolBroker } from './tool-broker';
+import { whenToolResultDelivered } from './tool-result-delivery';
 import type { TeamBatchAssignmentOutcome, TeamCoordinator } from './team-coordinator';
 import { digestCanonical } from './context-compiler';
 import type { ToolTranscriptItem } from './context-compiler';
@@ -665,9 +666,12 @@ export type TeamWaitReportsCursor = Readonly<{
   advance(seq: number): void;
 }>;
 
-/** Leader に見せた、最大の報告の番号と出来事の番号。Turn が完了した時に、ここまでを処理済みにする。 */
+/**
+ * Leader に届いた、最大の報告の番号と出来事の番号。Turn が完了した時に、ここまでを処理済みにする。
+ * `afterSeq` より後の報告だけを渡した時は、それも伝える（その前が届いていないことがある）。
+ */
 export type TeamOutcomesSurfaced = (
-  seqs: Readonly<{ messageSeq: number; activitySeq: number }>,
+  seqs: Readonly<{ messageSeq: number; activitySeq: number; afterSeq?: number }>,
 ) => void;
 
 export type ExecuteTeamToolOptions = Readonly<{
@@ -797,9 +801,12 @@ async function executeWaitReports(
       const surfaced = Math.max(...reports.map((report) => report.seq));
       cursor?.advance(Math.max(after, cursor.read(), surfaced));
       // Manager や Worker が自分宛ての報告を読んでも、Leader が扱ったことにはしない。
-      if (options.requesterAgentId === undefined)
-        options.onOutcomesSurfaced?.({ messageSeq: surfaced, activitySeq: 0 });
-      return { ok: true, reports: reports.map(reportPayload) };
+      const result = { ok: true, reports: reports.map(reportPayload) };
+      return options.requesterAgentId === undefined
+        ? whenToolResultDelivered(result, () =>
+            options.onOutcomesSurfaced?.({ messageSeq: surfaced, activitySeq: 0, afterSeq: after }),
+          )
+        : result;
     }
     // Executions parked for a person's resume already reported and will not report again until
     // resumed, so they do not keep the wait open (issue #852).
@@ -1363,16 +1370,14 @@ export async function executeTeamTool(
     }
     case 'team_get_status': {
       getStatusArgsSchema.parse(args);
+      if (options.requesterAgentId !== undefined)
+        return { ok: true, team: coordinator.getForAgent(taskId, options.requesterAgentId) };
+      const result = { ok: true, team: coordinator.get(taskId) };
+      const { onOutcomesSurfaced } = options;
+      if (onOutcomesSurfaced === undefined) return result;
       // 状態には、ここまでの作業の結果が全部入る。読むのと同じ同期の処理で番号を取る。
-      if (options.requesterAgentId === undefined && options.onOutcomesSurfaced !== undefined)
-        options.onOutcomesSurfaced(coordinator.latestTeamSeqs(taskId));
-      return {
-        ok: true,
-        team:
-          options.requesterAgentId === undefined
-            ? coordinator.get(taskId)
-            : coordinator.getForAgent(taskId, options.requesterAgentId),
-      };
+      const seqs = coordinator.latestTeamSeqs(taskId);
+      return whenToolResultDelivered(result, () => onOutcomesSurfaced(seqs));
     }
     case 'team_wait_events': {
       const request = waitEventsArgsSchema.parse(args);
@@ -1416,7 +1421,7 @@ export function registerTeamTools(
     initialWaitCursor?: (context: ToolExecutionContext) => number;
     onOutcomesSurfaced?: (
       context: ToolExecutionContext,
-      seqs: Readonly<{ messageSeq: number; activitySeq: number }>,
+      seqs: Parameters<TeamOutcomesSurfaced>[0],
     ) => void;
   } = {},
 ): void {
@@ -1435,7 +1440,7 @@ export function registerTeamTools(
     },
   });
   const surfacedFor = (context: ToolExecutionContext) => ({
-    onOutcomesSurfaced: (seqs: Readonly<{ messageSeq: number; activitySeq: number }>) =>
+    onOutcomesSurfaced: (seqs: Parameters<TeamOutcomesSurfaced>[0]) =>
       options.onOutcomesSurfaced?.(context, seqs),
   });
   // Issue #753: real (non-fixture) Turns reach these implementations through the managed tool

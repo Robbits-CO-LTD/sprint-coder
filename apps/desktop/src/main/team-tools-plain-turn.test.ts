@@ -15,6 +15,7 @@ import {
   TEAM_TOOLS,
   TEAM_TOOLS_UNAVAILABLE_MESSAGE,
 } from './team-tools';
+import { toolResultDelivered } from './tool-result-delivery';
 import { TEAM_CORE_MCP_TOOL_NAMES } from '../runtime-host/team-mcp-tool-contract';
 
 // A Turn the user did not ask Team for (and was not offered Team) must not be able to use Team at
@@ -54,13 +55,16 @@ afterEach(async () => {
   for (const harness of harnesses.splice(0)) await harness.dispose();
 });
 
-function managedHarness(coordinator: TeamCoordinator): ManagedCodingHarness {
+function managedHarness(
+  coordinator: TeamCoordinator,
+  onOutcomesSurfaced?: () => void,
+): ManagedCodingHarness {
   const harness = new ManagedCodingHarness({
     workspaceFor: () => null,
     rootIdentityFor: () => undefined,
     policyEpochFor: () => 1,
     authorizer: () => ({ decision: 'allow', reason: 'test' }),
-    team: { coordinator },
+    team: { coordinator, ...(onOutcomesSurfaced === undefined ? {} : { onOutcomesSurfaced }) },
     auxiliary: {
       projectMemoryTarget: () => ({ projectId: 'project-1', projectName: 'Project' }),
       queueProjectMemory: async () => ({ queued: true }),
@@ -88,6 +92,37 @@ describe('what counts as a Team tool', () => {
     expect(TEAM_TOOL_NAMES.has('project_memory_remember')).toBe(false);
     expect(TEAM_TOOL_NAMES.has('exec_command')).toBe(false);
   });
+});
+
+describe('what a Leader has been handed', () => {
+  it.each(['team_get_status', 'team_wait_reports'])(
+    'counts a managed %s only once its result is delivered, never one over the output limit',
+    async (providerName) => {
+      const coordinator = fakeCoordinator();
+      const surfaced = vi.fn();
+      const harness = managedHarness(coordinator, surfaced);
+      harness.startTurn(context('turn-team'), 'claude', { teamTools: true });
+      const call = (callId: string, content: string) => {
+        vi.mocked(coordinator.get).mockReturnValue({ content } as never);
+        vi.mocked(coordinator.listWorkerReports).mockReturnValue([
+          { sourceAgentId: 'worker-1', seq: 1, content, executionId: null, attemptId: null },
+        ] as never);
+        return harness.broker.dispatch({
+          taskId: 'task-1',
+          turnId: 'turn-team',
+          callId,
+          providerName,
+          input: {},
+        });
+      };
+      await expect(call('too-large', 'x'.repeat(1024 * 1024))).rejects.toThrow('output limit');
+      expect(surfaced).not.toHaveBeenCalled();
+      const result = await call('fits', 'ok');
+      expect(surfaced).not.toHaveBeenCalled();
+      toolResultDelivered(result);
+      expect(surfaced).toHaveBeenCalledOnce();
+    },
+  );
 });
 
 describe('the managed catalog of a Leader Turn', () => {

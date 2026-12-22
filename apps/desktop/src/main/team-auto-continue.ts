@@ -1,17 +1,19 @@
 import type { TeamAutoContinueHold, TeamAutoContinueState } from '@sprint-coder/contracts';
 import type { PersistenceClient, StartedTurn } from './persistence';
+import type { TeamOutcomesSurfaced } from './team-tools';
 
 /** 担当の終わりが続けて届いても 1 回にまとめ、利用者が止める間を置く。 */
 export const TEAM_AUTO_CONTINUE_DELAY_MS = 10_000;
 /** 権限の変更待ちなど、一時的に始められない時に、もう一度見るまでの間。 */
 export const TEAM_AUTO_CONTINUE_RETRY_MS = 60_000;
 
-type Seqs = Readonly<{ messageSeq: number; activitySeq: number }>;
+type Seqs = Parameters<TeamOutcomesSurfaced>[0];
 
 export type TeamAutoContinueDeps = Readonly<{
   persistence: Pick<
     PersistenceClient,
     | 'claimTeamWake'
+    | 'getLeaderHandledMessageSeq'
     | 'getTeamAutoContinueStatus'
     | 'getTeamAutoContinueEnabled'
     | 'holdTeamAutoContinue'
@@ -41,19 +43,15 @@ export type TeamAutoContinueDeps = Readonly<{
  */
 export class TeamAutoContinue {
   private readonly timers = new Map<string, NodeJS.Timeout>();
-  /** Turn ごとに、Leader へ渡した最大の番号。Turn が完了した時だけ保存する。 */
-  private readonly surfaced = new Map<string, Seqs>();
+  /** Turn ごとに、Leader に届いた番号。Turn が完了した時だけ保存する。 */
+  private readonly surfaced = new Map<string, Seqs[]>();
   private readonly published = new Map<string, string>();
   private disposed = false;
 
   constructor(private readonly deps: TeamAutoContinueDeps) {}
 
   noteSurfaced(turnId: string, seqs: Seqs): void {
-    const current = this.surfaced.get(turnId);
-    this.surfaced.set(turnId, {
-      messageSeq: Math.max(current?.messageSeq ?? 0, seqs.messageSeq),
-      activitySeq: Math.max(current?.activitySeq ?? 0, seqs.activitySeq),
-    });
+    this.surfaced.set(turnId, [...(this.surfaced.get(turnId) ?? []), seqs]);
   }
 
   /** 止めた Turn が渡した番号は捨てる。報告は未処理のまま残る。 */
@@ -67,7 +65,11 @@ export class TeamAutoContinue {
     this.surfaced.delete(turnId);
     try {
       if (state === 'completed') {
-        if (seqs !== undefined) this.deps.persistence.markLeaderHandledTeamOutcomes(taskId, seqs);
+        if (seqs !== undefined)
+          this.deps.persistence.markLeaderHandledTeamOutcomes(
+            taskId,
+            handledSeqs(seqs, this.deps.persistence.getLeaderHandledMessageSeq(taskId)),
+          );
       } else if (this.deps.persistence.isTeamWakeTurn(taskId, turnId))
         this.deps.persistence.holdTeamAutoContinue(taskId, 'failed', { keepExisting: true });
     } catch (error) {
@@ -222,4 +224,12 @@ export class TeamAutoContinue {
       this.deps.persistence.holdTeamAutoContinue(taskId, state.hold, { keepExisting: true });
     this.deps.publish(state);
   }
+}
+
+/** 処理済みから切れ目なく届いた所まで。間の報告が届いていなければ、その手前で止める。 */
+function handledSeqs(surfaced: readonly Seqs[], handled: number): Seqs {
+  let messageSeq = handled;
+  for (const seqs of [...surfaced].sort((a, b) => (a.afterSeq ?? 0) - (b.afterSeq ?? 0)))
+    if ((seqs.afterSeq ?? 0) <= messageSeq) messageSeq = Math.max(messageSeq, seqs.messageSeq);
+  return { messageSeq, activitySeq: Math.max(...surfaced.map((seqs) => seqs.activitySeq)) };
 }
