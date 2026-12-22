@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,7 +5,7 @@ import { join } from 'node:path';
 import { IPC_CHANNELS, TEAM_AUTO_CONTINUE_REQUEST } from '@sprint-coder/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import { electronTestExecutablePath } from './electron-test-runtime';
+import { runTestFileInElectron } from './electron-test-runtime';
 import { nextGraphDocument } from './graph-document';
 import { graphMissionContextDigest, graphMissionContextFor } from './graph-mission-review';
 import { IpcRouter, TaskMailbox } from './ipc';
@@ -2004,22 +2003,9 @@ if (runsWithElectronAbi)
   });
 else
   describe('Team の自動の続き Electron ABI bridge', () => {
-    it('SQLite の試験を Electron で動かす', () => {
-      const result = spawnSync(
-        electronTestExecutablePath(),
-        [
-          join(process.cwd(), '../../node_modules/vitest/vitest.mjs'),
-          'run',
-          'src/main/team-auto-continue.test.ts',
-        ],
-        {
-          cwd: process.cwd(),
-          encoding: 'utf8',
-          env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', SPRINT_CODER_ELECTRON_DB_TEST: '1' },
-          timeout: 110_000,
-        },
-      );
-      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    it('SQLite の試験を Electron で動かす', async () => {
+      const result = await runTestFileInElectron('src/main/team-auto-continue.test.ts', 110_000);
+      expect(result.passed, result.output).toBe(true);
     }, 120_000);
   });
 

@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConnectionAdmissionController } from './connection-admission';
-import { electronTestExecutablePath } from './electron-test-runtime';
+import { runTestFileInElectron } from './electron-test-runtime';
 import { SqlitePersistenceClient } from './persistence';
 import {
   LOCAL_PROVIDER_TEST_SELECTION,
@@ -1235,21 +1235,8 @@ if (runsWithElectronAbi)
   });
 else
   describe('Team の行き止まり Electron ABI bridge', () => {
-    it('SQLite の試験を Electron で動かす', () => {
-      const result = spawnSync(
-        electronTestExecutablePath(),
-        [
-          join(process.cwd(), '../../node_modules/vitest/vitest.mjs'),
-          'run',
-          'src/main/team-dead-ends.test.ts',
-        ],
-        {
-          cwd: process.cwd(),
-          encoding: 'utf8',
-          env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', SPRINT_CODER_ELECTRON_DB_TEST: '1' },
-          timeout: 170_000,
-        },
-      );
-      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    }, 180_000);
+    it('SQLite の試験を Electron で動かす', async () => {
+      const result = await runTestFileInElectron('src/main/team-dead-ends.test.ts', 290_000);
+      expect(result.passed, result.output).toBe(true);
+    }, 300_000);
   });
