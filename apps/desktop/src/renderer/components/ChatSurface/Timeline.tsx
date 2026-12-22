@@ -28,14 +28,13 @@ import {
   WORK_PHASE_LABELS,
 } from '../../lib/team-execution-display';
 import { TeamActivityCard, TeamActivityGroup } from '../TeamActivityCard';
-import { ArrowDown, ArrowUp } from '../icons';
+import { ArrowDown } from '../icons';
 import { MessageBubble, OrderedReply } from '../MessageBubble';
 import { RunCard } from '../RunCard';
 import { ApprovalCard } from '../ApprovalCard';
 import { timelineOrder } from './Timeline.order';
 import { usePersistentHistoryRead } from '../usePersistentHistoryEntries';
 import { TurnAnnouncement } from './TurnAnnouncement';
-import type { PersistentStopOutcome } from '@sprint-coder/contracts';
 import { ModelIdComparison } from './ModelIdComparison';
 import { useTurnModelComparisons } from './useTurnModelComparisons';
 import { CommandCard } from '../CommandCard';
@@ -50,7 +49,7 @@ import {
   summarizeRuntimeChanges,
   type WorkspaceChangeSummary,
 } from '../../lib/workspace-change-summary';
-import sprintCoderIcon from '../../../../assets/sprint-coder-icon-master-v1.png';
+import { StageStart } from '../LiveStage/StageStart';
 import { GraphTaskContext } from '../GraphTaskContext';
 import { InlineGraphCard } from '../InlineGraphCard';
 import { requestOpenProviderSettings } from '../../lib/settings-navigation';
@@ -58,34 +57,13 @@ import { hasKnownGraphAnchor } from '../../lib/graph-anchor';
 import { taskHasEffectiveWorkspaceRoot } from '../../lib/effective-workspace-root';
 import { WorkspaceFolderButton } from './WorkspaceFolderButton';
 import { externalCliFailureDetail } from '../../../cli-failure-detail';
+import { TURN_FAILURE_TEXT, TURN_FAILURE_UNRECORDED_TEXT } from '../../lib/turn-failure-text';
+import {
+  PERSISTENT_DEADLINE_TEXT,
+  trustedPersistentOutcomes,
+  type PersistentEndOutcome,
+} from '../../lib/persistent-outcome';
 
-const TURN_FAILURE_TEXT: Record<TurnFailureReason, string> = {
-  api_credentials: 'APIキーを確認できませんでした。接続設定からAPIキーを見直してください。',
-  api_network:
-    'APIに接続できませんでした。ネットワークと接続設定を確認して、もう一度お試しください。',
-  api_timeout: 'APIから時間内に応答がありませんでした。少し待ってから、もう一度お試しください。',
-  cli_missing: '選択したCLIが見つかりません。CLIをインストールして、もう一度お試しください。',
-  cli_credentials:
-    '選択したCLIにログインできませんでした。ターミナルでCLIにログインして、もう一度お試しください。',
-  cli_stop_unconfirmed:
-    'CLIが止まったか確認できませんでした。アプリを再起動してから、もう一度お試しください。',
-  team_workers_missing:
-    'TeamのWorkerが作成されませんでした。割り当てに必要なコマンドの結果とモデルの選択を確認してください。',
-  team_workspace_unavailable:
-    '作業フォルダーの確認でWorkerの作成が止まりました。プロジェクトの作業フォルダーと権限を確認してください。',
-  team_skill_unavailable:
-    'Teamの起動に必要なSkillを準備できませんでした。アプリを再起動してください。',
-  team_mcp_unavailable:
-    'Teamの起動時にMCPに接続できませんでした。接続を確認して再試行してください。',
-  cli_failed:
-    '選択したCLIで処理を完了できませんでした。CLIの動作を確認して、もう一度お試しください。',
-};
-
-const WORKSPACE_SUGGESTIONS = ['変更をテストして、結果を要約して', 'このリポジトリの構成を教えて'];
-const CHAT_SUGGESTIONS = [
-  '仕事の優先順位を整理する方法を教えて',
-  '説明を分かりやすくするコツを教えて',
-];
 const NO_MESSAGES: ChatMessage[] = [];
 const NO_SUPPLEMENTS: ModelSupplementRows = [];
 const NO_SEARCHES: WebSearchHistoryRows = [];
@@ -500,31 +478,15 @@ export function Timeline({
   );
   const lastEvidenceSeq = useAppStore((s) => s.lastSeqByTask[taskId] ?? 0);
   const { markers: persistentOutcomeByMessage, trusted } = useMemo(() => {
-    type Outcome = PersistentStopOutcome | 'deadline_reached';
-    const markers = new Map<string, Outcome>();
-    const trusted = new Map<string, Outcome>();
-    if (!persistentHistory.length) return { markers, trusted };
-    const seen = new Set<string>();
-    for (const { acceptance, terminal } of persistentHistory) {
-      const { turnId } = acceptance;
-      if (acceptance.taskId !== taskId || !terminal || terminal.seq > lastEvidenceSeq) continue;
-      if (seen.has(turnId)) {
-        trusted.delete(turnId);
-        continue;
-      }
-      seen.add(turnId);
-      const recorded = turnOutcomes?.get(turnId);
-      if (recorded !== undefined && recorded !== terminal.state) continue;
-      if (terminal.state === 'canceled' && terminal.stopOutcome)
-        trusted.set(turnId, terminal.stopOutcome);
-      if (
-        terminal.state === 'failed' &&
-        terminal.deadlineReached &&
-        acceptance.deadlineAtMs !== undefined &&
-        (recorded === 'failed' || Object.hasOwn(turnFailures ?? {}, turnId))
-      )
-        trusted.set(turnId, 'deadline_reached');
-    }
+    const markers = new Map<string, PersistentEndOutcome>();
+    const trusted = trustedPersistentOutcomes(
+      persistentHistory,
+      taskId,
+      lastEvidenceSeq,
+      turnOutcomes,
+      turnFailures,
+    );
+    if (trusted.size === 0) return { markers, trusted };
     const anchor = new Map<string, ChatMessage>();
     for (const message of messages) {
       if (
@@ -936,51 +898,34 @@ export function Timeline({
             </p>
           )}
           {isEmpty && (
-            <section
-              className="empty-state timeline-welcome"
-              aria-labelledby="timeline-welcome-title"
+            <StageStart
+              kind={hasWorkspace ? 'workspace' : 'chat'}
+              lead={
+                hasWorkspace
+                  ? '相談のほか、作業フォルダーのファイルを調べたり編集したりできます。作業が始まると、進み具合を進行画面で追えます。操作の確認は権限の設定に従います。'
+                  : '文章の下書きや考えの整理など、ファイルを使わない相談ができます。'
+              }
+              onPick={(text) => {
+                setDraft(taskId, text);
+                requestAnimationFrame(() =>
+                  scrollRef.current
+                    ?.closest('.surface')
+                    ?.querySelector<HTMLElement>('[data-testid="composer-textarea"]')
+                    ?.focus(),
+                );
+              }}
             >
-              <div className="timeline-welcome-content">
-                <div className="timeline-welcome-mark" aria-hidden="true">
-                  <img src={sprintCoderIcon} alt="" draggable={false} />
-                </div>
-                <div className="timeline-welcome-copy">
-                  <p className="timeline-welcome-kicker">Sprint Coder</p>
-                  <h2 id="timeline-welcome-title">コードの調査や編集を依頼する</h2>
+              {!hasWorkspace && (
+                <>
                   <p>
-                    {hasWorkspace
-                      ? '相談のほか、作業フォルダーのファイルを調べたり編集したりできます。操作の確認は権限の設定に従います。'
-                      : '文章の下書きや考えの整理など、ファイルを使わない相談ができます。'}
+                    {commandsAvailable
+                      ? '作業フォルダーを選ぶと、ファイルとコマンドを使えます。'
+                      : '作業フォルダーを選ぶと、ファイルを使えます。'}
                   </p>
-                  {!hasWorkspace && (
-                    <>
-                      <p>
-                        {commandsAvailable
-                          ? '作業フォルダーを選ぶと、ファイルとコマンドを使えます。'
-                          : '作業フォルダーを選ぶと、ファイルを使えます。'}
-                      </p>
-                      {hasProject && <WorkspaceFolderButton taskId={taskId} />}
-                    </>
-                  )}
-                </div>
-                <div className="timeline-welcome-actions" aria-label="入力例">
-                  <span className="timeline-welcome-actions-label">入力例</span>
-                  <div className="timeline-welcome-suggestions">
-                    {(hasWorkspace ? WORKSPACE_SUGGESTIONS : CHAT_SUGGESTIONS).map((s) => (
-                      <button
-                        key={s}
-                        type="button"
-                        className="timeline-welcome-suggestion"
-                        onClick={() => setDraft(taskId, s)}
-                      >
-                        <span>{s}</span>
-                        <ArrowUp size={16} className="timeline-welcome-suggestion-arrow" />
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </section>
+                  {hasProject && <WorkspaceFolderButton taskId={taskId} />}
+                </>
+              )}
+            </StageStart>
           )}
 
           {activityGroups.leading.map((activity) => (
@@ -1152,12 +1097,12 @@ export function Timeline({
                     data-testid="turn-failure-marker"
                   >
                     <strong>
-                      {outcome === 'deadline_reached' ? '持続モード · 期限に到達' : '失敗'}
+                      {outcome === 'deadline_reached' ? PERSISTENT_DEADLINE_TEXT : '失敗'}
                     </strong>
                     {outcome !== 'deadline_reached' && (
                       <span>
                         {failure === null
-                          ? '処理に失敗しました。履歴には原因の記載がありません。'
+                          ? TURN_FAILURE_UNRECORDED_TEXT
                           : TURN_FAILURE_TEXT[failure]}
                       </span>
                     )}

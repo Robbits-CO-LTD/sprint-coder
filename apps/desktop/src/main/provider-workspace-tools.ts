@@ -89,6 +89,7 @@ import {
   TEAM_TOOL_DESCRIPTIONS,
   registerTeamTools,
   type ExecuteTeamToolOptions,
+  type TeamOutcomesSurfaced,
 } from './team-tools';
 import type { TeamCoordinator, TeamResultReadSource } from './team-coordinator';
 import { canonicalizeProviderToolImage } from './image-attachment-store';
@@ -687,6 +688,11 @@ type WorkspaceToolDeps = Readonly<{
   team?: {
     coordinator: TeamCoordinator;
     listModelCandidates?: ExecuteTeamToolOptions['listModelCandidates'];
+    initialWaitCursor?(context: ToolExecutionContext): number;
+    onOutcomesSurfaced?(
+      context: ToolExecutionContext,
+      seqs: Parameters<TeamOutcomesSurfaced>[0],
+    ): void;
   };
   auxiliary?: Readonly<{
     /**
@@ -922,6 +928,12 @@ export class ManagedCodingHarness {
         ...(deps.team.listModelCandidates === undefined
           ? {}
           : { listModelCandidates: deps.team.listModelCandidates }),
+        ...(deps.team.initialWaitCursor === undefined
+          ? {}
+          : { initialWaitCursor: deps.team.initialWaitCursor }),
+        ...(deps.team.onOutcomesSurfaced === undefined
+          ? {}
+          : { onOutcomesSurfaced: deps.team.onOutcomesSurfaced }),
         modelSelectionRequired: (context) => {
           const key = JSON.stringify([context.taskId, context.turnId]);
           return !(

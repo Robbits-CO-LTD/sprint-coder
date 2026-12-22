@@ -29,6 +29,11 @@ import {
 import type { RuntimeState } from '../../store/appStore';
 import { ContextBar, PermissionChip, useLocalPreviewTarget } from './ContextBar';
 import { ChatContinuation } from './ChatContinuation';
+import {
+  offersAutoContinue,
+  TeamAutoContinueNotice,
+  useTeamAutoContinue,
+} from './TeamAutoContinueNotice';
 import { ResumeImagesNotice, ResumeTurn } from './ResumeTurn';
 import {
   ArrowUp,
@@ -445,6 +450,7 @@ export function Composer({ taskId }: { taskId: string }) {
   const operationError =
     turnActionError ?? (turnStartError?.taskId === taskId ? turnStartError.message : null);
 
+  const autoContinue = useTeamAutoContinue(taskId);
   const turnActive = turn ? turn.status === 'running' || turn.status === 'canceling' : false;
 
   const attachmentPolicy = attachmentInteractionPolicy({
@@ -1625,6 +1631,14 @@ export function Composer({ taskId }: { taskId: string }) {
             </div>
           )}
           <div className="composer">
+            {/* 入力の途中でも、自動で始まる前に止められるようにする。 */}
+            {!turnActive && !sending && (
+              <TeamAutoContinueNotice
+                key={`auto-continue-${taskId}`}
+                state={autoContinue.state}
+                onChange={autoContinue.update}
+              />
+            )}
             {!turnActive &&
               !sending &&
               !sendBlocked &&
@@ -1638,6 +1652,7 @@ export function Composer({ taskId }: { taskId: string }) {
                   {/* A Goal has its own resume, and a queued message starts by itself. */}
                   {(goal === null || goal.status === 'completed') &&
                     queued.length === 0 &&
+                    !offersAutoContinue(autoContinue.state) &&
                     !webSearchRequested &&
                     modelQuestion?.taskId !== taskId && (
                       <ResumeTurn

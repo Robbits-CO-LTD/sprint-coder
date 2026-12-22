@@ -17,9 +17,11 @@ import {
   TEAM_TOOL_NAMES,
   TEAM_TOOLS_UNAVAILABLE_MESSAGE,
   type ExecuteTeamToolOptions,
+  type TeamOutcomesSurfaced,
 } from './team-tools';
 import type { TeamCoordinator } from './team-coordinator';
 import { secureLogger } from './secure-logger';
+import { toolResultDelivered } from './tool-result-delivery';
 import {
   TEAM_BRIDGE_MAX_REQUEST_BYTES,
   teamMcpToolNamesForCapabilities,
@@ -278,6 +280,8 @@ export type TeamMcpRegistration = Readonly<{
   managedToolCatalogDigest?: string;
   contextOwner?: { type: 'turn' | 'team_execution'; id: string };
   initialWaitCursor?: number;
+  /** Leader の Turn だけに付ける。渡した報告と出来事の番号を知らせる。 */
+  onOutcomesSurfaced?: TeamOutcomesSurfaced;
 }>;
 
 /** The managed tools a registration lists and runs: without Team, never a Team tool. */
@@ -851,6 +855,9 @@ export class TeamMcpBridge {
                       registration.waitCursor = seq;
                     },
                   },
+                  ...(registration.onOutcomesSurfaced === undefined
+                    ? {}
+                    : { onOutcomesSurfaced: registration.onOutcomesSurfaced }),
                   ...(this.listModelCandidates === undefined
                     ? {}
                     : { listModelCandidates: this.listModelCandidates }),
@@ -886,6 +893,7 @@ export class TeamMcpBridge {
                 },
               );
       respond({ ok: true, result });
+      if (!socket.destroyed) toolResultDelivered(result);
     } catch (error) {
       respond({ ok: false, error: error instanceof Error ? error.message : String(error) });
     } finally {

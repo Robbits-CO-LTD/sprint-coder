@@ -694,12 +694,80 @@ export const desktopControlMarkSchema = z
 export type DesktopControlMark = z.infer<typeof desktopControlMarkSchema>;
 
 /**
+ * Moments of a Worker's life that only the Team activity log records. A detail carries just the
+ * log's newest entries, so in a large Team these would be lost with the older ones. When its work
+ * was assigned, started and finished is already on every execution, which a detail carries whole.
+ */
+export const workerLifecycleSchema = z
+  .object({
+    /** The start of the newest attempt that was not its execution's first. */
+    lastResumedAt: timestampSchema.nullable(),
+    /** Null also for a Worker Main stopped while recovering from a restart: it left no record. */
+    stoppedAt: timestampSchema.nullable(),
+  })
+  .strict();
+export type WorkerLifecycle = z.infer<typeof workerLifecycleSchema>;
+
+/**
  * What a resumed Turn is asked. The next Turn already receives the Task's conversation and works in
  * the same folder, so the text only has to keep it from doing finished work a second time. Main
  * recognizes this exact text as a continuation, so a resumed Team request stays one.
  */
 export const RESUME_TURN_REQUEST =
   '途中で終わった直前の作業を、続きから再開してください。まず、これまでの会話と作業フォルダーの今の状態（途中までのファイル変更を含む）を確かめ、終わっている作業は繰り返さず、残りだけを進めてください。送信・公開・削除など取り消せない操作は、すでに実行されていないことを確かめてから行ってください。';
+
+/**
+ * アプリが、担当の作業が片付いた後に Leader の Turn を自動で始める時の、固定の発言。
+ * 会話には利用者の発言として保存されるので、件数・ID・担当の報告の本文は入れない。画面は、この文と
+ * 完全に一致する発言を、利用者の吹き出しではなく細い行で表示する。メッセージの型を変えないのは、
+ * 古い版のアプリが保存済みの出来事を読めるようにするため。
+ */
+export const TEAM_AUTO_CONTINUE_REQUEST =
+  'アプリからの自動の連絡です。元の依頼の範囲で、残りを続けてください。';
+
+/**
+ * アプリが、Goal に向けて次の Turn を自動で始める時の、固定の発言。会話には利用者の発言として保存
+ * される。文は変えない: 保存済みの会話は、この文と完全に一致するかで見分ける。
+ */
+export const GOAL_AUTO_CONTINUE_REQUEST =
+  'Goalの自動継続：同じ目標の範囲で残作業を続けてください。';
+
+/**
+ * 新しい依頼ではなく、同じ仕事の続きとして始まった Turn の発言か。アプリが自動で始めた続き（担当の
+ * 作業が片付いた後・Goal に向けた続き）と、「続きから再開」の 3 つ。完全に一致する時だけで、利用者が
+ * 文を足した発言は新しい依頼として扱う。
+ */
+export function isSameWorkContinuationRequest(content: string): boolean {
+  return (
+    content === TEAM_AUTO_CONTINUE_REQUEST ||
+    content === GOAL_AUTO_CONTINUE_REQUEST ||
+    content === RESUME_TURN_REQUEST
+  );
+}
+
+/** 自動の続きを保留にした理由。解けるのは、利用者の発言か「続ける」だけ。 */
+export const teamAutoContinueHoldSchema = z.enum(['user_stop', 'restart', 'limit', 'failed']);
+export type TeamAutoContinueHold = z.infer<typeof teamAutoContinueHoldSchema>;
+
+/**
+ * 自動の続きについて、会話の画面に出すもの。`soon` はまもなく始まる、`held` は保留中、`changed` は
+ * モデルや作業フォルダーが変わったので始めていない。何も出さない時は `idle`。
+ */
+export const teamAutoContinueStateSchema = z
+  .object({
+    taskId: idSchema,
+    view: z.enum(['idle', 'soon', 'held', 'changed']),
+    hold: teamAutoContinueHoldSchema.nullable(),
+    runningWorkers: z.number().int().nonnegative(),
+  })
+  .strict();
+export type TeamAutoContinueState = z.infer<typeof teamAutoContinueStateSchema>;
+export const teamAutoContinueControlInputSchema = z
+  .object({ taskId: idSchema, action: z.enum(['stop', 'continue']) })
+  .strict();
+export type TeamAutoContinueControlInput = z.infer<typeof teamAutoContinueControlInputSchema>;
+export const teamAutoContinueSettingSchema = z.object({ enabled: z.boolean() }).strict();
+export type TeamAutoContinueSetting = z.infer<typeof teamAutoContinueSettingSchema>;
 
 export const workerSummarySchema = z
   .object({
@@ -732,6 +800,8 @@ export const workerSummarySchema = z
      * the hidden team-cursors opt-in is on. Absent otherwise, and for older producers.
      */
     desktopControl: desktopControlMarkSchema.optional(),
+    /** Absent for the Leader, for a Worker never resumed nor stopped, and for older producers. */
+    lifecycle: workerLifecycleSchema.optional(),
     usage: teamUsageTotalsSchema,
     createdAt: timestampSchema,
     updatedAt: timestampSchema,
@@ -1265,6 +1335,8 @@ export const teamMissionStepSummarySchema = z
       .object({
         key: z.string().min(1).max(128),
         nodeId: z.string().min(1).max(128),
+        /** Keys of the steps the agreed plan has this one wait for. Absent for older producers. */
+        dependsOn: z.array(graphMissionKeySchema).max(11).optional(),
         generation: z.number().int().positive(),
         resourceState: z.enum(['reserved', 'active', 'quarantined', 'released']).nullable(),
         waitReason: z
@@ -5823,6 +5895,11 @@ export interface SprintCoderApi {
     sendToWorker(input: TeamSendMessageInput): Promise<TeamMessageSummary>;
     stopWorker(input: TeamWorkerRef): Promise<WorkerSummary>;
     stopAll(taskId: string): Promise<TeamDetail>;
+    /** 担当の作業が片付いた後の自動の続きについて、今の状態を読む。 */
+    getAutoContinue(taskId: string): Promise<TeamAutoContinueState>;
+    /** `stop` は自動の続きを保留にし、`continue` は保留を解いて、残りがあれば続ける。 */
+    controlAutoContinue(input: TeamAutoContinueControlInput): Promise<TeamAutoContinueState>;
+    onAutoContinueChanged(listener: (state: TeamAutoContinueState) => void): () => void;
     subscribe(
       taskId: string,
       listener: (event: TeamEvent) => void,
@@ -5927,6 +6004,9 @@ export interface SprintCoderApi {
     /** Unset or unreadable values read back as `explicit`. */
     getTeamUsageMode(): Promise<{ mode: TeamUsageMode }>;
     setTeamUsageMode(input: { mode: TeamUsageMode }): Promise<{ mode: TeamUsageMode }>;
+    /** 担当の作業が終わったら、アプリが自動で続けるか。既定は「入」。 */
+    getTeamAutoContinue(): Promise<TeamAutoContinueSetting>;
+    setTeamAutoContinue(input: TeamAutoContinueSetting): Promise<TeamAutoContinueSetting>;
     getSprintCoderPrePrompt(): Promise<SprintCoderPrePrompt>;
     setSprintCoderPrePrompt(input: SprintCoderPrePrompt): Promise<void>;
     getAssistantPreferences(): Promise<{ configured: boolean; preferences: AssistantPreferences }>;
@@ -6115,6 +6195,9 @@ export const IPC_CHANNELS = {
   teamsSend: 'sprint-coder:teams:send',
   teamsStopWorker: 'sprint-coder:teams:stop-worker',
   teamsStopAll: 'sprint-coder:teams:stop-all',
+  teamsAutoContinueGet: 'sprint-coder:teams:auto-continue-get',
+  teamsAutoContinueControl: 'sprint-coder:teams:auto-continue-control',
+  teamsAutoContinueChanged: 'sprint-coder:teams:auto-continue-changed',
   teamsResumeMission: 'sprint-coder:teams:resume-mission',
   teamsResumeExecutionIntegration: 'sprint-coder:teams:resume-execution-integration',
   teamsListRetainedWorktrees: 'sprint-coder:teams:list-retained-worktrees',
@@ -6191,6 +6274,8 @@ export const IPC_CHANNELS = {
   settingsSetTeamModelSelectionGuidance: 'sprint-coder:settings:set-team-model-selection-guidance',
   settingsGetTeamUsageMode: 'sprint-coder:settings:get-team-usage-mode',
   settingsSetTeamUsageMode: 'sprint-coder:settings:set-team-usage-mode',
+  settingsGetTeamAutoContinue: 'sprint-coder:settings:get-team-auto-continue',
+  settingsSetTeamAutoContinue: 'sprint-coder:settings:set-team-auto-continue',
   settingsGetSprintCoderPrePrompt: 'sprint-coder:settings:get-sprint-coder-pre-prompt',
   settingsSetSprintCoderPrePrompt: 'sprint-coder:settings:set-sprint-coder-pre-prompt',
   settingsGetAssistantPreferences: 'sprint-coder:settings:get-assistant-preferences',

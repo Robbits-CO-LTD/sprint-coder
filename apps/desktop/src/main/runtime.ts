@@ -16,6 +16,7 @@ import {
 import { createDefaultToolBroker, startMockTurnCatalog } from './default-tools';
 import { ToolAuthorizationDeniedError, type ToolAuthorizer } from './tool-broker';
 import type { ToolBroker } from './tool-broker';
+import { toolResultDelivered } from './tool-result-delivery';
 import type { ManagedCodingHarness } from './provider-workspace-tools';
 import type { TeamCoordinator } from './team-coordinator';
 import { createTeamScenarioSampler, isTeamScenarioFixtureInput } from './team-tools';
@@ -381,6 +382,7 @@ export class MockRuntimeAdapter {
               };
             throw error;
           }
+          toolResultDelivered(result);
           return typeof result === 'string' ? result : JSON.stringify(result);
         },
         ...(recorder === undefined ? {} : { recorder }),

@@ -3,7 +3,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DESKTOP_CONTROL_WORKER_ACCENTS,
   desktopControlWorkerAccent,
@@ -53,6 +53,10 @@ describe('ApprovalCard user input mode', () => {
     expect(html).toContain('Fast');
     expect(html).toContain('Compatible');
     expect(html).not.toContain('実行の承認が必要です');
+    // Answering opens nothing: the permission the question was filed under is not shown as one.
+    expect(html).toContain('<div class="approval-card__tool">AIからの確認</div>');
+    expect(html).not.toContain('外部のアプリで開く');
+    expect(html).toContain('data-answers="choices"');
   });
 
   it('renders exactly two buttons for a two-choice question', () => {
@@ -122,7 +126,7 @@ describe('ApprovalCard of a Team Worker’s call', () => {
     );
     expect(html).toContain('data-requester-color="1"');
     // The same words as the desktop-control card, never the color alone.
-    expect(html).toContain('依頼した Worker</span><strong>確認係</strong>');
+    expect(html).toContain('頼んだ担当</span><strong>確認係</strong>');
     // The face the Team view draws: Main's palette, the Worker's first character, decorative.
     expect(html).toContain(
       `<span class="w-avatar" aria-hidden="true" data-worker-color="${desktopControlWorkerAccent(1)}" data-ink="dark" data-size="small" style="background-color:${desktopControlWorkerAccent(1)}">確</span>`,
@@ -135,7 +139,7 @@ describe('ApprovalCard of a Team Worker’s call', () => {
 
   it('names a Worker with no desktop cursor without a color', () => {
     const html = render({ ...write, requester: { label: '書き手' } });
-    expect(html).toContain('依頼した Worker</span><strong>書き手</strong>');
+    expect(html).toContain('頼んだ担当</span><strong>書き手</strong>');
     expect(html).toContain('data-requester-color="none"');
     expect(html).toContain(
       '<span class="w-avatar" aria-hidden="true" data-worker-color="none" data-size="small">書</span>',
@@ -147,7 +151,7 @@ describe('ApprovalCard of a Team Worker’s call', () => {
   it('shows nothing of the kind on the Leader’s own card, and offers the same choices either way', () => {
     const plain = render(write);
     expect(plain).not.toContain('approval-requester');
-    expect(plain).not.toContain('依頼した Worker');
+    expect(plain).not.toContain('頼んだ担当');
     expect(plain).not.toContain('w-avatar');
     expect(plain).not.toContain('aria-describedby');
     // Display only: the buttons, their state and everything else on the card are the same.
@@ -373,7 +377,8 @@ describe('ApprovalCard Project memory and Skill package approvals (Issue #546)',
     expect(html).toContain('Use pnpm for installs');
     // The saved text is shown on its own, not as the raw JSON it arrived in.
     expect(html).not.toContain('&quot;content&quot;');
-    expect(html).toContain('project.memory.write');
+    // The permission it asks for is named, in the card's own words.
+    expect(html).toContain('プロジェクトメモリへの書き込み');
     expect(html).not.toContain('実行の承認が必要です');
     expect(html).not.toContain('requests project.memory.write');
     expect(html).toContain('data-testid="approval-allow-once"');
@@ -681,7 +686,9 @@ it.each([false, true])(
 );
 
 it('keeps answering possible for a legacy card without a usable deadline', () => {
-  vi.useFakeTimers();
+  // Two days of the deadline's own timers and clock. The card's 100ms look at where it stands is
+  // left real: faked, it would be run over a million times for nothing this test is about.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   const container = document.createElement('div');
   const root = createRoot(container);
   const onDecision = vi.fn();
@@ -754,3 +761,155 @@ it.each([
     }
   },
 );
+
+describe('ApprovalCard under a pointer that was meant for something else', () => {
+  const command: ApprovalSummary = {
+    ...approval,
+    toolName: 'exec_command',
+    capability: 'shell.execute',
+    execution: JSON.stringify({ executable: '/bin/sh', argv: ['-c', 'ls'] }),
+  };
+  let top = 0;
+  const place = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect');
+  let root: ReturnType<typeof createRoot> | null = null;
+  const onDecision = vi.fn();
+  const mount = (value: ApprovalSummary) => {
+    const host = document.body.appendChild(document.createElement('div'));
+    root = createRoot(host);
+    act(() => root!.render(<ApprovalCard approval={value} busy={false} onDecision={onDecision} />));
+  };
+  const press = (testId: string, detail = 1) =>
+    act(() => {
+      document
+        .querySelector(`[data-testid="${testId}"]`)!
+        .dispatchEvent(new MouseEvent('click', { bubbles: true, detail }));
+    });
+  const wait = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    top = 100;
+    onDecision.mockReset();
+    place.mockImplementation(() => new DOMRect(0, top, 300, 40));
+  });
+  afterEach(() => {
+    act(() => root?.unmount());
+    root = null;
+    vi.useRealTimers();
+  });
+  afterAll(() => place.mockRestore());
+
+  it('does not allow what has only just appeared, and does once it can have been read', () => {
+    mount(command);
+    wait(120);
+    press('approval-allow-once');
+    press('approval-allow-task');
+    expect(onDecision).not.toHaveBeenCalled();
+    wait(500);
+    press('approval-allow-once');
+    expect(onDecision).toHaveBeenCalledExactlyOnceWith('allow_once', undefined);
+  });
+
+  it('does not allow what has just moved under the pointer', () => {
+    mount(command);
+    wait(2_000);
+    // The card above it went away: this one takes its place, seen by the clock or not yet.
+    top = 20;
+    press('approval-allow-once');
+    wait(300);
+    press('approval-allow-once');
+    expect(onDecision).not.toHaveBeenCalled();
+    wait(500);
+    press('approval-allow-once');
+    expect(onDecision).toHaveBeenCalledOnce();
+  });
+
+  it('shows, without a word, for how long an allowing press is not taken', () => {
+    mount(command);
+    const card = document.querySelector<HTMLElement>('[data-testid="approval-card"]')!;
+    const words = card.textContent;
+    // From the first paint on: a card that appears is held back before any clock has looked.
+    expect(card.dataset.settling).toBe('');
+    wait(400);
+    expect(card.dataset.settling).toBe('');
+    wait(200);
+    expect(card.dataset.settling).toBeUndefined();
+    top = 20;
+    wait(120);
+    expect(card.dataset.settling).toBe('');
+    // A press while it is held back starts no new wait: the mark goes when the press would be taken.
+    wait(300);
+    press('approval-allow-once');
+    expect(onDecision).not.toHaveBeenCalled();
+    wait(250);
+    expect(card.dataset.settling).toBeUndefined();
+    press('approval-allow-once');
+    expect(onDecision).toHaveBeenCalledOnce();
+    expect(card.textContent).toBe(words);
+  });
+
+  it('marks a card that moved at the press that found it moved', () => {
+    mount(command);
+    wait(2_000);
+    const card = document.querySelector<HTMLElement>('[data-testid="approval-card"]')!;
+    top = 20;
+    press('approval-allow-once');
+    expect(onDecision).not.toHaveBeenCalled();
+    expect(card.dataset.settling).toBe('');
+    wait(520);
+    expect(card.dataset.settling).toBeUndefined();
+  });
+
+  it('is not held up by a shift of a few pixels', () => {
+    mount(command);
+    wait(2_000);
+    top += 3;
+    press('approval-allow-once');
+    expect(onDecision).toHaveBeenCalledOnce();
+  });
+
+  it('does not take the second press of a double click as an answer', () => {
+    mount(command);
+    wait(2_000);
+    press('approval-allow-once', 2);
+    expect(onDecision).not.toHaveBeenCalled();
+  });
+
+  it('denies at any time, and answers the keyboard at any time', () => {
+    mount(command);
+    press('approval-deny', 2);
+    expect(onDecision).toHaveBeenLastCalledWith('deny', undefined);
+    // A press of a key goes to the button that has the focus, wherever it is on the screen.
+    press('approval-allow-once', 0);
+    expect(onDecision).toHaveBeenLastCalledWith('allow_once', undefined);
+  });
+
+  it('holds back every answer to a question: the last one is an answer too, not a refusal', () => {
+    mount(approval);
+    for (const id of ['approval-allow-once', 'approval-allow-task', 'approval-deny']) press(id);
+    expect(onDecision).not.toHaveBeenCalled();
+    wait(600);
+    press('approval-deny');
+    expect(onDecision).toHaveBeenCalledExactlyOnceWith('deny', 2);
+  });
+
+  it('guards a desktop operation the same way', () => {
+    mount({
+      ...command,
+      desktopAction: {
+        kind: 'click',
+        mode: 'background',
+        title: 'クリックします',
+        notes: [],
+        openDetails: false,
+        allowTaskGrant: true,
+        appGrant: { app: 'メモ帳' },
+      } as unknown as NonNullable<ApprovalSummary['desktopAction']>,
+    });
+    for (const id of ['approval-allow-once', 'approval-allow-task', 'approval-allow-app-task'])
+      press(id);
+    expect(onDecision).not.toHaveBeenCalled();
+    press('approval-deny');
+    expect(onDecision).toHaveBeenCalledExactlyOnceWith('deny');
+  });
+});

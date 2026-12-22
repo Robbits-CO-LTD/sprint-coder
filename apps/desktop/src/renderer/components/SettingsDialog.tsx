@@ -16,11 +16,13 @@ import type { DatabaseRecovery, RuntimeKind, RuntimeStatus } from '../types/spri
 import { ADD_TOGGLE_ID, ProviderSettingsSection } from './ProviderSettingsSection';
 import { SkillSettingsSection, type SkillCreationFailure } from './SkillSettingsSection';
 import { AssistantPreferencesSettings } from './AssistantPreferencesSettings';
+import { TeamAutoContinueSetting } from './TeamAutoContinueSetting';
 import { TeamUsageModeSetting } from './TeamUsageModeSetting';
 import { SetupReplayGroup } from './SetupReplayGroup';
 import { DesktopControlPermissionsGroup } from './DesktopControlPermissionsGroup';
 import { ZoomSetting } from './ZoomSetting';
 import { ThemeSetting } from './ThemeSetting';
+import { LiveStageMotionSetting } from './LiveStageMotionSetting';
 import { useTheme } from '../lib/theme';
 import { THEME_ATTRIBUTE } from '../../window-theme';
 import { useTaskBoundary } from './TaskBoundary';
@@ -114,7 +116,7 @@ export const SETTINGS_SECTIONS: readonly {
   },
   { id: 'team', label: 'Team', description: '新しいTeamの既定値' },
   { id: 'skills', label: 'Skill', description: '読み込みと有効化' },
-  { id: 'appearance', label: '見た目', description: 'テーマ・ズーム' },
+  { id: 'appearance', label: '見た目', description: 'テーマ・ズーム・進行画面の演出' },
   {
     id: 'advanced',
     label: '詳細',
@@ -311,6 +313,7 @@ export function LegacyBody({
           <SprintCoderPrePromptSetting active={open} />
           <AssistantPreferencesSettings active={open} />
           <TeamUsageModeSetting active={open} />
+          <TeamAutoContinueSetting active={open} />
           <TeamModelRestrictionSetting active={open} />
           <TeamModelSelectionGuidanceSetting active={open} />
           <TeamResearchSetting active={open} />
@@ -324,6 +327,7 @@ export function LegacyBody({
       )}
       <ThemeSetting />
       <ZoomSetting />
+      <LiveStageMotionSetting />
       <SoundEffectsGroup key={freshOnOpen} />
       <LicenseGroup />
       {supported && <SetupReplayGroup />}
@@ -416,6 +420,7 @@ export function WorkspaceBody({
 
             <WorkspacePage {...page('team')} active={current === 'team'}>
               <TeamUsageModeSetting active={open} />
+              <TeamAutoContinueSetting active={open} />
               <TeamDefaultPolicySetting active={open} />
               <TeamConcurrencySetting active={open} />
               <TeamModelRestrictionSetting active={open} />
@@ -433,6 +438,7 @@ export function WorkspaceBody({
             <WorkspacePage {...page('appearance')} active={current === 'appearance'}>
               <ThemeSetting />
               <ZoomSetting />
+              <LiveStageMotionSetting />
             </WorkspacePage>
 
             <WorkspacePage {...page('advanced')} active={current === 'advanced'}>

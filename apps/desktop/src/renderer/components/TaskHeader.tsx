@@ -35,6 +35,8 @@ export function TaskHeader({
   inert,
   onToggleSidebar,
   sidebarCollapsed = false,
+  stageShowing = false,
+  onToggleStage,
 }: {
   task: TaskSummary;
   /** Enters Team mode via App's morph orchestration (SurfaceLayer/TeamCanvas, Slice 6.2) instead
@@ -45,6 +47,10 @@ export function TaskHeader({
    * itself because it has to stay reachable while the sidebar is collapsed. */
   onToggleSidebar?: (() => void) | undefined;
   sidebarCollapsed?: boolean;
+  /** Whether the live stage (進行画面) covers the conversation now. */
+  stageShowing?: boolean;
+  /** Opens the live stage, or goes back to the conversation. Absent where the stage cannot show. */
+  onToggleStage?: (() => void) | undefined;
 }) {
   const renameTask = useAppStore((s) => s.renameTask);
   const teamViewOpen = useAppStore((s) => s.teamViewOpen);
@@ -57,6 +63,10 @@ export function TaskHeader({
     (s) => s.teamByTask[task.id] != null || s.teamLoadFailedByTask[task.id] === true,
   );
   const turn = useAppStore((s) => s.turnByTask[task.id]);
+  // The stage has something to show once the Task has been asked anything.
+  const hasWork = useAppStore(
+    (s) => s.turnByTask[task.id] !== undefined || (s.messagesByTask[task.id]?.length ?? 0) > 0,
+  );
   const approvals = useAppStore((s) => s.approvalsByTask[task.id]) ?? [];
   const activity =
     task.activeTurnId && task.activeTurnId !== turn?.turnId ? 'running' : (turn?.status ?? 'idle');
@@ -179,6 +189,18 @@ export function TaskHeader({
           <span className="task-header-status-dot" />
           {statusLabel}
         </span>
+      )}
+      {onToggleStage !== undefined && (hasWork || stageShowing) && (
+        <button
+          type="button"
+          className="stage-btn"
+          data-testid="stage-toggle"
+          aria-pressed={stageShowing}
+          title={stageShowing ? '会話に戻る' : '進行画面を開く'}
+          onClick={onToggleStage}
+        >
+          進行画面
+        </button>
       )}
       {hasTeam && (
         <button

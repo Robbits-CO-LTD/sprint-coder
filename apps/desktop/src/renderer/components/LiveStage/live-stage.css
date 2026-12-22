@@ -1,0 +1,2090 @@
+/* The live stage (進行画面): a Task's work as a picture. A canvas paints the sky and the lanes'
+   lines; everything that can be read is DOM on top of it.
+
+   Text that sits directly on the sky uses the stage's own colours (--ls-*, set from
+   lib/live-stage-view.ts, where a test holds them to WCAG AA against every sky the canvas paints
+   behind text). Panels are the theme's own surfaces. Nothing here restyles the sidebar, the
+   conversation or Settings. */
+
+.main--stage {
+  position: relative;
+}
+/* The conversation stays mounted under the stage, so going back is instant and loses nothing. */
+.main--stage .surface {
+  visibility: hidden;
+}
+/* A hidden input cannot keep the focus. Under a stage that came up by itself it still has it. */
+.main--stage-over-input .surface {
+  visibility: visible;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.live-stage {
+  --ls-panel: var(--bg-elevated);
+  --ls-panel2: var(--bg-hover);
+  --ls-line: color-mix(in srgb, var(--ls-ink) 14%, transparent);
+  --ls-line2: color-mix(in srgb, var(--ls-ink) 34%, transparent);
+  --ls-waitbg: #2a2333;
+  --ls-shadow: rgba(var(--shade-rgb), calc(0.4 * var(--shadow-k)));
+  --ls-num: 'Bahnschrift', var(--font-sans);
+  position: absolute;
+  container: ls-stage / inline-size;
+  inset: 44px 0 0;
+  z-index: 1;
+  overflow: hidden;
+  background: var(--bg-app);
+  color: var(--ls-ink);
+  font-size: 13px;
+  outline: none;
+}
+.live-stage[data-scheme='light'] {
+  --ls-waitbg: #fff3dc;
+}
+.live-stage h2,
+.live-stage h3,
+.live-stage h4,
+.live-stage p,
+.live-stage dl,
+.live-stage dd,
+.live-stage ul,
+.live-stage ol,
+.live-stage figure {
+  margin: 0;
+  padding: 0;
+}
+.live-stage ul,
+.live-stage ol {
+  list-style: none;
+}
+.live-stage code,
+.live-stage pre {
+  font-family: var(--font-mono);
+}
+.ls-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.ls-ui {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+}
+.ls-view {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-height: 0;
+}
+/* What the person has to know whatever the view shows: an action that failed (a stop that did not
+   stop), updates that no longer arrive. Above every view, never under the picture. */
+.ls-bars {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+}
+.ls-bars.is-over-picture {
+  position: absolute;
+  bottom: 46px;
+  left: 18px;
+  z-index: 4;
+  gap: 8px;
+  width: max-content;
+  max-width: min(480px, calc(100% - 36px));
+}
+.live-stage .ls-error {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  margin: 12px 24px 0;
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--ls-ng);
+  border-left-width: 4px;
+  border-radius: var(--r-sm);
+  background: var(--ls-panel);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.live-stage .ls-error.is-over-picture {
+  margin: 0;
+  box-shadow: 0 10px 30px var(--ls-shadow);
+}
+.live-stage .ls-error.is-stale {
+  border-color: var(--ls-wait);
+}
+/* The conversation's notice of the app's own continuation, as a bar of the stage. */
+.live-stage .ls-follow-up {
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 12px;
+  margin: 12px 24px 0;
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--ls-line2);
+  border-left: 4px solid var(--ls-wait);
+  border-radius: var(--r-sm);
+  background: var(--ls-panel);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.live-stage .ls-follow-up.is-over-picture {
+  margin: 0;
+  box-shadow: 0 10px 30px var(--ls-shadow);
+}
+.ls-follow-up > .chat-continuation-text {
+  flex: 1 1 auto;
+  color: var(--text-primary);
+}
+.ls-follow-up > .ls-btn {
+  flex: none;
+  height: 30px;
+}
+.ls-error > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ls-error > .ls-btn {
+  flex: none;
+  height: 30px;
+}
+
+.ls-btn {
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--ls-line2);
+  border-radius: var(--r-sm);
+  background: var(--ls-panel);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ls-btn:hover:not(:disabled) {
+  background: var(--ls-panel2);
+}
+.ls-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.ls-btn.is-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.ls-btn.is-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+.ls-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+.ls-eyebrow {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+.ls-eyebrow.is-wait {
+  color: var(--ls-wait);
+}
+.ls-eyebrow.is-ok {
+  color: var(--ls-ok);
+}
+.ls-eyebrow.is-ng {
+  color: var(--ls-ng);
+}
+.ls-res {
+  color: var(--ls-mute);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.ls-res.is-ok {
+  color: var(--ls-ok);
+}
+.ls-res.is-ng {
+  color: var(--ls-ng);
+}
+.ls-more,
+.ls-empty {
+  color: var(--ls-mute);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.ls-more {
+  margin-top: 6px;
+}
+
+/* ---------- 進行中・承認待ち ---------- */
+.ls-top {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 22px;
+  height: 72px;
+  padding: 0 18px;
+}
+.ls-title {
+  flex: 1;
+  min-width: 0;
+}
+.ls-title h2 {
+  overflow: hidden;
+  font-size: 17px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ls-title p {
+  margin-top: 3px;
+  overflow: hidden;
+  color: var(--ls-mute);
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ls-facts {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 22px;
+  min-width: 0;
+}
+.ls-meters {
+  display: flex;
+  flex: none;
+  gap: 26px;
+}
+.ls-meters dt {
+  color: var(--ls-mute);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.ls-meters dd {
+  font-family: var(--ls-num);
+  font-size: 24px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+  white-space: nowrap;
+}
+.ls-meters dd i {
+  margin-left: 4px;
+  color: var(--ls-mute);
+  font-size: 13px;
+  font-style: normal;
+}
+.ls-pill {
+  flex: none;
+  padding: 5px 12px;
+  border: 1px solid var(--ls-wait);
+  border-radius: 999px;
+  background: var(--ls-waitbg);
+  color: var(--ls-wait);
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+/* A lane that has gone silent, said once above the lanes in the words the conversation uses. */
+.live-stage .ls-quiet-bar {
+  flex: none;
+  margin: 0 24px 10px;
+  padding: 8px 14px;
+  border: 1px solid var(--ls-line2);
+  border-left: 4px solid var(--ls-wait);
+  border-radius: var(--r-sm);
+  background: var(--ls-panel);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+/* The work itself and, at one fixed width, the panel with what waits for the person, the details
+   of a selection and what has arrived. In a wide window the panel stands beside the work; in a
+   narrower one it lies over the work's right side while there is something in it. Either way the
+   work keeps its room when the panel fills or empties. */
+.ls-flow {
+  --panel: 340px;
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  gap: 12px;
+  min-height: 0;
+  padding: 0 4px;
+}
+.ls-main {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.ls-mode-row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 36px;
+  margin: 0 14px;
+}
+/* The two ways to look at the work. */
+.ls-seg {
+  display: inline-flex;
+  flex: none;
+  padding: 2px;
+  border: 1px solid var(--ls-line2);
+  border-radius: 999px;
+  background: var(--ls-panel);
+}
+.ls-seg > button {
+  height: 24px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ls-seg > button:hover {
+  color: var(--text-primary);
+}
+.ls-seg > button[aria-pressed='true'] {
+  background: var(--text-primary);
+  color: var(--bg-app);
+}
+.ls-seg > button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.ls-tail {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.ls-shelf-toggle {
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12px;
+}
+.ls-shelf-toggle b {
+  margin-left: 4px;
+  font-family: var(--ls-num);
+  font-size: 14px;
+}
+.ls-shelf-toggle[aria-expanded='true'] {
+  background: var(--bg-selected);
+}
+.ls-shelf-close {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+/* Few lanes leave room: each says more. */
+.ls-lanes.is-few .ls-who b {
+  font-size: 16px;
+}
+.ls-lanes.is-few .ls-now > span {
+  font-size: 14px;
+}
+.ls-lanes.is-few .ls-row.is-tall .ls-latest {
+  -webkit-line-clamp: 3;
+}
+.ls-lanes.is-few .ls-log li {
+  font-size: 13.5px;
+}
+.ls-lanes {
+  --c1: 168px;
+  --c3: 240px;
+  --pad: 6px;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  margin: 0 14px;
+}
+.ls-axis,
+.ls-row {
+  display: grid;
+  grid-template-columns: var(--c1) minmax(0, 1fr) var(--c3);
+  column-gap: 12px;
+  padding: 0 2px;
+}
+.ls-axis {
+  flex: none;
+  height: 28px;
+}
+.ls-axis-hint {
+  align-self: center;
+  padding: 0 8px;
+  overflow: hidden;
+  color: var(--ls-mute);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.ls-ticks {
+  position: relative;
+}
+.ls-tick {
+  position: absolute;
+  top: 5px;
+  left: calc(var(--pad) + var(--f) * (100% - 2 * var(--pad) - 10px));
+  transform: translateX(-50%);
+  color: var(--ls-mute);
+  font-family: var(--ls-num);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ls-tick.at-start {
+  transform: none;
+}
+/* Reaches 8px past its point (AXIS_END_OVERHANG), so "いま" sits over the present's line. */
+.ls-tick.at-end {
+  transform: translateX(-100%);
+  margin-left: 8px;
+}
+.ls-tick.is-now {
+  color: var(--ls-ink);
+  font-weight: 600;
+}
+.ls-rows {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-color: var(--ls-line2) transparent;
+  scrollbar-width: thin;
+}
+.ls-row {
+  width: 100%;
+  height: var(--rh, 60px);
+  align-items: stretch;
+  border: 0;
+  border-top: 1px solid var(--ls-line);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ls-row:focus-visible {
+  outline: 2px solid var(--ls-ink);
+  outline-offset: -2px;
+}
+/* A row is lit on the cells that hold its text, never across its track: the lane's line is painted
+   on the canvas underneath, and a plate over it would hide it. The plates are opaque, so the text
+   on them does not depend on the sky. */
+.ls-row[aria-expanded='true'] > .ls-who,
+.ls-row[aria-expanded='true'] > .ls-now,
+.ls-row:hover > .ls-who,
+.ls-row:hover > .ls-now {
+  background: var(--ls-panel);
+}
+.ls-who,
+.ls-now {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  margin: 3px 0;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+}
+.ls-who b,
+.ls-who span,
+.ls-now > span,
+.ls-now small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ls-who b {
+  font-size: 14px;
+  font-weight: 600;
+}
+.ls-who span,
+.ls-now small {
+  margin-top: 1px;
+  color: var(--ls-mute);
+  font-size: 12px;
+}
+.ls-track {
+  display: block;
+  height: 100%;
+}
+.ls-now > span {
+  font-size: 13px;
+}
+.ls-row.is-tall .ls-latest {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-height: 1.45;
+  white-space: normal;
+}
+.ls-now em {
+  margin-right: 6px;
+  font-style: normal;
+  font-weight: 700;
+}
+.ls-row.is-running .ls-now em {
+  color: var(--ls-run);
+}
+.ls-row.is-completed .ls-now em {
+  color: var(--ls-ok);
+}
+.ls-row.is-waiting .ls-now em,
+.ls-row.is-paused .ls-now em {
+  color: var(--ls-wait);
+}
+.ls-row.is-failed .ls-now em {
+  color: var(--ls-ng);
+}
+.ls-row.is-quiet .ls-now em {
+  margin-right: 0;
+  color: var(--ls-wait);
+}
+.ls-when {
+  display: inline;
+}
+/* The lane that waits on the person is on a plate of its own, so it is found at a glance. */
+.has-approval .ls-row.is-waiting > .ls-who,
+.has-approval .ls-row.is-waiting > .ls-now {
+  background: var(--ls-waitbg);
+}
+.has-approval .ls-row.is-waiting > .ls-who {
+  box-shadow: inset 3px 0 0 var(--ls-wait);
+}
+.ls-rows.is-compact .ls-row {
+  border-top-color: transparent;
+}
+.ls-rows.is-compact .ls-who {
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 8px;
+}
+/* Many lanes: the name gets the room, and the model gives way to it first. */
+.ls-rows.is-compact .ls-who b {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+}
+.ls-rows.is-compact .ls-who span {
+  flex: 0 100000 auto;
+  min-width: 0;
+  margin-top: 0;
+  font-size: 11.5px;
+}
+/* How a lane stands leads its line, so the ones at work are found down the column. */
+.ls-rows.is-compact .ls-now {
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 8px;
+}
+.ls-rows.is-compact .ls-now small {
+  flex: none;
+  order: -1;
+  max-width: 100%;
+  margin-top: 0;
+}
+.ls-rows.is-compact .ls-row.is-quiet .ls-now small {
+  flex: 0 1 auto;
+}
+.ls-rows.is-compact .ls-now em {
+  margin-right: 0;
+}
+.ls-rows.is-compact .ls-when {
+  display: none;
+}
+.ls-rows.is-compact .ls-now > span {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+}
+/* Finished lanes step back; the ones at work, waiting or silent keep the full ink. */
+.ls-rows.is-compact .ls-row.is-completed .ls-who b {
+  color: var(--ls-mute);
+  font-weight: 500;
+}
+.ls-rows.is-compact .ls-row.is-completed .ls-now > span,
+.ls-rows.is-compact .ls-row.is-completed .ls-now em {
+  color: var(--ls-mute);
+  font-weight: 500;
+}
+.ls-rows.is-compact .ls-row.is-running > .ls-who,
+.ls-rows.is-compact .ls-row.is-waiting > .ls-who,
+.ls-rows.is-compact .ls-row.is-quiet > .ls-who {
+  box-shadow: inset 3px 0 0 var(--ls-run);
+}
+.ls-rows.is-compact .ls-row.is-waiting > .ls-who,
+.ls-rows.is-compact .ls-row.is-quiet > .ls-who {
+  box-shadow: inset 3px 0 0 var(--ls-wait);
+}
+.ls-lanes:has(.ls-rows.is-compact) {
+  --c1: 232px;
+}
+.ls-log {
+  flex: none;
+  margin: 4px 2px 0;
+  padding: 12px 16px 0 calc(var(--c1) + 18px);
+  border-top: 1px solid var(--ls-line);
+}
+.ls-log h3 {
+  margin-bottom: 6px;
+  color: var(--ls-mute);
+  font-size: 12px;
+  font-weight: 600;
+}
+.ls-log p {
+  color: var(--ls-mute);
+}
+.ls-log li {
+  display: flex;
+  gap: 14px;
+  font-size: 13px;
+  line-height: 26px;
+}
+.ls-log li span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ls-log li:first-child span {
+  font-weight: 600;
+}
+.ls-log time {
+  flex: none;
+  color: var(--ls-mute);
+  font-family: var(--ls-num);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ls-side {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 10px;
+  box-sizing: border-box;
+  width: var(--panel);
+  min-height: 0;
+  /* Room for the shadows and the focus rings of what is in it. */
+  padding: 0 4px 10px;
+  overflow: hidden auto;
+  scrollbar-color: var(--ls-line2) transparent;
+  scrollbar-width: thin;
+}
+.is-beside .ls-side {
+  margin: 8px 4px 0 0;
+}
+/* Over the work's right side, under the line of the things to see first. */
+.is-over .ls-side {
+  position: absolute;
+  top: 40px;
+  right: 14px;
+  /* Above the line under the work, where what has arrived is opened from. */
+  bottom: 34px;
+  z-index: 3;
+  max-width: calc(100% - 28px);
+  /* Only what is in it takes the pointer: the picture under its empty part stays in reach. */
+  pointer-events: none;
+}
+.is-over .ls-side > * {
+  pointer-events: auto;
+}
+.is-over .ls-side.is-shut {
+  display: none;
+}
+.ls-detail-slot {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-height: 0;
+  max-height: min(64%, 460px);
+}
+.ls-detail-slot:empty {
+  display: none;
+}
+.ls-approval {
+  display: flow-root;
+}
+.ls-approvals {
+  flex: none;
+  padding: 12px 14px 2px;
+  border: 1px solid var(--ls-wait);
+  border-left-width: 4px;
+  border-radius: var(--r-md);
+  background: var(--ls-panel);
+  box-shadow: 0 18px 50px var(--ls-shadow);
+}
+.ls-approvals > h3 {
+  margin-bottom: 4px;
+}
+/* The app's own approval card, unchanged in what it does. Here its answers are drawn alike: to
+   allow and to refuse are the same size and weight, and neither is the suggested one. */
+.live-stage .approval-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.live-stage .approval-card__actions button,
+.live-stage .approval-card__actions button.primary,
+.live-stage .approval-card__actions button.danger {
+  flex: 1 1 0;
+  /* Never narrower than its words: a longer label takes a row of its own instead of spilling. */
+  min-width: max-content;
+  min-height: 40px;
+  padding: 0 8px;
+  white-space: nowrap;
+  border: 1.5px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg-hover);
+  box-shadow: none;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 700;
+}
+/* The answers to a question from the AI are its own sentences, of any length: one to a line, each
+   read whole, wrapping inside its button. */
+.live-stage .approval-card__actions[data-answers='choices'] {
+  flex-direction: column;
+  flex-wrap: nowrap;
+}
+.live-stage .approval-card__actions[data-answers='choices'] button {
+  flex: none;
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  padding: 9px 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+  text-align: left;
+}
+.live-stage .approval-card__actions button:hover:not(:disabled) {
+  border-color: var(--text-primary);
+  background: var(--bg-selected);
+}
+.live-stage .approval-card__actions button:disabled {
+  opacity: 0.5;
+}
+.ls-shelf {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 120px;
+  padding: 14px 16px 12px;
+  border: 1px solid var(--ls-line);
+  border-radius: var(--r-md);
+  background: var(--ls-panel);
+  box-shadow: 0 10px 30px var(--ls-shadow);
+}
+.ls-shelf > header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ls-shelf h3 {
+  font-size: 15px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.ls-shelf h3 b {
+  margin-left: 8px;
+  font-family: var(--ls-num);
+  font-size: 19px;
+}
+.ls-shelf > header span {
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--ls-mute);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ls-shelf h4 {
+  margin: 12px 0 8px;
+  color: var(--ls-mute);
+  font-size: 12px;
+  font-weight: 600;
+}
+.ls-shelf .ls-empty {
+  margin-top: 12px;
+}
+.ls-frames {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 12px;
+}
+.ls-shelf.is-large .ls-frames.is-one {
+  grid-template-columns: 1fr;
+}
+.ls-frame {
+  min-width: 0;
+}
+.ls-glass {
+  display: block;
+  padding: 5px;
+  border: 1.5px solid color-mix(in srgb, var(--ls-ink) 45%, #b79a5c);
+  border-radius: 2px;
+  background: #f3efe6;
+  box-shadow: 0 6px 12px var(--ls-shadow);
+}
+.ls-glass img,
+.ls-frame-wait {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+}
+.ls-frame-wait {
+  display: grid;
+  place-items: center;
+  padding: 8px;
+  color: #3a3f4d;
+  font-size: 12px;
+  text-align: center;
+}
+.ls-frame figcaption {
+  margin-top: 7px;
+}
+.ls-frame figcaption b,
+.ls-frame figcaption span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ls-frame figcaption b {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.ls-frame figcaption span {
+  color: var(--ls-mute);
+  font-size: 12px;
+}
+.ls-ledge {
+  height: 5px;
+  margin: 8px -4px 0;
+  border-top: 1.5px solid var(--ls-line2);
+  box-shadow: 0 3px 0 var(--ls-line);
+}
+.ls-recs {
+  min-height: 0;
+  overflow: auto;
+  scrollbar-color: var(--ls-line2) transparent;
+  scrollbar-width: thin;
+}
+.ls-recs li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 1px 10px;
+  padding: 6px 0;
+  border-top: 1px solid var(--ls-line);
+}
+.ls-recs li:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.ls-recs code {
+  overflow: hidden;
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* A file the work removed. The word beside it says so too. */
+.ls-recs .is-gone code,
+.ls-group .is-gone code {
+  text-decoration: line-through;
+}
+.ls-recs small {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  color: var(--ls-mute);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ls-shelf.is-large .ls-recs li {
+  padding: 9px 0;
+}
+.ls-shelf.is-large .ls-recs code {
+  font-size: 13.5px;
+}
+.live-stage[data-motion='full'] .is-new {
+  animation: ls-arrive 0.7s cubic-bezier(0.2, 0.9, 0.2, 1);
+}
+.live-stage[data-motion='calm'] .is-new {
+  animation: ls-fade 0.5s ease-out;
+}
+@keyframes ls-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(-14px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes ls-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.ls-foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  margin: 0 14px;
+}
+.ls-note {
+  padding: 3px 9px;
+  border: 1px solid var(--ls-line);
+  border-radius: var(--r-xs);
+  background: var(--ls-panel);
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* ---------- 完成 / 失敗・停止 ---------- */
+.ls-head {
+  flex: none;
+  padding: 22px 40px 0;
+}
+.ls-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 34px;
+}
+.ls-head h2 {
+  margin-top: 4px;
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+.ls-sub {
+  margin-top: 2px;
+  color: var(--ls-mute);
+  font-size: 14px;
+}
+.ls-sub.is-ng {
+  margin-top: 6px;
+  color: var(--ls-ng);
+  font-weight: 600;
+}
+.ls-stats {
+  display: flex;
+  gap: 40px;
+  margin-top: 18px;
+  padding-bottom: 4px;
+}
+.ls-stats dt {
+  color: var(--ls-mute);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ls-stats dd {
+  font-family: var(--ls-num);
+  font-size: 26px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.ls-stats dd small {
+  margin-left: 8px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.ls-stats dd small.is-ok {
+  color: var(--ls-ok);
+}
+.ls-stats dd small.is-ng {
+  color: var(--ls-ng);
+}
+/* What was made is the subject of the finished stage. It takes the room it needs, up to all but
+   the strip of sky the sun rises in; past that it scrolls. */
+.ls-made {
+  display: grid;
+  flex: 0 1 auto;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px 22px;
+  align-content: start;
+  min-height: 0;
+  margin-top: 26px;
+  /* More than fits scrolls, and fades out at the bottom edge instead of being cut by it. The fade
+     lies over the padding, so what fits is never dimmed. */
+  padding: 0 40px 30px;
+  overflow: auto;
+  mask-image: linear-gradient(#000 calc(100% - 26px), transparent);
+  scrollbar-color: var(--ls-line2) transparent;
+  scrollbar-width: thin;
+}
+.ls-made.has-images {
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+}
+.ls-made-images {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-content: start;
+  min-width: 0;
+}
+.ls-made-images[data-count='2'] {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+/* Three: the newest large, the other two beside it, all within the large one's height. */
+.ls-made-images[data-count='3'] {
+  grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr);
+}
+.ls-made-images[data-count='3'] .ls-frame:first-child {
+  grid-row: 1 / span 2;
+}
+.ls-made-images .ls-frame {
+  padding: 10px 12px;
+  border: 1px solid var(--ls-line);
+  border-radius: var(--r-md);
+  background: var(--ls-panel);
+  box-shadow: 0 14px 34px var(--ls-shadow);
+}
+/* The whole picture, not a crop of it. */
+.ls-made-images .ls-glass img,
+.ls-made-images .ls-frame-wait {
+  height: clamp(150px, 30vh, 330px);
+  aspect-ratio: auto;
+  object-fit: contain;
+}
+.ls-made-images[data-count='2'] .ls-glass img,
+.ls-made-images[data-count='2'] .ls-frame-wait {
+  height: clamp(120px, 24vh, 260px);
+}
+.ls-made-images[data-count='3'] .ls-frame:not(:first-child) .ls-glass img,
+.ls-made-images[data-count='3'] .ls-frame:not(:first-child) .ls-frame-wait {
+  height: clamp(52px, 11vh, 120px);
+}
+.ls-made-images > .ls-more {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+.ls-made-files {
+  min-width: 0;
+}
+.live-stage .ls-made-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: 14px;
+  font-weight: 700;
+}
+.ls-made-title span {
+  color: var(--ls-mute);
+  font-size: 12px;
+  font-weight: 600;
+}
+.ls-groups {
+  display: grid;
+  /* Up to four lanes side by side in the narrowest stage that is not small, so that every file
+     name of the usual handful of lanes is in view at once. */
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.ls-made.has-images .ls-groups {
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+}
+.ls-group {
+  min-width: 0;
+  padding: 14px 16px 12px;
+  border: 1px solid var(--ls-line);
+  border-radius: var(--r-md);
+  background: var(--ls-panel);
+  box-shadow: 0 14px 34px var(--ls-shadow);
+  color: var(--text-primary);
+}
+.ls-group h4 {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--ls-line);
+}
+.ls-group h4 b {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 15px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ls-group h4 span {
+  flex: none;
+  color: var(--text-secondary);
+  font-family: var(--ls-num);
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.ls-group li {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  padding: 5px 0;
+}
+.ls-group code,
+.ls-group small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ls-group code {
+  font-size: 14.5px;
+  font-weight: 600;
+}
+.ls-group small {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.ls-group .ls-more {
+  color: var(--text-secondary);
+}
+/* Beside an image the cards sit closer, so the usual handful of lanes fits without scrolling. */
+.ls-made.has-images .ls-group {
+  padding: 12px 16px 9px;
+}
+.ls-made.has-images .ls-group h4 {
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+}
+.ls-made.has-images .ls-group li {
+  padding: 3px 0;
+}
+/* A few lanes: there is the room to set what each made in larger type. */
+/* One or two cards keep a card's width instead of stretching across the stage. */
+.ls-groups.is-roomy {
+  grid-template-columns: repeat(auto-fit, minmax(250px, 440px));
+  gap: 16px;
+}
+.ls-groups.is-roomy .ls-group {
+  padding: 18px 20px 14px;
+}
+.ls-groups.is-roomy .ls-group h4 b {
+  font-size: 17px;
+}
+.ls-groups.is-roomy .ls-group h4 span {
+  font-size: 17px;
+}
+.ls-groups.is-roomy .ls-group li {
+  padding: 7px 0;
+}
+.ls-groups.is-roomy .ls-group code {
+  font-size: 16.5px;
+}
+.ls-groups.is-roomy .ls-group small {
+  font-size: 12.5px;
+}
+/* Many lanes, a file or two each: short cards, more of them in view. */
+.ls-groups.is-dense {
+  grid-template-columns: repeat(auto-fill, minmax(212px, 1fr));
+  gap: 8px;
+}
+.ls-groups.is-dense .ls-group {
+  padding: 9px 12px 8px;
+  box-shadow: none;
+}
+.ls-groups.is-dense .ls-group h4 {
+  margin-bottom: 4px;
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+.ls-groups.is-dense .ls-group h4 b {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.ls-groups.is-dense .ls-group h4 span {
+  font-size: 12.5px;
+}
+.ls-groups.is-dense .ls-group li {
+  padding: 1px 0;
+}
+.ls-groups.is-dense .ls-group code {
+  font-size: 13px;
+}
+.ls-made > .ls-plate {
+  justify-self: start;
+}
+/* The strip of sky left to the sun, however much was made. */
+.ls-sunroom {
+  flex: 1 0 104px;
+  min-height: 104px;
+}
+.ls-plate {
+  display: grid;
+  gap: 6px;
+  padding: 16px 22px;
+  border: 1px solid var(--ls-line2);
+  border-radius: var(--r-sm);
+  background: var(--ls-panel);
+  box-shadow: 0 12px 26px var(--ls-shadow);
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.6;
+}
+.ls-plate span,
+.ls-plate p {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.ls-ground {
+  display: grid;
+  flex: none;
+  grid-template-columns: 1.15fr 1.25fr 0.8fr;
+  gap: 36px;
+  padding: 26px 40px 22px;
+}
+.ls-ground h3 {
+  margin-bottom: 8px;
+  color: var(--ls-mute);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+.ls-chk li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: baseline;
+  font-size: 13px;
+  line-height: 1.9;
+}
+.ls-chk code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ls-crew {
+  display: grid;
+  grid-template-columns: 1fr;
+  column-gap: 22px;
+}
+.ls-crew.is-two {
+  grid-template-columns: 1fr 1fr;
+}
+.ls-crew li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.9;
+}
+.ls-crew b {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ls-crew em {
+  flex: none;
+  color: var(--ls-mute);
+  font-size: 12px;
+  font-style: normal;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.ls-crew em.is-completed {
+  color: var(--ls-ok);
+}
+.ls-crew em.is-failed {
+  color: var(--ls-ng);
+}
+.ls-crew em.is-paused,
+.ls-crew em.is-waiting {
+  color: var(--ls-wait);
+}
+.ls-crew small {
+  flex: none;
+  margin-left: auto;
+  color: var(--ls-mute);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ls-nexts {
+  display: grid;
+  gap: 8px;
+}
+.ls-nexts .ls-btn {
+  width: 100%;
+  height: 38px;
+}
+.ls-cols {
+  display: grid;
+  flex: 0 1 auto;
+  grid-template-columns: 1.1fr 1fr 1fr;
+  gap: 16px;
+  align-items: start;
+  /* A row keeps the height of its cards; more than fits scrolls instead of being cut. */
+  grid-auto-rows: max-content;
+  min-height: 0;
+  padding: 20px 40px 0;
+  overflow: auto;
+  scrollbar-color: var(--ls-line2) transparent;
+  scrollbar-width: thin;
+}
+.ls-card.is-wide {
+  grid-column: 1 / -1;
+}
+.ls-card.is-wide .ls-recs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 0 24px;
+}
+.ls-card.is-wide .ls-recs li,
+.ls-card.is-wide .ls-recs li:first-child {
+  padding: 6px 0;
+  border-top: 0;
+}
+.ls-card .ls-fact {
+  margin-top: 6px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.ls-card .ls-chk li {
+  line-height: 1.8;
+}
+.ls-card {
+  min-width: 0;
+  padding: 14px 16px;
+  overflow: hidden;
+  border: 1px solid var(--ls-line);
+  border-radius: var(--r-md);
+  background: var(--ls-panel);
+  box-shadow: 0 10px 30px var(--ls-shadow);
+}
+.ls-card.is-why {
+  border-color: var(--ls-ng);
+  border-left-width: 4px;
+}
+.ls-card h3 {
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 700;
+}
+.ls-card h3 small {
+  margin-left: 8px;
+  color: var(--ls-mute);
+  font-size: 12px;
+  font-weight: 600;
+}
+.ls-card p {
+  font-size: 13.5px;
+  line-height: 1.65;
+}
+.ls-card pre {
+  margin: 8px 0 0;
+  padding: 9px 11px;
+  border: 1px solid var(--ls-line2);
+  border-radius: var(--r-xs);
+  background: var(--bg-deep);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.ls-left li {
+  min-width: 0;
+  padding: 7px 0;
+  border-top: 1px solid var(--ls-line);
+}
+.ls-left li:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.ls-left b {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.ls-left em {
+  margin-left: 8px;
+  color: var(--ls-mute);
+  font-size: 12px;
+  font-style: normal;
+  font-weight: 700;
+}
+.ls-left em.is-ng {
+  color: var(--ls-ng);
+}
+.ls-left span {
+  display: block;
+  overflow: hidden;
+  color: var(--ls-mute);
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ls-acts {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 40px 0;
+}
+.ls-acts .ls-btn {
+  height: 40px;
+  padding: 0 20px;
+  font-size: 14px;
+}
+.ls-idle {
+  align-items: center;
+  justify-content: center;
+}
+.ls-idle .ls-plate {
+  justify-items: start;
+  gap: 10px;
+}
+.ls-idle h2 {
+  font-size: 18px;
+}
+
+/* ---------- 小さな窓 ---------- */
+.is-small .ls-top {
+  gap: 14px;
+  height: 60px;
+  padding: 0 16px;
+}
+.is-small .ls-facts,
+.is-small .ls-meters {
+  gap: 16px;
+}
+.is-small .ls-meters dd {
+  font-size: 20px;
+}
+.is-small .ls-flow {
+  --panel: 320px;
+}
+.is-small .ls-lanes {
+  --c1: 128px;
+  --c3: 170px;
+}
+.is-small .ls-axis-hint {
+  visibility: hidden;
+}
+.is-small .ls-log {
+  padding-left: 16px;
+}
+.is-small .ls-head {
+  padding: 14px 24px 0;
+}
+.is-small .ls-head h2 {
+  font-size: 24px;
+}
+.is-small .ls-stats {
+  gap: 24px;
+  margin-top: 8px;
+}
+.is-small .ls-stats dd {
+  font-size: 21px;
+}
+.is-small .ls-made {
+  gap: 12px 16px;
+  margin-top: 10px;
+  padding: 0 24px 30px;
+}
+.is-small .ls-made-images .ls-glass img,
+.is-small .ls-made-images .ls-frame-wait {
+  height: clamp(96px, 22vh, 220px);
+}
+.is-small .ls-crew small {
+  display: none;
+}
+.is-small .ls-groups.is-roomy .ls-group {
+  padding: 12px 14px 10px;
+}
+.is-small .ls-groups.is-roomy .ls-group h4 b,
+.is-small .ls-groups.is-roomy .ls-group h4 span {
+  font-size: 14.5px;
+}
+.is-small .ls-groups.is-roomy .ls-group li {
+  padding: 4px 0;
+}
+.is-small .ls-groups.is-roomy .ls-group code {
+  font-size: 14px;
+}
+.is-small .ls-sunroom {
+  flex-basis: 64px;
+  min-height: 64px;
+}
+.live-stage.is-small .ls-quiet-bar {
+  margin: 0 16px 8px;
+}
+.is-small .ls-lanes:has(.ls-rows.is-compact) {
+  --c1: 168px;
+}
+.is-small .ls-cols {
+  grid-template-columns: 1fr 1fr;
+}
+.is-small .ls-ground {
+  gap: 22px;
+  padding: 18px 24px 12px;
+}
+.is-small .ls-cols {
+  gap: 12px;
+  padding: 12px 24px 0;
+}
+.is-small .ls-acts {
+  padding: 10px 24px 0;
+}
+
+/* ---------- 進行画面の幅に合わせる ---------- */
+/* The stage's own width decides, not the window's: the sidebar and the Team's list take room from
+   it. Stopping and going back keep their room at every width; the count of approvals and the
+   meters give way to them, onto a line of their own. */
+@container ls-stage (max-width: 1000px) {
+  .live-stage .ls-top {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'title actions'
+      'facts facts';
+    gap: 8px 14px;
+    height: auto;
+    padding: 10px 16px 8px;
+  }
+  .ls-top .ls-title {
+    grid-area: title;
+  }
+  .ls-top .ls-actions {
+    grid-area: actions;
+  }
+  .ls-top .ls-facts {
+    grid-area: facts;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+  }
+  .ls-top .ls-meters {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    gap: 2px 18px;
+    min-width: 0;
+  }
+  .ls-top .ls-meters > div {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .live-stage .ls-top .ls-meters dd {
+    font-size: 16px;
+  }
+  .ls-top .ls-pill {
+    padding: 3px 10px;
+    font-size: 12px;
+  }
+  /* Here the panel with the approvals reaches over most of the picture: the bars stand in the
+     flow, where they cover neither an approval nor its answers. */
+  .ls-bars.is-over-picture {
+    position: relative;
+    bottom: auto;
+    left: auto;
+    z-index: 2;
+    gap: 0;
+    width: auto;
+    max-width: none;
+  }
+  .live-stage .ls-error.is-over-picture,
+  .live-stage .ls-follow-up.is-over-picture {
+    margin: 8px 16px 0;
+    box-shadow: none;
+  }
+}
+@container ls-stage (max-width: 600px) {
+  .live-stage .ls-top {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      'title'
+      'facts'
+      'actions';
+    padding: 10px 12px 8px;
+  }
+  .ls-top .ls-actions,
+  .ls-head-row .ls-actions,
+  .live-stage .ls-acts {
+    flex-wrap: wrap;
+  }
+  .ls-top .ls-actions .ls-btn,
+  .ls-head-row .ls-actions .ls-btn,
+  .ls-acts .ls-btn {
+    flex: 1 1 auto;
+    padding: 0 10px;
+  }
+  .live-stage .ls-error,
+  .live-stage .ls-follow-up {
+    margin: 8px 12px 0;
+  }
+  .live-stage .ls-error.is-over-picture,
+  .live-stage .ls-follow-up.is-over-picture {
+    margin: 8px 12px 0;
+  }
+  /* 完成 / 失敗・停止 */
+  .live-stage .ls-head {
+    padding: 12px 16px 0;
+  }
+  .ls-head-row {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .ls-head-row .ls-eyebrow {
+    white-space: nowrap;
+  }
+  .ls-head-row .ls-actions {
+    flex: 1 1 100%;
+  }
+  .live-stage .ls-head h2 {
+    margin-top: 8px;
+    font-size: 20px;
+  }
+  .live-stage .ls-stats {
+    flex-wrap: wrap;
+    gap: 6px 20px;
+    margin-top: 8px;
+  }
+  .live-stage .ls-stats dd {
+    font-size: 18px;
+  }
+  .live-stage .ls-made {
+    margin-top: 10px;
+    padding: 0 16px 24px;
+  }
+  .live-stage .ls-made.has-images {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .live-stage .ls-sunroom {
+    flex-basis: 40px;
+    min-height: 40px;
+  }
+  .live-stage .ls-ground {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 12px 16px;
+    padding: 14px 16px 12px;
+  }
+  .ls-ground > section:last-child {
+    grid-column: 1 / -1;
+  }
+  .ls-ground .ls-nexts {
+    grid-template-columns: 1fr 1fr;
+  }
+  .ls-ground .ls-crew.is-two {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ls-ground .ls-crew,
+  .ls-ground .ls-chk {
+    max-height: 100px;
+    overflow: hidden auto;
+    scrollbar-color: var(--ls-line2) transparent;
+    scrollbar-width: thin;
+  }
+  .live-stage .ls-cols {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px 16px 0;
+  }
+  .live-stage .ls-acts {
+    padding: 10px 16px 12px;
+  }
+}
+
+/* ---------- 進行画面への入口（会話の上） ---------- */
+.stage-entry {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  margin: 0 12px 4px;
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-lg);
+  background:
+    linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--brand-cyan) 14%, transparent),
+      color-mix(in srgb, var(--brand-violet) 10%, transparent)
+    ),
+    var(--bg-elevated);
+}
+.stage-entry-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.stage-entry[data-phase='waiting'] .stage-entry-dot,
+.stage-entry[data-stale] .stage-entry-dot {
+  background: var(--warning);
+}
+/* Without updates the way in says so, and nothing on it moves as if work were going on. */
+.stage-entry[data-stale] {
+  border-color: var(--warning);
+  background: var(--bg-elevated);
+}
+.stage-entry[data-stale] .stage-entry-dot {
+  animation: none;
+}
+/* What it says is never cut short: in a narrow conversation the buttons go under the words. */
+.stage-entry[data-stale] {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.stage-entry[data-stale] .stage-entry-text {
+  flex: 1 1 200px;
+  line-height: 1.5;
+  white-space: normal;
+}
+.stage-entry[data-stale] .stage-entry-text b {
+  display: inline-block;
+}
+.stage-entry-refresh {
+  flex: none;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong, var(--accent-line));
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.stage-entry-refresh:hover {
+  background: var(--bg-hover);
+}
+.stage-entry-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stage-entry-text b {
+  margin-right: 10px;
+  font-weight: 600;
+}
+.stage-entry-text span {
+  color: var(--text-secondary);
+}
+.stage-entry-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  margin-left: auto;
+}
+.stage-entry-open {
+  flex: none;
+  height: 30px;
+  padding: 0 14px;
+  border-radius: var(--r-sm);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.stage-entry-open:hover {
+  background: var(--accent-hover);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .stage-entry {
+    animation: ls-fade 0.4s ease-out;
+  }
+  .stage-entry-dot {
+    animation: stage-entry-pulse 1.8s ease-in-out infinite;
+  }
+}
+@keyframes stage-entry-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+/* The header's way in and out. Lit while the stage is on, like the Team button. */
+.stage-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--r-md);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.stage-btn:hover {
+  background: var(--neutral-wash-strong);
+  color: var(--text-primary);
+}
+.stage-btn[aria-pressed='true'] {
+  background: var(--bg-selected);
+  box-shadow:
+    var(--relief-press),
+    inset 2px 0 0 var(--accent);
+  color: var(--text-primary);
+}
+.task-header .stage-btn {
+  margin-left: auto;
+}
+.task-header .stage-btn + .team-btn {
+  margin-left: 0;
+}
+
+/* ---------- 始まり（空の Task と、Task 未選択） ---------- */
+.stage-start {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  min-height: 0;
+  color: var(--ls-ink);
+}
+.stage-start-sky {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+}
+.stage-start-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: min(720px, 100%);
+  /* The room under it is the sky's: the horizon and its light. */
+  margin: auto 0 96px;
+  padding: 40px var(--gutter) 0;
+  text-align: center;
+}
+.stage-start-mark {
+  width: 40px;
+  height: 40px;
+  margin-bottom: 20px;
+}
+.stage-start-mark img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--r-lg);
+  object-fit: cover;
+  user-select: none;
+}
+.stage-start h2 {
+  margin: 0;
+  font-size: clamp(26px, 3.4cqw, 38px);
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  line-height: 1.25;
+}
+.stage-start-body > p {
+  max-width: 520px;
+  margin: 12px 0 0;
+  color: var(--ls-mute);
+  font-size: 14px;
+  line-height: 1.75;
+}
+.stage-start-body > .stage-start-extra {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+.stage-start-extra p {
+  margin: 0;
+  color: var(--ls-mute);
+  font-size: 14px;
+}
+.stage-start-examples {
+  width: 100%;
+  margin-top: 30px;
+  text-align: left;
+}
+.stage-start-examples > span {
+  display: block;
+  margin: 0 0 8px 2px;
+  color: var(--ls-mute);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.stage-start-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.stage-example {
+  display: block;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-lg);
+  background: var(--bg-elevated);
+  box-shadow: 0 8px 22px rgba(var(--shade-rgb), calc(0.22 * var(--shadow-k)));
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--t-quick) var(--ease-ui),
+    transform var(--t-quick) var(--ease-ui);
+}
+.stage-example:hover {
+  border-color: var(--accent-line);
+}
+.stage-example b {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.stage-example span {
+  display: -webkit-box;
+  margin-top: 4px;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.stage-start-hint {
+  margin: 10px 2px 0;
+  color: var(--ls-mute);
+  font-size: 12px;
+}
+.stage-start-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 22px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .stage-example:hover {
+    transform: translateY(-1px);
+  }
+}
+@container (max-width: 560px) {
+  .stage-start-grid {
+    grid-template-columns: 1fr;
+  }
+}
+/* An empty Task: the start fills the conversation's scroll area from edge to edge. */
+.timeline-scroll:has(.stage-start) {
+  display: flex;
+  flex-direction: column;
+}
+.timeline:has(.stage-start) {
+  flex: 1;
+  width: 100%;
+  max-width: none;
+  min-height: 100%;
+  padding: 0;
+}
+.main > .stage-start {
+  container-type: inline-size;
+}
+
+/* ---------- 設定 > 見た目 > 進行画面の演出 ---------- */
+.stage-motion-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.stage-motion-option {
+  position: relative;
+  display: flex;
+  flex: 1 1 150px;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  box-shadow: var(--relief);
+  cursor: pointer;
+}
+.stage-motion-option:has(input:checked) {
+  background: var(--bg-selected);
+  box-shadow:
+    var(--relief),
+    inset 0 0 0 1.5px var(--accent);
+}
+.stage-motion-option:has(input:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.stage-motion-option input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+.stage-motion-option b {
+  font-size: 13px;
+  font-weight: 600;
+}
+.stage-motion-option span {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-stage .is-new,
+  .stage-entry,
+  .stage-entry-dot {
+    animation: none;
+  }
+}
+
+/* A small window has no room for the note about the sky beside the legend. */
+.is-small .ls-tail .ls-note {
+  display: none;
+}
+
+/* Beside a panel in a narrow window the line of time keeps its room: what each lane says now is
+   on its row in the picture, and one press on the row away here. */
+.ls-lanes.is-narrow {
+  --c3: 0px;
+}
+.ls-lanes.is-narrow .ls-now {
+  display: none;
+}

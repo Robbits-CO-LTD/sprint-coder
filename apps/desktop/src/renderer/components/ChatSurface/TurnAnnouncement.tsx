@@ -1,6 +1,10 @@
 import { useEffect, useRef } from 'react';
 import type { PersistentStopOutcome } from '@sprint-coder/contracts';
-import { quietWorker } from '../../lib/quiet-worker';
+import {
+  QUIET_TURN_ANNOUNCEMENT,
+  QUIET_WORKER_ANNOUNCEMENT,
+  quietWorker,
+} from '../../lib/quiet-worker';
 import { runningAnnouncement, STAGE_LABEL } from '../../lib/stages';
 import {
   finalStateLabel,
@@ -50,9 +54,9 @@ export function TurnAnnouncement({
       ? turn.stage === 'waiting_approval'
         ? STAGE_LABEL.waiting_approval
         : quiet
-          ? '新しい反応がしばらくありません。待つことも、停止することもできます。'
+          ? QUIET_TURN_ANNOUNCEMENT
           : workerQuiet
-            ? 'Workerから新しい反応がしばらくありません。待つことも、Team画面で止めることもできます。'
+            ? QUIET_WORKER_ANNOUNCEMENT
             : runningAnnouncement(turn, commands)
       : '';
   const region = useRef<HTMLDivElement>(null);
