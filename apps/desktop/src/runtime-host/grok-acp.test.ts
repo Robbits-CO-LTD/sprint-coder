@@ -185,6 +185,25 @@ describe('Grok ACP transport', () => {
     await expect(next).resolves.toBe('current');
   });
 
+  it('leaves an unbounded request open and lets notifications renew a silence bound', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const settled = vi.fn();
+    const unbounded = f.client.request('session/prompt', {}, null);
+    void f.client.request('session/prompt', {}, 180_000, undefined, true).then(settled, settled);
+    for (let elapsed = 0; elapsed < 61; elapsed += 1) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      f.receive({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's' } });
+    }
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(179_999);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalledExactlyOnceWith(expect.any(Error));
+    f.receive({ jsonrpc: '2.0', id: 1, result: 'done' });
+    await expect(unbounded).resolves.toBe('done');
+  });
+
   it.each(['stdin', 'process', 'close'])(
     'settles pending requests on %s failure',
     async (failure) => {

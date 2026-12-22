@@ -365,6 +365,9 @@ export class ExternalAcpRuntime implements ProviderRuntime {
             ],
           },
           180_000,
+          undefined,
+          // The CLI may work for as long as it keeps reporting; only silence ends the request.
+          true,
         ),
       );
       signal.throwIfAborted();

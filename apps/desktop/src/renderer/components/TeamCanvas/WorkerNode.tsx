@@ -15,6 +15,7 @@ import {
 } from '../../lib/team-activity-display';
 import { describeHierarchy } from './placement';
 import { WorkStep } from '../WorkStep';
+import { WorkerQuietNotice } from '../WorkerQuietNotice';
 import {
   executionNeedsAttention,
   workerGlance,
@@ -155,6 +156,7 @@ function WorkerNodeCard({
     newestMessageId,
     worker.liveOutput,
     worker.currentActivity,
+    worker.quietSinceMs,
   ]);
 
   return (
@@ -272,6 +274,7 @@ function WorkerNodeCard({
               )}
           </div>
         )}
+        <WorkerQuietNotice worker={worker} />
         {thread.length === 0 && worker.liveOutput === '' && worker.state !== 'busy' && (
           <p className="w-empty">
             {worker.state === 'done'

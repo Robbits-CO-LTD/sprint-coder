@@ -3,6 +3,7 @@ import { useEffect, useId, useState } from 'react';
 import { STAGE_LABEL, useAppStore, type TurnRuntimeState } from '../store/appStore';
 import { activityLabel } from '../lib/stages';
 import { formatWorkElapsed } from '../lib/format';
+import { quietMinutes, quietWorker } from '../lib/quiet-worker';
 import { teamRunProgress } from '../lib/team-progress';
 import { ChevronDown, Sparkles } from './icons';
 import { ReasoningPanel } from './ReasoningPanel';
@@ -56,6 +57,9 @@ export function RunCard({
   const team = useAppStore((s) => s.teamByTask[taskId]);
   const persistent = usePersistentRunEvidence(taskId, turn, now, persistentHistory);
   const progress = useAppStore((s) => activityLabel(turn, s.commandsByTask[taskId]));
+  const quiet = useAppStore((s) => s.quietTurnByTask[taskId]);
+  const quietSinceMs = isRunning && quiet?.turnId === turn.turnId ? quiet.sinceMs : null;
+  const silentWorker = isRunning && quietSinceMs === null ? quietWorker(team) : null;
 
   useEffect(() => {
     if (!isActive) return;
@@ -162,6 +166,19 @@ export function RunCard({
         </div>
         {!isActive && <span className="run-rule" aria-hidden="true" />}
       </div>
+      {/* Not a live region: TurnAnnouncement says it once, without the ticking minutes. */}
+      {quietSinceMs !== null && (
+        <p className="run-quiet" data-testid="run-card-quiet-notice">
+          {quietMinutes(quietSinceMs, now)}
+          分間、新しい反応がありません。待つことも、停止することもできます。
+        </p>
+      )}
+      {silentWorker !== null && (
+        <p className="run-quiet" data-testid="run-card-quiet-worker">
+          Worker「{silentWorker.role}」から{quietMinutes(silentWorker.quietSinceMs, now)}
+          分間、新しい反応がありません。待つことも、Team画面で止めることもできます。
+        </p>
+      )}
       {expanded && hasReasoning && (
         <div className="run-reasoning">
           <ReasoningPanel

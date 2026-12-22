@@ -2002,6 +2002,7 @@ describe('Team Workers’ desktop control under the Leader’s Turn', () => {
     const coordinator = {
       listWorkerReports: () => [],
       hasBusyWorkers: () => true,
+      quietWorkers: () => [],
     } as unknown as TeamCoordinator;
     registerTeamTools(broker, coordinator, { modelSelectionRequired: () => true });
     registerCommandRunnerTool(broker, runner, withWorkers, MANAGED_EXEC_COMMAND_TOOL, sessions);

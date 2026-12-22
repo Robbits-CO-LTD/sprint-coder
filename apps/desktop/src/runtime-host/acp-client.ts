@@ -34,7 +34,8 @@ export class AcpClient {
     {
       resolve: (value: unknown) => void;
       reject: (error: Error) => void;
-      timer: ReturnType<typeof setTimeout>;
+      timer: ReturnType<typeof setTimeout> | undefined;
+      renewOnNotification: boolean;
       onResult: ((result: unknown, frame: number) => void) | undefined;
     }
   >();
@@ -108,12 +109,16 @@ export class AcpClient {
   /**
    * `onResult` sees a successful result with its frame sequence while that frame is parsed, before
    * later frames of the same chunk and before the returned promise settles.
+   *
+   * `timeoutMs: null` leaves the request to its owner's deadline. With `renewOnNotification` the
+   * timeout measures silence instead of the whole request: every notification starts it again.
    */
   request(
     method: string,
     params: unknown,
-    timeoutMs = 30_000,
+    timeoutMs: number | null = 30_000,
     onResult?: (result: unknown, frame: number) => void,
+    renewOnNotification = false,
   ): Promise<unknown> {
     if (this.ended)
       return Promise.reject(this.errors.failure('transport_closed', 'ACP transport is closed'));
@@ -121,12 +126,15 @@ export class AcpClient {
       return Promise.reject(this.errors.failure('too_many_requests', 'Too many ACP requests'));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(this.errors.failure('request_timeout', 'ACP request timed out'));
-      }, timeoutMs);
-      timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer, onResult });
+      const timer =
+        timeoutMs === null
+          ? undefined
+          : setTimeout(() => {
+              this.pending.delete(id);
+              reject(this.errors.failure('request_timeout', 'ACP request timed out'));
+            }, timeoutMs);
+      timer?.unref?.();
+      this.pending.set(id, { resolve, reject, timer, onResult, renewOnNotification });
       this.write({ jsonrpc: '2.0', id, method, params });
     });
   }
@@ -178,6 +186,8 @@ export class AcpClient {
           });
         return;
       }
+      for (const request of this.pending.values())
+        if (request.renewOnNotification) request.timer?.refresh();
       try {
         this.notify(method, message['params']);
       } catch (error) {

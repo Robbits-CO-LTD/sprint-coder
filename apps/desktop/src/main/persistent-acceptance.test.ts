@@ -49,6 +49,29 @@ function fixture(kind = 'codex', state = 'executing') {
   return store;
 }
 
+it('reports the silence of a live Turn as status only, never as its end', async () => {
+  const store = fixture();
+  const status = vi.fn();
+  const publish = vi.fn();
+  const router = Object.assign(Object.create(IpcRouter.prototype), {
+    mailbox: new TaskMailbox(),
+    persistence: store,
+    turnRuntimes: new Map([['turn', 'codex']]),
+    canceledRuntimeTurns: new Set(),
+    pushRuntimeStatus: status,
+    publish,
+  });
+  router.handleRuntimeEvent('codex', 'task', 'turn', { type: 'quiet', sinceMs: 1000 });
+  router.handleRuntimeEvent('codex', 'task', 'turn', { type: 'quiet', sinceMs: null });
+  await vi.waitFor(() => expect(status).toHaveBeenCalledTimes(2));
+  expect(status.mock.calls.map(([value]) => [value.state, value.quietSinceMs])).toEqual([
+    ['running', 1000],
+    ['running', null],
+  ]);
+  expect(publish).not.toHaveBeenCalled();
+  expect(db.prepare('SELECT state FROM turns').get()).toEqual({ state: 'executing' });
+});
+
 describe('persistent CLI acceptance recording', () => {
   it('records and publishes the correlated execution once in task sequence', async () => {
     const store = fixture();

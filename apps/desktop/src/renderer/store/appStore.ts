@@ -350,6 +350,8 @@ type AppState = {
   runtimeStatus: RuntimeStatus | null;
   persistentToken: string | null;
   persistentTurnByTask: Record<string, string | undefined>;
+  /** The Turn whose live CLI has gone silent, and since when. Never persisted. */
+  quietTurnByTask: Record<string, { turnId: string; sinceMs: number } | undefined>;
   receiveRuntimeStatus(status: RuntimeStatus): void;
   setPersistent(enabled: boolean): void;
   /** Persisted updater health. Raw updater errors and local paths never cross into Renderer. */
@@ -2071,8 +2073,9 @@ export const useAppStore = create<AppState>((set, get) => {
     projectMultiFolderUx: true,
     runtimeStatus: null,
     persistentTurnByTask: {},
+    quietTurnByTask: {},
     receiveRuntimeStatus(runtimeStatus) {
-      const { taskId, turnId } = runtimeStatus;
+      const { taskId, turnId, quietSinceMs } = runtimeStatus;
       set((state) => ({
         runtimeStatus,
         ...(runtimeStatus.persistentAccepted &&
@@ -2081,6 +2084,14 @@ export const useAppStore = create<AppState>((set, get) => {
         taskId &&
         turnId
           ? { persistentTurnByTask: { ...state.persistentTurnByTask, [taskId]: turnId } }
+          : {}),
+        ...(quietSinceMs !== undefined && taskId && turnId
+          ? {
+              quietTurnByTask: {
+                ...state.quietTurnByTask,
+                [taskId]: quietSinceMs === null ? undefined : { turnId, sinceMs: quietSinceMs },
+              },
+            }
           : {}),
       }));
     },

@@ -730,6 +730,8 @@ export const workerSummarySchema = z
     managerPolicy: managerPolicySchema.nullable(),
     liveOutput: z.string().max(20_000),
     reasoningActive: z.boolean(),
+    /** The Worker's live CLI has been silent since this time. Absent while it is speaking. */
+    quietSinceMs: z.number().int().positive().optional(),
     /** The newest steps of the Worker's work log, oldest first. Optional for older producers. */
     activityLog: z.array(workerActivityEntrySchema).max(40).optional(),
     /**
@@ -5615,6 +5617,8 @@ export const runtimeStatusSchema = z
     kind: runtimeKindSchema,
     persistentAccepted: z.literal(true).optional(),
     persistentDeadlineAtMs: z.number().int().positive().optional(),
+    /** The Turn's live CLI has been silent since this time; null once it speaks again. */
+    quietSinceMs: z.number().int().positive().nullable().optional(),
     state: runtimeConnectionStateSchema,
     taskId: idSchema.nullable(),
     turnId: idSchema.nullable().default(null),

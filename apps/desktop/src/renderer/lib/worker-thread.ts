@@ -107,7 +107,7 @@ export type WorkerGlance = { state: string; line: string };
 
 type GlanceWorker = Pick<
   WorkerSummary,
-  'id' | 'state' | 'reasoningActive' | 'currentActivity' | 'liveOutput'
+  'id' | 'state' | 'reasoningActive' | 'quietSinceMs' | 'currentActivity' | 'liveOutput'
 >;
 
 const GLANCE_LINE_CHARS = 160;
@@ -225,6 +225,8 @@ export function workerGlance(
   }
   const state = glanceState(worker);
   const busy = worker.state === 'busy';
+  if (busy && worker.quietSinceMs !== undefined)
+    return { state: '反応待ち', line: 'しばらく新しい反応がありません' };
   if (busy && worker.currentActivity !== null)
     return { state, line: workStepLabel(worker.currentActivity) };
   if (busy && worker.liveOutput.trim() !== '')
