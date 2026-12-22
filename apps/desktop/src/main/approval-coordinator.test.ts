@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ToolRegistry,
   createToolDefinition,
@@ -3711,3 +3711,157 @@ it.each(['ask', 'auto'] as const)(
     }
   },
 );
+
+describe('ApprovalCoordinator closing a card nobody answers', () => {
+  const MINUTE = 60_000;
+  const request = (providerName: string, callId = 'call-1', turnId = 'turn-1') =>
+    ({
+      context: { ...toolContext, turnId },
+      callId,
+      entry: {
+        ...REQUEST_USER_INPUT_TOOL,
+        providerName,
+        requiredCapabilities: ['network.fetch'],
+      },
+      input: { question: callId, choices: ['a', 'b'] },
+    }) as unknown as ToolAuthorizationRequest;
+
+  async function raise(
+    accessPreset: AccessPreset,
+    providerName = 'approval_fetch',
+    signal?: AbortSignal,
+  ) {
+    const harness = createHarness({ accessPreset });
+    const settled = vi.fn();
+    const pending = harness.coordinator.authorizeTool(
+      request(providerName),
+      signal === undefined ? undefined : { signal },
+    );
+    void pending.then(settled, settled);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(harness.published).toHaveLength(1);
+    return { harness, settled, pending, card: harness.published[0]! };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ['auto', 'approval_fetch', 10, 'approval_unanswered'],
+    ['full', 'approval_fetch', 10, 'approval_unanswered'],
+    ['auto', 'request_user_input', 5, 'user_choice_unanswered'],
+    ['full', 'request_user_input', 5, 'user_choice_unanswered'],
+  ] as const)('under %s closes %s after %i minutes', async (preset, tool, minutes, reason) => {
+    const { harness, settled, card } = await raise(preset, tool);
+    await vi.advanceTimersByTimeAsync(minutes * MINUTE - 1);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalledExactlyOnceWith({ decision: 'deny', reason });
+    expect(harness.persistence.approvals.get(card.id)).toMatchObject({
+      state: 'canceled',
+      decision: null,
+    });
+    expect(harness.published.at(-1)).toMatchObject({ id: card.id, state: 'canceled' });
+    // A late press grants nothing.
+    expect(() => harness.coordinator.resolve(resolveCommand(card, 'allow_task'))).toThrow();
+    expect(harness.persistence.grants).toEqual([]);
+    expect(settled).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['approval_fetch', 'request_user_input'])('never closes %s under Ask', async (tool) => {
+    const { settled, harness } = await raise('ask', tool);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(24 * 60 * MINUTE);
+    expect(settled).not.toHaveBeenCalled();
+    harness.coordinator.dispose();
+  });
+
+  it('closes only the card whose time came', async () => {
+    const { harness, settled, card } = await raise('auto');
+    await vi.advanceTimersByTimeAsync(4 * MINUTE);
+    const other = vi.fn();
+    void harness.coordinator.authorizeTool(request('approval_fetch', 'call-2')).then(other);
+    await vi.advanceTimersByTimeAsync(6 * MINUTE);
+    expect(settled).toHaveBeenCalledOnce();
+    expect(other).not.toHaveBeenCalled();
+    expect(harness.persistence.listPendingApprovals('task-1').map(({ id }) => id)).not.toContain(
+      card.id,
+    );
+    expect(harness.persistence.listPendingApprovals('task-1')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(4 * MINUTE);
+    expect(other).toHaveBeenCalledExactlyOnceWith({
+      decision: 'deny',
+      reason: 'approval_unanswered',
+    });
+  });
+
+  it.each(['allow', 'deny', 'call abort', 'turn end', 'policy change', 'shutdown'] as const)(
+    'settles once and leaves no clock when %s comes at the last moment',
+    async (path) => {
+      const abort = new AbortController();
+      const { harness, settled, card } = await raise('auto', 'approval_fetch', abort.signal);
+      await vi.advanceTimersByTimeAsync(10 * MINUTE - 1);
+      if (path === 'allow') harness.coordinator.resolve(resolveCommand(card, 'allow_once'));
+      else if (path === 'deny') harness.coordinator.resolve(resolveCommand(card, 'deny'));
+      else if (path === 'call abort') abort.abort(new Error('stopped'));
+      else if (path === 'turn end') harness.coordinator.turnEnded('task-1', 'turn-1', 'canceled');
+      else if (path === 'policy change') harness.coordinator.policyEpochChanged('task-1', 8);
+      else harness.coordinator.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(20 * MINUTE);
+      expect(settled).toHaveBeenCalledOnce();
+      if (path === 'allow')
+        expect(settled).toHaveBeenCalledWith(expect.objectContaining({ decision: 'allow' }));
+      else expect(settled).not.toHaveBeenCalledWith(expect.objectContaining({ decision: 'allow' }));
+      expect(
+        harness.persistence.timeline.filter((entry) => entry.startsWith('cancel-attempt:')),
+      ).toHaveLength(path === 'call abort' ? 1 : 0);
+    },
+  );
+
+  it.each(['press', 'call abort', 'turn end'] as const)(
+    'does not run or settle again when %s comes just after the clock',
+    async (path) => {
+      const abort = new AbortController();
+      const { harness, settled, card } = await raise('auto', 'approval_fetch', abort.signal);
+      vi.advanceTimersByTime(10 * MINUTE);
+      // Same tick as the clock, before the waiting call has seen its answer.
+      if (path === 'press')
+        expect(() => harness.coordinator.resolve(resolveCommand(card, 'allow_once'))).toThrow();
+      else if (path === 'call abort') abort.abort(new Error('stopped'));
+      else harness.coordinator.turnEnded('task-1', 'turn-1', 'canceled');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toHaveBeenCalledExactlyOnceWith({
+        decision: 'deny',
+        reason: 'approval_unanswered',
+      });
+      expect(harness.persistence.approvals.get(card.id)).toMatchObject({ state: 'canceled' });
+    },
+  );
+
+  it('does not let a press through when the clock could not record its cancellation', async () => {
+    const { harness, settled, card } = await raise('auto');
+    harness.persistence.failCancellation = true;
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(settled).toHaveBeenCalledExactlyOnceWith({
+      decision: 'deny',
+      reason: 'approval_unanswered',
+    });
+    expect(() => harness.coordinator.resolve(resolveCommand(card, 'allow_once'))).toThrow(
+      'APPROVAL_CANCELED',
+    );
+  });
+
+  it('tells the agent what to do next', () => {
+    expect(describeToolDenial('approval_unanswered')).toContain(
+      '同じ許可をもう一度求めず、残りの作業を進め',
+    );
+    expect(describeToolDenial('user_choice_unanswered')).toContain('後から変えられる選択で進め');
+    expect(describeToolDenial('approval_deny')).toContain('同じ操作を繰り返さず');
+  });
+});

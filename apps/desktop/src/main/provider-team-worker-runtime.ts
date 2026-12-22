@@ -4,7 +4,14 @@ import {
   type WorkspaceRuleReadPolicy,
 } from './prompt-context';
 import { randomUUID } from 'node:crypto';
-import { formatProviderToolResult, providerWorkspaceToolFailure } from './provider-tool-result';
+import {
+  formatProviderToolResult,
+  providerWorkspaceToolFailure,
+  sendable,
+  sendableContext,
+  sendableModelRound,
+  sendableTeamText,
+} from './provider-tool-result';
 import { isExternalAcpConnection } from './external-acp-profile';
 import { assertNotRetiredManagedLocal } from './retired-managed-local';
 import type {
@@ -224,9 +231,11 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
       throw new Error('Provider Worker Connection does not match its requested Provider');
     const executionId = input.executionId ?? input.envelope.deliveryId;
     const inheritedContext = reserveTeamWorkerContext(
-      applyWorkerContextInheritance(
-        input.worker,
-        this.deps.contextFor?.(input.worker, input.executionId) ?? emptyPreparedContext(),
+      sendableContext(
+        applyWorkerContextInheritance(
+          input.worker,
+          this.deps.contextFor?.(input.worker, input.executionId) ?? emptyPreparedContext(),
+        ),
       ),
     );
     if (input.worker.writeCapable && (!externalCli || !this.deps.openCliWorkspace))
@@ -480,8 +489,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
 
         messages.push({
           role: 'assistant',
-          content: roundOutput.join(''),
-          toolCalls: roundToolCalls,
+          ...sendableModelRound(roundOutput.join(''), roundToolCalls),
         });
         for (const toolCall of roundToolCalls) {
           controller.signal.throwIfAborted();
@@ -532,16 +540,19 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
               toolResult = providerWorkspaceToolFailure(error);
             }
           } else
-            toolResult = JSON.stringify(
-              (await this.deps.executeManagerTool({
-                worker: input.worker,
-                name: toolCall.name,
-                input: toolCall.input,
-                signal: controller.signal,
-                reportCursor,
-                modelCatalogAudit,
-                ...(input.executionId === undefined ? {} : { executionId: input.executionId }),
-              })) ?? null,
+            toolResult = sendable(
+              toolCall.name,
+              JSON.stringify(
+                (await this.deps.executeManagerTool({
+                  worker: input.worker,
+                  name: toolCall.name,
+                  input: toolCall.input,
+                  signal: controller.signal,
+                  reportCursor,
+                  modelCatalogAudit,
+                  ...(input.executionId === undefined ? {} : { executionId: input.executionId }),
+                })) ?? null,
+              ),
             );
           input.onEvent?.({
             type: 'activity',
@@ -716,7 +727,7 @@ function workerPrompt(
     `あなたはチームの「${worker.role}」担当Workerです。`,
     `あなたのAgent ID: ${worker.id}`,
     `親Agent ID: ${worker.parentAgentId ?? 'Leader'}`,
-    worker.objective === null ? '' : `目的: ${worker.objective}`,
+    worker.objective === null ? '' : `目的: ${sendableTeamText(worker.objective)}`,
     `Context継承: ${worker.contextInheritancePolicy}`,
     externalCli
       ? 'Workspaceの操作はこの実行に渡されたSprint Coderのツールを使います。'
@@ -725,8 +736,8 @@ function workerPrompt(
     '以下の依頼を実行し、結果を日本語で簡潔に報告してください。',
     formatPriorTeamConversation(priorConversation),
     '',
-    `依頼: ${content}`,
-    workerCriteriaPrompt(doneCriteria ?? []),
+    `依頼: ${sendableTeamText(content)}`,
+    workerCriteriaPrompt((doneCriteria ?? []).map(sendableTeamText)),
   ]
     .filter((line) => line !== '')
     .join('\n');
@@ -742,7 +753,7 @@ function formatPriorTeamConversation(
     'この内容を取得し直すためにTeamツールを呼ぶ必要はありません。',
     ...conversation.map(
       (item) =>
-        `[${item.direction === 'received' ? '受信' : '送信'} / ${item.role}]\n${item.content}`,
+        `[${item.direction === 'received' ? '受信' : '送信'} / ${item.role}]\n${sendableTeamText(item.content)}`,
     ),
   ].join('\n\n');
 }

@@ -41,6 +41,7 @@ import {
   injectPromptGuidance,
 } from './prompt-context';
 import { readWorkerCriteriaReport, workerCriteriaPrompt } from './team-worker-criteria';
+import { sendableContext, sendableTeamText } from './provider-tool-result';
 import type { ApprovalWaitObserver } from './tool-broker';
 import { workerWriteLimitNotice, workspaceWriteLimitsFromTools } from './workspace-write-limits';
 
@@ -397,9 +398,11 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
         : 'read-only';
     const writeScope = requestedWriteScope === 'full' ? 'workspace-write' : requestedWriteScope;
     const context = reserveTeamWorkerContext(
-      applyWorkerContextInheritance(
-        input.worker,
-        this.deps.contextFor?.(input.worker, input.executionId) ?? emptyPreparedContext(),
+      sendableContext(
+        applyWorkerContextInheritance(
+          input.worker,
+          this.deps.contextFor?.(input.worker, input.executionId) ?? emptyPreparedContext(),
+        ),
       ),
     );
     const startedAt = Date.now();
@@ -1276,7 +1279,7 @@ function buildWorkerPrompt(
     `あなたはチームの「${input.worker.role}」担当Workerです。`,
     `あなたのAgent ID: ${input.worker.id}`,
     `親Agent ID: ${input.worker.parentAgentId ?? 'Leader'}`,
-    input.worker.objective === null ? '' : `目的: ${input.worker.objective}`,
+    input.worker.objective === null ? '' : `目的: ${sendableTeamText(input.worker.objective)}`,
     `Context継承: ${input.worker.contextInheritancePolicy}`,
     `Workspace書き込み: ${writable ? '隔離範囲内で可' : '禁止（読み取り専用）'}`,
     writable ? writeLimitNotice : '',
@@ -1294,8 +1297,8 @@ function buildWorkerPrompt(
     '以下のLeaderからの依頼に対応し、結果を日本語で簡潔に報告してください。',
     formatPriorTeamConversation(input.priorConversation),
     '',
-    `依頼: ${input.content}`,
-    workerCriteriaPrompt(input.doneCriteria ?? []),
+    `依頼: ${sendableTeamText(input.content)}`,
+    workerCriteriaPrompt((input.doneCriteria ?? []).map(sendableTeamText)),
   ]
     .filter((line) => line !== '')
     .join('\n');
@@ -1311,7 +1314,7 @@ export function formatPriorTeamConversation(
     'この内容を取得し直すためにTeamツールを呼ぶ必要はありません。',
     ...conversation.map(
       (item) =>
-        `[${item.direction === 'received' ? '受信' : '送信'} / ${item.role}]\n${item.content}`,
+        `[${item.direction === 'received' ? '受信' : '送信'} / ${item.role}]\n${sendableTeamText(item.content)}`,
     ),
   ].join('\n\n');
 }

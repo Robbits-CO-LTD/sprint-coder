@@ -703,30 +703,7 @@ export function contextFragmentsForRuntime(
   return [...fragments];
 }
 
-export function providerMessagesForEgressPolicy(
-  messages: ProviderExecutionRequest['messages'],
-): readonly unknown[] {
-  return messages.map((message) => ({
-    ...message,
-    ...(message.toolCallId === undefined ? {} : { toolCallId: 'provider-tool-call-id' }),
-    ...(message.toolCalls === undefined
-      ? {}
-      : {
-          toolCalls: message.toolCalls.map((toolCall) => ({
-            ...toolCall,
-            callId: 'provider-tool-call-id',
-          })),
-        }),
-    ...(message.inlineImages === undefined
-      ? {}
-      : {
-          inlineImages: message.inlineImages.map(({ mimeType }) => ({
-            mimeType,
-            bytes: 'redacted-image-bytes',
-          })),
-        }),
-  }));
-}
+export { providerMessagesForEgressPolicy };
 
 export function providerMessagesFromContext(
   fragments: PreparedContext['fragments'],
@@ -846,6 +823,7 @@ import {
   authorizeGrokProviderEgress,
   authorizeOfficialApiProviderEgress,
   describeProviderEgressDenial,
+  providerMessagesForEgressPolicy,
   dispatchAfterCodexProviderEgress,
   dispatchAfterClaudeProviderEgress,
   dispatchAfterGrokProviderEgress,
@@ -856,6 +834,8 @@ import { RetryableActionRegistry } from './retryable-action';
 import { createStreamingSecretRedactor } from './secret-redactor';
 import {
   formatProviderToolResult,
+  sendableContext,
+  sendableModelRound,
   redactProviderCommandFailure,
   providerToolErrorContent,
   providerWorkspaceToolFailure,
@@ -6849,6 +6829,20 @@ export class IpcRouter {
       externalReadAuthorizationFacts(request.input) !== undefined &&
       facts.resource.kind === 'external-path' &&
       facts.resource.classification === 'external';
+    // Auto gives the Provider the masked copy instead of asking about each file: the person could
+    // only allow that same copy. Credential files and protected places are denied before this grant.
+    const automaticRedactedRead =
+      preset === 'auto' &&
+      capability === 'workspace.read' &&
+      facts.resource.kind === 'provider-disclosure' &&
+      facts.resource.pathClassification === 'workspace';
+    const automaticAuditReason = automaticCommand
+      ? AUTO_SANDBOX_COMMAND
+      : automaticExternalRead
+        ? AUTO_EXTERNAL_READ
+        : automaticRedactedRead
+          ? AUTO_REDACTED_READ
+          : undefined;
     const evaluationInput: Parameters<PermissionBroker['evaluate']>[0] = {
       taskId: request.context.taskId,
       turnId: request.context.turnId,
@@ -6861,14 +6855,14 @@ export class IpcRouter {
         }),
       },
       basePolicy: {
-        ...(automaticCommand || automaticExternalRead
+        ...(automaticAuditReason !== undefined
           ? {
               allowRules: [
                 {
                   capability,
                   resourceSet: facts.resourceSet,
                   operations: [facts.operation],
-                  auditReason: automaticCommand ? AUTO_SANDBOX_COMMAND : AUTO_EXTERNAL_READ,
+                  auditReason: automaticAuditReason,
                 },
               ],
             }
@@ -10097,7 +10091,7 @@ export class IpcRouter {
       this.teamSkillExpectedTurns.add(turnId);
       this.teamSkillResolutionByTurn.set(turnId, BUILTIN_TEAM_SKILL_AUDIT);
     }
-    return prepared;
+    return sendableContext(prepared);
   }
 
   private acknowledgeRuntimeContext(
@@ -12073,7 +12067,10 @@ export class IpcRouter {
             this.teamCoordinator.hasUnfinishedTeamWork(taskId),
           )
         ) {
-          messages.push({ role: 'assistant', content: roundOutput.join('') });
+          messages.push({
+            role: 'assistant',
+            content: sendableModelRound(roundOutput.join(''), []).content,
+          });
           messages.push({
             role: 'system',
             content:
@@ -12103,8 +12100,7 @@ export class IpcRouter {
         }
         messages.push({
           role: 'assistant',
-          content: roundOutput.join(''),
-          toolCalls: roundToolCalls,
+          ...sendableModelRound(roundOutput.join(''), roundToolCalls),
         });
         const invalidToolCall = roundToolCalls.find((toolCall) => {
           const definition = roundTools.find(({ name }) => name === toolCall.name);
@@ -13801,6 +13797,7 @@ export function autoPermissionDecisionSource(input: {
   if (input.reviewed) return 'reviewer';
   return input.evaluationReason === AUTO_SANDBOX_COMMAND ||
     input.evaluationReason === AUTO_EXTERNAL_READ ||
+    input.evaluationReason === AUTO_REDACTED_READ ||
     input.evaluationReason === 'preset_auto_safe' ||
     input.evaluationReason === AUTO_PRESET_WORKSPACE_EDIT_AUDIT_REASON
     ? 'narrow_allow'
@@ -13809,9 +13806,10 @@ export function autoPermissionDecisionSource(input: {
 
 /**
  * Disclosing a Workspace file to the Provider is asked about per file, because the classifier
- * cannot prove the redacted bytes are safe. The one exception is a Task on the Full preset, where
- * the policy engine has already allowed this exact disclosure lane (`preset_full_disclosure`) and
- * asking again would only repeat a question the user answered when they chose Full access.
+ * cannot prove the redacted bytes are safe. The exceptions are a Task on the Full preset
+ * (`preset_full_disclosure`) and one on Auto (`preset_auto_redacted_read`), where the policy engine
+ * has already allowed this disclosure and asking again would only repeat a question the user
+ * answered when they chose the preset. Both still disclose the masked copy only.
  */
 export function providerDisclosureRequiresExplicitApproval(input: {
   capability: Capability;
@@ -13821,7 +13819,8 @@ export function providerDisclosureRequiresExplicitApproval(input: {
   return (
     input.capability === 'workspace.read' &&
     input.hasDisclosure &&
-    input.evaluationReason !== FULL_PRESET_DISCLOSURE_AUDIT_REASON
+    input.evaluationReason !== FULL_PRESET_DISCLOSURE_AUDIT_REASON &&
+    input.evaluationReason !== AUTO_REDACTED_READ
   );
 }
 
@@ -13831,6 +13830,7 @@ export function providerDisclosureRequiresExplicitApproval(input: {
  */
 const AUTO_SANDBOX_COMMAND = 'preset_auto_sandboxed_command';
 const AUTO_EXTERNAL_READ = 'preset_auto_external_read';
+const AUTO_REDACTED_READ = 'preset_auto_redacted_read';
 export function requireExplicitProviderCommandApproval(
   decision: ToolAuthorizationDecision,
   providerProcessAuthority: boolean,

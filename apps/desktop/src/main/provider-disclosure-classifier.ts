@@ -1,8 +1,20 @@
 import { createHash } from 'node:crypto';
 import { basename } from 'node:path';
-import { PRIVATE_KEY_BEGIN, redactSecrets } from './secret-redactor';
+import {
+  findCredentialLabels,
+  hideHarmlessLabels,
+  isCodeFile,
+  maskValues,
+  type CredentialText,
+} from './code-credential-values';
+import {
+  CREDENTIAL_FIELD,
+  CREDENTIAL_NAME,
+  PRIVATE_KEY_BEGIN,
+  redactSecrets,
+} from './secret-redactor';
 
-export const PROVIDER_DISCLOSURE_CLASSIFIER_VERSION = 'provider-disclosure-v6';
+export const PROVIDER_DISCLOSURE_CLASSIFIER_VERSION = 'provider-disclosure-v7';
 
 export type ProviderDisclosureClassification = 'safe' | 'sensitive' | 'uncertain';
 
@@ -18,14 +30,22 @@ export type ProviderDisclosureAssessment = Readonly<{
 
 const CREDENTIAL_FILENAME =
   /^(?:\.env(?:\..+)?|\.npmrc|\.pypirc|\.netrc|credentials?|secrets?(?:\..+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|service[-_.]?account(?:\.json)?)$/iu;
-const URI_USERINFO = /\b([a-z][a-z0-9+.-]{0,31}:\/\/)([^\s/@:]{1,256})(?::([^\s/@]{0,256}))?@/giu;
+// A user name this app already masked (`://[REDACTED]@`) is not one.
+const URI_USERINFO =
+  /\b([a-z][a-z0-9+.-]{0,31}:\/\/)(?!\[REDACTED\]@)([^\s/@:]{1,256})(?::([^\s/@]{0,256}))?@/giu;
+/**
+ * A private key whose end is missing: nothing after it can be told from the key. Code that only looks
+ * for the marker (`includes('-----BEGIN PRIVATE KEY-----')`) loses the marker alone.
+ */
+const OPEN_PRIVATE_KEY = new RegExp(
+  `${PRIVATE_KEY_BEGIN.source}(?:(?=["'\`]\\s*[)\\];])|[^]*)`,
+  'giu',
+);
 const SLACK_TOKEN = /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/gu;
 const GITLAB_TOKEN = /\bglpat-[A-Za-z0-9_-]{10,}\b/gu;
 const PROVIDER_TOKEN =
   /\b(?:sk-(?:ant|proj)-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{20,})\b/gu;
 const COOKIE_VALUE = /(?<![a-z0-9_-])(?:set-cookie|cookie)\s*[:=]\s*[^\r\n]{8,}/giu;
-const STRUCTURED_CREDENTIAL_FIELD =
-  /["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|password|passwd|client[_-]?secret|private[_-]?key|cookie)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]{4,})/giu;
 /**
  * A URL whose path is itself the credential: anyone holding it can post as the hook or the bot.
  * Named by its host and path shape, so it is stopped without guessing at how random it looks. The
@@ -55,7 +75,22 @@ export function assessProviderDisclosure(
   content: string,
   relativePath?: string,
 ): ProviderDisclosureAssessment {
-  return assessDisclosure(content, relativePath, true);
+  return assessDisclosure(content, relativePath, true, isCodeFile(relativePath) ? 'code' : 'plain');
+}
+
+/**
+ * Text as the send's secret scan reads it, by who wrote it: what Main already judged for this
+ * Provider (`read_file`, `search_workspace`), what the model wrote, or anything else. Labels that
+ * hold no value are hidden from the scan.
+ */
+export function textForEgressScan(content: string, kind: CredentialText): string {
+  return hideHarmlessLabels(content, findCredentialLabels(content, kind, '', true));
+}
+
+/** Text with everything the send's secret scan would stop masked, each value to its end. */
+export function redactForSend(content: string, kind: CredentialText): string {
+  const base = withoutKeys(content);
+  return withoutTokens(maskValues(base, findCredentialLabels(base, kind)));
 }
 
 /**
@@ -65,16 +100,68 @@ export function assessProviderDisclosure(
  * that sent the same conversation again.
  */
 export function assessProviderEgressDisclosure(content: string): ProviderDisclosureAssessment {
-  return assessDisclosure(content, undefined, false);
+  return assessDisclosure(content, undefined, false, 'plain', withoutOwnMasks(content));
 }
 
+/** A mask this app wrote, quoted where the value was. */
+const MASK = '(?:\\[REDACTED[A-Z_]{0,40}\\]|(\\\\*["\'])\\[REDACTED[A-Z_]{0,40}\\]\\2)';
+/**
+ * What shows that a masked value really ended: the line or the text around it does, or a bracket
+ * closes. Anything else after a mask is the rest of a value that was cut at a space or a comma
+ * (`password: correct horse battery`), unless the mask is quoted, as a whole field is.
+ */
+const MASK_ENDED = `(?=${[
+  '[ \\t]*[,;]?[ \\t]*(?:$|[\\r\\n]|\\\\+[nr])',
+  '[,;]?\\\\*["\'`](?:$|[\\s,;:.)}\\]\\\\。、）」|<>])',
+  '[)\\]}<>|*。、）」]+(?![A-Za-z0-9])',
+  '\\.(?:$|[\\s\\\\"])',
+  '(?<=["\'])\\s*(?:[)\\]}]|,\\s*(?:\\\\*["\'])?[\\w.-]+(?:\\\\*["\'])?\\s*:)',
+].join('|')})`;
+const MASKED_FIELD = new RegExp(
+  `${CREDENTIAL_NAME}(?<!cookie(?!["\\\\]))(\\\\*["'])?\\s*[:=]\\s*${MASK}${MASK_ENDED}`,
+  'giu',
+);
+// The cookie rule reads to the end of the line, so a mask counts only when the line ends with it.
+const MASKED_COOKIE = new RegExp(
+  `(?:set-)?cookie\\s*[:=]\\s*\\[REDACTED\\][;,]?(?=\\s*(?:[\\r\\n]|$|\\\\+[nr]|\\\\*["'](?![A-Za-z0-9])))`,
+  'giu',
+);
+
+/** A value this app has already masked is not a secret again (`password:[REDACTED]`). */
+function withoutOwnMasks(content: string): string {
+  if (!content.includes('[REDACTED')) return content;
+  return content.replace(MASKED_COOKIE, 'masked field').replace(MASKED_FIELD, 'masked field');
+}
+
+/** Keys go first: a mask over one of their ends would hide the rest of the key. */
+function withoutKeys(content: string): string {
+  return redactSecrets(content, false).replace(OPEN_PRIVATE_KEY, '[REDACTED_PRIVATE_KEY]');
+}
+
+function withoutTokens(content: string): string {
+  return content
+    .replace(URI_USERINFO, '$1[REDACTED]@')
+    .replace(SLACK_TOKEN, '[REDACTED_SLACK_TOKEN]')
+    .replace(GITLAB_TOKEN, '[REDACTED_GITLAB_TOKEN]')
+    .replace(PROVIDER_TOKEN, '[REDACTED_PROVIDER_TOKEN]')
+    .replace(WEBHOOK_URL, '$1[REDACTED_WEBHOOK]')
+    .replace(BASIC_AUTHORIZATION, '$1[REDACTED]')
+    .replace(SERVICE_TOKEN, '[REDACTED_TOKEN]');
+}
+
+/** `scanned` is the content as the label rules read it, when that is not decided by its kind. */
 function assessDisclosure(
   content: string,
   relativePath: string | undefined,
   scanEntropy: boolean,
+  kind: CredentialText,
+  scanned?: string,
 ): ProviderDisclosureAssessment {
   const reasons = new Set<string>();
-  const baselineRedacted = redactSecrets(content);
+  const base = withoutKeys(content);
+  const found = kind === 'plain' ? undefined : findCredentialLabels(base, kind, relativePath);
+  const labels = scanned ?? (found === undefined ? content : hideHarmlessLabels(base, found));
+  if (kind === 'code' && found!.some(({ harmless }) => !harmless)) reasons.add('credential-field');
   if (relativePath !== undefined && CREDENTIAL_FILENAME.test(basename(relativePath)))
     reasons.add('credential-prone-filename');
   if (matches(URI_USERINFO, content)) reasons.add('uri-userinfo');
@@ -82,12 +169,13 @@ function assessDisclosure(
   if (matches(SLACK_TOKEN, content)) reasons.add('slack-token');
   if (matches(GITLAB_TOKEN, content)) reasons.add('gitlab-token');
   if (PRIVATE_KEY_BEGIN.test(content)) reasons.add('private-key');
-  if (matches(COOKIE_VALUE, content)) reasons.add('cookie');
-  if (matches(STRUCTURED_CREDENTIAL_FIELD, content)) reasons.add('credential-field');
+  if (matches(COOKIE_VALUE, labels)) reasons.add('cookie');
+  if (matches(CREDENTIAL_FIELD, labels)) reasons.add('credential-field');
   if (matches(WEBHOOK_URL, content)) reasons.add('webhook-url');
   if (matches(BASIC_AUTHORIZATION, content)) reasons.add('authorization-header');
   if (matches(SERVICE_TOKEN, content)) reasons.add('service-token');
-  if (baselineRedacted !== content) reasons.add('known-secret-pattern');
+  if (redactSecrets(content, false) !== content || redactSecrets(labels) !== labels)
+    reasons.add('known-secret-pattern');
 
   const contentDocumentSpans = ordinaryDocumentSpans(content, relativePath);
   const highEntropy =
@@ -103,19 +191,9 @@ function assessDisclosure(
     : reasons.has('credential-prone-filename')
       ? 'uncertain'
       : 'safe';
-  let redactedContent = baselineRedacted
-    .replace(URI_USERINFO, '$1[REDACTED]@')
-    .replace(SLACK_TOKEN, '[REDACTED_SLACK_TOKEN]')
-    .replace(GITLAB_TOKEN, '[REDACTED_GITLAB_TOKEN]')
-    .replace(PROVIDER_TOKEN, '[REDACTED_PROVIDER_TOKEN]')
-    .replace(COOKIE_VALUE, (value) => `${value.slice(0, value.search(/[:=]/u) + 1)}[REDACTED]`)
-    .replace(STRUCTURED_CREDENTIAL_FIELD, (value) => {
-      const separator = value.search(/[:=]/u);
-      return separator < 0 ? '[REDACTED_CREDENTIAL]' : `${value.slice(0, separator + 1)}[REDACTED]`;
-    })
-    .replace(WEBHOOK_URL, '$1[REDACTED_WEBHOOK]')
-    .replace(BASIC_AUTHORIZATION, '$1[REDACTED]')
-    .replace(SERVICE_TOKEN, '[REDACTED_TOKEN]');
+  let redactedContent = content;
+  if (directSensitive)
+    redactedContent = withoutTokens(maskValues(base, found ?? findCredentialLabels(base, kind)));
   if (highEntropy) {
     const redactedDocumentSpans = ordinaryDocumentSpans(redactedContent, relativePath);
     redactedContent = redactedContent.replace(ENTROPY_CANDIDATE, (candidate, offset: number) =>

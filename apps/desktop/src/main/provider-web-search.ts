@@ -152,7 +152,10 @@ const omitted = '[秘密情報を含むため保存しませんでした]';
 function safeWebText(text: string): string {
   const { classification, redactedContent } = assessProviderEgressDisclosure(text);
   if (classification === 'safe') return text;
-  return assessProviderEgressDisclosure(redactedContent).classification === 'safe'
+  // The send accepts a labelled mask, but web text is not a file the agent has to go on with, and
+  // the mask may cover only the first word of the value. Such text is still left out entirely.
+  return !/(?:[:=]\s*|:\/\/)\[REDACTED\]/u.test(redactedContent) &&
+    assessProviderEgressDisclosure(redactedContent).classification === 'safe'
     ? redactedContent
     : omitted;
 }

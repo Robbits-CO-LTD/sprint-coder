@@ -18,6 +18,7 @@ import {
 } from './structured-patch';
 import { describeAnchorFailure } from './anchor-failure-message';
 import { isIssuedPathGuard, revalidatePathGuard, type PathGuard } from './path-guard';
+import { assessProviderDisclosure } from './provider-disclosure-classifier';
 
 // The agent's edit tool.
 //
@@ -316,12 +317,15 @@ export async function executeWorkspacePatch(
     // The whole point of the recovery payload: the model is told what is there now and can retry
     // without re-reading. Anything without one falls through as an ordinary failure.
     if (error instanceof PatchValidationError) {
-      const described = describeAnchorFailure(error);
+      const described = describeAnchorFailure(
+        withoutHiddenText(error, revision.content, request.path),
+      );
       throw new WorkspacePatchRejection(described ?? error.message);
     }
     throw error;
   }
   assertApprovedPatchTarget(plan, approvedGuard, 'update');
+  assertNoRedactionWrittenBack(plan);
 
   const saga = await applyPatchSaga(deps, {
     id: (deps.newId ?? randomUUID)(),
@@ -392,6 +396,7 @@ export async function executeWorkspacePatchBatch(
     operations: request.operations,
   });
   assertApprovedBatchTargets(plan, approvedGuards);
+  assertNoRedactionWrittenBack(plan);
   const saga = await applyPatchSaga(deps, {
     id: (deps.newId ?? randomUUID)(),
     taskId: context.taskId,
@@ -433,6 +438,55 @@ export async function executeWorkspacePatchBatch(
       ];
     }),
   };
+}
+
+const HIDDEN_LINE_MESSAGE =
+  '伏せ字 [REDACTED…] を書き込もうとしたため、変更していません。その行を編集範囲から外してやり直してください。';
+
+/**
+ * A failed anchor is answered with the file's current text. The agent that anchored to a masked line
+ * must not get the real line back that way, so text the masked copy does not hold is left out.
+ */
+function withoutHiddenText(
+  error: PatchValidationError,
+  content: string,
+  path: string,
+): PatchValidationError {
+  const nearest = error.recovery?.nearest;
+  if (nearest === undefined || nearest === null) return error;
+  const assessed = assessProviderDisclosure(content, path);
+  if (assessed.classification === 'safe' || assessed.redactedContent.includes(nearest.text))
+    return error;
+  throw new WorkspacePatchRejection(
+    `編集する場所が見つかりません。${nearest.line} 行目の近くには伏せ字 [REDACTED…] にした値があります。その行を編集範囲から外してやり直してください。`,
+  );
+}
+
+/**
+ * The agent read this file with its secrets masked. Writing a mask back would replace the real value
+ * in the file, so a patch that adds one is refused before anything is written. Lines are compared,
+ * not counts: one mask must not be traded for another. A new file, and a file that was shown as it
+ * is, may hold the text for its own reasons.
+ */
+function assertNoRedactionWrittenBack(
+  plan: Awaited<ReturnType<typeof prepareStructuredPatch>>,
+): void {
+  const masked = (text: string): string[] =>
+    text
+      .split(/\r?\n/u)
+      .filter((line) => line.includes('[REDACTED'))
+      .map((line) => line.trim());
+  for (const { path, preImage, postImage } of plan.operations) {
+    if (preImage === null || postImage === null) continue;
+    const before = masked(preImage);
+    const added = masked(postImage).some((line) => {
+      const index = before.indexOf(line);
+      if (index >= 0) before.splice(index, 1);
+      return index < 0;
+    });
+    if (added && assessProviderDisclosure(preImage, path).classification !== 'safe')
+      throw new WorkspacePatchRejection(HIDDEN_LINE_MESSAGE);
+  }
 }
 
 function assertApprovedBatchTargets(

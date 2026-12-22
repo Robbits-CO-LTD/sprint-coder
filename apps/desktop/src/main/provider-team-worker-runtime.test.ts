@@ -16,6 +16,7 @@ import {
 } from './provider-team-worker-runtime';
 import { SCREENSHOT_PICTURE_UNAVAILABLE } from './desktop-control-screenshot';
 import { WorkerEgressDeniedError } from './team-coordinator';
+import { assessProviderEgressDisclosure } from './provider-disclosure-classifier';
 import { normalizeGeminiContentStream } from './gemini-content-stream';
 
 const connection: ProviderConnection = {
@@ -211,6 +212,71 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
       expect(release).toHaveBeenCalledOnce();
     },
   );
+
+  it('masks a Team tool result the next send would stop, so the Manager goes on', async () => {
+    const requests: ProviderExecutionRequest[] = [];
+    const runtime: ProviderRuntime = {
+      verify: vi.fn(),
+      listModels: vi.fn(),
+      cancel: vi.fn(async () => undefined),
+      async *execute(_connection, request) {
+        requests.push(structuredClone(request));
+        if (requests.length === 1) {
+          yield { type: 'tool_call', callId: 'ask', name: 'team_send_message', input: {} };
+          yield { type: 'completed', stopReason: 'tool_calls' };
+          return;
+        }
+        yield { type: 'output_delta', text: 'Done' };
+        yield { type: 'completed', stopReason: 'completed' };
+      },
+    };
+    const adapter = controlledProviderAdapter(runtime, {
+      workerTools: [
+        { name: 'team_send_message', description: 'send', inputSchema: { type: 'object' } },
+      ],
+      executeManagerTool: vi.fn(async () => ({ report: 'password: hunter22 を直しました' })),
+      authorizeEgress: ({ prompt }) =>
+        assessProviderEgressDisclosure(prompt).classification === 'safe',
+    });
+    const result = await adapter.execute({
+      worker: providerWorker(),
+      envelope,
+      content: 'manage',
+      workspaceSet: {
+        primaryRootId: 'root',
+        roots: [{ rootId: 'root', path: '/workspace', label: 'root', role: 'primary' }],
+        digest: 'a'.repeat(64),
+      },
+    });
+    expect(result.completion).toMatchObject({ summary: 'Done' });
+    expect(JSON.stringify(requests[1]!.messages)).toContain('password: [REDACTED]');
+    expect(JSON.stringify(requests[1]!.messages)).not.toContain('hunter22');
+  });
+
+  it('starts a Worker whose request, written by the Manager, names a type or a value', async () => {
+    const prompts: string[] = [];
+    const runtime: ProviderRuntime = {
+      verify: vi.fn(),
+      listModels: vi.fn(),
+      cancel: vi.fn(),
+      async *execute(_connection, request) {
+        prompts.push(workerPromptOf(request));
+        yield { type: 'output_delta', text: 'Done' };
+        yield { type: 'completed', stopReason: 'completed' };
+      },
+    };
+    const adapter = controlledProviderAdapter(runtime, {
+      authorizeEgress: ({ prompt }) =>
+        assessProviderEgressDisclosure(prompt).classification === 'safe',
+    });
+    await adapter.execute({
+      worker: providerWorker(),
+      envelope,
+      content: '「`password: string` を足しました。」 DB_PASSWORD=hunter22 で試す',
+    });
+    expect(prompts[0]).toContain('`password\uff1a string` を足しました');
+    expect(prompts[0]).not.toContain('hunter22');
+  });
 
   it('waits for an in-flight Team tool and model lease cleanup before confirming stop', async () => {
     const tool = deferred<unknown>();

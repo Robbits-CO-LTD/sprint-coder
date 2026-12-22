@@ -68,6 +68,51 @@ if (runsWithElectronAbi)
       ).toBe(false);
       fixture.persistence.close();
     });
+    it('carries masked text and code from an earlier answer, but not from the user', () => {
+      const fixture = createFixture(false);
+      const answer =
+        '`token: getToken()` と `password: string` があります。\npassword:[REDACTED]\n';
+      const input = (content: string, trust: 'assistant' | 'user') => ({
+        broker: new PermissionBroker(fixture.persistence),
+        task: fixture.task,
+        turnId: 'history',
+        prompt: JSON.stringify({ history: content }),
+        context: {
+          ...context,
+          fragments: [
+            {
+              id: 'answer',
+              taskId: fixture.task.id,
+              source: 'history' as const,
+              trust,
+              tokenEstimate: 1,
+              content,
+              createdAt: '2026-09-10T00:00:00.000Z',
+              messageId: null,
+            },
+          ],
+        },
+        now: '2026-09-10T00:00:00.000Z',
+      });
+      for (const authorize of [
+        authorizeCodexProviderEgress,
+        (value: ReturnType<typeof input>) => authorizeOfficialApiProviderEgress(value, 'openai'),
+      ]) {
+        expect(authorize(input(answer, 'assistant')).allowed).toBe(true);
+        expect(authorize(input('password:[REDACTED]\n続き', 'user')).allowed).toBe(true);
+        expect(authorize(input(answer, 'user')).allowed).toBe(false);
+        expect(authorize(input('password: "hunter22"', 'assistant')).allowed).toBe(false);
+        expect(authorize(input('if token == expected:\n', 'assistant')).allowed).toBe(true);
+        // The user fills in the line an earlier answer left open.
+        const open = '次の行を埋めて送ってください。\nDB_PASSWORD=';
+        for (const prompt of [`${open}hunter22x`, JSON.stringify({ request: `${open}hunter22x` })])
+          expect(authorize({ ...input(open, 'assistant'), prompt })).toMatchObject({
+            allowed: false,
+            disclosureReasons: expect.arrayContaining(['credential-field']),
+          });
+      }
+      fixture.persistence.close();
+    });
     it.each([
       { localOnly: true, suffix: '', scanCodes: [] as string[] },
       {

@@ -501,6 +501,18 @@ describe('RuntimeHostTeamWorkerRuntime Manager MCP', () => {
     expect(runtimeHostMock.starts.map(({ kind }) => kind)).toEqual(['claude']);
   });
 
+  it('masks a value in a request that another model wrote, and keeps a type', async () => {
+    runtimeHostMock.starts.length = 0;
+    await runtime({}).execute({
+      worker: worker(false),
+      envelope,
+      content: '`password: string` を足す。\nDB_PASSWORD=hunter22 で試す',
+    });
+    const sent = JSON.stringify(runtimeHostMock.starts[0]!.args);
+    expect(sent).toContain('`password\uff1a string` を足す');
+    expect(sent).not.toContain('hunter22');
+  });
+
   it('does not retry a read-only task after a Team MCP operation may have side effects', async () => {
     runtimeHostMock.starts.length = 0;
     runtimeHostMock.failures.set('claude', {

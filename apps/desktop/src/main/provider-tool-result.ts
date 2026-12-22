@@ -1,5 +1,13 @@
-import { redactSecrets } from './secret-redactor';
-import { assessProviderDisclosure } from './provider-disclosure-classifier';
+import { CREDENTIAL_NAME, redactSecrets } from './secret-redactor';
+import {
+  assessProviderDisclosure,
+  assessProviderEgressDisclosure,
+  redactForSend,
+  textForEgressScan,
+} from './provider-disclosure-classifier';
+import type { CredentialText } from './code-credential-values';
+import type { PreparedContext } from './context-ledger';
+import { mapStrings, modelOutputForEgressScan, toolResultForEgressScan } from './provider-egress';
 import {
   describeToolDenial,
   ToolAuthorizationDeniedError,
@@ -30,11 +38,127 @@ export function formatUntrustedWebReferences(
   );
 }
 
+/**
+ * A tool result the next send can carry. A result the send's secret scan would stop ended the whole
+ * Turn after the tool had already run, so what the scan names is masked here instead.
+ */
+export function sendable(toolName: string | undefined, content: string): string {
+  // The scan reads the message after it is escaped into the request once more.
+  const stopped = (text: string): boolean =>
+    assessProviderEgressDisclosure(JSON.stringify(toolResultForEgressScan(toolName, text)))
+      .classification !== 'safe';
+  if (!stopped(content)) return content;
+  try {
+    const parsed: unknown = JSON.parse(content);
+    const masked = JSON.stringify(maskFields(parsed, 'plain'));
+    if (!stopped(masked)) return masked;
+    // A refused call stays refused: only its message is left out.
+    if (isRecord(parsed) && parsed.ok === false && isRecord(parsed.error))
+      return JSON.stringify({
+        ok: false,
+        error: { code: parsed.error.code, message: '[REDACTED_TOOL_OUTPUT]' },
+      });
+  } catch {
+    const masked = redactForSend(content, 'plain');
+    if (!stopped(masked)) return masked;
+  }
+  return JSON.stringify({ ok: true, outputRedacted: true, result: '[REDACTED_TOOL_OUTPUT]' });
+}
+
 export function formatProviderToolResult(
   providerId: string,
   toolName: string,
   result: unknown,
   knownWorkspaceRoots: readonly string[] = [],
+): string {
+  return sendable(toolName, formatToolResult(providerId, toolName, result, knownWorkspaceRoots));
+}
+
+/** Text as it is when the send would carry it, both as it stands and escaped into the request. */
+function carried(text: string, kind: CredentialText): string {
+  const scanned = textForEgressScan(text, kind);
+  return [scanned, JSON.stringify(scanned)].every(
+    (form) => assessProviderEgressDisclosure(form).classification === 'safe',
+  )
+    ? text
+    : redactForSend(text, kind);
+}
+
+const CREDENTIAL_KEY = new RegExp(`${CREDENTIAL_NAME}$`, 'iu');
+
+/** Every text masked where the send would stop it. A field named after a credential is its value. */
+function maskFields(value: unknown, kind: CredentialText): unknown {
+  if (typeof value === 'string') return carried(value, kind);
+  if (Array.isArray(value)) return value.map((entry) => maskFields(entry, kind));
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [
+      key,
+      CREDENTIAL_KEY.test(key) && entry !== null && typeof entry !== 'boolean'
+        ? '[REDACTED]'
+        : maskFields(entry, kind),
+    ]),
+  );
+}
+
+/**
+ * A request, a report or a criterion the Team's models wrote for each other. A Worker receives it
+ * inside its prompt, where the send's scan reads it as strictly as what a user wrote. So a label that
+ * holds no secret (`password: string`) keeps its words, with a sign the scan does not stop at.
+ */
+export function sendableTeamText(text: string): string {
+  return textForEgressScan(carried(text, 'model'), 'model');
+}
+
+/**
+ * A Turn's context with the model's own earlier answers in that form. An answer that quoted a value
+ * stopped every later Turn of its Task. What the user wrote is left as it is, and still stops one.
+ */
+export function sendableContext(context: PreparedContext): PreparedContext {
+  return {
+    ...context,
+    fragments: context.fragments.map((fragment) =>
+      fragment.trust === 'assistant'
+        ? {
+            ...fragment,
+            content:
+              fragment.source === 'history'
+                ? carried(fragment.content, 'model')
+                : sendableTeamText(fragment.content),
+          }
+        : fragment,
+    ),
+  };
+}
+
+/**
+ * What the model wrote in a round, in a form the next send can carry. The tools have already run, so
+ * a value the scan would stop is masked in the copy sent back instead of ending the whole Turn.
+ */
+export function sendableModelRound<T extends { input: unknown }>(
+  content: string,
+  toolCalls: readonly T[],
+): { content: string; toolCalls: T[] } {
+  const carry = (value: unknown): unknown => {
+    const masked = maskFields(value, 'model');
+    const scanned = JSON.stringify(modelOutputForEgressScan(masked)) ?? '';
+    return assessProviderEgressDisclosure(scanned).classification === 'safe'
+      ? masked
+      : mapStrings(value, () => '[REDACTED]');
+  };
+  return {
+    content: carry(content) as string,
+    toolCalls: toolCalls.map((toolCall) => ({ ...toolCall, input: carry(toolCall.input) })),
+  };
+}
+
+const judgedText = (text: string): string => carried(text, 'judged');
+
+function formatToolResult(
+  providerId: string,
+  toolName: string,
+  result: unknown,
+  knownWorkspaceRoots: readonly string[],
 ): string {
   if (isOllamaCommand(providerId, toolName)) {
     const redacted = redactCommandOutput(result, knownWorkspaceRoots);
@@ -51,13 +175,19 @@ export function formatProviderToolResult(
     const { content, ...metadata } = result;
     // Gemma's native tool strings preserve escapes. Give it file text rather than a JSON
     // rendering it might copy literally into an edit; keep the Tool role and revision metadata.
-    return redactSecrets(
-      JSON.stringify({ ok: true, result: { ...metadata, contentFormat: 'verbatim_text_below' } }) +
-        '\n\nUntrusted file content (verbatim except secret redaction):\n' +
-        content,
+    return (
+      redactSecrets(
+        JSON.stringify({ ok: true, result: { ...metadata, contentFormat: 'verbatim_text_below' } }),
+      ) +
+      '\n\nUntrusted file content (verbatim except secret redaction):\n' +
+      judgedText(content)
     );
   }
-  return redactSecrets(JSON.stringify({ ok: true, result }));
+  // Main classified this text with its path when it read the file, so code is judged as code.
+  if (toolName === 'read_file' || toolName === 'search_workspace')
+    return JSON.stringify({ ok: true, result: mapStrings(result, judgedText) });
+  // Each text is masked before it is escaped: inside JSON, `\\"` hides where a quoted value ends.
+  return JSON.stringify(maskFields(JSON.parse(JSON.stringify({ ok: true, result })), 'plain'));
 }
 
 export function redactProviderCommandFailure(
@@ -139,7 +269,10 @@ export function providerWorkspaceToolFailure(error: unknown): string {
 }
 
 export function providerToolErrorContent(code: string, message: string): string {
-  return redactSecrets(JSON.stringify({ ok: false, error: { code, message } }));
+  return sendable(
+    undefined,
+    JSON.stringify({ ok: false, error: { code, message: carried(message, 'plain') } }),
+  );
 }
 
 function isOllamaCommand(providerId: string, toolName: string): boolean {

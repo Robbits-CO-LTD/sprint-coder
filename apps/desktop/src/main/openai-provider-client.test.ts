@@ -746,6 +746,17 @@ describe('official persistent turn (synthetic HTTP only)', () => {
       gate.mockRestore();
     }
   });
+  it('carries a masked file into the next round', async () => {
+    let round = 0;
+    const { run, turn, post } = setup(async () =>
+      (round += 1) === 1 ? complete('1', deadline, fn('a')) : complete('2', deadline, message),
+    );
+    turn.runTool.mockImplementation(async () =>
+      JSON.stringify({ ok: true, result: { content: 'password = [REDACTED];\nnext' } }),
+    );
+    expect((await run()).status).toBe('completed');
+    expect(post).toHaveBeenCalledTimes(2);
+  });
   it('preserves elapsed turn budget before entering the official client', async () => {
     const { client, turn, stop, post } = setup(async () => complete('1', deadline, message));
     const oldBudget = new ProviderStreamBudget(Date.now() - 1800001);

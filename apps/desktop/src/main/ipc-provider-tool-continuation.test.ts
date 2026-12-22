@@ -5,7 +5,8 @@ import { mkdtemp, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { IpcRouter } from './ipc';
-import { LIST_WORKSPACE_TOOL } from './provider-workspace-tools';
+import { assessProviderDisclosure } from './provider-disclosure-classifier';
+import { LIST_WORKSPACE_TOOL, READ_FILE_TOOL } from './provider-workspace-tools';
 
 vi.mock('electron', () => ({
   app: { isPackaged: false },
@@ -39,6 +40,7 @@ function providerTurnHarness() {
   const providerId = 'localai';
   const registry = new ToolRegistry();
   registry.register(LIST_WORKSPACE_TOOL);
+  registry.register(READ_FILE_TOOL);
   const toolSnapshot = registry.createSnapshot({ providerId, workspaceId: 'workspace-digest' });
   const connection = {
     id: 'profile:localai',
@@ -255,6 +257,70 @@ describe('Provider tool-call continuation (issue #1647)', () => {
       await rm(join(directory, 'sample.txt'), { force: true });
       await rmdir(directory);
     }
+  });
+
+  it('sends the next round with a masked file in it, and never an unmasked secret', async () => {
+    const readCall: CanonicalProviderEvent = {
+      type: 'tool_call',
+      callId: 'read',
+      name: 'read_file',
+      input: { path: 'src/login.ts' },
+    };
+    const run = async (turnId: string, answer: string) => {
+      const harness = providerTurnHarness();
+      // The gate's own rule: a blocked secret scan is refused.
+      harness.router['permissionBroker'] = {
+        evaluate: vi.fn(({ request }: { request: { resource: { secretScan: string } } }) =>
+          request.resource.secretScan === 'clean'
+            ? {
+                decision: 'allow',
+                reason: 'test_allow',
+                policyEpoch: 1,
+                evaluationTrace: [],
+                permit: { id: 'test-permit' },
+              }
+            : { decision: 'deny', reason: 'secret', policyEpoch: 1, evaluationTrace: [] },
+        ),
+        revalidate: vi.fn(() => ({ valid: true, reason: 'test_valid' })),
+      } as never;
+      const { redactedContent } = assessProviderDisclosure(
+        [
+          'type Login = { password: string; clientSecret: string };',
+          'const refreshToken = await load();',
+          'const password = "hunter22";',
+          'const clientSecret = "hunter22";',
+        ].join('\n'),
+        'src/login.ts',
+      );
+      harness.dispatchManagedRuntimeTool.mockImplementation(
+        async () =>
+          ({
+            rootId: 'root',
+            path: 'src/login.ts',
+            revision: { version: 1, tokenId: 'token' },
+            truncated: false,
+            content: redactedContent,
+          }) as never,
+      );
+      await harness.run(turnId, [
+        [text(answer), readCall, completed],
+        [text('Done'), completed],
+      ]);
+      return harness;
+    };
+    const sent = await run('turn-masked', '`password: string` を直します。');
+    expect(sent.requests).toHaveLength(2);
+    const carried = JSON.stringify(sent.requests[1]!.messages);
+    expect(carried).toContain('password: string; clientSecret: string');
+    expect(carried).toContain('password = [REDACTED]');
+    expect(carried).not.toContain('hunter22');
+    expect(sent.textOf('turn-masked')).toContain('Done');
+    expect(sent.router.finishAndAdvance).not.toHaveBeenCalled();
+
+    // The tool has already run, so what the model wrote goes back masked and the Turn goes on.
+    const masked = await run('turn-raw', 'password = "hunter22"');
+    expect(masked.requests).toHaveLength(2);
+    expect(JSON.stringify(masked.requests[1]!.messages)).not.toContain('hunter22');
   });
 
   it('pairs repeated IDs with unique results and delivers the final answer', async () => {

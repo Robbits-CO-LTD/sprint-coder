@@ -1012,3 +1012,133 @@ describe('refusing malformed or unsupported requests', () => {
     ).rejects.toBeInstanceOf(Error);
   });
 });
+
+describe('writing a mask back', () => {
+  const SECRET = 'password=hunter22\nregion=tokyo\n';
+  const message =
+    '伏せ字 [REDACTED…] を書き込もうとしたため、変更していません。その行を編集範囲から外してやり直してください。';
+
+  it('refuses a patch that adds a mask to a file whose secrets were hidden', async () => {
+    const { deps, applied, patchWriteGuard, patchReadGuard } = await harness(SECRET);
+    await expect(
+      executeWorkspacePatch(
+        {
+          path: 'src/a.txt',
+          edits: [
+            {
+              oldText: 'password=hunter22\nregion=tokyo',
+              newText: 'password=[REDACTED]\nregion=osaka',
+            },
+          ],
+        },
+        context,
+        deps,
+        patchWriteGuard,
+        patchReadGuard,
+      ),
+    ).rejects.toMatchObject({ name: 'WorkspacePatchRejection', message });
+    expect(applied).toEqual([]);
+  });
+
+  it('refuses to trade a mask the file really holds for a hidden value', async () => {
+    const { deps, applied, patchWriteGuard, patchReadGuard } = await harness(
+      `# note: [REDACTED] is a mask\n${SECRET}`,
+    );
+    await expect(
+      executeWorkspacePatch(
+        {
+          path: 'src/a.txt',
+          edits: [
+            {
+              oldText: '# note: [REDACTED] is a mask\npassword=hunter22',
+              newText: '# note\npassword=[REDACTED]',
+            },
+          ],
+        },
+        context,
+        deps,
+        patchWriteGuard,
+        patchReadGuard,
+      ),
+    ).rejects.toMatchObject({ name: 'WorkspacePatchRejection', message });
+    expect(applied).toEqual([]);
+  });
+
+  it('does not answer a masked anchor with the real line', async () => {
+    const { deps, patchWriteGuard, patchReadGuard } = await harness(
+      '# settings of the service\npassword=hunter22\nregion=tokyo\nzone=first\n',
+    );
+    const failure = await executeWorkspacePatch(
+      {
+        path: 'src/a.txt',
+        edits: [
+          {
+            oldText: '# settings of the service\npassword=[REDACTED]\nregion=tokyo\nzone=first',
+            newText: 'x',
+          },
+        ],
+      },
+      context,
+      deps,
+      patchWriteGuard,
+      patchReadGuard,
+    ).catch((error: unknown) => error as Error);
+    expect(failure).toMatchObject({ name: 'WorkspacePatchRejection' });
+    expect((failure as Error).message).toContain('その行を編集範囲から外して');
+    expect((failure as Error).message).not.toContain('hunter22');
+  });
+
+  it('refuses it in a batch as well', async () => {
+    const { deps, applied, patchWriteGuard, patchReadGuard } = await harness(SECRET);
+    const { reference } = await deps.revisions.readGuarded({
+      owner: context,
+      guard: patchReadGuard,
+      policyEpoch: 1,
+    });
+    await expect(
+      executeWorkspacePatchBatch(
+        {
+          operations: [
+            {
+              kind: 'update',
+              path: 'src/a.txt',
+              revision: reference,
+              edits: [{ oldText: 'tokyo', newText: '[REDACTED_TOKEN]' }],
+            },
+          ],
+        },
+        context,
+        deps,
+        [patchWriteGuard],
+      ),
+    ).rejects.toMatchObject({ name: 'WorkspacePatchRejection', message });
+    expect(applied).toEqual([]);
+  });
+
+  it.each([
+    ['another line of that file', SECRET, 'tokyo', 'osaka'],
+    ['a safe file that already holds the text', 'a [REDACTED] b\n', 'b', '[REDACTED] c'],
+    ['a line that removes a mask', `${SECRET}[REDACTED]\n`, '[REDACTED]\n', '\n'],
+  ])('still edits %s', async (_label, content, oldText, newText) => {
+    const { deps, applied, patchWriteGuard, patchReadGuard } = await harness(content);
+    await executeWorkspacePatch(
+      { path: 'src/a.txt', edits: [{ oldText, newText }] },
+      context,
+      deps,
+      patchWriteGuard,
+      patchReadGuard,
+    );
+    expect(applied).toHaveLength(1);
+  });
+
+  it('still creates a new file that holds the text', async () => {
+    const { deps, applied, createGuard } = await harness();
+    await executeWorkspaceCreateFile(
+      { path: 'src/new.txt', content: 'password=[REDACTED]\n' },
+      context,
+      deps,
+      createGuard,
+    );
+    expect(applied).toHaveLength(1);
+  });
+});

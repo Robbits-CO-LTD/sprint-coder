@@ -4,7 +4,11 @@ import type { PermissionEvaluation, PermissionRequest, ProviderEgress } from '@s
 import { digestCanonical } from './context-compiler';
 import type { PreparedContext } from './context-ledger';
 import type { PermissionBroker } from './permission-broker';
-import { assessProviderEgressDisclosure } from './provider-disclosure-classifier';
+import {
+  assessProviderEgressDisclosure,
+  textForEgressScan,
+} from './provider-disclosure-classifier';
+import type { CredentialText } from './code-credential-values';
 
 export type ProviderEgressDecision = Readonly<{
   allowed: boolean;
@@ -55,18 +59,60 @@ export function describeProviderEgressDenial(
   return `送る内容（依頼の文や、このタスクのこれまでの会話）に${found.join('・')}が入っているため、AI に送りませんでした。このタスクからは送れないままなので、その部分を外して、新しいタスクで依頼してください。`;
 }
 
+/** Tools whose text Main classified, and masked where needed, before the model received it. */
+const JUDGED_TEXT_TOOLS: ReadonlySet<string> = new Set(['read_file', 'search_workspace']);
+const VERBATIM_TEXT = '\n\nUntrusted file content (verbatim except secret redaction):\n';
+
+export function mapStrings(value: unknown, map: (text: string) => string): unknown {
+  if (typeof value === 'string') return map(value);
+  if (Array.isArray(value)) return value.map((entry) => mapStrings(entry, map));
+  if (typeof value !== 'object' || value === null) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [key, mapStrings(entry, map)]),
+  );
+}
+
+function scannedJson(text: string, kind: CredentialText): string {
+  try {
+    return JSON.stringify(mapStrings(JSON.parse(text), (value) => textForEgressScan(value, kind)));
+  } catch {
+    return textForEgressScan(text, kind);
+  }
+}
+
+/** A tool result as the secret scan reads it: file text Main already judged is not guessed at again. */
+export function toolResultForEgressScan(toolName: string | undefined, content: string): string {
+  if (toolName === undefined || !JUDGED_TEXT_TOOLS.has(toolName))
+    return scannedJson(content, 'plain');
+  const verbatim = content.indexOf(VERBATIM_TEXT);
+  if (verbatim < 0) return scannedJson(content, 'judged');
+  return `${scannedJson(content.slice(0, verbatim), 'judged')}\n\n${textForEgressScan(content.slice(verbatim + VERBATIM_TEXT.length), 'judged')}`;
+}
+
+/** What the model wrote, as the secret scan reads it: its code is judged as code, not as fields. */
+export function modelOutputForEgressScan(value: unknown): unknown {
+  return mapStrings(value, (text) => textForEgressScan(text, 'model'));
+}
+
 /** Normalize Provider-owned transport values before scanning the egress policy projection. */
 export function providerMessagesForEgressPolicy(
   messages: ProviderExecutionRequest['messages'],
 ): readonly unknown[] {
   return messages.map((message) => ({
     ...message,
+    ...(message.role === 'assistant'
+      ? { content: textForEgressScan(message.content, 'model') }
+      : {}),
+    ...(message.role === 'tool'
+      ? { content: toolResultForEgressScan(message.toolName, message.content) }
+      : {}),
     ...(message.toolCallId === undefined ? {} : { toolCallId: 'provider-tool-call-id' }),
     ...(message.toolCalls === undefined
       ? {}
       : {
           toolCalls: message.toolCalls.map((toolCall) => ({
             ...toolCall,
+            input: modelOutputForEgressScan(toolCall.input),
             callId: 'provider-tool-call-id',
           })),
         }),
@@ -209,6 +255,24 @@ function knownRootsDigest(
   return normalized.length === 0 ? null : digestCanonical(normalized);
 }
 
+/**
+ * What the secret scan reads. The model's own earlier answers come back in the history, and code
+ * quoted there is judged as code: in their own fragments, and in the prompt only where the payload
+ * carries the whole answer as one JSON string. The user's words are scanned as they are, even where
+ * they repeat an answer (`DB_PASSWORD=` filled in with a real value).
+ */
+function contentForSecretScan({ prompt, context }: ProviderEgressInput): string {
+  let scanned = prompt;
+  const fragments = context.fragments.map(({ source, trust, content }) => {
+    if (source !== 'history' || trust !== 'assistant') return content;
+    const judged = textForEgressScan(content, 'model');
+    if (judged !== content)
+      scanned = scanned.replaceAll(JSON.stringify(content), () => JSON.stringify(judged));
+    return judged;
+  });
+  return [scanned, ...fragments, ...context.projectItems.map((item) => item.content)].join('\n');
+}
+
 function authorizeProviderEgress(
   input: ProviderEgressInput,
   providerId: string,
@@ -221,7 +285,7 @@ function authorizeProviderEgress(
     ...input.context.fragments.map((fragment) => fragment.content),
     ...input.context.projectItems.map((item) => item.content),
   ].join('\n');
-  const disclosure = assessProviderEgressDisclosure(content);
+  const disclosure = assessProviderEgressDisclosure(contentForSecretScan(input));
   const secretScan =
     disclosure.classification === 'safe' ? ('clean' as const) : ('blocked' as const);
   const disclosureReasons = secretScan === 'clean' ? Object.freeze([]) : disclosure.reasons;

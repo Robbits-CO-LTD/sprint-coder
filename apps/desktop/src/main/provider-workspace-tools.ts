@@ -98,6 +98,10 @@ import { agentActionGuidance } from './agent-action-guidance';
 import { parseGithubChatInput } from '../github-issue-request';
 
 const MAX_LIST_ENTRIES = 500;
+const REDACTED_FILE_NOTE =
+  '秘密らしい値を [REDACTED…] に置き換えています。値が何行にも渡る所は空行に見えますが、元のファイルには中身があり、変わっていません。[REDACTED…] を書き戻さず、その行は編集範囲から外してください。';
+const WITHHELD_FILE_NOTE =
+  'このファイルは名前から認証情報の可能性があり、中身を渡していません。中身が要らない方法で進めてください。';
 const MAX_READ_BYTES = 4 * 1024 * 1024;
 const DEFAULT_READ_OUTPUT_BYTES = 256 * 1024;
 const MAX_READ_OUTPUT_BYTES = 1024 * 1024;
@@ -1739,6 +1743,8 @@ export class ManagedCodingHarness {
     nextByteStart?: number;
     truncated: boolean;
     range: { unit: 'line' | 'byte'; start: number; end: number };
+    redacted?: true;
+    redactionNote?: string;
   }> {
     assertPreparedWorkspaceInput(input, 'read');
     const read = await this.revisions.readGuarded({
@@ -1802,6 +1808,13 @@ export class ManagedCodingHarness {
       encoding: 'utf-8',
       byteLength: Buffer.byteLength(assessed.redactedContent, 'utf8'),
       lineCount: assessed.redactedContent.split(/\r?\n/u).length,
+      ...(assessed.classification === 'safe'
+        ? {}
+        : {
+            redacted: true as const,
+            redactionNote:
+              assessed.classification === 'uncertain' ? WITHHELD_FILE_NOTE : REDACTED_FILE_NOTE,
+          }),
     };
   }
 

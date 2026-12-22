@@ -2,7 +2,12 @@ import type { PersistenceClient } from './persistence';
 import { createHash } from 'node:crypto';
 import { toolValueMatchesSchema } from '@sprint-coder/domain';
 import { digestCanonical } from './context-compiler';
-import { authorizeOfficialApiProviderEgress, type ProviderEgressInput } from './provider-egress';
+import {
+  authorizeOfficialApiProviderEgress,
+  modelOutputForEgressScan,
+  toolResultForEgressScan,
+  type ProviderEgressInput,
+} from './provider-egress';
 import {
   fetchWithProviderEndpointPolicy,
   ProviderEndpointPolicy,
@@ -331,6 +336,8 @@ export class OpenAIProviderClient implements ProviderRuntime {
     // and opt out of Responses strict normalization for this path only.
     const payload = openAICompatibleResponseRequest(parsed.data, false);
     const input = payload.input as unknown[];
+    /** How the secret scan reads the items added below; every other item is scanned as it is. */
+    const scanned = new Map<unknown, unknown>();
     const tools = [...((payload.tools as unknown[] | undefined) ?? []), { type: 'clock' }];
     let deadline: number | undefined;
     let wait: ReturnType<typeof setTimeout> | undefined;
@@ -407,7 +414,10 @@ export class OpenAIProviderClient implements ProviderRuntime {
                     ...(turn.knownWorkspaceLabels
                       ? { knownWorkspaceLabels: turn.knownWorkspaceLabels }
                       : {}),
-                    prompt: body,
+                    prompt: JSON.stringify({
+                      ...(JSON.parse(body) as object),
+                      input: input.map((item) => scanned.get(item) ?? item),
+                    }),
                     now: this.now().toISOString(),
                     payloadDigest: createHash('sha256').update(body).digest('hex'),
                     adapterVersion: 'openai-responses-persistent-v1',
@@ -494,7 +504,10 @@ export class OpenAIProviderClient implements ProviderRuntime {
             return { status: 'denied' } as const;
           calls.push(tool.data);
         }
-        for (const item of result.output) input.push(item);
+        for (const item of result.output) {
+          input.push(item);
+          scanned.set(item, modelItemForEgressScan(item));
+        }
         for (const tool of calls) {
           // The response is complete. Tool approval still consumes the turn budget.
           check(false);
@@ -507,7 +520,9 @@ export class OpenAIProviderClient implements ProviderRuntime {
           check(false);
           if (typeof output !== 'string') return { status: 'incomplete' } as const;
           budget.consumeToolResult(output);
-          input.push({ type: 'function_call_output', call_id: tool.callId, output });
+          const item = { type: 'function_call_output', call_id: tool.callId, output };
+          input.push(item);
+          scanned.set(item, { ...item, output: toolResultForEgressScan(tool.name, output) });
         }
       }
       return { status: 'round_limit' } as const;
@@ -723,4 +738,19 @@ function retryAfter(value: string | null, now: Date): number | null {
   if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds * 1_000);
   const date = Date.parse(value);
   return Number.isFinite(date) ? Math.max(0, date - now.getTime()) : null;
+}
+
+/** A model item as the secret scan reads it: its text, and its tool arguments, which are JSON. */
+function modelItemForEgressScan(item: unknown): unknown {
+  if (typeof item !== 'object' || item === null) return item;
+  const input = (item as Record<string, unknown>)['arguments'];
+  if (typeof input !== 'string') return modelOutputForEgressScan(item);
+  try {
+    return {
+      ...item,
+      arguments: JSON.stringify(modelOutputForEgressScan(JSON.parse(input))),
+    };
+  } catch {
+    return item;
+  }
 }

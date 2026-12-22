@@ -18,6 +18,7 @@ import {
   requiresPerCallHumanApproval,
   validateExecutionSpec,
 } from '@sprint-coder/domain';
+import { APPROVAL_UNANSWERED, USER_CHOICE_UNANSWERED } from './tool-broker';
 import type {
   ApprovalWaitObserver,
   ToolAuthorizationControl,
@@ -149,6 +150,8 @@ type Waiter = {
   request: ToolAuthorizationRequest;
   capability: Capability;
   settlers: WaiterSettler[];
+  /** Closes the card when nobody answers (`answerLimit`); cleared however the card settles. */
+  clock?: ReturnType<typeof setTimeout>;
   /**
    * Set when the call waiting on this card was aborted. The waiter outlives that only while the
    * cancellation is not durable, so a late decision on the still-pending card cannot mint a permit
@@ -170,6 +173,9 @@ type DesktopAppGrant = Readonly<{
   expiresAt: string;
 }>;
 const DESKTOP_APP_GRANT_TASKS = 50;
+/** How long a card waits under Auto and Full access before the work goes on without it. */
+export const APPROVAL_ANSWER_LIMIT_MS = 10 * 60 * 1_000;
+export const USER_CHOICE_ANSWER_LIMIT_MS = 5 * 60 * 1_000;
 /** Keep the sandbox profile recorded by an approval identical to the profile used by permission
  * evaluation and execution revalidation. A write recorded as read-only can be approved by the
  * user but will always fail closed before ToolBroker reaches its queued state. */
@@ -699,12 +705,32 @@ export class ApprovalCoordinator {
         };
         this.waiters.set(persistedId, waiter);
         this.attachSettler(persistedId, waiter, settler);
+        this.startAnswerClock(persistedId, waiter);
         // Persistence commits before this notification; the waiter is installed before Renderer can reply.
         this.options.publish(persisted.approval, persisted.event);
       }
       // An abort that landed before the listener existed never fires it.
       if (signal?.aborted === true) this.cancelForAbortedCall(persistedId);
     }).finally(endApprovalWait);
+  }
+
+  /**
+   * Under Auto and Full access the person chose not to be asked, so a card nobody answers must not
+   * hold the Turn. Under Ask it waits for as long as it takes.
+   */
+  private startAnswerClock(approvalId: string, waiter: Waiter): void {
+    const preset = this.options.accessPresetFor?.(waiter.taskId);
+    if (preset !== 'auto' && preset !== 'full') return;
+    const question = waiter.request.entry.providerName === 'request_user_input';
+    waiter.clock = setTimeout(
+      () =>
+        this.cancelForAbortedCall(
+          approvalId,
+          question ? USER_CHOICE_UNANSWERED : APPROVAL_UNANSWERED,
+        ),
+      question ? USER_CHOICE_ANSWER_LIMIT_MS : APPROVAL_ANSWER_LIMIT_MS,
+    );
+    waiter.clock.unref?.();
   }
 
   private attachSettler(approvalId: string, waiter: Waiter, settler: WaiterSettler): void {
@@ -715,14 +741,15 @@ export class ApprovalCoordinator {
   }
 
   /**
-   * The call waiting on this card was aborted — for example a Team Worker released while its write
+   * Nobody answered in time (`startAnswerClock`), or the call waiting on this card was aborted — for example a Team Worker released while its write
    * waited (issue #572). Only this card is canceled, without a decision: no permit or grant is
    * created, and other calls' cards on the same Turn stay pending. The cancellation commits and is
    * published before the waiter settles.
    */
-  private cancelForAbortedCall(approvalId: string): void {
+  private cancelForAbortedCall(approvalId: string, reason = 'approval_canceled'): void {
     const waiter = this.waiters.get(approvalId);
     if (waiter === undefined || waiter.canceled) return;
+    clearTimeout(waiter.clock);
     // Marked before anything is attempted, so from here no decision can reach this call.
     waiter.canceled = true;
     let canceled: { approval: ApprovalLike; event?: unknown } | null;
@@ -743,7 +770,7 @@ export class ApprovalCoordinator {
         { approvalId, error },
         { taskId: waiter.taskId, turnId: waiter.turnId },
       );
-      this.settleCanceled(waiter);
+      this.settleCanceled(waiter, reason);
       return;
     }
     this.waiters.delete(approvalId);
@@ -758,15 +785,15 @@ export class ApprovalCoordinator {
         );
       }
     }
-    this.settleCanceled(waiter);
+    this.settleCanceled(waiter, reason);
   }
 
-  private settleCanceled(waiter: Waiter): void {
+  private settleCanceled(waiter: Waiter, reason: string): void {
     for (const settler of waiter.settlers.splice(0)) {
       detachSettler(settler);
       // Canceled, not denied: the caller that aborted sees its own abort, not a user refusal.
       if (settler.signal?.aborted === true) settler.reject(abortReason(settler.signal));
-      else settler.resolve({ decision: 'deny', reason: 'approval_canceled' });
+      else settler.resolve({ decision: 'deny', reason });
     }
   }
 
@@ -1062,6 +1089,7 @@ export class ApprovalCoordinator {
     const waiter = this.waiters.get(id);
     if (waiter === undefined) return;
     this.waiters.delete(id);
+    clearTimeout(waiter.clock);
     for (const settler of waiter.settlers.splice(0)) {
       detachSettler(settler);
       settler.resolve(decision);

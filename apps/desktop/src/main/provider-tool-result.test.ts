@@ -1,11 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import {
   formatProviderToolResult,
+  providerToolErrorContent,
+  sendableContext,
+  sendableModelRound,
+  sendableTeamText,
   redactProviderCommandFailure,
   providerWorkspaceToolFailure,
 } from './provider-tool-result';
 import { GraphRenderFailure } from './graph-render-failure';
-import { assessProviderDisclosure } from './provider-disclosure-classifier';
+import {
+  assessProviderDisclosure,
+  assessProviderEgressDisclosure,
+} from './provider-disclosure-classifier';
+import { providerMessagesForEgressPolicy } from './provider-egress';
 
 const content = 'def example():\n\treturn "quoted"\n# Preserve literal \\n';
 const read = {
@@ -229,5 +237,212 @@ describe('Ollama command output framing and exceptions', () => {
     expect(redactProviderCommandFailure('ollama', 'exec_command', 'not JSON', [root])).toBe(
       'not JSON',
     );
+  });
+});
+
+describe('a tool result carried by the next API send', () => {
+  const scan = (toolName: string, output: string) =>
+    assessProviderEgressDisclosure(
+      JSON.stringify({
+        messages: providerMessagesForEgressPolicy([
+          { role: 'tool', toolCallId: 'call', toolName, content: output },
+        ]),
+      }),
+    );
+  const source = [
+    'export type Login = { password: string; clientSecret: string };',
+    'const refreshToken = await loadToken();',
+    'const jar = { cookie: "" };',
+    'const password = "hunter22";',
+    'const clientSecret = "hunter22";',
+    'const db = "postgres://alice:hunter22@db/app";',
+    '',
+  ].join('\n');
+
+  it.each(['openai', 'anthropic', 'ollama'])(
+    'keeps code readable, hides values and is not stopped (%s)',
+    (provider) => {
+      const disclosed = assessProviderDisclosure(source, 'src/login.ts').redactedContent;
+      const output = formatProviderToolResult(provider, 'read_file', {
+        ...read,
+        path: 'src/login.ts',
+        content: disclosed,
+      });
+      expect(output).toContain('password: string; clientSecret: string');
+      expect(output).toContain('await loadToken()');
+      expect(output).not.toContain('hunter22');
+      if (provider !== 'ollama') expect(JSON.parse(output).result.content).toBe(disclosed);
+      expect(scan('read_file', output)).toMatchObject({ classification: 'safe', reasons: [] });
+    },
+  );
+
+  it('is not stopped by a read cut in the middle of a mask or a call', () => {
+    for (const content of ['clientSecret: [REDAC', 'clientSecret: getTok', 'cookie: ab\nmore text'])
+      expect(
+        scan('read_file', formatProviderToolResult('openai', 'read_file', { ...read, content })),
+      ).toMatchObject({ classification: 'safe' });
+  });
+
+  it('masks what the send would stop in any other result, instead of ending the Turn', () => {
+    for (const stdout of [
+      'clientSecret: hunter22\nnext',
+      'refresh_token=hunter22',
+      'cookie: ab\nlong text after it',
+      'Authorization: Basic aHVudGVyMjI6aHVudGVyMjI=',
+    ]) {
+      const output = formatProviderToolResult('openai', 'exec_command', { exitCode: 0, stdout });
+      expect(output).not.toMatch(/hunter22|aHVudGVy/u);
+      expect(scan('exec_command', output).classification).toBe('safe');
+    }
+  });
+
+  it.each([
+    ['password="correct horse battery"', /horse|battery/u],
+    ['password: correct horse battery', /horse|battery/u],
+    ['password=ab12cd,ef34gh', /ef34gh/u],
+    ['api_key = "abc\\"def99 ghi88"', /def99|ghi88/u],
+    ['{"password":"correct horse battery"}', /horse|battery/u],
+    ['const PASSWORD: &str = "hunter22x";', /hunter22x/u],
+  ])('masks the whole value of command output %s', (stdout, value) => {
+    const output = formatProviderToolResult('openai', 'exec_command', {
+      exitCode: 0,
+      stdout: `${stdout}\nnext line`,
+    });
+    expect(output).not.toMatch(value);
+    expect(JSON.parse(output).result.stdout).toContain('\nnext line');
+    expect(scan('exec_command', output).classification).toBe('safe');
+  });
+
+  it('returns code Main found safe as it is, compared, assigned or cut in the middle', () => {
+    for (const content of [
+      'if token == expected:\n  pass\n',
+      'token := getToken()\n',
+      'export function login() {\n  const token = createToken(',
+    ]) {
+      const output = formatProviderToolResult('openai', 'read_file', { ...read, content });
+      expect(JSON.parse(output).result.content).toBe(content);
+      expect(scan('read_file', output).classification).toBe('safe');
+    }
+  });
+
+  it('masks a value the model wrote in the copy sent back, and leaves the call itself alone', () => {
+    const call = {
+      callId: 'call',
+      name: 'apply_patch',
+      input: {
+        path: 'a.ts',
+        edits: [{ oldText: 'a', newText: 'token: "test-token",\nuser: id,' }],
+      },
+    };
+    const round = sendableModelRound('password = "hunter22" です。', [call]);
+    expect(JSON.stringify(round)).not.toMatch(/hunter22|test-token/u);
+    expect(JSON.stringify(round)).toContain('user: id,');
+    expect(call.input.edits[0]!.newText).toContain('test-token');
+    expect(
+      assessProviderEgressDisclosure(
+        JSON.stringify(providerMessagesForEgressPolicy([{ role: 'assistant', ...round }])),
+      ).classification,
+    ).toBe('safe');
+    expect(sendableModelRound('-----BEGIN PRIVATE KEY-----\nMIIabc', []).content).toBe(
+      '[REDACTED_PRIVATE_KEY]',
+    );
+    const plain = { ...call, input: { path: 'a.ts', newText: 'password: input.password,' } };
+    expect(sendableModelRound('はい', [plain])).toEqual({ content: 'はい', toolCalls: [plain] });
+  });
+
+  it('masks only the text the send would stop in a call, and keeps the path', () => {
+    const input = {
+      path: 'src/helper.rs',
+      edits: [{ oldText: 'fn a() {}', newText: 'log("Generate helper token: {}", id);' }],
+    };
+    expect(sendableModelRound('', [{ input }]).toolCalls[0]!.input).toEqual({
+      path: 'src/helper.rs',
+      edits: [{ oldText: 'fn a() {}', newText: 'log("Generate helper token: [REDACTED];' }],
+    });
+    const secret = { path: 'a.rs', note: 'password: ]k9#mQ2x', password: 'hunter22' };
+    const [call] = sendableModelRound('password: ]k9#mQ2x', [{ input: secret }]).toolCalls;
+    expect(call!.input).toEqual({
+      path: 'a.rs',
+      note: 'password: [REDACTED]',
+      password: '[REDACTED]',
+    });
+  });
+
+  it('keeps a refused call refused, and output that ends after a name', () => {
+    const refused = JSON.parse(providerToolErrorContent('PATCH_REJECTED', '    let token ='));
+    expect(refused).toMatchObject({ ok: false, error: { code: 'PATCH_REJECTED' } });
+    const stdout = 'src/a.rs:10:    let token =\n';
+    const output = formatProviderToolResult('openai', 'exec_command', { exitCode: 0, stdout });
+    expect(JSON.parse(output).result.stdout).toBe(stdout);
+    expect(scan('exec_command', output).classification).toBe('safe');
+  });
+
+  it("masks a value in the model's earlier answers, but not in what the user wrote", () => {
+    const fragment = (trust: 'assistant' | 'user', content: string) => ({
+      id: trust,
+      taskId: 'task',
+      source: 'history' as const,
+      trust,
+      tokenEstimate: 1,
+      content,
+      createdAt: '2026-09-10T00:00:00.000Z',
+      messageId: null,
+    });
+    const { fragments } = sendableContext({
+      fragments: [
+        fragment('assistant', 'login({ password: "test1234" });\n次へ'),
+        fragment('assistant', '`password: string` です。'),
+        fragment('user', 'password: "test1234"'),
+      ],
+      projectItems: [],
+      projectSnapshotDigest: null,
+      usageEvents: [],
+      compacted: false,
+    });
+    expect(fragments.map(({ content }) => content)).toEqual([
+      'login({ password: "[REDACTED]" });\n次へ',
+      '`password: string` です。',
+      'password: "test1234"',
+    ]);
+  });
+
+  it('carries a request between the models of a Team that names a type', () => {
+    for (const [text, sent] of [
+      ['「`password: string` を足しました。」', '「`password\uff1a string` を足しました。」'],
+      ['DB_PASSWORD=changeme にします', 'DB_PASSWORD=[REDACTED]'],
+      ['作業を続けてください。', '作業を続けてください。'],
+    ]) {
+      expect(sendableTeamText(text!)).toBe(sent);
+      expect(assessProviderEgressDisclosure(sent!).classification).toBe('safe');
+    }
+  });
+
+  it('still stops a secret in a file result that Main did not mask', () => {
+    const raw = JSON.stringify({ ok: true, result: { content: 'password = "hunter22"' } });
+    expect(scan('read_file', raw).classification).toBe('sensitive');
+    expect(scan('exec_command', 'password: string').classification).toBe('sensitive');
+  });
+
+  it('judges the code of an edit the model asked for as code', () => {
+    const scanCall = (newText: string) =>
+      assessProviderEgressDisclosure(
+        JSON.stringify(
+          providerMessagesForEgressPolicy([
+            {
+              role: 'assistant',
+              content: '`password: string` を直します。\npassword: string\n',
+              toolCalls: [
+                {
+                  callId: 'call',
+                  name: 'apply_patch',
+                  input: { path: 'a.ts', edits: [{ oldText: 'password: string;\n', newText }] },
+                },
+              ],
+            },
+          ]),
+        ),
+      ).classification;
+    expect(scanCall('password: string | null;\ntoken: getToken(),\n')).toBe('safe');
+    expect(scanCall('password: "hunter22";')).toBe('sensitive');
   });
 });

@@ -11,6 +11,24 @@ const PRIVATE_KEY_END = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/i;
 const PRIVATE_KEY_BLOCK =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/gi;
 
+// The credential names, in one place. A COMPOUND name counts wherever it appears; a WHOLE one only
+// when no letter or digit comes before it (`token`, not `mytoken`).
+const COMPOUND = 'api[_-]?key|(?:access|auth)[_-]?token|password|passwd';
+const COMPOUND_FIELD = `${COMPOUND}|refresh[_-]?token|client[_-]?secret|private[_-]?key|cookie`;
+const WHOLE = 'token|secret|(?:aws[_-]?)?(?:access[_-]?key[_-]?id|secret[_-]?access[_-]?key)';
+// In source text `\n` before a name is a line break, not a letter of it.
+export const CREDENTIAL_NAME = `(?:(?:(?<![a-z0-9])|(?<=\\\\[nrt]))(?:${WHOLE})|${COMPOUND_FIELD})`;
+const QUOTED = `"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'`;
+const LABELLED_VALUE = new RegExp(
+  `(?<![a-z0-9])(${COMPOUND}|${WHOLE})\\s*([:=])\\s*(?:${QUOTED}|[^\\s,;]{4,})`,
+  'gi',
+);
+/** The names that a file or a send is also checked for, with a quoted name as in JSON. */
+export const CREDENTIAL_FIELD = new RegExp(
+  `["']?(?:${COMPOUND_FIELD})["']?\\s*[:=]\\s*(?:${QUOTED}|[^\\s,;}]{4,})`,
+  'giu',
+);
+
 // `.netrc` entries use `login <name> password <value>` with no `:`/`=` separator.
 const NETRC_PASSWORD = /\b(login\s+\S+\s+password\s+)\S+/gi;
 // The entry may be emitted in parts: its words may be on separate lines, and a long line is cut
@@ -106,7 +124,8 @@ class Redactor implements StreamingSecretRedactor {
   }
 }
 
-export function redactSecrets(input: string): string {
+/** `labels`: also mask the value after a credential name. A caller that masks those itself says no. */
+export function redactSecrets(input: string, labels = true): string {
   return (
     input
       .replace(PRIVATE_KEY_BLOCK, '[REDACTED_PRIVATE_KEY]')
@@ -123,7 +142,7 @@ export function redactSecrets(input: string): string {
         // so it cannot see a keyword boundary inside `DB_PASSWORD` or `AWS_SECRET_ACCESS_KEY` — the
         // overwhelmingly common .env/CI naming convention. Requiring "not directly preceded by an
         // alnum" still rejects an unrelated compound word like `mypasswordfield`.
-        /(?<![a-z0-9])(api[_-]?key|access[_-]?token|auth[_-]?token|token|password|passwd|secret|aws[_-]?access[_-]?key[_-]?id|access[_-]?key[_-]?id|aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key)\s*([:=])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]{4,})/gi,
+        labels ? LABELLED_VALUE : /(?!)/gu,
         '$1$2[REDACTED]',
       )
       // The labelled rule above cannot see a `.netrc` entry.
