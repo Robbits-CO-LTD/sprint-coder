@@ -27,6 +27,9 @@ export type UnnamedFiles = {
   atLeast: boolean;
 };
 
+/** Files already listed from collected results, and the paths the work log would name them by. */
+export type ListedFiles = { count: number; paths: ReadonlySet<string> };
+
 type ChangeRecord = { seq: number; turnId: string; changes: readonly FileChange[] };
 
 /**
@@ -148,11 +151,13 @@ const isAbsolute = (path: string) => /^(?:[A-Za-z]:|[\\/])/u.test(path);
 /**
  * What a Worker's work log says it changed. One entry names the first file of a step and counts
  * the rest, so the names can be fewer than the files; the count never says more than is certain.
+ * What it counts can also be a file that is `listed` already.
  */
 export function loggedFiles(
   worker: WorkerSummary,
   executions: readonly TeamExecutionSummary[],
   inWindow: (at: number | null) => boolean,
+  listed: ListedFiles = { count: 0, paths: new Set() },
 ): { files: StageFile[]; unnamed: UnnamedFiles } {
   // The log names no folder. One there is only one of needs no name in the log to be known.
   const labels = new Map(
@@ -191,13 +196,15 @@ export function loggedFiles(
     });
   }
   // A file counted in one step can be the one another step names, or counts again, or removes. So
-  // only the count of a single step adds to the names, and only by what they cannot account for.
+  // only the count of a single step adds to the names, and only by what they and the listed files
+  // cannot account for.
   const counted = steps.filter(({ rest }) => rest > 0);
+  const known = listed.count + [...madeHere.keys()].filter((key) => !listed.paths.has(key)).length;
   return {
     files: [...files.values()],
     unnamed: {
-      count: counted.length === 1 ? Math.max(0, 1 + counted[0]!.rest - madeHere.size) : 0,
-      atLeast: unsure || counted.length > 1 || (counted.length === 1 && madeHere.size > 1),
+      count: counted.length === 1 ? Math.max(0, 1 + counted[0]!.rest - known) : 0,
+      atLeast: unsure || counted.length > 1 || (counted.length === 1 && known > 1),
     },
   };
 }

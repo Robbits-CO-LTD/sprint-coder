@@ -246,9 +246,13 @@ const LANE_STATUS_TEXT: Record<LiveStageLaneStatus, string> = {
   stopped: '停止',
 };
 
+/** Said of a job, and of its Worker, that cannot begin behind one that failed or was canceled. */
+export const BLOCKED_TEXT = '始められません';
+
 export function laneStatusText(lane: LiveStageLane, awaitingApproval: boolean): string {
   if (lane.status === null) return '記録なし';
   if (lane.partial === true) return '一部まで';
+  if (lane.blocked === true) return BLOCKED_TEXT;
   return lane.status === 'waiting' && awaitingApproval ? '承認待ち' : LANE_STATUS_TEXT[lane.status];
 }
 
@@ -299,14 +303,64 @@ export function stageInViewOrder(stage: LiveStage): LiveStage {
   return lanes.every((lane, index) => lane === stage.lanes[index]) ? stage : { ...stage, lanes };
 }
 
-/** `進行中 3 · 待機中 1`: how many lanes are at work now. Empty when none is. */
-export function activeLanesText({ counts }: LiveStage): string {
+/**
+ * How many are called 「担当」: the Workers, never the one that leads them. One AI working alone is
+ * the one 担当 there is. Every count the stage shows under that word is this one.
+ */
+export function crewCount({ lanes }: LiveStage): number {
+  const workers = lanes.filter(({ role }) => role !== 'leader').length;
+  return workers > 0 ? workers : lanes.length;
+}
+
+/**
+ * `進行中 3 · 待機中 1`: how many of the Workers are at work now. Empty when none is. One that
+ * cannot begin is not waiting for its turn, and is counted under its own word.
+ */
+export function activeLanesText({ lanes }: LiveStage): string {
+  const crew = lanes.filter(({ role }) => role !== 'leader');
+  const running = crew.filter(({ status }) => status === 'running').length;
+  const waiting = crew.filter(({ status, blocked }) => status === 'waiting' && !blocked).length;
+  const blocked = crew.filter(({ blocked }) => blocked === true).length;
   return [
-    counts.running > 0 ? `進行中 ${counts.running}` : '',
-    counts.waiting > 0 ? `待機中 ${counts.waiting}` : '',
+    running > 0 ? `進行中 ${running}` : '',
+    waiting > 0 ? `待機中 ${waiting}` : '',
+    blocked > 0 ? `${BLOCKED_TEXT} ${blocked}` : '',
   ]
     .filter(Boolean)
     .join(' · ');
+}
+
+export type PendingFollowUp = 'soon' | 'held' | 'changed';
+
+/**
+ * How the app's own continuation of Team work changes what the stage says of the work, or null
+ * where it does not. About to begin (`soon`), it speaks for work that ended in any way: the app
+ * goes on by itself, also after a Turn that failed or beside a job that waits for a resume, so
+ * nobody is to be asked to. Held back (`held`, `changed`), only completed work would be told
+ * wrongly: what failed, stopped or is parked already says that it waits for a person.
+ */
+export function pendingFollowUp(
+  phase: LiveStagePhase,
+  view: PendingFollowUp | 'idle' | null,
+): PendingFollowUp | null {
+  if (view === null || view === 'idle' || phase === 'idle' || isLivePhase(phase)) return null;
+  return view === 'soon' || phase === 'completed' ? view : null;
+}
+
+/**
+ * The stage as it is shown while the app's own continuation is pending (`pendingFollowUp`): the
+ * work is not over, so it is shown as going on, or as waiting for a person, and never under the
+ * sky of completed work. Each lane still says how it ended. Any other stage is returned as it is.
+ */
+export function stageBeforeFollowUp(
+  stage: LiveStage,
+  view: PendingFollowUp | 'idle' | null,
+): LiveStage {
+  const pending = pendingFollowUp(stage.phase, view);
+  if (pending === null) return stage;
+  return pending === 'soon'
+    ? { ...stage, phase: 'waiting', endedAt: null }
+    : { ...stage, phase: 'paused' };
 }
 
 export function laneModelText(lane: LiveStageLane): string {
@@ -348,6 +402,8 @@ export type StageShortfall = {
   /** Ended with an answer that did part of the work. */
   partial: number;
   paused: number;
+  /** Left with a job that cannot begin (`LiveStageLane.blocked`). */
+  blocked: number;
 };
 
 /**
@@ -362,17 +418,25 @@ export function stageShortfall(stage: LiveStage): StageShortfall | null {
     stopped: count('stopped'),
     partial: stage.lanes.filter(({ partial }) => partial === true).length,
     paused: count('paused'),
+    blocked: stage.lanes.filter(({ blocked }) => blocked === true).length,
   };
   return Object.values(shortfall).some((value) => value > 0) ? shortfall : null;
 }
 
 /** `失敗した担当 2 · 止まった担当 1`. */
-export function shortfallText({ failed, stopped, partial, paused }: StageShortfall): string {
+export function shortfallText({
+  failed,
+  stopped,
+  partial,
+  paused,
+  blocked,
+}: StageShortfall): string {
   return [
     failed > 0 ? `失敗した担当 ${failed}` : '',
     stopped > 0 ? `止まった担当 ${stopped}` : '',
     partial > 0 ? `一部まで終えた担当 ${partial}` : '',
     paused > 0 ? `再開待ちの担当 ${paused}` : '',
+    blocked > 0 ? `始められなかった担当 ${blocked}` : '',
   ]
     .filter(Boolean)
     .join(' · ');

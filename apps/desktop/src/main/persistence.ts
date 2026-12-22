@@ -195,6 +195,7 @@ import {
   type WorkerReport,
   type TeamModelRestriction,
   DEFAULT_TEAM_USAGE_MODE,
+  GOAL_AUTO_CONTINUE_REQUEST,
   TEAM_AUTO_CONTINUE_REQUEST,
   teamAutoContinueHoldSchema,
   teamUsageModeSchema,
@@ -15051,7 +15052,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
         .run(new Date().toISOString(), taskId);
       const started = this.startTurnInTransaction(
         taskId,
-        'Goalの自動継続：同じ目標の範囲で残作業を続けてください。',
+        GOAL_AUTO_CONTINUE_REQUEST,
         [],
         false,
         [],

@@ -5,7 +5,7 @@ import type {
   TeamMessageSummary,
   WorkerSummary,
 } from '../types/sprint-coder';
-import { isTerminalExecutionState } from './team-execution-display';
+import { executionWorkPhase, isTerminalExecutionState } from './team-execution-display';
 
 // How the live stage reads the Team's records, shared by its lanes and its graph so that the two
 // cannot disagree about the same record.
@@ -94,6 +94,77 @@ export function directWorkStatus(
   if (answer !== null) return answer.status === 'failed' ? 'failed' : 'completed';
   if (state === 'done') return 'completed';
   return state === 'failed' || state === 'stopped' ? state : 'waiting';
+}
+
+/** How the job at the head of a line of blocked jobs ended. */
+export type BlockedBy = 'failed' | 'canceled';
+
+/**
+ * The planned jobs that cannot begin as their plan stands, each with how the job that holds it up
+ * ended. Main begins a planned job only once every job it waits for has completed, so one that
+ * waits for a job that failed or was canceled does not begin, and neither does what waits behind
+ * it. Only a job that has not begun counts, and only where the plan itself says what it waits for:
+ * the steps a graph names, or the order of a sequence. A job parked for a resume is not one of
+ * these: a person can move it on.
+ */
+export function blockedExecutions(
+  team: TeamDetail | null,
+  executions: readonly TeamExecutionSummary[],
+): Map<string, BlockedBy> {
+  const blocked = new Map<string, BlockedBy>();
+  const byId = new Map(executions.map((execution) => [execution.id, execution]));
+  const notBegun = (execution: TeamExecutionSummary | undefined) =>
+    execution !== undefined &&
+    (execution.state === 'assigned' || execution.state === 'queued') &&
+    executionWorkPhase(execution) === null;
+  const endOf = (executionId: string | undefined): BlockedBy | null => {
+    const state = executionId === undefined ? undefined : byId.get(executionId)?.state;
+    if (state === 'failed' || state === 'canceled') return state;
+    return (executionId === undefined ? undefined : blocked.get(executionId)) ?? null;
+  };
+  for (const mission of team?.missions ?? []) {
+    // A plan has at most a dozen steps: go over them until no more are found.
+    for (let found = -1; found !== blocked.size;) {
+      found = blocked.size;
+      for (const step of mission.steps) {
+        if (blocked.has(step.executionId) || !notBegun(byId.get(step.executionId))) continue;
+        const before =
+          mission.mode === 'sequential'
+            ? [mission.steps.find(({ ordinal }) => ordinal === step.ordinal - 1)?.executionId]
+            : (step.graph?.dependsOn ?? []).map(
+                (key) => mission.steps.find((item) => item.graph?.key === key)?.executionId,
+              );
+        const by = before.map(endOf).find((end) => end !== null);
+        if (by != null) blocked.set(step.executionId, by);
+      }
+    }
+  }
+  return blocked;
+}
+
+/**
+ * The jobs the stage beginning at `start` covers: handed over since, ended since, or still going on.
+ * One that cannot begin (`blocked`, told from all the records) does not go on: it belongs to the
+ * request it was handed over for, and stays off the next one. Null covers everything.
+ */
+export function executionsOnStage(
+  executions: readonly TeamExecutionSummary[],
+  start: number | null,
+  agents: readonly WorkerSummary[],
+  blocked: { has(id: string): boolean },
+): TeamExecutionSummary[] {
+  if (start === null) return [...executions];
+  const agentById = new Map(agents.map((agent) => [agent.id, agent]));
+  return executions.filter((execution) => {
+    const assigned = epoch(execution.assignedAt);
+    if (assigned !== null && assigned >= start) return true;
+    if (blocked.has(execution.id)) return false;
+    if (isTerminalExecutionState(execution.state))
+      return (epoch(execution.completedAt) ?? 0) > start;
+    // An execution its stopped Worker never closed is over, whatever its row still says.
+    const worker = agentById.get(execution.assigneeAgentId);
+    return worker?.state !== 'stopped' || (epoch(worker.lifecycle?.stoppedAt) ?? 0) > start;
+  });
 }
 
 function completionStatus(content: string): 'succeeded' | 'failed' | 'partial' | null {

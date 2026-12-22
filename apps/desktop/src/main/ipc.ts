@@ -2231,10 +2231,11 @@ export class IpcRouter {
       persistence,
       this.teamWorkerRuntime,
       (taskId, detail) => {
+        // 最後の担当の終わりより先に、続きがあることを知らせる（finishAndAdvance と同じ理由）。
+        this.teamAutoContinue?.refresh(taskId);
         this.teamDetailStream.publish(taskId, detail);
         // Workers keep the Task moving after the Leader's Turn (issue #1225).
         this.refreshTaskRunningWork(taskId);
-        this.teamAutoContinue?.refresh(taskId);
       },
       undefined,
       // A Worker step has no time limit; the heartbeat lease inside TeamCoordinator detects a runtime
@@ -6630,6 +6631,10 @@ export class IpcRouter {
     if (settled.completion.task !== null) this.pushTaskUpdated(settled.completion.task);
     if (settled.state === 'completed') this.commitProjectMemoryCandidates(turnId);
     else this.pendingProjectMemoriesByTurn.delete(turnId);
+    // 次の Turn を決める前に、Leader が受け取った報告を処理済みにする（完了した時だけ）。
+    this.teamAutoContinue?.turnEnded(taskId, turnId, settled.state);
+    // 続きがあることを、Turn の終わりより先に知らせる。逆だと、画面が一度「完了」と言う。
+    this.teamAutoContinue?.refresh(taskId);
     if ('modelComparison' in event) {
       // Until subscriptions negotiate comparison support, even one extra
       // property would make legacy preload drop the entire terminal event.
@@ -6642,8 +6647,6 @@ export class IpcRouter {
           : event,
       );
     }
-    // 次の Turn を決める前に、Leader が受け取った報告を処理済みにする（完了した時だけ）。
-    this.teamAutoContinue?.turnEnded(taskId, turnId, settled.state);
     if (settled.state === 'completed') onCompleted?.();
     if (!authorizationTurnIsActive(null, taskId, turnId, this.managedWorkerTurn.values()))
       this.notifyTurnEnded(taskId, turnId, 'finished');

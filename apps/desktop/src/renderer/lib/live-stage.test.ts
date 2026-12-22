@@ -1,4 +1,8 @@
-import { TEAM_AUTO_CONTINUE_REQUEST } from '@sprint-coder/contracts';
+import {
+  GOAL_AUTO_CONTINUE_REQUEST,
+  RESUME_TURN_REQUEST,
+  TEAM_AUTO_CONTINUE_REQUEST,
+} from '@sprint-coder/contracts';
 import { describe, expect, it } from 'vitest';
 import type {
   ApprovalSummary,
@@ -10,7 +14,14 @@ import type {
   WorkerSummary,
 } from '../types/sprint-coder';
 import type { TurnRuntimeState } from '../store/task-turn-projection';
-import { buildLiveStage, liveStageInput, LEADER_LANE_ID, type LiveStageInput } from './live-stage';
+import {
+  buildLiveStage,
+  FOLLOW_UP_TEXT,
+  liveStageInput,
+  LEADER_LANE_ID,
+  type LiveStageInput,
+} from './live-stage';
+import { shortfallText, stageShortfall, stageSkyLight } from './live-stage-view';
 
 const base = Date.UTC(2026, 9, 20, 1, 0, 0);
 const ms = (minute: number) => base + minute * 60_000;
@@ -561,6 +572,303 @@ describe('buildLiveStage with a Team', () => {
       input({ messages: [...messages, message('turn-3', 20)], turn: live, team: detail }),
     );
     expect(asked.lanes.map(({ id }) => id)).toEqual(['leader']);
+  });
+
+  it.each([
+    ['a continuation towards a Goal', GOAL_AUTO_CONTINUE_REQUEST],
+    ['a resume of work that ended early', RESUME_TURN_REQUEST],
+  ])('goes on with the same work at %s', (_name, content) => {
+    const detail = team([worker('a', { state: 'done' })], [execution('a', done(5))]);
+    const messages = [
+      message('turn-0', -60),
+      message('turn-1', 0),
+      { ...message('turn-2', 20), content },
+    ];
+    const live = turn({ turnId: 'turn-2', startedAt: ms(20) });
+    const going = buildLiveStage(input({ messages, turn: live, team: detail }));
+    // The Worker that finished stays, and the work still begins where it was asked for.
+    expect(going.startedAt).toBe(ms(0));
+    expect(going.lanes.map(({ id }) => id)).toEqual(['leader', 'a']);
+    expect(lane(going, 'a')?.status).toBe('completed');
+    // Only the app's own Turn after the Workers' work is said to be going over their results.
+    expect(going.followUp).toBe(false);
+    // The same words with more added are a person's new request.
+    const asked = buildLiveStage(
+      input({
+        messages: [
+          ...messages.slice(0, 2),
+          { ...message('turn-2', 20), content: `${content}\n色も` },
+        ],
+        turn: live,
+        team: detail,
+      }),
+    );
+    expect(asked.startedAt).toBe(ms(20));
+    expect(asked.lanes.map(({ id }) => id)).toEqual(['leader']);
+  });
+
+  it('says the Leader goes over the results only in the live Turn the app began for that', () => {
+    const wake = { ...message('turn-2', 20), content: TEAM_AUTO_CONTINUE_REQUEST };
+    const detail = team([worker('a', { state: 'done' })], [execution('a', done(5))]);
+    const messages = [message('turn-1', 0), wake];
+    const live = turn({ turnId: 'turn-2', startedAt: ms(20) });
+    const going = buildLiveStage(input({ messages, turn: live, team: detail }));
+    expect(going.followUp).toBe(true);
+    // Its own box says so, in place of a word that fits any Turn.
+    expect(lane(going, LEADER_LANE_ID)?.latest).toBe(FOLLOW_UP_TEXT);
+    expect(FOLLOW_UP_TEXT).toBe('担当の結果を受けて、続きを進めています');
+    // An approval of its own still comes first: it waits for the person.
+    expect(
+      lane(
+        buildLiveStage(input({ messages, turn: live, team: detail, approvals: [approval('a')] })),
+        LEADER_LANE_ID,
+      )?.latest,
+    ).toBe('承認を待っています');
+    // Over, it is no longer going on; and a Turn a person asked for never is one.
+    expect(
+      buildLiveStage(
+        input({
+          messages,
+          turn: { ...live, status: 'completed', finishedAt: ms(22) },
+          team: detail,
+        }),
+      ).followUp,
+    ).toBe(false);
+    expect(
+      buildLiveStage(input({ messages: [message('turn-1', 0)], turn: turn(), team: detail }))
+        .followUp,
+    ).toBe(false);
+  });
+
+  it('does not say a Leader that waits for an approval is working', () => {
+    const stage = buildLiveStage(
+      input({
+        // The Turn's own stage has not caught up with the approval that is open.
+        turn: turn({ stage: 'executing' }),
+        messages: [message('turn-1', 0)],
+        approvals: [approval('a')],
+        team: team([worker('w')], [execution('w')]),
+      }),
+    );
+    expect(lane(stage, LEADER_LANE_ID)).toMatchObject({
+      status: 'waiting',
+      latest: '承認を待っています',
+    });
+  });
+
+  describe('a planned job behind one that ended without completing', () => {
+    const finished = turn({ status: 'completed', finishedAt: ms(9) });
+    const idle = { state: 'queued', startedAt: null } as const;
+    const plan = (
+      mode: 'graph' | 'sequential',
+      first: Partial<TeamExecutionSummary>,
+      after: Record<string, string[]> = { b: ['execution-a'], c: ['b'] },
+    ): TeamDetail => {
+      const jobs = [
+        execution('a', first),
+        execution('b', { ...idle, id: 'b' }),
+        execution('c', { ...idle, id: 'c' }),
+      ];
+      return {
+        ...team(
+          [
+            worker('a', { state: first.state === 'failed' ? 'failed' : 'ready' }),
+            worker('b', { state: 'ready' }),
+            worker('c', { state: 'ready' }),
+          ],
+          jobs,
+        ),
+        missions: [
+          {
+            id: 'mission',
+            mode,
+            state: 'running',
+            currentStepOrdinal: 1,
+            steps: jobs.map((job, index) => ({
+              executionId: job.id,
+              workerId: job.assigneeAgentId,
+              ordinal: index + 1,
+              state: job.state,
+              ...(mode === 'graph'
+                ? {
+                    graph: {
+                      key: job.id,
+                      dependsOn: after[job.id] ?? [],
+                      stepResumePending: false,
+                    },
+                  }
+                : {}),
+            })),
+          },
+        ] as unknown as TeamDetail['missions'],
+      };
+    };
+    const failed = { state: 'failed', completedAt: iso(6) } as const;
+    const canceled = { state: 'canceled', completedAt: iso(6) } as const;
+
+    it.each([
+      ['graph', failed],
+      ['graph', canceled],
+      ['sequential', failed],
+      ['sequential', canceled],
+    ] as const)('is not work going on: a %s plan begins nothing behind it (%o)', (mode, end) => {
+      const stage = buildLiveStage(input({ turn: finished, team: plan(mode, end) }));
+      // Not `waiting`: nothing here moves on by itself. The Leader's end is how the work stands,
+      // and the Worker that fell short is counted.
+      expect(stage.phase).toBe('completed');
+      expect(lane(stage, 'b')).toMatchObject({ status: 'waiting', endedAt: null, blocked: true });
+      expect(lane(stage, 'c')).toMatchObject({ status: 'waiting', endedAt: null, blocked: true });
+      expect(lane(stage, 'a')?.status).toBe(end.state === 'failed' ? 'failed' : 'stopped');
+      expect(lane(stage, 'a')?.blocked).toBeUndefined();
+    });
+
+    it.each([
+      ['its own earlier step', 'a', failed],
+      ['its own earlier step', 'a', canceled],
+      ["another Worker's step, done over by that Worker", 'b', failed],
+      ["another Worker's step, done over by that Worker", 'b', canceled],
+    ] as const)('is not complete work behind %s (%s, %o)', (_name, owner, end) => {
+      const detail = plan('graph', end, { b: ['execution-a'] });
+      const second = { ...detail.executions[1]!, assigneeAgentId: owner };
+      const redone =
+        owner === 'b' ? [execution('a', { ...done(8), id: 'again', updatedAt: iso(8) })] : [];
+      const stage = buildLiveStage(
+        input({
+          turn: finished,
+          team: {
+            ...detail,
+            // Main puts a Worker whose step was canceled back to waiting: nobody has failed.
+            workers: detail.workers
+              .filter(({ id }) => id === 'lead' || id === 'a' || id === owner)
+              .map((item) => (item.id === 'lead' ? item : { ...item, state: 'waiting' })),
+            executions: [detail.executions[0]!, second, ...redone],
+            missions: detail.missions.map((mission) => ({
+              ...mission,
+              steps: mission.steps.slice(0, 2),
+            })),
+          },
+        }),
+      );
+      expect(stage.phase).toBe('completed');
+      expect(stageShortfall(stage)).toMatchObject({ failed: 0, stopped: 0, blocked: 1 });
+      expect(shortfallText(stageShortfall(stage)!)).toBe('始められなかった担当 1');
+      expect(stageSkyLight(stage)).toMatchObject({ sun: 0 });
+      expect(stageSkyLight(stage).light).toBeLessThan(1);
+    });
+
+    it.each([
+      ['graph', failed],
+      ['graph', canceled],
+      ['sequential', canceled],
+    ] as const)('leaves the next request alone: a %s plan of an earlier one (%o)', (mode, end) => {
+      const detail = plan(mode, end);
+      const messages = [message('turn-1', 0), message('turn-2', 20)];
+      const next = turn({
+        turnId: 'turn-2',
+        startedAt: ms(20),
+        status: 'completed',
+        finishedAt: ms(30),
+      });
+      const stage = buildLiveStage(input({ messages, turn: next, team: detail }));
+      expect(stage).toMatchObject({ phase: 'completed', startedAt: ms(20) });
+      expect(stage.lanes.map(({ id }) => id)).toEqual(['leader']);
+      expect(stage.counts.assignments).toBe(0);
+      expect(stageShortfall(stage)).toBeNull();
+      // A Worker of that plan with work of this request is judged by this work alone.
+      const reused = buildLiveStage(
+        input({
+          messages,
+          turn: next,
+          team: {
+            ...detail,
+            executions: [
+              ...detail.executions,
+              execution('b', { ...done(25), id: 'new', assignedAt: iso(21), startedAt: iso(22) }),
+            ],
+          },
+        }),
+      );
+      expect(reused.lanes.map(({ id }) => id)).toEqual(['leader', 'b']);
+      expect(lane(reused, 'b')).toMatchObject({ status: 'completed', startedAt: ms(22) });
+      expect(stageShortfall(reused)).toBeNull();
+    });
+
+    it.each([TEAM_AUTO_CONTINUE_REQUEST, GOAL_AUTO_CONTINUE_REQUEST, RESUME_TURN_REQUEST])(
+      'is still part of the work when it goes on: %s',
+      (content) => {
+        const stage = buildLiveStage(
+          input({
+            messages: [message('turn-1', 0), { ...message('turn-2', 20), content }],
+            turn: turn({
+              turnId: 'turn-2',
+              startedAt: ms(20),
+              status: 'completed',
+              finishedAt: ms(30),
+            }),
+            team: plan('graph', canceled),
+          }),
+        );
+        expect(stage.startedAt).toBe(ms(0));
+        expect(stageShortfall(stage)).toMatchObject({ stopped: 1, blocked: 2 });
+      },
+    );
+
+    it('is still part of the work while another job of its plan goes on into the next request', () => {
+      const detail = plan('graph', canceled, { b: ['execution-a'] });
+      const stage = buildLiveStage(
+        input({
+          messages: [message('turn-1', 0), message('turn-2', 20)],
+          turn: turn({ turnId: 'turn-2', startedAt: ms(20) }),
+          team: {
+            ...detail,
+            executions: detail.executions.map((item) =>
+              item.id === 'c' ? { ...item, state: 'running', startedAt: iso(3) } : item,
+            ),
+          },
+        }),
+      );
+      expect(stage.startedAt).toBe(ms(0));
+      expect(stage.lanes.map(({ id }) => id)).toEqual(['leader', 'a', 'b', 'c']);
+      expect(lane(stage, 'b')?.blocked).toBe(true);
+      expect(lane(stage, 'c')?.status).toBe('running');
+    });
+
+    it('does not count a Worker as finished that still has a job it cannot begin', () => {
+      const detail = plan('graph', failed);
+      const stage = buildLiveStage(
+        input({
+          turn: finished,
+          team: {
+            ...detail,
+            workers: detail.workers.map((item) =>
+              item.id === 'b' ? { ...item, state: 'done' } : item,
+            ),
+            executions: [...detail.executions, execution('b', { ...done(4), id: 'earlier' })],
+          },
+        }),
+      );
+      expect(lane(stage, 'b')).toMatchObject({ status: 'waiting', endedAt: null, blocked: true });
+      expect(stageShortfall(stage)).toMatchObject({ failed: 1, blocked: 2 });
+    });
+
+    it('still waits for what the plan can begin', () => {
+      // The one before it completed, or it waits for nothing that ended badly.
+      expect(buildLiveStage(input({ turn: finished, team: plan('graph', done(6)) })).phase).toBe(
+        'waiting',
+      );
+      expect(
+        buildLiveStage(input({ turn: finished, team: plan('graph', failed, { c: ['b'] }) })).phase,
+      ).toBe('waiting');
+      for (const first of [done(6), { state: 'waiting_resume' } as const]) {
+        const stage = buildLiveStage(input({ turn: finished, team: plan('graph', first) }));
+        expect(lane(stage, 'b')?.blocked).toBeUndefined();
+      }
+      // A job that is only parked can be resumed: that is said as a pause, not as an end.
+      expect(
+        buildLiveStage(input({ turn: finished, team: plan('graph', { state: 'waiting_resume' }) }))
+          .phase,
+      ).toBe('paused');
+    });
   });
 
   it('stays unfinished after the Leader ends while work waits, but not for an idle Worker', () => {
@@ -1147,6 +1455,137 @@ describe('the changed files', () => {
       }),
     });
     expect(collected).toMatchObject({ unnamedFiles: [], counts: { files: 3 } });
+  });
+
+  describe('a Worker with a collected job and one that is not collected yet', () => {
+    const app = [{ label: 'app', sourcePath: 'C:\\repo1', ordinal: 1 }];
+    const first = (changed: string[], overrides: Partial<TeamExecutionSummary> = {}) =>
+      execution('w', {
+        id: 'first',
+        accessMode: 'workspace-write',
+        ...done(8),
+        isolation: isolation(app, { 1: changed }),
+        ...overrides,
+      });
+    const second = (overrides: Partial<TeamExecutionSummary> = {}) =>
+      execution('w', {
+        id: 'second',
+        accessMode: 'workspace-write',
+        assignedAt: iso(9),
+        queuedAt: iso(9),
+        startedAt: iso(10),
+        updatedAt: iso(10),
+        ...overrides,
+      });
+    const changedAt = (minute: number, label: string) => ({
+      kind: 'fileChange' as const,
+      label,
+      at: iso(minute),
+    });
+    const both = (
+      activityLog: NonNullable<WorkerSummary['activityLog']>,
+      jobs: TeamExecutionSummary[],
+    ) => buildLiveStage(input({ turn: turn(), team: team([worker('w', { activityLog })], jobs) }));
+
+    it('reads each job by its own record, and shows the files of both', () => {
+      const stage = both(
+        [changedAt(4, '編集 a.ts'), changedAt(5, '作成 b.ts'), changedAt(12, '作成 c.ts')],
+        [first(['a.ts', 'b.ts']), second()],
+      );
+      expect(named(stage)).toEqual(['app › a.ts', 'app › b.ts', 'app › c.ts']);
+      expect(stage).toMatchObject({ unnamedFiles: [], counts: { files: 3 } });
+      expect(stage.artifacts.every(({ by }) => by === 'w')).toBe(true);
+    });
+
+    it('does not list a file twice that both jobs changed', () => {
+      const stage = both(
+        [changedAt(4, '編集 a.ts'), changedAt(12, '編集 a.ts'), changedAt(13, '作成 c.ts')],
+        [first(['a.ts']), second()],
+      );
+      expect(named(stage)).toEqual(['app › a.ts', 'app › c.ts']);
+      expect(stage.counts.files).toBe(2);
+    });
+
+    it('does not count a collected file again that a later step may have changed unnamed', () => {
+      const count = (label: string, listed = ['a.ts', 'b.ts']) => {
+        const { counts, unnamedFiles } = both([changedAt(12, label)], [first(listed), second()]);
+        return [counts.files, unnamedFiles];
+      };
+      // The one it does not name can be b.ts: two are certain, three are possible.
+      expect(count('編集 a.ts ほか1件')).toEqual([2, [{ by: 'w', count: 0, atLeast: true }]]);
+      expect(count('作成 c.ts ほか1件')).toEqual([3, [{ by: 'w', count: 0, atLeast: true }]]);
+      // Four at once are two more than the two there are, at the least.
+      expect(count('編集 a.ts ほか3件')).toEqual([4, [{ by: 'w', count: 2, atLeast: true }]]);
+      // The only collected file is the one it names: the other one is certain, and is all.
+      expect(count('編集 a.ts ほか1件', ['a.ts'])).toEqual([
+        2,
+        [{ by: 'w', count: 1, atLeast: false }],
+      ]);
+    });
+
+    it('takes the same name in two folders for the two files it can be', () => {
+      const two = [...app, { label: 'lib', sourcePath: 'C:\\repo2', ordinal: 2 }];
+      const stage = both(
+        [changedAt(12, '編集 a.ts ほか1件')],
+        [first([], { isolation: isolation(two, { 1: ['a.ts'], 2: ['a.ts'] }) }), second()],
+      );
+      expect(stage.counts.files).toBe(2);
+      expect(stage.unnamedFiles).toEqual([{ by: 'w', count: 0, atLeast: true }]);
+    });
+
+    it('keeps the counts of the job that is not collected, and only those', () => {
+      // The first job's own step counted two more: its collected result names them all.
+      const stage = both(
+        [changedAt(4, '編集 a.ts ほか2件'), changedAt(12, '作成 d.ts ほか5件')],
+        [first(['a.ts', 'b.ts', 'c.ts']), second()],
+      );
+      expect(named(stage)).toEqual(['app › a.ts', 'app › b.ts', 'app › c.ts', 'app › d.ts']);
+      // Of the five more, three can be the collected ones.
+      expect(stage.unnamedFiles).toEqual([{ by: 'w', count: 2, atLeast: true }]);
+      expect(stage.counts.files).toBe(6);
+    });
+
+    it('says there may be more where the records cannot tell the jobs apart', () => {
+      const more = [{ by: 'w', count: 0, atLeast: true }];
+      // The collected job has no recorded start: which job a step of the log belongs to is unknown.
+      const undated = both(
+        [changedAt(4, '編集 a.ts'), changedAt(12, '作成 c.ts')],
+        [first(['a.ts'], { startedAt: null }), second()],
+      );
+      expect(named(undated)).toEqual(['app › a.ts']);
+      expect(undated.unnamedFiles).toEqual(more);
+      // The log is full: steps of the job that is not collected may have left it.
+      const full = both(
+        [
+          ...Array.from({ length: 29 }, (_, index) => ({
+            kind: 'activity' as const,
+            label: `src/${index}.ts を読む`,
+            at: iso(10 + index / 100),
+          })),
+          changedAt(12, '作成 c.ts'),
+        ],
+        [first(['a.ts']), second()],
+      );
+      expect(named(full)).toEqual(['app › a.ts', 'app › c.ts']);
+      expect(full.unnamedFiles).toEqual(more);
+      // With two folders the same path can be two files: it is not listed twice, nor ruled out.
+      const two = [...app, { label: 'lib', sourcePath: 'C:\\repo2', ordinal: 2 }];
+      const folders = both(
+        [changedAt(12, '編集 a.ts')],
+        [first([], { isolation: isolation(two, { 1: ['a.ts'], 2: [] }) }), second()],
+      );
+      expect(named(folders)).toEqual(['app [01] › a.ts']);
+      expect(folders.unnamedFiles).toEqual(more);
+    });
+
+    it('adds nothing when every job is collected, as before', () => {
+      const stage = both(
+        [changedAt(4, '編集 a.ts'), changedAt(12, '作成 zzz.ts')],
+        [first(['a.ts']), second({ ...done(14), isolation: isolation(app, { 1: ['c.ts'] }) })],
+      );
+      expect(named(stage)).toEqual(['app › a.ts', 'app › c.ts']);
+      expect(stage.unnamedFiles).toEqual([]);
+    });
   });
 
   it('says there may be more files once the log has let go of its first entries', () => {

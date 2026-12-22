@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import {
+  GOAL_AUTO_CONTINUE_REQUEST,
   parseGoalConclusion as sharedConclusion,
   RESUME_TURN_REQUEST,
 } from '@sprint-coder/contracts';
@@ -3622,6 +3623,9 @@ if (runsWithElectronAbi)
         finish(turn.turnId, '照合中です。', report);
         const next = persistence.continueGoalAfterTurn(task.id, turn.turnId);
         expect(next?.started.turnId).toBeTruthy();
+        // The fixed text the views tell this Turn by: it goes on with the same work.
+        expect(next?.started.text).toBe(GOAL_AUTO_CONTINUE_REQUEST);
+        expect(persistence.listMessages(task.id).at(-1)?.content).toBe(GOAL_AUTO_CONTINUE_REQUEST);
         expect(persistence.continueGoalAfterTurn(task.id, turn.turnId)).toBeNull();
         expect(
           persistence

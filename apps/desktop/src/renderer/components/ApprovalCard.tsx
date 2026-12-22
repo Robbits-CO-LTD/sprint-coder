@@ -9,7 +9,7 @@ import { stageOverInput } from '../lib/live-stage-preference';
 import { useAppStore } from '../store/appStore';
 import { shellLineOf } from '../store/command-projection';
 import { APPROVAL_DECISION_FAILED_MESSAGE } from '../../approval-feedback';
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { MouseEvent, RefObject } from 'react';
 import { Monitor, TriangleAlert } from './icons';
 import type { ApprovalDecision, ApprovalSummary } from '../types/sprint-coder';
@@ -37,7 +37,7 @@ type ApprovalCardViewProps = Omit<ApprovalCardProps, 'onDecision'> & {
 };
 
 /** How long a card has to have stood where it is before a pointer can allow what it asks. */
-const SETTLE_MS = 500;
+export const SETTLE_MS = 500;
 const PLACE_CHECK_MS = 100;
 /** A shift smaller than this leaves the pointer on the button it was on. */
 const SETTLED_PX = 8;
@@ -54,6 +54,7 @@ function useHastyPress(approvalId: string) {
   const place = useRef<DOMRect | null>(null);
   const movedAt = useRef(0);
   const hasty = useRef(false);
+  const settled = useRef<ReturnType<typeof setTimeout>>(undefined);
   const look = useCallback(() => {
     const now = cardRef.current?.querySelector('.approval-card__actions')?.getBoundingClientRect();
     if (now === undefined) return;
@@ -67,12 +68,23 @@ function useHastyPress(approvalId: string) {
       return;
     place.current = now;
     movedAt.current = performance.now();
+    // The card says so itself, without a word: the style sheet draws the answers that allow
+    // fainter for as long as a press on them is not taken. Set on the element, not as state: it
+    // follows the same clock as the press, and a render of the card must not be what ends it.
+    const card = cardRef.current;
+    card?.setAttribute('data-settling', '');
+    clearTimeout(settled.current);
+    settled.current = setTimeout(() => card?.removeAttribute('data-settling'), SETTLE_MS);
   }, []);
-  useEffect(() => {
+  // Before the first paint, so a card never appears ready and then fades.
+  useLayoutEffect(() => {
     place.current = null;
     look();
     const timer = setInterval(look, PLACE_CHECK_MS);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      clearTimeout(settled.current);
+    };
   }, [approvalId, look]);
   const onClickCapture = useCallback(
     ({ detail }: MouseEvent) => {
@@ -187,7 +199,7 @@ function WorkerRequester({ id, requester }: { id: string; requester: ApprovalReq
       data-requester-color={requester.colorIndex ?? 'none'}
     >
       <WorkerAvatar name={requester.label} colorIndex={requester.colorIndex} small />
-      <span className="approval-card__requester-label">依頼した Worker</span>
+      <span className="approval-card__requester-label">頼んだ担当</span>
       <strong>{requester.label}</strong>
     </div>
   );

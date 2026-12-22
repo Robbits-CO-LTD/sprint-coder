@@ -66,10 +66,12 @@
 .stage-graph .is-approval,
 .stage-graph .is-resume,
 .stage-graph .is-partial,
+.stage-graph .is-blocked,
 .stage-graph .is-quiet,
 .sg-detail .is-approval,
 .sg-detail .is-resume,
 .sg-detail .is-partial,
+.sg-detail .is-blocked,
 .sg-detail .is-quiet {
   --sg-c: var(--warning);
   --sg-word: var(--ls-wait, var(--warning));
@@ -549,6 +551,13 @@ button.sg-rest:hover {
 .sg-node.is-stopped {
   border-style: dotted;
   border-color: var(--border-strong);
+  box-shadow: none;
+}
+/* Waits behind a job that will not complete: it stands still like one that stopped, in the colour
+   of what needs a look. */
+.sg-node.is-blocked {
+  border-style: dotted;
+  border-color: color-mix(in srgb, var(--warning) 60%, var(--sg-edge));
   box-shadow: none;
 }
 .sg-node.kind-request {

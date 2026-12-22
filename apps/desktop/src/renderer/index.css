@@ -2238,6 +2238,17 @@ body.is-resizing-sidebar iframe {
   opacity: 0.5;
   cursor: wait;
 }
+/* A pointer's press that allows is not taken while the card has only just appeared or moved (half
+   a second: `useHastyPress`). For that long the answers that allow are drawn fainter, and come back
+   in one even step — no word is added and nothing blinks. A refusal is taken at once and stays as
+   it is. */
+.approval-card__actions button {
+  transition: opacity 0.16s ease-out;
+}
+.approval-card[data-settling] .approval-card__actions button:not(.danger):not(:disabled) {
+  opacity: 0.55;
+  cursor: default;
+}
 .approval-card__actions .danger {
   color: var(--danger);
 }

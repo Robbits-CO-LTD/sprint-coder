@@ -1,4 +1,8 @@
-import { TEAM_AUTO_CONTINUE_REQUEST, type TurnFailureReason } from '@sprint-coder/contracts';
+import {
+  TEAM_AUTO_CONTINUE_REQUEST,
+  isSameWorkContinuationRequest,
+  type TurnFailureReason,
+} from '@sprint-coder/contracts';
 import type { useAppStore } from '../store/appStore';
 import { shellLineOf } from '../store/command-projection';
 import type { TurnRuntimeState } from '../store/task-turn-projection';
@@ -19,17 +23,22 @@ import {
   leaderFiles,
   loggedFiles,
   removedInLog,
+  type ListedFiles,
   type StageFile,
   type UnnamedFiles,
 } from './live-stage-files';
 import {
+  blockedExecutions,
   currentDirectWork,
   directWork,
   directWorkStatus,
   epoch,
+  executionsOnStage,
   uniqueById,
 } from './live-stage-records';
-import { runningAnnouncement } from './stages';
+import { WORKER_ACTIVITY_LOG_LIMIT } from '../../worker-activity-log-limit';
+import { normalizeWorkspaceDisplayRelativePath } from '../../workspace-display-path';
+import { STAGE_LABEL, runningAnnouncement } from './stages';
 import {
   executionWorkPhase,
   isTerminalExecutionState,
@@ -48,6 +57,12 @@ type AppState = ReturnType<typeof useAppStore.getState>;
 
 /** The Leader's lane keeps this id when a solo Turn turns into a Team, so its lane does not jump. */
 export const LEADER_LANE_ID = 'leader';
+
+/**
+ * What the Leader is said to be doing in the Turn the app began once the Workers' work was done.
+ * That is all the record says of such a Turn: it was begun for the results the Workers left.
+ */
+export const FOLLOW_UP_TEXT = '担当の結果を受けて、続きを進めています';
 
 /**
  * `running` and `waiting` are work going on. `paused` is work that only moves again when a person
@@ -91,6 +106,11 @@ export type LiveStageLane = {
    * ended, and is neither a failure nor the whole of the work.
    */
   partial?: true;
+  /**
+   * Set on a `waiting` lane whose job cannot begin as the plan stands: a job it waits for, or one
+   * further back, failed or was canceled (`blockedExecutions`). It waits for no turn of its own.
+   */
+  blocked?: true;
   /** May precede the stage's own start: a Worker resumed from earlier work. */
   startedAt: number | null;
   /** Null while unfinished, and also when it finished at an unrecorded time: read `status`. */
@@ -166,6 +186,12 @@ export type LiveStage = {
    * history records it. The conversation says so in place of a failure.
    */
   deadlineReached: boolean;
+  /**
+   * Whether the Leader's Turn that is going on is the one the app began once the Workers' work was
+   * done (`TEAM_AUTO_CONTINUE_REQUEST`): the Leader has their results before it and goes on from
+   * them. False for a Turn a person asked for, and once the Turn is over.
+   */
+  followUp: boolean;
   lanes: LiveStageLane[];
   artifacts: LiveStageArtifact[];
   /** By lane, the changed files its record counts without naming. No artifact stands for them. */
@@ -262,7 +288,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
     input.turn !== undefined && isLive(input.turn)
       ? (turns.find(({ id }) => id === input.turn?.turnId) ?? latestTurn)
       : latestTurn;
-  const { parked, behind } = heldExecutions(team, executions);
+  const { parked, behind, blocked } = heldExecutions(team, executions);
   const requests = turns.filter(({ continues }) => !continues);
   const request =
     current === undefined ? undefined : requests.filter(({ at }) => at <= current.at).at(-1);
@@ -273,6 +299,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
     // does what waits behind it.
     executions.filter(({ id, state }) => state !== 'waiting_resume' && !behind.has(id)),
     agents,
+    blocked,
   );
   const inWindow = (at: number | null) =>
     windowStart === null || (at !== null && at >= windowStart);
@@ -285,7 +312,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
   const waitingLanes = new Set(approvals.map(({ by }) => by));
 
   const executionsByWorker = groupBy(
-    executions.filter((execution) => overlapsWindow(execution, windowStart, agents)),
+    executionsOnStage(executions, windowStart, agents, blocked),
     ({ assigneeAgentId }) => assigneeAgentId,
   );
   const activitiesByWorker = groupBy(
@@ -316,10 +343,13 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
         worker.id,
       ) ?? latestExecutionForWorker(own, worker.id);
     const direct = currentDirectWork(directs.get(worker.id), own);
-    const recorded =
+    const stuck = direct === null && blocked.has(execution?.id ?? '');
+    const standing =
       direct === null
         ? workerStatus(worker, execution, parked)
         : directWorkStatus(direct, worker.state);
+    // Main's `done` can be of an earlier job: one that cannot begin is still left.
+    const recorded = stuck && standing === 'completed' ? ('waiting' as const) : standing;
     const status =
       recorded === 'running' && waitingLanes.has(worker.id) ? ('waiting' as const) : recorded;
     const activities = activitiesByWorker.get(worker.id) ?? [];
@@ -344,6 +374,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       model: worker.requestedModel,
       status,
       ...(status === 'completed' && direct?.answer?.status === 'partial' ? { partial: true } : {}),
+      ...(status === 'waiting' && stuck ? { blocked: true } : {}),
       startedAt,
       endedAt: !hasEnded(status)
         ? null
@@ -398,6 +429,11 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
     inWindow,
   );
   const leaderStatus = current === undefined ? null : turnStatus(input, current.id, waitingLanes);
+  const followUp =
+    current?.wake === true &&
+    input.turn !== undefined &&
+    input.turn.turnId === current.id &&
+    isLive(input.turn);
   const leaderStart = windowStart ?? current?.at ?? null;
   const leaderEnd =
     input.turn !== undefined && input.turn.turnId === current?.id && !isLive(input.turn)
@@ -422,7 +458,12 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
         input.turn !== undefined &&
         input.turn.turnId === current?.id &&
         isLive(input.turn)
-          ? runningAnnouncement(input.turn, input.commands)
+          ? // What the Turn was last doing is not what it does while its approval is open.
+            leaderStatus === 'waiting'
+            ? STAGE_LABEL.waiting_approval
+            : followUp
+              ? FOLLOW_UP_TEXT
+              : runningAnnouncement(input.turn, input.commands)
           : null,
       quietSince:
         leaderStatus === 'running' && input.quiet?.turnId === current?.id
@@ -463,6 +504,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
         : null,
     deadlineReached:
       leaderStatus === 'failed' && current !== undefined && input.deadlineTurns.has(current.id),
+    followUp,
     lanes,
     artifacts,
     unnamedFiles,
@@ -489,8 +531,12 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
   };
 }
 
-/** `continues`: the app had the Leader go on with the same work; the user asked for nothing new. */
-type KnownTurn = { id: string; at: number; continues: boolean };
+/**
+ * `continues`: the Turn goes on with the same work, and asks for nothing new — the app began it by
+ * itself, or a person resumed work that ended early (`isSameWorkContinuationRequest`). `wake`: of
+ * those, the one the app begins once the Workers' work is done.
+ */
+type KnownTurn = { id: string; at: number; continues: boolean; wake: boolean };
 
 /**
  * Every Turn a person asked for with a known start, oldest first. A Turn begins with the first
@@ -500,17 +546,19 @@ type KnownTurn = { id: string; at: number; continues: boolean };
 function knownTurns({ messages, turn }: LiveStageInput): KnownTurn[] {
   const starts = new Map<string, number>();
   const continued = new Set<string>();
+  const woken = new Set<string>();
   for (const { turnId, author, content, createdAt } of messages) {
     const at = epoch(createdAt);
     // The reply's row is written when it starts to stream, so it dates neither end of the Turn.
     if (turnId === null || author !== 'user' || at === null) continue;
     starts.set(turnId, Math.min(starts.get(turnId) ?? at, at));
-    if (content === TEAM_AUTO_CONTINUE_REQUEST) continued.add(turnId);
+    if (isSameWorkContinuationRequest(content)) continued.add(turnId);
+    if (content === TEAM_AUTO_CONTINUE_REQUEST) woken.add(turnId);
   }
   const live = epoch(turn?.startedAt);
   if (turn !== undefined && live !== null) starts.set(turn.turnId, live);
   return [...starts]
-    .map(([id, at]) => ({ id, at, continues: continued.has(id) }))
+    .map(([id, at]) => ({ id, at, continues: continued.has(id), wake: woken.has(id) }))
     .sort((a, b) => a.at - b.at);
 }
 
@@ -523,14 +571,15 @@ function stageWindowStart(
   turns: readonly KnownTurn[],
   executions: readonly TeamExecutionSummary[],
   agents: readonly WorkerSummary[],
+  blocked: ReadonlySet<string>,
 ): number | null {
   let start = currentStart;
   while (start !== null) {
     const open: number = start;
     const assigned = min(
-      executions
-        .filter((execution) => overlapsWindow(execution, open, agents))
-        .map(({ assignedAt }) => epoch(assignedAt)),
+      executionsOnStage(executions, open, agents, blocked).map(({ assignedAt }) =>
+        epoch(assignedAt),
+      ),
     );
     if (assigned === null || assigned >= open) break;
     start = turns.filter(({ at }) => at <= assigned).at(-1)?.at ?? assigned;
@@ -539,14 +588,15 @@ function stageWindowStart(
 }
 
 /**
- * The executions only a person can move on: those `parked` until someone resumes them, and those
- * `behind` one, which the plan does not begin before it. A sequence waits as a whole; in a graph
- * only what depends on the parked step does, and a plan that does not tell holds nothing back.
+ * The executions that do not move on by themselves: those `parked` until someone resumes them, and
+ * those `behind` one, which the plan does not begin before it. A sequence waits as a whole; in a
+ * graph only what depends on the parked step does, and a plan that does not tell holds nothing
+ * back. `behind` are also the jobs behind one that failed or was canceled (`blockedExecutions`).
  */
 function heldExecutions(
   team: TeamDetail | null,
   executions: readonly TeamExecutionSummary[],
-): { parked: ReadonlySet<string>; behind: ReadonlySet<string> } {
+): { parked: ReadonlySet<string>; behind: ReadonlySet<string>; blocked: ReadonlySet<string> } {
   const missions = team?.missions ?? [];
   // A step resumed by hand keeps its `waiting_resume` row until the scheduler admits it.
   const admitted = new Set(
@@ -564,7 +614,8 @@ function heldExecutions(
       )
       .map(({ id }) => id),
   );
-  const behind = new Set<string>();
+  const blocked = new Set(blockedExecutions(team, executions).keys());
+  const behind = new Set(blocked);
   const idle = new Set(
     executions
       .filter(
@@ -597,21 +648,7 @@ function heldExecutions(
       }
     }
   }
-  return { parked, behind };
-}
-
-function overlapsWindow(
-  execution: TeamExecutionSummary,
-  start: number | null,
-  agents: readonly WorkerSummary[],
-): boolean {
-  if (start === null) return true;
-  const assigned = epoch(execution.assignedAt);
-  if (assigned !== null && assigned >= start) return true;
-  if (isTerminalExecutionState(execution.state)) return (epoch(execution.completedAt) ?? 0) > start;
-  // An execution its stopped Worker never closed is over, whatever its row still says.
-  const worker = agents.find(({ id }) => id === execution.assigneeAgentId);
-  return worker?.state !== 'stopped' || (epoch(worker.lifecycle?.stoppedAt) ?? 0) > start;
+  return { parked, behind, blocked };
 }
 
 function isLive(turn: TurnRuntimeState): boolean {
@@ -806,16 +843,26 @@ function stageArtifacts(
     const own = executionsByWorker.get(worker.id) ?? [];
     const removed = removedInLog(worker, own);
     const listed = new Map<string, StageFile>();
-    for (const execution of own)
-      for (const { key, label, inRoot } of executionFiles(execution)) {
+    const collected: TeamExecutionSummary[] = [];
+    const paths = new Set<string>();
+    for (const execution of own) {
+      const files = executionFiles(execution);
+      if (files.length > 0) collected.push(execution);
+      for (const { key, label, inRoot } of files) {
         listed.delete(key);
         const at = epoch(execution.completedAt);
         listed.set(key, { key, label, deleted: removed.has(inRoot), at });
+        paths.add(logPath(inRoot));
       }
+    }
     for (const file of listed.values()) addFile(worker.id, file);
-    // Until a Worker's result is collected, its work log is the only record of its files.
-    if (listed.size > 0) continue;
-    const logged = loggedFiles(worker, own, inWindow);
+    // Until a job's result is collected, the Worker's work log is the only record of its files.
+    // Each job is read by its own record: the log speaks for the jobs that have no result yet.
+    if (collected.length > 0 && collected.length === own.length) continue;
+    const logged =
+      collected.length === 0
+        ? loggedFiles(worker, own, inWindow)
+        : uncollectedFiles(worker, own, collected, { count: listed.size, paths }, inWindow);
     for (const file of logged.files) addFile(worker.id, file);
     if (logged.unnamed.count > 0 || logged.unnamed.atLeast)
       unnamedFiles.push({ by: worker.id, ...logged.unnamed });
@@ -865,6 +912,59 @@ function stageArtifacts(
   return {
     artifacts: [...files, ...checks.values(), ...images].sort((a, b) => (a.at ?? 0) - (b.at ?? 0)),
     unnamedFiles,
+  };
+}
+
+/** A path as the work log's steps are keyed by it. */
+function logPath(path: string): string {
+  return normalizeWorkspaceDisplayRelativePath(path, 'win32') ?? path;
+}
+
+/**
+ * What the work log says of the jobs whose result is not collected, for a Worker that also has a
+ * collected one. The log names no job, so a step is told by its time: whatever was logged while a
+ * collected job ran is that job's, and its result already says it. A file the collected result
+ * lists is not listed again. Where the records cannot tell the jobs apart, nothing is taken from
+ * the log and the count says there may be more.
+ */
+function uncollectedFiles(
+  worker: WorkerSummary,
+  own: readonly TeamExecutionSummary[],
+  collected: readonly TeamExecutionSummary[],
+  listed: ListedFiles,
+  inWindow: (at: number | null) => boolean,
+): ReturnType<typeof loggedFiles> {
+  const spans = collected.map(({ startedAt, completedAt }) => ({
+    from: epoch(startedAt),
+    to: epoch(completedAt),
+  }));
+  if (spans.some(({ from, to }) => from === null || to === null)) {
+    const all = loggedFiles(worker, own, inWindow);
+    const any = all.files.length > 0 || all.unnamed.count > 0 || all.unnamed.atLeast;
+    return { files: [], unnamed: { count: 0, atLeast: any } };
+  }
+  const logged = loggedFiles(
+    worker,
+    own,
+    (at) => inWindow(at) && at !== null && !spans.some(({ from, to }) => at >= from! && at <= to!),
+    listed,
+  );
+  const files = logged.files.filter(({ key }) => !listed.paths.has(key));
+  // Of several folders the same path can be two files: the one left out may be another file.
+  const folders = new Set(
+    own.flatMap(({ isolation }) => (isolation?.roots ?? []).map(({ rootId }) => rootId)),
+  ).size;
+  const sameName = files.length < logged.files.length && folders > 1;
+  // Main keeps only the newest entries: once full, steps of these jobs may have left the log.
+  const full =
+    (worker.activityLog?.length ?? 0) >= WORKER_ACTIVITY_LOG_LIMIT &&
+    own.some((job) => !collected.includes(job) && job.accessMode !== 'read-only');
+  return {
+    files,
+    unnamed: {
+      count: logged.unnamed.count,
+      atLeast: logged.unnamed.atLeast || sameName || full,
+    },
   };
 }
 
