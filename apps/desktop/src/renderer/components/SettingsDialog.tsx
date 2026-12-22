@@ -22,6 +22,7 @@ import { SetupReplayGroup } from './SetupReplayGroup';
 import { DesktopControlPermissionsGroup } from './DesktopControlPermissionsGroup';
 import { ZoomSetting } from './ZoomSetting';
 import { ThemeSetting } from './ThemeSetting';
+import { LiveStageMotionSetting } from './LiveStageMotionSetting';
 import { useTheme } from '../lib/theme';
 import { THEME_ATTRIBUTE } from '../../window-theme';
 import { useTaskBoundary } from './TaskBoundary';
@@ -115,7 +116,7 @@ export const SETTINGS_SECTIONS: readonly {
   },
   { id: 'team', label: 'Team', description: '新しいTeamの既定値' },
   { id: 'skills', label: 'Skill', description: '読み込みと有効化' },
-  { id: 'appearance', label: '見た目', description: 'テーマ・ズーム' },
+  { id: 'appearance', label: '見た目', description: 'テーマ・ズーム・進行画面の演出' },
   {
     id: 'advanced',
     label: '詳細',
@@ -326,6 +327,7 @@ export function LegacyBody({
       )}
       <ThemeSetting />
       <ZoomSetting />
+      <LiveStageMotionSetting />
       <SoundEffectsGroup key={freshOnOpen} />
       <LicenseGroup />
       {supported && <SetupReplayGroup />}
@@ -436,6 +438,7 @@ export function WorkspaceBody({
             <WorkspacePage {...page('appearance')} active={current === 'appearance'}>
               <ThemeSetting />
               <ZoomSetting />
+              <LiveStageMotionSetting />
             </WorkspacePage>
 
             <WorkspacePage {...page('advanced')} active={current === 'advanced'}>

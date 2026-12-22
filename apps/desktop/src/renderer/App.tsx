@@ -13,6 +13,15 @@ import type { CapturedSurfaceState } from './components/ChatSurface/SurfaceLayer
 import { TeamCanvas } from './components/TeamCanvas/TeamCanvas';
 import type { TeamCanvasHandle } from './components/TeamCanvas/TeamCanvas';
 import { TeamListView } from './components/TeamListView';
+import { LiveStageHost } from './components/LiveStage/LiveStageHost';
+import { offerExampleDraft } from './components/LiveStage/example-draft';
+import { StageStart } from './components/LiveStage/StageStart';
+import {
+  dismissStage,
+  openStage,
+  useStageChoice,
+  useStageOverInput,
+} from './lib/live-stage-preference';
 import { SettingsDialog } from './components/SettingsDialog';
 import { OPEN_PROVIDER_SETTINGS_EVENT } from './lib/settings-navigation';
 import { TaskBoundaryProvider } from './components/TaskBoundary';
@@ -294,6 +303,52 @@ export default function App() {
   }
 
   const showTeamCanvas = (teamCanvasActive || exiting) && selectedTask !== null;
+  // The live stage lies over the conversation inside `.main`; the conversation stays mounted under
+  // it. The Team Canvas is a whole-window mode of its own, so the stage steps aside for it.
+  const stageChoice = useStageChoice(selectedTaskId);
+  const stageShowing =
+    selectedTask !== null && stageChoice === 'open' && !teamCanvasActive && !exiting;
+  // A stage that came up by itself leaves the input under it the focus it has, and with it every
+  // key, until the person moves on (`useInputUnderStage`). Only then is the conversation shut off.
+  const stageCovering = useStageOverInput(selectedTaskId) ? false : stageShowing;
+  const toggleStage = useCallback(() => {
+    if (selectedTaskId === null) return;
+    if (stageShowing) dismissStage(selectedTaskId);
+    else openStage(selectedTaskId);
+  }, [selectedTaskId, stageShowing]);
+  // The stage hides the conversation it covers from the keyboard too, so the focus follows: into
+  // the stage when it opens, and back to something visible when it closes under the focus.
+  const stageCoveringRef = useRef(stageCovering);
+  useEffect(() => {
+    const was = stageCoveringRef.current;
+    stageCoveringRef.current = stageCovering;
+    if (was === stageCovering) return;
+    const active = document.activeElement;
+    if (stageCovering) {
+      if (active === document.body || active?.closest('.surface') != null)
+        document.querySelector<HTMLElement>('.live-stage')?.focus({ preventScroll: true });
+    } else if (active === document.body) {
+      (
+        document.querySelector<HTMLElement>('[data-testid="stage-toggle"]') ??
+        document.querySelector<HTMLElement>('[data-testid="composer-textarea"]')
+      )?.focus({ preventScroll: true });
+    }
+  }, [stageCovering]);
+  // An example on the start screen opens a Task and puts its text in the input. Nothing is sent,
+  // and text already waiting in that Task's input, or written while it opens, is left as it is.
+  const startTaskFromExample = useCallback(
+    async (text: string) => {
+      const task = await createTask();
+      if (task === null) return;
+      await offerExampleDraft(task.id, text);
+      // The person may have moved on while the Task opened: the focus stays where they are.
+      if (useAppStore.getState().selectedTaskId !== task.id) return;
+      requestAnimationFrame(() =>
+        document.querySelector<HTMLElement>('[data-testid="composer-textarea"]')?.focus(),
+      );
+    },
+    [createTask],
+  );
   // The launch's Setup, decided the first time the Tasks are known (render-time sync, as above).
   if (launchSetup === null && initialized) {
     setLaunchSetup(
@@ -517,7 +572,9 @@ export default function App() {
               onClick={toggleSidebar}
             />
           )}
-          <div className={`main ${showSetupWizard ? 'main--setup' : ''}`}>
+          <div
+            className={`main ${showSetupWizard ? 'main--setup' : ''}${stageShowing ? ' main--stage' : ''}${stageShowing && !stageCovering ? ' main--stage-over-input' : ''}`}
+          >
             {showSetupWizard ? (
               <SetupWizard onOpenSettings={openSettings} />
             ) : selectedTask ? (
@@ -528,48 +585,62 @@ export default function App() {
                   inert={chromeInert}
                   onToggleSidebar={toggleSidebar}
                   sidebarCollapsed={sidebarCollapsed}
+                  stageShowing={stageShowing}
+                  onToggleStage={chromeInert ? undefined : toggleStage}
                 />
+                {!chromeInert && (
+                  <LiveStageHost
+                    key={selectedTask.id}
+                    taskId={selectedTask.id}
+                    showing={stageShowing}
+                    onOpenTeam={requestEnterTeam}
+                  />
+                )}
                 {/* SurfaceLayer portals the shared ChatSurface instance in here when `surfaceMode`
                 is 'main' — this anchor only reserves the slot, see the morph orchestration
                 above and SurfaceLayer.tsx. This is also where the Chat lives in List mode: List
                 view (below) is only ever an additional panel alongside the normal Chat layout,
                 never a replacement for it — see the `teamListActive` decision above. */}
-                <div className="surface-anchor" ref={mainAnchorRef} />
+                <div className="surface-anchor" ref={mainAnchorRef} inert={stageCovering} />
               </>
             ) : (
-              <div className="empty-state" style={{ margin: 'auto' }}>
-                {/* No TaskHeader in this branch, so the sidebar toggle would be unreachable once the
-                sidebar is collapsed with no Task selected. */}
-                <button
-                  type="button"
-                  className="chip"
-                  data-testid="empty-state-sidebar-toggle"
-                  aria-expanded={!sidebarCollapsed}
-                  onClick={toggleSidebar}
-                >
-                  <List size={14} /> タスク履歴を{sidebarCollapsed ? '開く' : '閉じる'}
-                </button>
-                <h2>タスクを選択してください</h2>
-                <p>履歴からタスクを選ぶか、新しく作成してください。</p>
+              <StageStart
+                kind="workspace"
+                lead="履歴からタスクを選ぶか、新しく始めてください。作業が始まると、進み具合を進行画面で追えます。"
+                onPick={(text) => void startTaskFromExample(text)}
+                actions={
+                  <>
+                    {/* No TaskHeader in this branch, so the sidebar toggle would be unreachable once
+                    the sidebar is collapsed with no Task selected. */}
+                    <button
+                      type="button"
+                      className="chip"
+                      data-testid="empty-state-sidebar-toggle"
+                      aria-expanded={!sidebarCollapsed}
+                      onClick={toggleSidebar}
+                    >
+                      <List size={14} /> タスク履歴を{sidebarCollapsed ? '開く' : '閉じる'}
+                    </button>
+                    <button
+                      type="button"
+                      className="chip"
+                      data-testid="empty-state-create-task-button"
+                      aria-describedby={
+                        showWorkspaceNote ? 'empty-state-new-task-workspace' : undefined
+                      }
+                      onClick={() => void createTaskFromUi()}
+                    >
+                      <Plus size={14} /> 新しいタスクを作成
+                    </button>
+                  </>
+                }
+              >
                 {showWorkspaceNote && (
                   <p id="empty-state-new-task-workspace">
                     新しく作るタスクには作業フォルダーがありません。
                   </p>
                 )}
-                <div className="chips">
-                  <button
-                    type="button"
-                    className="chip"
-                    data-testid="empty-state-create-task-button"
-                    aria-describedby={
-                      showWorkspaceNote ? 'empty-state-new-task-workspace' : undefined
-                    }
-                    onClick={() => void createTaskFromUi()}
-                  >
-                    <Plus size={14} /> 新しいタスクを作成
-                  </button>
-                </div>
-              </div>
+              </StageStart>
             )}
           </div>
           {showTeamCanvas && selectedTask && (

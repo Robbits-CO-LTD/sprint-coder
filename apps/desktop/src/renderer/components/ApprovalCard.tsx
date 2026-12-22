@@ -1,7 +1,16 @@
-import { accessToolLabel } from '../lib/access-labels';
+import {
+  approvalImpactLabel,
+  approvalRiskLabel,
+  approvalRiskLevel,
+  approvalToolLine,
+} from '../lib/approval-labels';
+import { composerField } from '../lib/stage-writing';
+import { stageOverInput } from '../lib/live-stage-preference';
+import { useAppStore } from '../store/appStore';
 import { shellLineOf } from '../store/command-projection';
 import { APPROVAL_DECISION_FAILED_MESSAGE } from '../../approval-feedback';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import type { MouseEvent, RefObject } from 'react';
 import { Monitor, TriangleAlert } from './icons';
 import type { ApprovalDecision, ApprovalSummary } from '../types/sprint-coder';
 import { desktopModeLabel, desktopTargetText, desktopTextLabel } from '../lib/desktop-action';
@@ -23,13 +32,65 @@ type ApprovalCardViewProps = Omit<ApprovalCardProps, 'onDecision'> & {
   expired: boolean;
   decisionError: string | null;
   onDecision: (...args: Parameters<ApprovalCardProps['onDecision']>) => void;
+  cardRef: RefObject<HTMLElement | null>;
+  onClickCapture: (event: MouseEvent) => void;
 };
+
+/** How long a card has to have stood where it is before a pointer can allow what it asks. */
+const SETTLE_MS = 500;
+const PLACE_CHECK_MS = 100;
+/** A shift smaller than this leaves the pointer on the button it was on. */
+const SETTLED_PX = 8;
+
+/**
+ * Tells a press meant for this card from one meant for what was there a moment before: when a card
+ * is answered the next one moves up under the pointer, and a second press would allow a command
+ * nobody has read. A pointer's press is hasty while the card has only just appeared or moved, and
+ * as the second press of a double click. A key goes to the button that has the focus, wherever
+ * that is, so it never is.
+ */
+function useHastyPress(approvalId: string) {
+  const cardRef = useRef<HTMLElement>(null);
+  const place = useRef<DOMRect | null>(null);
+  const movedAt = useRef(0);
+  const hasty = useRef(false);
+  const look = useCallback(() => {
+    const now = cardRef.current?.querySelector('.approval-card__actions')?.getBoundingClientRect();
+    if (now === undefined) return;
+    const last = place.current;
+    if (
+      last !== null &&
+      (['top', 'left', 'right'] as const).every(
+        (side) => Math.abs(now[side] - last[side]) < SETTLED_PX,
+      )
+    )
+      return;
+    place.current = now;
+    movedAt.current = performance.now();
+  }, []);
+  useEffect(() => {
+    place.current = null;
+    look();
+    const timer = setInterval(look, PLACE_CHECK_MS);
+    return () => clearInterval(timer);
+  }, [approvalId, look]);
+  const onClickCapture = useCallback(
+    ({ detail }: MouseEvent) => {
+      look();
+      hasty.current =
+        detail > 1 || (detail === 1 && performance.now() - movedAt.current < SETTLE_MS);
+    },
+    [look],
+  );
+  return { cardRef, onClickCapture, hasty };
+}
 
 export function ApprovalCard({ approval, onDecision, ...props }: ApprovalCardProps) {
   const deadline = Date.parse(approval.expiresAt);
   const [now, setNow] = useState(Date.now);
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const expired = Number.isFinite(deadline) && now >= deadline;
+  const { hasty, ...press } = useHastyPress(approval.id);
   useEffect(() => {
     if (!Number.isFinite(deadline)) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -50,15 +111,16 @@ export function ApprovalCard({ approval, onDecision, ...props }: ApprovalCardPro
 
   const view: ApprovalCardViewProps = {
     ...props,
+    ...press,
     approval,
     expired,
     decisionError,
     onDecision: (...args) => {
+      // A refusal always goes through. The last answer to a question is sent as one, but is not.
+      const refusal = args[0] === 'deny' && approval.toolName !== 'request_user_input';
+      if (hasty.current && !refusal) return;
       // A backgrounded window's timer can be delayed. Check the clock before dispatch too.
-      if (
-        (expired || Date.now() >= deadline) &&
-        (args[0] !== 'deny' || approval.toolName === 'request_user_input')
-      ) {
+      if ((expired || Date.now() >= deadline) && !refusal) {
         setNow((previous) => Math.max(previous, Date.now()));
         return;
       }
@@ -77,6 +139,16 @@ export function ApprovalCard({ approval, onDecision, ...props }: ApprovalCardPro
     <CommandApprovalCard {...view} />
   ) : (
     <DesktopControlApprovalCard {...view} action={approval.desktopAction} />
+  );
+}
+
+/** Under a stage that came up by itself the input keeps the keys: a letter begun is not lost. */
+function inputKeepsFocus(): boolean {
+  const field = document.activeElement;
+  return (
+    field !== null &&
+    field === composerField() &&
+    stageOverInput(useAppStore.getState().selectedTaskId)
   );
 }
 
@@ -127,8 +199,9 @@ function CommandApprovalCard({
   onDecision,
   expired,
   decisionError,
+  cardRef,
+  onClickCapture,
 }: ApprovalCardViewProps) {
-  const cardRef = useRef<HTMLElement>(null);
   const [executionExpanded, setExecutionExpanded] = useState(false);
   const ids = useId();
   const headingId = `${ids}-heading`;
@@ -166,8 +239,8 @@ function CommandApprovalCard({
   const labelledBy = userInput === null ? `${headingId} ${targetId}` : headingId;
 
   useEffect(() => {
-    cardRef.current?.focus({ preventScroll: true });
-  }, [approval.id]);
+    if (!inputKeepsFocus()) cardRef.current?.focus({ preventScroll: true });
+  }, [approval.id, cardRef]);
 
   return (
     <section
@@ -177,6 +250,7 @@ function CommandApprovalCard({
       aria-describedby={approval.requester === undefined ? undefined : requesterId}
       aria-busy={busy}
       data-testid="approval-card"
+      onClickCapture={onClickCapture}
       tabIndex={-1}
     >
       {approval.requester === undefined ? null : (
@@ -195,10 +269,12 @@ function CommandApprovalCard({
                 : userInput.question}
           </strong>
           <div className="approval-card__tool">
-            {accessToolLabel(approval.toolName)} · {approval.capability}
+            {approvalToolLine(approval.toolName, approval.capability)}
           </div>
         </div>
-        <span className={`approval-card__risk risk-${approval.risk}`}>{approval.risk}</span>
+        <span className={`approval-card__risk risk-${approval.risk}`}>
+          {approvalRiskLabel(approval.risk)}
+        </span>
       </div>
       {userInput === null && perCall === null && shellCommand === null ? (
         <p>{approval.reason}</p>
@@ -241,7 +317,7 @@ function CommandApprovalCard({
         </div>
         <div>
           <dt>影響</dt>
-          <dd>{perCall?.impact ?? approval.impact}</dd>
+          <dd>{perCall?.impact ?? approvalImpactLabel(approval.impact)}</dd>
         </div>
         {shellCommand === null ? null : (
           <>
@@ -283,7 +359,12 @@ function CommandApprovalCard({
         </div>
       </dl>
       <ApprovalDecisionFeedback expired={expired} decisionError={decisionError} />
-      <div className="approval-card__actions">
+      {/* A question's answers are the AI's own sentences, of any length: marked, so a layout can
+          give each one a line of its own. */}
+      <div
+        className="approval-card__actions"
+        data-answers={userInput === null ? undefined : 'choices'}
+      >
         {/* Each button is named with the card's heading (and target), so two cards side by side
             read apart to a screen reader. */}
         <button
@@ -346,9 +427,10 @@ function DesktopControlApprovalCard({
   onDecision,
   expired,
   decisionError,
+  cardRef,
+  onClickCapture,
   action,
 }: ApprovalCardViewProps & { action: DesktopAction }) {
-  const cardRef = useRef<HTMLElement>(null);
   const ids = useId();
   const headingId = `${ids}-heading`;
   const targetId = `${ids}-target`;
@@ -366,8 +448,8 @@ function DesktopControlApprovalCard({
   const appGrant = action.allowTaskGrant ? action.appGrant : undefined;
 
   useEffect(() => {
-    cardRef.current?.focus({ preventScroll: true });
-  }, [approval.id]);
+    if (!inputKeepsFocus()) cardRef.current?.focus({ preventScroll: true });
+  }, [approval.id, cardRef]);
 
   return (
     <section
@@ -377,6 +459,7 @@ function DesktopControlApprovalCard({
       aria-describedby={worker === undefined ? undefined : requesterId}
       aria-busy={busy}
       data-testid="approval-card"
+      onClickCapture={onClickCapture}
       data-desktop-mode={action.mode}
       tabIndex={-1}
     >
@@ -442,7 +525,7 @@ function DesktopControlApprovalCard({
           </div>
           <div>
             <dt>影響</dt>
-            <dd>{approval.impact}</dd>
+            <dd>{approvalImpactLabel(approval.impact)}</dd>
           </div>
           <div>
             <dt>実行内容</dt>
@@ -452,13 +535,11 @@ function DesktopControlApprovalCard({
           </div>
           <div>
             <dt>道具</dt>
-            <dd>
-              {accessToolLabel(approval.toolName)} · {approval.capability}
-            </dd>
+            <dd>{approvalToolLine(approval.toolName, approval.capability)}</dd>
           </div>
           <div>
             <dt>危険度</dt>
-            <dd>{approval.risk}</dd>
+            <dd>{approvalRiskLevel(approval.risk)}</dd>
           </div>
         </dl>
       </details>

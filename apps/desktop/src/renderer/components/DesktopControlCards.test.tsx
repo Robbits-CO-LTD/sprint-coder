@@ -85,7 +85,7 @@ describe('desktop-control approval card', () => {
     expect(html).toMatch(/<details[^>]*data-testid="desktop-approval-details"[^>]*>/u);
     expect(html).not.toMatch(/<details[^>]*open/u);
     expect(html).toContain('詳細（実行内容）');
-    expect(html).toContain('shell.execute');
+    expect(html).toContain('コマンドを実行 · コマンドの実行');
     expect(html).toContain('desktop-control.exe');
     expect(html).toContain('タスク中許可');
   });

@@ -1,0 +1,941 @@
+import { TEAM_AUTO_CONTINUE_REQUEST, type TurnFailureReason } from '@sprint-coder/contracts';
+import type { useAppStore } from '../store/appStore';
+import { shellLineOf } from '../store/command-projection';
+import type { TurnRuntimeState } from '../store/task-turn-projection';
+import type {
+  ApprovalSummary,
+  ChatMessage,
+  CommandSummary,
+  FileChange,
+  GeneratedImage,
+  TeamActivitySummary,
+  TeamDetail,
+  TeamExecutionSummary,
+  TeamMessageSummary,
+  WorkerSummary,
+} from '../types/sprint-coder';
+import {
+  executionFiles,
+  leaderFiles,
+  loggedFiles,
+  removedInLog,
+  type StageFile,
+  type UnnamedFiles,
+} from './live-stage-files';
+import {
+  currentDirectWork,
+  directWork,
+  directWorkStatus,
+  epoch,
+  uniqueById,
+} from './live-stage-records';
+import { runningAnnouncement } from './stages';
+import {
+  executionWorkPhase,
+  isTerminalExecutionState,
+  latestExecutionForWorker,
+} from './team-execution-display';
+import { workStepLabel, workerGlance, workerThread } from './worker-thread';
+
+// The state the live stage draws, assembled from what the store already holds. Everything here is a
+// recorded fact: a value no record carries is null, never an estimate, and there is deliberately no
+// percentage and no expected finish time. All times are epoch milliseconds.
+//
+// The stage covers the latest piece of work, not the whole Task: the latest Turn, reaching back over
+// earlier Turns only while Team work spans them (a follow-up sent while Workers are still running).
+
+type AppState = ReturnType<typeof useAppStore.getState>;
+
+/** The Leader's lane keeps this id when a solo Turn turns into a Team, so its lane does not jump. */
+export const LEADER_LANE_ID = 'leader';
+
+/**
+ * `running` and `waiting` are work going on. `paused` is work that only moves again when a person
+ * resumes it (after a restart of the app, or an integration that stopped): nothing is going on.
+ */
+export type LiveStagePhase =
+  'idle' | 'running' | 'waiting' | 'paused' | 'completed' | 'failed' | 'stopped';
+export type LiveStageLaneStatus = Exclude<LiveStagePhase, 'idle'>;
+
+export type LiveStageMark = {
+  kind:
+    | 'assigned'
+    | 'started'
+    | 'waiting'
+    | 'resumed'
+    | 'steered'
+    | 'reported'
+    | 'finished'
+    | 'stopped'
+    | 'activity'
+    | 'file'
+    | 'check'
+    | 'image';
+  at: number;
+  label: string | null;
+  /** Whether a `finished` or `check` succeeded; null when it has no verdict. */
+  ok: boolean | null;
+};
+
+export type LiveStageLane = {
+  id: string;
+  parentId: string | null;
+  name: string;
+  role: 'leader' | 'manager' | 'worker';
+  provider: string | null;
+  model: string | null;
+  /** Null when no record says how the Leader's Turn stands. */
+  status: LiveStageLaneStatus | null;
+  /**
+   * Set on a `completed` lane whose Worker answered that it did part of what it was asked: it has
+   * ended, and is neither a failure nor the whole of the work.
+   */
+  partial?: true;
+  /** May precede the stage's own start: a Worker resumed from earlier work. */
+  startedAt: number | null;
+  /** Null while unfinished, and also when it finished at an unrecorded time: read `status`. */
+  endedAt: number | null;
+  latest: string | null;
+  /**
+   * Since when the lane's live CLI has shown no new reaction, as Main reports it. Null while it
+   * responds, and once the lane is no longer at work.
+   */
+  quietSince: number | null;
+  marks: LiveStageMark[];
+};
+
+export type LiveStageArtifact = {
+  /** Stable across rebuilds. For an image it ends in the id `images.read` takes. */
+  id: string;
+  kind: 'file' | 'check' | 'image';
+  label: string;
+  /** A lane id; null when the record does not say whose it is. */
+  by: string | null;
+  at: number | null;
+  ok: boolean | null;
+  /** A command's recorded exit code. Null for anything else, and for a command without one. */
+  exitCode: number | null;
+  /** Set on a file that was there before the work, and that the work removed. */
+  deleted?: true;
+};
+
+export type LiveStageApproval = {
+  id: string;
+  by: string | null;
+  /** The Worker's role as Main recorded it, also when no single lane matches it. */
+  requester: string | null;
+  label: string;
+  target: string;
+  at: number | null;
+  expiresAt: number | null;
+};
+
+export type LiveStageCounts = {
+  /** Lanes per status, the Leader included. Their sum can be below `lanes` (unknown status). */
+  lanes: number;
+  running: number;
+  waiting: number;
+  paused: number;
+  completed: number;
+  failed: number;
+  stopped: number;
+  /** Assignments handed to Workers, and how many of them completed. 0 without a Team. */
+  assignments: number;
+  assignmentsCompleted: number;
+  /** The changed files, those only counted (`unnamedFiles`) included. */
+  files: number;
+  checks: number;
+  checksPassed: number;
+  checksFailed: number;
+  images: number;
+  approvals: number;
+};
+
+export type LiveStage = {
+  title: string | null;
+  startedAt: number | null;
+  endedAt: number | null;
+  phase: LiveStagePhase;
+  /**
+   * Why the Leader's Turn failed, as the store recorded it. Null when it did not fail, and also
+   * when it failed without a recorded reason: nothing else here is offered as the reason.
+   */
+  failureReason: TurnFailureReason | null;
+  /**
+   * Whether the Leader's failed Turn is a persistent-mode Turn that ended at its deadline, as its
+   * history records it. The conversation says so in place of a failure.
+   */
+  deadlineReached: boolean;
+  lanes: LiveStageLane[];
+  artifacts: LiveStageArtifact[];
+  /** By lane, the changed files its record counts without naming. No artifact stands for them. */
+  unnamedFiles: ({ by: string } & UnnamedFiles)[];
+  approvals: LiveStageApproval[];
+  counts: LiveStageCounts;
+};
+
+export type LiveStageInput = {
+  title: string | null;
+  turn: TurnRuntimeState | undefined;
+  messages: readonly ChatMessage[];
+  /** How a Turn ended when it did not succeed. */
+  turnOutcomes: ReadonlyMap<string, 'canceled' | 'failed' | 'interrupted'>;
+  /** The recorded reason of each failed Turn that has one. */
+  turnFailures: Readonly<Record<string, TurnFailureReason>>;
+  /**
+   * The Turns whose persistent-mode history says they ended at their deadline
+   * (`trustedPersistentOutcomes`). The store does not hold that history: the caller reads it.
+   */
+  deadlineTurns: ReadonlySet<string>;
+  /** The Turn Main reports as silent, and since when. */
+  quiet: { turnId: string; sinceMs: number } | undefined;
+  commands: AppState['commandsByTask'][string];
+  images: readonly GeneratedImage[];
+  fileChanges: readonly { seq: number; turnId: string; changes: readonly FileChange[] }[];
+  approvals: readonly ApprovalSummary[];
+  team: TeamDetail | null;
+};
+
+type LiveStageStore = Pick<
+  AppState,
+  | 'tasks'
+  | 'turnByTask'
+  | 'messagesByTask'
+  | 'turnOutcomesByTask'
+  | 'interruptedTurnIdsByTask'
+  | 'canceledTurnIdsByTask'
+  | 'latestFailedTurnIdByTask'
+  | 'turnFailuresByTask'
+  | 'quietTurnByTask'
+  | 'commandsByTask'
+  | 'imagesByTask'
+  | 'fileChangesByTask'
+  | 'approvalsByTask'
+  | 'teamByTask'
+>;
+
+const NO_FAILURES: Readonly<Record<string, TurnFailureReason>> = {};
+const NO_TURNS: ReadonlySet<string> = new Set();
+
+/** Builds a new object every time: memoize it on these fields rather than selecting it directly. */
+export function liveStageInput(
+  state: LiveStageStore,
+  taskId: string,
+  deadlineTurns: ReadonlySet<string> = NO_TURNS,
+): LiveStageInput {
+  const turnOutcomes = new Map<string, 'canceled' | 'failed' | 'interrupted'>();
+  // Snapshots of an older Main carry only these lists; the recorded outcomes win.
+  for (const id of state.canceledTurnIdsByTask[taskId] ?? []) turnOutcomes.set(id, 'canceled');
+  for (const id of state.interruptedTurnIdsByTask[taskId] ?? [])
+    turnOutcomes.set(id, 'interrupted');
+  const failed = state.latestFailedTurnIdByTask[taskId];
+  if (failed != null) turnOutcomes.set(failed, 'failed');
+  for (const [id, outcome] of state.turnOutcomesByTask[taskId] ?? []) turnOutcomes.set(id, outcome);
+  return {
+    title: state.tasks.find(({ id }) => id === taskId)?.title ?? null,
+    turn: state.turnByTask[taskId],
+    messages: state.messagesByTask[taskId] ?? [],
+    turnOutcomes,
+    turnFailures: state.turnFailuresByTask[taskId] ?? NO_FAILURES,
+    deadlineTurns,
+    quiet: state.quietTurnByTask[taskId],
+    commands: state.commandsByTask[taskId] ?? [],
+    images: state.imagesByTask[taskId] ?? [],
+    fileChanges: state.fileChangesByTask[taskId] ?? [],
+    approvals: state.approvalsByTask[taskId] ?? [],
+    team: state.teamByTask[taskId] ?? null,
+  };
+}
+
+/**
+ * `outline` leaves out what only the open stage shows — each lane's latest line and its marks —
+ * and with them the reading of every Worker's thread and work log. The phase, the lanes'
+ * statuses, the artifacts and the counts are the same either way.
+ */
+export function buildLiveStage(input: LiveStageInput, outline = false): LiveStage {
+  const { team } = input;
+  const executions = team === null ? [] : uniqueById(team.executions);
+  const agents = team === null ? [] : uniqueById(team.workers);
+  const turns = knownTurns(input);
+  const latestTurn = turns.at(-1);
+  const current =
+    input.turn !== undefined && isLive(input.turn)
+      ? (turns.find(({ id }) => id === input.turn?.turnId) ?? latestTurn)
+      : latestTurn;
+  const { parked, behind } = heldExecutions(team, executions);
+  const requests = turns.filter(({ continues }) => !continues);
+  const request =
+    current === undefined ? undefined : requests.filter(({ at }) => at <= current.at).at(-1);
+  const windowStart = stageWindowStart(
+    (request ?? current)?.at ?? null,
+    requests,
+    // Work parked for a resume can be weeks old; it joins the stage without stretching it, and so
+    // does what waits behind it.
+    executions.filter(({ id, state }) => state !== 'waiting_resume' && !behind.has(id)),
+    agents,
+  );
+  const inWindow = (at: number | null) =>
+    windowStart === null || (at !== null && at >= windowStart);
+
+  // Pending approvals first: they decide whether a lane is waiting.
+  const workers = agents.filter(({ kind }) => kind === 'worker');
+  const approvals = uniqueById(input.approvals)
+    .filter(({ state }) => state === 'pending')
+    .map((approval) => stageApproval(approval, workers));
+  const waitingLanes = new Set(approvals.map(({ by }) => by));
+
+  const executionsByWorker = groupBy(
+    executions.filter((execution) => overlapsWindow(execution, windowStart, agents)),
+    ({ assigneeAgentId }) => assigneeAgentId,
+  );
+  const activitiesByWorker = groupBy(
+    uniqueById(team?.activities ?? []),
+    ({ subjectAgentId }) => subjectAgentId,
+  );
+  const messagesByWorker = new Map<string, TeamMessageSummary[]>();
+  if (!outline)
+    for (const message of team?.messages ?? [])
+      for (const id of new Set([message.sourceAgentId, message.targetAgentId]))
+        push(messagesByWorker, id, message);
+
+  const directs = directWork(team, windowStart);
+  const laneWorkers = workers.filter(
+    (worker) =>
+      executionsByWorker.has(worker.id) ||
+      directs.has(worker.id) ||
+      worker.state === 'busy' ||
+      inWindow(epoch(worker.createdAt)),
+  );
+  const laneIds = new Set(laneWorkers.map(({ id }) => id));
+  const built = laneWorkers.map((worker) => {
+    const own = executionsByWorker.get(worker.id) ?? [];
+    // What waits behind a parked step says how its Worker stands only when nothing else does.
+    const execution =
+      latestExecutionForWorker(
+        own.filter(({ id, state }) => !isTerminalExecutionState(state) && !behind.has(id)),
+        worker.id,
+      ) ?? latestExecutionForWorker(own, worker.id);
+    const direct = currentDirectWork(directs.get(worker.id), own);
+    const recorded =
+      direct === null
+        ? workerStatus(worker, execution, parked)
+        : directWorkStatus(direct, worker.state);
+    const status =
+      recorded === 'running' && waitingLanes.has(worker.id) ? ('waiting' as const) : recorded;
+    const activities = activitiesByWorker.get(worker.id) ?? [];
+    const stoppedAt = workerStoppedAt(worker, activities);
+    const startedAt = min([
+      ...own.map((item) => epoch(item.startedAt)),
+      ...(directs.get(worker.id) ?? []).map(({ request }) => epoch(request.createdAt)),
+    ]);
+    const lane: LiveStageLane = {
+      id: worker.id,
+      parentId:
+        worker.parentAgentId === team?.team.leaderAgentId
+          ? LEADER_LANE_ID
+          : worker.parentAgentId !== null &&
+              worker.parentAgentId !== worker.id &&
+              laneIds.has(worker.parentAgentId)
+            ? worker.parentAgentId
+            : null,
+      name: worker.role,
+      role: worker.canDelegate ? 'manager' : 'worker',
+      provider: worker.requestedProvider,
+      model: worker.requestedModel,
+      status,
+      ...(status === 'completed' && direct?.answer?.status === 'partial' ? { partial: true } : {}),
+      startedAt,
+      endedAt: !hasEnded(status)
+        ? null
+        : notBefore(
+            // The stop can be much later than the work: re-forming a Team archives its old Workers.
+            (direct === null
+              ? max(own.map((item) => epoch(item.completedAt)))
+              : epoch(direct.answer?.message.createdAt)) ??
+              (recorded === 'stopped' ? stoppedAt : null),
+            startedAt,
+          ),
+      latest: outline
+        ? null
+        : workerGlance(
+            worker,
+            workerThread(messagesByWorker.get(worker.id) ?? [], worker.activityLog ?? []),
+            execution,
+          ).line || null,
+      quietSince:
+        (status === 'running' || status === 'waiting') && worker.quietSinceMs !== undefined
+          ? worker.quietSinceMs
+          : null,
+      marks: outline
+        ? []
+        : orderedMarks(workerMarks(worker, own, activities, stoppedAt)).filter(({ at }) =>
+            inWindow(at),
+          ),
+    };
+    // Work that moves on by itself. A Worker merely standing by is waiting too, and so is one whose
+    // step comes after a parked one, but neither is a reason to call the work unfinished.
+    const unfinished =
+      status === 'running' ||
+      (!hasEnded(status) &&
+        own.some(
+          ({ id, state }) => !isTerminalExecutionState(state) && !parked.has(id) && !behind.has(id),
+        ));
+    return { lane, unfinished };
+  });
+
+  const leaderAgent = agents.find(({ kind }) => kind === 'leader');
+  // A record of a Turn that is not known, such as a plan's own, is told by its own time.
+  const turnStarts = new Map(turns.map(({ id, at }) => [id, at]));
+  const isEarlier = (turnId: string, recordedAt: number | null) => {
+    const at = turnStarts.get(turnId) ?? recordedAt;
+    return windowStart !== null && at !== null && at < windowStart;
+  };
+  const { artifacts, unnamedFiles } = stageArtifacts(
+    input,
+    isEarlier,
+    laneWorkers,
+    executionsByWorker,
+    inWindow,
+  );
+  const leaderStatus = current === undefined ? null : turnStatus(input, current.id, waitingLanes);
+  const leaderStart = windowStart ?? current?.at ?? null;
+  const leaderEnd =
+    input.turn !== undefined && input.turn.turnId === current?.id && !isLive(input.turn)
+      ? notBefore(epoch(input.turn.finishedAt), leaderStart)
+      : null;
+  const lanes = built.map(({ lane }) => lane);
+  if (current !== undefined || lanes.length > 0)
+    lanes.unshift({
+      id: LEADER_LANE_ID,
+      parentId: null,
+      name: 'Leader',
+      role: 'leader',
+      // A solo Turn's model is not on any record the Renderer holds, and the Composer's current
+      // choice may already be the next Turn's.
+      provider: leaderAgent?.requestedProvider ?? null,
+      model: leaderAgent?.requestedModel ?? null,
+      status: leaderStatus,
+      startedAt: leaderStart,
+      endedAt: leaderEnd,
+      latest:
+        !outline &&
+        input.turn !== undefined &&
+        input.turn.turnId === current?.id &&
+        isLive(input.turn)
+          ? runningAnnouncement(input.turn, input.commands)
+          : null,
+      quietSince:
+        leaderStatus === 'running' && input.quiet?.turnId === current?.id
+          ? (input.quiet?.sinceMs ?? null)
+          : null,
+      marks: outline
+        ? []
+        : orderedMarks(
+            artifacts.flatMap(({ kind, by, at, label, ok }) =>
+              by === LEADER_LANE_ID && at !== null ? [{ kind, at, label, ok }] : [],
+            ),
+          ),
+    });
+
+  const phase = stagePhase(
+    leaderStatus,
+    built.map(({ lane, unfinished }) => ({ status: lane.status, unfinished })),
+    approvals.length > 0,
+  );
+  const startedAt = windowStart ?? min(lanes.map((lane) => lane.startedAt));
+  const assignments = [...executionsByWorker.values()].flat();
+  const laneCount = (status: LiveStageLaneStatus) =>
+    lanes.filter((lane) => lane.status === status).length;
+  const checks = artifacts.filter(({ kind }) => kind === 'check');
+  return {
+    title: input.title,
+    startedAt,
+    endedAt:
+      phase === 'idle' || !hasEnded(phase)
+        ? null
+        : notBefore(stageEnd(leaderStatus, leaderEnd, lanes), startedAt),
+    phase,
+    failureReason:
+      leaderStatus === 'failed' &&
+      current !== undefined &&
+      Object.hasOwn(input.turnFailures, current.id)
+        ? (input.turnFailures[current.id] ?? null)
+        : null,
+    deadlineReached:
+      leaderStatus === 'failed' && current !== undefined && input.deadlineTurns.has(current.id),
+    lanes,
+    artifacts,
+    unnamedFiles,
+    approvals,
+    counts: {
+      lanes: lanes.length,
+      running: laneCount('running'),
+      waiting: laneCount('waiting'),
+      paused: laneCount('paused'),
+      completed: laneCount('completed'),
+      failed: laneCount('failed'),
+      stopped: laneCount('stopped'),
+      assignments: assignments.length,
+      assignmentsCompleted: assignments.filter(({ state }) => state === 'completed').length,
+      files:
+        artifacts.filter(({ kind }) => kind === 'file').length +
+        unnamedFiles.reduce((sum, { count }) => sum + count, 0),
+      checks: checks.length,
+      checksPassed: checks.filter(({ ok }) => ok === true).length,
+      checksFailed: checks.filter(({ ok }) => ok === false).length,
+      images: artifacts.filter(({ kind }) => kind === 'image').length,
+      approvals: approvals.length,
+    },
+  };
+}
+
+/** `continues`: the app had the Leader go on with the same work; the user asked for nothing new. */
+type KnownTurn = { id: string; at: number; continues: boolean };
+
+/**
+ * Every Turn a person asked for with a known start, oldest first. A Turn begins with the first
+ * message it carries. The Turn Main opens for a plan (`ensureGraphMissionSessionTurn`) is not one:
+ * a `system` message begins it, and it is recorded as completed however the work goes.
+ */
+function knownTurns({ messages, turn }: LiveStageInput): KnownTurn[] {
+  const starts = new Map<string, number>();
+  const continued = new Set<string>();
+  for (const { turnId, author, content, createdAt } of messages) {
+    const at = epoch(createdAt);
+    // The reply's row is written when it starts to stream, so it dates neither end of the Turn.
+    if (turnId === null || author !== 'user' || at === null) continue;
+    starts.set(turnId, Math.min(starts.get(turnId) ?? at, at));
+    if (content === TEAM_AUTO_CONTINUE_REQUEST) continued.add(turnId);
+  }
+  const live = epoch(turn?.startedAt);
+  if (turn !== undefined && live !== null) starts.set(turn.turnId, live);
+  return [...starts]
+    .map(([id, at]) => ({ id, at, continues: continued.has(id) }))
+    .sort((a, b) => a.at - b.at);
+}
+
+/**
+ * Where the stage begins: the request the current Turn answers, moved back to the Turn that assigned any work still
+ * going on when the window opens, until nothing more overlaps. Null when no Turn is known.
+ */
+function stageWindowStart(
+  currentStart: number | null,
+  turns: readonly KnownTurn[],
+  executions: readonly TeamExecutionSummary[],
+  agents: readonly WorkerSummary[],
+): number | null {
+  let start = currentStart;
+  while (start !== null) {
+    const open: number = start;
+    const assigned = min(
+      executions
+        .filter((execution) => overlapsWindow(execution, open, agents))
+        .map(({ assignedAt }) => epoch(assignedAt)),
+    );
+    if (assigned === null || assigned >= open) break;
+    start = turns.filter(({ at }) => at <= assigned).at(-1)?.at ?? assigned;
+  }
+  return start;
+}
+
+/**
+ * The executions only a person can move on: those `parked` until someone resumes them, and those
+ * `behind` one, which the plan does not begin before it. A sequence waits as a whole; in a graph
+ * only what depends on the parked step does, and a plan that does not tell holds nothing back.
+ */
+function heldExecutions(
+  team: TeamDetail | null,
+  executions: readonly TeamExecutionSummary[],
+): { parked: ReadonlySet<string>; behind: ReadonlySet<string> } {
+  const missions = team?.missions ?? [];
+  // A step resumed by hand keeps its `waiting_resume` row until the scheduler admits it.
+  const admitted = new Set(
+    missions.flatMap(({ steps }) =>
+      steps.flatMap((step) => (step.graph?.stepResumePending === true ? [step.executionId] : [])),
+    ),
+  );
+  const parked = new Set(
+    executions
+      .filter(
+        (execution) =>
+          execution.state === 'waiting_resume' &&
+          executionWorkPhase(execution) === null &&
+          !admitted.has(execution.id),
+      )
+      .map(({ id }) => id),
+  );
+  const behind = new Set<string>();
+  const idle = new Set(
+    executions
+      .filter(
+        (execution) =>
+          execution.state !== 'running' &&
+          !isTerminalExecutionState(execution.state) &&
+          executionWorkPhase(execution) === null &&
+          !parked.has(execution.id),
+      )
+      .map(({ id }) => id),
+  );
+  for (const mission of missions) {
+    if (mission.mode === 'sequential') {
+      const current = mission.steps.find(({ ordinal }) => ordinal === mission.currentStepOrdinal);
+      if (mission.state !== 'waiting_resume' || !parked.has(current?.executionId ?? '')) continue;
+      for (const { ordinal, executionId } of mission.steps)
+        if (ordinal > mission.currentStepOrdinal && idle.has(executionId)) behind.add(executionId);
+      continue;
+    }
+    // A plan has at most a dozen steps: go over them until no more are found.
+    const held = new Set<string>();
+    let found = -1;
+    while (found !== held.size) {
+      found = held.size;
+      for (const { executionId, graph } of mission.steps) {
+        if (graph === undefined) continue;
+        const waits = idle.has(executionId) && (graph.dependsOn ?? []).some((key) => held.has(key));
+        if (waits) behind.add(executionId);
+        if (waits || parked.has(executionId)) held.add(graph.key);
+      }
+    }
+  }
+  return { parked, behind };
+}
+
+function overlapsWindow(
+  execution: TeamExecutionSummary,
+  start: number | null,
+  agents: readonly WorkerSummary[],
+): boolean {
+  if (start === null) return true;
+  const assigned = epoch(execution.assignedAt);
+  if (assigned !== null && assigned >= start) return true;
+  if (isTerminalExecutionState(execution.state)) return (epoch(execution.completedAt) ?? 0) > start;
+  // An execution its stopped Worker never closed is over, whatever its row still says.
+  const worker = agents.find(({ id }) => id === execution.assigneeAgentId);
+  return worker?.state !== 'stopped' || (epoch(worker.lifecycle?.stoppedAt) ?? 0) > start;
+}
+
+function isLive(turn: TurnRuntimeState): boolean {
+  return turn.status === 'running' || turn.status === 'canceling';
+}
+
+function hasEnded(status: LiveStageLaneStatus): boolean {
+  return status === 'completed' || status === 'failed' || status === 'stopped';
+}
+
+function turnStatus(
+  { turn, turnOutcomes, messages }: LiveStageInput,
+  turnId: string,
+  waitingLanes: ReadonlySet<string | null>,
+): LiveStageLaneStatus | null {
+  if (turn?.turnId === turnId && isLive(turn))
+    // A Worker's approval also puts the Turn in this stage; only the Leader's own stops the Leader.
+    return waitingLanes.has(LEADER_LANE_ID) ||
+      (turn.stage === 'waiting_approval' && waitingLanes.size === 0)
+      ? 'waiting'
+      : 'running';
+  const outcome = turn?.turnId === turnId ? turn.status : turnOutcomes.get(turnId);
+  if (outcome === 'failed' || outcome === 'completed') return outcome;
+  if (outcome !== undefined) return 'stopped';
+  return messages.some((message) => message.turnId === turnId && message.author === 'assistant')
+    ? 'completed'
+    : null;
+}
+
+function executionStatus(
+  execution: TeamExecutionSummary,
+  parked: ReadonlySet<string>,
+): LiveStageLaneStatus {
+  switch (execution.state) {
+    case 'completed':
+    case 'failed':
+      return execution.state;
+    case 'canceled':
+      return 'stopped';
+    default:
+      if (execution.state === 'running' || executionWorkPhase(execution) !== null) return 'running';
+      // Parked until a person resumes it. Once resumed it only waits for its turn.
+      return parked.has(execution.id) ? 'paused' : 'waiting';
+  }
+}
+
+function workerStatus(
+  worker: WorkerSummary,
+  execution: TeamExecutionSummary | null,
+  parked: ReadonlySet<string>,
+): LiveStageLaneStatus {
+  if (worker.state === 'failed') return 'failed';
+  if (worker.state === 'done') return 'completed';
+  // A Worker dismissed after its work finished still finished it.
+  if (worker.state === 'stopped')
+    return execution !== null && isTerminalExecutionState(execution.state)
+      ? executionStatus(execution, parked)
+      : 'stopped';
+  if (execution === null || isTerminalExecutionState(execution.state)) {
+    if (worker.state === 'busy') return 'running';
+    return execution === null ? 'waiting' : executionStatus(execution, parked);
+  }
+  return executionStatus(execution, parked);
+}
+
+function stagePhase(
+  leader: LiveStageLaneStatus | null,
+  workers: readonly { status: LiveStageLaneStatus | null; unfinished: boolean }[],
+  awaitingApproval: boolean,
+): LiveStagePhase {
+  if (leader === 'running' || workers.some(({ status }) => status === 'running')) return 'running';
+  // However the Leader's Turn ended, work is still going on while a Worker has some left or an
+  // approval is open: a Worker's approval belongs to its own Turn and outlives the Leader's.
+  if (awaitingApproval || leader === 'waiting' || workers.some(({ unfinished }) => unfinished))
+    return 'waiting';
+  if (leader === 'failed' || leader === 'stopped') return leader;
+  if (workers.some(({ status }) => status === 'paused')) return 'paused';
+  if (leader !== null) return leader;
+  for (const status of ['failed', 'completed', 'stopped'] as const)
+    if (workers.some((worker) => worker.status === status)) return status;
+  return 'idle';
+}
+
+/** Null when a part that ended has no recorded end: an earlier time would pass for the real one. */
+function stageEnd(
+  leaderStatus: LiveStageLaneStatus | null,
+  leaderEnd: number | null,
+  lanes: readonly LiveStageLane[],
+): number | null {
+  if (leaderStatus !== null && leaderEnd === null) return null;
+  if (lanes.some(({ status, endedAt }) => status !== null && hasEnded(status) && endedAt === null))
+    return null;
+  return max([leaderEnd, ...lanes.map(({ endedAt }) => endedAt)]);
+}
+
+function workerStoppedAt(
+  worker: WorkerSummary,
+  activities: readonly TeamActivitySummary[],
+): number | null {
+  return (
+    epoch(worker.lifecycle?.stoppedAt) ??
+    max(
+      activities
+        .filter(({ type }) => type === 'worker_stopped')
+        .map(({ recordedAt }) => epoch(recordedAt)),
+    )
+  );
+}
+
+type MarkCandidate = Omit<LiveStageMark, 'at'> & { at: number | null };
+
+function workerMarks(
+  worker: WorkerSummary,
+  executions: readonly TeamExecutionSummary[],
+  activities: readonly TeamActivitySummary[],
+  stoppedAt: number | null,
+): MarkCandidate[] {
+  const mark = (
+    kind: LiveStageMark['kind'],
+    at: number | null,
+    label: string | null = null,
+    ok: boolean | null = null,
+  ): MarkCandidate => ({ kind, at, label, ok });
+  return [
+    // Assignments, starts and ends come from the executions, which always arrive whole; the
+    // activities are only the Team's newest and fill in what happened between.
+    ...executions.flatMap((execution) => [
+      mark('assigned', epoch(execution.assignedAt)),
+      mark('started', epoch(execution.startedAt)),
+      ...(isTerminalExecutionState(execution.state)
+        ? [
+            mark(
+              'finished',
+              epoch(execution.completedAt),
+              null,
+              execution.state === 'canceled' ? null : execution.state === 'completed',
+            ),
+          ]
+        : []),
+    ]),
+    mark('resumed', epoch(worker.lifecycle?.lastResumedAt)),
+    mark('stopped', stoppedAt),
+    ...activities.flatMap((activity) => {
+      const at = epoch(activity.recordedAt);
+      if (activity.type === 'execution_waiting') return [mark('waiting', at)];
+      if (activity.type === 'steered') return [mark('steered', at)];
+      if (activity.type === 'worker_reported') return [mark('reported', at)];
+      if (activity.type === 'attempt_started' && (activity.attemptOrdinal ?? 1) > 1)
+        return [mark('resumed', at)];
+      return [];
+    }),
+    ...(worker.activityLog ?? []).map(({ kind, label, at }) =>
+      mark(kind === 'fileChange' ? 'file' : 'activity', epoch(at), workStepLabel(label)),
+    ),
+  ];
+}
+
+/** Dated marks in time order, each once. */
+function orderedMarks(candidates: readonly MarkCandidate[]): LiveStageMark[] {
+  const marks = new Map<string, LiveStageMark>();
+  for (const { at, ...rest } of candidates)
+    if (at !== null) marks.set(`${rest.kind}\u0000${at}\u0000${rest.label ?? ''}`, { ...rest, at });
+  return [...marks.values()].sort((a, b) => a.at - b.at);
+}
+
+function stageArtifacts(
+  input: LiveStageInput,
+  isEarlier: (turnId: string, recordedAt: number | null) => boolean,
+  workers: readonly WorkerSummary[],
+  executionsByWorker: ReadonlyMap<string | null, TeamExecutionSummary[]>,
+  inWindow: (at: number | null) => boolean,
+): Pick<LiveStage, 'artifacts' | 'unnamedFiles'> {
+  const files: LiveStageArtifact[] = [];
+  const unnamedFiles: LiveStage['unnamedFiles'] = [];
+  const addFile = (by: string, { key, label, deleted, at }: StageFile) =>
+    files.push({
+      id: stageFileId(by, key),
+      kind: 'file',
+      label,
+      by,
+      at,
+      ok: null,
+      exitCode: null,
+      ...(deleted ? { deleted: true } : {}),
+    });
+  // Only the Leader's own edits are recorded here.
+  for (const file of leaderFiles(
+    input.fileChanges.filter(({ turnId }) => !isEarlier(turnId, null)),
+  ))
+    addFile(LEADER_LANE_ID, file);
+  for (const worker of workers) {
+    const own = executionsByWorker.get(worker.id) ?? [];
+    const removed = removedInLog(worker, own);
+    const listed = new Map<string, StageFile>();
+    for (const execution of own)
+      for (const { key, label, inRoot } of executionFiles(execution)) {
+        listed.delete(key);
+        const at = epoch(execution.completedAt);
+        listed.set(key, { key, label, deleted: removed.has(inRoot), at });
+      }
+    for (const file of listed.values()) addFile(worker.id, file);
+    // Until a Worker's result is collected, its work log is the only record of its files.
+    if (listed.size > 0) continue;
+    const logged = loggedFiles(worker, own, inWindow);
+    for (const file of logged.files) addFile(worker.id, file);
+    if (logged.unnamed.count > 0 || logged.unnamed.atLeast)
+      unnamedFiles.push({ by: worker.id, ...logged.unnamed });
+  }
+
+  // A Worker's command is recorded under the Leader's Turn without its name, so with Workers on
+  // stage nobody can be credited.
+  const commandOwner = workers.length === 0 ? LEADER_LANE_ID : null;
+  const checks = new Map<string, LiveStageArtifact>();
+  for (const { command } of input.commands) {
+    const at = epoch(command.finishedAt);
+    // A desktop operation proves nothing about the work, and a running command has no result yet.
+    if (
+      at === null ||
+      command.desktopAction !== undefined ||
+      isEarlier(command.turnId, epoch(command.createdAt) ?? at)
+    )
+      continue;
+    const id = `check:${command.id}`;
+    checks.set(id, {
+      id,
+      kind: 'check',
+      label: commandLabel(command),
+      by: commandOwner,
+      at,
+      ok:
+        command.state === 'failed'
+          ? false
+          : command.state === 'exited' && command.exitCode !== null
+            ? command.exitCode === 0
+            : null,
+      exitCode: command.exitCode,
+    });
+  }
+  const images = uniqueById(input.images)
+    .filter(({ turnId, createdAt }) => !isEarlier(turnId, epoch(createdAt)))
+    .map((image): LiveStageArtifact => ({
+      id: `image:${image.id}`,
+      kind: 'image',
+      label: '画像',
+      by: LEADER_LANE_ID,
+      at: epoch(image.createdAt),
+      ok: null,
+      exitCode: null,
+    }));
+  // Undated files lead, in the order they were changed; the rest follow in time order.
+  return {
+    artifacts: [...files, ...checks.values(), ...images].sort((a, b) => (a.at ?? 0) - (b.at ?? 0)),
+    unnamedFiles,
+  };
+}
+
+export function stageFileId(laneId: string, key: string): string {
+  return `file:${laneId}:${key}`;
+}
+
+const COMMAND_LABEL_CHARS = 160;
+
+function commandLabel({ executable, argv }: CommandSummary): string {
+  const line =
+    shellLineOf(executable, argv) ??
+    [executable.split(/[\\/]/u).at(-1) ?? executable, ...argv].join(' ');
+  const text = line
+    .slice(0, COMMAND_LABEL_CHARS * 2)
+    .replace(/\s+/gu, ' ')
+    .trim();
+  return text.length > COMMAND_LABEL_CHARS ? `${text.slice(0, COMMAND_LABEL_CHARS - 1)}…` : text;
+}
+
+function stageApproval(
+  approval: ApprovalSummary,
+  workers: readonly WorkerSummary[],
+): LiveStageApproval {
+  const requester = approval.requester?.label ?? null;
+  // The label is the Worker's role, cut with an ellipsis when long: it names a lane only when
+  // exactly one Worker fits it.
+  const cut = requester?.endsWith('…') ? requester.slice(0, -1) : null;
+  const matches =
+    requester === null
+      ? []
+      : workers.filter(
+          ({ role, state }) =>
+            state !== 'stopped' && (role === requester || (cut !== null && role.startsWith(cut))),
+        );
+  return {
+    id: approval.id,
+    by: requester === null ? LEADER_LANE_ID : matches.length === 1 ? matches[0]!.id : null,
+    requester,
+    label: approval.reason,
+    target: approval.target,
+    at: epoch(approval.createdAt),
+    expiresAt: epoch(approval.expiresAt),
+  };
+}
+
+function extreme(
+  pick: (a: number, b: number) => number,
+  values: readonly (number | null)[],
+): number | null {
+  return values.reduce<number | null>(
+    (found, value) => (value === null ? found : found === null ? value : pick(found, value)),
+    null,
+  );
+}
+const min = (values: readonly (number | null)[]) => extreme(Math.min, values);
+const max = (values: readonly (number | null)[]) => extreme(Math.max, values);
+
+/** A clock set back between the two records must not give a negative length. */
+function notBefore(end: number | null, start: number | null): number | null {
+  return end === null || start === null ? end : Math.max(end, start);
+}
+
+function push<K, T>(groups: Map<K, T[]>, key: K, item: T): void {
+  const group = groups.get(key);
+  if (group === undefined) groups.set(key, [item]);
+  else group.push(item);
+}
+
+function groupBy<K, T>(items: readonly T[], key: (item: T) => K): Map<K, T[]> {
+  const groups = new Map<K, T[]>();
+  for (const item of items) push(groups, key(item), item);
+  return groups;
+}

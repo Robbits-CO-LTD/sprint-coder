@@ -694,6 +694,21 @@ export const desktopControlMarkSchema = z
 export type DesktopControlMark = z.infer<typeof desktopControlMarkSchema>;
 
 /**
+ * Moments of a Worker's life that only the Team activity log records. A detail carries just the
+ * log's newest entries, so in a large Team these would be lost with the older ones. When its work
+ * was assigned, started and finished is already on every execution, which a detail carries whole.
+ */
+export const workerLifecycleSchema = z
+  .object({
+    /** The start of the newest attempt that was not its execution's first. */
+    lastResumedAt: timestampSchema.nullable(),
+    /** Null also for a Worker Main stopped while recovering from a restart: it left no record. */
+    stoppedAt: timestampSchema.nullable(),
+  })
+  .strict();
+export type WorkerLifecycle = z.infer<typeof workerLifecycleSchema>;
+
+/**
  * What a resumed Turn is asked. The next Turn already receives the Task's conversation and works in
  * the same folder, so the text only has to keep it from doing finished work a second time. Main
  * recognizes this exact text as a continuation, so a resumed Team request stays one.
@@ -765,6 +780,8 @@ export const workerSummarySchema = z
      * the hidden team-cursors opt-in is on. Absent otherwise, and for older producers.
      */
     desktopControl: desktopControlMarkSchema.optional(),
+    /** Absent for the Leader, for a Worker never resumed nor stopped, and for older producers. */
+    lifecycle: workerLifecycleSchema.optional(),
     usage: teamUsageTotalsSchema,
     createdAt: timestampSchema,
     updatedAt: timestampSchema,
@@ -1298,6 +1315,8 @@ export const teamMissionStepSummarySchema = z
       .object({
         key: z.string().min(1).max(128),
         nodeId: z.string().min(1).max(128),
+        /** Keys of the steps the agreed plan has this one wait for. Absent for older producers. */
+        dependsOn: z.array(graphMissionKeySchema).max(11).optional(),
         generation: z.number().int().positive(),
         resourceState: z.enum(['reserved', 'active', 'quarantined', 'released']).nullable(),
         waitReason: z
