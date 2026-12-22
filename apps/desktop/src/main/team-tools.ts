@@ -750,6 +750,25 @@ function reportPayload(report: {
   };
 }
 
+/** Told with an empty wait, so an Agent never waits on a silent Worker without knowing it. */
+function quietWorkersNotice(
+  coordinator: TeamCoordinator,
+  taskId: string,
+  options: ExecuteTeamToolOptions,
+): object {
+  const quiet = coordinator.quietWorkers(taskId, options.requesterAgentId);
+  if (quiet.length === 0) return {};
+  return {
+    quietWorkers: quiet.map(({ workerId, role, sinceMs }) => ({
+      workerId,
+      role,
+      quietMinutes: Math.max(1, Math.floor((Date.now() - sinceMs) / 60_000)),
+    })),
+    quietWorkersNote:
+      'quietWorkersは、processは動いていますが、しばらく新しい反応が無いWorkerです。自動では止まりません。長い処理の途中のこともあるので、待つか、team_cancel_executionで止めるかを判断し、長く続くときは利用者へ伝えてください。',
+  };
+}
+
 async function executeWaitReports(
   coordinator: TeamCoordinator,
   taskId: string,
@@ -778,7 +797,7 @@ async function executeWaitReports(
       !coordinator.hasBusyWorkers(taskId, { progressingOnly: true }) ||
       Date.now() >= deadline
     )
-      return { ok: true, reports: [] };
+      return { ok: true, reports: [], ...quietWorkersNotice(coordinator, taskId, options) };
     await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())), options.signal);
   }
 }

@@ -91,6 +91,7 @@ function fakeCoordinator(overrides: Partial<TeamCoordinator> = {}): TeamCoordina
         }) as never,
     ),
     hasBusyWorkers: vi.fn(() => false),
+    quietWorkers: vi.fn(() => []),
     stopWorker: vi.fn(async () => ({ id: 'worker-1', state: 'stopped' }) as never),
     workspaceWriteLimits: null,
     ...overrides,
@@ -1395,6 +1396,27 @@ describe('executeTeamTool team_wait_reports long-poll', () => {
     const result = await executeTeamTool(coordinator, 'task-1', 'team_wait_reports', {});
     expect(result).toEqual({ ok: true, reports: [] });
     expect(coordinator.listWorkerReports).toHaveBeenCalledTimes(1);
+  });
+
+  it('names the silent Workers with an empty wait, so the Leader does not wait unknowingly', async () => {
+    const quietWorkers = vi.fn(() => [
+      { workerId: 'worker-1', role: '調査', sinceMs: Date.now() - 7 * 60_000 - 1_000 },
+    ]);
+    const coordinator = fakeCoordinator({ hasBusyWorkers: vi.fn(() => true), quietWorkers });
+    const result = await executeTeamTool(
+      coordinator,
+      'task-1',
+      'team_wait_reports',
+      {},
+      { requesterAgentId: 'manager-1' },
+    );
+    expect(result).toEqual({
+      ok: true,
+      reports: [],
+      quietWorkers: [{ workerId: 'worker-1', role: '調査', quietMinutes: 7 }],
+      quietWorkersNote: expect.stringContaining('自動では止まりません'),
+    });
+    expect(quietWorkers).toHaveBeenCalledWith('task-1', 'manager-1');
   });
 
   it('returns as soon as a report arrives while long-polling', async () => {

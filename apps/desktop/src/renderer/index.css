@@ -2047,6 +2047,13 @@ body.is-resizing-sidebar iframe {
   opacity: 0.55;
   cursor: default;
 }
+/* A live Turn that has gone silent: said once, calmly. The stop button is on the line above. */
+.run-quiet {
+  margin: 0 0 6px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-secondary);
+}
 /* The AI's mark at the head of the line: tinted with the AI colour while the Turn works, grey once
    it settles. It never moves — the sheen on the label is the line's one animation. */
 .run-mark {
@@ -3632,6 +3639,12 @@ button.composer-permission-chip[aria-expanded='true'] {
   margin: 0 0 8px;
   padding: 0 0 8px;
   border-bottom: 1px solid var(--hairline);
+}
+.chat-continuation-text {
+  flex: 1 1 240px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
 }
 .chat-continuation .composer-action-unavailable,
 .chat-continuation [role='alert'] {

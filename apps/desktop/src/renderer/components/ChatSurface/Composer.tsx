@@ -29,6 +29,7 @@ import {
 import type { RuntimeState } from '../../store/appStore';
 import { ContextBar, PermissionChip, useLocalPreviewTarget } from './ContextBar';
 import { ChatContinuation } from './ChatContinuation';
+import { ResumeTurn } from './ResumeTurn';
 import {
   ArrowUp,
   Search,
@@ -1137,7 +1138,7 @@ export function Composer({ taskId }: { taskId: string }) {
     skills?: readonly TurnSkillSelection[],
     attachmentIds?: readonly string[],
     officialPersistentToken?: string,
-  ) {
+  ): Promise<void> | undefined {
     const request = ++turnStartRequestRef.current;
     setTurnStartError(null);
     setTurnActionError(null);
@@ -1174,7 +1175,7 @@ export function Composer({ taskId }: { taskId: string }) {
         : officialPersistentToken
           ? startTurn(taskId, text, skills, attachmentIds, officialPersistentToken)
           : startTurn(taskId, text, skills, attachmentIds);
-    void sending.then((message) => {
+    return sending.then((message) => {
       if (turnStartRequestRef.current === request && message !== null)
         setTurnStartError({ taskId, message });
     });
@@ -1632,7 +1633,20 @@ export function Composer({ taskId }: { taskId: string }) {
               !imageRequested &&
               !goalRequested &&
               turnActionPending === null && (
-                <ChatContinuation key={taskId} taskId={taskId} onResume={startMessage} />
+                <>
+                  <ChatContinuation key={taskId} taskId={taskId} onResume={startMessage} />
+                  {/* A Goal has its own resume, and a queued message starts by itself. */}
+                  {(goal === null || goal.status === 'completed') &&
+                    queued.length === 0 &&
+                    !webSearchRequested &&
+                    modelQuestion?.taskId !== taskId && (
+                      <ResumeTurn
+                        key={`resume-${taskId}`}
+                        taskId={taskId}
+                        onResume={startMessage}
+                      />
+                    )}
+                </>
               )}
             {officialOffer && (
               <details

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { PersistentStopOutcome } from '@sprint-coder/contracts';
+import { quietWorker } from '../../lib/quiet-worker';
 import { runningAnnouncement, STAGE_LABEL } from '../../lib/stages';
 import {
   finalStateLabel,
@@ -35,11 +36,24 @@ export function TurnAnnouncement({
   // Use the selected turn's projection, including its restored stage. Composer
   // already announces a pending cancellation.
   const loading = useAppStore((s) => s.loadingMessages);
+  const quiet = useAppStore(
+    (s) =>
+      taskId !== undefined &&
+      turn !== undefined &&
+      s.quietTurnByTask[taskId]?.turnId === turn.turnId,
+  );
+  const workerQuiet = useAppStore(
+    (s) => taskId !== undefined && quietWorker(s.teamByTask[taskId]) !== null,
+  );
   const stage =
     turn?.status === 'running'
       ? turn.stage === 'waiting_approval'
         ? STAGE_LABEL.waiting_approval
-        : runningAnnouncement(turn, commands)
+        : quiet
+          ? '新しい反応がしばらくありません。待つことも、停止することもできます。'
+          : workerQuiet
+            ? 'Workerから新しい反応がしばらくありません。待つことも、Team画面で止めることもできます。'
+            : runningAnnouncement(turn, commands)
       : '';
   const region = useRef<HTMLDivElement>(null);
   const last = useRef<{

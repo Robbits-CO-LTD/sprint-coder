@@ -1338,6 +1338,10 @@ describe('priorConversationForAgent', () => {
 });
 
 describe('executeWithWatchdog', () => {
+  /** The clock moves on but no timer runs meanwhile; each overdue one then fires once. */
+  const sleepProcess = (ms: number): void =>
+    (setTimeout as unknown as { clock: { jump(ms: number): void } }).clock.jump(ms);
+
   it('distinguishes missing heartbeat from semantic progress timeout', async () => {
     vi.useFakeTimers();
     let stops = 0;
@@ -1408,6 +1412,87 @@ describe('executeWithWatchdog', () => {
     await vi.advanceTimersByTimeAsync(30 * 60_000);
     await rejected;
     expect(stops).toBe(1);
+  });
+
+  it.each(['working', 'silent'] as const)(
+    'never stops a live %s step by the clock when there is no hard limit',
+    async (mode) => {
+      vi.useFakeTimers();
+      const stop = vi.fn(async () => undefined);
+      let finish!: (value: string) => void;
+      const pending = executeWithWatchdog<string>({
+        execute: async (observe) => {
+          const timer = setInterval(() => {
+            const at = new Date().toISOString();
+            observe({ type: 'heartbeat', at });
+            if (mode === 'working')
+              observe({ type: 'activity', phase: 'working', label: 'still working', at });
+          }, 15_000);
+          return new Promise<string>((resolve) => {
+            finish = (value) => {
+              clearInterval(timer);
+              resolve(value);
+            };
+          });
+        },
+        stop,
+      });
+      await vi.advanceTimersByTimeAsync(61 * 60_000);
+      expect(stop).not.toHaveBeenCalled();
+      finish('done');
+      expect(await pending).toBe('done');
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it('keeps a live step when Main wakes from sleep before the next heartbeat arrives', async () => {
+    vi.useFakeTimers();
+    const stop = vi.fn(async () => undefined);
+    let observe!: (event: WorkerActivityEvent) => void;
+    const heartbeat = () => observe({ type: 'heartbeat', at: new Date().toISOString() });
+    let finish!: (value: string) => void;
+    const pending = executeWithWatchdog<string>({
+      execute: (report) => {
+        observe = report;
+        return new Promise<string>((resolve) => {
+          finish = resolve;
+        });
+      },
+      stop,
+    });
+    for (let nap = 0; nap < 3; nap += 1) {
+      await vi.advanceTimersByTimeAsync(14_000);
+      sleepProcess(10 * 60_000);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(stop).not.toHaveBeenCalled();
+      heartbeat();
+    }
+    finish('done');
+    expect(await pending).toBe('done');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('still ends a step whose runtime did not survive the sleep', async () => {
+    vi.useFakeTimers();
+    const stop = vi.fn(async () => undefined);
+    const rejected = expect(
+      executeWithWatchdog({ execute: () => new Promise<never>(() => undefined), stop }),
+    ).rejects.toMatchObject({ code: 'heartbeat_timeout' });
+    sleepProcess(10 * 60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await rejected;
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it('still ends a step whose runtime died when there is no hard limit', async () => {
+    vi.useFakeTimers();
+    const stop = vi.fn(async () => undefined);
+    const rejected = expect(
+      executeWithWatchdog({ execute: () => new Promise<never>(() => undefined), stop }),
+    ).rejects.toMatchObject({ code: 'heartbeat_timeout' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await rejected;
+    expect(stop).toHaveBeenCalledOnce();
   });
 
   describe('while a managed tool call waits on an Approval Card (issue #573)', () => {
@@ -12832,6 +12917,81 @@ if (runsWithElectronAbi)
         reasoningActive: false,
         liveOutput: '',
       });
+      persistence.close();
+    });
+
+    it('shows a silent Worker and names it to whoever waits, without recording progress', async () => {
+      const persistence = createPersistence();
+      const task = persistence.createTask();
+      let report: ((event: WorkerActivityEvent) => void) | undefined;
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const coordinator = new TeamCoordinator(persistence, {
+        async start() {
+          return { pid: null };
+        },
+        async execute(input) {
+          report = input.onEvent;
+          input.onEvent?.({ type: 'accepted', at: '2026-07-26T00:00:00.000Z' });
+          await gate;
+          return {
+            claims: {
+              deliveryId: input.envelope.deliveryId,
+              sourceAgentId: input.envelope.sourceAgentId,
+              targetAgentId: input.envelope.targetAgentId,
+            },
+            completion: {
+              status: 'succeeded',
+              summary: '完了',
+              artifacts: [],
+              verification: [],
+              risks: [],
+              criteria: allCriteriaDone(input.doneCriteria, '完了'),
+            },
+          };
+        },
+        async stop() {},
+      });
+      const worker = await coordinator.hireWorker({
+        taskId: task.id,
+        role: 'worker',
+        objective: 'stay silent',
+        contextInheritancePolicy: 'none',
+        writeCapable: false,
+      });
+      const live = () => coordinator.get(task.id)?.workers.find(({ id }) => id === worker.id);
+      const dispatch = coordinator.sendToWorker({
+        taskId: task.id,
+        targetAgentId: worker.id,
+        content: 'go',
+      });
+      await waitFor(() => report !== undefined);
+      const before = live();
+      expect(before?.quietSinceMs).toBeUndefined();
+      expect(coordinator.quietWorkers(task.id)).toEqual([]);
+
+      report?.({ type: 'quiet', sinceMs: 1_000 });
+      expect(live()).toMatchObject({
+        state: 'busy',
+        quietSinceMs: 1_000,
+        currentActivity: before?.currentActivity,
+        activityLog: before?.activityLog,
+      });
+      expect(coordinator.quietWorkers(task.id)).toEqual([
+        { workerId: worker.id, role: 'worker', sinceMs: 1_000 },
+      ]);
+      expect(coordinator.quietWorkers(task.id, 'another-manager')).toEqual([]);
+
+      report?.({ type: 'quiet', sinceMs: null });
+      expect(live()?.quietSinceMs).toBeUndefined();
+
+      report?.({ type: 'quiet', sinceMs: 2_000 });
+      release();
+      await dispatch;
+      expect(live()?.quietSinceMs).toBeUndefined();
+      expect(coordinator.quietWorkers(task.id)).toEqual([]);
       persistence.close();
     });
 

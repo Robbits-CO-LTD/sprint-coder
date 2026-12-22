@@ -410,6 +410,8 @@ type EnvelopeBase = {
 
 export type RuntimeCanonicalEvent =
   | { type: 'heartbeat'; at: string }
+  /** The live CLI has been silent since this time; `null` once it speaks again. */
+  | { type: 'quiet'; sinceMs: number | null }
   | {
       type: 'operation';
       phase: 'command_start' | 'command_end' | 'tool_call_start' | 'tool_call_end';
@@ -449,10 +451,11 @@ export type RuntimeCanonicalEvent =
 // File changes never cross this Runtime boundary. Main records them from the Managed Harness
 // post-image after the Edit Saga commits, so provider output cannot forge Timeline evidence.
 
-// Application budget, matching Team MCP. The CLI does not guarantee this duration.
-export const CODEX_LONG_TURN_MS = 60 * 60_000;
+// The longest delay a timer can hold (about 24 days); a longer one would fire at once.
+export const RUNTIME_MAX_TOTAL_MS = 2_147_483_647;
 
 type RuntimeStartRequest = {
+  /** The limit the user chose for a persistent Turn. Absent means no limit. */
   persistentTotalMs?: number;
   input: string;
   workspace: RuntimeWorkspaceSet;
@@ -653,7 +656,7 @@ export function isMainToRuntimeEnvelope(value: unknown): value is MainToRuntimeE
         typeof value.persistentTotalMs === 'number' &&
         Number.isSafeInteger(value.persistentTotalMs) &&
         value.persistentTotalMs > 0 &&
-        value.persistentTotalMs <= CODEX_LONG_TURN_MS)) &&
+        value.persistentTotalMs <= RUNTIME_MAX_TOTAL_MS)) &&
     // Validated here rather than trusted: this value decides whether the adapter hands the CLI a
     // writable sandbox, so an unrecognised string must not fall through to a permissive default.
     (!('writeScope' in value) ||
@@ -1545,6 +1548,14 @@ function isRuntimeCanonicalEvent(value: unknown): value is RuntimeCanonicalEvent
   if (typeof value !== 'object' || value === null || !('type' in value)) return false;
   if (value.type === 'heartbeat')
     return 'at' in value && typeof value.at === 'string' && Number.isFinite(Date.parse(value.at));
+  if (value.type === 'quiet')
+    return (
+      'sinceMs' in value &&
+      (value.sinceMs === null ||
+        (typeof value.sinceMs === 'number' &&
+          Number.isSafeInteger(value.sinceMs) &&
+          value.sinceMs > 0))
+    );
   if (value.type === 'completed') {
     const resolvedModelValid =
       !('resolvedModel' in value) ||

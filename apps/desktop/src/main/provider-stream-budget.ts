@@ -40,8 +40,9 @@ export class ProviderStreamBudget {
   private turnAggregateBytes = 0;
   private readonly toolBytes = new Map<string, number>();
 
+  /** Durations are limited only from an explicit start time; other work runs as long as it takes. */
   constructor(
-    private callStartedAt = Date.now(),
+    private callStartedAt?: number,
     private readonly turnStartedAt = callStartedAt,
   ) {}
 
@@ -58,6 +59,7 @@ export class ProviderStreamBudget {
   }
 
   assertTime(now = Date.now()): void {
+    if (this.callStartedAt === undefined || this.turnStartedAt === undefined) return;
     if (now - this.callStartedAt > PROVIDER_STREAM_LIMITS.callDurationMs)
       throw new ProviderQuotaExceededError('call_duration');
     if (now - this.turnStartedAt > PROVIDER_STREAM_LIMITS.turnDurationMs)

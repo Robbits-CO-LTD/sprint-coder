@@ -57,8 +57,9 @@ import { serializeCliExecutionPayload } from './execution-payload';
 import { probeCliAuthentication } from './authentication-probe';
 import { modelRecord, probeCliModels } from './cli-model-probe';
 import {
+  RUNTIME_DISCONNECT_GRACE_MS,
   RUNTIME_FIRST_EVENT_TIMEOUT_MS,
-  RUNTIME_IDLE_TIMEOUT_MS,
+  RUNTIME_QUIET_NOTICE_MS,
   RuntimeProgressDeadline,
   type RuntimeProgressTimeoutPhase,
 } from './runtime-progress-deadline';
@@ -229,13 +230,16 @@ export async function probeClaude(
   };
 }
 
+/** How long the CLI may take to exit by itself after its result, before its tree is stopped. */
+const CLAUDE_EXIT_AFTER_COMPLETION_MS = 90_000;
+
 export class ClaudeRuntimeAdapter {
   private quarantined = false;
   private readonly active = new Map<string, ActiveProcess>();
   private cliVersion: string | null = null;
   private cli: ResolvedCliCommand | null = null;
 
-  constructor(private readonly timeoutMs = 10 * 60_000) {}
+  constructor(private readonly timeoutMs?: number) {}
 
   setCliVersion(version: string | null): void {
     this.cliVersion = version;
@@ -434,12 +438,11 @@ export class ClaudeRuntimeAdapter {
     const prompt = serializedPayload ?? buildClaudePrompt(input, contextFragments, projectItems);
     let failed = false;
     let sawCompletion = false;
-    const effectiveTimeoutMs = teamMcp === undefined ? this.timeoutMs : 60 * 60_000;
     const deadline = new RuntimeProgressDeadline(
       {
         firstEventMs: RUNTIME_FIRST_EVENT_TIMEOUT_MS,
-        idleMs: RUNTIME_IDLE_TIMEOUT_MS,
-        totalMs: effectiveTimeoutMs,
+        quietMs: RUNTIME_QUIET_NOTICE_MS,
+        totalMs: this.timeoutMs,
       },
       (phase) => {
         if (!failed && !control.canceled) {
@@ -451,8 +454,34 @@ export class ClaudeRuntimeAdapter {
         }
         void control.stop();
       },
+      (sinceMs) => {
+        if (!failed && !control.canceled) emit({ type: 'quiet', sinceMs });
+      },
     );
     deadline.start();
+    let exitTimer: ReturnType<typeof setTimeout> | undefined;
+    // A CLI that finished, or can no longer be heard, must not outlive its Turn.
+    const boundExit = (graceMs: number): void => {
+      clearTimeout(exitTimer);
+      exitTimer = setTimeout(() => {
+        if (!failed && !control.canceled && !sawCompletion) {
+          failed = true;
+          failWithDiagnostic(
+            publicError('RUNTIME_FAILED', 'Claude runtimeとの接続が切れました。', true),
+            'abnormal_exit',
+          );
+        }
+        void control.stop();
+      }, graceMs);
+      exitTimer.unref?.();
+    };
+    let ended = false;
+    const disconnected = (): void => {
+      if (ended) return;
+      deadline.stop();
+      boundExit(RUNTIME_DISCONNECT_GRACE_MS);
+    };
+    child.stdout.once('close', disconnected);
     let resumeToolWait: (() => void) | null = null;
     child.stdin.on('error', () => {
       if (failed || control.canceled || sawCompletion) return;
@@ -472,7 +501,10 @@ export class ClaudeRuntimeAdapter {
           if (event.type === 'completed') sawCompletion = true;
           emit(event);
         }
-        if (normalizer.hasPendingManagedTools()) {
+        if (sawCompletion) {
+          deadline.stop();
+          boundExit(CLAUDE_EXIT_AFTER_COMPLETION_MS);
+        } else if (normalizer.hasPendingManagedTools()) {
           resumeToolWait ??= deadline.pauseActivity();
         } else {
           resumeToolWait?.();
@@ -521,12 +553,14 @@ export class ClaudeRuntimeAdapter {
     if (runtimeCliStopOnRootExitSupported())
       child.once('exit', () => {
         // Owned descendants can keep inherited pipes open after the root exits, delaying close.
-        deadline.stop();
+        disconnected();
         void control.stop().then((confirmed) => {
           if (!confirmed) reportUnconfirmedStop();
         });
       });
     child.once('close', (code) => {
+      ended = true;
+      clearTimeout(exitTimer);
       deadline.stop();
       void control.stop().then((confirmed) => {
         if (!confirmed) {
@@ -566,9 +600,7 @@ export class ClaudeRuntimeAdapter {
 
 function claudeTimeoutMessage(phase: RuntimeProgressTimeoutPhase): string {
   if (phase === 'first_event')
-    return 'Claude runtimeから45秒間応答がなかったため、このTurnを終了しました。接続とCLI実行環境を確認して、もう一度お試しください。';
-  if (phase === 'idle')
-    return 'Claude runtimeから90秒間新しい応答がなかったため、このTurnを終了しました。接続状態を確認して、もう一度お試しください。';
+    return 'Claude runtimeから3分間応答がなかったため、このTurnを終了しました。接続とCLI実行環境を確認して、もう一度お試しください。';
   return 'Claude runtimeがタイムアウトしました。';
 }
 

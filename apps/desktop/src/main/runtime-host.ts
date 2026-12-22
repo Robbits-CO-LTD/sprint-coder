@@ -27,7 +27,7 @@ import {
   type RuntimeSkillInput,
   type RuntimeTeamMcpOption,
   type RuntimeWorkspaceSet,
-  CODEX_LONG_TURN_MS,
+  RUNTIME_MAX_TOTAL_MS,
   runtimeToolResultFits,
   runtimeWorkspaceSetFromLegacyPath,
 } from '../runtime-host/protocol';
@@ -398,14 +398,9 @@ export class RuntimeHostClient {
       // Runtime adapters need the complete sealed guidance. Claude places it in its system prompt;
       // serializeCliExecutionPayload only removes the duplicate from the user payload.
       ...(teamMcp === undefined ? {} : { teamMcp }),
-      ...(persistentRevision === undefined
+      ...(persistentTimeoutMs === undefined
         ? {}
-        : {
-            persistentTotalMs: Math.min(
-              persistentTimeoutMs ?? CODEX_LONG_TURN_MS,
-              CODEX_LONG_TURN_MS,
-            ),
-          }),
+        : { persistentTotalMs: Math.min(persistentTimeoutMs, RUNTIME_MAX_TOTAL_MS) }),
       ...(resolvedEffort === undefined ? {} : { effort: resolvedEffort }),
       ...(writeScope === undefined ? {} : { writeScope }),
     };

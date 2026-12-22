@@ -2703,6 +2703,26 @@ describe('RuntimeHostTeamWorkerRuntime done criteria report', () => {
     subject.dispose();
   });
 
+  it('passes the silence of the CLI on, and its end, instead of dropping it', async () => {
+    runtimeHostMock.stream = [
+      { type: 'quiet', sinceMs: 1_000 },
+      { type: 'quiet', sinceMs: null },
+      { type: 'delta', delta: `確認しました。\n${allDone}` },
+    ];
+    const subject = runtime();
+    const onEvent = vi.fn();
+
+    await subject.execute({ ...input, onEvent });
+
+    expect(
+      onEvent.mock.calls.map(([event]) => event).filter(({ type }) => type === 'quiet'),
+    ).toEqual([
+      { type: 'quiet', sinceMs: 1_000 },
+      { type: 'quiet', sinceMs: null },
+    ]);
+    subject.dispose();
+  });
+
   it('takes the criteria from a report followed only by whitespace', async () => {
     runtimeHostMock.finalText = `答えは42です。\n${allDone}\n\n  \n`;
     const subject = runtime();

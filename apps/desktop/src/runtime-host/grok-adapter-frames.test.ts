@@ -564,3 +564,65 @@ describe('Grok protocol diagnostic failure codes (issue #506)', () => {
     expect(turn.text()).toBe('こんにちは');
   });
 });
+
+describe('a long Grok Turn', () => {
+  const minute = 60_000;
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const quiet = (turn: Awaited<ReturnType<typeof startTurn>>) =>
+    turn.events.flatMap((event) => (event.type === 'quiet' ? [event.sinceMs] : []));
+
+  it('outlives 61 minutes of work and still completes', async () => {
+    const turn = await startTurn();
+    await turn.waitForPrompt();
+    for (let elapsed = 0; elapsed < 61; elapsed += 1) {
+      await vi.advanceTimersByTimeAsync(minute);
+      turn.deliver(chunk('.'));
+    }
+    expect(turn.failures).toEqual([]);
+    expect(quiet(turn)).toEqual([]);
+    turn.deliver(turn.result());
+    await turn.settled();
+    expect(turn.completions()).toHaveLength(1);
+  });
+
+  it('reports silence instead of ending the Turn, and stays stoppable in it', async () => {
+    const turn = await startTurn();
+    await turn.waitForPrompt();
+    await vi.advanceTimersByTimeAsync(30 * minute);
+    expect(quiet(turn)).toEqual([expect.any(Number)]);
+    turn.deliver(chunk('back'));
+    expect(quiet(turn)).toEqual([expect.any(Number), null]);
+    await vi.advanceTimersByTimeAsync(30 * minute);
+    expect(quiet(turn)).toHaveLength(3);
+    expect(turn.failures).toEqual([]);
+    await turn.adapter.cancel('turn');
+    expect(mocks.stop).toHaveBeenCalled();
+    expect(turn.failures).toEqual([]);
+  });
+
+  it('fails when the process dies, even if a descendant keeps its pipes open', async () => {
+    const turn = await startTurn();
+    await turn.waitForPrompt();
+    await vi.advanceTimersByTimeAsync(10 * minute);
+    turn.child.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(turn.failures.map(({ diagnostic }) => diagnostic?.failureStage)).toEqual([
+      'abnormal_exit',
+    ]);
+  });
+
+  it('fails when a live process closes its output', async () => {
+    const turn = await startTurn();
+    await turn.waitForPrompt();
+    turn.child.stdout.emit('close');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(turn.failures.map(({ diagnostic }) => diagnostic?.failureStage)).toEqual([
+      'abnormal_exit',
+    ]);
+  });
+});

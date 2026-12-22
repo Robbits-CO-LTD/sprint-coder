@@ -3,6 +3,7 @@ import { act, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { desktopControlWorkerAccent } from '@sprint-coder/contracts';
+import { RunCard } from './RunCard';
 import { TeamListView } from './TeamListView';
 import { TeamCanvas } from './TeamCanvas/TeamCanvas';
 import { Timeline } from './ChatSurface/Timeline';
@@ -441,4 +442,59 @@ describe.each(['canvas', 'list'] as const)('%s desktop-control mark', (view) => 
     expect(avatar.style.backgroundColor).toBe('');
     expect(avatar.textContent).toBe('担');
   });
+});
+
+it('says on the Canvas card, in the List and on the status line that a Worker has gone silent', async () => {
+  const row = execution('running');
+  const show = (quietSinceMs?: number) =>
+    act(async () => {
+      const next = detail(row);
+      next.workers = [{ ...worker, ...(quietSinceMs === undefined ? {} : { quietSinceMs }) }];
+      useAppStore.setState({ teamByTask: { [task.id]: next } });
+    });
+  const card = {
+    turnId: 'turn-leader',
+    startedAt: Date.now(),
+    status: 'running',
+    stage: 'executing',
+    reachedStageIndex: 2,
+    runtimeStarting: false,
+    streamingMessageId: null,
+    streamingContent: '',
+  } as const;
+  await show();
+  await act(async () =>
+    root.render(
+      <>
+        <TeamCanvas
+          task={task}
+          leaderRef={createRef()}
+          leaderAnchorRef={createRef()}
+          onRequestExit={() => {}}
+          onSwitchToListView={() => {}}
+        />
+        <TeamListView task={task} onBack={() => {}} onSwitchToCanvasView={() => {}} />
+        <RunCard taskId={task.id} turn={card} onStop={() => {}} />
+      </>,
+    ),
+  );
+  const notices = () =>
+    [...container.querySelectorAll('[data-testid="team-worker-quiet"]')].map(
+      ({ textContent }) => textContent,
+    );
+  const onStatusLine = () =>
+    container.querySelector('[data-testid="run-card-quiet-worker"]')?.textContent;
+  expect(notices()).toEqual([]);
+  expect(onStatusLine()).toBeUndefined();
+
+  await show(Date.now() - 6 * 60_000 - 1_000);
+  const text = '6分間、新しい反応がありません。待つことも、解雇して止めることもできます。';
+  expect(notices()).toEqual([text, text]);
+  expect(onStatusLine()).toBe(
+    'Worker「担当」から6分間、新しい反応がありません。待つことも、Team画面で止めることもできます。',
+  );
+
+  await show();
+  expect(notices()).toEqual([]);
+  expect(onStatusLine()).toBeUndefined();
 });

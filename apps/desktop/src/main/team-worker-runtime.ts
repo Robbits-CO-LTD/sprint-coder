@@ -265,6 +265,10 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
           run.onEvent?.({ type: 'heartbeat', at: event.at });
           return;
         }
+        if (event.type === 'quiet') {
+          run.onEvent?.({ type: 'quiet', sinceMs: event.sinceMs });
+          return;
+        }
         if (event.type === 'stage')
           run.onEvent?.({
             type: 'activity',
