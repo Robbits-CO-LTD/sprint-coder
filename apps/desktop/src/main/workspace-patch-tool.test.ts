@@ -1131,6 +1131,38 @@ describe('writing a mask back', () => {
     expect(applied).toHaveLength(1);
   });
 
+  it.each([
+    ['refuses', 'password=[REDACTED]\nregion=tokyo\n', SECRET, 0],
+    ['allows a mask the file holds in', '# a [REDACTED] b\n', '# a [REDACTED] b\n' + SECRET, 1],
+    ['allows no mask in', 'region=tokyo\n', SECRET, 1],
+    ['allows a file shown as it is in', 'a [REDACTED]\n', 'region=tokyo\n', 1],
+  ])('%s a new file that replaces a deleted one', async (_label, content, original, count) => {
+    const { deps, applied, createGuard, patchWriteGuard, patchReadGuard } = await harness(original);
+    const { reference } = await deps.revisions.readGuarded({
+      owner: context,
+      guard: patchReadGuard,
+      policyEpoch: 1,
+    });
+    const run = executeWorkspacePatchBatch(
+      {
+        operations: [
+          { kind: 'add', path: 'src/new.txt', content },
+          { kind: 'delete', path: 'src/a.txt', revision: reference },
+        ],
+      },
+      context,
+      deps,
+      [createGuard, patchWriteGuard],
+    );
+    if (count === 0)
+      await expect(run).rejects.toMatchObject({
+        name: 'WorkspacePatchRejection',
+        message: expect.stringContaining('削除'),
+      });
+    else await run;
+    expect(applied).toHaveLength(count);
+  });
+
   it('still creates a new file that holds the text', async () => {
     const { deps, applied, createGuard } = await harness();
     await executeWorkspaceCreateFile(

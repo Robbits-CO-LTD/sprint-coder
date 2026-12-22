@@ -12,16 +12,51 @@ export type CredentialText = 'code' | 'model' | 'plain' | 'judged';
 type Label = { sign: number; at: number; end: number; harmless: boolean; quoted: boolean };
 
 const CODE_FILE = /\.(?:tsx?|jsx?|mjs|cjs|py|rs|go|java|kt|cs|swift)$/iu;
-/** `password: `, `"token" = `. A comparison (`token == x`) assigns nothing. */
-const PLAIN_LABEL = `${CREDENTIAL_NAME}["']?\\s*[:=](?![:=]\\s)\\s*`;
+/** YAML puts the value on the lines after such a sign (`password: |-`). */
+export const BLOCK_VALUE = '[|>][-+\\d]{0,2}[ \\t]*(?:#.*)?\\r?\\n';
 /** What the rules in `secret-redactor.ts` take for a value: anything shorter is not one. */
-const VALUE = '["\']|[^\\s,;]{4}|(?<=cookie\\s*[:=]\\s*)[^\\r\\n]{8}';
+const VALUE = `["']|[^\\s,;]{4}|(?<=cookie\\s*[:=]\\s*)[^\\r\\n]{8}|${BLOCK_VALUE}`;
+/** `password: `, `"token" = `. A comparison (`token == x`) assigns nothing. */
+const textLabel = (name: string): string => `${name}["']?\\s*[:=](?![:=]\\s)\\s*`;
 /** In code also `new Secret(`, `:=`, `??=` and `["token"] =`. */
-const CODE_LABEL = new RegExp(
-  `${PLAIN_LABEL}(?=${VALUE}|(?:new|if|str)\\b|/[/*])|${CREDENTIAL_NAME}["']?\\]?(?:\\s*(?:[!:]|\\?\\?|\\|\\|))?\\s*=\\s*(?=(["'\`])(?!\\1))`,
-  'giu',
-);
-const TEXT_LABEL = new RegExp(PLAIN_LABEL, 'giu');
+const codeLabel = (name: string, value: string): string =>
+  `${textLabel(name)}(?=${value}|(?:new|if|str)\\b|/[/*])|${name}["']?\\]?(?:\\s*(?:[!:]|\\?\\?|\\|\\|))?\\s*=\\s*(?=(["'\`])(?!\\1))`;
+const LABELS = {
+  code: new RegExp(codeLabel(CREDENTIAL_NAME, VALUE), 'giu'),
+  text: new RegExp(textLabel(CREDENTIAL_NAME), 'giu'),
+};
+
+/**
+ * The names that count once a text is known to hold a secret. A long one counts anywhere in a name,
+ * a short one as a word of it: `SMTP_PASS` and `jwtSecretKey`, not `bypass`.
+ */
+const LONG = 'passw(?:or)?d|passphrase|secret|credential|token';
+const SHORT = 'pass|pwd|pw|pepper|psk|auth|authorization|salt|dsn|cookie|session|creds|bearer';
+const KEYS =
+  'api|access|secret|signing|encryption|app|private|master|service|server|routing|shared|preshared|vapid|jwt|stripe';
+const capital = (words: string): string => words.replace(/\b[a-z]/gu, (c) => c.toUpperCase());
+/** Not the name in a mask this app wrote (`[REDACTED_PRIVATE_KEY]`). */
+const WIDE_WORD = `(?<!\\[REDACTED_[A-Z_]{0,40})(?:${[
+  `(?:${LONG.replace(/[a-z]/gu, (c) => `[${c}${c.toUpperCase()}]`)})(?!i[sz])`,
+  // `requirepass` and `PGPASS`, where nothing marks the word.
+  '(?<!by|com|sur|tres|over|BY|COM)(?:pass|PASS)(?![A-Za-z])',
+  `(?:(?<![A-Za-z])|(?<=\\\\[nrt]))(?:${SHORT}|(?:${KEYS})[ _.:-]?[Kk]ey)s?(?![a-z])`,
+  `(?:${capital(SHORT)}|(?:API|${capital(KEYS)})[ _.:-]?[Kk]ey)s?(?![a-z])`,
+  `(?<![A-Z])(?:${SHORT.toUpperCase()}|(?:${KEYS.toUpperCase()})[ _-]?KEY)S?(?![A-Za-z])`,
+  // `STRIPE_KEY`, whoever the key is for.
+  '(?<=[A-Z0-9]_)(?<!(?:PUBLIC|PRIMARY|FOREIGN|CACHE|STORAGE|SORT|PARTITION)_)KEYS?(?![A-Za-z])',
+  // These take the value itself.
+  '(?:IDENTIFIED|identified) (?:BY|by)|(?<=\\bjwt\\.)(?:sign|verify)|[Hh]mac(?![a-z])',
+  'パスワード|暗証番号',
+].join('|')})`;
+/** With the rest of its name: `SECRET_KEY_BASE`, `token-file`. */
+const WIDE_NAME = `${WIDE_WORD}[\\w$]{0,64}(?:-\\w{1,64}){0,8}`;
+const WIDE_LABELS = {
+  code: new RegExp(codeLabel(`${WIDE_NAME}(?:["'\`]\\])?`, `${VALUE}|[([{]\\s*\\n`), 'gu'),
+  text: new RegExp(textLabel(`${WIDE_NAME}(?:["'\`]\\])?`), 'gu'),
+};
+/** A field of an object whose text is a value. */
+export const WIDE_KEY = new RegExp(`${WIDE_WORD}$`, 'u');
 const HAS_VALUE = new RegExp(`(?:${VALUE})`, 'uy');
 const MAX_NAMES = 500;
 
@@ -35,7 +70,7 @@ const COMMENT = /(?<!:)\/\/|\/\*|(?<![\w.&])#(?!\[|!)/u;
 const TYPE =
   '(?:string|number|boolean|unknown|any|never|null|undefined|String|Boolean|bool|str|true|false|None)';
 const HARMLESS_TEXT = new RegExp(
-  `(?:${TYPE}(?:\\[\\]|\\?)*(?:\\s*\\|\\s*${TYPE})*|(?:await )?(?:[A-Za-z_$]+\\.)*(?:[a-z]+[A-Z][A-Za-z]*|(?<=\\.)[a-z]+)\\(\\)|(?:process|import\\.meta)\\.env\\.[A-Z_]+|(?:[A-Za-z_$]+\\??\\.)+[A-Za-z_$]*(?:[Kk]ey|[Tt]oken|[Pp]assword|[Ss]ecret|[Cc]ookie)|(["'\`])\\1(?!\\1))(?=[ \\t]*(?:[\\r\\n]|$)|[ \\t]?[;,:)}>\\]"'\`]+(?:[^\\x21-\\x7e]|$))`,
+  `(?:${TYPE}(?:\\[\\]|\\?)*(?:\\s*\\|\\s*${TYPE})*|(?:await )?(?:[A-Za-z_$]+\\.)*(?:[a-z]+[A-Z][A-Za-z]*|(?<=\\.)[a-z]+)\\(\\)|(?:process|import\\.meta)\\.env\\.[A-Z_]+|(?:[A-Za-z_$]+\\??\\.)+[A-Za-z_$]*(?:[Kk]ey|[Tt]oken|[Pp]assword|[Ss]ecret|[Cc]ookie)|(["'\`])\\1(?!\\1))(?=[ \\t]*(?:[\\r\\n]|$)|[ \\t]?(?:[;,:)}>\\]"'\`]+(?:[^\\x21-\\x7e]|$)|[ぁ-ん]))`,
   'uy',
 );
 /** `const token = foo` is code even in a file where other lines are text. */
@@ -43,7 +78,7 @@ const DECLARED = /(?:\b(?:const|let|var|val|mut)\s+|\b(?:this|self)\.)$/u;
 
 /** A quoted value that a bracket or the next field closes on the spot, as in JSON. */
 const CLOSED_FIELD =
-  /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')(?=\s*(?:[}\]]|,\s*["']?[\w.-]+["']?\s*:))/uy;
+  /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')(?=\s*(?:[}\]]|,\s*(?:"[\w.-]+"|'[\w.-]+'|[\w.-]+)\s*:))/uy;
 const STRINGS = /\\[^]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`/gu;
 /** The only ends of a line, and starts of the next one, that end a value. */
 const LAST = {
@@ -59,7 +94,31 @@ const NEXT = {
   ),
   text: new RegExp(`(?![-+]?\\s*["'\`(]|[?:.{]|\\|\\||&&|(?:or|and|else)\\b)|${FIELD}`, 'uy'),
 };
-const SKIP = /(?:\s+|\/\/.*|#.*|\/\*[^]{0,4000}?\*\/)*/uy;
+const SKIPPED = /[^\S\n]+|\n|\/\/.*|#.*|\/\*[^]{0,4000}?\*\//uy;
+/**
+ * A text, and where the blanks and comments from an index end: each is read only once. `steps` counts
+ * the lines read only to tell whether a value is harmless. After `MAX_STEPS` none is said to be.
+ */
+type Source = { readonly text: string; readonly skipped: Map<number, number>; steps: number };
+const MAX_STEPS = 250_000;
+const sourceOf = (text: string): Source => ({ text, skipped: new Map(), steps: 0 });
+
+/** What the rules mask is not a value again. */
+const MASKED = /["']?(?:(?:Basic|Bearer)\s+)?\[REDACTED\]/iuy;
+const WIDE = new RegExp(WIDE_NAME, 'gu');
+/** What may stand between a name and its value, where no `:` or `=` does. */
+const GAP =
+  /(?:<\/(?:key|name|t[dh]|dt)>(?=\s*<)|["'`)\]?!*：]*(?:\s*(?:=>|(?<=\))\.|[,({}|>]|\[(?!REDACTED))|(?<=：)|\s))\s*/uy;
+/** `<key>TOKEN</key>` and `<token>`, with the value on the next line. */
+const TAG_ONLY = /^(?:<\/(?:key|name|t[dh]|dt)>|>)\s*$/u;
+const LABEL_SIGN = /["'`]?\]?\s*[:=](?![=:])/uy;
+const IMPORT = /^\s*(?:import|export)\b.*\bfrom\s*["'][\w./@:-]+["'];?\s*$/u;
+const BLOCK = new RegExp(BLOCK_VALUE, 'uy');
+const WORD = /[\p{L}\p{N}]/u;
+/** `name: DB_PASSWORD`, `'DB_PASSWORD',`, `- DB_PASSWORD`: the name itself is the value of a field. */
+const NAME_AS_VALUE = /(?:[:=]\s*["']?|^\s*-\s+|["'])$/u;
+const VALUE_FIELD = /["']?\b(?:value|default)["']?\s*[:=]\s*/u;
+const FIELD_NAME = /\s*(?:-\s+)?(?:["']?[\w.-]+["']?\s*(?:=>|[:=](?![=:]))\s*)?/uy;
 
 export function isCodeFile(path: string | undefined): path is string {
   return path !== undefined && CODE_FILE.test(path);
@@ -72,9 +131,22 @@ function at(pattern: RegExp, text: string, index: number): string | undefined {
 
 const indent = (text: string, index: number): number => at(/[ \t]*/uy, text, index)!.length;
 
+function skip({ text, skipped }: Source, from: number): number {
+  const passed: number[] = [];
+  let end = from;
+  while (!skipped.has(end)) {
+    passed.push(end);
+    end += at(SKIPPED, text, end)?.length ?? 0;
+    if (end === passed.at(-1)) break;
+  }
+  end = skipped.get(end) ?? end;
+  for (const index of passed) skipped.set(index, end);
+  return end;
+}
+
 /** The end of the line that ends the value at `from`, or -1 when there is none before `limit`. */
 function valueEnd(
-  text: string,
+  source: Source,
   from: number,
   before: string,
   as: 'code' | 'text',
@@ -82,6 +154,7 @@ function valueEnd(
   reference: boolean,
   limit = Infinity,
 ): number {
+  const { text } = source;
   const margin = indent(before, 0);
   // Counted with and without the strings on each line: a value ends only when both agree.
   const depth = [0, 0];
@@ -99,41 +172,50 @@ function valueEnd(
   };
   add(before, false);
   for (let start = from; ;) {
+    if (limit < Infinity && (source.steps += 1) > MAX_STEPS) return -1;
     // Never past `limit`: a long line would be read again for each label on it.
     const newline = text.slice(start, limit + 1).indexOf('\n');
     if (newline < 0 && limit < text.length) return -1;
     const end = newline < 0 ? text.length : start + newline;
-    add(text.slice(start, end), true);
+    const line = text.slice(start, end);
+    // A blank line ends nothing that the line before it did not.
+    const blank = start > from && !/\S/u.test(line);
+    if (!blank) add(line, true);
     if (newline < 0) return end;
     start = end + 1;
+    if (blank) continue;
     if (quotes.some((quote) => quote % 2 === 1) || depth.some((open) => open > 0)) continue;
     const left = depth.every((open) => open < 0);
     const last = text.slice(Math.max(from, end - 200), end).trimEnd();
     if (as === 'code' && last.endsWith(';')) return end;
     const opens = (left || reference) && /[{:]$/u.test(last);
     if (last !== '' && !opens && (!LAST[as].test(last) || WORD_GOES_ON.test(last))) continue;
-    const next = end + at(SKIP, text, end)!.length;
+    const next = skip(source, end);
     const deeper = indent(text, text.lastIndexOf('\n', next - 1) + 1) > margin;
     if (at(NEXT[as], text, next) !== undefined && (left || reference || !deeper)) return end;
   }
 }
 
 /** Whether the value is too short to be one, over all its lines (`f(` may go on). */
-function isShort(text: string, from: number, before: string, label: string): boolean {
+function isShort(source: Source, from: number, before: string, label: string): boolean {
+  const { text } = source;
   if (at(HAS_VALUE, text, from) !== undefined) return false;
-  const end = valueEnd(text, from, before, 'text', false, from + 40);
+  const end = valueEnd(source, from, before, 'text', false, from + 40);
   return (
     end >= 0 && text.slice(from, end).replace(/\s/gu, '').length < (/cookie/iu.test(label) ? 8 : 4)
   );
 }
 
+/** The names `text` starts with. An empty string and a number in a known name count as names. */
+function namesAt(text: string): string {
+  const plain = text.replace(EMPTY, '  ').replace(NUMBERED, (name) => 'n'.repeat(name.length));
+  return NAMES.exec(plain)![0];
+}
+
 /** Whether all of the value is names. A type or an argument ends at its comma, other code does not. */
-function isNames(text: string, from: number, before: string, label: string): boolean {
-  const window = text
-    .slice(from, from + MAX_NAMES)
-    .replace(EMPTY, '  ')
-    .replace(NUMBERED, (name) => 'n'.repeat(name.length));
-  const names = NAMES.exec(window)![0];
+function isNames(source: Source, from: number, before: string, label: string): boolean {
+  const { text } = source;
+  const names = namesAt(text.slice(from, from + MAX_NAMES));
   const assigned = label.includes('=');
   let depth = 0;
   let end = 0;
@@ -146,32 +228,42 @@ function isNames(text: string, from: number, before: string, label: string): boo
     if (depth < 0 || (character === ',' && !names.slice(0, end).includes('<'))) break;
   }
   if (end === names.length)
-    end = valueEnd(text, from, before, 'code', false, from + names.length) - from;
+    end = valueEnd(source, from, before, 'code', false, from + names.length) - from;
   if (end < 0 || UNBROKEN.test(names.slice(0, end))) return false;
   const rest = at(/.{0,1000}/uy, text, from + end)!;
   return !COMMENT.test(rest) && !/^[;,](?:[\w$"'`(]|\s*["'`](?![\w$.-]+["']\s*:))/u.test(rest);
 }
 
 /** The same where any word may be the value. Nothing after it on its line may belong to it. */
-function isHarmlessText(text: string, from: number, before: string, as: 'code' | 'text'): boolean {
+function isHarmlessText(
+  source: Source,
+  from: number,
+  before: string,
+  as: 'code' | 'text',
+): boolean {
+  const { text } = source;
   const shape = at(HARMLESS_TEXT, text, from);
   if (shape === undefined) return false;
   const rest = at(/.{0,1000}/uy, text, from + shape.length)!;
   const next = rest.replace(/^[\s;,:)}>\]"'`]+/u, '');
   if (COMMENT.test(rest) || /^[|&?+.=<([{]|["']/u.test(next)) return false;
   const limit = from + shape.length + rest.length;
-  return next !== '' || valueEnd(text, from, before, as, false, limit) >= 0;
+  return next !== '' || valueEnd(source, from, before, as, false, limit) >= 0;
 }
 
 /** Whether some line leaves a string, a comment or markup open, so that a later line may be text. */
 function holdsText(text: string, path: string): boolean {
   if (/\.(?:[jt]sx|js)$/iu.test(path)) return true;
-  const lines = text.split('\n');
-  return lines.some((line, index) => {
+  let comment = false;
+  return text.split('\n').some((line) => {
+    // A line that starts with `*` shows by itself that it is part of a comment.
+    if (comment && !/^\s*\*/u.test(line)) return true;
     const bare = line.replace(STRINGS, '');
-    if (/["`]|'''/u.test(bare)) return true;
-    const open = bare.lastIndexOf('/*') > bare.lastIndexOf('*/');
-    return open && !/^\s*\*/u.test(lines[index + 1] ?? '');
+    // Three single quotes are counted before that: two of them read as an empty string.
+    if (/["`]/u.test(bare) || line.split("'''").length % 2 === 0) return true;
+    const closed = bare.lastIndexOf('*/');
+    comment = bare.lastIndexOf('/*') > closed || (comment && closed < 0);
+    return false;
   });
 }
 
@@ -181,15 +273,19 @@ export function findCredentialLabels(
   kind: CredentialText,
   path = '',
   scan = false,
+  names = LABELS,
 ): Label[] {
+  const source = sourceOf(text);
   const labels: Label[] = [];
   let mixed: boolean | undefined;
   let cursor = 0;
-  for (const { 0: label, index } of text.matchAll(kind === 'code' ? CODE_LABEL : TEXT_LABEL)) {
+  for (const { 0: label, index } of text.matchAll(kind === 'code' ? names.code : names.text)) {
     if (index < cursor) continue;
     const from = index + label.length;
+    if (names === WIDE_LABELS && at(MASKED, text, from) !== undefined) continue;
     const sign = index + label.search(/[:=]/u);
-    let line = /.*$/u.exec(text.slice(Math.max(0, index - MAX_NAMES), index))![0];
+    let line = text.slice(Math.max(0, index - MAX_NAMES), index);
+    line = line.slice(Math.max(line.lastIndexOf('\n'), line.lastIndexOf('\r')) + 1);
     const cut = line.length === MAX_NAMES;
     // The quote before a quoted name (`"db_token":`) is closed in the label.
     if (/["']/u.test(label)) line = line.replace(/["'][^"'\s]*$/u, '');
@@ -197,13 +293,13 @@ export function findCredentialLabels(
     const comment = COMMENT.test(bare) || /^\s*\*/u.test(bare);
     const as = kind === 'code' && !comment ? 'code' : 'text';
     const inText = as === 'text' || cut || /["'`]/u.test(bare);
-    let harmless = kind !== 'code' && isShort(text, from, line, label);
+    let harmless = kind !== 'code' && isShort(source, from, line, label);
     if (
       kind === 'judged' ||
       (!inText && (DECLARED.test(line) || !(mixed ??= holdsText(text, path))))
     )
-      harmless ||= isNames(text, from, line, label);
-    else if (kind !== 'plain') harmless ||= isHarmlessText(text, from, line, as);
+      harmless ||= isNames(source, from, line, label);
+    else if (kind !== 'plain') harmless ||= isHarmlessText(source, from, line, as);
     // A cookie that is not a quoted field goes on to the end of its line.
     const whole = kind === 'code' || /cookie\s*[:=]/iu.test(label);
     const field = whole ? undefined : at(CLOSED_FIELD, text, from);
@@ -212,11 +308,275 @@ export function findCredentialLabels(
       harmless || scan
         ? from
         : field === undefined
-          ? valueEnd(text, from, line, as, reference)
+          ? valueEnd(source, from, line, as, reference)
           : from + field.length;
     labels.push({ sign, at: from, end: cursor, harmless, quoted: field !== undefined });
   }
   return labels;
+}
+
+/**
+ * The values that no sign ties to their name: `define('DB_PASSWORD', 'x')`, `PASSWORD 'x'`, `value: x`
+ * beside `name: DB_PASSWORD`. What stands after such a name on its line is masked, unless it is code
+ * made of names alone. A name with nothing after it may have its value on the next line. A name that
+ * is itself part of a value in `found` names nothing.
+ */
+function findLooseValues(text: string, code: boolean, found: readonly Label[]): Label[] {
+  const source = sourceOf(text);
+  const labels: Label[] = [];
+  let cursor = 0;
+  let next = 0;
+  /** Masks from `from`, on the line at `start`, unless nothing there can be a value. */
+  const mask = (start: number, from: number, end: number, asCode = code): boolean => {
+    const value = text.slice(from, Math.min(end, from + MAX_NAMES));
+    // The value itself may be on the lines below (`value: |-`).
+    const below = at(BLOCK, text, from) !== undefined || (from === end && from > start);
+    if ((!below && !WORD.test(value)) || at(MASKED, text, from) !== undefined) return false;
+    const names = asCode && !below && namesAt(value).length === value.length;
+    if (names && !UNBROKEN.test(value) && from + value.length === end) return false;
+    const field = at(CLOSED_FIELD, text, from);
+    const line = text.slice(start, end);
+    // Counted only where it matters: a line of many closed fields would be read again for each.
+    const goesOn =
+      below ||
+      (field === undefined &&
+        ['"', '`', "'''"].some((quote) => line.split(quote).length % 2 === 0));
+    if (field !== undefined) cursor = from + field.length;
+    else if (goesOn)
+      cursor = valueEnd(source, from, text.slice(start, from), code ? 'code' : 'text', false);
+    else cursor = end;
+    labels.push({
+      sign: from,
+      at: from,
+      end: cursor,
+      harmless: false,
+      quoted: field !== undefined,
+    });
+    return true;
+  };
+  let above = 0;
+  let open = false;
+  for (let start = 0, end: number; start < text.length; above = start, start = end + 1) {
+    end = text.indexOf('\n', start);
+    if (end < 0) end = text.length;
+    if (cursor >= end) continue;
+    const line = text.slice(start, end);
+    if (open && WORD.test(line)) {
+      open = false;
+      mask(start, start + at(FIELD_NAME, line, 0)!.length, end);
+    }
+    if (IMPORT.test(line)) continue;
+    let listed = false;
+    for (const { 0: name, index } of line.matchAll(WIDE)) {
+      while (next < found.length && found[next]!.end <= start + index) next += 1;
+      if (start + index < cursor || (found[next]?.at ?? Infinity) <= start + index) continue;
+      const seen = Math.max(0, index - MAX_NAMES, cursor - start);
+      const before = line.slice(seen, index);
+      const rest = line.slice(index + name.length);
+      const asValue = NAME_AS_VALUE.test(before.replace(/(?<![\w$.-])[\w$.-]+$/u, ''));
+      if (asValue && !listed) {
+        listed = true;
+        // The value may come first, on the same line or on the one above.
+        const field = VALUE_FIELD.exec(before);
+        if (field !== null && mask(start, start + seen + field.index + field[0].length, end, code))
+          continue;
+        const last = VALUE_FIELD.exec(text.slice(above, start));
+        if (last !== null && cursor <= above + last.index)
+          mask(above, above + last.index + last[0].length, start - 1);
+      }
+      if (TAG_ONLY.test(rest) && /[<>]\s*[\w.:-]*$/u.test(before)) {
+        open = true;
+        continue;
+      }
+      if (!WORD.test(rest)) {
+        open = /^[^)]*[([{]\s*$/u.test(rest) || (asValue && !/[:;]\s*$/u.test(rest));
+        continue;
+      }
+      const gap = at(GAP, line, index + name.length);
+      if (gap === undefined || at(LABEL_SIGN, line, index + name.length) !== undefined) continue;
+      const bare = before.replace(STRINGS, '');
+      const inText =
+        seen > 0 ||
+        COMMENT.test(bare) ||
+        /^\s*\*/u.test(bare) ||
+        (/["'`]/u.test(bare) && !/^["'`]/u.test(rest));
+      mask(start, start + index + name.length + gap.length, end, code && !inText);
+    }
+  }
+  return labels;
+}
+
+/** `variable "db_password" {`: the value is a field of the block. */
+const NAMED_BLOCK = /^\s*\w+\s+(?:"[^"\n]*"\s*){1,3}\{\s*$/u;
+/** `[tokens]` */
+const SECTION = /^\s*\[{1,2}[\w."' -]+\]{1,2}\s*$/u;
+const COLUMN_LIST = /^\s*(?:insert\s+into|copy)\b[^(]*\(([^)]*)\)[^(]*$/iu;
+const COLUMN = /^[\s"'`*[\]]*[\p{L}\p{N}_ .-]{1,40}[\s"'`*[\]]*$/u;
+const MAX_HEADER = 2_000;
+
+/** The index after the `count`th `mark` in `line`, or -1. */
+function after(line: string, mark: string, count: number, from = 0): number {
+  let end = from;
+  for (let left = count; left > 0; left -= 1) {
+    end = line.indexOf(mark, end) + 1;
+    if (end === 0) return -1;
+  }
+  return end;
+}
+
+/** Where the values of a table are: from its first column with a wide name to the end of each row. */
+function tableRows(line: string, above: string): ((row: string) => number) | undefined {
+  const list = COLUMN_LIST.exec(line);
+  if (list !== null) {
+    const index = list[1]!.split(',').findIndex((cell) => cell.search(WIDE) >= 0);
+    if (index < 0) return undefined;
+    if (/^\s*copy/iu.test(line)) return (row) => (row === '\\.' ? -1 : after(row, '\t', index));
+    // A comma in a value before it only moves the start to the left.
+    let ended = false;
+    return (row) => {
+      if (ended) return -1;
+      ended = /;\s*$/u.test(row);
+      return Math.max(0, after(row, ',', index, row.indexOf('(') + 1));
+    };
+  }
+  for (const mark of ['|', '\t', ',', ';']) {
+    const cells = line.split(mark);
+    if (cells.length < 2 || above.includes(mark)) continue;
+    const named = cells.filter((cell) => cell.trim() !== '');
+    if (named.length < 2 || !named.every((cell) => COLUMN.test(cell))) continue;
+    const index = cells.findIndex((cell) => cell.search(WIDE) >= 0);
+    // A blank line ends the table. One of dashes does not, whatever its mark (`---+---`).
+    return (row) => (WORD.test(row) || !/\S/u.test(row) ? after(row, mark, index) : row.length);
+  }
+  return undefined;
+}
+
+/** The values whose name stands above them: over a column, over a section or at the head of a block. */
+function findPlacedValues(text: string): Label[] {
+  const labels: Label[] = [];
+  /** Where the value on a line starts. Its length means it has none, and -1 that the place ended. */
+  let place: ((line: string) => number) | undefined;
+  let above = '';
+  for (let start = 0, end: number; start < text.length; start = end + 1) {
+    end = text.indexOf('\n', start);
+    if (end < 0) end = text.length;
+    const line = text.slice(start, end).replace(/\r$/u, '');
+    const from = place?.(line) ?? -1;
+    if (from < 0) place = undefined;
+    else if (WORD.test(line.slice(from)))
+      labels.push({
+        sign: start + from,
+        at: start + from,
+        end: start + line.length,
+        harmless: false,
+        quoted: false,
+      });
+    if (place === undefined && line.length <= MAX_HEADER && line.search(WIDE) >= 0) {
+      const margin = indent(line, 0);
+      const field = (pattern: RegExp, row: string): number =>
+        pattern.exec(row)?.[0].length ?? row.length;
+      if (NAMED_BLOCK.test(line)) {
+        // A value that goes on (`default = <<EOT`) is masked to the end of the block.
+        let open = false;
+        place = (row) => {
+          if (/^\s*\}/u.test(row) && indent(row, 0) <= margin) return -1;
+          if (open) return 0;
+          const from = field(/^\s*(?:value|default)\s*=\s*/u, row);
+          open = from < row.length && /(?:<<[-~]?\s*["']?\w+["']?|[[{(])\s*$/u.test(row);
+          return from;
+        };
+      } else if (SECTION.test(line))
+        place = (row) =>
+          /^\s*\[/u.test(row)
+            ? -1
+            : field(/^\s*[\w."'-]+\s*[:=](?!\s*(?:true|false)\s*$)\s*/u, row);
+      else place = tableRows(line, above);
+    }
+    above = line;
+  }
+  return labels;
+}
+
+const INTEGRITY = 'sha(?:256-[\\w+/]{43}=|384-[\\w+/]{64}|512-[\\w+/]{86}==)';
+const PLATFORM = /(?:win|system|wasm)(?:32|64)|(?:arm|x|ppc|aarch|riscv)_?(?:64|86)(?:_64)?/giu;
+/** What names an algorithm, an id, a date, a size or a file, though it has letters and digits. */
+const ORDINARY = new RegExp(
+  `^-*(?:${[
+    '[0-9a-f]{7,12}|[0-9a-f]{40}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|0x[0-9a-f]+',
+    '\\d{4}-?\\d\\d-?\\d\\d(?:T[\\d:]*Z?)?|\\d[\\d_]*[a-z]{1,3}',
+    // `turn-128`, and words with at most one digit between them (`claude-opus-5-5`, `ui-v2`).
+    '[a-z]+[-_]\\d{1,6}|(?:[a-z]+|[a-z]?\\d)(?:[-_](?:[a-z]+|[a-z]?\\d))*',
+    INTEGRITY,
+  ].join('|')})$`,
+  'iu',
+);
+const ENV_NAME = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/u;
+/** `turn-12:call_3`: in code a string of words and numbers is an id. */
+const CODE_ID = /^[-_:]*(?:[A-Za-z]+|\d+|\w{1,3})(?:[-_:]+(?:[A-Za-z]+|\d+|\w{1,3}))*[-_:]*$/u;
+/** A name before its value, a call or a file. */
+const NAME_AFTER = /^(?:["'`]?\]?[ \t]*(?:=>|[:=](?!=)[ \t]*[^\s"'`])|\(|\.[a-z][a-z0-9]{0,4}\b)/u;
+/** A password with a `/` in it, which the rule for URLs takes for the start of a path. */
+const URL_PASSWORD = /:\/\/[^\s/@:"'`]{1,256}:(?!\d{1,5}[/?#])[^\s@"'`]{1,256}@/gu;
+const LITERAL = /(?<=(["'`]))[\w:@!#$%^&*+=~?-]{8,128}(?=\1)/gu;
+const RUN = new RegExp(`${INTEGRITY}|[\\w-]{8,}`, 'gu');
+
+/**
+ * For a text known to hold a secret: what mixes letters and digits as a password or a key does, where
+ * no name tells it (`jwt.sign(id, 'x')`, `mysql -px`). In code only whole strings are looked at.
+ */
+export function maskLikelyValues(text: string, code: boolean): string {
+  const mask = (value: string, isId: RegExp | undefined, rest: string): string => {
+    const bare = value.replace(NUMBERED, '').replace(PLATFORM, '');
+    return !/[A-Za-z]/u.test(bare) ||
+      !/\d/u.test(bare) ||
+      ORDINARY.test(value) ||
+      ENV_NAME.test(value) ||
+      isId?.test(value) ||
+      NAME_AFTER.test(rest)
+      ? value
+      : '[REDACTED]';
+  };
+  const masked = text
+    .replace(URL_PASSWORD, '://[REDACTED]@')
+    .replace(LITERAL, (value, _quote, index: number) =>
+      mask(value, CODE_ID, text.slice(index + value.length, index + value.length + 40)),
+    );
+  if (code) return masked;
+  return masked.replace(RUN, (value, index: number) =>
+    mask(value, undefined, masked.slice(index + value.length, index + value.length + 40)),
+  );
+}
+
+/**
+ * For a text known to hold a secret: `labels`, and every value beside a wide name. Those names are too
+ * common to stop a text for, so no other text is read with them.
+ */
+export function widenLabels(
+  text: string,
+  labels: readonly Label[],
+  kind: CredentialText,
+  path?: string,
+): Label[] {
+  const as = kind === 'plain' ? 'model' : kind;
+  const signed = merge([...labels, ...findCredentialLabels(text, as, path, false, WIDE_LABELS)]);
+  const code = kind === 'code' || kind === 'judged';
+  return merge([
+    ...signed,
+    ...findLooseValues(text, code, signed),
+    ...(code ? [] : findPlacedValues(text)),
+  ]);
+}
+
+/** The values to mask in the order of the text, those that overlap as one. */
+function merge(labels: readonly Label[]): Label[] {
+  const merged: Label[] = [];
+  const values = labels.filter(({ harmless }) => !harmless);
+  for (const label of values.sort((a, b) => a.sign - b.sign)) {
+    const last = merged.at(-1);
+    if (last === undefined || label.sign >= last.end) merged.push({ ...label });
+    else if (label.end > last.end) Object.assign(last, { end: label.end, quoted: false });
+  }
+  return merged;
 }
 
 function rewrite(text: string, labels: readonly Label[], map: (label: Label) => string): string {

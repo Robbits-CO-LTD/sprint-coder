@@ -2668,7 +2668,7 @@ describe('Provider workspace read tools', () => {
       providerName: 'read_file',
       input: { path: 'secret-notes.md' },
     });
-    expect(result).toMatchObject({ content: expect.stringContaining('[REDACTED_HIGH_ENTROPY]') });
+    expect(result).toMatchObject({ content: expect.stringContaining('[REDACTED]') });
     expect(JSON.stringify(result)).not.toContain(secret);
     expect(disclosureFacts.at(-1)).toMatchObject({
       providerId: 'ollama',

@@ -566,6 +566,34 @@ describe('executeTeamTool routing', () => {
     },
   );
 
+  it('refuses a done criterion whose value the Worker would not see, before it starts', async () => {
+    const coordinator = fakeCoordinator();
+    const work = { workerId: 'worker-1', objective: 'work', access: 'read-only' };
+    const hidden = { ...work, doneCriteria: ['DB_PASSWORD=changeme を拒否する'] };
+    const typed = { ...work, doneCriteria: ['Login 型に password: string がある'] };
+    const run = (
+      tool: 'team_assign_task' | 'team_assign_tasks' | 'team_assign_mission',
+      args: unknown,
+    ) => executeTeamTool(coordinator, 'task-1', tool, args);
+    const refusal = { ok: false, message: expect.stringContaining('値を書かずに') };
+    expect(await run('team_assign_task', hidden)).toMatchObject(refusal);
+    expect(
+      await run('team_assign_mission', {
+        objective: 'm',
+        doneCriteria: ['done'],
+        steps: [typed, hidden],
+      }),
+    ).toMatchObject(refusal);
+    expect(coordinator.assignTask).not.toHaveBeenCalled();
+    expect(coordinator.assignMission).not.toHaveBeenCalled();
+    expect(await run('team_assign_tasks', { assignments: [hidden, typed] })).toMatchObject({
+      assigned: 1,
+      failed: 1,
+      results: [refusal, { ok: true }],
+    });
+    expect(await run('team_assign_task', typed)).toMatchObject({ ok: true });
+  });
+
   it.each(['read-only', 'workspace-write'] as const)(
     'allows all Manager assignment routes within the %s ceiling',
     async (access) => {

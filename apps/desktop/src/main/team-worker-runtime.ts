@@ -41,7 +41,8 @@ import {
   injectPromptGuidance,
 } from './prompt-context';
 import { readWorkerCriteriaReport, workerCriteriaPrompt } from './team-worker-criteria';
-import { sendableContext, sendableTeamText } from './provider-tool-result';
+import { sendableTeamText } from './provider-disclosure-classifier';
+import { sendableContext } from './provider-tool-result';
 import type { ApprovalWaitObserver } from './tool-broker';
 import { workerWriteLimitNotice, workspaceWriteLimitsFromTools } from './workspace-write-limits';
 
@@ -1298,7 +1299,7 @@ function buildWorkerPrompt(
     formatPriorTeamConversation(input.priorConversation),
     '',
     `依頼: ${sendableTeamText(input.content)}`,
-    workerCriteriaPrompt((input.doneCriteria ?? []).map(sendableTeamText)),
+    workerCriteriaPrompt(input.doneCriteria ?? []),
   ]
     .filter((line) => line !== '')
     .join('\n');

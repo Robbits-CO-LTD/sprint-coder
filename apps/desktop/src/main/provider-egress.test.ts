@@ -471,6 +471,30 @@ if (runsWithElectronAbi)
       });
     });
 
+    it('scans the scan text, and takes the size and the digest from the prompt', () => {
+      const audit = (prompt: string, scanText?: string) => {
+        const fixture = createFixture(false);
+        const { allowed } = authorizeOfficialApiProviderEgress(
+          {
+            broker: new PermissionBroker(fixture.persistence),
+            task: fixture.task,
+            turnId: 'turn-scan-text',
+            prompt,
+            ...(scanText === undefined ? {} : { scanText }),
+            context,
+            now: '2026-07-23T00:00:00.000Z',
+          },
+          'openai',
+        );
+        const [row] = readAudit(fixture.path) as { resource_digest: string }[];
+        fixture.persistence.close();
+        return { allowed, digest: row!.resource_digest };
+      };
+      expect(audit('password: string', 'password\uff1a string').allowed).toBe(true);
+      expect(audit('clean', 'a much longer clean text')).toEqual(audit('clean'));
+      expect(audit('clean', 'password=hunter22').allowed).toBe(false);
+    });
+
     it('rejects partial or unsafe attachment egress facts before evaluation', () => {
       const fixture = createFixture(false);
       expect(() =>

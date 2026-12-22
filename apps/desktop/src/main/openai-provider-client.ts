@@ -414,7 +414,8 @@ export class OpenAIProviderClient implements ProviderRuntime {
                     ...(turn.knownWorkspaceLabels
                       ? { knownWorkspaceLabels: turn.knownWorkspaceLabels }
                       : {}),
-                    prompt: JSON.stringify({
+                    prompt: body,
+                    scanText: JSON.stringify({
                       ...(JSON.parse(body) as object),
                       input: input.map((item) => scanned.get(item) ?? item),
                     }),

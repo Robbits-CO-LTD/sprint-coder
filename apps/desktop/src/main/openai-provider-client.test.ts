@@ -757,6 +757,25 @@ describe('official persistent turn (synthetic HTTP only)', () => {
     expect((await run()).status).toBe('completed');
     expect(post).toHaveBeenCalledTimes(2);
   });
+  it('audits the sent body, not the copy the secret scan reads', async () => {
+    const gate = vi.spyOn(egress, 'authorizeOfficialApiProviderEgress');
+    try {
+      let round = 0;
+      const { run, turn, post } = setup(async () =>
+        (round += 1) === 1 ? complete('1', deadline, fn('a')) : complete('2', deadline, message),
+      );
+      turn.runTool.mockImplementation(async () =>
+        JSON.stringify({ ok: true, result: { path: 'a.ts', content: 'password = [REDACTED];' } }),
+      );
+      expect((await run()).status).toBe('completed');
+      for (const [index, [facts]] of gate.mock.calls.entries()) {
+        expect(facts.prompt).toBe(post.mock.calls[index]?.[1]?.body);
+        expect(JSON.parse(facts.scanText!).model).toBe(JSON.parse(facts.prompt).model);
+      }
+    } finally {
+      gate.mockRestore();
+    }
+  });
   it('preserves elapsed turn budget before entering the official client', async () => {
     const { client, turn, stop, post } = setup(async () => complete('1', deadline, message));
     const oldBudget = new ProviderStreamBudget(Date.now() - 1800001);

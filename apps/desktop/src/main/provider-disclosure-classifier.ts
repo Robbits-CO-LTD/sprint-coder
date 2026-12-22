@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto';
 import { basename } from 'node:path';
 import {
+  BLOCK_VALUE,
   findCredentialLabels,
   hideHarmlessLabels,
   isCodeFile,
+  maskLikelyValues,
   maskValues,
+  widenLabels,
   type CredentialText,
 } from './code-credential-values';
 import {
@@ -64,6 +67,8 @@ const BASIC_AUTHORIZATION =
  */
 const SERVICE_TOKEN =
   /\b(?:npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}|ya29\.[A-Za-z0-9_-]{20,}|(?:sk|rk)_live_[A-Za-z0-9]{16,})(?![A-Za-z0-9_-])/gu;
+/** The label rules look for a value on the line of its name; YAML may put it on the next one. */
+const BLOCK_FIELD = new RegExp(`${CREDENTIAL_NAME}["']?\\s*:\\s*${BLOCK_VALUE}\\s*\\S`, 'giu');
 const ENTROPY_CANDIDATE = /(?<![A-Za-z0-9_-])[A-Za-z0-9_+/=-]{24,}(?![A-Za-z0-9_-])/gu;
 
 /**
@@ -87,10 +92,49 @@ export function textForEgressScan(content: string, kind: CredentialText): string
   return hideHarmlessLabels(content, findCredentialLabels(content, kind, '', true));
 }
 
-/** Text with everything the send's secret scan would stop masked, each value to its end. */
-export function redactForSend(content: string, kind: CredentialText): string {
-  const base = withoutKeys(content);
-  return withoutTokens(maskValues(base, findCredentialLabels(base, kind)));
+/**
+ * Text with everything the send's secret scan would stop masked, each value to its end, what
+ * stands beside a wider set of names, and what looks like a value by itself. `around` is false for text whose file was already judged whole.
+ */
+export function redactForSend(
+  content: string,
+  kind: CredentialText,
+  path?: string,
+  around = true,
+): string {
+  const base = withoutTokens(withoutKeys(content));
+  const labels = findCredentialLabels(base, kind, path);
+  if (!around) return maskValues(base, labels);
+  return maskLikelyValues(
+    maskValues(base, widenLabels(base, labels, kind, path)),
+    kind === 'code' || kind === 'judged',
+  );
+}
+
+/** Whether the send would stop this text, as it stands or escaped into the request. */
+export function isStopped(text: string, kind: CredentialText): boolean {
+  const scanned = textForEgressScan(text, kind);
+  return [scanned, JSON.stringify(scanned)].some(
+    (form) => assessProviderEgressDisclosure(form).classification !== 'safe',
+  );
+}
+
+/** Text as it is, or masked when the send would stop it. */
+export const carried = (text: string, kind: CredentialText): string =>
+  isStopped(text, kind) ? redactForSend(text, kind) : text;
+
+/**
+ * A request, a report or a criterion the Team's models wrote for each other. A Worker receives it
+ * inside its prompt, where the send's scan reads it as strictly as what a user wrote. So a label that
+ * holds no secret (`password: string`) keeps its words, with a sign the scan does not stop at.
+ */
+export function sendableTeamText(text: string): string {
+  return textForEgressScan(carried(text, 'model'), 'model');
+}
+
+/** Whether a text of the Team loses a value on its way to a Worker (`sendableTeamText`). */
+export function losesValue(text: string): boolean {
+  return isStopped(text, 'model');
 }
 
 /**
@@ -162,6 +206,8 @@ function assessDisclosure(
   const found = kind === 'plain' ? undefined : findCredentialLabels(base, kind, relativePath);
   const labels = scanned ?? (found === undefined ? content : hideHarmlessLabels(base, found));
   if (kind === 'code' && found!.some(({ harmless }) => !harmless)) reasons.add('credential-field');
+  if (scanEntropy && kind === 'plain' && matches(BLOCK_FIELD, content))
+    reasons.add('credential-field');
   if (relativePath !== undefined && CREDENTIAL_FILENAME.test(basename(relativePath)))
     reasons.add('credential-prone-filename');
   if (matches(URI_USERINFO, content)) reasons.add('uri-userinfo');
@@ -192,8 +238,7 @@ function assessDisclosure(
       ? 'uncertain'
       : 'safe';
   let redactedContent = content;
-  if (directSensitive)
-    redactedContent = withoutTokens(maskValues(base, found ?? findCredentialLabels(base, kind)));
+  if (directSensitive) redactedContent = redactForSend(content, kind, relativePath);
   if (highEntropy) {
     const redactedDocumentSpans = ordinaryDocumentSpans(redactedContent, relativePath);
     redactedContent = redactedContent.replace(ENTROPY_CANDIDATE, (candidate, offset: number) =>

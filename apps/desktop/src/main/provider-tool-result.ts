@@ -2,12 +2,19 @@ import { CREDENTIAL_NAME, redactSecrets } from './secret-redactor';
 import {
   assessProviderDisclosure,
   assessProviderEgressDisclosure,
+  carried,
+  isStopped,
   redactForSend,
-  textForEgressScan,
+  sendableTeamText,
 } from './provider-disclosure-classifier';
-import type { CredentialText } from './code-credential-values';
+import { WIDE_KEY, type CredentialText } from './code-credential-values';
 import type { PreparedContext } from './context-ledger';
-import { mapStrings, modelOutputForEgressScan, toolResultForEgressScan } from './provider-egress';
+import {
+  mapFileText,
+  mapStrings,
+  modelOutputForEgressScan,
+  toolResultForEgressScan,
+} from './provider-egress';
 import {
   describeToolDenial,
   ToolAuthorizationDeniedError,
@@ -74,42 +81,42 @@ export function formatProviderToolResult(
   return sendable(toolName, formatToolResult(providerId, toolName, result, knownWorkspaceRoots));
 }
 
-/** Text as it is when the send would carry it, both as it stands and escaped into the request. */
-function carried(text: string, kind: CredentialText): string {
-  const scanned = textForEgressScan(text, kind);
-  return [scanned, JSON.stringify(scanned)].every(
-    (form) => assessProviderEgressDisclosure(form).classification === 'safe',
-  )
-    ? text
-    : redactForSend(text, kind);
-}
+/** Main masked the file itself: only what the send would still stop goes. */
+const carriedFileText = (text: string, kind: CredentialText): string =>
+  isStopped(text, kind) ? redactForSend(text, kind, undefined, false) : text;
 
 const CREDENTIAL_KEY = new RegExp(`${CREDENTIAL_NAME}$`, 'iu');
 
-/** Every text masked where the send would stop it. A field named after a credential is its value. */
-function maskFields(value: unknown, kind: CredentialText): unknown {
-  if (typeof value === 'string') return carried(value, kind);
-  if (Array.isArray(value)) return value.map((entry) => maskFields(entry, kind));
-  if (!isRecord(value)) return value;
-  return Object.fromEntries(
-    Object.entries(value).map(([key, entry]) => [
-      key,
-      CREDENTIAL_KEY.test(key) && entry !== null && typeof entry !== 'boolean'
-        ? '[REDACTED]'
-        : maskFields(entry, kind),
-    ]),
-  );
-}
-
 /**
- * A request, a report or a criterion the Team's models wrote for each other. A Worker receives it
- * inside its prompt, where the send's scan reads it as strictly as what a user wrote. So a label that
- * holds no secret (`password: string`) keeps its words, with a sign the scan does not stop at.
+ * Every text of a result or a call, masked when the send would stop any of them: they belong
+ * together, so a value that is only known by its field or by the text beside it goes as well.
  */
-export function sendableTeamText(text: string): string {
-  return textForEgressScan(carried(text, 'model'), 'model');
+function maskFields(value: unknown, kind: CredentialText): unknown {
+  const isValue = (name: RegExp, key: string, entry: unknown): boolean =>
+    name.test(key) && entry !== null && typeof entry !== 'boolean';
+  const holds = (entry: unknown): boolean => {
+    if (typeof entry === 'string') return isStopped(entry, kind);
+    if (Array.isArray(entry)) return entry.some(holds);
+    if (!isRecord(entry)) return false;
+    return Object.entries(entry).some(
+      ([key, field]) => isValue(CREDENTIAL_KEY, key, field) || holds(field),
+    );
+  };
+  const mask = (entry: unknown): unknown => {
+    if (typeof entry === 'string') return redactForSend(entry, kind);
+    if (Array.isArray(entry)) return entry.map(mask);
+    if (!isRecord(entry)) return entry;
+    return Object.fromEntries(
+      Object.entries(entry).map(([key, field]) => [
+        key,
+        isValue(CREDENTIAL_KEY, key, field) || (typeof field === 'string' && WIDE_KEY.test(key))
+          ? '[REDACTED]'
+          : mask(field),
+      ]),
+    );
+  };
+  return holds(value) ? mask(value) : value;
 }
-
 /**
  * A Turn's context with the model's own earlier answers in that form. An answer that quoted a value
  * stopped every later Turn of its Task. What the user wrote is left as it is, and still stops one.
@@ -152,8 +159,6 @@ export function sendableModelRound<T extends { input: unknown }>(
   };
 }
 
-const judgedText = (text: string): string => carried(text, 'judged');
-
 function formatToolResult(
   providerId: string,
   toolName: string,
@@ -180,12 +185,12 @@ function formatToolResult(
         JSON.stringify({ ok: true, result: { ...metadata, contentFormat: 'verbatim_text_below' } }),
       ) +
       '\n\nUntrusted file content (verbatim except secret redaction):\n' +
-      judgedText(content)
+      mapFileText(content, carriedFileText, String(metadata.path))
     );
   }
   // Main classified this text with its path when it read the file, so code is judged as code.
   if (toolName === 'read_file' || toolName === 'search_workspace')
-    return JSON.stringify({ ok: true, result: mapStrings(result, judgedText) });
+    return JSON.stringify({ ok: true, result: mapFileText(result, carriedFileText) });
   // Each text is masked before it is escaped: inside JSON, `\\"` hides where a quoted value ends.
   return JSON.stringify(maskFields(JSON.parse(JSON.stringify({ ok: true, result })), 'plain'));
 }

@@ -43,6 +43,7 @@ import { maskTeamHiringMarkdown } from './team-hiring-markdown';
 import { TeamHireRevokedError, TeamWorkspaceRepositoryError } from './team-workspace-repository';
 import { leaderWriteLimitNote } from './workspace-write-limits';
 import { writeScopeNote } from './write-scope';
+import { assertCriteriaHoldNoValue } from './team-worker-criteria';
 import {
   TEAM_ASSIGN_TASKS_MAX,
   TEAM_ASSIGN_TASKS_MAX_BYTES,
@@ -1162,6 +1163,7 @@ export async function executeTeamTool(
           request.access === 'workspace-write'
         )
           throw readOnlyDelegationError();
+        assertCriteriaHoldNoValue(request.doneCriteria);
         const assignInput = {
           taskId,
           targetAgentId: request.workerId,
@@ -1216,9 +1218,18 @@ export async function executeTeamTool(
       const readOnlyCeiling =
         options.requesterAgentId !== undefined &&
         (options.accessCeiling ?? 'read-only') === 'read-only';
+      const refusals = request.assignments.map(({ access, doneCriteria }) => {
+        if (readOnlyCeiling && access === 'workspace-write') return readOnlyDelegationError();
+        try {
+          assertCriteriaHoldNoValue(doneCriteria);
+          return undefined;
+        } catch (error) {
+          return error;
+        }
+      });
       const admissible = request.assignments
         .map((assignment, index) => ({ assignment, index }))
-        .filter(({ assignment }) => !(readOnlyCeiling && assignment.access === 'workspace-write'));
+        .filter(({ index }) => refusals[index] === undefined);
       let outcomes: readonly TeamBatchAssignmentOutcome[];
       try {
         outcomes = await coordinator.assignTasks(
@@ -1241,7 +1252,7 @@ export async function executeTeamTool(
       const results = request.assignments.map((assignment, index) => {
         const outcome = outcomeByIndex.get(index);
         const base = { index, workerId: assignment.workerId, writeScope: assignment.access };
-        if (outcome === undefined) return { ...base, ...teamToolError(readOnlyDelegationError()) };
+        if (outcome === undefined) return { ...base, ...teamToolError(refusals[index]) };
         if (!outcome.ok) return { ...base, ...teamToolError(outcome.error) };
         return {
           ...base,
@@ -1277,6 +1288,8 @@ export async function executeTeamTool(
           request.steps.some(({ access }) => access === 'workspace-write')
         )
           throw readOnlyDelegationError();
+        for (const { doneCriteria } of [request, ...request.steps])
+          assertCriteriaHoldNoValue(doneCriteria);
         const missionInput = {
           taskId,
           objective: request.objective,

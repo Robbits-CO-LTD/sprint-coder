@@ -443,6 +443,9 @@ export async function executeWorkspacePatchBatch(
 const HIDDEN_LINE_MESSAGE =
   '伏せ字 [REDACTED…] を書き込もうとしたため、変更していません。その行を編集範囲から外してやり直してください。';
 
+const MOVED_MASK_MESSAGE =
+  '伏せ字 [REDACTED…] を含む文を書きながら、秘密を含むファイルを削除しようとしたため、変更していません。元の値が失われます。ファイルを移す時は rename を使ってください。';
+
 /**
  * A failed anchor is answered with the file's current text. The agent that anchored to a masked line
  * must not get the real line back that way, so text the masked copy does not hold is left out.
@@ -466,7 +469,8 @@ function withoutHiddenText(
  * The agent read this file with its secrets masked. Writing a mask back would replace the real value
  * in the file, so a patch that adds one is refused before anything is written. Lines are compared,
  * not counts: one mask must not be traded for another. A new file, and a file that was shown as it
- * is, may hold the text for its own reasons.
+ * is, may hold the text for its own reasons, unless the same patch deletes a file with a secret: then
+ * the mask would be all that is left of the value.
  */
 function assertNoRedactionWrittenBack(
   plan: Awaited<ReturnType<typeof prepareStructuredPatch>>,
@@ -476,16 +480,24 @@ function assertNoRedactionWrittenBack(
       .split(/\r?\n/u)
       .filter((line) => line.includes('[REDACTED'))
       .map((line) => line.trim());
+  const hidden = (preImage: string, path: string): boolean =>
+    assessProviderDisclosure(preImage, path).classification !== 'safe';
+  const deleted = plan.operations.flatMap(({ path, preImage, postImage }) =>
+    preImage !== null && postImage === null && hidden(preImage, path) ? [preImage] : [],
+  );
+  const moved = deleted.flatMap(masked);
   for (const { path, preImage, postImage } of plan.operations) {
-    if (preImage === null || postImage === null) continue;
-    const before = masked(preImage);
+    if (postImage === null || (preImage === null && deleted.length === 0)) continue;
+    const before = [...masked(preImage ?? ''), ...moved];
     const added = masked(postImage).some((line) => {
       const index = before.indexOf(line);
       if (index >= 0) before.splice(index, 1);
       return index < 0;
     });
-    if (added && assessProviderDisclosure(preImage, path).classification !== 'safe')
+    if (!added) continue;
+    if (preImage !== null && hidden(preImage, path))
       throw new WorkspacePatchRejection(HIDDEN_LINE_MESSAGE);
+    if (deleted.length > 0) throw new WorkspacePatchRejection(MOVED_MASK_MESSAGE);
   }
 }
 

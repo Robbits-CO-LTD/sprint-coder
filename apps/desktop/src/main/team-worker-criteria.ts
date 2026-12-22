@@ -1,4 +1,5 @@
 import type { WorkerCompletion } from '@sprint-coder/contracts';
+import { losesValue, sendableTeamText } from './provider-disclosure-classifier';
 
 // A Worker's success is proven one done criterion at a time (issue #550). Each runtime asks the
 // Worker to end its final answer with a per-criterion report, reads that report strictly, and Main
@@ -26,6 +27,19 @@ export const EMPTY_WORKER_ANSWER = '(空の応答)';
 /** The summary of a Worker whose whole answer was its per-criterion report block. */
 export const REPORT_ONLY_WORKER_ANSWER = 'Workerは完了条件ごとの報告だけを返しました。';
 
+/** Why a criterion the Worker saw with a part masked is never met by its report. */
+export const MASKED_CRITERION_REASON =
+  'この完了条件は値を含むため、一部を伏せて渡しました。値を書かずに条件を書き直してください。';
+
+/** Refuses criteria the Worker could not be told in full, before anything is started for them. */
+export function assertCriteriaHoldNoValue(doneCriteria: readonly string[]): void {
+  const hidden = doneCriteria.filter(losesValue);
+  if (hidden.length > 0)
+    throw new Error(
+      `この完了条件は値を含むため、担当に一部を伏せて渡すことになります。値を書かずに条件を書き直してください: ${hidden.map((text) => `「${clip(sendableTeamText(text))}」`).join('、')}`,
+    );
+}
+
 export type WorkerCriterionReport = NonNullable<WorkerCompletion['criteria']>[number];
 export type WorkerDoneEvidence = { criterion: string; evidence: string };
 
@@ -35,7 +49,7 @@ const MAX_QUOTED_LENGTH = 200;
 
 /**
  * The numbered done criteria and the report format, appended to a Worker prompt. Empty when the
- * task has no criteria, which leaves nothing to report.
+ * task has no criteria, which leaves nothing to report. Values are masked, as in the whole prompt.
  */
 export function workerCriteriaPrompt(doneCriteria: readonly string[]): string {
   if (doneCriteria.length === 0) return '';
@@ -46,7 +60,7 @@ export function workerCriteriaPrompt(doneCriteria: readonly string[]): string {
   ];
   return [
     '完了条件（Leaderが決めたものです。番号で報告してください）:',
-    ...doneCriteria.map((criterion, index) => `${index + 1}. ${criterion}`),
+    ...doneCriteria.map((criterion, index) => `${index + 1}. ${sendableTeamText(criterion)}`),
     '',
     count === 1
       ? '最終回答の最後に、次の形式の ```json ブロックを1つだけ置き、完了条件1について報告してください。'
@@ -206,7 +220,9 @@ export function judgeWorkerCompletion(
     const reports = (completion.criteria ?? []).filter((report) => report.criterion === criterion);
     const notDone = reports.find(({ status }) => status !== 'done');
     const evidence = reports[0]?.evidence.trim() ?? '';
-    if (reports.length === 0) unmet.push(`「${clip(criterion)}」: 報告がありません`);
+    if (losesValue(criterion))
+      unmet.push(`${MASKED_CRITERION_REASON}（「${clip(sendableTeamText(criterion))}」）`);
+    else if (reports.length === 0) unmet.push(`「${clip(criterion)}」: 報告がありません`);
     else if (notDone !== undefined)
       unmet.push(
         `「${clip(criterion)}」: 未達と報告されました${notDone.evidence.trim() === '' ? '' : `（${clip(notDone.evidence.trim())}）`}`,
@@ -228,7 +244,7 @@ export function judgeWorkerCompletion(
           ({ name, outcome }) => name === CRITERIA_REPORT_VERIFICATION && outcome === 'fail',
         )?.detail
       : undefined;
-  const headline = `完了条件${unmet.length}件をWorkerが満たしたと報告していないため、失敗として記録しました。`;
+  const headline = `完了条件${unmet.length}件が満たされたと確かめられないため、失敗として記録しました。`;
   const detail = [
     headline,
     ...(reportProblem === undefined ? [] : [`報告の問題: ${reportProblem}`]),

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import {
   assessProviderDisclosure,
   assessProviderEgressDisclosure,
+  isStopped,
   redactForSend,
   textForEgressScan,
 } from './provider-disclosure-classifier';
@@ -792,5 +793,249 @@ describe('a send that carries text already masked', () => {
     'token: getToken()',
   ])('is still stopped for anything else (%#)', (content) => {
     expect(assessProviderEgressDisclosure(content).classification).toBe('sensitive');
+  });
+});
+
+describe('the rest of a text that holds a secret', () => {
+  const [A, B, C] = ['Kx7hunter22q', 'Zp4staple99w', 'qv8-mx2-lamp'];
+  const FILES: readonly (readonly [string, string])[] = [
+    ['app.log', `DB_HOST=db\nDB_PASSWORD=${A}\nSMTP_PASS=${B}\nSECRET_KEY=${C}\n`],
+    [
+      'settings.py',
+      `SECRET_KEY = '${C}'\nDATABASES = {'default': {'PASSWORD': '${A}'}}\nREDIS_PASS = '${B}'\n`,
+    ],
+    [
+      'docker-compose.yml',
+      `services:\n  a:\n    environment:\n      DB_PASSWORD: ${A}\n      SMTP_PASS: ${B}\n      SECRET_KEY_BASE: ${C}\n`,
+    ],
+    [
+      'deploy.yaml',
+      `env:\n  - name: DB_PASSWORD\n    value: ${A}\n  - value: ${B}\n    name: SMTP_PASS\n---\nstringData:\n  api-token: ${C}\n`,
+    ],
+    ['deploy.yaml', `env:\n  - name: DB_PASSWORD\n    value: |-\n      ${A}\ntoken: ${B}\n`],
+    [
+      'config.ts',
+      `export default {\n  db: { user: 'app', password: '${A}' },\n  mail: { user: 'm', pass: '${B}' },\n  jwtSecretKey: '${C}',\n};\n`,
+    ],
+    [
+      'appsettings.json',
+      `{\n  "Db": { "Password": "${A}" },\n  "Mail": { "Pwd": "${B}" },\n  "Jwt": { "SigningKey": "${C}" }\n}\n`,
+    ],
+    [
+      'env.json',
+      `[{"name":"DB_PASSWORD","value":"${A}"},{"value":"${B}","name":"TOKEN"}]\ntoken=${C}`,
+    ],
+    [
+      'config.php',
+      `<?php\ndefine('DB_PASSWORD', '${A}');\ndefine(\n  'SMTP_PASS',\n  '${C}'\n);\n$config['password'] = '${B}';\n$token = '${C}';\n`,
+    ],
+    [
+      'Program.cs',
+      `public string Password { get; set; } = "${A}";\nvar token = "${B}";\nSet(SmtpPass, "${C}");\n`,
+    ],
+    ['redis.conf', `requirepass ${A}\npassword=${B}\n`],
+    ['a.test.ts', `expect(password).toBe('${A}');\nconst token = '${B}';\n`],
+    ['a.sql', `CREATE USER app WITH PASSWORD '${A}';\nALTER USER x SET password = '${B}';\n`],
+    ['a.ts', `const passwords = [\n  "${A}",\n  "${B}",\n];\nconst secret = "abcd";\n`],
+  ];
+
+  it.each(FILES)('masks every value beside a credential name in %s (%#)', (path, text) => {
+    const result = assessProviderDisclosure(text, path);
+    expect(result.classification).toBe('sensitive');
+    for (const redacted of [
+      result.redactedContent,
+      redactForSend(text, 'plain'),
+      redactForSend(text, 'model'),
+    ]) {
+      for (const value of [A, B, C]) expect(redacted).not.toContain(value);
+      expect(redacted.split('\n')).toHaveLength(text.split('\n').length);
+    }
+  });
+
+  // Letters alone, so that only the name or the place of a value can tell it.
+  const [D, E] = ['staplehorse', 'maplewinter'];
+  it.each([
+    [
+      'a.tf',
+      `variable "db_password" {\n  type = string\n  default = "${D}"\n}\napi_key = "${E}"\n`,
+    ],
+    ['b.tf', `variable "db_password" {\n  default = <<EOT\n${D}\nEOT\n}\napi_key = "${E}"\n`],
+    ['a.xml', `<name>db.password</name>\n<value>${D}</value>\n<!-- token=${E} -->\n`],
+    ['a.xml', `<c>\n  <password>${D}</password>\n  <s>Password=${E};</s>\n</c>\n`],
+    ['a.xml', `<password>\n  ${D}\n</password>\n<!-- token=${E} -->\n`],
+    [
+      'a.plist',
+      `<key>CLIENT_SECRET</key>\n<string>${D}</string>\n<key>Token</key><string>${E}</string>\n<!-- password=${E} -->\n`,
+    ],
+    ['a.env.txt', `DB_PASSWORD=${D}\nSTRIPE_KEY=${E}\nROOT_PW=${E}\n`],
+    ['a.properties', `password=${D}\nencryption.key=${E}\npepper=${E}\n`],
+    [
+      'a.sql',
+      `INSERT INTO \`users\` (\`id\`, \`password\`, \`x\`) VALUES\n(1,'${D}',2),\n(2,'${D}',3);\nSET password='${E}';\n`,
+    ],
+    ['a.sql', `COPY users (id, password) FROM stdin;\n1\t${D}\n\\.\nSET password='${E}';\n`],
+    ['a.csv', `id,password,role\n1,${D},x\n"a,b",${D},x\n# token=${E}\n`],
+    ['a.txt', ` id | password | role\n----+------+---\n 1 | ${D} | x\n\ntoken=${E}\n`],
+    ['a.md', `| token | x |\n|---|---|\n| \`${D}\` | 1 |\n\npassword: ${E}\n`],
+    ['a.toml', `password = "${E}"\n[tokens]\nuser = "x"\ngithub = "${D}"\n`],
+    ['b.sql', `CREATE USER 'a'@'%' IDENTIFIED BY '${D}';\nSET PASSWORD = '${E}';\n`],
+  ])('finds a value by the place it has in %s (%#)', (path, text) => {
+    const result = assessProviderDisclosure(text, path);
+    expect(result.classification).toBe('sensitive');
+    for (const redacted of [
+      result.redactedContent,
+      redactForSend(text, 'plain'),
+      redactForSend(text, 'model'),
+    ]) {
+      expect(redacted).not.toContain(D);
+      expect(redacted).not.toContain(E);
+      expect(redacted.split('\n')).toHaveLength(text.split('\n').length);
+    }
+  });
+
+  it.each([
+    ['a.ts', `const password = '${A}';\ndb.auth('app', 'Zp4s:Maple42');\n`],
+    ['a.ts', `const password = '${A}';\njwt.sign({ id }, 'Zp4staple99w');\n`],
+    ['a.ts', `const password = '${A}';\ncreateHmac('sha256', "Maple42winter");\n`],
+    ['a.sh', `API_TOKEN=${A}\nmysql -u root -pZp4staple99w x\ncurl -u admin:Maple42winter x\n`],
+    ['a.yml', `password: ${A}\nurl: postgres://app:Zp4staple/Maple42winter@db/app\n`],
+  ])('masks what looks like a value where no name tells it in %s (%#)', (path, text) => {
+    const { redactedContent } = assessProviderDisclosure(text, path);
+    for (const redacted of [redactedContent, redactForSend(text, 'plain')]) {
+      expect(redacted).not.toMatch(/Zp4s|Maple42/u);
+      expect(isStopped(redacted, 'plain')).toBe(false);
+    }
+  });
+
+  it('ends with the table, the section or the block a name stands over', () => {
+    for (const [path, head] of [
+      ['a.sql', `INSERT INTO t (id, password) VALUES\n(1,'${D}');\n`],
+      ['a.sql', `COPY t (id, password) FROM stdin;\n1\t${D}\n\\.\n`],
+      ['a.csv', `id,password\n1,${D}\n\n`],
+      ['a.toml', `[tokens]\na = "${D}"\n[site]\n`],
+      ['a.tf', `variable "token" {\n  default = "${D}"\n}\n`],
+    ] as const) {
+      const rest = 'name = "staple, winter"\ncreate table x (a, b);\n';
+      const { redactedContent } = assessProviderDisclosure(
+        `password = "${E}"\n${head}${rest}`,
+        path,
+      );
+      expect(redactedContent).not.toContain(D);
+      expect(redactedContent.endsWith(rest)).toBe(true);
+    }
+  });
+
+  it('keeps versions, dates, ids and algorithm names', () => {
+    const kept = [
+      'image: node:22.1.0-alpine',
+      'at: 2026-12-01T10:00:00Z',
+      'region: ap-northeast-1',
+      'commit: 2b995d0c0070cdadc57688a79565367493c2561d',
+      'id: 9b2e1c34-52aa-4d1e-9c1f-0a1b2c3d4e5f',
+      'uses: actions/checkout@v4',
+      'hash: sha256',
+      'file: src/step2.ts',
+      'S3_BUCKET_2: logs',
+    ].join('\n');
+    for (const redacted of [
+      assessProviderDisclosure(`${kept}\npassword: hunter22\n`, 'a.yml').redactedContent,
+      redactForSend(`${kept}\npassword: hunter22\n`, 'plain'),
+    ])
+      expect(redacted).toBe(`${kept}\npassword: [REDACTED]\n`);
+  });
+
+  it('leaves names, imports and lines without a credential name beside them', () => {
+    const kept = [
+      "import { createSession } from './session-store';",
+      'const session = await openSession(user, token);',
+      'type Login = { pass: string; sessionKey: string };',
+      'const bypass = tokenize("ordinary text");',
+      'const region = "tokyo-1";',
+    ].join('\n');
+    expect(
+      assessProviderDisclosure(`${kept}\nconst password = "hunter22";\n`, 'a.ts').redactedContent,
+    ).toBe(`${kept}\nconst password = [REDACTED];\n`);
+  });
+
+  it('never touches a text the scan lets through', () => {
+    for (const [path, text] of [
+      ['a.ts', "describe('session', () => {\n  auth('x', 1);\n  const smtpPass = 'abcdef';\n});\n"],
+      ['a.md', 'The session token is kept for 30 days.\n'],
+      ['a.php', "define('DB_PASSWORD', 'abcdef1');\n"],
+      ['a.yaml', 'SMTP_PASS: abcdef1\n'],
+    ] as const)
+      expect(assessProviderDisclosure(text, path)).toMatchObject({
+        classification: 'safe',
+        redactedContent: text,
+      });
+  });
+});
+
+describe('a value of letters alone', () => {
+  it.each([
+    ['py', "'''\n[db]\npassword: hunterpass\n'''\n"],
+    ['py', "def f():\n    '''Connect.\n\n    password=hunterpass\n    '''\n"],
+    ['go', '/*\n * hi\npassword: hunterpass\n*/\npackage a\n'],
+    ['mjs', '/* a\n * b\n   password: hunterpass\n */\n'],
+    ['yaml', 'password: |-\n  correct hunterpass battery\nx: 1\n'],
+    ['yaml', 'db:\n  password: >-\n\n    hunterpass\n  x: 1\n'],
+    ['yaml', 'token: |2 # note\n    hunterpass\nx: 1\n'],
+    ['ts', 'const c = `\npassword: |\n  hunterpass\n`;\n'],
+  ])('is masked where a file holds text in .%s (%#)', (extension, content) => {
+    for (const newline of ['\n', '\r\n']) {
+      const result = assessProviderDisclosure(
+        content.replaceAll('\n', newline),
+        `src/a.${extension}`,
+      );
+      expect(result.classification).toBe('sensitive');
+      expect(result.redactedContent).not.toContain('hunterpass');
+    }
+  });
+
+  it('does not take a closed string or comment for one', () => {
+    for (const [path, text] of [
+      ['a.py', "x = '''one line'''\ntoken = get_token()\n"],
+      ['a.go', '/*\n * hi\n */\nvar token = getToken()\n'],
+    ] as const)
+      expect(assessProviderDisclosure(text, path).classification).toBe('safe');
+  });
+});
+
+describe('the time a hostile text takes', () => {
+  it.each([
+    ['comments', '// token: string is ok\n'],
+    ['blank lines', 'token: a +\n\n\n\n\n\n'],
+    ['open values', 'token: a +\n'],
+    ['key beginnings', '-----BEGIN PRIVATE KEY-----\n'],
+    ['records', '{"id":1,"password":"Ab1cdef","token":"t1xyz","n":1}\n'],
+    ['one line', '{"id":1,"password":"Ab1cdef","token":"t1xyz"},'],
+    ['loose names', 'session "a" pass b, '],
+    ['openers', "define('DB_PASS',\n"],
+    ['closed pairs', '["pass","ab1cd"],'],
+    ['headers', '{"headers":[["authorization","Token ab1cdef"],["cookie","sid=ab1cdef; a=b"]]},'],
+    ['joined names', 'tokentoken'],
+    ['dashed names', 'pass-'],
+    ['table rows', 'id,password,x\n'],
+    ['column names', 'password | '],
+  ])('is bounded for 1 MB of %s', (_label, part) => {
+    // The first line makes the whole text one that holds a secret.
+    const text = `password = "Ab1cdefg"\n${part.repeat(Math.ceil((1 << 20) / part.length))}`;
+    const run = (action: () => unknown): void => {
+      const started = performance.now();
+      action();
+      // About two seconds at most where this was written; CI is slower.
+      expect(performance.now() - started).toBeLessThan(6_000);
+    };
+    run(() => assessProviderDisclosure(text, 'a.ts'));
+    run(() => assessProviderDisclosure(text, 'a.log'));
+    run(() => textForEgressScan(text, 'judged'));
+    run(() => redactForSend(text, 'model'));
+  });
+
+  it('takes what is left for values once it has read too much to tell', () => {
+    const names = 'token = getToken()\n';
+    expect(textForEgressScan(names, 'judged')).not.toContain(names);
+    const text = 'token: a +\n'.repeat(20_000) + names;
+    expect(textForEgressScan(text, 'judged')).toContain(names);
   });
 });

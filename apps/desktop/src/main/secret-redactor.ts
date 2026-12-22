@@ -126,9 +126,11 @@ class Redactor implements StreamingSecretRedactor {
 
 /** `labels`: also mask the value after a credential name. A caller that masks those itself says no. */
 export function redactSecrets(input: string, labels = true): string {
+  // No key is closed after the last end, and each beginning there would be read to the end of the text.
+  const last = [...input.matchAll(new RegExp(PRIVATE_KEY_END, 'gi'))].at(-1);
+  const closed = last === undefined ? 0 : last.index + last[0].length;
   return (
-    input
-      .replace(PRIVATE_KEY_BLOCK, '[REDACTED_PRIVATE_KEY]')
+    `${input.slice(0, closed).replace(PRIVATE_KEY_BLOCK, '[REDACTED_PRIVATE_KEY]')}${input.slice(closed)}`
       .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, 'Bearer [REDACTED]')
       // AWS long-term/temporary access key IDs are self-identifying by prefix and fixed length,
       // so this catches one embedded inline in output with no surrounding `KEY=` label at all.

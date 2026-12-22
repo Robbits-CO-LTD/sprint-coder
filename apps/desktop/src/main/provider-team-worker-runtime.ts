@@ -10,8 +10,8 @@ import {
   sendable,
   sendableContext,
   sendableModelRound,
-  sendableTeamText,
 } from './provider-tool-result';
+import { sendableTeamText } from './provider-disclosure-classifier';
 import { isExternalAcpConnection } from './external-acp-profile';
 import { assertNotRetiredManagedLocal } from './retired-managed-local';
 import type {
@@ -737,7 +737,7 @@ function workerPrompt(
     formatPriorTeamConversation(priorConversation),
     '',
     `依頼: ${sendableTeamText(content)}`,
-    workerCriteriaPrompt((doneCriteria ?? []).map(sendableTeamText)),
+    workerCriteriaPrompt(doneCriteria ?? []),
   ]
     .filter((line) => line !== '')
     .join('\n');

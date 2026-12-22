@@ -4,7 +4,6 @@ import {
   providerToolErrorContent,
   sendableContext,
   sendableModelRound,
-  sendableTeamText,
   redactProviderCommandFailure,
   providerWorkspaceToolFailure,
 } from './provider-tool-result';
@@ -12,6 +11,7 @@ import { GraphRenderFailure } from './graph-render-failure';
 import {
   assessProviderDisclosure,
   assessProviderEgressDisclosure,
+  sendableTeamText,
 } from './provider-disclosure-classifier';
 import { providerMessagesForEgressPolicy } from './provider-egress';
 
@@ -241,6 +241,20 @@ describe('Ollama command output framing and exceptions', () => {
 });
 
 describe('a tool result carried by the next API send', () => {
+  it('leaves a file Main found safe as it is, whatever stands beside a wide name', () => {
+    const content =
+      "describe('session', () => {\n  auth('x', 1);\n  const smtpPass = 'abcdef';\n});\n";
+    const result = formatProviderToolResult('openai', 'read_file', { path: 'a.ts', content });
+    expect(JSON.parse(result)).toEqual({ ok: true, result: { path: 'a.ts', content } });
+    // A line the send would stop is masked there alone.
+    const stopped = `${content}API_KEY: x9Kd82LmQ0\n`;
+    const masked = formatProviderToolResult('openai', 'read_file', {
+      path: 'a.md',
+      content: stopped,
+    });
+    expect(JSON.parse(masked).result.content).toBe(`${content}API_KEY: [REDACTED]\n`);
+  });
+
   const scan = (toolName: string, output: string) =>
     assessProviderEgressDisclosure(
       JSON.stringify({
@@ -415,6 +429,45 @@ describe('a tool result carried by the next API send', () => {
       expect(sendableTeamText(text!)).toBe(sent);
       expect(assessProviderEgressDisclosure(sent!).classification).toBe('safe');
     }
+  });
+
+  it('hides every value of a result, a call or an answer that holds a secret', () => {
+    const result = { stdout: 'DB_PASSWORD=Kx7hunter22q\n', stderr: 'SMTP_PASS=Zp4staple99w\n' };
+    const input = { path: 'src/a.ts', newText: 'password = "Kx7hunter22q"', pass: 'Zp4staple99w' };
+    const round = sendableModelRound(result.stdout + result.stderr, [{ input }]);
+    for (const text of [
+      formatProviderToolResult('openai', 'exec_command', result),
+      JSON.stringify(round),
+    ])
+      expect(text).not.toMatch(/hunter|staple/u);
+    expect(round.toolCalls[0]!.input).toMatchObject({ path: 'src/a.ts' });
+    const safe = { stdout: 'SMTP_PASS=Zp4staple99w\n', stderr: '' };
+    expect(
+      JSON.parse(formatProviderToolResult('openai', 'exec_command', safe)).result,
+    ).toMatchObject(safe);
+  });
+
+  it('takes a value of letters alone for a name only in the text of a code file', () => {
+    const text = 'password: |-\n  correct horse battery\n';
+    for (const provider of ['openai', 'ollama']) {
+      const output = formatProviderToolResult(provider, 'read_file', {
+        ...read,
+        path: 'values.yaml',
+        content: text,
+      });
+      expect(output).not.toContain('horse');
+      expect(scan('read_file', output).classification).toBe('safe');
+    }
+    const classify = (tool: string, result: unknown) =>
+      scan(tool, JSON.stringify({ ok: true, result })).classification;
+    expect(classify('read_file', { path: 'values.yaml', content: text })).toBe('sensitive');
+    for (const [path, classification] of [
+      ['a.yaml', 'sensitive'],
+      ['a.ts', 'safe'],
+    ])
+      expect(
+        classify('search_workspace', { matches: [{ path, text: 'password: hunterpass' }] }),
+      ).toBe(classification);
   });
 
   it('still stops a secret in a file result that Main did not mask', () => {

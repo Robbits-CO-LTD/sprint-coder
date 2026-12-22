@@ -8,7 +8,7 @@ import {
   assessProviderEgressDisclosure,
   textForEgressScan,
 } from './provider-disclosure-classifier';
-import type { CredentialText } from './code-credential-values';
+import { isCodeFile, type CredentialText } from './code-credential-values';
 
 export type ProviderEgressDecision = Readonly<{
   allowed: boolean;
@@ -72,21 +72,42 @@ export function mapStrings(value: unknown, map: (text: string) => string): unkno
   );
 }
 
-function scannedJson(text: string, kind: CredentialText): string {
-  try {
-    return JSON.stringify(mapStrings(JSON.parse(text), (value) => textForEgressScan(value, kind)));
-  } catch {
-    return textForEgressScan(text, kind);
-  }
+/**
+ * Text of files Main already judged, with the way to read it: in a code file a word may be a name,
+ * anywhere else it may be the value itself. The nearest `path` around a text says which it is.
+ */
+export function mapFileText(
+  value: unknown,
+  map: (text: string, kind: CredentialText) => string,
+  path?: string,
+): unknown {
+  if (typeof value === 'string') return map(value, isCodeFile(path) ? 'judged' : 'plain');
+  if (Array.isArray(value)) return value.map((entry) => mapFileText(entry, map, path));
+  if (typeof value !== 'object' || value === null) return value;
+  const own = 'path' in value && typeof value.path === 'string' ? value.path : path;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [key, mapFileText(entry, map, own)]),
+  );
 }
 
 /** A tool result as the secret scan reads it: file text Main already judged is not guessed at again. */
 export function toolResultForEgressScan(toolName: string | undefined, content: string): string {
-  if (toolName === undefined || !JUDGED_TEXT_TOOLS.has(toolName))
-    return scannedJson(content, 'plain');
-  const verbatim = content.indexOf(VERBATIM_TEXT);
-  if (verbatim < 0) return scannedJson(content, 'judged');
-  return `${scannedJson(content.slice(0, verbatim), 'judged')}\n\n${textForEgressScan(content.slice(verbatim + VERBATIM_TEXT.length), 'judged')}`;
+  const judged = toolName !== undefined && JUDGED_TEXT_TOOLS.has(toolName);
+  const verbatim = judged ? content.indexOf(VERBATIM_TEXT) : -1;
+  const [json, text] =
+    verbatim < 0
+      ? [content]
+      : [content.slice(0, verbatim), content.slice(verbatim + VERBATIM_TEXT.length)];
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (!judged)
+      return JSON.stringify(mapStrings(parsed, (value) => textForEgressScan(value, 'plain')));
+    // The header of a verbatim text names its file.
+    const file = text === undefined ? parsed : { ...(parsed as { result: object }).result, text };
+    return JSON.stringify(mapFileText(file, textForEgressScan));
+  } catch {
+    return textForEgressScan(content, 'plain');
+  }
 }
 
 /** What the model wrote, as the secret scan reads it: its code is judged as code, not as fields. */
@@ -132,6 +153,8 @@ export type ProviderEgressInput = {
   task: TaskSummary;
   turnId: string;
   prompt: string;
+  /** `prompt` as the secret scan reads it, where that differs. The audit keeps the facts of `prompt`. */
+  scanText?: string;
   /**
    * Exact canonical roots from Main's sealed Turn workspace. The secret scan once exempted them from
    * its entropy guess; with that guess gone from egress they are only bound into the audit record.
@@ -261,8 +284,8 @@ function knownRootsDigest(
  * carries the whole answer as one JSON string. The user's words are scanned as they are, even where
  * they repeat an answer (`DB_PASSWORD=` filled in with a real value).
  */
-function contentForSecretScan({ prompt, context }: ProviderEgressInput): string {
-  let scanned = prompt;
+function contentForSecretScan({ prompt, scanText, context }: ProviderEgressInput): string {
+  let scanned = scanText ?? prompt;
   const fragments = context.fragments.map(({ source, trust, content }) => {
     if (source !== 'history' || trust !== 'assistant') return content;
     const judged = textForEgressScan(content, 'model');
