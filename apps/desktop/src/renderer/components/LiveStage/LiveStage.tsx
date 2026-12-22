@@ -13,6 +13,7 @@ import type {
   LiveStageLane,
   LiveStageMark,
 } from '../../lib/live-stage';
+import { FOLLOW_UP_TEXT } from '../../lib/live-stage';
 import { buildStageGraph } from '../../lib/live-stage-graph';
 import type {
   StageGraph as StageGraphModel,
@@ -27,6 +28,8 @@ import {
   FEW_LANES,
   STAGE_INK,
   activeLanesText,
+  crewCount,
+  stageBeforeFollowUp,
   amountText,
   arrivedText,
   axisLabels,
@@ -36,6 +39,7 @@ import {
   fileWord,
   filesAtLeast,
   isLivePhase,
+  pendingFollowUp,
   laneModelText,
   laneRowHeight,
   laneStatusText,
@@ -50,6 +54,7 @@ import {
   stageSkyLight,
   unnamedFilesText,
 } from '../../lib/live-stage-view';
+import type { PendingFollowUp } from '../../lib/live-stage-view';
 import {
   QUIET_TURN_ANNOUNCEMENT,
   QUIET_WORKER_ANNOUNCEMENT,
@@ -62,6 +67,12 @@ import { PERSISTENT_DEADLINE_TEXT } from '../../lib/persistent-outcome';
 import { stageImageCache } from './stage-image-cache';
 import { TURN_FAILURE_TEXT, TURN_FAILURE_UNRECORDED_TEXT } from '../../lib/turn-failure-text';
 import type { ApprovalDecision, ApprovalSummary, TeamDetail } from '../../types/sprint-coder';
+import type { TeamAutoContinueState } from '@sprint-coder/contracts';
+import {
+  AUTO_CONTINUE_HEADING,
+  TeamAutoContinueNotice,
+  offersAutoContinue,
+} from '../ChatSurface/TeamAutoContinueNotice';
 
 // The live stage: one Task's latest piece of work as a picture of who is working since when, what
 // has arrived, and what is waiting on the person. It shows only what `buildLiveStage` assembled
@@ -113,7 +124,17 @@ export type LiveStageProps = {
   request?: StageRequest | null | undefined;
   /** Resume a job that waits for a person. Without it the picture offers no resume. */
   onResumeJob?: ((resume: StageNodeResume & { how: StageResumeHow }) => void) | undefined;
+  /**
+   * How the app's own continuation of Team work stands, while the Leader has no Turn going on:
+   * about to begin, or held back until a person says so. The stage shows the conversation's own
+   * notice of it, and does not call work complete that is about to go on.
+   */
+  autoContinue?: TeamAutoContinueState | null | undefined;
+  /** The answer to stopping or continuing it. */
+  onAutoContinueChange?: ((state: TeamAutoContinueState) => void) | undefined;
 };
+
+const noChange = () => undefined;
 
 /** Said wherever the Team's updates have stopped arriving: nothing shown is claimed to be current. */
 export const STALE_TEXT = 'Team の更新が届いていません。画面は最後に届いた時点のものです。';
@@ -242,7 +263,16 @@ function measureStage(root: HTMLElement): StageGeometry {
 export function LiveStage(props: LiveStageProps) {
   const { theme, motion, onBack } = props;
   // The picture and the rows are the same lanes in the same order.
-  const stage = useMemo(() => stageInViewOrder(props.stage), [props.stage]);
+  // Work the app is about to go on with, or would have, is not shown as over.
+  const noticeView =
+    props.autoContinue == null || props.autoContinue.view === 'idle'
+      ? null
+      : props.autoContinue.view;
+  const pending = pendingFollowUp(props.stage.phase, noticeView);
+  const stage = useMemo(
+    () => stageInViewOrder(stageBeforeFollowUp(props.stage, pending)),
+    [props.stage, pending],
+  );
   // The picture is placed from the records' own order, which a change of state does not shuffle.
   const graph = useMemo(
     () => buildStageGraph(props.stage, props.team ?? null, props.request ?? null),
@@ -254,8 +284,9 @@ export function LiveStage(props: LiveStageProps) {
   const escapeRef = useRef<(() => boolean) | null>(null);
   const rootRef = useRef<HTMLElement>(null);
   const canvasRef = useRef<StageCanvasHandle>(null);
-  const live = isLivePhase(stage.phase);
-  const now = useNow(live);
+  // Held back, it waits for a person: the picture stays as it does for work in progress.
+  const live = isLivePhase(stage.phase) || pending !== null;
+  const now = useNow(isLivePhase(stage.phase));
   const scheme = themeDefinition(theme).scheme;
   const size = useElementSize(rootRef);
   const small = size.width > 0 && (size.width < 900 || size.height < 620);
@@ -353,9 +384,17 @@ export function LiveStage(props: LiveStageProps) {
         measure={measure}
       />
       <div className="ls-ui">
-        {(hasError || stale) && (
+        {(hasError || stale || noticeView !== null) && (
           // Above the picture the bars lie over its foot: a bar in the flow would move every box.
           <div className={`ls-bars${overPicture ? ' is-over-picture' : ''}`}>
+            {noticeView !== null && (
+              <TeamAutoContinueNotice
+                state={props.autoContinue ?? null}
+                onChange={props.onAutoContinueChange ?? noChange}
+                className={`ls-follow-up${overPicture ? ' is-over-picture' : ''}`}
+                buttonClassName="ls-btn"
+              />
+            )}
             {stale && (
               <div
                 className={`ls-error is-stale${overPicture ? ' is-over-picture' : ''}`}
@@ -406,6 +445,7 @@ export function LiveStage(props: LiveStageProps) {
             mode={mode}
             onMode={setMode}
             ended={ended}
+            pending={pending}
             escapeRef={escapeRef}
             wide={wide}
             now={now}
@@ -496,6 +536,7 @@ function FlowView({
   mode,
   onMode,
   ended,
+  pending,
   escapeRef,
   wide,
   approvals,
@@ -515,6 +556,8 @@ function FlowView({
   mode: StageMode;
   onMode: (mode: StageMode) => void;
   ended: FlowEnded | null;
+  /** The app's continuation is about to begin, or is held back: the work is not over. */
+  pending: PendingFollowUp | null;
   escapeRef: RefObject<(() => boolean) | null>;
   wide: boolean;
   small: boolean;
@@ -592,7 +635,11 @@ function FlowView({
       ? `${ended.word}。`
       : waiting
         ? `承認待ち ${approvals.length}件。`
-        : '進行中。') +
+        : pending !== null
+          ? `${AUTO_CONTINUE_HEADING[pending]}。`
+          : stage.followUp
+            ? `${FOLLOW_UP_TEXT}。`
+            : '進行中。') +
     (sky.finished === null
       ? ''
       : `担当 ${sky.finished.total} のうち ${sky.finished.done} が終了。`) +
@@ -725,8 +772,13 @@ function FlowView({
                 {stage.endedAt === null ? '' : ` · ${clockText(stage.endedAt)}`}
               </b>
             )}
-            {ended !== null && ' · '}
-            担当 {stage.lanes.length}
+            {ended === null && pending !== null && (
+              <b className={`ls-eyebrow${pending === 'soon' ? '' : ' is-wait'}`}>
+                {AUTO_CONTINUE_HEADING[pending]}
+              </b>
+            )}
+            {(ended !== null || pending !== null) && ' · '}
+            担当 {crewCount(stage)}
             {active === '' ? '' : ` · ${active}`}
             {start === null ? '' : ` · ${clockText(start)} 開始`}
           </p>
@@ -740,12 +792,15 @@ function FlowView({
             </span>
           )}
           <dl className="ls-meters">
-            {start !== null && (ended === null || stage.endedAt !== null) && (
-              <div>
-                <dt>{ended === null ? '経過' : 'かかった時間'}</dt>
-                <dd>{spanText(axisEnd - start)}</dd>
-              </div>
-            )}
+            {start !== null &&
+              pending !== 'held' &&
+              pending !== 'changed' &&
+              (ended === null || stage.endedAt !== null) && (
+                <div>
+                  <dt>{ended === null ? '経過' : 'かかった時間'}</dt>
+                  <dd>{spanText(axisEnd - start)}</dd>
+                </div>
+              )}
             {sky.finished === null ? (
               <div>
                 <dt>実行したコマンド</dt>
@@ -786,7 +841,8 @@ function FlowView({
             </button>
           )}
           <BackButton onBack={onBack} />
-          {ended === null && (
+          {/* Before the continuation nothing runs: what can be stopped is on its notice. */}
+          {ended === null && pending === null && (
             <button
               type="button"
               className="ls-btn"
@@ -1263,7 +1319,7 @@ function Stats({ stage, axisEnd }: { stage: LiveStageState; axisEnd: number }) {
       ) : (
         <div>
           <dt>担当</dt>
-          <dd>{counts.lanes}</dd>
+          <dd>{crewCount(stage)}</dd>
         </div>
       )}
       <div>
@@ -1490,7 +1546,13 @@ function DoneView({
           )}
         </section>
         <section>
-          <h3>担当 {stage.lanes.length}</h3>
+          {/* The list names the one that leads as well: the count is of the Workers alone. */}
+          <h3>
+            {stage.lanes.length > 1 && stage.lanes.some(({ role }) => role === 'leader')
+              ? 'まとめ役と'
+              : ''}
+            担当 {crewCount(stage)}
+          </h3>
           <ul className={`ls-crew${crew.length > 4 ? ' is-two' : ''}`}>
             {crew.map((lane) => {
               const name = names.get(lane.id) ?? lane.name;
@@ -1532,6 +1594,7 @@ function StoppedView({
   onBack,
   onResume,
   onOpenTeam,
+  autoContinue,
   now,
   onShowGraph,
 }: ViewProps & { onShowGraph: () => void }) {
@@ -1688,14 +1751,17 @@ function StoppedView({
             Team を開いて再開する
           </button>
         ) : (
-          <button
-            type="button"
-            className="ls-btn is-primary"
-            data-testid="live-stage-resume"
-            onClick={onResume}
-          >
-            会話に戻って再開する
-          </button>
+          // The notice's own 「続ける」 goes on at once, and the conversation then hides its resume.
+          !offersAutoContinue(autoContinue ?? null) && (
+            <button
+              type="button"
+              className="ls-btn is-primary"
+              data-testid="live-stage-resume"
+              onClick={onResume}
+            >
+              会話に戻って再開する
+            </button>
+          )
         )}
         <BackButton onBack={onBack} />
       </div>

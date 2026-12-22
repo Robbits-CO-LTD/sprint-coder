@@ -40,6 +40,7 @@ const node = (
   files: null,
   waitReason: null,
   queueReason: null,
+  blockedBy: null,
   resume: null,
   executionIds: [],
   artifact: null,
@@ -487,6 +488,41 @@ describe('StageGraph', () => {
     render(graphOf(nodes, edges), { selectedId: 'leader' });
     expect(links()).toContain('失敗の報告が届いた');
     expect(links()).toContain('報告が届いた');
+  });
+
+  it('says a job cannot begin behind one that failed or was canceled, and counts it apart', () => {
+    const waits = { state: 'queued', waitReason: 'dependencies' } as const;
+    const nodes = [
+      ...base().slice(0, 2),
+      node('元', 'job', { state: 'failed', endedAt: t0 + MINUTE }),
+      node('次', 'job', { ...waits, blockedBy: 'failed', afterIds: ['元'] }),
+      node('取消の後', 'job', { ...waits, blockedBy: 'canceled' }),
+      node('順番', 'job', waits),
+    ];
+    render(graphOf(nodes, [assigned('request', 'leader')]), { selectedId: '次' });
+    const box = (id: string) => host.querySelector(`[data-node="${id}"]`);
+    expect(box('次')?.textContent).toContain('始められません');
+    expect(box('次')?.textContent).toContain('手前の仕事が失敗したため、始められません');
+    expect(box('次')?.textContent).not.toContain('待っています');
+    expect(box('次')?.textContent).not.toContain('順番待ち');
+    expect(box('次')?.classList.contains('is-blocked')).toBe(true);
+    expect(box('取消の後')?.textContent).toContain('手前の仕事が取り消されたため、始められません');
+    // One that only waits for its turn keeps its words.
+    expect(box('順番')?.textContent).toContain('順番待ち');
+    expect(box('順番')?.textContent).toContain('前の仕事を待っています');
+    expect(host.querySelector('[data-testid="stage-graph-detail"]')?.textContent).toContain(
+      '手前の仕事が失敗したため、始められません',
+    );
+    // In a box that holds many, they are not counted with those that wait for their turn.
+    const crowd = Array.from({ length: 60 }, (_, index) =>
+      node(`j${index}`, 'job', index < 2 ? { ...waits, blockedBy: 'failed' } : waits),
+    );
+    render(graphOf([...base().slice(0, 2), ...crowd], [assigned('request', 'leader')]), {
+      size: { width: 868, height: 520 },
+    });
+    const head = host.querySelector('.sg-group-head')?.textContent ?? '';
+    expect(head).toContain('始められません 2');
+    expect(head).toContain('順番待ち 58');
   });
 
   it('names those who need eyes first in a box that holds many', () => {

@@ -308,6 +308,104 @@ describe('LiveStageHost', () => {
     );
   });
 
+  describe('before the continuation the app begins by itself', () => {
+    const done = (id: string) =>
+      ({ ...execution(id), state: 'completed', completedAt: iso(9) }) as TeamExecutionSummary;
+    const finished = {
+      ...team,
+      workers: team.workers.map((item) =>
+        item.kind === 'leader' ? item : { ...item, state: 'done' },
+      ),
+      executions: [done('a'), done('b')],
+    } as TeamDetail;
+    const state = (view: 'idle' | 'soon' | 'held', hold: 'user_stop' | null = null) => ({
+      taskId,
+      view,
+      hold,
+      runningWorkers: 0,
+    });
+    let push: (next: ReturnType<typeof state>) => void = () => undefined;
+    const controlAutoContinue = vi.fn();
+    const stub = (first: ReturnType<typeof state>) => {
+      controlAutoContinue.mockReset().mockResolvedValue(state('idle'));
+      vi.stubGlobal('sprintCoder', {
+        teams: {
+          getAutoContinue: vi.fn(async () => first),
+          controlAutoContinue,
+          onAutoContinueChanged: (listener: typeof push) => {
+            push = listener;
+            return () => undefined;
+          },
+        },
+      });
+      useAppStore.setState({
+        turnByTask: { [taskId]: { ...turn, status: 'completed', finishedAt: started + 600_000 } },
+        teamByTask: { [taskId]: finished },
+      });
+    };
+
+    it('shows the notice the conversation shows, and the work as not over', async () => {
+      stub(state('soon'));
+      await act(async () => root.render(<StageOnly />));
+      expect(find('live-stage')!.getAttribute('data-phase')).toBe('waiting');
+      expect(find('team-auto-continue')!.textContent).toContain('まもなく続けます');
+      expect(container.textContent).not.toContain('完了');
+      await act(async () => find('team-auto-continue')!.querySelector('button')!.click());
+      expect(controlAutoContinue).toHaveBeenCalledWith({ taskId, action: 'stop' });
+      // The answer says nothing is pending any more: the work is complete after all.
+      expect(find('team-auto-continue')).toBeNull();
+      expect(find('live-stage')!.getAttribute('data-phase')).toBe('completed');
+      // Held back by Main later on, it says so and why.
+      act(() => push(state('held', 'user_stop')));
+      expect(find('live-stage')!.getAttribute('data-phase')).toBe('paused');
+      expect(find('team-auto-continue')!.textContent).toContain(
+        '停止したので、自動では続けません。',
+      );
+    });
+
+    it('does not call the work complete before it knows whether the app goes on', async () => {
+      stub(state('idle'));
+      let answer: (next: ReturnType<typeof state>) => void = () => undefined;
+      vi.mocked(window.sprintCoder!.teams.getAutoContinue).mockReturnValue(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      await act(async () => root.render(<StageOnly />));
+      expect(container.textContent).not.toContain('完了');
+      await act(async () => answer(state('soon')));
+      expect(find('live-stage')!.getAttribute('data-phase')).toBe('waiting');
+    });
+
+    it('does not wait for that answer for long, nor over work that is going on', async () => {
+      vi.useFakeTimers();
+      try {
+        stub(state('idle'));
+        vi.mocked(window.sprintCoder!.teams.getAutoContinue).mockReturnValue(
+          new Promise(() => undefined),
+        );
+        await act(async () => root.render(<StageOnly />));
+        expect(find('live-stage')).toBeNull();
+        await act(async () => vi.advanceTimersByTimeAsync(1_000));
+        expect(find('live-stage')!.getAttribute('data-phase')).toBe('completed');
+        act(() => root.unmount());
+        root = createRoot(container);
+        useAppStore.setState({ turnByTask: { [taskId]: turn } });
+        await act(async () => root.render(<StageOnly />));
+        expect(find('live-stage')!.getAttribute('data-phase')).toBe('running');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('shows no notice over a Turn that is going on', async () => {
+      stub(state('soon'));
+      useAppStore.setState({ turnByTask: { [taskId]: turn } });
+      await act(async () => root.render(<StageOnly />));
+      expect(find('team-auto-continue')).toBeNull();
+    });
+  });
+
   it('leaves the conversation alone when the only work left waits for a resume', () => {
     const parked = { ...execution('a'), state: 'waiting_resume' } as TeamExecutionSummary;
     useAppStore.setState({

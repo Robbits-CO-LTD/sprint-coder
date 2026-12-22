@@ -1,3 +1,8 @@
+import {
+  GOAL_AUTO_CONTINUE_REQUEST,
+  RESUME_TURN_REQUEST,
+  TEAM_AUTO_CONTINUE_REQUEST,
+} from '@sprint-coder/contracts';
 import { describe, expect, it } from 'vitest';
 import type {
   ApprovalSummary,
@@ -451,6 +456,85 @@ describe('buildStageGraph', () => {
     const layout = layoutStageGraph(graph, ROOMS['1440x900']);
     check(graph, layout);
     expect(layout.boxes).toHaveLength(14);
+  });
+
+  describe('a job behind one that ended without completing', () => {
+    const ended = (state: 'failed' | 'canceled') => {
+      const { executions, workers, after } = chain(4);
+      return {
+        workers,
+        after,
+        executions: executions.map((item, index) =>
+          index === 0 ? { ...item, state, completedAt: iso(6) } : item,
+        ),
+      };
+    };
+    const waits = { waitReason: 'dependencies' } as const;
+
+    it.each(['failed', 'canceled'] as const)(
+      'says it cannot begin after a job that %s, and so for all behind it',
+      (state) => {
+        const { executions, workers, after } = ended(state);
+        const plan = mission(executions, after, { s2: waits, s3: waits, s4: waits });
+        const graph = graphOf(team(workers, executions, { missions: [plan] }));
+        expect(at(graph, 'job:s1').blockedBy).toBeNull();
+        for (const id of ['job:s2', 'job:s3', 'job:s4'])
+          expect(at(graph, id)).toMatchObject({ state: 'queued', blockedBy: state });
+        // A sequence says the same by its order.
+        const sequence = graphOf(team(workers, executions, { missions: [inOrder(executions)] }));
+        expect(at(sequence, 'job:s3')).toMatchObject({ state: 'queued', blockedBy: state });
+      },
+    );
+
+    it('says so only where the records are certain of it', () => {
+      const { executions, workers, after } = ended('failed');
+      // A plan that does not carry what waits for what says nothing.
+      const untold = graphOf(
+        team(workers, executions, { missions: [mission(executions, null, { s2: waits })] }),
+      );
+      expect(at(untold, 'job:s2').blockedBy).toBeNull();
+      // A job that waits for something else is not held up by the failure.
+      const apart = graphOf(
+        team(workers, executions, { missions: [mission(executions, { ...after, s2: [] })] }),
+      );
+      expect(at(apart, 'job:s2').blockedBy).toBeNull();
+      // One that completed, or is only parked for a resume, holds nothing up for good.
+      for (const first of [
+        { state: 'completed', completedAt: iso(6) },
+        { state: 'waiting_resume' },
+      ] as const) {
+        const jobs = executions.map((item, index) => (index === 0 ? { ...item, ...first } : item));
+        const graph = graphOf(team(workers, jobs, { missions: [mission(jobs, after)] }));
+        expect(at(graph, 'job:s2').blockedBy).toBeNull();
+      }
+      // A job that has begun is not said to be unable to begin.
+      const begun = executions.map((item, index) =>
+        index === 1 ? { ...item, state: 'running' as const, startedAt: iso(3) } : item,
+      );
+      const running = graphOf(team(workers, begun, { missions: [mission(begun, after)] }));
+      expect(at(running, 'job:s2')).toMatchObject({ state: 'running', blockedBy: null });
+    });
+  });
+
+  it.each([
+    ['the app goes on after the Workers', TEAM_AUTO_CONTINUE_REQUEST],
+    ['the app goes on towards a Goal', GOAL_AUTO_CONTINUE_REQUEST],
+    ['a person resumes work that ended early', RESUME_TURN_REQUEST],
+  ])('keeps the request that opened the work when %s', (_name, content) => {
+    const next: ChatMessage = {
+      ...ask,
+      id: 'next',
+      turnId: 'turn-2',
+      content,
+      createdAt: iso(20),
+    };
+    const done = execution('e', 'a', { state: 'completed', completedAt: iso(5) });
+    const graph = graphOf(team([worker('a', { state: 'done' })], [done]), {
+      turn: { ...turn, turnId: 'turn-2', startedAt: ms(20) },
+      messages: [ask, next],
+    });
+    expect(at(graph, REQUEST_NODE_ID)).toMatchObject({ text: ask.content });
+    expect(graph.nodes.map(({ id }) => id)).toEqual(['request', 'leader', 'a']);
   });
 
   it('lists the order it cannot draw when the step before is not there', () => {

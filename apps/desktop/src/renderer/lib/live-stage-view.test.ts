@@ -7,6 +7,8 @@ import {
   STAGE_INK,
   STAGE_SKY,
   activeLanesText,
+  crewCount,
+  stageBeforeFollowUp,
   axisLabelBox,
   axisLabels,
   axisTicks,
@@ -55,6 +57,7 @@ const stage = (phase: LiveStagePhase, lanes: LiveStageLane[]): LiveStage => ({
   phase,
   failureReason: null,
   deadlineReached: false,
+  followUp: false,
   lanes,
   artifacts: [],
   unnamedFiles: [],
@@ -154,7 +157,13 @@ describe('the sky of the live stage', () => {
     const failed = (id: string) => lane(id, { status: 'failed' });
     const none = stage('completed', [leader, failed('a'), failed('b')]);
     expect(stageSkyLight(none)).toEqual({ light: 0.06, sun: 0, finished: { done: 0, total: 2 } });
-    expect(stageShortfall(none)).toEqual({ failed: 2, stopped: 0, partial: 0, paused: 0 });
+    expect(stageShortfall(none)).toEqual({
+      failed: 2,
+      stopped: 0,
+      partial: 0,
+      paused: 0,
+      blocked: 0,
+    });
     const some = stage('completed', [
       leader,
       lane('a', { status: 'completed' }),
@@ -418,10 +427,84 @@ describe('what was made, and who is at work', () => {
     expect(counted(3, 1, 2)).toBe('エラー終了 2');
     for (const text of [counted(3, 3, 0), counted(3, 1, 2), commandResultText(true, 0)])
       expect(text).not.toMatch(/合格|確認/u);
-    const base = stage('running', [lane('leader', { role: 'leader' })]);
-    expect(activeLanesText({ ...base, counts: { ...base.counts, running: 3, waiting: 1 } })).toBe(
-      '進行中 3 · 待機中 1',
-    );
-    expect(activeLanesText(base)).toBe('');
+    const leader = lane('leader', { role: 'leader' });
+    const crew = stage('running', [
+      leader,
+      lane('a'),
+      lane('b'),
+      lane('c'),
+      lane('d', { status: 'waiting' }),
+      lane('e', { status: 'completed' }),
+    ]);
+    // 「担当」 are the Workers: the one that leads them is not one of them, at work or not.
+    expect(crewCount(crew)).toBe(5);
+    expect(activeLanesText(crew)).toBe('進行中 3 · 待機中 1');
+    const leaderOnly = stage('running', [leader, lane('a', { status: 'completed' })]);
+    expect(crewCount(leaderOnly)).toBe(1);
+    expect(activeLanesText(leaderOnly)).toBe('');
+    // One that cannot begin is not counted with those that wait for their turn, and says so.
+    const held = stage('running', [
+      leader,
+      lane('a'),
+      lane('b', { status: 'waiting', blocked: true }),
+    ]);
+    expect(activeLanesText(held)).toBe('進行中 1 · 始められません 1');
+    expect(laneStatusText(held.lanes[2]!, false)).toBe('始められません');
+    expect(laneStatusText(lane('d', { status: 'waiting' }), false)).toBe('待機中');
+    // One AI working alone is the one 担当 there is.
+    expect(crewCount(stage('running', [leader]))).toBe(1);
+    expect(crewCount(stage('idle', []))).toBe(0);
   });
+});
+
+describe('work the app has not gone on with yet', () => {
+  const leader = lane('leader', { role: 'leader', status: 'completed', endedAt: t0 + 9 * MINUTE });
+  const worker = lane('a', { status: 'completed', endedAt: t0 + 5 * MINUTE });
+  const done = { ...stage('completed', [leader, worker]), endedAt: t0 + 9 * MINUTE };
+
+  it('is not over, and has no morning sky, while the app is about to go on', () => {
+    expect(stageSkyLight(done)).toMatchObject({ light: 1, sun: 1 });
+    const soon = stageBeforeFollowUp(done, 'soon');
+    expect(soon).toMatchObject({ phase: 'waiting', endedAt: null });
+    expect(stageSkyLight(soon).sun).toBe(0);
+    expect(stageSkyLight(soon).light).toBeLessThan(1);
+    // The clock runs on: the work is still going.
+    expect(stageAxisEnd(soon, t0 + 30 * MINUTE)).toBe(t0 + 30 * MINUTE);
+  });
+
+  it.each(['held', 'changed'] as const)('waits for a person while it is %s', (view) => {
+    const held = stageBeforeFollowUp(done, view);
+    expect(held).toMatchObject({ phase: 'paused', endedAt: t0 + 9 * MINUTE });
+    expect(stageSkyLight(held).sun).toBe(0);
+    expect(stageSkyLight(held).light).toBeLessThan(stageSkyLight(done).light);
+  });
+
+  it('leaves every other stage as its records have it', () => {
+    expect(stageBeforeFollowUp(done, 'idle')).toBe(done);
+    expect(stageBeforeFollowUp(done, null)).toBe(done);
+    for (const phase of ['running', 'waiting', 'idle'] as const) {
+      const other = stage(phase, [leader, worker]);
+      expect(stageBeforeFollowUp(other, 'soon')).toBe(other);
+      expect(stageBeforeFollowUp(other, 'held')).toBe(other);
+    }
+    // Held back, what failed or stopped says so itself: nothing here calls it complete.
+    for (const phase of ['paused', 'failed', 'stopped'] as const) {
+      const other = stage(phase, [leader, worker]);
+      expect(stageBeforeFollowUp(other, 'held')).toBe(other);
+      expect(stageBeforeFollowUp(other, 'changed')).toBe(other);
+    }
+  });
+
+  it.each(['paused', 'failed', 'stopped'] as const)(
+    'goes on by itself after work that %s, so it waits for no person',
+    (phase) => {
+      const soon = stageBeforeFollowUp(
+        { ...stage(phase, [leader, worker]), endedAt: t0 + 9 * MINUTE },
+        'soon',
+      );
+      expect(soon).toMatchObject({ phase: 'waiting', endedAt: null });
+      // Each lane still says how it ended.
+      expect(soon.lanes).toEqual([leader, worker]);
+    },
+  );
 });

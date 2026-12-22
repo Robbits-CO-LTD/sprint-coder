@@ -325,7 +325,7 @@ type RunRequesterValue = Exclude<
  * and is read whole from its title and accessible name.
  */
 function RunRequester({ requester }: { requester: RunRequesterValue }) {
-  const text = `依頼した Worker: ${requester.label}`;
+  const text = `頼んだ担当: ${requester.label}`;
   return (
     <span
       className="command-card__requester"
@@ -335,7 +335,7 @@ function RunRequester({ requester }: { requester: RunRequesterValue }) {
     >
       <WorkerAvatar name={requester.label} colorIndex={requester.colorIndex} small />
       {/* Read whole, with what it is, whatever the row cuts off on screen. */}
-      <span className="sr-only">依頼した Worker: </span>
+      <span className="sr-only">頼んだ担当: </span>
       <span className="command-card__requester-name">{requester.label}</span>
     </span>
   );

@@ -10,6 +10,7 @@ import type {
   LiveStageLane,
   LiveStagePhase,
 } from '../../lib/live-stage';
+import type { TeamAutoContinueState } from '@sprint-coder/contracts';
 import type { ApprovalSummary } from '../../types/sprint-coder';
 import { LiveStage, type LiveStageProps } from './LiveStage';
 import { StageStart } from './StageStart';
@@ -71,6 +72,7 @@ function stage(phase: LiveStagePhase, overrides: Partial<LiveStageState> = {}): 
     phase,
     failureReason: null,
     deadlineReached: false,
+    followUp: false,
     lanes,
     artifacts,
     unnamedFiles: [],
@@ -961,6 +963,203 @@ describe('LiveStage', () => {
     );
     expect(card().querySelector('.approval-card__risk')!.textContent).toBe('危険度 中');
     expect(card().textContent).toContain('影響作業フォルダー');
+  });
+});
+
+describe('LiveStage between the Workers and the continuation the app begins by itself', () => {
+  const control = vi.fn();
+  const onAutoContinueChange = vi.fn();
+  const pending = (
+    view: TeamAutoContinueState['view'],
+    hold: TeamAutoContinueState['hold'] = null,
+    runningWorkers = 0,
+  ): TeamAutoContinueState => ({ taskId: 'task', view, hold, runningWorkers });
+  const done = () =>
+    stage('completed', {
+      endedAt: t0 + 96 * MINUTE,
+      lanes: [
+        lane('leader', { status: 'completed', endedAt: t0 + 96 * MINUTE }),
+        lane('読み取り', { status: 'completed', endedAt: t0 + 52 * MINUTE }),
+        lane('通知', { status: 'completed', endedAt: t0 + 90 * MINUTE }),
+      ],
+    });
+  const root = () => container.querySelector('[data-testid="live-stage"]')!;
+  const notice = () => container.querySelector('[data-testid="team-auto-continue"]');
+  const spoken = () =>
+    [...container.querySelectorAll('[role="status"]')].map((item) => item.textContent).join('\n');
+  const press = async (word: string) => {
+    const button = [...notice()!.querySelectorAll('button')].find(
+      (item) => item.textContent === word,
+    )!;
+    await act(async () => button.click());
+  };
+
+  beforeEach(() => {
+    control.mockReset().mockResolvedValue(pending('idle'));
+    onAutoContinueChange.mockClear();
+    Object.defineProperty(window, 'sprintCoder', {
+      configurable: true,
+      value: { teams: { controlAutoContinue: control } },
+    });
+  });
+  afterEach(() => {
+    Reflect.deleteProperty(window, 'sprintCoder');
+  });
+
+  it('does not call the work complete while the app is about to go on, and lets it be stopped', async () => {
+    render(done(), { autoContinue: pending('soon'), onAutoContinueChange });
+    expect(root().getAttribute('data-phase')).toBe('waiting');
+    // The picture stays: neither what was made, nor the sun of completed work.
+    expect(container.querySelector('.ls-done')).toBeNull();
+    expect(container.querySelector('[data-stage-sun]')).toBeNull();
+    expect(container.querySelector('.stage-graph')).not.toBeNull();
+    expect(container.querySelector('.ls-top .ls-eyebrow')!.textContent).toBe('まもなく続けます');
+    expect(text()).not.toMatch(/完了|かかった時間/u);
+    expect(spoken()).not.toMatch(/完了|進行中。/u);
+    expect(spoken()).toContain('まもなく続けます。');
+    // The conversation's own notice, with its own words and its own stop.
+    expect(notice()!.textContent).toContain('担当の作業が終わりました。まもなく続けます。');
+    // The one stop that does something is the notice's: nothing else is running.
+    expect(container.querySelector('[data-testid="live-stage-stop"]')).toBeNull();
+    await press('止める');
+    expect(control).toHaveBeenCalledWith({ taskId: 'task', action: 'stop' });
+    expect(onAutoContinueChange).toHaveBeenCalledWith(pending('idle'));
+  });
+
+  it.each([
+    ['user_stop', '停止したので、自動では続けません。'],
+    ['restart', 'アプリを開き直したので、自動では続けていません。'],
+    ['limit', '自動の続きが重なったので、いったん止めました。'],
+    ['failed', '自動の続きが失敗したので、止めました。'],
+  ] as const)(
+    'says the continuation is held (%s) and why, and goes on when told',
+    async (hold, why) => {
+      render(done(), { autoContinue: pending('held', hold), onAutoContinueChange });
+      expect(root().getAttribute('data-phase')).toBe('paused');
+      expect(container.querySelector('.ls-done')).toBeNull();
+      expect(container.querySelector('.ls-top .ls-eyebrow')!.textContent).toBe(
+        '自動の続きを止めています',
+      );
+      expect(text()).not.toMatch(/完了|再開待ち/u);
+      expect(spoken()).not.toMatch(/完了|進行中。/u);
+      expect(notice()!.textContent).toContain(why);
+      await press('続ける');
+      expect(control).toHaveBeenCalledWith({ taskId: 'task', action: 'continue' });
+    },
+  );
+
+  it('says a changed setting holds it, the same way', async () => {
+    render(done(), { autoContinue: pending('changed'), onAutoContinueChange });
+    expect(root().getAttribute('data-phase')).toBe('paused');
+    expect(notice()!.textContent).toContain('設定が変わったため、自動では続けていません。');
+    expect(text()).not.toContain('完了');
+    await press('続ける');
+    expect(control).toHaveBeenCalledWith({ taskId: 'task', action: 'continue' });
+  });
+
+  it('shows completed work as completed once nothing is pending', () => {
+    for (const autoContinue of [pending('idle'), null, undefined]) {
+      render(done(), { autoContinue });
+      expect(root().getAttribute('data-phase')).toBe('completed');
+      expect(container.querySelector('.ls-done')).not.toBeNull();
+      expect(notice()).toBeNull();
+      expect(text()).toContain('完了 · 14:56');
+    }
+  });
+
+  it('keeps the notice on work that stopped or still runs, whose own view says how it stands', () => {
+    render(stage('stopped', { endedAt: t0 + 96 * MINUTE }), {
+      autoContinue: pending('held', 'user_stop'),
+    });
+    expect(root().getAttribute('data-phase')).toBe('stopped');
+    expect(notice()!.textContent).toContain('停止したので、自動では続けません。');
+    render(stage('running'), { autoContinue: pending('held', 'user_stop', 2) });
+    expect(root().getAttribute('data-phase')).toBe('running');
+    expect(notice()!.textContent).toContain('担当 2 人は動いています。');
+    expect(container.querySelector('[data-testid="live-stage-stop"]')).not.toBeNull();
+    expect(container.querySelector('.ls-top .ls-eyebrow')).toBeNull();
+  });
+
+  it.each(['failed', 'paused', 'stopped'] as const)(
+    'asks nobody to resume work that %s while the app is about to go on by itself',
+    (phase) => {
+      const lanes = [
+        lane('leader', { status: phase === 'paused' ? 'completed' : phase }),
+        lane('読み取り', { status: 'completed', endedAt: t0 + 52 * MINUTE }),
+        lane('通知', { status: phase === 'paused' ? 'paused' : 'completed' }),
+      ];
+      render(stage(phase, { endedAt: t0 + 96 * MINUTE, lanes }), {
+        autoContinue: pending('soon'),
+        onOpenTeam: vi.fn(),
+      });
+      expect(root().getAttribute('data-phase')).toBe('waiting');
+      expect(container.querySelector('.stage-graph')).not.toBeNull();
+      expect(container.querySelector('.ls-stopped')).toBeNull();
+      expect(container.querySelector('.ls-top .ls-eyebrow')!.textContent).toBe('まもなく続けます');
+      expect(text()).not.toMatch(/途中で止まりました|再開を待っています|会話に戻って再開する/u);
+      expect(spoken()).not.toMatch(/止まりました|再開/u);
+      // How it ended is not hidden: the one it happened to still says so.
+      byTime();
+      expect(text()).toContain({ failed: '失敗', paused: '再開待ち', stopped: '停止' }[phase]);
+    },
+  );
+
+  it('offers one way to go on after a stop: the notice, not a resume the conversation hides', () => {
+    const resume = () => container.querySelector('[data-testid="live-stage-resume"]');
+    for (const phase of ['stopped', 'failed'] as const) {
+      const ended = stage(phase, { endedAt: t0 + 96 * MINUTE });
+      for (const held of [pending('held', 'user_stop'), pending('changed')]) {
+        render(ended, { autoContinue: held });
+        expect(root().getAttribute('data-phase')).toBe(phase);
+        expect(notice()!.textContent).toContain('続ける');
+        expect(resume()).toBeNull();
+        expect(container.querySelector('[data-testid="live-stage-back"]')).not.toBeNull();
+      }
+      render(ended, { autoContinue: pending('idle') });
+      expect(resume()).not.toBeNull();
+    }
+    // Resuming the parked work itself is another thing than going on without it.
+    render(stage('paused'), { autoContinue: pending('held', 'restart'), onOpenTeam: vi.fn() });
+    expect(container.querySelector('[data-testid="live-stage-resume-team"]')).not.toBeNull();
+  });
+
+  it('says the Leader goes on from the results in the Turn the app began for that', () => {
+    render(stage('running', { followUp: true }));
+    expect(spoken()).toContain('担当の結果を受けて、続きを進めています。');
+    render(stage('running'));
+    expect(spoken()).not.toContain('担当の結果');
+  });
+});
+
+describe('how many are called 担当', () => {
+  const crew = [
+    lane('leader', { status: 'completed' }),
+    lane('読み取り', { status: 'completed', endedAt: t0 + 52 * MINUTE }),
+    lane('通知', { status: 'completed', endedAt: t0 + 60 * MINUTE }),
+  ];
+
+  it('never counts the one that leads them: head, summary and what is read out agree', () => {
+    render(stage('running'));
+    expect(container.querySelector('.ls-title p')!.textContent).toContain('担当 2 ·');
+    expect(text()).toContain('終わった担当1/ 2');
+    expect(container.querySelector('[role="status"]')!.textContent).toContain(
+      '担当 2 のうち 1 が終了',
+    );
+    render(stage('completed', { endedAt: t0 + 96 * MINUTE, lanes: crew }));
+    expect(container.querySelector('.ls-stats')!.textContent).toContain('担当2');
+    const heads = [...container.querySelectorAll('.ls-ground h3')].map((h) => h.textContent);
+    expect(heads).toContain('まとめ役と担当 2');
+    expect(container.querySelectorAll('.ls-crew li')).toHaveLength(3);
+  });
+
+  it('calls one AI working alone the one 担当', () => {
+    const solo = [lane('leader', { status: 'completed' })];
+    render(stage('completed', { endedAt: t0 + 96 * MINUTE, lanes: solo }));
+    expect(container.querySelector('.ls-stats')!.textContent).toContain('担当1');
+    const heads = [...container.querySelectorAll('.ls-ground h3')].map((h) => h.textContent);
+    expect(heads).toContain('担当 1');
+    render(stage('running', { lanes: [lane('leader')] }));
+    expect(container.querySelector('.ls-title p')!.textContent).toContain('担当 1');
   });
 });
 

@@ -126,7 +126,7 @@ describe('ApprovalCard of a Team Worker’s call', () => {
     );
     expect(html).toContain('data-requester-color="1"');
     // The same words as the desktop-control card, never the color alone.
-    expect(html).toContain('依頼した Worker</span><strong>確認係</strong>');
+    expect(html).toContain('頼んだ担当</span><strong>確認係</strong>');
     // The face the Team view draws: Main's palette, the Worker's first character, decorative.
     expect(html).toContain(
       `<span class="w-avatar" aria-hidden="true" data-worker-color="${desktopControlWorkerAccent(1)}" data-ink="dark" data-size="small" style="background-color:${desktopControlWorkerAccent(1)}">確</span>`,
@@ -139,7 +139,7 @@ describe('ApprovalCard of a Team Worker’s call', () => {
 
   it('names a Worker with no desktop cursor without a color', () => {
     const html = render({ ...write, requester: { label: '書き手' } });
-    expect(html).toContain('依頼した Worker</span><strong>書き手</strong>');
+    expect(html).toContain('頼んだ担当</span><strong>書き手</strong>');
     expect(html).toContain('data-requester-color="none"');
     expect(html).toContain(
       '<span class="w-avatar" aria-hidden="true" data-worker-color="none" data-size="small">書</span>',
@@ -151,7 +151,7 @@ describe('ApprovalCard of a Team Worker’s call', () => {
   it('shows nothing of the kind on the Leader’s own card, and offers the same choices either way', () => {
     const plain = render(write);
     expect(plain).not.toContain('approval-requester');
-    expect(plain).not.toContain('依頼した Worker');
+    expect(plain).not.toContain('頼んだ担当');
     expect(plain).not.toContain('w-avatar');
     expect(plain).not.toContain('aria-describedby');
     // Display only: the buttons, their state and everything else on the card are the same.
@@ -686,7 +686,9 @@ it.each([false, true])(
 );
 
 it('keeps answering possible for a legacy card without a usable deadline', () => {
-  vi.useFakeTimers();
+  // Two days of the deadline's own timers and clock. The card's 100ms look at where it stands is
+  // left real: faked, it would be run over a million times for nothing this test is about.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   const container = document.createElement('div');
   const root = createRoot(container);
   const onDecision = vi.fn();
@@ -820,6 +822,42 @@ describe('ApprovalCard under a pointer that was meant for something else', () =>
     wait(500);
     press('approval-allow-once');
     expect(onDecision).toHaveBeenCalledOnce();
+  });
+
+  it('shows, without a word, for how long an allowing press is not taken', () => {
+    mount(command);
+    const card = document.querySelector<HTMLElement>('[data-testid="approval-card"]')!;
+    const words = card.textContent;
+    // From the first paint on: a card that appears is held back before any clock has looked.
+    expect(card.dataset.settling).toBe('');
+    wait(400);
+    expect(card.dataset.settling).toBe('');
+    wait(200);
+    expect(card.dataset.settling).toBeUndefined();
+    top = 20;
+    wait(120);
+    expect(card.dataset.settling).toBe('');
+    // A press while it is held back starts no new wait: the mark goes when the press would be taken.
+    wait(300);
+    press('approval-allow-once');
+    expect(onDecision).not.toHaveBeenCalled();
+    wait(250);
+    expect(card.dataset.settling).toBeUndefined();
+    press('approval-allow-once');
+    expect(onDecision).toHaveBeenCalledOnce();
+    expect(card.textContent).toBe(words);
+  });
+
+  it('marks a card that moved at the press that found it moved', () => {
+    mount(command);
+    wait(2_000);
+    const card = document.querySelector<HTMLElement>('[data-testid="approval-card"]')!;
+    top = 20;
+    press('approval-allow-once');
+    expect(onDecision).not.toHaveBeenCalled();
+    expect(card.dataset.settling).toBe('');
+    wait(520);
+    expect(card.dataset.settling).toBeUndefined();
   });
 
   it('is not held up by a shift of a few pixels', () => {

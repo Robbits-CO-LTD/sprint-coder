@@ -206,6 +206,7 @@ function routerFor(persistence: SqlitePersistenceClient) {
     router.teamAutoContinue.refresh(taskId),
   );
   const published = vi.fn();
+  const publish = vi.fn();
   const handlers = new Map<string, Handler>();
   const cancelRuntime = vi.fn(() => Promise.resolve(true));
   const rememberTaskTitleRequest = vi.fn();
@@ -222,7 +223,7 @@ function routerFor(persistence: SqlitePersistenceClient) {
     teamMcpBridge: { unregister: vi.fn() },
     pushTaskUpdated: vi.fn(),
     commitProjectMemoryCandidates: vi.fn(),
-    publish: vi.fn(),
+    publish,
     notifyTurnEnded: vi.fn(),
     quarantinedRuntimeTasks: new Set(),
     quarantinedRuntimeKinds: new Set(),
@@ -271,6 +272,7 @@ function routerFor(persistence: SqlitePersistenceClient) {
     rememberTaskTitleRequest,
     cancelRuntime,
     published,
+    publish,
     call,
   };
 }
@@ -407,6 +409,22 @@ if (runsWithElectronAbi)
       await wait(DELAY + 1_000);
       expect(h.startSelectedRuntime).toHaveBeenCalledOnce();
       expect(persistence.getActiveTurnId(t.taskId)).not.toBeNull();
+    });
+
+    it('「まもなく続けます」を、Turn の終わりより先に画面へ知らせる', () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence);
+      const { turnId } = persistence.startTurn(t.taskId, 'Teamで進めて', [], true);
+      streaming(persistence, t.taskId, turnId);
+      settle(persistence, t, running(persistence, t));
+      const h = routerFor(persistence);
+      const order: string[] = [];
+      h.published.mockImplementation(({ view }: { view: string }) => order.push(view));
+      h.publish.mockImplementation(({ type }: { type: string }) => order.push(type));
+      h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+      // 逆の順だと、続きが始まる直前に、画面が一度「完了」と言う。
+      expect(order).toEqual(['soon', 'turn.completed']);
     });
 
     it('1. 担当 2 人の完了で 1 回だけ起き、通知が何度来ても 2 回目は無い', async () => {

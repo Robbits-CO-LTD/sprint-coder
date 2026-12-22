@@ -29,7 +29,7 @@ export function ApprovalAuditRow({ approval }: { approval: ApprovalSummary }) {
       {approval.requester === undefined ? null : (
         // Whose call it was, in words only: by now its color may belong to another Worker.
         <span className="approval-audit__requester" data-testid="approval-audit-requester">
-          依頼した Worker: {approval.requester.label}
+          頼んだ担当: {approval.requester.label}
         </span>
       )}
       {approval.desktopAction === undefined ? (
@@ -60,7 +60,7 @@ export function ApprovalCanceledRow({ approval }: { approval: ApprovalSummary })
       <strong>取り消し</strong>
       <span>
         承認を待っていた操作は、答えが無いまま取り消されました。実行していません。
-        {approval.requester === undefined ? null : ` 依頼した Worker: ${approval.requester.label}`}
+        {approval.requester === undefined ? null : ` 頼んだ担当: ${approval.requester.label}`}
         {' — '}
         <span data-testid="approval-canceled-subject">
           {approval.desktopAction === undefined

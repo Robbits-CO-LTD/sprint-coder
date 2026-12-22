@@ -92,7 +92,7 @@ describe('desktop-control approval card', () => {
 
   it('names the Team Worker that asked, and nobody for the Leader’s own run', () => {
     const html = card({ ...typing, requester: { label: '画面の確認係', colorIndex: 2 } });
-    expect(html).toContain('依頼した Worker</span><strong>画面の確認係</strong>');
+    expect(html).toContain('頼んだ担当</span><strong>画面の確認係</strong>');
     expect(html).toContain('data-requester-color="2"');
     const plain = card(typing);
     expect(plain).not.toContain('approval-requester');
@@ -117,7 +117,7 @@ describe('desktop-control approval card', () => {
     expect(leader).toContain('Leader の依頼');
     expect(leader).toContain('data-requester-color="leader"');
     expect(leader).toContain(`data-cursor-color="${DESKTOP_CONTROL_LEADER_ACCENT}"`);
-    expect(leader).not.toContain('依頼した Worker');
+    expect(leader).not.toContain('頼んだ担当');
     expect(leader).not.toContain('w-avatar');
   });
 
@@ -125,7 +125,7 @@ describe('desktop-control approval card', () => {
     // The Worker Main bound the call to, on a run that only prints (no cursor, so no requester on
     // the action): the card still opens with the Worker.
     const html = card(typing, { requester: { label: '画面の確認係', colorIndex: 2 } });
-    expect(html).toContain('依頼した Worker</span><strong>画面の確認係</strong>');
+    expect(html).toContain('頼んだ担当</span><strong>画面の確認係</strong>');
     expect(html).toContain('data-requester-color="2"');
     // The action's own mark and the approval's name the same Worker once.
     const both = card(
@@ -146,7 +146,7 @@ describe('desktop-control approval card', () => {
         }}
       />,
     );
-    expect(row).toContain('依頼した Worker: 画面の確認係');
+    expect(row).toContain('頼んだ担当: 画面の確認係');
     expect(row).not.toContain('w-avatar');
     expect(row).not.toContain(desktopControlWorkerAccent(2));
   });
@@ -593,9 +593,9 @@ describe('desktop-control history and timeline', () => {
     expect(head).toContain(
       `<span class="w-avatar" aria-hidden="true" data-worker-color="${desktopControlWorkerAccent(2)}" data-ink="light" data-size="small"`,
     );
-    expect(head).toContain(`title="依頼した Worker: ${name}"`);
+    expect(head).toContain(`title="頼んだ担当: ${name}"`);
     expect(head).toContain(
-      `<span class="sr-only">依頼した Worker: </span><span class="command-card__requester-name">${name}</span>`,
+      `<span class="sr-only">頼んだ担当: </span><span class="command-card__requester-name">${name}</span>`,
     );
     // Nothing else of the row changed: no band, no new section.
     expect(worker).not.toContain('approval-requester');

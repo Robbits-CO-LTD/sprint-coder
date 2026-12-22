@@ -9,10 +9,12 @@ import {
 } from './live-stage';
 import { executionFiles, type UnnamedFiles } from './live-stage-files';
 import {
+  blockedExecutions,
   currentDirectWork,
   directWork,
   epoch,
   uniqueById,
+  type BlockedBy,
   type DirectWork,
 } from './live-stage-records';
 import {
@@ -106,6 +108,11 @@ export type StageGraphNode = {
   waitReason: StageWaitReason | null;
   /** Why it waits for its turn. Null unless `state` is `queued`. */
   queueReason: StageQueueReason | null;
+  /**
+   * Set on a planned job that cannot begin as the plan stands: a job it waits for, or one further
+   * back, ended this way without completing (`blockedExecutions`). It is still `queued` on record.
+   */
+  blockedBy: BlockedBy | null;
   resume: StageNodeResume | null;
   executionIds: string[];
   artifact: LiveStageArtifact | null;
@@ -291,6 +298,7 @@ export function buildStageGraph(
       stoppedWorkers.has(execution.assigneeAgentId),
     );
   const reportLines = lastReports(team, byId);
+  const blocked = blockedExecutions(team, executions);
   const directs = directWork(team, leader.startedAt);
   /**
    * How a Worker stands. An unfinished job speaks for it: nothing else can be asked of it meanwhile.
@@ -336,6 +344,7 @@ export function buildStageGraph(
           only: own.length === 1 && !directs.has(execution.assigneeAgentId),
           onlyRunning: own.filter((item) => stateOf(item) === 'running').length === 1,
           report: reportLines.get(execution.id) ?? null,
+          blockedBy: blocked.get(execution.id) ?? null,
         }),
       );
     }
@@ -608,6 +617,7 @@ function node(
     files: null,
     waitReason: null,
     queueReason: null,
+    blockedBy: null,
     resume: null,
     executionIds: [],
     artifact: null,
@@ -639,7 +649,13 @@ function jobNode(
   planned: { mission: TeamMissionSummary; step: MissionStep } | undefined,
   lane: LiveStageLane | undefined,
   stage: LiveStage,
-  known: { state: StageNodeState; only: boolean; onlyRunning: boolean; report: string | null },
+  known: {
+    state: StageNodeState;
+    only: boolean;
+    onlyRunning: boolean;
+    report: string | null;
+    blockedBy: BlockedBy | null;
+  },
 ): StageGraphNode {
   const text = planned?.step.objective ?? execution.instructionPreview;
   const current = known.state === 'running' && known.onlyRunning;
@@ -673,6 +689,7 @@ function jobNode(
           : null,
     waitReason: planned?.step.graph?.waitReason ?? null,
     queueReason: queueReasonOf(execution, known.state),
+    blockedBy: known.state === 'queued' ? known.blockedBy : null,
     resume: known.state === 'resume' ? resumeOf(execution, planned) : null,
     executionIds: [execution.id],
   });

@@ -725,6 +725,26 @@ export const RESUME_TURN_REQUEST =
 export const TEAM_AUTO_CONTINUE_REQUEST =
   'アプリからの自動の連絡です。元の依頼の範囲で、残りを続けてください。';
 
+/**
+ * アプリが、Goal に向けて次の Turn を自動で始める時の、固定の発言。会話には利用者の発言として保存
+ * される。文は変えない: 保存済みの会話は、この文と完全に一致するかで見分ける。
+ */
+export const GOAL_AUTO_CONTINUE_REQUEST =
+  'Goalの自動継続：同じ目標の範囲で残作業を続けてください。';
+
+/**
+ * 新しい依頼ではなく、同じ仕事の続きとして始まった Turn の発言か。アプリが自動で始めた続き（担当の
+ * 作業が片付いた後・Goal に向けた続き）と、「続きから再開」の 3 つ。完全に一致する時だけで、利用者が
+ * 文を足した発言は新しい依頼として扱う。
+ */
+export function isSameWorkContinuationRequest(content: string): boolean {
+  return (
+    content === TEAM_AUTO_CONTINUE_REQUEST ||
+    content === GOAL_AUTO_CONTINUE_REQUEST ||
+    content === RESUME_TURN_REQUEST
+  );
+}
+
 /** 自動の続きを保留にした理由。解けるのは、利用者の発言か「続ける」だけ。 */
 export const teamAutoContinueHoldSchema = z.enum(['user_stop', 'restart', 'limit', 'failed']);
 export type TeamAutoContinueHold = z.infer<typeof teamAutoContinueHoldSchema>;

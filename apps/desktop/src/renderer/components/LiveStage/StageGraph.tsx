@@ -35,6 +35,7 @@ import {
 import type { LiveStageArtifact } from '../../lib/live-stage';
 import type { StageMotion } from '../../lib/live-stage-preference';
 import {
+  BLOCKED_TEXT,
   amountText,
   clockText,
   commandResultText,
@@ -115,13 +116,17 @@ const FLOAT_WIDTH = 300;
 /** How far from the boxes a line that passes them runs. */
 const RAIL = 12;
 
-/** What a box shows: its state, with an answer that did part of the work told apart. */
-type ShownState = StageNodeState | 'partial';
+/**
+ * What a box shows: its state, with an answer that did part of the work told apart, and so a job
+ * that waits for its turn behind one that will not let it begin.
+ */
+type ShownState = StageNodeState | 'partial' | 'blocked';
 
 const STATE_WORD: Record<ShownState, string> = {
   approval: '承認待ち',
   running: '進行中',
   queued: '順番待ち',
+  blocked: BLOCKED_TEXT,
   standby: '待機中',
   resume: '再開待ち',
   completed: '終了',
@@ -134,6 +139,7 @@ const STATE_ORDER: readonly ShownState[] = [
   'approval',
   'failed',
   'resume',
+  'blocked',
   'running',
   'queued',
   'standby',
@@ -141,6 +147,11 @@ const STATE_ORDER: readonly ShownState[] = [
   'stopped',
   'completed',
 ];
+/** Why a job cannot begin: how the job it waits for, or one further back, ended. */
+const BLOCKED_WORD: Record<NonNullable<StageGraphNode['blockedBy']>, string> = {
+  failed: '手前の仕事が失敗したため、始められません',
+  canceled: '手前の仕事が取り消されたため、始められません',
+};
 const WAIT_WORD: Record<StageWaitReason, string> = {
   dependencies: '前の仕事を待っています',
   resources: '共用の物が空くのを待っています',
@@ -183,7 +194,8 @@ function isQuiet(node: StageGraphNode): boolean {
   return node.quietSince !== null && node.state === 'running';
 }
 
-function shownState({ state, partial }: StageGraphNode): ShownState | null {
+function shownState({ state, partial, blockedBy }: StageGraphNode): ShownState | null {
+  if (state === 'queued' && blockedBy !== null) return 'blocked';
   return state === 'completed' && partial === true ? 'partial' : state;
 }
 
@@ -252,6 +264,8 @@ function rowName(node: StageGraphNode): string {
 /** What the box says under its name: what it does, or why it waits. */
 function lineOf(node: StageGraphNode): string | null {
   if (node.state === 'queued') {
+    // It does not wait for the job before it: as the plan stands, that job will not complete.
+    if (node.blockedBy !== null) return BLOCKED_WORD[node.blockedBy];
     if (node.waitReason !== null) return WAIT_WORD[node.waitReason];
     if (node.queueReason !== null) return QUEUE_WORD[node.queueReason];
   }
@@ -268,6 +282,12 @@ function MarkIcon({ mark }: { mark: Mark }) {
     ),
     approval: <path d="M8 1.2 14.8 8 8 14.8 1.2 8Z M8 4.6v4.2 M8 10.6v1" fill="none" />,
     queued: <circle cx="8" cy="8" r="6" fill="none" strokeDasharray="2.2 2.5" />,
+    blocked: (
+      <>
+        <circle cx="8" cy="8" r="6" fill="none" />
+        <path d="M3.9 12.1 12.1 3.9" fill="none" />
+      </>
+    ),
     standby: <path d="M2.5 8h11" fill="none" />,
     resume: <path d="M5.4 3v10 M10.6 3v10" fill="none" strokeWidth="2.4" />,
     completed: (

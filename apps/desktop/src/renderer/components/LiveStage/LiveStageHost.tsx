@@ -3,6 +3,7 @@ import type { ComponentProps } from 'react';
 import './live-stage.css';
 import { LiveStage } from './LiveStage';
 import { useAppStore } from '../../store/appStore';
+import { useTeamAutoContinue } from '../ChatSurface/TeamAutoContinueNotice';
 import { usePersistentHistoryEntries } from '../usePersistentHistoryEntries';
 import { buildLiveStage, liveStageInput } from '../../lib/live-stage';
 import { stageRequest } from '../../lib/live-stage-graph';
@@ -237,6 +238,9 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
   const stale = useAppStore((s) => s.teamLoadFailedByTask[taskId] === true);
   const retryTeamUpdates = useAppStore((s) => s.retryTeamUpdates);
   const refresh = useCallback(() => retryTeamUpdates(taskId), [retryTeamUpdates, taskId]);
+  // The app's own continuation, as the conversation reads it. While a Turn is going on there is
+  // nothing to wait for: the conversation shows no notice then either.
+  const autoContinue = useTeamAutoContinue(taskId);
   // The message that opened this work. It only changes when the stage does: the stage is built
   // from the same Turn and the same messages.
   const request = useMemo(() => {
@@ -288,6 +292,11 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
     );
   }, [taskId]);
 
+  // Whether the app goes on by itself decides whether the work is over. Until that is known — a
+  // moment, right after the stage opens — nothing is said, rather than 「完了」 and then not.
+  if (autoContinue.loading && team != null && stage.phase !== 'idle' && !isLivePhase(stage.phase))
+    return null;
+
   return (
     <ShownStage
       // A stage per Task: the picture remembers which records it has seen arrive.
@@ -311,6 +320,8 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
       onContinue={toComposer}
       onResume={toResume}
       onOpenTeam={team != null ? onOpenTeam : undefined}
+      autoContinue={turnStatus === 'running' ? null : autoContinue.state}
+      onAutoContinueChange={autoContinue.update}
     />
   );
 }

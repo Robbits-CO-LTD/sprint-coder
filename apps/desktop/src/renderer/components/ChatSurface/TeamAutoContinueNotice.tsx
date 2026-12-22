@@ -9,12 +9,30 @@ const HELD: Record<TeamAutoContinueHold, string> = {
   failed: '自動の続きが失敗したので、止めました。',
 };
 
-/** 自動の続きの今の状態。Main からの知らせが、開いた時の読み込みより先に届くことがある。 */
+/** 自動の続きを待っている間の短い言い方。進行画面の見出しと読み上げが、ここから取る。 */
+export const AUTO_CONTINUE_HEADING: Record<
+  Exclude<TeamAutoContinueState['view'], 'idle'>,
+  string
+> = {
+  soon: 'まもなく続けます',
+  held: '自動の続きを止めています',
+  changed: '自動の続きを止めています',
+};
+
+/** 開いた時の読み込みを待つ長さの上限。ふつうはすぐ返る。 */
+const READ_LIMIT_MS = 500;
+
+/**
+ * 自動の続きの今の状態。Main からの知らせが、開いた時の読み込みより先に届くことがある。
+ * `loading` は、続きがあるかをまだ知らない間だけ true。
+ */
 export function useTeamAutoContinue(taskId: string): {
   state: TeamAutoContinueState | null;
+  loading: boolean;
   update: (state: TeamAutoContinueState) => void;
 } {
   const [state, setState] = useState<TeamAutoContinueState | null>(null);
+  const [readTaskId, setReadTaskId] = useState<string | null>(null);
   const shownTaskId = useRef(taskId);
   useEffect(() => {
     shownTaskId.current = taskId;
@@ -26,20 +44,24 @@ export function useTeamAutoContinue(taskId: string): {
       return;
     let current = true;
     let notified = false;
+    const settle = () => {
+      if (current) setReadTaskId(taskId);
+    };
+    const limit = setTimeout(settle, READ_LIMIT_MS);
     const unsubscribe = teams.onAutoContinueChanged((next) => {
       if (next.taskId !== taskId) return;
       notified = true;
       setState(next);
+      settle();
     });
-    teams.getAutoContinue(taskId).then(
-      (next) => {
-        if (current && !notified) setState(next);
-      },
+    teams.getAutoContinue(taskId).then((next) => {
+      if (current && !notified) setState(next);
+      settle();
       // 表示だけの読み込み。失敗しても、次の知らせで正しくなる。
-      () => undefined,
-    );
+    }, settle);
     return () => {
       current = false;
+      clearTimeout(limit);
       unsubscribe();
     };
   }, [taskId]);
@@ -47,7 +69,12 @@ export function useTeamAutoContinue(taskId: string): {
   const update = useCallback((next: TeamAutoContinueState) => {
     if (next.taskId === shownTaskId.current) setState(next);
   }, []);
-  return { state: state?.taskId === taskId ? state : null, update };
+  return {
+    state: state?.taskId === taskId ? state : null,
+    loading:
+      readTaskId !== taskId && typeof window.sprintCoder?.teams?.getAutoContinue === 'function',
+    update,
+  };
 }
 
 /** 「続ける」を押すとすぐ始まる時。同じ意味の「続きから再開」は並べない。 */
@@ -59,13 +86,20 @@ export function offersAutoContinue(state: TeamAutoContinueState | null): boolean
   );
 }
 
-/** 担当の作業が終わった後の自動の続きを、始まる前に止めるか、止まっている時に続ける。 */
+/**
+ * 担当の作業が終わった後の自動の続きを、始まる前に止めるか、止まっている時に続ける。
+ * 会話と進行画面が同じ部品を使う。進行画面は、置く場所に合わせた見た目の名前だけを渡す。
+ */
 export function TeamAutoContinueNotice({
   state,
   onChange,
+  className = '',
+  buttonClassName = 'turn-diff-action',
 }: {
   state: TeamAutoContinueState | null;
   onChange: (state: TeamAutoContinueState) => void;
+  className?: string | undefined;
+  buttonClassName?: string | undefined;
 }) {
   const stopAll = useAppStore((s) => s.stopAllTeamWorkers);
   const [pending, setPending] = useState(false);
@@ -94,7 +128,11 @@ export function TeamAutoContinueNotice({
     void run(() => window.sprintCoder!.teams.controlAutoContinue({ taskId, action }));
 
   return (
-    <div className="chat-continuation" role="status" data-testid="team-auto-continue">
+    <div
+      className={`chat-continuation${className === '' ? '' : ` ${className}`}`}
+      role="status"
+      data-testid="team-auto-continue"
+    >
       <span className="chat-continuation-text">
         {state.view === 'soon'
           ? '担当の作業が終わりました。まもなく続けます。'
@@ -108,7 +146,7 @@ export function TeamAutoContinueNotice({
       {state.view === 'held' && runningWorkers > 0 && (
         <button
           type="button"
-          className="turn-diff-action"
+          className={buttonClassName}
           disabled={pending}
           onClick={() => void run(() => stopAll(taskId))}
         >
@@ -117,7 +155,7 @@ export function TeamAutoContinueNotice({
       )}
       <button
         type="button"
-        className="turn-diff-action"
+        className={buttonClassName}
         disabled={pending}
         onClick={() => control(state.view === 'soon' ? 'stop' : 'continue')}
       >

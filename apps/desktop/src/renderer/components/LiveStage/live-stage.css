@@ -121,6 +121,32 @@
 .live-stage .ls-error.is-stale {
   border-color: var(--ls-wait);
 }
+/* The conversation's notice of the app's own continuation, as a bar of the stage. */
+.live-stage .ls-follow-up {
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 12px;
+  margin: 12px 24px 0;
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--ls-line2);
+  border-left: 4px solid var(--ls-wait);
+  border-radius: var(--r-sm);
+  background: var(--ls-panel);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.live-stage .ls-follow-up.is-over-picture {
+  margin: 0;
+  box-shadow: 0 10px 30px var(--ls-shadow);
+}
+.ls-follow-up > .chat-continuation-text {
+  flex: 1 1 auto;
+  color: var(--text-primary);
+}
+.ls-follow-up > .ls-btn {
+  flex: none;
+  height: 30px;
+}
 .ls-error > span {
   flex: 1 1 auto;
   min-width: 0;
@@ -1599,7 +1625,8 @@
     width: auto;
     max-width: none;
   }
-  .live-stage .ls-error.is-over-picture {
+  .live-stage .ls-error.is-over-picture,
+  .live-stage .ls-follow-up.is-over-picture {
     margin: 8px 16px 0;
     box-shadow: none;
   }
@@ -1624,10 +1651,12 @@
     flex: 1 1 auto;
     padding: 0 10px;
   }
-  .live-stage .ls-error {
+  .live-stage .ls-error,
+  .live-stage .ls-follow-up {
     margin: 8px 12px 0;
   }
-  .live-stage .ls-error.is-over-picture {
+  .live-stage .ls-error.is-over-picture,
+  .live-stage .ls-follow-up.is-over-picture {
     margin: 8px 12px 0;
   }
   /* 完成 / 失敗・停止 */
