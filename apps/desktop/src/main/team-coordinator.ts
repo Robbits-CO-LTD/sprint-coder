@@ -6229,6 +6229,7 @@ export class TeamCoordinator {
                 graph: {
                   key: mapping.key,
                   nodeId: mapping.nodeId,
+                  dependsOn: graph?.plan.steps.find(({ key }) => key === mapping.key)?.dependsOn,
                   generation: mapping.generation,
                   resourceState: owner?.state ?? null,
                   waitReason:

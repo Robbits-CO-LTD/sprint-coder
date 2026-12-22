@@ -1,0 +1,983 @@
+/* The picture of how the work hangs together (StageGraph.tsx). It lies on the live stage's sky:
+   its own ground is clear and only its boxes are opaque, so no text sits on the sky itself.
+
+   Boxes are the theme's own surfaces and state colours (index.css, themes.css), which
+   lib/themes.test.ts holds to the contrast the app promises. Lines run over the sky and take the
+   stage's own ink (--ls-*), falling back to the theme's text where there is no stage around.
+
+   A state is never said by colour alone: each has its own mark, its own word and its own edge. */
+
+.stage-graph,
+.sg-detail {
+  --sg-ink: var(--ls-ink, var(--text-primary));
+  --sg-wire: color-mix(in srgb, var(--sg-ink) 74%, transparent);
+  --sg-panel: var(--bg-elevated);
+  --sg-edge: color-mix(in srgb, var(--text-primary) 26%, var(--sg-panel));
+  --sg-over: color-mix(in srgb, var(--text-primary) 9%, var(--sg-panel));
+  --sg-shadow: rgba(var(--shade-rgb, 0, 0, 0), calc(0.4 * var(--shadow-k, 1)));
+  /* A state's colour for marks and edges, and for its word (which has to be read as text). */
+  --sg-c: var(--text-muted);
+  --sg-word: var(--text-primary);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+/* On a dark sky the boxes are the night's own colour rather than the app's grey: darker than the
+   theme's surface, so every text colour of the theme reads on them at least as well. */
+.live-stage[data-scheme='dark'] .stage-graph,
+.live-stage[data-scheme='dark'] .sg-detail {
+  --sg-panel: color-mix(in srgb, var(--bg-elevated) 46%, #0e1634);
+}
+.stage-graph {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.stage-graph button,
+.sg-detail button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.stage-graph em,
+.sg-detail em {
+  font-style: normal;
+}
+.stage-graph button:focus-visible,
+.sg-detail button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* The state colours, one place for boxes, marks, chips and rows. */
+.stage-graph .is-running,
+.sg-detail .is-running {
+  --sg-c: var(--accent);
+  --sg-word: var(--ls-run, var(--accent));
+}
+.stage-graph .is-completed,
+.sg-detail .is-completed {
+  --sg-c: var(--success);
+  --sg-word: var(--ls-ok, var(--success));
+}
+.stage-graph .is-approval,
+.stage-graph .is-resume,
+.stage-graph .is-quiet,
+.sg-detail .is-approval,
+.sg-detail .is-resume,
+.sg-detail .is-quiet {
+  --sg-c: var(--warning);
+  --sg-word: var(--ls-wait, var(--warning));
+}
+.stage-graph .is-failed,
+.sg-detail .is-failed {
+  --sg-c: var(--danger);
+  --sg-word: var(--ls-ng, var(--danger));
+}
+
+.sg-mark {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  fill: var(--sg-c);
+  stroke: var(--sg-c);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.sg-mark .sg-mark-cut {
+  stroke: var(--sg-panel);
+  stroke-width: 2;
+}
+
+/* ---------- what needs a person first ----------
+   The line is always there and always as high: the first approval moves nothing under it. */
+.sg-attention {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  height: 36px;
+  margin: 0 14px;
+}
+.sg-chips {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 100%;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+  /* What runs on past the edge fades into it. */
+  mask-image: linear-gradient(90deg, #000 calc(100% - 22px), transparent);
+}
+.sg-count {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-right: 4px;
+  padding: 4px 11px;
+  border: 1.5px solid var(--warning);
+  border-radius: 999px;
+  background: var(--sg-panel);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 700;
+  --sg-c: var(--warning);
+}
+.sg-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  max-width: 220px;
+  height: 26px;
+  padding: 0 10px 0 8px;
+  border: 1px solid var(--sg-c);
+  border-radius: 999px;
+  background: var(--sg-panel);
+}
+.sg-chip > em {
+  flex: none;
+  font-weight: 700;
+}
+.sg-chip > span {
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+}
+.sg-chip:hover:not(:disabled),
+button.sg-rest:hover {
+  background: var(--sg-over);
+}
+.sg-chip[aria-pressed='true'] {
+  border-width: 2px;
+  background: var(--bg-selected);
+}
+.sg-chip:disabled {
+  cursor: default;
+}
+.sg-rest {
+  flex: none;
+  margin-right: 22px;
+  padding: 3px 10px;
+  border: 1px solid var(--sg-edge);
+  border-radius: 999px;
+  background: var(--sg-panel);
+  color: var(--text-secondary);
+}
+
+/* ---------- the picture ---------- */
+.sg-view {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+  /* No scroll bar: one that comes and goes would change the room the picture is laid out in. */
+  scrollbar-width: none;
+}
+.sg-view.is-wide {
+  overflow-x: auto;
+  /* What runs on past the edge fades into it. */
+  mask-image: linear-gradient(90deg, transparent, #000 18px, #000 calc(100% - 18px), transparent);
+}
+.sg-view.is-tall {
+  overflow-y: auto;
+}
+.sg-canvas {
+  position: relative;
+  /* The room on its right is added to its width, so the last column can be brought out from
+     under whatever lies over the picture. */
+  box-sizing: content-box;
+}
+.sg-wires {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+/* Lines: told apart by how they are drawn, not by colour. Each lies on a wider line in the
+   ground's colour, so it reads on the night sky and on the bright one alike. */
+.sg-cases > path,
+.sg-approval-lines .sg-case {
+  fill: none;
+  stroke: color-mix(in srgb, var(--bg-app) 62%, transparent);
+  stroke-width: 6;
+  stroke-linecap: round;
+}
+.sg-wire > path {
+  fill: none;
+  stroke: var(--sg-wire);
+  stroke-width: 1.8;
+}
+.sg-wire.is-reported > path {
+  stroke-dasharray: 1.5 5;
+  stroke-linecap: round;
+  stroke-width: 2.4;
+}
+.sg-wire.is-after > path {
+  stroke-dasharray: 8 5;
+}
+.sg-wire.is-made > path {
+  stroke-width: 1.3;
+}
+.sg-wire .sg-arrow,
+.sg-wires .sg-arrow {
+  fill: var(--sg-ink);
+  stroke: none;
+}
+/* The lines of what is selected stand out; the others stay as they are. */
+.sg-wire.is-on > path:first-child {
+  stroke: var(--sg-ink);
+  stroke-width: 3;
+}
+.sg-wire.is-reported.is-on > path:first-child {
+  stroke-width: 3.4;
+}
+
+/* A record that has just arrived runs along its line once. */
+.sg-wire > .sg-pulse {
+  stroke: var(--sg-ink);
+  stroke-width: 4;
+  stroke-linecap: round;
+  stroke-dasharray: 9 200;
+  stroke-dashoffset: 9;
+  opacity: 0;
+  filter: drop-shadow(0 0 5px var(--brand-cyan, var(--accent)));
+}
+.sg-wire > .sg-still {
+  display: none;
+  fill: var(--sg-ink);
+  font-size: 15px;
+  font-weight: 700;
+  text-anchor: middle;
+  paint-order: stroke;
+  stroke: var(--bg-app);
+  stroke-width: 4px;
+}
+.sg-wire.is-lit > path:first-child {
+  stroke: var(--sg-ink);
+}
+
+/* ---------- boxes ----------
+   Every size here adds up to the height lib/live-stage-graph.ts gives the box (STAGE_GRAPH_SIZE):
+   the edge, the padding and each line of text at its line height. */
+.sg-node,
+.sg-group {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--sg-edge);
+  border-radius: 12px;
+  background: var(--sg-panel);
+  box-shadow: 0 8px 22px -10px var(--sg-shadow);
+}
+.sg-node {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 12px;
+  overflow: hidden;
+  text-align: left;
+}
+.sg-node:hover {
+  background: var(--sg-over);
+}
+.sg-node.is-selected,
+.sg-group.is-selected {
+  outline: 2px solid var(--text-primary);
+  outline-offset: 2px;
+}
+.sg-state {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 16px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.sg-state > em {
+  flex: none;
+  color: var(--sg-word);
+  font-weight: 700;
+}
+.sg-state > time {
+  flex: none;
+  margin-left: auto;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.sg-state > .sg-who {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sg-title {
+  display: -webkit-box;
+  flex: none;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 19px;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.sg-title.is-code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+}
+.sg-who {
+  flex: none;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sg-node .sg-line {
+  display: -webkit-box;
+  flex: none;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.sg-node .sg-line.is-one {
+  display: block;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sg-files {
+  flex: none;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sg-file {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.sg-file > b {
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sg-file > small {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sg-foot {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  margin-top: auto;
+  padding-top: 5px;
+  border-top: 1px solid color-mix(in srgb, var(--text-primary) 14%, transparent);
+}
+.sg-node.kind-request .sg-title,
+.sg-node.kind-request.is-large .sg-title {
+  font-weight: 600;
+  -webkit-line-clamp: var(--lines, 3);
+}
+.sg-node .sg-title.is-one {
+  display: block;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* What a Worker was asked to do, under its name. */
+.sg-ask {
+  display: -webkit-box;
+  flex: none;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.sg-node.is-large .sg-ask {
+  font-size: 13px;
+  line-height: 18px;
+}
+.sg-node:not(.is-full, .is-large) > .sg-file {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 8px;
+}
+.sg-node:not(.is-full, .is-large) > .sg-file > b {
+  flex: 0 1 auto;
+}
+.sg-node:not(.is-full, .is-large) > .sg-file > small {
+  flex: 1 1 0;
+}
+/* With room to spare: the same lines in larger type. */
+.sg-node.is-large {
+  gap: 3px;
+  padding: 11px 14px;
+  border-radius: 14px;
+}
+.sg-node.is-large .sg-state {
+  height: 18px;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+.sg-node.is-large .sg-mark {
+  width: 15px;
+  height: 15px;
+}
+.sg-node.is-large .sg-title {
+  font-size: 15.5px;
+  line-height: 21px;
+  -webkit-line-clamp: 3;
+}
+.sg-node.is-large .sg-who {
+  font-size: 12.5px;
+  line-height: 17px;
+}
+.sg-node.is-large .sg-foot {
+  padding-top: 7px;
+}
+.sg-node.is-large .sg-line,
+.sg-node.is-large .sg-files {
+  font-size: 13px;
+  line-height: 18px;
+}
+.sg-node.is-compact {
+  gap: 3px;
+  padding: 9px 12px;
+}
+.sg-node.is-compact .sg-title,
+.sg-node.is-line .sg-title {
+  display: block;
+  font-size: 13.5px;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sg-node.is-line {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border-radius: 8px;
+}
+.sg-node.is-line .sg-title {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+/* Each state has its own edge as well as its own mark and word. Whoever is at work leads: a
+   lit edge, and a ground that takes a little of its colour. */
+.sg-node.is-running {
+  border: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--sg-panel));
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent),
+    0 0 18px 0 color-mix(in srgb, var(--accent) 50%, transparent);
+}
+.sg-node.is-running:hover {
+  background: color-mix(in srgb, var(--accent) 15%, var(--sg-panel));
+}
+.sg-node.is-approval {
+  border: 2px solid var(--warning);
+  background: color-mix(in srgb, var(--warning) 8%, var(--sg-panel));
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--warning) 26%, transparent),
+    0 0 16px 0 color-mix(in srgb, var(--warning) 36%, transparent);
+}
+.sg-node.is-quiet {
+  border: 2px dashed var(--warning);
+  background: var(--sg-panel);
+  box-shadow: none;
+}
+.sg-node.is-resume {
+  border: 2px dashed var(--warning);
+}
+.sg-node.is-failed {
+  border: 2px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 7%, var(--sg-panel));
+}
+.sg-node.is-completed {
+  border-color: color-mix(in srgb, var(--success) 46%, var(--sg-edge));
+}
+.sg-node.is-queued,
+.sg-node.is-standby {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  box-shadow: none;
+}
+.sg-node.is-stopped {
+  border-style: dotted;
+  border-color: var(--border-strong);
+  box-shadow: none;
+}
+.sg-node.kind-request {
+  border-radius: 4px 14px 14px 14px;
+}
+.sg-node.kind-artifact {
+  box-shadow: none;
+}
+
+/* ---------- a box that holds several ---------- */
+.sg-group {
+  display: flex;
+  flex-direction: column;
+  padding: 0 11px 10px;
+  overflow: hidden;
+}
+.sg-group.has-approval {
+  border-color: var(--warning);
+  box-shadow:
+    inset 0 0 0 1px var(--warning),
+    0 0 0 2px color-mix(in srgb, var(--warning) 26%, transparent);
+}
+.sg-group.is-holding {
+  border-color: var(--text-primary);
+}
+.sg-group-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 27px;
+  margin: 0 -6px 1px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  text-align: left;
+  white-space: nowrap;
+}
+.sg-group.is-group-line {
+  padding-bottom: 0;
+  justify-content: center;
+}
+.sg-group-head:hover {
+  background: var(--sg-over);
+}
+.sg-group-head > b {
+  flex: none;
+  font-size: 13px;
+}
+.sg-group-head > span {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+}
+.sg-dots {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+}
+.sg-dot {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+}
+.sg-dot > .sg-mark {
+  width: 16px;
+  height: 16px;
+}
+.sg-dot:hover {
+  background: var(--sg-over);
+}
+.sg-dot.is-selected {
+  background: var(--bg-selected);
+  box-shadow: inset 0 0 0 2px var(--text-primary);
+}
+.sg-dot.is-approval,
+.sg-dot.is-failed,
+.sg-dot.is-resume,
+.sg-dot.is-quiet {
+  box-shadow: inset 0 0 0 1.5px var(--sg-c);
+}
+.sg-named {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  margin-top: 2px;
+  padding: 0 8px 0 6px;
+  border: 1px solid color-mix(in srgb, var(--sg-c) 70%, transparent);
+  border-radius: 999px;
+  background: none;
+  font-size: 11.5px;
+  text-align: left;
+  white-space: nowrap;
+}
+.sg-named > em {
+  flex: none;
+  color: var(--sg-word);
+  font-weight: 700;
+}
+.sg-named > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sg-named:hover {
+  background: var(--sg-over);
+}
+.sg-named.is-selected {
+  background: var(--bg-selected);
+  border-width: 2px;
+}
+
+/* ---------- lines to the approval cards ---------- */
+.sg-approval-lines {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.sg-approval-lines path {
+  fill: none;
+  stroke: var(--ls-wait, var(--warning));
+  stroke-width: 1.8;
+  stroke-dasharray: 3 4;
+}
+.sg-approval-lines .sg-approval-end {
+  fill: var(--ls-wait, var(--warning));
+  stroke-dasharray: none;
+}
+
+/* ---------- what the lines mean ----------
+   The line under the picture is always there too, at one height. */
+.sg-under {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  height: 34px;
+  margin: 0 14px;
+}
+.stage-graph .sg-legend {
+  display: flex;
+  flex: 0 1 auto;
+  gap: 16px;
+  min-width: 0;
+  margin: 0;
+  padding: 4px 12px;
+  overflow: hidden;
+  border: 1px solid var(--sg-edge);
+  border-radius: 999px;
+  background: var(--sg-panel);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.sg-legend > span {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+}
+.sg-legend svg {
+  overflow: visible;
+}
+.sg-legend .sg-wire > path {
+  stroke: var(--text-secondary);
+}
+.sg-legend .sg-wire > .sg-arrow {
+  fill: var(--text-secondary);
+  stroke: none;
+}
+
+/* ---------- details of the selection ---------- */
+.sg-detail-float {
+  position: absolute;
+  right: 14px;
+  bottom: 44px;
+  z-index: 2;
+  display: flex;
+  width: min(300px, calc(100% - 28px));
+  max-height: min(62%, 420px);
+}
+.sg-detail {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
+  padding: 12px 14px 14px;
+  overflow: auto;
+  border: 1px solid var(--sg-edge);
+  border-radius: 12px;
+  background: var(--sg-panel);
+  box-shadow: 0 14px 34px -12px rgba(var(--shade-rgb, 0, 0, 0), 0.5);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.5;
+  scrollbar-width: thin;
+}
+.sg-detail > header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.sg-eyebrow {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sg-close {
+  flex: none;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: none;
+  font-size: 11.5px;
+}
+.sg-close:hover,
+.sg-act:hover {
+  background: var(--sg-over);
+}
+.sg-detail h3 {
+  display: -webkit-box;
+  flex: none;
+  margin: 0;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.sg-detail h4 {
+  display: flex;
+  flex: none;
+  align-items: baseline;
+  gap: 8px;
+  margin: 6px 0 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.sg-detail h4 > small {
+  font-size: 10.5px;
+  font-weight: 400;
+}
+.sg-detail p,
+.sg-detail ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.sg-detail .sg-state > em {
+  color: var(--sg-word);
+}
+.sg-detail > .sg-line {
+  display: -webkit-box;
+  flex: none;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.sg-text {
+  flex: 0 1 auto;
+  min-height: 3em;
+  max-height: 9em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  scrollbar-width: thin;
+}
+.sg-detail > .sg-acts {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+}
+.sg-act {
+  display: flex;
+  flex: none;
+  align-items: baseline;
+  align-self: flex-start;
+  gap: 8px;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 4px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: none;
+  text-align: left;
+}
+.sg-act > b {
+  flex: none;
+}
+.sg-act > span {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sg-filelist,
+.sg-links-list,
+.sg-members {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+}
+.sg-more {
+  color: var(--text-secondary);
+}
+.sg-links-list button {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  text-align: left;
+}
+.sg-links-list button:hover {
+  background: var(--sg-over);
+}
+.sg-links-list em {
+  flex: none;
+  color: var(--text-secondary);
+}
+.sg-links-list span {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sg-links-list time {
+  flex: none;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.sg-members .sg-named {
+  margin: 0;
+}
+
+/* ---------- motion ----------
+   しっかり: a record runs along its line once, a new box grows out of whoever handed it its work,
+   and a box at work breathes. 控えめ and なし, and the OS's "reduce motion": nothing moves; the
+   line of a record that has just arrived carries a still mark instead. */
+@keyframes sg-run {
+  0% {
+    stroke-dashoffset: 9;
+    opacity: 1;
+  }
+  85% {
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: -100;
+    opacity: 0;
+  }
+}
+@keyframes sg-grow {
+  from {
+    transform: translate(var(--fx, 0), var(--fy, 0)) scale(0.2);
+    opacity: 0;
+  }
+}
+@keyframes sg-fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes sg-breathe {
+  50% {
+    box-shadow:
+      0 0 0 4px color-mix(in srgb, var(--accent) 34%, transparent),
+      0 0 26px 2px color-mix(in srgb, var(--accent) 80%, transparent);
+  }
+}
+.stage-graph[data-motion='full'] .sg-pulse {
+  animation: sg-run 1.25s cubic-bezier(0.4, 0, 0.3, 1) 1 both;
+}
+.stage-graph[data-motion='full'] .sg-node.is-new {
+  animation: sg-grow 0.7s cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+.stage-graph[data-motion='full'] .sg-dot.is-new {
+  animation: sg-fade 0.7s ease-out both;
+}
+.stage-graph[data-motion='full'] .sg-wire.is-born > path:first-child {
+  animation: sg-fade 0.7s ease-out 0.25s both;
+}
+.stage-graph[data-motion='full'] .sg-node.is-running:not(.is-quiet) {
+  animation: sg-breathe 2.6s ease-in-out infinite;
+}
+.stage-graph[data-motion='full'] .sg-node.is-running.is-new {
+  animation:
+    sg-grow 0.7s cubic-bezier(0.2, 0.9, 0.3, 1) both,
+    sg-breathe 2.6s ease-in-out 0.7s infinite;
+}
+.stage-graph:not([data-motion='full']) .sg-still {
+  display: block;
+}
+@media (prefers-reduced-motion: reduce) {
+  .stage-graph .sg-pulse,
+  .stage-graph .sg-node,
+  .stage-graph .sg-dot,
+  .stage-graph .sg-wire > path {
+    animation: none !important;
+  }
+  .stage-graph .sg-still {
+    display: block;
+  }
+}

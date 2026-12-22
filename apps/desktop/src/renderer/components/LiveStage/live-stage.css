@@ -92,6 +92,15 @@
   font-size: 13px;
   line-height: 1.6;
 }
+.live-stage .ls-error.is-over-picture {
+  position: absolute;
+  bottom: 46px;
+  left: 18px;
+  z-index: 4;
+  max-width: min(480px, calc(100% - 36px));
+  margin: 0;
+  box-shadow: 0 10px 30px var(--ls-shadow);
+}
 .ls-error > span {
   flex: 1 1 auto;
   min-width: 0;
@@ -177,7 +186,7 @@
   align-items: center;
   gap: 22px;
   height: 72px;
-  padding: 0 24px;
+  padding: 0 18px;
 }
 .ls-title {
   flex: 1;
@@ -246,45 +255,116 @@
   font-size: 13px;
   line-height: 1.6;
 }
-.ls-work {
-  --side: 384px;
-  display: grid;
-  flex: 1;
-  grid-template-columns: minmax(0, 1fr) var(--side);
-  gap: 20px;
+/* The work itself and, at one fixed width, the panel with what waits for the person, the details
+   of a selection and what has arrived. In a wide window the panel stands beside the work; in a
+   narrower one it lies over the work's right side while there is something in it. Either way the
+   work keeps its room when the panel fills or empties. */
+.ls-flow {
+  --panel: 340px;
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  gap: 12px;
   min-height: 0;
-  padding: 0 24px;
+  padding: 0 4px;
 }
-/* Few lanes leave room: the shelf takes it, so what arrived is shown larger. */
-.ls-work.is-few {
-  --side: 440px;
+.ls-main {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
 }
-.ls-work.is-few .ls-who b {
-  font-size: 16px;
+.ls-mode-row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 36px;
+  margin: 0 14px;
 }
-.ls-work.is-few .ls-now > span {
+/* The two ways to look at the work. */
+.ls-seg {
+  display: inline-flex;
+  flex: none;
+  padding: 2px;
+  border: 1px solid var(--ls-line2);
+  border-radius: 999px;
+  background: var(--ls-panel);
+}
+.ls-seg > button {
+  height: 24px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ls-seg > button:hover {
+  color: var(--text-primary);
+}
+.ls-seg > button[aria-pressed='true'] {
+  background: var(--text-primary);
+  color: var(--bg-app);
+}
+.ls-seg > button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.ls-tail {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.ls-shelf-toggle {
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12px;
+}
+.ls-shelf-toggle b {
+  margin-left: 4px;
+  font-family: var(--ls-num);
   font-size: 14px;
 }
-.ls-work.is-few .ls-row.is-tall .ls-latest {
+.ls-shelf-toggle[aria-expanded='true'] {
+  background: var(--bg-selected);
+}
+.ls-shelf-close {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+/* Few lanes leave room: each says more. */
+.ls-lanes.is-few .ls-who b {
+  font-size: 16px;
+}
+.ls-lanes.is-few .ls-now > span {
+  font-size: 14px;
+}
+.ls-lanes.is-few .ls-row.is-tall .ls-latest {
   -webkit-line-clamp: 3;
 }
-.ls-work.is-few .ls-log li {
+.ls-lanes.is-few .ls-log li {
   font-size: 13.5px;
-}
-.has-approval .ls-work {
-  --side: 500px;
 }
 .ls-lanes {
   --c1: 168px;
   --c3: 240px;
   --pad: 6px;
   display: flex;
+  flex: 1 1 0;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-}
-.has-approval .ls-lanes {
-  --c3: 200px;
+  margin: 0 14px;
 }
 .ls-axis,
 .ls-row {
@@ -548,16 +628,55 @@
 
 .ls-side {
   display: flex;
+  flex: none;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
+  box-sizing: border-box;
+  width: var(--panel);
   min-height: 0;
-  overflow: auto;
+  /* Room for the shadows and the focus rings of what is in it. */
+  padding: 0 4px 10px;
+  overflow: hidden auto;
   scrollbar-color: var(--ls-line2) transparent;
   scrollbar-width: thin;
 }
+.is-beside .ls-side {
+  margin: 8px 4px 0 0;
+}
+/* Over the work's right side, under the line of the things to see first. */
+.is-over .ls-side {
+  position: absolute;
+  top: 40px;
+  right: 14px;
+  /* Above the line under the work, where what has arrived is opened from. */
+  bottom: 34px;
+  z-index: 3;
+  max-width: calc(100% - 28px);
+  /* Only what is in it takes the pointer: the picture under its empty part stays in reach. */
+  pointer-events: none;
+}
+.is-over .ls-side > * {
+  pointer-events: auto;
+}
+.is-over .ls-side.is-shut {
+  display: none;
+}
+.ls-detail-slot {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-height: 0;
+  max-height: min(64%, 460px);
+}
+.ls-detail-slot:empty {
+  display: none;
+}
+.ls-approval {
+  display: flow-root;
+}
 .ls-approvals {
   flex: none;
-  padding: 14px 16px 2px;
+  padding: 12px 14px 2px;
   border: 1px solid var(--ls-wait);
   border-left-width: 4px;
   border-radius: var(--r-md);
@@ -644,8 +763,11 @@
   font-size: 19px;
 }
 .ls-shelf > header span {
+  margin-left: auto;
+  overflow: hidden;
   color: var(--ls-mute);
   font-size: 12px;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .ls-shelf h4 {
@@ -779,10 +901,10 @@
 .ls-foot {
   display: flex;
   flex: none;
-  align-items: flex-end;
+  align-items: center;
   gap: 8px;
-  height: 112px;
-  padding: 0 24px 6px;
+  height: 34px;
+  margin: 0 14px;
 }
 .ls-note {
   padding: 3px 9px;
@@ -935,7 +1057,9 @@
 }
 .ls-groups {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(228px, 1fr));
+  /* Up to four lanes side by side in the narrowest stage that is not small, so that every file
+     name of the usual handful of lanes is in view at once. */
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: 14px;
   align-items: start;
 }
@@ -1309,34 +1433,18 @@
 .is-small .ls-meters dd {
   font-size: 20px;
 }
-.is-small .ls-work,
-.is-small .ls-work.is-few {
-  --side: 292px;
-  gap: 14px;
-  padding: 0 16px;
-}
-.is-small .has-approval .ls-work {
-  --side: 400px;
+.is-small .ls-flow {
+  --panel: 320px;
 }
 .is-small .ls-lanes {
   --c1: 128px;
   --c3: 170px;
-}
-.is-small .has-approval .ls-lanes {
-  --c3: 0px;
-}
-.is-small .has-approval .ls-now {
-  display: none;
 }
 .is-small .ls-axis-hint {
   visibility: hidden;
 }
 .is-small .ls-log {
   padding-left: 16px;
-}
-.is-small .ls-foot {
-  height: 72px;
-  padding: 0 16px 4px;
 }
 .is-small .ls-head {
   padding: 14px 24px 0;
@@ -1705,4 +1813,18 @@
   .stage-entry-dot {
     animation: none;
   }
+}
+
+/* A small window has no room for the note about the sky beside the legend. */
+.is-small .ls-tail .ls-note {
+  display: none;
+}
+
+/* Beside a panel in a narrow window the line of time keeps its room: what each lane says now is
+   on its row in the picture, and one press on the row away here. */
+.ls-lanes.is-narrow {
+  --c3: 0px;
+}
+.ls-lanes.is-narrow .ls-now {
+  display: none;
 }

@@ -19,7 +19,11 @@ import { randomUUID, createHash } from 'node:crypto';
 import { ConnectionAdmissionController } from './connection-admission';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { GraphMissionPlan, TeamDetail } from '@sprint-coder/contracts';
+import {
+  teamMissionSummarySchema,
+  type GraphMissionPlan,
+  type TeamDetail,
+} from '@sprint-coder/contracts';
 import { ToolRegistry, createToolDefinition, createToolId } from '@sprint-coder/domain';
 import {
   SqlitePersistenceClient,
@@ -1014,6 +1018,10 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
         }));
         missionId = mission.id;
         await vi.waitFor(() => expect(releases.size).toBe(2));
+        // The summary carries the agreed plan's own dependencies, and the contract accepts it.
+        const summary = coordinator.get(f.task.id)!.missions.find(({ id }) => id === missionId)!;
+        expect(summary.steps.map(({ graph }) => graph?.dependsOn)).toEqual([[], [], ['a', 'b']]);
+        expect(teamMissionSummarySchema.parse(summary)).toEqual(summary);
         releases.get('a')!();
         await vi.waitFor(() => expect(reason(coordinator.get(f.task.id))).toBe('dependencies'));
         releases.get('b')!();

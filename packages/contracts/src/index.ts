@@ -1282,6 +1282,8 @@ export const teamMissionStepSummarySchema = z
       .object({
         key: z.string().min(1).max(128),
         nodeId: z.string().min(1).max(128),
+        /** Keys of the steps the agreed plan has this one wait for. Absent for older producers. */
+        dependsOn: z.array(graphMissionKeySchema).max(11).optional(),
         generation: z.number().int().positive(),
         resourceState: z.enum(['reserved', 'active', 'quarantined', 'released']).nullable(),
         waitReason: z

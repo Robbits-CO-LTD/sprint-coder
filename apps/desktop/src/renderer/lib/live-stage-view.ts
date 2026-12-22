@@ -270,8 +270,9 @@ export function activeLanesText({ counts }: LiveStage): string {
 }
 
 export function laneModelText(lane: LiveStageLane): string {
-  const role =
-    lane.role === 'leader' ? 'まとめ役' : lane.role === 'manager' ? '取りまとめ' : '担当';
+  // The Leader's name on the stage already says what it does.
+  if (lane.role === 'leader') return lane.model ?? '';
+  const role = lane.role === 'manager' ? '取りまとめ' : '担当';
   return lane.model === null ? role : `${role} · ${lane.model}`;
 }
 

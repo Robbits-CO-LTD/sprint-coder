@@ -5,6 +5,8 @@ import { LiveStage } from './LiveStage';
 import { useAppStore } from '../../store/appStore';
 import { usePersistentHistoryEntries } from '../usePersistentHistoryEntries';
 import { buildLiveStage, liveStageInput } from '../../lib/live-stage';
+import { stageRequest } from '../../lib/live-stage-graph';
+import type { StageNodeResume, StageResumeHow } from '../../lib/live-stage-graph';
 import type { LiveStage as LiveStageState } from '../../lib/live-stage';
 import {
   useReducedStageMotion,
@@ -179,6 +181,29 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
   const team = useAppStore((s) => s.teamByTask[taskId]);
   const teamBusy = useAppStore((s) => s.teamBusy);
   const turnStatus = useAppStore((s) => s.turnByTask[taskId]?.status);
+  const resumeTeamMission = useAppStore((s) => s.resumeTeamMission);
+  const resumeTeamExecutionIntegration = useAppStore((s) => s.resumeTeamExecutionIntegration);
+  // The message that opened this work. It only changes when the stage does: the stage is built
+  // from the same Turn and the same messages.
+  const request = useMemo(() => {
+    const { turnByTask, messagesByTask } = useAppStore.getState();
+    return stageRequest(
+      { turn: turnByTask[taskId], messages: messagesByTask[taskId] ?? [] },
+      stage,
+    );
+  }, [taskId, stage]);
+  // A resume asked for on the picture. A planned job is resumed in the Team's own view, where
+  // what the job left behind is reviewed first; the others are the store's own actions.
+  const resumeJob = useCallback(
+    (resume: StageNodeResume & { how: StageResumeHow }) => {
+      if (resume.how === 'mission' && resume.missionId !== null)
+        void resumeTeamMission(taskId, resume.missionId);
+      else if (resume.how === 'execution-integration')
+        void resumeTeamExecutionIntegration(taskId, resume.executionId);
+      else onOpenTeam();
+    },
+    [onOpenTeam, resumeTeamExecutionIntegration, resumeTeamMission, taskId],
+  );
 
   // The same stops the conversation and the Team views use: the whole Team when there is one, the
   // Task's own Turn otherwise.
@@ -211,7 +236,12 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
 
   return (
     <ShownStage
+      // A stage per Task: the picture remembers which records it has seen arrive.
+      key={taskId}
       stage={stage}
+      team={team ?? null}
+      request={request}
+      onResumeJob={team != null ? resumeJob : undefined}
       approvals={pending}
       resolving={resolving}
       onDecision={(approvalId, decision, userInputSelection, grantScope) =>

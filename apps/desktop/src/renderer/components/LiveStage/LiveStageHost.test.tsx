@@ -196,6 +196,9 @@ describe('LiveStageHost', () => {
     useAppStore.setState({ teamByTask: { [taskId]: team } });
     act(() => root.render(<Harness />));
     expect(find('live-stage')).not.toBeNull();
+    // The picture of the Team's work first; the lanes over time one press away.
+    expect(container.querySelector('.stage-graph [data-node="leader"]')).not.toBeNull();
+    act(() => find('live-stage-mode-time')!.click());
     expect(container.querySelectorAll('[data-stage-row]')).toHaveLength(3);
     act(() => find('live-stage-stop')!.click());
     expect(stopAllTeamWorkers).toHaveBeenCalledWith(taskId);

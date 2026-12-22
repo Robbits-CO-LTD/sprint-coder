@@ -144,6 +144,8 @@ function render(state: LiveStageState, overrides: Partial<LiveStageProps> = {}) 
 const text = () => container.textContent ?? '';
 const click = (selector: string) =>
   act(() => container.querySelector<HTMLElement>(selector)!.click());
+/** The lanes over time: the other way to look at work in progress. */
+const byTime = () => click('[data-testid="live-stage-mode-time"]');
 
 beforeEach(() => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
@@ -170,10 +172,31 @@ describe('LiveStage', () => {
     expect(container.querySelector('[data-testid="live-stage"]')!.getAttribute('data-phase')).toBe(
       'running',
     );
-    expect(container.querySelectorAll('[data-stage-row]')).toHaveLength(3);
+    // Work in progress opens as the picture of how the work hangs together.
+    expect(container.querySelector('[data-testid="live-stage"] .stage-graph')).not.toBeNull();
+    expect(
+      container
+        .querySelector('[data-testid="live-stage-mode-graph"]')!
+        .getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(container.querySelector('.stage-graph [data-node="leader"]')).not.toBeNull();
+    expect(container.querySelectorAll('[data-stage-row]')).toHaveLength(0);
     expect(text()).toContain('終わった担当1/ 2');
     expect(text()).toContain('届いた成果2');
+    expect(text()).toContain('空の明るさ ＝ 終わった担当の割合（1 / 2）');
+    expect(text()).not.toMatch(/%|％|完成予定|残り時間|ノード/u);
+    // What has arrived is one press away, and closes again.
+    expect(container.querySelector('.ls-shelf')).toBeNull();
+    click('[data-testid="live-stage-shelf-toggle"]');
     expect(text()).toContain('画像 0 · ファイル 1 · コマンド 1');
+    expect(text()).toContain('変わったファイル · 通知 · 13:50');
+    click('[data-testid="live-stage-shelf-toggle"]');
+    expect(container.querySelector('.ls-shelf')).toBeNull();
+    // The lanes over time are the other way to look at it.
+    byTime();
+    expect(container.querySelector('.stage-graph')).toBeNull();
+    expect(container.querySelectorAll('[data-stage-row]')).toHaveLength(3);
+    click('[data-testid="live-stage-shelf-toggle"]');
     expect(text()).toContain('変わったファイル · 通知 · 13:50');
     expect(text()).toContain('空の明るさ ＝ 終わった担当の割合（1 / 2）');
     expect(text()).not.toMatch(/%|％|完成予定|残り時間|file|命令/u);
@@ -221,7 +244,7 @@ describe('LiveStage', () => {
     );
     const card = container.querySelector('[data-testid="approval-card"]')!;
     expect(card).not.toBeNull();
-    expect(card.closest('[data-stage-approval]')).not.toBeNull();
+    expect(card.closest('.ls-side:not(.is-shut) .ls-approvals')).not.toBeNull();
     expect(text()).toContain('承認待ち 1件');
     const actions = card.querySelector('.approval-card__actions')!;
     expect(actions.querySelector('[data-testid="approval-deny"]')).not.toBeNull();
@@ -239,6 +262,7 @@ describe('LiveStage', () => {
 
   it('opens one lane for its recent activity, and a solo Turn has it open from the start', () => {
     render(stage('running'));
+    byTime();
     expect(container.querySelector('.ls-log')).toBeNull();
     act(() => container.querySelectorAll<HTMLElement>('[data-stage-row]')[2]!.click());
     expect(container.querySelector('.ls-log')!.textContent).toContain(
@@ -253,6 +277,43 @@ describe('LiveStage', () => {
     expect(text()).toContain('空は、作業が終わると明けます');
     expect(text()).toContain('実行したコマンド1すべて正常終了');
   });
+
+  it('closes what is selected in the picture before Escape leaves the stage', () => {
+    render(stage('running'));
+    click('.stage-graph [data-node="leader"]');
+    expect(container.querySelector('.ls-detail-slot .sg-detail')).not.toBeNull();
+    expect(container.querySelector('.ls-side')!.classList.contains('is-shut')).toBe(false);
+    const escape = () =>
+      act(() => {
+        container
+          .querySelector<HTMLElement>('.stage-graph [data-node="leader"]')!
+          .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+    escape();
+    expect(container.querySelector('.sg-detail')).toBeNull();
+    expect(container.querySelector('.ls-side')!.classList.contains('is-shut')).toBe(true);
+    expect(handlers.onBack).not.toHaveBeenCalled();
+    escape();
+    expect(handlers.onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['completed', 'failed'] as const)(
+    'keeps what was made or why it stopped first when %s, with the picture one press away',
+    (phase) => {
+      render(stage(phase));
+      expect(container.querySelector('.stage-graph')).toBeNull();
+      click('[data-testid="live-stage-show-graph"]');
+      expect(container.querySelector('.stage-graph [data-node="leader"]')).not.toBeNull();
+      // Ended work is not stopped, and says how it ended.
+      expect(container.querySelector('[data-testid="live-stage-stop"]')).toBeNull();
+      expect(container.querySelector('.ls-top .ls-eyebrow')!.textContent).toContain(
+        phase === 'completed' ? '完了' : '失敗',
+      );
+      click('[data-testid="live-stage-hide-graph"]');
+      expect(container.querySelector('.stage-graph')).toBeNull();
+      expect(container.querySelector('[data-testid="live-stage-show-graph"]')).not.toBeNull();
+    },
+  );
 
   it('sums up completed work and offers the way back', () => {
     render(stage('completed', { endedAt: t0 + 96 * MINUTE }));
@@ -358,6 +419,73 @@ describe('LiveStage', () => {
     expect(text()).not.toContain('履歴には原因の記載がありません');
   });
 
+  it('opens an approval on its card, never on a button a held key would press', () => {
+    const shown: Element[] = [];
+    const scrollIntoView = vi.fn(function (this: Element) {
+      shown.push(this);
+    });
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: scrollIntoView,
+    });
+    try {
+      render(
+        stage('waiting', {
+          approvals: [
+            {
+              id: 'approval-1',
+              by: '通知',
+              requester: '通知',
+              label: approval.reason,
+              target: approval.target,
+              at: t0 + 44 * MINUTE,
+              expiresAt: null,
+            },
+          ],
+        }),
+        { approvals: [approval] },
+      );
+      const card = container.querySelector<HTMLElement>('[data-testid="approval-card"]')!;
+      const slot = container.querySelector<HTMLElement>('.ls-detail-slot')!;
+      const enter = () =>
+        act(() => {
+          for (const type of ['keydown', 'keydown', 'keyup'])
+            document.activeElement!.dispatchEvent(
+              new KeyboardEvent(type, { key: 'Enter', bubbles: true, cancelable: true }),
+            );
+          // What a browser does with Enter on a button.
+          if (document.activeElement instanceof HTMLButtonElement) document.activeElement.click();
+        });
+
+      // The line of things to see first: the box is selected, and its card is what is shown.
+      container.querySelector<HTMLElement>('[data-testid="live-stage"]')!.focus();
+      shown.length = 0;
+      click('.sg-attention .sg-chip.is-approval');
+      expect(container.querySelector('[data-testid="stage-graph-detail"]')).not.toBeNull();
+      expect(document.activeElement).toBe(card);
+      expect(shown).toEqual([card.closest('.ls-approval')]);
+      enter();
+      expect(handlers.onDecision).not.toHaveBeenCalled();
+
+      // From the details the same.
+      const see = [...container.querySelectorAll<HTMLElement>('.sg-act')].find((button) =>
+        button.textContent!.includes('承認を見る'),
+      )!;
+      act(() => see.click());
+      expect(document.activeElement).toBe(card);
+      enter();
+      expect(handlers.onDecision).not.toHaveBeenCalled();
+
+      // A box that is pressed has its details brought into sight, under the cards.
+      shown.length = 0;
+      click('[data-node="leader"]');
+      expect(container.querySelector('[data-testid="stage-graph-detail"]')).not.toBeNull();
+      expect(shown).toEqual([slot]);
+    } finally {
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+  });
+
   it('shows what the app failed to do over any view, where it is read out, and lets it be closed', () => {
     const onDismissError = vi.fn();
     render(stage('running'));
@@ -369,6 +497,8 @@ describe('LiveStage', () => {
       expect(bar.textContent).toContain('停止できませんでした。');
       // On the stage itself, which is neither hidden nor inert.
       expect(bar.closest('[data-testid="live-stage"]')).not.toBeNull();
+      // Over the picture it lies on it, so no box moves; what the work left behind makes room.
+      expect(bar.classList.contains('is-over-picture')).toBe(phase === 'running');
     }
     click('[data-testid="live-stage-error"] button');
     expect(onDismissError).toHaveBeenCalledTimes(1);
@@ -389,6 +519,12 @@ describe('LiveStage', () => {
           ],
         }),
       );
+      // The picture says it on its line of things to see first, with no bar that would move it.
+      expect(container.querySelector('[data-testid="live-stage-quiet"]')).toBeNull();
+      expect(
+        [...container.querySelectorAll('.sg-attention .sg-chip')].map((chip) => chip.textContent),
+      ).toEqual(['反応なし 5分読み取り', '反応なし 12分通知']);
+      byTime();
       // The longest silence speaks at the top, in the words the conversation uses for a Worker.
       expect(container.querySelector('[data-testid="live-stage-quiet"]')!.textContent).toBe(
         'Worker「通知」から12分間、新しい反応がありません。待つことも、Team画面で止めることもできます。',
@@ -657,7 +793,7 @@ describe('LiveStage', () => {
     expect(crew).toEqual([
       ['確認', '失敗'],
       ['通知', '停止'],
-      ['Leader', '終了'],
+      ['まとめ役', '終了'],
       ['読み取り', '終了'],
     ]);
   });
@@ -700,6 +836,7 @@ describe('LiveStage', () => {
         ],
       }),
     );
+    byTime();
     expect(container.querySelectorAll('[data-stage-row]')).toHaveLength(101);
     expect(container.querySelector('.ls-rows')!.classList.contains('is-compact')).toBe(true);
   });
@@ -720,9 +857,10 @@ describe('LiveStage', () => {
         ],
       }),
     );
+    byTime();
     const rows = [...container.querySelectorAll<HTMLElement>('[data-stage-row]')];
     expect(rows.slice(0, 4).map((row) => row.querySelector('.ls-who b')!.textContent)).toEqual([
-      'Leader',
+      'まとめ役',
       name(61),
       name(88),
       name(0),

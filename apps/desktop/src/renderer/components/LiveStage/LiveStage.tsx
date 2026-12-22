@@ -3,6 +3,7 @@ import type { CSSProperties, KeyboardEvent, RefObject } from 'react';
 import './live-stage.css';
 import { ApprovalCard } from '../ApprovalCard';
 import { StageCanvas } from './StageCanvas';
+import { StageGraph } from './StageGraph';
 import type { StageCanvasHandle } from './StageCanvas';
 import { themeDefinition } from '../../../window-theme';
 import type { ThemeId } from '../../../window-theme';
@@ -12,6 +13,13 @@ import type {
   LiveStageLane,
   LiveStageMark,
 } from '../../lib/live-stage';
+import { buildStageGraph } from '../../lib/live-stage-graph';
+import type {
+  StageGraph as StageGraphModel,
+  StageNodeResume,
+  StageRequest,
+  StageResumeHow,
+} from '../../lib/live-stage-graph';
 import type { StageGeometry } from '../../lib/live-stage-paint';
 import type { StageMotion } from '../../lib/live-stage-preference';
 import {
@@ -47,7 +55,7 @@ import {
 } from '../../lib/quiet-worker';
 import { PERSISTENT_DEADLINE_TEXT } from '../../lib/persistent-outcome';
 import { TURN_FAILURE_TEXT, TURN_FAILURE_UNRECORDED_TEXT } from '../../lib/turn-failure-text';
-import type { ApprovalDecision, ApprovalSummary } from '../../types/sprint-coder';
+import type { ApprovalDecision, ApprovalSummary, TeamDetail } from '../../types/sprint-coder';
 
 // The live stage: one Task's latest piece of work as a picture of who is working since when, what
 // has arrived, and what is waiting on the person. It shows only what `buildLiveStage` assembled
@@ -84,6 +92,14 @@ export type LiveStageProps = {
   onResume: () => void;
   /** Opens the Team's own view (Canvas or list). Absent without a Team. */
   onOpenTeam?: (() => void) | undefined;
+  /**
+   * The Team's own records and the message that opened the work, for the picture of how the work
+   * hangs together. Without them the picture shows what the stage itself holds.
+   */
+  team?: TeamDetail | null | undefined;
+  request?: StageRequest | null | undefined;
+  /** Resume a job that waits for a person. Without it the picture offers no resume. */
+  onResumeJob?: ((resume: StageNodeResume & { how: StageResumeHow }) => void) | undefined;
 };
 
 /** The strip of ground under the horizon. */
@@ -136,7 +152,11 @@ function useNow(active: boolean): number {
   return now;
 }
 
-function useElementSize(ref: RefObject<HTMLElement | null>): { width: number; height: number } {
+/** `shown` says when the element comes and goes, for one that is not there in every view. */
+function useElementSize(
+  ref: RefObject<HTMLElement | null>,
+  shown: unknown = true,
+): { width: number; height: number } {
   const [size, setSize] = useState({ width: 0, height: 0 });
   useEffect(() => {
     const element = ref.current;
@@ -152,7 +172,7 @@ function useElementSize(ref: RefObject<HTMLElement | null>): { width: number; he
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, [ref]);
+  }, [ref, shown]);
   return size;
 }
 
@@ -207,6 +227,15 @@ export function LiveStage(props: LiveStageProps) {
   const { theme, motion, onBack } = props;
   // The picture and the rows are the same lanes in the same order.
   const stage = useMemo(() => stageInViewOrder(props.stage), [props.stage]);
+  // The picture is placed from the records' own order, which a change of state does not shuffle.
+  const graph = useMemo(
+    () => buildStageGraph(props.stage, props.team ?? null, props.request ?? null),
+    [props.stage, props.team, props.request],
+  );
+  const [mode, setMode] = useState<StageMode>('graph');
+  // Work that is over shows what was made, or why it stopped; the picture is one step away.
+  const [looksBack, setLooksBack] = useState(false);
+  const escapeRef = useRef<(() => boolean) | null>(null);
   const rootRef = useRef<HTMLElement>(null);
   const canvasRef = useRef<StageCanvasHandle>(null);
   const live = isLivePhase(stage.phase);
@@ -214,6 +243,32 @@ export function LiveStage(props: LiveStageProps) {
   const scheme = themeDefinition(theme).scheme;
   const size = useElementSize(rootRef);
   const small = size.width > 0 && (size.width < 900 || size.height < 620);
+  const wide = size.width >= BESIDE_FROM;
+  if (live && looksBack) setLooksBack(false);
+  const ended: FlowEnded | null =
+    live || !looksBack || stage.phase === 'idle'
+      ? null
+      : stage.phase === 'completed'
+        ? {
+            word: stageShortfall(stage) === null ? '完了' : '終了',
+            tone: stageShortfall(stage) === null ? 'is-ok' : 'is-wait',
+            backWord: 'できた物に戻る',
+            onClose: () => setLooksBack(false),
+          }
+        : {
+            word:
+              stage.phase === 'paused'
+                ? '再開待ち'
+                : stage.phase === 'failed'
+                  ? stage.deadlineReached
+                    ? PERSISTENT_DEADLINE_TEXT
+                    : '失敗で停止'
+                  : '停止',
+            tone: stage.phase === 'paused' ? 'is-wait' : 'is-ng',
+            backWord: stage.phase === 'paused' ? 'いまの状態に戻る' : '止まった理由に戻る',
+            onClose: () => setLooksBack(false),
+          };
+  const showGraph = useCallback(() => setLooksBack(true), []);
   const measure = useCallback(
     () => (rootRef.current === null ? null : measureStage(rootRef.current)),
     [],
@@ -252,6 +307,8 @@ export function LiveStage(props: LiveStageProps) {
     // A dialog or a menu on top takes its own Escape.
     if (document.querySelector('dialog[open]') !== null) return;
     event.preventDefault();
+    // What is open on the stage closes first: the details of a selection, what has arrived.
+    if (escapeRef.current?.() === true) return;
     onBack();
   }
 
@@ -278,7 +335,14 @@ export function LiveStage(props: LiveStageProps) {
       />
       <div className="ls-ui">
         {props.error != null && props.error !== '' && (
-          <div className="ls-error" role="alert" data-testid="live-stage-error">
+          <div
+            // Above the picture it lies over its foot: a bar in the flow would move every box.
+            className={`ls-error${
+              (live || ended !== null) && mode === 'graph' ? ' is-over-picture' : ''
+            }`}
+            role="alert"
+            data-testid="live-stage-error"
+          >
             <span>{props.error}</span>
             {props.onDismissError !== undefined && (
               <button
@@ -294,12 +358,24 @@ export function LiveStage(props: LiveStageProps) {
         )}
         {stage.phase === 'idle' ? (
           <IdleView onBack={onBack} />
-        ) : live ? (
-          <RunView {...props} stage={stage} now={now} small={small} onLayout={invalidate} />
+        ) : live || ended !== null ? (
+          <FlowView
+            {...props}
+            stage={stage}
+            graph={graph}
+            mode={mode}
+            onMode={setMode}
+            ended={ended}
+            escapeRef={escapeRef}
+            wide={wide}
+            now={now}
+            small={small}
+            onLayout={invalidate}
+          />
         ) : stage.phase === 'completed' ? (
-          <DoneView {...props} stage={stage} now={now} small={small} />
+          <DoneView {...props} stage={stage} now={now} small={small} onShowGraph={showGraph} />
         ) : (
-          <StoppedView {...props} stage={stage} now={now} />
+          <StoppedView {...props} stage={stage} now={now} onShowGraph={showGraph} />
         )}
       </div>
     </section>
@@ -312,6 +388,20 @@ function BackButton({ onBack }: { onBack: () => void }) {
   return (
     <button type="button" className="ls-btn" data-testid="live-stage-back" onClick={onBack}>
       会話に戻る
+    </button>
+  );
+}
+
+/** From work that is over to the picture of how it hung together. */
+function ShowGraphButton({ onShowGraph }: { onShowGraph: () => void }) {
+  return (
+    <button
+      type="button"
+      className="ls-btn"
+      data-testid="live-stage-show-graph"
+      onClick={onShowGraph}
+    >
+      仕事のつながりを見る
     </button>
   );
 }
@@ -331,12 +421,43 @@ function IdleView({ onBack }: { onBack: () => void }) {
 function laneNames(stage: LiveStageState): Map<string, string> {
   const solo = stage.lanes.length === 1;
   return new Map(
-    stage.lanes.map((lane) => [lane.id, solo && lane.role === 'leader' ? '担当' : lane.name]),
+    stage.lanes.map((lane) => [
+      lane.id,
+      lane.role === 'leader' ? (solo ? '担当' : 'まとめ役') : lane.name,
+    ]),
   );
 }
 
-function RunView({
+/** How the work is looked at while it goes on: how it hangs together, or who worked when. */
+type StageMode = 'graph' | 'time';
+
+/** Work that is over, looked at as the picture of how it hung together. */
+type FlowEnded = {
+  word: string;
+  tone: 'is-ok' | 'is-wait' | 'is-ng';
+  /** What the way back to the view of the ended work says. */
+  backWord: string;
+  onClose: () => void;
+};
+
+/** The room the panel beside the picture takes. The style sheet says the same. */
+const PANEL_WIDTH = 340;
+/** From this width on the panel stands beside the picture; below it, it lies over its right side. */
+const BESIDE_FROM = 1560;
+
+function resumeWord(how: StageResumeHow): string {
+  // A planned job is resumed where what it left behind can be reviewed first.
+  return how === 'graph-step' || how === 'graph-integration' ? 'Team を開いて再開する' : '再開する';
+}
+
+function FlowView({
   stage,
+  graph,
+  mode,
+  onMode,
+  ended,
+  escapeRef,
+  wide,
   approvals,
   resolving,
   onDecision,
@@ -345,17 +466,27 @@ function RunView({
   onStop,
   onBack,
   onOpenTeam,
+  onResumeJob,
   now,
   small,
   onLayout,
-}: ViewProps & { small: boolean; onLayout: () => void }) {
+}: ViewProps & {
+  graph: StageGraphModel;
+  mode: StageMode;
+  onMode: (mode: StageMode) => void;
+  ended: FlowEnded | null;
+  escapeRef: RefObject<(() => boolean) | null>;
+  wide: boolean;
+  small: boolean;
+  onLayout: () => void;
+}) {
   const axisEnd = stageAxisEnd(stage, now);
   const start = stage.startedAt;
   const names = useMemo(() => laneNames(stage), [stage]);
   const sky = stageSkyLight(stage);
   const waiting = approvals.length > 0;
   const lanesRef = useRef<HTMLDivElement>(null);
-  const lanesSize = useElementSize(lanesRef);
+  const lanesSize = useElementSize(lanesRef, mode);
   const [chosenLane, setChosenLane] = useState<string | null>(null);
   const openLane =
     stage.lanes.find(({ id }) => id === chosenLane)?.id ??
@@ -390,7 +521,7 @@ function RunView({
     [],
   );
   const ticksRef = useRef<HTMLDivElement>(null);
-  const ticksWidth = useElementSize(ticksRef).width;
+  const ticksWidth = useElementSize(ticksRef, mode).width;
   // Before the track is measured, a width any window has room for.
   const labels = start === null ? [] : axisLabels(start, axisEnd, ticksWidth || 240);
   // The lane silent the longest speaks for all of them at the top; each silent lane says so itself.
@@ -399,24 +530,28 @@ function RunView({
     (lane: LiveStageLane) => (waitingLanes.has(lane.id) ? null : lane.quietSince),
     [waitingLanes],
   );
-  const quietest = stage.lanes.reduce<{ lane: LiveStageLane; since: number } | null>(
-    (longest, lane) => {
-      const since = silentSince(lane);
-      return since !== null && (longest === null || since < longest.since)
-        ? { lane, since }
-        : longest;
-    },
-    null,
-  );
+  const quietest =
+    ended !== null
+      ? null
+      : stage.lanes.reduce<{ lane: LiveStageLane; since: number } | null>((longest, lane) => {
+          const since = silentSince(lane);
+          return since !== null && (longest === null || since < longest.since)
+            ? { lane, since }
+            : longest;
+        }, null);
   const quietNotice =
     quietest === null
       ? null
       : quietest.lane.role === 'leader'
         ? quietTurnText(quietMinutes(quietest.since, now))
         : quietWorkerElsewhereText(quietest.lane.name, quietMinutes(quietest.since, now));
-  const active = stage.lanes.length > 1 ? activeLanesText(stage) : '';
+  const active = stage.lanes.length > 1 && ended === null ? activeLanesText(stage) : '';
   const announcement =
-    (waiting ? `承認待ち ${approvals.length}件。` : '進行中。') +
+    (ended !== null
+      ? `${ended.word}。`
+      : waiting
+        ? `承認待ち ${approvals.length}件。`
+        : '進行中。') +
     (sky.finished === null
       ? ''
       : `担当 ${sky.finished.total} のうち ${sky.finished.done} が終了。`) +
@@ -427,8 +562,115 @@ function RunView({
         ? QUIET_TURN_ANNOUNCEMENT
         : QUIET_WORKER_ANNOUNCEMENT);
 
+  // The picture's selection, and the panel that holds its details, the approval cards and what
+  // has arrived. The panel always has the same width, so a selection never moves the picture: in
+  // a wide window it stands beside it, in a narrower one it lies over its right side while there
+  // is something in it.
+  const [picked, setPicked] = useState<string | null>(null);
+  const selected = mode === 'graph' ? picked : null;
+  const [shelfOpen, setShelfOpen] = useState(false);
+  const [slot, setSlot] = useState<HTMLDivElement | null>(null);
+  const panelOpen = wide || waiting || selected !== null || shelfOpen;
+  const cover = wide || !panelOpen ? 0 : PANEL_WIDTH + 12;
+  const cards = useRef(new Map<string, HTMLElement>());
+  const approvalAnchor = useCallback((id: string) => cards.current.get(id) ?? null, []);
+  // What the panel is to bring into sight after the next render: a selection's details. An
+  // approval that is opened is shown at once, and wins over the details of the box that asks.
+  const showDetail = useRef(false);
+  const pick = useCallback((id: string | null) => {
+    showDetail.current = id !== null;
+    setPicked(id);
+  }, []);
+  const openApproval = useCallback((id: string) => {
+    const card = cards.current.get(id);
+    if (card === undefined) return;
+    showDetail.current = false;
+    if (typeof card.scrollIntoView === 'function') card.scrollIntoView({ block: 'nearest' });
+    // The card itself takes the keyboard, never one of its buttons: a key that is still held
+    // down, or pressed twice, must not allow what has not been read.
+    card
+      .querySelector<HTMLElement>('[data-testid="approval-card"]')
+      ?.focus({ preventScroll: true });
+  }, []);
+  useEffect(() => {
+    if (!showDetail.current || selected === null || slot === null) return;
+    showDetail.current = false;
+    if (typeof slot.scrollIntoView === 'function') slot.scrollIntoView({ block: 'nearest' });
+  });
+  const shelfToggle = useRef<HTMLButtonElement>(null);
+  const closeShelf = useCallback(() => {
+    setShelfOpen(false);
+    shelfToggle.current?.focus({ preventScroll: true });
+  }, []);
+  // Escape closes what is open on the stage before it leaves the stage.
+  useEffect(() => {
+    escapeRef.current = () => {
+      if (selected !== null) {
+        pick(null);
+        return true;
+      }
+      if (!wide && shelfOpen) {
+        closeShelf();
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      escapeRef.current = null;
+    };
+  }, [escapeRef, selected, wide, shelfOpen, closeShelf, pick]);
+
+  const modes = (
+    <div className="ls-seg" role="group" aria-label="見方">
+      <button
+        type="button"
+        aria-pressed={mode === 'graph'}
+        data-testid="live-stage-mode-graph"
+        onClick={() => onMode('graph')}
+      >
+        つながりで見る
+      </button>
+      <button
+        type="button"
+        aria-pressed={mode === 'time'}
+        data-testid="live-stage-mode-time"
+        onClick={() => onMode('time')}
+      >
+        時間で見る
+      </button>
+    </div>
+  );
+  const notes = (
+    <>
+      {motion !== 'none' && ended === null && (
+        <span className="ls-note">
+          {sky.finished === null
+            ? '空は、作業が終わると明けます'
+            : `空の明るさ ＝ 終わった担当の割合（${sky.finished.done} / ${sky.finished.total}）`}
+        </span>
+      )}
+      {!wide && (
+        <button
+          ref={shelfToggle}
+          type="button"
+          className="ls-btn ls-shelf-toggle"
+          data-testid="live-stage-shelf-toggle"
+          aria-expanded={shelfOpen}
+          onClick={() => setShelfOpen((open) => !open)}
+        >
+          届いた成果 <b>{stage.artifacts.length}</b>
+        </button>
+      )}
+    </>
+  );
+
   return (
-    <div className={`ls-view ls-run${waiting ? ' has-approval' : ''}`}>
+    <div
+      className={`ls-view ls-run${waiting ? ' has-approval' : ''}${wide ? ' is-beside' : ' is-over'}${
+        ended === null ? '' : ' is-ended'
+      }`}
+      data-mode={mode}
+    >
       <p className="sr-only" role="status">
         {announcement}
       </p>
@@ -436,6 +678,13 @@ function RunView({
         <div className="ls-title">
           <h2>{stage.title || '無題のタスク'}</h2>
           <p>
+            {ended !== null && (
+              <b className={`ls-eyebrow ${ended.tone}`}>
+                {ended.word}
+                {stage.endedAt === null ? '' : ` · ${clockText(stage.endedAt)}`}
+              </b>
+            )}
+            {ended !== null && ' · '}
             担当 {stage.lanes.length}
             {active === '' ? '' : ` · ${active}`}
             {start === null ? '' : ` · ${clockText(start)} 開始`}
@@ -443,9 +692,9 @@ function RunView({
         </div>
         {waiting && <span className="ls-pill">承認待ち {approvals.length}件</span>}
         <dl className="ls-meters">
-          {start !== null && (
+          {start !== null && (ended === null || stage.endedAt !== null) && (
             <div>
-              <dt>経過</dt>
+              <dt>{ended === null ? '経過' : 'かかった時間'}</dt>
               <dd>{spanText(axisEnd - start)}</dd>
             </div>
           )}
@@ -472,125 +721,192 @@ function RunView({
           </div>
         </dl>
         <div className="ls-actions">
+          {ended !== null && (
+            <button
+              type="button"
+              className="ls-btn is-primary"
+              data-testid="live-stage-hide-graph"
+              onClick={ended.onClose}
+            >
+              {ended.backWord}
+            </button>
+          )}
           {onOpenTeam !== undefined && (
             <button type="button" className="ls-btn" onClick={onOpenTeam}>
               Team を開く
             </button>
           )}
           <BackButton onBack={onBack} />
-          <button
-            type="button"
-            className="ls-btn"
-            data-testid="live-stage-stop"
-            disabled={!canStop}
-            onClick={onStop}
-          >
-            止める
-          </button>
+          {ended === null && (
+            <button
+              type="button"
+              className="ls-btn"
+              data-testid="live-stage-stop"
+              disabled={!canStop}
+              onClick={onStop}
+            >
+              止める
+            </button>
+          )}
         </div>
       </header>
-      {quietNotice !== null && (
+      {/* Over time the silence is said above the lanes. The picture says it on the line of the
+          things to see first, which is always there: a bar that comes and goes would move it. */}
+      {quietNotice !== null && mode === 'time' && (
         <p className="ls-quiet-bar" role="note" data-testid="live-stage-quiet">
           {quietNotice}
         </p>
       )}
-      <div className={`ls-work${few ? ' is-few' : ''}`}>
-        <div className="ls-lanes" ref={lanesRef}>
-          <div className="ls-axis" aria-hidden="true">
-            <span className="ls-axis-hint" />
-            <div className="ls-ticks" ref={ticksRef}>
-              {labels.map((label) => (
-                <span
-                  key={`${label.kind}:${label.text}`}
-                  className={`ls-tick is-${label.kind} at-${label.align}`}
-                  style={{ '--f': label.fraction.toFixed(4) } as CSSProperties}
+      <div className="ls-flow">
+        {/* The lanes over time make room for a panel that lies over them; the picture is moved
+            under it instead. */}
+        <div
+          className="ls-main"
+          style={mode === 'time' && cover > 0 ? { paddingRight: cover } : undefined}
+        >
+          {mode === 'graph' ? (
+            <StageGraph
+              graph={graph}
+              motion={motion}
+              now={now}
+              selectedId={selected}
+              onSelect={pick}
+              approvals={stage.approvals}
+              approvalAnchor={approvalAnchor}
+              onOpenApproval={openApproval}
+              onResume={
+                onResumeJob === undefined || ended !== null
+                  ? undefined
+                  : (_node, resume) => onResumeJob(resume)
+              }
+              resumeWord={resumeWord}
+              detailContainer={slot}
+              coverRight={cover}
+              lead={modes}
+              tail={<span className="ls-tail">{notes}</span>}
+            />
+          ) : (
+            <>
+              <div className="ls-mode-row">{modes}</div>
+              <div
+                className={`ls-lanes${few ? ' is-few' : ''}${
+                  lanesSize.width > 0 && lanesSize.width < 640 ? ' is-narrow' : ''
+                }`}
+                ref={lanesRef}
+              >
+                <div className="ls-axis" aria-hidden="true">
+                  <span className="ls-axis-hint" />
+                  <div className="ls-ticks" ref={ticksRef}>
+                    {labels.map((label) => (
+                      <span
+                        key={`${label.kind}:${label.text}`}
+                        className={`ls-tick is-${label.kind} at-${label.align}`}
+                        style={{ '--f': label.fraction.toFixed(4) } as CSSProperties}
+                      >
+                        {label.text}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <ul
+                  className={`ls-rows${compact ? ' is-compact' : ''}`}
+                  aria-label="担当ごとの進み具合"
+                  data-stage-rows
+                  data-stage-text
+                  style={{ '--rh': `${rowHeight}px` } as CSSProperties}
+                  onScroll={onLayout}
                 >
-                  {label.text}
-                </span>
-              ))}
-            </div>
-          </div>
-          <ul
-            className={`ls-rows${compact ? ' is-compact' : ''}`}
-            aria-label="担当ごとの進み具合"
-            data-stage-rows
-            data-stage-text
-            style={{ '--rh': `${rowHeight}px` } as CSSProperties}
-            onScroll={onLayout}
-          >
-            {stage.lanes.map((lane) => (
-              <LaneRow
-                key={lane.id}
-                id={lane.id}
-                name={names.get(lane.id) ?? lane.name}
-                model={laneModelText(lane)}
-                status={lane.status}
-                statusText={laneStatusText(lane, waitingLanes.has(lane.id))}
-                timeText={laneTimeText(lane, axisEnd)}
-                quiet={quietText(silentSince(lane), now)}
-                latest={lane.latest}
-                lastMark={rowHeight >= 88 ? lastMarkText(lane) : ''}
-                tall={rowHeight >= 72}
-                open={openLane === lane.id}
-                onToggle={toggleLane}
-              />
-            ))}
-          </ul>
-          {logLane !== null && (
-            <section
-              className="ls-log"
-              aria-label={`${names.get(logLane.id) ?? ''}の直近の活動`}
-              data-stage-text
-            >
-              <h3>直近の活動</h3>
-              {logMarks.length === 0 ? (
-                <p>まだ記録がありません。</p>
-              ) : (
-                <ol>
-                  {logMarks.map((mark, index) => (
-                    <li key={`${mark.kind}:${mark.at}:${index}`}>
-                      <time>{clockText(mark.at)}</time>
-                      <span>{markText(mark)}</span>
-                    </li>
+                  {stage.lanes.map((lane) => (
+                    <LaneRow
+                      key={lane.id}
+                      id={lane.id}
+                      name={names.get(lane.id) ?? lane.name}
+                      model={laneModelText(lane)}
+                      status={lane.status}
+                      statusText={laneStatusText(lane, waitingLanes.has(lane.id))}
+                      timeText={laneTimeText(lane, axisEnd)}
+                      quiet={ended === null ? quietText(silentSince(lane), now) : ''}
+                      latest={lane.latest}
+                      lastMark={rowHeight >= 88 ? lastMarkText(lane) : ''}
+                      tall={rowHeight >= 72}
+                      open={openLane === lane.id}
+                      onToggle={toggleLane}
+                    />
                   ))}
-                </ol>
-              )}
-            </section>
+                </ul>
+                {logLane !== null && (
+                  <section
+                    className="ls-log"
+                    aria-label={`${names.get(logLane.id) ?? ''}の直近の活動`}
+                    data-stage-text
+                  >
+                    <h3>直近の活動</h3>
+                    {logMarks.length === 0 ? (
+                      <p>まだ記録がありません。</p>
+                    ) : (
+                      <ol>
+                        {logMarks.map((mark, index) => (
+                          <li key={`${mark.kind}:${mark.at}:${index}`}>
+                            <time>{clockText(mark.at)}</time>
+                            <span>{markText(mark)}</span>
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                  </section>
+                )}
+              </div>
+              <div className="ls-foot">
+                {!compact && (
+                  <span className="ls-note" aria-hidden="true">
+                    {'線の印：｜ファイル\u3000●コマンド（×はエラー終了）\u3000◆画像' +
+                      (quietest === null ? '' : '\u3000点線は反応のない間')}
+                  </span>
+                )}
+                <span className="ls-tail">{notes}</span>
+              </div>
+            </>
           )}
         </div>
-        <aside className="ls-side">
+        <aside className={`ls-side${panelOpen ? '' : ' is-shut'}`}>
           {waiting && (
-            <section className="ls-approvals" aria-label="承認待ち" data-stage-approval>
+            <section
+              className="ls-approvals"
+              aria-label="承認待ち"
+              {...(wide && mode === 'time' ? { 'data-stage-approval': '' } : {})}
+            >
               <h3 className="ls-eyebrow is-wait">承認待ち {approvals.length}件</h3>
               {approvals.map((approval) => (
-                <ApprovalCard
+                <div
                   key={approval.id}
-                  approval={approval}
-                  busy={resolving[approval.id] === true}
-                  onDecision={(decision, userInputSelection, grantScope) =>
-                    onDecision(approval.id, decision, userInputSelection, grantScope)
-                  }
-                />
+                  className="ls-approval"
+                  ref={(element) => {
+                    if (element === null) cards.current.delete(approval.id);
+                    else cards.current.set(approval.id, element);
+                  }}
+                >
+                  <ApprovalCard
+                    approval={approval}
+                    busy={resolving[approval.id] === true}
+                    onDecision={(decision, userInputSelection, grantScope) =>
+                      onDecision(approval.id, decision, userInputSelection, grantScope)
+                    }
+                  />
+                </div>
               ))}
             </section>
           )}
-          <Shelf stage={stage} names={names} large={few} />
+          {/* Where the picture puts the details of what is selected. */}
+          <div className="ls-detail-slot" ref={setSlot} />
+          {(wide || shelfOpen) && (
+            <Shelf
+              stage={stage}
+              names={names}
+              large={few && wide}
+              onClose={wide ? undefined : closeShelf}
+            />
+          )}
         </aside>
-      </div>
-      <div className="ls-foot">
-        {!compact && (
-          <span className="ls-note" aria-hidden="true">
-            {'線の印：｜ファイル\u3000●コマンド（×はエラー終了）\u3000◆画像' +
-              (quietest === null ? '' : '\u3000点線は反応のない間')}
-          </span>
-        )}
-        {motion !== 'none' && (
-          <span className="ls-note">
-            {sky.finished === null
-              ? '空は、作業が終わると明けます'
-              : `空の明るさ ＝ 終わった担当の割合（${sky.finished.done} / ${sky.finished.total}）`}
-          </span>
-        )}
       </div>
     </div>
   );
@@ -727,10 +1043,13 @@ function Shelf({
   stage,
   names,
   large,
+  onClose,
 }: {
   stage: LiveStageState;
   names: ReadonlyMap<string, string>;
   large: boolean;
+  /** Given where the shelf was opened by the person and can be put away again. */
+  onClose?: (() => void) | undefined;
 }) {
   const { artifacts, counts } = stage;
   const fresh = useFreshIds(useMemo(() => artifacts.map(({ id }) => id), [artifacts]));
@@ -746,6 +1065,11 @@ function Shelf({
         <span>
           画像 {counts.images} · ファイル {counts.files} · コマンド {counts.checks}
         </span>
+        {onClose !== undefined && (
+          <button type="button" className="ls-btn ls-shelf-close" onClick={onClose}>
+            閉じる
+          </button>
+        )}
       </header>
       {shown.length > 0 && (
         <>
@@ -905,7 +1229,7 @@ const DENSE_GROUPS = 8;
 const GROUP_LIMIT = 120;
 
 function fileLimit(groups: number): number {
-  return groups <= 2 ? 10 : groups <= 4 ? 6 : groups <= DENSE_GROUPS ? 4 : 2;
+  return groups <= 2 ? 10 : groups <= 6 ? 5 : groups <= DENSE_GROUPS ? 4 : 2;
 }
 
 /** What was made, under who made it: the changed files of each lane. */
@@ -932,7 +1256,7 @@ function FileGroups({
         {!solo && <span>担当ごと</span>}
       </h3>
       <div
-        className={`ls-groups${groups.length > DENSE_GROUPS ? ' is-dense' : roomy && groups.length <= 4 ? ' is-roomy' : ''}`}
+        className={`ls-groups${groups.length > DENSE_GROUPS ? ' is-dense' : roomy && groups.length <= 2 ? ' is-roomy' : ''}`}
       >
         {shown.map(({ by, files }) => {
           const name = by === null ? '担当の記録なし' : (names.get(by) ?? '担当の記録なし');
@@ -977,7 +1301,8 @@ function DoneView({
   onOpenTeam,
   now,
   small,
-}: ViewProps & { small: boolean }) {
+  onShowGraph,
+}: ViewProps & { small: boolean; onShowGraph: () => void }) {
   const axisEnd = stageAxisEnd(stage, now);
   const names = useMemo(() => laneNames(stage), [stage]);
   // The newest image leads, and is the largest thing on the stage.
@@ -1009,6 +1334,7 @@ function DoneView({
             {stage.endedAt === null ? '' : ` · ${clockText(stage.endedAt)}`}
           </b>
           <div className="ls-actions">
+            <ShowGraphButton onShowGraph={onShowGraph} />
             {onOpenTeam !== undefined && (
               <button type="button" className="ls-btn" onClick={onOpenTeam}>
                 Team を開く
@@ -1073,7 +1399,7 @@ function DoneView({
             {crew.map((lane) => {
               const name = names.get(lane.id) ?? lane.name;
               return (
-                <li key={lane.id} title={`${name}（${laneModelText(lane)}）`}>
+                <li key={lane.id} title={[name, laneModelText(lane)].filter(Boolean).join(' · ')}>
                   <b>{name}</b>
                   <em className={`is-${lane.status ?? 'unknown'}`}>
                     {laneStatusText(lane, false)}
@@ -1105,7 +1431,14 @@ function DoneView({
   );
 }
 
-function StoppedView({ stage, onBack, onResume, onOpenTeam, now }: ViewProps) {
+function StoppedView({
+  stage,
+  onBack,
+  onResume,
+  onOpenTeam,
+  now,
+  onShowGraph,
+}: ViewProps & { onShowGraph: () => void }) {
   const axisEnd = stageAxisEnd(stage, now);
   const names = useMemo(() => laneNames(stage), [stage]);
   const failed = stage.phase === 'failed';
@@ -1154,6 +1487,7 @@ function StoppedView({ stage, onBack, onResume, onOpenTeam, now }: ViewProps) {
             {stage.endedAt === null ? '' : ` · ${clockText(stage.endedAt)}`}
           </b>
           <div className="ls-actions">
+            <ShowGraphButton onShowGraph={onShowGraph} />
             {onOpenTeam !== undefined && !paused && (
               <button type="button" className="ls-btn" onClick={onOpenTeam}>
                 Team を開く
