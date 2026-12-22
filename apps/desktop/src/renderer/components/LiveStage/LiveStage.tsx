@@ -959,7 +959,7 @@ const LaneRow = memo(function LaneRow({
         onClick={() => onToggle(id)}
       >
         {/* The name comes first and takes the room; cut short, it is whole in its title. */}
-        <span className="ls-who" title={[name, model].filter(Boolean).join(' · ')}>
+        <span className="ls-who" title={model === '' ? name : `${name}（${model}）`}>
           <b>{name}</b>
           {model !== '' && <span>{model}</span>}
         </span>
