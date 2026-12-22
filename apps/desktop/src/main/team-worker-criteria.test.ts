@@ -639,7 +639,7 @@ describe('a criterion that holds a value', () => {
   it('is given to the Worker masked, and a type keeps its words', () => {
     const prompt = workerCriteriaPrompt([hidden, typed]);
     expect(prompt).not.toContain('changeme');
-    expect(prompt).toContain('2. Login 型に password\uff1a string を足す');
+    expect(prompt).toContain(`2. ${typed}\n`);
   });
 
   it('is never met by a report about the masked text, and the Leader is told why', () => {

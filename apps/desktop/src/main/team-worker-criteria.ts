@@ -49,9 +49,13 @@ const MAX_QUOTED_LENGTH = 200;
 
 /**
  * The numbered done criteria and the report format, appended to a Worker prompt. Empty when the
- * task has no criteria, which leaves nothing to report. Values are masked, as in the whole prompt.
+ * task has no criteria, which leaves nothing to report. Values are masked, as in the whole prompt;
+ * `teamText` is `scannedTeamText` in the copy the secret scan reads.
  */
-export function workerCriteriaPrompt(doneCriteria: readonly string[]): string {
+export function workerCriteriaPrompt(
+  doneCriteria: readonly string[],
+  teamText: (text: string) => string = sendableTeamText,
+): string {
   if (doneCriteria.length === 0) return '';
   const count = doneCriteria.length;
   const example = [
@@ -60,7 +64,7 @@ export function workerCriteriaPrompt(doneCriteria: readonly string[]): string {
   ];
   return [
     '完了条件（Leaderが決めたものです。番号で報告してください）:',
-    ...doneCriteria.map((criterion, index) => `${index + 1}. ${sendableTeamText(criterion)}`),
+    ...doneCriteria.map((criterion, index) => `${index + 1}. ${teamText(criterion)}`),
     '',
     count === 1
       ? '最終回答の最後に、次の形式の ```json ブロックを1つだけ置き、完了条件1について報告してください。'

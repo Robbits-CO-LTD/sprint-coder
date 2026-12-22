@@ -470,7 +470,8 @@ function withoutHiddenText(
  * in the file, so a patch that adds one is refused before anything is written. Lines are compared,
  * not counts: one mask must not be traded for another. A new file, and a file that was shown as it
  * is, may hold the text for its own reasons, unless the same patch deletes a file with a secret: then
- * the mask would be all that is left of the value.
+ * the mask would be all that is left of the value. A line of such a file that itself holds the text may
+ * move: once in the whole patch, to a file that does not have it already, whatever the order.
  */
 function assertNoRedactionWrittenBack(
   plan: Awaited<ReturnType<typeof prepareStructuredPatch>>,
@@ -485,20 +486,38 @@ function assertNoRedactionWrittenBack(
   const deleted = plan.operations.flatMap(({ path, preImage, postImage }) =>
     preImage !== null && postImage === null && hidden(preImage, path) ? [preImage] : [],
   );
-  const moved = deleted.flatMap(masked);
-  for (const { path, preImage, postImage } of plan.operations) {
-    if (postImage === null || (preImage === null && deleted.length === 0)) continue;
-    const before = [...masked(preImage ?? ''), ...moved];
-    const added = masked(postImage).some((line) => {
-      const index = before.indexOf(line);
-      if (index >= 0) before.splice(index, 1);
+  /** The lines of `lines` that `held` does not have, each of its lines counted once. */
+  const missing = (lines: readonly string[], held: readonly string[]): string[] => {
+    const left = [...held];
+    return lines.filter((line) => {
+      const index = left.indexOf(line);
+      if (index >= 0) left.splice(index, 1);
       return index < 0;
     });
-    if (!added) continue;
-    if (preImage !== null && hidden(preImage, path))
-      throw new WorkspacePatchRejection(HIDDEN_LINE_MESSAGE);
-    if (deleted.length > 0) throw new WorkspacePatchRejection(MOVED_MASK_MESSAGE);
-  }
+  };
+  const added = plan.operations.flatMap(({ path, preImage, postImage }) =>
+    postImage === null
+      ? []
+      : missing(masked(postImage), masked(preImage ?? '')).map((line) => ({
+          line,
+          path,
+          preImage,
+        })),
+  );
+  const refused = new Set(
+    missing(
+      added.map(({ line }) => line),
+      deleted.flatMap(masked),
+    ),
+  );
+  if (
+    added.some(
+      ({ line, path, preImage }) =>
+        refused.has(line) && preImage !== null && hidden(preImage, path),
+    )
+  )
+    throw new WorkspacePatchRejection(HIDDEN_LINE_MESSAGE);
+  if (deleted.length > 0 && refused.size > 0) throw new WorkspacePatchRejection(MOVED_MASK_MESSAGE);
 }
 
 function assertApprovedBatchTargets(

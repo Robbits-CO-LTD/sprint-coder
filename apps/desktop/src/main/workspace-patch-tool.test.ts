@@ -1163,6 +1163,83 @@ describe('writing a mask back', () => {
     expect(applied).toHaveLength(count);
   });
 
+  const MASK_LINE = '# a [REDACTED] b\n';
+  it.each([
+    ['refuses one deleted mask in two new files', 0, 'region=osaka\n', ['new.txt', 'b.txt']],
+    [
+      'refuses one deleted mask in a new file and a file that lacks it',
+      0,
+      'region=osaka\n',
+      ['new.txt', 'c.txt'],
+    ],
+    ['counts the mask a file already holds as its own', 1, MASK_LINE, ['new.txt', 'c.txt']],
+  ] as const)('%s, in any order', async (_label, count, held, targets) => {
+    const outcomes = new Set<string>();
+    for (const order of [
+      [0, 1, 2],
+      [0, 2, 1],
+      [1, 0, 2],
+      [1, 2, 0],
+      [2, 0, 1],
+      [2, 1, 0],
+    ]) {
+      const { workspace, identity, deps, applied } = await harness(MASK_LINE + SECRET);
+      await writeFile(join(workspace, 'src', 'c.txt'), `${held}zone=first\n`);
+      const guard = (name: string, operation: 'read' | 'write') =>
+        createPathGuard({
+          rootId: 'root-a',
+          workspacePath: workspace,
+          expectedRootIdentityDigest: identity.rootIdentityDigest,
+          targetPath: `src/${name}`,
+          operation,
+        });
+      const revision = async (name: string) =>
+        (
+          await deps.revisions.readGuarded({
+            owner: context,
+            guard: await guard(name, 'read'),
+            policyEpoch: 1,
+          })
+        ).reference;
+      const operations = [
+        { kind: 'delete', path: 'src/a.txt', revision: await revision('a.txt') },
+        ...(await Promise.all(
+          targets.map(async (name) =>
+            name === 'c.txt'
+              ? {
+                  kind: 'update',
+                  path: 'src/c.txt',
+                  revision: await revision(name),
+                  edits: [
+                    {
+                      oldText: `${held}zone=first`,
+                      newText: `${MASK_LINE}zone=second`,
+                    },
+                  ],
+                }
+              : { kind: 'add', path: `src/${name}`, content: MASK_LINE },
+          ),
+        )),
+      ];
+      const guards = await Promise.all(['a.txt', ...targets].map((name) => guard(name, 'write')));
+      outcomes.add(
+        await executeWorkspacePatchBatch(
+          { operations: order.map((index) => operations[index]) },
+          context,
+          deps,
+          guards,
+        ).then(
+          () => 'applied',
+          (error: Error) => `${error.name}: ${error.message}`,
+        ),
+      );
+      expect(applied).toHaveLength(count);
+    }
+    expect([...outcomes]).toEqual([
+      count === 1 ? 'applied' : expect.stringMatching(/^WorkspacePatchRejection: .*削除/u),
+    ]);
+  });
+
   it('still creates a new file that holds the text', async () => {
     const { deps, applied, createGuard } = await harness();
     await executeWorkspaceCreateFile(

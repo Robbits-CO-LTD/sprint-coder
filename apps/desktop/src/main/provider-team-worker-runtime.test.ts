@@ -17,6 +17,7 @@ import {
 import { SCREENSHOT_PICTURE_UNAVAILABLE } from './desktop-control-screenshot';
 import { WorkerEgressDeniedError } from './team-coordinator';
 import { assessProviderEgressDisclosure } from './provider-disclosure-classifier';
+import { authorizeOfficialApiProviderEgress } from './provider-egress';
 import { normalizeGeminiContentStream } from './gemini-content-stream';
 
 const connection: ProviderConnection = {
@@ -235,8 +236,8 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
         { name: 'team_send_message', description: 'send', inputSchema: { type: 'object' } },
       ],
       executeManagerTool: vi.fn(async () => ({ report: 'password: hunter22 を直しました' })),
-      authorizeEgress: ({ prompt }) =>
-        assessProviderEgressDisclosure(prompt).classification === 'safe',
+      authorizeEgress: ({ scanText }) =>
+        assessProviderEgressDisclosure(scanText).classification === 'safe',
     });
     const result = await adapter.execute({
       worker: providerWorker(),
@@ -266,16 +267,124 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
       },
     };
     const adapter = controlledProviderAdapter(runtime, {
-      authorizeEgress: ({ prompt }) =>
-        assessProviderEgressDisclosure(prompt).classification === 'safe',
+      authorizeEgress: ({ scanText }) =>
+        assessProviderEgressDisclosure(scanText).classification === 'safe',
     });
     await adapter.execute({
       worker: providerWorker(),
       envelope,
       content: '「`password: string` を足しました。」 DB_PASSWORD=hunter22 で試す',
     });
-    expect(prompts[0]).toContain('`password\uff1a string` を足しました');
+    expect(prompts[0]).toContain('`password: string` を足しました');
     expect(prompts[0]).not.toContain('hunter22');
+  });
+
+  it('sends the texts of the Team unchanged, and hides only harmless signs from the scan', async () => {
+    const texts = {
+      objective: 'Login 型に password: string を足す',
+      content: '`password: string` を足す。\napiKey: process.env.API_KEY',
+      received: 'token: string を渡す',
+      reported: 'secret: string を足しました。',
+      criterion: '型に password: string がある',
+      summary: 'token: string のまま\n',
+    };
+    const requests: ProviderExecutionRequest[] = [];
+    const gate = vi.fn();
+    const runtime: ProviderRuntime = {
+      verify: vi.fn(),
+      listModels: vi.fn(),
+      cancel: vi.fn(),
+      async *execute(_connection, request) {
+        requests.push(structuredClone(request));
+        if (requests.length === 1) {
+          yield { type: 'output_delta', text: 'password: string を見ます。' };
+          yield { type: 'tool_call', callId: 'ask', name: 'team_send_message', input: {} };
+          yield { type: 'completed', stopReason: 'tool_calls' };
+          return;
+        }
+        yield { type: 'output_delta', text: 'Done' };
+        yield { type: 'completed', stopReason: 'completed' };
+      },
+    };
+    const fragment = (source: 'compaction' | 'background') => ({
+      id: source,
+      taskId: 'task-1',
+      source,
+      trust: 'assistant' as const,
+      tokenEstimate: 1,
+      content: texts.summary,
+      createdAt: '2026-09-10T00:00:00.000Z',
+      messageId: null,
+    });
+    const adapter = controlledProviderAdapter(runtime, {
+      workerTools: [
+        { name: 'team_send_message', description: 'send', inputSchema: { type: 'object' } },
+      ],
+      executeManagerTool: vi.fn(async () => ({ ok: true })),
+      contextFor: () => ({
+        fragments: [fragment('compaction'), fragment('background')],
+        projectItems: [],
+        projectSnapshotDigest: null,
+        usageEvents: [],
+        compacted: true,
+      }),
+      authorizeEgress: ({ prompt, scanText, context, executionId }) => {
+        gate(prompt, scanText);
+        return authorizeOfficialApiProviderEgress(
+          {
+            broker: {
+              evaluate: ({ request }: { request: { resource: { secretScan: string } } }) =>
+                request.resource.secretScan === 'clean'
+                  ? { decision: 'allow', permit: {} }
+                  : { decision: 'deny' },
+              revalidate: () => ({ valid: true }),
+            } as never,
+            task: { id: 'task-1', localOnly: false } as never,
+            turnId: executionId,
+            prompt,
+            scanText,
+            context,
+            now: '2026-09-10T00:00:00.000Z',
+          },
+          'openai',
+        ).allowed;
+      },
+    });
+    await adapter.execute({
+      worker: {
+        ...providerWorker(),
+        objective: texts.objective,
+        contextInheritancePolicy: 'full_fork',
+      },
+      envelope,
+      content: texts.content,
+      priorConversation: [
+        { direction: 'received', role: 'Leader', content: texts.received },
+        { direction: 'sent', role: 'Leader', content: texts.reported },
+      ] as never,
+      doneCriteria: [texts.criterion],
+    });
+    expect(requests).toHaveLength(2);
+    for (const [index, { messages }] of requests.entries()) {
+      const sent = workerPromptOf({ messages } as ProviderExecutionRequest);
+      for (const text of [
+        `目的: ${texts.objective}\n`,
+        `依頼: ${texts.content}\n`,
+        `]\n${texts.received}\n`,
+        `]\n${texts.reported}\n`,
+        `1. ${texts.criterion}\n`,
+      ])
+        expect(sent).toContain(text);
+      expect(JSON.stringify(messages)).not.toMatch(/[\uff1a\uff1d]/u);
+      const [prompt, scanText] = gate.mock.calls[index]! as [string, string];
+      // The gate audits the texts that go out.
+      expect((JSON.parse(prompt) as typeof messages).map(({ content }) => content)).toEqual(
+        messages.map(({ content }) => content),
+      );
+      const signs = (text: string) => text.replace(/[:=]+|[\uff1a\uff1d]/gu, '#');
+      expect(scanText).not.toBe(prompt);
+      expect(signs(scanText)).toBe(signs(prompt));
+    }
   });
 
   it('waits for an in-flight Team tool and model lease cleanup before confirming stop', async () => {

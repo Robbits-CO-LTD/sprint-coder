@@ -829,6 +829,7 @@ import {
   authorizeOfficialApiProviderEgress,
   describeProviderEgressDenial,
   providerMessagesForEgressPolicy,
+  providerMessagesForEgressScan,
   dispatchAfterCodexProviderEgress,
   dispatchAfterClaudeProviderEgress,
   dispatchAfterGrokProviderEgress,
@@ -1941,6 +1942,7 @@ export class IpcRouter {
         context,
         knownWorkspaceRoots,
         knownWorkspaceLabels,
+        scanText,
       ) => {
         const authorize =
           kind === 'grok'
@@ -1953,6 +1955,7 @@ export class IpcRouter {
           task: this.persistence.getTask(taskId),
           turnId,
           prompt,
+          scanText,
           // Exactly the roots Main handed this Worker — its Task root and its isolation worktree,
           // already canonicalized by the runtime. The Task's other roots were never given to this
           // dispatch, so exempting them would widen the secret scan's blind spot for nothing.
@@ -2012,6 +2015,7 @@ export class IpcRouter {
         executionId,
         connection,
         prompt,
+        scanText,
         attachment,
         context,
         knownWorkspaceRoots,
@@ -2023,6 +2027,7 @@ export class IpcRouter {
             task: this.persistence.getTask(worker.taskId),
             turnId: executionId,
             prompt,
+            scanText,
             ...(attachment
               ? {
                   attachmentManifestDigest: attachment.manifestDigest,
@@ -11843,12 +11848,17 @@ export class IpcRouter {
           messages: providerMessagesForEgressPolicy(dispatchRound.messages),
           tools: dispatchRound.tools,
         });
+        const initialScanText = JSON.stringify({
+          messages: providerMessagesForEgressScan(dispatchRound.messages),
+          tools: dispatchRound.tools,
+        });
         const initialEgress = authorizeOfficialApiProviderEgress(
           {
             broker: this.permissionBroker,
             task: this.persistence.getTask(taskId),
             turnId: started.turnId,
             prompt: initialPolicyPayload,
+            scanText: initialScanText,
             knownWorkspaceRoots: started.workspaceSet.roots.map((root) => root.path),
             knownWorkspaceLabels: workspaceRootLabels(started.workspaceSet.roots),
             context,
@@ -11958,6 +11968,10 @@ export class IpcRouter {
               turnId: started.turnId,
               prompt: JSON.stringify({
                 messages: providerMessagesForEgressPolicy(dispatchRound.messages),
+                tools: dispatchRound.tools,
+              }),
+              scanText: JSON.stringify({
+                messages: providerMessagesForEgressScan(dispatchRound.messages),
                 tools: dispatchRound.tools,
               }),
               context,

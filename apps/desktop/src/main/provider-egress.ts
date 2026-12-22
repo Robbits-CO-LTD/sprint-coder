@@ -115,25 +115,18 @@ export function modelOutputForEgressScan(value: unknown): unknown {
   return mapStrings(value, (text) => textForEgressScan(text, 'model'));
 }
 
-/** Normalize Provider-owned transport values before scanning the egress policy projection. */
+/** The messages with Provider-owned transport values normalized. Their texts are the ones sent. */
 export function providerMessagesForEgressPolicy(
   messages: ProviderExecutionRequest['messages'],
 ): readonly unknown[] {
   return messages.map((message) => ({
     ...message,
-    ...(message.role === 'assistant'
-      ? { content: textForEgressScan(message.content, 'model') }
-      : {}),
-    ...(message.role === 'tool'
-      ? { content: toolResultForEgressScan(message.toolName, message.content) }
-      : {}),
     ...(message.toolCallId === undefined ? {} : { toolCallId: 'provider-tool-call-id' }),
     ...(message.toolCalls === undefined
       ? {}
       : {
           toolCalls: message.toolCalls.map((toolCall) => ({
             ...toolCall,
-            input: modelOutputForEgressScan(toolCall.input),
             callId: 'provider-tool-call-id',
           })),
         }),
@@ -146,6 +139,31 @@ export function providerMessagesForEgressPolicy(
           })),
         }),
   }));
+}
+
+/** The same messages as the secret scan reads them (`ProviderEgressInput.scanText`). */
+export function providerMessagesForEgressScan(
+  messages: ProviderExecutionRequest['messages'],
+): readonly unknown[] {
+  return providerMessagesForEgressPolicy(
+    messages.map((message) => ({
+      ...message,
+      ...(message.role === 'assistant'
+        ? { content: textForEgressScan(message.content, 'model') }
+        : {}),
+      ...(message.role === 'tool'
+        ? { content: toolResultForEgressScan(message.toolName, message.content) }
+        : {}),
+      ...(message.toolCalls === undefined
+        ? {}
+        : {
+            toolCalls: message.toolCalls.map((toolCall) => ({
+              ...toolCall,
+              input: modelOutputForEgressScan(toolCall.input) as typeof toolCall.input,
+            })),
+          }),
+    })),
+  );
 }
 
 export type ProviderEgressInput = {
@@ -279,22 +297,29 @@ function knownRootsDigest(
 }
 
 /**
- * What the secret scan reads. The model's own earlier answers come back in the history, and code
- * quoted there is judged as code: in their own fragments, and in the prompt only where the payload
- * carries the whole answer as one JSON string. The user's words are scanned as they are, even where
+ * What the secret scan reads. The model's own earlier texts come back in the context (its answers, a
+ * summary, a background result), and code quoted there is judged as code: in their own fragments, and
+ * in the prompt only where the payload carries the whole text as one JSON string, or as the `data`
+ * of a background message. The user's words are scanned as they are, even where
  * they repeat an answer (`DB_PASSWORD=` filled in with a real value).
  */
 function contentForSecretScan({ prompt, scanText, context }: ProviderEgressInput): string {
   let scanned = scanText ?? prompt;
-  const fragments = context.fragments.map(({ source, trust, content }) => {
-    if (source !== 'history' || trust !== 'assistant') return content;
+  const fragments = context.fragments.map(({ trust, content }) => {
+    if (trust !== 'assistant') return content;
     const judged = textForEgressScan(content, 'model');
     if (judged !== content)
-      scanned = scanned.replaceAll(JSON.stringify(content), () => JSON.stringify(judged));
+      scanned = scanned
+        .replaceAll(JSON.stringify(content), () => JSON.stringify(judged))
+        .replaceAll(dataInMessage(content), () => dataInMessage(judged));
     return judged;
   });
   return [scanned, ...fragments, ...context.projectItems.map((item) => item.content)].join('\n');
 }
+
+/** `{"data":…}` inside a message, which is escaped once more in the request. */
+const dataInMessage = (data: string): string =>
+  JSON.stringify(JSON.stringify({ data })).slice(1, -1);
 
 function authorizeProviderEgress(
   input: ProviderEgressInput,

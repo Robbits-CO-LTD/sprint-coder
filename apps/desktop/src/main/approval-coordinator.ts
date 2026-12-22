@@ -610,6 +610,8 @@ export class ApprovalCoordinator {
     const specDigest = facts.specDigest;
     const resource = facts.resourceSet;
     const operation = facts.operation;
+    // Read before the card exists: nothing may fail between saving it and telling the person.
+    const preset = this.options.accessPresetFor?.(request.context.taskId);
     const persisted = this.options.persistence.requestApproval({
       id: approvalId,
       taskId: request.context.taskId,
@@ -705,7 +707,7 @@ export class ApprovalCoordinator {
         };
         this.waiters.set(persistedId, waiter);
         this.attachSettler(persistedId, waiter, settler);
-        this.startAnswerClock(persistedId, waiter);
+        this.startAnswerClock(persistedId, waiter, preset);
         // Persistence commits before this notification; the waiter is installed before Renderer can reply.
         this.options.publish(persisted.approval, persisted.event);
       }
@@ -718,8 +720,11 @@ export class ApprovalCoordinator {
    * Under Auto and Full access the person chose not to be asked, so a card nobody answers must not
    * hold the Turn. Under Ask it waits for as long as it takes.
    */
-  private startAnswerClock(approvalId: string, waiter: Waiter): void {
-    const preset = this.options.accessPresetFor?.(waiter.taskId);
+  private startAnswerClock(
+    approvalId: string,
+    waiter: Waiter,
+    preset: AccessPreset | undefined,
+  ): void {
     if (preset !== 'auto' && preset !== 'full') return;
     const question = waiter.request.entry.providerName === 'request_user_input';
     waiter.clock = setTimeout(

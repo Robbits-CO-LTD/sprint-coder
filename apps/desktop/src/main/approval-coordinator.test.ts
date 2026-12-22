@@ -301,7 +301,7 @@ function createHarness(input?: {
     callId: string,
   ) => Readonly<{ label: string; colorIndex?: number }> | undefined;
   /** The Task's stored access preset. Omitted, the coordinator is told none, as a fail-closed Main. */
-  accessPreset?: AccessPreset;
+  accessPreset?: AccessPreset | (() => AccessPreset);
   /**
    * Whether Full access was accepted on the confirmation that names desktop control. Defaults to
    * true wherever a preset is given.
@@ -336,7 +336,10 @@ function createHarness(input?: {
     ...(accessPreset === undefined
       ? {}
       : {
-          accessPresetFor: () => accessPreset ?? ('ask' as const),
+          accessPresetFor: () =>
+            typeof accessPreset === 'function'
+              ? accessPreset()
+              : (accessPreset ?? ('ask' as const)),
         }),
     publish: (approval: StoredApproval) => {
       persistence.timeline.push(`published:${approval.id}`);
@@ -3770,6 +3773,26 @@ describe('ApprovalCoordinator closing a card nobody answers', () => {
     expect(() => harness.coordinator.resolve(resolveCommand(card, 'allow_task'))).toThrow();
     expect(harness.persistence.grants).toEqual([]);
     expect(settled).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('leaves no card, waiter or listener behind when the preset cannot be read', async () => {
+    const harness = createHarness({
+      accessPreset: () => {
+        throw new Error('database is closed');
+      },
+    });
+    const controller = new AbortController();
+    const listen = vi.spyOn(controller.signal, 'addEventListener');
+    await expect(
+      harness.coordinator.authorizeTool(request('approval_fetch'), { signal: controller.signal }),
+    ).rejects.toThrow('database is closed');
+    expect(harness.persistence.approvals.size).toBe(0);
+    expect((harness.coordinator as unknown as { waiters: Map<string, unknown> }).waiters.size).toBe(
+      0,
+    );
+    expect(listen).not.toHaveBeenCalled();
+    expect(harness.published).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
   });
 

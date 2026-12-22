@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   formatProviderToolResult,
   providerToolErrorContent,
@@ -11,9 +11,14 @@ import { GraphRenderFailure } from './graph-render-failure';
 import {
   assessProviderDisclosure,
   assessProviderEgressDisclosure,
+  scannedTeamText,
   sendableTeamText,
 } from './provider-disclosure-classifier';
-import { providerMessagesForEgressPolicy } from './provider-egress';
+import {
+  authorizeOfficialApiProviderEgress,
+  providerMessagesForEgressScan,
+} from './provider-egress';
+import { serializeCliExecutionPayload } from '../runtime-host/execution-payload';
 
 const content = 'def example():\n\treturn "quoted"\n# Preserve literal \\n';
 const read = {
@@ -258,7 +263,7 @@ describe('a tool result carried by the next API send', () => {
   const scan = (toolName: string, output: string) =>
     assessProviderEgressDisclosure(
       JSON.stringify({
-        messages: providerMessagesForEgressPolicy([
+        messages: providerMessagesForEgressScan([
           { role: 'tool', toolCallId: 'call', toolName, content: output },
         ]),
       }),
@@ -354,7 +359,7 @@ describe('a tool result carried by the next API send', () => {
     expect(call.input.edits[0]!.newText).toContain('test-token');
     expect(
       assessProviderEgressDisclosure(
-        JSON.stringify(providerMessagesForEgressPolicy([{ role: 'assistant', ...round }])),
+        JSON.stringify(providerMessagesForEgressScan([{ role: 'assistant', ...round }])),
       ).classification,
     ).toBe('safe');
     expect(sendableModelRound('-----BEGIN PRIVATE KEY-----\nMIIabc', []).content).toBe(
@@ -420,15 +425,102 @@ describe('a tool result carried by the next API send', () => {
     ]);
   });
 
-  it('carries a request between the models of a Team that names a type', () => {
+  it('carries a request between the models of a Team as it is, unless it holds a value', () => {
     for (const [text, sent] of [
-      ['「`password: string` を足しました。」', '「`password\uff1a string` を足しました。」'],
+      ['「`password: string` を足しました。」', '「`password: string` を足しました。」'],
       ['DB_PASSWORD=changeme にします', 'DB_PASSWORD=[REDACTED]'],
       ['作業を続けてください。', '作業を続けてください。'],
     ]) {
       expect(sendableTeamText(text!)).toBe(sent);
-      expect(assessProviderEgressDisclosure(sent!).classification).toBe('safe');
+      const scanned = scannedTeamText(text!);
+      expect(assessProviderEgressDisclosure(scanned).classification).toBe('safe');
+      // Only the sign of a harmless label differs.
+      const signs = (value: string) => value.replace(/[:=]+|[\uff1a\uff1d]/gu, '#');
+      expect(signs(scanned)).toBe(signs(sent!));
     }
+  });
+
+  it("sends the model's own texts of a context as they are, however the send carries them", () => {
+    const text = '「`password: string`」を足す。\n"Login" の型\ntoken: string\n';
+    const fragment = (
+      source: 'history' | 'compaction' | 'background',
+      trust: 'assistant' | 'user',
+      content: string,
+    ) => ({
+      id: `${source}:${trust}`,
+      taskId: 'task',
+      source,
+      trust,
+      tokenEstimate: 1,
+      content,
+      createdAt: '2026-09-10T00:00:00.000Z',
+      messageId: null,
+    });
+    const prepared = (...fragments: ReturnType<typeof fragment>[]) =>
+      sendableContext({
+        fragments,
+        projectItems: [],
+        projectSnapshotDigest: null,
+        usageEvents: [],
+        compacted: false,
+      });
+    // As `serializeCliExecutionPayload` and `providerMessagesFromContext` write a context.
+    const forms = (context: ReturnType<typeof prepared>) => [
+      serializeCliExecutionPayload({
+        kind: 'codex',
+        request: '続けて',
+        contextFragments: context.fragments.map((item) => ({ ...item, authority: 'none' })),
+        projectItems: [],
+      }).text,
+      JSON.stringify({
+        messages: context.fragments.map(({ source, trust, content }) =>
+          source === 'background'
+            ? { role: 'user', content: `data:\n${JSON.stringify({ data: content })}` }
+            : { role: trust, content },
+        ),
+      }),
+    ];
+    const gate = (context: ReturnType<typeof prepared>, prompt: string) => {
+      const evaluate = vi.fn((_input: { request: { resource: unknown } }) => ({
+        decision: 'deny',
+      }));
+      authorizeOfficialApiProviderEgress(
+        {
+          broker: { evaluate } as never,
+          task: { id: 'task', localOnly: false } as never,
+          turnId: 'turn',
+          prompt,
+          context,
+          now: '2026-09-10T00:00:00.000Z',
+        },
+        'openai',
+      );
+      return evaluate.mock.calls[0]![0].request.resource;
+    };
+    for (const source of ['history', 'compaction', 'background'] as const) {
+      const context = prepared(fragment(source, 'assistant', text));
+      expect(context.fragments[0]!.content).toBe(text);
+      for (const prompt of forms(context))
+        expect(gate(context, prompt), source).toMatchObject({
+          secretScan: 'clean',
+          byteCount: Buffer.byteLength(`${prompt}\n${text}`),
+        });
+      // A value in it is still masked before the send, and stops one it reached unmasked.
+      const value = `${text}DB_PASSWORD=changeme\n`;
+      expect(prepared(fragment(source, 'assistant', value)).fragments[0]!.content).not.toContain(
+        'changeme',
+      );
+      const raw = { ...context, fragments: [fragment(source, 'assistant', value)] };
+      for (const prompt of forms(raw))
+        expect(gate(raw, prompt)).toMatchObject({ secretScan: 'blocked' });
+    }
+    // What the user wrote is read as strictly as before, even beside the same words of the model.
+    const user = prepared(
+      fragment('history', 'assistant', text),
+      fragment('history', 'user', text),
+    );
+    for (const prompt of forms(user))
+      expect(gate(user, prompt)).toMatchObject({ secretScan: 'blocked' });
   });
 
   it('hides every value of a result, a call or an answer that holds a secret', () => {
@@ -480,7 +572,7 @@ describe('a tool result carried by the next API send', () => {
     const scanCall = (newText: string) =>
       assessProviderEgressDisclosure(
         JSON.stringify(
-          providerMessagesForEgressPolicy([
+          providerMessagesForEgressScan([
             {
               role: 'assistant',
               content: '`password: string` を直します。\npassword: string\n',

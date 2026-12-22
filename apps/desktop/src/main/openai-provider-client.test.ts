@@ -5,6 +5,7 @@ import { MainProviderRegistry } from './provider-runtime';
 import { ProviderStreamBudget } from './provider-stream-budget';
 import { PermissionBroker } from './permission-broker';
 import * as egress from './provider-egress';
+import { formatProviderToolResult } from './provider-tool-result';
 import { describe, expect, it, vi } from 'vitest';
 import type { ProviderConnection } from '@sprint-coder/contracts';
 import { OpenAIProviderClient, openAICompatibleResponseRequest } from './openai-provider-client';
@@ -756,6 +757,45 @@ describe('official persistent turn (synthetic HTTP only)', () => {
     );
     expect((await run()).status).toBe('completed');
     expect(post).toHaveBeenCalledTimes(2);
+  });
+  it.each([
+    ['plain text', 'password = hunter2secret'],
+    ['text in JSON', JSON.stringify({ result: { stdout: 'a\npassword = hunter2secret\nb' } })],
+    ['code', 'const user = "bob";\nconst password = "hunter2secret";\nlogin(user, password);'],
+    ['a value beside a type', 'password: string;\npassword = hunter2secret\n'],
+    [
+      'a block in JSON',
+      JSON.stringify({ result: { content: 'token: string\npassword: |-\n  hunter2secret\n' } }),
+    ],
+  ])('never posts a value a tool or the model gave as %s', async (_label, text) => {
+    const { run, turn, post } = setup(async () => complete('1', deadline, fn('a')));
+    turn.runTool.mockResolvedValue(text);
+    expect((await run()).status).toBe('denied');
+    expect(turn.runTool).toHaveBeenCalledOnce();
+    expect(post).toHaveBeenCalledTimes(1);
+    const said = { ...message, phase: 'commentary', content: [{ type: 'output_text', text }] };
+    const model = setup(async () => complete('1', deadline, said, fn('a')));
+    expect((await model.run()).status).toBe('denied');
+    expect(model.post).toHaveBeenCalledTimes(1);
+    for (const calls of [post.mock.calls, model.post.mock.calls])
+      expect(JSON.stringify(calls)).not.toContain('hunter2secret');
+  });
+  it.each([
+    ['a field', { password: 'hunter2secret' }],
+    ['a line', { stdout: 'a\npassword = hunter2secret\nb' }],
+    ['a value on the next line', { stdout: 'password:\n  hunter2secret\nregion: tokyo' }],
+    ['code', { stdout: 'const password = "hunter2secret";\nlogin(user, password);' }],
+    ['JSON in text', { stdout: '{"password":"hunter2secret","user":"bob"}' }],
+  ])('masks %s of a result as Main hands it over, and goes on', async (_label, result) => {
+    let round = 0;
+    const { run, turn, post } = setup(async () =>
+      (round += 1) === 1 ? complete('1', deadline, fn('a')) : complete('2', deadline, message),
+    );
+    turn.runTool.mockResolvedValue(formatProviderToolResult('openai', 'lookup', result));
+    expect((await run()).status).toBe('completed');
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(post.mock.calls)).not.toContain('hunter2secret');
+    expect(JSON.stringify(post.mock.calls)).toContain('[REDACTED]');
   });
   it('audits the sent body, not the copy the secret scan reads', async () => {
     const gate = vi.spyOn(egress, 'authorizeOfficialApiProviderEgress');

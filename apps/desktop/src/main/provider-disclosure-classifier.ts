@@ -124,12 +124,19 @@ export const carried = (text: string, kind: CredentialText): string =>
   isStopped(text, kind) ? redactForSend(text, kind) : text;
 
 /**
- * A request, a report or a criterion the Team's models wrote for each other. A Worker receives it
- * inside its prompt, where the send's scan reads it as strictly as what a user wrote. So a label that
- * holds no secret (`password: string`) keeps its words, with a sign the scan does not stop at.
+ * A request, a report or a criterion the Team's models wrote for each other, as a Worker receives it
+ * inside its prompt: unchanged, unless it holds a value, which is masked.
  */
 export function sendableTeamText(text: string): string {
-  return textForEgressScan(carried(text, 'model'), 'model');
+  return carried(text, 'model');
+}
+
+/**
+ * That text as the send's secret scan reads it. The scan reads a prompt as strictly as what a user
+ * wrote, so a prompt is built a second time from these, for the scan alone. It is never sent.
+ */
+export function scannedTeamText(text: string): string {
+  return textForEgressScan(sendableTeamText(text), 'model');
 }
 
 /** Whether a text of the Team loses a value on its way to a Worker (`sendableTeamText`). */

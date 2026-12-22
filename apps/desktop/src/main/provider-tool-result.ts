@@ -5,7 +5,6 @@ import {
   carried,
   isStopped,
   redactForSend,
-  sendableTeamText,
 } from './provider-disclosure-classifier';
 import { WIDE_KEY, type CredentialText } from './code-credential-values';
 import type { PreparedContext } from './context-ledger';
@@ -126,13 +125,7 @@ export function sendableContext(context: PreparedContext): PreparedContext {
     ...context,
     fragments: context.fragments.map((fragment) =>
       fragment.trust === 'assistant'
-        ? {
-            ...fragment,
-            content:
-              fragment.source === 'history'
-                ? carried(fragment.content, 'model')
-                : sendableTeamText(fragment.content),
-          }
+        ? { ...fragment, content: carried(fragment.content, 'model') }
         : fragment,
     ),
   };

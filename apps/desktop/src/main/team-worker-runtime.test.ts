@@ -8,6 +8,7 @@ import {
 } from '@sprint-coder/domain';
 import type { AgentRecord } from './persistence';
 import { assessProviderEgressDisclosure } from './provider-disclosure-classifier';
+import { authorizeCodexProviderEgress } from './provider-egress';
 import type * as PromptContextModule from './prompt-context';
 import {
   WORKSPACE_CREATE_DIRECTORY_TOOL,
@@ -509,9 +510,103 @@ describe('RuntimeHostTeamWorkerRuntime Manager MCP', () => {
       content: '`password: string` を足す。\nDB_PASSWORD=hunter22 で試す',
     });
     const sent = JSON.stringify(runtimeHostMock.starts[0]!.args);
-    expect(sent).toContain('`password\uff1a string` を足す');
+    expect(sent).toContain('`password: string` を足す');
     expect(sent).not.toContain('hunter22');
   });
+
+  it.each(['codex', 'claude', 'grok'] as const)(
+    'sends %s the texts of the Team unchanged, and hides only harmless signs from the scan',
+    async (kind) => {
+      runtimeHostMock.starts.length = 0;
+      const texts = {
+        objective: 'Login 型に password: string を足す',
+        content: '`password: string` を足す。\napiKey: process.env.API_KEY',
+        received: 'token: string を渡す',
+        reported: 'secret: string を足しました。',
+        criterion: '型に password: string がある',
+        summary: 'token: string のまま\n',
+      };
+      const gate = vi.fn();
+      const run = (content: string) =>
+        runtime({
+          selectRuntimes: () => [{ kind, model: 'model' }],
+          contextFor: () => ({
+            fragments: [
+              {
+                id: 'summary',
+                taskId: 'task-1',
+                source: 'compaction',
+                trust: 'assistant',
+                tokenEstimate: 1,
+                content: texts.summary,
+                createdAt: '2026-09-10T00:00:00.000Z',
+                messageId: null,
+              },
+            ],
+            projectItems: [],
+            projectSnapshotDigest: null,
+            usageEvents: [],
+            compacted: true,
+          }),
+          authorizeEgress: (_kind, _task, turnId, prompt, context, _roots, _labels, scanText) => {
+            gate(prompt, scanText);
+            return authorizeCodexProviderEgress({
+              broker: {
+                evaluate: ({ request }: { request: { resource: { secretScan: string } } }) =>
+                  request.resource.secretScan === 'clean'
+                    ? { decision: 'allow', permit: {} }
+                    : { decision: 'deny' },
+                revalidate: () => ({ valid: true }),
+              } as never,
+              task: { id: 'task-1', localOnly: false } as never,
+              turnId,
+              prompt,
+              scanText,
+              context,
+              now: '2026-09-10T00:00:00.000Z',
+            }).allowed;
+          },
+        }).execute({
+          worker: {
+            ...worker(false),
+            objective: texts.objective,
+            contextInheritancePolicy: 'full_fork',
+          },
+          envelope,
+          content,
+          priorConversation: [
+            { direction: 'received', role: 'Leader', content: texts.received },
+            { direction: 'sent', role: 'Leader', content: texts.reported },
+          ] as never,
+          doneCriteria: [texts.criterion],
+        });
+      await run(texts.content);
+      const { args } = runtimeHostMock.starts[0]!;
+      const payload = args[11] as { text: string };
+      const [prompt, scanText] = gate.mock.calls[0]! as [string, string];
+      // The gate audits the very text that goes out.
+      expect(prompt).toBe(payload.text);
+      for (const sent of [args[2] as string, payload.text])
+        for (const text of [
+          `目的: ${texts.objective}\n`,
+          `依頼: ${texts.content}\n`,
+          `]\n${texts.received}\n`,
+          `]\n${texts.reported}\n`,
+          `1. ${texts.criterion}\n`,
+        ])
+          expect(sent).toContain(text);
+      expect(payload.text).toContain(JSON.stringify(texts.summary));
+      expect(payload.text).not.toMatch(/[\uff1a\uff1d]/u);
+      const signs = (text: string) => text.replace(/[:=]+|[\uff1a\uff1d]/gu, '#');
+      expect(scanText).not.toBe(prompt);
+      expect(signs(scanText)).toBe(signs(prompt));
+
+      // A value never goes out.
+      runtimeHostMock.starts.length = 0;
+      await run('password = hunter2secret で試す');
+      expect(JSON.stringify(runtimeHostMock.starts[0]!.args)).not.toContain('hunter2secret');
+    },
+  );
 
   it('does not retry a read-only task after a Team MCP operation may have side effects', async () => {
     runtimeHostMock.starts.length = 0;
@@ -1629,6 +1724,8 @@ describe('RuntimeHostTeamWorkerRuntime Manager MCP', () => {
       runtimeWorkspaceSetFromLegacyPath('/workspace').roots.map(({ path }) => path),
       // And that root's label, as the guidance names it (issue #849).
       runtimeWorkspaceSetFromLegacyPath('/workspace').roots.map(({ label }) => label),
+      // Then the prompt as the secret scan reads it.
+      expect.any(String),
     );
     expect(runtimeHostMock.starts[0]?.args[6]).toMatchObject({
       projectItems: [{ id: 'project:one:instruction' }, { id: 'project:one:reference:one' }],
