@@ -2,9 +2,9 @@
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 29px;
-  padding: 0 9px;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px;
   border-radius: var(--r-sm);
   font-size: 12px;
   border: 1px solid var(--hairline-strong);
@@ -34,7 +34,7 @@
   flex-direction: column;
   background: var(--bg-panel);
   color: var(--text-primary);
-  box-shadow: -12px 0 42px #0002;
+  box-shadow: var(--shadow-2);
   border-left: 1px solid var(--hairline-strong);
   font-size: 13px;
   line-height: 1.55;
@@ -56,7 +56,7 @@
   align-items: center;
   justify-content: center;
   color: var(--text-secondary);
-  padding: 5px 7px;
+  padding: 4px 8px;
   min-height: 28px;
   border-radius: var(--r-sm);
   font-size: 12px;
@@ -74,17 +74,17 @@
 .hive-member > div {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex: none;
 }
 .hive-header {
-  padding: 14px 16px 8px 20px;
+  padding: 16px 16px 8px 20px;
 }
 .hive-header button {
-  gap: 6px;
+  gap: 4px;
 }
 .hive-header > svg {
-  color: var(--warning);
+  color: var(--text-secondary);
 }
 .hive-header h2 {
   margin: 0;
@@ -95,7 +95,7 @@
 .hive-summary {
   color: var(--text-secondary);
   font-size: 12px;
-  padding: 0 20px 14px;
+  padding: 0 20px 16px;
   gap: 16px;
 }
 .hive-summary b {
@@ -106,7 +106,7 @@
   margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 .hive-mode::before {
   content: '';
@@ -120,9 +120,9 @@
 }
 .hive-content {
   flex: 1;
-  min-height: 482px;
+  min-height: 480px;
   display: grid;
-  grid-template-rows: clamp(280px, 49vh, 540px) auto minmax(150px, 1fr);
+  grid-template-rows: clamp(280px, 49vh, 540px) auto minmax(152px, 1fr);
   grid-template-columns: minmax(0, 1fr);
 }
 .hive-panel[data-wide='true'] {
@@ -143,18 +143,7 @@
   position: relative;
   isolation: isolate;
   border-block: 1px solid var(--hairline-strong);
-  background:
-    radial-gradient(ellipse at 52% 52%, #3a3c734f, transparent 61%),
-    radial-gradient(ellipse at 0 85%, #00c7be1a, transparent 50%),
-    radial-gradient(ellipse at 100% 15%, #7b48ff21, transparent 52%), #080e1c;
-}
-.hive-map::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='84' height='48.5' viewBox='0 0 84 48.5'%3E%3Cpath d='M0 24.25h14L28 0h28l14 24.25h14m-70 0L28 48.5h28l14-24.25' fill='none' stroke='%2378bfff' stroke-opacity='.16' stroke-width='.7'/%3E%3Ccircle cx='14' cy='24.25' r='1.35' fill='%239adfff' fill-opacity='.35'/%3E%3C/svg%3E")
-    center;
-  mask-image: radial-gradient(ellipse, black 30%, #0003 95%);
+  background: var(--bg-deep);
 }
 .hive-viewport {
   position: absolute;
@@ -176,22 +165,22 @@
 }
 .hive-orbit {
   fill: none;
-  stroke: #ffcf726e;
+  stroke: var(--hairline-strong);
 }
 .hive-orbit circle:nth-child(n + 3) {
-  stroke: #93caff38;
+  stroke: var(--hairline);
 }
 .hive-link {
   stroke: currentColor;
   stroke-width: 1.5;
-  filter: drop-shadow(0 0 4px currentColor);
 }
 .hive-link[data-lit='true'] {
+  stroke: var(--accent);
   stroke-width: 2;
 }
 .hive-signal {
-  stroke: white;
-  stroke-width: 3;
+  stroke: var(--accent);
+  stroke-width: 2.5;
   stroke-linecap: round;
   stroke-dasharray: 10 100;
   opacity: 0;
@@ -210,8 +199,7 @@
   border: 0;
   padding: 0;
   cursor: pointer;
-  filter: drop-shadow(0 0 9px color-mix(in srgb, currentColor 29%, transparent));
-  gap: 3px;
+  gap: 4px;
 }
 .hive-cell::before,
 .hive-cell::after {
@@ -223,38 +211,36 @@
 .hive-cell::before {
   inset: 0;
   z-index: -2;
-  background: linear-gradient(120deg, currentColor, #fff9 43%, currentColor 82%);
+  background: var(--border-strong);
 }
 .hive-cell::after {
-  inset: 1.6px;
+  inset: 1px;
   z-index: -1;
-  background: linear-gradient(
-    155deg,
-    color-mix(in srgb, currentColor 28%, #10192c),
-    #0e1529 65%,
-    color-mix(in srgb, currentColor 18%, #111527)
-  );
+  background: var(--bg-elevated);
 }
 .hive-cell[data-leader='true'] {
   scale: 1.08;
   transform-origin: 0 0;
 }
-.hive-cell[data-leader='true']::after {
-  background: linear-gradient(160deg, #765329, #2e211f 65%, #483629);
+.hive-cell:hover::after {
+  background: var(--bg-hover);
 }
-.hive-cell:is(:hover, :focus-visible, [data-active='true'])::after {
-  inset: 3.5px;
-  background: linear-gradient(140deg, color-mix(in srgb, currentColor 45%, #10192c), #0e1529);
+.hive-cell[data-related='true']::after {
+  inset: 2px;
+}
+.hive-cell[data-active='true']::before {
+  background: var(--accent);
+}
+.hive-cell[data-active='true']::after {
+  inset: 3px;
+  background: var(--bg-selected);
 }
 .hive-panel .hive-cell:is(:hover, :focus-visible, [data-active='true']) {
   z-index: 2;
-  filter: drop-shadow(0 0 14px currentColor);
 }
-.hive-cell[data-related='true']::after {
-  inset: 2.5px;
-}
-.hive-cell > svg {
-  filter: drop-shadow(0 0 5px currentColor);
+.hive-cell:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 .hive-cell strong,
 .hive-cell small {
@@ -265,37 +251,32 @@
   text-overflow: ellipsis;
 }
 .hive-cell strong {
-  color: white;
+  color: var(--text-primary);
   font-size: 13px;
-  font-weight: 650;
+  font-weight: 600;
   line-height: 1.35;
 }
 .hive-cell small {
-  font-size: 10.5px;
-  max-width: 65px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  max-width: 64px;
 }
 .hive-cell small svg {
   vertical-align: -2px;
-  width: 12px;
-  height: 12px;
-  margin-right: 2px;
-  stroke-width: 2;
+  margin-right: 4px;
 }
 .hive-cell[data-tone='error'] small {
-  color: #ff9caa;
+  color: var(--danger);
 }
 @media (prefers-reduced-motion: no-preference) {
   .hive-cell {
     animation: hive-join 420ms var(--ease-ui) backwards;
   }
-  .hive-link .hive-signal {
-    animation: hive-send 850ms ease-out 2;
+  .hive-link[data-running='true'] {
+    stroke: color-mix(in srgb, var(--accent) 50%, var(--bg-deep));
   }
-  .hive-link[data-lit='true'] .hive-signal {
-    animation-iteration-count: infinite;
-  }
-  .hive-orbit circle:first-child {
-    animation: hive-rotate 48s linear infinite;
+  .hive-link[data-running='true'] .hive-signal {
+    animation: hive-send 850ms ease-out infinite;
   }
   @keyframes hive-join {
     from {
@@ -317,18 +298,13 @@
       opacity: 0;
     }
   }
-  @keyframes hive-rotate {
-    to {
-      transform: rotate(360deg);
-    }
-  }
 }
 .hive-caption {
   position: absolute;
   bottom: 12px;
   left: 20px;
   right: 112px;
-  color: #bdcce7;
+  color: var(--text-secondary);
   font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
@@ -336,7 +312,7 @@
 }
 .hive-zoom {
   position: absolute;
-  bottom: 6px;
+  bottom: 8px;
   right: 12px;
   display: flex;
   background: var(--bg-elevated);
@@ -344,7 +320,7 @@
   border-radius: var(--r-md);
 }
 .hive-playback {
-  padding: 9px 16px;
+  padding: 8px 16px;
   border-bottom: 1px solid var(--hairline);
   gap: 4px;
 }
@@ -363,7 +339,7 @@
   opacity: 0.45;
 }
 .hive-inspector {
-  min-height: 150px;
+  min-height: 152px;
   flex: 1;
   overflow: auto;
   overscroll-behavior: contain;
@@ -372,7 +348,7 @@
 }
 .hive-inspector h3 {
   font-size: 13px;
-  margin: 0 0 10px;
+  margin: 0 0 8px;
   font-weight: 600;
 }
 .hive-inspector h3 span,
@@ -384,12 +360,12 @@
   font-weight: 400;
 }
 .hive-member {
-  padding-bottom: 14px;
-  margin-bottom: 14px;
+  padding-bottom: 16px;
+  margin-bottom: 16px;
   border-bottom: 1px solid var(--hairline);
 }
 .hive-member p {
-  margin: 5px 0 0;
+  margin: 4px 0 0;
   white-space: pre-wrap;
 }
 .hive-member button {
@@ -409,44 +385,47 @@
   padding: 0;
 }
 .hive-log li {
-  display: flex;
-  align-items: flex-start;
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: start;
   position: relative;
-  gap: 18px;
+  gap: 16px;
 }
 .hive-log time {
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
-  padding-top: 7px;
-  min-width: 45px;
+  padding-top: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .hive-log li::before {
   content: '';
   position: absolute;
-  left: 51px;
-  top: 12px;
-  border: 1px solid color-mix(in srgb, currentColor 72%, var(--text-primary));
-  width: 6px;
-  height: 6px;
+  left: 72px;
+  top: 10px;
+  transform: translateX(-50%);
+  border: 1.5px solid currentColor;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
 }
 .hive-log li:first-child::before {
   background: currentColor;
-  box-shadow: 0 0 8px currentColor;
 }
 .hive-log li:not(:last-child)::after {
   content: '';
   position: absolute;
-  top: 21px;
-  bottom: -10px;
-  left: 54.5px;
+  top: 20px;
+  bottom: -8px;
+  left: 72px;
+  transform: translateX(-50%);
   width: 1px;
   background: var(--hairline-strong);
 }
 .hive-panel .hive-log li button:not(.hive-cell) {
   display: block;
-  flex: 1;
   min-width: 0;
   text-align: left;
   color: var(--text-primary);
@@ -454,11 +433,50 @@
   line-height: 1.6;
   white-space: normal;
   overflow-wrap: anywhere;
-  margin-bottom: 5px;
+  margin-bottom: 4px;
 }
 .hive-log small {
   display: block;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   margin-top: 4px;
+}
+@media (forced-colors: active) {
+  .hive-cell::before,
+  .hive-cell::after {
+    forced-color-adjust: none;
+  }
+  .hive-cell::before {
+    background: CanvasText;
+  }
+  .hive-cell::after,
+  .hive-cell:hover::after,
+  .hive-cell[data-active='true']::after {
+    background: Canvas;
+  }
+  .hive-cell[data-active='true']::before,
+  .hive-cell[data-related='true']::before {
+    background: Highlight;
+  }
+  .hive-cell:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+  .hive-cell[data-tone='error'] small {
+    color: CanvasText;
+    text-decoration: underline;
+  }
+  .hive-link,
+  .hive-link[data-running='true'] {
+    stroke: CanvasText;
+  }
+  .hive-link[data-lit='true'],
+  .hive-signal {
+    stroke: Highlight;
+  }
+  .hive-playback button:disabled,
+  .hive-zoom button:disabled {
+    color: GrayText;
+    opacity: 1;
+  }
 }

@@ -152,6 +152,22 @@ describe.each(THEME_IDS)('design-token contrast audit (WCAG 2.2 AA), theme %s', 
     expect(ratio).toBeGreaterThan(WCAG_AA_LARGE_TEXT_OR_UI);
   });
 
+  it.each(['text-secondary', 'info', 'ai-accent'] as const)(
+    '--%s meets 4.5:1 on the team graph background (--bg-deep)',
+    (fg) => {
+      const ratio = contrastRatio(tokenRgb(fg), tokenRgb('bg-deep'));
+      expect(ratio, `--${fg} on --bg-deep`).toBeGreaterThanOrEqual(WCAG_AA_NORMAL_TEXT);
+    },
+  );
+
+  it.each(['border-strong', 'focus-ring', 'accent'] as const)(
+    '--%s meets 3:1 as a UI boundary on the team graph background (--bg-deep)',
+    (fg) => {
+      const ratio = contrastRatio(tokenRgb(fg), tokenRgb('bg-deep'));
+      expect(ratio, `--${fg} on --bg-deep`).toBeGreaterThanOrEqual(WCAG_AA_LARGE_TEXT_OR_UI);
+    },
+  );
+
   // --accent-muted is a fill. Its sanctioned foreground is --text-primary; accent-on-accent-muted
   // measures 4.10 and is not a pairing the palette offers.
   it('--text-primary is readable on the --accent-muted fill', () => {

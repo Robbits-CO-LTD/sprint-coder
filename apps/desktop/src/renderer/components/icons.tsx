@@ -429,3 +429,35 @@ export function Users(props: IconProps) {
     </Icon>
   );
 }
+
+export function Hive(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M12 1 17 4V10L12 13 7 10V4ZM7 10 2 13V19L7 22 12 19V13M17 10 22 13V19L17 22 12 19" />
+    </Icon>
+  );
+}
+
+export function Crown(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="m2 6 5.5 5L12 3l4.5 8L22 6l-3 11H5ZM5 20h14" />
+    </Icon>
+  );
+}
+
+export function Maximize(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M9 3H3v6m18 0V3h-6M3 15v6h6m6 0h6v-6" />
+    </Icon>
+  );
+}
+
+export function Minimize(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M2 8h6V2m8 0v6h6M2 16h6v6m8 0v-6h6" />
+    </Icon>
+  );
+}

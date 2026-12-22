@@ -13,7 +13,11 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Crown,
   Eye,
+  Hive,
+  Maximize,
+  Minimize,
   Pause,
   Pencil,
   Play,
@@ -23,23 +27,6 @@ import {
   X,
 } from './icons';
 import './team-graph-panel.css';
-
-function HiveIcon() {
-  return (
-    <svg
-      width="17"
-      height="17"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.6"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M12 1 17 4V10L12 13 7 10V4ZM7 10 2 13V19L7 22 12 19V13M17 10 22 13V19L17 22 12 19" />
-    </svg>
-  );
-}
 
 export function TeamGraphButton({ taskId }: { taskId: string }) {
   const [open, setOpen] = useState(false);
@@ -61,7 +48,7 @@ export function TeamGraphButton({ taskId }: { taskId: string }) {
         aria-label="Teamの作業グラフ"
         onClick={() => setOpen(!open)}
       >
-        <HiveIcon />
+        <Hive size={16} />
         <span>作業グラフ</span>
       </button>
       {open &&
@@ -74,21 +61,7 @@ export function TeamGraphButton({ taskId }: { taskId: string }) {
 }
 
 function MemberIcon({ role, leader }: { role: string; leader: boolean }) {
-  if (leader)
-    return (
-      <svg
-        width="20"
-        height="20"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.7"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="m2 6 5.5 5L12 3l4.5 8L22 6l-3 11H5ZM5 20h14" />
-      </svg>
-    );
+  if (leader) return <Crown size={16} />;
   if (/調査|検索|分析|research|search|analyst/i.test(role)) return <Search />;
   if (/検証|レビュー|テスト|review|test|qa\b/i.test(role)) return <Eye />;
   if (/実装|開発|修正|code|dev|implement/i.test(role)) return <Terminal />;
@@ -138,24 +111,10 @@ function TeamGraphPanel({
       }}
     >
       <header className="hive-header">
-        <HiveIcon />
+        <Hive size={16} />
         <h2>Teamの作業グラフ</h2>
         <button type="button" onClick={() => setWide(!wide)} aria-pressed={wide}>
-          <svg
-            width="15"
-            height="15"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.7"
-            aria-hidden="true"
-          >
-            <path
-              d={
-                wide ? 'M2 8h6V2m8 0v6h6M2 16h6v6m8 0v-6h6' : 'M9 3H3v6m18 0V3h-6M3 15v6h6m6 0h6v-6'
-              }
-            />
-          </svg>
+          {wide ? <Minimize size={14} /> : <Maximize size={14} />}
           {wide ? 'パネルに戻す' : '大きく表示'}
         </button>
         <button type="button" ref={close} aria-label="作業グラフを閉じる" onClick={onClose}>
@@ -168,7 +127,7 @@ function TeamGraphPanel({
         </p>
       )}
       {detail ? (
-        <TeamGraph key={detail.team.id} detail={detail} />
+        <TeamGraph key={detail.team.id} detail={detail} stale={Boolean(failed)} />
       ) : (
         !failed && (
           <p className="hive-note">
@@ -187,9 +146,9 @@ function tone(status: string) {
   return 'idle';
 }
 
-const colors = ['#5be4ff', '#bc98ff', '#54efba', '#ff92bc', '#88a9ff', '#ff9869'];
+const colors = ['var(--text-secondary)', 'var(--info)', 'var(--ai-accent)'];
 function memberColor(index: number) {
-  return index === 0 ? '#ffcf72' : colors[(index - 1) % colors.length];
+  return index === 0 ? 'var(--text-primary)' : colors[(index - 1) % colors.length];
 }
 
 function displayEvent(row: TeamActivitySummary, leader: string) {
@@ -203,7 +162,7 @@ function displayEvent(row: TeamActivitySummary, leader: string) {
   };
 }
 
-function TeamGraph({ detail }: { detail: TeamDetail }) {
+function TeamGraph({ detail, stale }: { detail: TeamDetail; stale: boolean }) {
   const history = useMemo(() => teamHistory(detail), [detail]);
   const { events, leader } = history;
   const [selection, select] = useState<string | null>(null);
@@ -322,22 +281,21 @@ function TeamGraph({ detail }: { detail: TeamDetail }) {
                     const dx = node.x - from.x,
                       dy = node.y - from.y;
                     const length = Math.hypot(dx, dy);
-                    const lit =
-                      active === node.id ||
-                      active === from.id ||
-                      (!active && step === null && tone(node.status) === 'active');
+                    const running = !stale && step === null && tone(node.status) === 'active';
+                    const lit = active === node.id || active === from.id || (!active && running);
                     const direction = (Math.atan2(dy, dx) * 180) / Math.PI;
                     return (
                       <g
                         key={node.id}
                         className="hive-link"
                         data-lit={lit}
-                        color={memberColor(node.index)}
+                        data-running={running}
+                        style={{ color: memberColor(node.index) }}
                         transform={`translate(${from.x - left} ${from.y - top}) rotate(${direction})`}
                       >
                         <path d={`M44 0H${length - 48}`} markerEnd={'url(#' + marker + ')'} />
                         <path
-                          key={lit ? event?.id : 'idle'}
+                          key={running ? 'running' : 'idle'}
                           className="hive-signal"
                           d={`M44 0H${length - 48}`}
                           pathLength="100"
