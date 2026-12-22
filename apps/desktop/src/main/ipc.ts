@@ -300,6 +300,7 @@ import {
   teamSendMessageInputSchema,
   teamSummarySchema,
   teamWorkerRefSchema,
+  type TeamWorkerRef,
   workerSummarySchema,
   turnCancelInputSchema,
   turnEventSchema,
@@ -886,6 +887,7 @@ import { collectThreadImages } from './generated-image-collector';
 import {
   TeamCoordinator,
   TeamResumeRefusedError,
+  TeamStopWaitingError,
   type TeamResultReadSource,
 } from './team-coordinator';
 import { TeamAutoContinue } from './team-auto-continue';
@@ -4878,10 +4880,8 @@ export class IpcRouter {
       teamDetailSchema,
       async ({ taskId, executionId }) => {
         const detail = await this.teamCoordinator.resumeExecution(taskId, executionId);
-        // 開き直した後の保留は、利用者が続きを頼んだので解く。「止める」で止めた物は解かない。作業が片付く
-        // までは「続ける物」が無いので、表示の状態ではなく、保存した理由を見る。
-        if (this.persistence.getTeamAutoContinueHold(taskId) === 'restart')
-          this.persistence.releaseTeamAutoContinue(taskId);
+        // 開き直した後の保留は、利用者が続きを頼んだので解く。「止める」で止めた物は解かない。
+        this.persistence.releaseTeamRestartHold(taskId);
         return detail;
       },
     );
@@ -6082,6 +6082,11 @@ export class IpcRouter {
           (input as TeamAutoContinueControlInput).action === 'stop')
       )
         this.teamAutoContinue?.hold(taskId, 'user_stop');
+      // 担当の停止も同じ。前の操作を待つ間に、待ち行列の作業を始めない。
+      if (channel === IPC_CHANNELS.teamsStopAll)
+        void this.teamCoordinator.requestStop(taskId, null);
+      if (channel === IPC_CHANNELS.teamsStopWorker)
+        void this.teamCoordinator.requestStop(taskId, (input as TeamWorkerRef).agentId);
       try {
         return await this.mailbox.run(taskId, () =>
           this.updateInstallMutationGate.run(() => handler(input, event, envelope)),
@@ -14652,7 +14657,7 @@ export function toPublicError(error: unknown): PublicError {
   if (error instanceof SecurityError)
     return { code: 'FORBIDDEN', userMessage: 'この操作は許可されていません。', retryable: false };
   // A retained worktree refusal says why in Japanese, and the Team screen shows it as is (#544).
-  if (error instanceof TeamResumeRefusedError)
+  if (error instanceof TeamResumeRefusedError || error instanceof TeamStopWaitingError)
     return { code: 'INVALID_REQUEST', userMessage: error.message, retryable: true };
   if (error instanceof RetainedWorktreeError)
     return {

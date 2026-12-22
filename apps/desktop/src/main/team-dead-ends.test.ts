@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -18,8 +19,13 @@ import {
   LOCAL_PROVIDER_TEST_SELECTION,
   localProviderTestConnection,
 } from './provider-connection-test-fixture';
-import { DeterministicTeamWorkerRuntime, TeamCoordinator } from './team-coordinator';
+import {
+  DeterministicTeamWorkerRuntime,
+  TeamCoordinator,
+  TeamStopWaitingError,
+} from './team-coordinator';
 import { TeamExecutionScheduler } from './team-execution-scheduler';
+import { ProviderRateLimitedError } from './provider-rate-limit-retry';
 import { MainProviderRegistry } from './provider-runtime';
 import { ProviderAwareTeamWorkerRuntime } from './provider-team-worker-runtime';
 import { executeTeamTool, onlyWaitedForTeam } from './team-tools';
@@ -40,7 +46,10 @@ afterEach(() => {
 });
 
 function temporary(name: string): string {
-  const directory = mkdtempSync(join(tmpdir(), `sprint-coder-dead-ends-${name}-`));
+  // CI の一時フォルダーは短縮名やリンクのことがある。アプリが記録する実際の名前に揃える。
+  const directory = realpathSync.native(
+    mkdtempSync(join(tmpdir(), `sprint-coder-dead-ends-${name}-`)),
+  );
   cleanup.push(directory);
   return directory;
 }
@@ -161,6 +170,8 @@ async function interruptedWriter() {
     taskId: task.id,
     workerId: writer.id,
     executionId,
+    databasePath,
+    worktreesRoot,
     workspace,
     worktree: persistence.getTeamExecutionIsolation(executionId)!.repositories[0]!.worktreePath,
   };
@@ -583,6 +594,433 @@ if (runsWithElectronAbi)
       expect(runtime.inputs).toEqual([]);
       f.persistence.close();
     }, 60_000);
+
+    describe('停止は 1 つの規則で効く', () => {
+      const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      /** 読み取りの担当を `count` 人雇った Team。 */
+      const readers = async (count: number, scheduler?: TeamExecutionScheduler) => {
+        const path = join(temporary('db'), 'test.sqlite3');
+        const persistence = new SqlitePersistenceClient(path);
+        const task = persistence.createTask('停止');
+        const runtime = new HeldWriter();
+        const coordinator = coordinatorFor(persistence, runtime, undefined, scheduler);
+        const workers: string[] = [];
+        for (let index = 0; index < count; index += 1)
+          workers.push(
+            (
+              await coordinator.hireWorker({
+                taskId: task.id,
+                role: `reader-${String(index)}`,
+                objective: 'x',
+                contextInheritancePolicy: 'none',
+                writeCapable: false,
+              })
+            ).id,
+          );
+        const teamId = persistence.getTeamByTask(task.id)!.id;
+        const assign = async (index: number, content: string) =>
+          (
+            await coordinator.assignTask({
+              taskId: task.id,
+              targetAgentId: workers[index]!,
+              content,
+              doneCriteria: ['終わる'],
+            })
+          ).executionId;
+        const state = (executionId: string) => persistence.getTeamExecution(executionId).state;
+        return {
+          path,
+          persistence,
+          coordinator,
+          runtime,
+          taskId: task.id,
+          teamId,
+          workers,
+          assign,
+          state,
+        };
+      };
+
+      /** 変更の取り込みを、`release` されるまで止める。 */
+      const holdIntegration = (coordinator: TeamCoordinator) => {
+        const names = ['queueIsolationIntegration', 'queueMissionWorktreeIntegration'] as const;
+        const target = coordinator as unknown as Record<
+          (typeof names)[number],
+          (input: unknown) => Promise<unknown>
+        >;
+        let release!: () => void;
+        let reach!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        const reached = new Promise<void>((resolve) => (reach = resolve));
+        for (const name of names) {
+          const original = target[name].bind(coordinator);
+          target[name] = async (input) => {
+            reach();
+            await gate;
+            return original(input);
+          };
+        }
+        return { reached, release };
+      };
+
+      /** 書き込みの 2 工程の計画。1 工程目の担当が動いている。 */
+      const writingPlan = async (sameWorker: boolean) => {
+        const base = await interruptedWriter();
+        await base.coordinator.stopAll(base.taskId);
+        const { persistence, workspace } = base;
+        const task = persistence.createTask('書き込みの計画');
+        persistence.setWorkspace(task.id, workspace);
+        const runtime = new HeldWriter();
+        const coordinator = coordinatorFor(persistence, runtime, temporary('worktrees'));
+        const hire = async (role: string) =>
+          (
+            await coordinator.hireWorker({
+              taskId: task.id,
+              role,
+              objective: 'x',
+              contextInheritancePolicy: 'none',
+              writeCapable: true,
+            })
+          ).id;
+        const first = await hire('first');
+        const second = sameWorker ? first : await hire('second');
+        const mission = await coordinator.assignMission({
+          taskId: task.id,
+          objective: '計画',
+          doneCriteria: ['終わる'],
+          steps: [first, second].map((workerId, index) => ({
+            workerId,
+            objective: `工程${String(index + 1)}`,
+            doneCriteria: ['終わる'],
+            access: 'workspace-write' as const,
+          })),
+        });
+        await dispatched(runtime);
+        return {
+          persistence,
+          coordinator,
+          runtime,
+          taskId: task.id,
+          first,
+          second,
+          missionId: mission.id,
+          mission: () => persistence.getTeamMission(mission.id).state,
+          steps: () =>
+            persistence
+              .getTeamMission(mission.id)
+              .steps.map(({ executionId }) => persistence.getTeamExecution(executionId).state),
+          landed: () => existsSync(join(workspace, 'before.txt')),
+        };
+      };
+
+      /** `writingPlan` の 1 工程目の報告が届き、変更を取り込んでいる所。 */
+      const integratingPlan = async (sameWorker: boolean) => {
+        const f = await writingPlan(sameWorker);
+        const { reached, release } = holdIntegration(f.coordinator);
+        f.runtime.pending.get(f.first)!.resolve();
+        await reached;
+        return { ...f, release };
+      };
+
+      it.each([
+        ['全部止める', '同じ担当'],
+        ['全部止める', '別の担当'],
+        ['担当を止める', '同じ担当'],
+        ['担当を止める', '別の担当'],
+      ])(
+        '取り込み中に「%s」と、その分だけ終えて、残りの工程（%s）は始めない',
+        async (how, who) => {
+          const f = await integratingPlan(who === '同じ担当');
+          let returned = false;
+          const stop = (
+            how === '全部止める'
+              ? f.coordinator.stopAll(f.taskId)
+              : f.coordinator.stopWorker(f.taskId, f.first)
+          ).then(() => (returned = true));
+          stop.catch(() => undefined);
+          // 何も待たずに、残りの工程が取り消される。
+          expect(f.steps()).toEqual(['running', 'canceled']);
+          await pause(300);
+          expect(returned).toBe(false);
+          f.release();
+          await stop;
+          expect(f.landed()).toBe(true);
+          expect(f.steps()).toEqual(['completed', 'canceled']);
+          expect(f.mission()).toBe('canceled');
+          await pause(300);
+          expect(f.runtime.inputs).toHaveLength(1);
+          const reports = f.coordinator.listWorkerReports(f.taskId, 0);
+          expect(reports).toHaveLength(1);
+          expect(reports[0]!.content).toContain('"status":"succeeded"');
+          f.persistence.close();
+        },
+        60_000,
+      );
+
+      it('2 工程目の担当だけを止めても、別の担当の 1 工程目は終わり、計画は閉じる', async () => {
+        const f = await integratingPlan(false);
+        await f.coordinator.stopWorker(f.taskId, f.second);
+        expect(f.steps()).toEqual(['running', 'canceled']);
+        f.release();
+        await vi.waitFor(() => expect(f.mission()).toBe('canceled'), 15_000);
+        expect(f.steps()).toEqual(['completed', 'canceled']);
+        expect(f.landed()).toBe(true);
+        await f.coordinator.stopAll(f.taskId);
+        f.persistence.close();
+      }, 60_000);
+
+      it('取り込みが終わらない時は、いつまでも待たずに理由を返す', async () => {
+        const f = await integratingPlan(true);
+        const base = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(base);
+        const stop = f.coordinator.stopAll(f.taskId);
+        stop.catch(() => undefined);
+        await pause(300);
+        clock.mockReturnValue(base + 61_000);
+        await expect(stop).rejects.toThrow('取り込んでいる途中');
+        clock.mockRestore();
+        // もう一度止めれば、取り込みの後に止まる。
+        const again = f.coordinator.stopAll(f.taskId);
+        f.release();
+        await again;
+        expect(f.steps()).toEqual(['completed', 'canceled']);
+        expect(f.runtime.inputs).toHaveLength(1);
+        f.persistence.close();
+      }, 60_000);
+
+      /** `count` 人の担当が動き、並びの先頭から `finalizing` 人は、終わった仕事を取り込んでいる所。 */
+      const finalizingReaders = async (count: number, finalizing: number) => {
+        const f = await readers(count);
+        const works = await Promise.all(f.workers.map((_, index) => f.assign(index, '調べる')));
+        await dispatched(f.runtime, count);
+        const target = f.coordinator as unknown as {
+          requireWorkspaceWrite(...args: unknown[]): Promise<unknown>;
+        };
+        const original = target.requireWorkspaceWrite.bind(f.coordinator);
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        let reached = 0;
+        target.requireWorkspaceWrite = async (...args) => {
+          reached += 1;
+          await gate;
+          return original(...args);
+        };
+        const order = f.persistence
+          .getTeamSnapshot(f.teamId)
+          .agents.filter(({ kind }) => kind === 'worker')
+          .map(({ id }) => id);
+        for (const id of order.slice(0, finalizing)) f.runtime.pending.get(id)!.resolve();
+        await vi.waitFor(() => expect(reached).toBe(finalizing));
+        return { ...f, works, order, release };
+      };
+
+      it('取り込み中の担当を待つ間も、動いているほかの担当はすぐ止まり、「全部止める」は最後まで終わる', async () => {
+        const f = await finalizingReaders(3, 1);
+        const stopped = vi.spyOn(f.runtime, 'stop');
+        const stop = f.coordinator.stopAll(f.taskId);
+        stop.catch(() => undefined);
+        await pause(300);
+        expect(stopped.mock.calls.map(([id]) => id).sort()).toEqual(f.order.slice(1).sort());
+        expect(f.works.map(f.state).sort()).toEqual(['canceled', 'canceled', 'running']);
+        f.release();
+        await stop;
+        expect(f.works.map(f.state).sort()).toEqual(['canceled', 'canceled', 'completed']);
+        // 待つ間に自分で終わった担当は「終わった」のまま。
+        const agents = f.persistence.getTeamSnapshot(f.teamId).agents;
+        expect(f.order.map((id) => agents.find((agent) => agent.id === id)!.state)).toEqual([
+          'done',
+          'stopped',
+          'stopped',
+        ]);
+        expect(f.persistence.getTeam(f.teamId).state).toBe('completed');
+        f.persistence.close();
+      }, 30_000);
+
+      it('取り込み中の担当が何人いても、待つのは全体で 1 回分で、理由の文もそのまま返す', async () => {
+        const f = await finalizingReaders(2, 2);
+        const base = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(base);
+        const stop = f.coordinator.stopAll(f.taskId);
+        stop.catch(() => undefined);
+        await pause(300);
+        clock.mockReturnValue(base + 61_000);
+        await expect(stop).rejects.toBeInstanceOf(TeamStopWaitingError);
+        clock.mockRestore();
+        f.release();
+        await f.coordinator.stopAll(f.taskId);
+        expect(f.works.map(f.state)).toEqual(['completed', 'completed']);
+        f.persistence.close();
+      }, 30_000);
+
+      it('取り消しを保存できなくても、待ち行列の作業は後から始まらない', async () => {
+        const f = await readers(2, new TeamExecutionScheduler(1));
+        const running = await f.assign(0, 'A');
+        await dispatched(f.runtime);
+        const queued = await f.assign(1, 'B');
+        const record = vi
+          .spyOn(f.persistence, 'cancelQueuedTeamExecution')
+          .mockImplementation(() => {
+            throw new Error('disk full');
+          });
+        await expect(f.coordinator.stopWorker(f.taskId, f.workers[1]!)).rejects.toThrow(
+          'disk full',
+        );
+        f.runtime.pending.get(f.workers[0]!)!.resolve();
+        await vi.waitFor(() => expect(f.state(running)).toBe('completed'));
+        await pause(300);
+        expect(f.runtime.inputs).toHaveLength(1);
+        record.mockRestore();
+        await f.coordinator.stopWorker(f.taskId, f.workers[1]!);
+        expect(f.state(queued)).toBe('canceled');
+        f.persistence.close();
+      }, 30_000);
+
+      it.each(['開いたまま', '開き直し'])(
+        '取り込み中に止めた担当の結果は、失わずに取り込む（%s）',
+        async (how) => {
+          const f = await interruptedWriter();
+          await f.coordinator.resumeExecution(f.taskId, f.executionId);
+          await dispatched(f.runtime);
+          const held = holdIntegration(f.coordinator);
+          f.runtime.pending.get(f.workerId)!.resolve();
+          await held.reached;
+          const stop = f.coordinator.stopAll(f.taskId);
+          stop.catch(() => undefined);
+          let { persistence } = f;
+          if (how === '開いたまま') {
+            held.release();
+            await stop;
+          } else {
+            await pause(100);
+            persistence.close();
+            persistence = new SqlitePersistenceClient(f.databasePath);
+            persistence.initializeMutationRecovery('reopen', new Date().toISOString());
+            const restarted = coordinatorFor(persistence, new HeldWriter(), f.worktreesRoot);
+            const again = holdIntegration(restarted);
+            restarted.recoverOnStartup();
+            await again.reached;
+            // 開き直したアプリが取り込み直す間に、もう一度止める。
+            const secondStop = restarted.stopAll(f.taskId);
+            again.release();
+            await secondStop;
+          }
+          expect(persistence.getTeamExecution(f.executionId).state).toBe('completed');
+          expect(existsSync(join(f.workspace, 'before.txt'))).toBe(true);
+          persistence.close();
+        },
+        60_000,
+      );
+
+      it('止め終わる前にアプリが閉じたら、待ち行列や再試行待ちの作業も、開き直した後に始まらない', async () => {
+        const f = await readers(3, new TeamExecutionScheduler(1));
+        const limited = await f.assign(0, 'A');
+        await dispatched(f.runtime);
+        f.runtime.pending.get(f.workers[0]!)!.reject(new ProviderRateLimitedError('429', 30_000));
+        await vi.waitFor(() => expect(f.state(limited)).toBe('waiting_rate_limit'));
+        const running = await f.assign(1, 'B');
+        await dispatched(f.runtime, 2);
+        const queued = await f.assign(2, 'C');
+        vi.spyOn(f.runtime, 'stop').mockReturnValue(new Promise(() => undefined));
+        void f.coordinator.stopAll(f.taskId).catch(() => undefined);
+        await pause(50);
+        f.persistence.close();
+
+        const reopened = new SqlitePersistenceClient(f.path);
+        reopened.initializeMutationRecovery('reopen', new Date().toISOString());
+        const runtime = new HeldWriter();
+        coordinatorFor(reopened, runtime).recoverOnStartup();
+        await pause(300);
+        expect(runtime.inputs).toEqual([]);
+        expect([limited, running, queued].map((id) => reopened.getTeamExecution(id).state)).toEqual(
+          ['canceled', 'canceled', 'canceled'],
+        );
+        reopened.close();
+      }, 30_000);
+
+      it.each(['全部止める', '担当を止める'])(
+        '停止を確かめられなかった担当は、失敗してもやり直さず、次の工程も始めない（%s）',
+        async (how) => {
+          const f = await readers(2);
+          const mission = await f.coordinator.assignMission({
+            taskId: f.taskId,
+            objective: '計画',
+            doneCriteria: ['終わる'],
+            steps: f.workers.map((workerId) => ({
+              workerId,
+              objective: '調べる',
+              doneCriteria: ['終わる'],
+              access: 'read-only' as const,
+            })),
+          });
+          await dispatched(f.runtime);
+          vi.spyOn(f.runtime, 'stop').mockRejectedValue(new Error('stop unconfirmed'));
+          await expect(
+            how === '全部止める'
+              ? f.coordinator.stopAll(f.taskId)
+              : f.coordinator.stopWorker(f.taskId, f.workers[0]!),
+          ).rejects.toThrow('stop unconfirmed');
+          f.runtime.pending.get(f.workers[0]!)!.reject(new Error('crash'));
+          await pause(500);
+          expect(f.runtime.inputs).toHaveLength(1);
+          expect(mission.steps.map(({ executionId }) => f.state(executionId))).toEqual([
+            'waiting_resume',
+            'canceled',
+          ]);
+          f.persistence.close();
+        },
+        30_000,
+      );
+
+      it('停止の印を保存できなくても担当は止め、次の停止も効く', async () => {
+        const f = await readers(2);
+        const works = [await f.assign(0, 'A'), await f.assign(1, 'B')];
+        await dispatched(f.runtime, 2);
+        const mark = vi.spyOn(f.persistence, 'requestTeamAttemptStop').mockImplementation(() => {
+          throw new Error('disk full');
+        });
+        await f.coordinator.stopAll(f.taskId).catch(() => undefined);
+        expect(works.map(f.state)).toEqual(['canceled', 'canceled']);
+        mark.mockRestore();
+        await f.coordinator.stopAll(f.taskId);
+        expect(f.persistence.getTeam(f.teamId).state).toBe('completed');
+        f.persistence.close();
+      }, 30_000);
+
+      it('再開待ちになった直後に計画を再開しても、待ち行列に残ったままにならない', async () => {
+        const f = await writingPlan(true);
+        // 担当の処理が片付く前に、再開待ちだけが先に見える。
+        let resumed: Promise<unknown> | undefined;
+        const transition = f.persistence.transitionTeamMission.bind(f.persistence);
+        vi.spyOn(f.persistence, 'transitionTeamMission').mockImplementation((id, to, now) => {
+          const next = transition(id, to, now);
+          if (to === 'waiting_resume')
+            resumed ??= f.coordinator.resumeMission(f.taskId, id).catch((error: unknown) => error);
+          return next;
+        });
+        f.runtime.pending.get(f.first)!.reject(new Error('crash'));
+        await vi.waitFor(() => expect(resumed).toBeDefined());
+        expect(await resumed).toMatchObject({ id: f.missionId });
+        // 前の処理が片付いた後に、待ち行列の作業が動く。
+        await vi.waitFor(() => expect(f.steps()[0]).not.toBe('queued'), 15_000);
+        await f.coordinator.stopAll(f.taskId);
+        f.persistence.close();
+      }, 60_000);
+
+      it('再開した作業を取り消すと、再開で作った依頼も残らない', async () => {
+        const f = await interruptedWriter();
+        const { executionScheduler } = f.coordinator as unknown as {
+          executionScheduler: { pump(): void };
+        };
+        vi.spyOn(executionScheduler, 'pump').mockImplementation(() => undefined);
+        await f.coordinator.resumeExecution(f.taskId, f.executionId);
+        await f.coordinator.stopAll(f.taskId);
+        const dispatch = f.persistence.getTeamExecutionDispatch(f.executionId);
+        expect(f.persistence.getTeamTask(dispatch.teamTaskId).status).toBe('canceled');
+        expect(f.persistence.getTeamDelivery(dispatch.messageId)?.state).toBe('failed');
+        f.persistence.close();
+      }, 60_000);
+    });
 
     describe('API の Manager の待ち', () => {
       /** 本物の TeamCoordinator で、`team_wait_reports` だけを `rounds` 回呼ぶ Manager を動かす。 */

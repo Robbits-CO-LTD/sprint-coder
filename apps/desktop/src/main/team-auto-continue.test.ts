@@ -164,6 +164,19 @@ function end(
   persistence.completeTurnAndFinishGoal(taskId, turnId, state);
 }
 
+/** 保存した保留の理由。続ける物があるかは問わない。 */
+function savedHold(persistence: SqlitePersistenceClient, t: Team) {
+  const saved = new Database(paths.get(persistence)!, { readonly: true });
+  try {
+    return saved
+      .prepare('SELECT auto_continue_hold FROM teams WHERE id = ?')
+      .pluck()
+      .get(t.teamId) as string | null;
+  } finally {
+    saved.close();
+  }
+}
+
 type Handler = (payload: object, event: object, envelope: object) => Promise<unknown>;
 
 /** 本物の DB・担当の状態の判定・順番待ち・IPC の停止で動かす、最小の IpcRouter。 */
@@ -913,11 +926,7 @@ if (runsWithElectronAbi)
         // 完了済みの Goal の一時停止は断られることがある。それでも自動の Turn は残らない。
         await h.call(channel, { taskId: t.taskId }).catch(() => undefined);
         expect(persistence.getActiveTurnId(t.taskId)).toBeNull();
-        const saved = new Database(paths.get(persistence)!, { readonly: true });
-        expect(
-          saved.prepare('SELECT auto_continue_hold AS hold FROM teams WHERE id = ?').get(t.teamId),
-        ).toEqual({ hold: 'user_stop' });
-        saved.close();
+        expect(savedHold(persistence, t)).toBe('user_stop');
       },
     );
 
@@ -1226,7 +1235,7 @@ if (runsWithElectronAbi)
         expect(persistence.getTask(t.taskId).goalState?.status).toBe('paused');
         await wait(120_000);
         expect(wakes(h)).toBe(1);
-        expect(persistence.getTeamAutoContinueHold(t.taskId)).toBe('user_stop');
+        expect(savedHold(persistence, t)).toBe('user_stop');
       });
 
       it('利用者が始めた Goal の Turn は、「止める」では止めない', async () => {
@@ -1327,12 +1336,12 @@ if (runsWithElectronAbi)
         vi.spyOn(reopened.coordinator, 'resumeExecution').mockImplementation(async () =>
           reopened.coordinator.get(t.taskId)!,
         );
-        expect(persistence.getTeamAutoContinueHold(t.taskId)).toBe('restart');
+        expect(savedHold(persistence, t)).toBe('restart');
         await reopened.call(IPC_CHANNELS.teamsResumeExecution, {
           taskId: t.taskId,
           executionId: work.executionId,
         } as never);
-        expect(persistence.getTeamAutoContinueHold(t.taskId)).toBeNull();
+        expect(savedHold(persistence, t)).toBeNull();
         for (const to of ['queued', 'running'] as const)
           persistence.transitionTeamExecution({
             executionId: work.executionId,
@@ -1347,6 +1356,80 @@ if (runsWithElectronAbi)
         await wait();
         expect(wakes(reopened)).toBe(1);
       });
+
+      it('開き直した後に別の事を聞いても、Goal は動き出さない', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        h.auto.dispose();
+        persistence.holdTeamAutoContinueAfterRestart();
+        const reopened = routerFor(persistence);
+        const question = persistence.startTurn(t.taskId, 'この関数は何？', [], true);
+        expect(goalRow(persistence, t.taskId).goal_status).toBe('paused');
+        streaming(persistence, t.taskId, question.turnId);
+        reopened.router.finishAndAdvance(t.taskId, question.turnId, 'completed');
+        settle(persistence, t, work);
+        reopened.auto.refresh(t.taskId);
+        await wait(120_000);
+        expect(goalRow(persistence, t.taskId)).toEqual({
+          goal_status: 'paused',
+          goal_auto_turns: 0,
+        });
+      });
+
+      it('担当を「続きから再開」しても、変えた後の Leader の設定は確認済みにしない', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        settle(persistence, t, work, 'waiting_resume');
+        h.auto.dispose();
+        persistence.holdTeamAutoContinueAfterRestart();
+        const reopened = routerFor(persistence);
+        otherModel(persistence, t.taskId, 'gpt-5.5');
+        vi.spyOn(reopened.coordinator, 'resumeExecution').mockImplementation(async () =>
+          reopened.coordinator.get(t.taskId)!,
+        );
+        await reopened.call(IPC_CHANNELS.teamsResumeExecution, {
+          taskId: t.taskId,
+          executionId: work.executionId,
+        } as never);
+        expect(savedHold(persistence, t)).toBeNull();
+        expect(persistence.getTeamAutoContinueStatus(t.taskId).state).toBe('changed');
+        await wait(120_000);
+        expect(wakes(reopened)).toBe(0);
+      });
+
+      it.each([
+        ['「全部止める」', IPC_CHANNELS.teamsStopAll],
+        ['担当の停止', IPC_CHANNELS.teamsStopWorker],
+      ])(
+        '%sは、前の操作の順番を待たずに、まだ始まっていない作業を取り消す',
+        async (_n, channel) => {
+          const { persistence, t, h } = start();
+          const queued = persistence.createTeamExecution({
+            teamId: t.teamId,
+            assigneeAgentId: t.workerIds[0]!,
+            createdByAgentId: t.leaderId,
+            instruction: 'Do the slice.',
+            accessMode: 'read-only',
+            now: now(),
+          });
+          persistence.transitionTeamExecution({
+            executionId: queued.id,
+            to: 'queued',
+            now: now(),
+            queueReason: 'global_concurrency',
+          });
+          let release!: () => void;
+          void h.mailbox.run(t.taskId, () => new Promise<void>((resolve) => (release = resolve)));
+          const stop = h.call(channel, { taskId: t.taskId, agentId: t.workerIds[0]! } as never);
+          stop.catch(() => undefined);
+          expect(persistence.getTeamExecution(queued.id).state).toBe('canceled');
+          await vi.waitFor(() => expect(release).toBeDefined());
+          release();
+          await stop;
+        },
+      );
 
       it('別のモデルのまま開き直し、元のモデルに戻しても、勝手に続けない', async () => {
         const { persistence, t, h, turnId } = start();
@@ -1451,6 +1534,53 @@ if (runsWithElectronAbi)
       await wait(120_000);
       expect(wakes(h)).toBe(1);
     });
+
+    it.each(['停止が順番を待つ間に', '止め終わった後に'])(
+      '始める前の確認中に止めたグラフの工程は、%s確認が終わっても始まらない',
+      async (when) => {
+        const persistence = openPersistence();
+        const t = team(persistence);
+        ready(persistence, t);
+        const h = routerFor(persistence);
+        const execute = vi
+          .spyOn(h.runtime, 'execute')
+          .mockReturnValue(new Promise(() => undefined) as never);
+        // 使う物を押さえた後、担当へ渡す前の確認で止めておく。
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        const holds = () =>
+          persistence.listGraphResourceReservations(persistence.listTeamMissions(t.teamId)[0]!.id);
+        let checking = false;
+        Object.assign(h.coordinator, {
+          verifyWorkspace: async () => {
+            if (persistence.listTeamMissions(t.teamId).length === 0 || holds().length === 0) return;
+            checking = true;
+            await gate;
+          },
+        });
+        await startGraph(persistence, h, t);
+        await vi.waitFor(() => expect(checking).toBe(true));
+        if (when === '止め終わった後に') await h.coordinator.stopAll(t.taskId);
+        else await h.coordinator.requestStop(t.taskId, null);
+        release();
+        await vi.waitFor(() =>
+          expect(h.coordinator.hasBusyWorkers(t.taskId, { progressingOnly: true })).toBe(false),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await vi.waitFor(() => expect(holds().map(({ state }) => state)).toEqual(['released']));
+        expect(execute).not.toHaveBeenCalled();
+        // 頼まれて止めた物なので、「始められなかった」とは知らせない。
+        expect(h.coordinator.listWorkerReports(t.taskId, 0)).toEqual([]);
+        if (when !== '止め終わった後に') await h.coordinator.stopAll(t.taskId);
+        expect(states(persistence, t)).toEqual(['canceled', 'canceled']);
+        expect(execute).not.toHaveBeenCalled();
+        expect(
+          persistence
+            .getTeamSnapshot(t.teamId)
+            .agents.map(({ currentActivity }) => currentActivity),
+        ).toEqual([null, null, null]);
+      },
+    );
 
     it('6c. 権限の変更待ちでは起きず、60 秒後にもう一度見る', async () => {
       fakeTimers();
