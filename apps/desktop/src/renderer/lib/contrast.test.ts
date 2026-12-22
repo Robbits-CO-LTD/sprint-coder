@@ -34,6 +34,7 @@ const themesCss = readFileSync(join(__dirname, '..', 'themes.css'), 'utf8');
 const defaultTokens = parseRootCustomProperties(css);
 // The Task history panel's own rules live beside index.css; they use the same tokens.
 const sidebarCss = readFileSync(join(__dirname, '..', 'sidebar.css'), 'utf8');
+const graphCss = readFileSync(join(__dirname, '..', 'components', 'team-graph-panel.css'), 'utf8');
 
 const THEME_IDS = THEMES.map(({ id }) => id);
 
@@ -160,7 +161,15 @@ describe.each(THEME_IDS)('design-token contrast audit (WCAG 2.2 AA), theme %s', 
     },
   );
 
-  it.each(['border-strong', 'focus-ring', 'accent'] as const)(
+  it('the running team graph baseline meets 3:1 on --bg-deep', () => {
+    expect(graphCss).toMatch(
+      /\.hive-link\[data-running='true'\]\s*\{\s*stroke:\s*var\(--border-strong\);/,
+    );
+    const ratio = contrastRatio(tokenRgb('border-strong'), tokenRgb('bg-deep'));
+    expect(ratio).toBeGreaterThanOrEqual(WCAG_AA_LARGE_TEXT_OR_UI);
+  });
+
+  it.each(['focus-ring', 'accent'] as const)(
     '--%s meets 3:1 as a UI boundary on the team graph background (--bg-deep)',
     (fg) => {
       const ratio = contrastRatio(tokenRgb(fg), tokenRgb('bg-deep'));

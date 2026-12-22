@@ -273,7 +273,7 @@
     animation: hive-join 420ms var(--ease-ui) backwards;
   }
   .hive-link[data-running='true'] {
-    stroke: color-mix(in srgb, var(--accent) 50%, var(--bg-deep));
+    stroke: var(--border-strong);
   }
   .hive-link[data-running='true'] .hive-signal {
     animation: hive-send 850ms ease-out infinite;
