@@ -58,6 +58,7 @@ import {
   type GraphDocument,
   type GraphGeneration,
   type WorkerActivityEntry,
+  type WorkerLifecycle,
 } from '@sprint-coder/contracts';
 import {
   ASSISTANT_PREFERENCES_FRAGMENT_ID_PREFIX,
@@ -194,6 +195,7 @@ import {
   type WorkerReport,
   type TeamModelRestriction,
   DEFAULT_TEAM_USAGE_MODE,
+  GOAL_AUTO_CONTINUE_REQUEST,
   TEAM_AUTO_CONTINUE_REQUEST,
   teamAutoContinueHoldSchema,
   teamUsageModeSchema,
@@ -744,8 +746,6 @@ export type TeamAutoContinueStatus = Readonly<{
   /** 続きを残して終わった Goal の Turn の終わりの時刻。担当が片付いたら、この Goal を続ける。 */
   goalWaitingSince: string | null;
 }>;
-/** Goal の続きの Turn に、利用者の発言の代わりに入る文。 */
-const GOAL_CONTINUE_REQUEST = 'Goalの自動継続：同じ目標の範囲で残作業を続けてください。';
 /**
  * アプリが自分で始めた Turn か。`turns`（t）と、その発言（m）を結んで使う。Goal の続きは
  * `turns.origin` に残らないので、固定文で見分ける。利用者が同じ文を送った Turn も入るが、起きるのは
@@ -6114,6 +6114,7 @@ export interface PersistenceClient {
     limit?: number,
   ): readonly TeamV2ActivityRecord[];
   listLatestTeamV2Activity(teamId: string, limit?: number): readonly TeamV2ActivityRecord[];
+  listTeamWorkerLifecycles(teamId: string): ReadonlyMap<string, WorkerLifecycle>;
   setWorkerCurrentActivity(agentId: string, activity: string | null, now: string): AgentRecord;
   createTeamMessage(input: {
     teamId: string;
@@ -14079,6 +14080,23 @@ export class SqlitePersistenceClient implements PersistenceClient {
     ).map(toTeamV2Activity);
   }
 
+  /** Read from the whole activity log, so the oldest Workers of a large Team keep theirs. */
+  listTeamWorkerLifecycles(teamId: string): ReadonlyMap<string, WorkerLifecycle> {
+    const rows = this.db
+      .prepare(
+        `SELECT subject_agent_id AS agentId,
+                MAX(CASE WHEN type = 'attempt_started' THEN recorded_at END) AS lastResumedAt,
+                MAX(CASE WHEN type = 'worker_stopped' THEN recorded_at END) AS stoppedAt
+         FROM team_v2_activity_events
+         WHERE team_id = ? AND subject_agent_id IS NOT NULL
+           AND (type = 'worker_stopped'
+             OR (type = 'attempt_started' AND json_extract(payload_json, '$.ordinal') > 1))
+         GROUP BY subject_agent_id`,
+      )
+      .all(teamId) as ({ agentId: string } & WorkerLifecycle)[];
+    return new Map(rows.map(({ agentId, ...lifecycle }) => [agentId, lifecycle]));
+  }
+
   createTeamMessage(input: {
     teamId: string;
     sourceAgentId: string;
@@ -15149,7 +15167,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
         .run(new Date().toISOString(), taskId);
       const started = this.startTurnInTransaction(
         taskId,
-        GOAL_CONTINUE_REQUEST,
+        GOAL_AUTO_CONTINUE_REQUEST,
         [],
         // 担当の結果が残っていれば、それを読む Team の道具が要る。
         team !== null && this.pendingLeaderOutcomes(team).length > 0,
@@ -16830,7 +16848,7 @@ ${stopNotice}`,
          WHERE t.task_id = ?
          ORDER BY t.created_at DESC, t.rowid DESC LIMIT ?`,
       )
-      .all(GOAL_CONTINUE_REQUEST, taskId, TEAM_AUTO_CONTINUE_TURN_LIMIT) as (TurnRow & {
+      .all(GOAL_AUTO_CONTINUE_REQUEST, taskId, TEAM_AUTO_CONTINUE_TURN_LIMIT) as (TurnRow & {
       auto_started: 0 | 1;
     })[];
     const previous = turns[0];
@@ -16998,7 +17016,7 @@ ${stopNotice}`,
           `SELECT 1 FROM turns t JOIN messages m ON m.id = t.user_message_id
            WHERE t.id = ? AND t.task_id = ? AND ${AUTO_STARTED_TURN_SQL}`,
         )
-        .get(turnId, taskId, GOAL_CONTINUE_REQUEST) !== undefined
+        .get(turnId, taskId, GOAL_AUTO_CONTINUE_REQUEST) !== undefined
     );
   }
 

@@ -70,6 +70,8 @@ function legacyFixture(): { path: string; taskId: string; turnId: string } {
     );
     for (const index of indexes) db.exec(index.sql);
   }
+  // v94 rebuilds `turns`; a column a later version adds was not there yet.
+  db.exec('ALTER TABLE turns DROP COLUMN origin;');
   db.exec(`DELETE FROM schema_migrations WHERE version IN (94, 95);
     DELETE FROM provider_connections WHERE id = 'builtin:grok-cli';
     UPDATE turns SET resolved_provider = 'openai', resolved_model = 'fixture-resolved',

@@ -94,6 +94,21 @@ const pendingApproval = {
 } as const;
 
 describe('public contracts', () => {
+  it('tells the Turns that go on with the same work by their exact, fixed request', () => {
+    const { isSameWorkContinuationRequest: same } = contracts;
+    expect(same(contracts.TEAM_AUTO_CONTINUE_REQUEST)).toBe(true);
+    expect(same(contracts.GOAL_AUTO_CONTINUE_REQUEST)).toBe(true);
+    expect(same(contracts.RESUME_TURN_REQUEST)).toBe(true);
+    // Saved conversations hold this text: it is recognized only while it stays the same.
+    expect(contracts.GOAL_AUTO_CONTINUE_REQUEST).toBe(
+      'Goalの自動継続：同じ目標の範囲で残作業を続けてください。',
+    );
+    // A person who adds to it, or asks in their own words, asks for something new.
+    expect(same(`${contracts.RESUME_TURN_REQUEST}\nそれと、色も直して。`)).toBe(false);
+    expect(same('Goalを続けてください:\n\n集計を直す')).toBe(false);
+    expect(same('続けて')).toBe(false);
+  });
+
   it('permits only bounded, internal progress metadata on events and snapshots', () => {
     const operation = {
       phase: 'operation',

@@ -6,6 +6,7 @@ import {
   teamDetailPatchSchema,
   teamDetailSchema,
   TeamDetailPatchMismatchError,
+  workerLifecycleSchema,
   type TeamDetail,
 } from './index';
 import {
@@ -170,5 +171,32 @@ describe('Team detail patches (issue #863)', () => {
     expect(() => applyTeamDetailPatch(shorter, diffTeamDetail(base, grown)!)).toThrow(
       TeamDetailPatchMismatchError,
     );
+  });
+});
+
+describe('Worker lifecycle (live stage)', () => {
+  const lifecycle = {
+    lastResumedAt: null,
+    stoppedAt: '2026-10-18T05:00:00.000Z',
+  };
+
+  it('is optional, so a detail from an older producer still parses', () => {
+    const detail = largeTeamDetail(1, 0);
+    expect(teamDetailSchema.parse(detail).workers[1]).not.toHaveProperty('lifecycle');
+  });
+
+  it('refuses unknown fields and times that are not timestamps', () => {
+    expect(workerLifecycleSchema.parse(lifecycle)).toEqual(lifecycle);
+    expect(() => workerLifecycleSchema.parse({ ...lifecycle, endsAt: null })).toThrow();
+    expect(() => workerLifecycleSchema.parse({ ...lifecycle, stoppedAt: 'soon' })).toThrow();
+  });
+
+  it('travels in a patch of just the Worker it changed on', () => {
+    const base = largeTeamDetail(3, 0);
+    const next = structuredClone(base);
+    next.workers[2]!.lifecycle = lifecycle;
+    const patch = teamDetailPatchSchema.parse(diffTeamDetail(base, next));
+    expect(patch.workers?.upserts).toHaveLength(1);
+    expect(applyTeamDetailPatch(base, patch)).toEqual(next);
   });
 });

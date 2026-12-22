@@ -694,6 +694,21 @@ export const desktopControlMarkSchema = z
 export type DesktopControlMark = z.infer<typeof desktopControlMarkSchema>;
 
 /**
+ * Moments of a Worker's life that only the Team activity log records. A detail carries just the
+ * log's newest entries, so in a large Team these would be lost with the older ones. When its work
+ * was assigned, started and finished is already on every execution, which a detail carries whole.
+ */
+export const workerLifecycleSchema = z
+  .object({
+    /** The start of the newest attempt that was not its execution's first. */
+    lastResumedAt: timestampSchema.nullable(),
+    /** Null also for a Worker Main stopped while recovering from a restart: it left no record. */
+    stoppedAt: timestampSchema.nullable(),
+  })
+  .strict();
+export type WorkerLifecycle = z.infer<typeof workerLifecycleSchema>;
+
+/**
  * What a resumed Turn is asked. The next Turn already receives the Task's conversation and works in
  * the same folder, so the text only has to keep it from doing finished work a second time. Main
  * recognizes this exact text as a continuation, so a resumed Team request stays one.
@@ -709,6 +724,26 @@ export const RESUME_TURN_REQUEST =
  */
 export const TEAM_AUTO_CONTINUE_REQUEST =
   'アプリからの自動の連絡です。元の依頼の範囲で、残りを続けてください。';
+
+/**
+ * アプリが、Goal に向けて次の Turn を自動で始める時の、固定の発言。会話には利用者の発言として保存
+ * される。文は変えない: 保存済みの会話は、この文と完全に一致するかで見分ける。
+ */
+export const GOAL_AUTO_CONTINUE_REQUEST =
+  'Goalの自動継続：同じ目標の範囲で残作業を続けてください。';
+
+/**
+ * 新しい依頼ではなく、同じ仕事の続きとして始まった Turn の発言か。アプリが自動で始めた続き（担当の
+ * 作業が片付いた後・Goal に向けた続き）と、「続きから再開」の 3 つ。完全に一致する時だけで、利用者が
+ * 文を足した発言は新しい依頼として扱う。
+ */
+export function isSameWorkContinuationRequest(content: string): boolean {
+  return (
+    content === TEAM_AUTO_CONTINUE_REQUEST ||
+    content === GOAL_AUTO_CONTINUE_REQUEST ||
+    content === RESUME_TURN_REQUEST
+  );
+}
 
 /** 自動の続きを保留にした理由。解けるのは、利用者の発言か「続ける」だけ。 */
 export const teamAutoContinueHoldSchema = z.enum(['user_stop', 'restart', 'limit', 'failed']);
@@ -766,6 +801,8 @@ export const workerSummarySchema = z
      * the hidden team-cursors opt-in is on. Absent otherwise, and for older producers.
      */
     desktopControl: desktopControlMarkSchema.optional(),
+    /** Absent for the Leader, for a Worker never resumed nor stopped, and for older producers. */
+    lifecycle: workerLifecycleSchema.optional(),
     usage: teamUsageTotalsSchema,
     createdAt: timestampSchema,
     updatedAt: timestampSchema,
@@ -1305,6 +1342,8 @@ export const teamMissionStepSummarySchema = z
       .object({
         key: z.string().min(1).max(128),
         nodeId: z.string().min(1).max(128),
+        /** Keys of the steps the agreed plan has this one wait for. Absent for older producers. */
+        dependsOn: z.array(graphMissionKeySchema).max(11).optional(),
         generation: z.number().int().positive(),
         resourceState: z.enum(['reserved', 'active', 'quarantined', 'released']).nullable(),
         waitReason: z

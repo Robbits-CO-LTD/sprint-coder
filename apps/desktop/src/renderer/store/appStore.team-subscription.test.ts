@@ -232,6 +232,55 @@ describe('Team state subscription boundary', () => {
     expect(useAppStore.getState().teamByTask[taskId]).toBeNull();
   });
 
+  it('asks for the updates again on request, and clears the failure only when one arrives', async () => {
+    const listeners: Array<(event: TeamEvent) => void> = [];
+    const failures: Array<() => void> = [];
+    const unsubscribes: Array<ReturnType<typeof vi.fn>> = [];
+    vi.stubGlobal('window', {
+      sprintCoder: {
+        tasks: { messages: vi.fn().mockResolvedValue([]) },
+        turns: {
+          snapshot: vi.fn().mockResolvedValue(null),
+          subscribe: vi.fn().mockReturnValue(vi.fn()),
+        },
+        teams: {
+          subscribe: vi.fn((_id, listener, onError) => {
+            listeners.push(listener);
+            failures.push(onError);
+            const unsubscribe = vi.fn();
+            unsubscribes.push(unsubscribe);
+            return unsubscribe;
+          }),
+        },
+      },
+    });
+    await useAppStore.getState().selectTask(taskId);
+    const last = { team: { id: 'last' } } as unknown as TeamDetail;
+    listeners[0]!({ type: 'snapshot', seq: 0, detail: last });
+    failures[0]!();
+    expect(useAppStore.getState().teamLoadFailedByTask[taskId]).toBe(true);
+
+    useAppStore.getState().retryTeamUpdates(taskId);
+    // One stream at a time, and the failure stays said until an update arrives.
+    expect(listeners).toHaveLength(2);
+    expect(unsubscribes[0]).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().teamLoadFailedByTask[taskId]).toBe(true);
+    expect(useAppStore.getState().teamByTask[taskId]).toBe(last);
+    // The retry fails as well: still said.
+    failures[1]!();
+    expect(useAppStore.getState().teamLoadFailedByTask[taskId]).toBe(true);
+
+    useAppStore.getState().retryTeamUpdates(taskId);
+    const fresh = { team: { id: 'fresh' } } as unknown as TeamDetail;
+    listeners[2]!({ type: 'snapshot', seq: 0, detail: fresh });
+    expect(useAppStore.getState().teamLoadFailedByTask[taskId]).toBe(false);
+    expect(useAppStore.getState().teamByTask[taskId]).toBe(fresh);
+
+    // Another Task's stream is never opened from here.
+    useAppStore.getState().retryTeamUpdates('other');
+    expect(listeners).toHaveLength(3);
+  });
+
   it('keeps a failed fallback read distinct from a successful null snapshot', async () => {
     vi.stubGlobal('window', {
       sprintCoder: {

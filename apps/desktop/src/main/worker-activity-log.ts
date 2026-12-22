@@ -1,7 +1,6 @@
 import type { WorkerActivityEntry } from '@sprint-coder/contracts';
 
-/** How many of a Worker's newest work-log steps travel with its summary to the renderer. */
-export const WORKER_ACTIVITY_LOG_LIMIT = 30;
+export { WORKER_ACTIVITY_LOG_LIMIT } from '../worker-activity-log-limit';
 
 const LABEL_MAX = 500;
 

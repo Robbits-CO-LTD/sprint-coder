@@ -6555,9 +6555,13 @@ export class TeamCoordinator {
           execution.assigneeAgentId,
           (waitingByWorker.get(execution.assigneeAgentId) ?? 0) + 1,
         );
+    const lifecycles = this.persistence.listTeamWorkerLifecycles(teamId);
     return teamDetailSchema.parse({
       team: snapshot.team,
-      workers: snapshot.agents.map((agent) => this.workerSummary(agent)),
+      workers: snapshot.agents.map((agent) => {
+        const lifecycle = lifecycles.get(agent.id);
+        return { ...this.workerSummary(agent), ...(lifecycle === undefined ? {} : { lifecycle }) };
+      }),
       messages: snapshot.messages.map((message) =>
         this.messageSummaryFromSnapshot(snapshot, message.id),
       ),
@@ -6654,6 +6658,7 @@ export class TeamCoordinator {
                 graph: {
                   key: mapping.key,
                   nodeId: mapping.nodeId,
+                  dependsOn: graph?.plan.steps.find(({ key }) => key === mapping.key)?.dependsOn,
                   generation: mapping.generation,
                   resourceState: owner?.state ?? null,
                   waitReason:

@@ -720,6 +720,82 @@ if (runsWithElectronAbi)
       reopened.close();
     });
 
+    it("keeps each Worker's resume and stop when 100 Workers outgrow the latest activities", () => {
+      const { persistence } = createPersistence();
+      const task = persistence.createTask();
+      const team = persistence.promoteTaskToTeam(task.id);
+      const leader = persistence.getTaskLeader(task.id);
+      persistence.transitionTeamState(team.id, 'forming');
+      const at = (index: number, step: number) =>
+        new Date(Date.UTC(2026, 6, 28, 11, index, step)).toISOString();
+      const ids = Array.from({ length: 100 }, (_, index) => {
+        const worker = persistence.registerTeamWorker({
+          teamId: team.id,
+          role: `worker ${index}`,
+          objective: 'Do one part.',
+          parentCapabilityCeiling: emptyCeiling,
+          contextInheritancePolicy: 'none',
+        });
+        const { id: executionId } = persistence.createTeamExecution({
+          teamId: team.id,
+          assigneeAgentId: worker.id,
+          createdByAgentId: leader.id,
+          instruction: 'Do one part.',
+          now: at(index, 0),
+        });
+        persistence.transitionTeamExecution({
+          executionId,
+          to: 'queued',
+          queueReason: 'global_concurrency',
+          now: at(index, 1),
+        });
+        persistence.transitionTeamExecution({ executionId, to: 'running', now: at(index, 2) });
+        const attempt = persistence.createTeamAttempt(executionId, at(index, 2));
+        persistence.transitionTeamAttempt({
+          attemptId: attempt.id,
+          to: 'running',
+          now: at(index, 3),
+        });
+        return worker.id;
+      });
+      const resumed = {
+        teamId: team.id,
+        type: 'attempt_started',
+        subjectAgentId: ids[0]!,
+        payload: { ordinal: 2, state: 'running', terminalReason: null },
+      } as const;
+      persistence.recordTeamV2Activity({ ...resumed, now: '2026-07-28T14:00:00.000Z' });
+      persistence.transitionWorkerState(ids[1]!, 'stopped');
+      for (let index = 0; index < 200; index += 1)
+        persistence.recordTeamV2Activity({
+          teamId: team.id,
+          type: 'steered',
+          subjectAgentId: ids[99]!,
+          payload: {},
+          now: '2026-07-28T15:00:00.000Z',
+        });
+
+      const detail = new TeamCoordinator(persistence).get(task.id)!;
+      expect(detail.activities).toHaveLength(200);
+      expect(detail.activities.every(({ type }) => type === 'steered')).toBe(true);
+      const lifecycleOf = (id: string) =>
+        detail.workers.find((worker) => worker.id === id)?.lifecycle;
+      expect(lifecycleOf(ids[0]!)).toEqual({
+        lastResumedAt: '2026-07-28T14:00:00.000Z',
+        stoppedAt: null,
+      });
+      expect(lifecycleOf(ids[1]!)).toEqual({
+        lastResumedAt: null,
+        stoppedAt: expect.any(String),
+      });
+      // A first start is no resume; it is on the execution, and every execution is carried.
+      expect(lifecycleOf(ids[2]!)).toBeUndefined();
+      expect(detail.executions.map(({ startedAt }) => startedAt)).toEqual(
+        ids.map((_, index) => at(index, 2)),
+      );
+      persistence.close();
+    });
+
     it('keeps a 429 wait on the same attempt and creates a new attempt only after steer', () => {
       const { persistence } = createPersistence();
       const { leader, execution } = createExecutionFixture(persistence);
