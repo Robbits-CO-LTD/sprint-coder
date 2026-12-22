@@ -35,7 +35,7 @@ import type {
   RuntimeTeamMcpOption,
   RuntimeWorkspaceSet,
 } from './protocol';
-import { CODEX_LONG_TURN_MS, runtimeWorkspaceSetFromLegacyPath } from './protocol';
+import { runtimeWorkspaceSetFromLegacyPath } from './protocol';
 import {
   RUNTIME_AUTH_PROBE_TIMEOUT_MS,
   RUNTIME_VERSION_PROBE_TIMEOUT_MS,
@@ -53,7 +53,7 @@ import { probeCliAuthentication } from './authentication-probe';
 import { modelRecord, probeCliModels } from './cli-model-probe';
 import {
   RUNTIME_FIRST_EVENT_TIMEOUT_MS,
-  RUNTIME_IDLE_TIMEOUT_MS,
+  RUNTIME_QUIET_NOTICE_MS,
   RuntimeProgressDeadline,
   type RuntimeProgressTimeoutPhase,
 } from './runtime-progress-deadline';
@@ -262,7 +262,7 @@ export class CodexRuntimeAdapter {
   private models: readonly CodexModelOption[] = [];
 
   constructor(
-    private readonly timeoutMs = 10 * 60_000,
+    private readonly timeoutMs: number | undefined = undefined,
     private readonly command = 'codex',
     private readonly commandPrefixArgs: readonly string[] = [],
     private readonly isolationRoot = tmpdir(),
@@ -570,13 +570,11 @@ export class CodexRuntimeAdapter {
     };
     const startedAtMs = Date.now();
     let acceptedPersistentDeadlineAtMs: number | undefined;
-    const initialMs = teamMcp === undefined ? this.timeoutMs : CODEX_LONG_TURN_MS;
-    const effectiveTimeoutMs = Math.min(initialMs, persistentTotalMs ?? initialMs);
     const deadline = new RuntimeProgressDeadline(
       {
         firstEventMs: RUNTIME_FIRST_EVENT_TIMEOUT_MS,
-        idleMs: RUNTIME_IDLE_TIMEOUT_MS,
-        totalMs: effectiveTimeoutMs,
+        quietMs: RUNTIME_QUIET_NOTICE_MS,
+        totalMs: persistentTotalMs ?? this.timeoutMs,
       },
       (phase) => {
         if (!failed && !control.canceled) {
@@ -593,8 +591,13 @@ export class CodexRuntimeAdapter {
         void releaseLocalImages();
         void control.stop();
       },
+      (sinceMs) => {
+        if (!failed && !control.canceled) emitRuntime({ type: 'quiet', sinceMs });
+      },
     );
     deadline.start();
+    // Nothing more can arrive from an app-server that closed its output, even while it lives on.
+    child.stdout.once('close', boundClose);
     if (process.platform !== 'win32' && localImages === undefined && teamMcp === undefined)
       accepted();
     child.stdin.on('error', () => {
@@ -1038,9 +1041,7 @@ export class CodexRuntimeAdapter {
 
 function codexTimeoutMessage(phase: RuntimeProgressTimeoutPhase): string {
   if (phase === 'first_event')
-    return 'Codex runtimeから45秒間応答がなかったため、このTurnを終了しました。接続とCLI実行環境を確認して、もう一度お試しください。';
-  if (phase === 'idle')
-    return 'Codex runtimeから90秒間新しい応答がなかったため、このTurnを終了しました。接続状態を確認して、もう一度お試しください。';
+    return 'Codex runtimeから3分間応答がなかったため、このTurnを終了しました。接続とCLI実行環境を確認して、もう一度お試しください。';
   return 'Codex runtimeがタイムアウトしました。';
 }
 

@@ -3,6 +3,7 @@ import { useAppStore } from '../store/appStore';
 import { ArrowLeft, LayoutGrid } from './icons';
 import { TeamExecutionStatus } from './TeamExecutionStatus';
 import { WorkStep } from './WorkStep';
+import { WorkerQuietNotice } from './WorkerQuietNotice';
 import { executionNeedsAttention } from '../lib/worker-thread';
 import { TeamMessageMarkdown } from './TeamMessageMarkdown';
 import { TeamPolicyDialog, TeamPolicyTrigger } from './TeamPolicyDialog';
@@ -271,6 +272,7 @@ export function TeamListView({
                           ? '停止済み'
                           : '待機'))}
                 </p>
+                <WorkerQuietNotice worker={worker} />
                 {/* An execution that needs the user stays in view; everything else about how
                     the Worker runs is behind 詳細, exactly as on the Canvas card. */}
                 {attention && (

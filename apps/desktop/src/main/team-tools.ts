@@ -11,6 +11,7 @@ import { z } from 'zod';
 import {
   contextInheritancePolicySchema,
   modelSelectionSchema,
+  RESUME_TURN_REQUEST,
   type ModelSelection,
   type ProviderTool,
 } from '@sprint-coder/contracts';
@@ -750,6 +751,25 @@ function reportPayload(report: {
   };
 }
 
+/** Told with an empty wait, so an Agent never waits on a silent Worker without knowing it. */
+function quietWorkersNotice(
+  coordinator: TeamCoordinator,
+  taskId: string,
+  options: ExecuteTeamToolOptions,
+): object {
+  const quiet = coordinator.quietWorkers(taskId, options.requesterAgentId);
+  if (quiet.length === 0) return {};
+  return {
+    quietWorkers: quiet.map(({ workerId, role, sinceMs }) => ({
+      workerId,
+      role,
+      quietMinutes: Math.max(1, Math.floor((Date.now() - sinceMs) / 60_000)),
+    })),
+    quietWorkersNote:
+      'quietWorkersは、processは動いていますが、しばらく新しい反応が無いWorkerです。自動では止まりません。長い処理の途中のこともあるので、待つか、team_cancel_executionで止めるかを判断し、長く続くときは利用者へ伝えてください。',
+  };
+}
+
 async function executeWaitReports(
   coordinator: TeamCoordinator,
   taskId: string,
@@ -778,7 +798,7 @@ async function executeWaitReports(
       !coordinator.hasBusyWorkers(taskId, { progressingOnly: true }) ||
       Date.now() >= deadline
     )
-      return { ok: true, reports: [] };
+      return { ok: true, reports: [], ...quietWorkersNotice(coordinator, taskId, options) };
     await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())), options.signal);
   }
 }
@@ -1887,7 +1907,7 @@ export function isTeamScenarioFixtureInput(input: string): boolean {
 
 export function isTeamContinuationInput(input: string): boolean {
   const trimmed = input.trim();
-  if (TEAM_CONTINUATION.test(trimmed)) return true;
+  if (trimmed === RESUME_TURN_REQUEST || TEAM_CONTINUATION.test(trimmed)) return true;
   if (TEAM_CONSULTATION_ENDING.test(trimmed)) return false;
   if (!TEAM_MEMBER_CHANGE_ACTION.test(trimmed)) return false;
   if (TEAM_MEMBER_CHANGE_TARGET.test(trimmed)) return true;

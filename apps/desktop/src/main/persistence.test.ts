@@ -1,5 +1,8 @@
 import Database from 'better-sqlite3';
-import { parseGoalConclusion as sharedConclusion } from '@sprint-coder/contracts';
+import {
+  parseGoalConclusion as sharedConclusion,
+  RESUME_TURN_REQUEST,
+} from '@sprint-coder/contracts';
 import { parseGoalConclusion as mainConclusion } from './goal-outcome';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -5671,6 +5674,32 @@ if (runsWithElectronAbi)
         const continued = persistence.startTurn(task.id, '続けて');
         expect(continued.teamTurn).toBe(true);
         expect(continued).not.toHaveProperty('teamUsageOffer');
+        persistence.close();
+      });
+
+      it('resumes a Team Turn that failed before hiring as Team, and an ordinary one as it was', () => {
+        const { persistence } = createPersistence();
+        persistence.setTeamUsageOfferProvider(() => true);
+        persistence.setTeamUsageMode('auto');
+        const asked = persistence.createTask('asked, then failed');
+        const team = persistence.startTurn(asked.id, 'チームで進めて');
+        persistence.completeTurn(asked.id, team.turnId, 'failed');
+        // A resumed Turn can fail as well, and is resumed the same way.
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const resumed = persistence.startTurn(asked.id, RESUME_TURN_REQUEST);
+          expect(resumed.teamTurn).toBe(true);
+          expect(resumed.teamUsageOffer).toBeUndefined();
+          persistence.completeTurn(asked.id, resumed.turnId, 'failed');
+        }
+
+        const ordinary = persistence.createTask('ordinary, then failed');
+        const offered = persistence.startTurn(ordinary.id, '画面を作り直して');
+        persistence.completeTurn(ordinary.id, offered.turnId, 'failed');
+        const stillOffered = persistence.startTurn(ordinary.id, RESUME_TURN_REQUEST);
+        expect(stillOffered.teamUsageOffer).toBe('auto');
+        persistence.completeTurn(ordinary.id, stillOffered.turnId, 'failed');
+        persistence.setTeamUsageOfferProvider(() => false);
+        expect(persistence.startTurn(ordinary.id, RESUME_TURN_REQUEST).teamTurn).toBe(false);
         persistence.close();
       });
 

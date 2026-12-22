@@ -109,6 +109,7 @@ import {
   type RuntimeFailureDiagnostic,
   type RuntimeWorkspaceSet,
 } from '../runtime-host/protocol';
+import { setAwakeTimeout } from '../runtime-host/awake-timeout';
 import { workspaceMutationBinding } from './path-guard';
 import type { ApprovalWaitObserver } from './tool-broker';
 import {
@@ -217,6 +218,8 @@ type ExecutionInterruptionControl = Readonly<{
 export type WorkerActivityEvent =
   | { type: 'accepted'; at: string }
   | { type: 'heartbeat'; at: string }
+  /** The live CLI has been silent since this time; `null` once it speaks again. */
+  | { type: 'quiet'; sinceMs: number | null }
   | { type: 'activity'; phase: string; label: string; at: string }
   | { type: 'outputDelta'; text: string }
   | { type: 'reasoningPresence'; active: boolean }
@@ -502,9 +505,6 @@ const leafWorkerCeiling = Object.freeze({
   maxWorkerDepth: 0,
   maxConcurrentWorkers: 0,
 });
-// Local Claude/Codex workers can spend well over ten seconds reasoning before they finish.
-// Keep the delivery boundary finite, but do not turn a healthy streaming run into a retry.
-const DEFAULT_WORKER_DELIVERY_TIMEOUT_MS = 30 * 60_000;
 const WORKER_HEARTBEAT_TIMEOUT_MS = 60_000;
 const WORKER_IDLE_TIMEOUT_MS = 15 * 60_000;
 /** A Worker in one of these is no longer at work, and its desktop-control mark is not shown. */
@@ -572,7 +572,7 @@ export class TeamCoordinator {
   private retainedWorktreeIntegrationSeq = 0;
   private readonly transientWorkerActivity = new Map<
     string,
-    { liveOutput: string; reasoningActive: boolean }
+    { liveOutput: string; reasoningActive: boolean; quietSinceMs: number | null }
   >();
   /** Per Worker: the newest work-log steps, loaded from persistence once and then kept current as
    * steps are recorded, so a summary never queries the log on every progress publish. */
@@ -590,7 +590,8 @@ export class TeamCoordinator {
     private readonly runtime: TeamWorkerRuntime = new DeterministicTeamWorkerRuntime(),
     private readonly publish: Publish = () => undefined,
     private readonly now: () => Date = () => new Date(),
-    private readonly deliveryTimeoutMs = DEFAULT_WORKER_DELIVERY_TIMEOUT_MS,
+    /** Ends a Worker step after this long. Absent, a step runs for as long as its runtime lives. */
+    private readonly deliveryTimeoutMs?: number | undefined,
     executionScheduler?: TeamExecutionScheduler,
     private readonly validateModelSelection?: (
       selection: ModelSelection,
@@ -734,7 +735,11 @@ export class TeamCoordinator {
       event.type === 'completed' || event.type === 'failed' || event.type === 'canceled';
     const now = this.isoNow();
     if (event.type === 'heartbeat') return;
-    if (event.type !== 'outputDelta' && event.type !== 'reasoningPresence')
+    if (
+      event.type !== 'outputDelta' &&
+      event.type !== 'reasoningPresence' &&
+      event.type !== 'quiet'
+    )
       this.diagnostic?.({
         event: `team.worker.${event.type}`,
         taskId,
@@ -745,7 +750,9 @@ export class TeamCoordinator {
     const transient = this.transientWorkerActivity.get(workerId) ?? {
       liveOutput: '',
       reasoningActive: false,
+      quietSinceMs: null,
     };
+    transient.quietSinceMs = event.type === 'quiet' ? event.sinceMs : null;
     if (event.type === 'outputDelta')
       transient.liveOutput = `${transient.liveOutput}${event.text}`.slice(-20_000);
     if (event.type === 'reasoningPresence') transient.reasoningActive = event.active;
@@ -764,7 +771,12 @@ export class TeamCoordinator {
         `ファイル変更 ${event.changes.length}件`,
         now,
       );
-    if (event.type === 'outputDelta' || event.type === 'reasoningPresence') {
+    // Silence is shown, never recorded: it is not progress and not a step of the work log.
+    if (
+      event.type === 'outputDelta' ||
+      event.type === 'reasoningPresence' ||
+      event.type === 'quiet'
+    ) {
       this.emitProgress(taskId, teamId);
       return;
     }
@@ -5569,6 +5581,31 @@ export class TeamCoordinator {
     return snapshot.agents.some(({ kind, state }) => kind === 'worker' && state === 'busy');
   }
 
+  /**
+   * Workers at work whose live CLI has gone silent, and since when. Nothing stops them by itself, so
+   * whoever waits for their reports is told. A Manager sees only the Workers it hired.
+   */
+  quietWorkers(
+    taskId: string,
+    requesterAgentId?: string,
+  ): readonly Readonly<{ workerId: string; role: string; sinceMs: number }>[] {
+    const team = this.persistence.getTeamByTask(taskId);
+    if (team === null) return [];
+    return this.persistence.getTeamSnapshot(team.id).agents.flatMap((agent) => {
+      const sinceMs = this.quietSinceMs(agent);
+      return sinceMs === null ||
+        (requesterAgentId !== undefined && agent.parentAgentId !== requesterAgentId)
+        ? []
+        : [{ workerId: agent.id, role: agent.role, sinceMs }];
+    });
+  }
+
+  private quietSinceMs(agent: Pick<AgentRecord, 'id' | 'state'>): number | null {
+    return agent.state === 'busy'
+      ? (this.transientWorkerActivity.get(agent.id)?.quietSinceMs ?? null)
+      : null;
+  }
+
   /** Completion gate for a Team Leader. A hired Worker that was never assigned is unfinished too:
    * the Leader must formally assign it, stop it, or wait for its execution to become terminal. */
   hasUnfinishedTeamWork(taskId: string): boolean {
@@ -5676,7 +5713,11 @@ export class TeamCoordinator {
                   return;
                 if (event.type === 'fileChange')
                   for (const change of event.changes) changedFiles.add(change.path);
-                if (event.type !== 'heartbeat' && attemptId !== undefined) {
+                if (
+                  event.type !== 'heartbeat' &&
+                  event.type !== 'quiet' &&
+                  attemptId !== undefined
+                ) {
                   const nowMs = this.now().getTime();
                   if (
                     lastProgressWriteMs === 0 ||
@@ -7667,6 +7708,7 @@ export class TeamCoordinator {
     // Where the mark stops being shown, its cursor is taken down too, so a cursor of the freed
     // color is never drawn twice. Once per end, and best effort: it never throws nor waits here.
     if (ended) void retireDesktopControlWorkerCursor(agent.taskId, agent.id);
+    const quietSinceMs = this.quietSinceMs(agent);
     return workerSummarySchema.parse({
       id: agent.id,
       teamId: agent.teamId,
@@ -7688,6 +7730,7 @@ export class TeamCoordinator {
       managerPolicy: agent.managerPolicy,
       liveOutput: this.transientWorkerActivity.get(agent.id)?.liveOutput ?? '',
       reasoningActive: this.transientWorkerActivity.get(agent.id)?.reasoningActive ?? false,
+      ...(quietSinceMs === null ? {} : { quietSinceMs }),
       ...(agent.kind === 'worker' ? { activityLog: [...this.workerActivityLog(agent.id)] } : {}),
       ...(desktop === undefined
         ? {}
@@ -7877,8 +7920,10 @@ export function directRuntimeStopConfirmed(error: unknown): boolean {
 }
 
 /**
- * Runs a Worker step under three deadlines: a heartbeat lease, an idle budget that only meaningful
- * progress refills, and a hard deadline for the whole step.
+ * Runs a Worker step under a heartbeat lease, which catches a runtime that died. A step with a hard
+ * deadline also gets an idle budget that only meaningful progress refills. Without one, neither time
+ * nor silence ends the step: a Worker at work is stopped by the user or its Leader, not by a clock.
+ * The lease counts only time Main was running, so waking from sleep never ends a healthy runtime.
  *
  * While a managed tool call of the step waits on the user's Approval Card, the idle clock stands
  * still (issue #573): that time is the user's, not the Worker's lack of progress, and once every
@@ -7892,7 +7937,7 @@ export function executeWithWatchdog<T>(input: {
     signal: AbortSignal,
     onApprovalWait: ApprovalWaitObserver,
   ): Promise<T>;
-  hardTimeoutMs: number;
+  hardTimeoutMs?: number | undefined;
   stop(): Promise<void>;
 }): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -7900,10 +7945,11 @@ export function executeWithWatchdog<T>(input: {
     // Set once the step settled or a deadline expired. Nothing that arrives after that, such as a
     // late event or the end of an approval wait, starts a timer again.
     let settled = false;
-    let heartbeatTimer: NodeJS.Timeout | undefined;
+    let clearHeartbeatTimer: (() => void) | undefined;
     let idleTimer: NodeJS.Timeout | undefined;
-    const heartbeatTimeoutMs = Math.min(WORKER_HEARTBEAT_TIMEOUT_MS, input.hardTimeoutMs);
-    const idleTimeoutMs = Math.min(WORKER_IDLE_TIMEOUT_MS, input.hardTimeoutMs);
+    const { hardTimeoutMs } = input;
+    const heartbeatTimeoutMs = Math.min(WORKER_HEARTBEAT_TIMEOUT_MS, hardTimeoutMs ?? Infinity);
+    const idleTimeoutMs = Math.min(WORKER_IDLE_TIMEOUT_MS, hardTimeoutMs ?? Infinity);
     // Approval waits still open. While there is one, `idleTimer` is stopped and `idleRemainingMs`
     // holds the idle budget the clock goes on with; otherwise `idleDeadline` is when it runs out.
     let approvalWaits = 0;
@@ -7911,7 +7957,7 @@ export function executeWithWatchdog<T>(input: {
     let idleRemainingMs = idleTimeoutMs;
     const clearTimers = (): void => {
       clearTimeout(hardTimer);
-      if (heartbeatTimer !== undefined) clearTimeout(heartbeatTimer);
+      clearHeartbeatTimer?.();
       if (idleTimer !== undefined) clearTimeout(idleTimer);
     };
     const expire = (
@@ -7936,13 +7982,14 @@ export function executeWithWatchdog<T>(input: {
     };
     const resetHeartbeat = (): void => {
       if (settled) return;
-      if (heartbeatTimer !== undefined) clearTimeout(heartbeatTimer);
-      heartbeatTimer = setTimeout(
+      clearHeartbeatTimer?.();
+      clearHeartbeatTimer = setAwakeTimeout(
         () => expire('heartbeat_timeout', 'Worker heartbeat timed out'),
         heartbeatTimeoutMs,
       );
     };
     const startIdleClock = (budgetMs: number): void => {
+      if (hardTimeoutMs === undefined) return;
       if (idleTimer !== undefined) clearTimeout(idleTimer);
       idleDeadline = performance.now() + budgetMs;
       idleTimer = setTimeout(
@@ -7974,13 +8021,16 @@ export function executeWithWatchdog<T>(input: {
       };
     };
     resetProgress();
-    const hardTimer = setTimeout(
-      () => expire('hard_timeout', 'Worker step reached its hard deadline'),
-      input.hardTimeoutMs,
-    );
+    const hardTimer =
+      hardTimeoutMs === undefined
+        ? undefined
+        : setTimeout(
+            () => expire('hard_timeout', 'Worker step reached its hard deadline'),
+            hardTimeoutMs,
+          );
     const promise = input.execute(
       (event) => {
-        if (event.type === 'heartbeat') resetHeartbeat();
+        if (event.type === 'heartbeat' || event.type === 'quiet') resetHeartbeat();
         else resetProgress();
       },
       controller.signal,

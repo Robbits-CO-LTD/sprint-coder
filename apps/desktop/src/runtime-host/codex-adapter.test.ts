@@ -2380,30 +2380,80 @@ describe('persistent total', () => {
       rpc,
     };
   }
+  it.each(['normal', 'team', 'effort'] as const)(
+    'outlives 11 and 61 minutes of work without a user limit (%s)',
+    async (mode) => {
+      const t = await launch(mode);
+      await t.accept();
+      if (mode === 'effort')
+        expect(t.events('persistent_accepted')).toEqual([
+          [{ type: 'persistent_accepted', startedAtMs: t.started }],
+        ]);
+      t.progress(11 * 60_000);
+      expect(t.fail).not.toHaveBeenCalled();
+      t.progress(50 * 60_000);
+      expect(t.fail).not.toHaveBeenCalled();
+      expect(t.events('quiet')).toEqual([]);
+      t.complete();
+      await t.close();
+      expect(t.events('completed')).toHaveLength(1);
+      expect(t.fail).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reports silence without ending the Turn, takes it back, and stays stoppable', async () => {
+    const t = await launch('normal');
+    await t.accept();
+    const since = Date.now();
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect(t.events('quiet')).toEqual([[{ type: 'quiet', sinceMs: since }]]);
+    expect(t.fail).not.toHaveBeenCalled();
+    t.progress(1);
+    expect(t.events('quiet').at(-1)).toEqual([{ type: 'quiet', sinceMs: null }]);
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect(t.events('quiet')).toHaveLength(3);
+    const stopped = t.adapter.cancel('turn');
+    await t.close(1);
+    expect(await stopped).toBe(false);
+    expect(t.exit).toHaveBeenCalledWith(1, true);
+    expect(t.fail).not.toHaveBeenCalled();
+  });
+
+  it('fails at once when the process dies in silence', async () => {
+    const t = await launch('normal');
+    await t.accept();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    t.child.emit('exit', 1);
+    await t.close(1);
+    expect(t.fail).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ code: 'RUNTIME_FAILED' }),
+      expect.objectContaining({ failureStage: 'abnormal_exit' }),
+    );
+  });
+
+  it('fails when a live app-server closes its output', async () => {
+    const t = await launch('normal');
+    await t.accept();
+    t.child.stdout.end();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(t.fail).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ code: 'RUNTIME_FAILED' }),
+      expect.objectContaining({ failureStage: 'abnormal_exit' }),
+    );
+    await t.close(1);
+  });
+
   it.each([
-    ['normal', 600000],
-    ['team', 3600000],
-    ['effort', 600000],
     ['persistent', 3600000],
-  ] as const)('keeps the start anchored for %s', async (mode, total) => {
-    const t = await launch(mode);
+    ['persistent', 7200000],
+  ] as const)('keeps the start anchored for %s with a limit of %s', async (mode, total) => {
+    const t = await launch(mode, total);
     t.progress(30_000);
     await t.accept();
-    if (mode === 'persistent')
-      expect(t.events('persistent_accepted')).toEqual([
-        [{ type: 'persistent_accepted', startedAtMs: t.started, deadlineAtMs: t.started + total }],
-      ]);
-    if (mode === 'effort')
-      expect(t.events('persistent_accepted')).toEqual([
-        [{ type: 'persistent_accepted', startedAtMs: t.started }],
-      ]);
-    t.progress(569_999);
-    expect(t.fail).not.toHaveBeenCalled();
-    if (total > 600000) {
-      t.progress(2);
-      expect(t.fail).not.toHaveBeenCalled();
-      t.progress(total - 600002);
-    }
+    expect(t.events('persistent_accepted')).toEqual([
+      [{ type: 'persistent_accepted', startedAtMs: t.started, deadlineAtMs: t.started + total }],
+    ]);
+    t.progress(total - 30_001);
     expect(t.fail).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
     expect(t.fail).toHaveBeenCalledWith(
@@ -2436,20 +2486,24 @@ describe('persistent total', () => {
     },
   );
 
-  it('does not describe an idle timeout as the accepted persistent deadline', async () => {
-    const t = await launch('persistent', 120000);
+  it('ends a silent persistent Turn at its accepted deadline, not before', async () => {
+    const t = await launch('persistent', 600_000);
     await t.accept();
     expect(t.events('persistent_accepted')).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(90_000);
-    expect(t.fail.mock.calls[0]?.[1]).toMatchObject({ failureStage: 'idle_timeout' });
-    expect(t.fail.mock.calls[0]?.[1].persistentDeadlineAtMs).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(599_999);
+    expect(t.fail).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(t.fail.mock.calls[0]?.[1]).toMatchObject({
+      failureStage: 'total_timeout',
+      persistentDeadlineAtMs: t.started + 600_000,
+    });
     await t.close();
   });
 
   it('cannot extend a deadline whose callback is queued', async () => {
     const t = await launch('persistent');
     const now = performance.now();
-    vi.spyOn(performance, 'now').mockReturnValue(now + 600000);
+    vi.spyOn(performance, 'now').mockReturnValue(now + 3_600_000);
     await t.accept();
     expect(t.events('persistent_accepted')).toHaveLength(0);
     expect(t.fail).toHaveBeenCalledOnce();

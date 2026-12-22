@@ -59,6 +59,27 @@ function managedCatalog() {
 }
 
 describe('RuntimeHostClient start acknowledgement', () => {
+  it('tells the host when the first tool of a Turn starts and the last one ends', async () => {
+    const client = new RuntimeHostClient(vi.fn(), vi.fn(), undefined, undefined, 'claude');
+    const child = children[0]!;
+    child.emit('spawn');
+    expect(client.hostToolStarted('turn-1')).toBeUndefined();
+    client.start('task-1', 'turn-1', 'inspect', null, 'auto', emptyCatalog());
+    const sent = async () => {
+      await Promise.resolve();
+      return child.messages.flatMap((message) =>
+        messageType(message) === 'host_tools' ? [(message as { running: boolean }).running] : [],
+      );
+    };
+    const first = client.hostToolStarted('turn-1')!;
+    const second = client.hostToolStarted('turn-1')!;
+    first();
+    expect(await sent()).toEqual([true]);
+    second();
+    expect(await sent()).toEqual([true, false]);
+    client.dispose();
+  });
+
   it.each(['codex', 'claude'] as const)(
     'retains %s failed-turn ownership until stop confirmation and rejects uncertainty',
     async (kind) => {

@@ -94,7 +94,9 @@ describe('Runtime Host protocol', () => {
     expect(isMainToRuntimeEnvelope(start)).toBe(true);
     expect(isMainToRuntimeEnvelope({ ...start, model: 'auto' })).toBe(false);
     expect(isMainToRuntimeEnvelope({ ...start, effort: 'high' })).toBe(false);
-    for (const persistentTotalMs of [0, -1, 0.5, NaN, Infinity, 3600001, '120000'])
+    // The user may set any limit a timer can hold; an hour is not the ceiling.
+    expect(isMainToRuntimeEnvelope({ ...start, persistentTotalMs: 24 * 60 * 60_000 })).toBe(true);
+    for (const persistentTotalMs of [0, -1, 0.5, NaN, Infinity, 2147483648, '120000'])
       expect(isMainToRuntimeEnvelope({ ...start, persistentTotalMs })).toBe(false);
     const accepted = (fields: Record<string, unknown>) =>
       isRuntimeToMainEnvelope({
@@ -118,6 +120,27 @@ describe('Runtime Host protocol', () => {
       false,
     );
     expect(isRuntimeToMainEnvelope({ ...envelope, event: { ...event, extra: true } })).toBe(false);
+  });
+
+  it('accepts whether host tools run only as a boolean', () => {
+    const hostTools = (fields: Record<string, unknown>) =>
+      isMainToRuntimeEnvelope({ ...startEnvelope(), type: 'host_tools', ...fields });
+    expect(hostTools({ running: true })).toBe(true);
+    expect(hostTools({ running: false })).toBe(true);
+    for (const fields of [{}, { running: 1 }, { running: null }])
+      expect(hostTools(fields)).toBe(false);
+  });
+
+  it('accepts a silence notice with a time, or null when it is over', () => {
+    const quiet = (event: Record<string, unknown>) =>
+      isRuntimeToMainEnvelope({
+        ...startEnvelope(),
+        type: 'event',
+        event: { type: 'quiet', ...event },
+      });
+    expect(quiet({ sinceMs: 10 })).toBe(true);
+    expect(quiet({ sinceMs: null })).toBe(true);
+    for (const sinceMs of [undefined, 0, -1, 1.5, NaN, '1']) expect(quiet({ sinceMs })).toBe(false);
   });
 
   it('accepts only a non-empty unique canonical Team MCP tool subset', () => {

@@ -265,6 +265,10 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
           run.onEvent?.({ type: 'heartbeat', at: event.at });
           return;
         }
+        if (event.type === 'quiet') {
+          run.onEvent?.({ type: 'quiet', sinceMs: event.sinceMs });
+          return;
+        }
         if (event.type === 'stage')
           run.onEvent?.({
             type: 'activity',
@@ -331,6 +335,15 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
     );
     this.clients.set(kind, created);
     return created;
+  }
+
+  /** See RuntimeHostClient.hostToolStarted: the same for a Turn of a Worker. */
+  hostToolStarted(turnId: string): (() => void) | undefined {
+    for (const client of this.clients.values()) {
+      const finished = client.hostToolStarted(turnId);
+      if (finished !== undefined) return finished;
+    }
+    return undefined;
   }
 
   async start(worker: AgentRecord): Promise<{ pid: null }> {

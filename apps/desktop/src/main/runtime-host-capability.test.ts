@@ -1076,7 +1076,7 @@ describe('Codex persistent dispatch', () => {
     expect(starts.map((s) => s['persistentTotalMs'])).toEqual([
       undefined,
       120000,
-      3600000,
+      86400000,
       undefined,
     ]);
     const event = { type: 'persistent_accepted', deadlineAtMs: Date.now() + 120000 };

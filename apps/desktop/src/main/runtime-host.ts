@@ -27,7 +27,7 @@ import {
   type RuntimeSkillInput,
   type RuntimeTeamMcpOption,
   type RuntimeWorkspaceSet,
-  CODEX_LONG_TURN_MS,
+  RUNTIME_MAX_TOTAL_MS,
   runtimeToolResultFits,
   runtimeWorkspaceSetFromLegacyPath,
 } from '../runtime-host/protocol';
@@ -66,6 +66,7 @@ type ActiveTurn = {
   teamMcpEnabled: boolean;
   teamRuntimeProcessBound: boolean;
   toolControllers: Map<string, AbortController>;
+  hostTools: number;
 };
 export type RuntimeStopReceipt = Readonly<{
   turnId: string;
@@ -380,6 +381,7 @@ export class RuntimeHostClient {
       teamMcpEnabled: teamMcp !== undefined,
       teamRuntimeProcessBound: false,
       toolControllers: new Map(),
+      hostTools: 0,
     });
     startAcceptanceDeadline.start();
 
@@ -398,14 +400,9 @@ export class RuntimeHostClient {
       // Runtime adapters need the complete sealed guidance. Claude places it in its system prompt;
       // serializeCliExecutionPayload only removes the duplicate from the user payload.
       ...(teamMcp === undefined ? {} : { teamMcp }),
-      ...(persistentRevision === undefined
+      ...(persistentTimeoutMs === undefined
         ? {}
-        : {
-            persistentTotalMs: Math.min(
-              persistentTimeoutMs ?? CODEX_LONG_TURN_MS,
-              CODEX_LONG_TURN_MS,
-            ),
-          }),
+        : { persistentTotalMs: Math.min(persistentTimeoutMs, RUNTIME_MAX_TOTAL_MS) }),
       ...(resolvedEffort === undefined ? {} : { effort: resolvedEffort }),
       ...(writeScope === undefined ? {} : { writeScope }),
     };
@@ -420,6 +417,27 @@ export class RuntimeHostClient {
           },
     );
     return true;
+  }
+
+  /**
+   * Tells the Turn's adapter that Main runs a tool its CLI called through the MCP bridge, which the
+   * adapter cannot see. Returns the function that ends it, or undefined when the Turn is not here.
+   */
+  hostToolStarted(turnId: string): (() => void) | undefined {
+    const active = this.active.get(turnId);
+    if (active === undefined) return undefined;
+    const change = (by: 1 | -1): void => {
+      const before = active.hostTools;
+      active.hostTools += by;
+      if (this.active.get(turnId) !== active || (before > 0 && active.hostTools > 0)) return;
+      this.post({
+        ...this.base(active.taskId, turnId, active.operationId, active.lastSeq + 1),
+        type: 'host_tools',
+        running: active.hostTools > 0,
+      });
+    };
+    change(1);
+    return () => change(-1);
   }
 
   prepareImageAttachments(input: {

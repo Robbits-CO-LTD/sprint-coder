@@ -2209,9 +2209,9 @@ export class IpcRouter {
         this.refreshTaskRunningWork(taskId);
       },
       undefined,
-      // Long Team work is split into bounded Mission steps. A step may run for up to 30 minutes;
-      // heartbeat and progress leases inside TeamCoordinator detect dead/stalled runtimes sooner.
-      30 * 60_000,
+      // A Worker step has no time limit; the heartbeat lease inside TeamCoordinator detects a runtime
+      // that died.
+      undefined,
       undefined,
       (selection, taskId) => this.validateTeamModelSelection(selection, taskId),
       (taskId) => {
@@ -2271,6 +2271,10 @@ export class IpcRouter {
       undefined,
       undefined,
       genericManagedRuntimeTools.teamMcp,
+      (turnId) =>
+        [this.claudeRuntime, this.grokRuntime, this.cliTeamWorkerRuntime]
+          .map((runtime) => runtime.hostToolStarted(turnId))
+          .find((ended) => ended !== undefined),
     );
     this.approvalCoordinator = new ApprovalCoordinator({
       persistence,
@@ -12692,6 +12696,18 @@ export class IpcRouter {
         if (this.canceledRuntimeTurns.has(turnId)) return;
         if (this.turnRuntimes.get(turnId) !== kind) return;
         if (runtimeEvent.type === 'heartbeat') return;
+        if (runtimeEvent.type === 'quiet') {
+          this.pushRuntimeStatus({
+            kind,
+            state: 'running',
+            taskId,
+            turnId,
+            quietSinceMs: runtimeEvent.sinceMs,
+            errorCode: null,
+            userMessage: null,
+          });
+          return;
+        }
         if (runtimeEvent.type === 'persistent_accepted') {
           if (kind === 'codex' && this.persistence.getActiveTurnId(taskId) === turnId) {
             try {
@@ -13138,6 +13154,7 @@ export class IpcRouter {
   private pushRuntimeStatus(status: {
     persistentAccepted?: true;
     persistentDeadlineAtMs?: number;
+    quietSinceMs?: number | null;
     kind: RuntimeKind;
     state: 'idle' | 'running' | 'failed';
     taskId: string | null;

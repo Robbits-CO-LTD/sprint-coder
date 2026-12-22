@@ -693,6 +693,14 @@ export const desktopControlMarkSchema = z
   .strict();
 export type DesktopControlMark = z.infer<typeof desktopControlMarkSchema>;
 
+/**
+ * What a resumed Turn is asked. The next Turn already receives the Task's conversation and works in
+ * the same folder, so the text only has to keep it from doing finished work a second time. Main
+ * recognizes this exact text as a continuation, so a resumed Team request stays one.
+ */
+export const RESUME_TURN_REQUEST =
+  '途中で終わった直前の作業を、続きから再開してください。まず、これまでの会話と作業フォルダーの今の状態（途中までのファイル変更を含む）を確かめ、終わっている作業は繰り返さず、残りだけを進めてください。送信・公開・削除など取り消せない操作は、すでに実行されていないことを確かめてから行ってください。';
+
 export const workerSummarySchema = z
   .object({
     id: idSchema,
@@ -715,6 +723,8 @@ export const workerSummarySchema = z
     managerPolicy: managerPolicySchema.nullable(),
     liveOutput: z.string().max(20_000),
     reasoningActive: z.boolean(),
+    /** The Worker's live CLI has been silent since this time. Absent while it is speaking. */
+    quietSinceMs: z.number().int().positive().optional(),
     /** The newest steps of the Worker's work log, oldest first. Optional for older producers. */
     activityLog: z.array(workerActivityEntrySchema).max(40).optional(),
     /**
@@ -5598,6 +5608,8 @@ export const runtimeStatusSchema = z
     kind: runtimeKindSchema,
     persistentAccepted: z.literal(true).optional(),
     persistentDeadlineAtMs: z.number().int().positive().optional(),
+    /** The Turn's live CLI has been silent since this time; null once it speaks again. */
+    quietSinceMs: z.number().int().positive().nullable().optional(),
     state: runtimeConnectionStateSchema,
     taskId: idSchema.nullable(),
     turnId: idSchema.nullable().default(null),

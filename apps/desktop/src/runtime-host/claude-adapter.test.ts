@@ -21,6 +21,7 @@ import {
 } from './claude-adapter';
 import { ClaudeRateLimitError } from './claude-normalizer';
 import { TEAM_CORE_MCP_TOOL_NAMES } from './team-mcp-tool-contract';
+import { RUNTIME_QUIET_NOTICE_MS } from './runtime-progress-deadline';
 import * as removal from './link-safe-tree-removal';
 import * as nodeCommand from './team-mcp-node-command';
 
@@ -102,11 +103,11 @@ describe('Claude runtime probe', () => {
       const clockSetTimeout = globalThis.setTimeout;
       const clockClearTimeout = globalThis.clearTimeout;
       const idleTimers = new Set<unknown>();
-      // Only the adapter's idle deadline is virtual; real process-stop polling must keep running.
+      // Only the adapter's silence notice is virtual; real process-stop polling must keep running.
       const schedule = vi
         .spyOn(globalThis, 'setTimeout')
         .mockImplementation((callback, ms, ...args) => {
-          if (ms !== 90_000) return realSetTimeout(callback, ms, ...args);
+          if (ms !== RUNTIME_QUIET_NOTICE_MS) return realSetTimeout(callback, ms, ...args);
           const timer = clockSetTimeout(callback, 50, ...args);
           idleTimers.add(timer);
           return timer;
@@ -169,11 +170,14 @@ describe('Claude runtime probe', () => {
             throw new Error('Fixture exited before its managed tool wait');
           }),
         ]);
+        adapter.setHostToolsRunning('quiet-tool', true);
         // The result is gated so even a delayed parent observes the full quiet-wait interval.
         vi.advanceTimersByTime(120);
         expect(failures).toEqual([]);
         expect(events).not.toContainEqual({ type: 'completed' });
+        expect(events).not.toContainEqual(expect.objectContaining({ type: 'quiet' }));
         restoreClock();
+        adapter.setHostToolsRunning('quiet-tool', false);
         await writeFile(releaseTool, 'release');
         await exited;
         expect(failures).toEqual([]);
@@ -706,6 +710,142 @@ describe('Claude Turn temporary folders', () => {
       child.emit('close', 1);
       await vi.waitFor(() => expect(exited).toHaveBeenCalledOnce());
     }
+  });
+
+  describe('a long Claude Turn', () => {
+    const minute = 60_000;
+    async function launch(mode: 'normal' | 'team') {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] });
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        exitCode: null as number | null,
+        signalCode: null,
+        pid: undefined,
+        kill: vi.fn(() => true),
+      });
+      processMock.spawn.mockReturnValueOnce(child);
+      const adapter = new ClaudeRuntimeAdapter();
+      adapter.setCliResolution({
+        source: 'explicit',
+        executable: 'fixture',
+        version: 'test',
+        compatibility: 'verified',
+        capabilities: [],
+      });
+      const emit = vi.fn();
+      const fail = vi.fn();
+      const exit = vi.fn();
+      adapter.start(
+        'long',
+        'test',
+        [],
+        vi.fn(),
+        null,
+        'auto',
+        emit,
+        fail,
+        exit,
+        mode === 'team'
+          ? { socketPath: 'mock', token: 'mock', guidance: '', toolNames: [] }
+          : undefined,
+      );
+      const send = async (value: unknown) => {
+        child.stdout.write(JSON.stringify(value) + '\n');
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      await send({
+        type: 'system',
+        subtype: 'init',
+        tools: [],
+        mcp_servers: mode === 'team' ? [{ name: 'team', status: 'connected' }] : [],
+      });
+      const close = async (code: number) => {
+        child.exitCode = code;
+        child.emit('exit', code);
+        child.emit('close', code);
+        vi.useRealTimers();
+        await vi.waitFor(() => expect(exit).toHaveBeenCalledOnce());
+      };
+      const quiet = () =>
+        emit.mock.calls.flatMap(([event]) => (event.type === 'quiet' ? [event.sinceMs] : []));
+      return { adapter, child, emit, fail, exit, send, close, quiet };
+    }
+
+    it.each(['normal', 'team'] as const)('outlives 61 minutes of work (%s)', async (mode) => {
+      const t = await launch(mode);
+      expect(t.fail.mock.calls).toEqual([]);
+      for (let elapsed = 0; elapsed < 61; elapsed += 1) {
+        await vi.advanceTimersByTimeAsync(minute);
+        await t.send({ type: 'system', subtype: 'status' });
+      }
+      expect(t.fail).not.toHaveBeenCalled();
+      expect(t.quiet()).toEqual([]);
+      await t.send({ type: 'result', is_error: false });
+      await t.close(0);
+      expect(t.fail).not.toHaveBeenCalled();
+      expect(t.emit).toHaveBeenCalledWith(expect.objectContaining({ type: 'completed' }));
+    });
+
+    it('reports silence instead of ending the Turn, and stays stoppable in it', async () => {
+      const t = await launch('normal');
+      const since = Date.now();
+      await vi.advanceTimersByTimeAsync(30 * minute);
+      expect(t.quiet()).toEqual([since]);
+      expect(t.fail).not.toHaveBeenCalled();
+      await t.send({ type: 'system', subtype: 'status' });
+      expect(t.quiet()).toEqual([since, null]);
+      await vi.advanceTimersByTimeAsync(30 * minute);
+      expect(t.quiet()).toHaveLength(3);
+      const stopped = t.adapter.cancel('long');
+      await t.close(1);
+      expect(await stopped).toBe(false);
+      expect(t.exit).toHaveBeenCalledWith(1, true);
+      expect(t.fail).not.toHaveBeenCalled();
+    });
+
+    it('is not silent during a host tool, and is when it never reports the result', async () => {
+      const t = await launch('team');
+      await t.send({
+        type: 'assistant',
+        message: { content: [{ type: 'tool_use', id: 'call-1', name: 'mcp__team__exec_command' }] },
+      });
+      t.adapter.setHostToolsRunning('long', true);
+      await vi.advanceTimersByTimeAsync(90 * minute);
+      expect(t.quiet()).toEqual([]);
+      t.adapter.setHostToolsRunning('long', false);
+      const since = Date.now();
+      await vi.advanceTimersByTimeAsync(10 * minute);
+      expect(t.quiet()).toEqual([since]);
+      expect(t.fail).not.toHaveBeenCalled();
+      expect(t.exit).not.toHaveBeenCalled();
+      await t.send({ type: 'result', is_error: false });
+      await t.close(0);
+      expect(t.fail).not.toHaveBeenCalled();
+    });
+
+    it('fails at once when the process dies in silence', async () => {
+      const t = await launch('normal');
+      await vi.advanceTimersByTimeAsync(10 * minute);
+      await t.close(1);
+      expect(t.fail).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ code: 'RUNTIME_FAILED' }),
+        expect.objectContaining({ failureStage: 'abnormal_exit' }),
+      );
+    });
+
+    it('fails when a live process closes its output', async () => {
+      const t = await launch('normal');
+      t.child.stdout.end();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(t.fail).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ code: 'RUNTIME_FAILED' }),
+        expect.objectContaining({ failureStage: 'abnormal_exit' }),
+      );
+      await t.close(1);
+      expect(t.fail).toHaveBeenCalledOnce();
+    });
   });
 
   /**

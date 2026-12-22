@@ -117,3 +117,54 @@ it.each([
     }
   },
 );
+
+it('says how long the running Turn has been silent, until it speaks again or ends', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const taskId = 'task-a';
+  const run: TurnRuntimeState = {
+    turnId: 'turn-a',
+    startedAt: Date.now() - 30 * 60_000,
+    status: 'running',
+    stage: 'executing',
+    reachedStageIndex: 2,
+    runtimeStarting: false,
+    streamingMessageId: null,
+    streamingContent: '',
+  };
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const draw = (turn: TurnRuntimeState) =>
+    act(async () => root.render(<RunCard taskId={taskId} turn={turn} onStop={() => undefined} />));
+  const report = (turnId: string, quietSinceMs: number | null) =>
+    act(async () =>
+      useAppStore.getState().receiveRuntimeStatus({
+        kind: 'codex',
+        state: 'running',
+        taskId,
+        turnId,
+        quietSinceMs,
+        diagnosticId: null,
+        errorCode: null,
+        userMessage: null,
+      }),
+    );
+  const notice = () => container.querySelector('[data-testid="run-card-quiet-notice"]');
+  try {
+    await draw(run);
+    expect(notice()).toBeNull();
+    await report('turn-old', Date.now() - 4 * 60_000);
+    expect(notice()).toBeNull();
+    await report('turn-a', Date.now() - 4 * 60_000 - 1_000);
+    expect(notice()?.textContent).toBe(
+      '4分間、新しい反応がありません。待つことも、停止することもできます。',
+    );
+    expect(container.querySelector('[data-testid="run-card-stop-button"]')).not.toBeNull();
+    await report('turn-a', null);
+    expect(notice()).toBeNull();
+    await report('turn-a', Date.now() - 4 * 60_000);
+    await draw({ ...run, status: 'failed', finishedAt: Date.now() });
+    expect(notice()).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});

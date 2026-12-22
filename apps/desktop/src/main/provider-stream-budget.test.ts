@@ -8,6 +8,11 @@ import {
 } from './provider-stream-budget';
 
 describe('ProviderStreamBudget', () => {
+  it('limits durations only from an explicit start time', () => {
+    const day = Date.now() + 24 * 60 * 60_000;
+    expect(() => new ProviderStreamBudget().assertTime(day)).not.toThrow();
+    expect(() => new ProviderStreamBudget(Date.now()).assertTime(day)).toThrow();
+  });
   it.each(['\n', '\r', '\r\n'])(
     'preserves %j-delimited events and DONE across every byte boundary',
     async (eol) => {

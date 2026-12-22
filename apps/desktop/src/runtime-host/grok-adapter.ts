@@ -16,8 +16,9 @@ import { terminateRuntimeProcessTree } from './process-tree';
 import { RuntimeFailureDiagnosticCollector } from './runtime-failure-diagnostics';
 import {
   RuntimeProgressDeadline,
+  RUNTIME_DISCONNECT_GRACE_MS,
   RUNTIME_FIRST_EVENT_TIMEOUT_MS,
-  RUNTIME_IDLE_TIMEOUT_MS,
+  RUNTIME_QUIET_NOTICE_MS,
 } from './runtime-progress-deadline';
 import { TEAM_MCP_SERVER_SOURCE } from './team-mcp-server-source';
 import { teamMcpNodeCommand } from './team-mcp-node-command';
@@ -48,6 +49,7 @@ type Control = {
   child: ChildProcessWithoutNullStreams;
   canceled: boolean;
   stop: () => Promise<boolean>;
+  deadline?: RuntimeProgressDeadline;
 };
 export type GrokProbe = {
   available: boolean;
@@ -466,7 +468,7 @@ export class GrokRuntimeAdapter {
   private cli: ResolvedCliCommand | null = null;
   private cliVersion: string | null = null;
   constructor(
-    private readonly timeoutMs = 10 * 60_000,
+    private readonly timeoutMs: number | undefined = undefined,
     private readonly commandPrefixArgs: readonly string[] = [],
   ) {}
   setCliVersion(version: string | null): void {
@@ -587,7 +589,6 @@ export class GrokRuntimeAdapter {
     const trace = new GrokProtocolTrace();
     const messageId = randomUUID();
     const pendingTools = new Set<string>();
-    let resumeTools: (() => void) | undefined;
     let stopPromise: Promise<boolean> | undefined;
     const stopTiming = new GrokStopTimingRecorder();
     const control: Control = {
@@ -651,8 +652,8 @@ export class GrokRuntimeAdapter {
     const deadline = new RuntimeProgressDeadline(
       {
         firstEventMs: RUNTIME_FIRST_EVENT_TIMEOUT_MS,
-        idleMs: RUNTIME_IDLE_TIMEOUT_MS,
-        totalMs: teamMcp === undefined ? this.timeoutMs : 60 * 60_000,
+        quietMs: RUNTIME_QUIET_NOTICE_MS,
+        totalMs: this.timeoutMs,
       },
       (phase) => {
         failAfterStop(
@@ -665,7 +666,11 @@ export class GrokRuntimeAdapter {
           `${phase}_timeout`,
         );
       },
+      (sinceMs) => {
+        if (!failed && !completed && !control.canceled) emit({ type: 'quiet', sinceMs });
+      },
     );
+    control.deadline = deadline;
     const applyUpdate = (raw: unknown, frame: number): void => {
       const params = grokRecord(raw);
       if (params['sessionId'] !== sessionId)
@@ -700,11 +705,6 @@ export class GrokRuntimeAdapter {
         else if (type === 'tool_call' || status === 'in_progress') pendingTools.add(id);
         if (pendingTools.size > 128)
           throw new GrokProtocolFailure('too_many_tools', 'Too many Grok tools');
-        if (pendingTools.size > 0) resumeTools ??= deadline.pauseActivity();
-        else {
-          resumeTools?.();
-          resumeTools = undefined;
-        }
         // Arbitrary CLI titles/rawInput contain user data; only emit fixed metadata.
         if (type === 'tool_call')
           emit({
@@ -749,7 +749,23 @@ export class GrokRuntimeAdapter {
       if (teamMcp !== undefined && child.pid !== undefined) runtimeProcessStarted?.(child.pid);
       accepted();
     });
+    let disconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let ended = false;
+    // A descendant can hold the pipes open after the root exits, and a live root can close its
+    // output; neither will ever answer the prompt.
+    const disconnected = (): void => {
+      if (ended || terminalReceived || disconnectTimer !== undefined) return;
+      deadline.stop();
+      disconnectTimer = setTimeout(() => {
+        if (!terminalReceived) abort('abnormal_exit', undefined, 'process_exited');
+      }, RUNTIME_DISCONNECT_GRACE_MS);
+      disconnectTimer.unref?.();
+    };
+    child.once('exit', disconnected);
+    child.stdout.once('close', disconnected);
     child.once('close', (code) => {
+      ended = true;
+      clearTimeout(disconnectTimer);
       deadline.stop();
       rpc.close();
       if (!terminalReceived && !completed && !failed && !control.canceled)
@@ -772,7 +788,7 @@ export class GrokRuntimeAdapter {
     deadline.start();
     void (async () => {
       try {
-        const init = await rpc.request('initialize', INITIALIZE);
+        const init = await rpc.request('initialize', INITIALIZE, RUNTIME_FIRST_EVENT_TIMEOUT_MS);
         grokChecked('initialize_invalid', () => grokModelsFromInitialize(init));
         const methodId = grokChecked('initialize_invalid', () => grokAuthenticationMethod(init));
         if (methodId === null) throw new GrokRpcError(-32000);
@@ -846,7 +862,8 @@ export class GrokRuntimeAdapter {
         const prompted = await rpc.request(
           'session/prompt',
           { sessionId, prompt: [{ type: 'text', text: payload }] },
-          teamMcp === undefined ? this.timeoutMs : 60 * 60_000,
+          // The Turn's own deadline bounds the prompt, and only when there is one.
+          null,
           (value, frame) => trace.observePromptResult(value, frame),
         );
         const result = grokChecked('prompt_result_invalid', () => grokRecord(prompted));
@@ -891,6 +908,10 @@ export class GrokRuntimeAdapter {
         abort(sessionId === null ? 'startup_error' : 'protocol_error', error);
       }
     })();
+  }
+
+  setHostToolsRunning(turnId: string, running: boolean): void {
+    this.active.get(turnId)?.deadline?.setHostToolsRunning(running);
   }
 
   async cancel(turnId: string): Promise<boolean> {

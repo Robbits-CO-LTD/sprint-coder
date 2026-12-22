@@ -6,6 +6,7 @@ const host = vi.hoisted(() => {
   const messages: Array<Record<string, unknown>> = [];
   return {
     messages,
+    setHostToolsRunning: vi.fn(),
     cancel: vi.fn(async (turnId: string) => {
       if (turnId === 'unconfirmed') throw new Error('PRIVATE_FAILURE_CANARY');
       return false;
@@ -24,6 +25,7 @@ vi.mock('./grok-adapter', () => ({
   probeGrok: async () => ({ available: true, readiness: 'ready', models: [] }),
   GrokRuntimeAdapter: class {
     cancel = host.cancel;
+    setHostToolsRunning = host.setHostToolsRunning;
     setCliVersion() {}
     setCliResolution() {}
     dispose() {}
@@ -72,4 +74,19 @@ it('contains rejected cancellation at the actual Host listener and reports corre
       expect.objectContaining({ type: 'stopped', turnId: 'confirmed', forced: false }),
     ),
   );
+});
+
+it('hands the adapter what Main says about its host tools', async () => {
+  await import('./index');
+  host.receive({
+    protocolVersion: RUNTIME_PROTOCOL_VERSION,
+    runtimeInstanceId: 'grok-cancel-host',
+    taskId: 'task-1',
+    turnId: 'turn-1',
+    operationId: 'start-1',
+    seq: 2,
+    type: 'host_tools',
+    running: true,
+  });
+  expect(host.setHostToolsRunning).toHaveBeenCalledExactlyOnceWith('turn-1', true);
 });

@@ -52,6 +52,7 @@ function fakeCoordinator(overrides: Partial<TeamCoordinator> = {}): TeamCoordina
     ),
     listAgentMessages: vi.fn(() => []),
     hasBusyWorkers: vi.fn(() => false),
+    quietWorkers: vi.fn(() => []),
     stopWorker: vi.fn(async () => ({ id: 'worker-1', state: 'stopped' }) as never),
     ...overrides,
   } as unknown as TeamCoordinator;
@@ -232,6 +233,52 @@ describe('TeamMcpBridge', () => {
         catalogDigest: 'a'.repeat(64),
       }),
     );
+  });
+
+  it('reports the start and end of each tool, a failed one too, but not of authentication', async () => {
+    const steps: string[] = [];
+    const bridge = new TeamMcpBridge(
+      fakeCoordinator(),
+      testSocketPath(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      async (input) => {
+        steps.push('run');
+        if ((input as { fail?: boolean }).fail) throw new Error('refused');
+        return {};
+      },
+      (turnId) => {
+        steps.push(`start ${turnId}`);
+        return () => steps.push('end');
+      },
+    );
+    bridges.push(bridge);
+    const socketPath = (await bridge.ensureStarted()) as string;
+    const token = TeamMcpBridge.generateToken();
+    bridge.register('turn-tools', {
+      taskId: 'task-tools',
+      token,
+      allowTeamTools: false,
+      allowedTools: [],
+      managedTools: [{ name: 'read_file', description: 'read', inputSchema: { type: 'object' } }],
+      managedToolCatalogDigest: 'c'.repeat(64),
+    });
+    await roundTrip(socketPath, { token, tool: '__authenticate__', args: {} }, RESPONSE_TIMEOUT_MS);
+    expect(steps).toEqual([]);
+    for (const fail of [false, true]) {
+      steps.length = 0;
+      const { lines } = await roundTrip(
+        socketPath,
+        { token, tool: 'read_file', args: { fail } },
+        RESPONSE_TIMEOUT_MS,
+      );
+      expect(JSON.parse(lines[0] as string)).toMatchObject({ ok: !fail });
+      expect(steps).toEqual(['start turn-tools', 'run', 'end']);
+    }
   });
 
   it('aborts the signal handed to a managed long-poll tool when the Turn registration ends (Issue #753)', async () => {
