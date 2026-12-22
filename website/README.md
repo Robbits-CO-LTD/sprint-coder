@@ -38,7 +38,7 @@ the build → check → redo loop.
 | 00 | `top` | 序章 | 「本当に動かした 100体のAIチーム」 over the real card wall, the 93 / 50·49·1 / 90 / 26分 cards |
 | 01 | `ch-hire` | 招集 | the real request, the real hiring, the hiring order drawn from the log (about 4 min fast-forwarded), 「約4分で 100体のチーム」 |
 | 02 | `ch-mix` | 混成 | Claude 50 · Codex 49 · this PC 1 with the models, the real limit setting (100), the real AI-selection guidance |
-| 03 | `ch-run` | 稼働 | the real wall (44 running), the 93 meter and the per-second curve, a worker card close-up, the on-device worker, the 25-minute replay (dots glow while running and turn into the drawing when done) |
+| 03 | `ch-run` | 稼働 | the real wall (44 running), the 93 meter and the per-second curve, a worker card close-up, the on-device worker, the 25-minute replay (dots fill in while running and turn into the drawing when done) |
 | 04 | `ch-done` | 完成 | the leader's real final report, the 90 drawings in completion order, 100 / 93 / 90 / 26分 |
 | 05 | `ch-check` | 確認 | the 2026-10-20 run: build, check, redo, re-check, 9 tests passed |
 | 06 | `ch-safe` | 安心 | four cards |
@@ -93,7 +93,7 @@ SVGs the worker AIs wrote in the run (15 of them recoloured by the leader at the
 end), used as `<img>`, with no script.
 
 - Hiring: each dot appears when `--r` passes its hire time (`--h`, 0 = send,
-  1 = last hire at 4:16). Running: dots light between `--s` and `--e` (start and
+  1 = last hire at 4:16). Running: dots fill in between `--s` and `--e` (start and
   end of the execution over 24:55) and turn into the worker's drawing at `--e`.
 - Workers 1–5 of each department are the left column, 6–10 the right column,
   as in the plan (Claude left, Codex right; the astronaut is the on-device one).
@@ -103,8 +103,10 @@ end), used as `<img>`, with no script.
 ### Figure label (`.tag-fig`)
 
 Every figure drawn from the log carries a `.tag-fig` 「図 · 実演の記録から作図」
-with the fast-forward (「約4分を早送り」「25分を早送り」) on the same screen — same
-size and place as `.rec`, but with a grey, non-blinking dot and a dashed border.
+with the fast-forward (「約4分を早送り」「25分を早送り」) on the same screen.
+A static grey dot and a dashed border distinguish it from the static red dot
+on a recording label. Both labels sit at the top right of a pinned stage and
+in the flow above the content when the stage stacks.
 Recording labels (`.rec`) and figure labels never sit on the same picture.
 
 Subpages use the same design system (`.page-hero` with a looping clip, cards,
@@ -116,7 +118,11 @@ With `prefers-reduced-motion: reduce`, scenes render as normal stacked sections,
 nothing autoplays and every clip shows its poster frame (the full videos are
 still playable in the dialogs). When a chapter does not fit the pinned stage
 (short screens such as 375x667, zoomed text), `film.js` adds `.fit-off` and the
-chapters stack the same way. Every page also has a 「動きを止める」 button that
+chapters stack the same way. In chapter 05 (`#ch-check`), stacked or static
+layouts (`.fit-off`, reduced motion or no JavaScript) show only the first
+footage layer and its matching first recording label.
+
+Every page also has a 「動きを止める」 button that
 pauses all clips. Without JavaScript all text is still in the HTML; the header
 gets a solid background and the footage shows the poster frames as CSS
 backgrounds.
