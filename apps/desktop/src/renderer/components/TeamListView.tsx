@@ -63,6 +63,7 @@ export function TeamListView({
   const leaderTurnStatus = useAppStore((state) => state.turnByTask[task.id]?.status);
   const stopTeamWorker = useAppStore((state) => state.stopTeamWorker);
   const resumeTeamMission = useAppStore((state) => state.resumeTeamMission);
+  const resumeTeamExecution = useAppStore((state) => state.resumeTeamExecution);
   const resumeTeamExecutionIntegration = useAppStore(
     (state) => state.resumeTeamExecutionIntegration,
   );
@@ -285,6 +286,11 @@ export function TeamListView({
                         ? undefined
                         : () => void resumeTeamMission(task.id, execution.missionId!);
                     })()}
+                    onResumeExecution={
+                      execution === null
+                        ? undefined
+                        : () => void resumeTeamExecution(task.id, execution.id)
+                    }
                     onResumeIntegration={
                       execution === null
                         ? undefined
@@ -334,6 +340,11 @@ export function TeamListView({
                           ? undefined
                           : () => void resumeTeamMission(task.id, execution.missionId!);
                       })()}
+                      onResumeExecution={
+                        execution === null
+                          ? undefined
+                          : () => void resumeTeamExecution(task.id, execution.id)
+                      }
                       onResumeIntegration={
                         execution === null
                           ? undefined

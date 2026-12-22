@@ -741,7 +741,17 @@ export type TeamAutoContinueStatus = Readonly<{
   hold: TeamAutoContinueHold | null;
   /** Leader がまだ扱っていない、担当の作業の結果があるか。 */
   pending: boolean;
+  /** 続きを残して終わった Goal の Turn の終わりの時刻。担当が片付いたら、この Goal を続ける。 */
+  goalWaitingSince: string | null;
 }>;
+/** Goal の続きの Turn に、利用者の発言の代わりに入る文。 */
+const GOAL_CONTINUE_REQUEST = 'Goalの自動継続：同じ目標の範囲で残作業を続けてください。';
+/**
+ * アプリが自分で始めた Turn か。`turns`（t）と、その発言（m）を結んで使う。Goal の続きは
+ * `turns.origin` に残らないので、固定文で見分ける。利用者が同じ文を送った Turn も入るが、起きるのは
+ * 「全部止める」などで一緒に止まることだけ。
+ */
+const AUTO_STARTED_TURN_SQL = "(t.origin IS 'team_wake' OR m.content = ?)";
 type AgentRow = {
   id: string;
   team_id: string | null;
@@ -5967,6 +5977,13 @@ export interface PersistenceClient {
     terminalReason?: string | null;
   }): TeamAttemptRecord;
   recordTeamAttemptRateLimited(attemptId: string, now: string): TeamAttemptRecord;
+  /**
+   * 動いている試行を止めるよう頼まれた事を、止める前に残す。止め終わる前にアプリが閉じても、開き直した
+   * 時に「中断」ではなく「止めた」として扱えるようにする。
+   */
+  requestTeamAttemptStop(executionId: string, now: string): void;
+  /** 止めるよう頼まれたまま、止め終わる前にアプリが閉じた作業。 */
+  listStopRequestedTeamExecutions(): readonly TeamExecutionRecord[];
   touchTeamAttemptProgress(attemptId: string, now: string): TeamAttemptRecord;
   createTeamMission(input: {
     teamId: string;
@@ -6075,6 +6092,11 @@ export interface PersistenceClient {
     resolution: ExecutionResolution | undefined,
     usage: NormalizedProviderUsage | undefined,
   ): TeamAttemptRecord;
+  /**
+   * Mission ではない再開待ちの実行を、もう一度待ち行列に戻す。状態を同じ DB 処理の中で確かめるので、
+   * 二重に押されても 1 回しか戻らない。
+   */
+  prepareTeamExecutionResume(input: { executionId: string; now: string }): TeamExecutionRecord;
   recoverInterruptedTeamExecutions(now: string): number;
   recordTeamV2Activity(input: {
     teamId: string;
@@ -6373,7 +6395,11 @@ export interface PersistenceClient {
   ): void;
   /** Team の今の最大の番号。`team_get_status` が何まで見せたかを覚えるため。 */
   getLatestTeamSeqs(taskId: string): { messageSeq: number; activitySeq: number };
+  /** 保存した保留の理由。続ける物があるかは問わない。 */
+  getTeamAutoContinueHold(taskId: string): TeamAutoContinueHold | null;
   isTeamWakeTurn(taskId: string, turnId: string): boolean;
+  /** アプリが自分で始めた Turn（Team の自動の続きと、Goal の続き）か。停止はどちらも止める。 */
+  isAutoStartedTurn(taskId: string, turnId: string): boolean;
   setGlobalInstructionProvider?(provider: () => string | null): void;
   getSprintCoderPrePrompt(): string;
   setSprintCoderPrePrompt(prompt: string): void;
@@ -11327,6 +11353,33 @@ export class SqlitePersistenceClient implements PersistenceClient {
     })();
   }
 
+  requestTeamAttemptStop(executionId: string, now: string): void {
+    // 状態は変えない。終わった時の理由は、`transitionTeamAttempt` が必ず書き直す。
+    this.db
+      .prepare(
+        `UPDATE team_attempts SET terminal_reason = 'user_canceled', updated_at = ?
+         WHERE execution_id = ? AND state = 'running'`,
+      )
+      .run(now, executionId);
+  }
+
+  listStopRequestedTeamExecutions(): readonly TeamExecutionRecord[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT e.id FROM team_executions e
+           JOIN team_attempts a ON a.execution_id = e.id
+           WHERE e.state NOT IN ('completed', 'failed', 'canceled')
+             AND a.state IN ('running', 'interrupted') AND a.terminal_reason = 'user_canceled'
+             AND NOT EXISTS (
+               SELECT 1 FROM team_attempts newer
+               WHERE newer.execution_id = e.id AND newer.ordinal > a.ordinal
+             )`,
+        )
+        .all() as { id: string }[]
+    ).map(({ id }) => this.getTeamExecution(id));
+  }
+
   touchTeamAttemptProgress(attemptId: string, now: string): TeamAttemptRecord {
     const result = this.db
       .prepare(
@@ -13507,33 +13560,63 @@ export class SqlitePersistenceClient implements PersistenceClient {
       const execution = this.getTeamExecution(input.executionId);
       if (execution.state !== 'waiting_resume')
         throw new Error('Mission execution is not waiting to resume');
-      const previousDispatch = this.getTeamExecutionDispatch(execution.id);
       this.transitionTeamMission(mission.id, 'running', input.now);
-      const queued = this.transitionTeamExecution({
-        executionId: execution.id,
-        to: 'queued',
-        now: input.now,
-        queueReason: 'recovery',
-      });
-      const message = this.createTeamMessage({
-        teamId: execution.teamId,
-        sourceAgentId: execution.createdByAgentId,
-        targetAgentId: execution.assigneeAgentId,
-        content: execution.instruction.content,
-        executionId: execution.id,
-      });
-      this.createTeamTask({
-        teamId: execution.teamId,
-        messageId: message.id,
-        assigneeAgentId: execution.assigneeAgentId,
-        createdByAgentId: execution.createdByAgentId,
-        description: execution.instruction.content,
-        doneCriteria: previousDispatch.doneCriteria,
-        now: input.now,
-      });
-      this.createTeamDelivery({ messageId: message.id, now: input.now });
-      return queued;
+      return this.requeueWaitingTeamExecution(execution, input.now);
     })();
+  }
+
+  prepareTeamExecutionResume(input: { executionId: string; now: string }): TeamExecutionRecord {
+    return this.db.transaction(() => {
+      const execution = this.getTeamExecution(input.executionId);
+      if (execution.state !== 'waiting_resume')
+        throw new Error('この作業は、再開を待っている状態ではありません。');
+      if (this.getTeamMissionForExecution(execution.id) !== null)
+        throw new Error('Mission execution must be resumed through its Mission');
+      return this.requeueWaitingTeamExecution(execution, input.now);
+    })();
+  }
+
+  /** 再開待ちの実行を待ち行列に戻し、担当へ渡す新しい依頼を作る。前の依頼は使い回さない。 */
+  private requeueWaitingTeamExecution(
+    execution: TeamExecutionRecord,
+    now: string,
+  ): TeamExecutionRecord {
+    const { teamTaskId, doneCriteria } = this.getTeamExecutionDispatch(execution.id);
+    // 自動のやり直しを待ったまま止まった試行は、再開で始まる新しい試行に置き換わる。
+    for (const attempt of this.listTeamAttempts(execution.id))
+      if (!['completed', 'failed', 'canceled', 'interrupted'].includes(attempt.state))
+        this.transitionTeamAttempt({
+          attemptId: attempt.id,
+          to: 'canceled',
+          now,
+          terminalReason: 'superseded_by_resume',
+        });
+    if (!['completed', 'failed', 'canceled'].includes(this.getTeamTask(teamTaskId).status))
+      this.transitionTeamTask(teamTaskId, 'canceled', now);
+    const queued = this.transitionTeamExecution({
+      executionId: execution.id,
+      to: 'queued',
+      now,
+      queueReason: 'recovery',
+    });
+    const message = this.createTeamMessage({
+      teamId: execution.teamId,
+      sourceAgentId: execution.createdByAgentId,
+      targetAgentId: execution.assigneeAgentId,
+      content: execution.instruction.content,
+      executionId: execution.id,
+    });
+    this.createTeamTask({
+      teamId: execution.teamId,
+      messageId: message.id,
+      assigneeAgentId: execution.assigneeAgentId,
+      createdByAgentId: execution.createdByAgentId,
+      description: execution.instruction.content,
+      doneCriteria,
+      now,
+    });
+    this.createTeamDelivery({ messageId: message.id, now });
+    return queued;
   }
 
   recordTeamMissionCheckpoint(input: {
@@ -13770,11 +13853,14 @@ export class SqlitePersistenceClient implements PersistenceClient {
           this.transitionTeamTask(task.id, 'canceled', now);
       }
       const running = this.db
-        .prepare("SELECT id, execution_id, start_reason FROM team_attempts WHERE state = 'running'")
+        .prepare(
+          "SELECT id, execution_id, start_reason, terminal_reason FROM team_attempts WHERE state = 'running'",
+        )
         .all() as {
         id: string;
         execution_id: string;
         start_reason: TeamAttemptStartReason;
+        terminal_reason: string | null;
       }[];
       for (const attempt of running) {
         const isolation = this.getTeamExecutionIsolation(attempt.execution_id);
@@ -13803,7 +13889,8 @@ export class SqlitePersistenceClient implements PersistenceClient {
           attemptId: attempt.id,
           to: 'interrupted',
           now,
-          terminalReason: 'app_restart',
+          // 止めるよう頼まれていた作業は、この後 `recoverOnStartup` が取り消す。
+          terminalReason: attempt.terminal_reason ?? 'app_restart',
         });
         const execution = this.getTeamExecution(attempt.execution_id);
         if (execution.state !== 'running') continue;
@@ -14284,7 +14371,15 @@ export class SqlitePersistenceClient implements PersistenceClient {
         const agentId = entry.scope === 'worker' ? (entry.agentId ?? null) : null;
         if (team.policy.budgetMode !== 'unlimited') {
           const cap = this.budgetCap(team, globalLimits, entry.scope, entry.kind);
-          const totals = this.budgetTotals(entry.scope, entry.kind, team.id, agentId);
+          // 担当の上限は、作業 1 件ごとに数える。同じ担当が続ける長い計画が、前の工程の分で止まらない。
+          // 合計の歯止めは Team の上限が受け持つ。
+          const totals = this.budgetTotals(
+            entry.scope,
+            entry.kind,
+            team.id,
+            agentId,
+            input.purpose,
+          );
           assertReservationWithinCap({
             scope: entry.scope,
             kind: entry.kind,
@@ -15000,30 +15095,52 @@ export class SqlitePersistenceClient implements PersistenceClient {
     })();
   }
 
+  /** 続きを残して終わった Goal の Turn。今すぐ続けられるかは問わない。 */
+  private unfinishedGoalTurn(task: TaskRow): TurnRow | null {
+    if (
+      task.goal_status !== 'paused' ||
+      task.goal_turn_id === null ||
+      readGoalReport(task)?.status !== 'continue'
+    )
+      return null;
+    const turn = this.getTurn(task.id, task.goal_turn_id);
+    return turn.state === 'completed' ? turn : null;
+  }
+
+  /** `unfinishedGoalTurn` のうち、ほかの Turn も待ち行列も無く、次に続ける番の物。 */
+  private nextGoalTurn(task: TaskRow): TurnRow | null {
+    return task.archived ||
+      this.getActiveTurnId(task.id) !== null ||
+      this.listQueued(task.id).length !== 0
+      ? null
+      : this.unfinishedGoalTurn(task);
+  }
+
+  /** 前の Turn（「続ける」が押されていれば、押した時）と、次の Turn の設定が同じか。 */
+  private keepsAutoContinueSettings(team: TeamRow | null, previous: TurnRow): boolean {
+    const [baseTurnId, confirmedSettings] = team?.auto_continue_base_turn_id?.split(':') ?? [];
+    return (
+      this.currentTeamAutoContinueSettings(previous.task_id) ===
+      (previous.id === baseTurnId
+        ? confirmedSettings
+        : teamAutoContinueSettingsDigest([
+            previous.runtime_kind,
+            previous.connection_id,
+            previous.requested_provider,
+            previous.requested_model,
+            this.readTurnWorkspaceSetForTask(previous.task_id, previous.id)?.digest ?? null,
+          ]))
+    );
+  }
+
   continueGoalAfterTurn(taskId: string, previousTurnId: string): StartedGoalTurn | null {
     return this.db.transaction(() => {
-      const task = this.getTaskRow(taskId);
-      if (
-        task.goal_status !== 'paused' ||
-        task.goal_turn_id !== previousTurnId ||
-        readGoalReport(task)?.status !== 'continue' ||
-        this.getActiveTurnId(taskId) !== null ||
-        task.archived ||
-        this.listQueued(taskId).length !== 0
-      )
-        return null;
-      const previous = this.getTurn(taskId, previousTurnId);
-      const selection = this.getImageAttachmentAcceptanceSelection(taskId);
-      if (
-        previous.state !== 'completed' ||
-        selection.runtimeKind !== previous.runtime_kind ||
-        selection.modelSelection.connectionId !== previous.connection_id ||
-        selection.modelSelection.requestedProvider !== previous.requested_provider ||
-        selection.modelSelection.requestedModel !== previous.requested_model ||
-        this.getEffectiveWorkspaceSet(taskId).digest !==
-          this.readTurnWorkspaceSetForTask(taskId, previousTurnId)?.digest
-      )
-        return null;
+      const previous = this.nextGoalTurn(this.getTaskRow(taskId));
+      if (previous?.id !== previousTurnId) return null;
+      // 停止は Goal の続きにも勝つ。解けるのは、利用者の発言か「続ける」だけ。
+      const team = this.teamRowForTask(taskId);
+      if (team !== null && team.auto_continue_hold !== null) return null;
+      if (!this.keepsAutoContinueSettings(team, previous)) return null;
       this.assertTaskNotMutationQuarantined(taskId);
       this.db
         .prepare(
@@ -15032,9 +15149,10 @@ export class SqlitePersistenceClient implements PersistenceClient {
         .run(new Date().toISOString(), taskId);
       const started = this.startTurnInTransaction(
         taskId,
-        'Goalの自動継続：同じ目標の範囲で残作業を続けてください。',
+        GOAL_CONTINUE_REQUEST,
         [],
-        false,
+        // 担当の結果が残っていれば、それを読む Team の道具が要る。
+        team !== null && this.pendingLeaderOutcomes(team).length > 0,
         [],
         undefined,
         false,
@@ -16598,8 +16716,8 @@ ${stopNotice}`,
   /**
    * Leader が作った作業のうち、結果をまだ扱っていないもの。
    *
-   * 報告は、実行と試行に結び付いた物だけを数える。試行を作る前に失敗した実行の報告には試行が
-   * 無いので、実行が `failed` ならそれも数える。人が担当へ直接話した返事と、Manager の配下の報告は
+   * 報告は、実行と試行に結び付いた物だけを数える。試行を作る前に止まった実行の報告には試行が
+   * 無いので、実行が `failed` か再開待ちならそれも数える。人が担当へ直接話した返事と、Manager の配下の報告は
    * 入らない。人の取り消し（`canceled`）も数えない。報告を出さずに止まった作業（接続の
    * 容量不足など）は、止まった出来事の番号で拾う。報告が届いている作業は報告だけで判定し、Leader が
    * 自分の Turn の中で扱った失敗を、出来事の番号でもう一度数えない。
@@ -16621,7 +16739,7 @@ ${stopNotice}`,
                  AND m.target_agent_id = @leaderId
                  AND (
                    a.state IN ('completed', 'failed', 'canceled', 'interrupted')
-                   OR (m.attempt_id IS NULL AND e.state = 'failed')
+                   OR (m.attempt_id IS NULL AND e.state IN ('failed', 'waiting_resume'))
                  )
                  AND m.seq > @handled
              )
@@ -16657,14 +16775,40 @@ ${stopNotice}`,
   }
 
   getTeamAutoContinueStatus(taskId: string): TeamAutoContinueStatus {
-    const idle: TeamAutoContinueStatus = { state: 'idle', hold: null, pending: false };
+    const idle: TeamAutoContinueStatus = {
+      state: 'idle',
+      hold: null,
+      pending: false,
+      goalWaitingSince: null,
+    };
     const team = this.teamRowForTask(taskId);
-    if (team === null || !this.getTeamAutoContinueEnabled()) return idle;
+    if (team === null) return idle;
     const task = this.getTaskRow(taskId);
-    // 動いている Turn・待ち行列・未完の Goal が先。Goal を動かすのは Goal の続きだけ。
+    // Goal の続きは Goal の機能なので、自動の続きの設定が「切」でも動く。
+    const goalTurn = this.nextGoalTurn(task);
+    if (
+      goalTurn !== null &&
+      !this.isTaskMutationQuarantined(taskId) &&
+      task.goal_updated_at !== null
+    )
+      return {
+        state:
+          team.auto_continue_hold !== null
+            ? 'held'
+            : this.keepsAutoContinueSettings(team, goalTurn)
+              ? 'ready'
+              : 'changed',
+        hold: team.auto_continue_hold,
+        pending: true,
+        goalWaitingSince: task.goal_updated_at,
+      };
+    if (!this.getTeamAutoContinueEnabled()) return idle;
+    // 動いている Turn・待ち行列が先。続きの無い Goal（一時停止・失敗など）は動かさず、担当の結果の
+    // まとめだけを、Goal が無い時と同じ決まりで始める。Goal が答えを待っている時は、利用者の番。
     if (
       task.archived ||
-      (task.goal_status !== null && task.goal_status !== 'completed') ||
+      task.goal_status === 'active' ||
+      (task.goal_status === 'paused' && readGoalReport(task)?.status === 'waiting') ||
       this.getActiveTurnId(taskId) !== null ||
       this.isTaskMutationQuarantined(taskId) ||
       this.listQueued(taskId).length !== 0
@@ -16676,43 +16820,36 @@ ${stopNotice}`,
       return idle;
     const pending = this.pendingLeaderOutcomes(team).length > 0;
     if (team.auto_continue_hold !== null)
-      return { state: 'held', hold: team.auto_continue_hold, pending };
+      return { ...idle, state: 'held', hold: team.auto_continue_hold, pending };
     if (!pending) return idle;
     // Mission の内部の Turn は会話の Turn ではないので数えない。
     const turns = this.db
       .prepare(
-        `SELECT t.* FROM turns t
+        `SELECT t.*, ${AUTO_STARTED_TURN_SQL} AS auto_started FROM turns t
          JOIN messages m ON m.id = t.user_message_id AND m.author = 'user'
          WHERE t.task_id = ?
          ORDER BY t.created_at DESC, t.rowid DESC LIMIT ?`,
       )
-      .all(taskId, TEAM_AUTO_CONTINUE_TURN_LIMIT) as TurnRow[];
+      .all(GOAL_CONTINUE_REQUEST, taskId, TEAM_AUTO_CONTINUE_TURN_LIMIT) as (TurnRow & {
+      auto_started: 0 | 1;
+    })[];
     const previous = turns[0];
     if (previous === undefined) return idle;
     const held = (hold: TeamAutoContinueHold): TeamAutoContinueStatus => ({
+      ...idle,
       state: 'held',
       hold,
       pending,
     });
     // 「続ける」が押された後は、それより前の Turn の終わり方・回数を問わず、設定は押した時と比べる。
-    const [baseTurnId, confirmedSettings] = team.auto_continue_base_turn_id?.split(':') ?? [];
-    const continued = previous.id === baseTurnId;
-    if (!continued) {
-      if (previous.origin === 'team_wake' && previous.state === 'failed') return held('failed');
+    const [baseTurnId] = team.auto_continue_base_turn_id?.split(':') ?? [];
+    if (previous.id !== baseTurnId) {
+      if (previous.auto_started === 1 && previous.state === 'failed') return held('failed');
       if (previous.state !== 'completed' && previous.state !== 'failed') return idle;
     }
-    const expectedSettings = continued
-      ? confirmedSettings
-      : teamAutoContinueSettingsDigest([
-          previous.runtime_kind,
-          previous.connection_id,
-          previous.requested_provider,
-          previous.requested_model,
-          this.readTurnWorkspaceSetForTask(taskId, previous.id)?.digest ?? null,
-        ]);
-    if (this.currentTeamAutoContinueSettings(taskId) !== expectedSettings)
-      return { state: 'changed', hold: null, pending };
-    const end = turns.findIndex(({ id, origin }) => origin !== 'team_wake' || id === baseTurnId);
+    if (!this.keepsAutoContinueSettings(team, previous))
+      return { ...idle, state: 'changed', pending };
+    const end = turns.findIndex(({ id, auto_started }) => auto_started === 0 || id === baseTurnId);
     const wakes = end === -1 ? turns : turns.slice(0, end);
     if (wakes.length >= TEAM_AUTO_CONTINUE_TURN_LIMIT) return held('limit');
     const since = wakes[TEAM_AUTO_CONTINUE_IDLE_TURN_LIMIT - 1];
@@ -16727,7 +16864,7 @@ ${stopNotice}`,
         .get(team.id, team.leader_agent_id, since.created_at) === undefined
     )
       return held('limit');
-    return { state: 'ready', hold: null, pending };
+    return { ...idle, state: 'ready', pending };
   }
 
   claimTeamWake(taskId: string): {
@@ -16741,6 +16878,11 @@ ${stopNotice}`,
         this.holdTeamAutoContinue(taskId, status.hold, { keepExisting: true });
       const { activitySeq } = this.getLatestTeamSeqs(taskId);
       if (status.state !== 'ready') return { status, started: null, activitySeq };
+      if (status.goalWaitingSince !== null) {
+        const goalTurnId = this.getTaskRow(taskId).goal_turn_id;
+        const goal = goalTurnId === null ? null : this.continueGoalAfterTurn(taskId, goalTurnId);
+        return { status, started: goal?.started ?? null, activitySeq };
+      }
       const started = this.startTurnInTransaction(
         taskId,
         TEAM_AUTO_CONTINUE_REQUEST,
@@ -16803,7 +16945,12 @@ ${stopNotice}`,
          WHERE team_id = ? AND state NOT IN ('completed', 'failed', 'canceled') LIMIT 1`,
       );
       for (const team of teams)
-        if (unfinished.get(team.id) !== undefined || this.pendingLeaderOutcomes(team).length > 0)
+        if (
+          unfinished.get(team.id) !== undefined ||
+          this.pendingLeaderOutcomes(team).length > 0 ||
+          // 設定の違いやアーカイブで今は続けられない Goal も、元に戻した時に勝手に始めない。
+          this.unfinishedGoalTurn(this.getTaskRow(team.task_id)) !== null
+        )
           this.holdTeamAutoContinue(team.task_id, 'restart');
     })();
   }
@@ -16838,6 +16985,21 @@ ${stopNotice}`,
       )
       .get(taskId) as { messageSeq: number; activitySeq: number } | undefined;
     return row ?? { messageSeq: 0, activitySeq: 0 };
+  }
+
+  getTeamAutoContinueHold(taskId: string): TeamAutoContinueHold | null {
+    return this.teamRowForTask(taskId)?.auto_continue_hold ?? null;
+  }
+
+  isAutoStartedTurn(taskId: string, turnId: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM turns t JOIN messages m ON m.id = t.user_message_id
+           WHERE t.id = ? AND t.task_id = ? AND ${AUTO_STARTED_TURN_SQL}`,
+        )
+        .get(turnId, taskId, GOAL_CONTINUE_REQUEST) !== undefined
+    );
   }
 
   isTeamWakeTurn(taskId: string, turnId: string): boolean {
@@ -22216,9 +22378,13 @@ ${stopNotice}`,
 
   /** 自動で始まった Turn にだけ渡す案内。件数・ID・状態だけで、担当の報告の本文は入れない。 */
   private teamWakeGuidance(taskId: string, turnId: string): string | null {
-    if (!this.isTeamWakeTurn(taskId, turnId)) return null;
+    if (!this.isAutoStartedTurn(taskId, turnId)) return null;
     const team = this.teamRowForTask(taskId);
-    return team === null ? null : teamAutoContinueGuidance(this.pendingLeaderOutcomes(team));
+    if (team === null) return null;
+    const outcomes = this.pendingLeaderOutcomes(team);
+    return this.isTeamWakeTurn(taskId, turnId) || outcomes.length > 0
+      ? teamAutoContinueGuidance(outcomes)
+      : null;
   }
 
   private assembleContextInTransaction(
@@ -23210,6 +23376,31 @@ ${stopNotice}`,
     })();
   }
 
+  /**
+   * Goal が担当の片付くのを待っているか。その間の利用者の発言は Goal の途中の一言なので、Goal を
+   * 止めずに続ける。止めた（`user_stop`）Goal は、発言では動き出さない。
+   */
+  private goalWaitsForTeam(task: TaskRow): boolean {
+    if (
+      task.goal_status !== 'paused' ||
+      task.goal_turn_id === null ||
+      readGoalReport(task)?.status !== 'continue'
+    )
+      return false;
+    const team = this.teamRowForTask(task.id);
+    return (
+      team !== null &&
+      team.auto_continue_hold !== 'user_stop' &&
+      (this.pendingLeaderOutcomes(team).length > 0 ||
+        this.db
+          .prepare(
+            `SELECT 1 FROM team_executions
+             WHERE team_id = ? AND state NOT IN ('completed', 'failed', 'canceled') LIMIT 1`,
+          )
+          .get(team.id) !== undefined)
+    );
+  }
+
   private startTurnInTransaction(
     taskId: string,
     text: string,
@@ -23220,12 +23411,19 @@ ${stopNotice}`,
     omitOptionalTeamOffer = false,
     start: TurnStart = 'user',
   ): StartedTurn {
+    const task = this.getTaskRow(taskId);
+    const resumesWaitingGoal = start === 'user' && this.goalWaitsForTeam(task);
     // 自動の続きの保留は、利用者の発言で始まる Turn（待ち行列を含む）が解く。
     if (start === 'user')
       this.db.prepare('UPDATE teams SET auto_continue_hold = NULL WHERE task_id = ?').run(taskId);
     // A reply may already be queued when the question Turn reports that it needs input.
-    const task = this.getTaskRow(taskId);
-    if (task.goal_status === 'paused' && readGoalReport(task)?.status === 'waiting')
+    if (
+      resumesWaitingGoal ||
+      // 利用者の答えが要る。担当の結果のまとめでは、答えたことにしない。
+      (start === 'user' &&
+        task.goal_status === 'paused' &&
+        readGoalReport(task)?.status === 'waiting')
+    )
       this.transitionGoal(taskId, 'active');
     const now = new Date().toISOString();
     const turnId = randomUUID();
@@ -24389,6 +24587,7 @@ ${stopNotice}`,
     kind: BudgetKind,
     teamId: string,
     agentId: string | null,
+    workerPurpose?: string,
   ): { committed: number; reserved: number } {
     const selection = `SELECT
          COALESCE(SUM(CASE WHEN state = 'settled'
@@ -24407,7 +24606,9 @@ ${stopNotice}`,
         reserved: number;
       };
     } else {
-      row = this.db.prepare(`${selection} AND agent_id = ?`).get(scope, kind, agentId) as {
+      row = this.db
+        .prepare(`${selection} AND agent_id = ? AND (? IS NULL OR purpose = ?)`)
+        .get(scope, kind, agentId, workerPurpose ?? null, workerPurpose ?? null) as {
         committed: number;
         reserved: number;
       };
@@ -25595,7 +25796,8 @@ function toTeamAttempt(row: TeamAttemptRow): TeamAttemptRecord {
       requestedModel: row.requested_model,
     },
     providerCallOrdinal: row.provider_call_ordinal,
-    terminalReason: row.terminal_reason,
+    // 動いている間に入っている理由は、止めるよう頼まれた印。まだ終わった理由ではない。
+    terminalReason: row.state === 'running' ? null : row.terminal_reason,
     startReason: row.start_reason,
     lastProgressAt: row.last_progress_at,
     resolution:

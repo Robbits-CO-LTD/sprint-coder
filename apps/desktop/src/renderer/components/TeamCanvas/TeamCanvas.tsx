@@ -127,6 +127,7 @@ export function TeamCanvas({
   const leaderTurnStatus = useAppStore((s) => s.turnByTask[task.id]?.status);
   const stopTeamWorker = useAppStore((s) => s.stopTeamWorker);
   const resumeTeamMission = useAppStore((s) => s.resumeTeamMission);
+  const resumeTeamExecution = useAppStore((s) => s.resumeTeamExecution);
   const resumeTeamExecutionIntegration = useAppStore((s) => s.resumeTeamExecutionIntegration);
   const stopAllTeamWorkers = useAppStore((s) => s.stopAllTeamWorkers);
   const [policyOpen, setPolicyOpen] = useState(false);
@@ -282,6 +283,10 @@ export function TeamCanvas({
   const resumeMission = useCallback(
     (missionId: string) => void resumeTeamMission(taskId, missionId),
     [resumeTeamMission, taskId],
+  );
+  const resumeExecution = useCallback(
+    (executionId: string) => void resumeTeamExecution(taskId, executionId),
+    [resumeTeamExecution, taskId],
   );
   const resumeIntegration = useCallback(
     (executionId: string) => void resumeTeamExecutionIntegration(taskId, executionId),
@@ -1062,6 +1067,7 @@ export function TeamCanvas({
                     selected={selectedNodeId === worker.id}
                     onStop={stopWorker}
                     onResumeMission={resumeMission}
+                    onResumeExecution={resumeExecution}
                     onResumeIntegration={resumeIntegration}
                     onElement={handleWorkerRef}
                   />

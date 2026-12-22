@@ -87,6 +87,22 @@ const button = (text: string) =>
 const show = (state: Partial<TeamAutoContinueState>) =>
   act(async () => push({ ...idle, ...state }));
 
+it('Goal が担当を待つ間は、待っている事と「止める」を出す', async () => {
+  await renderComposer();
+  await show({ view: 'waiting', runningWorkers: 2 });
+  expect(notice()?.textContent).toContain('担当の作業が終わるのを待っています');
+  expect(button('続ける')).toBeUndefined();
+  await act(async () => button('止める')!.click());
+  expect(control).toHaveBeenCalledWith({ taskId: 'task-a', action: 'stop' });
+});
+
+it('担当がまだ動いている時は、終わったと言わない', async () => {
+  await renderComposer();
+  await show({ view: 'soon', runningWorkers: 1 });
+  expect(notice()?.textContent).toContain('まもなく様子を確かめます');
+  expect(notice()?.textContent).not.toContain('終わりました');
+});
+
 it('待ちの間は「まもなく続けます」と「止める」を出す', async () => {
   await renderComposer({ draftByTask: { 'task-a': '書きかけ' } });
   expect(notice()).toBeNull();

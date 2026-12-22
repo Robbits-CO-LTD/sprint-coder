@@ -74,6 +74,7 @@ export function TeamAutoContinueNotice({
   const inFlight = useRef(false);
   if (state === null || state.view === 'idle') return null;
   const { taskId, runningWorkers } = state;
+  const stoppable = state.view === 'soon' || state.view === 'waiting';
 
   async function run(action: () => Promise<TeamAutoContinueState | void>): Promise<void> {
     if (inFlight.current) return;
@@ -96,11 +97,15 @@ export function TeamAutoContinueNotice({
   return (
     <div className="chat-continuation" role="status" data-testid="team-auto-continue">
       <span className="chat-continuation-text">
-        {state.view === 'soon'
-          ? '担当の作業が終わりました。まもなく続けます。'
-          : state.view === 'changed'
-            ? '設定が変わったため、自動では続けていません。'
-            : state.hold !== null && HELD[state.hold]}
+        {state.view === 'waiting'
+          ? '担当の作業が終わるのを待っています。終わったら、Goal を続けます。'
+          : state.view === 'soon'
+            ? runningWorkers > 0
+              ? '担当の作業が長引いているので、まもなく様子を確かめます。'
+              : '担当の作業が終わりました。まもなく続けます。'
+            : state.view === 'changed'
+              ? '設定が変わったため、自動では続けていません。'
+              : state.hold !== null && HELD[state.hold]}
         {state.view === 'held' &&
           runningWorkers > 0 &&
           `担当 ${String(runningWorkers)} 人は動いています。`}
@@ -119,9 +124,9 @@ export function TeamAutoContinueNotice({
         type="button"
         className="turn-diff-action"
         disabled={pending}
-        onClick={() => control(state.view === 'soon' ? 'stop' : 'continue')}
+        onClick={() => control(stoppable ? 'stop' : 'continue')}
       >
-        {state.view === 'soon' ? '止める' : '続ける'}
+        {stoppable ? '止める' : '続ける'}
       </button>
       {failed && <span role="alert">操作できませんでした。もう一度押してください。</span>}
     </div>

@@ -70,6 +70,9 @@ function fakeCoordinator(overrides: Partial<TeamCoordinator> = {}): TeamCoordina
       async () =>
         ({ id: 'mission-1', state: 'running', currentStepOrdinal: 0, steps: [] }) as never,
     ),
+    resumeExecution: vi.fn(async () => ({
+      executions: [{ id: 'execution-1', state: 'queued' }],
+    })) as never,
     resumeMission: vi.fn(
       async () =>
         ({ id: 'mission-1', state: 'running', currentStepOrdinal: 0, steps: [] }) as never,
@@ -91,6 +94,7 @@ function fakeCoordinator(overrides: Partial<TeamCoordinator> = {}): TeamCoordina
         }) as never,
     ),
     hasBusyWorkers: vi.fn(() => false),
+    hasRespondingWorkers: vi.fn(() => true),
     quietWorkers: vi.fn(() => []),
     stopWorker: vi.fn(async () => ({ id: 'worker-1', state: 'stopped' }) as never),
     workspaceWriteLimits: null,
@@ -729,6 +733,22 @@ describe('executeTeamTool routing', () => {
       },
       'manager-1',
       { type: 'team_execution', id: 'parent-execution-1' },
+    );
+
+    await expect(
+      executeTeamTool(
+        coordinator,
+        'task-1',
+        'team_resume_execution',
+        { executionId: 'execution-1' },
+        options,
+      ),
+    ).resolves.toEqual({ ok: true, executionId: 'execution-1', state: 'queued' });
+    expect(coordinator.resumeExecution).toHaveBeenCalledWith(
+      'task-1',
+      'execution-1',
+      'manager-1',
+      'read-only',
     );
 
     await executeTeamTool(

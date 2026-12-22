@@ -47,6 +47,7 @@ import {
   type TeamWorkerEgressVerdict,
   type WorkerWriteObservation,
 } from './team-worker-runtime';
+import { onlyWaitedForTeam } from './team-tools';
 import { ToolAuthorizationDeniedError, type ApprovalWaitObserver } from './tool-broker';
 import { removeSealedGuidancePrefix } from '../runtime-host/execution-payload';
 import { ToolImageBridge } from './tool-image-bridge';
@@ -357,7 +358,9 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
       const streamBudget = new ProviderStreamBudget();
       const imageBridge = new ToolImageBridge();
       let screenshotGrant: (() => boolean) | null = null;
-      while (providerCallCount < MAX_PROVIDER_MANAGER_ROUNDS) {
+      // 動いている配下を待っただけの回は、上限に数えない。
+      let waitingRounds = 0;
+      while (providerCallCount - waitingRounds < MAX_PROVIDER_MANAGER_ROUNDS) {
         controller.signal.throwIfAborted();
         providerCallCount += 1;
         const dispatch = imageBridge.consumeForNextDispatch({
@@ -483,6 +486,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
           content: roundOutput.join(''),
           toolCalls: roundToolCalls,
         });
+        const roundResults: { name: string; result: unknown }[] = [];
         for (const toolCall of roundToolCalls) {
           controller.signal.throwIfAborted();
           toolCallCount += 1;
@@ -531,18 +535,19 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
                 writes.denied++;
               toolResult = providerWorkspaceToolFailure(error);
             }
-          } else
-            toolResult = JSON.stringify(
-              (await this.deps.executeManagerTool({
-                worker: input.worker,
-                name: toolCall.name,
-                input: toolCall.input,
-                signal: controller.signal,
-                reportCursor,
-                modelCatalogAudit,
-                ...(input.executionId === undefined ? {} : { executionId: input.executionId }),
-              })) ?? null,
-            );
+          } else {
+            const result = await this.deps.executeManagerTool({
+              worker: input.worker,
+              name: toolCall.name,
+              input: toolCall.input,
+              signal: controller.signal,
+              reportCursor,
+              modelCatalogAudit,
+              ...(input.executionId === undefined ? {} : { executionId: input.executionId }),
+            });
+            roundResults.push({ name: toolCall.name, result });
+            toolResult = JSON.stringify(result ?? null);
+          }
           input.onEvent?.({
             type: 'activity',
             phase: 'executing',
@@ -557,6 +562,8 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
             toolName: toolCall.name,
           });
         }
+        if (roundResults.length === roundToolCalls.length && onlyWaitedForTeam(roundResults))
+          waitingRounds += 1;
       }
       if (!finished)
         throw new Error(

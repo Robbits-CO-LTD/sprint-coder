@@ -11,6 +11,10 @@ import { nextGraphDocument } from './graph-document';
 import { graphMissionContextDigest, graphMissionContextFor } from './graph-mission-review';
 import { IpcRouter, TaskMailbox } from './ipc';
 import { SqlitePersistenceClient } from './persistence';
+import {
+  LOCAL_PROVIDER_TEST_SELECTION,
+  localProviderTestConnection,
+} from './provider-connection-test-fixture';
 import { TeamAutoContinue } from './team-auto-continue';
 import { DeterministicTeamWorkerRuntime, TeamCoordinator } from './team-coordinator';
 import { executeTeamTool } from './team-tools';
@@ -243,6 +247,7 @@ function routerFor(persistence: SqlitePersistenceClient) {
     persistence,
     hasProgressingWork: (taskId) => coordinator.hasBusyWorkers(taskId, { progressingOnly: true }),
     countRunningWorkers: (taskId) => coordinator.countRunningWorkers(taskId),
+    hasRespondingWorkers: (taskId) => coordinator.hasRespondingWorkers(taskId),
     isQuarantined: (taskId) => router.isAutoTurnQuarantined(taskId),
     isBlocked: (taskId) => router.isAutoTurnBlocked(taskId),
     runExclusive: (taskId, action) => mailbox.run(taskId, () => gate.run(action)),
@@ -945,7 +950,7 @@ if (runsWithElectronAbi)
       expect(persistence.getTeamAutoContinueStatus(t.taskId).hold).toBeNull();
     });
 
-    it('6b. 未完の Goal がある間は起きず、goal_turn_id も変わらない', async () => {
+    it('6b. 続きの無い未完の Goal があっても、片付いた結果のまとめは始まり、Goal は動かさない', async () => {
       fakeTimers();
       const persistence = openPersistence();
       const t = team(persistence);
@@ -966,10 +971,467 @@ if (runsWithElectronAbi)
       const before = goalTurn();
       const h = routerFor(persistence);
       h.auto.refresh(t.taskId);
+      await wait();
+      expect(wakes(h)).toBe(1);
+      expect(persistence.isTeamWakeTurn(t.taskId, persistence.getActiveTurnId(t.taskId)!)).toBe(
+        true,
+      );
+      expect(goalTurn()).toEqual(before);
+    });
+
+    it('Goal が答えを待っている間は、まとめを始めず、答えたことにもしない', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence);
+      userTurn(persistence, t.taskId);
+      persistence.startGoal(t.taskId, '目標');
+      persistence.pauseGoal(t.taskId);
+      const raw = new Database(paths.get(persistence)!);
+      raw
+        .prepare('UPDATE tasks SET goal_report_json = ? WHERE id = ?')
+        .run(JSON.stringify({ status: 'waiting', summary: '色を教えてください' }), t.taskId);
+      raw.close();
+      settle(persistence, t, running(persistence, t));
+      const h = routerFor(persistence);
+      h.auto.refresh(t.taskId);
       await wait(120_000);
       expect(wakes(h)).toBe(0);
-      expect(persistence.claimTeamWake(t.taskId).started).toBeNull();
-      expect(goalTurn()).toEqual(before);
+      expect(persistence.getTask(t.taskId).goalState?.status).toBe('waiting');
+    });
+
+    describe('Goal の続きは、担当が片付くまで待つ', () => {
+      /** Goal の Turn を、次の作業を残して終える。 */
+      const finishGoalTurn = (h: ReturnType<typeof routerFor>, t: Team, turnId: string, n = 1) => {
+        const { persistence } = h.router as unknown as { persistence: SqlitePersistenceClient };
+        streaming(persistence, t.taskId, turnId);
+        persistence.appendDelta(
+          t.taskId,
+          turnId,
+          `answer-${turnId}`,
+          `進めました。\n\n\`\`\`sprint-goal\n${JSON.stringify({
+            turnId,
+            status: 'continue',
+            summary: `${String(n)} つ目まで進めた`,
+            next: `${String(n + 1)} つ目を作る`,
+          })}\n\`\`\``,
+        );
+        h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+      };
+      const goalRow = (persistence: SqlitePersistenceClient, taskId: string) => {
+        const raw = new Database(paths.get(persistence)!, { readonly: true });
+        try {
+          return raw
+            .prepare('SELECT goal_status, goal_auto_turns FROM tasks WHERE id = ?')
+            .get(taskId) as { goal_status: string; goal_auto_turns: number };
+        } finally {
+          raw.close();
+        }
+      };
+      const start = () => {
+        fakeTimers();
+        const persistence = openPersistence();
+        const t = team(persistence);
+        const h = routerFor(persistence);
+        const { started } = persistence.startGoalTurn(t.taskId, 'ゲームを作る', [], true);
+        return { persistence, t, h, turnId: started.turnId };
+      };
+
+      it('担当が動いている間は始めず、回数も使わない。片付いたら 1 回だけ続ける', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        await wait(3 * 60_000);
+        expect(wakes(h)).toBe(0);
+        expect(goalRow(persistence, t.taskId)).toEqual({
+          goal_status: 'paused',
+          goal_auto_turns: 0,
+        });
+        expect(h.auto.state(t.taskId)).toMatchObject({ view: 'waiting', runningWorkers: 1 });
+        settle(persistence, t, work);
+        h.auto.refresh(t.taskId);
+        h.auto.refresh(t.taskId);
+        await wait();
+        expect(wakes(h)).toBe(1);
+        expect(goalRow(persistence, t.taskId)).toEqual({
+          goal_status: 'active',
+          goal_auto_turns: 1,
+        });
+        // 自動の続きの Turn が、Goal の Turn に重ならない。
+        expect(persistence.isTeamWakeTurn(t.taskId, persistence.getActiveTurnId(t.taskId)!)).toBe(
+          false,
+        );
+        h.auto.refresh(t.taskId);
+        await wait(120_000);
+        expect(wakes(h)).toBe(1);
+      });
+
+      it('続きの Turn には、片付いた作業の案内と Team の道具が渡る', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        settle(persistence, t, work);
+        h.auto.refresh(t.taskId);
+        await wait();
+        const started = h.startSelectedRuntime.mock.calls[0]![0] as { teamTurn: boolean };
+        expect(started.teamTurn).toBe(true);
+        const { fragments } = persistence.prepareContext(
+          t.taskId,
+          persistence.getActiveTurnId(t.taskId)!,
+        );
+        const guidance = fragments.find(({ id }) => id.startsWith('team-auto-continue:'));
+        expect(guidance?.content).toContain(work.executionId);
+        expect(guidance?.content).not.toContain(REPORT_BODY);
+      });
+
+      it('動いている担当がいなければ、今までどおりすぐ続ける', () => {
+        const { persistence, t, h, turnId } = start();
+        finishGoalTurn(h, t, turnId);
+        expect(wakes(h)).toBe(1);
+        expect(goalRow(persistence, t.taskId).goal_auto_turns).toBe(1);
+      });
+
+      it('自動の続きの設定が「切」でも、Goal は担当を待ってから続ける', async () => {
+        const { persistence, t, h, turnId } = start();
+        persistence.setTeamAutoContinueEnabled(false);
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        expect(wakes(h)).toBe(0);
+        settle(persistence, t, work);
+        h.auto.refresh(t.taskId);
+        await wait();
+        expect(wakes(h)).toBe(1);
+      });
+
+      it('待つ間に止めたら、担当が片付いても続けない。「続ける」で続く', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        await h.call(IPC_CHANNELS.teamsAutoContinueControl, {
+          taskId: t.taskId,
+          action: 'stop',
+        } as never);
+        settle(persistence, t, work);
+        h.auto.refresh(t.taskId);
+        await wait(40 * 60_000);
+        expect(wakes(h)).toBe(0);
+        expect(persistence.continueGoalAfterTurn(t.taskId, turnId)).toBeNull();
+        expect(h.auto.state(t.taskId)).toMatchObject({ view: 'held', hold: 'user_stop' });
+        await h.call(IPC_CHANNELS.teamsAutoContinueControl, {
+          taskId: t.taskId,
+          action: 'continue',
+        } as never);
+        expect(wakes(h)).toBe(1);
+        expect(goalRow(persistence, t.taskId).goal_status).toBe('active');
+      });
+
+      it('Goal を一時停止したら、待つのもやめる', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        await h.call(IPC_CHANNELS.goalsPause, { taskId: t.taskId });
+        settle(persistence, t, work);
+        h.auto.refresh(t.taskId);
+        await wait(120_000);
+        expect(wakes(h)).toBe(0);
+      });
+
+      it('待つ間に話しかけても、Goal は続きを失わない', async () => {
+        const { persistence, t, h, turnId } = start();
+        running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        const reply = persistence.startTurn(t.taskId, '色は青にして');
+        expect(persistence.getTask(t.taskId).goalState?.status).toBe('active');
+        finishGoalTurn(h, t, reply.turnId, 2);
+        expect(h.auto.state(t.taskId).view).toBe('waiting');
+      });
+
+      it('担当が人の再開を待つだけになったら、待ち続けない', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        settle(persistence, t, work, 'waiting_resume');
+        h.auto.refresh(t.taskId);
+        await wait();
+        expect(wakes(h)).toBe(1);
+      });
+
+      it('担当の反応が無いまま 30 分たったら、様子を見るために続ける', async () => {
+        const { persistence, t, h, turnId } = start();
+        running(persistence, t);
+        const base = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(base);
+        cleanup.push(() => clock.mockRestore());
+        const responding = vi.spyOn(h.coordinator, 'hasRespondingWorkers').mockReturnValue(true);
+        finishGoalTurn(h, t, turnId);
+        clock.mockReturnValue(base + 31 * 60_000);
+        await wait(31 * 60_000);
+        // 反応している担当がいる間は、30 分を過ぎても待つ。
+        expect(wakes(h)).toBe(0);
+        responding.mockReturnValue(false);
+        await wait(60_000);
+        expect(wakes(h)).toBe(1);
+      });
+
+      it('反応している担当がいても、3 時間より長くは待たない', async () => {
+        const { persistence, t, h, turnId } = start();
+        running(persistence, t);
+        const base = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(base);
+        cleanup.push(() => clock.mockRestore());
+        vi.spyOn(h.coordinator, 'hasRespondingWorkers').mockReturnValue(true);
+        finishGoalTurn(h, t, turnId);
+        clock.mockReturnValue(base + 3 * 60 * 60_000 - 61_000);
+        await wait(60_000);
+        expect(wakes(h)).toBe(0);
+        clock.mockReturnValue(base + 3 * 60 * 60_000 + 1_000);
+        await wait(60_000);
+        expect(wakes(h)).toBe(1);
+      });
+
+      it.each([
+        ['「止める」', IPC_CHANNELS.teamsAutoContinueControl, { action: 'stop' }],
+        ['「全部止める」', IPC_CHANNELS.teamsStopAll, {}],
+        ['1 つ前の Turn を指す停止', IPC_CHANNELS.turnsCancel, null],
+        ['Goal の一時停止', IPC_CHANNELS.goalsPause, {}],
+      ])('自動で始まった Goal の続きも、%s で止まる', async (_name, channel, extra) => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        settle(persistence, t, work);
+        h.auto.refresh(t.taskId);
+        await wait();
+        expect(wakes(h)).toBe(1);
+        expect(persistence.getActiveTurnId(t.taskId)).not.toBeNull();
+        await h.call(channel, { taskId: t.taskId, ...(extra ?? { turnId }) } as never);
+        expect(h.cancelRuntime).toHaveBeenCalledOnce();
+        expect(persistence.getActiveTurnId(t.taskId)).toBeNull();
+        expect(persistence.getTask(t.taskId).goalState?.status).toBe('paused');
+        await wait(120_000);
+        expect(wakes(h)).toBe(1);
+        expect(persistence.getTeamAutoContinueHold(t.taskId)).toBe('user_stop');
+      });
+
+      it('利用者が始めた Goal の Turn は、「止める」では止めない', async () => {
+        const { persistence, t, h, turnId } = start();
+        await h.call(IPC_CHANNELS.teamsAutoContinueControl, {
+          taskId: t.taskId,
+          action: 'stop',
+        } as never);
+        expect(persistence.getActiveTurnId(t.taskId)).toBe(turnId);
+      });
+
+      const otherModel = (persistence: SqlitePersistenceClient, taskId: string, model: string) =>
+        persistence.setTaskModelSelection(taskId, {
+          connectionId: 'builtin:codex-cli',
+          requestedProvider: 'openai',
+          requestedModel: model,
+        });
+
+      it('待つ間にモデルを変えたら理由を出し、「続ける」で今の設定のまま Goal を続ける', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        otherModel(persistence, t.taskId, 'gpt-5.5');
+        h.auto.refresh(t.taskId);
+        settle(persistence, t, work);
+        h.auto.refresh(t.taskId);
+        await wait(120_000);
+        expect(wakes(h)).toBe(0);
+        expect(h.auto.state(t.taskId).view).toBe('changed');
+        await h.call(IPC_CHANNELS.teamsAutoContinueControl, {
+          taskId: t.taskId,
+          action: 'continue',
+        } as never);
+        expect(wakes(h)).toBe(1);
+        expect(goalRow(persistence, t.taskId)).toEqual({
+          goal_status: 'active',
+          goal_auto_turns: 1,
+        });
+      });
+
+      it('止めた後に話しかけたら、担当が片付いた後のまとめが始まる。Goal は止まったまま', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        await h.call(IPC_CHANNELS.teamsAutoContinueControl, {
+          taskId: t.taskId,
+          action: 'stop',
+        } as never);
+        const reply = persistence.startTurn(t.taskId, 'やっぱり続けて', [], true);
+        streaming(persistence, t.taskId, reply.turnId);
+        h.router.finishAndAdvance(t.taskId, reply.turnId, 'completed');
+        settle(persistence, t, work);
+        h.auto.refresh(t.taskId);
+        await wait();
+        expect(wakes(h)).toBe(1);
+        expect(goalRow(persistence, t.taskId).goal_status).toBe('paused');
+      });
+
+      it('利用者が始めた Goal の Turn が失敗しても、担当の結果のまとめは始まる', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        streaming(persistence, t.taskId, turnId);
+        h.router.finishAndAdvance(t.taskId, turnId, 'failed');
+        settle(persistence, t, work);
+        h.auto.refresh(t.taskId);
+        await wait();
+        expect(wakes(h)).toBe(1);
+        expect(goalRow(persistence, t.taskId).goal_status).toBe('blocked');
+      });
+
+      it('自動で始まった Goal の続きが失敗したら、理由と「続ける」を出して止まる', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        settle(persistence, t, work);
+        h.auto.refresh(t.taskId);
+        await wait();
+        const next = persistence.getActiveTurnId(t.taskId)!;
+        streaming(persistence, t.taskId, next);
+        h.router.finishAndAdvance(t.taskId, next, 'failed');
+        await wait(120_000);
+        expect(wakes(h)).toBe(1);
+        expect(h.auto.state(t.taskId)).toMatchObject({ view: 'held', hold: 'failed' });
+      });
+
+      it('Goal の Turn の途中で落ちても、画面で再開した作業が片付けばまとめが始まる', async () => {
+        const { persistence, t, h } = start();
+        const work = running(persistence, t);
+        settle(persistence, t, work, 'waiting_resume');
+        persistence.markLeaderHandledTeamOutcomes(
+          t.taskId,
+          persistence.getLatestTeamSeqs(t.taskId),
+        );
+        h.auto.dispose();
+        (persistence as unknown as { interruptActiveTurns(): void }).interruptActiveTurns();
+        persistence.holdTeamAutoContinueAfterRestart();
+        const reopened = routerFor(persistence);
+        vi.spyOn(reopened.coordinator, 'resumeExecution').mockImplementation(async () =>
+          reopened.coordinator.get(t.taskId)!,
+        );
+        expect(persistence.getTeamAutoContinueHold(t.taskId)).toBe('restart');
+        await reopened.call(IPC_CHANNELS.teamsResumeExecution, {
+          taskId: t.taskId,
+          executionId: work.executionId,
+        } as never);
+        expect(persistence.getTeamAutoContinueHold(t.taskId)).toBeNull();
+        for (const to of ['queued', 'running'] as const)
+          persistence.transitionTeamExecution({
+            executionId: work.executionId,
+            to,
+            now: now(),
+            ...(to === 'queued' ? { queueReason: 'recovery' as const } : {}),
+          });
+        const attempt = persistence.createTeamAttempt(work.executionId, now(), 'manual_resume');
+        persistence.transitionTeamAttempt({ attemptId: attempt.id, to: 'running', now: now() });
+        settle(persistence, t, { ...work, attemptId: attempt.id });
+        reopened.auto.refresh(t.taskId);
+        await wait();
+        expect(wakes(reopened)).toBe(1);
+      });
+
+      it('別のモデルのまま開き直し、元のモデルに戻しても、勝手に続けない', async () => {
+        const { persistence, t, h, turnId } = start();
+        otherModel(persistence, t.taskId, 'gpt-5.5');
+        finishGoalTurn(h, t, turnId);
+        expect(wakes(h)).toBe(0);
+        h.auto.dispose();
+        persistence.holdTeamAutoContinueAfterRestart();
+        const reopened = routerFor(persistence);
+        otherModel(persistence, t.taskId, 'gpt-5.6-sol');
+        reopened.auto.refresh(t.taskId);
+        await wait(120_000);
+        expect(wakes(reopened)).toBe(0);
+        expect(reopened.auto.state(t.taskId)).toMatchObject({ view: 'held', hold: 'restart' });
+      });
+
+      it('アプリを開き直した後は、勝手に続けない', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        settle(persistence, t, work);
+        h.auto.dispose();
+        persistence.holdTeamAutoContinueAfterRestart();
+        const reopened = routerFor(persistence);
+        reopened.auto.refresh(t.taskId);
+        await wait(120_000);
+        expect(wakes(reopened)).toBe(0);
+        expect(reopened.auto.state(t.taskId)).toMatchObject({ view: 'held', hold: 'restart' });
+      });
+    });
+
+    it('接続の上限が足りずに止まった理由が Leader に届き、1 回だけ起きる', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const connection = localProviderTestConnection();
+      connection.rateLimit = { ...connection.rateLimit, mode: 'auto', tokensPerMinute: 19_999 };
+      persistence.createProviderConnection(connection);
+      const t = team(persistence);
+      ready(persistence, t);
+      userTurn(persistence, t.taskId);
+      const h = routerFor(persistence);
+      const worker = await h.coordinator.hireWorker({
+        taskId: t.taskId,
+        role: 'reader',
+        objective: 'read',
+        contextInheritancePolicy: 'none',
+        writeCapable: false,
+        modelSelection: LOCAL_PROVIDER_TEST_SELECTION,
+      });
+      await h.coordinator.assignTask({
+        taskId: t.taskId,
+        targetAgentId: worker.id,
+        content: 'read',
+        doneCriteria: ['read'],
+      });
+      await settled(h, t);
+      expect(states(persistence, t)).toEqual(['failed']);
+      await wait();
+      expect(wakes(h)).toBe(1);
+      const reports = h.coordinator.listWorkerReports(t.taskId, 0);
+      expect(reports).toHaveLength(1);
+      expect(JSON.stringify(reports)).toContain('1分あたりに使える量');
+      // 起きた Leader が報告を受け取って終われば、出来事の番号でもう一度起きない。
+      const turnId = persistence.getActiveTurnId(t.taskId)!;
+      h.auto.noteSurfaced(turnId, { messageSeq: reports[0]!.seq, activitySeq: 0, afterSeq: 0 });
+      streaming(persistence, t.taskId, turnId);
+      h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+      await wait(120_000);
+      expect(wakes(h)).toBe(1);
+    });
+
+    it('グラフの工程が受け入れで止まったら、理由が Leader に届き、1 回だけ起きる', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence);
+      ready(persistence, t);
+      userTurn(persistence, t.taskId);
+      const h = routerFor(persistence);
+      vi.spyOn(persistence, 'acquireGraphResources').mockImplementation(() => {
+        throw new Error('Graph agreement changed');
+      });
+      await startGraph(persistence, h, t);
+      await settled(h, t);
+      const parked = persistence
+        .listTeamExecutions(t.teamId)
+        .filter(({ state }) => state === 'waiting_resume');
+      expect(parked).toHaveLength(1);
+      const reports = h.coordinator.listWorkerReports(t.taskId, 0);
+      expect(reports).toHaveLength(1);
+      expect(JSON.stringify(reports)).toContain('始めずに止めました');
+      expect(
+        persistence
+          .getTeamSnapshot(t.teamId)
+          .agents.find(({ id }) => id === parked[0]!.assigneeAgentId)?.currentActivity,
+      ).toContain('始めずに止めました');
+      await wait();
+      expect(wakes(h)).toBe(1);
+      const turnId = persistence.getActiveTurnId(t.taskId)!;
+      h.auto.noteSurfaced(turnId, { messageSeq: reports[0]!.seq, activitySeq: 0, afterSeq: 0 });
+      streaming(persistence, t.taskId, turnId);
+      h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+      await wait(120_000);
+      expect(wakes(h)).toBe(1);
     });
 
     it('6c. 権限の変更待ちでは起きず、60 秒後にもう一度見る', async () => {
@@ -1050,6 +1512,30 @@ if (runsWithElectronAbi)
       expect(persistence.claimTeamWake(t.taskId).started).not.toBeNull();
     });
 
+    it('画面からの再開は、開き直した後の保留だけを解き、「止める」の保留は残す', async () => {
+      const persistence = openPersistence();
+      const t = team(persistence);
+      userTurn(persistence, t.taskId);
+      settle(persistence, t, running(persistence, t), 'waiting_resume');
+      const h = routerFor(persistence);
+      const resume = vi
+        .spyOn(h.coordinator, 'resumeExecution')
+        .mockImplementation(async () => h.coordinator.get(t.taskId)!);
+      const press = () =>
+        h.call(IPC_CHANNELS.teamsResumeExecution, {
+          taskId: t.taskId,
+          executionId: 'execution',
+        } as never);
+      persistence.holdTeamAutoContinueAfterRestart();
+      expect(persistence.getTeamAutoContinueStatus(t.taskId).hold).toBe('restart');
+      await press();
+      expect(resume).toHaveBeenCalledWith(t.taskId, 'execution');
+      expect(persistence.getTeamAutoContinueStatus(t.taskId).hold).toBeNull();
+      h.auto.hold(t.taskId, 'user_stop');
+      await press();
+      expect(persistence.getTeamAutoContinueStatus(t.taskId).hold).toBe('user_stop');
+    });
+
     it('9a. 移行の直後は、既存の Team の報告を処理済みとして始める', () => {
       const persistence = openPersistence();
       const t = team(persistence);
@@ -1073,6 +1559,7 @@ if (runsWithElectronAbi)
         state: 'idle',
         hold: null,
         pending: false,
+        goalWaitingSince: null,
       });
       expect(migrated.getLeaderHandledMessageSeq(t.taskId)).toBe(2);
       expect(migrated.claimTeamWake(t.taskId).started).toBeNull();
@@ -1398,7 +1885,7 @@ describe('Team の自動の続き（保存の失敗）', () => {
         markLeaderHandledTeamOutcomes: () => {
           throw failure;
         },
-        isTeamWakeTurn: () => {
+        isAutoStartedTurn: () => {
           throw failure;
         },
       },

@@ -435,6 +435,7 @@ type AppState = {
   // user override.
   stopTeamWorker(taskId: string, agentId: string): Promise<void>;
   resumeTeamMission(taskId: string, missionId: string): Promise<void>;
+  resumeTeamExecution(taskId: string, executionId: string): Promise<void>;
   resumeTeamExecutionIntegration(taskId: string, executionId: string): Promise<void>;
   stopAllTeamWorkers(taskId: string): Promise<void>;
   /** Writes the whole policy under an optimistic-concurrency check (Team v2 Core C4b).
@@ -3510,6 +3511,20 @@ export const useAppStore = create<AppState>((set, get) => {
         set((state) => ({
           teamByTask: { ...state.teamByTask, [taskId]: detail },
         }));
+      } catch (error) {
+        if (isCurrentView()) set({ error: describeError(error) });
+      } finally {
+        finishTeamOperation(taskId);
+      }
+    },
+
+    async resumeTeamExecution(taskId: string, executionId: string) {
+      if (!window.sprintCoder?.teams || !beginTeamOperation(taskId)) return;
+      const isCurrentView = captureTaskView(taskId);
+      set({ error: null });
+      try {
+        const detail = await window.sprintCoder.teams.resumeExecution({ taskId, executionId });
+        set((state) => ({ teamByTask: { ...state.teamByTask, [taskId]: detail } }));
       } catch (error) {
         if (isCurrentView()) set({ error: describeError(error) });
       } finally {

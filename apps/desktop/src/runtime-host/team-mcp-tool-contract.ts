@@ -30,6 +30,7 @@ export const TEAM_CORE_MCP_TOOL_NAMES = [
   'team_assign_tasks',
   'team_assign_mission',
   'team_resume_mission',
+  'team_resume_execution',
   'team_steer_execution',
   'team_cancel_execution',
   'team_get_status',

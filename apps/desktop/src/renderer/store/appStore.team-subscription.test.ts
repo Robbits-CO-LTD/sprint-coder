@@ -492,6 +492,11 @@ describe('Team state subscription boundary', () => {
         (id: string) => useAppStore.getState().resumeTeamMission(id, 'm'),
       ],
       [
+        'resumeTeamExecution',
+        'resumeExecution',
+        (id: string) => useAppStore.getState().resumeTeamExecution(id, 'e'),
+      ],
+      [
         'resumeTeamExecutionIntegration',
         'resumeExecutionIntegration',
         (id: string) => useAppStore.getState().resumeTeamExecutionIntegration(id, 'e'),
@@ -645,6 +650,11 @@ describe('Team state subscription boundary', () => {
         'resumeTeamMission',
         'resumeMission',
         (id: string) => useAppStore.getState().resumeTeamMission(id, 'm'),
+      ],
+      [
+        'resumeTeamExecution',
+        'resumeExecution',
+        (id: string) => useAppStore.getState().resumeTeamExecution(id, 'e'),
       ],
       [
         'resumeTeamExecutionIntegration',

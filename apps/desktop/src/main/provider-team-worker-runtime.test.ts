@@ -15,7 +15,8 @@ import {
   type ProviderTeamWorkerRuntimeDeps,
 } from './provider-team-worker-runtime';
 import { SCREENSHOT_PICTURE_UNAVAILABLE } from './desktop-control-screenshot';
-import { WorkerEgressDeniedError } from './team-coordinator';
+import { WorkerEgressDeniedError, type TeamCoordinator } from './team-coordinator';
+import { executeTeamTool } from './team-tools';
 import { normalizeGeminiContentStream } from './gemini-content-stream';
 
 const connection: ProviderConnection = {
@@ -1287,6 +1288,68 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
       summary: '部下へ委譲しました',
     });
     expect(result.usage?.toolCalls).toBe(1);
+  });
+
+  it.each([
+    ['動いている配下を待つ間は上限を使い切らない', true],
+    ['待つ相手がいなければ上限で止まる', false],
+  ])('Manager: %s', async (_name, busy) => {
+    let calls = 0;
+    const runtime: ProviderRuntime = {
+      verify: vi.fn(),
+      listModels: vi.fn(),
+      async *execute() {
+        calls += 1;
+        if (calls <= 40) {
+          const callId = 'wait-' + String(calls);
+          yield { type: 'tool_call', callId, name: 'team_wait_reports', input: {} };
+          yield { type: 'completed', stopReason: 'tool_calls' };
+          return;
+        }
+        yield { type: 'output_delta', text: 'まとめました' };
+        yield { type: 'completed', stopReason: 'completed' };
+      },
+      cancel: vi.fn(),
+    };
+    const registry = new MainProviderRegistry();
+    registry.register({ runtimeKind: 'official_api', providerId: 'openai', runtime });
+    const coordinator = {
+      listWorkerReports: () => [],
+      hasBusyWorkers: () => busy,
+      hasRespondingWorkers: () => busy,
+      quietWorkers: () => [],
+    } as unknown as TeamCoordinator;
+    const adapter = new ProviderAwareTeamWorkerRuntime({
+      fallback: { start: async () => ({ pid: null }), execute: vi.fn(), stop: vi.fn() },
+      verification: {
+        requireVerifiedForExecution: async () => connection,
+      } as unknown as ProviderVerificationService,
+      registry,
+      getConnection: () => connection,
+      authorizeEgress: () => true,
+      contextFor: () => ({
+        projectItems: [],
+        projectSnapshotDigest: null,
+        fragments: [],
+        usageEvents: [],
+        compacted: false,
+      }),
+      managerGuidance: '',
+      managerTools: [
+        { name: 'team_wait_reports', description: 'wait', inputSchema: { type: 'object' } },
+      ],
+      workerGuidance: '',
+      workerTools: [],
+      executeManagerTool: ({ input }) =>
+        executeTeamTool(coordinator, 'task-1', 'team_wait_reports', input, {
+          longPoll: true,
+          longPollTimeoutMs: 0,
+        }),
+    });
+    const run = adapter.execute({ worker: providerWorker(true), envelope, content: '任せる' });
+    if (busy) await run;
+    else await expect(run).rejects.toThrow('provider rounds');
+    expect(calls).toBe(busy ? 41 : 32);
   });
 
   it('lets an external API leaf Worker exchange audited Team messages only', async () => {

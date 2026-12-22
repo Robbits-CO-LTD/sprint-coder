@@ -286,6 +286,17 @@ const TOOLS = [
     },
   },
   {
+    name: 'team_resume_execution',
+    description:
+      'Continue an execution in waiting_resume that is not part of a Mission. Its partial changes are kept, and the Worker is told to inspect the current state first and never repeat irreversible operations.',
+    inputSchema: {
+      type: 'object',
+      properties: { executionId: { type: 'string', minLength: 1, maxLength: 128 } },
+      required: ['executionId'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'team_steer_execution',
     description: 'Replace the instruction of a queued or running execution while preserving its execution ID and attempt history.',
     inputSchema: {
@@ -556,7 +567,8 @@ function callBridge(tool, args) {
         tool === 'team_wait_events' ||
         tool === 'team_assign_tasks' ||
         tool === 'team_assign_mission' ||
-        tool === 'team_resume_mission'
+        tool === 'team_resume_mission' ||
+        tool === 'team_resume_execution'
           ? LONG_BRIDGE_TIMEOUT_MS
           : NORMAL_BRIDGE_TIMEOUT_MS,
       ),

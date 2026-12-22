@@ -76,6 +76,7 @@ function WorkerNodeCard({
   selected = false,
   onStop,
   onResumeMission,
+  onResumeExecution,
   onResumeIntegration,
   onElement,
 }: {
@@ -103,6 +104,7 @@ function WorkerNodeCard({
   selected?: boolean;
   onStop: (workerId: string) => void;
   onResumeMission: (missionId: string) => void;
+  onResumeExecution: (executionId: string) => void;
   onResumeIntegration: (executionId: string) => void;
   /** Called with this card's element when it mounts and with null when it unmounts. Not part of
    * the memo comparison: the newest handler is kept in a ref, and the element is attached once
@@ -210,6 +212,9 @@ function WorkerNodeCard({
             execution={execution}
             variant="canvas"
             onResume={missionId === null ? undefined : () => onResumeMission(missionId)}
+            onResumeExecution={
+              executionId === null ? undefined : () => onResumeExecution(executionId)
+            }
             onResumeIntegration={
               executionId === null ? undefined : () => onResumeIntegration(executionId)
             }
@@ -326,6 +331,9 @@ function WorkerNodeCard({
                 execution={execution}
                 variant="canvas"
                 onResume={missionId === null ? undefined : () => onResumeMission(missionId)}
+                onResumeExecution={
+                  executionId === null ? undefined : () => onResumeExecution(executionId)
+                }
                 onResumeIntegration={
                   executionId === null ? undefined : () => onResumeIntegration(executionId)
                 }

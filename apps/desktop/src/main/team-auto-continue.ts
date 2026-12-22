@@ -6,6 +6,10 @@ import type { TeamOutcomesSurfaced } from './team-tools';
 export const TEAM_AUTO_CONTINUE_DELAY_MS = 10_000;
 /** 権限の変更待ちなど、一時的に始められない時に、もう一度見るまでの間。 */
 export const TEAM_AUTO_CONTINUE_RETRY_MS = 60_000;
+/** 反応している担当がいないまま、Goal の続きを待つ長さ。過ぎたら Leader が様子を確かめる。 */
+export const GOAL_TEAM_WAIT_LIMIT_MS = 30 * 60_000;
+/** 反応している担当がいても、これより長くは待たない。Goal が永久に止まらないようにする。 */
+export const GOAL_TEAM_WAIT_MAX_MS = 3 * 60 * 60_000;
 
 type Seqs = Parameters<TeamOutcomesSurfaced>[0];
 
@@ -17,13 +21,15 @@ export type TeamAutoContinueDeps = Readonly<{
     | 'getTeamAutoContinueStatus'
     | 'getTeamAutoContinueEnabled'
     | 'holdTeamAutoContinue'
-    | 'isTeamWakeTurn'
+    | 'isAutoStartedTurn'
     | 'markLeaderHandledTeamOutcomes'
     | 'releaseTeamAutoContinue'
   >;
   /** 再開待ちを除いて、動いている（これから動く）担当の作業があるか。 */
   hasProgressingWork(taskId: string): boolean;
   countRunningWorkers(taskId: string): number;
+  /** 動いていて、反応も途切れていない担当がいるか。 */
+  hasRespondingWorkers(taskId: string): boolean;
   /** 停止を確認できていない。アプリを開き直すまで始められない。 */
   isQuarantined(taskId: string): boolean;
   /** 回答を拒んだコマンドの実行中・権限の変更待ち・Web 検索・補足の送信。終われば始められる。 */
@@ -36,13 +42,16 @@ export type TeamAutoContinueDeps = Readonly<{
 }>;
 
 /**
- * 担当の作業が片付いたのに Leader の Turn が無い時、アプリが Turn を 1 回始める。
+ * 担当の作業が片付いたのに Leader の Turn が無い時、アプリが Turn を 1 回始める。続きを残した Goal が
+ * あれば、始めるのは Goal の続きの Turn で、担当が動いている間はそれを待つ。
  *
  * 始めてよいかと「1 回だけ」は `claimTeamWake` の DB 処理が決める。ここは、いつ見に行くかと、画面に
  * 何を出すかだけを持つ。停止は先に保留を保存するので、待ちの間に押されても必ず勝つ。
  */
 export class TeamAutoContinue {
   private readonly timers = new Map<string, NodeJS.Timeout>();
+  /** 上のうち、担当を待つ Goal を見直すだけの物。始められるようになったら、始める待ちに替える。 */
+  private readonly rechecks = new Set<string>();
   /** Turn ごとに、Leader に届いた番号。Turn が完了した時だけ保存する。 */
   private readonly surfaced = new Map<string, Seqs[]>();
   private readonly published = new Map<string, string>();
@@ -70,7 +79,7 @@ export class TeamAutoContinue {
             taskId,
             handledSeqs(seqs, this.deps.persistence.getLeaderHandledMessageSeq(taskId)),
           );
-      } else if (this.deps.persistence.isTeamWakeTurn(taskId, turnId))
+      } else if (this.deps.persistence.isAutoStartedTurn(taskId, turnId))
         this.deps.persistence.holdTeamAutoContinue(taskId, 'failed', { keepExisting: true });
     } catch (error) {
       // 呼び出し元はこの後に待ち行列と Goal を進める。保存できなくても、そこまで止めない。
@@ -82,13 +91,28 @@ export class TeamAutoContinue {
   refresh(taskId: string): void {
     if (this.disposed) return;
     try {
-      const ready = this.evaluate(taskId).view === 'soon';
-      if (!ready) this.clearTimer(taskId);
-      else if (!this.timers.has(taskId)) this.schedule(taskId, TEAM_AUTO_CONTINUE_DELAY_MS);
+      const { view } = this.evaluate(taskId);
+      if (view === 'waiting') this.recheckLater(taskId);
+      else if (view !== 'soon') this.clearTimer(taskId);
+      else if (!this.timers.has(taskId) || this.rechecks.has(taskId))
+        this.schedule(taskId, TEAM_AUTO_CONTINUE_DELAY_MS);
       this.publishState(taskId);
     } catch (error) {
       // 担当の実行や利用者の操作の途中で呼ばれる。確かめられない時も、元の処理は止めない。
       this.deps.onError(taskId, error);
+    }
+  }
+
+  /** Goal の続きを、今すぐ始めずにここへ任せるか。担当が動いているか、止められている時。 */
+  defersGoal(taskId: string): boolean {
+    try {
+      return (
+        this.deps.persistence.getTeamAutoContinueStatus(taskId).goalWaitingSince !== null &&
+        this.evaluate(taskId).view !== 'soon'
+      );
+    } catch (error) {
+      this.deps.onError(taskId, error);
+      return false;
     }
   }
 
@@ -134,6 +158,7 @@ export class TeamAutoContinue {
     this.disposed = true;
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
+    this.rechecks.clear();
     this.surfaced.clear();
   }
 
@@ -152,7 +177,16 @@ export class TeamAutoContinue {
         ? { taskId, view: 'held', hold: status.hold, runningWorkers }
         : idle;
     }
-    if (progressing || this.deps.isQuarantined(taskId)) return idle;
+    if (this.deps.isQuarantined(taskId)) return idle;
+    if (progressing) {
+      if (status.goalWaitingSince === null || status.state === 'changed') return idle;
+      const waitedMs = Date.now() - Date.parse(status.goalWaitingSince);
+      if (
+        waitedMs < GOAL_TEAM_WAIT_LIMIT_MS ||
+        (waitedMs < GOAL_TEAM_WAIT_MAX_MS && this.deps.hasRespondingWorkers(taskId))
+      )
+        return { taskId, view: 'waiting', hold: null, runningWorkers };
+    }
     return {
       taskId,
       view: status.state === 'ready' ? 'soon' : 'changed',
@@ -161,10 +195,17 @@ export class TeamAutoContinue {
     };
   }
 
+  private recheckLater(taskId: string): void {
+    if (this.rechecks.has(taskId)) return;
+    this.schedule(taskId, TEAM_AUTO_CONTINUE_RETRY_MS);
+    this.rechecks.add(taskId);
+  }
+
   private schedule(taskId: string, delayMs: number): void {
     this.clearTimer(taskId);
     const timer = setTimeout(() => {
       this.timers.delete(taskId);
+      this.rechecks.delete(taskId);
       void this.deps
         .runExclusive(taskId, () => this.attempt(taskId))
         .catch((error: unknown) => {
@@ -181,7 +222,9 @@ export class TeamAutoContinue {
   /** Task の順番待ちの中で、同期に確かめて始める。 */
   private attempt(taskId: string): void {
     if (this.disposed) return;
-    if (this.evaluate(taskId).view !== 'soon') {
+    const { view } = this.evaluate(taskId);
+    if (view !== 'soon') {
+      if (view === 'waiting') this.recheckLater(taskId);
       this.publishState(taskId);
       return;
     }
@@ -207,6 +250,7 @@ export class TeamAutoContinue {
   }
 
   private clearTimer(taskId: string): void {
+    this.rechecks.delete(taskId);
     const timer = this.timers.get(taskId);
     if (timer === undefined) return;
     clearTimeout(timer);
