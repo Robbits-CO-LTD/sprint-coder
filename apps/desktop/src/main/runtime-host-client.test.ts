@@ -25,6 +25,7 @@ vi.mock('electron', () => ({
 
 import { RuntimeHostClient } from './runtime-host';
 import { ToolInputSchemaMismatchError } from './tool-broker';
+import { whenToolResultDelivered } from './tool-result-delivery';
 
 function emptyCatalog() {
   return new ToolRegistry().createSnapshot({ providerId: 'codex', workspaceId: null });
@@ -592,9 +593,10 @@ describe('RuntimeHostClient start acknowledgement', () => {
   );
 
   it('dispatches a catalog-bound Runtime tool request and returns its result', async () => {
-    const handleTool = vi.fn(async (_taskId, _turnId, request) => ({
-      path: request.arguments.path,
-    }));
+    const delivered = vi.fn();
+    const handleTool = vi.fn(async (_taskId, _turnId, request) =>
+      whenToolResultDelivered({ path: request.arguments.path }, delivered),
+    );
     const failed = vi.fn();
     const client = new RuntimeHostClient(
       vi.fn(),
@@ -657,13 +659,17 @@ describe('RuntimeHostClient start acknowledgement', () => {
         output: { path: 'README.md' },
       }),
     );
+    expect(delivered).toHaveBeenCalledOnce();
     client.dispose();
   });
 
   // The runtime drops a tool_result over its bound unread, and the call would hang; Main sends a
   // failure it can read instead.
   it('never sends the CLI Runtime a tool result larger than it reads', async () => {
-    const handleTool = vi.fn(async () => ({ stdout: 'x'.repeat(1024 * 1024) }));
+    const delivered = vi.fn();
+    const handleTool = vi.fn(async () =>
+      whenToolResultDelivered({ stdout: 'x'.repeat(1024 * 1024) }, delivered),
+    );
     const failed = vi.fn();
     const client = new RuntimeHostClient(
       vi.fn(),
@@ -724,6 +730,7 @@ describe('RuntimeHostClient start acknowledgement', () => {
         output: { code: 'TOOL_RESULT_TOO_LARGE' },
       }),
     );
+    expect(delivered).not.toHaveBeenCalled();
     client.dispose();
   });
 

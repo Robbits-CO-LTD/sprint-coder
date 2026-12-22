@@ -16,6 +16,7 @@ import type { DatabaseRecovery, RuntimeKind, RuntimeStatus } from '../types/spri
 import { ADD_TOGGLE_ID, ProviderSettingsSection } from './ProviderSettingsSection';
 import { SkillSettingsSection, type SkillCreationFailure } from './SkillSettingsSection';
 import { AssistantPreferencesSettings } from './AssistantPreferencesSettings';
+import { TeamAutoContinueSetting } from './TeamAutoContinueSetting';
 import { TeamUsageModeSetting } from './TeamUsageModeSetting';
 import { SetupReplayGroup } from './SetupReplayGroup';
 import { DesktopControlPermissionsGroup } from './DesktopControlPermissionsGroup';
@@ -312,6 +313,7 @@ export function LegacyBody({
           <SprintCoderPrePromptSetting active={open} />
           <AssistantPreferencesSettings active={open} />
           <TeamUsageModeSetting active={open} />
+          <TeamAutoContinueSetting active={open} />
           <TeamModelRestrictionSetting active={open} />
           <TeamModelSelectionGuidanceSetting active={open} />
           <TeamResearchSetting active={open} />
@@ -418,6 +420,7 @@ export function WorkspaceBody({
 
             <WorkspacePage {...page('team')} active={current === 'team'}>
               <TeamUsageModeSetting active={open} />
+              <TeamAutoContinueSetting active={open} />
               <TeamDefaultPolicySetting active={open} />
               <TeamConcurrencySetting active={open} />
               <TeamModelRestrictionSetting active={open} />

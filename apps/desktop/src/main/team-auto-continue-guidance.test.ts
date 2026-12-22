@@ -1,0 +1,51 @@
+import { TEAM_AUTO_CONTINUE_REQUEST } from '@sprint-coder/contracts';
+import { describe, expect, it } from 'vitest';
+import { githubSkillRequest, previousGithubSkillBatch } from './github-skill-import';
+import { teamAutoContinueGuidance } from './team-auto-continue-guidance';
+import { BUILTIN_TEAM_SKILL_CONTENT } from './team-skill';
+import {
+  isTeamScenarioInput,
+  MANAGER_MCP_SYSTEM_PROMPT,
+  requiresTeamWorkersInput,
+} from './team-tools';
+
+describe('自動の続きの文', () => {
+  it('10. 固定文は、担当の採用を必須にする依頼にも、Skill の取り込みにも当たらない', () => {
+    expect(requiresTeamWorkersInput(TEAM_AUTO_CONTINUE_REQUEST)).toBe(false);
+    expect(isTeamScenarioInput(TEAM_AUTO_CONTINUE_REQUEST)).toBe(false);
+    const repository = 'https://github.com/owner/skills を入れて';
+    expect(
+      githubSkillRequest(
+        TEAM_AUTO_CONTINUE_REQUEST,
+        () => repository,
+        () => repository,
+      ),
+    ).toBeNull();
+    expect(
+      previousGithubSkillBatch(TEAM_AUTO_CONTINUE_REQUEST, () => [
+        { author: 'assistant', content: 'Skill\n- `one`\n- `two`', turnId: 'turn' },
+      ]),
+    ).toBeNull();
+  });
+
+  it('文脈は件数・ID・状態だけで、多すぎる実行は件数にまとめる', () => {
+    const text = teamAutoContinueGuidance(
+      Array.from({ length: 45 }, (_, index) => ({
+        id: `execution-${String(index)}`,
+        state: index === 0 ? ('waiting_resume' as const) : ('completed' as const),
+      })),
+    );
+    expect(text).toContain('完了 44件、失敗 0件、再開待ち 1件');
+    expect(text).toContain('- execution-0: waiting_resume');
+    expect(text).toContain('- ほか 5件');
+    expect(text).not.toContain('execution-44');
+  });
+
+  it('Leader の手順は渡していない道具を案内せず、Manager の手順には残る', () => {
+    expect(BUILTIN_TEAM_SKILL_CONTENT).not.toMatch(/team_send_message|team_read_messages/u);
+    expect(MANAGER_MCP_SYSTEM_PROMPT).toContain('team_send_message');
+    expect(MANAGER_MCP_SYSTEM_PROMPT).toContain('team_read_messages');
+    expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('アプリからの自動の連絡です');
+    expect(TEAM_AUTO_CONTINUE_REQUEST).toContain('アプリからの自動の連絡です');
+  });
+});

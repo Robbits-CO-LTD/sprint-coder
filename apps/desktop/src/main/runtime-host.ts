@@ -48,6 +48,7 @@ import {
 import { compilePromptGuidance, injectPromptGuidance, type PromptAgent } from './prompt-context';
 import { secureLogger } from './secure-logger';
 import { clampCodexEffort, persistentAvailable } from './codex-effort';
+import { toolResultDelivered } from './tool-result-delivery';
 import { runtimeStopConfirmationTimeoutMs } from '../runtime-host/stop-budget';
 
 type ActiveTurn = {
@@ -909,6 +910,7 @@ export class RuntimeHostClient {
                   message: 'The tool result was too large to return.',
                 },
           });
+          if (fits) toolResultDelivered(output);
         })
         .catch((error: unknown) => {
           if (this.active.get(raw.turnId) !== active) return;

@@ -735,8 +735,8 @@ describe('what an offered Leader is given', () => {
     const register = vi.fn();
     Object.assign(router, {
       teamMcpBridge: { socketPath: '\\\\.\\pipe\\team-test', register },
-      teamCoordinator: { latestTeamMessageSeq: () => 0 },
       persistence: {
+        getLeaderHandledMessageSeq: () => 7,
         getTeamModelResearchBeforeHiring: () => false,
         getTeamModelSelectionGuidance: () => '',
         getPermissionPolicy: () => ({ preset: 'auto' }),
@@ -765,6 +765,8 @@ describe('what an offered Leader is given', () => {
     expect(ordinaryMcp?.toolNames.some((name) => name.startsWith('team_'))).toBe(false);
     // Team limits stay in the registration the bridge enforces.
     expect(register.mock.calls[0]?.[1]).toMatchObject({ role: 'leader', allowTeamTools: true });
+    // 前の Turn で扱えなかった報告から、もう一度渡す。
+    expect(register.mock.calls[0]?.[1]).toMatchObject({ initialWaitCursor: 7 });
     expect(register.mock.calls[1]?.[1]).toMatchObject({ role: 'leader', allowTeamTools: false });
   });
 

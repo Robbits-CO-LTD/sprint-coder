@@ -1159,6 +1159,11 @@ export class TeamCoordinator {
       .map((message) => this.messageSummaryFromSnapshot(snapshot, message.id));
   }
 
+  /** Team の今の最大の番号（報告と出来事）。`team_get_status` が何まで見せたかを覚えるため。 */
+  latestTeamSeqs(taskId: string): { messageSeq: number; activitySeq: number } {
+    return this.persistence.getLatestTeamSeqs(taskId);
+  }
+
   latestTeamMessageSeq(taskId: string): number {
     const team = this.persistence.getTeamByTask(taskId);
     if (team === null) return 0;
@@ -1886,9 +1891,13 @@ export class TeamCoordinator {
                 (error instanceof Error ? error.message : 'Graph admission failed').slice(0, 2000),
                 this.isoNow(),
               );
-              this.emit(taskId, team.id);
             } finally {
-              if (!requeued) this.graphScheduledExecutions.delete(execution.id);
+              if (!requeued) {
+                this.graphScheduledExecutions.delete(execution.id);
+                // 印がある間の再開待ちは「進んでいる」と数える。消した後に知らせないと、最後の工程が
+                // 止まったことに誰も気付けない。
+                this.emit(taskId, team.id);
+              }
             }
           },
         };
@@ -5558,27 +5567,66 @@ export class TeamCoordinator {
    * `progressingOnly`, an execution parked on `waiting_resume` for a person (an integration that
    * stopped, a failed Mission step) is not counted: nothing reports until it is resumed, so a
    * report wait must not keep polling for it (issue #852). A Graph step already resumed and only
-   * waiting for admission is still counted.
+   * waiting for admission is still counted. The later steps held up behind such a step are not
+   * counted either: they cannot start until it is resumed.
    */
   hasBusyWorkers(taskId: string, options: { progressingOnly?: boolean } = {}): boolean {
+    return this.workersAtWork(taskId, options.progressingOnly === true).size > 0;
+  }
+
+  /**
+   * 終わっていない作業を持つ担当と、直接の会話で busy の担当。`progressingOnly` では、終わっていない
+   * 実行がすべて再開待ちの担当を、busy でも数えない。
+   */
+  private workersAtWork(taskId: string, progressingOnly: boolean): ReadonlySet<string> {
+    const atWork = new Set<string>();
     const team = this.persistence.getTeamByTask(taskId);
-    if (team === null) return false;
-    if (
-      this.persistence
-        .listTeamExecutions(team.id)
-        .some(
-          ({ id, state }) =>
-            !['completed', 'failed', 'canceled'].includes(state) &&
-            !(
-              options.progressingOnly === true &&
-              state === 'waiting_resume' &&
-              !this.graphScheduledExecutions.has(id)
-            ),
+    if (team === null) return atWork;
+    const parked = new Set<string>();
+    for (const execution of this.persistence.listTeamExecutions(team.id)) {
+      if (['completed', 'failed', 'canceled'].includes(execution.state)) continue;
+      const waits = progressingOnly && this.isParkedForResume(execution);
+      (waits ? parked : atWork).add(execution.assigneeAgentId);
+    }
+    for (const { id, kind, state } of this.persistence.getTeamSnapshot(team.id).agents)
+      if (kind === 'worker' && state === 'busy' && !parked.has(id)) atWork.add(id);
+    return atWork;
+  }
+
+  /** 人が再開するまで動かない実行か。Mission では、再開待ちの工程の後ろで待つ工程も含む。 */
+  private isParkedForResume({ id, state }: Pick<TeamExecutionRecord, 'id' | 'state'>): boolean {
+    if (state === 'waiting_resume') return !this.graphScheduledExecutions.has(id);
+    if (state !== 'assigned' && state !== 'queued') return false;
+    const mission = this.persistence.getTeamMissionForExecution(id);
+    if (mission === null) return false;
+    if (mission.mode !== 'graph') return state === 'assigned' && mission.state === 'waiting_resume';
+    const graph = this.persistence.getGraphTeamMission(mission.id);
+    const own = graph?.steps.find(({ executionId }) => executionId === id);
+    if (graph === null || own === undefined) return false;
+    const seen = new Set<string>();
+    const pending = [own.key];
+    for (let key = pending.pop(); key !== undefined; key = pending.pop()) {
+      for (const dependency of graph.plan.steps.find((step) => step.key === key)?.dependsOn ?? []) {
+        if (seen.has(dependency)) continue;
+        seen.add(dependency);
+        const step = graph.steps.find((candidate) => candidate.key === dependency);
+        if (step === undefined) continue;
+        const upstream = this.persistence.getTeamExecution(step.executionId).state;
+        if (
+          upstream === 'failed' ||
+          upstream === 'canceled' ||
+          (upstream === 'waiting_resume' && !this.graphScheduledExecutions.has(step.executionId))
         )
-    )
-      return true;
-    const snapshot = this.persistence.getTeamSnapshot(team.id);
-    return snapshot.agents.some(({ kind, state }) => kind === 'worker' && state === 'busy');
+          return true;
+        pending.push(dependency);
+      }
+    }
+    return false;
+  }
+
+  /** 今動いている担当の人数。停止の後に「担当 n 人は動いています」と知らせるため。 */
+  countRunningWorkers(taskId: string): number {
+    return this.workersAtWork(taskId, true).size;
   }
 
   /**
@@ -5607,20 +5655,36 @@ export class TeamCoordinator {
   }
 
   /** Completion gate for a Team Leader. A hired Worker that was never assigned is unfinished too:
-   * the Leader must formally assign it, stop it, or wait for its execution to become terminal. */
-  hasUnfinishedTeamWork(taskId: string): boolean {
+   * the Leader must formally assign it, stop it, or wait for its execution to become terminal.
+   * With `progressingOnly`, work parked until a person resumes it does not hold the Leader back: the
+   * Leader cannot finish it, so it says why and ends. */
+  hasUnfinishedTeamWork(taskId: string, options: { progressingOnly?: boolean } = {}): boolean {
     const team = this.persistence.getTeamByTask(taskId);
     if (team === null) return false;
-    if (
-      this.persistence
-        .listTeamExecutions(team.id)
-        .some(({ state }) => !['completed', 'failed', 'canceled'].includes(state))
-    )
-      return true;
+    const executions = this.persistence.listTeamExecutions(team.id);
+    const unfinished = executions.filter(
+      ({ state }) => !['completed', 'failed', 'canceled'].includes(state),
+    );
+    const parked =
+      options.progressingOnly === true
+        ? unfinished.filter((execution) => this.isParkedForResume(execution))
+        : [];
+    if (unfinished.length > parked.length) return true;
+    const parkedWorkers = new Set(parked.map(({ assigneeAgentId }) => assigneeAgentId));
+    // 途中の工程を終えた担当は、Mission 全体が終わるまで `waiting` のまま。作業を受けたことがある
+    // ので、「割り当てていない担当」には数えない。
+    const assignedWorkers = new Set(
+      options.progressingOnly === true
+        ? executions.map(({ assigneeAgentId }) => assigneeAgentId)
+        : [],
+    );
     return this.persistence
       .getTeamSnapshot(team.id)
       .agents.some(
-        ({ kind, state }) => kind === 'worker' && !['done', 'failed', 'stopped'].includes(state),
+        ({ id, kind, state }) =>
+          kind === 'worker' &&
+          !['done', 'failed', 'stopped'].includes(state) &&
+          !(state === 'busy' ? parkedWorkers : assignedWorkers).has(id),
       );
   }
 

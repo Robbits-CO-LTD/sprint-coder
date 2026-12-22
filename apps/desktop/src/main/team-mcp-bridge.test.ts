@@ -12,6 +12,7 @@ import {
   type TeamMcpRegistration,
 } from './team-mcp-bridge';
 import type { TeamCoordinator } from './team-coordinator';
+import { whenToolResultDelivered } from './tool-result-delivery';
 import { queryNativeProcessIdentity } from './native-process-identity';
 import {
   PROJECT_MEMORY_MCP_TOOL_NAMES,
@@ -162,6 +163,79 @@ describe('defaultSocketPathFactory', () => {
 });
 
 describe('TeamMcpBridge', () => {
+  it.each(['native', 'managed'])(
+    'counts a %s result as handed to the Leader only while its connection is there',
+    async (path) => {
+      const delivered = vi.fn();
+      const waiting = vi.fn();
+      let ready = true;
+      const coordinator = fakeCoordinator({
+        listWorkerReports: vi.fn(() => (ready ? [{ seq: 1, content: 'done' } as never] : [])),
+        hasBusyWorkers: vi.fn(() => {
+          waiting();
+          return true;
+        }),
+      });
+      let release = (): void => undefined;
+      const bridge = new TeamMcpBridge(
+        coordinator,
+        testSocketPath(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        async () => {
+          if (!ready) {
+            await new Promise<void>((resolve) => {
+              release = resolve;
+              waiting();
+            });
+          }
+          return whenToolResultDelivered({ ok: true }, delivered);
+        },
+      );
+      bridges.push(bridge);
+      const socketPath = (await bridge.ensureStarted()) as string;
+      const token = TeamMcpBridge.generateToken();
+      const register = () =>
+        bridge.register('turn-delivery', {
+          taskId: 'task-1',
+          token,
+          onOutcomesSurfaced: delivered,
+          ...(path === 'native'
+            ? {}
+            : {
+                managedTools: [
+                  { name: 'team_wait_reports', description: '', inputSchema: { type: 'object' } },
+                ],
+                managedToolCatalogDigest: 'a'.repeat(64),
+              }),
+        });
+      const payload = { token, tool: 'team_wait_reports', args: {} };
+      register();
+      await roundTrip(socketPath, payload, RESPONSE_TIMEOUT_MS);
+      expect(delivered).toHaveBeenCalledOnce();
+
+      ready = false;
+      bridge.unregister('turn-delivery');
+      register();
+      const open = (bridge as unknown as { sockets: Set<unknown> }).sockets;
+      const socket = createConnection(socketPath);
+      socket.on('error', () => undefined);
+      socket.write(`${JSON.stringify({ requestId: 'gone', ...payload })}\n`);
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalled(), RESPONSE_TIMEOUT_MS);
+      socket.destroy();
+      await vi.waitFor(() => expect(open.size).toBe(0), RESPONSE_TIMEOUT_MS);
+      ready = true;
+      release();
+      // native の待ちは 0.5 秒ごとに見直す。
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(delivered).toHaveBeenCalledOnce();
+    },
+  );
+
   it('authenticates and dispatches a catalog-bound managed coding tool', async () => {
     const executeManaged = vi.fn(async (input, context) => ({ input, context }));
     const bridge = new TeamMcpBridge(
