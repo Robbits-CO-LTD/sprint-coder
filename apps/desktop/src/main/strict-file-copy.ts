@@ -65,12 +65,16 @@ const withoutNames = (text: string): string =>
 
 /** An asset of Unity is YAML but for the lines between its objects. */
 function assetCopy(text: string): StrictCopy | undefined {
-  const parts = text
-    .split(
-      /^((?:%YAML 1\.1|%TAG !u! tag:unity3d\.com,2011:|--- !u!\d{1,10} &-?\d{1,20}(?: stripped)?)\r?)$/mu,
-    )
-    .map((part, index) => (index % 2 === 1 ? part : strictFileCopy(part, 'a.yaml')?.text));
-  return parts.includes(undefined) ? undefined : { text: parts.join(''), code: false };
+  const parts = text.split(
+    /^((?:%YAML 1\.1|%TAG !u! tag:unity3d\.com,2011:|--- !u!\d{1,10} &-?\d{1,20}(?: stripped)?)\r?)$/mu,
+  );
+  for (let index = 0; index < parts.length; index += 2) {
+    const copy = strictFileCopy(parts[index]!, 'a.yaml');
+    // Each part can take long, so none is read after one that gives no copy.
+    if (copy === undefined) return undefined;
+    parts[index] = copy.text;
+  }
+  return { text: parts.join(''), code: false };
 }
 
 const extensionOf = (path: string): string =>
@@ -205,6 +209,8 @@ const SCENE: Language = {
   names:
     /\[(?:gd_scene|gd_resource|ext_resource|sub_resource|node|connection) [^[\]]*(?<![\w])(?:type|name|parent|path|id|signal|from|to|method)=$/u,
 };
+/** Quotes that open no string: a text pasted between them would read as names. */
+const PASTED_QUOTE = '[‘’‚‛“”„‟「」『』＂＇]';
 /** What only `valuelessFileCopy` reads. */
 const VALUELESS_LANGUAGES: Readonly<Record<string, Language>> = {
   gd: {
@@ -213,21 +219,24 @@ const VALUELESS_LANGUAGES: Readonly<Record<string, Language>> = {
     triple: true,
     lines: true,
     keys: true,
+    unknown: new RegExp(PASTED_QUOTE, 'uy'),
+    // After a value `%` fills it in (`"…%s"%"x"`), and names no node.
     names:
-      /(?<![\w$])(?:preload|load|get_node|has_node|emit_signal|is_in_group|add_to_group|is_action_(?:just_)?(?:pressed|released))\($|[$%]$/u,
+      /(?<![\w$])(?:preload|load|get_node|has_node|emit_signal|is_in_group|add_to_group|is_action_(?:just_)?(?:pressed|released))\($|\$$|(?<!(?:["')\]}]|(?<![\p{L}\p{N}_])(?!(?:return|and|or|not|if|elif|else|in|is|await|while|match|when)(?![\p{L}\p{N}_]))[\p{L}\p{N}_]+)(?: ?\\)? ?)%$/u,
   },
   lua: {
     comment: '--',
     single: true,
     backtick: 'name',
-    unknown: /\/\*/uy,
+    // `//` starts a comment in the Lua of some games, and divides in others.
+    unknown: new RegExp(`/\\*|(?<!:)//|${PASTED_QUOTE}`, 'uy'),
     names: new RegExp(`${EVENT_CALL}$|(?<![\\w$])(?:require *\\(?|exports *\\[)$`, 'u'),
   },
   php: {
     single: true,
     lines: true,
     code: '{$',
-    unknown: /<<<|\?>(?!\s*$)/uy,
+    unknown: new RegExp(`<<<|\\?>(?!\\s*$)|${PASTED_QUOTE}`, 'uy'),
     names: /\$_(?:POST|GET|REQUEST|SERVER|ENV|SESSION|COOKIE)\[$/u,
   },
   // Whether a backslash escapes, and what `#` is, depends on the database.
@@ -237,7 +246,11 @@ const VALUELESS_LANGUAGES: Readonly<Record<string, Language>> = {
     single: true,
     lines: true,
     backtick: 'name',
-    unknown: /[#\\]/uy,
+    // Without quotes a password of Oracle or of a command of its shell is a word like any other.
+    unknown: new RegExp(
+      `[#\\\\]|${PASTED_QUOTE}|identified\\s+by\\s+(?!["'\\s])|password\\s+\\$\\w*\\$|sqlplus\\s|(?<=^[^\\S\\n]*)(?:conn|connect(?!\\s+(?:by|on)\\s)|def|define|:setvar)[ \\t]`,
+      'imuy',
+    ),
   },
   gdshader: C_LIKE,
   shader: C_LIKE,
@@ -251,6 +264,8 @@ const VALUELESS_LANGUAGES: Readonly<Record<string, Language>> = {
 /** Thrown where the text does not read as its language: nothing of it can be told from a value. */
 class Unreadable extends Error {}
 
+/** `load(` of Godot, and of anything else that loads something by a key. */
+const LOAD = /(?<![\w$])load\($/u;
 const LONG_OPEN = /\[=*\[/uy;
 const BLANK = /\s+/uy;
 const NAME = /[A-Za-z_$][\w$]*/uy;
@@ -660,6 +675,12 @@ class CodeCopy {
     )
       return true;
     if (
+      this.extension === 'gd' &&
+      LOAD.test(this.before) &&
+      !/^(?:res|user|uid):\/\//u.test(content)
+    )
+      return false;
+    if (
       language.names?.test(this.before) === true &&
       isFieldName(content.replace(/:(?:\/\/)?/gu, '.'))
     )
@@ -728,7 +749,11 @@ const MAX_YAML = 128 * 1024;
 function yamlCopy(text: string): string | undefined {
   if (text.length > MAX_YAML) return undefined;
   const values: (Masked & { kept: boolean })[] = [];
-  const documents = parseAllDocuments(text, { uniqueKeys: false, logLevel: 'silent' });
+  const documents = parseAllDocuments(text, {
+    uniqueKeys: false,
+    logLevel: 'silent',
+    prettyErrors: false,
+  });
   for (const document of documents) {
     if (document.errors.length > 0) return undefined;
     visit(document, {

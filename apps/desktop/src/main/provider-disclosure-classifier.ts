@@ -38,6 +38,8 @@ export type ProviderDisclosureAssessment = Readonly<{
   preview: string;
   classifierVersion:
     typeof PROVIDER_DISCLOSURE_CLASSIFIER_VERSION | typeof STRICT_DISCLOSURE_VERSION;
+  /** The masked text is a strict copy of code: a word left after a credential name is a name. */
+  copiedAs?: 'code';
 }>;
 
 /** What stands for a file that is not handed over at all. */
@@ -108,6 +110,7 @@ export function assessStrictProviderDisclosure(
 ): ProviderDisclosureAssessment {
   const assessed = assessProviderDisclosure(content, relativePath);
   let { redactedContent } = assessed;
+  let isCode = false;
   if (
     assessed.classification !== 'safe' &&
     redactedContent !== WITHHELD_FILE &&
@@ -117,11 +120,10 @@ export function assessStrictProviderDisclosure(
       assessProviderDisclosure(withoutReferences(content, relativePath), relativePath)
         .classification === 'safe';
     const copy = (isValueless ? valuelessFileCopy : strictFileCopy)(content, relativePath);
-    if (copy !== undefined)
-      redactedContent = copy.code
-        ? redactForSend(copy.text, 'code', relativePath)
-        : redactForSend(copy.text, 'plain', relativePath);
-    else if (!DOCUMENT.test(relativePath) || assessed.reasons.join() !== 'high-entropy-value')
+    if (copy !== undefined) {
+      isCode = copy.code;
+      redactedContent = redactForSend(copy.text, isCode ? 'code' : 'plain', relativePath);
+    } else if (!DOCUMENT.test(relativePath) || assessed.reasons.join() !== 'high-entropy-value')
       redactedContent = WITHHELD_FILE;
     // A document where only a long path or hash was guessed at keeps the copy without that guess.
     // Beside a name it is no guess: the document holds a secret, and may hold more.
@@ -137,6 +139,7 @@ export function assessStrictProviderDisclosure(
     redactedContent,
     preview: boundedPreview(redactedContent),
     classifierVersion: STRICT_DISCLOSURE_VERSION,
+    ...(isCode ? { copiedAs: 'code' as const } : {}),
   });
 }
 
@@ -272,7 +275,8 @@ export function maskTeamTexts(value: unknown): unknown {
   const masked = mapStrings(value, each(maskText, maskWhole));
   if (JSON.stringify(masked) === JSON.stringify(value)) return value;
   if (values.size === 0) return masked;
-  const repeated = values.size > MAX_REPEATED ? [/^[^]+$/u] : patternsOf([...values]);
+  const parts = [...new Set([...values].flatMap(linesOf))];
+  const repeated = parts.length > MAX_REPEATED ? [/^[^]+$/u] : patternsOf(parts);
   const withoutRepeated = (text: string): string =>
     repeated.reduce((rest, pattern) => rest.replace(pattern, '[REDACTED]'), text);
   return mapWritten(
@@ -294,13 +298,34 @@ function patternsOf(values: readonly string[]): RegExp[] {
     const start = value
       .slice(0, MAX_START)
       .replace(/[\uD800-\uDBFF]$/u, '')
-      .replace(/[\\^$.*+?()[\]{}|/]/gu, '\\$&');
+      .replace(/[\\^$.*+?()[\]{}|/]/gu, '\\$&')
+      // Not at its start: from there an open run of spaces is read again for each of them.
+      .replace(/(?<=\S)\s*\n\s*(?=\S)/gu, '\\s+');
     const pattern = `(?<!\\w)${start}${value.length > MAX_START ? '.*' : '(?!\\w)'}`;
     const last = patterns.at(-1);
     if (last === undefined || last.length + pattern.length > MAX_PATTERN) patterns.push(pattern);
     else patterns[patterns.length - 1] = `${last}|${pattern}`;
   }
   return patterns.map((pattern) => new RegExp(pattern, 'giu'));
+}
+
+/**
+ * A value too long for one pattern by its lines, so that none of them is left. One too short to be
+ * looked for by itself goes with the line beside it.
+ */
+function linesOf(value: string): string[] {
+  if (value.length <= MAX_START) return [value];
+  const lines: string[] = [];
+  let open = '';
+  for (const line of value.split(/[\r\n]/u).map((text) => text.trim())) {
+    if (line === '') continue;
+    open += open === '' ? line : `\n${line}`;
+    if (open.length < MIN_REPEATED) continue;
+    lines.push(open);
+    open = '';
+  }
+  if (open !== '') lines.push([lines.pop(), open].filter(Boolean).join('\n'));
+  return lines;
 }
 
 /** The texts someone wrote, without what Main states. */

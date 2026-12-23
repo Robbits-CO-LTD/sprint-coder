@@ -1778,6 +1778,7 @@ export class ManagedCodingHarness {
     range: { unit: 'line' | 'byte'; start: number; end: number };
     redacted?: true;
     redactionNote?: string;
+    copiedAs?: 'code';
   }> {
     assertPreparedWorkspaceInput(input, 'read');
     const read = await this.revisions.readGuarded({
@@ -1845,6 +1846,8 @@ export class ManagedCodingHarness {
         ? {}
         : {
             redacted: true as const,
+            // The send reads the text the same way (`mapFileText`).
+            ...(assessed.copiedAs === undefined ? {} : { copiedAs: assessed.copiedAs }),
             redactionNote:
               assessed.redactedContent !== WITHHELD_FILE
                 ? REDACTED_FILE_NOTE

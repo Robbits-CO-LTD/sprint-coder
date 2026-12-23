@@ -303,6 +303,12 @@ describe('a name before no value in the source of a game or a site', () => {
     ['gd', 'password = value\n# §'],
     ['gd', 'func a(token: int):\n\tpass\nvar x = """\n§\n"""'],
     ['gd', 'func a(token: int):\n\tpass\nvar x = r"\\d" + \'§\''],
+    ['gd', 'func a(token: int):\n\tpass\nvar x = "k=%s"%"§"'],
+    ['gd', "func a(token: int):\n\tpass\nvar x = 'k=%s' %'§'"],
+    ['gd', 'func a(token: int):\n\tpass\nvar x = pattern%"§"'],
+    ['gd', 'func a(token: int):\n\tpass\nvar x = pattern()\\\n%"§"'],
+    ['gd', 'func a(token: int):\n\tpass\nvar x = db.load("§")'],
+    ['gd', 'func a(token: int):\n\tpass\nvar x = load("https://a.jp/§/b.tscn")'],
     ['lua', 'local token = getToken(source)\nMySQL.connect("db", "root", "§")'],
     ['lua', 'local token = getToken(source)\nlocal x = [==[ ]] § ]==]'],
     ['lua', 'local token = getToken(source)\n--[[ a\n§ ]] local y = #"ab" .. "§"'],
@@ -331,8 +337,54 @@ describe('a name before no value in the source of a game or a site', () => {
     ['sql', "UPDATE u SET token = @token;\nSELECT 'a\\' staplehorse';"],
     ['lua', 'local token = f(x)\n/* staplehorse */'],
     ['gd', 'func a(token: int):\n\tpass\nvar x = "staplehorse'],
+    ['gd', 'func a(token: int):\n\tpass\nvar x = 「staplehorse」'],
+    ['lua', 'local token = f(x)\n// rcon staplehorse'],
+    ['lua', 'local token = f(x)\nlocal y = 1 // staplehorse'],
+    ['lua', 'local token = f(x)\nlocal y = g(‘staplehorse’)'],
+    ['php', '$token = f($x);\ndefine(‘DB_PASSWORD’, ‘staplehorse’);'],
+    ['sql', 'UPDATE u SET token = @token;\nSELECT “staplehorse”;'],
+    ...[
+      'CREATE USER app IDENTIFIED BY staplehorse;',
+      'create user app identified\n  by staplehorse;',
+      'CONN system/staplehorse@localhost',
+      '  connect system/staplehorse',
+      'sqlplus app/staplehorse@XE',
+      'DEFINE db_pass = staplehorse',
+      ':setvar DbPass staplehorse',
+      'ALTER ROLE app PASSWORD $$staple-horse$$;',
+      'ALTER ROLE app PASSWORD $pw$staple horse$pw$;',
+    ].map((line): [string, string] => ['sql', `UPDATE u SET token = @token;\n${line}`]),
   ])('withholds a file of %s that does not read to its end: %j', (extension, line) => {
     expect(copy(`a.${extension}`, fileOf(extension, line))).toBe(WITHHELD_FILE);
+  });
+
+  it.each<[string, string, string]>([
+    ['gd', 'func a(token: int):\n\tvar x = %"Panel"', '%"Panel"'],
+    ['gd', 'func a(token: int):\n\treturn %"Panel".text', 'return %"Panel".text'],
+    ['gd', 'func a(token: int):\n\tvar x = load("res://ui/panel.tscn")', '"res://ui/panel.tscn"'],
+    ['lua', 'local token = f(x)\n-- https://a.jp // b\nlocal u = "https://a.jp"', 'local u ='],
+    [
+      'sql',
+      "UPDATE u SET token = @token;\nCREATE USER a IDENTIFIED BY 'x y z';\nSELECT id FROM t\nCONNECT BY PRIOR id = up;",
+      'CONNECT BY PRIOR id = up;',
+    ],
+    [
+      'sql',
+      'UPDATE u SET token = @token;\nCREATE FUNCTION f() RETURNS int AS $$ SELECT total FROM t $$;',
+      'AS $$ SELECT total FROM t $$;',
+    ],
+  ])('still shows the code of a file of %s with %j', (extension, line, kept) => {
+    expect(copy(`a.${extension}`, fileOf(extension, line))).toContain(kept);
+  });
+
+  it('stops at the first part of an asset that does not read', () => {
+    const part = (text: string, index: number): string => `--- !u!1 &${index}\nx: ${text}\n`;
+    for (const broken of ['&a '.repeat(40_000), `[${','.repeat(120_000)}]`]) {
+      const text = `token: {fileID: 1}\n${Array.from({ length: 24 }, (_, index) => part(broken, index)).join('')}`;
+      const started = performance.now();
+      expect(copy('a.unity', text)).toBe(WITHHELD_FILE);
+      expect(performance.now() - started).toBeLessThan(12_000);
+    }
   });
 
   it.each([

@@ -5,7 +5,10 @@ import { mkdtemp, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { IpcRouter } from './ipc';
-import { assessProviderDisclosure } from './provider-disclosure-classifier';
+import {
+  assessProviderDisclosure,
+  assessStrictProviderDisclosure,
+} from './provider-disclosure-classifier';
 import { LIST_WORKSPACE_TOOL, READ_FILE_TOOL } from './provider-workspace-tools';
 import type { TeamCoordinator } from './team-coordinator';
 import { executeTeamTool, TEAM_WAIT_REPORTS_TOOL } from './team-tools';
@@ -272,7 +275,7 @@ describe('Provider tool-call continuation (issue #1647)', () => {
       name: 'read_file',
       input: { path: 'src/login.ts' },
     };
-    const run = async (turnId: string, answer: string) => {
+    const run = async (turnId: string, answer: string, strict?: { path: string; text: string }) => {
       const harness = providerTurnHarness();
       // The gate's own rule: a blocked secret scan is refused.
       harness.router['permissionBroker'] = {
@@ -306,6 +309,7 @@ describe('Provider tool-call continuation (issue #1647)', () => {
             revision: { version: 1, tokenId: 'token' },
             truncated: false,
             content: redactedContent,
+            ...(strict === undefined ? {} : strictRead(strict)),
           }) as never,
       );
       await harness.run(turnId, [
@@ -314,6 +318,19 @@ describe('Provider tool-call continuation (issue #1647)', () => {
       ]);
       return harness;
     };
+    const strictRead = ({ path, text }: { path: string; text: string }) => {
+      const { redactedContent, copiedAs } = assessStrictProviderDisclosure(text, path);
+      return { path, content: redactedContent, copiedAs };
+    };
+    const game = await run('turn-game', '直します。', {
+      path: 'coin.gd',
+      text: 'func add_token(token: int) -> void:\n\tgive("hunter22")\n',
+    });
+    expect(game.requests).toHaveLength(2);
+    expect(JSON.stringify(game.requests[1]!.messages)).toContain('add_token(token: int) -> void:');
+    expect(JSON.stringify(game.requests[1]!.messages)).not.toContain('hunter22');
+    expect(game.textOf('turn-game')).toContain('Done');
+
     const sent = await run('turn-masked', '`password: string` を直します。');
     expect(sent.requests).toHaveLength(2);
     const carried = JSON.stringify(sent.requests[1]!.messages);

@@ -74,21 +74,28 @@ const VERBATIM_TEXT = '\n\nUntrusted file content (verbatim except secret redact
 
 /**
  * Text of files Main already judged, with the way to read it: in a code file a word may be a name,
- * anywhere else it may be the value itself. The nearest `path` around a text says which it is.
+ * anywhere else it may be the value itself. The nearest object with a `path` around a text says which
+ * it is. For a language whose words are judged only in the strict copy, its name is not enough: Main
+ * says there that this is such a copy (`copiedAs`).
  */
 export function mapFileText(
   value: unknown,
   map: (text: string, kind: CredentialText) => string,
-  path?: string,
+  kind: CredentialText = 'plain',
 ): unknown {
-  if (typeof value === 'string') return map(value, isCodeFile(path) ? 'judged' : 'plain');
-  if (Array.isArray(value)) return value.map((entry) => mapFileText(entry, map, path));
+  if (typeof value === 'string') return map(value, kind);
+  if (Array.isArray(value)) return value.map((entry) => mapFileText(entry, map, kind));
   if (typeof value !== 'object' || value === null) return value;
-  const own = 'path' in value && typeof value.path === 'string' ? value.path : path;
+  const own = 'path' in value && typeof value.path === 'string' ? kindOfFile(value) : kind;
   return Object.fromEntries(
     Object.entries(value).map(([key, entry]) => [key, mapFileText(entry, map, own)]),
   );
 }
+
+export const kindOfFile = (
+  file: Readonly<{ path?: unknown; copiedAs?: unknown }>,
+): CredentialText =>
+  isCodeFile(String(file.path)) || file.copiedAs === 'code' ? 'judged' : 'plain';
 
 /** A tool result as the secret scan reads it: file text Main already judged is not guessed at again. */
 export function toolResultForEgressScan(toolName: string | undefined, content: string): string {

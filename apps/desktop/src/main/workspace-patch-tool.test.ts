@@ -1250,6 +1250,8 @@ describe('writing a mask back', () => {
   const SECTIONS =
     '[example]\nhost=[REDACTED]\n[production]\nhost=db.internal\npassword=hunter22\n';
   const strict = { assessFile: classifier.assessStrictProviderDisclosure };
+  const APART =
+    'region=tokyo\n[example]\npassword=[REDACTED]\n[production]\npassword=hunter22\nzone=first\n';
   it.each([
     // The copy that was read shows both hosts alike.
     ['the one that is hidden', '[production]\nhost=[REDACTED]\n', SECTIONS, 0],
@@ -1398,29 +1400,58 @@ describe('writing a mask back', () => {
     ],
     ['still edits the line beside such a mask', 'password=hunter22', 'password=other', 1],
     ['still removes the section of the value', '[production]\nhost=db.internal\n', '', 1],
-  ])('%s in one file', async (_label, oldText, newText, count) => {
-    const { workspace, identity, deps, applied } = await harness();
-    await writeFile(join(workspace, 'src', 'a.ini'), SECTIONS);
-    const guard = (operation: 'read' | 'write') =>
-      createPathGuard({
-        rootId: 'root-a',
-        workspacePath: workspace,
-        expectedRootIdentityDigest: identity.rootIdentityDigest,
-        targetPath: 'src/a.ini',
-        operation,
-      });
-    const run = executeWorkspacePatch(
-      { path: 'src/a.ini', edits: [{ oldText, newText }] },
-      context,
-      { ...deps, ...strict },
-      await guard('write'),
-      await guard('read'),
-    );
-    if (count === 0)
-      await expect(run).rejects.toMatchObject({ name: 'WorkspacePatchRejection', message });
-    else await run;
-    expect(applied).toHaveLength(count);
-  });
+    // Both copies mask the value in its line, which is one line all the same.
+    [
+      'edits two places apart that touch neither the mask nor the value',
+      [
+        ['region=tokyo', 'region=osaka'],
+        ['zone=first', 'zone=second'],
+      ],
+      '',
+      1,
+      APART,
+    ],
+    [
+      'refuses the mask in place of one of two equal values',
+      [
+        ['region=tokyo', 'region=osaka'],
+        ['[third]\npassword=hunter22\n', '[third]\npassword=[REDACTED]\n'],
+      ],
+      '',
+      0,
+      `${APART}[third]\npassword=hunter22\n`,
+    ],
+  ] as [string, string | [string, string][], string, number, string?][])(
+    '%s in one file',
+    async (_label, oldText, newText, count, original = SECTIONS) => {
+      const { workspace, identity, deps, applied } = await harness();
+      await writeFile(join(workspace, 'src', 'a.ini'), original);
+      const guard = (operation: 'read' | 'write') =>
+        createPathGuard({
+          rootId: 'root-a',
+          workspacePath: workspace,
+          expectedRootIdentityDigest: identity.rootIdentityDigest,
+          targetPath: 'src/a.ini',
+          operation,
+        });
+      const run = executeWorkspacePatch(
+        {
+          path: 'src/a.ini',
+          edits: (typeof oldText === 'string' ? [[oldText, newText]] : oldText).map(
+            ([from, to]) => ({ oldText: from, newText: to }),
+          ),
+        },
+        context,
+        { ...deps, ...strict },
+        await guard('write'),
+        await guard('read'),
+      );
+      if (count === 0)
+        await expect(run).rejects.toMatchObject({ name: 'WorkspacePatchRejection', message });
+      else await run;
+      expect(applied).toHaveLength(count);
+    },
+  );
 
   it.each([
     ['a safe file', 'region=tokyo\n', 1],

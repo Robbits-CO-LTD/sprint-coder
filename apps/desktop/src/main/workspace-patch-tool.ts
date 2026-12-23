@@ -503,16 +503,18 @@ function assertNoRedactionWrittenBack(
     linesOf(text).filter((line) => line.includes('[REDACTED'));
   const hidden = (preImage: string | null, path: string): boolean =>
     preImage !== null && assessProviderDisclosure(preImage, path).classification !== 'safe';
-  /** The lines of a file that a copy of it shows with a mask in place of a value. */
-  const maskedLines = (preImage: string, path: string): { mask: string; value: string }[] => {
-    const lines = linesOf(preImage);
+  /** Each line of a file that a copy of it shows with a mask in place of a value, once. */
+  const maskedLines = (preImage: string, path: string): { masks: string[]; value: string }[] => {
     // Either copy may have been read, as the preset may have changed since.
-    return [assessProviderDisclosure, assessStrictProviderDisclosure].flatMap((assess) =>
-      linesOf(assess(preImage, path).redactedContent).flatMap((mask, index) => {
-        const value = lines[index] ?? '';
-        return mask.includes('[REDACTED') && mask !== value ? [{ mask, value }] : [];
-      }),
+    const copies = [assessProviderDisclosure, assessStrictProviderDisclosure].map((assess) =>
+      linesOf(assess(preImage, path).redactedContent),
     );
+    return linesOf(preImage).flatMap((value, index) => {
+      const masks = copies
+        .map((copy) => copy[index] ?? '')
+        .filter((mask) => mask.includes('[REDACTED') && mask !== value);
+      return masks.length > 0 ? [{ masks, value }] : [];
+    });
   };
   const deleted = plan.operations.filter(
     ({ path, preImage, postImage }) => postImage === null && hidden(preImage, path),
@@ -545,8 +547,8 @@ function assertNoRedactionWrittenBack(
     );
     for (const { path, preImage, postImage } of plan.operations)
       if (preImage !== null && preImage !== postImage)
-        for (const { mask, value } of maskedLines(preImage, path))
-          if (gone.has(value)) lost.add(mask);
+        for (const { masks, value } of maskedLines(preImage, path))
+          if (gone.has(value)) for (const mask of masks) lost.add(mask);
   }
   const movable = deleted
     .flatMap(({ preImage }) => masked(preImage!))
@@ -557,9 +559,11 @@ function assertNoRedactionWrittenBack(
     if (preImage === null || postImage === null || preImage === postImage) return false;
     const own = new Set(masked(preImage));
     if (own.size === 0) return false;
-    const alike = maskedLines(preImage, path).filter(({ mask }) => own.has(mask));
+    const alike = maskedLines(preImage, path).filter(({ masks }) =>
+      masks.some((mask) => own.has(mask)),
+    );
     const values = alike.map(({ value }) => value);
-    const masks = new Set(alike.map(({ mask }) => mask));
+    const masks = new Set(alike.flatMap((line) => line.masks.filter((mask) => own.has(mask))));
     const [before, after] = [linesOf(preImage), linesOf(postImage)];
     if (missing(values, after).length === 0) return false;
     let start = 0;

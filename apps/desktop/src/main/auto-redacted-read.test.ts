@@ -10,6 +10,8 @@ import { FileRevisionRegistry } from './file-revision';
 import { IpcRouter } from './ipc';
 import { PermissionBroker } from './permission-broker';
 import { ManagedCodingHarness } from './provider-workspace-tools';
+import { assessProviderEgressDisclosure } from './provider-disclosure-classifier';
+import { providerMessagesForEgressScan, toolResultForEgressScan } from './provider-egress';
 import { formatProviderToolResult } from './provider-tool-result';
 import type { ToolAuthorizationDecision, ToolAuthorizationRequest } from './tool-broker';
 
@@ -208,6 +210,81 @@ describe.each(['leader', 'worker'] as const)('reading a file with a secret (%s)'
     for (const provider of ['openai', 'ollama', 'codex']) {
       const sent = formatProviderToolResult(provider, 'read_file', result);
       expect(sent).not.toMatch(/staplehorse|hunter22/u);
+    }
+  });
+
+  const GAMES: [string, string, string][] = [
+    [
+      'coin.gd',
+      'func add_token(token: int) -> void:\n\tcoins += token\n\tgive("staplehorse")\n',
+      'func add_token(token: int) -> void:\n\tcoins += token',
+    ],
+    [
+      'bank.lua',
+      'local token = getToken(source)\nnotify("staplehorse")\n',
+      'local token = getToken(source)',
+    ],
+    ['login.php', '<?php\n$password = "";\n$x = "staplehorse";\n', '$password = "";'],
+    [
+      'login.sql',
+      "SELECT id FROM users WHERE token = :token;\nSELECT 'staplehorse';\n",
+      'WHERE token = :token;',
+    ],
+    [
+      'login.tscn',
+      '[node name="Login" type="LineEdit"]\nsecret = true\ntext = "staplehorse"\n',
+      '[node name="Login" type="LineEdit"]\nsecret = true',
+    ],
+  ];
+  it.each(GAMES)('brings the names of %s to the model by every way', async (path, text, kept) => {
+    const main = await setup('auto', caller);
+    await main.write(path, text);
+    const result = await main.read(path);
+    // A CLI gets the result itself, as JSON.
+    expect(JSON.stringify(result)).toContain(JSON.stringify(kept).slice(1, -1));
+    for (const provider of ['openai', 'anthropic', 'ollama']) {
+      const sent = formatProviderToolResult(provider, 'read_file', result);
+      expect(sent).toContain(provider === 'ollama' ? kept : JSON.stringify(kept).slice(1, -1));
+      expect(sent).not.toContain('staplehorse');
+      // The next round of the Leader and of a Worker, and a persistent response.
+      const message = { role: 'tool' as const, toolCallId: 'a', toolName: 'read_file' };
+      for (const scanned of [
+        JSON.stringify({
+          messages: providerMessagesForEgressScan([{ ...message, content: sent }]),
+        }),
+        JSON.stringify([{ output: toolResultForEgressScan('read_file', sent) }]),
+      ])
+        expect(assessProviderEgressDisclosure(scanned)).toMatchObject({
+          classification: 'safe',
+          reasons: [],
+        });
+    }
+  });
+
+  it('reads the same words as values where Main did not make that copy', async () => {
+    const [path, content, kept] = GAMES[0]!;
+    const main = await setup('full', caller);
+    await main.write(path, content);
+    const ordinary = await main.read(path);
+    expect(ordinary).not.toHaveProperty('copiedAs');
+    const copiedAs = 'code';
+    for (const [tool, result] of [
+      ['read_file', { ...ordinary, content }],
+      ['read_file', { path, content }],
+      ['read_external_file', { path, content }],
+      ['search_workspace', { matches: [{ path, text: content }] }],
+      ['exec_command', { path, copiedAs, content }],
+      ['team_wait_reports', { path, copiedAs, content: 'token: hunter22' }],
+      ['read_file', { note: 'token: hunter22', copiedAs }],
+    ] as const) {
+      const raw = JSON.stringify({ ok: true, result });
+      expect(
+        assessProviderEgressDisclosure(JSON.stringify(toolResultForEgressScan(tool, raw)))
+          .classification,
+      ).toBe('sensitive');
+      const sent = formatProviderToolResult('openai', tool, result);
+      expect(sent).not.toContain(JSON.stringify(kept).slice(1, -1));
+      expect(sent).not.toContain('hunter22');
     }
   });
 

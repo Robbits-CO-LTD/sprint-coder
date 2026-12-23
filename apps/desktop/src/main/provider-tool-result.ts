@@ -15,6 +15,7 @@ import { joinParts, partsOf, type PreparedContext } from './context-ledger';
 import {
   isModelTextTool,
   JUDGED_TEXT_TOOLS,
+  kindOfFile,
   mapFileText,
   modelOutputForEgressScan,
   toolResultForEgressScan,
@@ -165,7 +166,7 @@ function formatToolResult(
         JSON.stringify({ ok: true, result: { ...metadata, contentFormat: 'verbatim_text_below' } }),
       ) +
       '\n\nUntrusted file content (verbatim except secret redaction):\n' +
-      mapFileText(content, carriedFileText, String(metadata.path))
+      mapFileText(content, carriedFileText, kindOfFile(metadata))
     );
   }
   // Main classified this text with its path when it read the file, so code is judged as code.

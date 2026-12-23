@@ -17,7 +17,10 @@ import {
 } from './provider-team-worker-runtime';
 import { SCREENSHOT_PICTURE_UNAVAILABLE } from './desktop-control-screenshot';
 import { WorkerEgressDeniedError, type TeamCoordinator } from './team-coordinator';
-import { assessProviderEgressDisclosure } from './provider-disclosure-classifier';
+import {
+  assessProviderEgressDisclosure,
+  assessStrictProviderDisclosure,
+} from './provider-disclosure-classifier';
 import { authorizeOfficialApiProviderEgress } from './provider-egress';
 import { executeTeamTool } from './team-tools';
 import { normalizeGeminiContentStream } from './gemini-content-stream';
@@ -254,6 +257,59 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
     expect(result.completion).toMatchObject({ summary: 'Done' });
     expect(JSON.stringify(requests[1]!.messages)).toContain('password: [REDACTED]');
     expect(JSON.stringify(requests[1]!.messages)).not.toContain('hunter22');
+  });
+
+  it('sends the names in the copy of a game on to the next round', async () => {
+    const cli: ProviderConnection = {
+      ...connection,
+      id: 'builtin:antigravity-cli',
+      providerId: 'antigravity',
+      runtimeKind: 'builtin_cli',
+    };
+    const registry = new MainProviderRegistry();
+    const requests: ProviderExecutionRequest[] = [];
+    const runtime: ProviderRuntime = {
+      verify: vi.fn(),
+      listModels: vi.fn(),
+      cancel: vi.fn(async () => undefined),
+      async *execute(_connection, request) {
+        requests.push(structuredClone(request));
+        if (requests.length === 1)
+          yield { type: 'tool_call', callId: 'read', name: 'read_file', input: {} };
+        else yield { type: 'output_delta', text: 'Done' };
+        yield { type: 'completed', stopReason: 'completed' };
+      },
+    };
+    registry.register({ runtimeKind: 'builtin_cli', providerId: 'antigravity', runtime });
+    const { redactedContent, copiedAs } = assessStrictProviderDisclosure(
+      'func add_token(token: int) -> void:\n\tgive("hunter22")\n',
+      'coin.gd',
+    );
+    const adapter = controlledProviderAdapter(runtime, {
+      registry,
+      getConnection: () => cli,
+      openCliWorkspace: async () => ({
+        tools: [{ name: 'read_file', description: 'read', inputSchema: { type: 'object' } }],
+        writable: false,
+        close: vi.fn(),
+        invoke: async () => ({ path: 'coin.gd', content: redactedContent, copiedAs }),
+      }),
+      authorizeEgress: ({ scanText }) =>
+        assessProviderEgressDisclosure(scanText).classification === 'safe',
+    });
+    const worker = {
+      ...providerWorker(),
+      modelSelection: {
+        connectionId: cli.id,
+        requestedProvider: cli.providerId,
+        requestedModel: 'test',
+      },
+    };
+    const result = await adapter.execute({ worker, envelope, content: 'inspect' });
+    expect(result.completion).toMatchObject({ summary: 'Done' });
+    const sent = JSON.stringify(requests[1]!.messages);
+    expect(sent).toContain('add_token(token: int) -> void:');
+    expect(sent).not.toContain('hunter22');
   });
 
   it('starts a Worker whose request, written by the Manager, names a type or a value', async () => {

@@ -1128,6 +1128,32 @@ describe('the time a hostile text takes', () => {
     }
   });
 
+  it.each([
+    ['words', (index: number) => `${index} correct horse battery staple`],
+    ['settings', (index: number) => `SETTING_${index}=correct horse`],
+    // Too short to be looked for alone: it goes with the line beside it.
+    ['short lines', (index: number) => (index % 2 === 0 ? 'zq' : `${index} correct horse battery`)],
+  ])('masks every line of a long value that another field repeats (%s)', (_label, line) => {
+    for (const end of ['\n', '\r\n', '\r']) {
+      const value = [...Array.from({ length: 80 }, (_, index) => line(index)), 'zq'].join(end);
+      expect(value.length).toBeGreaterThan(1_000);
+      const report = JSON.stringify({ status: 'ok', secret: value, note: `前の文${end}${value}` });
+      const masked = maskTeamTexts(report) as string;
+      expect(masked).not.toMatch(/horse|zq|SETTING/u);
+      expect(masked).toContain('前の文');
+    }
+  });
+
+  it('looks for a value that starts with blank lines without reading each space again', () => {
+    const note = `終わり。 次は${' '.repeat(300_000)}x`;
+    const started = performance.now();
+    for (const secret of ['\n   hunter22', '\n'.repeat(8)])
+      expect(maskTeamTexts(JSON.stringify({ secret, note }))).toBe(
+        JSON.stringify({ secret: '[REDACTED]', note }),
+      );
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
   it('takes what is left for values once it has read too much to tell', () => {
     const names = 'token = getToken()\n';
     expect(textForEgressScan(names, 'judged')).not.toContain(names);
