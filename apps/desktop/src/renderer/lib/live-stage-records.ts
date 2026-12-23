@@ -135,6 +135,11 @@ export function blockedExecutions(
       return 'canceled';
     return (executionId === undefined ? undefined : blocked.get(executionId)) ?? null;
   };
+  // Main tells which recorded dependency can no longer be met, through every job in between.
+  for (const execution of executions) {
+    const by = execution.dependsOn?.find(({ state }) => state === 'blocked')?.endedAs;
+    if (by !== undefined && notBegun(execution)) blocked.set(execution.id, by);
+  }
   for (const mission of team?.missions ?? []) {
     // A plan has at most a dozen steps: go over them until no more are found.
     for (let found = -1; found !== blocked.size;) {

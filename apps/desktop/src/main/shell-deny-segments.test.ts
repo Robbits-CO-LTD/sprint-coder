@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { shellDenySegments } from './shell-deny-segments';
+import { shellDenyReadings, shellDenySegments } from './shell-deny-segments';
 
 const names = (line: string, windows = false) =>
   shellDenySegments(line, windows).filter(([name]) => /(?:^|[\\/])rm(?:\.exe)?$/u.test(name!));
@@ -153,3 +153,86 @@ describe('shell line read for deny rules', () => {
     expect(names("Write-Output '{ rm x }'", true)).toEqual([]);
   });
 });
+
+describe('quotes, comments and heredocs as the shell itself reads them', () => {
+  const P = 'git push';
+  it.each([
+    `echo ""#; ${P}`,
+    `echo "\${x}"#a; ${P}`,
+    `echo \${x#'}'}; ${P}`,
+    `echo $'\\''; ${P}`,
+    `cat <<"E F"\n'\nE F\n${P}`,
+    `cat <<-E\n\t'\n\tE\n${P}`,
+    `cat <<E\n # $(${P})\nE`,
+    `cat <<E\n '$(${P})'\nE`,
+    `echo a\u3000#1; ${P}`,
+    `echo a\u00a0#1; ${P}`,
+    `time -p ${P}`,
+    `a[0]=1 ${P}`,
+    `{fd}>/dev/null ${P}`,
+  ])('sh: %j', (line) => {
+    expect(shellDenySegments(line, false)).toContainEqual(['git', 'push']);
+  });
+  it.each([
+    `echo "x\\"; ${P}; echo "`,
+    `echo "x”; ${P}; echo "`,
+    `echo 'x’; ${P}; echo '`,
+    `echo a <# " #>; ${P}`,
+    `echo a<#; ${P}`,
+    `echo @'\nit's\n'@; ${P}`,
+    `echo @"\na " b\n"@; ${P}`,
+    `echo \${a"b}; ${P}`,
+    `echo a # x\r${P}`,
+    `git\u0085push`,
+  ])('PowerShell: %j', (line) => {
+    expect(shellDenySegments(line, true)).toContainEqual(['git', 'push']);
+  });
+  it('keeps what is only a text or a comment', () => {
+    for (const line of [`echo 'a; ${P}'`, `echo a # ${P}`])
+      expect(shellDenySegments(line, false), line).not.toContainEqual(['git', 'push']);
+    for (const line of [`echo 'a; ${P}'`, `echo a <# ${P} #>`, `echo @'\n$(${P})\n'@`])
+      expect(shellDenySegments(line, true), line).not.toContainEqual(['git', 'push']);
+  });
+  it('tells when it cannot be sure', () => {
+    const sure = (line: string, windows: boolean) => {
+      let unsure = false;
+      shellDenySegments(line, windows, 0, undefined, () => void (unsure = true));
+      return !unsure;
+    };
+    expect(sure('git commit -m "a # b"; ls', false)).toBe(true);
+    expect(sure("git commit -m 'it’s'", true)).toBe(false);
+    expect(sure('echo ""<#a #>; git push', true)).toBe(false);
+    expect(sure('echo "a', false)).toBe(false);
+  });
+});
+
+describe('what stands in `${…}` of a POSIX shell', () => {
+  const PUSH = ['git', 'push', '--force'];
+  it.each([
+    'echo ${x:-$(git push --force)}',
+    'echo ${x:-`git push --force`}',
+    'cat ${x:-<(git push --force)}',
+    ': ${a:-${b:-$(git push --force)}}',
+    'echo "${x:-$(git push --force)}"',
+    'echo ${x:-$(ls; git push --force)}',
+    'echo ${x:- #}; git push --force',
+  ])('reads the substitution in %j', (line) => {
+    expect(shellDenySegments(line, false)).toContainEqual(PUSH);
+  });
+  it('splits no words of a text there, but the deny rules see it split too', () => {
+    expect(shellDenySegments('echo ${x// /;}', false)).toEqual([['echo', '${x// /;}']]);
+    for (const line of ['echo ${x:-a; git push --force}', 'echo ${x:-a\ngit push --force}'])
+      expect(shellDenyReadings(line, false).map((words) => words.slice(0, 3))).toContainEqual([
+        'git',
+        'push',
+        '--force}',
+      ]);
+  });
+});
+
+it.each(['<<"a\nb" git push', 'cat <<"a\nb"; git push', 'cat <<"E\n" && git push\nx\n'])(
+  'reads what stands beside a heredoc whose marker holds a line break: %j',
+  (line) => {
+    expect(shellDenyReadings(line, false)).toContainEqual(['git', 'push']);
+  },
+);

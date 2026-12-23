@@ -2265,6 +2265,27 @@ if (runsWithElectronAbi)
       expect(persistence.claimTeamWake(t.taskId).started).not.toBeNull();
     });
 
+    it('自動の Turn の開始文を、利用者の発言に数えない', () => {
+      const persistence = openPersistence();
+      const t = team(persistence);
+      const asked = userTurn(persistence, t.taskId);
+      settle(persistence, t, running(persistence, t));
+      const { started } = persistence.claimTeamWake(t.taskId);
+      expect(started!.text).toBe(TEAM_AUTO_CONTINUE_REQUEST);
+      const first = { id: expect.any(String), text: 'Teamで進めて' };
+      // 自動の Turn の間も、最後に話した Turn の発言が今の依頼のまま。
+      expect(asked).not.toBe(started!.turnId);
+      expect(persistence.listUserAuthoredMessages(t.taskId, started!.turnId)).toEqual([
+        { ...first, turn: 'current' },
+      ]);
+      persistence.queueInput(t.taskId, '待って', 'later');
+      expect(persistence.listUserAuthoredMessages(t.taskId, started!.turnId).at(-1)).toEqual({
+        id: expect.stringMatching(/^queued-\d+$/u),
+        turn: 'current',
+        text: '待って',
+      });
+    });
+
     it('8b. 進んでいても、発言を挟まない自動の Turn は 12 回で止まる', () => {
       const persistence = openPersistence();
       const t = team(persistence, 14);

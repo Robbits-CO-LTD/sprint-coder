@@ -14,6 +14,7 @@ import {
   type ReactNode,
   type WheelEvent,
 } from 'react';
+import { TEAM_CHECK_TEXT } from '../../lib/team-check';
 import { createPortal } from 'react-dom';
 import type { LiveStageApproval } from '../../lib/live-stage';
 import {
@@ -33,6 +34,7 @@ import {
   type StageResumeHow,
   type StageWaitReason,
 } from '../../lib/live-stage-graph';
+import { teamResourceWaitText } from '@sprint-coder/contracts';
 import type { LiveStageArtifact } from '../../lib/live-stage';
 import type { StageMotion } from '../../lib/live-stage-preference';
 import {
@@ -171,6 +173,10 @@ const WAIT_WORD: Record<StageWaitReason, string> = {
 };
 const QUEUE_WORD: Record<StageQueueReason, string> = {
   'same-worker': '同じ担当の前の仕事が終わるのを待っています',
+  'exclusive:full-test': teamResourceWaitText('full-test'),
+  'exclusive:game-engine': teamResourceWaitText('game-engine'),
+  'exclusive:build': teamResourceWaitText('build'),
+  'exclusive:device': teamResourceWaitText('device'),
   global_concurrency: '始める順番を待っています',
   connection_concurrency: '接続先が空くのを待っています',
   verification: '接続の確認を待っています',
@@ -237,6 +243,9 @@ function stateWord(node: StageGraphNode, now: number): string {
       : artifactWord(node.artifact);
   const state = shownState(node);
   if (state === null) return '記録なし';
+  // 検査を通った物と、直す所がある物だけ、箱の言葉を変える。ほかは詳細に書く。
+  if (state === 'completed' && node.check === 'passed') return '確認済み';
+  if (state === 'completed' && node.check === 'needs_fix') return TEAM_CHECK_TEXT.needs_fix;
   if (node.state === 'approval' && node.approvalIds.length > 1)
     return `承認待ち ${node.approvalIds.length}件`;
   if (isQuiet(node) && node.quietSince !== null) {
@@ -845,9 +854,15 @@ function linksOf(graph: StageGraphModel, id: string): Link[] {
               : `失敗の報告が届いた${count}`
             : `${outward ? '報告した' : '報告が届いた'}${count}${failed > 0 ? `（失敗 ${failed}件）` : ''}`
           : edge.kind === 'after'
-            ? outward
-              ? 'これが終わったら始まる'
-              : 'これが終わってから始まる'
+            ? edge.records.every(
+                (record) => record.source === 'dependency' && record.waits === 'order',
+              )
+              ? outward
+                ? '順番が後の仕事（待たずに始まる）'
+                : '順番が前の仕事（待たずに始まる）'
+              : outward
+                ? 'これが終わったら始まる'
+                : 'これが終わってから始まる'
             : outward
               ? madeWord(graph.nodes.find((node) => node.id === otherId)?.artifact ?? null)
               : '行った';
@@ -969,6 +984,11 @@ function Detail({
       {shownState(node) === 'redone' && (
         <p className="sg-line" data-testid="stage-graph-redone">
           この後、{node.redoneBy} がやり直して完了しました。
+        </p>
+      )}
+      {node.check !== undefined && (
+        <p className="sg-line" data-testid="stage-graph-check">
+          確認: {TEAM_CHECK_TEXT[node.check]}
         </p>
       )}
       {line !== null && <p className="sg-line">{line}</p>}

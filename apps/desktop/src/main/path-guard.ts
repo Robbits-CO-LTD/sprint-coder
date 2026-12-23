@@ -467,7 +467,7 @@ function isExternalTokenStore(
  * a card in app data and OS folders, so these, and files named like credentials, stay refused
  * there; an ordinary folder's `auth.json` is judged as before.
  */
-function isAppSignInFileName(name: string): boolean {
+export function isAppSignInFileName(name: string): boolean {
   return (
     name === 'auth.json' ||
     /^(?:cookies(?:\.sqlite)?|login data(?: for account)?|web data|key[34]\.db|signons\.sqlite)(?:-journal|-wal|-shm)?$/.test(
