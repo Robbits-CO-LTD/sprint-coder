@@ -99,6 +99,11 @@ export type StageGraphNode = {
   state: StageNodeState | null;
   /** Set on a `completed` node whose Worker answered that it did part of what it was asked. */
   partial?: true;
+  /**
+   * Set on a `failed` node whose work a Worker hired afterwards finished (`LiveStageLane.redone`):
+   * that Worker's name. The node stays `failed`.
+   */
+  redoneBy?: string;
   /** Set on a `completed` node with a done criterion its Worker had no tool to check. */
   unverified?: true;
   assignedAt: number | null;
@@ -659,6 +664,11 @@ function node(
   };
 }
 
+function redoneBy(lane: LiveStageLane | undefined, stage: LiveStage): { redoneBy?: string } {
+  const by = stage.lanes.find(({ id }) => id === lane?.redone?.by);
+  return by === undefined ? {} : { redoneBy: by.name };
+}
+
 function laneNode(lane: LiveStageLane, stage: LiveStage, parentId: string | null): StageGraphNode {
   const approvalIds = stage.approvals.filter(({ by }) => by === lane.id).map(({ id }) => id);
   return node(lane.id, lane.role === 'leader' ? 'leader' : 'agent', lane.name, {
@@ -666,6 +676,7 @@ function laneNode(lane: LiveStageLane, stage: LiveStage, parentId: string | null
     role: lane.role,
     state: withApproval(laneState(lane), approvalIds),
     ...(lane.partial === true ? { partial: true } : {}),
+    ...redoneBy(lane, stage),
     ...(lane.unverified === undefined ? {} : { unverified: true }),
     startedAt: lane.startedAt,
     endedAt: lane.endedAt,
@@ -707,6 +718,7 @@ function jobNode(
     who: lane?.name ?? null,
     role: lane?.role ?? null,
     state: withApproval(known.state, approvalIds),
+    ...(known.state === 'failed' ? redoneBy(lane, stage) : {}),
     ...(execution.unverifiedCriteria === undefined ? {} : { unverified: true }),
     assignedAt: epoch(execution.assignedAt),
     startedAt: epoch(execution.startedAt),
@@ -1278,7 +1290,13 @@ export function stageGroupMembers(graph: StageGraph, box: StageGraphBox): StageG
     .map(({ item }) => item);
 }
 
-function urgency({ state, partial, unverified, quietSince }: StageGraphNode): number {
+function urgency({
+  state,
+  partial,
+  unverified,
+  redoneBy: redone,
+  quietSince,
+}: StageGraphNode): number {
   if (state === 'approval') return 0;
   if (quietSince !== null) return 1;
   const order: (StageNodeState | null)[] = [
@@ -1291,9 +1309,11 @@ function urgency({ state, partial, unverified, quietSince }: StageGraphNode): nu
     null,
     'completed',
   ];
-  return (
-    2 + order.indexOf(state === 'completed' && (partial ?? unverified) === true ? 'stopped' : state)
-  );
+  // A failure made good by a later Worker asks for nobody's eyes first.
+  const settled =
+    (state === 'completed' && (partial ?? unverified) === true) ||
+    (state === 'failed' && redone !== undefined);
+  return 2 + order.indexOf(settled ? 'stopped' : state);
 }
 
 function usable(value: number): number {

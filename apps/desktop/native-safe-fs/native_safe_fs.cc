@@ -3073,6 +3073,9 @@ napi_value ObserveSealedPostImage(napi_env env, napi_callback_info info) {
     // A symlink, a fifo, a device, or a file another name still links to. None of them is the
     // unique regular file a sealed post-image describes.
     kind = "other";
+  } else if (namespace_stat.st_size > kMaximumMutationFileBytes) {
+    // No edit can write a file this large, so whatever is here is not the sealed post-image.
+    kind = "other";
   } else {
     int file_fd = openat(parent_fd, segments.back().c_str(),
                          O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);

@@ -35,6 +35,7 @@ const windowsSeconds: Readonly<Record<string, number>> = {
   'src/main/team-worker-desktop-wait.test.ts': 5,
   'src/main/team-worker-runtime.test.ts': 6,
   'src/main/windows-process-job.test.ts': 5,
+  'src/main/windows-sandbox-shell.integration.test.ts': 35,
   'src/main/worker-worktree-path.test.ts': 5,
   'src/main/worker-worktree.test.ts': 104,
   'src/renderer/components/SetupWizard.interaction.test.tsx': 10,

@@ -330,7 +330,7 @@ describe('ModelPickerV2 next-page recovery', () => {
         .click(),
     );
     await changeSearch('pending');
-    expect(count()).toBe('検索中');
+    expect(count()).toBe('探しています');
     expect(container.textContent).not.toContain('一致するモデルがありません');
     expect(container.textContent).not.toContain('プロバイダー接続を追加');
   });
@@ -453,7 +453,7 @@ describe('ModelPickerV2 next-page recovery', () => {
         .click(),
     );
     await act(async () => reject(new Error('late failure')));
-    expect(count()).toBe('検索中');
+    expect(count()).toBe('探しています');
     expect(retry()).toBeNull();
     await act(async () => resolve(catalogResult([])));
     expect(count()).toBe('0件中0件を読み込み済み');
@@ -862,4 +862,51 @@ describe('local catalog Provider-settings destination', () => {
     expect(container.textContent).toContain('モデル一覧を取得できませんでした');
     expect(container.textContent).not.toContain('プロバイダー接続を追加');
   });
+});
+
+it('says it is looking, and holds the list it had, until the search answers', async () => {
+  vi.useFakeTimers();
+  let answer!: (value: ModelCatalogQueryResult) => void;
+  query.mockResolvedValue(
+    catalogResult([model({ modelId: 'old-a', displayName: 'Old A' }), model({ modelId: 'old-b' })]),
+  );
+  await renderPicker('looking');
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-testid="model-picker-v2-trigger"]')!.click(),
+  );
+  const list = () => container.querySelector<HTMLElement>('[role="listbox"]')!;
+  const looking = () => container.querySelector('[data-testid="model-picker-v2-loading"]');
+  const count = () => container.querySelector('[data-testid="model-picker-v2-count"]')?.textContent;
+  expect(looking()).toBeNull();
+  expect(list().getAttribute('aria-busy')).not.toBe('true');
+
+  query.mockReturnValue(
+    new Promise((done) => {
+      answer = done;
+    }),
+  );
+  const input = container.querySelector<HTMLInputElement>(
+    '[data-testid="model-picker-v2-search"]',
+  )!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'new');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  // From the first letter on, through the pause before the request and the wait for its answer.
+  for (const wait of [0, 180, 4_000]) {
+    await act(async () => vi.advanceTimersByTime(wait));
+    expect(looking()?.textContent).toBe('探しています');
+    expect(list().getAttribute('aria-busy')).toBe('true');
+    expect(count()).toBe('探しています');
+    // The rows of the search before stay where they were, marked as not the answer.
+    expect(container.textContent).toContain('Old A');
+    expect(container.querySelector('.mpv2-list-wrap')!.hasAttribute('data-looking')).toBe(true);
+  }
+
+  await act(async () => answer(catalogResult([model({ modelId: 'new-a', displayName: 'New A' })])));
+  expect(looking()).toBeNull();
+  expect(list().getAttribute('aria-busy')).not.toBe('true');
+  expect(container.querySelector('.mpv2-list-wrap')!.hasAttribute('data-looking')).toBe(false);
+  expect(container.textContent).toContain('New A');
+  expect(container.textContent).not.toContain('Old A');
 });

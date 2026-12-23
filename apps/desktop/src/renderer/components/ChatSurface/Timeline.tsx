@@ -1296,7 +1296,12 @@ export function mergeWorkspaceDiffs(
             sameRootedWorkspaceEntry(candidate, rootedMatches[0]!),
           )
         : [];
-    if (rootedMatches.length === 1 && reverseMatches.length === 1) continue;
+    if (rootedMatches.length === 1 && reverseMatches.length === 1) {
+      // Only Main knows that the file was changed after the edit, so its row is the one shown.
+      if (entry.status === 'external_drift')
+        entries[runtimeEntries.indexOf(rootedMatches[0]!)] = entry;
+      continue;
+    }
     entries.push(entry);
   }
   return {
@@ -1308,7 +1313,6 @@ export function mergeWorkspaceDiffs(
 function sameRootedWorkspaceEntry(persisted: TurnDiffEntry, runtime: TurnDiffEntry): boolean {
   return (
     persisted.kind === runtime.kind &&
-    persisted.status === runtime.status &&
     persisted.path === runtime.path &&
     persisted.destination === runtime.destination
   );

@@ -96,7 +96,7 @@ export function TurnDiffCard({
 
       {driftCount > 0 && (
         <p className="turn-diff-drift-note" data-testid="turn-diff-drift-note">
-          {driftCount}件のファイルがこのターンの記録と一致しません（外部変更あり）
+          編集の後で変わったファイル {driftCount}件
         </p>
       )}
 
@@ -125,7 +125,7 @@ export function TurnDiffCard({
               </>
             )}
             {entry.status === 'external_drift' && (
-              <span className="turn-diff-drift">外部変更あり</span>
+              <span className="turn-diff-drift">編集後に変更あり</span>
             )}
           </li>
         ))}

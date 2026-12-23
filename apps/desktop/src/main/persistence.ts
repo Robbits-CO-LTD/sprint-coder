@@ -6412,7 +6412,8 @@ export interface PersistenceClient {
     finalText?: string,
     failureReason?: TurnFailureReason,
     comparison?: TurnModelComparison,
-  ): { event: TurnEvent | ComparedTurnCompletion; task: TaskSummary | null };
+    writersActive?: boolean,
+  ): TurnCompletion;
   recordRuntimeFailureDiagnostic(
     taskId: string,
     turnId: string,
@@ -6776,7 +6777,6 @@ export interface PersistenceClient {
     executionId: string;
     createdAt: string;
   }): readonly string[];
-  hasCommittedEditSagas(taskId: string, turnId: string): boolean;
   updateEditSaga(
     id: string,
     expectedRevision: number,
@@ -15851,7 +15851,8 @@ export class SqlitePersistenceClient implements PersistenceClient {
     finalText?: string,
     failureReason?: TurnFailureReason,
     comparison?: TurnModelComparison,
-  ): { event: TurnEvent | ComparedTurnCompletion; task: TaskSummary | null } {
+    writersActive = false,
+  ): TurnCompletion {
     // Opened before the transaction and closed after it commits: the shared locks the observation
     // sessions hold have to outlive the decision they justify.
     const observation = state === 'completed' ? this.openSealedObservation(taskId, turnId) : null;
@@ -15864,6 +15865,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
         observation,
         failureReason,
         comparison,
+        writersActive,
       );
     } finally {
       observation?.close();
@@ -15878,7 +15880,8 @@ export class SqlitePersistenceClient implements PersistenceClient {
     observation: TurnSealedObservation | null,
     failureReason?: TurnFailureReason,
     comparison?: TurnModelComparison,
-  ): { event: TurnEvent | ComparedTurnCompletion; task: TaskSummary | null } {
+    writersActive = false,
+  ): TurnCompletion {
     return this.db.transaction(() => {
       const current = this.getTaskRow(taskId);
       const ownsGoal =
@@ -15887,7 +15890,11 @@ export class SqlitePersistenceClient implements PersistenceClient {
         current.goal_turn_id === turnId;
       // Read before the Turn closes: closing rewrites updated_at to now.
       const lastTurnActivityAt = ownsGoal ? this.getTurn(taskId, turnId).updated_at : null;
-      const { event: storedEvent, goalReport } = this.completeTurnInTransaction(
+      const {
+        event: storedEvent,
+        goalReport,
+        verification,
+      } = this.completeTurnInTransaction(
         taskId,
         turnId,
         state,
@@ -15895,6 +15902,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
         observation ?? undefined,
         ownsGoal,
         failureReason,
+        writersActive,
       );
       // Keep persisted event JSON readable by older versions. Only the live
       // notification can carry the safe resolved model after this commit.
@@ -15942,7 +15950,16 @@ export class SqlitePersistenceClient implements PersistenceClient {
           throw new TurnModelComparisonWriteError('Turn model comparison could not be saved');
         }
       }
-      if (!ownsGoal) return { event, task: null };
+      const unconfirmed =
+        verification === null || verification.changed.length + verification.unconfirmed.length === 0
+          ? {}
+          : {
+              unconfirmedEdits: {
+                changed: verification.changed,
+                unconfirmed: verification.unconfirmed,
+              },
+            };
+      if (!ownsGoal) return { event, task: null, ...unconfirmed };
       const now = new Date();
       // An interrupted Turn was closed by the next launch, so the time the app stayed closed is not
       // Goal time: count only up to the last time the app recorded the Turn as running
@@ -15986,7 +16003,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
           now.toISOString(),
           taskId,
         );
-      return { event, task: this.getTask(taskId) };
+      return { event, task: this.getTask(taskId), ...unconfirmed };
     })();
   }
 
@@ -20097,8 +20114,14 @@ ${stopNotice}`,
       });
   }
 
-  private getDisplayTurnDiff(taskId: string, turnId: string): readonly TurnDiffEntry[] {
-    const sagas = this.listWorkspaceTurnSagas(taskId, turnId);
+  private getDisplayTurnDiff(
+    taskId: string,
+    turnId: string,
+    changedPaths: ChangedPostImages = new Map(),
+  ): readonly TurnDiffEntry[] {
+    const sagas = this.listWorkspaceTurnSagas(taskId, turnId).map((saga) =>
+      markChangedPostImages(saga, changedPaths),
+    );
     const workspace = this.readTurnWorkspaceSetForTask(taskId, turnId);
     if (workspace === null) return aggregateTurnDiff(sagas.map((saga) => saga.diff));
     const rootsBySaga = sagas.map((saga) => {
@@ -20130,6 +20153,36 @@ ${stopNotice}`,
         .flatMap((diffs) => aggregateTurnDiff(diffs))
         .map((entry, index) => Object.freeze({ ...entry, ordinal: index + 1 })),
     );
+  }
+
+  /**
+   * A finished Turn's diff, with the files completion found changed after their edit still marked.
+   * That was observed once, at completion, and is only stored in the `turn.completed` event.
+   */
+  private getCompletedTurnDiff(taskId: string, turnId: string): readonly TurnDiffEntry[] {
+    const entries = this.getDisplayTurnDiff(taskId, turnId);
+    const row = this.db
+      .prepare(
+        `SELECT payload_json FROM turn_events
+         WHERE task_id = ? AND turn_id = ? AND type = 'turn.completed' ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(taskId, turnId) as { payload_json: string } | undefined;
+    const event =
+      row === undefined ? null : turnEventSchema.safeParse(JSON.parse(row.payload_json));
+    if (event?.success !== true || event.data.type !== 'turn.completed') return entries;
+    const keyOf = (entry: Pick<TurnDiffEntry, 'path' | 'destination'>) =>
+      JSON.stringify([entry.path, entry.destination]);
+    const marked = new Map(
+      event.data.diff
+        .filter(({ status }) => status === 'external_drift')
+        .map((entry) => [keyOf(entry), entry.actualHash] as const),
+    );
+    return entries.map((entry) => {
+      const actualHash = marked.get(keyOf(entry));
+      return actualHash === undefined
+        ? entry
+        : Object.freeze({ ...entry, status: 'external_drift' as const, actualHash });
+    });
   }
 
   getAcceptanceContract(taskId: string, turnId: string): AcceptanceContract {
@@ -20344,8 +20397,9 @@ ${stopNotice}`,
    *
    * This is not a weaker gate than the trusted read it replaces: the evidence is still
    * Main-observed and still requires every sealed post-image to be present on disk as written, so
-   * a write that was reverted, clobbered or superseded records nothing and keeps its criterion
-   * open. Only the dependency on the model's behaviour is removed.
+   * a write that was reverted, clobbered or superseded records nothing and is reported here as
+   * unverified. Whether that also stops the Turn is decided by the completion gate, which tells a
+   * file that was changed afterwards from one that could not be observed.
    */
   verifyCommittedEditSagaPostImages(input: {
     taskId: string;
@@ -20354,14 +20408,17 @@ ${stopNotice}`,
   }): readonly string[] {
     const observation = this.openSealedObservation(input.taskId, input.turnId);
     try {
-      return this.db.transaction(() =>
-        this.verifyEditSagaPostImagesInTransaction(
+      return this.db.transaction(() => {
+        const { open, changed } = this.verifyEditSagaPostImagesInTransaction(
           input.taskId,
           input.turnId,
           input.createdAt,
           observation,
-        ),
-      )();
+        );
+        return Object.freeze([
+          ...new Set([...open, ...changed.map((sagaId) => `verification:${sagaId}`)]),
+        ]);
+      })();
     } finally {
       observation.close();
     }
@@ -20371,7 +20428,10 @@ ${stopNotice}`,
    * Verifies the committed Edit Sagas a Team Worker sealed inside one isolation, while that
    * worktree still exists. Issue #516 follow-up: this is the last point where Main can observe
    * these post-images. After integration the worktree is removed and the Leader Turn's completion
-   * gate no longer re-reads them. An unverified Saga records nothing and keeps its criterion open.
+   * gate no longer re-reads them. A Saga whose files were changed after it was committed (the
+   * Worker's own formatter, say) gets a failed Assurance round: never evidence, but a durable record
+   * that Main looked and saw a different file, which the Leader Turn's gate can tell from "never
+   * looked". A Saga that could not be observed records nothing and keeps its criterion open.
    */
   verifyTeamExecutionIsolationEditSagaPostImages(input: {
     executionId: string;
@@ -20441,14 +20501,24 @@ ${stopNotice}`,
           (rootId) => (rootId === null ? null : (rootPaths.get(rootId)?.canonical_path ?? null)),
           observation,
         );
-        const holds = turnPostImageVerifier(observation.sagas, observation.observe);
+        const { verdictOf } = turnPostImageVerifier(observation.sagas, observation.observe);
         const unverified: string[] = [];
         for (const saga of observation.sagas) {
-          if (!rootIsSealed(saga) || !holds(saga)) {
+          const verdict = rootIsSealed(saga) ? verdictOf(saga) : 'unobservable';
+          const settled = this.listAssuranceRounds(saga.taskId, saga.turnId, saga.id).at(-1);
+          if (verdict !== 'holds') {
             unverified.push(`verification:${saga.id}`);
+            if (verdict === 'changed' && settled === undefined)
+              this.recordAssuranceVerification({
+                taskId: saga.taskId,
+                turnId: saga.turnId,
+                sagaId: saga.id,
+                outcome: 'failed',
+                failureClass: 'verification',
+                createdAt: input.createdAt,
+              });
             continue;
           }
-          const settled = this.listAssuranceRounds(saga.taskId, saga.turnId, saga.id).at(-1);
           if (settled?.decision === 'complete' || settled?.decision === 'blocked') continue;
           this.recordAssuranceVerification({
             taskId: saga.taskId,
@@ -20466,18 +20536,6 @@ ${stopNotice}`,
     }
   }
 
-  /** Whether the Turn committed any Edit Saga, i.e. whether it has a post-image to verify. */
-  hasCommittedEditSagas(taskId: string, turnId: string): boolean {
-    return (
-      this.db
-        .prepare(
-          `SELECT 1 AS present FROM edit_sagas
-           WHERE task_id = ? AND turn_id = ? AND state = 'committed' LIMIT 1`,
-        )
-        .get(taskId, turnId) !== undefined
-    );
-  }
-
   /**
    * The body of the verification, so the completion gate can run it inside the transaction that
    * decides and writes the Turn's outcome rather than in one of its own.
@@ -20487,7 +20545,25 @@ ${stopNotice}`,
    * Evidence is a record of what was true when it was written, not a standing promise:
    * `apply_patch(A→B)`, a trusted `read_file(B)` that closed the criterion, then `apply_patch(B→C)`
    * leaves the first Saga's evidence valid while the B it attested to no longer exists anywhere.
-   * A Saga that no longer holds has its criterion reported open however much evidence it carries.
+   *
+   * What a Saga that no longer holds means for the Turn depends on what was seen:
+   *
+   *   - **Changed**: the root is the sealed one, the path could be observed, and something else is
+   *     there now. That is what a formatter, a build or a clean-up run by the same Turn leaves
+   *     behind. The edit itself landed (its `edit_saga_committed` evidence still gates the Turn), so
+   *     this is not a failure of the work and does not keep the Turn from completing — the same
+   *     position issue #547 took for changes made outside the Harness. It never becomes evidence
+   *     either: no `verification_passed` is written, and the file is marked in the Turn's diff.
+   *   - **Unobservable**: the root was replaced, a parent became a link, the native session could not
+   *     look. Nothing is known about where the edit went, so its criterion stays open.
+   *
+   * A `restored` Saga changed nothing in the Workspace, so neither of its criteria gates the Turn.
+   * `restored` is only written when no step was applied or every applied one was observed back at its
+   * pre-image; a Saga still being applied or compensated, or one that needs recovery, keeps the Turn
+   * from completing.
+   *
+   * `writersActive` says a command is still running in the Workspace. Bytes read now may be gone a
+   * moment later, so nothing observed then is recorded as evidence.
    *
    * Supersession is resolved per path rather than per Saga: the last operation in the Turn to touch
    * a path owns that path's final state, and every earlier operation on it is judged by that final
@@ -20516,32 +20592,57 @@ ${stopNotice}`,
     turnId: string,
     createdAt: string,
     observation: TurnSealedObservation,
-  ): readonly string[] {
+    writersActive = false,
+  ): EditSagaVerification {
     const sagas = observation.sagas;
     const rootIsSealed = this.sealedTurnRootPredicate(taskId, turnId, observation);
     const isolationState = this.teamIsolationSagaStates(taskId, turnId);
     const failed: string[] = [];
-    const outsideWorkspace = new Set<string>();
-    const holds = turnPostImageVerifier(sagas, observation.observe);
+    const notGating = new Set<string>();
+    const changed: string[] = [];
+    const unconfirmed: string[] = [];
+    const { verdictOf, changedPaths } = turnPostImageVerifier(sagas, observation.observe);
+    const restored = this.db
+      .prepare(`SELECT id FROM edit_sagas WHERE task_id = ? AND turn_id = ? AND state = 'restored'`)
+      .all(taskId, turnId) as { id: string }[];
+    for (const { id } of restored) notGating.add(`edit-saga:${id}`).add(`verification:${id}`);
     for (const saga of sagas) {
       const state = isolationState(saga);
       if (state === 'unintegrated') {
-        outsideWorkspace.add(`verification:${saga.id}`);
+        notGating.add(`verification:${saga.id}`);
         continue;
       }
+      const settled = this.listAssuranceRounds(taskId, turnId, saga.id).at(-1);
       // The isolated worktree is not the Turn's Workspace root and is removed after integration;
       // re-checking rootIsSealed/holds here would fail the Turn on paths outside its Workspace. The
-      // evidence Main recorded before integration still gates it.
-      if (state !== null) continue;
-      if (!rootIsSealed(saga) || !holds(saga)) {
+      // evidence Main recorded before integration still gates it, unless Main saw there that the
+      // Worker's files had been changed after the edit.
+      if (state !== null) {
+        if (settled?.outcome === 'failed' && settled.failureClass === 'verification') {
+          notGating.add(`verification:${saga.id}`);
+          changed.push(saga.id);
+        }
+        continue;
+      }
+      const verdict = rootIsSealed(saga) ? verdictOf(saga) : 'unobservable';
+      if (verdict === 'unobservable') {
         failed.push(`verification:${saga.id}`);
+        continue;
+      }
+      if (verdict === 'changed') {
+        notGating.add(`verification:${saga.id}`);
+        changed.push(saga.id);
         continue;
       }
       // A Saga whose Assurance is already settled must not be advanced again: a second round on a
       // `complete` or `blocked` decision is rejected by the state machine, and a Turn with one
       // such Saga would otherwise take the whole verification pass down with it.
-      const settled = this.listAssuranceRounds(taskId, turnId, saga.id).at(-1);
       if (settled?.decision === 'complete' || settled?.decision === 'blocked') continue;
+      if (writersActive) {
+        notGating.add(`verification:${saga.id}`);
+        unconfirmed.push(saga.id);
+        continue;
+      }
       this.recordAssuranceVerification({
         taskId,
         turnId,
@@ -20554,8 +20655,13 @@ ${stopNotice}`,
     const open = decideCompletion(
       this.getAcceptanceContract(taskId, turnId),
       this.listEvidenceRecords(taskId, turnId),
-    ).openCriterionIds.filter((criterionId) => !outsideWorkspace.has(criterionId));
-    return Object.freeze([...new Set([...open, ...failed])]);
+    ).openCriterionIds.filter((criterionId) => !notGating.has(criterionId));
+    return Object.freeze({
+      open: Object.freeze([...new Set([...open, ...failed])]),
+      changed: Object.freeze(changed),
+      unconfirmed: Object.freeze(unconfirmed),
+      changedPaths,
+    });
   }
 
   /**
@@ -20663,7 +20769,7 @@ ${stopNotice}`,
         try {
           return session.observe(segments);
         } catch {
-          return null;
+          return removedAncestorObservation(session, segments);
         }
       },
       close: () => {
@@ -22190,7 +22296,7 @@ ${stopNotice}`,
           ? null
           : {
               turnId: latestCompletedTurn.id,
-              entries: this.getDisplayTurnDiff(taskId, latestCompletedTurn.id),
+              entries: this.getCompletedTurnDiff(taskId, latestCompletedTurn.id),
             },
       interruptedTurnIds: interruptedTurns.map(({ id }) => id),
       canceledTurnIds: canceledTurns.map(({ id }) => id),
@@ -24787,8 +24893,14 @@ ${stopNotice}`,
     observation?: TurnSealedObservation,
     goalTurn = false,
     failureReason?: TurnFailureReason,
-  ): { event: TurnEvent; goalReport: GoalReport | null } {
+    writersActive = false,
+  ): {
+    event: TurnEvent;
+    goalReport: GoalReport | null;
+    verification: EditSagaVerification | null;
+  } {
     const turn = this.getTurn(taskId, turnId);
+    let verification: EditSagaVerification | null = null;
     if (state === 'completed') {
       // One gate, one transaction. Observing the post-images in a transaction of their own and then
       // deciding in this one would leave a window where a writer could change a file between the
@@ -24796,13 +24908,14 @@ ${stopNotice}`,
       // moment ago. The observation sessions are opened before this transaction and closed after it
       // commits, so the reads, the evidence they produce, and the terminal state they justify all
       // commit together or not at all (issue #466 review).
-      const open = this.verifyEditSagaPostImagesInTransaction(
+      verification = this.verifyEditSagaPostImagesInTransaction(
         taskId,
         turnId,
         new Date().toISOString(),
         observation ?? this.openSealedObservation(taskId, turnId),
+        writersActive,
       );
-      if (open.length > 0) throw new AcceptanceEvidenceMissingError(open);
+      if (verification.open.length > 0) throw new AcceptanceEvidenceMissingError(verification.open);
     }
     this.cancelPendingApprovals(taskId, turnId, new Date().toISOString());
     transitionTurn(turn.state, state);
@@ -24830,7 +24943,7 @@ ${stopNotice}`,
       this.db.prepare('UPDATE messages SET content=? WHERE id=?').run(conclusion.text, row.id);
       row.content = conclusion.text;
     }
-    const diff = this.getDisplayTurnDiff(taskId, turnId);
+    const diff = this.getDisplayTurnDiff(taskId, turnId, verification?.changedPaths);
     const event = this.appendEvent({
       type: 'turn.completed',
       taskId,
@@ -24841,7 +24954,7 @@ ${stopNotice}`,
       ...(state === 'failed' && failureReason !== undefined ? { failureReason } : {}),
     });
     this.liveProgress.delete(turnId);
-    return { event, goalReport: conclusion?.report ?? null };
+    return { event, goalReport: conclusion?.report ?? null, verification };
   }
 
   private requeueUnacknowledgedBackgroundInTransaction(taskId: string, turnId: string): void {
@@ -25526,6 +25639,30 @@ export type SealedPostImageObserver = (
   root: Readonly<{ rootId: string; workspacePath: string; workspaceKey: string }>,
 ) => SealedPostImageSession | null;
 
+/** Whether a sealed path is as the edit left it, seen to be different, or could not be seen. */
+type PostImageVerdict = 'holds' | 'changed' | 'unobservable';
+
+/** A path that no longer holds what its last edit wrote, and the edit step that wrote it. */
+type ChangedPostImage = Readonly<{ sagaId: string; ordinal: number; actualHash: string | null }>;
+type ChangedPostImages = ReadonlyMap<string, ChangedPostImage>;
+
+type EditSagaVerification = Readonly<{
+  /** Criteria that keep the Turn from completing. */
+  open: readonly string[];
+  /** Sagas whose files were changed after the edit. Not evidence, and not a failure. */
+  changed: readonly string[];
+  /** Sagas that looked right while a command was still running, so nothing was recorded. */
+  unconfirmed: readonly string[];
+  changedPaths: ChangedPostImages;
+}>;
+
+export type TurnCompletion = {
+  event: TurnEvent | ComparedTurnCompletion;
+  task: TaskSummary | null;
+  /** Edits the Turn completed without confirming, for the log. Absent when every edit held. */
+  unconfirmedEdits?: Readonly<{ changed: readonly string[]; unconfirmed: readonly string[] }>;
+};
+
 /** What one sealed operation says a single path should look like once the Saga has committed. */
 type SealedPathExpectation =
   | Readonly<{ path: string; kind: 'content'; contentHash: string | null }>
@@ -25580,26 +25717,69 @@ function ambiguousLegacyPostImagePaths(
 function turnPostImageVerifier(
   sagas: readonly EditSagaSnapshot[],
   observe: SealedObservationSource,
-): (saga: EditSagaSnapshot) => boolean {
-  const finalExpectations = new Map<string, SealedPathExpectation>();
+): Readonly<{
+  verdictOf: (saga: EditSagaSnapshot) => PostImageVerdict;
+  /** Filled as verdicts are asked for. */
+  changedPaths: ChangedPostImages;
+}> {
+  const finalExpectations = new Map<
+    string,
+    { expectation: SealedPathExpectation; sagaId: string; ordinal: number }
+  >();
   for (const saga of sagas)
-    for (const { operation } of saga.steps)
+    for (const { ordinal, operation } of saga.steps)
       for (const expectation of sealedPathExpectations(operation))
-        finalExpectations.set(expectation.path, expectation);
-  const observed = new Map<string, boolean>();
-  const satisfied = (path: string): boolean => {
-    const cached = observed.get(path);
+        finalExpectations.set(expectation.path, { expectation, sagaId: saga.id, ordinal });
+  const verdicts = new Map<string, PostImageVerdict>();
+  const changedPaths = new Map<string, ChangedPostImage>();
+  const verdictAt = (path: string): PostImageVerdict => {
+    const cached = verdicts.get(path);
     if (cached !== undefined) return cached;
-    const expectation = finalExpectations.get(path);
-    const holds = expectation === undefined ? false : expectationHolds(expectation, observe(path));
-    observed.set(path, holds);
-    return holds;
+    const final = finalExpectations.get(path);
+    const observation = observe(path);
+    const verdict =
+      final === undefined ? 'unobservable' : postImageVerdict(final.expectation, observation);
+    if (final !== undefined && verdict === 'changed')
+      changedPaths.set(path, {
+        sagaId: final.sagaId,
+        ordinal: final.ordinal,
+        actualHash: observation?.kind === 'file' ? observation.contentHash : null,
+      });
+    verdicts.set(path, verdict);
+    return verdict;
   };
-  return (saga) =>
-    saga.steps.length > 0 &&
-    saga.steps.every(({ operation }) =>
-      sealedPathExpectations(operation).every(({ path }) => satisfied(path)),
-    );
+  return Object.freeze({
+    changedPaths,
+    verdictOf: (saga: EditSagaSnapshot) => {
+      const paths = saga.steps.flatMap(({ operation }) =>
+        sealedPathExpectations(operation).map(({ path }) => verdictAt(path)),
+      );
+      if (paths.length === 0 || paths.includes('unobservable')) return 'unobservable';
+      return paths.includes('changed') ? 'changed' : 'holds';
+    },
+  });
+}
+
+/** Marks the diff entries whose final file completion found changed after the edit. */
+function markChangedPostImages(
+  saga: EditSagaSnapshot,
+  changedPaths: ChangedPostImages,
+): EditSagaSnapshot {
+  const changed = new Map(
+    [...changedPaths.values()]
+      .filter(({ sagaId }) => sagaId === saga.id)
+      .map(({ ordinal, actualHash }) => [ordinal, actualHash] as const),
+  );
+  if (changed.size === 0) return saga;
+  return {
+    ...saga,
+    diff: saga.diff.map((entry) => {
+      const actualHash = changed.get(entry.ordinal);
+      return actualHash === undefined
+        ? entry
+        : Object.freeze({ ...entry, status: 'external_drift' as const, actualHash });
+    }),
+  };
 }
 
 /**
@@ -25635,25 +25815,43 @@ function sealedPathExpectations(
 /**
  * Compares one sealed expectation with what was observed. Pure: the observation is made outside, so
  * a build that can pin the object it reads and one that can only name it produce the same verdict
- * from the same facts. A null observation is "could not be observed", which is never a pass.
+ * from the same facts. A null observation is "could not be observed", which is never a pass and
+ * never "changed" either.
  */
-function expectationHolds(
+function postImageVerdict(
   expectation: SealedPathExpectation,
   observation: SealedPostImageObservation | null,
-): boolean {
-  if (observation === null) return false;
-  switch (expectation.kind) {
-    case 'absent':
-      return observation.kind === 'absent';
-    case 'directory':
-      return observation.kind === 'directory';
-    default:
-      return (
-        expectation.contentHash !== null &&
-        observation.kind === 'file' &&
-        observation.contentHash === expectation.contentHash
-      );
+): PostImageVerdict {
+  if (observation === null) return 'unobservable';
+  if (expectation.kind !== 'content')
+    return observation.kind === expectation.kind ? 'holds' : 'changed';
+  // Nothing was sealed to compare with, so no observation can say whether the file changed.
+  if (expectation.contentHash === null) return 'unobservable';
+  return observation.kind === 'file' && observation.contentHash === expectation.contentHash
+    ? 'holds'
+    : 'changed';
+}
+
+/**
+ * Why a sealed path could not be observed, when the reason is only that a directory above it is
+ * gone (`rm -rf` of a scratch folder). Each prefix is observed through the same pinned session, so
+ * a parent that became a link is not mistaken for a missing one: only "this component is absent"
+ * counts, and anything else stays unobservable.
+ */
+function removedAncestorObservation(
+  session: SealedPostImageSession,
+  segments: readonly string[],
+): SealedPostImageObservation | null {
+  try {
+    for (let length = 1; length < segments.length; length += 1) {
+      const { kind } = session.observe(segments.slice(0, length));
+      if (kind === 'absent') return Object.freeze({ kind: 'absent' });
+      if (kind !== 'directory') return null;
+    }
+  } catch {
+    // Not observable either.
   }
+  return null;
 }
 
 /**
@@ -25666,14 +25864,22 @@ function expectationHolds(
  * ends. Node has no `openat`; `observeSealedPostImage` exists because of exactly this.
  */
 function pathSealedObservation(path: string): SealedPostImageObservation | null {
-  if (!parentChainIsUnchanged(path)) return null;
+  if (!parentChainIsUnchanged(path)) {
+    // A parent that is simply gone takes the file with it, as long as what is left above it is
+    // still the sealed chain.
+    let missing = dirname(path);
+    if (statKindOf(missing) !== 'absent') return null;
+    while (statKindOf(dirname(missing)) === 'absent') missing = dirname(missing);
+    return parentChainIsUnchanged(missing) ? Object.freeze({ kind: 'absent' }) : null;
+  }
   const kind = statKindOf(path);
   if (kind === 'unknown') return null;
   if (kind === 'absent') return Object.freeze({ kind: 'absent' });
   if (kind === 'directory') return Object.freeze({ kind: 'directory' });
   const bytes = readVerifiablePostImage(path);
+  // Unreadable, oversized, linked or still being written: this reader cannot say which.
   return bytes === null
-    ? Object.freeze({ kind: 'other' })
+    ? null
     : Object.freeze({
         kind: 'file',
         contentHash: createHash('sha256').update(bytes).digest('hex'),
