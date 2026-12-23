@@ -103,7 +103,13 @@ describe('what a Leader has been handed', () => {
       const harness = managedHarness(coordinator, surfaced);
       harness.startTurn(context('turn-team'), 'claude', { teamTools: true });
       const call = (callId: string, content: string) => {
-        vi.mocked(coordinator.get).mockReturnValue({ content } as never);
+        vi.mocked(coordinator.get).mockReturnValue({
+          team: { id: content, state: 'active', leaderAgentId: 'leader-1' },
+          workers: [],
+          messages: [],
+          executions: [],
+          missions: [],
+        } as never);
         vi.mocked(coordinator.listWorkerReports).mockReturnValue([
           { sourceAgentId: 'worker-1', seq: 1, content, executionId: null, attemptId: null },
         ] as never);

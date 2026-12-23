@@ -432,7 +432,8 @@ export const VIEW_IMAGE_TOOL = createToolDefinition({
   priority: 10,
   workspaceBinding: { kind: 'any' },
   providerCompatibility: ['*'],
-  description: 'Read one bounded PNG, JPEG, or WebP image from the selected Workspace.',
+  description:
+    'Look at a PNG, JPEG, or WebP image in the Workspace (path, optional rootId, up to 5 MiB), for example a screenshot taken to check a page or a game.',
   maxOutputBytes: 8 * 1024 * 1024,
 });
 
@@ -1663,7 +1664,18 @@ export class ManagedCodingHarness {
     });
     if (teamResultSource !== undefined)
       assertTeamResultPath(teamResultSource, root.path, request.path, guard);
-    if (kind === 'read') {
+    // A picture's content cannot be scanned for secrets, so its name decides.
+    if (
+      kind === 'view-image' &&
+      [request.path, guard.resolvedPath].some(
+        (path) => assessProviderDisclosure('', path).classification !== 'safe',
+      )
+    )
+      throw new WorkspaceToolRejection(
+        'SENSITIVE_IMAGE',
+        '名前から秘密の情報と見られるため、この画像は AI に渡しません。',
+      );
+    if (kind === 'read' || kind === 'view-image') {
       // Disclosure classification itself reads the file before the approval card is prepared.
       const mayRead = this.deps.workspaceReadFilter?.(context, guard);
       if (mayRead && (!mayRead(guard.resolvedPath) || !mayRead(resolve(root.path, request.path))))
@@ -2656,6 +2668,12 @@ async function viewWorkspaceImage(input: PreparedWorkspaceInput): Promise<{
   const handle = await openGuardedExistingFile(input.guard, 'read');
   try {
     const stat = await handle.stat();
+    // As in `read_file`: a second name of the same file can be outside the Workspace.
+    if (stat.nlink !== 1)
+      throw new WorkspaceToolRejection(
+        'HARDLINK_READ_DENIED',
+        'Reading multiply-linked files is not allowed',
+      );
     if (stat.size < 1 || stat.size > MAX_IMAGE_BYTES)
       throw new WorkspaceToolRejection(
         'IMAGE_SIZE_UNSUPPORTED',

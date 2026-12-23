@@ -25,6 +25,7 @@ import {
   type ToolDefinition,
 } from '@sprint-coder/domain';
 import type { ToolBroker } from './tool-broker';
+import { TEAM_STATUS_SECTIONS, teamStatusSummary, teamWorkerStatus } from './team-status';
 import { whenToolResultDelivered } from './tool-result-delivery';
 import type { TeamBatchAssignmentOutcome, TeamCoordinator } from './team-coordinator';
 import { digestCanonical } from './context-compiler';
@@ -263,7 +264,15 @@ export const TEAM_CANCEL_EXECUTION_TOOL = teamToolDefinition(
   ['executionId'],
 );
 
-export const TEAM_GET_STATUS_TOOL = teamToolDefinition('team_get_status', 'get-status', {}, []);
+export const TEAM_GET_STATUS_TOOL = teamToolDefinition(
+  'team_get_status',
+  'get-status',
+  {
+    workerId: { type: 'string' },
+    section: { type: 'string', enum: [...TEAM_STATUS_SECTIONS] },
+  },
+  [],
+);
 
 export const TEAM_WAIT_EVENTS_TOOL = teamToolDefinition(
   'team_wait_events',
@@ -333,7 +342,7 @@ export const TEAM_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   team_steer_execution: '自分の配下で実行中または待機中のexecutionへ修正指示を送ります。',
   team_cancel_execution: '自分の配下のexecutionを取り消します。',
   team_get_status:
-    '現在のTeam階層、Agent、execution、待機状態を取得します。waitingForWorkerは同じWorkerの先行実行待ち、workerQueueDepthはそのWorkerを待っている実行件数です。Manager/Workerには権限内の祖先・自分の配下だけが返ります。',
+    '現在のTeamの要点（担当ごとの状態、execution、最後の報告の要旨、次にすべき事）を取得します。1人の詳しい中身はworkerIdを付けて取ります。sectionはoverview（既定。作業の履歴、変更ファイル、最後の報告）、output（liveOutput）、messages（指示と報告の全文）です。waitingForWorkerは同じWorkerの先行実行待ち、workerQueueDepthはそのWorkerを待っている実行件数です。Manager/Workerには権限内の祖先・自分の配下だけが返ります。',
   team_wait_events: '指定cursor以降の配下Worker報告を取得します。',
   team_wait_reports: '配下Workerの新しい完了報告を待ちます。',
   team_send_message: '同じTeamのAgentへ監査される直接messageを送信します。',
@@ -686,7 +695,12 @@ const steerExecutionArgsSchema = z
   })
   .strict();
 const cancelExecutionArgsSchema = z.object({ executionId: z.string().min(1).max(128) }).strict();
-const getStatusArgsSchema = z.object({}).strict();
+const getStatusArgsSchema = z
+  .object({
+    workerId: z.string().min(1).max(128).optional(),
+    section: z.enum(TEAM_STATUS_SECTIONS).optional(),
+  })
+  .strict();
 const waitEventsArgsSchema = z.object({ cursor: z.number().int().min(0).optional() }).strict();
 const waitArgsSchema = z.object({}).strict();
 const stopArgsSchema = z.object({ workerId: z.string().min(1).max(128) }).strict();
@@ -1493,14 +1507,43 @@ async function runTeamTool(
       }
     }
     case 'team_get_status': {
-      getStatusArgsSchema.parse(args);
-      if (options.requesterAgentId !== undefined)
-        return { ok: true, team: coordinator.getForAgent(taskId, options.requesterAgentId) };
-      const result = { ok: true, team: coordinator.get(taskId) };
-      const { onOutcomesSurfaced } = options;
-      if (onOutcomesSurfaced === undefined) return result;
-      // 状態には、ここまでの作業の結果が全部入る。読むのと同じ同期の処理で番号を取る。
-      const seqs = coordinator.latestTeamSeqs(taskId);
+      const request = getStatusArgsSchema.parse(args);
+      const { onOutcomesSurfaced, requesterAgentId } = options;
+      const detail =
+        requesterAgentId === undefined
+          ? coordinator.get(taskId)
+          : coordinator.getForAgent(taskId, requesterAgentId);
+      if (request.workerId === undefined && request.section !== undefined)
+        return {
+          ok: false,
+          error: 'InvalidArguments',
+          message: 'sectionはworkerIdと一緒に指定してください。',
+        };
+      if (detail === null) return { ok: true, team: null };
+      if (request.workerId !== undefined) {
+        const worker = teamWorkerStatus(detail, request.workerId, request.section ?? 'overview');
+        return worker === null
+          ? {
+              ok: false,
+              error: 'WorkerNotFound',
+              message:
+                'そのworkerIdの担当は見つかりません。引数なしのteam_get_statusでIDを確かめてください。',
+            }
+          : { ok: true, worker };
+      }
+      const { unseenReportSeq, showsSilentFailures, team } = teamStatusSummary(
+        detail,
+        requesterAgentId,
+      );
+      const result = { ok: true, team };
+      if (requesterAgentId !== undefined || onOutcomesSurfaced === undefined) return result;
+      // 要点に出していない報告は、見せたことにしない。読むのと同じ同期の処理で番号を取る。
+      const latest = coordinator.latestTeamSeqs(taskId);
+      const seqs = {
+        messageSeq: latest.messageSeq,
+        activitySeq: showsSilentFailures ? latest.activitySeq : 0,
+        ...(unseenReportSeq === 0 ? {} : { afterSeq: unseenReportSeq }),
+      };
       return whenToolResultDelivered(result, () => onOutcomesSurfaced(seqs));
     }
     case 'team_wait_events': {

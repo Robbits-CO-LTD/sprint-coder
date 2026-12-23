@@ -494,6 +494,9 @@ describe('executeTeamTool routing', () => {
       ok: true,
       team: null,
     });
+    expect(
+      await executeTeamTool(coordinator, 'task-1', 'team_get_status', { section: 'output' }),
+    ).toMatchObject({ ok: false, error: 'InvalidArguments' });
     await executeTeamTool(coordinator, 'task-1', 'team_wait_events', { cursor: 7 });
     expect(coordinator.listWorkerReports).toHaveBeenCalledWith('task-1', 7, undefined);
   });

@@ -321,8 +321,15 @@ const TOOLS = [
   },
   {
     name: 'team_get_status',
-    description: 'Get the current authority-scoped Team snapshot. Manager and Worker callers cannot inspect sibling branches.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description: 'Get the gist of the current Team within your authority: each Worker with its state, executions and last report, and what to do next. For one Worker in detail pass workerId, and section: overview (default: execution history, changed files, last report), output (its live output) or messages (instructions and reports in full).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workerId: { type: 'string' },
+        section: { type: 'string', enum: ['overview', 'output', 'messages'] },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: 'team_wait_events',
