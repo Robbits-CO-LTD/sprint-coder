@@ -100,6 +100,11 @@ function executionGist(execution: Execution) {
     stoppedByLimit: limit?.stopped?.kind,
     awaitingAnswer: execution.awaitingAnswer,
     noMovement: execution.noMovement,
+    // 始まっていない仕事だけ、何を待っているかを出す。
+    waitsFor:
+      execution.state === 'assigned' || execution.state === 'queued'
+        ? execution.dependsOn?.filter(({ kind, state }) => kind !== 'order' && state !== 'done')
+        : undefined,
   });
 }
 
@@ -121,7 +126,12 @@ function nextSteps(detail: TeamDetail, viewerId: string): string[] {
   const open = own.filter(({ state }) => !ENDED_EXECUTIONS.has(state));
   const waiting = open.filter(({ state }) => state === 'waiting_resume');
   const held = waiting.filter(({ limit }) => limit?.stopped != null).length;
-  const working = open.length - waiting.length;
+  const blocked = open.filter(
+    ({ state, dependsOn }) =>
+      (state === 'assigned' || state === 'queued') &&
+      dependsOn?.some((wait) => wait.state === 'blocked'),
+  ).length;
+  const working = open.length - waiting.length - blocked;
   const failed = [...latest.values()].filter(({ state }) => state === 'failed').length;
   const idle = detail.workers.filter(
     ({ id, parentAgentId, state }) =>
@@ -138,6 +148,9 @@ function nextSteps(detail: TeamDetail, viewerId: string): string[] {
       ? `再開待ちが${waiting.length - held}件。途中の成果を確かめ、team_resume_execution（Missionはteam_resume_mission）で続ける。`
       : null,
     failed > 0 ? `最後の作業が失敗した担当が${failed}人。報告で理由を確かめる。` : null,
+    blocked > 0
+      ? `前の仕事が失敗か取り消しで始められない作業が${blocked}件。前の仕事を同じ指示で頼み直すか、取り消して割り当て直す。`
+      : null,
     idle > 0 ? `まだ作業の無い担当が${idle}人。割り当てるか、停止する。` : null,
     working > 0
       ? `動いているか順番待ちの作業が${working}件。team_wait_reportsで報告を待つ。`

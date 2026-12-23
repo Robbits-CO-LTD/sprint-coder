@@ -8,6 +8,10 @@ export const TEAM_ASSIGN_TASKS_MAX = TEAM_DEFAULT_CONCURRENT_EXECUTIONS;
 export const TEAM_EXPECTED_MINUTES_DESCRIPTION =
   'Optional estimate in minutes. Work past it is never stopped: the user sees that it takes longer than expected and you are told once. Set it for work you expect to be long.';
 
+/** `dependsOn`（任意）の説明。API と CLI の道具の両方で使う。 */
+export const TEAM_DEPENDS_ON_DESCRIPTION =
+  'Optional. Work that must complete first; this one waits and then starts by itself. kind: artifact, same-place, or order (record only, never waits). In team_assign_tasks, assignment is the 0-based index in the same call instead of executionId.';
+
 /** The most bytes of unparsed request the Team MCP bridge holds before it drops the connection. */
 export const TEAM_BRIDGE_MAX_REQUEST_BYTES = 1024 * 1024;
 

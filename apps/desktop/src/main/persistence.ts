@@ -15,6 +15,12 @@ import {
 } from './team-auto-continue-guidance';
 import { TeamMailStore } from './team-mail-store';
 import { TEAM_MESSAGE_MIGRATION } from './team-message-migration';
+import {
+  teamDependencyViews,
+  type TeamDependencyInput,
+  type TeamDependencyRecord,
+  type TeamDependencyView,
+} from './team-dependencies';
 import { UNVERIFIED_EVIDENCE_PREFIX, unverifiedCriteriaOf } from './team-worker-criteria';
 import { goalResumeText } from './goal-resume';
 import { goalReportSchema, type GoalReport, PROJECT_FOLDER_LIMIT } from '@sprint-coder/contracts';
@@ -1677,6 +1683,9 @@ const COMPUTER_USE_AUDIT_CANDIDATE_SQL = `
     SELECT RAISE(ABORT, 'computer action audit approval correlation is write-once');
   END;
 `;
+
+/** 仕事の依存の表。ほかの変更と番号が重なった時は、ここだけを直す。 */
+const TEAM_DEPENDENCY_MIGRATION_VERSION = 121;
 
 const migrations = [
   {
@@ -5127,6 +5136,23 @@ const migrations = [
     `,
   },
   TEAM_MESSAGE_MIGRATION,
+  {
+    // 仕事の依存。`told_at` は、始められないことを Leader に 1 回知らせた時刻。
+    version: TEAM_DEPENDENCY_MIGRATION_VERSION,
+    checksum: `team-execution-dependencies-v${TEAM_DEPENDENCY_MIGRATION_VERSION}`,
+    sql: `
+      CREATE TABLE team_execution_dependencies (
+        execution_id TEXT NOT NULL REFERENCES team_executions(id) ON DELETE CASCADE,
+        depends_on_execution_id TEXT NOT NULL
+          REFERENCES team_executions(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('artifact', 'same-place', 'order')),
+        reason TEXT CHECK (reason IS NULL OR length(reason) <= 200),
+        told_at TEXT,
+        PRIMARY KEY (execution_id, depends_on_execution_id),
+        CHECK (execution_id <> depends_on_execution_id)
+      );
+    `,
+  },
 ];
 
 /**
@@ -6030,6 +6056,7 @@ export interface PersistenceClient {
     instruction: string;
     accessMode?: TeamMissionAccess;
     expectedMinutes?: number;
+    dependencies?: readonly TeamDependencyInput[];
     now: string;
     contextOwner?: { type: ContextSealOwnerType; id: string };
   }): TeamExecutionRecord;
@@ -6046,6 +6073,9 @@ export interface PersistenceClient {
     now: string,
   ): readonly TeamExecutionRecord[];
   listTeamExecutions(teamId: string): readonly TeamExecutionRecord[];
+  /** 待つ側の ID ごとの、依存の今の状態。依存の無い Team では空。 */
+  getTeamDependencyViews(teamId: string): ReadonlyMap<string, readonly TeamDependencyView[]>;
+  silenceTeamDependencyWaiters(teamId: string, executionIds: readonly string[], now: string): void;
   listQueuedTeamExecutions(teamId: string): readonly TeamExecutionRecord[];
   getTeamExecutionDispatch(executionId: string): TeamExecutionDispatchRecord;
   listUnverifiedTeamCriteria(teamId: string): ReadonlyMap<string, readonly string[]>;
@@ -11229,6 +11259,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
     instruction: string;
     accessMode?: TeamMissionAccess;
     expectedMinutes?: number;
+    dependencies?: readonly TeamDependencyInput[];
     now: string;
     contextOwner?: { type: ContextSealOwnerType; id: string };
   }): TeamExecutionRecord {
@@ -11286,6 +11317,17 @@ export class SqlitePersistenceClient implements PersistenceClient {
           throw new Error('Parent context seal belongs to another Task');
         this.cloneContextSealInTransaction(parent, id);
       }
+      for (const { executionId, kind, reason } of input.dependencies ?? []) {
+        if (this.getTeamExecution(executionId).teamId !== team.id)
+          throw new Error('Execution dependencies must belong to the same Team');
+        this.db
+          .prepare(
+            `INSERT INTO team_execution_dependencies(
+               execution_id, depends_on_execution_id, kind, reason
+             ) VALUES (?, ?, ?, ?)`,
+          )
+          .run(id, executionId, kind, reason ?? null);
+      }
       this.recordTeamV2Activity({
         teamId: team.id,
         type: 'task_assigned',
@@ -11301,6 +11343,79 @@ export class SqlitePersistenceClient implements PersistenceClient {
       });
       return this.getTeamExecution(id);
     })();
+  }
+
+  getTeamDependencyViews(teamId: string): ReadonlyMap<string, readonly TeamDependencyView[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT d.execution_id AS executionId, d.depends_on_execution_id AS dependsOnId,
+           d.kind, d.reason
+         FROM team_execution_dependencies d
+         JOIN team_executions e ON e.id = d.execution_id
+         WHERE e.team_id = ? ORDER BY d.rowid`,
+      )
+      .all(teamId) as TeamDependencyRecord[];
+    return rows.length === 0
+      ? new Map()
+      : teamDependencyViews(this.listTeamExecutions(teamId), rows);
+  }
+
+  /**
+   * 利用者が `executionIds` の作業を止める前に呼ぶ。それを待つ仕事（その先で待つ仕事も）は、知らせた扱いに
+   * して Leader を起こさない。人が止めた後に、アプリから勝手に始めないため。
+   */
+  silenceTeamDependencyWaiters(teamId: string, executionIds: readonly string[], now: string): void {
+    const views = this.getTeamDependencyViews(teamId);
+    if (views.size === 0) return;
+    const stopped = new Set(executionIds);
+    for (const id of executionIds)
+      for (const step of this.getTeamMissionForExecution(id)?.steps ?? [])
+        stopped.add(step.executionId);
+    const tell = this.db.prepare(
+      `UPDATE team_execution_dependencies SET told_at = ?
+       WHERE execution_id = ? AND told_at IS NULL`,
+    );
+    // Set は、回している間に足した物も順に回る。
+    for (const id of stopped)
+      for (const [waiterId, waits] of views)
+        if (
+          !stopped.has(waiterId) &&
+          waits.some((wait) => wait.kind !== 'order' && wait.executionId === id)
+        ) {
+          stopped.add(waiterId);
+          tell.run(now, waiterId);
+        }
+  }
+
+  /** 前の仕事が失敗・取り消しになって始められない仕事。Manager が頼んだ物も Leader に知らせる。 */
+  private blockedTeamExecutions(teamId: string): readonly Readonly<{
+    id: string;
+    waitsFor: string;
+    endedAs: string;
+    told: boolean;
+    byManager: boolean;
+  }>[] {
+    const views = this.getTeamDependencyViews(teamId);
+    if (views.size === 0) return [];
+    const untold = this.db.prepare(
+      'SELECT 1 FROM team_execution_dependencies WHERE execution_id = ? AND told_at IS NULL',
+    );
+    const { leaderAgentId } = this.getTeam(teamId);
+    return this.listTeamExecutions(teamId).flatMap((execution) => {
+      if (execution.state !== 'assigned' && execution.state !== 'queued') return [];
+      const blocked = views.get(execution.id)?.find(({ state }) => state === 'blocked');
+      return blocked?.endedAs === undefined
+        ? []
+        : [
+            {
+              id: execution.id,
+              waitsFor: blocked.executionId,
+              endedAs: blocked.endedAs,
+              told: untold.get(execution.id) === undefined,
+              byManager: execution.createdByAgentId !== leaderAgentId,
+            },
+          ];
+    });
   }
 
   addTeamExecutionWorkedTime(executionId: string, workedMs: number, now: string): boolean {
@@ -17510,7 +17625,10 @@ ${stopNotice}`,
     if (selection.modelSelection.connectionId === null && selection.runtimeKind === 'mock')
       return idle;
     // 上限で止まった物だけが残る時は、利用者の番。Leader を起こしても、上げられず、続けられない。
-    const settled = this.pendingLeaderOutcomes(team).some(({ limited }) => !limited);
+    // 始められなくなった仕事は、1 回だけ起こす理由になる。
+    const settled =
+      this.pendingLeaderOutcomes(team).some(({ limited }) => !limited) ||
+      (team.state === 'active' && this.blockedTeamExecutions(team.id).some(({ told }) => !told));
     // 担当が動いていても起こす理由。見込みの超過・担当からの質問・声をかけても動きが無い担当。
     const late =
       this.untoldOverdueExecutions(team.id, team.leader_agent_id).length > 0 ||
@@ -17598,6 +17716,15 @@ ${stopNotice}`,
         this.holdTeamAutoContinue(taskId, status.hold, { keepExisting: true });
       const { activitySeq } = this.getLatestTeamSeqs(taskId);
       if (status.state !== 'ready') return { status, started: null, activitySeq };
+      const woken = this.teamRowForTask(taskId);
+      if (woken !== null)
+        for (const { id } of this.blockedTeamExecutions(woken.id))
+          this.db
+            .prepare(
+              `UPDATE team_execution_dependencies SET told_at = ?
+               WHERE execution_id = ? AND told_at IS NULL`,
+            )
+            .run(new Date().toISOString(), id);
       if (status.goalWaitingSince !== null) {
         const goalTurnId = this.getTaskRow(taskId).goal_turn_id;
         const goal = goalTurnId === null ? null : this.continueGoalAfterTurn(taskId, goalTurnId);
@@ -23241,8 +23368,11 @@ ${stopNotice}`,
         )
         .all(turnId, team.id, team.leader_agent_id) as TeamExecutionRow[]
     ).map((row) => this.toTeamExecution(row));
+    const blocked = this.blockedTeamExecutions(team.id);
+    const blockedIds = new Set(blocked.map(({ id }) => id));
     const working = executions.filter(
       ({ id, state }) =>
+        !blockedIds.has(id) &&
         !['completed', 'failed', 'canceled', 'waiting_resume', 'assigned'].includes(state) &&
         (state !== 'queued' || this.getTeamMissionForExecution(id)?.mode !== 'graph'),
     ).length;
@@ -23272,10 +23402,11 @@ ${stopNotice}`,
       outcomes.length > 0 ||
       working > 0 ||
       overdue.length > 0 ||
+      blocked.length > 0 ||
       unverified.length > 0 ||
       attention.questions.length > 0 ||
       attention.stalled.length > 0
-      ? teamAutoContinueGuidance(outcomes, working, overdue, unverified, attention)
+      ? teamAutoContinueGuidance(outcomes, working, overdue, unverified, attention, blocked)
       : null;
   }
 
