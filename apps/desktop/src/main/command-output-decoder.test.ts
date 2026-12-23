@@ -152,8 +152,27 @@ describe('createCommandOutputDecoder', () => {
       expect(decode(chunks)).toBe('表table 予password 行password=1234\n');
   });
 
+  it('hides a secret after any number of such characters, in either reading', () => {
+    const value = 'a1B2c3D4e5F6g7H8';
+    const many = Buffer.from('977070'.repeat(1_000), 'hex');
+    // 行password=… (a whole character) and a character cut before `password=…`.
+    for (const lead of ['8d73', '97', 'e6'])
+      for (const separator of ['', '\n']) {
+        const data = Buffer.concat([
+          many,
+          Buffer.from(separator + ' '),
+          Buffer.from(lead, 'hex'),
+          Buffer.from(`password=${value}\n`),
+        ]);
+        const redactor = createStreamingSecretRedactor();
+        const text = redactor.write(decode([data])) + redactor.end();
+        expect(text).toContain('password=[REDACTED]');
+        expect(text).not.toContain(value);
+      }
+  });
+
   it('stays fast on output made of such characters', () => {
-    const data = Buffer.concat(Array(40_000).fill(Buffer.from('97' + '7070', 'hex')) as Buffer[]);
+    const data = Buffer.from('977070'.repeat(40_000), 'hex');
     const started = performance.now();
     decode([data]);
     expect(performance.now() - started).toBeLessThan(5_000);
