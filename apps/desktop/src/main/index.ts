@@ -97,6 +97,7 @@ import {
 } from '../window-theme';
 import { isZoomPercent, zoomShortcut } from '../window-zoom';
 import { readStoredTheme, saveStoredTheme } from './window-theme-store';
+import { configureWindowsSandboxTools } from './windows-sandbox-tools';
 import { createRendererCrashRecovery } from './renderer-crash-recovery';
 import {
   initializeUserConfig,
@@ -248,6 +249,7 @@ if (squirrelStartup || !hasLock) {
         app.getPath('userData'),
       );
       nativeSafeFs = loadNativeSafeFs({ lockDirectoryPath: nativeSafeFsLockDirectory });
+      configureWindowsSandboxTools(join(app.getPath('userData'), 'sandbox-tools'));
       const databasePath = join(app.getPath('userData'), 'sprint-coder.sqlite3');
       const configHome = userConfigHome();
       try {

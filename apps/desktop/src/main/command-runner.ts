@@ -3,7 +3,6 @@ import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_pro
 import { readFileSync } from 'node:fs';
 import { stat, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { StringDecoder } from 'node:string_decoder';
 import {
   basename,
   dirname,
@@ -71,6 +70,13 @@ import {
 import { sandboxRunnerPath, verifySandboxRunnerDigest } from './sandbox-runner';
 import { sandboxNodeOptions } from './sandbox-node-pipe-guard';
 import { bundledMacNodePath } from './macos-bundled-node';
+import { createCommandOutputDecoder, windowsConsoleEncoding } from './command-output-decoder';
+import {
+  sandboxedProgramNotice,
+  unknownCommandNames,
+  windowsSandboxShellLine,
+} from './windows-sandbox-shell';
+import { windowsSandboxToolsDirectory } from './windows-sandbox-tools';
 import { GIT_INSTALL_GUIDANCE, GITHUB_CLI_INSTALL_GUIDANCE } from './git-install-guidance';
 import type { WindowsExecutableFileVersion } from './windows-pe-version';
 
@@ -1361,6 +1367,10 @@ export class CommandRunner {
   }
 
   async run(spec: ExecutionSpec, options: RunOptions = {}): Promise<CommandResult> {
+    // Read once per app start, before the checks below: the first copy of Node takes seconds, in
+    // which nothing that was checked may change and a stop must still take effect.
+    const legacyEncoding = await windowsConsoleEncoding();
+    const sandboxTools = await this.windowsSandboxTools(spec, options);
     const executionImage = await this.revalidate(
       spec,
       this.sandboxed ? options.desktopControlWorkspaceRoots : undefined,
@@ -1504,7 +1514,12 @@ export class CommandRunner {
         process.platform === 'win32'
           ? windowsCommandEnvironment(
               envDelta,
-              executionImage.environment,
+              sandboxTools === null
+                ? executionImage.environment
+                : {
+                    ...executionImage.environment,
+                    PATH: [envDelta['PATH'], sandboxTools].filter(Boolean).join(delimiter),
+                  },
               sandboxExecutable !== null,
             )
           : buildEnvironment(envDelta, launchImage.environment);
@@ -1578,6 +1593,14 @@ export class CommandRunner {
       if (child.pid === undefined)
         throw new CommandRunnerError('SPAWN_FAILED', 'Command process did not receive a PID');
       if (process.platform === 'win32') {
+        const shell =
+          sandboxExecutable === null || preparedIdentity.shellLine === undefined
+            ? null
+            : windowsSandboxShellLine(
+                spec.argv.at(-1)!,
+                preparedIdentity.pathGuard.workspacePath,
+                launchCwd,
+              );
         try {
           assignProcessToOwnedJob(child.pid, executionId);
           // A descendant may keep stdout/stderr open after the wrapper exits. Waiting for
@@ -1612,11 +1635,11 @@ export class CommandRunner {
                       command: [
                         executionImage.launchPath,
                         ...executionImage.argvPrefix,
-                        ...spec.argv,
+                        ...(shell === null ? spec.argv : [...spec.argv.slice(0, -1), shell.line]),
                       ],
                     }),
               cwd: launchCwd,
-              env: commandEnvironment,
+              env: { ...commandEnvironment, ...shell?.environment },
             }),
           );
         } catch (error) {
@@ -1769,7 +1792,16 @@ export class CommandRunner {
         byteLength: number;
         sealed?: boolean;
       }[] = [];
-      const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
+      const decoders = {
+        stdout: createCommandOutputDecoder(legacyEncoding),
+        stderr: createCommandOutputDecoder(legacyEncoding),
+      };
+      // The latest diagnostics of a sandboxed Windows shell line, searched once it has ended.
+      const watchUnknownPrograms =
+        process.platform === 'win32' &&
+        sandboxExecutable !== null &&
+        preparedIdentity.shellLine !== undefined;
+      let diagnostics = '';
       const sanitizers: Record<'stdout' | 'stderr', TerminalOutputSanitizer> = {
         stdout: sanitizeTerminalOutput.createStream(),
         stderr: sanitizeTerminalOutput.createStream(),
@@ -1875,7 +1907,10 @@ export class CommandRunner {
       };
       const ingest = (stream: 'stdout' | 'stderr', data: Buffer): void => {
         const decoded = decoders[stream].write(data);
-        queueText(stream, redactors[stream].write(sanitizers[stream].write(decoded)));
+        const text = redactors[stream].write(sanitizers[stream].write(decoded));
+        if (watchUnknownPrograms && stream === 'stderr')
+          diagnostics = (diagnostics + text).slice(-32 * 1024);
+        queueText(stream, text);
       };
       outputConsumer = ingest;
       for (const buffered of bufferedOutput) ingest(buffered.stream, buffered.data);
@@ -1901,6 +1936,10 @@ export class CommandRunner {
             sanitizers.stderr.write(decoders.stderr.end()) + sanitizers.stderr.end(),
           ) + redactors.stderr.end(),
         );
+        for (const name of unknownCommandNames(diagnostics)) {
+          const notice = await sandboxedProgramNotice(name, spec.envDelta['PATH'] ?? '');
+          if (notice !== null) queueText('stderr', notice);
+        }
         await flush();
         // No more durable chunks can follow. Give each remaining stream one cursor so polls
         // after the last persisted batch can still return the final diagnostics exactly once.
@@ -2064,6 +2103,42 @@ export class CommandRunner {
       }
       if (!retainedExecutionImage) await executionImage.close();
     }
+  }
+
+  /** A folder with a Node.js the Windows sandbox can read, or null (see windows-sandbox-tools). */
+  private async windowsSandboxTools(
+    spec: ExecutionSpec,
+    options: RunOptions,
+  ): Promise<string | null> {
+    const identity = issuedSpecs.get(spec);
+    if (
+      identity === undefined ||
+      options.signal?.aborted ||
+      process.platform !== 'win32' ||
+      !this.sandboxed ||
+      identity.mode === 'full' ||
+      identity.mode === 'escalated' ||
+      options.desktopControlWorkspaceRoots !== undefined ||
+      (spec.argv.length === 1 && spec.argv[0] === '--version')
+    )
+      return null;
+    const roots = [identity.pathGuard.workspacePath, ...identity.workspaceRoots];
+    const node = await resolveBareExecutable('node', spec.envDelta)
+      .then(async (path) =>
+        outsideWorkspaceRoots(path, roots) && outsideWorkspaceRoots(await realpath(path), roots)
+          ? path
+          : null,
+      )
+      .catch(() => null);
+    // After a stop the copy goes on in the background for the next command.
+    let stop = (): void => undefined;
+    const stopped = new Promise<null>((resolve) => (stop = () => resolve(null)));
+    options.signal?.addEventListener('abort', stop, { once: true });
+    if (options.signal?.aborted) stop();
+    const directory = await Promise.race([windowsSandboxToolsDirectory(node), stopped]);
+    options.signal?.removeEventListener('abort', stop);
+    // A command may write in its Workspace, so nothing kept there can be trusted on PATH.
+    return directory !== null && outsideWorkspaceRoots(directory, roots) ? directory : null;
   }
 
   /**
@@ -2732,6 +2807,9 @@ export function windowsCommandEnvironment(
           ...internal,
           NODE_OPTIONS: sandboxNodeOptions(),
           SPRINT_CODER_SANDBOX_NODE_PIPE_GUARD: '1',
+          // npm runs a package's install script through pipes, which today's Node cannot create in
+          // the sandbox (Issue #734). In the foreground it shares npm's own output instead.
+          npm_config_foreground_scripts: 'true',
         }
       : internal,
   );
