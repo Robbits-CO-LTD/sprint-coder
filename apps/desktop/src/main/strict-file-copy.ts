@@ -1,4 +1,5 @@
 import { isAlias, isPair, isScalar, isSeq, parseAllDocuments, visit } from 'yaml';
+import { CREDENTIAL_NAME } from './secret-redactor';
 
 /**
  * The copy of a file known to hold a secret that is handed over without asking anyone.
@@ -9,8 +10,12 @@ import { isAlias, isPair, isScalar, isSeq, parseAllDocuments, visit } from 'yaml
  * whose format is not known here, or that does not read as its format to the end, gives no copy.
  */
 export function strictFileCopy(text: string, path: string): StrictCopy | undefined {
+  return attempt(() => copyOf(text, path));
+}
+
+function attempt(copy: () => StrictCopy | undefined): StrictCopy | undefined {
   try {
-    return copyOf(text, path);
+    return copy();
   } catch (error) {
     // Nested deeper than the stack.
     if (error instanceof Unreadable || error instanceof RangeError) return undefined;
@@ -18,11 +23,64 @@ export function strictFileCopy(text: string, path: string): StrictCopy | undefin
   }
 }
 
+/**
+ * The same for the source of a game or a site, where only a file without a value after any name of a
+ * credential has a copy at all (`valuelessIn`): the texts elsewhere in it are masked as well.
+ */
+export function valuelessFileCopy(text: string, path: string): StrictCopy | undefined {
+  const extension = extensionOf(path);
+  if (Object.hasOwn(VALUELESS_LANGUAGES, extension))
+    return attempt(() => ({
+      text: new CodeCopy(withoutNames(text), extension, VALUELESS_LANGUAGES[extension]!)
+        .copy()
+        .replace(HIDDEN_NAME, MASK),
+      code: true,
+    }));
+  if (/^(?:unity|prefab|asset|mat|meta)$/u.test(extension)) return assetCopy(text);
+  return extension === 'asmdef' ? strictFileCopy(text, 'a.json') : undefined;
+}
+
+const NAMED_LINE = new RegExp(`(${CREDENTIAL_NAME}[^\\w\\n]{0,6}[:=]\\s*)([^\\n]*)`, 'giu');
+const HIDDEN_NAME = /(?<!\w)REDACTED_NAME(?!\w)/gu;
+/** A keyword, a type of the language, a name that says no more than the one before it. */
+const KNOWN_NAME = new RegExp(
+  `^(?:nil|null|true|false|and|or|not|if|then|else|do|end|return|pass|in|as|new|await|function|local|int|float|bool|void|str|string|String|StringName|Variant|Array|Dictionary|Node|Label|LineEdit|PackedScene|self|this|source|exports|text|value|(?:_|get|set|add|new|generate|create)*${CREDENTIAL_NAME}s?)$`,
+  'iu',
+);
+
+/**
+ * The text with a mark for each bare word after the name of a credential, on its line. It was only
+ * taken for the name of something, so none stays but that of a function, a field or a known type.
+ */
+const withoutNames = (text: string): string =>
+  text.replace(
+    NAMED_LINE,
+    (_, name: string, rest: string) =>
+      name +
+      rest.replace(
+        /(?<![\p{L}\p{N}_])[\p{L}_][\p{L}\p{N}_]*(?![\p{L}\p{N}_]|[ \t]*(?:\(|=(?!=)))/gu,
+        (word) => (KNOWN_NAME.test(word) ? word : 'REDACTED_NAME'),
+      ),
+  );
+
+/** An asset of Unity is YAML but for the lines between its objects. */
+function assetCopy(text: string): StrictCopy | undefined {
+  const parts = text
+    .split(
+      /^((?:%YAML 1\.1|%TAG !u! tag:unity3d\.com,2011:|--- !u!\d{1,10} &-?\d{1,20}(?: stripped)?)\r?)$/mu,
+    )
+    .map((part, index) => (index % 2 === 1 ? part : strictFileCopy(part, 'a.yaml')?.text));
+  return parts.includes(undefined) ? undefined : { text: parts.join(''), code: false };
+}
+
+const extensionOf = (path: string): string =>
+  /\.([a-z\d]+)$/iu.exec(path)?.[1]?.toLowerCase() ?? '';
+
 function copyOf(text: string, path: string): StrictCopy | undefined {
-  const extension = /\.([a-z\d]+)$/iu.exec(path)?.[1]?.toLowerCase() ?? '';
+  const extension = extensionOf(path);
   if (Object.hasOwn(LANGUAGES, extension))
     return {
-      text: new CodeCopy(text, extension).copy(),
+      text: new CodeCopy(text, extension, LANGUAGES[extension]!).copy(),
       code: LANGUAGES[extension]!.settings !== true,
     };
   const settings = /^ya?ml$/u.test(extension)
@@ -91,7 +149,18 @@ type Language = {
   /** The strings before a `:` are names, as in JSON. */
   keys?: true;
   settings?: true;
+  /** A comment to the end of the line, instead of `//`. */
+  comment?: '--' | ';';
+  /** What cannot be told here, such as a text without quotes. */
+  unknown?: RegExp;
+  /** What stands before a string that is a name: of an event, a node, a field. */
+  names?: RegExp;
+  /** A bare word is a value, unless it names a field or a type. */
+  scene?: true;
 };
+/** What takes the name of an event of FiveM (`TriggerServerEvent("token:set")`). */
+export const EVENT_CALL =
+  '(?<![\\w$])(?:Register(?:Net|Server)Event|AddEventHandler|Trigger(?:Latent)?(?:Server|Client)?Event|RegisterNUICallback|(?:Create|Trigger|RegisterServer|TriggerServer)Callback) *\\( *';
 const SCRIPT: Language = {
   single: true,
   backtick: 'template',
@@ -128,9 +197,61 @@ const LANGUAGES: Readonly<Record<string, Language>> = {
   swift: { nested: true, triple: true, backtick: 'name', code: '\\(', regex: true },
 };
 
+const SCENE: Language = {
+  comment: ';',
+  lines: true,
+  scene: true,
+  unknown: /[^ -~]/uy,
+  names:
+    /\[(?:gd_scene|gd_resource|ext_resource|sub_resource|node|connection) [^[\]]*(?<![\w])(?:type|name|parent|path|id|signal|from|to|method)=$/u,
+};
+/** What only `valuelessFileCopy` reads. */
+const VALUELESS_LANGUAGES: Readonly<Record<string, Language>> = {
+  gd: {
+    hash: true,
+    single: true,
+    triple: true,
+    lines: true,
+    keys: true,
+    names:
+      /(?<![\w$])(?:preload|load|get_node|has_node|emit_signal|is_in_group|add_to_group|is_action_(?:just_)?(?:pressed|released))\($|[$%]$/u,
+  },
+  lua: {
+    comment: '--',
+    single: true,
+    backtick: 'name',
+    unknown: /\/\*/uy,
+    names: new RegExp(`${EVENT_CALL}$|(?<![\\w$])(?:require *\\(?|exports *\\[)$`, 'u'),
+  },
+  php: {
+    single: true,
+    lines: true,
+    code: '{$',
+    unknown: /<<<|\?>(?!\s*$)/uy,
+    names: /\$_(?:POST|GET|REQUEST|SERVER|ENV|SESSION|COOKIE)\[$/u,
+  },
+  // Whether a backslash escapes, and what `#` is, depends on the database.
+  sql: {
+    comment: '--',
+    nested: true,
+    single: true,
+    lines: true,
+    backtick: 'name',
+    unknown: /[#\\]/uy,
+  },
+  gdshader: C_LIKE,
+  shader: C_LIKE,
+  hlsl: C_LIKE,
+  glsl: C_LIKE,
+  tscn: SCENE,
+  tres: SCENE,
+  godot: SCENE,
+};
+
 /** Thrown where the text does not read as its language: nothing of it can be told from a value. */
 class Unreadable extends Error {}
 
+const LONG_OPEN = /\[=*\[/uy;
 const BLANK = /\s+/uy;
 const NAME = /[A-Za-z_$][\w$]*/uy;
 const NUMBER = /(?:0[xX][\da-fA-F_]+|\d[\d_]*)[\w.]*/uy;
@@ -168,7 +289,6 @@ const CLOSES: Readonly<Record<string, string>> = { '(': ')', '[': ']', '{': '}' 
  * and every bracket must meet its own, or it gives up.
  */
 class CodeCopy {
-  private readonly language: Language;
   private readonly masks: Masked[] = [];
   /** What closes the innermost open bracket. */
   private inner: string | undefined;
@@ -184,12 +304,13 @@ class CodeCopy {
   constructor(
     private readonly text: string,
     private readonly extension: string,
-  ) {
-    this.language = LANGUAGES[extension]!;
-  }
+    private readonly language: Language,
+  ) {}
 
   copy(): string {
-    this.code(0);
+    const opening = this.extension === 'php' ? this.at(/\s*<\?php(?!\w)/uy, 0) : '';
+    if (opening === undefined) throw new Unreadable();
+    this.code(opening.length);
     return maskRanges(this.text, this.masks);
   }
 
@@ -237,14 +358,26 @@ class CodeCopy {
         index = comment;
         continue;
       }
+      if (language.unknown !== undefined && this.at(language.unknown, index) !== undefined)
+        throw new Unreadable();
+      const long = this.extension === 'lua' ? this.at(LONG_OPEN, index) : undefined;
+      if (long !== undefined) {
+        const to = this.longEnd(index, long);
+        this.masks.push({ from: index, to, by: `[[${MASK}]]` });
+        index = to;
+        this.seen('""');
+        continue;
+      }
       const name = this.at(NAME, index);
       if (name !== undefined) {
         const to = index + name.length;
         // JSON has no names but its keys.
         if (
-          language.settings === true &&
           !isPlainValue(name) &&
-          this.at(/\s*:/uy, to) === undefined
+          ((language.settings === true && this.at(/\s*:/uy, to) === undefined) ||
+            (language.scene === true &&
+              !open.includes(']') &&
+              this.at(/[ \t]*[=(/]/uy, to) === undefined))
         )
           this.masks.push({ from: index, to, by: MASK });
         index = to;
@@ -330,11 +463,29 @@ class CodeCopy {
       return last;
     };
     if (language.hash === true) return text[index] === '#' ? line('#') : undefined;
+    if (
+      this.extension === 'php' &&
+      (text[index] === '#' ? text[index + 1] !== '[' : text.startsWith('//', index))
+    ) {
+      if (text.slice(index, this.lineEnd(index)).includes('?>')) throw new Unreadable();
+      return line(text[index] === '#' ? '#' : '//');
+    }
+    if (language.comment !== undefined) {
+      if (text.startsWith(language.comment, index)) {
+        const long = this.extension === 'lua' ? this.at(LONG_OPEN, index + 2) : undefined;
+        if (long === undefined) return line(language.comment);
+        const to = this.longEnd(index + 2, long);
+        this.masks.push({ from: index, to, by: `--[[${MASK}]]` });
+        return to;
+      }
+      if (this.extension !== 'sql') return undefined;
+    }
     if (index === 0 && /^#!(?!\s*\[)/u.test(text)) return line('#!');
     if (text.startsWith('//', index)) return line('//');
     if (text[index] === '#' && (this.extension === 'cs' || language.directives === true)) {
-      const start = text.lastIndexOf('\n', index) + 1;
-      if (/\S/u.test(text.slice(start, index))) return undefined;
+      let start = index;
+      while (start > 0 && /[^\S\n]/u.test(text[start - 1]!)) start -= 1;
+      if (start > 0 && text[start - 1] !== '\n') return undefined;
       if (this.at(DIRECTIVE, start) !== undefined) return line('#');
       if (language.directives === true) return this.directive(index);
     }
@@ -345,6 +496,14 @@ class CodeCopy {
     if (language.nested === true && body.includes('/*')) throw new Unreadable();
     if (WORD.test(body)) this.masks.push({ from: index, to: end, by: `/* ${MASK} */` });
     return end;
+  }
+
+  /** The end of `[==[…]==]` of Lua. */
+  private longEnd(index: number, open: string): number {
+    const close = open.replaceAll('[', ']');
+    const end = this.text.indexOf(close, index + open.length);
+    if (end < 0) throw new Unreadable();
+    return end + close.length;
   }
 
   /** The end of the line at `index`, with those that a backslash adds to it. */
@@ -405,7 +564,7 @@ class CodeCopy {
     // C# counts them, and Swift and Rust add `#` to a string that holds quotes.
     let mark = triple ? quote.repeat(3) : quote;
     if (triple && extension === 'cs') mark = this.at(/"+/uy, index)!;
-    const hashes = /#*$/u.exec(prefix)![0];
+    const hashes = extension === 'lua' ? '' : /#*$/u.exec(prefix)![0];
     const verbatim = extension === 'cs' && prefix.includes('@');
     // `$$"""` of C#, and the raw string of C++, which names its own end.
     if (/\$\$|(?<![A-Za-z])(?:u8?|U|L)?R$/u.test(prefix)) throw new Unreadable();
@@ -422,7 +581,7 @@ class CodeCopy {
       const code =
         (extension === 'py' && /f/iu.test(prefix)) || (extension === 'cs' && prefix.includes('$'))
           ? '{'
-          : hashes === ''
+          : hashes === '' && (extension !== 'php' || quote === '"')
             ? language.code
             : undefined;
       ended = this.string(index + mark.length, mark + hashes, {
@@ -439,6 +598,7 @@ class CodeCopy {
       while (triple && extension !== 'cs' && text[ended] === quote) ended += 1;
     }
     const content = text.slice(index + mark.length, ended - mark.length - hashes.length);
+    if (extension === 'sql' && content.includes('\\')) throw new Unreadable();
     const range = { from: index, to: ended, by: `${quote}${MASK}${quote}${hashes}` };
     if (content.length > 2 && !this.isHarmless(content, ended)) this.masks.push(range);
     this.unprefix();
@@ -497,6 +657,11 @@ class CodeCopy {
       /[{,;]$/u.test(code) &&
       isFieldName(content) &&
       this.at(/\s*:/uy, to) !== undefined
+    )
+      return true;
+    if (
+      language.names?.test(this.before) === true &&
+      isFieldName(content.replace(/:(?:\/\/)?/gu, '.'))
     )
       return true;
     if (language.settings === true) return isPlainValue(content);

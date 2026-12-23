@@ -64,11 +64,11 @@ const HAS_VALUE = new RegExp(`(?:${VALUE})`, 'uy');
 const MAX_NAMES = 500;
 
 /** Numbers are values, except in these names. */
-const NUMBERED =
+export const NUMBERED =
   /sha_?(?:1|224|256|384|512)|md5|utf_?(?:8|16)|base(?:32|58|64)|(?:int|float)(?:8|16|32|64)|(?<![\w$])[uif](?:8|16|32|64)(?![\w$])|oauth2|ed25519|x509/giu;
 const EMPTY = /(?<!["'`\w])(["'`])\1(?!\1)/gu;
 const NAMES = /^[A-Za-z_$\s.,;?!:|&<>=+*{}[\]()-]*/u;
-const UNBROKEN = /[a-z]{16}|[A-Z]{16}/u;
+export const UNBROKEN = /[a-z]{16}|[A-Z]{16}/u;
 const COMMENT = /(?<!:)\/\/|\/\*|(?<![\w.&])#(?!\[|!)/u;
 const TYPE =
   '(?:string|number|boolean|unknown|any|never|null|undefined|String|Boolean|bool|str|true|false|None)';
@@ -93,7 +93,7 @@ const DECLARED = /(?:\b(?:const|let|var|val|mut)\s+|\b(?:this|self)\.)$/u;
 /** A quoted value that a bracket or the next field closes on the spot, as in JSON. */
 const CLOSED_FIELD =
   /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')(?=\s*(?:[}\]]|,\s*(?:"[\w.-]+"|'[\w.-]+'|[\w.-]+)\s*:))/uy;
-const STRINGS = /\\[^]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`/gu;
+export const STRINGS = /\\[^]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`/gu;
 /** The only ends of a line, and starts of the next one, that end a value. */
 const LAST = {
   code: /(?:[\w$)\]}"'`;,]|[\u0080-\u{10ffff}]|[\w>)\]][?!]|[^=\s-]>)$/u,
@@ -706,7 +706,9 @@ export function maskValues(text: string, labels: readonly Label[]): string {
   return rewrite(text, labels, ({ sign, at: from, end, harmless, quoted }) => {
     if (harmless) return text.slice(sign, end);
     // On the line of its name, so that the two are still read together.
-    const head = text.slice(sign, from).replace(/\s*\n[^]*/u, '');
+    const label = text.slice(sign, from);
+    const newline = label.indexOf('\n');
+    const head = newline < 0 ? label : label.slice(0, newline).trimEnd();
     let last = sign + text.slice(sign, end).trimEnd().length;
     if (/[;,]/u.test(text[last - 1]!)) last -= 1;
     const lines = text.slice(sign + head.length, last).replace(/[^\r\n]+/gu, '');

@@ -7,6 +7,7 @@ import {
   carried,
   isStopped,
   losesValue,
+  maskTeamTexts,
   redactForSend,
   sendableTeamText,
   textForEgressScan,
@@ -1092,6 +1093,39 @@ describe('the time a hostile text takes', () => {
     run(() => assessProviderDisclosure(text, 'a.log'));
     run(() => textForEgressScan(text, 'judged'));
     run(() => redactForSend(text, 'model'));
+  });
+
+  it.each([' ', '\t', ' \n'])(
+    'is bounded for a long run of %j between a name and its value',
+    (blank) => {
+      const text = `{"password":"x","token":${blank.repeat(150_000)}"hunter22abc"}`;
+      for (const run of [
+        () => redactForSend(text, 'model'),
+        () => assessStrictProviderDisclosure(text, 'a.json').redactedContent,
+      ]) {
+        const started = performance.now();
+        expect(run()).not.toContain('hunter22');
+        expect(performance.now() - started).toBeLessThan(6_000);
+      }
+    },
+  );
+
+  it('masks a value too long for one pattern, also where it is repeated', () => {
+    const long = 'a1B2'.repeat(10_000);
+    const wide = `a${'\u{1f511}'.repeat(600)}`;
+    expect(maskTeamTexts([`password: "${wide}"`, `kept ${wide}`])).toEqual([
+      expect.not.stringContaining('\u{1f511}'),
+      'kept [REDACTED]',
+    ]);
+    const many = Array.from({ length: 3_000 }, (_, index) => `password: "Ab1cdefgh${index}xyz"`);
+    for (const text of [`token: ${long}\nnext`, many.join('\n')]) {
+      const [masked, repeated] = maskTeamTexts([
+        text,
+        `kept ${text.includes(long) ? long : 'Ab1cdefgh2999xyz'}\nalso`,
+      ]) as [string, string];
+      expect(masked).not.toMatch(/a1B2|Ab1c/u);
+      expect(repeated).toBe('kept [REDACTED]\nalso');
+    }
   });
 
   it('takes what is left for values once it has read too much to tell', () => {

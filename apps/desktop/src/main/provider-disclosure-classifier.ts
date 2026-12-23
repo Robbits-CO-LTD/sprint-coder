@@ -14,7 +14,8 @@ import {
   widenLabels,
   type CredentialText,
 } from './code-credential-values';
-import { strictFileCopy } from './strict-file-copy';
+import { strictFileCopy, valuelessFileCopy } from './strict-file-copy';
+import { valuelessIn } from './valueless-source';
 import {
   CREDENTIAL_FIELD,
   CREDENTIAL_NAME,
@@ -99,6 +100,7 @@ export function assessProviderDisclosure(
  * the copy of a file that holds a secret keeps only what is known to be no value, and there is none
  * where that cannot be told (`strictFileCopy`). A file with nothing but references where a value would
  * stand (`${DB_PASSWORD}`) holds no secret, and keeps the ordinary copy.
+ * In the source of a game or a site that is less sure, so its other texts are masked (`valuelessFileCopy`).
  */
 export function assessStrictProviderDisclosure(
   content: string,
@@ -111,7 +113,10 @@ export function assessStrictProviderDisclosure(
     redactedContent !== WITHHELD_FILE &&
     assessProviderDisclosure(withoutReferences(content), relativePath).classification !== 'safe'
   ) {
-    const copy = strictFileCopy(content, relativePath);
+    const isValueless =
+      assessProviderDisclosure(withoutReferences(content, relativePath), relativePath)
+        .classification === 'safe';
+    const copy = (isValueless ? valuelessFileCopy : strictFileCopy)(content, relativePath);
     if (copy !== undefined)
       redactedContent = copy.code
         ? redactForSend(copy.text, 'code', relativePath)
@@ -152,14 +157,16 @@ const REFERENCE = new RegExp(
 );
 
 /** The text without the names that stand before no value. */
-function withoutReferences(content: string): string {
+function withoutReferences(content: string, path?: string): string {
   const plain = (words: string): string => words.replace(/[\s_-]/gu, '').toLowerCase();
   const text = content.replace(ID_TOKEN_SCOPE, 'scope');
+  const isValueless = path === undefined ? undefined : valuelessIn(text, path);
   return text.replace(CREDENTIAL_SIGN, (label: string, name: string, index: number) => {
     REFERENCE.lastIndex = index + label.length;
     const found = REFERENCE.exec(text);
     const word = found?.[2];
-    if (found === null) return label;
+    if (found === null)
+      return isValueless?.(name, label, index + label.length) === true ? 'reference ' : label;
     // `"password": "Password"`
     return word === undefined || /[^ -~]/u.test(word) || plain(word) === plain(name)
       ? 'reference '
@@ -265,22 +272,35 @@ export function maskTeamTexts(value: unknown): unknown {
   const masked = mapStrings(value, each(maskText, maskWhole));
   if (JSON.stringify(masked) === JSON.stringify(value)) return value;
   if (values.size === 0) return masked;
-  // The longest first: one may be the start of another.
-  const repeated =
-    values.size > MAX_REPEATED
-      ? /^[^]+$/u
-      : new RegExp(
-          [...values]
-            .sort((a, b) => b.length - a.length)
-            .map((found) => `(?<!\\w)${found.replace(/[\\^$.*+?()[\]{}|/]/gu, '\\$&')}(?!\\w)`)
-            .join('|'),
-          'giu',
-        );
-  const withoutRepeated = (text: string): string => text.replace(repeated, '[REDACTED]');
+  const repeated = values.size > MAX_REPEATED ? [/^[^]+$/u] : patternsOf([...values]);
+  const withoutRepeated = (text: string): string =>
+    repeated.reduce((rest, pattern) => rest.replace(pattern, '[REDACTED]'), text);
   return mapWritten(
     masked,
     each(withoutRepeated, (report) => mapWritten(report, withoutRepeated)),
   );
+}
+
+/** One pattern can be too large to be read, so there may be more. */
+const MAX_PATTERN = 16_000;
+/** Of a longer value the rest of its line is masked with its start. */
+const MAX_START = 1_000;
+
+function patternsOf(values: readonly string[]): RegExp[] {
+  const patterns: string[] = [];
+  // The longest first: one may be the start of another.
+  for (const value of [...values].sort((a, b) => b.length - a.length)) {
+    // Not cut inside a character, which would match nothing.
+    const start = value
+      .slice(0, MAX_START)
+      .replace(/[\uD800-\uDBFF]$/u, '')
+      .replace(/[\\^$.*+?()[\]{}|/]/gu, '\\$&');
+    const pattern = `(?<!\\w)${start}${value.length > MAX_START ? '.*' : '(?!\\w)'}`;
+    const last = patterns.at(-1);
+    if (last === undefined || last.length + pattern.length > MAX_PATTERN) patterns.push(pattern);
+    else patterns[patterns.length - 1] = `${last}|${pattern}`;
+  }
+  return patterns.map((pattern) => new RegExp(pattern, 'giu'));
 }
 
 /** The texts someone wrote, without what Main states. */
