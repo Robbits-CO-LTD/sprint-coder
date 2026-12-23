@@ -159,20 +159,28 @@ export class TeamMailStore {
     };
   }
 
-  watchState(executionId: string): { estimated: boolean; overdue: boolean; nudged: boolean } {
+  /**
+   * 見張りを始める前に呼ぶ。開き直しや再開の前の声かけと無反応の印は、新しい実行には当てはまらない。
+   * Leader に知らせた記録は残すので、同じ仕事で 2 回は起こさない。
+   */
+  restartWatch(executionId: string): void {
+    this.db
+      .prepare('UPDATE team_executions SET nudged_at = NULL, stalled_at = NULL WHERE id = ?')
+      .run(executionId);
+  }
+
+  watchState(executionId: string): { estimated: boolean; overdue: boolean } {
     const row = this.db
-      .prepare('SELECT expected_minutes, overdue_at, nudged_at FROM team_executions WHERE id = ?')
+      .prepare('SELECT expected_minutes, overdue_at FROM team_executions WHERE id = ?')
       .get(executionId) as
-      | { expected_minutes: number | null; overdue_at: string | null; nudged_at: string | null }
-      | undefined;
+      { expected_minutes: number | null; overdue_at: string | null } | undefined;
     return {
       estimated: row !== undefined && row.expected_minutes !== null,
       overdue: row !== undefined && row.overdue_at !== null,
-      nudged: row !== undefined && row.nudged_at !== null,
     };
   }
 
-  /** 実行ごとに 1 回だけ。開き直しても 2 回目は無い。 */
+  /** 見張り 1 回につき 1 回だけ。 */
   markNudged(executionId: string, now: string): boolean {
     return (
       this.db

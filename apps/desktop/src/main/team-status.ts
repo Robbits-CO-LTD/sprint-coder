@@ -151,10 +151,14 @@ function nextSteps(detail: TeamDetail, viewerId: string): string[] {
   const open = own.filter(({ state }) => !ENDED_EXECUTIONS.has(state));
   const waiting = open.filter(({ state }) => state === 'waiting_resume');
   const held = waiting.filter(({ limit }) => limit?.stopped != null).length;
-  const blocked = open.filter(
+  const stuck = open.filter(
     ({ state, dependsOn }) =>
       (state === 'assigned' || state === 'queued') &&
       dependsOn?.some((wait) => wait.state === 'blocked'),
+  );
+  const blocked = stuck.length;
+  const stoppedByUser = stuck.filter(({ dependsOn }) =>
+    dependsOn?.some((wait) => wait.stoppedByUser === true),
   ).length;
   const working = open.length - waiting.length - blocked;
   const failed = [...latest.values()].filter(({ state }) => state === 'failed').length;
@@ -177,8 +181,11 @@ function nextSteps(detail: TeamDetail, viewerId: string): string[] {
       ? `別の担当の検査で直す所があるとされた作業が${needsFix}件。内容を確かめ、直すか理由を伝える。`
       : null,
     failed > 0 ? `最後の作業が失敗した担当が${failed}人。報告で理由を確かめる。` : null,
-    blocked > 0
-      ? `前の仕事が失敗か取り消しで始められない作業が${blocked}件。前の仕事を同じ指示で頼み直す（同じ失敗で断られたらrevisedApproachを添える）か、取り消して割り当て直す。`
+    stoppedByUser > 0
+      ? `利用者が止めた作業を待つ作業が${stoppedByUser}件。利用者が頼むまで、頼み直さない。`
+      : null,
+    blocked > stoppedByUser
+      ? `前の仕事が失敗か取り消しで始められない作業が${blocked - stoppedByUser}件。前の仕事を同じ指示で頼み直す（同じ失敗で断られたらrevisedApproachを添える）か、取り消して割り当て直す。`
       : null,
     own.some(({ repeatedFailure }) => repeatedFailure !== undefined)
       ? '同じ所で2回以上失敗した作業がある。同じ中身で割り当て直さず、前提・やり方・分け方を見直す。'

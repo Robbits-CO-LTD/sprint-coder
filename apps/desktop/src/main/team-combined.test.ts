@@ -53,24 +53,24 @@ describe('待ちが重なる仕事', () => {
     expect(scheduler.waitingForResource('waiter')).toBe('build');
   });
 
-  it('Leader への質問の返事を待つ間は、無反応に数えない', () => {
+  it('Leader への質問の返事を待つ時間は、30 分までしか無反応から外さない', () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] });
     let asking = true;
     const nudge = vi.fn();
     const watch = new TeamWorkerWatch({
       estimated: false,
-      nudged: false,
       isOverdue: () => false,
       isAwaitingAnswer: () => asking,
       nudge,
       escalate: vi.fn(),
       resumed: vi.fn(),
     });
-    vi.advanceTimersByTime(120 * MINUTE);
+    vi.advanceTimersByTime(59 * MINUTE);
     expect(nudge).not.toHaveBeenCalled();
-    asking = false;
-    vi.advanceTimersByTime(31 * MINUTE);
+    // 答えが来ないまま固まった担当も、放っておかない。
+    vi.advanceTimersByTime(2 * MINUTE);
     expect(nudge).toHaveBeenCalledTimes(1);
+    asking = false;
     watch.stop();
   });
 });
@@ -262,6 +262,35 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
       h.auto.turnEnded(f.taskId, h.turns[0]!, 'completed');
       expect(f.persistence.getTeamAutoContinueStatus(f.taskId).state).toBe('idle');
       expect(h.turns).toHaveLength(1);
+      h.auto.dispose();
+    }, 70_000);
+
+    it('利用者が止めた仕事を待つ作業は、後で起きた Turn でも頼み直しを案内しない', async () => {
+      const f = await teamAfterTurn(3);
+      const first = await assign(f, 0);
+      const waiter = await assign(f, 1, {
+        dependsOn: [{ executionId: first.executionId, kind: 'artifact' }],
+      });
+      await assign(f, 2);
+      await soon(() => expect(f.runtime.inputs).toHaveLength(2));
+      await f.coordinator.stopWorker(f.taskId, f.workers[0]!, { byUser: true });
+      await soon(() => expect(f.state(first.executionId)).toBe('canceled'));
+      await askLeader(f, 2);
+      const h = autoContinue(f);
+      h.auto.continueNow(f.taskId);
+      expect(h.turns).toHaveLength(1);
+      const guidance = f.persistence
+        .prepareContext(f.taskId, h.turns[0]!)
+        .fragments.find(({ id }) => id.startsWith('team-auto-continue:'))!.content;
+      expect(guidance).toContain(
+        `- ${waiter.executionId}: 待っていた ${first.executionId} が canceled（利用者が止めた作業。頼み直さない）`,
+      );
+      expect(guidance).not.toContain('頼み直すと、終わり次第始まる');
+      const status = (await executeTeamTool(f.coordinator, f.taskId, 'team_get_status', {})) as {
+        team: { next: string[] };
+      };
+      expect(status.team.next.join('\n')).toContain('利用者が止めた作業を待つ作業が1件');
+      expect(status.team.next.join('\n')).not.toContain('頼み直す（');
       h.auto.dispose();
     }, 70_000);
 

@@ -1156,6 +1156,7 @@ export const teamExecutionSummarySchema = z
             reason: z.string().max(200).nullable(),
             state: z.enum(['done', 'waiting', 'blocked']),
             endedAs: z.enum(['failed', 'canceled']).optional(),
+            stoppedByUser: z.literal(true).optional(),
           })
           .strict(),
       )

@@ -23,6 +23,8 @@ export type TeamDependencyRecord = Readonly<{
   dependsOnId: string;
   kind: TeamDependencyKind;
   reason: string | null;
+  /** 利用者が止めた仕事を待っていた。DB からは 0 か 1。 */
+  stoppedByUser?: boolean | number;
 }>;
 
 type Execution = Readonly<{
@@ -44,6 +46,8 @@ export type TeamDependencyView = Readonly<{
   state: 'done' | 'waiting' | 'blocked';
   /** `blocked` の時だけ。大元の仕事の終わり方。 */
   endedAs?: 'failed' | 'canceled';
+  /** `blocked` で、待っていた仕事を利用者が止めた時だけ。頼み直さない。 */
+  stoppedByUser?: true;
 }>;
 
 export class TeamDependencyError extends Error {
@@ -140,7 +144,11 @@ export function teamDependencyViews(
     dependsOnId,
     kind,
     reason,
+    stoppedByUser,
   }: TeamDependencyRecord): TeamDependencyView => {
+    // 後任の失敗で行き止まりになった物には、前の停止の印を当てない。
+    const stopped = (targetId: string) =>
+      stoppedByUser && targetId === dependsOnId ? { stoppedByUser: true as const } : {};
     let target = byId.get(dependsOnId);
     const base = { executionId: dependsOnId, kind, reason };
     if (target === undefined) return { ...base, state: 'blocked', endedAs: 'canceled' };
@@ -152,7 +160,13 @@ export function teamDependencyViews(
         waitsOn(id, waiterId),
       );
       if (next === null || seen.has(next.id))
-        return { ...base, executionId: target.id, state: 'blocked', endedAs: target.state };
+        return {
+          ...base,
+          executionId: target.id,
+          state: 'blocked',
+          endedAs: target.state,
+          ...stopped(target.id),
+        };
       target = next;
     }
     if (target.state === 'completed') return { ...base, executionId: target.id, state: 'done' };
@@ -163,7 +177,13 @@ export function teamDependencyViews(
         : undefined;
     return upstream?.endedAs === undefined
       ? { ...base, executionId: target.id, state: 'waiting' }
-      : { ...base, executionId: target.id, state: 'blocked', endedAs: upstream.endedAs };
+      : {
+          ...base,
+          executionId: target.id,
+          state: 'blocked',
+          endedAs: upstream.endedAs,
+          ...stopped(target.id),
+        };
   };
   for (const waiterId of own.keys()) viewsOf(waiterId);
   return views;

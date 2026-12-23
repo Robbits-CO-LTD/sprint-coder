@@ -4,6 +4,8 @@ import type { WorkerActivityEvent } from './team-coordinator';
 export const TEAM_STALL_IDLE_MS = 30 * 60_000;
 /** 声をかけてから、Leader に知らせるまで。 */
 export const TEAM_STALL_REPLY_MS = 15 * 60_000;
+/** 返事待ちを無反応から外す長さ。質問が届かない・答えが無いままの担当を、放っておかない。 */
+export const TEAM_STALL_AWAIT_MS = 30 * 60_000;
 export const TEAM_WATCH_CHECK_MS = 30_000;
 
 /**
@@ -15,18 +17,18 @@ export class TeamWorkerWatch {
   private readonly timer: NodeJS.Timeout;
   private last = performance.now();
   private idleMs = 0;
+  private awaitedMs = 0;
   private pauses = 0;
   private commands = 0;
   private started = false;
-  private phase: 'watching' | 'nudged' | 'done';
+  private phase: 'watching' | 'nudged' | 'done' = 'watching';
   private escalated = false;
 
   constructor(
     private readonly options: {
       estimated: boolean;
-      nudged: boolean;
       isOverdue(): boolean;
-      /** Leader への質問の返事を待っている間は、動きが無くても数えない。 */
+      /** Leader への質問の返事を待っている間は、`TEAM_STALL_AWAIT_MS` まで数えない。 */
       isAwaitingAnswer?(): boolean;
       nudge(): void;
       escalate(): void;
@@ -34,7 +36,6 @@ export class TeamWorkerWatch {
       resumed(): void;
     },
   ) {
-    this.phase = options.nudged ? 'done' : 'watching';
     this.timer = setInterval(() => this.flush(), TEAM_WATCH_CHECK_MS);
     this.timer.unref?.();
     if (options.isOverdue()) this.overdue();
@@ -78,6 +79,7 @@ export class TeamWorkerWatch {
   private moved(): void {
     this.last = performance.now();
     this.idleMs = 0;
+    this.awaitedMs = 0;
     // 声をかけた後に動いたので、Leader には知らせない。
     if (this.phase === 'nudged') this.phase = 'done';
     if (this.escalated) {
@@ -94,7 +96,9 @@ export class TeamWorkerWatch {
     // 間が長く空くのは PC が眠っていた時。
     if (elapsed <= 0 || elapsed > TEAM_WATCH_CHECK_MS * 2) return;
     if (this.pauses > 0 || this.commands > 0 || this.started) return;
-    if (this.options.isAwaitingAnswer?.() === true) {
+    if (this.options.isAwaitingAnswer?.() !== true) this.awaitedMs = 0;
+    else if (this.awaitedMs < TEAM_STALL_AWAIT_MS) {
+      this.awaitedMs += elapsed;
       this.idleMs = 0;
       return;
     }

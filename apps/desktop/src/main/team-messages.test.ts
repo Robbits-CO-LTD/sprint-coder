@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runTestFileInElectron } from './electron-test-runtime';
+import { SqlitePersistenceClient } from './persistence';
 import { TeamAutoContinue } from './team-auto-continue';
 import {
   cleanUpLimitFixtures,
   limitedTeam,
+  MeteredRuntime,
   soon,
   type LimitedTeam,
 } from './team-limit-test-fixture';
@@ -22,11 +24,10 @@ const MINUTE = 60_000;
 const fakeClock = () =>
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] });
 
-function watch(options: { estimated?: boolean; nudged?: boolean } = {}) {
+function watch(options: { estimated?: boolean } = {}) {
   const calls = { nudge: 0, escalate: 0, resumed: 0, overdue: false };
   const target = new TeamWorkerWatch({
     estimated: options.estimated ?? false,
-    nudged: options.nudged ?? false,
     isOverdue: () => calls.overdue,
     nudge: () => (calls.nudge += 1),
     escalate: () => (calls.escalate += 1),
@@ -86,19 +87,16 @@ describe('担当の見張り', () => {
     target.stop();
   });
 
-  it('見込みのある仕事は超過の時だけ声をかけ、声をかけ済みなら二度としない', () => {
+  it('見込みのある仕事は、超過の時だけ 1 回声をかける', () => {
     fakeClock();
     const estimated = watch({ estimated: true });
     vi.advanceTimersByTime(120 * MINUTE);
     expect(estimated.calls.nudge).toBe(0);
     estimated.calls.overdue = true;
     vi.advanceTimersByTime(MINUTE);
-    expect(estimated.calls.nudge).toBe(1);
-    const again = watch({ nudged: true });
     vi.advanceTimersByTime(300 * MINUTE);
-    expect(again.calls).toMatchObject({ nudge: 0, escalate: 0 });
+    expect(estimated.calls.nudge).toBe(1);
     estimated.target.stop();
-    again.target.stop();
   });
 });
 
@@ -361,6 +359,34 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
         team.revision,
       );
       expect((await call(f, 'team_get_status', {}, asWorker(f, 1))).inbox).toBeUndefined();
+    });
+
+    it.each([
+      ['知らせた後', 47],
+      ['声をかけた後', 31],
+    ])('%sに開き直しても、再開した担当を初めから見張る', async (_name, minutes) => {
+      const f = await teamAfterTurn();
+      fakeClock();
+      const execution = await run(f);
+      vi.advanceTimersByTime(minutes * MINUTE);
+      f.persistence.close();
+      const persistence = new SqlitePersistenceClient(f.path);
+      persistence.initializeMutationRecovery('watch', new Date().toISOString());
+      const runtime = new MeteredRuntime();
+      const restarted = f.coordinatorOn(persistence, runtime);
+      restarted.recoverOnStartup();
+      if (persistence.getTeamExecution(execution).state === 'waiting_resume')
+        await restarted.resumeExecution(f.taskId, execution);
+      await soon(() => expect(runtime.isRunning(f.workers[0]!)).toBe(true));
+      const noMovement = () =>
+        restarted.get(f.taskId)!.executions.find(({ id }) => id === execution)!.noMovement;
+      const untold = () =>
+        persistence.teamMail.untoldStalls(f.teamId, persistence.getTeam(f.teamId).leaderAgentId);
+      expect(noMovement()).toBeUndefined();
+      expect(untold()).toEqual([]);
+      vi.advanceTimersByTime(47 * MINUTE);
+      expect(noMovement()).toBe(true);
+      expect(untold()).toEqual([execution]);
     });
 
     it('見込みの無い仕事の無反応で声をかけ、動きが無ければ Leader を起こす', async () => {

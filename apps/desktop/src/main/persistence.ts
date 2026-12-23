@@ -5163,6 +5163,7 @@ const migrations = [
         kind TEXT NOT NULL CHECK (kind IN ('artifact', 'same-place', 'order')),
         reason TEXT CHECK (reason IS NULL OR length(reason) <= 200),
         told_at TEXT,
+        stopped_by_user_at TEXT,
         PRIMARY KEY (execution_id, depends_on_execution_id),
         CHECK (execution_id <> depends_on_execution_id)
       );
@@ -11397,7 +11398,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
     const rows = this.db
       .prepare(
         `SELECT d.execution_id AS executionId, d.depends_on_execution_id AS dependsOnId,
-           d.kind, d.reason
+           d.kind, d.reason, d.stopped_by_user_at IS NOT NULL AS stoppedByUser
          FROM team_execution_dependencies d
          JOIN team_executions e ON e.id = d.execution_id
          WHERE e.team_id = ? ORDER BY d.rowid`,
@@ -11420,8 +11421,9 @@ export class SqlitePersistenceClient implements PersistenceClient {
       for (const step of this.getTeamMissionForExecution(id)?.steps ?? [])
         stopped.add(step.executionId);
     const tell = this.db.prepare(
-      `UPDATE team_execution_dependencies SET told_at = ?
-       WHERE execution_id = ? AND told_at IS NULL`,
+      `UPDATE team_execution_dependencies
+       SET told_at = COALESCE(told_at, ?), stopped_by_user_at = ?
+       WHERE execution_id = ?`,
     );
     // Set は、回している間に足した物も順に回る。
     for (const id of stopped)
@@ -11431,7 +11433,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
           waits.some((wait) => wait.kind !== 'order' && wait.executionId === id)
         ) {
           stopped.add(waiterId);
-          tell.run(now, waiterId);
+          tell.run(now, now, waiterId);
         }
   }
 
@@ -11442,6 +11444,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
     endedAs: string;
     told: boolean;
     byManager: boolean;
+    stoppedByUser: boolean;
   }>[] {
     const views = this.getTeamDependencyViews(teamId);
     if (views.size === 0) return [];
@@ -11461,6 +11464,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
               endedAs: blocked.endedAs,
               told: untold.get(execution.id) === undefined,
               byManager: execution.createdByAgentId !== leaderAgentId,
+              stoppedByUser: blocked.stoppedByUser === true,
             },
           ];
     });
