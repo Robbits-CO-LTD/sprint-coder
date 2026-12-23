@@ -252,7 +252,21 @@ export class TeamExecutionScheduler {
   /** 順番待ちの作業が、空くのを待っている資源。待っていなければ null。 */
   waitingForResource(executionId: string): TeamExclusiveResource | null {
     const job = this.queued.find((queued) => queued.executionId === executionId);
-    return job !== undefined && this.isResourceBusy(job) ? job.exclusive! : null;
+    return job !== undefined && this.isWaitingForResource(job) ? job.exclusive! : null;
+  }
+
+  /**
+   * 資源だけを待っているか。前の仕事などを待つ間は、そちらの待ちとして扱う（表示を重ねず、同じ担当の
+   * 後の仕事も止めない）。
+   */
+  private isWaitingForResource(job: TeamExecutionJob): boolean {
+    if (!this.isResourceBusy(job)) return false;
+    try {
+      return job.isReady?.() ?? true;
+    } catch {
+      // 読めない時の扱いは、始めるかを決める所（isJobReady）が決める。
+      return true;
+    }
   }
 
   private isResourceBusy(job: TeamExecutionJob): boolean {
@@ -266,12 +280,12 @@ export class TeamExecutionScheduler {
   private isBehindResourceWait(job: QueuedJob): boolean {
     return this.queued
       .slice(0, this.queued.indexOf(job))
-      .some((earlier) => earlier.workerId === job.workerId && this.isResourceBusy(earlier));
+      .some((earlier) => earlier.workerId === job.workerId && this.isWaitingForResource(earlier));
   }
 
   private notifyResourceWaits(): void {
     for (const job of [...this.queued]) {
-      const waiting = this.isResourceBusy(job);
+      const waiting = this.isWaitingForResource(job);
       if (waiting === (job.waitingForResource ?? false)) continue;
       job.waitingForResource = waiting;
       job.onResourceWaitChanged?.();

@@ -10,6 +10,8 @@ export type TeamTry = Readonly<{
   doneCriteria: readonly string[];
   unmetCriteria: readonly string[];
   succeeded: boolean;
+  /** 別の担当の検査の仕事。成功も失敗も、仕事の通算には入れない。 */
+  review?: boolean;
   /** 利用枠切れ・停止・実行の異常ではなく、担当が仕事をして果たせなかった。 */
   countable: boolean;
   summary: string;
@@ -104,6 +106,7 @@ function failureSeries(
     );
   let series: TeamTry[][] = [];
   for (const next of tries) {
+    if (next.review === true) continue;
     if (!next.doneCriteria.some((item) => normalize(item) === criterion)) continue;
     const joined = series.filter((group) =>
       group.some(
@@ -195,6 +198,7 @@ export function repeatedlyFailedExecutionIds(
       item.workerId,
       item.countable,
       item.succeeded,
+      item.review ?? false,
       item.instruction,
       item.doneCriteria,
       item.unmetCriteria,

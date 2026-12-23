@@ -55,8 +55,21 @@ export class TeamDependencyError extends Error {
 
 const ENDED = new Set(['completed', 'failed', 'canceled']);
 
+/** 同じ失敗の後に見直して頼み直す時、指示の後ろに足す行の書き出し。 */
+export const TEAM_REVISED_APPROACH_MARK = '前回から変えた点: ';
+// 検査の指示（`---` 以下）の手前まで。
+const REVISED_APPROACH = new RegExp(
+  `\\n\\n${TEAM_REVISED_APPROACH_MARK}[\\s\\S]*?(?=\\n---\\n|$)`,
+  'u',
+);
+
+// 見直した点を添えた頼み直しも、同じ仕事の後任と読む。そうしないと、2 回失敗した後は待ちが解けない。
 const goalOf = (execution: Execution) =>
-  execution.instruction.content.trim().replace(TEAM_REPLACEMENT_NOTE, '').trim();
+  execution.instruction.content
+    .replace(REVISED_APPROACH, '')
+    .trim()
+    .replace(TEAM_REPLACEMENT_NOTE, '')
+    .trim();
 
 /**
  * 失敗・取り消しになった仕事を引き継いだ後任。進行画面の「やり直して完了」と同じく、記録にある物だけで

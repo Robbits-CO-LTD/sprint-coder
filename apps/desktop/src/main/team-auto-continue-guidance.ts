@@ -53,7 +53,7 @@ export function teamAutoContinueGuidance(
               ({ id, waitsFor, endedAs, byManager }) =>
                 `- ${id}: 待っていた ${waitsFor} が ${endedAs}${byManager === true ? '（Manager が頼んだ作業。取り消して割り当て直す）' : ''}`,
             ),
-          'failed は、前の仕事を同じ指示で別の担当へ頼み直すと、終わり次第始まる。指示を変えるなら、待っている作業を`team_cancel_execution`で取り消して割り当て直す。利用者が止めた作業は頼み直さない。',
+          'failed は、前の仕事を同じ指示で別の担当へ頼み直すと、終わり次第始まる（同じ失敗で断られたら、`revisedApproach`を添える）。指示を変えるなら、待っている作業を`team_cancel_execution`で取り消して割り当て直す。利用者が止めた作業は頼み直さない。',
         ]
       : []),
     ...(overdue.length > 0

@@ -29,7 +29,10 @@ export function readTeamTries(db: Database.Database, teamId: string): TeamTry[] 
   const rows = db
     .prepare(
       `SELECT e.id AS execution_id, e.assignee_agent_id, e.state, i.content,
-         tt.done_criteria_json, r.status, r.report_json, r.created_at AS reported_at
+         tt.done_criteria_json, r.status, r.report_json, r.created_at AS reported_at,
+         EXISTS (
+           SELECT 1 FROM team_execution_reviews v WHERE v.review_execution_id = e.id
+         ) AS review
        FROM team_reports r
        JOIN team_tasks tt ON tt.id = r.team_task_id
        JOIN team_messages m ON m.id = tt.message_id
@@ -48,6 +51,7 @@ export function readTeamTries(db: Database.Database, teamId: string): TeamTry[] 
     status: string;
     report_json: string;
     reported_at: string;
+    review: 0 | 1;
   }[];
   return rows.map((row) => {
     const report = JSON.parse(row.report_json) as Report;
@@ -63,6 +67,7 @@ export function readTeamTries(db: Database.Database, teamId: string): TeamTry[] 
       // 失敗なのに全部の条件に根拠がある（書き込みを確かめられない等）時は、全部を果たせていない。
       unmetCriteria: succeeded ? [] : unmet.length === 0 ? doneCriteria : unmet,
       succeeded,
+      review: row.review === 1,
       // 実行の異常（利用枠切れ・停止・再起動を含む）の報告は失敗した `worker-runtime` の検証を、
       // 使う量や接続の上限で始められなかった報告は `worker-start` の検証を持つ。
       countable:

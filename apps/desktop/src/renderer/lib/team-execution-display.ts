@@ -324,6 +324,7 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
         : (execution.unverifiedCriteria?.length ?? 0) > 0
           ? '完了（未確認あり）'
           : executionStateLabel(execution.state);
+  const dependencyWait = dependencyWaitText(execution);
   const connection = connectionLabel(execution.connectionId);
   const instruction = instructionLabel(execution.instructionPreview);
 
@@ -336,11 +337,17 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
         : execution.limit.stopped.kind === 'repeat'
           ? '同じ操作の繰り返しで停止'
           : '上限に達して停止'
-      : execution.waitingForResource !== undefined
-        ? teamResourceWaitText(execution.waitingForResource)
-        : workerWaiting
-          ? '同じWorkerの先行実行が終了するまで待機'
-          : queueReasonLabel(execution.queueReason)
+      : // 待ちが重なる時は、人が手を打つ物（行き止まり、次に上限）を先に出す。
+        dependencyWait?.blocked === true
+        ? dependencyWait.text
+        : execution.queueReason === 'budget'
+          ? queueReasonLabel(execution.queueReason)
+          : (dependencyWait?.text ??
+            (execution.waitingForResource !== undefined
+              ? teamResourceWaitText(execution.waitingForResource)
+              : workerWaiting
+                ? '同じWorkerの先行実行が終了するまで待機'
+                : queueReasonLabel(execution.queueReason)))
     : null;
   const queueOrdinalLabel =
     isWaiting && typeof execution.queueOrdinal === 'number'
@@ -378,6 +385,20 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
     writeScopeLabel: writeScopeLabel(execution.accessMode),
     ariaSummary: parts.join('、'),
   };
+}
+
+/** 始まっていない仕事が前の仕事を待っている時の理由。`order`（ただの順番）は待たない。 */
+function dependencyWaitText(
+  execution: TeamExecutionSummary,
+): Readonly<{ text: string; blocked: boolean }> | null {
+  if (execution.state !== 'queued') return null;
+  const waits = (execution.dependsOn ?? []).filter(
+    ({ kind, state }) => kind !== 'order' && state !== 'done',
+  );
+  if (waits.length === 0) return null;
+  return waits.some(({ state }) => state === 'blocked')
+    ? { text: '前の仕事が失敗か取り消しのため、始められません', blocked: true }
+    : { text: '前の仕事が終わるのを待っています', blocked: false };
 }
 
 /** 動いている仕事が見込みを過ぎた時の知らせ。待ち時間を除いて Main が決め、画面では数えない。 */

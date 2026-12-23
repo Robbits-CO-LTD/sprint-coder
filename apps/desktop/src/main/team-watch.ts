@@ -26,6 +26,8 @@ export class TeamWorkerWatch {
       estimated: boolean;
       nudged: boolean;
       isOverdue(): boolean;
+      /** Leader への質問の返事を待っている間は、動きが無くても数えない。 */
+      isAwaitingAnswer?(): boolean;
       nudge(): void;
       escalate(): void;
       /** 知らせた後に、また動いた。 */
@@ -92,6 +94,10 @@ export class TeamWorkerWatch {
     // 間が長く空くのは PC が眠っていた時。
     if (elapsed <= 0 || elapsed > TEAM_WATCH_CHECK_MS * 2) return;
     if (this.pauses > 0 || this.commands > 0 || this.started) return;
+    if (this.options.isAwaitingAnswer?.() === true) {
+      this.idleMs = 0;
+      return;
+    }
     this.idleMs += elapsed;
     if (this.phase === 'watching' && !this.options.estimated && this.idleMs >= TEAM_STALL_IDLE_MS)
       this.overdue();

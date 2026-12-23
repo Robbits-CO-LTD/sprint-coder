@@ -107,6 +107,7 @@ import {
   planTeamAssignmentOrder,
   TeamDependencyError,
   teamDependenciesMet,
+  TEAM_REVISED_APPROACH_MARK,
   type TeamDependencyInput,
   type TeamDependencyRequest,
 } from './team-dependencies';
@@ -933,6 +934,22 @@ export class TeamCoordinator {
     return new TeamWorkerWatch({
       estimated: state.estimated,
       nudged: state.nudged,
+      isAwaitingAnswer: () => {
+        try {
+          const { assigneeAgentId } = this.persistence.getTeamExecution(executionId);
+          const { leaderAgentId } = this.persistence.getTeam(teamId);
+          // ほかの担当への質問では誰も起きないので、そちらは無反応に数え続ける。
+          return this.persistence.teamMail
+            .openQuestions(teamId)
+            .some(
+              (question) =>
+                question.sourceAgentId === assigneeAgentId &&
+                question.targetAgentId === leaderAgentId,
+            );
+        } catch {
+          return false;
+        }
+      },
       isOverdue: () => {
         try {
           return this.persistence.teamMail.watchState(executionId).overdue;
@@ -4713,7 +4730,7 @@ export class TeamCoordinator {
     const revised =
       input.revisedApproach === undefined
         ? input.content
-        : `${input.content}\n\n前回から変えた点: ${input.revisedApproach}`;
+        : `${input.content}\n\n${TEAM_REVISED_APPROACH_MARK}${input.revisedApproach}`;
     // 検査の仕事には、結果の書き方と対象の指示を足す。対象の確認は、仕事を作る DB 処理の中でする。
     const content =
       input.reviewOfExecutionId === undefined

@@ -2064,8 +2064,16 @@ if (runsWithElectronAbi)
 
       // Reports and assignments left the free-form budget untouched: 30 messages still fit.
       const leaderId = persistence.getTeam(teamId).leaderAgentId;
-      for (let index = 0; index < 30; index += 1)
-        await coordinator.sendAgentMessageAs(task.id, leaderId, idle.id, `note ${index}`);
+      for (let index = 0; index < 30; index += 1) {
+        const note = await coordinator.sendAgentMessageAs(
+          task.id,
+          leaderId,
+          idle.id,
+          `note ${index}`,
+        );
+        // 未読が溜まると相手が受けなくなるので、担当が読んだことにする。
+        persistence.teamMail.markRead([note.id], new Date().toISOString());
+      }
       await expect(
         coordinator.sendAgentMessageAs(task.id, leaderId, idle.id, 'one too many'),
       ).rejects.toThrow('Team message rate limit exceeded');

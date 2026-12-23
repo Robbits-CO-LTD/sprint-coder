@@ -178,7 +178,7 @@ function nextSteps(detail: TeamDetail, viewerId: string): string[] {
       : null,
     failed > 0 ? `最後の作業が失敗した担当が${failed}人。報告で理由を確かめる。` : null,
     blocked > 0
-      ? `前の仕事が失敗か取り消しで始められない作業が${blocked}件。前の仕事を同じ指示で頼み直すか、取り消して割り当て直す。`
+      ? `前の仕事が失敗か取り消しで始められない作業が${blocked}件。前の仕事を同じ指示で頼み直す（同じ失敗で断られたらrevisedApproachを添える）か、取り消して割り当て直す。`
       : null,
     own.some(({ repeatedFailure }) => repeatedFailure !== undefined)
       ? '同じ所で2回以上失敗した作業がある。同じ中身で割り当て直さず、前提・やり方・分け方を見直す。'
