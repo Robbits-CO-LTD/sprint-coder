@@ -42,7 +42,6 @@ import {
   type DesktopControlSessionVariables,
 } from './desktop-control';
 import { desktopControlActivity, type DesktopControlActivity } from './desktop-control-activity';
-import { sanitizeTerminalOutput, type TerminalOutputSanitizer } from './ansi-sanitizer';
 import { nativeSafeFsAddonPath } from './native-safe-fs';
 import { queryNativeProcessIdentity } from './native-process-identity';
 import {
@@ -56,7 +55,6 @@ import {
   type PreparedExecutionImage,
   type SealedExecutableIdentity,
 } from './prepared-execution-image';
-import { createStreamingSecretRedactor } from './secret-redactor';
 import { secureLogger } from './secure-logger';
 import {
   assignProcessToOwnedJob,
@@ -70,7 +68,7 @@ import {
 import { sandboxRunnerPath, verifySandboxRunnerDigest } from './sandbox-runner';
 import { sandboxNodeOptions } from './sandbox-node-pipe-guard';
 import { bundledMacNodePath } from './macos-bundled-node';
-import { createCommandOutputDecoder, windowsConsoleEncoding } from './command-output-decoder';
+import { createCommandOutputReader, windowsConsoleEncoding } from './command-output-decoder';
 import {
   sandboxedProgramNotice,
   unknownCommandNames,
@@ -1792,9 +1790,9 @@ export class CommandRunner {
         byteLength: number;
         sealed?: boolean;
       }[] = [];
-      const decoders = {
-        stdout: createCommandOutputDecoder(legacyEncoding),
-        stderr: createCommandOutputDecoder(legacyEncoding),
+      const readers = {
+        stdout: createCommandOutputReader(legacyEncoding),
+        stderr: createCommandOutputReader(legacyEncoding),
       };
       // The latest diagnostics of a sandboxed Windows shell line, searched once it has ended.
       const watchUnknownPrograms =
@@ -1802,14 +1800,6 @@ export class CommandRunner {
         sandboxExecutable !== null &&
         preparedIdentity.shellLine !== undefined;
       let diagnostics = '';
-      const sanitizers: Record<'stdout' | 'stderr', TerminalOutputSanitizer> = {
-        stdout: sanitizeTerminalOutput.createStream(),
-        stderr: sanitizeTerminalOutput.createStream(),
-      };
-      const redactors = {
-        stdout: createStreamingSecretRedactor(),
-        stderr: createStreamingSecretRedactor(),
-      };
       let terminationError: unknown;
       const ownedCancellationSignals = new Set<'SIGTERM' | 'SIGKILL'>();
       let rejectTerminationFailure: ((error: unknown) => void) | undefined;
@@ -1906,8 +1896,7 @@ export class CommandRunner {
           flushTimer = setTimeout(() => void flush(), this.batchIntervalMs);
       };
       const ingest = (stream: 'stdout' | 'stderr', data: Buffer): void => {
-        const decoded = decoders[stream].write(data);
-        const text = redactors[stream].write(sanitizers[stream].write(decoded));
+        const text = readers[stream].write(data);
         if (watchUnknownPrograms && stream === 'stderr')
           diagnostics = (diagnostics + text).slice(-32 * 1024);
         queueText(stream, text);
@@ -1924,18 +1913,8 @@ export class CommandRunner {
       const finalizeStreams = async (): Promise<void> => {
         if (streamsFinalized) return;
         streamsFinalized = true;
-        queueText(
-          'stdout',
-          redactors.stdout.write(
-            sanitizers.stdout.write(decoders.stdout.end()) + sanitizers.stdout.end(),
-          ) + redactors.stdout.end(),
-        );
-        queueText(
-          'stderr',
-          redactors.stderr.write(
-            sanitizers.stderr.write(decoders.stderr.end()) + sanitizers.stderr.end(),
-          ) + redactors.stderr.end(),
-        );
+        queueText('stdout', readers.stdout.end());
+        queueText('stderr', readers.stderr.end());
         for (const name of unknownCommandNames(diagnostics)) {
           const notice = await sandboxedProgramNotice(name, spec.envDelta['PATH'] ?? '');
           if (notice !== null) queueText('stderr', notice);

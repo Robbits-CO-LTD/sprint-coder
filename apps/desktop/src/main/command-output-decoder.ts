@@ -1,175 +1,204 @@
 import { execFile } from 'node:child_process';
+import { isUtf8 } from 'node:buffer';
 import { StringDecoder } from 'node:string_decoder';
 import { win32 } from 'node:path';
+import { sanitizeTerminalOutput } from './ansi-sanitizer';
 import { getTrustedWindowsSystemDirectory } from './prepared-execution-image';
-import { SECRET_START } from './secret-redactor';
+import { createStreamingSecretRedactor, redactSecrets } from './secret-redactor';
 
-export type CommandOutputDecoder = Readonly<{ write(data: Buffer): string; end(): string }>;
+export type CommandOutputReader = Readonly<{ write(data: Buffer): string; end(): string }>;
 
 /**
- * Text of one output stream. Outside Windows, and on a PC whose console code page is unknown to
- * TextDecoder, this is Node's UTF-8 decoder.
+ * The text of one output stream that may be shown: read as UTF-8, without terminal controls, and
+ * with its secrets hidden.
  *
  * On Windows some programs (Windows PowerShell, cmd and most system tools) write in the console
- * code page of the PC and others (node, git) in UTF-8, often into the same stream. Bytes that are
- * valid UTF-8 are therefore always read as UTF-8, exactly as before. Only bytes that UTF-8 would
- * turn into replacement characters are read in the code page. A stream with a NUL byte is binary
- * or UTF-16; from there on it stays with the UTF-8 decoder.
- *
- * A two-byte character may take an ASCII letter as its second byte. After a character that was cut
- * off, that letter can be the first of a secret, which the redactor then would not know. Such a
- * letter is kept when a secret begins with it, or when that cannot be told (`beginsSecret`).
+ * code page of the PC and others (node, git) in UTF-8, often into the same stream. A line that is
+ * not valid UTF-8 is therefore read again in the code page, but only after the UTF-8 reading has
+ * decided what is hidden: the line is replaced only when that reading shows all of it. The code
+ * page can then add characters in place of unreadable ones, and never a letter that was hidden.
+ * A line with a secret stays as the UTF-8 reading shows it, unreadable characters included.
  */
-export function createCommandOutputDecoder(legacyEncoding?: string): CommandOutputDecoder {
+export function createCommandOutputReader(legacyEncoding?: string): CommandOutputReader {
   const utf8 = new StringDecoder('utf8');
+  const sanitizer = sanitizeTerminalOutput.createStream();
+  const redactor = createStreamingSecretRedactor();
   const legacy = legacyEncoding === undefined ? undefined : legacyDecoder(legacyEncoding);
-  if (legacy === undefined) return utf8;
-  let held: Buffer = Buffer.alloc(0);
+  const lines = new WaitingLines();
   let binary = false;
-  let sawLegacy = false;
-  const decode = (data: Buffer, final: boolean): string => {
-    let text = '';
-    let start = 0;
-    let index = 0;
-    const flush = (): void => {
-      if (start < index) text += data.toString('utf8', start, index);
-    };
-    while (index < data.length) {
-      if (data[index]! < 0x80) {
-        index += 1;
-        continue;
-      }
-      const run = utf8Run(data, index);
-      // The stream ended inside a UTF-8 character: wait for the rest of it.
-      if (run.incomplete && !final) {
-        index = run.end;
-        flush();
-        held = Buffer.from(data.subarray(index));
-        return text;
-      }
-      // Output cut inside a UTF-8 character ends in a replacement character, as it always did.
-      if (run.incomplete && !sawLegacy) {
-        index = data.length;
-        break;
-      }
-      // Bytes that are not UTF-8 follow without a gap. Code page text can start with a pair that
-      // only looks like UTF-8, so keep just a prefix that is UTF-8 beyond doubt.
-      const gap = run.end >= data.length || data[run.end]! < 0x80;
-      if (run.end > index && (gap || run.certain)) {
-        index = run.end;
-        continue;
-      }
-      flush();
-      let character = legacy(data, index);
-      if (
-        typeof character === 'object' &&
-        character.length === 2 &&
-        /[a-z\\]/iu.test(String.fromCharCode(data[index + 1]!))
-      ) {
-        const rest = data.subarray(index + 1, index + 1 + SECRET_LOOKAHEAD);
-        const verdict = beginsSecret(rest.toString('utf8'));
-        const all = rest.length < SECRET_LOOKAHEAD;
-        // The redactor holds an unfinished line anyway, so waiting for the rest delays nothing.
-        if (verdict === 'unfinished' && all && !final) {
-          held = Buffer.from(data.subarray(index));
-          return text;
-        }
-        if (verdict === true || (verdict === 'unfinished' && !all)) character = 'invalid';
-      }
-      if (character === 'incomplete' && !final) {
-        held = Buffer.from(data.subarray(index));
-        return text;
-      }
-      sawLegacy ||= typeof character === 'object';
-      const known = typeof character === 'object' ? character : { text: '\ufffd', length: 1 };
-      text += known.text;
-      index += known.length;
-      start = index;
-    }
-    flush();
-    held = Buffer.alloc(0);
-    return text;
+  const reread = (shown: string, final: boolean): string => {
+    if (legacy === undefined || shown === '') return shown;
+    const waiting = lines.take(final);
+    const shownLines = shown.match(LINE)!;
+    // Lines were hidden as a whole, or only a part of a long line is shown.
+    if (waiting?.length !== shownLines.length) return shown;
+    return shownLines
+      .map((line, index) => {
+        const data = waiting[index]!;
+        // UTF-16 or another binary form; so is what follows.
+        binary ||= data.includes(0);
+        if (binary || !line.includes('\ufffd')) return line;
+        const cutOff = final && index === shownLines.length - 1;
+        return legacyLine(legacy, data, line, cutOff) ?? line;
+      })
+      .join('');
   };
   return {
     write(data) {
-      if (binary) return utf8.write(data);
-      const joined = held.length === 0 ? data : Buffer.concat([held, data]);
-      if (joined.includes(0)) {
-        binary = true;
-        held = Buffer.alloc(0);
-        return utf8.write(joined);
-      }
-      return decode(joined, false);
+      if (legacy !== undefined) lines.add(data);
+      return reread(redactor.write(sanitizer.write(utf8.write(data))), false);
     },
-    end: () => (binary ? utf8.end() : decode(held, true)),
+    end: () =>
+      reread(redactor.write(sanitizer.write(utf8.end()) + sanitizer.end()) + redactor.end(), true),
   };
 }
 
-/** Enough for the longest beginning of a secret, with terminal colors between its letters. */
-const SECRET_LOOKAHEAD = 1_024;
-// eslint-disable-next-line no-control-regex
-const TERMINAL_COLOR = /\u001b\[[0-9;:?]*[@-~]/gu;
-/** The end of `text` may still become a color, or a character that is not removed. */
-// eslint-disable-next-line no-control-regex
-const CUT_OFF = /^(?:\u001b(?:\[[0-9;:?]*)?|\ufffd)?$/u;
-/** What the beginning of a secret can consist of. */
-const SECRET_WORD = /^[\w+.\\-]*(?::\/?)?/u;
-/** What `sanitizeTerminalOutput` removes, so the letters on both sides of it come together. */
-const REMOVED = /^[^\t\n\r -~\u00a0-\u2029\u202f-\u2065\u206a-\u{10ffff}]/u;
+/** The redactor shows text up to a line feed or a carriage return; the rest is the open line. */
+const LINE = /[^\r\n]*[\r\n]|[^\r\n]+$/gu;
+/** The redactor holds back a few thousand characters, or a whole private key that is not shown. */
+const MAX_WAITING_BYTES = 256 * 1_024;
 
-/**
- * Whether a secret begins at the start of `text`; `unfinished` when `text` ends too early to tell.
- * Anything but a plain color between the letters counts as one: what a terminal removes there can
- * be of any length and form, and a letter kept for nothing only shows a character as unreadable.
- */
-function beginsSecret(text: string): boolean | 'unfinished' {
-  const shown = text.replace(TERMINAL_COLOR, '');
-  if (SECRET_START.test(shown)) return true;
-  const next = shown.slice(SECRET_WORD.exec(shown)![0].length);
-  if (CUT_OFF.test(next)) return 'unfinished';
-  return REMOVED.test(next);
+/** The bytes of the lines that the redactor has not shown yet. */
+class WaitingLines {
+  private lines: Buffer[] = [];
+  private open: Buffer[] = [];
+  private openBytes = 0;
+  private bytes = 0;
+  private lost = false;
+
+  add(data: Buffer): void {
+    // Checked before adding, so a single large chunk of lines is never lost.
+    if (this.bytes > MAX_WAITING_BYTES) {
+      this.lines = [];
+      this.open = [];
+      this.openBytes = 0;
+      this.bytes = 0;
+      this.lost = true;
+    }
+    this.bytes += data.length;
+    let start = 0;
+    for (let index = 0; index < data.length; index += 1) {
+      if (data[index] !== 0x0a && data[index] !== 0x0d) continue;
+      this.open.push(data.subarray(start, index + 1));
+      this.lines.push(this.open.length === 1 ? this.open[0]! : Buffer.concat(this.open));
+      this.open = [];
+      this.openBytes = 0;
+      start = index + 1;
+    }
+    if (start === data.length) return;
+    this.open.push(data.subarray(start));
+    this.openBytes += data.length - start;
+  }
+
+  /** All complete lines, at the end also the open one; undefined when some are missing. */
+  take(final: boolean): readonly Buffer[] | undefined {
+    const lines = this.lines;
+    if (final && this.open.length > 0) lines.push(Buffer.concat(this.open));
+    this.lines = [];
+    this.bytes = this.openBytes;
+    const complete = !this.lost;
+    this.lost = false;
+    return complete ? lines : undefined;
+  }
 }
 
-/** The valid UTF-8 characters (each beyond ASCII) that follow each other from `start`. */
-function utf8Run(
+/** What `sanitizeTerminalOutput` removes, as far as it is ASCII; the bytes are read as Latin-1. */
+const TERMINAL_CONTROL =
+  // eslint-disable-next-line no-control-regex
+  /\u001b\[[ -?]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[ -OQ-Z\\`-~]|[^\t\n\r\u001b -~\u0080-\u00ff]/gu;
+
+/**
+ * What it removes besides. Code page bytes often look like such a character. One that opens a
+ * control sequence is not listed: what the sanitizer then removes stays removed.
+ */
+const UNSEEN = /[\u0080-\u008f\u0091-\u009a\u009c\u202a-\u202e\u2066-\u2069]/gu;
+
+/** `data` in the code page, or undefined when `shown` is not all of it or is to stay. */
+function legacyLine(
+  legacy: LegacyDecoder,
   data: Buffer,
-  start: number,
-): Readonly<{ end: number; incomplete: boolean; certain: boolean }> {
+  shown: string,
+  cutOff: boolean,
+): string | undefined {
+  // Text on both sides of a control is read separately, so no character reaches across it.
+  const parts = data
+    .toString('latin1')
+    .split(TERMINAL_CONTROL)
+    .map((part) => Buffer.from(part, 'latin1'));
+  const text = parts.map((part) => part.toString('utf8')).join('');
+  if (text.replace(UNSEEN, '') !== shown) return undefined;
+  if (isUtf8(data)) return undefined;
+  // Output that ends inside a UTF-8 character ends in a replacement character.
+  if (cutOff && [1, 2, 3].some((size) => isCutUtf8(data.subarray(-size), data.subarray(0, -size))))
+    return undefined;
+  return redactSecrets(
+    parts
+      .map((part) => mixedText(legacy, part))
+      .join('')
+      .replace(UNSEEN, ''),
+  );
+}
+
+function isCutUtf8(end: Buffer, before: Buffer): boolean {
+  return (end[0] ?? 0) >= 0xc2 && end.toString('utf8') === '\ufffd' && isUtf8(before);
+}
+
+/** Code page text that can have UTF-8 text in it. */
+function mixedText(legacy: LegacyDecoder, data: Buffer): string {
+  let text = '';
+  let start = 0;
+  let index = 0;
+  // Up to here the bytes are known to be code page text, so no run is searched twice.
+  let rejected = 0;
+  const flush = (): void => {
+    if (start < index) text += data.toString('utf8', start, index);
+  };
+  while (index < data.length) {
+    if (data[index]! < 0x80) {
+      index += 1;
+      continue;
+    }
+    if (index >= rejected) {
+      const run = utf8Run(data, index);
+      if (run.isText) {
+        index = run.end;
+        continue;
+      }
+      rejected = run.end;
+    }
+    flush();
+    const character = legacy(data, index);
+    text += character?.text ?? '\ufffd';
+    index += character?.length ?? 1;
+    start = index;
+  }
+  flush();
+  return text;
+}
+
+/**
+ * The valid UTF-8 characters (each beyond ASCII) that follow each other from `start`, and whether
+ * they are text. One or a few can be code page text that only looks like UTF-8, above all when they
+ * have two bytes each or when other bytes follow without a gap.
+ */
+function utf8Run(data: Buffer, start: number): Readonly<{ end: number; isText: boolean }> {
   let end = start;
+  let count = 0;
   let long = 0;
   while (end < data.length && data[end]! >= 0x80) {
     const lead = data[end]!;
-    const length =
-      lead >= 0xc2 && lead <= 0xdf
-        ? 2
-        : lead >= 0xe0 && lead <= 0xef
-          ? 3
-          : lead >= 0xf0 && lead <= 0xf4
-            ? 4
-            : 0;
-    if (length === 0) break;
-    // The second byte is narrower after these leads (overlong forms, surrogates, > U+10FFFF).
-    const low = lead === 0xe0 ? 0xa0 : lead === 0xf0 ? 0x90 : 0x80;
-    const high = lead === 0xed ? 0x9f : lead === 0xf4 ? 0x8f : 0xbf;
-    let size = 1;
-    while (
-      size < length &&
-      end + size < data.length &&
-      data[end + size]! >= (size === 1 ? low : 0x80) &&
-      data[end + size]! <= (size === 1 ? high : 0xbf)
-    )
-      size += 1;
-    if (size < length) {
-      return { end, incomplete: end + size === data.length, certain: long >= 2 };
-    }
+    const length = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    if (!isUtf8(data.subarray(end, end + length))) break;
+    count += 1;
     if (length > 2) long += 1;
     end += length;
   }
-  return { end, incomplete: false, certain: long >= 2 };
+  const gap = end === data.length || data[end]! < 0x80;
+  return { end, isText: long >= 2 || (gap && (long === 1 || count >= 4)) };
 }
 
 type LegacyCharacter = Readonly<{ text: string; length: number }>;
-type LegacyDecoder = (data: Buffer, index: number) => LegacyCharacter | 'incomplete' | 'invalid';
+type LegacyDecoder = (data: Buffer, index: number) => LegacyCharacter | undefined;
 
 /** Reads one character of one or two bytes; the results are kept, so long output stays fast. */
 function legacyDecoder(encoding: string): LegacyDecoder | undefined {
@@ -199,9 +228,9 @@ function legacyDecoder(encoding: string): LegacyDecoder | undefined {
     const single = text(first, [first]);
     if (single !== null) return { text: single, length: 1 };
     const second = data[index + 1];
-    if (second === undefined) return 'incomplete';
-    const pair = second < 0x40 ? null : text((first << 8) | second, [first, second]);
-    return pair === null ? 'invalid' : { text: pair, length: 2 };
+    const pair =
+      second === undefined || second < 0x40 ? null : text((first << 8) | second, [first, second]);
+    return pair === null ? undefined : { text: pair, length: 2 };
   };
 }
 
