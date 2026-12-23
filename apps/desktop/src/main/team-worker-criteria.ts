@@ -360,7 +360,9 @@ export function judgeWorkerCompletion(
     const notDone = reports.find(
       (report) => report.status !== 'done' && !leftUnverified(report, run),
     );
-    const evidence = reports[0]?.evidence.trim() ?? '';
+    // One unchecked report is enough to leave the criterion unchecked, and then its reason is the one to pass on.
+    const unchecked = reports.find(({ status }) => status === 'unverified');
+    const evidence = (unchecked ?? reports[0])?.evidence.trim() ?? '';
     if (losesValue(criterion))
       unmet.push(`${MASKED_CRITERION_REASON}（「${clip(sendableTeamText(criterion))}」）`);
     else if (reports.length === 0) unmet.push(`「${clip(criterion)}」: 報告がありません`);
@@ -370,9 +372,9 @@ export function judgeWorkerCompletion(
       );
     else if (evidence === '') unmet.push(`「${clip(criterion)}」: 証拠が空です`);
     else {
-      const unchecked = reports.some(({ status }) => status === 'unverified');
-      if (unchecked) unverified.push({ criterion, evidence });
-      const prefix = unchecked ? UNVERIFIED_EVIDENCE_PREFIX : WORKER_SELF_REPORTED_EVIDENCE_PREFIX;
+      if (unchecked !== undefined) unverified.push({ criterion, evidence });
+      const prefix =
+        unchecked !== undefined ? UNVERIFIED_EVIDENCE_PREFIX : WORKER_SELF_REPORTED_EVIDENCE_PREFIX;
       doneEvidence.push({
         criterion,
         evidence: `${prefix}${evidence}`.slice(0, MAX_EVIDENCE_LENGTH),

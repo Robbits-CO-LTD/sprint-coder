@@ -373,7 +373,7 @@ const TOOLS = [
   {
     name: 'team_wait_reports',
     description:
-      'Wait for and collect new reports from dispatched Workers (waits up to 60 seconds for at least one). Call again if you are still waiting on more Workers to report. A report with a worker-unverified-criteria verification is finished work with criteria nobody has checked yet: check them yourself on the integrated files before you call the work complete.',
+      'Wait for and collect new reports from dispatched Workers (waits up to 60 seconds for at least one). Call again if you are still waiting on more Workers to report. A succeeded report with a worker-unverified-criteria verification is finished work with criteria nobody has checked yet: check them yourself on the integrated files before you call the work complete.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {

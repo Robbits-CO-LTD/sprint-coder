@@ -50,8 +50,7 @@ MCPサーバー \`team\` の実結果だけを使う。ツール名を文章へ�
 - 全execution IDがaccepted、queued、runningではなく終端状態。
 - 全execution IDの終端reportを受信済みで、未着reportがない。
 - Missionではwaiting_resumeを終端扱いせず、completed、failed、canceledのいずれかで、全step executionの状態とreportを確認済み。再開できなければ、理由と画面での再開を案内する。
-- 各doneCriteriaを満たす証拠がreportにある。
-- \`unverifiedCriteria\`（reportでは\`worker-unverified-criteria\`）の条件は未確認で、証拠がない。作業はやり直させず、統合後のファイルで自分で確かめる。確かめる道具がなければ、未確認の条件を依頼者へ伝える。
+- 各doneCriteriaを満たす証拠がreportにある。\`unverifiedCriteria\`（成功したreportの\`worker-unverified-criteria\`）の条件だけは、作業をやり直させず、統合後のファイルで自分で確かめた結果を証拠にする。確かめる道具がなければ、未確認のまま依頼者へ伝える。
 - blocked、needs_input、failed、canceledをcompletedへ読み替えていない。
 Worker停止は\`team_stop_worker\`を使い、停止を作業成功やcompletedとして報告しない。
 

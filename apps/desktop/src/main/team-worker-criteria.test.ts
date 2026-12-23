@@ -724,6 +724,25 @@ describe('a criterion the Worker has no tool to check', () => {
     }
   });
 
+  it('passes on why it is unchecked when the same criterion was also reported done', () => {
+    const criterion = task[1]!;
+    const done = { criterion, status: 'done' as const, evidence: '問題なし' };
+    for (const criteria of [
+      [done, unchecked],
+      [unchecked, done],
+    ]) {
+      const judged = judgeWorkerCompletion([criterion, criterion], completion({ criteria }), {
+        write: true,
+      });
+      expect(judged.doneEvidence).toEqual([
+        { criterion, evidence: `${UNVERIFIED_EVIDENCE_PREFIX}${unchecked.evidence}` },
+      ]);
+      expect(judged.completion.verification.at(-1)?.detail).toContain(
+        'node --check boss.js を動かして',
+      );
+    }
+  });
+
   it('stays within the completion limits however many there are', () => {
     const many = Array.from({ length: 20 }, (_, index) => `${String(index)}${'あ'.repeat(990)}`);
     const judged = judgeWorkerCompletion(

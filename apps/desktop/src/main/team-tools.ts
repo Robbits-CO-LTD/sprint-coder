@@ -345,7 +345,7 @@ export const TEAM_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     '現在のTeam階層、Agent、execution、待機状態を取得します。waitingForWorkerは同じWorkerの先行実行待ち、workerQueueDepthはそのWorkerを待っている実行件数です。Manager/Workerには権限内の祖先・自分の配下だけが返ります。',
   team_wait_events: '指定cursor以降の配下Worker報告を取得します。',
   team_wait_reports:
-    '配下Workerの新しい完了報告を待ちます。verificationにworker-unverified-criteriaがある報告は、作業は終わっていますが未確認の条件が残っています。統合後のファイルで自分で確かめます。',
+    '配下Workerの新しい完了報告を待ちます。statusがsucceededでverificationにworker-unverified-criteriaがある報告は、作業は終わっていますが未確認の条件が残っています。統合後のファイルで自分で確かめます。',
   team_send_message: '同じTeamのAgentへ監査される直接messageを送信します。',
   team_read_messages: '自分宛ての未読Team messageをsequence順に取得します。',
   team_send_to_worker: '既存Workerへ直接messageを送信します。',
