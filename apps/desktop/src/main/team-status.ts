@@ -1,4 +1,4 @@
-import type { TeamDetail } from '@sprint-coder/contracts';
+import { teamResourceWaitText, type TeamDetail } from '@sprint-coder/contracts';
 
 /**
  * `team_get_status` の返し。Team の記録（`TeamDetail`）は、担当の出力や全部の報告を含んで大きく、
@@ -88,6 +88,10 @@ function executionGist(execution: Execution) {
     state: execution.state,
     access: execution.accessMode,
     queueReason: execution.queueReason,
+    waitingFor:
+      execution.waitingForResource === undefined
+        ? undefined
+        : teamResourceWaitText(execution.waitingForResource),
     waitingForWorker: execution.waitingForWorker === true ? true : undefined,
     workerQueueDepth: execution.workerQueueDepth || undefined,
     terminalReason: execution.terminalReason,

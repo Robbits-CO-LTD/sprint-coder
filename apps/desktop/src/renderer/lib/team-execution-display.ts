@@ -1,3 +1,4 @@
+import { teamResourceWaitText } from '@sprint-coder/contracts';
 import type { TeamExecutionSummary } from '../types/sprint-coder';
 
 // Display facts for the persisted Team execution row that backs a Worker card (Core C1b).
@@ -335,9 +336,11 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
         : execution.limit.stopped.kind === 'repeat'
           ? '同じ操作の繰り返しで停止'
           : '上限に達して停止'
-      : workerWaiting
-        ? '同じWorkerの先行実行が終了するまで待機'
-        : queueReasonLabel(execution.queueReason)
+      : execution.waitingForResource !== undefined
+        ? teamResourceWaitText(execution.waitingForResource)
+        : workerWaiting
+          ? '同じWorkerの先行実行が終了するまで待機'
+          : queueReasonLabel(execution.queueReason)
     : null;
   const queueOrdinalLabel =
     isWaiting && typeof execution.queueOrdinal === 'number'

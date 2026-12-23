@@ -75,6 +75,7 @@ import {
   type GraphStepCompletion,
   type GraphStepInterruption,
 } from './graph-resource';
+import { TEAM_EXCLUSIVE_MIGRATION } from './team-exclusive';
 import {
   DEFAULT_ASSISTANT_PREFERENCES,
   graphGenerationSchema,
@@ -237,6 +238,8 @@ import {
   type TurnSkillSelection,
   type TurnStage,
   type TurnProgress,
+  teamExclusiveResourceSchema,
+  type TeamExclusiveResource,
 } from '@sprint-coder/contracts';
 import {
   capabilities,
@@ -938,6 +941,7 @@ type TeamExecutionRow = {
   completed_at: string | null;
   updated_at: string;
   expected_minutes: number | null;
+  exclusive_resource: string | null;
   worked_ms: number;
   overdue_at: string | null;
   overdue_told_at: string | null;
@@ -5124,6 +5128,7 @@ const migrations = [
       ALTER TABLE team_executions ADD COLUMN overdue_told_at TEXT;
     `,
   },
+  TEAM_EXCLUSIVE_MIGRATION,
 ];
 
 /**
@@ -5628,6 +5633,7 @@ export type TeamExecutionRecord = Readonly<{
   completedAt: string | null;
   updatedAt: string;
   expectedMinutes: number | null;
+  exclusive: TeamExclusiveResource | null;
   /** 待ち時間を除いて、見込みを過ぎた時刻。 */
   overdueAt: string | null;
 }>;
@@ -11223,6 +11229,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
     instruction: string;
     accessMode?: TeamMissionAccess;
     expectedMinutes?: number;
+    exclusive?: TeamExclusiveResource;
     now: string;
     contextOwner?: { type: ContextSealOwnerType; id: string };
   }): TeamExecutionRecord {
@@ -11248,9 +11255,9 @@ export class SqlitePersistenceClient implements PersistenceClient {
              instruction_revision, queue_ordinal, queue_reason,
              connection_id, requested_provider, requested_model,
              revision, assigned_at, queued_at, started_at, completed_at, updated_at,
-             expected_minutes
+             expected_minutes, exclusive_resource
            ) VALUES (
-             ?, ?, ?, ?, ?, 'assigned', 1, NULL, NULL, ?, ?, ?, 1, ?, NULL, NULL, NULL, ?, ?
+             ?, ?, ?, ?, ?, 'assigned', 1, NULL, NULL, ?, ?, ?, 1, ?, NULL, NULL, NULL, ?, ?, ?
            )`,
         )
         .run(
@@ -11265,6 +11272,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
           input.now,
           input.now,
           input.expectedMinutes ?? null,
+          input.exclusive ?? null,
         );
       this.db
         .prepare(
@@ -25389,6 +25397,7 @@ ${stopNotice}`,
       updatedAt: row.updated_at,
       expectedMinutes: row.expected_minutes,
       overdueAt: row.overdue_at,
+      exclusive: teamExclusiveResourceSchema.safeParse(row.exclusive_resource).data ?? null,
     };
   }
 

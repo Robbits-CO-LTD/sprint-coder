@@ -1047,6 +1047,19 @@ export const teamExecutionIsolationSchema = z
   });
 export type TeamExecutionIsolation = z.infer<typeof teamExecutionIsolationSchema>;
 
+/** 同じ PC の同じ Task で、同時に 1 つの仕事だけが使える資源。 */
+export const teamExclusiveResourceSchema = z.enum(['full-test', 'game-engine', 'build', 'device']);
+export type TeamExclusiveResource = z.infer<typeof teamExclusiveResourceSchema>;
+export function teamResourceWaitText(resource: TeamExclusiveResource): string {
+  const name = {
+    'full-test': '全体の試験',
+    'game-engine': 'ゲームエンジンを使う作業',
+    build: 'ビルド',
+    device: '実機を使う作業',
+  }[resource];
+  return `ほかの担当の${name}が終わるのを待っています`;
+}
+
 /** 仕事の見込みの分（最大 1 日）。 */
 export const teamExpectedMinutesSchema = z.number().int().min(1).max(1_440);
 export const teamExecutionSummarySchema = z
@@ -1121,6 +1134,8 @@ export const teamExecutionSummarySchema = z
     expectedMinutes: teamExpectedMinutesSchema.optional(),
     /** 動いている仕事が、待ち時間を除いて見込みを過ぎた時だけある。 */
     overdue: z.literal(true).optional(),
+    /** 順番待ちの仕事が、ほかの担当の使う資源が空くのを待っている時だけある。 */
+    waitingForResource: teamExclusiveResourceSchema.optional(),
     assignedAt: timestampSchema,
     queuedAt: timestampSchema.nullable(),
     startedAt: timestampSchema.nullable(),

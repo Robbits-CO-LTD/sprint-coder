@@ -6,9 +6,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface, type Interface } from 'node:readline';
 import { afterEach, describe, expect, it } from 'vitest';
-import { SKILL_INSTALL_INPUT_JSON_SCHEMA } from '@sprint-coder/contracts';
+import {
+  SKILL_INSTALL_INPUT_JSON_SCHEMA,
+  teamExclusiveResourceSchema,
+} from '@sprint-coder/contracts';
 import { TEAM_MCP_SERVER_SOURCE, TEAM_MCP_TOOL_NAMES } from './team-mcp-server-source';
-import { TEAM_HIRE_WORKER_TOOL } from '../main/team-tools';
+import { TEAM_ASSIGN_TASK_TOOL, TEAM_HIRE_WORKER_TOOL } from '../main/team-tools';
 import { GRAPH_TOOLS } from '../main/graph-tools';
 import { TEAM_ASSIGN_TASKS_MAX, WORKER_TEAM_MCP_TOOL_NAMES } from './team-mcp-tool-contract';
 
@@ -360,6 +363,17 @@ describe('team-mcp-server-source (MCP stdio handshake)', () => {
       properties: {
         assignments: { minItems: 1, maxItems: TEAM_ASSIGN_TASKS_MAX, items: singleSchema },
       },
+    });
+    // CLI の Leader が見る schema にも、API と同じ割り当ての項目がある。
+    const cliProperties = singleSchema?.['properties'] as Record<string, unknown>;
+    const apiSchema = TEAM_ASSIGN_TASK_TOOL.inputSchema as Record<string, unknown>;
+    expect(Object.keys(cliProperties).sort()).toEqual(
+      Object.keys(apiSchema['properties'] as Record<string, unknown>).sort(),
+    );
+    expect(cliProperties['exclusive']).toMatchObject({
+      type: 'string',
+      enum: teamExclusiveResourceSchema.options,
+      description: expect.stringContaining('Manager'),
     });
   });
 

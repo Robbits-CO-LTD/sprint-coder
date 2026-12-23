@@ -760,6 +760,7 @@ describe('buildStageGraph', () => {
     expect(reason({ state: 'waiting_rate_limit' })).toBe('rate_limit');
     expect(reason({ state: 'waiting_verification' })).toBe('verification');
     expect(reason({ state: 'running', queueReason: 'budget' })).toBeNull();
+    expect(reason({ ...queued, waitingForResource: 'build' })).toBe('exclusive:build');
     expect(reason(queued)).toBeNull();
   });
 
