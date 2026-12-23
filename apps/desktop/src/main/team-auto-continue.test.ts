@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { IPC_CHANNELS, TEAM_AUTO_CONTINUE_REQUEST } from '@sprint-coder/contracts';
+import { parseToolId } from '@sprint-coder/domain';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { runTestFileInElectron } from './electron-test-runtime';
@@ -16,7 +17,9 @@ import {
 } from './provider-connection-test-fixture';
 import { TeamAutoContinue } from './team-auto-continue';
 import { DeterministicTeamWorkerRuntime, TeamCoordinator } from './team-coordinator';
-import { executeTeamTool } from './team-tools';
+import { RetryableActionRegistry } from './retryable-action';
+import { executeTeamTool, registerTeamTools } from './team-tools';
+import type { ToolBroker } from './tool-broker';
 import { toolResultDelivered } from './tool-result-delivery';
 import { UpdateInstallMutationGate } from './update-install-mutation-gate';
 
@@ -1054,6 +1057,165 @@ if (runsWithElectronAbi)
         );
         expect([state(0), state(1)]).toEqual(['canceled', 'canceled']);
       });
+
+      it('担当の停止が失敗しても、止まった自動の Turn の後の、待っていた利用者の発言は始まる', async () => {
+        fakeTimers();
+        const persistence = openPersistence();
+        const t = team(persistence);
+        userTurn(persistence, t.taskId);
+        settle(persistence, t, running(persistence, t));
+        const h = routerFor(persistence);
+        h.auto.refresh(t.taskId);
+        await wait();
+        expect(wakes(h)).toBe(1);
+        persistence.queueInput(t.taskId, '次はこれ', 'queue-1');
+        vi.spyOn(h.coordinator, 'stopAll').mockRejectedValue(new Error('stop failed'));
+        await expect(h.call(IPC_CHANNELS.teamsStopAll, { taskId: t.taskId })).rejects.toThrow(
+          'stop failed',
+        );
+        const next = persistence.getActiveTurnId(t.taskId);
+        expect(next).not.toBeNull();
+        expect(persistence.isAutoStartedTurn(t.taskId, next!)).toBe(false);
+        expect(wakes(h)).toBe(2);
+      });
+
+      /** 担当が 1 人動き、1 人空いている。停止は本物の `cancelRuntime` を通る。 */
+      const leaderAtWork = async () => {
+        const persistence = openPersistence();
+        const t = team(persistence);
+        ready(persistence, t);
+        const h = routerFor(persistence);
+        const execute = vi
+          .spyOn(h.runtime, 'execute')
+          .mockImplementation(() => new Promise(() => undefined));
+        const real = (name: string) => Reflect.get(IpcRouter.prototype, name) as unknown;
+        Object.assign(h.router, {
+          cancelRuntime: real('cancelRuntime'),
+          cancelExplicitRuntime: real('cancelExplicitRuntime'),
+          canceledRuntimeTurns: new Set(),
+          runtimeCancelActions: new RetryableActionRegistry(),
+          mockRuntime: { cancel: () => Promise.resolve() },
+          managedCodingHarness: { cancelTurn: () => Promise.resolve() },
+          detachCanceledTurnBookkeeping: () => undefined,
+        });
+        const { turnId } = persistence.startTurn(t.taskId, 'Teamで進めて', [], true);
+        // 本物の登録を通して、Leader の道具を呼ぶ。
+        const tools = new Map<string, Parameters<ToolBroker['registerImplementation']>[0]>();
+        registerTeamTools(
+          {
+            registerImplementation: (tool: Parameters<ToolBroker['registerImplementation']>[0]) =>
+              tools.set(parseToolId(tool.toolId).name, tool),
+          } as never,
+          h.coordinator,
+          { modelSelectionRequired: () => false },
+        );
+        const tool = (name: string, input: object) =>
+          Promise.resolve(
+            tools.get(name)!.execute(input, { taskId: t.taskId, turnId } as never, {} as never),
+          ) as Promise<{
+            ok: boolean;
+            error?: string;
+            results?: { ok: boolean; error?: string }[];
+          }>;
+        const assignment = { objective: '進めて', doneCriteria: ['終わる'] };
+        await tool('assign-task', { ...assignment, workerId: t.workerIds[0]! });
+        await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce());
+        const { id: runningId } = persistence.listTeamExecutions(t.teamId)[0]!;
+        const step = { ...assignment, workerId: t.workerIds[1]! };
+        const requests: Record<string, object> = {
+          'assign-task': step,
+          'assign-tasks': { assignments: [step] },
+          'assign-mission': {
+            ...assignment,
+            steps: [0, 1].map(() => ({ ...step, access: 'read-only' })),
+          },
+          'send-to-worker': { workerId: t.workerIds[1]!, content: '答えて' },
+          'steer-execution': { executionId: runningId, instruction: '別の方針で' },
+          'cancel-execution': { executionId: runningId },
+        };
+        const cancelTurn = () =>
+          h.call(IPC_CHANNELS.turnsCancel, { taskId: t.taskId, turnId } as never);
+        const refused = (result: Awaited<ReturnType<typeof tool>>) =>
+          (result.results?.[0] ?? result).error;
+        return { persistence, t, h, execute, tool, requests, cancelTurn, refused, runningId };
+      };
+
+      /** 開けるまで待たせる。 */
+      const gate = () => {
+        let open!: () => void;
+        const opened = new Promise<void>((resolve) => (open = resolve));
+        return { open, opened };
+      };
+
+      it.each([
+        ['assign-task', '順番を待つ間'],
+        ['assign-tasks', '順番を待つ間'],
+        ['assign-mission', '順番を待つ間'],
+        ['send-to-worker', '順番を待つ間'],
+        ['steer-execution', '順番を待つ間'],
+        ['cancel-execution', '順番を待つ間'],
+        ['send-to-worker', '作業フォルダーを確かめる間'],
+      ])(
+        'Leader の停止より前に頼んだ %s は、%sに止めたら効かない',
+        async (name, when) => {
+          const f = await leaderAtWork();
+          const { open, opened } = gate();
+          const stopped = vi.spyOn(f.h.runtime, 'stop');
+          const reached = vi.fn();
+          const hold = () => {
+            reached();
+            return opened;
+          };
+          if (when === '順番を待つ間') void f.h.coordinator['enqueue'](f.t.taskId, hold);
+          else Object.assign(f.h.coordinator, { verifyWorkspace: hold });
+          const asked = f.tool(name, f.requests[name]!);
+          await vi.waitFor(() => expect(reached).toHaveBeenCalled());
+          await f.cancelTurn();
+          expect(f.persistence.getActiveTurnId(f.t.taskId)).toBeNull();
+          open();
+          expect(f.refused(await asked)).toBe('TeamWorkStoppedError');
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          // 新しい作業は始まらず、すでに動いている担当は動き続ける。
+          expect(f.execute).toHaveBeenCalledOnce();
+          expect(stopped).not.toHaveBeenCalled();
+          expect(states(f.persistence, f.t)).toEqual(['running']);
+        },
+        15_000,
+      );
+
+      it('止めた返事からは、止めた後に頼んでも始まらず、次の返事からは始まる', async () => {
+        const f = await leaderAtWork();
+        await f.cancelTurn();
+        const { turnId } = f.persistence.startTurn(f.t.taskId, '新しく進めて', [], true);
+        for (const [name, input] of Object.entries(f.requests))
+          expect(f.refused(await f.tool(name, input)), name).toBe('TeamWorkStoppedError');
+        expect(
+          await executeTeamTool(
+            f.h.coordinator,
+            f.t.taskId,
+            'team_assign_task',
+            f.requests['assign-task'],
+            { contextOwner: { type: 'turn', id: turnId } },
+          ),
+        ).toMatchObject({ ok: true });
+        await vi.waitFor(() => expect(f.execute).toHaveBeenCalledTimes(2));
+      }, 15_000);
+
+      it('画面から利用者が送った依頼は、Leader の停止の後に順番が来ても始まる', async () => {
+        const f = await leaderAtWork();
+        const { open, opened } = gate();
+        void f.h.coordinator['enqueue'](f.t.taskId, () => opened);
+        void f.h
+          .call(IPC_CHANNELS.teamsSend, {
+            taskId: f.t.taskId,
+            targetAgentId: f.t.workerIds[1]!,
+            content: '答えて',
+          } as never)
+          .catch(() => undefined);
+        await f.cancelTurn();
+        open();
+        await vi.waitFor(() => expect(f.execute).toHaveBeenCalledTimes(2));
+      }, 15_000);
     });
 
     it.each([

@@ -4971,12 +4971,13 @@ export class IpcRouter {
             return this.stopAutoStartedTurn(input.taskId, false);
           }),
         ]);
+        // 待ち行列の Turn は、担当の停止が返ってから始める。先に始めると、新しい Leader が動く横で担当を
+        // 止めることになる。担当の停止が失敗した時も始める。待たせても、次の停止では始まらず、残り続ける。
+        // 担当の横で Leader が動くのは、利用者がここで発言を送った時と同じ。
+        if (turn.status === 'fulfilled' && turn.value)
+          await this.mailbox.run(input.taskId, () => this.startQueuedWhenIdle(input.taskId));
         if (workers.status === 'rejected') throw workers.reason;
         if (turn.status === 'rejected') throw turn.reason;
-        // 待ち行列の Turn は、担当を止め終えてから始める。先に始めると、新しい Leader が動く横で担当を
-        // 止めることになる。
-        if (turn.value)
-          await this.mailbox.run(input.taskId, () => this.startQueuedWhenIdle(input.taskId));
         return workers.value;
       },
     );
@@ -10840,9 +10841,9 @@ export class IpcRouter {
     turnId: string,
     onPersistentStop?: (runtimeOperationId: string) => void,
   ): Promise<boolean> {
-    // Stopping the Leader also cancels a hire it started that is still checking the Workspace
-    // outside the Team's queue; otherwise that hire would create a Worker after the stop.
-    this.teamCoordinator.revokePendingHires(taskId);
+    // Stopping the Leader also refuses the hires, assignments, plans and resumes its tools asked for
+    // that have not started yet; otherwise they would start work after the stop.
+    this.teamCoordinator.revokePendingHires(taskId, turnId);
     this.canceledRuntimeTurns.add(turnId);
     const kind = this.turnRuntimes.get(turnId);
     const stopped = await runBestEffortCancellation(

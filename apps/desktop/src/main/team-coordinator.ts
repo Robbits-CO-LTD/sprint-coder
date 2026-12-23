@@ -596,7 +596,11 @@ export class TeamCoordinator {
   private readonly stopping = new Map<string, number>();
   /** 「全部止める」の記録が済むまでの待ち。後から来た新しい作業は、この後に並ぶ。 */
   private readonly teamStops = new Map<string, Promise<unknown>>();
-  /** 「全部止める」を押した時に動いていた Turn。その Turn は、もう新しい作業を始められない。 */
+  /**
+   * 利用者が止めた、いちばん新しい Turn。Task の ID には、止めた Leader の Turn が入り、その返事はもう
+   * 新しい作業を始められない。Team の ID には、「全部止める」を押した時の Turn だけが入り、その Turn が
+   * 動いている間は、担当も始められない。Leader だけの停止は、動いている担当を止めないため。
+   */
   private readonly stoppedTurns = new Map<string, string>();
   /**
    * The files a runtime reported changing before `dispatchWithRetry` threw, keyed by the error it
@@ -1287,8 +1291,9 @@ export class TeamCoordinator {
     input: TeamHireWorkerInput,
     childManagerPolicy: ManagerHirePolicy | null = null,
     admission?: { delayMs: number; signal?: AbortSignal },
+    contextOwner?: TeamContextOwner,
   ): Promise<WorkerSummary> {
-    return this.hireWorkerWithAuthority(input, null, childManagerPolicy, admission);
+    return this.hireWorkerWithAuthority(input, null, childManagerPolicy, admission, contextOwner);
   }
 
   async hireWorkerAs(
@@ -1305,6 +1310,7 @@ export class TeamCoordinator {
     requesterAgentId: string | null,
     childManagerPolicy: ManagerHirePolicy | null,
     admission?: { delayMs: number; signal?: AbortSignal },
+    contextOwner?: TeamContextOwner,
   ): Promise<WorkerSummary> {
     // A Worker that writes can only work when its assignment's Workspace check passes. Refuse before
     // anything is created — no Team, no idle Worker — with a reason the Leader can pass on (issue
@@ -1316,9 +1322,11 @@ export class TeamCoordinator {
     // lands while it runs must still win: the hire notes the Task's hire revision first and, once in
     // the queue, refuses if a stop (Stop all, the Leader's Turn stopped, the Task archived) moved it.
     const revision = this.hireRevision(input.taskId);
+    const assertRequester = this.requesterGuard(input.taskId, requesterAgentId, contextOwner);
     const requireCurrentHire = () => {
       admission?.signal?.throwIfAborted();
       if (this.hireRevision(input.taskId) !== revision) throw new TeamHireRevokedError();
+      assertRequester();
     };
     if (admission !== undefined && admission.delayMs > 0)
       await wait(admission.delayMs, undefined, { signal: admission.signal });
@@ -1329,8 +1337,7 @@ export class TeamCoordinator {
           this.workspaceRefusals.set(input.taskId, { error, at: new Date().toISOString() });
         throw error;
       });
-    return this.enqueueNewWork(input.taskId, requesterAgentId, async () => {
-      requireCurrentHire();
+    return this.enqueueNewWork(input.taskId, requireCurrentHire, async () => {
       let team = this.persistence.getTeamByTask(input.taskId);
       if (team === null) {
         team = this.persistence.promoteTaskToTeam(input.taskId);
@@ -1536,11 +1543,14 @@ export class TeamCoordinator {
     });
   }
 
-  async sendToWorker(input: TeamSendMessageInput): Promise<TeamMessageSummary> {
-    return this.executeLegacyTask({
-      ...input,
-      doneCriteria: ['Workerが依頼に対する検証可能な報告を返す'],
-    });
+  async sendToWorker(
+    input: TeamSendMessageInput,
+    contextOwner?: TeamContextOwner,
+  ): Promise<TeamMessageSummary> {
+    return this.executeLegacyTask(
+      { ...input, doneCriteria: ['Workerが依頼に対する検証可能な報告を返す'] },
+      this.requesterGuard(input.taskId, null, contextOwner),
+    );
   }
 
   async assignTask(
@@ -1578,7 +1588,8 @@ export class TeamCoordinator {
     requesterAgentId: string | null = null,
     contextOwner?: TeamContextOwner,
   ): Promise<readonly TeamBatchAssignmentOutcome[]> {
-    return this.enqueueNewWork(taskId, requesterAgentId, async () => {
+    const assertRequester = this.requesterGuard(taskId, requesterAgentId, contextOwner);
+    return this.enqueueNewWork(taskId, assertRequester, async () => {
       let writeEligibility: Promise<unknown> | undefined;
       const outcomes: TeamBatchAssignmentOutcome[] = [];
       for (const assignment of assignments) {
@@ -1587,6 +1598,7 @@ export class TeamCoordinator {
             { ...assignment, taskId },
             requesterAgentId,
             contextOwner,
+            assertRequester,
             () => (writeEligibility ??= this.requireWorkspaceWriteEligibility(taskId)),
           );
           outcomes.push({ ok: true, submission });
@@ -1603,7 +1615,8 @@ export class TeamCoordinator {
     requesterAgentId: string | null = null,
     contextOwner?: TeamContextOwner,
   ): Promise<TeamMissionSummary> {
-    return this.enqueueNewWork(input.taskId, requesterAgentId, async () => {
+    const assertRequester = this.requesterGuard(input.taskId, requesterAgentId, contextOwner);
+    return this.enqueueNewWork(input.taskId, assertRequester, async () => {
       const team = this.persistence.getTeamByTask(input.taskId);
       if (team === null || team.state !== 'active') throw new Error('Team must be active');
       const snapshot = this.persistence.getTeamSnapshot(team.id);
@@ -1639,6 +1652,7 @@ export class TeamCoordinator {
       }
       if (input.steps.some(({ access }) => access === 'workspace-write'))
         await this.requireWorkspaceWriteEligibility(input.taskId);
+      assertRequester();
       const mission = this.persistence.createTeamMission({
         teamId: team.id,
         createdByAgentId: creator.id,
@@ -1675,12 +1689,14 @@ export class TeamCoordinator {
     missionId: string,
     requesterAgentId: string | null = null,
     accessCeiling: TeamExecutionAccess = 'read-only',
+    contextOwner?: TeamContextOwner,
   ): Promise<TeamMissionSummary> {
     const current = this.persistence.getTeamMission(missionId);
     const currentId = current.steps.find(
       ({ ordinal }) => ordinal === current.currentStepOrdinal,
     )?.executionId;
-    return this.enqueueResume(taskId, currentId, requesterAgentId, async () => {
+    const guard = this.requesterGuard(taskId, requesterAgentId, contextOwner);
+    return this.enqueueResume(taskId, currentId, guard, async (assertRequester) => {
       const team = this.persistence.getTeamByTask(taskId);
       if (team === null) throw new Error('Team not found');
       const mission = this.persistence.getTeamMission(missionId);
@@ -1721,6 +1737,7 @@ export class TeamCoordinator {
           (isolation.phase === 'waiting_resume' && isolation.resumeKind === 'integration'))
       ) {
         await this.verifyWorkspace?.(taskId);
+        assertRequester();
         this.persistence.transitionTeamMission(mission.id, 'running', this.isoNow());
         if (this.persistence.getTeamTask(completion.teamTaskId).status === 'blocked')
           this.persistence.transitionTeamTask(completion.teamTaskId, 'running', this.isoNow());
@@ -1807,7 +1824,7 @@ export class TeamCoordinator {
     taskId: string,
     prepare: () => Promise<GraphMissionCommitInput>,
   ): Promise<TeamMissionSummary> {
-    return this.enqueueNewWork(taskId, null, async () => {
+    return this.enqueueNewWork(taskId, this.requesterGuard(taskId, null), async () => {
       const document = this.persistence.getGraphDocument(taskId);
       if (document?.missionPlan?.steps.some((step) => step.access === 'workspace-write'))
         await this.requireWorkspaceWriteEligibility(taskId);
@@ -2996,7 +3013,11 @@ export class TeamCoordinator {
     missionId: string,
     stepKey: string,
   ): Promise<TeamMissionSummary> {
-    return this.enqueue(taskId, async () => {
+    const executionId = this.persistence
+      .getGraphTeamMission(missionId)
+      ?.steps.find(({ key }) => key === stepKey)?.executionId;
+    const guard = this.requesterGuard(taskId, null);
+    return this.enqueueResume(taskId, executionId, guard, async () => {
       const team = this.persistence.getTeamByTask(taskId);
       const graph = this.persistence.getGraphTeamMission(missionId);
       const mission = this.persistence.getTeamMission(missionId);
@@ -3156,6 +3177,7 @@ export class TeamCoordinator {
     executionId: string,
     requesterAgentId: string | null = null,
     accessCeiling: TeamExecutionAccess = 'read-only',
+    contextOwner?: TeamContextOwner,
   ): Promise<TeamDetail> {
     const waiting = this.requireResumableExecution(
       taskId,
@@ -3165,8 +3187,9 @@ export class TeamCoordinator {
     );
     // 担当は終わっていて、変更の取り込みだけが残っている。担当をもう一度動かさない。
     if (this.persistence.getTeamExecutionIsolationCompletion(waiting.id) !== null)
-      return this.resumeExecutionIntegration(taskId, executionId, requesterAgentId);
-    return this.enqueueResume(taskId, waiting.id, requesterAgentId, async () => {
+      return this.resumeExecutionIntegration(taskId, executionId, requesterAgentId, contextOwner);
+    const guard = this.requesterGuard(taskId, requesterAgentId, contextOwner);
+    return this.enqueueResume(taskId, waiting.id, guard, async (assertRequester) => {
       const execution = this.requireResumableExecution(
         taskId,
         executionId,
@@ -3197,6 +3220,7 @@ export class TeamCoordinator {
       this.assertConnectionCapacity(execution);
       this.assertBudgetRoom(execution);
       await this.verifyWorkspace?.(taskId);
+      assertRequester();
       if (execution.accessMode === 'workspace-write')
         this.assertPreservedWorkspace(taskId, execution.id);
       this.persistence.prepareTeamExecutionResume({
@@ -3352,8 +3376,10 @@ export class TeamCoordinator {
     taskId: string,
     executionId: string,
     requesterAgentId: string | null = null,
+    contextOwner?: TeamContextOwner,
   ): Promise<TeamDetail> {
-    return this.enqueueResume(taskId, executionId, requesterAgentId, async () => {
+    const guard = this.requesterGuard(taskId, requesterAgentId, contextOwner);
+    return this.enqueueResume(taskId, executionId, guard, async (assertRequester) => {
       const team = this.persistence.getTeamByTask(taskId);
       if (team === null) throw new Error('Team not found');
       const execution = this.persistence.getTeamExecution(executionId);
@@ -3372,6 +3398,7 @@ export class TeamCoordinator {
       )
         throw new Error('Team execution has no resumable integration');
       await this.verifyWorkspace?.(taskId);
+      assertRequester();
       if (this.persistence.getTeamExecution(execution.id).state !== 'waiting_resume')
         throw new Error('Team execution is not waiting to resume');
       if (this.persistence.getTeamTask(completion.teamTaskId).status === 'blocked')
@@ -3875,8 +3902,9 @@ export class TeamCoordinator {
     requesterAgentId: string | null,
     contextOwner?: TeamContextOwner,
   ): Promise<TeamExecutionSubmission> {
-    return this.enqueueNewWork(input.taskId, requesterAgentId, () =>
-      this.admitAssignment(input, requesterAgentId, contextOwner, () =>
+    const assertRequester = this.requesterGuard(input.taskId, requesterAgentId, contextOwner);
+    return this.enqueueNewWork(input.taskId, assertRequester, () =>
+      this.admitAssignment(input, requesterAgentId, contextOwner, assertRequester, () =>
         this.requireWorkspaceWriteEligibility(input.taskId),
       ),
     );
@@ -3890,6 +3918,7 @@ export class TeamCoordinator {
     },
     requesterAgentId: string | null,
     contextOwner: TeamContextOwner | undefined,
+    assertRequester: () => void,
     requireWriteEligibility: () => Promise<unknown>,
   ): Promise<TeamExecutionSubmission> {
     const team = this.persistence.getTeamByTask(input.taskId);
@@ -3914,6 +3943,7 @@ export class TeamCoordinator {
         throw new Error('workspace-write execution requires a write-capable Worker');
       await requireWriteEligibility();
     }
+    assertRequester();
     if (
       this.persistence
         .listTeamExecutions(team.id)
@@ -3990,8 +4020,11 @@ export class TeamCoordinator {
     instruction: string,
     requesterAgentId: string | null = null,
     accessCeiling: TeamExecutionAccess = 'read-only',
+    contextOwner?: TeamContextOwner,
   ): Promise<TeamExecutionSubmission> {
+    const assertRequester = this.requesterGuard(taskId, requesterAgentId, contextOwner);
     return this.enqueue(taskId, async () => {
+      assertRequester();
       const team = this.persistence.getTeamByTask(taskId);
       if (team === null) throw new Error('Team not found');
       const execution = this.persistence.getTeamExecution(executionId);
@@ -4035,8 +4068,13 @@ export class TeamCoordinator {
     taskId: string,
     executionId: string,
     requesterAgentId: string | null = null,
+    contextOwner?: TeamContextOwner,
   ): Promise<TeamExecutionSubmission> {
+    // Leader の停止は、動いている担当を止めない。先に頼まれていた取り消しも、停止の後には効かせない。
+    // Manager の取り消しは、その Manager を止めている間も断らない。
+    const assertLeaderRuns = this.requesterGuard(taskId, null, contextOwner);
     return this.enqueue(taskId, async () => {
+      assertLeaderRuns();
       const team = this.persistence.getTeamByTask(taskId);
       if (team === null) throw new Error('Team not found');
       const execution = this.persistence.getTeamExecution(executionId);
@@ -4252,10 +4290,13 @@ export class TeamCoordinator {
 
   private async executeLegacyTask(
     input: TeamSendMessageInput & { doneCriteria: readonly string[] },
+    assertRequester: () => void,
   ): Promise<TeamMessageSummary> {
     // Keep direct calls serialized without holding the state queue needed by Worker callbacks.
     const previous = this.directQueues.get(input.taskId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(() => this.runDirectTask(input));
+    const next = previous
+      .catch(() => undefined)
+      .then(() => this.runDirectTask(input, assertRequester));
     this.directQueues.set(input.taskId, next);
     try {
       return await next;
@@ -4266,11 +4307,13 @@ export class TeamCoordinator {
 
   private async runDirectTask(
     input: TeamSendMessageInput & { doneCriteria: readonly string[] },
+    assertRequester: () => void,
   ): Promise<TeamMessageSummary> {
-    const context = await this.enqueueNewWork(input.taskId, null, async () => {
+    const context = await this.enqueueNewWork(input.taskId, assertRequester, async () => {
       // The Task Workspace handed over below is verified as an assignment's is, and before the Team
       // is read, so nothing below awaits between its checks and the Worker turning busy.
       await this.verifyWorkspace?.(input.taskId);
+      assertRequester();
       const team = this.persistence.getTeamByTask(input.taskId);
       if (team === null || team.state !== 'active') throw new Error('Team must be active');
       const snapshot = this.persistence.getTeamSnapshot(team.id);
@@ -5662,6 +5705,13 @@ export class TeamCoordinator {
     const release = this.holdWork(worker.id);
     try {
       await this.haltWorker(team.id, worker.id, deadline);
+      // 止める間に始めたグラフの、まだ始まっていない工程は、確かめる物が無い。先に取り消す。
+      void this.cancelUnstartedWorkIfPossible(team.id, worker.id);
+      // グラフの担当は、終わりを確かめられなくても失敗にならず、再開待ちで残る（`recordStopAll` と同じ）。
+      if (this.hasUnfinishedGraphExecution(team.id, worker.id)) {
+        this.emit(taskId, team.id);
+        throw new TeamStopWaitingError('unconfirmed');
+      }
       const stopped = this.markWorkerStopped(team.id, worker.id);
       this.closeEndedGraphMissions(team.id);
       this.emit(taskId, team.id);
@@ -5692,12 +5742,12 @@ export class TeamCoordinator {
    */
   async stopAll(taskId: string): Promise<TeamDetail> {
     const deadline = Date.now() + STOP_WAIT_LIMIT_MS;
-    // Before queueing: a hire still checking the Workspace outside the queue must not run after it.
-    this.revokePendingHires(taskId);
     const turnId = this.persistence.getActiveTurnId(taskId);
-    if (turnId !== null) this.stoppedTurns.set(taskId, turnId);
+    // Before queueing: a hire still checking the Workspace outside the queue must not run after it.
+    this.revokePendingHires(taskId, turnId);
     // 最初の担当を雇っている途中なら、Team はまだ無い。その時は、記録の順番が来た時に止める。
     const team = this.persistence.getTeamByTask(taskId);
+    if (team !== null && turnId !== null) this.stoppedTurns.set(team.id, turnId);
     const release = team === null ? () => undefined : this.holdWork(team.id);
     const halted =
       team === null
@@ -7387,11 +7437,15 @@ export class TeamCoordinator {
    * with `TeamHireRevokedError` instead of creating a Worker or reopening the Team. A hire checks
    * the Workspace outside the queue (issue #1241), so without this a stop that came in meanwhile
    * would run first and the hire after it. Stop all calls it itself; Main calls it when the Leader's
-   * Turn is stopped and when the Task is archived. Hires already in the queue are ordered before the
-   * stop and are stopped by it, as before.
+   * Turn is stopped and when the Task is archived.
+   *
+   * It also refuses, with `TeamWorkStoppedError`, everything else the Leader's tools asked for before
+   * the stop and that has not started yet (`requesterGuard`). `stoppedTurnId` is the Leader's Turn
+   * being stopped: whatever that reply still asks for afterwards is refused too.
    */
-  revokePendingHires(taskId: string): void {
+  revokePendingHires(taskId: string, stoppedTurnId: string | null = null): void {
     this.hireRevisions.set(taskId, this.hireRevision(taskId) + 1);
+    if (stoppedTurnId !== null) this.stoppedTurns.set(taskId, stoppedTurnId);
   }
 
   /**
@@ -8634,28 +8688,51 @@ export class TeamCoordinator {
    */
   private async enqueueNewWork<T>(
     taskId: string,
-    requesterAgentId: string | null,
+    assertRequester: () => void,
     action: () => Promise<T>,
   ): Promise<T> {
-    this.assertRequesterRuns(taskId, requesterAgentId);
+    assertRequester();
     for (let stop = this.teamStops.get(taskId); stop; stop = this.teamStops.get(taskId)) await stop;
     return this.enqueue(taskId, () => {
-      this.assertRequesterRuns(taskId, requesterAgentId);
+      assertRequester();
       return action();
     });
   }
 
-  private assertRequesterRuns(taskId: string, requesterAgentId: string | null): void {
-    if (requesterAgentId !== null) {
-      const team = this.persistence.getTeamByTask(taskId);
-      if (team !== null && this.isStopping(team.id, requesterAgentId))
+  /**
+   * 新しい作業を頼んだ相手が止められていたら断る関数を返す。**頼まれたその時に**作り、順番が来た時と、始める
+   * 直前の `await` の後に呼ぶ。停止は、そのどちらの間にも来る。
+   *
+   * - Leader の道具（`contextOwner` が Turn）: 頼んだ後に停止があったか、止めた Turn からの物なら断る。
+   * - 担当の道具: その担当か Team を止めている間は断る。
+   * - 画面から利用者が頼んだ物: 断らない。「全部止める」より前の物は、停止が片付ける。
+   */
+  private requesterGuard(
+    taskId: string,
+    requesterAgentId: string | null,
+    contextOwner?: TeamContextOwner,
+  ): () => void {
+    const revision = this.hireRevision(taskId);
+    if (requesterAgentId !== null)
+      return () => {
+        const team = this.persistence.getTeamByTask(taskId);
+        if (team === null) return;
+        const stoppedTurnId = this.stoppedTurns.get(team.id);
+        if (
+          this.isStopping(team.id, requesterAgentId) ||
+          (stoppedTurnId !== undefined &&
+            this.persistence.getActiveTurnId(taskId) === stoppedTurnId)
+        )
+          throw new TeamWorkStoppedError();
+      };
+    if (contextOwner?.type !== 'turn') return () => undefined;
+    return () => {
+      if (
+        this.hireRevision(taskId) !== revision ||
+        this.stoppedTurns.get(taskId) === contextOwner.id
+      )
         throw new TeamWorkStoppedError();
-    }
-    const stoppedTurnId = this.stoppedTurns.get(taskId);
-    if (stoppedTurnId === undefined) return;
-    if (this.persistence.getActiveTurnId(taskId) === stoppedTurnId)
-      throw new TeamWorkStoppedError();
-    this.stoppedTurns.delete(taskId);
+    };
   }
 
   /**
@@ -8665,22 +8742,35 @@ export class TeamCoordinator {
   private enqueueResume<T>(
     taskId: string,
     executionId: string | undefined,
-    requesterAgentId: string | null,
-    action: () => Promise<T>,
+    guard: () => void,
+    action: (assertRequester: () => void) => Promise<T>,
   ): Promise<T> {
-    const integrated =
-      executionId !== undefined && this.awaitsIntegration(executionId)
-        ? countUp(this.resumingIntegrations, executionId)
-        : () => undefined;
+    let integrated = (): void => undefined;
+    let assertRequester = guard;
+    if (executionId !== undefined && this.awaitsIntegration(executionId)) {
+      integrated = countUp(this.resumingIntegrations, executionId);
+      const { teamId, assigneeAgentId } = this.persistence.getTeamExecution(executionId);
+      assertRequester = () => {
+        // この作業の停止は、取り込みが済むのを待っている。ここで断ると、待っていた成果が取り消される。
+        if (!this.isStopping(teamId, assigneeAgentId)) guard();
+      };
+    }
     const resumed = this.enqueue(taskId, () => {
-      this.assertRequesterRuns(taskId, requesterAgentId);
-      return action();
+      assertRequester();
+      return action(assertRequester);
     });
     void resumed.then(integrated, integrated);
     return resumed;
   }
 
   private awaitsIntegration(executionId: string): boolean {
+    const mission = this.persistence.getTeamMissionForExecution(executionId);
+    // グラフの工程は、終わった担当の結果を別の記録（hold）に残す。
+    if (mission?.mode === 'graph')
+      return (
+        this.persistence.getTeamExecution(executionId).state === 'waiting_resume' &&
+        this.graphIntegrationHoldFor(mission.id, executionId).hold !== null
+      );
     const isolation = this.persistence.getTeamExecutionIsolation(executionId);
     return (
       isolation !== null &&
