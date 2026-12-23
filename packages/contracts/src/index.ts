@@ -1047,6 +1047,8 @@ export const teamExecutionIsolationSchema = z
   });
 export type TeamExecutionIsolation = z.infer<typeof teamExecutionIsolationSchema>;
 
+/** 仕事の見込みの分（最大 1 日）。 */
+export const teamExpectedMinutesSchema = z.number().int().min(1).max(1_440);
 export const teamExecutionSummarySchema = z
   .object({
     waitingForWorker: z.boolean().optional(),
@@ -1113,6 +1115,10 @@ export const teamExecutionSummarySchema = z
       .optional(),
     /** 使った量で止める Team にある。前の数え方の Team では、繰り返しで止まっている間だけ。 */
     limit: teamExecutionLimitSchema.optional(),
+    /** まとめ役が付けた見込みの分。付けていない仕事には無い。 */
+    expectedMinutes: teamExpectedMinutesSchema.optional(),
+    /** 動いている仕事が、待ち時間を除いて見込みを過ぎた時だけある。 */
+    overdue: z.literal(true).optional(),
     assignedAt: timestampSchema,
     queuedAt: timestampSchema.nullable(),
     startedAt: timestampSchema.nullable(),
