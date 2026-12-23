@@ -933,7 +933,10 @@ describe('what the model is told when a patch is rejected', () => {
       patchReadGuard,
     ).catch((error: unknown) => error);
     expect(single).toBeInstanceOf(WorkspacePatchRejection);
-    expect((single as Error).message).toBe(reason);
+    expect((single as Error).message).toContain(reason);
+    // The reason alone made the model try the same edit again. Say what did not happen and what to do.
+    expect((single as Error).message).toContain('何も変更されていません');
+    expect((single as Error).message).toContain('exec_command');
     const revision = await deps.revisions.readGuarded({
       owner: context,
       guard: patchReadGuard,
@@ -955,7 +958,7 @@ describe('what the model is told when a patch is rejected', () => {
       [patchWriteGuard],
     ).catch((error: unknown) => error);
     expect(batch).toBeInstanceOf(WorkspacePatchRejection);
-    expect((batch as Error).message).toBe(reason);
+    expect((batch as Error).message).toBe((single as Error).message);
   });
 
   it('does not run the Saga for a patch that failed validation', async () => {

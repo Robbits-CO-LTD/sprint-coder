@@ -124,7 +124,7 @@ describe('<TurnDiffCard />', () => {
     const entries = manyEntries(5);
     entries[4] = entry({ ordinal: 5, path: 'src/f4.ts', status: 'external_drift' });
     const html = renderToStaticMarkup(<TurnDiffCard diff={diffOf(entries)} />);
-    expect(html).toContain('1件のファイルがこのターンの記録と一致しません');
+    expect(html).toContain('編集の後で変わったファイル 1件');
   });
 
   it('renders nothing at all for a Turn that wrote no files', () => {

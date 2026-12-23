@@ -429,6 +429,38 @@ async function windowsAccess(path: string, replace?: string): Promise<WindowsAcc
   return access;
 }
 
+/**
+ * Windows only: writes a DACL exactly as given. Get-Acl and Set-Acl sort the entries and pass them
+ * on to the children, which hides the state some programs leave behind.
+ */
+async function windowsRawDacl(path: string, sddl: string): Promise<void> {
+  const script = [
+    'Add-Type -TypeDefinition @"',
+    'using System; using System.Runtime.InteropServices;',
+    'public static class RawDacl {',
+    '  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]',
+    '  public static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string s, uint r, out IntPtr d, IntPtr l);',
+    '  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]',
+    '  public static extern bool SetFileSecurityW(string p, uint i, IntPtr d);',
+    '}',
+    '"@',
+    '$user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+    "$sddl = $env:SPRINT_CODER_DACL_REPLACE.Replace('{user}', $user)",
+    '$descriptor = [IntPtr]::Zero',
+    'if (-not [RawDacl]::ConvertStringSecurityDescriptorToSecurityDescriptorW($sddl, 1, [ref]$descriptor, [IntPtr]::Zero)) { exit 3 }',
+    'if (-not [RawDacl]::SetFileSecurityW($env:SPRINT_CODER_DACL_PATH, 4, $descriptor)) { exit 4 }',
+  ].join('\n');
+  await execFileAsync('powershell.exe', ['-NoProfile', '-Command', script], {
+    env: windowsPowerShellEnv({ SPRINT_CODER_DACL_PATH: path, SPRINT_CODER_DACL_REPLACE: sddl }),
+  });
+}
+
+/** Windows only: the integrity label icacls prints for a file, or null when it has none. */
+async function windowsLabel(path: string): Promise<string | null> {
+  const { stdout } = await execFileAsync('icacls.exe', [path]);
+  return /Mandatory Label\\[^\r\n]+/u.exec(stdout)?.[0] ?? null;
+}
+
 /** Windows only: gives a file one extended attribute through NtSetEaFile. */
 async function windowsSetExtendedAttribute(path: string): Promise<void> {
   const script = [
@@ -1256,7 +1288,7 @@ describe('NativeSafeFs authority boundary', () => {
       const attributed = join(input.workspace, 'attributed.txt');
       await writeFile(labelled, 'labelled\n');
       await writeFile(attributed, 'attributed\n');
-      await execFileAsync('icacls.exe', [labelled, '/setintegritylevel', 'Low']);
+      await execFileAsync('icacls.exe', [labelled, '/setintegritylevel', 'Medium']);
       await windowsSetExtendedAttribute(attributed);
       const boundary = mutationBoundary(fixtureBoundary(input));
       const session = await boundary.openSession({ ...input, fence: '857' });
@@ -1295,6 +1327,144 @@ describe('NativeSafeFs authority boundary', () => {
         await expect(revision(join(input.workspace, name))).resolves.toEqual(previous);
       }
       await expect(reservedLeaves(input.workspace)).resolves.toEqual([]);
+      await boundary.closeSession(session);
+    });
+
+    it('updates a file a sandboxed command created and keeps its Low label, but refuses to delete it', async () => {
+      const input = await fixture();
+      const sourcePath = join(input.workspace, 'sandboxed.txt');
+      await writeFile(sourcePath, 'sandboxed before\n');
+      // What a file created inside the AppContainer carries.
+      await execFileAsync('icacls.exe', [sourcePath, '/setintegritylevel', 'Low']);
+      const label = await windowsLabel(sourcePath);
+      expect(label).toMatch(/\(NW\)/u);
+      const access = await windowsAccess(sourcePath);
+      const boundary = mutationBoundary(fixtureBoundary(input));
+      const session = await boundary.openSession({ ...input, fence: '871' });
+      const replacement = Buffer.from('sandboxed after\n');
+      let update = nativeIntent({
+        session,
+        kind: 'update',
+        sourceSegments: ['sandboxed.txt'],
+        expectedSource: await revision(sourcePath),
+        artifactBytes: replacement,
+        id: 'intent-low-update',
+      });
+      await expect(boundary.preflightIntentEffect(session, update)).resolves.toEqual({
+        allowed: true,
+      });
+      update = await stageNativeIntent(boundary, session, update, replacement);
+      update = transitionNativeMutationIntent(update, { state: 'effect_pending' });
+      const effectObservation = await boundary.applyIntentEffect(session, update);
+      update = transitionNativeMutationIntent(update, {
+        state: 'effect_observed',
+        effectObservation,
+      });
+      update = transitionNativeMutationIntent(update, { state: 'cleanup_pending' });
+      await boundary.cleanupIntentAuxiliary(session, update);
+      await expect(readFile(sourcePath, 'utf8')).resolves.toBe('sandboxed after\n');
+      await expect(windowsLabel(sourcePath)).resolves.toBe(label);
+      await expect(windowsAccess(sourcePath)).resolves.toEqual(access);
+      await expect(reservedLeaves(input.workspace)).resolves.toEqual([]);
+      // An undone delete creates the file anew and could not give the label back.
+      await expect(
+        boundary.preflightIntentEffect(
+          session,
+          nativeIntent({
+            session,
+            kind: 'delete',
+            sourceSegments: ['sandboxed.txt'],
+            expectedSource: await revision(sourcePath),
+            id: 'intent-low-delete',
+          }),
+        ),
+      ).resolves.toEqual({
+        allowed: false,
+        reason: 'このファイルは独自の整合性レベルを持つため、Windows では更新・削除できません',
+      });
+      await boundary.closeSession(session);
+    });
+
+    it('keeps the Low label where the folder gives the user Modify, not Full control', async () => {
+      // What a folder made on a data drive (D:, say) passes down: no right to change a label later.
+      const input = await fixture();
+      const sourcePath = join(input.workspace, 'sandboxed.txt');
+      await writeFile(sourcePath, 'before\n');
+      await execFileAsync('icacls.exe', [sourcePath, '/setintegritylevel', 'Low']);
+      await windowsRawDacl(input.workspace, 'D:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;AU)');
+      await windowsRawDacl(sourcePath, 'D:AI(A;ID;FA;;;SY)(A;ID;0x1301bf;;;AU)');
+      const label = await windowsLabel(sourcePath);
+      expect(label).toMatch(/\(NW\)/u);
+      const boundary = mutationBoundary(fixtureBoundary(input));
+      const session = await boundary.openSession({ ...input, fence: '873' });
+      const replacement = Buffer.from('after\n');
+      const staged = await stageNativeIntent(
+        boundary,
+        session,
+        nativeIntent({
+          session,
+          kind: 'update',
+          sourceSegments: ['sandboxed.txt'],
+          expectedSource: await revision(sourcePath),
+          artifactBytes: replacement,
+          id: 'intent-low-modify',
+        }),
+        replacement,
+      );
+      await boundary.applyIntentEffect(
+        session,
+        transitionNativeMutationIntent(staged, { state: 'effect_pending' }),
+      );
+      await expect(readFile(sourcePath, 'utf8')).resolves.toBe('after\n');
+      await expect(windowsLabel(sourcePath)).resolves.toBe(label);
+      await boundary.closeSession(session);
+    });
+
+    it('updates a file whose allow entries only differ in order from what its folder passes down', async () => {
+      const input = await fixture();
+      const cases = [
+        // The order a folder's children had before another program rewrote the folder's own DACL.
+        ['reordered.txt', 'D:AI(A;ID;0x1200a9;;;BU)(A;ID;FA;;;SY)(A;ID;FA;;;{user})', true],
+        // More, less or repeated-but-different access is a real difference.
+        ['wider.txt', 'D:AI(A;ID;FA;;;BU)(A;ID;FA;;;SY)(A;ID;FA;;;{user})', false],
+        ['narrower.txt', 'D:AI(A;ID;FA;;;SY)(A;ID;FA;;;{user})', false],
+        // Order decides what a deny entry means.
+        [
+          'deny.txt',
+          'D:AI(A;ID;0x1200a9;;;BU)(D;ID;0x2;;;BG)(A;ID;FA;;;SY)(A;ID;FA;;;{user})',
+          false,
+        ],
+      ] as const;
+      for (const [name] of cases) await writeFile(join(input.workspace, name), 'before\n');
+      await windowsRawDacl(
+        input.workspace,
+        'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;{user})(A;OICI;0x1200a9;;;BU)',
+      );
+      for (const [name, sddl] of cases) await windowsRawDacl(join(input.workspace, name), sddl);
+      const boundary = mutationBoundary(fixtureBoundary(input));
+      const session = await boundary.openSession({ ...input, fence: '872' });
+      const replacement = Buffer.from('after\n');
+      for (const [index, [name, , allowed]] of cases.entries()) {
+        const intent = nativeIntent({
+          session,
+          kind: 'update',
+          sourceSegments: [name],
+          expectedSource: await revision(join(input.workspace, name)),
+          artifactBytes: replacement,
+          id: `intent-order-${index}`,
+          nonce: String(index + 1).repeat(32),
+        });
+        await expect(boundary.preflightIntentEffect(session, intent)).resolves.toEqual(
+          allowed ? { allowed: true } : { allowed: false, reason: ACCESS_CONTROL_UPDATE_REFUSAL },
+        );
+        if (!allowed) continue;
+        const staged = await stageNativeIntent(boundary, session, intent, replacement);
+        await boundary.applyIntentEffect(
+          session,
+          transitionNativeMutationIntent(staged, { state: 'effect_pending' }),
+        );
+        await expect(readFile(join(input.workspace, name), 'utf8')).resolves.toBe('after\n');
+      }
       await boundary.closeSession(session);
     });
 

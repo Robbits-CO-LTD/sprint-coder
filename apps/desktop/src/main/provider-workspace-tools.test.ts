@@ -1,7 +1,7 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type * as FsPromises from 'node:fs/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import {
   appendFile,
   link,
@@ -292,6 +292,12 @@ it.each(['codex', 'claude', 'grok', 'ollama'])(
     }
   },
 );
+
+function solidPicture(): Promise<Buffer> {
+  return sharp({ create: { width: 32, height: 32, channels: 3, background: '#204060' } })
+    .png()
+    .toBuffer();
+}
 
 async function harness(
   options: {
@@ -2199,6 +2205,68 @@ describe('Provider workspace read tools', () => {
       height: 700,
     });
     expect(metadata.exif).toBeUndefined();
+  });
+
+  it('keeps an image the Project settings withhold unread', async () => {
+    const { root, tools, context } = await harness({
+      mayRead: (path) => !path.endsWith('blocked.png'),
+    });
+    await writeFile(join(root, 'blocked.png'), await solidPicture());
+    await expect(
+      tools.broker.dispatch({
+        ...context,
+        callId: 'view-image-blocked',
+        providerName: 'view_image',
+        input: { path: 'blocked.png' },
+      }),
+    ).rejects.toMatchObject({ code: 'PROJECT_SETTINGS_DENY' });
+  });
+
+  it('refuses a picture that is a hard link, as read_file does', async () => {
+    const { root, tools, context } = await harness();
+    await writeFile(join(root, 'one.png'), await solidPicture());
+    linkSync(join(root, 'one.png'), join(root, 'two.png'));
+    for (const providerName of ['view_image', 'read_file'])
+      await expect(
+        tools.broker.dispatch({
+          ...context,
+          callId: `linked-${providerName}`,
+          providerName,
+          input: { path: 'two.png' },
+        }),
+      ).rejects.toMatchObject({ code: 'HARDLINK_READ_DENIED' });
+  });
+
+  it('refuses a picture whose name says it holds a credential', async () => {
+    const { root, tools, context } = await harness();
+    await writeFile(join(root, 'secrets.png'), await solidPicture());
+    await expect(
+      tools.broker.dispatch({
+        ...context,
+        callId: 'view-image-secret',
+        providerName: 'view_image',
+        input: { path: 'secrets.png' },
+      }),
+    ).rejects.toMatchObject({ code: 'SENSITIVE_IMAGE' });
+  });
+
+  it('makes a photo smaller when its PNG would be over the limit', async () => {
+    const { root, tools, context } = await harness();
+    const photo = await sharp(randomBytes(1800 * 1800 * 3), {
+      raw: { width: 1800, height: 1800, channels: 3 },
+    })
+      .jpeg({ quality: 60 })
+      .toBuffer();
+    expect(photo.byteLength).toBeLessThan(5 * 1024 * 1024);
+    await writeFile(join(root, 'photo.jpg'), photo);
+    const result = (await tools.broker.dispatch({
+      ...context,
+      callId: 'view-image-photo',
+      providerName: 'view_image',
+      input: { path: 'photo.jpg' },
+    })) as { byteLength: number; mimeType: string };
+    expect(result.mimeType).toBe('image/png');
+    expect(result.byteLength).toBeLessThanOrEqual(5 * 1024 * 1024);
   });
 
   it('rejects a magic-byte lookalike instead of treating it as an image', async () => {

@@ -160,6 +160,10 @@ export const CLIPBOARD_IMAGE_DOWNSCALE_EDGES = [2048, 1536, 1024] as const;
 
 export async function fitClipboardImage(bytes: Buffer): Promise<Buffer> {
   if (bytes.byteLength <= IMAGE_ATTACHMENT_MAX_BYTES) return bytes;
+  return downscaledPng(bytes);
+}
+
+async function downscaledPng(bytes: Buffer): Promise<Buffer> {
   for (const edge of CLIPBOARD_IMAGE_DOWNSCALE_EDGES) {
     const resized = await sharp(bytes, {
       animated: false,
@@ -327,7 +331,14 @@ async function canonicalizeImage(input: Buffer): Promise<CanonicalImage> {
 
 /** Canonical byte boundary used only by trusted workspace-image tools. */
 export async function canonicalizeProviderToolImage(input: Buffer): Promise<CanonicalImage> {
-  return canonicalizeDecodedImage(input, 'png');
+  try {
+    return await canonicalizeDecodedImage(input, 'png');
+  } catch (error) {
+    // A photo within the limit as JPEG or WebP can be over it as PNG.
+    if (!(error instanceof ImageAttachmentValidationError) || error.reason !== 'file_too_large')
+      throw error;
+    return canonicalizeDecodedImage(await downscaledPng(input), 'png');
+  }
 }
 
 async function canonicalizeDecodedImage(
@@ -421,8 +432,7 @@ function assertOutputInfo(info: OutputInfo, format: 'png' | 'jpeg' | 'webp'): vo
     info.width > IMAGE_ATTACHMENT_MAX_DIMENSION ||
     info.height > IMAGE_ATTACHMENT_MAX_DIMENSION ||
     info.width * info.height > IMAGE_ATTACHMENT_MAX_PIXELS ||
-    info.size < 1 ||
-    info.size > IMAGE_ATTACHMENT_MAX_BYTES
+    info.size < 1
   )
     throw new ImageAttachmentValidationError('invalid_image');
 }
