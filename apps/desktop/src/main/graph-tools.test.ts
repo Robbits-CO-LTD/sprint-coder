@@ -72,7 +72,7 @@ describe('Task graph tools in the managed harness', () => {
     expect(publish).toHaveBeenCalledWith(view, context);
   });
   it('refuses a Mission plan whose text a Worker would not see in full', async () => {
-    const propose = vi.fn(async () => ({ phase: 'draft' }));
+    const propose = vi.fn(async (..._call: unknown[]) => ({ phase: 'draft' }));
     const harness = new ManagedCodingHarness({
       workspaceFor: () => null,
       rootIdentityFor: () => undefined,
@@ -115,6 +115,19 @@ describe('Task graph tools in the managed harness', () => {
     });
     expect(propose).not.toHaveBeenCalled();
     await expect(run('Add password: string to Login')).resolves.toMatchObject({ phase: 'draft' });
+    // Whichever way its lines end, and as it was written.
+    for (const end of ['\n', '\r\n']) {
+      const quoted = `次の型を足す${end}type Login = {${end}  password: string;${end}}`;
+      await expect(run(quoted)).resolves.toMatchObject({ phase: 'draft' });
+      expect(propose).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          missionPlan: expect.objectContaining({
+            steps: expect.arrayContaining([expect.objectContaining({ objective: quoted })]),
+          }),
+        }),
+        ...propose.mock.lastCall!.slice(1),
+      );
+    }
   });
   it.each(['codex', 'claude', 'ollama'])(
     'publishes shared schemas for %s and binds calls to the Turn',

@@ -1,5 +1,10 @@
 import type { WorkerCompletion } from '@sprint-coder/contracts';
-import { losesValue, redactForSend, sendableTeamText } from './provider-disclosure-classifier';
+import {
+  losesValue,
+  redactForSend,
+  sendableTeamText,
+  userTextHoldsValue,
+} from './provider-disclosure-classifier';
 
 // A Worker's success is proven one done criterion at a time (issue #550). Each runtime asks the
 // Worker to end its final answer with a per-criterion report, reads that report strictly, and Main
@@ -57,22 +62,55 @@ const MASKED_PLACE =
  * are those of the tool's arguments.
  */
 export function assertTextsHoldNoValue(texts: Readonly<Record<string, string | undefined>>): void {
-  const places = Object.entries(texts).flatMap(([name, text]) => {
-    if (text === undefined || !losesValue(text)) return [];
-    // Only what the send stops for: the wider masks would name places that need no change.
-    const lines = redactForSend(text, 'model', undefined, false).split('\n');
-    const found = lines.flatMap((line, index) =>
-      [...line.matchAll(MASKED_PLACE)]
-        .map(([place]) => place)
-        .filter((place) => !text.includes(place))
-        .map(
-          (place) =>
-            `${name} の${index + 1}行目の「${place.replace(/(\spassword|cookie["'`]?\]?)\s?[\s:=]\s?\S+$/iu, '$1')}」`,
-        ),
-    );
-    return found.length > 0 ? found : [name];
-  });
+  const places = Object.entries(texts).flatMap(([name, text]) =>
+    text === undefined || !losesValue(text) ? [] : valuePlaces(name, text, 'model'),
+  );
   if (places.length > 0) throw new TeamTextHoldsValueError(places);
+}
+
+/** Where the values of a text stand, by the line and the name before each. */
+function valuePlaces(name: string, text: string, kind: 'model' | 'plain'): string[] {
+  // Only what the send stops for: the wider masks would name places that need no change.
+  const lines = redactForSend(text, kind, undefined, false).split('\n');
+  const found = lines.flatMap((line, index) =>
+    [...line.matchAll(MASKED_PLACE)]
+      .map(([place]) => place)
+      .filter((place) => !text.includes(place))
+      .map(
+        (place) =>
+          `${name} の${index + 1}行目の「${place.replace(/(\spassword|cookie["'`]?\]?)\s?[\s:=]\s?\S+$/iu, '$1')}」`,
+      ),
+  );
+  return found.length > 0 ? found : [name];
+}
+
+/** Room for the places in a message to the user, which is cut after 500 characters. */
+const MAX_PLACES_LENGTH = 220;
+
+/** The user wrote a value into a text for a Worker. The message is shown to the user as it is. */
+export class UserTextHoldsValueError extends Error {
+  constructor(places: readonly string[]) {
+    let shown = places[0]!;
+    let count = 1;
+    while (count < places.length && shown.length + places[count]!.length < MAX_PLACES_LENGTH)
+      shown += `、${places[count++]!}`;
+    const more = places.length - count;
+    super(
+      `秘密の値とみなされる部分があるため、担当に送っていません: ${shown}${more > 0 ? `、ほか${more}か所` : ''}。値が要る作業なら、値の代わりに置き場所（ファイル名や環境変数の名前）を書きます。型や条件の説明なら、名前のすぐ後ろに「:」や「=」を置かず、文にします（例: password は string 型で8文字以上）。その部分を書き直してから、もう一度送ってください。`,
+    );
+    this.name = 'UserTextHoldsValueError';
+  }
+}
+
+/**
+ * The same for what the user writes to a Worker without the Leader. Nothing of it is ever masked on
+ * its way: the user would not learn that the Worker was told something else. `texts` by their labels.
+ */
+export function assertUserTextsHoldNoValue(texts: Readonly<Record<string, string>>): void {
+  const places = Object.entries(texts).flatMap(([name, text]) =>
+    userTextHoldsValue(text) ? valuePlaces(name, text, 'plain') : [],
+  );
+  if (places.length > 0) throw new UserTextHoldsValueError(places);
 }
 
 /** A task as the tools take it: its objective and its done criteria. */

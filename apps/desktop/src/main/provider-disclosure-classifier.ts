@@ -5,6 +5,7 @@ import {
   FILE_PATH,
   WIDE_KEY,
   findCredentialLabels,
+  findValuesAround,
   hideHarmlessLabels,
   isCodeFile,
   maskLikelyValues,
@@ -115,9 +116,15 @@ export function assessStrictProviderDisclosure(
       redactedContent = copy.code
         ? redactForSend(copy.text, 'code', relativePath)
         : redactForSend(copy.text, 'plain', relativePath);
-    // A document where only a long path or hash was guessed at keeps the copy without that guess.
     else if (!DOCUMENT.test(relativePath) || assessed.reasons.join() !== 'high-entropy-value')
       redactedContent = WITHHELD_FILE;
+    // A document where only a long path or hash was guessed at keeps the copy without that guess.
+    // Beside a name it is no guess: the document holds a secret, and may hold more.
+    else if (
+      findValuesAround(content, randomParts(content, relativePath), 'plain', relativePath).length >
+      0
+    )
+      redactedContent = redactForSend(redactedContent, 'plain', relativePath);
   }
   return Object.freeze({
     ...assessed,
@@ -163,10 +170,12 @@ function withoutReferences(content: string): string {
 /**
  * Text as the send's secret scan reads it, by who wrote it: what Main already judged for this
  * Provider (`read_file`, `search_workspace`), what the model wrote, or anything else. Labels that
- * hold no value are hidden from the scan.
+ * hold no value are hidden from the scan. Its lines end alike: escaped into JSON, the two characters
+ * of the other end are as long as a value (`password:\r\n  - 必須`).
  */
 export function textForEgressScan(content: string, kind: CredentialText): string {
-  return hideHarmlessLabels(content, findCredentialLabels(content, kind, '', true));
+  const text = content.replaceAll('\r\n', '\n');
+  return hideHarmlessLabels(text, findCredentialLabels(text, kind, '', true));
 }
 
 /**
@@ -191,8 +200,11 @@ export function redactForSend(
 /** Whether the send would stop this text, as it stands or escaped into the request. */
 export function isStopped(text: string, kind: CredentialText): boolean {
   const scanned = textForEgressScan(text, kind);
-  return [scanned, JSON.stringify(scanned)].some(
-    (form) => assessProviderEgressDisclosure(form).classification !== 'safe',
+  return (
+    matches(BLOCK_FIELD, scanned) ||
+    [scanned, JSON.stringify(scanned)].some(
+      (form) => assessProviderEgressDisclosure(form).classification !== 'safe',
+    )
   );
 }
 
@@ -341,6 +353,18 @@ export function losesValue(text: string): boolean {
   return isStopped(text, 'model') || sendableTeamText(text) !== text;
 }
 
+/**
+ * Whether a text the user wrote for a Worker holds a value. It is read as strictly as every other text
+ * of the user, and never masked on its way: it stops before a Worker starts.
+ */
+export function userTextHoldsValue(text: string): boolean {
+  return (
+    [text, JSON.stringify(text)].some(
+      (form) => assessProviderEgressDisclosure(form).classification !== 'safe',
+    ) || losesValue(text)
+  );
+}
+
 /** `left`: the fields that stay as they are. */
 export function mapStrings(value: unknown, map: (text: string) => string, left?: RegExp): unknown {
   if (typeof value === 'string') return map(value);
@@ -478,22 +502,22 @@ function assessDisclosure(
   if (redactSecrets(content, false) !== content || redactSecrets(labels) !== labels)
     reasons.add('known-secret-pattern');
 
-  const contentDocumentSpans = ordinaryDocumentSpans(content, relativePath);
-  const highEntropy =
-    scanEntropy &&
-    [...content.matchAll(ENTROPY_CANDIDATE)].some((match) =>
-      isSensitiveEntropyCandidate(match[0], match.index, contentDocumentSpans),
-    );
+  const random = scanEntropy ? randomParts(content, relativePath) : [];
+  const highEntropy = random.length > 0;
+  const recognized = [...reasons].some((reason) => reason !== 'credential-prone-filename');
   if (highEntropy) reasons.add('high-entropy-value');
 
-  const directSensitive = [...reasons].some((reason) => reason !== 'credential-prone-filename');
+  const directSensitive = recognized || highEntropy;
   const classification: ProviderDisclosureClassification = directSensitive
     ? 'sensitive'
     : reasons.has('credential-prone-filename')
       ? 'uncertain'
       : 'safe';
   let redactedContent = content;
-  if (directSensitive) redactedContent = redactForSend(content, kind, relativePath);
+  if (recognized) redactedContent = redactForSend(content, kind, relativePath);
+  // A guess at a hash or an id tells nothing of the rest of the text.
+  else if (highEntropy)
+    redactedContent = maskValues(content, findValuesAround(content, random, kind, relativePath));
   if (highEntropy) {
     const redactedDocumentSpans = ordinaryDocumentSpans(redactedContent, relativePath);
     redactedContent = redactedContent.replace(ENTROPY_CANDIDATE, (candidate, offset: number) =>
@@ -518,6 +542,17 @@ function assessDisclosure(
     preview: boundedPreview(redactedContent),
     classifierVersion: PROVIDER_DISCLOSURE_CLASSIFIER_VERSION,
   });
+}
+
+/** Where the random-looking texts are. */
+function randomParts(
+  content: string,
+  relativePath: string | undefined,
+): { from: number; to: number }[] {
+  const spans = ordinaryDocumentSpans(content, relativePath);
+  return [...content.matchAll(ENTROPY_CANDIDATE)]
+    .filter((match) => isSensitiveEntropyCandidate(match[0], match.index, spans))
+    .map(({ 0: found, index }) => ({ from: index, to: index + found.length }));
 }
 
 function boundedPreview(content: string): string {

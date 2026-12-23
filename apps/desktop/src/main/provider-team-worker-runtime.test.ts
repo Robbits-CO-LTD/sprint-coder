@@ -532,6 +532,27 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
         ),
       ).not.toContain('changeme');
     });
+
+    it('is not stopped by lines of the cut message that are not sent', async () => {
+      const rest = `\n\n${'資料の続きです。\n'.repeat(1_000)}`;
+      for (const before of [value, 'password: string', 'https://admin:changeme@db.internal/']) {
+        const sent = await run(from([['user', `${before}${rest}`]]));
+        expect(sent).toContain('資料の続きです。');
+        expect(sent).not.toContain('changeme');
+      }
+      // A value the cut goes through, one that no line ends before it, and one after it still do.
+      for (const text of [
+        `password: "${'あ'.repeat(8_000)}"`,
+        `-----BEGIN PRIVATE KEY-----\n${'QUJD\n'.repeat(2_000)}`,
+        `${value}${rest}${value}`,
+      ])
+        await expect(run(from([['user', text]]))).rejects.toThrow(WorkerEgressDeniedError);
+      // Wherever the cut falls in the value or its name.
+      for (let cut = 0; cut < value.length; cut += 1)
+        await expect(
+          run(from([['user', `資料\n${value}\n${'あ'.repeat(7_999 - value.length + cut)}`]])),
+        ).rejects.toThrow(WorkerEgressDeniedError);
+    });
   });
 
   it('waits for an in-flight Team tool and model lease cleanup before confirming stop', async () => {

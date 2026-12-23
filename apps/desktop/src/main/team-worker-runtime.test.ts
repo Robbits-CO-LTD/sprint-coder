@@ -9,7 +9,7 @@ import {
 import type { AgentRecord } from './persistence';
 import type { PreparedContext } from './context-ledger';
 import { assessProviderEgressDisclosure } from './provider-disclosure-classifier';
-import { authorizeCodexProviderEgress } from './provider-egress';
+import { authorizeCodexProviderEgress, fragmentForEgressScan } from './provider-egress';
 import type * as PromptContextModule from './prompt-context';
 import {
   WORKSPACE_CREATE_DIRECTORY_TOOL,
@@ -2252,6 +2252,82 @@ describe('RuntimeHostTeamWorkerRuntime Manager MCP', () => {
         ),
       ).not.toContain('changeme');
     });
+
+    it('is not stopped by lines of the cut message that are not sent', async () => {
+      const rest = `\n\n${'資料の続きです。\n'.repeat(1_000)}`;
+      for (const before of [value, 'password: string', 'https://admin:changeme@db.internal/']) {
+        const sent = await run(from([['user', `${before}${rest}`]]));
+        expect(sent).toContain('資料の続きです。');
+        expect(sent).not.toContain('changeme');
+      }
+      // A value the cut goes through, one that no line ends before it, and one after it still do.
+      for (const text of [
+        `password: "${'あ'.repeat(8_000)}"`,
+        `-----BEGIN PRIVATE KEY-----\n${'QUJD\n'.repeat(2_000)}`,
+        `${value}${rest}${value}`,
+      ])
+        await expect(run(from([['user', text]]))).rejects.toThrow(WorkerEgressDeniedError);
+      // Wherever the cut falls in the value or its name.
+      for (let cut = 0; cut < value.length; cut += 1)
+        await expect(
+          run(from([['user', `資料\n${value}\n${'あ'.repeat(7_999 - value.length + cut)}`]])),
+        ).rejects.toThrow(WorkerEgressDeniedError);
+    });
+  });
+
+  it('never leaves a part of a value the summary was cut in for clean', () => {
+    const secrets = [
+      'DB_PASSWORD=hunter22x',
+      'password = "correct horse battery"',
+      'password:\n  hunter22x',
+      '"password": "hunter22xhunter22x"',
+      'machine h login bob password hunter22x',
+      'https://admin:hunter22x@db.internal/x',
+      'Authorization: Bearer hunter22xhunter22x',
+      'Authorization: Basic YWRtaW46Y2hhbmdlbWU=',
+      'Cookie: a=1; sid=hunter22x; b=hunter22x',
+      'AKIAIOSFODNN7EXAMPLE',
+      'xoxb-hunter22xhunter22x',
+      'hooks.slack.com/services/T0/B0/hunter22xhunter',
+      'eyJhbGciOiJ9.eyJzdWIiOiIx.hunter22xhunter22x',
+      '-----BEGIN PRIVATE KEY-----\nQUJDREVG\nQUJDREVG\n-----END PRIVATE KEY-----',
+    ];
+    /** What follows the password in a URL is none of it. */
+    const after = (secret: string): number =>
+      secret.startsWith('https:') ? secret.length - secret.indexOf('@') : 0;
+    const stopped = (content: string): boolean => {
+      const { fragments } = applyWorkerContextInheritance(worker(false), {
+        fragments: [
+          {
+            id: 'message',
+            taskId: 'task-1',
+            source: 'history',
+            trust: 'user',
+            tokenEstimate: 1,
+            content,
+            createdAt: '2026-09-10T00:00:00.000Z',
+            messageId: 'message',
+          },
+        ],
+        projectItems: [],
+        projectSnapshotDigest: null,
+        usageEvents: [],
+        compacted: false,
+      });
+      return (
+        assessProviderEgressDisclosure(fragmentForEgressScan(fragments[0]!)).classification !==
+        'safe'
+      );
+    };
+    for (const secret of secrets)
+      for (const before of ['', '資料です。\n\n', 'a, '])
+        for (let left = 1 + after(secret); left <= secret.length; left += 1) {
+          const rest = `\n\n${'あ'.repeat(8_000 - 2 - left)}`;
+          expect(stopped(`${before}${secret}${rest}`), `${secret} ${left}`).toBe(true);
+        }
+    // With all of it before the cut, it stops nothing.
+    for (const secret of secrets)
+      expect(stopped(`${secret}\n\n${'あ'.repeat(8_000)}`), secret).toBe(false);
   });
 
   it("keeps the notice of the Leader's withdrawn calls from a forked Worker (issue #1303)", () => {

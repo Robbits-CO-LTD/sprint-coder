@@ -835,6 +835,7 @@ import {
   dispatchAfterGrokProviderEgress,
 } from './provider-egress';
 import { STRICT_DISCLOSURE_VERSION } from './provider-disclosure-classifier';
+import { assertUserTextsHoldNoValue, UserTextHoldsValueError } from './team-worker-criteria';
 import { TurnStreamingResources } from './turn-streaming-resources';
 import { projectContextProviderMessages } from './project-context-delivery';
 import { RetryableActionRegistry } from './retryable-action';
@@ -4825,12 +4826,16 @@ export class IpcRouter {
     // is now the Leader's own tool use during its Turn (team_hire_worker/team_send_to_worker in
     // team-tools.ts, going through this same TeamCoordinator) per FR-TEAM-06/13 — the user
     // converses with the Leader, the Leader drives the Team. These handlers stay until the
-    // renderer is reworked to stop calling them directly.
+    // renderer is reworked to stop calling them directly. What comes through them the user wrote, so
+    // a value in it is refused here: behind this point all text of the Team is taken for a model's.
     this.handleMutation(
       IPC_CHANNELS.teamsHireWorker,
       teamHireWorkerInputSchema,
       workerSummarySchema,
-      async (input) => this.teamCoordinator.hireWorker(input),
+      async (input) => {
+        assertUserTextsHoldNoValue({ 役割: input.role, 目的: input.objective });
+        return this.teamCoordinator.hireWorker(input);
+      },
     );
     this.handleMutation(
       IPC_CHANNELS.teamsResumeMission,
@@ -4900,7 +4905,10 @@ export class IpcRouter {
       IPC_CHANNELS.teamsSend,
       teamSendMessageInputSchema,
       teamMessageSummarySchema,
-      async (input) => this.teamCoordinator.sendToWorker(input),
+      async (input) => {
+        assertUserTextsHoldNoValue({ 依頼: input.content });
+        return this.teamCoordinator.sendToWorker(input);
+      },
     );
     this.handleMutation(
       IPC_CHANNELS.teamsStopWorker,
@@ -14427,7 +14435,11 @@ function providerProfileCreatePublicError(
 }
 
 export function toPublicError(error: unknown): PublicError {
-  if (error instanceof TeamWorkspaceRepositoryError || error instanceof OfficialSelectionError)
+  if (
+    error instanceof TeamWorkspaceRepositoryError ||
+    error instanceof OfficialSelectionError ||
+    error instanceof UserTextHoldsValueError
+  )
     return { code: 'INVALID_REQUEST', userMessage: error.message, retryable: false };
   if (error instanceof RetiredManagedLocalError)
     return { code: 'RUNTIME_UNAVAILABLE', userMessage: error.message, retryable: false };

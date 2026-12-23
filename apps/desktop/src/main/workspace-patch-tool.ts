@@ -20,6 +20,7 @@ import { describeAnchorFailure } from './anchor-failure-message';
 import { isIssuedPathGuard, revalidatePathGuard, type PathGuard } from './path-guard';
 import {
   assessProviderDisclosure,
+  assessStrictProviderDisclosure,
   type ProviderDisclosureAssessment,
 } from './provider-disclosure-classifier';
 
@@ -464,6 +465,9 @@ const HIDDEN_LINE_MESSAGE =
 const MOVED_MASK_MESSAGE =
   '伏せ字 [REDACTED…] を含む文を書きながら、秘密を含むファイルを削除しようとしたため、変更していません。元の値が失われます。ファイルを移す時は rename を使ってください。';
 
+const LOST_VALUE_MESSAGE =
+  '伏せ字 [REDACTED…] にした値の行を消しながら、その伏せ字を別の場所に書こうとしたため、変更していません。元の値が失われます。値の行は元の場所に残してください。';
+
 /**
  * A failed anchor is answered with the file's current text. The agent that anchored to a masked line
  * must not get the real line back that way, so text the masked copy does not hold is left out.
@@ -487,20 +491,31 @@ function withoutHiddenText(
  * not counts: one mask must not be traded for another. A new file, and a file that was shown as it
  * is, may hold the text for its own reasons, unless the same patch deletes a file with a secret: then
  * the mask would be all that is left of the value. A line of such a file that itself holds the text may
- * move: once in the whole patch, to a file that does not have it already, whatever the order.
+ * move: once in the whole patch, to a file that does not have it already, whatever the order. Where
+ * the patch takes out a line whose value was masked and that the agent was shown just like it, in any
+ * file, it cannot be told which of the two it writes, and the patch is refused.
  */
 function assertNoRedactionWrittenBack(
   plan: Awaited<ReturnType<typeof prepareStructuredPatch>>,
 ): void {
+  const linesOf = (text: string): string[] => text.split(/\r?\n/u).map((line) => line.trim());
   const masked = (text: string): string[] =>
-    text
-      .split(/\r?\n/u)
-      .filter((line) => line.includes('[REDACTED'))
-      .map((line) => line.trim());
+    linesOf(text).filter((line) => line.includes('[REDACTED'));
   const hidden = (preImage: string | null, path: string): boolean =>
     preImage !== null && assessProviderDisclosure(preImage, path).classification !== 'safe';
-  const deleted = plan.operations.flatMap(({ path, preImage, postImage }) =>
-    postImage === null && hidden(preImage, path) ? [preImage!] : [],
+  /** The lines of a file that a copy of it shows with a mask in place of a value. */
+  const maskedLines = (preImage: string, path: string): { mask: string; value: string }[] => {
+    const lines = linesOf(preImage);
+    // Either copy may have been read, as the preset may have changed since.
+    return [assessProviderDisclosure, assessStrictProviderDisclosure].flatMap((assess) =>
+      linesOf(assess(preImage, path).redactedContent).flatMap((mask, index) => {
+        const value = lines[index] ?? '';
+        return mask.includes('[REDACTED') && mask !== value ? [{ mask, value }] : [];
+      }),
+    );
+  };
+  const deleted = plan.operations.filter(
+    ({ path, preImage, postImage }) => postImage === null && hidden(preImage, path),
   );
   /** The lines of `lines` that `held` does not have, each of its lines counted once. */
   const missing = (lines: readonly string[], held: readonly string[]): string[] => {
@@ -517,20 +532,53 @@ function assertNoRedactionWrittenBack(
     preImage,
     lines: postImage === null ? [] : missing(masked(postImage), masked(preImage ?? '')),
   }));
-  const refused = new Set(
-    missing(
-      added.flatMap(({ lines }) => lines),
-      deleted.flatMap(masked),
-    ),
-  );
+  const written = added.flatMap(({ lines }) => lines);
+  /** What the agent was shown for the lines with a value that are nowhere once the patch is done. */
+  const lost = new Set<string>();
+  // One file alone may not hold a mask it did not have, whatever it loses.
+  if (written.length > 0 && plan.operations.length > 1) {
+    const gone = new Set(
+      missing(
+        plan.operations.flatMap(({ preImage }) => linesOf(preImage ?? '')),
+        plan.operations.flatMap(({ postImage }) => linesOf(postImage ?? '')),
+      ),
+    );
+    for (const { path, preImage, postImage } of plan.operations)
+      if (preImage !== null && preImage !== postImage)
+        for (const { mask, value } of maskedLines(preImage, path))
+          if (gone.has(value)) lost.add(mask);
+  }
+  const movable = deleted
+    .flatMap(({ preImage }) => masked(preImage!))
+    .filter((line) => !lost.has(line));
+  const refused = new Set(missing(written, movable));
+  /** Whether an edit writes such a mask where a line that reads like it was taken out. */
+  const replaced = ({ path, preImage, postImage }: (typeof plan.operations)[number]): boolean => {
+    if (preImage === null || postImage === null || preImage === postImage) return false;
+    const own = new Set(masked(preImage));
+    if (own.size === 0) return false;
+    const alike = maskedLines(preImage, path).filter(({ mask }) => own.has(mask));
+    const values = alike.map(({ value }) => value);
+    const masks = new Set(alike.map(({ mask }) => mask));
+    const [before, after] = [linesOf(preImage), linesOf(postImage)];
+    if (missing(values, after).length === 0) return false;
+    let start = 0;
+    while (start < before.length && before[start] === after[start]) start += 1;
+    let same = 0;
+    const rest = Math.min(before.length, after.length) - start;
+    while (same < rest && before.at(-1 - same) === after.at(-1 - same)) same += 1;
+    return after.slice(start, after.length - same).some((line) => masks.has(line));
+  };
   if (
     added.some(
       ({ lines, path, preImage }) =>
         lines.some((line) => refused.has(line)) && hidden(preImage, path),
-    )
+    ) ||
+    plan.operations.some(replaced)
   )
     throw new WorkspacePatchRejection(HIDDEN_LINE_MESSAGE);
   if (deleted.length > 0 && refused.size > 0) throw new WorkspacePatchRejection(MOVED_MASK_MESSAGE);
+  if (written.some((line) => lost.has(line))) throw new WorkspacePatchRejection(LOST_VALUE_MESSAGE);
 }
 
 function assertApprovedBatchTargets(

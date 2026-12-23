@@ -1247,6 +1247,181 @@ describe('writing a mask back', () => {
     ]);
   });
 
+  const SECTIONS =
+    '[example]\nhost=[REDACTED]\n[production]\nhost=db.internal\npassword=hunter22\n';
+  const strict = { assessFile: classifier.assessStrictProviderDisclosure };
+  it.each([
+    // The copy that was read shows both hosts alike.
+    ['the one that is hidden', '[production]\nhost=[REDACTED]\n', SECTIONS, 0],
+    ['either of them', '[example]\nhost=[REDACTED]\n', SECTIONS, 0],
+    [
+      'the file itself, where nothing else reads like it',
+      '# a [REDACTED] b\n',
+      `# a [REDACTED] b\n${SECTIONS}`,
+      1,
+    ],
+  ])('moves no mask that may stand for %s', async (_label, content, original, count) => {
+    const { workspace, identity, deps, applied } = await harness();
+    await writeFile(join(workspace, 'src', 'a.ini'), original);
+    const guard = (name: string, operation: 'read' | 'write') =>
+      createPathGuard({
+        rootId: 'root-a',
+        workspacePath: workspace,
+        expectedRootIdentityDigest: identity.rootIdentityDigest,
+        targetPath: `src/${name}`,
+        operation,
+      });
+    const { reference } = await deps.revisions.readGuarded({
+      owner: context,
+      guard: await guard('a.ini', 'read'),
+      policyEpoch: 1,
+    });
+    const run = executeWorkspacePatchBatch(
+      {
+        operations: [
+          { kind: 'add', path: 'src/new.ini', content },
+          { kind: 'delete', path: 'src/a.ini', revision: reference },
+        ],
+      },
+      context,
+      { ...deps, ...strict },
+      [await guard('new.ini', 'write'), await guard('a.ini', 'write')],
+    );
+    if (count === 0)
+      await expect(run).rejects.toMatchObject({
+        name: 'WorkspacePatchRejection',
+        message: expect.stringContaining('削除'),
+      });
+    else await run;
+    expect(applied).toHaveLength(count);
+  });
+
+  const VALUES = 'password=hunter2hunter\n';
+  const OWN = 'password=[REDACTED]\ntoken=abcdefgh12345\n';
+  const PRODUCTION = '[production]\nhost=db.internal\npassword=hunter22\n';
+  it.each([
+    [
+      'refuses the mask of one deleted file that may stand for the value of another',
+      { 'a.ini': OWN, 'b.ini': VALUES },
+      { 'a.ini': null, 'b.ini': null, 'new.ini': 'password=[REDACTED]\n' },
+      '削除',
+    ],
+    [
+      'refuses to move a section as it was shown',
+      { 'a.ini': `[staging]\nhost=st.internal\n${PRODUCTION}` },
+      {
+        'a.ini': [PRODUCTION, ''],
+        'new.ini': '[production]\nhost=[REDACTED]\npassword=[REDACTED]\n',
+      },
+      '値の行',
+    ],
+    [
+      'moves a section with its values',
+      { 'a.ini': `[example]\nhost=[REDACTED]\n${PRODUCTION}` },
+      { 'a.ini': [PRODUCTION, ''], 'new.ini': PRODUCTION },
+      undefined,
+    ],
+    [
+      'moves a whole file with its masks and its values',
+      { 'a.ini': OWN + VALUES },
+      { 'a.ini': null, 'new.ini': OWN + VALUES },
+      undefined,
+    ],
+    [
+      'writes a mask of its own beside another change',
+      { 'a.ini': `${VALUES}region=tokyo\n` },
+      { 'a.ini': ['tokyo', 'osaka'], 'new.ini': 'password=[REDACTED]\n' },
+      undefined,
+    ],
+  ] as [
+    string,
+    Record<string, string>,
+    Record<string, string | null | [string, string]>,
+    string | undefined,
+  ][])('%s, in any order', async (_label, files, changes, refusal) => {
+    for (const reversed of [false, true]) {
+      const { workspace, identity, deps, applied } = await harness();
+      const guard = (name: string, operation: 'read' | 'write') =>
+        createPathGuard({
+          rootId: 'root-a',
+          workspacePath: workspace,
+          expectedRootIdentityDigest: identity.rootIdentityDigest,
+          targetPath: `src/${name}`,
+          operation,
+        });
+      for (const [name, text] of Object.entries(files))
+        await writeFile(join(workspace, 'src', name), text);
+      const names = Object.keys(changes);
+      if (reversed) names.reverse();
+      const operations = await Promise.all(
+        names.map(async (name) => {
+          const path = `src/${name}`;
+          const change = changes[name]!;
+          if (typeof change === 'string') return { kind: 'add', path, content: change };
+          const { reference: revision } = await deps.revisions.readGuarded({
+            owner: context,
+            guard: await guard(name, 'read'),
+            policyEpoch: 1,
+          });
+          return change === null
+            ? { kind: 'delete', path, revision }
+            : {
+                kind: 'update',
+                path,
+                revision,
+                edits: [{ oldText: change[0], newText: change[1] }],
+              };
+        }),
+      );
+      const run = executeWorkspacePatchBatch(
+        { operations },
+        context,
+        { ...deps, ...strict },
+        await Promise.all(names.map((name) => guard(name, 'write'))),
+      );
+      if (refusal === undefined) await run;
+      else
+        await expect(run).rejects.toMatchObject({
+          name: 'WorkspacePatchRejection',
+          message: expect.stringContaining(refusal),
+        });
+      expect(applied).toHaveLength(refusal === undefined ? 1 : 0);
+    }
+  });
+
+  it.each([
+    [
+      'refuses to put the mask of another section in place of a value',
+      '[example]\nhost=[REDACTED]\n[production]\nhost=db.internal\n',
+      '[production]\nhost=[REDACTED]\n',
+      0,
+    ],
+    ['still edits the line beside such a mask', 'password=hunter22', 'password=other', 1],
+    ['still removes the section of the value', '[production]\nhost=db.internal\n', '', 1],
+  ])('%s in one file', async (_label, oldText, newText, count) => {
+    const { workspace, identity, deps, applied } = await harness();
+    await writeFile(join(workspace, 'src', 'a.ini'), SECTIONS);
+    const guard = (operation: 'read' | 'write') =>
+      createPathGuard({
+        rootId: 'root-a',
+        workspacePath: workspace,
+        expectedRootIdentityDigest: identity.rootIdentityDigest,
+        targetPath: 'src/a.ini',
+        operation,
+      });
+    const run = executeWorkspacePatch(
+      { path: 'src/a.ini', edits: [{ oldText, newText }] },
+      context,
+      { ...deps, ...strict },
+      await guard('write'),
+      await guard('read'),
+    );
+    if (count === 0)
+      await expect(run).rejects.toMatchObject({ name: 'WorkspacePatchRejection', message });
+    else await run;
+    expect(applied).toHaveLength(count);
+  });
+
   it.each([
     ['a safe file', 'region=tokyo\n', 1],
     ['a file with a secret', SECRET, 0],

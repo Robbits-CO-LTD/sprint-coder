@@ -42,13 +42,18 @@ const MASK = '[REDACTED]';
 const WORD = /[\p{L}\p{N}]/u;
 type Masked = { from: number; to: number; by: string };
 
-/** The text with each range replaced. The lines a range covered stay, after what stands for it. */
-function rewrite(text: string, ranges: readonly Masked[]): string {
+/**
+ * The text with each range replaced. The lines a range covered stay, after what stands for it. Of
+ * ranges that overlap only the first is written, and nothing that any of them covers.
+ */
+export function maskRanges(text: string, ranges: readonly Masked[]): string {
   let output = '';
   let cursor = 0;
-  for (const { from, to, by } of ranges) {
-    output += text.slice(cursor, from) + by + text.slice(from, to).replace(/[^\r\n]+/gu, '');
-    cursor = to;
+  for (const { from, to, by } of [...ranges].sort((a, b) => a.from - b.from || b.to - a.to)) {
+    if (from >= cursor) output += text.slice(cursor, from) + by;
+    const start = Math.max(cursor, from);
+    output += text.slice(start, to).replace(/[^\r\n]+/gu, '');
+    cursor = Math.max(cursor, to);
   }
   return output + text.slice(cursor);
 }
@@ -142,6 +147,8 @@ const TESTED =
   /^\/(?![/*\s=])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\/[a-z]*(?=\s*\.\s*(?:test|exec)\b)/u;
 /** What stands before a value that goes on a list of them: `43, `, `43, (byte) -`. */
 const LISTED = /(?<![\w$.])(?:0|"") ?, ?(?:\( ?\w+ ?\) ?)?[-+]?$/u;
+/** What a language puts right before a quote: `b'h'`, `L'h'`, `$"h"`, `r#"h"#`. */
+const PREFIX = /(?<![\w$.@])(?:u8|[A-Za-z]{1,2}|[@$]{1,2})?#*$/u;
 /** A list of so many numbers, or of so many texts of one or two letters, may be a key. */
 const MAX_NUMBERS = 7;
 const MAX_LETTERS = 3;
@@ -183,10 +190,7 @@ class CodeCopy {
 
   copy(): string {
     this.code(0);
-    return rewrite(
-      this.text,
-      this.masks.sort((a, b) => a.from - b.from),
-    );
+    return maskRanges(this.text, this.masks);
   }
 
   private at(pattern: RegExp, index: number): string | undefined {
@@ -196,6 +200,11 @@ class CodeCopy {
 
   private seen(code: string): void {
     this.before = (this.before + code).slice(-200);
+  }
+
+  /** What stands right before a quote belongs to the string, and is no code of its own. */
+  private unprefix(): void {
+    this.before = this.before.replace(PREFIX, '');
   }
 
   /** A value that says nothing by itself: a list of them goes once it has more than `max`. */
@@ -286,7 +295,10 @@ class CodeCopy {
         starts &&
         /^<(?:>|[A-Za-z_])(?!\w*(?:>\(|\s*,|\s+extends\b))/u.test(text.slice(index, index + 100))
       ) {
+        // The list it stands in goes on after it.
+        const { before, list, listed } = this;
         index = this.element(index);
+        Object.assign(this, { before, list, listed });
         this.seen('""');
         continue;
       }
@@ -384,6 +396,7 @@ class CodeCopy {
       if (character === undefined || (extension !== 'rs' && !character.endsWith("'")))
         throw new Unreadable();
       const to = index + character.length;
+      this.unprefix();
       if (character.endsWith("'")) this.item({ from: index, to, by: `'${MASK}'` }, MAX_LETTERS);
       this.seen('0');
       return to;
@@ -427,8 +440,9 @@ class CodeCopy {
     }
     const content = text.slice(index + mark.length, ended - mark.length - hashes.length);
     const range = { from: index, to: ended, by: `${quote}${MASK}${quote}${hashes}` };
+    if (content.length > 2 && !this.isHarmless(content, ended)) this.masks.push(range);
+    this.unprefix();
     if (content.length <= 2) this.item(range, content === '' ? Infinity : MAX_LETTERS);
-    else if (!this.isHarmless(content, ended)) this.masks.push(range);
     this.seen('""');
     return ended;
   }
@@ -451,13 +465,15 @@ class CodeCopy {
           index += 2;
           continue;
         }
-        // All of the string is masked at once.
-        const { before } = this;
+        // All of the string is masked at once. The list it stands in goes on after it.
+        const { before, list, listed } = this;
         const kept = this.masks.length;
         this.before = '';
+        this.list = [];
+        this.listed = 0;
         index = this.code(index + code.length, code.endsWith('(') ? ')' : '}') + 1;
         this.masks.length = kept;
-        this.before = before;
+        Object.assign(this, { before, list, listed });
       } else if (rules.escapes && text[index] === '\\')
         index += text.startsWith('\r\n', index + 1) ? 3 : 2;
       else if (text[index] === '\n' && !rules.lines) break;
@@ -585,7 +601,7 @@ function yamlCopy(text: string): string | undefined {
     if (!value.kept) masks.push(value);
     cursor = Math.max(cursor, value.to);
   }
-  return rewrite(text, masks);
+  return maskRanges(text, masks);
 }
 
 /**

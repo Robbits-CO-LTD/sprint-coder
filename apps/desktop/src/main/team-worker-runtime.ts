@@ -41,7 +41,7 @@ import {
   injectPromptGuidance,
 } from './prompt-context';
 import { readWorkerCriteriaReport, workerCriteriaPrompt } from './team-worker-criteria';
-import { scannedTeamText, sendableTeamText } from './provider-disclosure-classifier';
+import { redactForSend, scannedTeamText, sendableTeamText } from './provider-disclosure-classifier';
 import { sendableContext } from './provider-tool-result';
 import type { ApprovalWaitObserver } from './tool-broker';
 import { workerWriteLimitNotice, workspaceWriteLimitsFromTools } from './workspace-write-limits';
@@ -1245,10 +1245,10 @@ export function applyWorkerContextInheritance(
   ]);
   const heading = '親Taskの直近要約コンテキスト:\n';
   const content = joinParts(parts).slice(-8_000);
-  // The part the cut goes through stays whole for the secret scan. Those before it are not sent.
+  // What is not sent stops nothing, but the secret scan must still see a value the cut goes through.
   let sent = content.length;
   const sentParts = parts.reduceRight<ContextPart[]>((kept, part) => {
-    if (sent > 0) kept.unshift(part);
+    if (sent > 0) kept.unshift(sent < part.content.length ? cutPart(part, sent) : part);
     sent -= part.content.length;
     return kept;
   }, []);
@@ -1273,6 +1273,18 @@ export function applyWorkerContextInheritance(
           ],
     compacted: content !== '',
   };
+}
+
+/**
+ * The last `length` characters of a part, for the secret scan: alone where no value before them
+ * reaches into them, else with all that stands before. The model's own texts were masked before the cut.
+ */
+function cutPart(part: ContextPart, length: number): ContextPart {
+  const content = part.content.slice(-length);
+  return part.trust === 'user' &&
+    redactForSend(part.content, 'plain', undefined, false).endsWith(content)
+    ? { ...part, content }
+    : part;
 }
 
 /**

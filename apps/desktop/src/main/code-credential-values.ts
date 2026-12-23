@@ -14,8 +14,11 @@ type Label = { sign: number; at: number; end: number; harmless: boolean; quoted:
 const CODE_FILE = /\.(?:tsx?|jsx?|mjs|cjs|py|rs|go|java|kt|cs|swift)$/iu;
 /** YAML puts the value on the lines after such a sign (`password: |-`). */
 export const BLOCK_VALUE = '[|>][-+\\d]{0,2}[ \\t]*(?:#.*)?\\r?\\n';
-/** What the rules in `secret-redactor.ts` take for a value: anything shorter is not one. */
-const VALUE = `["']|[^\\s,;]{4}|(?<=cookie\\s*[:=]\\s*)[^\\r\\n]{8}|${BLOCK_VALUE}`;
+/**
+ * What the rules in `secret-redactor.ts` take for a value: anything shorter is not one. The blanks
+ * looked back over are bounded, or a long run of them would be read again from each of its places.
+ */
+const VALUE = `["']|[^\\s,;]{4}|(?<=cookie\\s{0,9}[:=]\\s{0,99})[^\\r\\n]{8}|${BLOCK_VALUE}`;
 /** `password: `, `"token" = `. A comparison (`token == x`) assigns nothing. */
 const textLabel = (name: string): string => `${name}["']?\\s*[:=](?![:=]\\s)\\s*`;
 /** In code also `new Secret(`, `:=`, `??=` and `["token"] =`. */
@@ -258,7 +261,9 @@ function isHarmlessText(
   const rest = at(/.{0,1000}/uy, text, from + shape.length)!;
   const next = rest.replace(/^[\s;,:)}>\]"'`]+/u, '');
   if (COMMENT.test(rest) || /^[|&?+.=<([{]|["']/u.test(next)) return false;
-  const limit = from + shape.length + rest.length;
+  const last = from + shape.length + rest.length;
+  // With the whole end of the line, which may be of two characters.
+  const limit = text.startsWith('\r\n', last) ? last + 1 : last;
   return next !== '' || valueEnd(source, from, before, as, false, limit) >= 0;
 }
 
@@ -400,9 +405,10 @@ function findLooseValues(text: string, code: boolean, found: readonly Label[]): 
   };
   let above = 0;
   let open = false;
-  for (let start = 0, end: number; start < text.length; above = start, start = end + 1) {
-    end = text.indexOf('\n', start);
-    if (end < 0) end = text.length;
+  for (let start = 0, newline: number; start < text.length; above = start, start = newline + 1) {
+    newline = text.indexOf('\n', start);
+    if (newline < 0) newline = text.length;
+    const end = newline - (text[newline - 1] === '\r' ? 1 : 0);
     if (cursor >= end) continue;
     const line = text.slice(start, end);
     if (open && WORD.test(line)) {
@@ -490,7 +496,10 @@ function tableRows(line: string, above: string): ((row: string) => number) | und
     if (named.length < 2 || !named.every((cell) => COLUMN.test(cell))) continue;
     const index = cells.findIndex((cell) => cell.search(WIDE) >= 0);
     // A blank line ends the table. One of dashes does not, whatever its mark (`---+---`).
-    return (row) => (WORD.test(row) || !/\S/u.test(row) ? after(row, mark, index) : row.length);
+    return (row) => {
+      if (!/\S/u.test(row)) return -1;
+      return WORD.test(row) ? after(row, mark, index) : row.length;
+    };
   }
   return undefined;
 }
@@ -645,6 +654,29 @@ export function widenLabels(
     ...findLooseValues(text, code, signed),
     ...(code ? [] : findPlacedValues(text)),
   ]);
+}
+
+/**
+ * The values beside a wide name whose first word holds one of `parts`. Where only a random-looking
+ * text was found, all of that word belongs to it, and nothing else in the text is taken for a value.
+ * `parts` are in the order of the text.
+ */
+export function findValuesAround(
+  text: string,
+  parts: readonly Readonly<{ from: number; to: number }>[],
+  kind: CredentialText,
+  path?: string,
+): Label[] {
+  const as = kind === 'plain' ? 'model' : kind;
+  let next = 0;
+  return findCredentialLabels(text, as, path, false, WIDE_LABELS).flatMap((label) => {
+    while (next < parts.length && parts[next]!.to <= label.at) next += 1;
+    // A longer word is no value, and would be read again for each name in it.
+    const word = at(/\S{1,2000}(?!\S)/uy, text, label.at)?.length ?? 0;
+    const end = Math.min(label.end, label.at + word);
+    const holds = next < parts.length && parts[next]!.from < end;
+    return holds ? [{ ...label, end: label.quoted ? label.end : end, harmless: false }] : [];
+  });
 }
 
 /** The values to mask in the order of the text, those that overlap as one. */

@@ -3,9 +3,12 @@ import { createHash } from 'node:crypto';
 import {
   assessProviderDisclosure,
   assessProviderEgressDisclosure,
+  assessStrictProviderDisclosure,
   carried,
   isStopped,
+  losesValue,
   redactForSend,
+  sendableTeamText,
   textForEgressScan,
 } from './provider-disclosure-classifier';
 
@@ -1096,5 +1099,179 @@ describe('the time a hostile text takes', () => {
     expect(textForEgressScan(names, 'judged')).not.toContain(names);
     const text = 'token: a +\n'.repeat(20_000) + names;
     expect(textForEgressScan(text, 'judged')).toContain(names);
+  });
+});
+
+describe('the end of the lines of a text', () => {
+  const crlf = (text: string): string => text.replaceAll('\n', '\r\n');
+
+  it('does not make a type or an empty field a value', () => {
+    for (const text of [
+      'type Login = {\n  password: string;\n}',
+      'type Login = {\n  apiKey: process.env.API_KEY\n  token: string | null\n}',
+      '入力の項目:\npassword:\n  - 必須、8文字以上\n',
+    ])
+      for (const form of [text, crlf(text)]) {
+        expect(losesValue(form), form).toBe(false);
+        expect(sendableTeamText(form)).toBe(form);
+      }
+    for (const text of [
+      'type Login = {\n  password: string\n    + hunter22;\n}',
+      'password:\n  hunter22\n',
+      'password: |\n  hunter22\n',
+      'password: >-\n  hunter22\n',
+    ])
+      for (const form of [text, crlf(text)]) {
+        expect(losesValue(form), form).toBe(true);
+        expect(sendableTeamText(form)).not.toContain('hunter22');
+      }
+  });
+
+  it('changes nothing in what is stopped or masked', () => {
+    const lines = [
+      'type Login = {',
+      '  password: string;',
+      '  apiKey: process.env.API_KEY',
+      '}',
+      'const token = getToken()',
+      '  .bar();',
+      'password=hunter22',
+      'password: |',
+      '  changeme12',
+      'password:',
+      '  - 必須',
+      '"token": "",',
+      'token,expires',
+      'abcdefgh,2027',
+      '| name | password |',
+      '|---|---|',
+      '| a | hunter2 |',
+      '',
+      'plain words here',
+      '- name: DB_PASSWORD',
+      '  value: changeme',
+      '[tokens]',
+      'variable "db_password" {',
+      '  default = "changeme"',
+      'cookie: a=1; session=abcdefgh',
+      '// token: string',
+      '/* secret: a',
+      '*/',
+      'machine x login bob',
+      '  password hunter22',
+      '<key>TOKEN</key>',
+      'DB_PASSWORD \\',
+      'token = """',
+      '"""',
+      'token: a',
+      ' && x) {',
+    ];
+    let state = 3;
+    const next = (below: number): number => {
+      state = (Math.imul(state, 1_664_525) + 1_013_904_223) | 0;
+      return ((state >>> 8) & 0xffffff) % below;
+    };
+    const views: ((text: string) => unknown)[] = [
+      losesValue,
+      sendableTeamText,
+      ...(['plain', 'model', 'code', 'judged'] as const).flatMap((kind) => [
+        (text: string) => isStopped(text, kind),
+        (text: string) => redactForSend(text, kind),
+        (text: string) => redactForSend(text, kind, undefined, false),
+      ]),
+      ...['a.ts', 'a.py', 'a.yaml', 'a.ini', 'a.md'].map(
+        (path) => (text: string) => assessStrictProviderDisclosure(text, path).redactedContent,
+      ),
+    ];
+    for (let run = 0; run < 800; run += 1) {
+      const text = Array.from({ length: 1 + next(7) }, () => lines[next(lines.length)]).join('\n');
+      views.forEach((view, index) => {
+        const seen = view(crlf(text));
+        expect(
+          typeof seen === 'string' ? seen.replaceAll('\r\n', '\n') : seen,
+          `${index}: ${JSON.stringify(text)}`,
+        ).toEqual(view(text));
+      });
+    }
+  });
+});
+
+describe('a table whose first column holds the values', () => {
+  const rest = 'Tests failed: 3, see login.ts\nDone in 3 seconds\n';
+  it.each([',', ';', '\t', ' | '])('ends at a blank line (%j)', (mark) => {
+    for (const blank of ['\n', '  \n', '\r\n']) {
+      const table = `token${mark}expires\n---${mark}---\nabcdefgh${mark}2027\nijklmnop${mark}2028\n`;
+      const masked = redactForSend(`DB_PASSWORD=changeme\n${table}${blank}${rest}`, 'plain');
+      expect(masked).not.toMatch(/changeme|abcdefgh|ijklmnop/u);
+      expect(masked.endsWith(`${blank}${rest}`), masked).toBe(true);
+    }
+  });
+});
+
+describe('a document where only a random-looking text was found', () => {
+  const HASH = 'Zk3vQ9xLm2Rt7Yb4Nw8Pc5Hd1Fg6Js0A';
+  const rest = '\n\nThe session token is kept for 30 days. auth は期限切れを検査する。\n';
+  const both = (text: string, path: string) =>
+    [assessProviderDisclosure, assessStrictProviderDisclosure].map((assess) => {
+      const { reasons, redactedContent } = assess(text, path);
+      return { reasons, redactedContent };
+    });
+
+  it('loses that text and nothing else', () => {
+    for (const found of both(`Build: ${HASH}${rest}`, 'README.md'))
+      expect(found).toEqual({
+        reasons: ['high-entropy-value'],
+        redactedContent: `Build: [REDACTED_HIGH_ENTROPY]${rest}`,
+      });
+    expect(
+      assessProviderDisclosure(`const id = '${HASH}';\nauth('session', user);\n`, 'a.ts')
+        .redactedContent,
+    ).toBe("const id = '[REDACTED_HIGH_ENTROPY]';\nauth('session', user);\n");
+  });
+
+  it('loses all of a value that starts with it beside a name, and no word after it', () => {
+    for (const [line, masked] of [
+      [`SMTP_PASS=${HASH}!staple`, 'SMTP_PASS=[REDACTED]'],
+      [`SMTP_PASS=${HASH}!staple is the old one`, 'SMTP_PASS=[REDACTED] is the old one'],
+      [`SMTP_PASS="${HASH} staple"`, 'SMTP_PASS=[REDACTED] staple"'],
+      [`SMTP_PASS=x!${HASH}!staple`, 'SMTP_PASS=[REDACTED]'],
+      [`{"smtpPass": "${HASH} staple", "port": 1}`, '{"smtpPass": "[REDACTED]", "port": 1}'],
+    ] as const)
+      expect(assessProviderDisclosure(`${line}${rest}`, 'README.md').redactedContent).toBe(
+        `${masked}${rest}`,
+      );
+  });
+
+  it('loses the other values as well where no one is asked, once it stands beside a name', () => {
+    const more = 'SMTP_PASS=hunter22\nredis-cli -a hunter2hunter\n';
+    const seen = (line: string) =>
+      assessStrictProviderDisclosure(`# 設定\n${line}\n${more}Port: 80\n`, 'docs/setup.md');
+    const { reasons, redactedContent } = seen(`SIGNING_KEY=${HASH}`);
+    expect(reasons).toEqual(['high-entropy-value']);
+    expect(redactedContent).toBe(
+      '# 設定\nSIGNING_KEY=[REDACTED]\nSMTP_PASS=[REDACTED]\nredis-cli -a [REDACTED]\nPort: 80\n',
+    );
+    // A hash without a name shows nothing of the kind.
+    expect(seen(`Build: ${HASH}`).redactedContent).toContain(more);
+  });
+
+  it('reads a long run of blanks after a name only once', () => {
+    for (const blank of [' ', '\n'])
+      assessProviderDisclosure(`password:${blank.repeat(300_000)}`, 'a.ts');
+  });
+
+  it('shows no part of it in a word without an end', () => {
+    for (const path of ['a.md', 'a.ts'])
+      expect(
+        assessProviderDisclosure(`SMTP_PASS=${HASH}!staple`.repeat(200), path).redactedContent,
+      ).not.toMatch(/Zk3|Js0A/u);
+  });
+
+  it('is masked as before once a value is found by its name', () => {
+    const { redactedContent } = assessProviderDisclosure(
+      `Build: ${HASH}\nDB_PASSWORD=hunter22\nSMTP_PASS=abcdef1\n`,
+      'README.md',
+    );
+    expect(redactedContent).not.toMatch(/hunter22|abcdef1|Zk3/u);
   });
 });

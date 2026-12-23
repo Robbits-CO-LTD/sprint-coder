@@ -5,7 +5,7 @@ import {
   isStopped,
   WITHHELD_FILE,
 } from './provider-disclosure-classifier';
-import { strictFileCopy } from './strict-file-copy';
+import { maskRanges, strictFileCopy } from './strict-file-copy';
 
 const copy = (path: string, text: string): string | undefined => strictFileCopy(text, path)?.text;
 
@@ -122,6 +122,122 @@ describe('the strict copy of code', () => {
     ['a.ts', `const a = ${'`${'.repeat(300_000)}`],
   ])('gives none where the text does not read as code (%s %#)', (path, text) => {
     expect(copy(path, text)).toBeUndefined();
+  });
+});
+
+describe('a list beside code inside a string', () => {
+  it.each([
+    ['a.ts', 'const a = [`${1}abcdefsecret`, 2, 3, 4, 5, 6, 7, 8];\nafter();\n'],
+    ['a.ts', "const a = [`${b[1]}\n\nabcdefsecret`, 'a', 'b', 'c', 'd', 'e'];\nafter();\n"],
+    ['a.py', 'a = [f"{1}abcdefsecret", 2, 3, 4, 5, 6, 7, 8]\nafter()\n'],
+    ['a.kt', 'val a = listOf("${1}abcdefsecret", 2, 3, 4, 5, 6, 7, 8)\nafter()\n'],
+    ['a.swift', 'let a = ["\\(1)abcdefsecret", 2, 3, 4, 5, 6, 7, 8]\nafter()\n'],
+  ])('shows nothing of the string, and keeps the lines (%s, %#)', (path, source) => {
+    const lines = (text: string): number[] => {
+      const all = text.split('\n');
+      return [all.length, all.findIndex((line) => line.startsWith('after()'))];
+    };
+    const masked = copy(path, source)!;
+    expect(masked).not.toContain('secret');
+    expect(lines(masked)).toEqual(lines(source));
+  });
+
+  it.each([
+    ['a.rs', "const A: [u8; 5] = [b'h', b'u', b'n', b't', b'e'];\n", /b'[a-z]'/u],
+    ['a.py', "a = [b'h', b'u', b'n', b't', b'e']\n", /b'[a-z]'/u],
+    ['a.cpp', "wchar_t a[] = {L'h', L'u', L'n', L't', L'e'};\n", /L'[a-z]'/u],
+    ['a.cpp', 'auto a = {u8"h", u8"u", u8"n", u8"t", u8"e"};\n', /"[a-z]"/u],
+    ['a.py', 'a = ["hu", f"{b}long", "nt", "er", "22"]\n', /"\w\w"/u],
+    ['a.cs', 'var a = new[] {"hu", $"{b}long", "nt", "er", "22"};\n', /"\w\w"/u],
+    ['a.tsx', 'const a = ["hu", <b c={1}>{2}</b>, "nt", "er", "22"];\n', /"\w\w"/u],
+  ])(
+    'counts a letter or a text whatever stands before its quote (%s, %#)',
+    (path, source, shown) => {
+      expect(source).toMatch(shown);
+      expect(copy(path, source)).toBeDefined();
+      expect(copy(path, source)).not.toMatch(shown);
+    },
+  );
+
+  it('counts the list around the string on, and none of the code inside it', () => {
+    const MASK = '[REDACTED]';
+    // Eight numbers go. The one inside the string is none of them, and starts no new list.
+    expect(copy('a.ts', 'const a = [1, 2, 3, `${b[0]}`, 4, 5, 6, 7, 8];\n')).toBe(
+      `const a = [${MASK}, ${MASK}, ${MASK}, \`${MASK}\`, ${Array(5).fill(MASK).join(', ')}];\n`,
+    );
+    expect(copy('a.ts', 'const a = [`${1}`, 2, 3, 4, 5, 6, 7, 8];\n')).toBe(
+      `const a = [\`${MASK}\`, 2, 3, 4, 5, 6, 7, 8];\n`,
+    );
+  });
+});
+
+/** The same numbers in every run. */
+function random(seed: number): (below: number) => number {
+  let state = seed;
+  return (below) => {
+    state = (Math.imul(state, 1_664_525) + 1_013_904_223) | 0;
+    return ((state >>> 8) & 0xffffff) % below;
+  };
+}
+
+describe('any text', () => {
+  it('shows no character of a masked range and keeps its lines, however the ranges overlap', () => {
+    const next = random(7);
+    let overlapping = 0;
+    for (let run = 0; run < 3_000; run += 1) {
+      // Every character but the ends of lines is another one.
+      let code = 0x4e00;
+      const text = Array.from({ length: 1 + next(60) }, () =>
+        next(5) === 0 ? ['\n', '\r\n'][next(2)]! : String.fromCharCode((code += 1)),
+      ).join('');
+      const ranges = Array.from({ length: next(7) }, () => {
+        const from = next(text.length + 1);
+        return { from, to: from + next(text.length - from + 1), by: '#' };
+      });
+      if (ranges.some((a) => ranges.some((b) => a !== b && a.from <= b.from && b.from < a.to)))
+        overlapping += 1;
+      const hidden = new Set(ranges.flatMap(({ from, to }) => [...text.slice(from, to)]));
+      const kept = [...text].filter((character) => /\s/u.test(character) || !hidden.has(character));
+      expect(maskRanges(text, ranges).replaceAll('#', '')).toBe(kept.join(''));
+    }
+    expect(overlapping).toBeGreaterThan(1_000);
+  });
+
+  it('shows no text of generated code, and keeps its lines', () => {
+    const next = random(11);
+    let count = 0;
+    const value = (): string => `zq${(count += 1)}zq`;
+    const pick = (...makers: (() => string)[]): string => makers[next(makers.length)]!();
+    const repeat = (make: () => string, join: string): string =>
+      Array.from({ length: 1 + next(9) }, make).join(join);
+    const template = (depth: number): string =>
+      repeat(
+        () =>
+          pick(
+            value,
+            () => '\n',
+            () => '\r\n',
+            () => `\${${item(depth + 1)}}`,
+          ),
+        ' ',
+      );
+    const item = (depth: number): string =>
+      pick(
+        () => `${next(200)}`,
+        () => `'${'ab'.slice(0, next(3))}'`,
+        () => `'${value()}'`,
+        () => `x[${next(20)}]`,
+        () => `/* ${value()} */ 1`,
+        () => (depth > 2 ? '1' : `[${repeat(() => item(depth + 1), ', ')}]`),
+        () => (depth > 2 ? '``' : `\`${template(depth)}\``),
+      );
+    for (let run = 0; run < 1_000; run += 1) {
+      const source = `const a = [${repeat(() => item(0), next(2) === 0 ? ', ' : ',\n')}];\nafter();\n`;
+      const masked = copy('a.ts', source);
+      expect(masked, source).toBeDefined();
+      expect(masked, source).not.toContain('zq');
+      expect(masked!.split('\n').length, source).toBe(source.split('\n').length);
+    }
   });
 });
 
