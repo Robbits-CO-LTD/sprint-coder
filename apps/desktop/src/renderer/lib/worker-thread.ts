@@ -115,6 +115,12 @@ const INTERIM_JA =
 /** A sentence about when something happens describes behaviour, not the writer's next step. */
 const BEHAVIOUR_JA = /(?:すると|押すと|すれば|次回|以降|毎回|自動で|自動的に|(?:時|とき|たび)に)/u;
 const INTERIM_EN = /^(?:I['’]ll|I will|Let me|Now,? (?:I|let)|Next,)\b/iu;
+/** What did not come off, or is asked of the reader, is never taken for narration. */
+const TO_KEEP_JA = /(?:ません|なかった|失敗|エラー|できず|未|必要|ください)/u;
+const TO_KEEP_EN =
+  /\b(?:you|your|need(?:s|ed)?|require[sd]?|must|not|cannot|fail(?:s|ed|ure)?|errors?|unable|blocked)\b|n['’]t\b/iu;
+/** Where one sentence ends and the next begins. */
+const SENTENCE_END = /(?<=[。！？])|(?<=[.!?])\s+/u;
 
 /**
  * The report a Worker's completion carries, without the narration of work still to come that
@@ -134,9 +140,18 @@ export function finalReportText(content: string): string {
     .split(/\r?\n\s*\r?\n/u)
     .map((part) => part.trim())
     .filter((part) => part !== '');
+  const narration = (sentence: string): boolean =>
+    INTERIM_EN.test(sentence)
+      ? !TO_KEEP_EN.test(sentence) && !TO_KEEP_JA.test(sentence)
+      : INTERIM_JA.test(sentence) && !BEHAVIOUR_JA.test(sentence) && !TO_KEEP_JA.test(sentence);
+  // A paragraph goes only when all of it is narration: a result written beside it would be lost.
   const interim = (part: string): boolean =>
     !part.includes('\n') &&
-    ((INTERIM_JA.test(part) && !BEHAVIOUR_JA.test(part)) || INTERIM_EN.test(part));
+    part
+      .split(SENTENCE_END)
+      .map((sentence) => sentence.trim())
+      .filter((sentence) => sentence !== '')
+      .every(narration);
   const start = paragraphs.findIndex((part) => !interim(part));
   return start < 0 ? (paragraphs.at(-1) ?? '') : paragraphs.slice(start).join('\n\n');
 }
