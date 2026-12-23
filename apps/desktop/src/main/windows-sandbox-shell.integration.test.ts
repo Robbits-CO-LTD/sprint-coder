@@ -7,6 +7,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rm,
   stat,
   writeFile,
@@ -37,7 +38,8 @@ describe.skipIf(!available)('shell lines in the Windows command sandbox', () => 
   let tools = '';
 
   beforeAll(async () => {
-    base = await mkdtemp(join(tmpdir(), 'sc-sandbox-shell-'));
+    // The real name: a temp folder can be given by its short one (`RUNNER~1`).
+    base = await realpath(await mkdtemp(join(tmpdir(), 'sc-sandbox-shell-')));
     installation = join(base, 'node home');
     workspace = join(base, "作業 it's");
     tools = join(base, 'tools');

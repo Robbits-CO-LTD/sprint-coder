@@ -1,7 +1,6 @@
 import { execFile } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { win32 } from 'node:path';
-import { sanitizeTerminalOutput } from './ansi-sanitizer';
 import { getTrustedWindowsSystemDirectory } from './prepared-execution-image';
 import { SECRET_START } from './secret-redactor';
 
@@ -19,7 +18,7 @@ export type CommandOutputDecoder = Readonly<{ write(data: Buffer): string; end()
  *
  * A two-byte character may take an ASCII letter as its second byte. After a character that was cut
  * off, that letter can be the first of a secret, which the redactor then would not know. Such a
- * letter is kept exactly when a secret begins with it (`SECRET_START`).
+ * letter is kept when a secret begins with it, or when that cannot be told (`beginsSecret`).
  */
 export function createCommandOutputDecoder(legacyEncoding?: string): CommandOutputDecoder {
   const utf8 = new StringDecoder('utf8');
@@ -65,17 +64,17 @@ export function createCommandOutputDecoder(legacyEncoding?: string): CommandOutp
       if (
         typeof character === 'object' &&
         character.length === 2 &&
-        /[a-z\\]/iu.test(String.fromCharCode(data[index + 1]!)) &&
-        // A space or a character beyond ASCII next: no secret starts with this one letter.
-        !(data[index + 2]! >= 0x80 || [0x09, 0x0a, 0x0d, 0x20].includes(data[index + 2]!))
+        /[a-z\\]/iu.test(String.fromCharCode(data[index + 1]!))
       ) {
         const rest = data.subarray(index + 1, index + 1 + SECRET_LOOKAHEAD);
+        const verdict = beginsSecret(rest.toString('utf8'));
+        const all = rest.length < SECRET_LOOKAHEAD;
         // The redactor holds an unfinished line anyway, so waiting for the rest delays nothing.
-        if (!final && rest.length < SECRET_LOOKAHEAD && !rest.includes(0x0a)) {
+        if (verdict === 'unfinished' && all && !final) {
           held = Buffer.from(data.subarray(index));
           return text;
         }
-        if (SECRET_START.test(sanitizeTerminalOutput(rest.toString('utf8')))) character = 'invalid';
+        if (verdict === true || (verdict === 'unfinished' && !all)) character = 'invalid';
       }
       if (character === 'incomplete' && !final) {
         held = Buffer.from(data.subarray(index));
@@ -108,6 +107,28 @@ export function createCommandOutputDecoder(legacyEncoding?: string): CommandOutp
 
 /** Enough for the longest beginning of a secret, with terminal colors between its letters. */
 const SECRET_LOOKAHEAD = 1_024;
+// eslint-disable-next-line no-control-regex
+const TERMINAL_COLOR = /\u001b\[[0-9;:?]*[@-~]/gu;
+/** The end of `text` may still become a color, or a character that is not removed. */
+// eslint-disable-next-line no-control-regex
+const CUT_OFF = /^(?:\u001b(?:\[[0-9;:?]*)?|\ufffd)?$/u;
+/** What the beginning of a secret can consist of. */
+const SECRET_WORD = /^[\w+.\\-]*(?::\/?)?/u;
+/** What `sanitizeTerminalOutput` removes, so the letters on both sides of it come together. */
+const REMOVED = /^[^\t\n\r -~\u00a0-\u2029\u202f-\u2065\u206a-\u{10ffff}]/u;
+
+/**
+ * Whether a secret begins at the start of `text`; `unfinished` when `text` ends too early to tell.
+ * Anything but a plain color between the letters counts as one: what a terminal removes there can
+ * be of any length and form, and a letter kept for nothing only shows a character as unreadable.
+ */
+function beginsSecret(text: string): boolean | 'unfinished' {
+  const shown = text.replace(TERMINAL_COLOR, '');
+  if (SECRET_START.test(shown)) return true;
+  const next = shown.slice(SECRET_WORD.exec(shown)![0].length);
+  if (CUT_OFF.test(next)) return 'unfinished';
+  return REMOVED.test(next);
+}
 
 /** The valid UTF-8 characters (each beyond ASCII) that follow each other from `start`. */
 function utf8Run(

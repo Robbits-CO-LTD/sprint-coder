@@ -97,6 +97,12 @@ describe('createCommandOutputDecoder', () => {
       `DB_PASSWORD: ${value}`,
       `secret=${value} token=second-${value}`,
       `p\u001b[0massword=${value}`,
+      `p\u001b[${'0;'.repeat(700)}0massword=${value}`,
+      `p\u001b[0\n0massword=${value}`,
+      `p\u001b]0;${'title '.repeat(300)}\u0007assword=${value}`,
+      `p\u0007assword=${value}`,
+      `p\u202eassword=${value}`,
+      `s3://user:${value}@host/`,
       `ghp_${value}${value}`,
       `sk-ant-${value}`,
       `AKIA${'ABCD1234'.repeat(2)}`,
@@ -150,6 +156,21 @@ describe('createCommandOutputDecoder', () => {
     ]);
     for (const chunks of [[line], bytes(line)])
       expect(decode(chunks)).toBe('表table 予password 行password=1234\n');
+  });
+
+  it('keeps such a character before a color, an address and more code page text', () => {
+    const kou = Buffer.from('8d73', 'hex'); // 行
+    for (const [after, shown] of [
+      [Buffer.from('\u001b[0m\n'), '\u001b[0m\n'],
+      [Buffer.from('https://example.com/\n'), 'https://example.com/\n'],
+      [Buffer.from('s3://bucket/\n'), 's3://bucket/\n'],
+      [cp932, cp932Text],
+      [Buffer.from(' '), ' '],
+      [Buffer.of(), ''],
+    ] as const) {
+      const data = Buffer.concat([kou, after]);
+      for (const chunks of [[data], bytes(data)]) expect(decode(chunks)).toContain(`行${shown}`);
+    }
   });
 
   it('hides a secret after any number of such characters, in either reading', () => {

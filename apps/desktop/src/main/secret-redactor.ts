@@ -38,10 +38,10 @@ const OPEN_NETRC_ENTRY =
 
 /**
  * How the text that `redactSecrets` hides can begin, for a reader that must not lose its first
- * letter. A web address is hidden without it too, unless that letter is its whole scheme.
+ * letter. A web address is hidden without it too, unless what is left is no scheme (`s3://`).
  */
 export const SECRET_START = new RegExp(
-  `^(?:(?:\\\\[nrt])?${CREDENTIAL_NAME}|login\\s|Bearer\\s|A(?:KI|SI)A|(?:sk|gh[pousr]|github_pat)[_-]|eyJ|xox[baprs]-|glpat-|[a-z]://)`,
+  `^(?:(?:\\\\[nrt])?${CREDENTIAL_NAME}|login\\s|Bearer\\s|A(?:KI|SI)A|(?:sk|gh[pousr]|github_pat)[_-]|eyJ|xox[baprs]-|glpat-|[a-z](?:[0-9+.-][a-z0-9+.-]*)?://)`,
   'i',
 );
 
