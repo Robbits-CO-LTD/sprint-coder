@@ -929,7 +929,7 @@ if (runsWithElectronAbi)
       },
     );
 
-    it('5f. 「全部止める」は、担当を止め終えてから待ち行列の Turn を始める', async () => {
+    it('5f. 「全部止める」は、担当と自動の Turn を同時に止め、止め終えてから待ち行列の Turn を始める', async () => {
       fakeTimers();
       const persistence = openPersistence();
       const t = team(persistence);
@@ -943,18 +943,171 @@ if (runsWithElectronAbi)
       const stopAll = h.coordinator.stopAll.bind(h.coordinator);
       const during: (string | null)[] = [];
       vi.spyOn(h.coordinator, 'stopAll').mockImplementation(async (taskId) => {
+        // 自動の Turn の停止を待たずに、担当の停止が始まる。
         during.push(persistence.getActiveTurnId(taskId));
         const detail = await stopAll(taskId);
         during.push(persistence.getActiveTurnId(taskId));
         return detail;
       });
+      const automatic = persistence.getActiveTurnId(t.taskId);
       await h.call(IPC_CHANNELS.teamsStopAll, { taskId: t.taskId });
-      expect(during).toEqual([null, null]);
+      expect(during).toEqual([automatic, null]);
       const next = persistence.getActiveTurnId(t.taskId);
       expect(next).not.toBeNull();
       expect(persistence.isTeamWakeTurn(t.taskId, next!)).toBe(false);
       expect(wakes(h)).toBe(2);
     });
+
+    describe('停止の操作は、ほかの操作に塞がれない', () => {
+      /** 担当 2 人が動き、利用者の Turn も動いている。担当は `runtime.stop` で終わる。 */
+      const busyTeam = async () => {
+        const persistence = openPersistence();
+        const t = team(persistence);
+        ready(persistence, t);
+        const h = routerFor(persistence);
+        const ends = new Map<string, () => void>();
+        vi.spyOn(h.runtime, 'execute').mockImplementation(
+          (input) =>
+            new Promise((_, reject) =>
+              ends.set(input.worker.id, () => {
+                reject(new Error('stopped'));
+              }),
+            ),
+        );
+        const stop = vi.spyOn(h.runtime, 'stop').mockImplementation(async (id) => ends.get(id)?.());
+        const { turnId } = persistence.startTurn(t.taskId, 'Teamで進めて', [], true);
+        const works: string[] = [];
+        for (const targetAgentId of t.workerIds)
+          works.push(
+            (
+              await h.coordinator.assignTask({
+                taskId: t.taskId,
+                targetAgentId,
+                content: '進めて',
+                doneCriteria: ['終わる'],
+              })
+            ).executionId,
+          );
+        await vi.waitFor(() => expect(ends.size).toBe(2));
+        const state = (index: number) => persistence.getTeamExecution(works[index]!).state;
+        return { persistence, t, h, turnId, stop, state };
+      };
+
+      it.each(['長引いて', '失敗して'])('Leader の停止が%sも、担当はすぐ止まる', async (how) => {
+        const { persistence, t, h, turnId, state } = await busyTeam();
+        let fail!: () => void;
+        Object.assign(h.router, {
+          cancelExplicitRuntime: () =>
+            new Promise((_, reject) => (fail = () => reject(new Error('cancel failed')))),
+        });
+        const canceled = h
+          .call(IPC_CHANNELS.turnsCancel, { taskId: t.taskId, turnId } as never)
+          .catch((error: unknown) => error);
+        const stopped = h.call(IPC_CHANNELS.teamsStopAll, { taskId: t.taskId });
+        if (how === '失敗して') {
+          await vi.waitFor(() => expect(fail).toBeTypeOf('function'));
+          fail();
+        }
+        await vi.waitFor(() => expect([state(0), state(1)]).toEqual(['canceled', 'canceled']));
+        if (how === '長引いて') fail();
+        await stopped;
+        await canceled;
+        expect(persistence.getTeam(t.teamId).state).toBe('completed');
+      });
+
+      it('1 人の停止が終わらない間も、ほかの担当・Leader・全部の停止が効く', async () => {
+        const { persistence, t, h, turnId, stop, state } = await busyTeam();
+        const kill = stop.getMockImplementation()!;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        stop.mockImplementation(async (id) => {
+          if (id === t.workerIds[0]) await gate;
+          return kill(id);
+        });
+        const slow = h.call(IPC_CHANNELS.teamsStopWorker, {
+          taskId: t.taskId,
+          agentId: t.workerIds[0]!,
+        } as never);
+        await h.call(IPC_CHANNELS.teamsStopWorker, {
+          taskId: t.taskId,
+          agentId: t.workerIds[1]!,
+        } as never);
+        expect([state(0), state(1)]).toEqual(['running', 'canceled']);
+        await h.call(IPC_CHANNELS.turnsCancel, { taskId: t.taskId, turnId } as never);
+        expect(persistence.getActiveTurnId(t.taskId)).toBeNull();
+        const all = h.call(IPC_CHANNELS.teamsStopAll, { taskId: t.taskId });
+        release();
+        await Promise.all([slow, all]);
+        expect(state(0)).toBe('canceled');
+        expect(persistence.getTeam(t.teamId).state).toBe('completed');
+      });
+
+      it('自動の Turn の停止に失敗しても、担当は止め、失敗を知らせる', async () => {
+        const { persistence, t, h, turnId, state } = await busyTeam();
+        streaming(persistence, t.taskId, turnId);
+        persistence.completeTurnAndFinishGoal(t.taskId, turnId, 'completed');
+        Object.assign(h.router, {
+          stopAutoStartedTurn: () => Promise.reject(new Error('cancel failed')),
+        });
+        await expect(h.call(IPC_CHANNELS.teamsStopAll, { taskId: t.taskId })).rejects.toThrow(
+          'cancel failed',
+        );
+        expect([state(0), state(1)]).toEqual(['canceled', 'canceled']);
+      });
+    });
+
+    it.each([
+      ['計画', IPC_CHANNELS.teamsResumeMission, 'resumeMission', { missionId: 'm' }],
+      ['作業', IPC_CHANNELS.teamsResumeExecution, 'resumeExecution', { executionId: 'e' }],
+      [
+        '取り込み',
+        IPC_CHANNELS.teamsResumeExecutionIntegration,
+        'resumeExecutionIntegration',
+        { executionId: 'e' },
+      ],
+      [
+        'グラフの工程',
+        IPC_CHANNELS.graphsMissionResumeStep,
+        'resumeGraphStep',
+        { missionId: 'm', stepKey: 'a', generation: 1 },
+      ],
+      [
+        'グラフの取り込み',
+        IPC_CHANNELS.graphsMissionResumeIntegration,
+        'resumeGraphIntegration',
+        { missionId: 'm', stepKey: 'a', generation: 1 },
+      ],
+    ] as const)(
+      '画面から%sを再開したら、開き直した後の保留を解く。「止める」の保留は解かない',
+      async (_name, channel, method, extra) => {
+        const persistence = openPersistence();
+        const t = team(persistence);
+        const h = routerFor(persistence);
+        vi.spyOn(h.coordinator, method).mockResolvedValue({} as never);
+        Object.assign(h.router, {
+          graphs: { liveDocument: () => ({ id: 'g', semanticRevision: 1 }) },
+        });
+        vi.spyOn(persistence, 'getGraphTeamMission').mockReturnValue({
+          taskId: t.taskId,
+          graphId: 'g',
+          semanticRevision: 1,
+          steps: [{ key: 'a', generation: 1 }],
+        } as never);
+        const seen: unknown[] = [];
+        vi.spyOn(h.auto, 'refresh').mockImplementation(() => {
+          seen.push(savedHold(persistence, t));
+        });
+        const resume = () => h.call(channel, { taskId: t.taskId, ...extra } as never);
+        persistence.holdTeamAutoContinue(t.taskId, 'restart');
+        await resume();
+        expect(savedHold(persistence, t)).toBeNull();
+        // 解いた後に見直す。見直さないと、続きが始まらず、画面も「止めています」のまま残る。
+        expect(seen.at(-1)).toBeNull();
+        persistence.holdTeamAutoContinue(t.taskId, 'user_stop');
+        await resume();
+        expect(savedHold(persistence, t)).toBe('user_stop');
+      },
+    );
 
     it('6a. 待ち行列が先に始まり、利用者の発言なので保留も解ける', async () => {
       fakeTimers();
@@ -1275,6 +1428,92 @@ if (runsWithElectronAbi)
         });
       });
 
+      it('設定を変えて止まった Goal は、ふつうの質問では動き出さず、Goal の再開で動く', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        settle(persistence, t, work);
+        otherModel(persistence, t.taskId, 'gpt-5.5');
+        h.auto.refresh(t.taskId);
+        expect(h.auto.state(t.taskId).view).toBe('changed');
+        const reply = persistence.startTurn(t.taskId, '今の様子は？', [], true);
+        expect(goalRow(persistence, t.taskId).goal_status).toBe('paused');
+        streaming(persistence, t.taskId, reply.turnId);
+        h.router.finishAndAdvance(t.taskId, reply.turnId, 'completed');
+        await wait(120_000);
+        expect(goalRow(persistence, t.taskId).goal_status).toBe('paused');
+        // 担当の結果のまとめは始まる。Goal は、利用者が再開するまで止まったまま。
+        persistence.cancelTurnAndFinishGoal(t.taskId, persistence.getActiveTurnId(t.taskId)!);
+        persistence.resumeGoalTurn(t.taskId);
+        expect(goalRow(persistence, t.taskId).goal_status).toBe('active');
+      });
+
+      it('Goal の続きの Turn は、担当の結果のまとめの回数に数えない', async () => {
+        const { persistence, t, h, turnId } = start();
+        let current = turnId;
+        for (let n = 1; n <= 2; n += 1) {
+          finishGoalTurn(h, t, current, n);
+          await wait();
+          current = persistence.getActiveTurnId(t.taskId)!;
+        }
+        expect(wakes(h)).toBe(2);
+        const work = running(persistence, t);
+        streaming(persistence, t.taskId, current);
+        persistence.appendDelta(
+          t.taskId,
+          current,
+          'answer-last',
+          `できました。\n\n\`\`\`sprint-goal\n${JSON.stringify({ turnId: current, status: 'achieved', summary: 'できた' })}\n\`\`\``,
+        );
+        h.router.finishAndAdvance(t.taskId, current, 'completed');
+        settle(persistence, t, work, 'failed');
+        h.auto.refresh(t.taskId);
+        await wait();
+        expect(wakes(h)).toBe(3);
+        expect(persistence.isTeamWakeTurn(t.taskId, persistence.getActiveTurnId(t.taskId)!)).toBe(
+          true,
+        );
+      });
+
+      it('再開待ちの工程の後ろで待つ工程は、「動いている担当の作業」に数えない', async () => {
+        fakeTimers();
+        const persistence = openPersistence();
+        const t = team(persistence);
+        ready(persistence, t);
+        const h = routerFor(persistence);
+        failOnCall(h, 1);
+        const { turnId } = persistence.startTurn(t.taskId, 'Teamで進めて', [], true);
+        await h.coordinator.assignMission({
+          taskId: t.taskId,
+          objective: '計画',
+          doneCriteria: ['終わる'],
+          steps: missionSteps(t),
+        } as never);
+        await settled(h, t);
+        expect(states(persistence, t).slice().sort()).toEqual(['assigned', 'waiting_resume']);
+        streaming(persistence, t.taskId, turnId);
+        h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+        await wait();
+        const guidance = persistence
+          .prepareContext(t.taskId, persistence.getActiveTurnId(t.taskId)!)
+          .fragments.find(({ id }) => id.startsWith('team-auto-continue:'))?.content;
+        expect(guidance).toContain('再開待ち 1件');
+        expect(guidance).toContain('作業が片付いたため');
+        expect(guidance).not.toContain('動いている担当の作業');
+      });
+
+      it('担当が動いている間に始まった続きの Turn には、動いている件数と「重ねない」が渡る', () => {
+        const { persistence, t, h, turnId } = start();
+        running(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        const next = persistence.continueGoalAfterTurn(t.taskId, turnId)!.started.turnId;
+        const guidance = persistence
+          .prepareContext(t.taskId, next)
+          .fragments.find(({ id }) => id.startsWith('team-auto-continue:'))?.content;
+        expect(guidance).toContain('動いている担当の作業: 1件');
+        expect(guidance).toContain('重ねて頼まない');
+      });
+
       it('止めた後に話しかけたら、担当が片付いた後のまとめが始まる。Goal は止まったまま', async () => {
         const { persistence, t, h, turnId } = start();
         const work = running(persistence, t);
@@ -1534,7 +1773,7 @@ if (runsWithElectronAbi)
       expect(wakes(h)).toBe(1);
     });
 
-    it.each(['停止が順番を待つ間に', '止め終わった後に'])(
+    it.each(['止め終わる前に', '止め終わった後に'])(
       '始める前の確認中に止めたグラフの工程は、%s確認が終わっても始まらない',
       async (when) => {
         const persistence = openPersistence();
@@ -1559,8 +1798,8 @@ if (runsWithElectronAbi)
         });
         await startGraph(persistence, h, t);
         await vi.waitFor(() => expect(checking).toBe(true));
-        if (when === '止め終わった後に') await h.coordinator.stopAll(t.taskId);
-        else await h.coordinator.requestStop(t.taskId, null);
+        const stop = h.coordinator.stopAll(t.taskId);
+        if (when === '止め終わった後に') await stop;
         release();
         await vi.waitFor(() =>
           expect(h.coordinator.hasBusyWorkers(t.taskId, { progressingOnly: true })).toBe(false),
@@ -1570,7 +1809,7 @@ if (runsWithElectronAbi)
         expect(execute).not.toHaveBeenCalled();
         // 頼まれて止めた物なので、「始められなかった」とは知らせない。
         expect(h.coordinator.listWorkerReports(t.taskId, 0)).toEqual([]);
-        if (when !== '止め終わった後に') await h.coordinator.stopAll(t.taskId);
+        await stop;
         expect(states(persistence, t)).toEqual(['canceled', 'canceled']);
         expect(execute).not.toHaveBeenCalled();
         expect(

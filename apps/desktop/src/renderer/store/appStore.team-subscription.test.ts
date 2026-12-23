@@ -315,7 +315,7 @@ describe('Team state subscription boundary', () => {
     expect(useAppStore.getState().error).toContain('Teamを取得できませんでした');
   });
 
-  it('keeps an unfinished stop busy when returning to its Task and rejects a duplicate stop', async () => {
+  it('keeps an unfinished stop shown when returning to its Task and sends no duplicate stop', async () => {
     const stopping = deferred<TeamDetail>();
     const stopAll = vi.fn().mockReturnValue(stopping.promise);
     vi.stubGlobal('window', {
@@ -331,15 +331,14 @@ describe('Team state subscription boundary', () => {
     useAppStore.setState({ selectedTaskId: taskId, turnByTask: {} });
     const stop = useAppStore.getState().stopAllTeamWorkers(taskId);
     await useAppStore.getState().selectTask('other');
-    expect(useAppStore.getState().teamBusy).toBe(false);
     await useAppStore.getState().selectTask(taskId);
-    const busyOnReturn = useAppStore.getState().teamBusy;
+    const stoppingOnReturn = useAppStore.getState().teamStopping[taskId];
     const duplicate = useAppStore.getState().stopAllTeamWorkers(taskId);
     stopping.resolve({ team: { id: 'stopped' } } as unknown as TeamDetail);
     await Promise.all([stop, duplicate]);
-    expect(busyOnReturn).toBe(true);
+    expect(stoppingOnReturn).toBe(true);
     expect(stopAll).toHaveBeenCalledTimes(1);
-    expect(useAppStore.getState().teamBusy).toBe(false);
+    expect(useAppStore.getState().teamStopping).toEqual({});
   });
 
   it('does not clear another Task toggle busy when an older stop finishes', async () => {

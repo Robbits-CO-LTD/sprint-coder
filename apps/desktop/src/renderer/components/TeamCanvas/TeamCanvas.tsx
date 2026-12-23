@@ -124,6 +124,8 @@ export function TeamCanvas({
   const detail = useAppStore((s) => s.teamByTask[task.id]);
   const loadFailed = useAppStore((s) => s.teamLoadFailedByTask[task.id]);
   const teamBusy = useAppStore((s) => s.teamBusy);
+  const teamStopping = useAppStore((s) => s.teamStopping);
+  const stoppingAll = teamStopping[task.id] === true;
   const leaderTurnStatus = useAppStore((s) => s.turnByTask[task.id]?.status);
   const stopTeamWorker = useAppStore((s) => s.stopTeamWorker);
   const resumeTeamMission = useAppStore((s) => s.resumeTeamMission);
@@ -1063,7 +1065,8 @@ export function TeamCanvas({
                     y={pos.y}
                     messages={messagesByWorker.get(worker.id) ?? NO_WORKER_MESSAGES}
                     execution={execution}
-                    teamBusy={teamBusy}
+                    resumeDisabled={teamBusy || stoppingAll}
+                    stopping={stoppingAll || teamStopping[worker.id] === true}
                     selected={selectedNodeId === worker.id}
                     onStop={stopWorker}
                     onResumeMission={resumeMission}
@@ -1081,7 +1084,7 @@ export function TeamCanvas({
             task={task}
             detail={detail}
             workerCount={workerCount}
-            canStopAll={canStopAllTeamWork({ detail, leaderTurnStatus, teamBusy })}
+            canStopAll={canStopAllTeamWork({ detail, leaderTurnStatus, stopping: stoppingAll })}
             onBack={onRequestExit}
             onStopAll={() => void stopAllTeamWorkers(task.id)}
             onSwitchToListView={onSwitchToListView}

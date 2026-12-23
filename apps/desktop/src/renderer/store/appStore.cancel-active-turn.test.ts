@@ -103,13 +103,15 @@ describe('stopAllTeamWorkers leader cancellation', () => {
       turnByTask: { [taskId]: activeTurn() },
       teamByTask: {},
       teamBusy: false,
+      teamBusyByTask: {},
+      teamStopping: {},
       error: null,
     });
   });
 
   afterEach(() => vi.unstubAllGlobals());
 
-  it('stops the Leader Turn before stopping Team workers', async () => {
+  it('asks for the Leader Turn stop first and for the Team stop at the same time', async () => {
     const cancel = vi.fn().mockResolvedValue(undefined);
     const detail = { team: { id: 'team-1' } };
     const stopAll = vi.fn().mockResolvedValue(detail);
@@ -130,19 +132,68 @@ describe('stopAllTeamWorkers leader cancellation', () => {
     expect(useAppStore.getState().teamBusy).toBe(false);
   });
 
-  it('does not stop workers when the Leader runtime cannot be stopped', async () => {
+  it('Leader を止められなくても担当は止め、失敗を知らせる', async () => {
     const cancel = vi.fn().mockRejectedValue(new Error('leader cancel failed'));
-    const stopAll = vi.fn();
+    const detail = { team: { id: 'team-1' } };
+    const stopAll = vi.fn().mockResolvedValue(detail);
     vi.stubGlobal('window', {
       sprintCoder: { turns: { cancel }, teams: { stopAll } },
     });
 
     await useAppStore.getState().stopAllTeamWorkers(taskId);
 
-    expect(stopAll).not.toHaveBeenCalled();
+    expect(stopAll).toHaveBeenCalledExactlyOnceWith(taskId);
+    expect(useAppStore.getState().teamByTask[taskId]).toBe(detail);
     expect(useAppStore.getState().turnByTask[taskId]?.status).toBe('running');
     expect(useAppStore.getState().error).toBe('leader cancel failed');
-    expect(useAppStore.getState().teamBusy).toBe(false);
+    expect(useAppStore.getState().teamStopping).toEqual({});
+  });
+
+  it('担当を止められなくても Leader は止め、失敗を知らせる', async () => {
+    useAppStore.setState({ selectedTaskId: taskId });
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const stopAll = vi.fn().mockRejectedValue(new Error('team stop failed'));
+    vi.stubGlobal('window', {
+      sprintCoder: { turns: { cancel }, teams: { stopAll } },
+    });
+
+    await useAppStore.getState().stopAllTeamWorkers(taskId);
+
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(useAppStore.getState().turnByTask[taskId]?.status).toBe('canceling');
+    expect(useAppStore.getState().error).toBe('team stop failed');
+    expect(useAppStore.getState().teamStopping).toEqual({});
+  });
+
+  it('再開や 1 人の停止を待つ間も、ほかの担当・全部の停止を送る', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const held = () => vi.fn(() => gate);
+    const stopWorker = vi.fn((_input: { agentId: string }) => gate);
+    const stopAll = held();
+    vi.stubGlobal('window', {
+      sprintCoder: {
+        turns: { cancel: vi.fn().mockResolvedValue(undefined) },
+        teams: { resumeExecutionIntegration: held(), stopWorker, stopAll, get: held() },
+      },
+    });
+    const store = useAppStore.getState();
+    const all = [
+      store.resumeTeamExecutionIntegration(taskId, 'execution-1'),
+      store.stopTeamWorker(taskId, 'worker-1'),
+      store.stopTeamWorker(taskId, 'worker-2'),
+      store.stopAllTeamWorkers(taskId),
+    ];
+    expect(stopWorker.mock.calls.map(([input]) => input.agentId)).toEqual(['worker-1', 'worker-2']);
+    expect(stopAll).toHaveBeenCalledOnce();
+    expect(useAppStore.getState().teamStopping).toEqual({
+      'worker-1': true,
+      'worker-2': true,
+      [taskId]: true,
+    });
+    release();
+    await Promise.all(all);
+    expect(useAppStore.getState().teamStopping).toEqual({});
   });
 
   // issue #962: a Team whose Leader has not hired anyone yet is stopped through the same path.
@@ -160,7 +211,7 @@ describe('stopAllTeamWorkers leader cancellation', () => {
       });
     });
 
-    it('waits for the Leader cancel before stopping workers and leaves the queue alone', async () => {
+    it('does not wait for the Leader cancel, sends one stop for repeated presses and leaves the queue alone', async () => {
       let resolveCancel!: () => void;
       const cancel = vi.fn().mockReturnValue(
         new Promise<void>((resolve) => {
@@ -174,38 +225,21 @@ describe('stopAllTeamWorkers leader cancellation', () => {
 
       const first = useAppStore.getState().stopAllTeamWorkers(taskId);
       const second = useAppStore.getState().stopAllTeamWorkers(taskId);
-      expect(useAppStore.getState().teamBusy).toBe(true);
       expect(useAppStore.getState().turnByTask[taskId]?.status).toBe('canceling');
-      await Promise.resolve();
-      expect(stopAll).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledExactlyOnceWith({
+        taskId,
+        turnId: 'turn-1',
+        startNextQueued: false,
+      });
+      expect(stopAll).toHaveBeenCalledOnce();
 
       resolveCancel();
       await Promise.all([first, second]);
 
-      expect(cancel).toHaveBeenCalledTimes(1);
-      expect(cancel).toHaveBeenCalledWith({ taskId, turnId: 'turn-1', startNextQueued: false });
-      expect(stopAll).toHaveBeenCalledTimes(1);
-      expect(cancel.mock.invocationCallOrder[0]).toBeLessThan(stopAll.mock.invocationCallOrder[0]!);
+      expect(stopAll).toHaveBeenCalledOnce();
       expect(useAppStore.getState().queuedByTask[taskId]).toBe(queued);
       expect(useAppStore.getState().error).toBeNull();
-      expect(useAppStore.getState().teamBusy).toBe(false);
-    });
-
-    it('keeps the Leader running and reports the failure when its cancel fails', async () => {
-      const cancel = vi.fn().mockRejectedValue(new Error('leader cancel failed'));
-      const stopAll = vi.fn();
-      vi.stubGlobal('window', {
-        sprintCoder: { turns: { cancel }, teams: { stopAll } },
-      });
-
-      await useAppStore.getState().stopAllTeamWorkers(taskId);
-
-      expect(cancel).toHaveBeenCalledWith({ taskId, turnId: 'turn-1', startNextQueued: false });
-      expect(stopAll).not.toHaveBeenCalled();
-      expect(useAppStore.getState().turnByTask[taskId]?.status).toBe('running');
-      expect(useAppStore.getState().error).toBe('leader cancel failed');
-      expect(useAppStore.getState().queuedByTask[taskId]).toBe(queued);
-      expect(useAppStore.getState().teamBusy).toBe(false);
+      expect(useAppStore.getState().teamStopping).toEqual({});
     });
   });
 });

@@ -49,6 +49,7 @@ describe('graph Mission step resume IPC', () => {
         return {};
       },
     );
+    const releaseTeamRestartHold = vi.fn();
     Object.assign(router, {
       handle: capture,
       handleMutation: capture,
@@ -67,6 +68,7 @@ describe('graph Mission step resume IPC', () => {
         agreeGraphConstraintUpdate,
       },
       persistence: {
+        releaseTeamRestartHold,
         getGraphTeamMission: vi.fn(() => ({
           taskId: input.taskId,
           graphId: 'graph-1',
@@ -82,6 +84,7 @@ describe('graph Mission step resume IPC', () => {
       handler,
       handlers,
       resumeGraphStep,
+      releaseTeamRestartHold,
       requestGraphConstraintUpdate,
       agreeGraphConstraintUpdate,
     };
@@ -137,10 +140,11 @@ describe('graph Mission step resume IPC', () => {
       'Graph integration agreement changed',
     );
     expect(regenerated.resumeGraphStep).not.toHaveBeenCalled();
+    expect(regenerated.releaseTeamRestartHold).not.toHaveBeenCalled();
   });
 
   it('resumes exactly the agreed step', async () => {
-    const { handler, resumeGraphStep } = harness();
+    const { handler, resumeGraphStep, releaseTeamRestartHold } = harness();
     await expect(handler(input, {})).resolves.toEqual({ id: input.missionId });
     expect(resumeGraphStep).toHaveBeenCalledWith(
       input.taskId,
@@ -148,6 +152,7 @@ describe('graph Mission step resume IPC', () => {
       input.stepKey,
       undefined,
     );
+    expect(releaseTeamRestartHold).toHaveBeenCalledExactlyOnceWith(input.taskId);
   });
 
   it('passes the workspace review digest through to the step resume', async () => {

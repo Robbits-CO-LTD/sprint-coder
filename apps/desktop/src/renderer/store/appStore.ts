@@ -320,6 +320,9 @@ type AppState = {
   graphVersionsStateByTask: Record<string, GraphVersionsState | undefined>;
   teamBusy: boolean;
   teamBusyByTask: Record<string, boolean>;
+  /** 停止を頼んで終わるのを待っている物。全部の停止は Task、1 人の停止は担当の ID で引く。停止はほかの
+   * 操作（`teamBusy`）を待たないので、別に持つ。 */
+  teamStopping: Readonly<Record<string, true>>;
   projectSwitchingByTask: Record<string, boolean | undefined>;
 
   /** Runtime (Mock/Codex) selection surfaced by the Composer runtime chip (FR-SET-03).
@@ -1737,6 +1740,23 @@ export const useAppStore = create<AppState>((set, get) => {
     });
   };
 
+  const teamStops = new Map<string, Promise<void>>();
+  /** 停止はほかの操作に塞がれない。同じ停止をもう一度頼まれたら、進んでいる方の終わりを返す。 */
+  const runTeamStop = (key: string, stop: () => Promise<void>): Promise<void> => {
+    const underway = teamStops.get(key);
+    if (underway !== undefined) return underway;
+    set((state) => ({ teamStopping: { ...state.teamStopping, [key]: true } }));
+    const stopped = stop().finally(() => {
+      teamStops.delete(key);
+      set((state) => {
+        const { [key]: _done, ...teamStopping } = state.teamStopping;
+        return { teamStopping };
+      });
+    });
+    teamStops.set(key, stopped);
+    return stopped;
+  };
+
   // Opens the Team subscription for `taskId`. Called on Task selection and again when the Team
   // view is opened after a failed subscription, so a dead stream is not left behind a live-looking
   // Team (issue #754).
@@ -2025,6 +2045,7 @@ export const useAppStore = create<AppState>((set, get) => {
     graphVersionsStateByTask: {},
     teamBusy: false,
     teamBusyByTask: {},
+    teamStopping: {},
     projectSwitchingByTask: {},
     runtime: {
       kind: 'mock',
@@ -3514,17 +3535,18 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     async stopTeamWorker(taskId: string, agentId: string) {
-      if (!window.sprintCoder?.teams || !beginTeamOperation(taskId)) return;
+      const teams = window.sprintCoder?.teams;
+      if (!teams) return;
       const isCurrentView = captureTaskView(taskId);
-      try {
-        await window.sprintCoder.teams.stopWorker({ taskId, agentId });
-        const detail = await window.sprintCoder.teams.get(taskId);
-        set((state) => ({ teamByTask: { ...state.teamByTask, [taskId]: detail } }));
-      } catch (err) {
-        if (isCurrentView()) set({ error: describeError(err) });
-      } finally {
-        finishTeamOperation(taskId);
-      }
+      await runTeamStop(agentId, async () => {
+        try {
+          await teams.stopWorker({ taskId, agentId });
+          const detail = await teams.get(taskId);
+          set((state) => ({ teamByTask: { ...state.teamByTask, [taskId]: detail } }));
+        } catch (err) {
+          if (isCurrentView()) set({ error: describeError(err) });
+        }
+      });
     },
     async resumeTeamMission(taskId: string, missionId: string) {
       if (!window.sprintCoder?.teams || !beginTeamOperation(taskId)) return;
@@ -3577,24 +3599,23 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     async stopAllTeamWorkers(taskId: string) {
-      if (!window.sprintCoder?.teams || !beginTeamOperation(taskId)) return;
+      const teams = window.sprintCoder?.teams;
+      if (!teams) return;
       const isCurrentView = captureTaskView(taskId);
-      try {
-        // The Team Leader runs as the task's active Turn, separately from worker runtimes.
-        // Stop it first so it cannot react to worker cancellation by hiring replacements while
-        // the user's "stop all" request is still being processed.
-        const activeTurn = get().turnByTask[taskId];
-        if (activeTurn?.status === 'running') {
-          const leaderStopped = await get().cancelActiveTurn(taskId, false);
-          if (!leaderStopped) return;
+      await runTeamStop(taskId, async () => {
+        // The Team Leader runs as the task's active Turn, separately from worker runtimes. Both
+        // stops are sent at once: a slow or failed one must not leave the other running. Main
+        // refuses new work from the Leader's Turn from the moment the Team stop arrives.
+        // `cancelActiveTurn` reports its own failure.
+        const leader = get().cancelActiveTurn(taskId, false);
+        try {
+          const detail = await teams.stopAll(taskId);
+          set((state) => ({ teamByTask: { ...state.teamByTask, [taskId]: detail } }));
+        } catch (err) {
+          if (isCurrentView()) set({ error: describeError(err) });
         }
-        const detail = await window.sprintCoder.teams.stopAll(taskId);
-        set((state) => ({ teamByTask: { ...state.teamByTask, [taskId]: detail } }));
-      } catch (err) {
-        if (isCurrentView()) set({ error: describeError(err) });
-      } finally {
-        finishTeamOperation(taskId);
-      }
+        await leader;
+      });
     },
 
     async updateTeamPolicy(

@@ -210,12 +210,14 @@ export type ManagerHirePolicy = Readonly<{
   allowManagerChildren: boolean;
 }>;
 
-type ExecutionInterruptionControl = Readonly<{
+type ExecutionInterruptionControl = {
+  /** 方針の変更などの途中で止められたら、`cancel` に変わる。 */
   kind: 'steer' | 'cancel' | 'graph-update';
-  instruction: string | null;
+  readonly instruction: string | null;
+  readonly settled: Promise<TeamExecutionSubmission>;
   resolve(value: TeamExecutionSubmission): void;
   reject(error: Error): void;
-}>;
+};
 export type WorkerActivityEvent =
   | { type: 'accepted'; at: string }
   | { type: 'heartbeat'; at: string }
@@ -251,13 +253,30 @@ export class TeamResumeRefusedError extends Error {
   }
 }
 
-/** 終わった担当の変更の取り込みが、待つ時間の中で終わらなかった。画面にこの文をそのまま出す。 */
+const STOP_WAITING_MESSAGES = {
+  integration:
+    '終わった担当の変更を取り込んでいる途中です。残りの作業は取り消したので、新しい作業は始まりません。少し待ってから、もう一度止めてください。',
+  unconfirmed:
+    '担当に止まるよう伝えましたが、止まったことをまだ確かめられません。残りの作業は取り消したので、新しい作業は始まりません。少し待ってから、もう一度止めてください。',
+  record:
+    '担当は止めました。先に始めた操作が終わるのを待っているため、表示が変わるまで少しかかります。もう一度止める必要はありません。',
+} as const;
+
+/** 停止が、待つ時間の中で終わらなかった。画面にこの文をそのまま出す。 */
 export class TeamStopWaitingError extends Error {
+  constructor(readonly reason: keyof typeof STOP_WAITING_MESSAGES) {
+    super(STOP_WAITING_MESSAGES[reason]);
+    this.name = 'TeamStopWaitingError';
+  }
+}
+
+/** 止めた担当や、「全部止める」を押した時に動いていた返事が、その後に新しい作業を始めようとした。 */
+export class TeamWorkStoppedError extends Error {
   constructor() {
     super(
-      '終わった担当の変更を取り込んでいる途中です。残りの作業は取り消したので、新しい作業は始まりません。少し待ってから、もう一度止めてください。',
+      '利用者が止めたため、この返事の間は新しい作業を始められません。止めたことを伝えて終えてください。',
     );
-    this.name = 'TeamStopWaitingError';
+    this.name = 'TeamWorkStoppedError';
   }
 }
 
@@ -568,8 +587,17 @@ export class TeamCoordinator {
   private readonly directOwners = new Map<string, DirectOwner>();
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly executionInterruptions = new Map<string, ExecutionInterruptionControl>();
-  /** 終わった担当の変更を取り込み直している作業。状態は再開待ちのままなので、停止はこれで見分ける。 */
-  private readonly resumingIntegrations = new Set<string>();
+  /**
+   * 終わった担当の変更を取り込み直している作業と、その順番を待つ作業（重なりの数）。状態は再開待ちのままなので、
+   * 停止はこれで見分ける。
+   */
+  private readonly resumingIntegrations = new Map<string, number>();
+  /** 止めている最中の Team と担当（重なりの数）。どちらかに当たる作業は、止め終わるまで始めない。 */
+  private readonly stopping = new Map<string, number>();
+  /** 「全部止める」の記録が済むまでの待ち。後から来た新しい作業は、この後に並ぶ。 */
+  private readonly teamStops = new Map<string, Promise<unknown>>();
+  /** 「全部止める」を押した時に動いていた Turn。その Turn は、もう新しい作業を始められない。 */
+  private readonly stoppedTurns = new Map<string, string>();
   /**
    * The files a runtime reported changing before `dispatchWithRetry` threw, keyed by the error it
    * threw, so the failure report still lists what the Worker committed (issue #575).
@@ -644,6 +672,7 @@ export class TeamCoordinator {
     this.executionScheduler.readTeamLimitsFrom(
       (teamId) => this.persistence.getTeam(teamId).policy.maxConcurrentExecutions,
     );
+    this.executionScheduler.holdWhile((job) => this.isStopping(job.teamId, job.workerId));
   }
 
   /** Settings > Team changed the app-wide limit: a higher one may admit queued work now. */
@@ -1300,7 +1329,7 @@ export class TeamCoordinator {
           this.workspaceRefusals.set(input.taskId, { error, at: new Date().toISOString() });
         throw error;
       });
-    return this.enqueue(input.taskId, async () => {
+    return this.enqueueNewWork(input.taskId, requesterAgentId, async () => {
       requireCurrentHire();
       let team = this.persistence.getTeamByTask(input.taskId);
       if (team === null) {
@@ -1491,6 +1520,9 @@ export class TeamCoordinator {
           .agents.find(({ id }) => id === worker.id);
         if (current !== undefined && ['invited', 'spawning'].includes(current.state))
           this.persistence.transitionWorkerState(worker.id, 'failed');
+        // 準備の間に、この担当だけが先に止められていた。始めた Runtime を残さない。
+        else if (current?.state === 'stopped')
+          await this.runtime.stop(worker.id).catch(() => undefined);
         this.diagnostic?.({
           event: 'team.worker.failed',
           taskId: input.taskId,
@@ -1546,7 +1578,7 @@ export class TeamCoordinator {
     requesterAgentId: string | null = null,
     contextOwner?: TeamContextOwner,
   ): Promise<readonly TeamBatchAssignmentOutcome[]> {
-    return this.enqueue(taskId, async () => {
+    return this.enqueueNewWork(taskId, requesterAgentId, async () => {
       let writeEligibility: Promise<unknown> | undefined;
       const outcomes: TeamBatchAssignmentOutcome[] = [];
       for (const assignment of assignments) {
@@ -1571,7 +1603,7 @@ export class TeamCoordinator {
     requesterAgentId: string | null = null,
     contextOwner?: TeamContextOwner,
   ): Promise<TeamMissionSummary> {
-    return this.enqueue(input.taskId, async () => {
+    return this.enqueueNewWork(input.taskId, requesterAgentId, async () => {
       const team = this.persistence.getTeamByTask(input.taskId);
       if (team === null || team.state !== 'active') throw new Error('Team must be active');
       const snapshot = this.persistence.getTeamSnapshot(team.id);
@@ -1644,7 +1676,11 @@ export class TeamCoordinator {
     requesterAgentId: string | null = null,
     accessCeiling: TeamExecutionAccess = 'read-only',
   ): Promise<TeamMissionSummary> {
-    return this.enqueue(taskId, async () => {
+    const current = this.persistence.getTeamMission(missionId);
+    const currentId = current.steps.find(
+      ({ ordinal }) => ordinal === current.currentStepOrdinal,
+    )?.executionId;
+    return this.enqueueResume(taskId, currentId, requesterAgentId, async () => {
       const team = this.persistence.getTeamByTask(taskId);
       if (team === null) throw new Error('Team not found');
       const mission = this.persistence.getTeamMission(missionId);
@@ -1685,11 +1721,9 @@ export class TeamCoordinator {
           (isolation.phase === 'waiting_resume' && isolation.resumeKind === 'integration'))
       ) {
         await this.verifyWorkspace?.(taskId);
-        // 確かめる間に止められていれば、計画は終わっていて、ここで断られる。
         this.persistence.transitionTeamMission(mission.id, 'running', this.isoNow());
         if (this.persistence.getTeamTask(completion.teamTaskId).status === 'blocked')
           this.persistence.transitionTeamTask(completion.teamTaskId, 'running', this.isoNow());
-        this.resumingIntegrations.add(execution.id);
         try {
           const finalized = ['completed', 'waiting_integration'].includes(isolation.phase)
             ? isolation
@@ -1749,8 +1783,6 @@ export class TeamCoordinator {
             this.persistence.transitionTeamMission(mission.id, 'waiting_resume', this.isoNow());
           this.emit(taskId, team.id);
           throw error;
-        } finally {
-          this.resumingIntegrations.delete(execution.id);
         }
       }
       assertNotRetiredManagedLocal(
@@ -1775,7 +1807,7 @@ export class TeamCoordinator {
     taskId: string,
     prepare: () => Promise<GraphMissionCommitInput>,
   ): Promise<TeamMissionSummary> {
-    return this.enqueue(taskId, async () => {
+    return this.enqueueNewWork(taskId, null, async () => {
       const document = this.persistence.getGraphDocument(taskId);
       if (document?.missionPlan?.steps.some((step) => step.access === 'workspace-write'))
         await this.requireWorkspaceWriteEligibility(taskId);
@@ -1818,6 +1850,8 @@ export class TeamCoordinator {
         let footprints = await prepareGraphStepWriteFootprints(graph, step.key, () =>
           graphMissionContextFor(this.persistence, taskId),
         );
+        // 確かめる間に止められた工程は始めない。
+        if (this.isEnded(current.id)) throw new TeamResumeRefusedError(EXECUTION_STOPPED_MESSAGE);
         // A resumed step stays `waiting_resume` until `beginGraphAttempt` admits it, because
         // `waiting_resume -> running` is only reachable through `queued` inside that transaction.
         const execution = resuming
@@ -1865,6 +1899,7 @@ export class TeamCoordinator {
           onReadinessError: (error) => {
             this.executionScheduler.cancelQueued(execution.id);
             this.graphScheduledExecutions.delete(execution.id);
+            if (this.isEnded(execution.id)) return;
             // A resumed step is still `waiting_resume` while it waits for admission, and that is
             // already the parked state this wants to reach; re-entering it is not a legal
             // transition, so only a step that got as far as `queued` moves here.
@@ -1936,6 +1971,10 @@ export class TeamCoordinator {
         this.executionScheduler.submit(job);
       } catch (error) {
         this.graphScheduledExecutions.delete(current.id);
+        if (this.isEnded(current.id)) {
+          if (resuming) throw error;
+          continue;
+        }
         if (this.persistence.getTeamExecution(current.id).state !== 'waiting_resume')
           this.persistence.transitionTeamExecution({
             executionId: current.id,
@@ -2211,6 +2250,7 @@ export class TeamCoordinator {
           worker.id,
           runtimeFailure,
         );
+      if (report === null) this.adoptRequestedStop(execution.id, attemptId);
       if (attemptId === null) {
         this.persistence.releaseGraphResources({
           reservationId: owner.id,
@@ -2445,11 +2485,12 @@ export class TeamCoordinator {
         this.graphWorkspaceResumeDigests.delete(execution.id);
         // The reservations are gone but the step is still `waiting_resume`, so the user can ask
         // again once the reason is fixed. Say what stopped it instead of leaving a silent button.
-        this.persistence.setWorkerCurrentActivity(
-          execution.assigneeAgentId,
-          (error instanceof Error ? error.message : 'Graph step resume failed').slice(0, 2000),
-          this.isoNow(),
-        );
+        if (!this.isEnded(execution.id))
+          this.persistence.setWorkerCurrentActivity(
+            execution.assigneeAgentId,
+            (error instanceof Error ? error.message : 'Graph step resume failed').slice(0, 2000),
+            this.isoNow(),
+          );
         this.emit(taskId, execution.teamId);
         throw error;
       }
@@ -3001,12 +3042,14 @@ export class TeamCoordinator {
       )
         throw new Error('Graph integration Worker is busy');
       this.graphIntegrationWorkers.add(execution.assigneeAgentId);
+      let integrated = (): void => undefined;
       try {
         await this.verifyWorkspace?.(taskId);
         await prepareGraphStepWriteFootprints(graph, stepKey, () =>
           graphMissionContextFor(this.persistence, taskId),
         );
         const hold = this.persistence.prepareGraphIntegrationResume(owner.id, this.isoNow());
+        integrated = countUp(this.resumingIntegrations, execution.id);
         this.emit(taskId, team.id);
         let isolation = this.persistence.getTeamExecutionIsolation(execution.id);
         let worktree = this.persistence.getTeamMissionWorktree(execution.id);
@@ -3092,6 +3135,7 @@ export class TeamCoordinator {
           throw error;
         }
       } finally {
+        integrated();
         this.graphIntegrationWorkers.delete(execution.assigneeAgentId);
         this.executionScheduler.notifyReadinessChanged();
       }
@@ -3121,8 +3165,8 @@ export class TeamCoordinator {
     );
     // 担当は終わっていて、変更の取り込みだけが残っている。担当をもう一度動かさない。
     if (this.persistence.getTeamExecutionIsolationCompletion(waiting.id) !== null)
-      return this.resumeExecutionIntegration(taskId, executionId);
-    return this.enqueue(taskId, async () => {
+      return this.resumeExecutionIntegration(taskId, executionId, requesterAgentId);
+    return this.enqueueResume(taskId, waiting.id, requesterAgentId, async () => {
       const execution = this.requireResumableExecution(
         taskId,
         executionId,
@@ -3196,7 +3240,7 @@ export class TeamCoordinator {
     if (execution.state !== 'waiting_resume')
       throw new TeamResumeRefusedError(
         execution.state === 'canceled'
-          ? 'この作業は止められています。続ける時は、新しく頼んでください。'
+          ? EXECUTION_STOPPED_MESSAGE
           : 'この作業は、再開を待っている状態ではありません。',
       );
     return execution;
@@ -3304,8 +3348,12 @@ export class TeamCoordinator {
     return message;
   }
 
-  async resumeExecutionIntegration(taskId: string, executionId: string): Promise<TeamDetail> {
-    return this.enqueue(taskId, async () => {
+  async resumeExecutionIntegration(
+    taskId: string,
+    executionId: string,
+    requesterAgentId: string | null = null,
+  ): Promise<TeamDetail> {
+    return this.enqueueResume(taskId, executionId, requesterAgentId, async () => {
       const team = this.persistence.getTeamByTask(taskId);
       if (team === null) throw new Error('Team not found');
       const execution = this.persistence.getTeamExecution(executionId);
@@ -3328,7 +3376,6 @@ export class TeamCoordinator {
         throw new Error('Team execution is not waiting to resume');
       if (this.persistence.getTeamTask(completion.teamTaskId).status === 'blocked')
         this.persistence.transitionTeamTask(completion.teamTaskId, 'running', this.isoNow());
-      this.resumingIntegrations.add(execution.id);
       try {
         const finalized = ['completed', 'waiting_integration'].includes(isolation.phase)
           ? isolation
@@ -3389,8 +3436,6 @@ export class TeamCoordinator {
           this.persistence.transitionTeamTask(completion.teamTaskId, 'blocked', this.isoNow());
         this.emit(taskId, team.id);
         throw error;
-      } finally {
-        this.resumingIntegrations.delete(execution.id);
       }
     });
   }
@@ -3830,7 +3875,7 @@ export class TeamCoordinator {
     requesterAgentId: string | null,
     contextOwner?: TeamContextOwner,
   ): Promise<TeamExecutionSubmission> {
-    return this.enqueue(input.taskId, () =>
+    return this.enqueueNewWork(input.taskId, requesterAgentId, () =>
       this.admitAssignment(input, requesterAgentId, contextOwner, () =>
         this.requireWorkspaceWriteEligibility(input.taskId),
       ),
@@ -4024,9 +4069,11 @@ export class TeamCoordinator {
     if (!mission || mission.mode !== 'graph') throw new Error('Graph execution required');
     if (execution.state === 'running')
       return this.interruptRunningExecution(execution, 'cancel', null);
-    const owners = this.persistence
-      .listGraphResourceReservations(mission.id)
-      .filter((owner) => owner.executionId === execution.id && owner.state !== 'released');
+    const liveOwners = () =>
+      this.persistence
+        .listGraphResourceReservations(mission.id)
+        .filter((owner) => owner.executionId === execution.id && owner.state !== 'released');
+    let owners = liveOwners();
     if (
       owners.some((owner) => this.persistence.getGraphIntegrationHold(owner.id)?.integrationActive)
     )
@@ -4035,6 +4082,10 @@ export class TeamCoordinator {
     if (owners.some((owner) => owner.attemptId !== null)) {
       await this.runtime.stop(execution.assigneeAgentId);
       stopped = this.graphWorkerStopConfirmed(execution.assigneeAgentId, execution.id);
+      // 待つ間に、重なった停止が先に片付けていることがある。
+      const { id, state } = this.persistence.getTeamExecution(execution.id);
+      if (this.isEnded(id)) return { executionId: id, state };
+      owners = liveOwners();
     }
     this.executionScheduler.cancelQueued(execution.id);
     if (!stopped) {
@@ -4075,28 +4126,27 @@ export class TeamCoordinator {
   ): Promise<TeamExecutionSubmission> {
     if (this.isFinalizing(execution.id))
       throw new Error('Execution is finalizing and can no longer be interrupted');
-    if (this.executionInterruptions.has(execution.id))
+    const underway = this.executionInterruptions.get(execution.id);
+    if (underway !== undefined && kind !== 'cancel')
       throw new Error('Execution interruption is already in progress');
-    let resolve!: (value: TeamExecutionSubmission) => void;
-    let reject!: (error: Error) => void;
-    const settled = new Promise<TeamExecutionSubmission>((onResolve, onReject) => {
-      resolve = onResolve;
-      reject = onReject;
-    });
-    const control: ExecutionInterruptionControl = { kind, instruction, resolve, reject };
-    this.executionInterruptions.set(execution.id, control);
+    if (kind === 'cancel')
+      try {
+        this.persistence.requestTeamAttemptStop(execution.id, this.isoNow());
+      } catch {
+        // 印は、止め終わる前にアプリが閉じた時のための物。残せなくても、止めるのはやめない。
+      }
+    if (underway !== undefined) {
+      // 停止は、先に始まった方針の変更にも勝つ。担当はもう止めている所なので、その終わりを一緒に待つ。
+      underway.kind = 'cancel';
+      return underway.settled;
+    }
+    const control = this.beginInterruption(execution.id, kind, instruction);
     try {
-      if (kind === 'cancel')
-        try {
-          this.persistence.requestTeamAttemptStop(execution.id, this.isoNow());
-        } catch {
-          // 印は、止め終わる前にアプリが閉じた時のための物。残せなくても、止めるのはやめない。
-        }
       await this.runtime.stop(execution.assigneeAgentId);
       const ended = new AbortController();
       try {
         return await Promise.race([
-          settled,
+          control.settled,
           this.settleWithoutRun(execution, control, ended.signal),
         ]);
       } finally {
@@ -4104,8 +4154,39 @@ export class TeamCoordinator {
       }
     } catch (error) {
       this.executionInterruptions.delete(execution.id);
+      control.reject(error instanceof Error ? error : new Error(String(error)));
       throw error;
     }
+  }
+
+  private beginInterruption(
+    executionId: string,
+    kind: ExecutionInterruptionControl['kind'],
+    instruction: string | null,
+  ): ExecutionInterruptionControl {
+    let resolve!: (value: TeamExecutionSubmission) => void;
+    let reject!: (error: Error) => void;
+    const settled = new Promise<TeamExecutionSubmission>((onResolve, onReject) => {
+      resolve = onResolve;
+      reject = onReject;
+    });
+    settled.catch(() => undefined);
+    const control: ExecutionInterruptionControl = { kind, instruction, settled, resolve, reject };
+    this.executionInterruptions.set(executionId, control);
+    return control;
+  }
+
+  /**
+   * 止めるよう頼まれたのに停止を確かめられなかった担当が、後から失敗して終わった。続けられる「再開待ち」に
+   * 戻さず、いつもの停止と同じ道で取り消す。
+   */
+  private adoptRequestedStop(executionId: string, attemptId: string | null): void {
+    if (
+      attemptId !== null &&
+      !this.executionInterruptions.has(executionId) &&
+      this.persistence.isTeamAttemptStopRequested(attemptId)
+    )
+      this.beginInterruption(executionId, 'cancel', null);
   }
 
   /**
@@ -4113,6 +4194,7 @@ export class TeamCoordinator {
    * 全部済むと、担当は `busy` でなくなる。
    */
   private isFinalizing(executionId: string): boolean {
+    if (this.resumingIntegrations.has(executionId)) return true;
     if (!this.executionScheduler.snapshot().activeExecutionIds.includes(executionId)) return false;
     const { state, teamId, assigneeAgentId } = this.persistence.getTeamExecution(executionId);
     const recording =
@@ -4185,7 +4267,7 @@ export class TeamCoordinator {
   private async runDirectTask(
     input: TeamSendMessageInput & { doneCriteria: readonly string[] },
   ): Promise<TeamMessageSummary> {
-    const context = await this.enqueue(input.taskId, async () => {
+    const context = await this.enqueueNewWork(input.taskId, null, async () => {
       // The Task Workspace handed over below is verified as an assignment's is, and before the Team
       // is read, so nothing below awaits between its checks and the Worker turning busy.
       await this.verifyWorkspace?.(input.taskId);
@@ -4198,6 +4280,7 @@ export class TeamCoordinator {
       );
       if (leader === undefined || worker === undefined) throw new Error('Worker not found');
       if (!['ready', 'waiting'].includes(worker.state)) throw new Error('Worker is not ready');
+      if (this.isStopping(team.id, worker.id)) throw new TeamWorkStoppedError();
       if (
         this.persistence
           .listTeamExecutions(team.id)
@@ -4889,6 +4972,7 @@ export class TeamCoordinator {
         throw error;
       }
       const integrationResume = error instanceof TeamIntegrationResumeRequiredError;
+      if (!integrationResume) this.adoptRequestedStop(input.executionId, attemptId);
       this.recordWorkerEgressDenial(
         {
           taskId: input.taskId,
@@ -4922,12 +5006,10 @@ export class TeamCoordinator {
         }
         // A read-only filesystem assignment can still click or type in another app.
         // Replaying the assignment after a failure could repeat that action.
-        // 止めるよう頼まれた作業は、停止を確かめられなかった後に失敗しても、自動でやり直さない。
         const mayReplay =
           !startedWithDesktopControl &&
           !integrationResume &&
           !this.executionInterruptions.has(input.executionId) &&
-          !(attemptId !== null && this.persistence.isTeamAttemptStopRequested(attemptId)) &&
           desktopControlWorker(input.taskId, worker.id) === undefined;
         if (
           mayReplay &&
@@ -5526,7 +5608,7 @@ export class TeamCoordinator {
     const canceled = this.persistence.requestTeamStop({
       teamId,
       workerId,
-      integrating: this.resumingIntegrations,
+      integrating: new Set(this.resumingIntegrations.keys()),
       now: this.isoNow(),
     });
     const reclaims = canceled.map((execution) => {
@@ -5537,31 +5619,60 @@ export class TeamCoordinator {
     return Promise.all(reclaims);
   }
 
-  /** 順番待ちに入る前に、停止を効かせる。失敗しても、順番が来た時に `stopAll` などが同じ事をやり直す。 */
-  async requestStop(taskId: string, workerId: string | null): Promise<void> {
+  /** `cancelUnstartedWork` の失敗だけで、停止を止めない。担当ごとの停止が同じ事をやり直し、知らせる。 */
+  private async cancelUnstartedWorkIfPossible(teamId: string, workerId: string | null) {
     try {
-      const team = this.persistence.getTeamByTask(taskId);
-      if (team !== null) await this.cancelUnstartedWork(team.id, workerId);
+      await this.cancelUnstartedWork(teamId, workerId);
     } catch {
-      // 上のとおり、やり直しの失敗だけを利用者に知らせる。
+      // 上のとおり。
     }
   }
 
+  private isEnded(executionId: string): boolean {
+    return ['completed', 'failed', 'canceled'].includes(
+      this.persistence.getTeamExecution(executionId).state,
+    );
+  }
+
+  private isStopping(teamId: string, workerId: string): boolean {
+    return this.stopping.has(teamId) || this.stopping.has(workerId);
+  }
+
+  /** この Team か担当の作業を、返す関数を呼ぶまで始めない。 */
+  private holdWork(id: string): () => void {
+    const release = countUp(this.stopping, id);
+    return () => {
+      release();
+      this.executionScheduler.notifyReadinessChanged();
+    };
+  }
+
+  /**
+   * 1 人を止める。停止の形は `stopAll` と同じで、担当を止めるのも待つのも順番待ちの外で行う。ほかの操作や
+   * ほかの停止を待たず、待たせもしない。
+   */
   async stopWorker(taskId: string, agentId: string): Promise<WorkerSummary> {
-    const requested = this.requestStop(taskId, agentId);
-    return this.enqueue(taskId, async () => {
-      await requested;
-      const team = this.persistence.getTeamByTask(taskId);
-      if (team === null) throw new Error('Team not found');
-      const worker = this.persistence
-        .getTeamSnapshot(team.id)
-        .agents.find(({ id, kind }) => id === agentId && kind === 'worker');
-      if (worker === undefined) throw new Error('Worker not found');
-      await this.cancelWorkerExecutions(team.id, worker.id);
+    const deadline = Date.now() + STOP_WAIT_LIMIT_MS;
+    const team = this.persistence.getTeamByTask(taskId);
+    if (team === null) throw new Error('Team not found');
+    const worker = this.persistence
+      .getTeamSnapshot(team.id)
+      .agents.find(({ id, kind }) => id === agentId && kind === 'worker');
+    if (worker === undefined) throw new Error('Worker not found');
+    const release = this.holdWork(worker.id);
+    try {
+      await this.haltWorker(team.id, worker.id, deadline);
       const stopped = this.markWorkerStopped(team.id, worker.id);
+      this.closeEndedGraphMissions(team.id);
       this.emit(taskId, team.id);
       return this.workerSummary(stopped);
-    });
+    } finally {
+      // 先に並んでいた操作がこの担当に渡した作業も、始めさせずに取り消す。
+      const swept = this.enqueue(taskId, () =>
+        this.cancelUnstartedWorkIfPossible(team.id, worker.id),
+      );
+      void swept.then(release, release);
+    }
   }
 
   /** 止め終わるのを待つ間に、担当が自分で終わっていることがある。その時の状態は変えない。 */
@@ -5575,95 +5686,181 @@ export class TeamCoordinator {
     return this.persistence.setWorkerCurrentActivity(workerId, null, this.isoNow());
   }
 
+  /**
+   * 全部を止める。押した瞬間に、順番待ちの外で全員を同時に止め始める。順番を待つのは、止めた後の記録と、
+   * 先に並んでいた操作が作った物の片付けだけ。待つ時間の上限は、押した時から数える。
+   */
   async stopAll(taskId: string): Promise<TeamDetail> {
+    const deadline = Date.now() + STOP_WAIT_LIMIT_MS;
     // Before queueing: a hire still checking the Workspace outside the queue must not run after it.
     this.revokePendingHires(taskId);
-    const requested = this.requestStop(taskId, null);
-    return this.enqueue(taskId, async () => {
-      await requested;
-      // 順番を待つ間に、前の操作が作った作業も取り消す。
-      await this.requestStop(taskId, null);
-      const team = this.persistence.getTeamByTask(taskId);
-      if (team === null) throw new Error('Team not found');
-      const workers = this.persistence
-        .getTeamSnapshot(team.id)
-        .agents.filter(({ kind }) => kind === 'worker');
-      // One Worker whose stop cannot be confirmed must not leave the others running. Try every
-      // Worker, then report the failures together without claiming the unconfirmed ones stopped.
-      // 全員を同時に止める。1 人ずつだと、取り込み中や止まるのが遅い担当を待つ間、ほかの担当が動き続ける。
-      const stopFailures: unknown[] = [];
-      const unconfirmedWorkerIds = new Set<string>();
-      const stops = await Promise.allSettled(
-        workers.map(({ id }) => this.cancelWorkerExecutions(team.id, id)),
+    const turnId = this.persistence.getActiveTurnId(taskId);
+    if (turnId !== null) this.stoppedTurns.set(taskId, turnId);
+    // 最初の担当を雇っている途中なら、Team はまだ無い。その時は、記録の順番が来た時に止める。
+    const team = this.persistence.getTeamByTask(taskId);
+    const release = team === null ? () => undefined : this.holdWork(team.id);
+    const halted =
+      team === null
+        ? Promise.resolve(new Map<string, unknown>())
+        : this.haltWorkers(team.id, deadline, () => true);
+    const recorded = halted.then((halts) =>
+      this.enqueue(taskId, () => this.recordStopAll(taskId, halts, deadline)),
+    );
+    const settled = Promise.allSettled([this.teamStops.get(taskId), recorded]);
+    this.teamStops.set(taskId, settled);
+    void settled.then(() => {
+      release();
+      if (this.teamStops.get(taskId) === settled) this.teamStops.delete(taskId);
+    });
+    const halts = await halted;
+    // 順番がまだ来なくても、担当を止めるのは済んでいる。記録は、順番が来た時に必ず行う。
+    return withinStopLimit(
+      recorded,
+      deadline,
+      () =>
+        [...halts.values()].find((failure) => failure !== null) ??
+        new TeamStopWaitingError('record'),
+    );
+  }
+
+  /**
+   * 1 人を止め、上限まで待つ。過ぎたら知らせるが、止まったと分かるまでは、この担当の作業を始めない。
+   */
+  private haltWorker(teamId: string, workerId: string, deadline: number): Promise<void> {
+    const release = this.holdWork(workerId);
+    const halted = this.cancelWorkerExecutions(teamId, workerId, deadline);
+    void halted.then(release, release);
+    return withinStopLimit(halted, deadline, () => {
+      const integrating = this.persistence
+        .listTeamExecutions(teamId)
+        .some(({ id, assigneeAgentId }) => assigneeAgentId === workerId && this.isFinalizing(id));
+      return new TeamStopWaitingError(integrating ? 'integration' : 'unconfirmed');
+    });
+  }
+
+  /**
+   * `include` に当たる担当を同時に止め、担当ごとの失敗（無ければ `null`）を返す。1 人の停止を確かめられ
+   * なくても、ほかの担当は止める。1 人ずつだと、取り込み中や止まるのが遅い担当を待つ間、ほかが動き続ける。
+   */
+  private async haltWorkers(
+    teamId: string,
+    deadline: number,
+    include: (workerId: string) => boolean,
+  ): Promise<Map<string, unknown>> {
+    const workerIds = this.persistence
+      .getTeamSnapshot(teamId)
+      .agents.filter(({ id, kind }) => kind === 'worker' && include(id))
+      .map(({ id }) => id);
+    void this.cancelUnstartedWorkIfPossible(teamId, null);
+    const stops = await Promise.allSettled(
+      workerIds.map((id) => this.haltWorker(teamId, id, deadline)),
+    );
+    return new Map(
+      stops.map((stop, index) => [
+        workerIds[index]!,
+        stop.status === 'fulfilled' ? null : stop.reason,
+      ]),
+    );
+  }
+
+  /** 全員を止めた後の記録。順番待ちの中で行う。 */
+  private async recordStopAll(
+    taskId: string,
+    halts: Map<string, unknown>,
+    deadline: number,
+  ): Promise<TeamDetail> {
+    const team = this.persistence.getTeamByTask(taskId);
+    if (team === null) throw new Error('Team not found');
+    // 先に並んでいた操作が作った担当・作業と、取り込みを待ち切れなかった担当を、もう一度止める。
+    const again = await this.haltWorkers(team.id, deadline, (id) => {
+      const failure = halts.get(id);
+      return (
+        failure === undefined ||
+        (failure instanceof TeamStopWaitingError && failure.reason === 'integration') ||
+        (failure === null && this.hasUnfinishedWork(team.id, id))
       );
-      for (const [index, stop] of stops.entries()) {
-        if (stop.status === 'fulfilled') continue;
-        stopFailures.push(stop.reason);
-        unconfirmedWorkerIds.add(workers[index]!.id);
-      }
-      if (stopFailures.length > 0) {
-        for (const worker of workers) {
-          if (unconfirmedWorkerIds.has(worker.id)) continue;
-          // An unconfirmed Graph stop does not throw: its execution is left waiting to resume.
-          if (this.hasUnfinishedGraphExecution(team.id, worker.id)) {
-            stopFailures.push(new Error('Graph Worker stop is unconfirmed'));
-            continue;
-          }
-          this.markWorkerStopped(team.id, worker.id);
+    });
+    for (const [id, failure] of again) halts.set(id, failure);
+    const workers = this.persistence
+      .getTeamSnapshot(team.id)
+      .agents.filter(({ kind }) => kind === 'worker');
+    const stopFailures: unknown[] = [];
+    const unconfirmedWorkerIds = new Set<string>();
+    for (const [id, failure] of halts) {
+      if (failure === null) continue;
+      stopFailures.push(failure);
+      unconfirmedWorkerIds.add(id);
+    }
+    if (stopFailures.length > 0) {
+      for (const worker of workers) {
+        if (unconfirmedWorkerIds.has(worker.id)) continue;
+        // An unconfirmed Graph stop does not throw: its execution is left waiting to resume.
+        if (this.hasUnfinishedGraphExecution(team.id, worker.id)) {
+          stopFailures.push(new Error('Graph Worker stop is unconfirmed'));
+          continue;
         }
-        this.emit(taskId, team.id);
-        if (
-          stopFailures.length === 1 ||
-          stopFailures.every((error) => error instanceof TeamStopWaitingError)
-        )
-          throw stopFailures[0];
-        throw new AggregateError(
-          stopFailures,
-          stopFailures
-            .map((error) => (error instanceof Error ? error.message : String(error)))
-            .join(' / '),
-        );
-      }
-      const graphMissions = this.persistence
-        .listTeamMissions(team.id)
-        .filter(
-          (mission) =>
-            mission.mode === 'graph' &&
-            !['completed', 'failed', 'canceled'].includes(mission.state),
-        );
-      for (const mission of graphMissions) {
-        if (
-          mission.steps.some(
-            (step) =>
-              !['completed', 'failed', 'canceled'].includes(
-                this.persistence.getTeamExecution(step.executionId).state,
-              ),
-          )
-        )
-          throw new Error('Graph Worker stop is unconfirmed');
-        const reservations = this.persistence.listGraphResourceReservations(mission.id);
-        if (
-          reservations.some(
-            (owner) =>
-              owner.state !== 'released' ||
-              this.persistence.getGraphIntegrationHold(owner.id)?.integrationActive,
-          )
-        )
-          throw new Error('Graph resources remain active');
-        // A single step's cancel must leave independent branches runnable; only Team stop owns this state.
-        this.persistence.transitionTeamMission(mission.id, 'canceled', this.isoNow());
-      }
-      for (const worker of workers) this.markWorkerStopped(team.id, worker.id);
-      const current = this.persistence.getTeam(team.id);
-      if (current.state === 'active' || current.state === 'paused') {
-        this.persistence.transitionTeamState(team.id, 'winding_down');
-        this.persistence.transitionTeamState(team.id, 'completed');
-      } else if (current.state === 'forming') {
-        this.persistence.transitionTeamState(team.id, 'failed');
+        this.markWorkerStopped(team.id, worker.id);
       }
       this.emit(taskId, team.id);
-      return this.detail(team.id);
-    });
+      if (
+        stopFailures.length === 1 ||
+        stopFailures.every((error) => error instanceof TeamStopWaitingError)
+      )
+        throw stopFailures[0];
+      throw new AggregateError(
+        stopFailures,
+        stopFailures
+          .map((error) => (error instanceof Error ? error.message : String(error)))
+          .join(' / '),
+      );
+    }
+    const graphMissions = this.persistence
+      .listTeamMissions(team.id)
+      .filter(
+        (mission) =>
+          mission.mode === 'graph' && !['completed', 'failed', 'canceled'].includes(mission.state),
+      );
+    for (const mission of graphMissions) {
+      if (
+        mission.steps.some(
+          (step) =>
+            !['completed', 'failed', 'canceled'].includes(
+              this.persistence.getTeamExecution(step.executionId).state,
+            ),
+        )
+      )
+        throw new Error('Graph Worker stop is unconfirmed');
+      const reservations = this.persistence.listGraphResourceReservations(mission.id);
+      if (
+        reservations.some(
+          (owner) =>
+            owner.state !== 'released' ||
+            this.persistence.getGraphIntegrationHold(owner.id)?.integrationActive,
+        )
+      )
+        throw new Error('Graph resources remain active');
+      // A single step's cancel must leave independent branches runnable; only Team stop owns this state.
+      this.persistence.transitionTeamMission(mission.id, 'canceled', this.isoNow());
+    }
+    for (const worker of workers) this.markWorkerStopped(team.id, worker.id);
+    const current = this.persistence.getTeam(team.id);
+    if (current.state === 'active' || current.state === 'paused') {
+      this.persistence.transitionTeamState(team.id, 'winding_down');
+      this.persistence.transitionTeamState(team.id, 'completed');
+    } else if (current.state === 'forming') {
+      this.persistence.transitionTeamState(team.id, 'failed');
+    }
+    this.emit(taskId, team.id);
+    return this.detail(team.id);
+  }
+
+  private hasUnfinishedWork(teamId: string, workerId: string): boolean {
+    return (
+      this.directOwners.has(workerId) ||
+      this.persistence
+        .listTeamExecutions(teamId)
+        .some(({ id, assigneeAgentId }) => assigneeAgentId === workerId && !this.isEnded(id))
+    );
   }
 
   private hasUnfinishedGraphExecution(teamId: string, workerId: string): boolean {
@@ -5677,7 +5874,11 @@ export class TeamCoordinator {
       );
   }
 
-  private async cancelWorkerExecutions(teamId: string, workerId: string): Promise<void> {
+  private async cancelWorkerExecutions(
+    teamId: string,
+    workerId: string,
+    deadline: number,
+  ): Promise<void> {
     const direct = this.directOwners.get(workerId);
     if (direct) {
       direct.cancelled = true;
@@ -5695,7 +5896,7 @@ export class TeamCoordinator {
       .filter(({ assigneeAgentId }) => assigneeAgentId === workerId);
     let stoppedRunningRuntime = false;
     for (const { id } of assigned) {
-      await this.waitForFinalizing(id);
+      await this.waitForFinalizing(id, deadline);
       const execution = this.persistence.getTeamExecution(id);
       if (['completed', 'failed', 'canceled'].includes(execution.state)) continue;
       if (this.persistence.getTeamMissionForExecution(execution.id)?.mode === 'graph') {
@@ -5725,10 +5926,9 @@ export class TeamCoordinator {
    * 終わった担当の変更を取り込んでいる間は、途中で止めずに終わりを待つ。結果を失わず、「止めた」と返した
    * 後に変更が入ることも無い。ほかの操作を長く止めないよう、待つ時間には上限がある。
    */
-  private async waitForFinalizing(executionId: string): Promise<void> {
-    const deadline = Date.now() + FINALIZING_WAIT_LIMIT_MS;
+  private async waitForFinalizing(executionId: string, deadline: number): Promise<void> {
     while (this.isFinalizing(executionId)) {
-      if (Date.now() >= deadline) throw new TeamStopWaitingError();
+      if (Date.now() >= deadline) throw new TeamStopWaitingError('integration');
       await wait(ORPHANED_RUN_CHECK_MS, undefined, { ref: false });
     }
   }
@@ -5739,7 +5939,9 @@ export class TeamCoordinator {
       const { taskId } = this.persistence.getTeam(execution.teamId);
       if (this.persistence.getTeamMissionForExecution(execution.id)?.mode === 'graph') {
         // グラフの工程は、使っていた物の片付けまで確かめて取り消す。自動では始まらない。
-        void this.cancelExecution(taskId, execution.id).catch(() => undefined);
+        void this.cancelExecution(taskId, execution.id)
+          .then(() => this.closeEndedGraphMissions(execution.teamId))
+          .catch(() => undefined);
         continue;
       }
       this.persistence.cancelQueuedTeamExecution(execution.id, this.isoNow());
@@ -5749,12 +5951,52 @@ export class TeamCoordinator {
     }
   }
 
+  /**
+   * 工程は全部終わったのに、「全部止める」の記録の前にアプリが閉じて、開いたまま残ったグラフの計画を閉じる。
+   * 再開できる工程が無いので、残すと誰も進められない「再開待ち」に見え続ける。
+   */
+  private closeEndedGraphMissions(teamId: string): void {
+    for (const mission of this.persistence.listTeamMissions(teamId))
+      if (
+        mission.mode === 'graph' &&
+        !['completed', 'failed', 'canceled'].includes(mission.state) &&
+        mission.steps.every(({ executionId }) => this.isEnded(executionId))
+      )
+        this.persistence.transitionTeamMission(mission.id, 'canceled', this.isoNow());
+  }
+
+  /**
+   * グラフの「統合を再開」の途中でアプリが閉じた物を、また止めたり再開したりできる状態に戻す。取り込みは
+   * このアプリの中で動くので、もう続いていない。どこまで進んだかは、再開する時に Git の状態から確かめ直す。
+   */
+  private settleInterruptedGraphIntegrations(): void {
+    for (const task of this.persistence.listTasks()) {
+      const team = this.persistence.getTeamByTask(task.id);
+      if (team === null) continue;
+      for (const { id, mode } of this.persistence.listTeamMissions(team.id)) {
+        if (mode !== 'graph') continue;
+        for (const owner of this.persistence.listGraphResourceReservations(id)) {
+          const hold = this.persistence.getGraphIntegrationHold(owner.id);
+          if (hold?.integrationActive)
+            this.persistence.pauseGraphIntegrationResume(
+              owner.id,
+              hold.resumeOrdinal,
+              '変更の取り込みの途中でアプリが閉じました。もう一度、統合を再開してください。',
+              this.isoNow(),
+            );
+        }
+      }
+    }
+  }
+
   recoverOnStartup(): ReturnType<PersistenceClient['recoverTeamsOnStartup']> {
+    this.settleInterruptedGraphIntegrations();
     this.cancelStopRequestedExecutions();
     const recovered = this.persistence.recoverTeamsOnStartup(this.isoNow());
     for (const task of this.persistence.listTasks()) {
       const team = this.persistence.getTeamByTask(task.id);
       if (team === null) continue;
+      this.closeEndedGraphMissions(team.id);
       for (const queued of this.persistence.listQueuedTeamExecutions(team.id)) {
         const mission = this.persistence.getTeamMissionForExecution(queued.id);
         if (mission?.mode === 'graph') continue;
@@ -5859,6 +6101,8 @@ export class TeamCoordinator {
     const execution = this.persistence.getTeamExecution(input.executionId);
     if (execution.assigneeAgentId !== input.workerId || execution.teamId !== input.teamId)
       throw new Error('Scheduled execution Worker/Team mismatch');
+    // 前の工程の後片付けなどを待つ間に、止められていることがある。
+    if (this.isEnded(execution.id)) return;
     const job: TeamExecutionJob = {
       executionId: input.executionId,
       workerId: execution.assigneeAgentId,
@@ -8383,6 +8627,71 @@ export class TeamCoordinator {
     return next;
   }
 
+  /**
+   * 新しい作業を作る操作の順番待ち。「全部止める」の途中に来た物は、止め終わった後に並ぶ。止めた Turn と、
+   * 止めている担当からの物は、待たせずに断る。停止は担当の道具が終わるのを待つので、道具に停止を待たせると、
+   * 互いに待ち続ける。
+   */
+  private async enqueueNewWork<T>(
+    taskId: string,
+    requesterAgentId: string | null,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    this.assertRequesterRuns(taskId, requesterAgentId);
+    for (let stop = this.teamStops.get(taskId); stop; stop = this.teamStops.get(taskId)) await stop;
+    return this.enqueue(taskId, () => {
+      this.assertRequesterRuns(taskId, requesterAgentId);
+      return action();
+    });
+  }
+
+  private assertRequesterRuns(taskId: string, requesterAgentId: string | null): void {
+    if (requesterAgentId !== null) {
+      const team = this.persistence.getTeamByTask(taskId);
+      if (team !== null && this.isStopping(team.id, requesterAgentId))
+        throw new TeamWorkStoppedError();
+    }
+    const stoppedTurnId = this.stoppedTurns.get(taskId);
+    if (stoppedTurnId === undefined) return;
+    if (this.persistence.getActiveTurnId(taskId) === stoppedTurnId)
+      throw new TeamWorkStoppedError();
+    this.stoppedTurns.delete(taskId);
+  }
+
+  /**
+   * 続きから再開する操作の順番待ち。担当は終わっていて取り込みだけが残る作業には、並んだ時から印を付ける。
+   * 順番を待つ間に止められても、終わった担当の成果を捨てないため。
+   */
+  private enqueueResume<T>(
+    taskId: string,
+    executionId: string | undefined,
+    requesterAgentId: string | null,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    const integrated =
+      executionId !== undefined && this.awaitsIntegration(executionId)
+        ? countUp(this.resumingIntegrations, executionId)
+        : () => undefined;
+    const resumed = this.enqueue(taskId, () => {
+      this.assertRequesterRuns(taskId, requesterAgentId);
+      return action();
+    });
+    void resumed.then(integrated, integrated);
+    return resumed;
+  }
+
+  private awaitsIntegration(executionId: string): boolean {
+    const isolation = this.persistence.getTeamExecutionIsolation(executionId);
+    return (
+      isolation !== null &&
+      this.persistence.getTeamExecution(executionId).state === 'waiting_resume' &&
+      this.persistence.getTeamExecutionIsolationCompletion(executionId) !== null &&
+      (isolation.phase === 'completed' ||
+        isolation.phase === 'waiting_integration' ||
+        (isolation.phase === 'waiting_resume' && isolation.resumeKind === 'integration'))
+    );
+  }
+
   private isoNow(): string {
     return this.now().toISOString();
   }
@@ -8422,6 +8731,36 @@ export function priorConversationForAgent(
   }
 
   return selected.reverse();
+}
+
+/** 重なりを数えながら印を付け、外す関数を返す。 */
+function countUp(counts: Map<string, number>, key: string): () => void {
+  counts.set(key, (counts.get(key) ?? 0) + 1);
+  return () => {
+    const rest = (counts.get(key) ?? 1) - 1;
+    if (rest > 0) counts.set(key, rest);
+    else counts.delete(key);
+  };
+}
+
+/** `work` を `deadline` まで待つ。過ぎたら `late` の理由で終わる。`work` 自体は続く。 */
+async function withinStopLimit<T>(
+  work: Promise<T>,
+  deadline: number,
+  late: () => unknown,
+): Promise<T> {
+  const ended = new AbortController();
+  const options = { signal: ended.signal, ref: false };
+  const limit = async (): Promise<never> => {
+    await wait(STOP_WAIT_GRACE_MS, undefined, options);
+    while (Date.now() < deadline) await wait(ORPHANED_RUN_CHECK_MS, undefined, options);
+    throw late();
+  };
+  try {
+    return await Promise.race([work, limit()]);
+  } finally {
+    ended.abort();
+  }
 }
 
 /**
@@ -8668,13 +9007,16 @@ const INTEGRATION_RESUME_ACTIVITY = '統合が止まったため、人による�
 const INTEGRATION_BLOCKED_FILE_LIMIT = 20;
 /** 停止を頼んだ後、動かしている処理が残っているかを見る間隔。 */
 const ORPHANED_RUN_CHECK_MS = 250;
-/** 停止が、終わった担当の変更の取り込みを待つ長さの上限。 */
-const FINALIZING_WAIT_LIMIT_MS = 60_000;
+/** 停止が返るまでの長さの上限。取り込み・担当の終わり・記録の順番のどれを待つ時も同じ。 */
+const STOP_WAIT_LIMIT_MS = 60_000;
+/** もう上限を過ぎていても、この長さだけは待つ。 */
+const STOP_WAIT_GRACE_MS = 1_000;
 const CONNECTION_CAPACITY_MESSAGE =
   '選んだAIの、1分あたりに使える量が足りないため、始められませんでした。別のAIに変えるか、使える量を増やしてから、もう一度頼んでください。';
 /** 画面の文言は `TeamPolicyDialog` と合わせる。 */
 const BUDGET_EXCEEDED_MESSAGE =
   'このTeamで使う量の上限に達したため、始められませんでした。続ける時は、「Teamのポリシー」の「使う量の上限」で「上限を決めない」を選んでから、もう一度お試しください。';
+const EXECUTION_STOPPED_MESSAGE = 'この作業は止められています。続ける時は、新しく頼んでください。';
 const RESUME_NOT_STARTED_MESSAGE =
   '続きを始める準備ができなかったため、再開待ちに戻しました。途中までの変更は残っています。作業フォルダーとAIの接続を確かめてから、もう一度再開してください。';
 const GRAPH_NOT_STARTED_MESSAGE =

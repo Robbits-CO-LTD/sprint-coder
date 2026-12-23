@@ -72,7 +72,8 @@ function WorkerNodeCard({
   y,
   messages,
   execution,
-  teamBusy,
+  resumeDisabled,
+  stopping,
   selected = false,
   onStop,
   onResumeMission,
@@ -98,7 +99,9 @@ function WorkerNodeCard({
   /** Newest persisted execution row for this Worker, or null when it has none (Core C1b). The
    * card below is derived purely from it — `worker.state` never stands in for it. */
   execution: TeamExecutionSummary | null;
-  teamBusy: boolean;
+  resumeDisabled: boolean;
+  /** This Worker's stop, or the whole Team's, is in flight. */
+  stopping: boolean;
   /** Keyboard-navigation selection ring (Slice 6.1 canvas keyboard nav) — a plain visual/aria
    * prop; the selection index itself lives in TeamCanvas. */
   selected?: boolean;
@@ -111,7 +114,7 @@ function WorkerNodeCard({
    * per mount with the handler of the render that mounted it. */
   onElement: (workerId: string, element: HTMLDivElement | null) => void;
 }) {
-  const canStop = !teamBusy && !TERMINAL_STATES.has(worker.state);
+  const canStop = !stopping && !TERMINAL_STATES.has(worker.state);
   const phase = workerWorkPhase(worker, execution);
   const statusLabel = workerStatusLabel(worker, execution);
   const dotClass =
@@ -218,7 +221,7 @@ function WorkerNodeCard({
             onResumeIntegration={
               executionId === null ? undefined : () => onResumeIntegration(executionId)
             }
-            resumeDisabled={teamBusy}
+            resumeDisabled={resumeDisabled}
           />
         </div>
       )}
@@ -337,7 +340,7 @@ function WorkerNodeCard({
                 onResumeIntegration={
                   executionId === null ? undefined : () => onResumeIntegration(executionId)
                 }
-                resumeDisabled={teamBusy}
+                resumeDisabled={resumeDisabled}
               />
             )}
             <dl>

@@ -230,7 +230,7 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn);
   const stopAllTeamWorkers = useAppStore((s) => s.stopAllTeamWorkers);
   const team = useAppStore((s) => s.teamByTask[taskId]);
-  const teamBusy = useAppStore((s) => s.teamBusy);
+  const stopping = useAppStore((s) => s.teamStopping[taskId] === true);
   const turnStatus = useAppStore((s) => s.turnByTask[taskId]?.status);
   const resumeTeamMission = useAppStore((s) => s.resumeTeamMission);
   const resumeTeamExecutionIntegration = useAppStore((s) => s.resumeTeamExecutionIntegration);
@@ -267,7 +267,7 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
   // Task's own Turn otherwise.
   const canStop =
     team != null
-      ? canStopAllTeamWork({ detail: team, leaderTurnStatus: turnStatus, teamBusy })
+      ? canStopAllTeamWork({ detail: team, leaderTurnStatus: turnStatus, stopping })
       : turnStatus === 'running';
   const stop = useCallback(() => {
     if (team != null) void stopAllTeamWorkers(taskId);

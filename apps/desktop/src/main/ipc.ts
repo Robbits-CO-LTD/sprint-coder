@@ -300,7 +300,6 @@ import {
   teamSendMessageInputSchema,
   teamSummarySchema,
   teamWorkerRefSchema,
-  type TeamWorkerRef,
   workerSummarySchema,
   turnCancelInputSchema,
   turnEventSchema,
@@ -473,7 +472,7 @@ import { SettingsProposalService } from './settings-proposal-service';
 const EMPTY_FILE_DIGEST = createHash('sha256').update('').digest('hex');
 const MAX_PROVIDER_LEADER_ROUNDS = 32;
 /**
- * API の Leader が担当を 1 回に待つ長さ。待ちが明けるたびに会話の全部を送り直すので、道具の時間切れが
+ * API の Leader と Manager が担当を 1 回に待つ長さ。待ちが明けるたびに会話の全部を送り直すので、道具の時間切れが
  * ある CLI より長くする。報告が届けばすぐ明け、停止でもすぐ終わる。
  */
 const PROVIDER_LEADER_WAIT_MS = 10 * 60_000;
@@ -888,6 +887,7 @@ import {
   TeamCoordinator,
   TeamResumeRefusedError,
   TeamStopWaitingError,
+  TeamWorkStoppedError,
   type TeamResultReadSource,
 } from './team-coordinator';
 import { TeamAutoContinue } from './team-auto-continue';
@@ -2215,6 +2215,7 @@ export class IpcRouter {
           waitReportsCursor: reportCursor,
           listModelCandidates: (query) => this.listTeamModelCandidates(query),
           modelCatalogAudit,
+          longPollTimeoutMs: PROVIDER_LEADER_WAIT_MS,
         }),
     });
     // An addon that advertises a weaker capability than full mutation leaves Workers add-only
@@ -2789,11 +2790,14 @@ export class IpcRouter {
           step?.generation !== input.generation
         )
           throw new Error('Graph integration agreement changed');
-        return this.teamCoordinator.resumeGraphStep(
+        return this.resumedByUser(
           input.taskId,
-          input.missionId,
-          input.stepKey,
-          input.workspaceReviewDigest,
+          this.teamCoordinator.resumeGraphStep(
+            input.taskId,
+            input.missionId,
+            input.stepKey,
+            input.workspaceReviewDigest,
+          ),
         );
       },
     );
@@ -2818,10 +2822,9 @@ export class IpcRouter {
           step?.generation !== input.generation
         )
           throw new Error('Graph integration agreement changed');
-        return this.teamCoordinator.resumeGraphIntegration(
+        return this.resumedByUser(
           input.taskId,
-          input.missionId,
-          input.stepKey,
+          this.teamCoordinator.resumeGraphIntegration(input.taskId, input.missionId, input.stepKey),
         );
       },
     );
@@ -4851,7 +4854,7 @@ export class IpcRouter {
     this.handle(IPC_CHANNELS.teamsGet, taskIdPayloadSchema, teamDetailSchema.nullable(), (input) =>
       this.teamCoordinator.get(input.taskId),
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsUpdatePolicy,
       teamPolicyUpdateInputSchema,
       teamDetailSchema,
@@ -4862,35 +4865,35 @@ export class IpcRouter {
     // team-tools.ts, going through this same TeamCoordinator) per FR-TEAM-06/13 — the user
     // converses with the Leader, the Leader drives the Team. These handlers stay until the
     // renderer is reworked to stop calling them directly.
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsHireWorker,
       teamHireWorkerInputSchema,
       workerSummarySchema,
       async (input) => this.teamCoordinator.hireWorker(input),
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsResumeMission,
       teamResumeMissionInputSchema,
       teamMissionSummarySchema,
-      async (input) => this.teamCoordinator.resumeMission(input.taskId, input.missionId),
+      ({ taskId, missionId }) =>
+        this.resumedByUser(taskId, this.teamCoordinator.resumeMission(taskId, missionId)),
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsResumeExecution,
       teamResumeExecutionInputSchema,
       teamDetailSchema,
-      async ({ taskId, executionId }) => {
-        const detail = await this.teamCoordinator.resumeExecution(taskId, executionId);
-        // 開き直した後の保留は、利用者が続きを頼んだので解く。「止める」で止めた物は解かない。
-        this.persistence.releaseTeamRestartHold(taskId);
-        return detail;
-      },
+      ({ taskId, executionId }) =>
+        this.resumedByUser(taskId, this.teamCoordinator.resumeExecution(taskId, executionId)),
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsResumeExecutionIntegration,
       teamResumeExecutionIntegrationInputSchema,
       teamDetailSchema,
-      async (input) =>
-        this.teamCoordinator.resumeExecutionIntegration(input.taskId, input.executionId),
+      ({ taskId, executionId }) =>
+        this.resumedByUser(
+          taskId,
+          this.teamCoordinator.resumeExecutionIntegration(taskId, executionId),
+        ),
     );
     // Worktrees Team Workers left on disk (issue #544): list and read them, show one in the OS file
     // manager, or discard one the user confirmed. The coordinator checks every path it touches.
@@ -4932,7 +4935,7 @@ export class IpcRouter {
         return undefined;
       },
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsDiscardRetainedWorktree,
       teamRetainedWorktreeRefSchema,
       teamRetainedWorktreeListSchema,
@@ -4943,30 +4946,38 @@ export class IpcRouter {
           input.repositoryOrdinal,
         ),
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsSend,
       teamSendMessageInputSchema,
       teamMessageSummarySchema,
       async (input) => this.teamCoordinator.sendToWorker(input),
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsStopWorker,
       teamWorkerRefSchema,
       workerSummarySchema,
       (input) => this.teamCoordinator.stopWorker(input.taskId, input.agentId),
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsStopAll,
       taskIdPayloadSchema,
       teamDetailSchema,
       async (input) => {
-        this.teamAutoContinue?.hold(input.taskId, 'user_stop');
+        // 担当と、アプリが始めた Turn を同時に止める。どちらかが長引いても失敗しても、もう片方は止める。
+        const [workers, turn] = await Promise.allSettled([
+          this.teamCoordinator.stopAll(input.taskId),
+          this.mailbox.run(input.taskId, () => {
+            this.teamAutoContinue?.hold(input.taskId, 'user_stop');
+            return this.stopAutoStartedTurn(input.taskId, false);
+          }),
+        ]);
+        if (workers.status === 'rejected') throw workers.reason;
+        if (turn.status === 'rejected') throw turn.reason;
         // 待ち行列の Turn は、担当を止め終えてから始める。先に始めると、新しい Leader が動く横で担当を
         // 止めることになる。
-        const stopped = await this.stopAutoStartedTurn(input.taskId, false);
-        const detail = await this.teamCoordinator.stopAll(input.taskId);
-        if (stopped) this.startQueuedWhenIdle(input.taskId);
-        return detail;
+        if (turn.value)
+          await this.mailbox.run(input.taskId, () => this.startQueuedWhenIdle(input.taskId));
+        return workers.value;
       },
     );
     this.handle(
@@ -6075,18 +6086,12 @@ export class IpcRouter {
       // 停止は、順番待ちに入る前に保留を保存する。先に並んだ自動の開始も、これを見て始めない。
       if (
         channel === IPC_CHANNELS.turnsCancel ||
-        channel === IPC_CHANNELS.teamsStopAll ||
         channel === IPC_CHANNELS.goalsPause ||
         channel === IPC_CHANNELS.goalsClear ||
         (channel === IPC_CHANNELS.teamsAutoContinueControl &&
           (input as TeamAutoContinueControlInput).action === 'stop')
       )
         this.teamAutoContinue?.hold(taskId, 'user_stop');
-      // 担当の停止も同じ。前の操作を待つ間に、待ち行列の作業を始めない。
-      if (channel === IPC_CHANNELS.teamsStopAll)
-        void this.teamCoordinator.requestStop(taskId, null);
-      if (channel === IPC_CHANNELS.teamsStopWorker)
-        void this.teamCoordinator.requestStop(taskId, (input as TeamWorkerRef).agentId);
       try {
         return await this.mailbox.run(taskId, () =>
           this.updateInstallMutationGate.run(() => handler(input, event, envelope)),
@@ -6098,6 +6103,36 @@ export class IpcRouter {
           this.teamAutoContinue?.refresh(taskId);
       }
     });
+  }
+
+  /**
+   * 担当への操作。順番は `TeamCoordinator` が自分で守るので、Task の順番待ちには並ばない。並ぶと、変更の
+   * 取り込み直しや 1 人の停止を待つ間、「全部止める」も Leader の停止も効かなくなる。
+   */
+  private handleTeamMutation<TInput, TOutput>(
+    channel: string,
+    inputSchema: z.ZodType<TInput>,
+    outputSchema: z.ZodType<TOutput>,
+    handler: (input: TInput) => TOutput | Promise<TOutput>,
+  ): void {
+    this.handle(channel, inputSchema, outputSchema, async (input, _event, envelope) => {
+      const taskId = envelope.taskId ?? '__global__';
+      if (channel === IPC_CHANNELS.teamsStopAll) this.teamAutoContinue?.hold(taskId, 'user_stop');
+      try {
+        return await this.updateInstallMutationGate.run(() => handler(input));
+      } finally {
+        this.teamAutoContinue?.refresh(taskId);
+      }
+    });
+  }
+
+  /** 開き直した後の保留は、利用者が画面で続きを頼んだので解く。「止める」で止めた物は解かない。 */
+  private async resumedByUser<T>(taskId: string, resumed: Promise<T>): Promise<T> {
+    const result = await resumed;
+    this.persistence.releaseTeamRestartHold(taskId);
+    // 最後の知らせは保留を解く前に出ているので、続きを始めるかを、ここで見直す。
+    this.teamAutoContinue?.refresh(taskId);
+    return result;
   }
 
   private runMutation<TInput, TOutput>(
@@ -14657,6 +14692,13 @@ export function toPublicError(error: unknown): PublicError {
   if (error instanceof SecurityError)
     return { code: 'FORBIDDEN', userMessage: 'この操作は許可されていません。', retryable: false };
   // A retained worktree refusal says why in Japanese, and the Team screen shows it as is (#544).
+  if (error instanceof TeamWorkStoppedError)
+    return {
+      code: 'INVALID_REQUEST',
+      userMessage:
+        '止めている途中のため、始められませんでした。止まってから、もう一度お試しください。',
+      retryable: true,
+    };
   if (error instanceof TeamResumeRefusedError || error instanceof TeamStopWaitingError)
     return { code: 'INVALID_REQUEST', userMessage: error.message, retryable: true };
   if (error instanceof RetainedWorktreeError)

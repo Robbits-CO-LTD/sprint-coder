@@ -536,15 +536,20 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
               toolResult = providerWorkspaceToolFailure(error);
             }
           } else {
-            const result = await this.deps.executeManagerTool({
-              worker: input.worker,
-              name: toolCall.name,
-              input: toolCall.input,
-              signal: controller.signal,
-              reportCursor,
-              modelCatalogAudit,
-              ...(input.executionId === undefined ? {} : { executionId: input.executionId }),
-            });
+            // Team の道具は、Team の順番待ちの中で長く待つことがある。止められたら結果を待たずに終わる。
+            // 待つと、停止と道具が互いの終わりを待ち、停止が返らない。
+            const result = await untilAborted(
+              this.deps.executeManagerTool({
+                worker: input.worker,
+                name: toolCall.name,
+                input: toolCall.input,
+                signal: controller.signal,
+                reportCursor,
+                modelCatalogAudit,
+                ...(input.executionId === undefined ? {} : { executionId: input.executionId }),
+              }),
+              controller.signal,
+            );
             roundResults.push({ name: toolCall.name, result });
             toolResult = JSON.stringify(result ?? null);
           }
@@ -670,6 +675,20 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
     this.active.clear();
     const disposable = this.deps.fallback as TeamWorkerRuntime & { dispose?: () => void };
     disposable.dispose?.();
+  }
+}
+
+async function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let stop!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    stop = () => reject(signal.reason as Error);
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener('abort', stop);
   }
 }
 

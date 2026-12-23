@@ -13952,6 +13952,11 @@ export class SqlitePersistenceClient implements PersistenceClient {
         terminal_reason: string | null;
       }[];
       for (const attempt of running) {
+        if (
+          attempt.terminal_reason === 'user_canceled' &&
+          this.completeIntegratedStep(attempt, now)
+        )
+          continue;
         const isolation = this.getTeamExecutionIsolation(attempt.execution_id);
         const completion = this.getTeamExecutionIsolationCompletion(attempt.execution_id);
         const workerFinishedBeforeRestart =
@@ -14041,6 +14046,60 @@ export class SqlitePersistenceClient implements PersistenceClient {
         interruptedIntegrations.length
       );
     })();
+  }
+
+  /**
+   * 止めている途中でアプリが閉じた工程のうち、変更を元の作業フォルダーへ反映し終えていた物を「完了」に
+   * する。取り消しにすると、変更が入っているのに、やっていないように見える。残りの工程は、止めた時に
+   * 取り消してある。報告の本文は保存する前だったので、残っていないことをそのまま書く。
+   */
+  private completeIntegratedStep(
+    attempt: Readonly<{ id: string; execution_id: string }>,
+    now: string,
+  ): boolean {
+    const worktree = this.getTeamMissionWorktree(attempt.execution_id);
+    if (
+      worktree?.state !== 'integrated' ||
+      this.getTeamExecution(attempt.execution_id).state !== 'running' ||
+      this.getTeamMissionForExecution(attempt.execution_id)?.mode !== 'sequential'
+    )
+      return false;
+    // 報告に載せられない長さのパスは省く。失敗した担当の報告と同じ。
+    const changedFiles = worktree.changedFiles.filter((path) => path.length <= 1_024);
+    const summary =
+      '担当は作業を終え、変更は取り込み済みです。直後にアプリが閉じたため、報告の本文は残っていません。';
+    const { teamTaskId } = this.getTeamExecutionDispatch(attempt.execution_id);
+    const doneEvidence = this.getTeamTask(teamTaskId).doneCriteria.map((criterion) => ({
+      criterion,
+      evidence: summary,
+    }));
+    this.completeTeamMissionStep({
+      executionId: attempt.execution_id,
+      attemptId: attempt.id,
+      teamTaskId,
+      agentId: worktree.agentId,
+      report: {
+        status: 'completed',
+        summary,
+        findings: [],
+        changedFiles: changedFiles.slice(0, 200),
+        artifacts: [],
+        verification: [],
+        risks: ['報告の本文が残っていないため、変更の中身を確かめてください。'],
+        nextActions: [],
+        doneEvidence,
+      },
+      doneEvidence,
+      checkpoint: {
+        summary,
+        changedFiles: [...worktree.changedFiles],
+        gitHead: worktree.integratedHead,
+        workspaceDigest: null,
+        recordedAt: now,
+      },
+      now,
+    });
+    return true;
   }
 
   /**
@@ -16959,7 +17018,8 @@ ${stopNotice}`,
     }
     if (!this.keepsAutoContinueSettings(team, previous))
       return { ...idle, state: 'changed', pending };
-    const end = turns.findIndex(({ id, auto_started }) => auto_started === 0 || id === baseTurnId);
+    // Goal の続きは、Goal が自分の回数を数える。
+    const end = turns.findIndex(({ id, origin }) => origin !== 'team_wake' || id === baseTurnId);
     const wakes = end === -1 ? turns : turns.slice(0, end);
     if (wakes.length >= TEAM_AUTO_CONTINUE_TURN_LIMIT) return held('limit');
     const since = wakes[TEAM_AUTO_CONTINUE_IDLE_TURN_LIMIT - 1];
@@ -22514,8 +22574,14 @@ ${stopNotice}`,
     const team = this.teamRowForTask(taskId);
     if (team === null) return null;
     const outcomes = this.pendingLeaderOutcomes(team);
-    return this.isTeamWakeTurn(taskId, turnId) || outcomes.length > 0
-      ? teamAutoContinueGuidance(outcomes)
+    // 前の工程を待つだけの物は数えない。再開待ちの後ろにいる工程まで「動いている」と伝えることになる。
+    const working = this.listTeamExecutions(team.id).filter(
+      ({ id, state }) =>
+        !['completed', 'failed', 'canceled', 'waiting_resume', 'assigned'].includes(state) &&
+        (state !== 'queued' || this.getTeamMissionForExecution(id)?.mode !== 'graph'),
+    ).length;
+    return this.isTeamWakeTurn(taskId, turnId) || outcomes.length > 0 || working > 0
+      ? teamAutoContinueGuidance(outcomes, working)
       : null;
   }
 
@@ -23510,19 +23576,17 @@ ${stopNotice}`,
 
   /**
    * Goal が担当の片付くのを待っているか。その間の利用者の発言は Goal の途中の一言なので、Goal を
-   * 止めずに続ける。止めた後や開き直した後など、保留のある Goal は、発言では動き出さない。
+   * 止めずに続ける。止めた後や開き直した後など、保留のある Goal と、設定が
+   * 変わって確かめを待つ Goal は、発言では動き出さない。
    */
   private goalWaitsForTeam(task: TaskRow): boolean {
-    if (
-      task.goal_status !== 'paused' ||
-      task.goal_turn_id === null ||
-      readGoalReport(task)?.status !== 'continue'
-    )
-      return false;
+    const previous = this.unfinishedGoalTurn(task);
     const team = this.teamRowForTask(task.id);
     return (
       team !== null &&
       team.auto_continue_hold === null &&
+      previous !== null &&
+      this.keepsAutoContinueSettings(team, previous) &&
       (this.pendingLeaderOutcomes(team).length > 0 ||
         this.db
           .prepare(

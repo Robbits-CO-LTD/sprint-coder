@@ -60,6 +60,8 @@ export function TeamListView({
   const detail = useAppStore((state) => state.teamByTask[task.id]);
   const loadFailed = useAppStore((state) => state.teamLoadFailedByTask[task.id]);
   const teamBusy = useAppStore((state) => state.teamBusy);
+  const teamStopping = useAppStore((state) => state.teamStopping);
+  const stoppingAll = teamStopping[task.id] === true;
   const leaderTurnStatus = useAppStore((state) => state.turnByTask[task.id]?.status);
   const stopTeamWorker = useAppStore((state) => state.stopTeamWorker);
   const resumeTeamMission = useAppStore((state) => state.resumeTeamMission);
@@ -183,7 +185,7 @@ export function TeamListView({
             type="button"
             className="team-stop-all-btn"
             data-testid="team-stop-all"
-            disabled={!canStopAllTeamWork({ detail, leaderTurnStatus, teamBusy })}
+            disabled={!canStopAllTeamWork({ detail, leaderTurnStatus, stopping: stoppingAll })}
             onClick={() => void stopAllTeamWorkers(task.id)}
           >
             すべて停止
@@ -202,7 +204,10 @@ export function TeamListView({
       <div className="tlv-body">
         <ul className="tlv-workers" aria-label="Worker一覧">
           {workers.map((worker) => {
-            const canStop = !teamBusy && !TERMINAL_STATES.has(worker.state);
+            const canStop =
+              !stoppingAll &&
+              teamStopping[worker.id] !== true &&
+              !TERMINAL_STATES.has(worker.state);
             const model = describeWorkerModel(worker);
             // Null when the parent is the Leader (it is not in `workers`) — exactly what the
             // Canvas passes into WorkerNode, so both views name the same parent.
@@ -280,7 +285,7 @@ export function TeamListView({
                   <TeamExecutionStatus
                     execution={execution}
                     variant="list"
-                    resumeDisabled={teamBusy}
+                    resumeDisabled={teamBusy || stoppingAll}
                     onResume={(() => {
                       return execution?.missionId == null
                         ? undefined
@@ -334,7 +339,7 @@ export function TeamListView({
                     <TeamExecutionStatus
                       execution={execution}
                       variant="list"
-                      resumeDisabled={teamBusy}
+                      resumeDisabled={teamBusy || stoppingAll}
                       onResume={(() => {
                         return execution?.missionId == null
                           ? undefined

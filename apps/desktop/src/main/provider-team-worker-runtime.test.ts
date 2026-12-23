@@ -213,7 +213,9 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
     },
   );
 
-  it('waits for an in-flight Team tool and model lease cleanup before confirming stop', async () => {
+  // Team tools wait in the Team's queue, where a stop or a steer can be ahead of them: waiting for
+  // the tool here would leave both waiting for each other.
+  it('confirms stop after model lease cleanup without waiting for a queued Team tool', async () => {
     const tool = deferred<unknown>();
     const cleanup = deferred<void>();
     const executeTool = vi.fn(() => tool.promise);
@@ -255,15 +257,13 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
     await vi.waitFor(() =>
       expect(runtime.cancel).toHaveBeenCalledWith('owned-execution:provider-call:1'),
     );
-    await Promise.resolve();
-    expect(stopped).not.toHaveBeenCalled();
-    tool.resolve({ ok: true });
     await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
     expect(stopped).not.toHaveBeenCalled();
     cleanup.resolve();
     await stop;
     expect(stopped).toHaveBeenCalledOnce();
     expect(await result).toBeInstanceOf(Error);
+    tool.resolve({ ok: true });
     expect(rounds).toBe(1);
   });
 

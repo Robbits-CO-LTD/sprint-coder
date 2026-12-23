@@ -95,7 +95,7 @@ function leaderTurn(status: TurnStatus) {
 }
 
 // Captured once so a test that swaps the action for a spy cannot leak it into the next test.
-const { stopAllTeamWorkers } = useAppStore.getState();
+const { stopAllTeamWorkers, stopTeamWorker } = useAppStore.getState();
 let root: Root;
 let container: HTMLDivElement;
 
@@ -119,8 +119,10 @@ beforeEach(() => {
     queuedByTask: {},
     teamBusy: false,
     teamBusyByTask: {},
+    teamStopping: {},
     error: null,
     stopAllTeamWorkers,
+    stopTeamWorker,
   });
   container = document.createElement('div');
   document.body.append(container);
@@ -171,9 +173,10 @@ describe.each(['list', 'canvas'] as const)('%s stop-all control', (view) => {
     ['finished Leader, completed Team', 'completed', ['done'], 'completed', false, false],
     // A stop is already in flight.
     ['canceling Leader, no Workers', 'canceling', [], 'active', false, false],
-    ['canceling Leader, busy Worker', 'canceling', ['busy'], 'active', false, false],
-    ['Team operation in flight', 'running', ['busy'], 'active', true, false],
-  ] as const)('%s', (_name, leader, workerStates, teamState, teamBusy, enabled) => {
+    ['stop in flight', 'running', ['busy'], 'active', true, false],
+    // Only the Leader's own stop was asked for: its Workers can still be stopped.
+    ['canceling Leader, busy Worker', 'canceling', ['busy'], 'active', false, true],
+  ] as const)('%s', (_name, leader, workerStates, teamState, stopping, enabled) => {
     useAppStore.setState({
       teamByTask: {
         [task.id]: detail(
@@ -182,10 +185,26 @@ describe.each(['list', 'canvas'] as const)('%s stop-all control', (view) => {
         ),
       },
       turnByTask: { [task.id]: leader === undefined ? undefined : leaderTurn(leader) },
-      teamBusy,
+      teamStopping: stopping ? { [task.id]: true } : {},
     });
     render();
     expect(stopAllButton().disabled).toBe(!enabled);
+  });
+
+  it('再開や 1 人の停止を待つ間も、ほかの停止のボタンは押せる', () => {
+    const stopTeamWorker = vi.fn().mockResolvedValue(undefined);
+    useAppStore.setState({
+      teamByTask: { [task.id]: detail([worker('worker-1', 'busy'), worker('worker-2', 'busy')]) },
+      teamBusy: true,
+      teamStopping: { 'worker-1': true },
+      stopTeamWorker,
+    });
+    render();
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>('.w-stop-btn')];
+    expect(buttons.map(({ disabled }) => disabled)).toEqual([true, false]);
+    expect(stopAllButton().disabled).toBe(false);
+    act(() => buttons[1]!.click());
+    expect(stopTeamWorker).toHaveBeenCalledExactlyOnceWith(task.id, 'worker-2');
   });
 
   it('stops a running Leader with no Workers through the existing store action', () => {
@@ -201,7 +220,7 @@ describe.each(['list', 'canvas'] as const)('%s stop-all control', (view) => {
     expect(stopAllSpy).toHaveBeenCalledWith(task.id);
   });
 
-  it('cancels the Leader before stopping Workers and refuses a second request meanwhile', async () => {
+  it('stops the Leader and the Workers at once and refuses a second request meanwhile', async () => {
     let resolveCancel!: () => void;
     const cancel = vi.fn().mockReturnValue(
       new Promise<void>((resolve) => {
@@ -227,7 +246,7 @@ describe.each(['list', 'canvas'] as const)('%s stop-all control', (view) => {
       turnId: 'leader-turn',
       startNextQueued: false,
     });
-    expect(stopAll).not.toHaveBeenCalled();
+    expect(stopAll).toHaveBeenCalledTimes(1);
 
     await act(async () => resolveCancel());
     expect(stopAll).toHaveBeenCalledTimes(1);
@@ -243,7 +262,7 @@ describe.each(['list', 'canvas'] as const)('%s stop-all control', (view) => {
 
   it('keeps the control available and the error visible when the Leader cannot be stopped', async () => {
     const cancel = vi.fn().mockRejectedValue(new Error('leader cancel failed'));
-    const stopAll = vi.fn();
+    const stopAll = vi.fn().mockResolvedValue(detail([]));
     vi.stubGlobal('sprintCoder', { turns: { cancel }, teams: { stopAll } });
     useAppStore.setState({
       teamByTask: { [task.id]: detail([]) },
@@ -253,7 +272,7 @@ describe.each(['list', 'canvas'] as const)('%s stop-all control', (view) => {
 
     await act(async () => stopAllButton().click());
 
-    expect(stopAll).not.toHaveBeenCalled();
+    expect(stopAll).toHaveBeenCalledExactlyOnceWith(task.id);
     expect(useAppStore.getState().turnByTask[task.id]?.status).toBe('running');
     expect(useAppStore.getState().error).toBe('leader cancel failed');
     expect(stopAllButton().disabled).toBe(false);
