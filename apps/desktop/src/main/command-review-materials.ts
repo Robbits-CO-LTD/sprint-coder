@@ -209,12 +209,18 @@ const QUIET = words(
 
 /** Each may show another folder in which the command uses Git. */
 const MAX_ROUNDS = 3;
+/**
+ * A question to Git may take 0.8 s twice, and in each round a repository is asked and then compared:
+ * 3 x 2 x 1.6 s. Above that something hangs.
+ */
+const MAX_COLLECT_MS = 10_000;
 
 /** The command as the reviewer reads it, and everything Main itself can tell about it. */
 export async function readCommandMaterials(
   target: CommandReviewTarget,
   roots: readonly string[],
   baseline: GitBaseline | undefined,
+  { signal, limitMs = MAX_COLLECT_MS }: Readonly<{ signal?: AbortSignal; limitMs?: number }> = {},
 ): Promise<
   CommandMaterials &
     Readonly<{
@@ -225,19 +231,34 @@ export async function readCommandMaterials(
   const states = new Map<string, GitRead>();
   const unique = randomUUID();
   const reader = () => new MaterialReader(target, roots, baseline, states, unique);
+  // One limit for all the waiting, on top of the one each question to Git has.
+  const limit = AbortSignal.timeout(limitMs);
+  const stop = signal ? AbortSignal.any([signal, limit]) : limit;
+  const stopped = new Promise<void>((done) => {
+    if (stop.aborted) done();
+    else stop.addEventListener('abort', () => done(), { once: true });
+  });
   for (let round = 0; ; round++) {
     const current = reader();
     const materials = current.read();
     if (current.missing.size === 0 || round === MAX_ROUNDS)
       return { ...materials, isCurrent: () => reader().read().digest === materials.digest };
-    await Promise.all(
+    const readAll = Promise.all(
       [...current.missing].map(async (folder) => {
         // What cannot be asked stays unknown, and what is not compared is nobody's.
-        const read = await readGitState(folder, target.env).catch(() => null);
+        const read = await readGitState(folder, target.env, undefined, stop).catch(() => null);
         states.set(folder, read);
-        if (read?.state) await baseline?.prepare?.(read.state).catch(() => undefined);
+        if (read?.state && !stop.aborted)
+          await baseline?.prepare?.(read.state, stop).catch(() => undefined);
       }),
     );
+    await Promise.race([readAll, stopped]);
+    if (stop.aborted) {
+      // Nothing is confirmed: a repository may have been read and not yet compared.
+      const cut = reader().read();
+      const marks = [...new Set([...cut.marks, 'opaque' as const])].sort();
+      return { ...cut, marks, isCurrent: () => false };
+    }
   }
 }
 

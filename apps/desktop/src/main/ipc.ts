@@ -7506,6 +7506,7 @@ export class IpcRouter {
       },
       roots,
       this.gitBaselines.of(turnId),
+      signal === undefined ? {} : { signal },
     );
     const words = readWords();
     const said = digestOf(words);

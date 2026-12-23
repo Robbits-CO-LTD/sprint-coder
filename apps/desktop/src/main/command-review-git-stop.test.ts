@@ -1,0 +1,98 @@
+import * as childProcess from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readCommandMaterials } from './command-review-materials';
+
+/** While set, every question to Git goes to a process that never answers. */
+const hung = vi.hoisted(() => ({ on: false, children: [] as unknown[] }));
+vi.mock('node:child_process', async (original) => {
+  const real = await original<typeof childProcess>();
+  return {
+    ...real,
+    spawn: (...asked: Parameters<typeof real.spawn>) => {
+      if (!hung.on) return real.spawn(...asked);
+      const child = real.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], asked[2]!);
+      hung.children.push(child);
+      return child;
+    },
+  };
+});
+
+const env = process.env as Record<string, string>;
+let root: string;
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'review-stop-'));
+  childProcess.execFileSync('git', ['init', '-q', root]);
+  childProcess.execFileSync('git', [
+    '-C',
+    root,
+    'remote',
+    'add',
+    'origin',
+    'https://github.com/me/app.git',
+  ]);
+});
+afterEach(() => {
+  hung.on = false;
+  hung.children = [];
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+});
+
+const collect = async (
+  options: Parameters<typeof readCommandMaterials>[3],
+  prepare?: () => Promise<void>,
+) => {
+  const started = performance.now();
+  const materials = await readCommandMaterials(
+    { executable: '/bin/zsh', argv: [], shellLine: 'git push origin main', cwd: root, env },
+    [root],
+    prepare && { get: () => undefined, made: () => false, prepare },
+    options,
+  );
+  return { materials, took: performance.now() - started };
+};
+const forever = () => new Promise<void>(() => {});
+const ended = () =>
+  vi.waitFor(() => {
+    for (const child of hung.children as childProcess.ChildProcess[])
+      expect(child.signalCode).toBe('SIGKILL');
+  });
+
+describe('collecting what the review reads', () => {
+  it('ends at its limit when Git hangs, unconfirmed, and ends the Git it started', async () => {
+    hung.on = true;
+    const { materials, took } = await collect({ limitMs: 300 });
+    expect(materials.marks).toContain('opaque');
+    expect(materials.isCurrent()).toBe(false);
+    expect(took).toBeLessThan(1500);
+    expect(hung.children.length).toBeGreaterThan(0);
+    await ended();
+  });
+
+  it('ends at its limit when the baseline is never ready', async () => {
+    const { materials, took } = await collect({ limitMs: 1500 }, forever);
+    expect(materials.marks).toContain('opaque');
+    expect(materials.isCurrent()).toBe(false);
+    expect(took).toBeLessThan(3000);
+  });
+
+  it.each(['Git', 'the baseline'])('ends at once on a stop while %s hangs', async (what) => {
+    hung.on = what === 'Git';
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(), 100);
+    const { materials, took } = await collect(
+      { signal: stop.signal },
+      what === 'Git' ? undefined : forever,
+    );
+    expect(materials.marks).toContain('opaque');
+    expect(took).toBeLessThan(1000);
+    await ended();
+  });
+
+  it('reads as ever within the limit', async () => {
+    const { materials } = await collect({ signal: new AbortController().signal });
+    expect(materials.marks).not.toContain('opaque');
+  });
+});

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
@@ -47,7 +48,7 @@ export type GitBaseline = Readonly<{
   /** Whether it is the address of a repository the user had made in this Turn. */
   made?(url: string): boolean;
   /** Has the settings the user's Turn began with read, where that was not done yet. */
-  prepare?(state: GitState): Promise<void>;
+  prepare?(state: GitState, signal?: AbortSignal): Promise<void>;
 }>;
 
 const MAX_BYTES = 2 * 1024 * 1024;
@@ -104,6 +105,8 @@ type Environment = Readonly<Record<string, string>>;
 type Answer = Readonly<{ code: number | null; out: string; error: string }>;
 let asking = 0;
 const waiting: (() => void)[] = [];
+/** The stop of whoever a reading is for: its questions end with it. */
+const stopped = new AsyncLocalStorage<AbortSignal | undefined>();
 
 /** Null when Git did not answer in time, twice. */
 async function ask(
@@ -124,6 +127,8 @@ async function ask(
 
 const askOnce = (git: string, args: readonly string[], cwd: string, env: Environment) =>
   new Promise<Answer | null>((settle) => {
+    const signal = stopped.getStore();
+    if (signal?.aborted) return settle(null);
     const child = spawn(git, args, {
       cwd,
       env,
@@ -141,6 +146,11 @@ const askOnce = (git: string, args: readonly string[], cwd: string, env: Environ
       settle(null);
     };
     const timer = setTimeout(stop, MAX_ASK_MS);
+    signal?.addEventListener('abort', stop);
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+    };
     const keep = (chunks: Buffer[]) => (data: Buffer) => {
       size += data.length;
       if (size > MAX_ANSWER_BYTES) stop();
@@ -149,11 +159,11 @@ const askOnce = (git: string, args: readonly string[], cwd: string, env: Environ
     child.stdout.on('data', keep(out));
     child.stderr.on('data', keep(error));
     child.once('error', () => {
-      clearTimeout(timer);
+      done();
       settle(null);
     });
     child.once('close', (code) => {
-      clearTimeout(timer);
+      done();
       settle({ code, out: Buffer.concat(out).toString(), error: Buffer.concat(error).toString() });
     });
   });
@@ -184,12 +194,13 @@ const indexOf = (read: GitRead) =>
 
 /**
  * What Git says of the repository `folder` is in. `since`: null too when a setting or a hook changed
- * after that moment.
+ * after that moment. `signal` ends the Git started for this reading.
  */
 export async function readGitState(
   folder: string,
   environment: Environment,
   since?: number,
+  signal?: AbortSignal,
 ): Promise<GitRead> {
   const key = sha256(JSON.stringify([folder, environment]));
   const kept = lastRead.get(key);
@@ -197,7 +208,7 @@ export async function readGitState(
     return since !== undefined && changedSince(kept.read.files, since) ? null : kept.read;
   for (let left = 2; left > 0; left--) {
     const started = Date.now();
-    const read = await readOnce(folder, environment);
+    const read = await stopped.run(signal, () => readOnce(folder, environment));
     if (read === null) return null;
     if (since !== undefined && changedSince(read.files, since))
       return unread('a file changed after the Turn began');

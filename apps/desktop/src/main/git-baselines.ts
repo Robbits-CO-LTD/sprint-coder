@@ -87,7 +87,7 @@ export class GitBaselines implements GitBaseline {
     return {
       get: (repository) => this.get(repository),
       made: (url) => this.made(url),
-      prepare: (state) => this.compareNow(turnId, state),
+      prepare: (state, signal) => this.compareNow(turnId, state, signal),
     };
   }
 
@@ -95,12 +95,17 @@ export class GitBaselines implements GitBaseline {
    * Compares this one repository now: among many it may not have had its turn yet, and Git may not
    * have answered as the Turn began. Files that did not change since then still tell.
    */
-  private async compareNow(turnId: string, { folder, commonDir }: GitState): Promise<void> {
+  private async compareNow(
+    turnId: string,
+    { folder, commonDir }: GitState,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const turn = this.turns.get(turnId);
     if (turn === undefined) return;
     await turn.open;
     if (!turn.repositories.has(commonDir)) {
-      const read = await readGitState(folder, await this.environmentFor(turn.roots), turn.since);
+      const env = await this.environmentFor(turn.roots);
+      const read = await readGitState(folder, env, turn.since, signal);
       if (read?.state && !turn.settling) this.compare(turn, read.state);
     }
     await turn.repositories.get(commonDir)?.catch(() => {});

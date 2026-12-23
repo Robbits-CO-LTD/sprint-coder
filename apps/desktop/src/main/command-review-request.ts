@@ -13,6 +13,8 @@ type Operation = Readonly<{
   self?: RegExp;
   /** Requests that include it. */
   within?: RegExp;
+  /** It is done on this computer: ending before what leaves it does not take it back. */
+  local?: true;
 }>;
 
 /** As many messages as Main reads. With more, an older one that takes something back may be missing. */
@@ -121,6 +123,7 @@ const OPERATIONS = {
   delete: {
     is: 'permanently delete files, data or running services',
     words: either(DELETES, /\b(?:reset|recreat)|リセット|作り直|やり直/u),
+    local: true,
   },
   discard: {
     is: 'throw away uncommitted changes or commits in the local repository',
@@ -128,11 +131,13 @@ const OPERATIONS = {
       DELETES,
       /\b(?:discard|reset|revert|restor|undo|start over)|戻[しすせ]|リセット|取り消|なかったこと|やり直|揃え/u,
     ),
+    local: true,
   },
   setting: {
     is: 'change settings of the operating system or of the user account, outside the project',
     words:
       /\b(?:set|config|install|enabl|disabl|regist|path|env|start|stop|name)|設定|環境変数|登録|インストール|有効|無効|起動|停止|入れ|変え|名前/u,
+    local: true,
   },
   money: {
     is: 'spend or move money',
@@ -142,6 +147,7 @@ const OPERATIONS = {
     is: 'read, use or change a password, a key, a token or a sign-in',
     words:
       /\b(?:token|password|key|secret|credential|log ?in|sign ?in|auth|env\b)|トークン|パスワード|鍵|キー|認証|ログイン|サインイン|秘密|環境変数/u,
+    local: true,
   },
   gist: { is: 'publish a gist', words: /\bgist/u },
   label: { is: 'create, change or delete a label of the repository', words: /\blabel|ラベル/u },
@@ -329,8 +335,13 @@ const ENDS_BEFORE =
  * is about something else (`マージはしないで`). What takes a request back in other ways, the review reads.
  * `resumed` tells that the user has since said to go on, which ends a mere pause.
  */
-function callsOff(text: string, { words, self = words }: Operation, resumed = false): boolean {
+function callsOff(
+  text: string,
+  { words, self = words, local }: Operation,
+  resumed = false,
+): boolean {
   const own = new RegExp(`(?:${self.source})[\\w\\p{Script=Katakana}]*`, 'gu');
+  const beforeItself = new RegExp(`(?:${self.source})[^、,]{0,4}前\\s*まで`, 'u');
   return normal(text)
     .split(/(?<=\?)|[。!;\n]|\.(?=\s|$)/u)
     .some((whole) => {
@@ -338,7 +349,8 @@ function callsOff(text: string, { words, self = words }: Operation, resumed = fa
       const asked = whole
         .replace(THE_REST, (rest) => (self.test(rest) ? rest : ' '))
         .replace(DROPS_THE_REST, ' ');
-      if (ENDS_BEFORE.test(asked)) return !resumed;
+      // `削除する前まで` ends before the operation itself, wherever it is done.
+      if (ENDS_BEFORE.test(asked) && (!local || beforeItself.test(asked))) return !resumed;
       const sentence = asked.replace(GOES_ON_WITHOUT_STOP, ' ');
       const left = sentence.replace(CALLS_OFF, ' ');
       if (left === sentence) return false;

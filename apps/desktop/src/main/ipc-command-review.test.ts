@@ -120,6 +120,10 @@ afterEach(async ({ task }) => {
   rmSync(base, { recursive: true, force: true });
 });
 
+/** Git is read before the card: with other tests running that may take more than the default 1 s. */
+const cardShown = (h: { cards: unknown[] }) =>
+  vi.waitFor(() => expect(h.cards).toHaveLength(1), { timeout: 10_000 });
+
 /** The production path from the call to just before the process, which is never started here. */
 function setup(text: string, generate: Generate | null, preset: 'auto' | 'ask' | 'full' = 'auto') {
   const persistence = new SqlitePersistenceClient(join(base, `${open.length}.sqlite3`));
@@ -386,7 +390,7 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
     const stop = new AbortController();
     const pending = h.run('git push --force', { signal: stop.signal });
     const outcome = expect(pending).rejects.toThrow();
-    await vi.waitFor(() => expect(h.cards).toHaveLength(1));
+    await cardShown(h);
     expect(h.ran).toEqual([]);
     // Auto decided nothing, so it records no row of its own.
     expect(h.decisions()).toEqual([]);
@@ -398,7 +402,7 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
   it('runs what the person allowed on the card, whatever they said while it was open', async () => {
     const h = setup('git push --force して', asRequested('push --force'));
     const done = h.run('git push --force');
-    await vi.waitFor(() => expect(h.cards).toHaveLength(1));
+    await cardShown(h);
     h.persistence.queueInput(h.task.id, '次は README も直して', 'more');
     h.allowOnCard();
     await done;
@@ -419,7 +423,7 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
       const h = setup('git push --force して', asRequested('push --force'));
       h.beforeStart.run = () => void change(h);
       const outcome = expect(h.run('git push --force')).rejects.toThrow('実行していません');
-      await vi.waitFor(() => expect(h.cards).toHaveLength(1));
+      await cardShown(h);
       h.allowOnCard();
       await outcome;
       expect(h.ran).toEqual([]);
@@ -821,7 +825,7 @@ it('leaves Ask as it was: a card, and no review', async () => {
   const h = setup('push して', async () => reply(), 'ask');
   const stop = new AbortController();
   const outcome = expect(h.run('git push', { signal: stop.signal })).rejects.toThrow();
-  await vi.waitFor(() => expect(h.cards).toHaveLength(1));
+  await cardShown(h);
   stop.abort(new Error('Stop'));
   await outcome;
   expect(h.model).not.toHaveBeenCalled();
@@ -849,7 +853,7 @@ it('leaves Linux as it was in Auto: a card, and no review', async () => {
   } as never;
   const stop = new AbortController();
   const outcome = expect(h.run('git push', { signal: stop.signal })).rejects.toThrow();
-  await vi.waitFor(() => expect(h.cards).toHaveLength(1));
+  await cardShown(h);
   stop.abort(new Error('Stop'));
   await outcome;
   expect(h.model).not.toHaveBeenCalled();

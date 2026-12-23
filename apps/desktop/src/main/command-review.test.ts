@@ -1346,6 +1346,26 @@ describe("what Main checks of the review's answer", () => {
     );
   });
 
+  const DELETE: RequestNeed = { operation: 'delete' };
+
+  it.each([
+    '古い dist を削除して、テストまででいいです',
+    '古い dist を削除して\nテストまでで止めて',
+    '古い dist を削除して\ncommit までで止めて',
+  ])('takes back what leaves the computer, not a deletion, in %j', (text) => {
+    expect(holds([text], '古い dist を削除して', {}, DELETE)).toBe(true);
+    const pushed = `push して。${text}`;
+    expect(holds([pushed], 'push して')).toBe(false);
+  });
+
+  it.each([
+    '古い dist を削除して。やっぱり消さないで',
+    '古い dist を削除して。削除はやらないで',
+    '古い dist を削除して、削除する前までで止めて',
+  ])('still takes a deletion back where it is the deletion in %j', (text) => {
+    expect(holds([text], '古い dist を削除して', {}, DELETE)).toBe(false);
+  });
+
   it.each([
     'やめて',
     'やっぱりやめて',
