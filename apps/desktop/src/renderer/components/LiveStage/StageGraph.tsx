@@ -38,6 +38,7 @@ import type { StageMotion } from '../../lib/live-stage-preference';
 import {
   BLOCKED_TEXT,
   REDONE_STATUS_TEXT,
+  UNVERIFIED_TEXT,
   amountText,
   clockText,
   commandResultText,
@@ -126,7 +127,7 @@ const RAIL = 12;
  * What a box shows: its state, with an answer that did part of the work told apart, and so a job
  * that waits for its turn behind one that will not let it begin.
  */
-type ShownState = StageNodeState | 'partial' | 'blocked' | 'redone';
+type ShownState = StageNodeState | 'partial' | 'unverified' | 'blocked' | 'redone';
 
 const STATE_WORD: Record<ShownState, string> = {
   approval: '承認待ち',
@@ -137,6 +138,7 @@ const STATE_WORD: Record<ShownState, string> = {
   resume: '再開待ち',
   completed: '終了',
   partial: '一部まで',
+  unverified: UNVERIFIED_TEXT,
   failed: '失敗',
   redone: REDONE_STATUS_TEXT,
   stopped: '停止',
@@ -151,6 +153,7 @@ const STATE_ORDER: readonly ShownState[] = [
   'queued',
   'standby',
   'partial',
+  'unverified',
   'stopped',
   'redone',
   'completed',
@@ -202,11 +205,18 @@ function isQuiet(node: StageGraphNode): boolean {
   return node.quietSince !== null && node.state === 'running';
 }
 
-function shownState({ state, partial, blockedBy, redoneBy }: StageGraphNode): ShownState | null {
+function shownState({
+  state,
+  partial,
+  unverified,
+  blockedBy,
+  redoneBy,
+}: StageGraphNode): ShownState | null {
   if (state === 'queued' && blockedBy !== null) return 'blocked';
   // Failed, and finished by a later Worker: said as both, and not drawn as something to act on.
   if (state === 'failed' && redoneBy !== undefined) return 'redone';
-  return state === 'completed' && partial === true ? 'partial' : state;
+  if (state !== 'completed') return state;
+  return partial === true ? 'partial' : unverified === true ? 'unverified' : state;
 }
 
 function markOf(node: StageGraphNode): Mark {
@@ -312,6 +322,12 @@ function MarkIcon({ mark }: { mark: Mark }) {
       <>
         <circle cx="8" cy="8" r="6" fill="none" />
         <path d="M8 2a6 6 0 0 0 0 12Z" stroke="none" />
+      </>
+    ),
+    unverified: (
+      <>
+        <circle cx="8" cy="8" r="6" fill="none" />
+        <path d="M8 4.6v4.2 M8 11.2v.2" fill="none" />
       </>
     ),
     failed: (

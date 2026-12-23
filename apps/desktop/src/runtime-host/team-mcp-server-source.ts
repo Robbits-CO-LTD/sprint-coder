@@ -194,7 +194,7 @@ const TOOLS = [
   },
   {
     name: 'team_assign_task',
-    description: 'Assign a formal task with explicit completion criteria. Returns an execution ID immediately; queued is not a failure. A Manager delegating child file edits needs writeCapable: true at hire and access: workspace-write assigned to the Manager itself. Research-only Managers can remain read-only.',
+    description: 'Assign a formal task with explicit completion criteria. Returns an execution ID immediately; queued is not a failure. Workers can only read, search and write files: they cannot run commands (syntax checks, tests, builds) or check a screen (unless given desktop control). Put only what reading and writing files can satisfy in doneCriteria, and run such checks yourself after integration. A Manager delegating child file edits needs writeCapable: true at hire and access: workspace-write assigned to the Manager itself. Research-only Managers can remain read-only.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -211,7 +211,7 @@ const TOOLS = [
   {
     name: 'team_assign_tasks',
     description:
-      'Assign formal tasks to many Workers in one call (1-${TEAM_ASSIGN_TASKS_MAX}). Use this instead of repeated team_assign_task calls when assigning several Workers, so they all start together. Each assignment is checked like team_assign_task and succeeds or fails on its own: read results[].ok, fix the cause, then retry only the failed ones. If many long objectives do not fit in one call, split them into several smaller calls. A Manager delegating child file edits needs writeCapable: true at hire and access: workspace-write assigned to the Manager itself. Research-only Managers can remain read-only.',
+      'Assign formal tasks to many Workers in one call (1-${TEAM_ASSIGN_TASKS_MAX}). Use this instead of repeated team_assign_task calls when assigning several Workers, so they all start together. Each assignment is checked like team_assign_task and succeeds or fails on its own: read results[].ok, fix the cause, then retry only the failed ones. If many long objectives do not fit in one call, split them into several smaller calls. Workers can only read, search and write files: they cannot run commands (syntax checks, tests, builds) or check a screen (unless given desktop control). Put only what reading and writing files can satisfy in doneCriteria, and run such checks yourself after integration. A Manager delegating child file edits needs writeCapable: true at hire and access: workspace-write assigned to the Manager itself. Research-only Managers can remain read-only.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -240,7 +240,7 @@ const TOOLS = [
   {
     name: 'team_assign_mission',
     description:
-      'Create a durable 2-12 step Mission for longer coding work. Steps run in order and each step has its own Worker, completion criteria, and access mode. A Manager delegating child file edits needs writeCapable: true at hire and access: workspace-write assigned to the Manager itself. Research-only Managers can remain read-only.',
+      'Create a durable 2-12 step Mission for longer coding work. Steps run in order and each step has its own Worker, completion criteria, and access mode. Workers can only read, search and write files: they cannot run commands (syntax checks, tests, builds) or check a screen (unless given desktop control). Put only what reading and writing files can satisfy in doneCriteria, and run such checks yourself after integration. A Manager delegating child file edits needs writeCapable: true at hire and access: workspace-write assigned to the Manager itself. Research-only Managers can remain read-only.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -373,7 +373,7 @@ const TOOLS = [
   {
     name: 'team_wait_reports',
     description:
-      'Wait for and collect new reports from dispatched Workers (waits up to 60 seconds for at least one). Call again if you are still waiting on more Workers to report.',
+      'Wait for and collect new reports from dispatched Workers (waits up to 60 seconds for at least one). Call again if you are still waiting on more Workers to report. A succeeded report with a worker-unverified-criteria verification is finished work with criteria nobody has checked yet: check them yourself on the integrated files before you call the work complete.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {

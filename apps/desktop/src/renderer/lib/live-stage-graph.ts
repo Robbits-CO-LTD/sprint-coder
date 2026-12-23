@@ -104,6 +104,8 @@ export type StageGraphNode = {
    * that Worker's name. The node stays `failed`.
    */
   redoneBy?: string;
+  /** Set on a `completed` node with a done criterion its Worker had no tool to check. */
+  unverified?: true;
   assignedAt: number | null;
   startedAt: number | null;
   endedAt: number | null;
@@ -678,6 +680,7 @@ function laneNode(lane: LiveStageLane, stage: LiveStage, parentId: string | null
     state: withApproval(laneState(lane), approvalIds),
     ...(lane.partial === true ? { partial: true } : {}),
     ...redoneBy(lane, stage),
+    ...(lane.unverified === undefined ? {} : { unverified: true }),
     startedAt: lane.startedAt,
     endedAt: lane.endedAt,
     line: lane.latest,
@@ -719,6 +722,7 @@ function jobNode(
     role: lane?.role ?? null,
     state: withApproval(known.state, approvalIds),
     ...(known.state === 'failed' ? redoneBy(lane, stage) : {}),
+    ...(execution.unverifiedCriteria === undefined ? {} : { unverified: true }),
     assignedAt: epoch(execution.assignedAt),
     startedAt: epoch(execution.startedAt),
     endedAt: isTerminalExecutionState(execution.state) ? epoch(execution.completedAt) : null,
@@ -1298,7 +1302,13 @@ export function stageGroupMembers(graph: StageGraph, box: StageGraphBox): StageG
     .map(({ item }) => item);
 }
 
-function urgency({ state, partial, redoneBy: redone, quietSince }: StageGraphNode): number {
+function urgency({
+  state,
+  partial,
+  unverified,
+  redoneBy: redone,
+  quietSince,
+}: StageGraphNode): number {
   if (state === 'approval') return 0;
   if (quietSince !== null) return 1;
   const order: (StageNodeState | null)[] = [
@@ -1313,7 +1323,8 @@ function urgency({ state, partial, redoneBy: redone, quietSince }: StageGraphNod
   ];
   // A failure made good by a later Worker asks for nobody's eyes first.
   const settled =
-    (state === 'completed' && partial === true) || (state === 'failed' && redone !== undefined);
+    (state === 'completed' && (partial ?? unverified) === true) ||
+    (state === 'failed' && redone !== undefined);
   return 2 + order.indexOf(settled ? 'stopped' : state);
 }
 

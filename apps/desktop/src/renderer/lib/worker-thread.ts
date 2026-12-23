@@ -72,10 +72,12 @@ export function workStepIcon(step: WorkerActivityEntry): WorkStepIcon {
 
 /**
  * Whether the execution has something the user must see without opening the details: a resume it
- * is waiting for, a wait that explains why the Worker is idle, a failure, or an isolation alert.
+ * is waiting for, a wait that explains why the Worker is idle, a failure, an isolation alert, or a
+ * done criterion nobody has checked.
  */
 export function executionNeedsAttention(execution: TeamExecutionSummary | null): boolean {
   if (execution === null) return false;
+  if ((execution.unverifiedCriteria?.length ?? 0) > 0) return true;
   const isolation = execution.isolation ?? null;
   if (isolation !== null) {
     if (isolation.reason !== null) return true;

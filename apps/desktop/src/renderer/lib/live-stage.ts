@@ -186,6 +186,8 @@ export type LiveStageLane = {
    * ended, and is neither a failure nor the whole of the work.
    */
   partial?: true;
+  /** On a `completed` lane, how many done criteria its Worker had no tool to check. */
+  unverified?: number;
   /**
    * Set on a `waiting` lane whose job cannot begin as the plan stands: a job it waits for, or one
    * further back, failed or was canceled (`blockedExecutions`). It waits for no turn of its own.
@@ -437,6 +439,10 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
     const recorded = stuck && standing === 'completed' ? ('waiting' as const) : standing;
     const status =
       recorded === 'running' && waitingLanes.has(worker.id) ? ('waiting' as const) : recorded;
+    const unverified = own.reduce(
+      (total, { unverifiedCriteria }) => total + (unverifiedCriteria?.length ?? 0),
+      0,
+    );
     const activities = activitiesByWorker.get(worker.id) ?? [];
     const stoppedAt = workerStoppedAt(worker, activities);
     const startedAt = min([
@@ -459,6 +465,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       model: worker.requestedModel,
       status,
       ...(status === 'completed' && direct?.answer?.status === 'partial' ? { partial: true } : {}),
+      ...(status === 'completed' && unverified > 0 ? { unverified } : {}),
       ...(status === 'waiting' && stuck ? { blocked: true } : {}),
       startedAt,
       endedAt: !hasEnded(status)
@@ -820,9 +827,24 @@ function workerStatus(
   return executionStatus(execution, parked);
 }
 
-/** A note in brackets at the end of a goal that says only that the job was given again. */
+/**
+ * A note in brackets at the end of a goal that says only that the job was given again. The whole
+ * note has to be such words: one that also narrows the job (「後任は当たり判定を除く」) stays part
+ * of the goal.
+ */
 const REPLACEMENT_NOTE =
-  /\s*[（(][^（）()]*(?:前任|後任|交代|引き継|やり直|出し直|再割り当て|replac|retry|redo)[^（）()]*[）)]$/iu;
+  /\s*[（(]\s*(?:(?:(?:前任|前の担当)者?(?:の|が)?)?(?:失敗|停止|中断)?(?:した|による|により|に伴う|のため)?の?(?:後任|交代|引き継ぎ|やり直し|出し直し|再割り当て)|(?:replacement|retry|redo)(?: (?:for|of|after) (?:the |a )?(?:failed|previous) (?:worker|attempt|job))?)\s*[）)]$/iu;
+
+/**
+ * Whether two jobs were given in the same words. A preview that was cut short does not tell: the
+ * words after the cut may differ.
+ */
+function sameInstruction(a: TeamExecutionSummary, b: TeamExecutionSummary): boolean {
+  return (
+    a.id === b.id ||
+    (a.instructionPreview === b.instructionPreview && !a.instructionPreview.endsWith('…'))
+  );
+}
 
 /**
  * The failed Workers whose work a later Worker finished, each with the Worker that finished it.
@@ -853,8 +875,7 @@ export function redoneWorkers(
       const goal = goalOf(worker);
       // Of a Worker that had other jobs too, the goal does not say which of them failed.
       const onlyThis = own.every(
-        ({ state, instructionPreview }) =>
-          state === 'failed' && instructionPreview === job?.instructionPreview,
+        (one) => one.state === 'failed' && job !== null && sameInstruction(one, job),
       );
       return job === null || at === null || goal === '' || !onlyThis
         ? []
