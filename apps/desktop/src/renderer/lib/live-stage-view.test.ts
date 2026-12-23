@@ -515,3 +515,13 @@ describe('work the app has not gone on with yet', () => {
     },
   );
 });
+
+describe('the right end of the time axis of work that is over', () => {
+  it('is called the end, or nothing where no record says when it ended', () => {
+    const start = new Date(2026, 11, 22, 20, 24).getTime();
+    const texts = (endWord: string) =>
+      axisLabels(start, start + 47 * MINUTE, 200, endWord).map(({ text }) => text);
+    expect(texts('終了')).toEqual(['20:24 開始', '終了 21:11']);
+    expect(texts('')).toEqual(['20:24 開始', '21:11']);
+  });
+});

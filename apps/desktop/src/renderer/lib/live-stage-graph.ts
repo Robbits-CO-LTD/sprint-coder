@@ -26,7 +26,7 @@ import {
   latestExecutionForWorker,
   type TeamQueueReason,
 } from './team-execution-display';
-import { workerReportText } from './worker-thread';
+import { finalReportText } from './worker-thread';
 
 // The live stage as a picture of how the work hangs together: who handed what to whom, what waits
 // for what, and what came back. Like the stage itself it holds recorded facts only. Every line
@@ -953,7 +953,7 @@ function againLine(execution: TeamExecutionSummary): string | null {
 }
 
 function reportLine(content: string): string | null {
-  return titleOf(workerReportText(content)).slice(0, LINE_CHARS) || null;
+  return titleOf(finalReportText(content)).slice(0, LINE_CHARS) || null;
 }
 
 /** What an answer that did part of the work reported, said to be that. Null for any other. */

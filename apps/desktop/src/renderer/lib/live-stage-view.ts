@@ -121,7 +121,16 @@ export function axisLabelBox(
  * another, or leave the track, is shortened or left out, so whatever the length of the work and
  * the width of the window, no two of them overlap. The start is also in the stage's heading.
  */
-export function axisLabels(start: number, end: number, trackWidth: number): AxisLabel[] {
+export function axisLabels(
+  start: number,
+  end: number,
+  trackWidth: number,
+  /**
+   * What the right end is said to be: the present while work goes on, `終了` at a recorded end,
+   * and nothing but the time where no record says when the work ended.
+   */
+  endWord = 'いま',
+): AxisLabel[] {
   const placed: { label: AxisLabel; left: number; right: number }[] = [];
   const place = (label: AxisLabel): boolean => {
     const { left, right } = axisLabelBox(label, trackWidth);
@@ -138,7 +147,7 @@ export function axisLabels(start: number, end: number, trackWidth: number): Axis
   const span = axisSpan(start, end);
   const now = {
     kind: 'now',
-    text: `いま ${clockText(end)}`,
+    text: endWord === '' ? clockText(end) : `${endWord} ${clockText(end)}`,
     fraction: (end - start) / span,
   } as const;
   // Left of the present's line where there is room, right of it in the work's first minutes.
@@ -181,14 +190,17 @@ export function fileWord({ deleted }: Pick<LiveStageArtifact, 'deleted'>): strin
 }
 
 /** Whether there may be more changed files than `counts.files`. */
-export function filesAtLeast({ unnamedFiles }: LiveStage): boolean {
-  return unnamedFiles.some(({ atLeast }) => atLeast);
+export function filesAtLeast({ unnamedFiles, counts }: LiveStage): boolean {
+  return (
+    counts.filesAtLeast === true ||
+    unnamedFiles.some(({ atLeast, unmerged }) => atLeast && unmerged !== true)
+  );
 }
 
 /** Everything that has arrived, the files that are only counted included. */
 export function arrivedText(stage: LiveStage, unit = ''): string {
-  const unnamed = stage.unnamedFiles.reduce((sum, { count }) => sum + count, 0);
-  return amountText(stage.artifacts.length + unnamed, filesAtLeast(stage), unit);
+  const { files, checks, images } = stage.counts;
+  return amountText(files + checks + images, filesAtLeast(stage), unit);
 }
 
 /** The line under a list of files for those its record counts without naming. */
