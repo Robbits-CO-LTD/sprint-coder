@@ -14,6 +14,7 @@ import {
   type ReactNode,
   type WheelEvent,
 } from 'react';
+import { TEAM_CHECK_TEXT } from '../../lib/team-check';
 import { createPortal } from 'react-dom';
 import type { LiveStageApproval } from '../../lib/live-stage';
 import {
@@ -242,6 +243,9 @@ function stateWord(node: StageGraphNode, now: number): string {
       : artifactWord(node.artifact);
   const state = shownState(node);
   if (state === null) return '記録なし';
+  // 検査を通った物と、直す所がある物だけ、箱の言葉を変える。ほかは詳細に書く。
+  if (state === 'completed' && node.check === 'passed') return '確認済み';
+  if (state === 'completed' && node.check === 'needs_fix') return TEAM_CHECK_TEXT.needs_fix;
   if (node.state === 'approval' && node.approvalIds.length > 1)
     return `承認待ち ${node.approvalIds.length}件`;
   if (isQuiet(node) && node.quietSince !== null) {
@@ -980,6 +984,11 @@ function Detail({
       {shownState(node) === 'redone' && (
         <p className="sg-line" data-testid="stage-graph-redone">
           この後、{node.redoneBy} がやり直して完了しました。
+        </p>
+      )}
+      {node.check !== undefined && (
+        <p className="sg-line" data-testid="stage-graph-check">
+          確認: {TEAM_CHECK_TEXT[node.check]}
         </p>
       )}
       {line !== null && <p className="sg-line">{line}</p>}

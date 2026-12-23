@@ -11,6 +11,9 @@ export const TEAM_EXPECTED_MINUTES_DESCRIPTION =
 /** `dependsOn`（任意）の説明。API と CLI の道具の両方で使う。 */
 export const TEAM_DEPENDS_ON_DESCRIPTION =
   'Optional. Work that must complete first; this one waits and then starts by itself. kind: artifact, same-place, or order (record only, never waits). In team_assign_tasks, assignment is the 0-based index in the same call instead of executionId.';
+/** `reviewOfExecutionId`（任意）の説明。API と CLI の道具の両方で使う。 */
+export const TEAM_REVIEW_OF_DESCRIPTION =
+  'Optional ID of completed workspace-write work to check. Assign it read-only to a Worker other than its author.';
 
 /** The most bytes of unparsed request the Team MCP bridge holds before it drops the connection. */
 export const TEAM_BRIDGE_MAX_REQUEST_BYTES = 1024 * 1024;

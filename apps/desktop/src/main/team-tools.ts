@@ -70,6 +70,7 @@ import {
   TEAM_CORE_MCP_TOOL_NAMES,
   TEAM_DEPENDS_ON_DESCRIPTION,
   TEAM_EXPECTED_MINUTES_DESCRIPTION,
+  TEAM_REVIEW_OF_DESCRIPTION,
 } from '../runtime-host/team-mcp-tool-contract';
 
 const teamToolDefinition = (
@@ -222,6 +223,7 @@ export const TEAM_ASSIGN_TASK_TOOL = teamToolDefinition(
     expectedMinutes: EXPECTED_MINUTES_PROPERTY,
     dependsOn: dependsOnProperty(false),
     exclusive: EXCLUSIVE_PROPERTY,
+    reviewOfExecutionId: { type: 'string' },
   },
   ['workerId', 'objective', 'doneCriteria'],
 );
@@ -244,6 +246,7 @@ export const TEAM_ASSIGN_TASKS_TOOL = teamToolDefinition(
           expectedMinutes: EXPECTED_MINUTES_PROPERTY,
           dependsOn: dependsOnProperty(true),
           exclusive: EXCLUSIVE_PROPERTY,
+          reviewOfExecutionId: { type: 'string' },
         },
         required: ['workerId', 'objective', 'doneCriteria'],
         additionalProperties: false,
@@ -378,7 +381,7 @@ export const TEAM_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   team_list_models:
     '利用可能なConnectionとモデルをsource付き能力情報で検索します。Worker雇用前の選定に使います。続きはnextCursorをそのままcursorに渡します。cursorのエラーが返ったら、cursorを省略して先頭からやり直します。',
   team_hire_worker: `自分の直下にWorkerまたはManagerを雇用します。leafはagentKind=workerかつmanagerPolicyなし、ManagerはagentKind=managerかつmaxDelegationLevelsを自分より下へ許可する相対段数で指定します。${MANAGER_WRITE_REQUIREMENTS}`,
-  team_assign_task: `自分の直下Workerへtaskを割り当て、execution IDを返します。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS} expectedMinutes: ${TEAM_EXPECTED_MINUTES_DESCRIPTION} dependsOn: ${TEAM_DEPENDS_ON_DESCRIPTION} exclusive: ${TEAM_EXCLUSIVE_DESCRIPTION}`,
+  team_assign_task: `自分の直下Workerへtaskを割り当て、execution IDを返します。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS} expectedMinutes: ${TEAM_EXPECTED_MINUTES_DESCRIPTION} dependsOn: ${TEAM_DEPENDS_ON_DESCRIPTION} exclusive: ${TEAM_EXCLUSIVE_DESCRIPTION} reviewOfExecutionId: ${TEAM_REVIEW_OF_DESCRIPTION}`,
   team_assign_tasks: `複数の直下Workerへtaskを1回でまとめて割り当てます（1〜${TEAM_ASSIGN_TASKS_MAX}件）。複数のWorkerへ割り当てるときはteam_assign_taskを繰り返さずこれを使うと、全員が同時に動き始めます。各要素はteam_assign_taskと同じ検証を受けて個別に成否が決まるので、results[].okを確認し、原因を解消してから失敗した要素だけを出し直します。長い指示が多くて1回に収まらないときは、件数を減らして数回に分けます。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS} dependsOn: ${TEAM_DEPENDS_ON_DESCRIPTION}`,
   team_assign_mission: `10〜30分単位の2〜12工程を順番に実行する永続Missionを作成します。長時間のコーディングに使います。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS}`,
   team_resume_mission:
@@ -738,6 +741,7 @@ const assignArgsSchema = z
       .max(TEAM_DEPENDENCY_MAX)
       .optional(),
     exclusive: teamExclusiveResourceSchema.optional(),
+    reviewOfExecutionId: z.string().min(1).max(128).optional(),
   })
   .strict();
 const assignTasksArgsSchema = z
@@ -1415,6 +1419,9 @@ async function runTeamTool(
                 })),
               }),
           ...(request.exclusive === undefined ? {} : { exclusive: request.exclusive }),
+          ...(request.reviewOfExecutionId === undefined
+            ? {}
+            : { reviewOfExecutionId: request.reviewOfExecutionId }),
         };
         const execution =
           options.requesterAgentId === undefined
@@ -1521,6 +1528,9 @@ async function runTeamTool(
                   ),
                 }),
             ...(assignment.exclusive === undefined ? {} : { exclusive: assignment.exclusive }),
+            ...(assignment.reviewOfExecutionId === undefined
+              ? {}
+              : { reviewOfExecutionId: assignment.reviewOfExecutionId }),
           })),
           options.requesterAgentId ?? null,
           options.contextOwner,

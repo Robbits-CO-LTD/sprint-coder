@@ -23,6 +23,7 @@ import {
 } from './team-dependencies';
 import { UNVERIFIED_EVIDENCE_PREFIX, unverifiedCriteriaOf } from './team-worker-criteria';
 import { goalResumeText } from './goal-resume';
+import type { TeamReviewRecord } from './team-review';
 import { goalReportSchema, type GoalReport, PROJECT_FOLDER_LIMIT } from '@sprint-coder/contracts';
 import { secureLogger } from './secure-logger';
 import {
@@ -140,7 +141,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { COPYFILE_EXCL } from 'node:constants';
-import { basename, dirname, isAbsolute, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   chatMessageSchema,
@@ -1690,6 +1691,8 @@ const COMPUTER_USE_AUDIT_CANDIDATE_SQL = `
 
 /** 仕事の依存の表。ほかの変更と番号が重なった時は、ここだけを直す。 */
 const TEAM_DEPENDENCY_MIGRATION_VERSION = 121;
+/** 別の担当の検査の表を足す版。合流で番号が重なる時は、ここだけ直す。 */
+const TEAM_REVIEW_MIGRATION_VERSION = 123;
 
 const migrations = [
   {
@@ -5158,6 +5161,21 @@ const migrations = [
     `,
   },
   TEAM_EXCLUSIVE_MIGRATION,
+  {
+    // どの仕事がどの仕事の検査か。結果は検査の仕事の報告から読む。
+    version: TEAM_REVIEW_MIGRATION_VERSION,
+    checksum: `team-execution-review-v${TEAM_REVIEW_MIGRATION_VERSION}`,
+    sql: `
+      CREATE TABLE team_execution_reviews (
+        review_execution_id TEXT PRIMARY KEY REFERENCES team_executions(id) ON DELETE CASCADE,
+        target_execution_id TEXT NOT NULL REFERENCES team_executions(id) ON DELETE CASCADE,
+        target_revision INTEGER NOT NULL,
+        target_attempts INTEGER NOT NULL
+      );
+      CREATE INDEX team_execution_reviews_target_idx
+        ON team_execution_reviews(target_execution_id);
+    `,
+  },
 ];
 
 /**
@@ -6063,9 +6081,13 @@ export interface PersistenceClient {
     accessMode?: TeamMissionAccess;
     expectedMinutes?: number;
     dependencies?: readonly TeamDependencyInput[];
+    /** この仕事は、指した仕事の検査。 */
+    reviewOfExecutionId?: string;
     now: string;
     contextOwner?: { type: ContextSealOwnerType; id: string };
   }): TeamExecutionRecord;
+  /** Team の検査の仕事を、頼んだ順に返す。 */
+  listTeamExecutionReviews(teamId: string): readonly TeamReviewRecord[];
   getTeamExecution(executionId: string): TeamExecutionRecord;
   /** 見込みのある仕事が動いていた時間を足す。今ちょうど見込みを過ぎた時だけ true。 */
   addTeamExecutionWorkedTime(executionId: string, workedMs: number, now: string): boolean;
@@ -11267,6 +11289,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
     expectedMinutes?: number;
     dependencies?: readonly TeamDependencyInput[];
     exclusive?: TeamExclusiveResource;
+    reviewOfExecutionId?: string;
     now: string;
     contextOwner?: { type: ContextSealOwnerType; id: string };
   }): TeamExecutionRecord {
@@ -11336,6 +11359,8 @@ export class SqlitePersistenceClient implements PersistenceClient {
           )
           .run(id, executionId, kind, reason ?? null);
       }
+      if (input.reviewOfExecutionId !== undefined)
+        this.recordTeamExecutionReview(id, input.reviewOfExecutionId);
       this.recordTeamV2Activity({
         teamId: team.id,
         type: 'task_assigned',
@@ -11424,6 +11449,104 @@ export class SqlitePersistenceClient implements PersistenceClient {
             },
           ];
     });
+  }
+
+  /** 作る途中の検査の仕事を、対象に結び付ける。断る時は、仕事も作らない（同じ DB 処理の中）。 */
+  private recordTeamExecutionReview(reviewExecutionId: string, targetExecutionId: string): void {
+    const review = this.getTeamExecution(reviewExecutionId);
+    const target = this.getTeamExecution(targetExecutionId);
+    if (review.accessMode !== 'read-only') throw new Error('A review execution must be read-only');
+    if (target.teamId !== review.teamId) throw new Error('Review target belongs to another Team');
+    if (target.accessMode !== 'workspace-write' || target.state !== 'completed')
+      throw new Error('Only completed workspace-write work can be reviewed');
+    if (target.assigneeAgentId === review.assigneeAgentId)
+      throw new Error('An Agent cannot review its own work');
+    if (
+      review.createdByAgentId !== this.getTeam(review.teamId).leaderAgentId &&
+      target.createdByAgentId !== review.createdByAgentId
+    )
+      throw new Error('A Manager may only review work it assigned');
+    this.db
+      .prepare(
+        `INSERT INTO team_execution_reviews(
+           review_execution_id, target_execution_id, target_revision, target_attempts
+         ) SELECT ?, id, instruction_revision,
+                  (SELECT COUNT(*) FROM team_attempts WHERE execution_id = e.id)
+           FROM team_executions e WHERE id = ?`,
+      )
+      .run(reviewExecutionId, targetExecutionId);
+  }
+
+  /**
+   * 検査を頼んだ後に終わった別の書き込みが、対象と同じファイルを変えたか。どのファイルを変えたか
+   * 分からない時は、変えた事にする（確認済みを残さない方を取る）。
+   */
+  private changedAfter(teamId: string, targetExecutionId: string, since: string): boolean {
+    const later = this.db
+      .prepare(
+        `SELECT id FROM team_executions
+         WHERE team_id = ? AND id <> ? AND access_mode = 'workspace-write'
+           AND state = 'completed' AND completed_at >= ?`,
+      )
+      .all(teamId, targetExecutionId, since) as { id: string }[];
+    if (later.length === 0) return false;
+    const files = (executionId: string) => {
+      const isolation = this.getTeamExecutionIsolation(executionId);
+      return isolation?.repositories.flatMap(({ ordinal, repoPath, changedFiles }) => {
+        // Git でない作業場所の控え（snapshot）は実行ごとに場所が違う。元のフォルダーを基準にする。
+        const root = isolation.roots.find((entry) => entry.repositoryOrdinal === ordinal);
+        const inside = root === undefined ? '' : relative(repoPath, root.sourcePath);
+        const base =
+          root !== undefined && (inside.split(sep)[0] === '..' || isAbsolute(inside))
+            ? root.sourcePath
+            : repoPath;
+        return changedFiles.map((file) => resolve(base, file));
+      });
+    };
+    const target = new Set(files(targetExecutionId));
+    return later.some(({ id }) => {
+      const changed = files(id);
+      return target.size === 0 || changed === undefined || changed.some((file) => target.has(file));
+    });
+  }
+
+  listTeamExecutionReviews(teamId: string): readonly TeamReviewRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT r.review_execution_id, r.target_execution_id, e.assignee_agent_id, e.state,
+           (t.state <> 'completed' OR t.instruction_revision <> r.target_revision
+            OR (SELECT COUNT(*) FROM team_attempts WHERE execution_id = t.id) <> r.target_attempts
+           ) AS outdated, e.assigned_at
+         FROM team_execution_reviews r
+         JOIN team_executions e ON e.id = r.review_execution_id
+         JOIN team_executions t ON t.id = r.target_execution_id
+         WHERE e.team_id = ?
+         ORDER BY e.rowid`,
+      )
+      .all(teamId) as {
+      review_execution_id: string;
+      target_execution_id: string;
+      assignee_agent_id: string;
+      state: string;
+      outdated: 0 | 1;
+      assigned_at: string;
+    }[];
+    const reports = this.db.prepare(
+      `SELECT m.content FROM team_messages m
+       JOIN team_executions e ON e.id = m.execution_id AND e.assignee_agent_id = m.source_agent_id
+       WHERE m.execution_id = ? ORDER BY m.seq`,
+    );
+    return rows.map((row) => ({
+      reviewExecutionId: row.review_execution_id,
+      targetExecutionId: row.target_execution_id,
+      reviewerAgentId: row.assignee_agent_id,
+      reviewState: row.state,
+      outdated:
+        row.outdated === 1 || this.changedAfter(teamId, row.target_execution_id, row.assigned_at),
+      reports: (reports.all(row.review_execution_id) as { content: string }[]).map(
+        ({ content }) => content,
+      ),
+    }));
   }
 
   addTeamExecutionWorkedTime(executionId: string, workedMs: number, now: string): boolean {

@@ -81,6 +81,22 @@ function reportGist(message: TeamDetail['messages'][number], max: number) {
   });
 }
 
+const CHECK_WORDS = {
+  report_only: '担当の報告だけ',
+  passed: '別の担当が確認済み',
+  needs_fix: '直す所がある',
+  outdated: '前の版の検査（今の版は担当の報告だけ）',
+} as const;
+
+/** 書き終えた仕事が、誰まで確かめた物か。 */
+function checkOf({ accessMode, state, review }: Execution) {
+  if (accessMode !== 'workspace-write' || state !== 'completed') return {};
+  return {
+    check: CHECK_WORDS[review?.result ?? 'report_only'],
+    checkNote: review?.result === 'needs_fix' ? clip(review.note, 160) : undefined,
+  };
+}
+
 function executionGist(execution: Execution) {
   const { isolation, limit } = execution;
   return present({
@@ -109,6 +125,7 @@ function executionGist(execution: Execution) {
       execution.state === 'assigned' || execution.state === 'queued'
         ? execution.dependsOn?.filter(({ kind, state }) => kind !== 'order' && state !== 'done')
         : undefined,
+    ...checkOf(execution),
   });
 }
 
@@ -137,6 +154,7 @@ function nextSteps(detail: TeamDetail, viewerId: string): string[] {
   ).length;
   const working = open.length - waiting.length - blocked;
   const failed = [...latest.values()].filter(({ state }) => state === 'failed').length;
+  const needsFix = own.filter(({ review }) => review?.result === 'needs_fix').length;
   const idle = detail.workers.filter(
     ({ id, parentAgentId, state }) =>
       parentAgentId === viewerId && !ENDED_WORKERS.has(state) && !latest.has(id),
@@ -150,6 +168,9 @@ function nextSteps(detail: TeamDetail, viewerId: string): string[] {
       : null,
     waiting.length > held
       ? `再開待ちが${waiting.length - held}件。途中の成果を確かめ、team_resume_execution（Missionはteam_resume_mission）で続ける。`
+      : null,
+    needsFix > 0
+      ? `別の担当の検査で直す所があるとされた作業が${needsFix}件。内容を確かめ、直すか理由を伝える。`
       : null,
     failed > 0 ? `最後の作業が失敗した担当が${failed}人。報告で理由を確かめる。` : null,
     blocked > 0

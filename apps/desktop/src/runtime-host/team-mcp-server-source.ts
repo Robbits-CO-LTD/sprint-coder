@@ -31,6 +31,7 @@ import {
   TEAM_BRIDGE_MAX_REQUEST_BYTES,
   TEAM_DEPENDS_ON_DESCRIPTION,
   TEAM_EXPECTED_MINUTES_DESCRIPTION,
+  TEAM_REVIEW_OF_DESCRIPTION,
 } from './team-mcp-tool-contract';
 export { TEAM_MCP_TOOL_NAMES } from './team-mcp-tool-contract';
 
@@ -217,6 +218,7 @@ const TOOLS = [
         expectedMinutes: { type: 'integer', minimum: 1, maximum: 1440, description: '${TEAM_EXPECTED_MINUTES_DESCRIPTION}' },
         dependsOn: { type: 'array', maxItems: 12, description: '${TEAM_DEPENDS_ON_DESCRIPTION}', items: { type: 'object', properties: { executionId: { type: 'string' }, kind: { type: 'string', enum: ['artifact', 'same-place', 'order'] }, reason: { type: 'string', maxLength: 200 } }, required: ['kind'], additionalProperties: false } },
         exclusive: ${TEAM_MCP_EXCLUSIVE_PROPERTY},
+        reviewOfExecutionId: { type: 'string', description: '${TEAM_REVIEW_OF_DESCRIPTION}' },
       },
       required: ['workerId', 'objective', 'doneCriteria'],
       additionalProperties: false,
@@ -243,6 +245,7 @@ const TOOLS = [
               expectedMinutes: { type: 'integer', minimum: 1, maximum: 1440, description: '${TEAM_EXPECTED_MINUTES_DESCRIPTION}' },
               dependsOn: { type: 'array', maxItems: 12, description: '${TEAM_DEPENDS_ON_DESCRIPTION}', items: { type: 'object', properties: { executionId: { type: 'string' }, assignment: { type: 'integer', minimum: 0 }, kind: { type: 'string', enum: ['artifact', 'same-place', 'order'] }, reason: { type: 'string', maxLength: 200 } }, required: ['kind'], additionalProperties: false } },
               exclusive: ${TEAM_MCP_EXCLUSIVE_PROPERTY},
+              reviewOfExecutionId: { type: 'string', description: '${TEAM_REVIEW_OF_DESCRIPTION}' },
             },
             required: ['workerId', 'objective', 'doneCriteria'],
             additionalProperties: false,

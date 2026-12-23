@@ -89,6 +89,7 @@ import {
 import { TeamRepeatGuard, waitsForTeam, type WorkerToolCall } from './team-repeat-guard';
 import { killProcessTree } from './process-tree';
 import { redactSecrets } from './secret-redactor';
+import { teamReviewInstruction, teamReviews } from './team-review';
 import { sendableTeamText } from './provider-disclosure-classifier';
 import { safeGitSpawnSync } from './safe-git';
 import { secureLogger } from './secure-logger';
@@ -229,6 +230,7 @@ export type TeamTaskAssignment = Readonly<{
   expectedMinutes?: number;
   /** 先に終わる必要がある仕事（任意）。`assignment` はこの配列の中の位置。 */
   dependsOn?: readonly TeamDependencyRequest[];
+  reviewOfExecutionId?: string;
 }>;
 /** One element of a batched assignment (issue #864): its execution, or why it was refused. */
 export type TeamBatchAssignmentOutcome =
@@ -2079,6 +2081,7 @@ export class TeamCoordinator {
       accessMode?: TeamExecutionAccess;
       expectedMinutes?: number;
       dependsOn?: readonly TeamDependencyInput[];
+      reviewOfExecutionId?: string;
     },
     contextOwner?: TeamContextOwner,
   ): Promise<TeamExecutionSubmission> {
@@ -2092,6 +2095,7 @@ export class TeamCoordinator {
       expectedMinutes?: number;
       dependsOn?: readonly TeamDependencyInput[];
       exclusive?: TeamExclusiveResource;
+      reviewOfExecutionId?: string;
     },
     requesterAgentId: string,
     contextOwner?: TeamContextOwner,
@@ -4528,6 +4532,7 @@ export class TeamCoordinator {
       expectedMinutes?: number;
       dependsOn?: readonly TeamDependencyInput[];
       exclusive?: TeamExclusiveResource;
+      reviewOfExecutionId?: string;
     },
     requesterAgentId: string | null,
     contextOwner?: TeamContextOwner,
@@ -4548,6 +4553,7 @@ export class TeamCoordinator {
       expectedMinutes?: number;
       dependsOn?: readonly TeamDependencyInput[];
       exclusive?: TeamExclusiveResource;
+      reviewOfExecutionId?: string;
     },
     requesterAgentId: string | null,
     contextOwner: TeamContextOwner | undefined,
@@ -4604,16 +4610,27 @@ export class TeamCoordinator {
       );
     }
 
+    // 検査の仕事には、結果の書き方と対象の指示を足す。対象の確認は、仕事を作る DB 処理の中でする。
+    const content =
+      input.reviewOfExecutionId === undefined
+        ? input.content
+        : input.content +
+          teamReviewInstruction(
+            this.persistence.getTeamExecution(input.reviewOfExecutionId).instruction.content,
+          );
     const now = this.isoNow();
     const execution = this.persistence.createTeamExecution({
       teamId: team.id,
       assigneeAgentId: worker.id,
       createdByAgentId: requester.id,
-      instruction: input.content,
+      instruction: content,
       accessMode: input.accessMode ?? 'read-only',
       ...(input.expectedMinutes === undefined ? {} : { expectedMinutes: input.expectedMinutes }),
       ...(input.dependsOn === undefined ? {} : { dependencies: input.dependsOn }),
       ...(input.exclusive === undefined ? {} : { exclusive: input.exclusive }),
+      ...(input.reviewOfExecutionId === undefined
+        ? {}
+        : { reviewOfExecutionId: input.reviewOfExecutionId }),
       now,
       ...(contextOwner === undefined ? {} : { contextOwner }),
     });
@@ -4621,7 +4638,7 @@ export class TeamCoordinator {
       teamId: team.id,
       sourceAgentId: requester.id,
       targetAgentId: worker.id,
-      content: input.content,
+      content,
       executionId: execution.id,
     });
     const teamTask = this.persistence.createTeamTask({
@@ -4629,7 +4646,7 @@ export class TeamCoordinator {
       messageId: message.id,
       assigneeAgentId: worker.id,
       createdByAgentId: requester.id,
-      description: input.content,
+      description: content,
       doneCriteria: input.doneCriteria,
       now,
     });
@@ -7933,6 +7950,7 @@ export class TeamCoordinator {
     );
     const stalled = this.persistence.teamMail.stalledExecutions(teamId);
     const dependencies = this.persistence.getTeamDependencyViews(teamId);
+    const reviews = teamReviews(this.persistence.listTeamExecutionReviews(teamId));
     return teamDetailSchema.parse({
       team: snapshot.team,
       workers: snapshot.agents.map((agent) => {
@@ -8003,6 +8021,7 @@ export class TeamCoordinator {
           ? { awaitingAnswer: true as const }
           : {}),
         ...(stalled.has(execution.id) ? { noMovement: true as const } : {}),
+        ...(reviews.has(execution.id) ? { review: reviews.get(execution.id) } : {}),
         waitingForWorker: waitingWorkers.has(execution.id),
         ...(() => {
           const waitingForResource = this.executionScheduler.waitingForResource(execution.id);

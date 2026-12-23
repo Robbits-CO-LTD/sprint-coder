@@ -1163,6 +1163,16 @@ export const teamExecutionSummarySchema = z
       .optional(),
     /** 順番待ちの仕事が、ほかの担当の使う資源が空くのを待っている時だけある。 */
     waitingForResource: teamExclusiveResourceSchema.optional(),
+    /** 別の担当の検査の結果。`outdated` は、対象がその後で変わった前の版の検査。 */
+    review: z
+      .object({
+        result: z.enum(['passed', 'needs_fix', 'outdated']),
+        reviewExecutionId: idSchema,
+        reviewerAgentId: idSchema,
+        note: z.string().max(300),
+      })
+      .strict()
+      .optional(),
     assignedAt: timestampSchema,
     queuedAt: timestampSchema.nullable(),
     startedAt: timestampSchema.nullable(),

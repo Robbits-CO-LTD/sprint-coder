@@ -7,6 +7,7 @@ import { describeExecution, executionWorkPhase } from '../lib/team-execution-dis
 import { RETAINED_WORKTREE_INTEGRATION_LABELS } from '../lib/team-retained-worktrees';
 import { limitStop } from '../lib/team-limit-text';
 import { ExecutionLimitNotice } from './TeamLimitNotice';
+import { TEAM_CHECK_TEXT, teamCheckOf } from '../lib/team-check';
 
 /**
  * Team Activity Card (Core C1b): the persisted execution row behind a Worker, rendered identically
@@ -49,6 +50,7 @@ export function TeamExecutionStatus({
     isolation?.repositories.filter((repository) => integrationOf(repository) === 'integrated')
       .length ?? 0;
   const limitStopped = limitStop(execution) !== null;
+  const check = teamCheckOf(execution);
   const resume = isolationResumeAction(execution, onResume, onResumeExecution, onResumeIntegration);
 
   return (
@@ -69,6 +71,17 @@ export function TeamExecutionStatus({
         <span className="team-exec-key">実行状態</span>
         <span className="team-exec-value">{display.stateLabel}</span>
       </p>
+      {check !== undefined && (
+        <p className="team-exec-row" data-testid="team-execution-check">
+          <span className="team-exec-key">確認</span>
+          <span className="team-exec-value">
+            {TEAM_CHECK_TEXT[check]}
+            {check === 'needs_fix' &&
+              execution.review!.note !== '' &&
+              `: ${execution.review!.note}`}
+          </span>
+        </p>
+      )}
       {execution.unverifiedCriteria !== undefined && (
         <div data-testid="team-execution-unverified">
           <p className="team-exec-row">担当に確かめる道具がなく、未確認の条件:</p>

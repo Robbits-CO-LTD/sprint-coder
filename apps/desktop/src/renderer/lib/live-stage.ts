@@ -4,6 +4,7 @@ import {
   type TurnFailureReason,
   TEAM_REPLACEMENT_NOTE,
 } from '@sprint-coder/contracts';
+import { teamCheckOf, type TeamCheck } from './team-check';
 import type { useAppStore } from '../store/appStore';
 import { shellLineOf } from '../store/command-projection';
 import type { TurnRuntimeState } from '../store/task-turn-projection';
@@ -189,6 +190,8 @@ export type LiveStageLane = {
   partial?: true;
   /** On a `completed` lane, how many done criteria its Worker had no tool to check. */
   unverified?: number;
+  /** 終わった担当の、最後の書き込みの仕事が誰まで確かめた物か。 */
+  check?: TeamCheck;
   /**
    * Set on a `waiting` lane whose job cannot begin as the plan stands: a job it waits for, or one
    * further back, failed or was canceled (`blockedExecutions`). It waits for no turn of its own.
@@ -467,6 +470,9 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       status,
       ...(status === 'completed' && direct?.answer?.status === 'partial' ? { partial: true } : {}),
       ...(status === 'completed' && unverified > 0 ? { unverified } : {}),
+      ...(status === 'completed' && direct === null && execution && teamCheckOf(execution)
+        ? { check: teamCheckOf(execution)! }
+        : {}),
       ...(status === 'waiting' && stuck ? { blocked: true } : {}),
       startedAt,
       endedAt: !hasEnded(status)
