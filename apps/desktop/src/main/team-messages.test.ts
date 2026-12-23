@@ -128,6 +128,27 @@ describe('連絡の上限', () => {
     expect(send(manager, child)).not.toThrow();
     expect(send(child, { ...child, id: 'd' })).toThrow('2000字');
   });
+
+  it.each([
+    ['子から親', child, manager, 1],
+    ['親から子', manager, child, 1],
+    ['担当どうし', child, { ...child, id: 'd' }, 0],
+  ])('担当どうしの連絡を禁じた時に届く数（%s）', (_name, sender, reader, count) => {
+    const mail = { id: 'x', sourceAgentId: sender.id, content: '質問です', kind: 'question' };
+    const strict = new TeamInbox({
+      getTeamByTask: () => ({
+        id: 'team',
+        leaderAgentId: 'leader',
+        policy: { allowWorkerDirectMessages: false },
+      }),
+      getTeamSnapshot: () => ({ agents: [sender, reader] }),
+      teamMail: { get: () => mail, unread: () => [mail] },
+    } as never);
+    const result: { ok: true; inbox?: unknown[] } = { ok: true };
+    strict.attach('task', reader.id, result);
+    expect(result.inbox ?? []).toHaveLength(count);
+    expect(strict.screen('task', reader.id, [mail]).messages).toHaveLength(count);
+  });
 });
 
 type Reply = {

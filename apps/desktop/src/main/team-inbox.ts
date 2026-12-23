@@ -30,6 +30,13 @@ type Outgoing = Readonly<{
 
 const PAIR_WINDOW_MS = 60 * 60_000;
 
+/** 担当どうしか。Manager も kind は worker なので、親子は担当どうしに数えない。 */
+const arePeers = (a: AgentRecord, b: AgentRecord): boolean =>
+  a.kind === 'worker' &&
+  b.kind === 'worker' &&
+  a.parentAgentId !== b.id &&
+  b.parentAgentId !== a.id;
+
 /** 連絡の上限と、道具の返事に添えて届ける所。 */
 export class TeamInbox {
   egress: TeamInboxEgress | null = null;
@@ -43,12 +50,7 @@ export class TeamInbox {
     const mail = this.persistence.teamMail;
     const upward =
       (target.kind === 'leader' || source.parentAgentId === target.id) && kind === 'note';
-    // Manager も kind は worker なので、親子は担当どうしに数えない。
-    const peers =
-      source.kind === 'worker' &&
-      target.kind === 'worker' &&
-      source.parentAgentId !== target.id &&
-      target.parentAgentId !== source.id;
+    const peers = arePeers(source, target);
     if ((peers || kind !== 'note') && Array.from(content).length > TEAM_MAIL_CONTENT_MAX)
       throw new Error(
         `連絡は${String(TEAM_MAIL_CONTENT_MAX)}字までです。長い内容はファイルに書き、場所を伝えてください。`,
@@ -172,12 +174,7 @@ export class TeamInbox {
       const sender = agents.find(({ id }) => id === message.sourceAgentId);
       if (sender === undefined) return [];
       // 送った後に担当どうしの連絡を禁じたら、残っている物も届けない。
-      if (
-        sender.kind === 'worker' &&
-        reader.kind === 'worker' &&
-        !team.policy.allowWorkerDirectMessages
-      )
-        return [];
+      if (arePeers(sender, reader) && !team.policy.allowWorkerDirectMessages) return [];
       const content = redactSecrets(message.content);
       try {
         if (this.egress !== null && !this.egress(reader, sender, content)) return [];
