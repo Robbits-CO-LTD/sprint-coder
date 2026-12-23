@@ -11,6 +11,7 @@ import type {
   ChatMessage,
   TeamActivitySummary,
   TeamDetail,
+  TeamExecutionSummary,
   TurnDiff,
   TurnDiffEntry,
 } from '../../types/sprint-coder';
@@ -1323,12 +1324,14 @@ const breakdownCellsByTeam = new WeakMap<TeamDetail, readonly string[]>();
 
 /** The Turn summary's Worker breakdown as flat [role, status, ...] cells, so a shallow compare of
  * the selection skips a re-render when a Team update did not change what the summary shows. */
-function workerBreakdownCellsFor(team: TeamDetail | null | undefined): readonly string[] {
+export function workerBreakdownCellsFor(team: TeamDetail | null | undefined): readonly string[] {
   if (team === null || team === undefined) return NO_BREAKDOWN_CELLS;
   const cached = breakdownCellsByTeam.get(team);
   if (cached !== undefined) return cached;
+  // The Leader is named as the live stage names it (`laneNames` in LiveStage).
+  const leaderName = team.workers.length === 1 ? '担当' : 'まとめ役';
   const cells = team.workers.flatMap((worker) => [
-    worker.role,
+    worker.kind === 'leader' ? leaderName : worker.role,
     workerBreakdownStatus(worker, team),
   ]);
   breakdownCellsByTeam.set(team, cells);
@@ -1348,12 +1351,14 @@ function workerBreakdownStatus(
   const execution = latestExecutionForWorker(team?.executions, worker.id);
   const phase = workerWorkPhase(worker, execution);
   if (phase !== null) return WORK_PHASE_LABELS[phase];
-  if (execution === null || execution.state !== 'waiting_resume')
+  if (execution === null || execution.state !== 'waiting_resume') {
+    if (worker.state === 'stopped') return stoppedWorkerLabel(execution);
     return worker.state === 'busy'
       ? workerStatusLabel(worker, execution)
       : worker.state === 'done' && execution?.unverifiedCriteria !== undefined
         ? describeExecution(execution).stateLabel
         : workerStateLabel(worker.state);
+  }
   // A graph step resumed by hand stays waiting_resume, with its old failure, until the scheduler
   // admits it; the old reason would read as the step still being stopped.
   const resumePending = (team?.missions ?? []).some((mission) =>
@@ -1367,6 +1372,26 @@ function workerBreakdownStatus(
   return reason === null ? label : `${label}: ${reason}`;
 }
 
+/**
+ * A Worker is also stopped after its work is over (released, or archived when the Team is formed
+ * again), and "停止" alone reads as a failure. So it says how its last recorded work ended. A direct
+ * message leaves no execution, so without one only the stop itself can be said.
+ */
+function stoppedWorkerLabel(execution: TeamExecutionSummary | null): string {
+  switch (execution?.state) {
+    case 'completed':
+      return describeExecution(execution).stateLabel;
+    case 'failed':
+      return '失敗';
+    case 'canceled':
+      return '取り消し';
+    case undefined:
+      return '停止（作業の記録なし）';
+    default:
+      return '停止';
+  }
+}
+
 function workerStateLabel(state: string): string {
   switch (state) {
     case 'done':
@@ -1374,11 +1399,13 @@ function workerStateLabel(state: string): string {
     case 'busy':
       return '実行中';
     case 'waiting':
+    case 'ready':
       return '待機中';
+    case 'invited':
+    case 'spawning':
+      return '準備中';
     case 'failed':
       return '失敗';
-    case 'stopped':
-      return '停止';
     default:
       return state;
   }
