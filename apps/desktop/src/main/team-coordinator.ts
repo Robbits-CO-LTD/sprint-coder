@@ -1510,10 +1510,7 @@ export class TeamCoordinator {
       preserved === null
         ? undefined
         : await this.reviewGraphPreservedWorkspace(taskId, mission.id, step.key);
-    // ほかの作業を続けている間に、利用者がこの工程を止めていることがある。
-    if (this.persistence.listTeamAttempts(execution.id).at(-1)?.terminalReason === 'user_canceled')
-      throw new TeamResumeRefusedError('この作業は止められたため、続けていません。');
-    await this.resumeGraphStep(taskId, mission.id, step.key, review?.digest);
+    await this.resumeGraphStep(taskId, mission.id, step.key, review?.digest, true);
   }
 
   /** 上限で止まった作業を、今は続けられない理由。 */
@@ -2414,6 +2411,12 @@ export class TeamCoordinator {
           },
         };
         this.executionScheduler.submit(job);
+        if (resuming)
+          try {
+            this.persistence.clearTeamAttemptStop(current.id, this.isoNow());
+          } catch {
+            // もう順番待ちに入っている。消せないだけで、再開を失敗にしない。
+          }
       } catch (error) {
         this.graphScheduledExecutions.delete(current.id);
         if (this.isEnded(current.id)) {
@@ -2847,6 +2850,8 @@ export class TeamCoordinator {
     missionId: string,
     stepKey: string,
     workspaceReviewDigest?: string,
+    /** 「上げて続ける」から。その間に利用者が止めた工程は続けない。 */
+    unlessStopped = false,
   ): Promise<TeamMissionSummary> {
     return this.enqueue(taskId, async () => {
       const graph = this.persistence.getGraphTeamMission(missionId);
@@ -2862,6 +2867,12 @@ export class TeamCoordinator {
       const execution = this.persistence.getTeamExecution(step.executionId);
       if (execution.state !== 'waiting_resume' || this.graphScheduledExecutions.has(execution.id))
         throw new Error('Graph step is not waiting for manual resume');
+      const assertNotStopped = () => {
+        const latest = this.persistence.listTeamAttempts(execution.id).at(-1);
+        if (unlessStopped && latest?.terminalReason === 'user_canceled')
+          throw new TeamResumeRefusedError('この作業は止められたため、続けていません。');
+      };
+      assertNotStopped();
       assertNotRetiredManagedLocal(
         execution.modelSelection.connectionId,
         execution.modelSelection.requestedProvider,
@@ -2917,6 +2928,7 @@ export class TeamCoordinator {
         if (review.digest !== workspaceReviewDigest)
           throw new Error('Preserved workspace changed; review it again');
       }
+      assertNotStopped();
       for (const owner of owners)
         this.persistence.releaseGraphResources({
           reservationId: owner.id,
@@ -2938,7 +2950,6 @@ export class TeamCoordinator {
           this.graphWorkspaceResumeDigests.set(execution.id, workspaceReviewDigest);
         }
         await this.scheduleGraphMission(taskId, missionId, stepKey);
-        this.persistence.clearTeamAttemptStop(execution.id, this.isoNow());
       } catch (error) {
         this.graphWorkspaceResumeDigests.delete(execution.id);
         // The reservations are gone but the step is still `waiting_resume`, so the user can ask

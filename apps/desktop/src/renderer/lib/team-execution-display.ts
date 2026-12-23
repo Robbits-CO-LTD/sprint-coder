@@ -104,6 +104,7 @@ export const TERMINAL_REASON_LABELS: Readonly<Record<string, string>> = {
   egress_denied: '送信前の検査で送信を止めた',
   steered: '修正指示により中断',
   app_restart: 'アプリ再起動で中断',
+  resume_requested: '再開を頼んだ後、始まる前に中断',
   superseded_by_resume: '再開で新しい実行に置き換え',
   // 上限と、同じ操作の繰り返し（packages/domain/src/team-limits.ts の teamLimitStopReasons）。
   limit_work_tokens: '使う量の上限で停止',

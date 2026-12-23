@@ -40,7 +40,11 @@ async function observeWorkspaces(f: LimitedTeam): Promise<void> {
 }
 
 /** 2 つ目の工程が 1 つ目を待つ、グラフの計画を始める。 */
-async function startGraph(f: LimitedTeam, access: 'read-only' | 'workspace-write') {
+async function startGraph(
+  f: LimitedTeam,
+  access: 'read-only' | 'workspace-write',
+  independent = false,
+) {
   const keys = ['a', 'b'];
   const document = nextGraphDocument(
     f.taskId,
@@ -50,7 +54,7 @@ async function startGraph(f: LimitedTeam, access: 'read-only' | 'workspace-write
       meta: { title: '全体' },
       lanes: [{ id: 'work', label: '作業' }],
       nodes: keys.map((id, col) => ({ id, col, lane: 'work', label: id, type: 'backend' })),
-      edges: [{ id: 'ab', from: 'a', to: 'b' }],
+      edges: independent ? [] : [{ id: 'ab', from: 'a', to: 'b' }],
     } as never,
     null,
     [],
@@ -66,7 +70,7 @@ async function startGraph(f: LimitedTeam, access: 'read-only' | 'workspace-write
         objective: '工程',
         doneCriteria: ['終わる'],
         access,
-        dependsOn: index === 0 ? [] : ['a'],
+        dependsOn: independent || index === 0 ? [] : ['a'],
         writeClaims: [],
         resourceClaims: [],
       })),
@@ -265,6 +269,42 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
       },
       60_000,
     );
+
+    it('「上げて続ける」で 1 件目を続けている間に「ここで終える」を押した工程は動かない', async () => {
+      const f = await limitedTeam({ workers: 2, team: { tokens: 500 } });
+      const { first: later, second: earlier } = await startGraph(f, 'read-only', true);
+      const [laterWorker, earlierWorker] = f.workers as [string, string];
+      await soon(() => expect(f.workers.every((id) => f.runtime.isRunning(id))).toBe(true));
+      const unsettled = new Set(f.workers);
+      Object.assign(f.runtime, { hasUnsettledTurn: (id: string) => unsettled.has(id) });
+      f.runtime.use(earlierWorker, 600);
+      await soon(() =>
+        expect([f.state(earlier), f.state(later)]).toEqual(['waiting_resume', 'waiting_resume']),
+      );
+      unsettled.delete(earlierWorker);
+      let ending: Promise<unknown> | undefined;
+      let laterStops = 0;
+      // 1 回目の停止では終わりを確かめられず、次の停止で確かめられる。
+      f.runtime.beforeStop = async (id) => {
+        if (id === earlierWorker) ending ??= f.coordinator.endAtLimit(f.taskId, later);
+        else if ((laterStops += 1) === 2) unsettled.delete(id);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      };
+      await f.coordinator.continuePastLimit({
+        taskId: f.taskId,
+        executionId: null,
+        expectedRevision: f.revision(),
+      });
+      expect(ending).toBeDefined();
+      await ending;
+      await soon(() => expect(f.runtime.isRunning(earlierWorker)).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(f.reasons(later)).toEqual(['user_canceled']);
+      expect(f.runtime.inputs.filter(({ worker }) => worker.id === laterWorker)).toHaveLength(1);
+      f.runtime.beforeStop = undefined;
+      unsettled.clear();
+      await f.coordinator.stopAll(f.taskId);
+    }, 60_000);
   });
 else
   describe('グラフの計画と上限 Electron ABI bridge', () => {
