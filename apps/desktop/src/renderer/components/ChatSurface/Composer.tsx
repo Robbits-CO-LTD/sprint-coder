@@ -1508,6 +1508,7 @@ export function Composer({ taskId }: { taskId: string }) {
         {goal !== null && (
           <GoalProgress
             goal={goal}
+            waitingForWorkers={autoContinue.state?.view === 'waiting'}
             controlsPending={goalControlPending}
             resumeUnavailableReason={
               skillSelectionLoading
@@ -2063,6 +2064,7 @@ export function Composer({ taskId }: { taskId: string }) {
 
 function GoalProgress({
   goal,
+  waitingForWorkers,
   controlsPending,
   resumeUnavailableReason,
   onPause,
@@ -2071,6 +2073,7 @@ function GoalProgress({
   onClear,
 }: {
   goal: GoalSummary;
+  waitingForWorkers: boolean;
   controlsPending: boolean;
   resumeUnavailableReason: string | undefined;
   onPause: () => void;
@@ -2093,7 +2096,9 @@ function GoalProgress({
     goal.status === 'active'
       ? '実行中'
       : goal.status === 'paused'
-        ? '一時停止中'
+        ? waitingForWorkers
+          ? '担当の作業待ち'
+          : '一時停止中'
         : goal.status === 'waiting'
           ? '入力待ち'
           : goal.status === 'completed'

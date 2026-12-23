@@ -959,12 +959,12 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
               (worker) =>
                 worker.id === f.persistence.getTeamExecution(step.executionId).assigneeAgentId,
             )?.currentActivity,
-        ).toContain('tokens_per_minute_capacity');
+        ).toContain('1分あたりに使える量');
       }
       expect(execute).not.toHaveBeenCalled();
       expect(f.persistence.listGraphResourceReservations(mission.id)).toEqual([]);
       await expect(coordinator.resumeGraphStep(f.task.id, mission.id, 'a')).rejects.toThrow(
-        'tokens_per_minute_capacity',
+        '1分あたりに使える量',
       );
       expect(scheduler.snapshot().queuedExecutionIds).toEqual([]);
       expect(f.persistence.listTeamAttempts(mission.steps[0]!.executionId)).toEqual([]);
@@ -4731,7 +4731,7 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
         });
         g.coordinator.refreshConnectionAdmission(connection);
         await expect(g.coordinator.resumeGraphStep(g.f.task.id, g.mission.id, 'a')).rejects.toThrow(
-          'tokens_per_minute_capacity',
+          '1分あたりに使える量',
         );
         expect(g.f.persistence.listTeamAttempts(g.executionId)).toEqual(attempts);
         expect(g.f.persistence.listGraphResourceReservations(g.mission.id)).toEqual(owners);

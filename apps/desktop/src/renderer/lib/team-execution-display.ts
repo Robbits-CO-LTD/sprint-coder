@@ -104,6 +104,7 @@ export const TERMINAL_REASON_LABELS: Readonly<Record<string, string>> = {
   egress_denied: '送信前の検査で送信を止めた',
   steered: '修正指示により中断',
   app_restart: 'アプリ再起動で中断',
+  superseded_by_resume: '再開で新しい実行に置き換え',
 };
 
 /** 辞書に無い値（未知のコードや Graph Mission の自由記述の理由）はコードのまま表示する。 */

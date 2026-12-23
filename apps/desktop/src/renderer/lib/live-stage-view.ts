@@ -330,11 +330,16 @@ export function activeLanesText({ lanes }: LiveStage): string {
     .join(' · ');
 }
 
-export type PendingFollowUp = 'soon' | 'held' | 'changed';
+export type PendingFollowUp = 'waiting' | 'soon' | 'held' | 'changed';
+
+/** The app goes on by itself: once the Workers are done (`waiting`), or in a moment (`soon`). */
+export function goesOnByItself(view: PendingFollowUp | null): boolean {
+  return view === 'waiting' || view === 'soon';
+}
 
 /**
  * How the app's own continuation of Team work changes what the stage says of the work, or null
- * where it does not. About to begin (`soon`), it speaks for work that ended in any way: the app
+ * where it does not. About to begin (`goesOnByItself`), it speaks for work that ended in any way: the app
  * goes on by itself, also after a Turn that failed or beside a job that waits for a resume, so
  * nobody is to be asked to. Held back (`held`, `changed`), only completed work would be told
  * wrongly: what failed, stopped or is parked already says that it waits for a person.
@@ -344,7 +349,7 @@ export function pendingFollowUp(
   view: PendingFollowUp | 'idle' | null,
 ): PendingFollowUp | null {
   if (view === null || view === 'idle' || phase === 'idle' || isLivePhase(phase)) return null;
-  return view === 'soon' || phase === 'completed' ? view : null;
+  return goesOnByItself(view) || phase === 'completed' ? view : null;
 }
 
 /**
@@ -358,7 +363,7 @@ export function stageBeforeFollowUp(
 ): LiveStage {
   const pending = pendingFollowUp(stage.phase, view);
   if (pending === null) return stage;
-  return pending === 'soon'
+  return goesOnByItself(pending)
     ? { ...stage, phase: 'waiting', endedAt: null }
     : { ...stage, phase: 'paused' };
 }

@@ -15,7 +15,8 @@ import {
   type ProviderTeamWorkerRuntimeDeps,
 } from './provider-team-worker-runtime';
 import { SCREENSHOT_PICTURE_UNAVAILABLE } from './desktop-control-screenshot';
-import { WorkerEgressDeniedError } from './team-coordinator';
+import { WorkerEgressDeniedError, type TeamCoordinator } from './team-coordinator';
+import { executeTeamTool } from './team-tools';
 import { normalizeGeminiContentStream } from './gemini-content-stream';
 
 const connection: ProviderConnection = {
@@ -212,7 +213,9 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
     },
   );
 
-  it('waits for an in-flight Team tool and model lease cleanup before confirming stop', async () => {
+  // Team tools wait in the Team's queue, where a stop or a steer can be ahead of them: waiting for
+  // the tool here would leave both waiting for each other.
+  it('confirms stop after model lease cleanup without waiting for a queued Team tool', async () => {
     const tool = deferred<unknown>();
     const cleanup = deferred<void>();
     const executeTool = vi.fn(() => tool.promise);
@@ -254,15 +257,13 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
     await vi.waitFor(() =>
       expect(runtime.cancel).toHaveBeenCalledWith('owned-execution:provider-call:1'),
     );
-    await Promise.resolve();
-    expect(stopped).not.toHaveBeenCalled();
-    tool.resolve({ ok: true });
     await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
     expect(stopped).not.toHaveBeenCalled();
     cleanup.resolve();
     await stop;
     expect(stopped).toHaveBeenCalledOnce();
     expect(await result).toBeInstanceOf(Error);
+    tool.resolve({ ok: true });
     expect(rounds).toBe(1);
   });
 
@@ -1287,6 +1288,68 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
       summary: '部下へ委譲しました',
     });
     expect(result.usage?.toolCalls).toBe(1);
+  });
+
+  it.each([
+    ['動いている配下を待つ間は上限を使い切らない', true],
+    ['待つ相手がいなければ上限で止まる', false],
+  ])('Manager: %s', async (_name, busy) => {
+    let calls = 0;
+    const runtime: ProviderRuntime = {
+      verify: vi.fn(),
+      listModels: vi.fn(),
+      async *execute() {
+        calls += 1;
+        if (calls <= 40) {
+          const callId = 'wait-' + String(calls);
+          yield { type: 'tool_call', callId, name: 'team_wait_reports', input: {} };
+          yield { type: 'completed', stopReason: 'tool_calls' };
+          return;
+        }
+        yield { type: 'output_delta', text: 'まとめました' };
+        yield { type: 'completed', stopReason: 'completed' };
+      },
+      cancel: vi.fn(),
+    };
+    const registry = new MainProviderRegistry();
+    registry.register({ runtimeKind: 'official_api', providerId: 'openai', runtime });
+    const coordinator = {
+      listWorkerReports: () => [],
+      hasBusyWorkers: () => busy,
+      hasRespondingWorkers: () => busy,
+      quietWorkers: () => [],
+    } as unknown as TeamCoordinator;
+    const adapter = new ProviderAwareTeamWorkerRuntime({
+      fallback: { start: async () => ({ pid: null }), execute: vi.fn(), stop: vi.fn() },
+      verification: {
+        requireVerifiedForExecution: async () => connection,
+      } as unknown as ProviderVerificationService,
+      registry,
+      getConnection: () => connection,
+      authorizeEgress: () => true,
+      contextFor: () => ({
+        projectItems: [],
+        projectSnapshotDigest: null,
+        fragments: [],
+        usageEvents: [],
+        compacted: false,
+      }),
+      managerGuidance: '',
+      managerTools: [
+        { name: 'team_wait_reports', description: 'wait', inputSchema: { type: 'object' } },
+      ],
+      workerGuidance: '',
+      workerTools: [],
+      executeManagerTool: ({ input }) =>
+        executeTeamTool(coordinator, 'task-1', 'team_wait_reports', input, {
+          longPoll: true,
+          longPollTimeoutMs: 0,
+        }),
+    });
+    const run = adapter.execute({ worker: providerWorker(true), envelope, content: '任せる' });
+    if (busy) await run;
+    else await expect(run).rejects.toThrow('provider rounds');
+    expect(calls).toBe(busy ? 41 : 32);
   });
 
   it('lets an external API leaf Worker exchange audited Team messages only', async () => {

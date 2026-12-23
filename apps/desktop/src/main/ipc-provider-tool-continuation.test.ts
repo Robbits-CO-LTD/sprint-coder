@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { IpcRouter } from './ipc';
 import { LIST_WORKSPACE_TOOL } from './provider-workspace-tools';
+import type { TeamCoordinator } from './team-coordinator';
+import { executeTeamTool, TEAM_WAIT_REPORTS_TOOL } from './team-tools';
 import { whenToolResultDelivered } from './tool-result-delivery';
 
 vi.mock('electron', () => ({
@@ -40,6 +42,7 @@ function providerTurnHarness() {
   const providerId = 'localai';
   const registry = new ToolRegistry();
   registry.register(LIST_WORKSPACE_TOOL);
+  registry.register(TEAM_WAIT_REPORTS_TOOL);
   const toolSnapshot = registry.createSnapshot({ providerId, workspaceId: 'workspace-digest' });
   const connection = {
     id: 'profile:localai',
@@ -320,6 +323,81 @@ describe('Provider tool-call continuation (issue #1647)', () => {
     expect(harness.dispatchManagedRuntimeTool).toHaveBeenCalledOnce();
     expect(harness.textOf('turn-next')).toContain('別の質問への回答です。');
     expect(harness.router.completeProviderTeamTurn).toHaveBeenCalledOnce();
+  });
+
+  describe('担当を待つだけの回', () => {
+    const waitCall = (callId: string): CanonicalProviderEvent => ({
+      type: 'tool_call',
+      callId,
+      name: TEAM_WAIT_REPORTS_TOOL.providerName,
+      input: {},
+    });
+    const waitFor = (busy: boolean) => async () =>
+      (await executeTeamTool(
+        {
+          listWorkerReports: () => [],
+          hasBusyWorkers: () => busy,
+          hasRespondingWorkers: () => busy,
+          quietWorkers: () => [],
+        } as unknown as TeamCoordinator,
+        'task-1647',
+        'team_wait_reports',
+        {},
+        { longPoll: true, longPollTimeoutMs: 0 },
+      )) as { entries: string[] };
+
+    it('動いている担当を待つ間は、呼び出しの上限を使い切らない', async () => {
+      const harness = providerTurnHarness();
+      harness.dispatchManagedRuntimeTool.mockImplementation(waitFor(true));
+      await harness.run(
+        'turn-wait',
+        [
+          ...Array.from({ length: 60 }, (_, index) => [
+            waitCall(`wait-${String(index)}`),
+            completed,
+          ]),
+          [text('全部終わりました。'), completed],
+        ],
+        true,
+      );
+      expect(harness.requests).toHaveLength(61);
+      expect(harness.textOf('turn-wait')).toContain('全部終わりました。');
+      expect(harness.router.finishAndAdvance).not.toHaveBeenCalled();
+    });
+
+    it('待つ相手がいないのに待ち続ける時は、上限で止まる', async () => {
+      const harness = providerTurnHarness();
+      harness.dispatchManagedRuntimeTool.mockImplementation(waitFor(false));
+      await harness.run(
+        'turn-spin',
+        Array.from({ length: 60 }, (_, index) => [waitCall(`wait-${String(index)}`), completed]),
+        true,
+      );
+      expect(harness.requests).toHaveLength(32);
+      expect(harness.router.finishAndAdvance).toHaveBeenCalledWith(
+        harness.taskId,
+        'turn-spin',
+        'failed',
+      );
+    });
+
+    it('待つ以外の作業をした回は数える', async () => {
+      const harness = providerTurnHarness();
+      let calls = 0;
+      harness.dispatchManagedRuntimeTool.mockImplementation(async () =>
+        (calls += 1) % 2 === 0 ? { entries: [] } : waitFor(true)(),
+      );
+      await harness.run(
+        'turn-work',
+        Array.from({ length: 60 }, (_, index) => [
+          waitCall(`wait-${String(index)}`),
+          listCall(`list-${String(index)}`),
+          completed,
+        ]),
+        true,
+      );
+      expect(harness.requests).toHaveLength(32);
+    });
   });
 
   it.each([

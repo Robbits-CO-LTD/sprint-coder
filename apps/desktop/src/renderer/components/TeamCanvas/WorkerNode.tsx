@@ -72,10 +72,12 @@ function WorkerNodeCard({
   y,
   messages,
   execution,
-  teamBusy,
+  resumeDisabled,
+  stopping,
   selected = false,
   onStop,
   onResumeMission,
+  onResumeExecution,
   onResumeIntegration,
   onElement,
 }: {
@@ -97,19 +99,22 @@ function WorkerNodeCard({
   /** Newest persisted execution row for this Worker, or null when it has none (Core C1b). The
    * card below is derived purely from it — `worker.state` never stands in for it. */
   execution: TeamExecutionSummary | null;
-  teamBusy: boolean;
+  resumeDisabled: boolean;
+  /** This Worker's stop, or the whole Team's, is in flight. */
+  stopping: boolean;
   /** Keyboard-navigation selection ring (Slice 6.1 canvas keyboard nav) — a plain visual/aria
    * prop; the selection index itself lives in TeamCanvas. */
   selected?: boolean;
   onStop: (workerId: string) => void;
   onResumeMission: (missionId: string) => void;
+  onResumeExecution: (executionId: string) => void;
   onResumeIntegration: (executionId: string) => void;
   /** Called with this card's element when it mounts and with null when it unmounts. Not part of
    * the memo comparison: the newest handler is kept in a ref, and the element is attached once
    * per mount with the handler of the render that mounted it. */
   onElement: (workerId: string, element: HTMLDivElement | null) => void;
 }) {
-  const canStop = !teamBusy && !TERMINAL_STATES.has(worker.state);
+  const canStop = !stopping && !TERMINAL_STATES.has(worker.state);
   const phase = workerWorkPhase(worker, execution);
   const statusLabel = workerStatusLabel(worker, execution);
   const dotClass =
@@ -210,10 +215,13 @@ function WorkerNodeCard({
             execution={execution}
             variant="canvas"
             onResume={missionId === null ? undefined : () => onResumeMission(missionId)}
+            onResumeExecution={
+              executionId === null ? undefined : () => onResumeExecution(executionId)
+            }
             onResumeIntegration={
               executionId === null ? undefined : () => onResumeIntegration(executionId)
             }
-            resumeDisabled={teamBusy}
+            resumeDisabled={resumeDisabled}
           />
         </div>
       )}
@@ -326,10 +334,13 @@ function WorkerNodeCard({
                 execution={execution}
                 variant="canvas"
                 onResume={missionId === null ? undefined : () => onResumeMission(missionId)}
+                onResumeExecution={
+                  executionId === null ? undefined : () => onResumeExecution(executionId)
+                }
                 onResumeIntegration={
                   executionId === null ? undefined : () => onResumeIntegration(executionId)
                 }
-                resumeDisabled={teamBusy}
+                resumeDisabled={resumeDisabled}
               />
             )}
             <dl>

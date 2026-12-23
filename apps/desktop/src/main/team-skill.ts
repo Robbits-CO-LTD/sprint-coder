@@ -40,7 +40,7 @@ MCPサーバー \`team\` の実結果だけを使う。ツール名を文章へ�
 
 - \`execution_access_ceiling\`は現在の実行のread-only上限による拒否。子に編集を任せるにはManagerの雇用時\`writeCapable: true\`と自身への割当\`access: "workspace-write"\`が必要だと親Agentへ報告し、同じ設定で再試行しない。終端済みManagerへ再割当できるとは判断しない。
 - Connection/modelが利用不能なら同じ候補を再採用せず、\`team_list_models\`を更新して別候補を選ぶ。候補0件なら採用せず報告する。
-- Missionがwaiting_resumeなら部分成果を確認し、重複操作を避けられる場合だけ\`team_resume_mission\`をmissionId付きで呼ぶ。
+- waiting_resumeは部分成果を確認し、重複操作を避けられる場合だけ再開する。Missionは\`team_resume_mission\`、他は\`team_resume_execution\`。
 - 後続Turnで「Team must be active」なら\`team_get_status\`を確認する。completedでは終端済みの旧Workerは再利用できない。モデル再確認後に必要な新Workerを採用し、新しいWorkerの採用によって完了済みTeamは安全に再形成される。採用失敗だけを理由に「新しいTeamが必要」と判断してはならない。failedのTeamも、未完了の作業が無ければ採用で作り直される。拒否は報告する。
 
 # 完了ゲート
@@ -51,7 +51,7 @@ MCPサーバー \`team\` の実結果だけを使う。ツール名を文章へ�
 - Missionではwaiting_resumeを終端扱いせず、completed、failed、canceledのいずれかで、全step executionの状態とreportを確認済み。再開できなければ、理由と画面での再開を案内する。
 - 各doneCriteriaを満たす証拠がreportにある。
 - blocked、needs_input、failed、canceledをcompletedへ読み替えていない。
-Worker停止が必要なら\`team_stop_worker\`をworkerId付きで使うが、停止を作業成功やcompletedとして報告しない。
+Worker停止は\`team_stop_worker\`を使い、停止を作業成功やcompletedとして報告しない。
 
 # 最終報告
 

@@ -15,6 +15,7 @@ export const AUTO_CONTINUE_HEADING: Record<
   Exclude<TeamAutoContinueState['view'], 'idle'>,
   string
 > = {
+  waiting: '担当の作業を待っています',
   soon: 'まもなく続けます',
   held: '自動の続きを止めています',
   changed: '自動の続きを止めています',
@@ -130,7 +131,7 @@ export function TeamAutoContinueNotice({
   const inFlight = useRef(false);
   const isHasty = useHastyContinue(
     state?.taskId ?? '',
-    state?.view === 'soon'
+    state?.view === 'soon' || state?.view === 'waiting'
       ? 'stop'
       : state?.view === 'held' && state.runningWorkers > 0
         ? 'stop-all'
@@ -138,6 +139,7 @@ export function TeamAutoContinueNotice({
   );
   if (state === null || state.view === 'idle') return null;
   const { taskId, runningWorkers } = state;
+  const stoppable = state.view === 'soon' || state.view === 'waiting';
 
   async function run(action: () => Promise<TeamAutoContinueState | void>): Promise<void> {
     if (inFlight.current) return;
@@ -164,11 +166,15 @@ export function TeamAutoContinueNotice({
       data-testid="team-auto-continue"
     >
       <span className="chat-continuation-text">
-        {state.view === 'soon'
-          ? '担当の作業が終わりました。まもなく続けます。'
-          : state.view === 'changed'
-            ? '設定が変わったため、自動では続けていません。'
-            : state.hold !== null && HELD[state.hold]}
+        {state.view === 'waiting'
+          ? '担当の作業が終わるのを待っています。終わったら、Goal を続けます。'
+          : state.view === 'soon'
+            ? runningWorkers > 0
+              ? '担当の作業が長引いているので、まもなく様子を確かめます。'
+              : '担当の作業が終わりました。まもなく続けます。'
+            : state.view === 'changed'
+              ? '設定が変わったため、自動では続けていません。'
+              : state.hold !== null && HELD[state.hold]}
         {state.view === 'held' &&
           runningWorkers > 0 &&
           `担当 ${String(runningWorkers)} 人は動いています。`}
@@ -189,16 +195,15 @@ export function TeamAutoContinueNotice({
         disabled={pending}
         onKeyDown={(event) => {
           // Enter を押したままにすると、離すまで click が続く。
-          if (state.view !== 'soon' && event.key === 'Enter' && event.repeat)
-            event.preventDefault();
+          if (!stoppable && event.key === 'Enter' && event.repeat) event.preventDefault();
         }}
         onClick={({ detail }) => {
           // 止める操作は、いつ押されても受ける。
-          if (state.view === 'soon') control('stop');
+          if (stoppable) control('stop');
           else if (!isHasty(detail)) control('continue');
         }}
       >
-        {state.view === 'soon' ? '止める' : '続ける'}
+        {stoppable ? '止める' : '続ける'}
       </button>
       {failed && <span role="alert">操作できませんでした。もう一度押してください。</span>}
     </div>

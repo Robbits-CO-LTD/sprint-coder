@@ -73,6 +73,7 @@ export class TeamExecutionScheduler {
   private retryAtMs = 0;
   /** The current per-Team limit, read on every admission pass; null keeps each job's own. */
   private teamLimitReader: ((teamId: string) => number) | null = null;
+  private isHeld: (job: TeamExecutionJob) => boolean = () => false;
   /** Start times (`now()`) per pace key within the trailing window. */
   private readonly paceWindows = new Map<string, number[]>();
 
@@ -126,6 +127,11 @@ export class TeamExecutionScheduler {
   readTeamLimitsFrom(reader: (teamId: string) => number): void {
     this.teamLimitReader = reader;
     this.schedulePump();
+  }
+
+  /** 当てはまる間は、待ち行列の作業を始めない（Team や担当を止めている間）。 */
+  holdWhile(held: (job: TeamExecutionJob) => boolean): void {
+    this.isHeld = held;
   }
 
   private teamLimitOf(job: QueuedJob, cache: Map<string, number>): number {
@@ -353,9 +359,18 @@ export class TeamExecutionScheduler {
 
   private isJobReady(job: QueuedJob): boolean {
     try {
-      return job.isReady?.() ?? true;
+      return !this.isHeld(job) && (job.isReady?.() ?? true);
     } catch (error) {
-      job.onReadinessError?.(error);
+      try {
+        job.onReadinessError?.(error);
+      } catch {
+        // ここは microtask の中なので、漏らすとアプリごと落ちる。始められない作業は待ち行列から外す。
+        this.cancelQueued(job.executionId);
+        secureLogger.error('Team execution readiness failure could not be recorded', undefined, {
+          category: 'team',
+          event: 'team_execution_readiness_failure_record_failed',
+        });
+      }
       return false;
     }
   }
