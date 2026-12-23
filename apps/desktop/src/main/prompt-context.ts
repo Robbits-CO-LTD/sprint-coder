@@ -654,7 +654,9 @@ function renderPromptGuidance(context: CanonicalPromptContext): string {
             (context.environment.os === 'linux'
               ? 'Linuxのサンドボックスではネットワークは使えない。'
               : 'ネットワークも使える。') +
-            '必要なコマンドがサンドボックスの制限で失敗したら理由を添えてescalate:trueでその1件の承認を求める。',
+            (context.commandPreset === 'auto' && context.environment.os !== 'linux'
+              ? 'サンドボックスの制限で失敗したら、まず中で別の方法を試す。どうしても要る時だけ、その1件に理由を添えてescalate:trueを付ける。AIが依頼と照らして審査する。断られたら、返された理由に沿って別のやり方で進める。'
+              : '必要なコマンドがサンドボックスの制限で失敗したら理由を添えてescalate:trueでその1件の承認を求める。'),
         );
       }
       if (!context.commandPreset || context.commandPreset === 'full')

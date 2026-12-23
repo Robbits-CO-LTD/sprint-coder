@@ -3627,6 +3627,11 @@ if (runsWithElectronAbi)
         expect(next?.started.text).toBe(GOAL_AUTO_CONTINUE_REQUEST);
         expect(persistence.listMessages(task.id).at(-1)?.content).toBe(GOAL_AUTO_CONTINUE_REQUEST);
         expect(persistence.continueGoalAfterTurn(task.id, turn.turnId)).toBeNull();
+        // What the app wrote in the user's place is no request of the user's.
+        expect(persistence.listUserAuthoredMessages(task.id, next!.started.turnId)).toEqual([
+          { id: expect.any(String), turn: 'earlier', text: '検証コードを確認する' },
+          { id: expect.any(String), turn: 'current', text: '314' },
+        ]);
         expect(
           persistence
             .prepareContext(task.id, next!.started.turnId)

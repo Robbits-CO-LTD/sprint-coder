@@ -27,12 +27,24 @@ describe('managed access labels', () => {
       'キャッシュ',
       'ネットワーク',
       '認証情報',
-      '外で実行するときは許可',
+      'サンドボックスの外での実行は、AI があなたの依頼と照らして判断します',
+      '頼まれていない公開や送信はしません',
+      '取り消せないものと、お金・認証情報に関わるものは、あなたに確認します',
     ])
       expect(auto).toContain(text);
+    // Outside the sandbox the AI reviews the command under Auto; a card comes only under Ask.
+    expect(auto).not.toContain('許可を求めます');
+    for (const backend of [capability.backend, 'windows-appcontainer']) {
+      const ask = accessDescription('ask', { ...capability, backend });
+      expect(ask).toContain('サンドボックスの外で実行するときは許可を求めます');
+      expect(ask).not.toContain('AI があなたの依頼');
+    }
     expect(accessDescription('ask', capability)).toContain('コマンドは実行前に確認');
     const linux = { ...capability, backend: 'linux-bubblewrap-landlock-seccomp' };
     expect(accessDescription('auto', linux)).toContain('外部と通信できません');
+    // Linux keeps its card for a command outside the sandbox, under Auto too.
+    expect(accessDescription('auto', linux)).toContain('外で実行するときは別途許可が必要です');
+    expect(accessDescription('auto', linux)).not.toContain('AI があなたの依頼');
     for (const backend of [capability.backend, 'windows-appcontainer', linux.backend]) {
       const full = commandSandboxDescription({ ...capability, backend }, 'full');
       expect(full).toContain('確認なしでサンドボックスの外');

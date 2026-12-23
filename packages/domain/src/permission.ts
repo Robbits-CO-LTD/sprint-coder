@@ -40,6 +40,11 @@ export function requiresPerCallHumanApproval(capability: Capability): boolean {
  * from being stricter than Ask. Every other deny reason stays final: a reviewer decision that is
  * not bound to the evaluated facts (`input_digest_mismatch`, `review_request_conflict`) or carries
  * an unknown reason never reaches a card, and neither does a reviewer that timed out or failed.
+ *
+ * The review of a command outside the sandbox differs: only what the user asked for and cannot be
+ * undone, or that involves money or credentials (`command_ask_*`), reaches the person. Its other
+ * refusals (`command_redirect_*`) go back to the working model with the reason. Auto is stricter
+ * than Ask there on purpose: the refusal does not stop the Turn, the model goes on another way.
  */
 export const REVIEWER_HUMAN_APPROVABLE_DENY_REASONS = [
   'high_risk',
@@ -47,7 +52,20 @@ export const REVIEWER_HUMAN_APPROVABLE_DENY_REASONS = [
   'side_effect',
   'unsupported_operation',
   'provider_egress',
+  'command_ask_irreversible',
+  'command_ask_sensitive',
 ] as const;
+
+/** The review of a command outside the sandbox (`command-review.ts`). */
+export const COMMAND_REVIEW_TEMPLATE_VERSION = 'command-review-v1';
+export const COMMAND_REVIEW_ALLOW_REASONS = [
+  'command_allow_local',
+  'command_allow_requested',
+] as const;
+
+export function isCommandReviewAllow(reason: string): boolean {
+  return (COMMAND_REVIEW_ALLOW_REASONS as readonly string[]).includes(reason);
+}
 
 function reviewerDenyNeedsHuman(reason: string): boolean {
   return (REVIEWER_HUMAN_APPROVABLE_DENY_REASONS as readonly string[]).includes(reason);
@@ -777,7 +795,11 @@ export function evaluatePermissionPolicy(input: {
     policy.reviewerDecision.policyEpoch === policy.policyEpoch &&
     policy.reviewerDecision.model.length > 0 &&
     policy.reviewerDecision.templateVersion.length > 0 &&
-    request.risk !== 'high'
+    // Every command is high risk; only the review that reads the command itself may allow one.
+    (request.risk !== 'high' ||
+      (request.capability === 'shell.execute' &&
+        policy.reviewerDecision.templateVersion === COMMAND_REVIEW_TEMPLATE_VERSION &&
+        isCommandReviewAllow(policy.reviewerDecision.reason)))
   )
     return withReviewerAudit(
       evaluation(

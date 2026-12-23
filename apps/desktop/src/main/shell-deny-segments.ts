@@ -1,7 +1,7 @@
 const assignment = /^[a-zA-Z_][a-zA-Z_0-9]*\+?=/u;
 const keywords = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '{', '!', 'time']);
 // Programs that run the command named in their own arguments.
-const wrappers = new Set(
+export const wrappers = new Set(
   'command builtin exec env nohup nice timeout sudo xargs find watch call start powershell pwsh'.split(
     ' ',
   ),
@@ -12,7 +12,7 @@ const powerShells = new Set(['powershell', 'pwsh']);
 // `blocks` holds where each PowerShell `{ … }` ended: a new command may start there.
 type Frame = { words: string[]; word: string; quote: string; close: string; blocks: number[] };
 const newFrame = (close = ''): Frame => ({ words: [], word: '', quote: '', close, blocks: [] });
-const programName = (word: string) =>
+export const programName = (word: string) =>
   word
     .split(/[\\/]/u)
     .at(-1)!

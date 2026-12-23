@@ -3065,7 +3065,10 @@ describe('a desktop-control run the Full access preset allowed, judged again as 
 });
 
 describe('Stage A command dispatch', () => {
-  async function setup(overrides: Partial<CommandToolBoundary> = {}) {
+  async function setup(
+    overrides: Partial<CommandToolBoundary> = {},
+    authority?: () => Record<string, unknown>,
+  ) {
     const workspace = await mkdtemp(join(tmpdir(), 'sc-stage-a-'));
     roots.push(workspace);
     const { boundary } = createCommandBoundary(workspace);
@@ -3085,7 +3088,7 @@ describe('Stage A command dispatch', () => {
       () => ({
         decision: 'allow',
         reason: 'test',
-        approvalDecision: 'allow_once',
+        ...(authority?.() ?? { approvalDecision: 'allow_once' as const }),
         beforeExecute: () => true,
       }),
     );
@@ -3126,6 +3129,50 @@ describe('Stage A command dispatch', () => {
     };
     return { call, runner, broker, prepare, workspace, sessions, edit, result };
   }
+
+  it('starts outside the sandbox for the Auto review only while its answer still holds', async () => {
+    const authority: Record<string, unknown> = {};
+    const { call, runner, broker, result } = await setup(
+      { commandEscalation: () => 'ask' },
+      () => authority,
+    );
+    let started = 0;
+    vi.spyOn(runner, 'run').mockImplementation(async (_spec, hooks) => {
+      hooks?.beforeSpawn?.();
+      started += 1;
+      return result;
+    });
+    const run = () => call({ command: 'echo ok', escalate: true });
+    try {
+      await expect(run()).rejects.toThrow('実行許可を確認できませんでした');
+      // An answer that names no check of its own is never valid.
+      authority['commandAuthority'] = 'auto_review';
+      await expect(run()).rejects.toThrow('実行していません');
+      authority['commandAuthorityValid'] = () => false;
+      await expect(run()).rejects.toThrow('command_review_stale');
+      expect(started).toBe(0);
+      authority['commandAuthorityValid'] = () => true;
+      await run();
+      expect(started).toBe(1);
+    } finally {
+      await broker.dispose();
+    }
+  });
+
+  it('refuses a Team Worker outside the sandbox before any review', async () => {
+    const authority = { commandAuthority: 'auto_review', commandAuthorityValid: () => true };
+    const { call, runner, broker } = await setup(
+      { commandEscalation: () => 'deny' },
+      () => authority,
+    );
+    const run = vi.spyOn(runner, 'run');
+    try {
+      await expect(call({ command: 'echo ok', escalate: true })).rejects.toThrow();
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      await broker.dispose();
+    }
+  });
 
   it('resolves relative Full cwd from the selected Workspace even outside its root', async () => {
     const { call, workspace, runner, broker, result } = await setup({

@@ -316,6 +316,10 @@ export class ApprovalCoordinator {
     let expectedWindowOwner: string | undefined;
     let desktopControlAuthority: ToolAuthorizationDecision['desktopControlAuthority'];
     const fullAccessRevalidators: (() => boolean)[] = [];
+    let commandReview: Pick<
+      ToolAuthorizationDecision,
+      'commandAuthority' | 'commandAuthorityValid'
+    > = {};
     const desktopControl = isDesktopControlCall(request);
     // A desktop-control run that takes the foreground, the cursor or the keyboard is never covered
     // by a Task grant, including one given before this rule: outside the Full preset it is decided
@@ -397,6 +401,12 @@ export class ApprovalCoordinator {
         (!desktopControl || desktopTaskGrant)
       ) {
         revalidators.push(evaluation.decision.beforeExecute ?? (() => false));
+        // The Auto review's allowance, never a decision of the person.
+        if (evaluation.decision.commandAuthority !== undefined)
+          commandReview = {
+            commandAuthority: evaluation.decision.commandAuthority,
+            commandAuthorityValid: evaluation.decision.commandAuthorityValid ?? (() => false),
+          };
         if (
           desktopTaskGrant ||
           (evaluation.decision.reason === 'remembered_grant' &&
@@ -447,6 +457,7 @@ export class ApprovalCoordinator {
       ...(expectedWindowOwner === undefined
         ? {}
         : { desktopControlExpectedWindowOwner: expectedWindowOwner }),
+      ...commandReview,
       ...(desktopControlAuthority === undefined
         ? {}
         : {

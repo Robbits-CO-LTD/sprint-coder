@@ -3,9 +3,58 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { AutoPermissionDecision } from '../types/sprint-coder';
-import { AutoDecisionAuditGroup } from './AutoDecisionAuditRow';
+import { COMMAND_REVIEW_REASONS } from '@sprint-coder/contracts';
+import type { CommandCardState } from '../store/appStore';
+import { useAppStore } from '../store/appStore';
+import { AutoDecisionAuditGroup, AutoDecisionAuditRow } from './AutoDecisionAuditRow';
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  useAppStore.setState({ commandsByTask: {} });
+});
+
+const POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+
+function commandOf(
+  index: number,
+  line: string,
+  over: Partial<CommandCardState['command']> = {},
+): CommandCardState {
+  return {
+    command: {
+      id: `command-${index}`,
+      taskId: 'task-1',
+      turnId: 'turn-1',
+      callId: `call-${index}`,
+      specDigest: 'd'.repeat(64),
+      executable: POWERSHELL,
+      argv: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', line],
+      cwd: 'C:\\work',
+      envDelta: {},
+      purpose: 'fixture',
+      risk: 'high',
+      state: 'canceled',
+      pid: null,
+      exitCode: null,
+      signal: null,
+      outputBytes: 0,
+      truncated: false,
+      createdAt: '2026-10-18T00:00:00.000Z',
+      startedAt: null,
+      finishedAt: '2026-10-18T00:00:01.000Z',
+      ...over,
+    },
+    tail: { lines: [], lastOutputSeq: 0 },
+  };
+}
+
+function reviewed(
+  index: number,
+  kind: AutoPermissionDecision['decision'],
+  reason: string,
+): AutoPermissionDecision {
+  return { ...decision(index, kind), reason, templateVersion: 'command-review-v1' };
+}
 
 function decision(index: number, kind: AutoPermissionDecision['decision']): AutoPermissionDecision {
   return {
@@ -139,5 +188,141 @@ it('tells the Timeline when the reader opens the group, and only then', () => {
     details.dispatchEvent(new Event('toggle'));
   });
   expect(onExpand).toHaveBeenCalledTimes(1);
+  view.dispose();
+});
+
+function openGroup(view: ReturnType<typeof mount>, decisions: AutoPermissionDecision[]) {
+  act(() =>
+    view.root.render(
+      <AutoDecisionAuditGroup onExpand={() => {}} decisions={decisions} tally={null} />,
+    ),
+  );
+  const details = view.container.querySelector('details')!;
+  act(() => {
+    details.open = true;
+    details.dispatchEvent(new Event('toggle'));
+  });
+}
+
+it('says what the command review concluded in plain words, beside the command of the same call', () => {
+  useAppStore.setState({
+    commandsByTask: {
+      'task-1': [
+        commandOf(1, 'git push origin main', {
+          state: 'exited',
+          exitCode: 0,
+          startedAt: '2026-10-18T00:00:00.500Z',
+        }),
+        commandOf(2, 'gh release create v1'),
+      ],
+    },
+  });
+  const view = mount();
+  openGroup(view, [
+    reviewed(1, 'allow_once', 'command_allow_requested'),
+    reviewed(2, 'deny', 'command_redirect_publish'),
+  ]);
+  const [allowed, refused] = view.rows();
+  expect(allowed?.textContent).toContain('AI が許可: あなたが頼んだ操作');
+  expect(allowed?.querySelector('code')?.textContent).toBe('git push origin main');
+  expect(allowed?.textContent).not.toContain('始まりませんでした');
+  expect(refused?.textContent).toContain('実行せず: 頼まれたと確かめられない公開や送信');
+  expect(refused?.querySelector('code')?.textContent).toBe('gh release create v1');
+  for (const row of view.rows()) {
+    expect(row.textContent).not.toContain('command_');
+    expect(row.textContent).not.toContain('shell.execute');
+  }
+  view.dispose();
+});
+
+it('leaves the command out when no record of the same call and Turn is at hand', () => {
+  useAppStore.setState({
+    commandsByTask: { 'task-1': [commandOf(1, 'git push', { turnId: 'turn-0' })] },
+  });
+  const view = mount();
+  openGroup(view, [
+    reviewed(1, 'deny', 'command_redirect_publish'),
+    reviewed(2, 'deny', 'reviewer_timeout'),
+  ]);
+  expect(view.rows()[0]?.textContent).toBe('Auto実行せず: 頼まれたと確かめられない公開や送信');
+  expect(view.rows()[1]?.textContent).toBe('Auto実行せず: AI の審査が時間内に終わらなかった');
+  expect(view.container.querySelector('[data-testid="auto-decision-command"]')).toBeNull();
+  view.dispose();
+});
+
+it('says so when an allowed command was stopped before its process started', () => {
+  useAppStore.setState({
+    commandsByTask: { 'task-1': [commandOf(1, 'npm run e2e', { state: 'failed' })] },
+  });
+  const view = mount();
+  openGroup(view, [reviewed(1, 'allow_once', 'command_allow_local')]);
+  expect(view.rows()[0]?.textContent).toContain('AI が許可: 依頼の作業に必要な操作');
+  expect(view.rows()[0]?.textContent).toContain('このコマンドは始まりませんでした');
+  view.dispose();
+});
+
+it('shortens a very long command and shows an argv that is not a shell line as it is', () => {
+  useAppStore.setState({
+    commandsByTask: {
+      'task-1': [
+        commandOf(1, `echo ${'x'.repeat(5_000)}`),
+        commandOf(2, '', { executable: '/usr/bin/git', argv: ['push', 'origin'] }),
+      ],
+    },
+  });
+  const view = mount();
+  openGroup(view, [
+    reviewed(1, 'deny', 'command_redirect_unclear'),
+    reviewed(2, 'deny', 'command_redirect_publish'),
+  ]);
+  const [long, argv] = view.rows().map((row) => row.querySelector('code')?.textContent ?? '');
+  expect(long).toHaveLength(241);
+  expect(long?.endsWith('…')).toBe(true);
+  expect(argv).toBe('["/usr/bin/git","push","origin"]');
+  view.dispose();
+});
+
+it('has words for every reason of the command review and the refusals around it', () => {
+  const view = mount();
+  const reasons = [
+    ...COMMAND_REVIEW_REASONS,
+    'reviewer_timeout',
+    'reviewer_model_failure',
+    'reviewer_schema_failure',
+    'protected_read_use_command',
+    'stdin_escalated_unavailable',
+  ];
+  for (const reason of reasons) {
+    const kind = reason.startsWith('command_allow_') ? 'allow_once' : 'deny';
+    act(() => view.root.render(<AutoDecisionAuditRow decision={reviewed(1, kind, reason)} />));
+    const text = view.rows()[0]?.textContent ?? '';
+    expect(text.startsWith(kind === 'deny' ? 'Auto実行せず: ' : 'AutoAI が許可: '), reason).toBe(
+      true,
+    );
+    expect(text, reason).not.toContain(reason);
+  }
+  view.dispose();
+});
+
+it('never words a refusal as allowed, and keeps the code of a reason it does not know', () => {
+  const view = mount();
+  act(() =>
+    view.root.render(
+      <AutoDecisionAuditRow decision={reviewed(1, 'deny', 'command_allow_requested')} />,
+    ),
+  );
+  expect(view.rows()[0]?.textContent).not.toContain('AI が許可');
+  expect(view.rows()[0]?.textContent).toContain('拒否');
+  act(() =>
+    view.root.render(
+      <AutoDecisionAuditRow decision={reviewed(1, 'allow_once', 'command_redirect_publish')} />,
+    ),
+  );
+  expect(view.rows()[0]?.textContent).not.toContain('実行せず');
+  expect(view.rows()[0]?.textContent).toContain('command_redirect_publish');
+  act(() =>
+    view.root.render(<AutoDecisionAuditRow decision={decision(1, 'allow')} command={undefined} />),
+  );
+  expect(view.rows()[0]?.textContent).toBe('Auto自動許可shell.executeallowreason 1');
   view.dispose();
 });

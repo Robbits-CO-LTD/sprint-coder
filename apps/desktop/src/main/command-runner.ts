@@ -1172,6 +1172,7 @@ export function projectCommandFacts(input: unknown) {
   return {
     guard: identity.pathGuard,
     mode: identity.mode,
+    cwd: spec.cwdIdentity.canonicalPath,
     ...(identity.shellLine === undefined ? {} : { shellLine: identity.shellLine }),
     target: {
       tool: 'Bash' as const,

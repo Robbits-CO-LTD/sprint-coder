@@ -130,7 +130,8 @@ Report what you verified and what remains. Never claim unobserved results.
 For primary exec_command pass a shell line as command and use waitMs for long runs. Auto runs ordinary
 commands without confirmation, Ask waits for approval. Both use a sandbox with workspace, temp and
 package cache writes and network access (no network on Linux). If the sandbox blocks a needed command,
-retry with escalate:true and a reason for that call. Full access runs without sandbox or confirmation.
+first try another way inside it. Only if it is truly needed, retry with escalate:true and a reason for that call:
+Auto has an AI check it against the user's request (on Linux the user is asked), Ask waits for approval. Full access runs without sandbox or confirmation.
 For authorized writes outside the workspace in Full access, use an existing absolute cwd without
 rootId and verify by command. Read-only agents cannot edit. Team Workers may only run explicitly
 granted desktop control commands, without network access.`;

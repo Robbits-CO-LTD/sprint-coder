@@ -342,6 +342,8 @@ import {
   type MainTurnFailureReason,
   mainTurnFailureReasonSchema,
   type TurnSkillSelection,
+  isSameWorkContinuationRequest,
+  RESUME_TURN_REQUEST,
 } from '@sprint-coder/contracts';
 import { expandSkillArguments } from '../runtime-host/skill-arguments';
 import { estimateInitialRequest, previewIdentity } from './context-preview';
@@ -819,14 +821,33 @@ import {
   describeToolSchemaMismatches,
   digestToolCatalogValue,
   permissionRequestFingerprint,
+  isCommandReviewAllow,
   isProtectedExternalReadAsk,
+  PROTECTED_EXTERNAL_READ_APPROVAL_REASON,
   requiresPerCallHumanApproval,
   sessionGrantMatchesPermissionRequest,
   toolValueMatchesSchema,
   type Capability,
   type ToolCatalogSnapshot,
 } from '@sprint-coder/domain';
-import { AUTO_REVIEW_PROMPT, AutoReviewer, autoReviewerInputDigest } from './auto-reviewer';
+import {
+  AUTO_REVIEW_PROMPT,
+  AutoReviewer,
+  autoReviewerInputDigest,
+  type CommandReviewCase,
+} from './auto-reviewer';
+import {
+  COMMAND_REVIEW_PROMPT,
+  CommandReviewLedger,
+  commandHoldsCredential,
+  commandReviewFacts,
+  commandReviewText,
+  concludeCommandReview,
+  digestOf,
+  parseCommandReviewAnswer,
+} from './command-review';
+import { readGitBaseline, type GitBaseline } from './command-review-git';
+import { readCommandMaterials } from './command-review-materials';
 import { MutationLeaseBusyError, MutationQuarantinedError } from './mutation-lease';
 import {
   authorizeClaudeProviderEgress,
@@ -1192,7 +1213,10 @@ type TaskTitleRequest = Pick<StartedTurn, 'text' | 'runtimeKind' | 'model' | 'mo
   taskId: string;
 };
 type SkillComparisonJob = { prompt: string; signal: AbortSignal; context: PreparedContext };
-type AuxiliaryModelRequest = Pick<TaskTitleRequest, 'taskId' | 'text' | 'modelSelection'>;
+type AuxiliaryModelRequest = Pick<TaskTitleRequest, 'taskId' | 'text' | 'modelSelection'> & {
+  /** Instructions of a permission review that reads the command itself, at low effort. */
+  reviewPrompt?: string;
+};
 type AuxiliaryPurpose = 'title' | 'permission-review' | 'skill-review';
 type WorkerExecutionBinding = Readonly<{
   executionId: string;
@@ -1586,29 +1610,41 @@ export class IpcRouter {
   private readonly graphSourceMonitor: GraphSourceMonitor;
   private readonly approvalCoordinator: ApprovalCoordinator;
   private readonly managedCodingHarness: ManagedCodingHarness;
-  private readonly autoReviewer = AutoReviewer.createProduction(({ request, turnId, callId }) => {
-    const { taskId } = request;
-    const selection = this.permissionReviewSelection(taskId, turnId, callId);
-    if (selection === null) return null;
-    const builtin = builtinRuntimeForModelSelection(selection);
-    const connectionId = selection.connectionId;
-    if (connectionId === null || selection.requestedModel === null) return null;
-    return {
-      name: `${selection.requestedProvider}/${selection.requestedModel}`.slice(0, 200),
-      generate: (text, signal) => {
-        const input = { taskId, text, modelSelection: selection };
-        return builtin === null
-          ? this.generateProviderText(input, connectionId, 'permission-review', signal)
-          : this.generateCliText(
-              input,
-              builtin.runtimeKind,
-              builtin.model,
-              'permission-review',
-              signal,
-            );
-      },
-    };
-  });
+  private readonly autoReviewer = AutoReviewer.createProduction(
+    ({ request, turnId, callId, command }) => {
+      const { taskId } = request;
+      const selection = this.permissionReviewSelection(taskId, turnId, callId);
+      if (selection === null) return null;
+      const builtin = builtinRuntimeForModelSelection(selection);
+      const connectionId = selection.connectionId;
+      if (connectionId === null || selection.requestedModel === null) return null;
+      // An external agent has tools of its own, so it judges no command.
+      if (command !== undefined && isExternalAcpConnection(connectionId)) return null;
+      return {
+        name: `${selection.requestedProvider}/${selection.requestedModel}`.slice(0, 200),
+        generate: (text, signal, reviewPrompt) => {
+          const input = {
+            taskId,
+            text,
+            modelSelection: selection,
+            ...(reviewPrompt === undefined ? {} : { reviewPrompt }),
+          };
+          return builtin === null
+            ? this.generateProviderText(input, connectionId, 'permission-review', signal)
+            : this.generateCliText(
+                input,
+                builtin.runtimeKind,
+                builtin.model,
+                'permission-review',
+                signal,
+              );
+        },
+      };
+    },
+  );
+  private readonly commandReviews = new CommandReviewLedger();
+  /** The Workspace's Git settings as each Task's last request from the user began. */
+  private readonly gitBaselines = new Map<string, GitBaseline>();
   private readonly teamCoordinator: TeamCoordinator;
   private readonly teamAutoContinue: TeamAutoContinue;
   // Team events go out as patches against the detail each subscriber already holds (issue #863).
@@ -5921,6 +5957,7 @@ export class IpcRouter {
     this.settingsProposals?.cancel(taskId, turnId);
     this.githubActions.get(turnId)?.abort();
     this.approvalCoordinator.turnEnded(taskId, turnId, outcome);
+    this.commandReviews?.end(turnId);
   }
 
   async dispose(): Promise<void> {
@@ -7057,7 +7094,7 @@ export class IpcRouter {
         : automaticRedactedRead
           ? AUTO_REDACTED_READ
           : undefined;
-    const evaluationInput: Parameters<PermissionBroker['evaluate']>[0] = {
+    let evaluationInput: Parameters<PermissionBroker['evaluate']>[0] = {
       taskId: request.context.taskId,
       turnId: request.context.turnId,
       request: {
@@ -7154,7 +7191,59 @@ export class IpcRouter {
       !isProtectedExternalReadAsk(capability, facts.resource) &&
       !isInertDesktopControlCall(request);
     const reviewRequestId = randomUUID();
-    if (evaluation.decision === 'approval_required' && autoPreset && !automaticCommand) {
+    const autoRefusal =
+      preset !== 'auto' ||
+      process.platform === 'linux' ||
+      evaluation.decision !== 'approval_required'
+        ? undefined
+        : evaluation.reason === PROTECTED_EXTERNAL_READ_APPROVAL_REASON
+          ? 'protected_read_use_command'
+          : request.entry.providerName === 'write_stdin' && commandMode === 'escalated'
+            ? 'stdin_escalated_unavailable'
+            : undefined;
+    if (autoRefusal !== undefined)
+      evaluation = { ...evaluation, decision: 'deny', reason: autoRefusal };
+    // Outside the sandbox the command itself is reviewed, against what the user asked for.
+    const commandReview =
+      evaluation.decision === 'approval_required' &&
+      preset === 'auto' &&
+      process.platform !== 'linux' &&
+      request.entry.providerName === 'exec_command' &&
+      commandMode === 'escalated' &&
+      projectCommand !== undefined &&
+      !this.managedWorkerCall.has(JSON.stringify([request.context.turnId, request.callId])) &&
+      !isDesktopControlCall(request)
+        ? this.prepareCommandReview(request.context, projectCommand, facts.specDigest, signal)
+        : undefined;
+    if (commandReview !== undefined) {
+      evaluationInput = {
+        ...evaluationInput,
+        request: {
+          ...permissionRequestBase,
+          reviewerInputDigest: autoReviewerInputDigest({
+            request: permissionRequestBase,
+            tool: toolFacts,
+            policyEpoch: request.context.policyEpoch,
+            commandReviewDigest: commandReview.digest,
+          }),
+        },
+      };
+      reviewerDecision = await this.autoReviewer.review(
+        {
+          reviewRequestId,
+          turnId: request.context.turnId,
+          callId: request.callId,
+          request: evaluationInput.request,
+          tool: toolFacts,
+          policyEpoch: request.context.policyEpoch,
+          command: commandReview,
+        },
+        signal,
+      );
+      signal?.throwIfAborted();
+      commandReview.record(reviewerDecision);
+      evaluation = evaluate(reviewerDecision);
+    } else if (evaluation.decision === 'approval_required' && autoPreset && !automaticCommand) {
       reviewerDecision = await this.autoReviewer.review(
         {
           reviewRequestId,
@@ -7183,7 +7272,8 @@ export class IpcRouter {
       // A reviewer deny the person may still overrule goes to an approval card (Issue #825). Auto
       // decided nothing then, so no Auto row is recorded; the reviewer's verdict stays in the
       // permission audit, and the card records what the person decided.
-      autoPreset && evaluation.decision !== 'approval_required'
+      (autoPreset || autoRefusal !== undefined || commandReview !== undefined) &&
+        evaluation.decision !== 'approval_required'
         ? autoPermissionDecisionSchema.parse({
             id: randomUUID(),
             taskId: request.context.taskId,
@@ -7298,6 +7388,12 @@ export class IpcRouter {
           reason: evaluation.reason,
           beforeExecute: disclosureBoundBeforeExecute,
           checkProjectSettings,
+          ...(commandReview === undefined || !isCommandReviewAllow(evaluation.reason)
+            ? {}
+            : {
+                commandAuthority: 'auto_review' as const,
+                commandAuthorityValid: commandReview.stillValid,
+              }),
         },
         providerProcessAuthority,
         preset,
@@ -7307,6 +7403,8 @@ export class IpcRouter {
       {
         decision: evaluation.decision === 'allow_once' ? ('deny' as const) : evaluation.decision,
         checkProjectSettings,
+        // The person answers for the files that were reviewed, not for later ones.
+        ...(commandReview === undefined ? {} : { beforeExecute: commandReview.filesUnchanged }),
         reason:
           evaluation.decision === 'allow_once'
             ? 'permission_allow_once_missing_permit'
@@ -7320,6 +7418,129 @@ export class IpcRouter {
       providerProcessAuthority,
       preset,
     );
+  }
+
+  /** Everything one review of a command outside the sandbox needs, and what must stay the same. */
+  private prepareCommandReview(
+    { taskId, turnId, policyEpoch }: ToolAuthorizationRequest['context'],
+    command: NonNullable<ReturnType<typeof projectCommandFacts>>,
+    specDigest: string,
+    signal: AbortSignal | undefined,
+  ) {
+    const roots =
+      this.persistence.readTurnWorkspaceSetForTask(taskId, turnId)?.roots.map(({ path }) => path) ??
+      [];
+    const readWords = () => {
+      const goal = this.persistence.getTask(taskId).goalState;
+      return {
+        messages: this.persistence.listUserAuthoredMessages(taskId, turnId),
+        goal: goal === null || goal.status === 'completed' ? null : goal.objective,
+      };
+    };
+    const readMaterials = () =>
+      readCommandMaterials(
+        {
+          executable: command.target.executable,
+          argv: command.target.argv,
+          cwd: command.cwd,
+          ...(command.shellLine === undefined ? {} : { shellLine: command.shellLine }),
+        },
+        roots,
+        this.gitBaselines.get(taskId),
+      );
+    const words = readWords();
+    const materials = readMaterials();
+    const said = digestOf(words);
+    const key = digestOf([specDigest, materials.digest]);
+    const filesUnchanged = (): boolean => {
+      try {
+        return readMaterials().digest === materials.digest;
+      } catch {
+        return false;
+      }
+    };
+    const stillValid = (): boolean => {
+      try {
+        const policy = this.permissionBroker.getPolicy(taskId);
+        return (
+          signal?.aborted !== true &&
+          !this.disposed &&
+          !this.canceledRuntimeTurns.has(turnId) &&
+          !this.pendingPermissionChanges.has(taskId) &&
+          this.persistence.getActiveTurnId(taskId) === turnId &&
+          policy.policyEpoch === policyEpoch &&
+          policy.preset === 'auto' &&
+          !policy.revokedCapabilities.includes('shell.execute') &&
+          digestOf(readWords()) === said &&
+          filesUnchanged()
+        );
+      } catch {
+        return false;
+      }
+    };
+    const settled =
+      this.commandReviews.settled(turnId, said, key) ??
+      (commandHoldsCredential(materials) ? 'command_redirect_credential' : null);
+    const reviewCase: CommandReviewCase = {
+      prompt: COMMAND_REVIEW_PROMPT,
+      subject:
+        settled === null
+          ? {
+              text: commandReviewText(
+                commandReviewFacts({ ...words, materials, workspaceRoots: roots }),
+              ),
+            }
+          : { reason: settled },
+      conclude: (raw) => {
+        const answer = parseCommandReviewAnswer(raw);
+        if (answer === null) return null;
+        const reason = concludeCommandReview(answer, materials, words);
+        // Said, stopped or changed while the reviewer was reading: nothing it concluded holds.
+        return stillValid()
+          ? { allow: isCommandReviewAllow(reason), reason }
+          : { allow: false, reason: 'command_review_stale' };
+      },
+    };
+    return {
+      ...reviewCase,
+      digest: digestOf([said, key]),
+      record: (decision: Awaited<ReturnType<AutoReviewer['review']>>) =>
+        this.commandReviews.record(
+          turnId,
+          said,
+          key,
+          decision.decision === 'allow_once' || decision.decision === 'deny'
+            ? decision.reason
+            : null,
+        ),
+      filesUnchanged,
+      stillValid,
+    };
+  }
+
+  /**
+   * Notes where the Workspace's repositories send to as the user asks for something. A Turn that
+   * goes on with the same work keeps the note: what changed in between was not the user's request.
+   */
+  private rememberGitBaseline(started: StartedTurn): void {
+    if (process.platform === 'linux' || this.gitBaselines === undefined) return;
+    const { taskId } = started.event;
+    if (
+      isSameWorkContinuationRequest(started.text) &&
+      (started.text !== RESUME_TURN_REQUEST || this.gitBaselines.has(taskId))
+    )
+      return;
+    this.gitBaselines.delete(taskId);
+    try {
+      this.gitBaselines.set(
+        taskId,
+        readGitBaseline(
+          this.persistence.getEffectiveWorkspaceSet(taskId).roots.map(({ path }) => path),
+        ),
+      );
+    } catch {
+      // Without a note, a destination counts as changed.
+    }
   }
 
   private revalidateApprovedTaskGrant(
@@ -7375,6 +7596,7 @@ export class IpcRouter {
     request?: PersistentRequest | OfficialOffer,
   ): void {
     const official = request && 'binding' in request ? request : undefined;
+    this.rememberGitBaseline(started);
     // A Turn starting (sent, sent after Stop, the next Goal Turn; queued ones clear in
     // dispatchQueueTransition) makes the last finished settings result old news. An open
     // proposal is left alone.
@@ -7459,6 +7681,7 @@ export class IpcRouter {
   private dispatchQueueTransition(transition: QueueTransition): void {
     if (transition === null) return;
     // A queued message starts its Turn here, not through dispatchStarted.
+    this.rememberGitBaseline(transition.started);
     this.settingsProposals?.clearFinished(transition.started.event.taskId);
     this.turnLogCategoryByTurn.set(transition.started.turnId, turnLogCategory(transition.started));
     this.turnLogStartedAtByTurn.set(transition.started.turnId, Date.now());
@@ -10497,7 +10720,11 @@ export class IpcRouter {
     if (this.disposed) return null;
     signal?.throwIfAborted();
     const executionId = randomUUID();
-    const prompt = review?.prompt ?? (purpose === 'title' ? TASK_TITLE_PROMPT : AUTO_REVIEW_PROMPT);
+    const prompt =
+      review?.prompt ??
+      request.reviewPrompt ??
+      (purpose === 'title' ? TASK_TITLE_PROMPT : AUTO_REVIEW_PROMPT);
+    const reviewsCommand = request.reviewPrompt !== undefined;
     const context = review?.context ?? createTaskTitleContext(request.taskId, request.text);
     const catalog = createEmptyToolCatalogSnapshot(kind, null);
     const serializedPayload = serializeCliExecutionPayload({
@@ -10531,13 +10758,17 @@ export class IpcRouter {
     if (!egress.allowed) return null;
 
     let effort: string | undefined;
-    if (kind === 'claude') effort = this.persistence.getEffort();
+    if (kind === 'claude') effort = reviewsCommand ? 'low' : this.persistence.getEffort();
     else if (kind === 'codex') {
       const capability = await this.codexRuntime.probe();
       if (this.disposed) return null;
       signal?.throwIfAborted();
       effort =
-        clampCodexEffort(this.persistence.getCodexEffort(), capability.models, model) || undefined;
+        clampCodexEffort(
+          reviewsCommand ? 'low' : this.persistence.getCodexEffort(),
+          capability.models,
+          model,
+        ) || undefined;
     }
 
     return await new Promise<string | null>((resolve) => {
@@ -10621,7 +10852,10 @@ export class IpcRouter {
       const messages: ProviderExecutionRequest['messages'] = [
         {
           role: 'system',
-          content: review?.prompt ?? (purpose === 'title' ? TASK_TITLE_PROMPT : AUTO_REVIEW_PROMPT),
+          content:
+            review?.prompt ??
+            request.reviewPrompt ??
+            (purpose === 'title' ? TASK_TITLE_PROMPT : AUTO_REVIEW_PROMPT),
         },
         { role: 'user', content: request.text },
       ];
@@ -14105,7 +14339,8 @@ export function providerDisclosureRequiresExplicitApproval(input: {
 }
 
 /**
- * The automatic grant belongs only to a sealed sandboxed command or its stdin.
+ * The automatic grant belongs only to a sealed sandboxed command or its stdin, or to a command
+ * outside the sandbox the Auto review allowed once.
  * A project rule applies only to launch, never to writing new instructions.
  */
 const AUTO_SANDBOX_COMMAND = 'preset_auto_sandboxed_command';
@@ -14120,7 +14355,8 @@ export function requireExplicitProviderCommandApproval(
     !providerProcessAuthority ||
     decision.decision !== 'allow' ||
     preset === 'full' ||
-    (preset === 'auto' && decision.reason === AUTO_SANDBOX_COMMAND) ||
+    (preset === 'auto' &&
+      (decision.reason === AUTO_SANDBOX_COMMAND || isCommandReviewAllow(decision.reason))) ||
     decision.reason === 'project_settings_allow'
   )
     return decision;

@@ -196,6 +196,7 @@ import {
   type TeamModelRestriction,
   DEFAULT_TEAM_USAGE_MODE,
   GOAL_AUTO_CONTINUE_REQUEST,
+  isSameWorkContinuationRequest,
   TEAM_AUTO_CONTINUE_REQUEST,
   teamAutoContinueHoldSchema,
   teamUsageModeSchema,
@@ -6700,6 +6701,15 @@ export interface PersistenceClient {
   ): NativeMutationIntentSnapshot;
   listRecoverableNativeMutationIntents(): readonly NativeMutationIntentSnapshot[];
   listMessages(taskId: string): ChatMessage[];
+  /**
+   * What the user wrote for this Turn and before it, oldest first: never the text the app sends in
+   * the user's place. In a Turn the app started, the user's last Turn is the current one. Messages
+   * still waiting in the queue count as said now.
+   */
+  listUserAuthoredMessages(
+    taskId: string,
+    turnId: string,
+  ): readonly Readonly<{ id: string; turn: 'current' | 'earlier'; text: string }>[];
   startTurn(
     taskId: string,
     text: string,
@@ -20842,6 +20852,38 @@ ${stopNotice}`,
         imageAttachmentMetadataListSchema.parse(attachmentsByMessage.get(row.id) ?? []),
       ),
     );
+  }
+
+  listUserAuthoredMessages(
+    taskId: string,
+    turnId: string,
+  ): readonly Readonly<{ id: string; turn: 'current' | 'earlier'; text: string }>[] {
+    this.getTurn(taskId, turnId);
+    const rows = this.db
+      .prepare(
+        `SELECT m.id, m.turn_id, m.content FROM messages m
+         JOIN turns t ON t.id = m.turn_id AND t.task_id = m.task_id
+         WHERE m.task_id = ? AND m.author = 'user'
+           AND NOT (t.origin IS 'team_wake' AND t.user_message_id = m.id)
+         ORDER BY m.created_at DESC, m.rowid DESC LIMIT 100`,
+      )
+      .all(taskId) as { id: string; turn_id: string; content: string }[];
+    const said = rows.reverse().filter(({ content }) => !isSameWorkContinuationRequest(content));
+    const current = said.at(-1)?.turn_id;
+    return [
+      ...said.map(({ id, turn_id, content }) => ({
+        id,
+        turn: turn_id === current ? ('current' as const) : ('earlier' as const),
+        text: content,
+      })),
+      ...this.listQueued(taskId)
+        .filter(({ text }) => !isSameWorkContinuationRequest(text))
+        .map(({ ordinal, text }) => ({
+          id: `queued-${ordinal}`,
+          turn: 'current' as const,
+          text,
+        })),
+    ];
   }
 
   startTurn(

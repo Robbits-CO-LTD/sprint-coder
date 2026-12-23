@@ -83,6 +83,10 @@ export type ToolAuthorizationDecision = Readonly<{
   desktopControlAuthority?: 'access_preset_full';
   /** See `ToolExecutionControl.desktopControlAuthorityValid`. */
   desktopControlAuthorityValid?: () => boolean;
+  /** See `ToolExecutionControl.commandAuthority`. */
+  commandAuthority?: 'auto_review';
+  /** See `ToolExecutionControl.commandAuthorityValid`. */
+  commandAuthorityValid?: () => boolean;
 }>;
 export type ToolAuthorizer = (
   request: ToolAuthorizationRequest,
@@ -129,6 +133,35 @@ export const USER_CHOICE_UNANSWERED = 'user_choice_unanswered';
 const NOT_ANSWERED =
   "The call was NOT run. It waited on the user's approval card, and the card was withdrawn before the user answered: the Turn ended, or the call was canceled, while it still waited. The user neither allowed nor refused it. Do not report it as run or as failed; say it was not run because no approval was given, and ask again if it is still needed.";
 
+const REVIEW_FAILED =
+  'AI の審査ができませんでした。サンドボックスの中で続けるか、別の作業を進めてください。';
+/** 自動モードの断り。止まる理由ではなく、次にどう進むかを作業中の AI へ伝える。 */
+const AUTO_DENIALS: Readonly<Record<string, string>> = {
+  command_redirect_publish:
+    '利用者の発言の中に、この公開や送信を頼む言葉を確かめられませんでした。手元で済む所まで進め、最後の報告に書いてください。利用者に頼むつもりがあるなら、「はい」ではなく「push して」「example.com に送って」のように、操作と送り先を書いてもらってください。',
+  command_redirect_destination:
+    '送信先が、この依頼の始まりには無かったか、その後に変わっています。変えたのなら元に戻してください。新しい送信先が要るなら、「owner/repo に push して」のように書いてもらうよう、最後の報告で利用者に伝えてください。',
+  command_redirect_destructive:
+    '作業フォルダーの外を消す操作や、取り消せない操作で、利用者がそれを頼んだ事を確かめられませんでした。消さずに済む方法で進めてください。',
+  command_redirect_system_setting:
+    'OS や利用者全体の設定を変える操作です。作業フォルダー内の設定で済ませてください。',
+  command_redirect_credential: '認証情報に触れる操作です。値を使わない方法で進めてください。',
+  command_redirect_unclear:
+    '何が起きるか確かめられません。中身を 1 つずつの普通のコマンドに分けてください。ファイルや Git の設定を書き換えるコマンドと、それを使うコマンドも分けてください。作業フォルダーの中の実行ファイルは、python -m や cargo run のような形で動かしてください。',
+  command_redirect_not_needed: 'サンドボックスの中か、作業フォルダーへの出力でやり直してください。',
+  command_review_stale:
+    '審査の後に、依頼かファイルが変わりました。必要ならもう一度出してください。',
+  command_review_stopped:
+    'この作業では、外での実行をもう求めないでください。残りを進め、できなかった事を最後に書いてください。',
+  reviewer_timeout: REVIEW_FAILED,
+  reviewer_model_failure: REVIEW_FAILED,
+  reviewer_schema_failure: REVIEW_FAILED,
+  protected_read_use_command:
+    'この場所は専用の道具では読めません。必要なら exec_command に escalate:true を付けて、読むだけのコマンドを出してください。AI が審査します。コマンドを使えない担当は、必要な事を報告に書いてください。',
+  stdin_escalated_unavailable:
+    'サンドボックスの外で動くコマンドへは入力を送れません。入力待ちにならない引数でやり直してください。',
+};
+
 /**
  * What the agent reads for a denial whose reason code alone is easy to mistake (issue #1285): a card
  * withdrawn unanswered reads as neither a refusal nor a failure. The code stays first, so anything
@@ -149,7 +182,9 @@ export function describeToolDenial(reason: string): string {
             ? 'The call was NOT run: the user denied it on its approval card. 同じ操作を繰り返さず、別の方法か残りの作業を進めてください。'
             : reason === 'policy_epoch_changed'
               ? 'The call was NOT run: the permission settings changed while it waited for approval. Ask again if it is still needed.'
-              : null;
+              : Object.hasOwn(AUTO_DENIALS, reason)
+                ? `実行していません。${AUTO_DENIALS[reason]}`
+                : null;
   return explanation === null ? reason : `${reason}. ${explanation}`;
 }
 
@@ -519,6 +554,12 @@ export class ToolBroker {
                 // Without a check of its own, the allow cannot be judged again: never valid.
                 desktopControlAuthorityValid:
                   authorization.desktopControlAuthorityValid ?? (() => false),
+              }),
+          ...(authorization.commandAuthority === undefined
+            ? {}
+            : {
+                commandAuthority: authorization.commandAuthority,
+                commandAuthorityValid: authorization.commandAuthorityValid ?? (() => false),
               }),
           ...(entry.supportsBackground
             ? { onBackgroundCompletion: observeBackgroundCompletion }

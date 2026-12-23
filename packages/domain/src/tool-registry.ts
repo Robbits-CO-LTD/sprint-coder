@@ -133,6 +133,16 @@ export type ToolExecutionControl = Readonly<{
    * after every wait inside the execution (the Task's session being prepared, the Task's order).
    */
   desktopControlAuthorityValid?: () => boolean;
+  /**
+   * `'auto_review'` for a command outside the sandbox the Auto review allowed once. Not a decision
+   * of the person, so it is never carried as `authorizationDecision`.
+   */
+  commandAuthority?: 'auto_review';
+  /**
+   * Given with `commandAuthority`: whether the Turn, the settings, what the user said and the files
+   * that were reviewed are still the same. The runner asks it just before it starts the process.
+   */
+  commandAuthorityValid?: () => boolean;
 }>;
 
 export type ToolResourceClaim = Readonly<{

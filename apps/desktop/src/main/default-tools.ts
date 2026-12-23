@@ -10,7 +10,12 @@ import {
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { ToolBroker, type ToolAuthorizer, type BackgroundToolCompletionState } from './tool-broker';
+import {
+  describeToolDenial,
+  ToolBroker,
+  type ToolAuthorizer,
+  type BackgroundToolCompletionState,
+} from './tool-broker';
 import {
   desktopControlArgvIsInert,
   desktopControlArgvMode,
@@ -1076,11 +1081,22 @@ export function registerCommandRunnerTool(
             sandboxMode === 'escalated' &&
             ((command.commandEscalation?.(_context) ?? 'ask') !== 'ask' ||
               (control.authorizationDecision !== 'allow_once' &&
-                control.authorizationDecision !== 'allow_task'))
+                control.authorizationDecision !== 'allow_task' &&
+                control.commandAuthority !== 'auto_review'))
           )
             throw new CommandRunnerError(
               'EXECUTION_SPEC_INVALID',
               'サンドボックス外での実行許可を確認できませんでした。',
+            );
+          // The Auto review judged this command by what the user said and by its files. Asked again
+          // here, after every wait, with nothing awaited before the process starts.
+          if (
+            control.commandAuthority === 'auto_review' &&
+            control.commandAuthorityValid?.() !== true
+          )
+            throw new CommandRunnerError(
+              'EXECUTION_SPEC_INVALID',
+              describeToolDenial('command_review_stale'),
             );
           if (control.checkProjectSettings?.() === false)
             throw new CommandRunnerError(

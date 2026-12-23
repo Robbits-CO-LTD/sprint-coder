@@ -1925,6 +1925,8 @@ describe('Provider workspace read tools', () => {
       'Full access runs without sandbox or confirmation',
       'no network on Linux',
       'escalate:true',
+      'first try another way inside it',
+      "Auto has an AI check it against the user's request",
       'Team Workers',
       'Never claim unobserved results',
       'lint and build',

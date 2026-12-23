@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  COMMAND_REVIEW_TEMPLATE_VERSION,
   permissionRequestFingerprint,
   type PermissionRequest,
   type ReviewerDecision,
@@ -42,22 +43,43 @@ export type AutoReviewerInput = Readonly<{
   }>;
 }>;
 
+/** How often and how long the review of a command may ask its model. */
+const COMMAND_REVIEW_TIMEOUT_MS = 60_000;
+
+/** A command outside the sandbox, read by `command-review.ts`. */
+export type CommandReviewCase = Readonly<{
+  prompt: string;
+  /** The one text for the model, or the reason already settled without it. */
+  subject: Readonly<{ text: string }> | Readonly<{ reason: string }>;
+  /** Main's own conclusion from the raw answer; null when the answer is not in the asked form. */
+  conclude: (raw: string) => Readonly<{ allow: boolean; reason: string }> | null;
+}>;
+
 export type AutoReviewerModel = (input: AutoReviewerInput) => Promise<unknown> | unknown;
 export type SelectedReviewModel = Readonly<{
   name: string;
-  generate: (facts: string, signal: AbortSignal) => Promise<string | null>;
+  /** `prompt` replaces the usual instructions. */
+  generate: (facts: string, signal: AbortSignal, prompt?: string) => Promise<string | null>;
 }>;
 
 export function autoReviewerInputDigest(input: {
   request: Omit<PermissionRequest, 'reviewerInputDigest'>;
   tool: Readonly<{ kind: ToolKind; sideEffect: ToolSideEffect; risk: ToolRisk }>;
   policyEpoch: number;
+  /** For a command under review: the digest of everything it was judged by. */
+  commandReviewDigest?: string;
 }): string {
   return createHash('sha256')
     .update(
       stableJson({
         schemaVersion: 1,
-        templateVersion: TEMPLATE_VERSION,
+        templateVersion:
+          input.commandReviewDigest === undefined
+            ? TEMPLATE_VERSION
+            : COMMAND_REVIEW_TEMPLATE_VERSION,
+        ...(input.commandReviewDigest === undefined
+          ? {}
+          : { commandReviewDigest: input.commandReviewDigest }),
         policyEpoch: input.policyEpoch,
         capability: input.request.capability,
         operation: input.request.operation,
@@ -82,6 +104,7 @@ type ReviewRequest = Readonly<{
   request: PermissionRequest;
   tool: Readonly<{ kind: ToolKind; sideEffect: ToolSideEffect; risk: ToolRisk }>;
   policyEpoch: number;
+  command?: CommandReviewCase & Readonly<{ digest: string }>;
 }>;
 
 type ModelDecision = Readonly<{
@@ -113,8 +136,12 @@ export class AutoReviewer {
   }
 
   /** Unit-test seam for timing and response validation. */
-  static createForTesting(options: { model: AutoReviewerModel; timeoutMs: number }): AutoReviewer {
-    return new AutoReviewer(options);
+  static createForTesting(options: {
+    model?: AutoReviewerModel;
+    selectModel?: (review: ReviewRequest) => SelectedReviewModel | null;
+    timeoutMs: number;
+  }): AutoReviewer {
+    return new AutoReviewer(options, options.selectModel);
   }
 
   async review(review: ReviewRequest, signal?: AbortSignal): Promise<Readonly<ReviewerDecision>> {
@@ -134,6 +161,7 @@ export class AutoReviewer {
       request: requestFacts,
       tool: review.tool,
       policyEpoch: review.policyEpoch,
+      ...(review.command === undefined ? {} : { commandReviewDigest: review.command.digest }),
     });
     if (expectedInputDigest !== review.request.reviewerInputDigest) {
       const denied = Object.freeze(
@@ -145,7 +173,9 @@ export class AutoReviewer {
 
     const input = buildInput(review);
     let decision: Readonly<ReviewerDecision>;
-    if (review.request.risk === 'high' || review.tool.risk === 'high') {
+    if (review.command !== undefined) {
+      decision = await this.reviewCommand(review, review.command, signal);
+    } else if (review.request.risk === 'high' || review.tool.risk === 'high') {
       decision = this.boundDecision(review, {
         decision: 'deny',
         reason: 'high_risk',
@@ -157,6 +187,57 @@ export class AutoReviewer {
     Object.freeze(decision);
     this.decisions.set(review.reviewRequestId, Object.freeze({ binding, decision }));
     return decision;
+  }
+
+  /** 30 秒を 1 回。すぐ失敗した時だけもう 1 回で、合わせて 60 秒まで。 */
+  private async reviewCommand(
+    review: ReviewRequest,
+    command: CommandReviewCase,
+    signal?: AbortSignal,
+  ): Promise<Readonly<ReviewerDecision>> {
+    const { subject } = command;
+    if ('reason' in subject)
+      return this.boundDecision(review, { decision: 'deny', reason: subject.reason });
+    const selected = this.selectModel?.(review) ?? null;
+    if (selected === null) return this.boundDecision(review, { decision: 'model_failure' });
+    const total = AbortSignal.timeout(Math.min(COMMAND_REVIEW_TIMEOUT_MS, this.timeoutMs * 2));
+    let raw: string | null = null;
+    for (let attempt = 0; attempt < 2 && raw === null; attempt++) {
+      const startedAt = Date.now();
+      const deadline = AbortSignal.any([total, AbortSignal.timeout(this.timeoutMs)]);
+      const stop = signal ? AbortSignal.any([deadline, signal]) : deadline;
+      let onAbort: (() => void) | undefined;
+      try {
+        raw = await Promise.race([
+          selected.generate(subject.text, stop, command.prompt),
+          new Promise<never>((_resolve, reject) => {
+            onAbort = () => reject(stop.reason);
+            if (stop.aborted) onAbort();
+            else stop.addEventListener('abort', onAbort, { once: true });
+          }),
+        ]);
+      } catch {
+        // Told apart below: a stop, the clock, or the model itself.
+      } finally {
+        if (onAbort) stop.removeEventListener('abort', onAbort);
+      }
+      signal?.throwIfAborted();
+      if (deadline.aborted)
+        return this.boundDecision(review, { decision: 'timeout' }, selected.name);
+      if (Date.now() - startedAt > this.timeoutMs / 3) break;
+    }
+    if (raw === null)
+      return this.boundDecision(review, { decision: 'model_failure' }, selected.name);
+    const concluded = command.conclude(raw);
+    if (concluded === null)
+      return this.boundDecision(review, { decision: 'schema_failure' }, selected.name);
+    return this.boundDecision(
+      review,
+      concluded.allow
+        ? { decision: 'allow_once', reason: concluded.reason, decisionNonce: randomUUID() }
+        : { decision: 'deny', reason: concluded.reason },
+      selected.name,
+    );
   }
 
   private async invokeModel(
@@ -268,7 +349,8 @@ export class AutoReviewer {
       executionSpecDigest: review.request.executionSpecDigest,
       policyEpoch: review.policyEpoch,
       model: modelName,
-      templateVersion: TEMPLATE_VERSION,
+      templateVersion:
+        review.command === undefined ? TEMPLATE_VERSION : COMMAND_REVIEW_TEMPLATE_VERSION,
       inputDigest: review.request.reviewerInputDigest,
       ...outcome,
     };
@@ -304,6 +386,7 @@ function reviewBinding(review: ReviewRequest): string {
         callId: review.callId,
         policyEpoch: review.policyEpoch,
         tool: review.tool,
+        ...(review.command === undefined ? {} : { command: review.command.digest }),
       }),
     )
     .digest('hex');

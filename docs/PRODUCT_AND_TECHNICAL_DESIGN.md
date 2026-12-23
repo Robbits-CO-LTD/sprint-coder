@@ -560,7 +560,7 @@ Toolの表示名と意味分類を分ける。
 - cwdをWorkspace root配下へcanonicalizeする。
 - environmentはallowlist + Task追加分で構築し、secretをlogへ出さない。
 - 承認対象をimmutable ExecutionSpec `{absoluteExecutable, argv, cwdIdentity, envDelta(redacted), stdinMode, shell, commandBytesHash}` とし、digest変更時は承認を失効する。
-- processのstdinはspawn後も書き込み可能なので、`stdinMode`は実態 `approved-writes` を宣言する。実行開始後のstdin書き込み（`write_stdin`）はcommand本体と同じ`shell.execute`を要求する別の承認対象とし、session所有権だけを境界にしない。フルアクセスではcommand本体と同じくpolicy allowのまま確認なしで実行する。
+- processのstdinはspawn後も書き込み可能なので、`stdinMode`は実態 `approved-writes` を宣言する。実行開始後のstdin書き込み（`write_stdin`）はcommand本体と同じ`shell.execute`を要求する別の承認対象とし、session所有権だけを境界にしない。フルアクセスではcommand本体と同じくpolicy allowのまま確認なしで実行する。自動モード（Linuxを除く）では、sandboxの外で動くcommandへのstdinは審査せずに断り、入力待ちにならない引数でのやり直しを求める。
 - stdin承認は要約しない。1回の書き込みを承認カードが全文表示できる長さへ制限し、超過は承認要求前にtool errorで返して分割させる。制御文字・bidi/zero-width文字はエスケープ表記して隠れないようにし、literal backslashも二重化して表示を入力と一対一にする。
 - stdinの生文字列はpending承認カードへ渡すだけの非永続値とし、`display_json`とturn eventにはbyte数とMACだけを残す。redact済みでも内容previewは保存しない（secret scannerはラベルや既知token形式しか見つけられず、`sudo -S`へ渡す素のパスワードは平文のまま残るため）。
 - 内容の同一性は無塩hashではなくinstall固有鍵のHMAC-SHA256とする。byte数付きの素のsha256は候補をhashして照合できる検証器になり、低エントロピーのパスワードを復元できてしまう。鍵はuserData配下に32 byte・0600で初回利用時に生成し、SQLiteにもRendererにも入れない。`spec_digest`・permission audit・`allow_task`判定に使うdigestの入力からも生のstdinを外し、同じMACを使う（同一bytesのdedupはMACで成立する）。
@@ -643,13 +643,24 @@ Domainのpolicy evaluatorにおける評価順序（現行製品から渡すceil
 9. user/auto reviewer decision。
 10. ExecutionSpec digestの実行直前再検証。
 
-denyは常にallowより強く、allowやauto reviewerはsandbox ceilingを変更できない。Shell ruleはparseした全segmentへ同じ評価を適用する。単純prefix allow、parse不能なcommand、subshell/command substitutionは自動許可しない。
+denyは常にallowより強く、allowやauto reviewerはsandbox ceilingを変更できない。Shell ruleはparseした全segmentへ同じ評価を適用する。単純prefix allow、parse不能なcommand、subshell/command substitutionは自動許可しない。自動モードのAIによる審査はこの自動許可ではなく、その1回だけの判断で、読み取れない物・中身を確かめられない物は通さない。
 
 `packages/domain/src/permission.ts`には、capability、resource set、operation、期限、provider egress、sandbox profileを持つceilingの照合と、子のceilingを親の部分集合にする`spawnChild`がある。ただし現行製品のツール権限評価では、`ipc.ts`と`provider-egress.ts`が要求そのものから作ったentryをparent/modeの両ceilingへ渡す。この2つは独立した親・モードの上限としては判定を狭めない。管理者・project/userのdeny、安全設定から展開したallowと承認方針、OS sandbox、Workerのツールカタログと書込み範囲は別の実効境界として残る。Teamの委任深さは`team-coordinator.ts`、同時実行数は`team-execution-scheduler.ts`の別の検査で制限する。
 
 現行製品でも権限取消し時にはpolicyEpochを更新し、旧epochのbackground activityをcancel扱いにしてcompletionをquarantineし、managed coding harnessへ変更を通知する。親の権限snapshotから子のceilingを生成してambientなgrantを継承させず、親の権限縮小時に子Workerの停止と未実行outboxの再評価まで連動させる一体の仕組みは将来の設計である。Domainの`spawnChild`は子のremembered grantを空にするが、現行製品のWorker生成経路からは呼ばれない。Teamが保存する`parentCapabilityCeiling`の深さ・人数と、個別ツール評価へ渡すceilingを同じ強制機構とみなさない。
 
-新規タスクの初期権限は Auto。明示的な既定値、前回選択の引き継ぎ、既存タスクの権限を保持する。Auto では明示許可のない通常の Workspace 読み取りを、そのターンで選択した AI に審査させる。Main が確定した操作の種類、対象の分類、リスクだけを既存の Provider 送信ポリシーに従って渡す。会話、ファイル内容、パス、コマンドの引数は審査入力に含めない。審査用の呼び出しは Workspace やツールを持たず、許可は対象の 1 回だけに結び付く。危険な操作や判断保留は人に確認する。形式不正、タイムアウト、モデル失敗は実行を拒否する。モデル、テンプレートの版、入力のダイジェストと判定を監査に残す。
+新規タスクの初期権限は Auto。明示的な既定値、前回選択の引き継ぎ、既存タスクの権限を保持する。Auto では明示許可のない通常の Workspace 読み取りを、そのターンで選択した AI に審査させる。Main が確定した操作の種類、対象の分類、リスクだけを既存の Provider 送信ポリシーに従って渡す。この読み取りの審査には、会話、ファイル内容、パス、コマンドの引数を含めず、危険な操作や判断保留は人に確認する。審査用の呼び出しは Workspace やツールを持たず、許可は対象の 1 回だけに結び付く。形式不正、タイムアウト、モデル失敗は実行を拒否する。モデル、テンプレートの版、入力のダイジェストと判定を監査に残す。
+
+Auto の Leader が sandbox の外での実行（`escalate:true`）を求めたコマンドは、承認カードを出さずに同じ AI が中身を審査する（Linux は従来どおりカード）。
+
+- 審査に渡すのは、利用者自身の発言と Goal、コマンド、それが動かすスクリプト、Git の送信先と、Main が付けた印。秘密は伏せ、コマンド本体に秘密があれば審査せずに断る。環境変数の値、stdin、作業中の AI が書いた理由、担当の報告、web やツールの出力は渡さない。
+- 許可の根拠は利用者の発言か Goal だけ。AI は発言の id と引用を返し、Main は引用が実在する事と、その発言が同じ種類の操作（push、PR、merge、リリース、送信など）を依頼の形で頼んでいる事を確かめる。質問、打ち消し、後からの取り消し、コードブロックや引用行は根拠にしない。今の枝以外への push、新しい送信先、送信するホストは、発言に名前が要る。前の Turn の発言は、その後が「続けて」のような返事だけの時に限り根拠にする。結論は Main が決め、Main の印（公開・取り消せない・作業フォルダー外の削除・OS の設定・認証情報・不透明）は AI の判断より強い。
+- 頼まれていない公開・送信・破壊・設定変更は実行せず、理由を作業中の AI に返して別のやり方で進めさせる。人に聞くのは、頼まれた「取り消せない操作・お金・認証情報」だけ。
+- Git の設定、hook、送信先は、利用者の依頼で Turn が始まった時の控えと比べる。その後に加わった設定で別のプログラムが動く時や、同じ行で書き換えた物を動かす時は、中身を確かめられない物として断る。
+- 許可は使い回さない。process を起こす直前に、Turn、権限の版、発言、Goal、スクリプトと Git 設定が審査の時と同じかを確かめ、違えば実行しない。
+- 断りが 5 回、審査の失敗が 3 回になると、その Turn では以後審査せずに断る。Turn は止めず、利用者の新しい発言で数え直す。
+
+Auto では、専用のツールによる保護された場所（アプリの内部データ、OS のフォルダー）の読み取りもカードを出さずに断り、必要なら審査を受けるコマンドで読ませる（Linux を除く）。
 
 Full Accessでもadministrator deny、credential/secret保護、audit、Renderer非特権、provider egress policy、署名・update keyへのwrite禁止は解除しない。曖昧なdangerous blocklistではなく、この不変条件をpolicy testで固定する。
 

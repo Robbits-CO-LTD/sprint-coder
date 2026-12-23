@@ -4,8 +4,11 @@ import {
   autoReviewerInputDigest,
   type AutoReviewerInput,
   type AutoReviewerModel,
+  type CommandReviewCase,
+  type SelectedReviewModel,
 } from './auto-reviewer';
 import {
+  COMMAND_REVIEW_TEMPLATE_VERSION,
   REVIEWER_HUMAN_APPROVABLE_DENY_REASONS,
   type PermissionRequest,
   type ToolKind,
@@ -242,6 +245,88 @@ describe('AutoReviewer', () => {
       }),
     ).resolves.toMatchObject({ decision: 'deny', reason: 'high_risk' });
     expect(model).not.toHaveBeenCalled();
+  });
+
+  describe('a command outside the sandbox', () => {
+    const tool = { kind: 'shell', sideEffect: 'process', risk: 'high' } as const;
+    const commandBase = { ...requestBase, risk: 'high' } as const;
+    const reviewCommand = (
+      generate: SelectedReviewModel['generate'],
+      command: Partial<CommandReviewCase> = {},
+      timeoutMs = 100,
+    ) =>
+      AutoReviewer.createForTesting({
+        timeoutMs,
+        selectModel: () => ({ name: 'provider/model', generate }),
+      }).review({
+        reviewRequestId: 'review-command',
+        ...reviewBinding,
+        request: {
+          ...commandBase,
+          reviewerInputDigest: autoReviewerInputDigest({
+            request: commandBase,
+            tool,
+            policyEpoch: 3,
+            commandReviewDigest: 'd',
+          }),
+        },
+        tool,
+        policyEpoch: 3,
+        command: {
+          digest: 'd',
+          prompt: 'instructions',
+          subject: { text: 'facts' },
+          conclude: (raw) =>
+            raw === 'bad' ? null : { allow: raw === 'yes', reason: `command_${raw}` },
+          ...command,
+        },
+      });
+
+    it('is judged although its risk is high, under its own version', async () => {
+      const generate = vi.fn(async () => 'yes');
+      await expect(reviewCommand(generate)).resolves.toMatchObject({
+        decision: 'allow_once',
+        reason: 'command_yes',
+        model: 'provider/model',
+        templateVersion: COMMAND_REVIEW_TEMPLATE_VERSION,
+      });
+      expect(generate).toHaveBeenCalledExactlyOnceWith(
+        'facts',
+        expect.any(AbortSignal),
+        'instructions',
+      );
+      await expect(reviewCommand(async () => 'no')).resolves.toMatchObject({
+        decision: 'deny',
+        reason: 'command_no',
+      });
+      await expect(reviewCommand(async () => 'bad')).resolves.toMatchObject({
+        decision: 'schema_failure',
+      });
+    });
+
+    it('tries once more only after a quick failure', async () => {
+      const quick = vi.fn(async () => null as string | null).mockResolvedValueOnce(null);
+      quick.mockResolvedValueOnce('yes');
+      await expect(reviewCommand(quick)).resolves.toMatchObject({ decision: 'allow_once' });
+      expect(quick).toHaveBeenCalledTimes(2);
+      const failing = vi.fn(async () => Promise.reject(new Error('provider failed')));
+      await expect(reviewCommand(failing)).resolves.toMatchObject({ decision: 'model_failure' });
+      expect(failing).toHaveBeenCalledTimes(2);
+      const slow = vi.fn(() => new Promise<null>((resolve) => setTimeout(() => resolve(null), 60)));
+      await expect(reviewCommand(slow)).resolves.toMatchObject({ decision: 'model_failure' });
+      expect(slow).toHaveBeenCalledOnce();
+      const never = vi.fn(() => new Promise<null>(() => {}));
+      await expect(reviewCommand(never, {}, 20)).resolves.toMatchObject({ decision: 'timeout' });
+      expect(never).toHaveBeenCalledOnce();
+    });
+
+    it('asks no model for a reason already settled', async () => {
+      const generate = vi.fn(async () => 'yes');
+      await expect(
+        reviewCommand(generate, { subject: { reason: 'command_review_stopped' } }),
+      ).resolves.toMatchObject({ decision: 'deny', reason: 'command_review_stopped' });
+      expect(generate).not.toHaveBeenCalled();
+    });
   });
 
   it.each([
