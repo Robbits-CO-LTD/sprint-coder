@@ -604,17 +604,27 @@ function heldExecutions(
       steps.flatMap((step) => (step.graph?.stepResumePending === true ? [step.executionId] : [])),
     ),
   );
+  const blocked = new Set(blockedExecutions(team, executions).keys());
+  const atTeamLimit = new Set(
+    executions
+      .filter(
+        ({ id, state, queueReason }) =>
+          state === 'queued' && queueReason === 'budget' && !blocked.has(id),
+      )
+      .map(({ id }) => id),
+  );
   const parked = new Set(
     executions
       .filter(
         (execution) =>
-          execution.state === 'waiting_resume' &&
-          executionWorkPhase(execution) === null &&
-          !admitted.has(execution.id),
+          // Held by the Team's own limit: like a parked job, it waits for the person.
+          atTeamLimit.has(execution.id) ||
+          (execution.state === 'waiting_resume' &&
+            executionWorkPhase(execution) === null &&
+            !admitted.has(execution.id)),
       )
       .map(({ id }) => id),
   );
-  const blocked = new Set(blockedExecutions(team, executions).keys());
   const behind = new Set(blocked);
   const idle = new Set(
     executions
@@ -630,7 +640,9 @@ function heldExecutions(
   for (const mission of missions) {
     if (mission.mode === 'sequential') {
       const current = mission.steps.find(({ ordinal }) => ordinal === mission.currentStepOrdinal);
-      if (mission.state !== 'waiting_resume' || !parked.has(current?.executionId ?? '')) continue;
+      const id = current?.executionId ?? '';
+      // The Team's limit holds a sequence that still counts as running.
+      if (!atTeamLimit.has(id) && (mission.state !== 'waiting_resume' || !parked.has(id))) continue;
       for (const { ordinal, executionId } of mission.steps)
         if (ordinal > mission.currentStepOrdinal && idle.has(executionId)) behind.add(executionId);
       continue;

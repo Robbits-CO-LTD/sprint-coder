@@ -166,7 +166,7 @@ export class TeamAutoContinue {
     const { persistence } = this.deps;
     const idle: TeamAutoContinueState = { taskId, view: 'idle', hold: null, runningWorkers: 0 };
     const status = persistence.getTeamAutoContinueStatus(taskId);
-    if (status.state === 'idle') return idle;
+    if (status.state === 'idle' || status.state === 'limited') return idle;
     const runningWorkers = this.deps.countRunningWorkers(taskId);
     const progressing = this.deps.hasProgressingWork(taskId);
     if (status.state === 'held') {

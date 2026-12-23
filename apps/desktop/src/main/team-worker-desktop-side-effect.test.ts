@@ -277,6 +277,7 @@ async function setUp(first: Kind, second: Kind) {
     managedCodingHarness: { broker },
     persistence: { readTurnWorkspaceSetForTask: () => null },
     cliTeamWorkerRuntime: runtime,
+    teamCoordinator: { runWorkerTool: (_id: string, action: () => Promise<unknown>) => action() },
   });
   const handlers = router.createGenericManagedRuntimeToolHandlers();
   vi.spyOn(desktopControlModule, 'isDesktopControlExecutable').mockReturnValue(true);

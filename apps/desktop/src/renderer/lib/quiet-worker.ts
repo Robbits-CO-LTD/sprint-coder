@@ -21,9 +21,18 @@ export function quietWorker(
 // The notices' words, in one place: the conversation, the Team views and the live stage say the
 // same thing about the same silence.
 
+/** これだけ黙った担当には、同じ知らせの中で「動きがありません」と書き、止めるボタンを添える。 */
+export const STALLED_MINUTES = 30;
+
+export function isStalled(minutes: number): boolean {
+  return minutes >= STALLED_MINUTES;
+}
+
 /** The part every notice begins with. */
 export function quietSinceText(minutes: number): string {
-  return `${minutes}分間、新しい反応がありません。`;
+  return isStalled(minutes)
+    ? `${minutes}分間、動きがありません。`
+    : `${minutes}分間、新しい反応がありません。`;
 }
 
 /** The Leader's own Turn has been silent. */
@@ -36,9 +45,9 @@ export function quietWorkerText(minutes: number): string {
   return `${quietSinceText(minutes)}待つことも、解雇して止めることもできます。`;
 }
 
-/** About a silent Worker, said away from its card. */
-export function quietWorkerElsewhereText(role: string, minutes: number): string {
-  return `Worker「${role}」から${quietSinceText(minutes)}待つことも、Team画面で止めることもできます。`;
+/** About a silent Worker, said away from its card. `stopHere`: 止めるボタンを同じ知らせに添える時。 */
+export function quietWorkerElsewhereText(role: string, minutes: number, stopHere = false): string {
+  return `Worker「${role}」から${quietSinceText(minutes)}待つことも、${stopHere ? '解雇して' : 'Team画面で'}止めることもできます。`;
 }
 
 export const QUIET_TURN_ANNOUNCEMENT =

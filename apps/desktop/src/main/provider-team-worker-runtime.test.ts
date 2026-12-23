@@ -1783,6 +1783,8 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
       hasBusyWorkers: () => busy,
       hasRespondingWorkers: () => busy,
       quietWorkers: () => [],
+      runWorkerTool: (_workerId: string, action: () => Promise<unknown>) => action(),
+      teamLimitNotice: () => null,
     } as unknown as TeamCoordinator;
     const adapter = new ProviderAwareTeamWorkerRuntime({
       fallback: { start: async () => ({ pid: null }), execute: vi.fn(), stop: vi.fn() },

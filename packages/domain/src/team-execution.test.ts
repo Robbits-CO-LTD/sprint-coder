@@ -56,6 +56,14 @@ describe('Team execution domain', () => {
       content: 'Implement it and add the focused regression test.',
       updatedAt: '2026-07-28T10:01:00.000Z',
     });
+    expect(
+      reviseQueuedExecutionInstruction({
+        executionState: 'waiting_resume',
+        current: original,
+        content: 'Try another way.',
+        updatedAt: '2026-07-28T10:01:00.000Z',
+      }).revision,
+    ).toBe(2);
     expect(() =>
       reviseQueuedExecutionInstruction({
         executionState: 'running',

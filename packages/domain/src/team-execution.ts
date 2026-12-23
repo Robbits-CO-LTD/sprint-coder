@@ -102,9 +102,13 @@ export function reviseQueuedExecutionInstruction(input: {
   updatedAt: string;
 }): ExecutionInstruction {
   if (
-    !['assigned', 'queued', 'waiting_verification', 'waiting_rate_limit'].includes(
-      input.executionState,
-    )
+    ![
+      'assigned',
+      'queued',
+      'waiting_verification',
+      'waiting_rate_limit',
+      'waiting_resume',
+    ].includes(input.executionState)
   )
     throw new Error('Only a queued Team execution instruction can be revised in place');
   const current = validateInstruction(input.current);

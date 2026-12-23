@@ -117,4 +117,5 @@ export * from './background-activity';
 export * from './team';
 export * from './team-execution';
 export * from './team-coordination';
+export * from './team-limits';
 export * from './graph-mission';

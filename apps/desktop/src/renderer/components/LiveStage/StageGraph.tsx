@@ -43,7 +43,7 @@ import {
   spanText,
   splitPath,
 } from '../../lib/live-stage-view';
-import { quietMinutes } from '../../lib/quiet-worker';
+import { isStalled, quietMinutes } from '../../lib/quiet-worker';
 import './stage-graph.css';
 
 // The live stage's main picture while work goes on: how the work hangs together. Lines are one SVG
@@ -84,6 +84,8 @@ export type StageGraphProps = {
     ((node: StageGraphNode, resume: StageNodeResume & { how: StageResumeHow }) => void) | undefined;
   /** What the button of a resume says. `再開する` when left out. */
   resumeWord?: (how: StageResumeHow) => string;
+  /** 上限で止まった工程の知らせ。null でなければ、再開のボタンの代わりに出す。 */
+  nodeNotice?: ((node: StageGraphNode) => ReactNode) | undefined;
   /** Where the details of the selection are put. Without it they lie over the picture's corner. */
   detailContainer?: Element | null;
   /**
@@ -164,7 +166,7 @@ const QUEUE_WORD: Record<StageQueueReason, string> = {
   connection_concurrency: '接続先が空くのを待っています',
   verification: '接続の確認を待っています',
   rate_limit: '接続先の利用制限が解けるのを待っています',
-  budget: '予算の上限で待っています',
+  budget: 'Team 全体の上限で待っています',
   recovery: 'アプリの再起動の後、始める順番を待っています',
   automatic_retry: '自動でやり直す順番を待っています',
 };
@@ -219,8 +221,10 @@ function stateWord(node: StageGraphNode, now: number): string {
   if (state === null) return '記録なし';
   if (node.state === 'approval' && node.approvalIds.length > 1)
     return `承認待ち ${node.approvalIds.length}件`;
-  if (isQuiet(node) && node.quietSince !== null)
-    return `反応なし ${quietMinutes(node.quietSince, now)}分`;
+  if (isQuiet(node) && node.quietSince !== null) {
+    const minutes = quietMinutes(node.quietSince, now);
+    return `${isStalled(minutes) ? '動きなし' : '反応なし'} ${minutes}分`;
+  }
   return STATE_WORD[state];
 }
 
@@ -827,6 +831,7 @@ function Detail({
   onOpenApproval,
   onResume,
   resumeWord,
+  nodeNotice,
   approvals,
   onClose,
   children,
@@ -838,6 +843,7 @@ function Detail({
   onOpenApproval: StageGraphProps['onOpenApproval'];
   onResume: StageGraphProps['onResume'];
   resumeWord: StageGraphProps['resumeWord'];
+  nodeNotice: StageGraphProps['nodeNotice'];
   approvals: StageGraphProps['approvals'];
   onClose: () => void;
   children: ReactNode;
@@ -878,6 +884,7 @@ function Detail({
   const time = timeWord(node, now);
   const { resume } = node;
   const how = resume?.how ?? null;
+  const notice = nodeNotice?.(node) ?? null;
   return (
     <section className="sg-detail" aria-label="選んだ物の詳細" data-testid="stage-graph-detail">
       <header>
@@ -921,7 +928,8 @@ function Detail({
           })}
         </p>
       )}
-      {resume !== null && how !== null && onResume !== undefined && (
+      {notice}
+      {notice === null && resume !== null && how !== null && onResume !== undefined && (
         <button type="button" className="sg-act" onClick={() => onResume(node, { ...resume, how })}>
           <b>{resumeWord?.(how) ?? '再開する'}</b>
         </button>
@@ -1023,6 +1031,7 @@ export function StageGraph({
   onOpenApproval,
   onResume,
   resumeWord,
+  nodeNotice,
   detailContainer,
   coverRight = 0,
   lead,
@@ -1433,6 +1442,7 @@ export function StageGraph({
         onOpenApproval={onOpenApproval}
         onResume={onResume}
         resumeWord={resumeWord}
+        nodeNotice={nodeNotice}
         approvals={approvals}
         onClose={close}
       >

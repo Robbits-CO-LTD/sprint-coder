@@ -2,11 +2,13 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   teamDeliveryId,
   DEFAULT_TEAM_BUDGET_LIMITS,
   effectiveBudgetCap,
+  newTeamBudget,
   type BudgetKind,
 } from '@sprint-coder/domain';
 import { electronTestExecutablePath } from './electron-test-runtime';
@@ -36,6 +38,16 @@ const teamCap = (kind: BudgetKind): number =>
     teamConcurrency: 50,
     appConcurrency: 50,
   });
+
+/** 数え方が変わる前に作られた Team にする。 */
+function useLegacyBudget(path: string, teamId: string): void {
+  const db = new Database(path);
+  db.prepare('UPDATE teams SET budget_json = ? WHERE id = ?').run(
+    JSON.stringify(DEFAULT_TEAM_BUDGET_LIMITS),
+    teamId,
+  );
+  db.close();
+}
 
 const emptyCeiling = {
   entries: [],
@@ -84,12 +96,10 @@ function statusFor(
 if (runsWithElectronAbi)
   describe('team coordinator persistence', () => {
     it('promotes with a structured team/worker budget and backfills legacy teams', () => {
-      const { persistence } = createPersistence();
+      const { persistence, path } = createPersistence();
       const { teamId } = buildActiveTeam(persistence);
-      expect(persistence.getTeam(teamId).budget).toEqual({
-        team: DEFAULT_TEAM_BUDGET_LIMITS.team,
-        worker: DEFAULT_TEAM_BUDGET_LIMITS.worker,
-      });
+      expect(persistence.getTeam(teamId).budget).toEqual(newTeamBudget());
+      useLegacyBudget(path, teamId);
       // The stored budget was sized for 8 Workers; a default Team runs 50 (Settings > Team).
       expect(statusFor(persistence, teamId, 'team', 'costCents').cap).toBe(teamCap('costCents'));
       expect(teamCap('costCents')).toBe((DEFAULT_TEAM_BUDGET_LIMITS.team.costCents * 50) / 8);
@@ -101,8 +111,9 @@ if (runsWithElectronAbi)
     });
 
     it('reserves budget, allows the exact cap, and rejects an over-cap entry', () => {
-      const { persistence } = createPersistence();
+      const { persistence, path } = createPersistence();
       const { teamId } = buildActiveTeam(persistence);
+      useLegacyBudget(path, teamId);
       const cap = teamCap('costCents');
 
       const reserved = persistence.reserveTeamBudget({
@@ -155,8 +166,9 @@ if (runsWithElectronAbi)
     });
 
     it('rolls back every entry when a later entry in the batch violates its cap', () => {
-      const { persistence } = createPersistence();
+      const { persistence, path } = createPersistence();
       const { teamId } = buildActiveTeam(persistence);
+      useLegacyBudget(path, teamId);
 
       expect(() =>
         persistence.reserveTeamBudget({
@@ -442,8 +454,9 @@ if (runsWithElectronAbi)
     });
 
     it('keeps a Team budget at the size it reached when its concurrency is lowered mid-run', () => {
-      const { persistence } = createPersistence();
+      const { persistence, path } = createPersistence();
       const { teamId } = buildActiveTeam(persistence);
+      useLegacyBudget(path, teamId);
       const setConcurrency = (maxConcurrentExecutions: number) => {
         const team = persistence.getTeam(teamId);
         persistence.updateTeamPolicy(
@@ -679,8 +692,9 @@ if (runsWithElectronAbi)
     });
 
     it('execution budget settles both scopes with usage and estimate fallback only once', () => {
-      const { persistence } = createPersistence();
+      const { persistence, path } = createPersistence();
       const { teamId, workerId } = buildActiveTeam(persistence);
+      useLegacyBudget(path, teamId);
       const settle = vi.spyOn(persistence, 'settleTeamBudget');
       const release = vi.spyOn(persistence, 'releaseTeamBudget');
       try {
@@ -710,8 +724,9 @@ if (runsWithElectronAbi)
     });
 
     it('execution budget remains pending after an atomic settle rollback and can be released', () => {
-      const { persistence } = createPersistence();
+      const { persistence, path } = createPersistence();
       const { teamId, workerId } = buildActiveTeam(persistence);
+      useLegacyBudget(path, teamId);
       try {
         const budget = reserveTeamExecutionBudget(persistence, {
           teamId,
@@ -743,7 +758,8 @@ if (runsWithElectronAbi)
       }
     });
 
-    it('execution budget can retry a failed release without repeating a successful terminal write', () => {
+    it('execution budget retries a failed release by itself without repeating a successful terminal write', () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const { persistence } = createPersistence();
       const { teamId, workerId } = buildActiveTeam(persistence);
       try {
@@ -757,9 +773,10 @@ if (runsWithElectronAbi)
         const release = vi.spyOn(persistence, 'releaseTeamBudget').mockImplementationOnce(() => {
           throw new Error('release transaction rejected');
         });
-        expect(() => budget.release()).toThrow('release transaction rejected');
+        // 担当の後始末の途中で呼ばれるので、投げずに後で書き直す。
+        expect(() => budget.release()).not.toThrow();
         expect(statusFor(persistence, teamId, 'team', 'tokens').reserved).toBe(20_000);
-        budget.release();
+        vi.advanceTimersByTime(30_000);
         budget.release();
         expect(() => budget.settle()).toThrow('already released');
         expect(settle).not.toHaveBeenCalled();
@@ -768,13 +785,15 @@ if (runsWithElectronAbi)
           persistence.getTeamBudgetStatus(teamId).every(({ reserved }) => reserved === 0),
         ).toBe(true);
       } finally {
+        vi.useRealTimers();
         persistence.close();
       }
     });
 
     it('execution budget scopes with the same purpose terminate independently', () => {
-      const { persistence } = createPersistence();
+      const { persistence, path } = createPersistence();
       const { teamId, workerId } = buildActiveTeam(persistence);
+      useLegacyBudget(path, teamId);
       try {
         const input = {
           teamId,
