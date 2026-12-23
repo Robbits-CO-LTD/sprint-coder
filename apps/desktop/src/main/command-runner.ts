@@ -411,7 +411,7 @@ export function warmCommandEnvironment(resolver: ShellEnvironmentResolver = read
   return pending;
 }
 
-async function commandEnvironmentFor(
+export async function commandEnvironmentFor(
   roots: readonly string[],
   resolver?: ShellEnvironmentResolver,
 ): Promise<Record<string, string>> {
@@ -1173,6 +1173,7 @@ export function projectCommandFacts(input: unknown) {
     guard: identity.pathGuard,
     mode: identity.mode,
     cwd: spec.cwdIdentity.canonicalPath,
+    env: spec.envDelta,
     ...(identity.shellLine === undefined ? {} : { shellLine: identity.shellLine }),
     target: {
       tool: 'Bash' as const,

@@ -5962,10 +5962,9 @@ export class IpcRouter {
     if (outcome === 'finished') this.noteGitAfter(turnId);
   }
 
-  private noteGitAfter(turnId?: string): void {
+  private noteGitAfter(turnId: string): void {
     try {
-      if (turnId === undefined) this.gitBaselines?.endAll();
-      else this.gitBaselines?.end(turnId);
+      this.gitBaselines?.end(turnId);
     } catch {
       // Unread, what changed is not taken for the user's.
     }
@@ -6014,7 +6013,7 @@ export class IpcRouter {
     await Promise.all(this.externalAcpRuntimes.map((runtime) => runtime.dispose()));
     this.claudeRuntime.dispose();
     this.grokRuntime.dispose();
-    this.noteGitAfter();
+    await this.gitBaselines?.endAll().catch(() => undefined);
     this.graphGenerationUnsubscribe?.();
     this.graphGenerationUnsubscribe = null;
     this.graphSourceMonitor.dispose();
@@ -7225,7 +7224,7 @@ export class IpcRouter {
       projectCommand !== undefined &&
       !this.managedWorkerCall.has(JSON.stringify([request.context.turnId, request.callId])) &&
       !isDesktopControlCall(request)
-        ? this.prepareCommandReview(request.context, projectCommand, facts.specDigest, signal)
+        ? await this.prepareCommandReview(request.context, projectCommand, facts.specDigest, signal)
         : undefined;
     if (commandReview !== undefined) {
       evaluationInput = {
@@ -7416,7 +7415,12 @@ export class IpcRouter {
         decision: evaluation.decision === 'allow_once' ? ('deny' as const) : evaluation.decision,
         checkProjectSettings,
         // The person answers for the files that were reviewed, not for later ones.
-        ...(commandReview === undefined ? {} : { beforeExecute: commandReview.filesUnchanged }),
+        ...(commandReview === undefined
+          ? {}
+          : {
+              beforeExecute: commandReview.allowedByPerson,
+              commandAuthorityValid: commandReview.stillAllowed,
+            }),
         ...(commandReview === undefined || evaluation.reason !== 'command_redirect_unclear'
           ? {}
           : { newGitSettings: commandReview.newSettings }),
@@ -7436,7 +7440,7 @@ export class IpcRouter {
   }
 
   /** Everything one review of a command outside the sandbox needs, and what must stay the same. */
-  private prepareCommandReview(
+  private async prepareCommandReview(
     { taskId, turnId, policyEpoch }: ToolAuthorizationRequest['context'],
     command: NonNullable<ReturnType<typeof projectCommandFacts>>,
     specDigest: string,
@@ -7452,24 +7456,31 @@ export class IpcRouter {
         goal: goal?.status === 'active' ? goal.objective : null,
       };
     };
-    const readMaterials = () =>
-      readCommandMaterials(
-        {
-          executable: command.target.executable,
-          argv: command.target.argv,
-          cwd: command.cwd,
-          ...(command.shellLine === undefined ? {} : { shellLine: command.shellLine }),
-        },
-        roots,
-        this.gitBaselines,
-      );
+    const materials = await readCommandMaterials(
+      {
+        executable: command.target.executable,
+        argv: command.target.argv,
+        cwd: command.cwd,
+        env: command.env,
+        ...(command.shellLine === undefined ? {} : { shellLine: command.shellLine }),
+      },
+      roots,
+      this.gitBaselines.of(turnId),
+    );
     const words = readWords();
-    const materials = readMaterials();
     const said = digestOf(words);
     const key = digestOf([specDigest, materials.digest]);
-    const filesUnchanged = (): boolean => {
+    /** Whether the Turn goes on, nothing was said since `heard`, and the files are the same. */
+    const unchanged = (heard: string | undefined): boolean => {
       try {
-        return readMaterials().digest === materials.digest;
+        return (
+          signal?.aborted !== true &&
+          !this.disposed &&
+          !this.canceledRuntimeTurns.has(turnId) &&
+          this.persistence.getActiveTurnId(taskId) === turnId &&
+          digestOf(readWords()) === heard &&
+          materials.isCurrent()
+        );
       } catch {
         return false;
       }
@@ -7478,21 +7489,27 @@ export class IpcRouter {
       try {
         const policy = this.permissionBroker.getPolicy(taskId);
         return (
-          signal?.aborted !== true &&
-          !this.disposed &&
-          !this.canceledRuntimeTurns.has(turnId) &&
           !this.pendingPermissionChanges.has(taskId) &&
-          this.persistence.getActiveTurnId(taskId) === turnId &&
           policy.policyEpoch === policyEpoch &&
           policy.preset === 'auto' &&
           !policy.revokedCapabilities.includes('shell.execute') &&
-          digestOf(readWords()) === said &&
-          filesUnchanged()
+          unchanged(said)
         );
       } catch {
         return false;
       }
     };
+    let reason: string | null = null;
+    /** Only what starts makes a place the user's own. */
+    const starts = (allowed: boolean): boolean => {
+      if (allowed && /^command_(?:allow_requested$|ask_)/u.test(reason ?? '')) {
+        this.gitBaselines.sent(turnId, materials.git?.pushDestinations ?? []);
+        for (const made of materials.git?.makes ?? []) this.gitBaselines.makes(made);
+      }
+      return allowed;
+    };
+    /** What the user had said when they answered the card: they read it with that in mind. */
+    let saidAtCard: string | undefined;
     const settled =
       this.commandReviews.settled(turnId, said, key) ??
       // Whatever the reviewer would answer, this is the conclusion.
@@ -7505,12 +7522,10 @@ export class IpcRouter {
     const reviewCase: CommandReviewCase = {
       review: async (ask) => {
         if (settled !== null) return { allow: false, reason: settled };
-        const reason = await reviewCommand({ materials, words, workspaceRoots: roots, asked }, ask);
+        reason = await reviewCommand({ materials, words, workspaceRoots: roots, asked }, ask);
         if (reason === null) return null;
         // Said, stopped or changed while the reviewer was reading: nothing it concluded holds.
         if (!stillValid()) return { allow: false, reason: 'command_review_stale' };
-        if (reason === 'command_allow_requested')
-          this.gitBaselines.sent(turnId, materials.git?.pushDestinations ?? []);
         return { allow: isCommandReviewAllow(reason), reason };
       },
     };
@@ -7528,8 +7543,16 @@ export class IpcRouter {
             ? decision.reason
             : null,
         ),
-      filesUnchanged,
-      stillValid,
+      stillValid: () => starts(stillValid()),
+      allowedByPerson: (): boolean => {
+        try {
+          saidAtCard ??= digestOf(readWords());
+          return materials.isCurrent();
+        } catch {
+          return false;
+        }
+      },
+      stillAllowed: () => starts(unchanged(saidAtCard)),
     };
   }
 

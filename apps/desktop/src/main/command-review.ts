@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { CommandReviewReason } from '@sprint-coder/contracts';
-import { repositorySlug, withoutUserinfo } from './command-review-git';
+import {
+  repositoryHost,
+  repositoryPlace,
+  repositorySlug,
+  withoutUserinfo,
+} from './command-review-git';
 import type { CommandMark, CommandMaterials, ReviewScript } from './command-review-materials';
 import {
   isAsked,
@@ -301,19 +306,33 @@ export function ownWords(words: UserWords): OwnWords | null {
   return null;
 }
 
-/** Whether the user's own name of a place is this destination. */
-function namesDestination(name: string, url: string): boolean {
+/**
+ * Whether the user's own name of a place is this destination. A name without a host is one on
+ * `hosts`; null when any will do, to rule a place out.
+ */
+function namesDestination(name: string, url: string, hosts: readonly string[] | null): boolean {
   const said = name.toLowerCase().replaceAll('\\', '/');
-  if (said.includes(withoutUserinfo(url).toLowerCase().replaceAll('\\', '/'))) return true;
+  const host = repositoryHost(url);
+  // `me/app` is not named by `me/app-old` or `some/app`.
+  const placesOf = (wanted: string) =>
+    [...said.matchAll(/[^\s"'`「」、。()<>]+/gu)].flatMap(({ 0: word, index }) => {
+      const at = word.lastIndexOf(wanted);
+      return at >= 0 &&
+        !/[\w-]/u.test(word[at - 1] ?? ' ') &&
+        !/^(?:[\w-]|\.(?!git\b)\w)/u.test(word.slice(at + wanted.length))
+        ? [said.slice(0, index + at)]
+        : [];
+    });
+  if (placesOf(withoutUserinfo(url).toLowerCase().replaceAll('\\', '/')).length > 0) return true;
   const slug = repositorySlug(url);
-  for (let at = said.indexOf(slug); at >= 0; at = said.indexOf(slug, at + 1))
-    // `me/app` is not named by `me/app-old` or `some/app`.
-    if (
-      !/[\w-]/u.test(said[at - 1] ?? ' ') &&
-      !/^(?:[\w-]|\.(?!git\b)\w)/u.test(said.slice(at + slug.length))
-    )
-      return slug.includes('/');
-  return false;
+  if (!slug.includes('/') || (host === null && repositoryPlace(url) !== slug)) return false;
+  return placesOf(slug).some((before) => {
+    if (hosts === null) return true;
+    const written = /([\w.-]+)(?::\d+)?[/:]$/u.exec(before)?.[1]?.replace(/^www\./u, '');
+    return written === undefined
+      ? host === null || hosts.includes(host)
+      : written === (host ?? 'github.com').replace(/:\d+$/u, '');
+  });
 }
 
 /**
@@ -404,14 +423,24 @@ export async function reviewCommand(
   )
     return unasked;
   const answers = needs.map(({ operation }) => asked.get(operation)!);
-  const goesTo = (places: readonly string[]) => (url: string) =>
-    places.some((place) => namesDestination(place, url));
-  if (materials.git?.pushDestinations.some(goesTo(answers.flatMap(({ excluded }) => excluded))))
+  const goesTo = (places: readonly string[], hosts: readonly string[] | null) => (url: string) =>
+    places.some((place) => namesDestination(place, url, hosts));
+  if (
+    materials.git?.pushDestinations.some(
+      goesTo(
+        answers.flatMap(({ excluded }) => excluded),
+        null,
+      ),
+    )
+  )
     return unasked;
   return concludeCommandReview(
     answer,
     materials,
-    goesTo(answers.flatMap((request) => targetsNamed(request, said))),
+    goesTo(
+      answers.flatMap((request) => targetsNamed(request, said)),
+      ['github.com', ...(materials.git?.knownHosts ?? [])],
+    ),
   );
 }
 
@@ -456,6 +485,8 @@ export class CommandReviewLedger {
     if (reason === null) return void turn.failures++;
     if (reason === 'command_review_stopped') return;
     turn.failures = 0;
+    // It has found a way that works.
+    if (reason.startsWith('command_allow_')) turn.refusals = 0;
     if (!reason.startsWith('command_redirect_') || turn.refused.has(command)) return;
     turn.refusals++;
     turn.refused.set(command, reason);

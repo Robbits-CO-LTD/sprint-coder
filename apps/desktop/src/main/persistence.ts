@@ -20903,7 +20903,8 @@ ${stopNotice}`,
       ...said.map(({ id, turn_id, content }) => ({
         id,
         turn: turn_id === current ? ('current' as const) : ('earlier' as const),
-        text: content,
+        // The app writes the Goal out again. All the user did was to have it go on.
+        text: content.startsWith(goalResumeText('')) ? '続けて' : content,
       })),
       ...this.listQueued(taskId)
         .filter(({ text }) => !isSameWorkContinuationRequest(text))

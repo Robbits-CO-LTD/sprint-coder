@@ -426,6 +426,9 @@ export class ApprovalCoordinator {
         control,
       );
       if (decision.decision !== 'allow') return decision;
+      // The person allowed what the review read, not what the files say by the time it starts.
+      if (evaluation.decision.commandAuthorityValid !== undefined)
+        commandReview = { commandAuthorityValid: evaluation.decision.commandAuthorityValid };
       if (
         approvalDecision !== undefined &&
         decision.approvalDecision !== undefined &&

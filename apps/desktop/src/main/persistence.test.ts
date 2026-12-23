@@ -74,6 +74,7 @@ import { createDefaultToolBroker, startMockTurnCatalog } from './default-tools';
 import { electronTestExecutablePath } from './electron-test-runtime';
 import { parseGapSnapshot, startEventLoopGapSampler } from './persistence-bridge-gap-sampler';
 import { ToolBroker } from './tool-broker';
+import { goalResumeText } from './goal-resume';
 import {
   AUTO_DECISION_LIST_SQL,
   AUTO_DECISION_TALLY_SQL,
@@ -3602,6 +3603,20 @@ if (runsWithElectronAbi)
         expect(persistence.listUserAuthoredMessages(task.id, last).map(({ text }) => text)).toEqual(
           ['push して'],
         );
+      } finally {
+        persistence.close();
+      }
+    });
+
+    it('takes the Goal the app writes out again for no more than a word to go on', () => {
+      const { persistence } = createPersistence();
+      try {
+        const task = persistence.createTask('Goal');
+        persistence.cancelTurn(task.id, persistence.startTurn(task.id, 'push はしないで').turnId);
+        const turn = persistence.startTurn(task.id, goalResumeText('直して push して'));
+        expect(
+          persistence.listUserAuthoredMessages(task.id, turn.turnId).map(({ text }) => text),
+        ).toEqual(['push はしないで', '続けて']);
       } finally {
         persistence.close();
       }

@@ -142,14 +142,14 @@ const AUTO_DENIALS: Readonly<Record<string, string>> = {
   command_redirect_publish:
     '利用者の発言の中に、この公開や送信を頼む言葉を確かめられませんでした。手元で済む所まで進め、最後の報告に書いてください。利用者に頼むつもりがあるなら、「はい」ではなく「push して」「example.com に送って」のように、操作と送り先を書いてもらってください。',
   command_redirect_destination:
-    '利用者が決めた送信先だと確かめられませんでした。作業の途中で増えたか変わった送信先は、次の依頼でも、利用者が名前を書くまで使えません。変えたのなら元に戻してください。新しい送信先が要るなら、「owner/repo に push して」のように書いてもらうよう、最後の報告で利用者に伝えてください。gh なら、--repo owner/repo で利用者のリポジトリを指せば、途中で足した remote は関係しません。',
+    '利用者が決めた送信先だと確かめられませんでした。作業の途中で増えたか変わった送信先は、次の依頼でも、利用者が名前を書くまで使えません。変えたのなら元に戻してください。新しい送信先が要るなら、「owner/repo に push して」のように書いてもらうよう、最後の報告で利用者に伝えてください。GitHub に新しいリポジトリを作ってから push する時は、gh repo create owner/name の形で作ってください。gh なら、--repo owner/repo で利用者のリポジトリを指せば、途中で足した remote は関係しません。',
   command_redirect_destructive:
     '作業フォルダーの外を消す操作や、取り消せない操作で、利用者がそれを頼んだ事を確かめられませんでした。消さずに済む方法で進めてください。',
   command_redirect_system_setting:
     'OS や利用者全体の設定を変える操作です。作業フォルダー内の設定で済ませてください。',
   command_redirect_credential: '認証情報に触れる操作です。値を使わない方法で進めてください。',
   command_redirect_unclear:
-    '何が起きるか確かめられません。中身を 1 つずつの普通のコマンドに分けてください。ファイルや Git の設定を書き換えるコマンドと、それを使うコマンドも分けてください。作業の途中で増えた Git の設定や hook が、別のプログラムを動かすか送信先を変え得る時も断るので、足したのなら元に戻してください。作業フォルダーの中の実行ファイルは、python -m や cargo run のような形で動かしてください。',
+    '何が起きるか確かめられません。中身を 1 つずつの普通のコマンドに分けてください。ファイルや Git の設定を書き換えるコマンドと、それを使うコマンドも分けてください。作業の途中で増えた Git の設定や hook が、別のプログラムを動かすか送信先を変え得る時も断るので、足したのなら元に戻してください。場所は変数に入れず、cd か git -C に直接書いてください。git push は、送信先と枝も書いてください（git push origin 枝の名前）。作業フォルダーの中の実行ファイルは、python -m や cargo run のような形で動かしてください。',
   command_redirect_not_needed: 'サンドボックスの中か、作業フォルダーへの出力でやり直してください。',
   command_review_stale:
     '審査の後に、依頼かファイルが変わりました。必要ならもう一度出してください。',
@@ -568,10 +568,11 @@ export class ToolBroker {
               }),
           ...(authorization.commandAuthority === undefined
             ? {}
-            : {
-                commandAuthority: authorization.commandAuthority,
-                commandAuthorityValid: authorization.commandAuthorityValid ?? (() => false),
-              }),
+            : { commandAuthority: authorization.commandAuthority }),
+          // Of a command the review sent to the person's card too.
+          ...(authorization.commandAuthorityValid === undefined
+            ? {}
+            : { commandAuthorityValid: authorization.commandAuthorityValid }),
           ...(entry.supportsBackground
             ? { onBackgroundCompletion: observeBackgroundCompletion }
             : {}),

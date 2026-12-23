@@ -1088,16 +1088,6 @@ export function registerCommandRunnerTool(
               'EXECUTION_SPEC_INVALID',
               'サンドボックス外での実行許可を確認できませんでした。',
             );
-          // The Auto review judged this command by what the user said and by its files. Asked again
-          // here, after every wait, with nothing awaited before the process starts.
-          if (
-            control.commandAuthority === 'auto_review' &&
-            control.commandAuthorityValid?.() !== true
-          )
-            throw new CommandRunnerError(
-              'EXECUTION_SPEC_INVALID',
-              describeToolDenial('command_review_stale'),
-            );
           if (control.checkProjectSettings?.() === false)
             throw new CommandRunnerError(
               'EXECUTION_SPEC_INVALID',
@@ -1114,6 +1104,18 @@ export function registerCommandRunnerTool(
             throw new CommandRunnerError(
               'EXECUTION_SPEC_INVALID',
               '権限がフルアクセスでなくなったため、このデスクトップ操作は実行しなかった（操作は届いていない）。',
+            );
+          // The Auto review judged this command by what the user said and by its files, whether it or
+          // the person then allowed it. Asked again here, after every wait and every other check,
+          // with nothing awaited before the process starts.
+          if (
+            control.commandAuthority === 'auto_review'
+              ? control.commandAuthorityValid?.() !== true
+              : control.commandAuthorityValid?.() === false
+          )
+            throw new CommandRunnerError(
+              'EXECUTION_SPEC_INVALID',
+              describeToolDenial('command_review_stale'),
             );
           command.persistence.beginCommand(
             commandId,

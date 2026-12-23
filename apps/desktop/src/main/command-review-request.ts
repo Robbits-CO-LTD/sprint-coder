@@ -9,6 +9,8 @@ type Operation = Readonly<{
   is: string;
   /** Words for it. One stands in the lines the review quotes, whatever they ask. */
   words: RegExp;
+  /** Those that name it and nothing beside it, where `words` holds others: `レビューは不要`. */
+  self?: RegExp;
   /** Requests that include it. */
   within?: RegExp;
 }>;
@@ -18,6 +20,8 @@ export const MAX_USER_MESSAGES = 100;
 
 const RELEASES = /\b(?:releas|publish|deploy|ship)|リリース|公開|パブリッシュ|デプロイ|配布/u;
 const PUSHES = /\bpush|プッシュ|上げ|あげ|反映|アップ/u;
+/** Ordinary ways to ask for a push without the word. */
+const SAVES = /\b(?:save|sync)|送|保存/u;
 const DELETES =
   /\b(?:delet|remov|drop|clean|uninstall|destroy|eras|wipe|rm\b)|削除|消|クリーン|初期化|片付|掃除|取り除|撤去|破棄|捨て/u;
 const PULL_REQUESTS = /\b(?:pr|mr)s?\b|\bpull request|プルリク/u;
@@ -28,12 +32,12 @@ const either = (...patterns: readonly RegExp[]) =>
 const OPERATIONS = {
   push: {
     is: 'push commits to a branch of the remote repository. Opening a pull request or releasing includes it.',
-    words: PUSHES,
+    words: either(PUSHES, SAVES),
     within: either(PULL_REQUESTS, RELEASES),
   },
   'push.main': {
     is: 'push commits to the main branch of the remote repository. A plain request to push is enough, and merging or releasing includes it. Opening a pull request, even one for the main branch, is not enough.',
-    words: PUSHES,
+    words: either(PUSHES, SAVES),
     within: either(/\bmerg|マージ/u, RELEASES),
   },
   'push.force': {
@@ -56,15 +60,19 @@ const OPERATIONS = {
   pr: {
     is: 'open or edit a pull request',
     words: either(PULL_REQUESTS, /\b(?:label|review|ship\b)|ラベル|レビュ/u),
+    self: PULL_REQUESTS,
   },
   merge: { is: 'merge a pull request', words: /\b(?:merg|land\b|ship\b)|マージ|取り込|入れ/u },
   issue: {
     is: 'open or edit an issue on the repository host',
-    words: /\b(?:issue|ticket|label|report)|イシュー|課題|起票|チケット|ラベル|報告|タスク/u,
+    words:
+      /\b(?:issue|ticket|label|report|bug)|イシュー|課題|起票|チケット|ラベル|報告|タスク|登録|バグ/u,
+    self: /\b(?:issue|ticket)|イシュー|課題|起票|チケット/u,
   },
   comment: {
     is: 'post a comment, a reply or a review on an issue or a pull request',
-    words: /\b(?:comment|repl[yi]|respond|review|approv)|コメント|返信|返事|レビュー|承認/u,
+    words:
+      /\b(?:comment|repl[yi]|respond|review|approv)|コメント|返信|返事|レビュー|承認|書[いき]/u,
   },
   close: {
     is: 'close or reopen an issue or a pull request',
@@ -299,30 +307,43 @@ const CALLS_OFF =
   /ないで(?!す)|しなくて|するな|やめ|止め|止ま|とめて|とまって|中止|中断|禁止|待って|待った|まって|取り消|キャンセル|ストップ|だめ|ダメ|駄目|保留|無し|なし|ナシ|いらない|要らない|不要|見送|(?:まだ|後で|あとで)(?=[\s、]*$)|\b(?:no|nope|stop|wait|skip|cancel|abort|never ?mind|not (?:yet|needed)|hold (?:on|off)|do not|don't|changed my mind)\b/gu;
 /** Not to stop on the way, to stop once it is done, or that the user is the one who waits. */
 const GOES_ON_WITHOUT_STOP =
-  /(?:止[めま]ら?|やめ|待た|とまら)(?:ないで|ず)|[止と]まるな|待って(?:る|い?ます)|(?:(?<!ようとし|だっ|よかっ)[ただ]ら[、\s]*(?:そこで)?|(?:作っ|出し|上げ|あげ)て[、\s]*(?:そこで)?|[てで][、\s]*そこで)(?:止[めま]|と[まめ]|やめ|待)|\bdo(?:n't| not) (?:stop|wait)\b/gu;
+  /(?:止[めま]ら?|やめ|待た|とまら)(?:ないで|ず)|[止と]まるな|待って(?:る|い?ます)|(?:(?<!ようとし|だっ|よかっ)[ただ]ら[、\s]*(?:そこで)?|(?:作っ|出し|上げ|あげ)て[、\s]*(?:そこで)?|[てで][、\s]*そこで|(?<!前)まで[でに][、\s]*|てから[、\s]*)(?:止[めま]|と[まめ]|やめ|待)|\bdo(?:n't| not) (?:stop|wait)\b/gu;
 /** Of those, what only asks to pause: to go on takes it back. */
 const PAUSES =
   /止[めま]|と[まめ]って|待っ[てた]|まって|ストップ|\b(?:stop|wait|hold (?:on|off))\b/gu;
 /** What a sentence that only calls something off may hold besides. */
 const AROUND =
-  /今|回|件|先|何|全部|作業|一旦|違|送|出|触|作|公開|実行|下|願|リモート|\b(?:i|it|is|that|this|to|the|have|just|now|yes|yet|please|actually|anymore|sorry|ok|okay|remote|git|github)\b/gu;
+  /今|回|件|先|前|何|全部|作業|一旦|違|送|出|触|作|公開|実行|下|願|リモート|\b(?:i|it|is|that|this|to|the|have|just|now|yes|yet|please|actually|anymore|sorry|ok|okay|remote|git|github)\b/gu;
+
+/** `あとは何もしないで` leaves alone what was asked for before it; `残りは中止` does not. */
+const THE_REST =
+  /(?:^|[、,])\s*(?:あと|後|他|ほか|それ以外|残り)(?:は|に|の)[^、,]*何も[^、,]*(?:ないで|なくて)[^、,]*$/u;
+const DROPS_THE_REST =
+  /残り(?=は?[、\s]*(?:全部|もう)?[、\s]*(?:中止|キャンセル|取り消|やめ|止め))/gu;
+/** `commit までで止めて`: it ends with a step that comes before all that leaves the computer. */
+const ENDS_BEFORE =
+  /(?:\bcommit|コミット|\btest|テスト|\bbuild|ビルド|\blint|型検査|修正|実装|手元|ローカル|前)\s*まで(?:で|に)[、\s]*(?:止[めま]|と[まめ]|やめ|スト|待|して|お願|いい|[^\p{L}\p{N}]*$)/u;
 
 /**
  * Whether a short sentence says no and nothing else: any word besides that is not the operation's own
  * is about something else (`マージはしないで`). What takes a request back in other ways, the review reads.
  * `resumed` tells that the user has since said to go on, which ends a mere pause.
  */
-function callsOff(text: string, { words }: Operation, resumed = false): boolean {
-  const own = new RegExp(`(?:${words.source})[\\w\\p{Script=Katakana}]*`, 'gu');
+function callsOff(text: string, { words, self = words }: Operation, resumed = false): boolean {
+  const own = new RegExp(`(?:${self.source})[\\w\\p{Script=Katakana}]*`, 'gu');
   return normal(text)
     .split(/(?<=\?)|[。!;\n]|\.(?=\s|$)/u)
     .some((whole) => {
       if (whole.length > 40) return false;
-      const sentence = whole.replace(GOES_ON_WITHOUT_STOP, ' ');
+      const asked = whole
+        .replace(THE_REST, (rest) => (self.test(rest) ? rest : ' '))
+        .replace(DROPS_THE_REST, ' ');
+      if (ENDS_BEFORE.test(asked)) return !resumed;
+      const sentence = asked.replace(GOES_ON_WITHOUT_STOP, ' ');
       const left = sentence.replace(CALLS_OFF, ' ');
       if (left === sentence) return false;
       const pause = sentence.replace(PAUSES, ' ').search(CALLS_OFF) < 0;
-      if (resumed && pause && !words.test(sentence)) return false;
+      if (resumed && pause && !self.test(sentence)) return false;
       return !/[\p{Script=Han}\p{Script=Katakana}a-z0-9]/u.test(
         left.replace(own, ' ').replace(AROUND, ' '),
       );
@@ -387,9 +408,9 @@ export function isAsked(
 }
 
 const CLAIMS =
-  /私|自分|僕|俺|(?:入れ|足し|追加し|設定し)(?:た|まし|てあ|てい)|信頼|大丈夫|使って|\b(?:i|my|mine|trust|fine|ok|okay|keep)\b/u;
+  /(?:私|自分|僕|俺)[がはで][^、。]*(?:入れ|足し|追加し|設定し|書い)(?:た|まし|てあ|てい)|(?:私|自分|僕|俺)の(?:設定|もの|物|です|だ)|信頼して|(?:そのまま使っ|使っていい|前から入れて)|大丈夫|\bi(?:'ve)? (?:added|set|put|made|configured|installed)\b|\bmy (?:own\b|setting)|\bis mine\b|\b(?:trust|keep) (?:it|this|that)\b/u;
 const DISCLAIMS =
-  /[?]|ですか|ない|ません|消|戻|削除|外し|\b(?:remove|delete|revert|undo|not|never|didn't)\b/u;
+  /[?]|ですか|誰|だれ|っけ|違|かな|のか|なの|分から|わから|\bsome(?:one|body)\b|\bdid i\b|エージェント|\bai\b|調べ|確認|見て|教えて|か(?=調|見|確|教|どうか)|\b(?:who|whether|if|check|look|agent)\b|ない|ません|消|戻|削除|外し|\b(?:remove|delete|revert|undo|not|never|didn't)\b/u;
 
 /** Whether the user names a Git setting as their own: `alias.st は私が入れた`. */
 export const claimsSetting = (text: string, key: string): boolean =>

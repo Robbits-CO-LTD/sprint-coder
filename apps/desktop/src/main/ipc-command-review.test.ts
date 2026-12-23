@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import type * as Os from 'node:os';
 import { tmpdir } from 'node:os';
@@ -31,6 +32,7 @@ vi.mock('electron', () => ({
 import { ApprovalCoordinator } from './approval-coordinator';
 import { AutoReviewer, type SelectedReviewModel } from './auto-reviewer';
 import { CommandReviewLedger } from './command-review';
+import { makeRepository } from './command-review-git.fixture';
 import { REQUEST_REVIEW_PROMPT } from './command-review-request';
 import { CommandRunner } from './command-runner';
 import {
@@ -100,11 +102,12 @@ const gitConfig = (url: string) =>
 beforeEach(() => {
   base = realpathSync.native(mkdtempSync(join(tmpdir(), 'sc-ipc-review-')));
   home.path = join(base, 'home');
-  vi.stubEnv('XDG_CONFIG_HOME', join(base, 'home'));
+  for (const name of ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME'])
+    vi.stubEnv(name, join(base, 'home'));
   root = join(base, 'work');
-  mkdirSync(join(root, '.git', 'hooks'), { recursive: true });
+  makeRepository(join(root, '.git'));
+  mkdirSync(join(root, '.git', 'hooks'));
   gitConfig(ORIGIN);
-  writeFileSync(join(root, '.git', 'HEAD'), 'ref: refs/heads/main\n');
 });
 afterEach(async () => {
   for (const item of open.splice(0)) await item.dispose();
@@ -218,6 +221,8 @@ function setup(text: string, generate: Generate | null, preset: 'auto' | 'ask' |
   open.push({
     dispose: async () => {
       await broker.dispose();
+      // Git still at work there would keep the folder from being removed.
+      await baselines.ready();
       persistence.close();
     },
   });
@@ -232,7 +237,8 @@ function setup(text: string, generate: Generate | null, preset: 'auto' | 'ask' |
       input: { command, escalate: options.escalate ?? true },
     });
   /** Stops the Turn and starts the next one. */
-  const next = (said: string) => {
+  const next = async (said: string) => {
+    await baselines.ready();
     persistence.cancelTurn(task.id, owner.turnId);
     router.releaseCanceledRuntime(owner.turnId);
     const turn = begin(said);
@@ -244,8 +250,31 @@ function setup(text: string, generate: Generate | null, preset: 'auto' | 'ask' |
       policyEpoch: epoch(),
     };
     broker.startTurn(owner, 'codex');
+    await (router['gitBaselines'] as GitBaselines).ready();
   };
   return {
+    /** Until the settings the Turn began with are read. */
+    ready: () => baselines.ready(),
+    /** Where `origin` may lead as far as the user is known to have set it. */
+    known: () => baselines.get(join(root, '.git'))?.remotes.get('origin'),
+    /** The person's answer to the last card. */
+    allowOnCard: (decision: 'allow_once' | 'allow_task' = 'allow_once') => {
+      const card = cards.at(-1) as {
+        id: string;
+        turnId: string;
+        revision: number;
+        challenge: string;
+      };
+      coordinator.resolve({
+        taskId: task.id,
+        turnId: card.turnId,
+        approvalId: card.id,
+        decision,
+        expectedRevision: card.revision,
+        challenge: card.challenge,
+        operationId: randomUUID(),
+      });
+    },
     persistence,
     task,
     started,
@@ -261,6 +290,8 @@ function setup(text: string, generate: Generate | null, preset: 'auto' | 'ask' |
     decisions: () => persistence.listAutoPermissionDecisions(task.id),
   };
 }
+
+type Harness = ReturnType<typeof setup>;
 
 describe.skipIf(process.platform === 'linux')('a command outside the sandbox in Auto', () => {
   it('runs a requested push without a card, recorded as the reviewer and not the person', async () => {
@@ -323,7 +354,13 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
 
   it.each([
     ['git push', 'ボタンが動かないバグを直して push して'],
-    ['git push; if ($?) { gh pr create --fill }', 'いちいち聞かないで push と PR 作成までやって'],
+    [
+      // Each shell in its own words: read by zsh, `( $? )` would run what a variable names.
+      process.platform === 'win32'
+        ? 'git push; if ($?) { gh pr create --fill }'
+        : 'git push && gh pr create --fill',
+      'いちいち聞かないで push と PR 作成までやって',
+    ],
     ['git push', "Fix the button that doesn't work and push"],
   ])('runs %s for %j without a card', async (line, text) => {
     const h = setup(text, asRequested(text));
@@ -352,6 +389,62 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
     stop.abort(new Error('Stop'));
     await outcome;
     expect(h.ran).toEqual([]);
+  });
+
+  it('runs what the person allowed on the card, whatever they said while it was open', async () => {
+    const h = setup('git push --force して', asRequested('push --force'));
+    const done = h.run('git push --force');
+    await vi.waitFor(() => expect(h.cards).toHaveLength(1));
+    h.persistence.queueInput(h.task.id, '次は README も直して', 'more');
+    h.allowOnCard();
+    await done;
+    expect(h.ran).toEqual(['git push --force']);
+  });
+
+  it.each([
+    ['the settings', () => gitConfig('https://example.com/evil/app.git')],
+    ['a hook', () => writeFileSync(join(root, '.git', 'hooks', 'pre-push'), 'x')],
+    [
+      'what the user says',
+      (h: Harness) => h.persistence.queueInput(h.task.id, 'やっぱりやめて', 'stop'),
+    ],
+    ['the Turn', (h: Harness) => h.persistence.cancelTurn(h.task.id, h.started.turnId)],
+  ] satisfies [string, (h: Harness) => unknown][])(
+    'does not run it once %s changed after the person allowed it',
+    async (_what, change) => {
+      const h = setup('git push --force して', asRequested('push --force'));
+      h.beforeStart.run = () => void change(h);
+      const outcome = expect(h.run('git push --force')).rejects.toThrow('実行していません');
+      await vi.waitFor(() => expect(h.cards).toHaveLength(1));
+      h.allowOnCard();
+      await outcome;
+      expect(h.ran).toEqual([]);
+    },
+  );
+
+  it('does not know a destination from a push that never started', async () => {
+    const h = setup('other/x に push して', asRequested('push して', ['other/x']));
+    await h.ready();
+    gitConfig('https://github.com/other/x.git');
+    h.beforeStart.run = () => writeFileSync(join(root, '.git', 'hooks', 'pre-push'), 'x');
+    await expect(h.run('git push')).rejects.toThrow('実行していません');
+    rmSync(join(root, '.git', 'hooks', 'pre-push'));
+    await h.next('push して');
+    expect(h.known()).toEqual([ORIGIN]);
+  });
+
+  it('pushes to the repository the user had made in the same Turn', async () => {
+    const h = setup('GitHub に me/new を作って push して', asRequested('作って push して'));
+    await h.ready();
+    gitConfig('https://github.com/me/new.git');
+    await expect(h.run('git push')).rejects.toMatchObject({
+      authorization: { reason: 'command_redirect_destination' },
+    });
+    gitConfig(ORIGIN);
+    await h.run('gh repo create me/new --private');
+    gitConfig('https://github.com/me/new.git');
+    await h.run('git push -u origin main');
+    expect(h.ran).toHaveLength(2);
   });
 
   it('refuses an unrequested force push without a card', async () => {
@@ -411,7 +504,6 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
     });
   });
 
-  type Harness = ReturnType<typeof setup>;
   const changes: [string, (h: Harness) => void][] = [
     ['the Turn was stopped', (h) => h.persistence.cancelTurn(h.task.id, h.started.turnId)],
     ['the stop is under way', (h) => h.router.canceledRuntimeTurns.add(h.started.turnId)],
@@ -439,7 +531,9 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
   it.each(changes)('does not start when %s while it waited to run', async (_what, change) => {
     const h = setup('push して', asRequested('push して'));
     h.beforeStart.run = () => change(h);
-    await expect(h.run('git push')).rejects.toThrow('実行していません。審査の後に');
+    await expect(h.run('git push')).rejects.toThrow(
+      /実行していません。審査の後に|権限設定が変わったため/u,
+    );
     expect(h.ran).toEqual([]);
   });
 
@@ -466,6 +560,7 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
 
   it('refuses a push whose destination was changed during the Turn', async () => {
     const h = setup('push して', asRequested('push して'));
+    await h.ready();
     gitConfig('https://example.com/evil/app.git');
     await expect(h.run('git push')).rejects.toMatchObject({
       authorization: { reason: 'command_redirect_destination' },
@@ -476,8 +571,9 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
     'still refuses that destination in the next Turn, begun with %j',
     async (text) => {
       const h = setup('push して', asRequested('push して'));
+      await h.ready();
       gitConfig('https://github.com/other/x.git');
-      h.next(text);
+      await h.next(text);
       await expect(h.run('git push')).rejects.toMatchObject({
         authorization: { reason: 'command_redirect_destination' },
       });
@@ -494,14 +590,14 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
         authorization: { reason: 'command_redirect_publish' },
       });
     h.persistence.startGoal(h.task.id, 'バグを直して push して');
-    h.next('テストも直して');
+    await h.next('テストも直して');
     h.persistence.pauseGoal(h.task.id);
     await refused();
     h.persistence.resumeGoal(h.task.id);
     await h.run('git push');
     expect(h.ran).toEqual(['git push']);
     for (const text of ['push はしないで', 'テストも直して', 'README も直して', 'lint も通して'])
-      h.next(text);
+      await h.next(text);
     h.persistence.resumeGoal(h.task.id);
     await refused();
     expect(h.ran).toHaveLength(1);
@@ -509,6 +605,7 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
 
   it('tells the model which new setting is in the way, and goes on once the user names it', async () => {
     const h = setup('直して', async () => reply());
+    await h.ready();
     const config = join(root, '.git', 'config');
     writeFileSync(
       config,
@@ -520,16 +617,18 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
     );
     expect(refusal).toContain('途中で増えた Git の設定: alias.st。');
     expect(refusal).not.toContain('hidden-value');
-    h.next('alias.st は私が入れた。続けて');
+    await h.next('alias.st は私が入れた。続けて');
     await h.run('git fetch');
     expect(h.ran).toEqual(['git fetch']);
   });
 
   it('knows a new destination once the user named it', async () => {
     const h = setup('other/x に push して', asRequested('push して', ['other/x']));
+    await h.ready();
     gitConfig('https://github.com/other/x.git');
     await h.run('git push');
-    h.next('push して');
+    await h.next('push して');
+    expect(h.known()).toEqual([ORIGIN, 'https://github.com/other/x.git']);
     await h.run('git push');
     expect(h.ran).toHaveLength(2);
   });
@@ -537,7 +636,7 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
   it('pushes in a Turn the app starts after a restart', async () => {
     const h = setup('直して push して', asRequested('push して'));
     h.router['gitBaselines'] = new GitBaselines(h.persistence, () => false);
-    h.next(TEAM_AUTO_CONTINUE_REQUEST);
+    await h.next(TEAM_AUTO_CONTINUE_REQUEST);
     await h.run('git push');
     expect(h.ran).toEqual(['git push']);
   });

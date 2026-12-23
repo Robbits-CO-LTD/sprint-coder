@@ -139,8 +139,9 @@ export type ToolExecutionControl = Readonly<{
    */
   commandAuthority?: 'auto_review';
   /**
-   * Given with `commandAuthority`: whether the Turn, the settings, what the user said and the files
-   * that were reviewed are still the same. The runner asks it just before it starts the process.
+   * Given with `commandAuthority`, and for a command the review sent to the person's card: whether
+   * the Turn, the settings, what the user said and the files that were reviewed are still the same.
+   * The runner asks it once, as the last thing before it starts the process.
    */
   commandAuthorityValid?: () => boolean;
 }>;
