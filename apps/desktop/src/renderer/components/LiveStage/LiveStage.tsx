@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent, ReactNode, RefObject } from 'react';
 import './live-stage.css';
 import { ApprovalCard } from '../ApprovalCard';
@@ -689,7 +689,16 @@ function FlowView({
   const ticksRef = useRef<HTMLDivElement>(null);
   const ticksWidth = useElementSize(ticksRef, mode).width;
   // Before the track is measured, a width any window has room for.
-  const labels = start === null ? [] : axisLabels(start, axisEnd, ticksWidth || 240);
+  // Only work that goes on has a present; work that is over has an end, where one is recorded.
+  const endWord = isLivePhase(stage.phase)
+    ? 'いま'
+    : stage.endedAt !== null && pending === null
+      ? '終了'
+      : '';
+  const labels = start === null ? [] : axisLabels(start, axisEnd, ticksWidth || 240, endWord);
+  // The canvas measures the rows to draw each line in its own: a new height of the rows, or the
+  // rows coming into view, is measured again.
+  useLayoutEffect(() => onLayout(), [mode, rowHeight, onLayout]);
   // The lane silent the longest speaks for all of them at the top; each silent lane says so itself.
   // A lane waiting on an approval is waiting on the person: that is what its row says.
   const silentSince = useCallback(
@@ -722,7 +731,9 @@ function FlowView({
             stallStop,
           );
   const active = stage.lanes.length > 1 && ended === null ? activeLanesText(stage) : '';
-  const gone = stage.artifacts.filter(({ deleted }) => deleted === true).length;
+  const gone = new Set(
+    stage.artifacts.flatMap((item) => (item.deleted && !item.unmerged ? [item.label] : [])),
+  ).size;
   const announcement =
     (ended !== null
       ? `${ended.word}。`
@@ -1197,9 +1208,12 @@ const LaneRow = memo(function LaneRow({
   );
 });
 
+/** Said of a changed file that the records say never reached the workspace. */
+const UNMERGED_TEXT = '未反映';
+
 function artifactWord(artifact: LiveStageArtifact): string {
   return artifact.kind === 'file'
-    ? fileWord(artifact)
+    ? `${fileWord(artifact)}${artifact.unmerged ? `（${UNMERGED_TEXT}）` : ''}`
     : artifact.kind === 'check'
       ? '実行したコマンド'
       : '画像';
@@ -1437,7 +1451,12 @@ function Stats({ stage, axisEnd }: { stage: LiveStageState; axisEnd: number }) {
       )}
       <div>
         <dt>変わったファイル</dt>
-        <dd>{amountText(counts.files, filesAtLeast(stage))}</dd>
+        <dd>
+          {amountText(counts.files, filesAtLeast(stage))}
+          {counts.filesUnmerged !== undefined && (
+            <small>未反映 {counts.filesUnmerged}件は数えていません</small>
+          )}
+        </dd>
       </div>
       {counts.images > 0 && (
         <div>
@@ -1521,7 +1540,13 @@ function FileGroups({
               <ul>
                 {files.slice(-limit).map((file) => {
                   const path = splitPath(file.label);
-                  const under = [file.deleted ? '削除' : '', path.dir].filter(Boolean).join(' · ');
+                  const under = [
+                    file.unmerged ? UNMERGED_TEXT : '',
+                    file.deleted ? '削除' : '',
+                    path.dir,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
                   return (
                     <li
                       key={file.id}
@@ -1578,7 +1603,9 @@ function DoneView({
   const short = shortfall === null ? '' : shortfallText(shortfall);
   const redone = stageRedone(stage);
   const nothingMade =
-    stage.counts.files === 0 && stage.unnamedFiles.length === 0 && allImages.length === 0;
+    !stage.artifacts.some(({ kind }) => kind === 'file') &&
+    stage.unnamedFiles.length === 0 &&
+    allImages.length === 0;
   // The Workers that fell short lead the list, so none of them is cut off its end.
   const crew = useMemo(
     () =>

@@ -4,6 +4,7 @@ import {
   type TurnFailureReason,
 } from '@sprint-coder/contracts';
 import type { useAppStore } from '../store/appStore';
+import { abbreviateHomePathsIn } from './home-path';
 import { shellLineOf } from '../store/command-projection';
 import type { TurnRuntimeState } from '../store/task-turn-projection';
 import type {
@@ -44,7 +45,7 @@ import {
   isTerminalExecutionState,
   latestExecutionForWorker,
 } from './team-execution-display';
-import { workStepLabel, workerGlance, workerThread } from './worker-thread';
+import { finalReportLine, workStepLabel, workerGlance, workerThread } from './worker-thread';
 
 // The state the live stage draws, assembled from what the store already holds. Everything here is a
 // recorded fact: a value no record carries is null, never an estimate, and there is deliberately no
@@ -109,6 +110,17 @@ function saysTheRequest(activity: string | null, execution: TeamExecutionSummary
 }
 
 /**
+ * The line of the report that closed the Worker's work: its newest message, the work-log steps
+ * aside. Null when something was asked of it since, or it reported nothing.
+ */
+function lastReport(workerId: string, thread: ReturnType<typeof workerThread>): string | null {
+  const newest = thread.filter((item) => item.kind === 'message').at(-1);
+  return newest?.kind === 'message' && newest.message.sourceAgentId === workerId
+    ? finalReportLine(newest.message.content)
+    : null;
+}
+
+/**
  * What a Worker's lane says it is doing. A Worker at work again has said nothing yet in this try:
  * what stands there is the request itself, or its newest record is the report of the try before.
  * A failure reported then is not shown beside work that is going on now, where it reads as this
@@ -120,6 +132,11 @@ function laneLine(
   execution: TeamExecutionSummary | null,
   status: LiveStageLane['status'],
 ): string | null {
+  // Work that is over says what was reported of it, not the last thing done on the way.
+  if (status === 'completed' || status === 'failed' || status === 'stopped') {
+    const report = lastReport(worker.id, thread);
+    if (report !== null) return report;
+  }
   const line = workerGlance(worker, thread, execution).line || null;
   const again = begunAgain(execution);
   if (
@@ -224,6 +241,11 @@ export type LiveStageArtifact = {
   exitCode: number | null;
   /** Set on a file that was there before the work, and that the work removed. */
   deleted?: true;
+  /**
+   * Set on a Worker's file that the records say never reached the workspace: its job failed or was
+   * canceled, and its separate copy was kept without being taken in.
+   */
+  unmerged?: true;
 };
 
 export type LiveStageApproval = {
@@ -249,8 +271,15 @@ export type LiveStageCounts = {
   /** Assignments handed to Workers, and how many of them completed. 0 without a Team. */
   assignments: number;
   assignmentsCompleted: number;
-  /** The changed files, those only counted (`unnamedFiles`) included. */
+  /**
+   * The changed files, those only counted (`unnamedFiles`) included. A file that several lanes
+   * changed counts once, and one that never reached the workspace (`unmerged`) not at all.
+   */
   files: number;
+  /** Set where counted files of one lane may be another's: `files` is then the certain least. */
+  filesAtLeast?: true;
+  /** Changed files left out of `files` because they never reached the workspace. */
+  filesUnmerged?: number;
   checks: number;
   checksPassed: number;
   checksFailed: number;
@@ -282,7 +311,7 @@ export type LiveStage = {
   lanes: LiveStageLane[];
   artifacts: LiveStageArtifact[];
   /** By lane, the changed files its record counts without naming. No artifact stands for them. */
-  unnamedFiles: ({ by: string } & UnnamedFiles)[];
+  unnamedFiles: ({ by: string; unmerged?: true } & UnnamedFiles)[];
   approvals: LiveStageApproval[];
   counts: LiveStageCounts;
 };
@@ -620,9 +649,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       stopped: laneCount('stopped'),
       assignments: assignments.length,
       assignmentsCompleted: assignments.filter(({ state }) => state === 'completed').length,
-      files:
-        artifacts.filter(({ kind }) => kind === 'file').length +
-        unnamedFiles.reduce((sum, { count }) => sum + count, 0),
+      ...fileCounts(artifacts, unnamedFiles),
       checks: checks.length,
       checksPassed: checks.filter(({ ok }) => ok === true).length,
       checksFailed: checks.filter(({ ok }) => ok === false).length,
@@ -1039,8 +1066,9 @@ function stageArtifacts(
 ): Pick<LiveStage, 'artifacts' | 'unnamedFiles'> {
   const files: LiveStageArtifact[] = [];
   const unnamedFiles: LiveStage['unnamedFiles'] = [];
-  const addFile = (by: string, { key, label, deleted, at }: StageFile) =>
+  const addFile = (by: string, { key, label, deleted, at }: StageFile, unmerged = false) =>
     files.push({
+      ...(unmerged ? { unmerged: true } : {}),
       id: stageFileId(by, key),
       kind: 'file',
       label,
@@ -1061,6 +1089,9 @@ function stageArtifacts(
     const listed = new Map<string, StageFile>();
     const collected: TeamExecutionSummary[] = [];
     const paths = new Set<string>();
+    // By file, whether every job that lists it kept it out of the workspace.
+    const keptOut = new Map<string, boolean>();
+    const allKeptOut = own.length > 0 && own.every((job) => neverTakenIn(job));
     for (const execution of own) {
       const files = executionFiles(execution);
       if (files.length > 0) collected.push(execution);
@@ -1068,10 +1099,11 @@ function stageArtifacts(
         listed.delete(key);
         const at = epoch(execution.completedAt);
         listed.set(key, { key, label, deleted: removed.has(inRoot), at });
+        keptOut.set(key, (keptOut.get(key) ?? true) && neverTakenIn(execution, key));
         paths.add(logPath(inRoot));
       }
     }
-    for (const file of listed.values()) addFile(worker.id, file);
+    for (const file of listed.values()) addFile(worker.id, file, keptOut.get(file.key) === true);
     // Until a job's result is collected, the Worker's work log is the only record of its files.
     // Each job is read by its own record: the log speaks for the jobs that have no result yet.
     if (collected.length > 0 && collected.length === own.length) continue;
@@ -1079,9 +1111,13 @@ function stageArtifacts(
       collected.length === 0
         ? loggedFiles(worker, own, inWindow)
         : uncollectedFiles(worker, own, collected, { count: listed.size, paths }, inWindow);
-    for (const file of logged.files) addFile(worker.id, file);
+    for (const file of logged.files) addFile(worker.id, file, allKeptOut);
     if (logged.unnamed.count > 0 || logged.unnamed.atLeast)
-      unnamedFiles.push({ by: worker.id, ...logged.unnamed });
+      unnamedFiles.push({
+        by: worker.id,
+        ...logged.unnamed,
+        ...(allKeptOut ? { unmerged: true as const } : {}),
+      });
   }
 
   // A Worker's command is recorded under the Leader's Turn without its name, so with Workers on
@@ -1128,6 +1164,70 @@ function stageArtifacts(
   return {
     artifacts: [...files, ...checks.values(), ...images].sort((a, b) => (a.at ?? 0) - (b.at ?? 0)),
     unnamedFiles,
+  };
+}
+
+/**
+ * Whether the records say that what a job wrote never reached the workspace: it ended without
+ * completing, and its separate copy is kept with nothing integrated. With `fileKey`, only the
+ * repository of that file is asked. Anything the records do not say this of is not claimed.
+ */
+function neverTakenIn({ state, isolation }: TeamExecutionSummary, fileKey?: string): boolean {
+  if (state !== 'failed' && state !== 'canceled') return false;
+  const repositories = (isolation?.repositories ?? []).filter(
+    ({ repoPath }) => fileKey === undefined || fileKey.startsWith(`${repoPath}:`),
+  );
+  return (
+    repositories.length > 0 &&
+    repositories.every(
+      (repository) => repository.integratedHead === null && repository.state === 'quarantined',
+    )
+  );
+}
+
+/**
+ * How many files a list names, each counted once however many lanes changed it. The same path
+ * with and without its workspace folder is one file; in two named folders it is two.
+ */
+function distinctFiles(artifacts: readonly LiveStageArtifact[]): number {
+  const folders = new Map<string, Set<string>>();
+  for (const { label } of artifacts) {
+    const cut = label.indexOf(' › ');
+    const path = cut < 0 ? label : label.slice(cut + 3).replaceAll('››', '›');
+    const key = logPath(path);
+    const found = folders.get(key) ?? new Set<string>();
+    if (cut >= 0) found.add(label.slice(0, cut));
+    folders.set(key, found);
+  }
+  return [...folders.values()].reduce((sum, { size }) => sum + Math.max(1, size), 0);
+}
+
+/** The totals of the changed files, over all lanes. */
+function fileCounts(
+  artifacts: readonly LiveStageArtifact[],
+  unnamedFiles: LiveStage['unnamedFiles'],
+): Pick<LiveStageCounts, 'files' | 'filesAtLeast' | 'filesUnmerged'> {
+  const all = artifacts.filter(({ kind }) => kind === 'file');
+  const taken = all.filter(({ unmerged }) => unmerged !== true);
+  const named = distinctFiles(taken);
+  const counted = unnamedFiles.filter(({ unmerged }) => unmerged !== true);
+  const sum = named + counted.reduce((total, { count }) => total + count, 0);
+  // The files one lane only counts can be files another lane names or counts: what is certain is
+  // the most any single lane accounts for, or all the names.
+  const files = Math.max(
+    named,
+    ...counted.map(
+      ({ by, count }) => count + distinctFiles(taken.filter((item) => item.by === by)),
+    ),
+  );
+  const unmerged =
+    distinctFiles(all) -
+    named +
+    unnamedFiles.reduce((total, item) => total + (item.unmerged ? item.count : 0), 0);
+  return {
+    files,
+    ...(files < sum ? { filesAtLeast: true } : {}),
+    ...(unmerged > 0 ? { filesUnmerged: unmerged } : {}),
   };
 }
 
@@ -1194,7 +1294,9 @@ function commandLabel({ executable, argv }: CommandSummary): string {
   const line =
     shellLineOf(executable, argv) ??
     [executable.split(/[\\/]/u).at(-1) ?? executable, ...argv].join(' ');
-  const text = line
+  // The person's home folder is not shown: it names them. Shortened before the cut, so that the
+  // cut cannot leave half of it behind.
+  const text = abbreviateHomePathsIn(line.slice(0, COMMAND_LABEL_CHARS * 6))
     .slice(0, COMMAND_LABEL_CHARS * 2)
     .replace(/\s+/gu, ' ')
     .trim();

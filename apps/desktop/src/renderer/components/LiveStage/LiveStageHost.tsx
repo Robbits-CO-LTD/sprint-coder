@@ -5,10 +5,9 @@ import { forgetRefreshAsk, LiveStage, RefreshButton } from './LiveStage';
 import { useAppStore } from '../../store/appStore';
 import { useTeamAutoContinue } from '../ChatSurface/TeamAutoContinueNotice';
 import { usePersistentHistoryEntries } from '../usePersistentHistoryEntries';
-import { buildLiveStage, liveStageInput } from '../../lib/live-stage';
+import { useLiveStage } from '../../lib/use-live-stage';
 import { stageRequest } from '../../lib/live-stage-graph';
 import type { StageNodeResume, StageResumeHow } from '../../lib/live-stage-graph';
-import type { LiveStage as LiveStageState } from '../../lib/live-stage';
 import {
   useReducedStageMotion,
   dismissStage,
@@ -37,62 +36,6 @@ import { useTheme } from '../../lib/theme';
 import type { ApprovalSummary } from '../../types/sprint-coder';
 
 const NO_APPROVALS: readonly ApprovalSummary[] = [];
-
-/**
- * The Task's stage, rebuilt only when one of the records it is made from changes.
- *
- * `outline` is for the way in above the conversation, which shows a phase and a few counts. It
- * does not follow the reply as it streams — the Turn's record changes with every piece of text —
- * only the fields that say how the Turn stands, and it leaves each lane's text unread.
- */
-function useLiveStage(
-  taskId: string,
-  outline: boolean,
-  deadlineTurns?: ReadonlySet<string>,
-): LiveStageState {
-  const title = useAppStore((s) => s.tasks.find(({ id }) => id === taskId)?.title);
-  const turn = useAppStore((s) => {
-    const turn = s.turnByTask[taskId];
-    if (!outline || turn === undefined) return turn;
-    return `${turn.turnId}\n${turn.status}\n${turn.stage}\n${turn.startedAt}\n${turn.finishedAt ?? ''}`;
-  });
-  const messages = useAppStore((s) => s.messagesByTask[taskId]);
-  const turnOutcomes = useAppStore((s) => s.turnOutcomesByTask[taskId]);
-  const interrupted = useAppStore((s) => s.interruptedTurnIdsByTask[taskId]);
-  const canceled = useAppStore((s) => s.canceledTurnIdsByTask[taskId]);
-  const failed = useAppStore((s) => s.latestFailedTurnIdByTask[taskId]);
-  const failures = useAppStore((s) => s.turnFailuresByTask[taskId]);
-  const quiet = useAppStore((s) => s.quietTurnByTask[taskId]);
-  const commands = useAppStore((s) => s.commandsByTask[taskId]);
-  const images = useAppStore((s) => s.imagesByTask[taskId]);
-  const fileChanges = useAppStore((s) => s.fileChangesByTask[taskId]);
-  const approvals = useAppStore((s) => s.approvalsByTask[taskId]);
-  const team = useAppStore((s) => s.teamByTask[taskId]);
-  return useMemo(
-    () => buildLiveStage(liveStageInput(useAppStore.getState(), taskId, deadlineTurns), outline),
-    // The store is read whole inside; these are the parts of it the stage is made from.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [
-      taskId,
-      outline,
-      deadlineTurns,
-      title,
-      turn,
-      messages,
-      turnOutcomes,
-      interrupted,
-      canceled,
-      failed,
-      failures,
-      quiet,
-      commands,
-      images,
-      fileChanges,
-      approvals,
-      team,
-    ],
-  );
-}
 
 const NO_TURNS: ReadonlySet<string> = new Set();
 

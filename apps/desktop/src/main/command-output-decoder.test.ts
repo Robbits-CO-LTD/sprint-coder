@@ -20,9 +20,9 @@ function read(chunks: readonly Buffer[], encoding: string | undefined = 'shift_j
   return chunks.map((chunk) => reader.write(chunk)).join('') + reader.end();
 }
 /** The same output on a PC without a code page: what is hidden here must be hidden everywhere. */
-function readAsUtf8(chunks: readonly Buffer[]): string {
+function readAsUtf8(chunks: readonly Buffer[], codePageText = false): string {
   const decoder = new StringDecoder('utf8');
-  const sanitizer = sanitizeTerminalOutput.createStream();
+  const sanitizer = sanitizeTerminalOutput.createStream({ codePageText });
   const redactor = createStreamingSecretRedactor();
   return (
     chunks.map((chunk) => redactor.write(sanitizer.write(decoder.write(chunk)))).join('') +
@@ -244,7 +244,8 @@ describe('createCommandOutputReader', () => {
       const cut = next(data.length);
       const chunks = pick([[data], [data.subarray(0, cut), data.subarray(cut)], bytes(data)]);
       const encoding = pick(['shift_jis', 'gbk', 'euc-kr', 'big5', 'ibm866', 'windows-1252']);
-      const plain = readAsUtf8(chunks);
+      // What the sanitizer gives back on a PC with a code page is checked further below.
+      const plain = readAsUtf8(chunks, true);
       const shown = read(chunks, encoding);
       if (shown !== plain) reread += 1;
       let found = 0;
@@ -270,6 +271,155 @@ describe('createCommandOutputReader', () => {
     read([data]);
     read(chunks);
     expect(performance.now() - started).toBeLessThan(10_000);
+  });
+
+  // ひとつ人が進む: the bytes of つ and 人 (82 c2, 90 6c) hold U+0090, which opens a control string.
+  const sjis = (hex: string): Buffer => Buffer.from(hex, 'hex');
+  const tsuHito = sjis('82c2906c'); // つ人
+
+  it('keeps the output after code page text that looks like a control sequence', () => {
+    for (const second of [0x90, 0x9d, 0x9e, 0x9f]) {
+      const data = Buffer.concat([
+        sjis('82c2'),
+        Buffer.from([second, 0x80]),
+        sjis('82c982b7'),
+        Buffer.from('\n'),
+        cp932,
+        Buffer.from('\ndone\n'),
+      ]);
+      const expected = new TextDecoder('shift_jis').decode(data);
+      for (const chunks of everyCut(data)) expect(read(chunks)).toBe(expected);
+    }
+    // Also without a line feed at the end.
+    const open = Buffer.concat([tsuHito, Buffer.from(' ok')]);
+    for (const chunks of everyCut(open)) expect(read(chunks)).toBe('つ人 ok');
+  });
+
+  it('keeps ordinary Japanese sentences with such text in them', () => {
+    // ひとつ人が進むと次に進みます。 / いつ進めるか決めつつ人を待つ
+    const data = sjis(
+      '82d082c682c2906c82aa906982de82c68e9f82c9906982dd82dc82b781420a' +
+        '82a282c2906982df82e982a98c8882df82c282c2906c82f091d282c20a',
+    );
+    const expected = 'ひとつ人が進むと次に進みます。\nいつ進めるか決めつつ人を待つ\n';
+    for (const chunks of everyCut(data)) expect(read(chunks)).toBe(expected);
+  });
+
+  it('shows no control character when a line is read again', () => {
+    // Four characters of two bytes, one of them U+0090, pass for UTF-8 text on their own.
+    const data = Buffer.concat([tsuHito, sjis('20c3a9c290c3a9c3a90a')]);
+    for (const chunks of everyCut(data)) expect(read(chunks)).not.toMatch(/[\u0080-\u009f]/u);
+  });
+
+  it('keeps the complete lines after text that looks like the start of a color', () => {
+    // 0x9b opens a control that the next letter ends, as before; the lines before it stay.
+    const data = Buffer.concat([sjis('82c29b8082c90a82a082a20a'), Buffer.from('ok\n')]);
+    for (const chunks of everyCut(data))
+      expect(read(chunks)).toBe(`${new TextDecoder('shift_jis').decode(data.subarray(0, 12))}k\n`);
+  });
+
+  it('keeps hiding the rest once a credential name appears next to such text', () => {
+    const value = 'hunter2-a1B2c3D4e5F6';
+    const st = '\u001b\\';
+    const start = '\u0082\u00c2\u0090';
+    for (const text of [
+      `password=${start} x ${value}\n`,
+      `${start} password=ab ${value}\n`,
+      `${start}l\npa\u0083ssword= x ${value}\n`,
+      `${start} text\nabc${st}token=${value}\n`,
+      `${start}\nlogin bob\npassword\n${value}\n`,
+      `${start}\n-----BEGIN PRIVATE KEY-----\n${value}\n-----END PRIVATE KEY-----\n`,
+    ]) {
+      const data = Buffer.from(text, 'latin1');
+      for (const chunks of everyCut(data)) expect(read(chunks), text).not.toContain('hunter2');
+    }
+  });
+
+  it('still removes a UTF-8 control string, and never shows a control character', () => {
+    const data = Buffer.from('a\u0090hidden\nmore\u009cb\n');
+    for (const chunks of everyCut(data)) expect(read(chunks)).toBe('ab\n');
+    const hostile = Buffer.concat([tsuHito, Buffer.from('\u001b[2J\u001b]0;x\u0007\b y\n')]);
+    for (const chunks of everyCut(hostile)) expect(read(chunks)).toBe('つ人 y\n');
+  });
+
+  it('takes only a character that is shown for the one before such text', () => {
+    // A removed character is not before anything: the name around it stays one name.
+    const rest = 'ssword=hunter2abc\n';
+    for (const text of [
+      'pa\u0085\u0090x\n\u009c' + rest,
+      'pa\u001b\u00e9\u0090x\n\u009c' + rest,
+      'pa\u202e\u0090x\n\u009c' + rest,
+      'pa\u001b]0;t\u009c\u0090x\n\u009c' + rest,
+      's\u001b]0;t\u009c\u0090x\n\u009ck-hunter2abcdefgh\n',
+    ]) {
+      const data = Buffer.concat([sjis('82'), Buffer.from(text)]);
+      for (const chunks of everyCut(data)) expect(read(chunks), text).not.toContain('hunter2');
+    }
+  });
+
+  it('reads a name in left out text as it would be shown', () => {
+    const start = '\u0082\u00c2\u0090';
+    const value = 'hunter2-a1B2c3';
+    for (const text of [
+      // A control that does not end in its line.
+      `${start}\nto\u001b[1mken:\u001b]\n${value}\n`,
+      // A color inside a name, in a sequence that ends before the next one starts.
+      `${start}to\u001b[1mken:\u001b\\\n${start}\n${value}\n`,
+    ]) {
+      const data = Buffer.from(text, 'latin1');
+      for (const chunks of everyCut(data)) expect(read(chunks), text).not.toContain('hunter2');
+    }
+  });
+
+  it('is not put off by words that only hold a part of a credential name', () => {
+    const data = Buffer.concat([
+      Buffer.from('Tests 3 passed (3)\nkeyboard ok\nmonkey\n'),
+      tsuHito,
+      Buffer.from('\ndone\n'),
+    ]);
+    const expected = new TextDecoder('shift_jis').decode(data);
+    for (const chunks of everyCut(data)) expect(read(chunks)).toBe(expected);
+  });
+
+  it('gives back nothing that a redaction rule would hide', () => {
+    const next = numbers(20_261_224);
+    const pick = <T>(values: readonly T[]): T => values[next(values.length)]!;
+    const secret = 'hunter2-a1B2c3D4e5F6';
+    const texts = [
+      `password=${secret}`,
+      `login bob password ${secret}`,
+      `login\nbob\npassword\n${secret}`,
+      `Bearer ${secret}`,
+      `ghp_${secret.replace(/-/gu, '')}`,
+      `https://u:${secret}@h`,
+      `client_secret: "${secret}"`,
+      `-----BEGIN PRIVATE KEY-----\n${secret}\n-----END PRIVATE KEY-----`,
+    ];
+    const other = '82c290 82c29d 82c29b 82c29e 82c29f 906c 0a 0d 20 1b5c 07 c29c 1b5b306d 78'
+      .split(' ')
+      .map((hex) => Buffer.from(hex, 'hex').toString('latin1'));
+    for (let round = 0; round < 5_000; round += 1) {
+      let text = pick(texts);
+      for (let count = 1 + next(5); count > 0; count -= 1) {
+        // Not inside a name or `://`: split, it is not a credential for any reading.
+        const places = [...text.matchAll(/[\s=]/gu)].map((match) => match.index);
+        const value = text.indexOf('a1B2');
+        const at = pick([
+          0,
+          text.length,
+          value < 0 ? 0 : value,
+          ...places,
+          ...places.map((i) => i + 1),
+        ]);
+        text = text.slice(0, at) + pick(other) + text.slice(at);
+      }
+      const data = Buffer.from(text, 'latin1');
+      const cut = next(data.length);
+      const chunks = pick([[data], [data.subarray(0, cut), data.subarray(cut)], bytes(data)]);
+      const hidden = (value: string): boolean => !value.includes('hunter2');
+      if (hidden(readAsUtf8(chunks)) && hidden(readAsUtf8([data])))
+        expect(read(chunks), data.toString('hex')).not.toContain('hunter2');
+    }
   });
 
   it('reads UTF-8 without a known code page', () => {
