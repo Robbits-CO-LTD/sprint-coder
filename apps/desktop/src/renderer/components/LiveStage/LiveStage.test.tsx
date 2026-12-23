@@ -778,6 +778,37 @@ describe('LiveStage', () => {
     expect(container.querySelector('.ls-stats')!.textContent).toContain('変わったファイル3以上');
   });
 
+  it('counts a removed file once, and marks unnamed files that never arrived', () => {
+    const file = (by: string, label: string) => ({
+      id: `file:${by}::${label}`,
+      kind: 'file' as const,
+      label,
+      by,
+      at: t0 + 30 * MINUTE,
+      ok: null,
+      exitCode: null,
+      deleted: true as const,
+    });
+    const running = stage('running', {
+      lanes: [lane('leader', { role: 'leader' }), lane('通知')],
+      artifacts: [file('leader', 'game › old.ts'), file('通知', 'old.ts')],
+    });
+    render({ ...running, counts: { ...running.counts, files: 1 } });
+    expect(container.querySelector('[role="status"]')!.textContent).toContain(
+      '届いた成果 1件（削除したファイル 1件を含む）。',
+    );
+
+    const done = stage('completed', {
+      lanes: [lane('leader', { status: 'completed' }), lane('通知', { status: 'completed' })],
+      artifacts: [file('leader', 'a.ts')],
+      unnamedFiles: [{ by: '通知', count: 2, atLeast: false, unmerged: true }],
+    });
+    render({ ...done, counts: { ...done.counts, files: 1, filesUnmerged: 2 } });
+    expect(
+      [...container.querySelectorAll('.ls-group .ls-more')].map((line) => line.textContent),
+    ).toEqual(['ほか、名前の記録がないファイル 2件（未反映）']);
+  });
+
   it('makes what was made the subject of finished work: files under each lane, images first', () => {
     const file = (by: string, label: string) => ({
       id: `file:${by}::${label}`,
