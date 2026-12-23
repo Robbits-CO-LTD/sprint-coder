@@ -320,7 +320,9 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
       ? WORK_PHASE_LABELS[phase]
       : workerWaiting
         ? '担当Workerの終了待ち'
-        : executionStateLabel(execution.state);
+        : (execution.unverifiedCriteria?.length ?? 0) > 0
+          ? '完了（未確認あり）'
+          : executionStateLabel(execution.state);
   const connection = connectionLabel(execution.connectionId);
   const instruction = instructionLabel(execution.instructionPreview);
 
@@ -373,6 +375,13 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
     writeScopeLabel: writeScopeLabel(execution.accessMode),
     ariaSummary: parts.join('、'),
   };
+}
+
+/** 動いている仕事が見込みを過ぎた時の知らせ。待ち時間を除いて Main が決め、画面では数えない。 */
+export function overdueText(execution: TeamExecutionSummary | null): string | null {
+  return execution?.overdue === true
+    ? `見込みより長くかかっています（見込み ${String(execution.expectedMinutes)}分）`
+    : null;
 }
 
 const STOPPED_REASON_MAX_CHARS = 60;

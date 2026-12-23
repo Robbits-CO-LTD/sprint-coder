@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   AUTO_PRESET_WORKSPACE_EDIT_AUDIT_REASON,
+  AUTO_SYSTEM_READ_AUDIT_REASON,
   FULL_PRESET_AUDIT_REASON,
   PROTECTED_EXTERNAL_READ_APPROVAL_REASON,
   PermissionBroker,
@@ -14,6 +15,7 @@ import {
   resourceContains,
   revokeCapability,
   type AccessPreset,
+  type PermissionPolicy,
   type PermissionRequest,
   type CapabilityCeiling,
   type PermissionRule,
@@ -1318,6 +1320,58 @@ describe('access preset expansion', () => {
                 reason: PROTECTED_EXTERNAL_READ_APPROVAL_REASON,
               },
         );
+    });
+
+    it('lets Main open one exact system place under Auto, and nothing wider', () => {
+      const path = 'C:\\Program Files\\nodejs';
+      const systemRead = {
+        ...protectedRead('os-protected'),
+        resource: { ...protectedRead('os-protected').resource, canonicalPath: path },
+      } as const satisfies PermissionRequest;
+      const rule = {
+        capability: 'filesystem.external.read',
+        resourceSet: { kind: 'path-exact', canonicalPath: path },
+        operations: ['read'],
+        auditReason: AUTO_SYSTEM_READ_AUDIT_REASON,
+      } as const satisfies PermissionRule;
+      const decide = (
+        preset: 'ask' | 'auto',
+        allow: PermissionRule = rule,
+        request: PermissionRequest = systemRead,
+        extra: Partial<PermissionPolicy> = {},
+      ) =>
+        evaluatePermissionPolicy({
+          request,
+          policy: {
+            ...basePolicy(),
+            parentCeiling: externalReadCeiling,
+            modeCeiling: externalReadCeiling,
+            ...expandAccessPreset(preset),
+            allowRules: [allow],
+            ...extra,
+          },
+          now: NOW,
+        }).decision;
+      expect(decide('auto')).toBe('allow');
+      expect(decide('ask')).toBe('approval_required');
+      // Neither another reason, a wider rule, another path nor another kind of place.
+      expect(decide('auto', { ...rule, auditReason: 'preset_auto_external_read' })).toBe(
+        'approval_required',
+      );
+      expect(decide('auto', { ...rule, resourceSet: { kind: 'all' } })).toBe('approval_required');
+      expect(decide('auto', rule, protectedRead('os-protected'))).toBe('approval_required');
+      for (const [classification, decision] of [
+        ['app-private', 'approval_required'],
+        ['credential', 'deny'],
+      ] as const)
+        expect(
+          decide('auto', rule, {
+            ...systemRead,
+            resource: { ...systemRead.resource, classification },
+          }),
+        ).toBe(decision);
+      // A deny still comes first.
+      expect(decide('auto', rule, systemRead, { projectDeny: [rule] })).toBe('deny');
     });
 
     it('is not answered by a remembered grant, an allow rule or the Auto reviewer', () => {

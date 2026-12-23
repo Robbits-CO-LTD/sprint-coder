@@ -260,7 +260,7 @@ it('アプリの固定の発言は、利用者の吹き出しではなく細い�
     root.render(<MessageBubble author="user" content={TEAM_AUTO_CONTINUE_REQUEST} />),
   );
   expect(container.querySelector('[data-testid="user-message"]')).toBeNull();
-  expect(container.textContent).toBe('担当の作業が終わったので、自動で続けました');
+  expect(container.textContent).toBe('担当の作業に合わせて、自動で続けました');
   await act(async () =>
     root.render(<MessageBubble author="user" content={`${TEAM_AUTO_CONTINUE_REQUEST}追記`} />),
   );

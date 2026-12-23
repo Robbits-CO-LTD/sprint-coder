@@ -260,6 +260,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
         input.accessMode === 'workspace-write' && !externalCli,
         externalCli,
         teamText,
+        input.accessMode === 'workspace-write' && externalCli,
       );
     const prompt = promptWith(sendableTeamText);
     const scannedPrompt = promptWith(scannedTeamText);
@@ -758,6 +759,7 @@ function workerPrompt(
   writeRequested: boolean,
   externalCli: boolean,
   teamText: (text: string) => string,
+  writable: boolean,
 ): string {
   return [
     `あなたはチームの「${worker.role}」担当Workerです。`,
@@ -773,7 +775,7 @@ function workerPrompt(
     formatPriorTeamConversation(priorConversation, teamText),
     '',
     `依頼: ${contentParts.map(teamText).join('\n\n')}`,
-    workerCriteriaPrompt(doneCriteria ?? [], teamText),
+    workerCriteriaPrompt(doneCriteria ?? [], teamText, writable),
   ]
     .filter((line) => line !== '')
     .join('\n');

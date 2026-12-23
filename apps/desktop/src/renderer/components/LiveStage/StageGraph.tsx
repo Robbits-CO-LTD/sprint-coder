@@ -36,6 +36,7 @@ import type { LiveStageArtifact } from '../../lib/live-stage';
 import type { StageMotion } from '../../lib/live-stage-preference';
 import {
   BLOCKED_TEXT,
+  UNVERIFIED_TEXT,
   amountText,
   clockText,
   commandResultText,
@@ -110,6 +111,8 @@ const FRESH_WINDOW = 60_000;
 /** How long a light, or its still mark, stays after the record arrived. */
 const LIGHT_MS = 6_000;
 const APPEAR_MS = 1_400;
+/** How long boxes take to their new places. The style sheet says the same. */
+const GLIDE_MS = 420;
 const NAMED_CHIPS = 8;
 /** However many need a person, the line above the picture holds no more buttons than this. */
 const MOST_CHIPS = 60;
@@ -122,7 +125,7 @@ const RAIL = 12;
  * What a box shows: its state, with an answer that did part of the work told apart, and so a job
  * that waits for its turn behind one that will not let it begin.
  */
-type ShownState = StageNodeState | 'partial' | 'blocked';
+type ShownState = StageNodeState | 'partial' | 'unverified' | 'blocked';
 
 const STATE_WORD: Record<ShownState, string> = {
   approval: '承認待ち',
@@ -133,6 +136,7 @@ const STATE_WORD: Record<ShownState, string> = {
   resume: '再開待ち',
   completed: '終了',
   partial: '一部まで',
+  unverified: UNVERIFIED_TEXT,
   failed: '失敗',
   stopped: '停止',
 };
@@ -146,6 +150,7 @@ const STATE_ORDER: readonly ShownState[] = [
   'queued',
   'standby',
   'partial',
+  'unverified',
   'stopped',
   'completed',
 ];
@@ -196,9 +201,10 @@ function isQuiet(node: StageGraphNode): boolean {
   return node.quietSince !== null && node.state === 'running';
 }
 
-function shownState({ state, partial, blockedBy }: StageGraphNode): ShownState | null {
+function shownState({ state, partial, unverified, blockedBy }: StageGraphNode): ShownState | null {
   if (state === 'queued' && blockedBy !== null) return 'blocked';
-  return state === 'completed' && partial === true ? 'partial' : state;
+  if (state !== 'completed') return state;
+  return partial === true ? 'partial' : unverified === true ? 'unverified' : state;
 }
 
 function markOf(node: StageGraphNode): Mark {
@@ -304,6 +310,12 @@ function MarkIcon({ mark }: { mark: Mark }) {
       <>
         <circle cx="8" cy="8" r="6" fill="none" />
         <path d="M8 2a6 6 0 0 0 0 12Z" stroke="none" />
+      </>
+    ),
+    unverified: (
+      <>
+        <circle cx="8" cy="8" r="6" fill="none" />
+        <path d="M8 4.6v4.2 M8 11.2v.2" fill="none" />
       </>
     ),
     failed: (
@@ -719,7 +731,9 @@ const GroupBox = memo(function GroupBox({
   };
   return (
     <div
-      className={`sg-group is-${box.form}${selectedId === box.id ? ' is-selected' : ''}${
+      className={`sg-group is-${box.form}${box.rows > 0 ? ' has-names' : ''}${
+        selectedId === box.id ? ' is-selected' : ''
+      }${
         holds ? ' is-holding' : ''
       }${members.some(({ state }) => state === 'approval') ? ' has-approval' : ''}`}
       style={placed(box)}
@@ -736,45 +750,44 @@ const GroupBox = memo(function GroupBox({
         {counts !== '' && <span>{counts}</span>}
       </button>
       {box.form === 'group' && (
-        <>
-          <span className="sg-dots" role="group" aria-label="ひとりずつ" onKeyDown={onKeyDown}>
-            {members.map((node, index) => (
-              <button
-                key={node.id}
-                type="button"
-                className={`sg-dot is-${shownState(node) ?? 'plain'}${isQuiet(node) ? ' is-quiet' : ''}${
-                  node.id === selectedId ? ' is-selected' : ''
-                }${fresh.has(node.id) ? ' is-new' : ''}`}
-                data-node={node.id}
-                tabIndex={index === 0 ? 0 : -1}
-                aria-pressed={node.id === selectedId}
-                aria-label={`${stateWord(node, now)}、${nameOf(node)}`}
-                title={`${stateWord(node, now)} ${nameOf(node)}`}
-                onClick={() => onPick(node.id)}
-              >
-                <MarkIcon mark={markOf(node)} />
-              </button>
-            ))}
-          </span>
-          {ordered.slice(0, box.rows).map((node) => (
+        <span className="sg-dots" role="group" aria-label="ひとりずつ" onKeyDown={onKeyDown}>
+          {members.map((node, index) => (
             <button
               key={node.id}
               type="button"
-              className={`sg-named is-${shownState(node) ?? 'plain'}${isQuiet(node) ? ' is-quiet' : ''}${
+              className={`sg-dot is-${shownState(node) ?? 'plain'}${isQuiet(node) ? ' is-quiet' : ''}${
                 node.id === selectedId ? ' is-selected' : ''
-              }`}
+              }${fresh.has(node.id) ? ' is-new' : ''}`}
+              data-node={node.id}
+              tabIndex={index === 0 ? 0 : -1}
               aria-pressed={node.id === selectedId}
-              onFocus={() => (namedFocus.current = node.id)}
-              onBlur={() => (namedFocus.current = null)}
+              aria-label={`${stateWord(node, now)}、${nameOf(node)}`}
+              title={`${stateWord(node, now)} ${nameOf(node)}`}
               onClick={() => onPick(node.id)}
             >
               <MarkIcon mark={markOf(node)} />
-              <em>{stateWord(node, now)}</em>
-              <span>{rowName(node)}</span>
             </button>
           ))}
-        </>
+        </span>
       )}
+      {/* Without its marks a group still names those to see first, in the height it was given. */}
+      {ordered.slice(0, box.rows).map((node) => (
+        <button
+          key={node.id}
+          type="button"
+          className={`sg-named is-${shownState(node) ?? 'plain'}${isQuiet(node) ? ' is-quiet' : ''}${
+            node.id === selectedId ? ' is-selected' : ''
+          }`}
+          aria-pressed={node.id === selectedId}
+          onFocus={() => (namedFocus.current = node.id)}
+          onBlur={() => (namedFocus.current = null)}
+          onClick={() => onPick(node.id)}
+        >
+          <MarkIcon mark={markOf(node)} />
+          <em>{stateWord(node, now)}</em>
+          <span>{rowName(node)}</span>
+        </button>
+      ))}
     </div>
   );
 });
@@ -1010,6 +1023,20 @@ function useMeasuredSize(given: StageGraphProps['size']) {
 
 type ApprovalLine = { id: string; d: string; end: Point };
 
+/** Whether a box of both placements stands elsewhere in the same room. */
+function movedInPlace(before: StageGraphLayout, after: StageGraphLayout): boolean {
+  const room = (key: string) => key.slice(0, key.indexOf(':'));
+  if (room(before.key) !== room(after.key)) return false;
+  const was = new Map(before.boxes.map((box) => [box.id, box]));
+  return after.boxes.some((box) => {
+    const old = was.get(box.id);
+    return (
+      old !== undefined &&
+      (old.x !== box.x || old.y !== box.y || old.width !== box.width || old.height !== box.height)
+    );
+  });
+}
+
 /** The nearest box that scrolls or cuts the element, as far as it is on screen. */
 function clipOf(element: Element): { top: number; bottom: number } | null {
   for (let parent = element.parentElement; parent !== null; parent = parent.parentElement) {
@@ -1054,7 +1081,18 @@ export function StageGraph({
   );
   const [kept, setKept] = useState<StageGraphLayout | null>(null);
   const layout = layoutStageGraph(graph, room, kept);
-  if (layout !== kept) setKept(layout);
+  // When somebody joins and the others make room, they glide to their new places: a box that
+  // jumps reads as another box. A new size of the room moves them at once.
+  const [gliding, setGliding] = useState(false);
+  if (layout !== kept) {
+    if (motion === 'full' && kept !== null && movedInPlace(kept, layout)) setGliding(true);
+    setKept(layout);
+  }
+  useEffect(() => {
+    if (!gliding) return;
+    const timer = setTimeout(() => setGliding(false), GLIDE_MS + 80);
+    return () => clearTimeout(timer);
+  }, [gliding, layout]);
 
   const [seen, setSeen] = useState(() => seenOf(graph));
   if (seen.graph !== graph) setSeen(seenNext(seen, graph, now));
@@ -1325,6 +1363,41 @@ export function StageGraph({
     };
   }, [measure]);
 
+  // How many boxes stand past each edge: with no scroll bar, nothing else says there are more.
+  // A box counts once its middle is out of sight.
+  const [beyond, setBeyond] = useState({ left: 0, right: 0 });
+  const countBeyond = useCallback(() => {
+    const view = viewRef.current;
+    let left = 0;
+    let right = 0;
+    if (view !== null && view.clientWidth > 0 && view.scrollWidth > view.clientWidth) {
+      const from = view.scrollLeft - PAD;
+      const to = from + view.clientWidth - cover;
+      for (const box of layout.boxes) {
+        const middle = box.x + box.width / 2;
+        if (middle < from) left += 1;
+        else if (middle > to) right += 1;
+      }
+    }
+    setBeyond((current) =>
+      current.left === left && current.right === right ? current : { left, right },
+    );
+  }, [viewRef, layout, cover]);
+  // Counted on the next frame: by then the picture stands where it opens.
+  useEffect(() => {
+    if (typeof requestAnimationFrame !== 'function') return;
+    const frame = requestAnimationFrame(countBeyond);
+    return () => cancelAnimationFrame(frame);
+  }, [countBeyond, size.width, size.height]);
+  const turnPage = (direction: 1 | -1) => {
+    const view = viewRef.current;
+    if (view === null) return;
+    const left = view.scrollLeft + direction * Math.max(160, (view.clientWidth - cover) * 0.8);
+    if (motion === 'full' && typeof view.scrollTo === 'function')
+      view.scrollTo({ left, behavior: 'smooth' });
+    else view.scrollLeft = left;
+  };
+
   // The picture shows no scroll bar, which would take room from it as it comes and goes. With
   // nowhere to go up or down the wheel moves it sideways, and it can be dragged by its ground.
   const onWheel = (event: WheelEvent<HTMLDivElement>) => {
@@ -1454,7 +1527,9 @@ export function StageGraph({
   return (
     <section
       ref={rootRef}
-      className={`stage-graph${className === undefined ? '' : ` ${className}`}`}
+      className={`stage-graph${gliding ? ' is-gliding' : ''}${
+        className === undefined ? '' : ` ${className}`
+      }`}
       data-testid="stage-graph"
       data-motion={motion}
       data-mode={graph.mode}
@@ -1523,7 +1598,10 @@ export function StageGraph({
         className={`sg-view${layout.scrollX || cover > 0 ? ' is-wide' : ''}${
           layout.scrollY ? ' is-tall' : ''
         }`}
-        onScroll={measure}
+        onScroll={() => {
+          measure();
+          countBeyond();
+        }}
         onFocus={onFocus}
         onWheel={onWheel}
         onPointerDown={onPointerDown}
@@ -1625,6 +1703,33 @@ export function StageGraph({
           })}
         </div>
       </div>
+      {beyond.left > 0 && (
+        <button
+          type="button"
+          className="sg-more is-left"
+          aria-label={`左にある ${beyond.left} 個を見る`}
+          onClick={() => turnPage(-1)}
+        >
+          <svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true">
+            <path d="M6.5 1.5 3 5l3.5 3.5" />
+          </svg>
+          手前 <b>{beyond.left}</b>
+        </button>
+      )}
+      {beyond.right > 0 && (
+        <button
+          type="button"
+          className="sg-more is-right"
+          style={{ right: PAD + cover }}
+          aria-label={`右に続く ${beyond.right} 個を見る`}
+          onClick={() => turnPage(1)}
+        >
+          この先 <b>{beyond.right}</b>
+          <svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true">
+            <path d="M3.5 1.5 7 5 3.5 8.5" />
+          </svg>
+        </button>
+      )}
       {/* Always there too, so the picture keeps its height when the first line appears. */}
       <div className="sg-under">
         {kinds.length > 0 && (

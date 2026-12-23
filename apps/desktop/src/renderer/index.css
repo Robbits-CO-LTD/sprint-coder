@@ -2098,6 +2098,7 @@ body.is-resizing-sidebar iframe {
 }
 .approval-card__icon {
   display: grid;
+  flex: none;
   place-items: center;
   width: 28px;
   height: 28px;
@@ -2168,7 +2169,9 @@ body.is-resizing-sidebar iframe {
   background: var(--neutral-wash);
 }
 .approval-card__risk {
+  flex: none;
   margin-left: auto;
+  white-space: nowrap;
   padding: 2px 8px;
   border-radius: var(--r-xs);
   font: 600 12px/1.6 var(--font-mono);

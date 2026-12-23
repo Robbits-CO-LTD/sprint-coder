@@ -64,6 +64,56 @@ export const LEADER_LANE_ID = 'leader';
  */
 export const FOLLOW_UP_TEXT = '担当の結果を受けて、続きを進めています';
 
+/** What a job says while it is at work once more, until its Worker says something itself. */
+export const AGAIN_TEXT = {
+  automatic_retry: '自動でやり直しています',
+  manual_resume: '続きから進めています',
+} as const;
+
+/** Whether the job was begun once more: by the app after a failure, or by a person from where it stopped. */
+export function begunAgain(
+  execution: Pick<TeamExecutionSummary, 'attemptStartReason'> | null | undefined,
+): keyof typeof AGAIN_TEXT | null {
+  const reason = execution?.attemptStartReason;
+  return reason === 'automatic_retry' || reason === 'manual_resume' ? reason : null;
+}
+
+function reportFailed(content: string): boolean {
+  try {
+    return (JSON.parse(content) as { status?: unknown }).status === 'failed';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What a Worker's lane says it is doing. A Worker at work again has said nothing yet in this try:
+ * its newest record is the report of the try before. A failure reported then is not shown beside
+ * work that is going on now, where it reads as this try having failed.
+ */
+function laneLine(
+  worker: WorkerSummary,
+  thread: ReturnType<typeof workerThread>,
+  execution: TeamExecutionSummary | null,
+  status: LiveStageLane['status'],
+): string | null {
+  const line = workerGlance(worker, thread, execution).line || null;
+  const newest = thread.at(-1);
+  if (
+    line === null ||
+    status !== 'running' ||
+    newest?.kind !== 'message' ||
+    newest.message.sourceAgentId !== worker.id ||
+    worker.currentActivity !== null ||
+    worker.liveOutput.trim() !== '' ||
+    worker.quietSinceMs !== undefined
+  )
+    return line;
+  const again = begunAgain(execution);
+  if (again === null && !reportFailed(newest.message.content)) return line;
+  return again === null ? null : AGAIN_TEXT[again];
+}
+
 /**
  * `running` and `waiting` are work going on. `paused` is work that only moves again when a person
  * resumes it (after a restart of the app, or an integration that stopped): nothing is going on.
@@ -106,6 +156,8 @@ export type LiveStageLane = {
    * ended, and is neither a failure nor the whole of the work.
    */
   partial?: true;
+  /** On a `completed` lane, how many done criteria its Worker had no tool to check. */
+  unverified?: number;
   /**
    * Set on a `waiting` lane whose job cannot begin as the plan stands: a job it waits for, or one
    * further back, failed or was canceled (`blockedExecutions`). It waits for no turn of its own.
@@ -352,6 +404,10 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
     const recorded = stuck && standing === 'completed' ? ('waiting' as const) : standing;
     const status =
       recorded === 'running' && waitingLanes.has(worker.id) ? ('waiting' as const) : recorded;
+    const unverified = own.reduce(
+      (total, { unverifiedCriteria }) => total + (unverifiedCriteria?.length ?? 0),
+      0,
+    );
     const activities = activitiesByWorker.get(worker.id) ?? [];
     const stoppedAt = workerStoppedAt(worker, activities);
     const startedAt = min([
@@ -374,6 +430,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       model: worker.requestedModel,
       status,
       ...(status === 'completed' && direct?.answer?.status === 'partial' ? { partial: true } : {}),
+      ...(status === 'completed' && unverified > 0 ? { unverified } : {}),
       ...(status === 'waiting' && stuck ? { blocked: true } : {}),
       startedAt,
       endedAt: !hasEnded(status)
@@ -388,11 +445,12 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
           ),
       latest: outline
         ? null
-        : workerGlance(
+        : laneLine(
             worker,
             workerThread(messagesByWorker.get(worker.id) ?? [], worker.activityLog ?? []),
             execution,
-          ).line || null,
+            status,
+          ),
       quietSince:
         (status === 'running' || status === 'waiting') && worker.quietSinceMs !== undefined
           ? worker.quietSinceMs

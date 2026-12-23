@@ -1,6 +1,8 @@
 import type { TeamDetail, TeamExecutionSummary, TeamMissionSummary } from '../types/sprint-coder';
 import {
+  AGAIN_TEXT,
   LEADER_LANE_ID,
+  begunAgain,
   stageFileId,
   type LiveStage,
   type LiveStageArtifact,
@@ -97,6 +99,8 @@ export type StageGraphNode = {
   state: StageNodeState | null;
   /** Set on a `completed` node whose Worker answered that it did part of what it was asked. */
   partial?: true;
+  /** Set on a `completed` node with a done criterion its Worker had no tool to check. */
+  unverified?: true;
   assignedAt: number | null;
   startedAt: number | null;
   endedAt: number | null;
@@ -193,6 +197,26 @@ export type StageGraph = {
   /** Same key, same placement: ids, kinds, parents and what waits for what. No states. */
   key: string;
 };
+
+export const GOES_ON_TEXT = '担当の結果を受けて、続きを始めます';
+
+/**
+ * The picture while the app is about to go on by itself after the Workers: the one that leads is
+ * not shown as over, which would read as the whole work having stopped. It is at work, and says
+ * what comes next. A Leader that waits for an approval, or is at work already, stays as it is.
+ */
+export function stageGraphGoingOn(graph: StageGraph): StageGraph {
+  const leads = (item: StageGraphNode) =>
+    item.kind === 'leader' &&
+    (item.state === 'completed' || item.state === 'failed' || item.state === 'stopped');
+  if (graph.mode === 'solo' || !graph.nodes.some(leads)) return graph;
+  return {
+    ...graph,
+    nodes: graph.nodes.map((item) =>
+      leads(item) ? { ...item, state: 'running', endedAt: null, line: GOES_ON_TEXT } : item,
+    ),
+  };
+}
 
 export type StageRequest = { id: string; text: string; at: number | null };
 
@@ -351,7 +375,7 @@ export function buildStageGraph(
           // The Worker's own records name no job, so they are told apart only by there being one.
           only: own.length === 1 && !directs.has(execution.assigneeAgentId),
           onlyRunning: own.filter((item) => stateOf(item) === 'running').length === 1,
-          report: reportLines.get(execution.id) ?? null,
+          report: reportOfThisTry(execution, stateOf(execution), reportLines.get(execution.id)),
           blockedBy: blocked.get(execution.id) ?? null,
         }),
       );
@@ -642,6 +666,7 @@ function laneNode(lane: LiveStageLane, stage: LiveStage, parentId: string | null
     role: lane.role,
     state: withApproval(laneState(lane), approvalIds),
     ...(lane.partial === true ? { partial: true } : {}),
+    ...(lane.unverified === undefined ? {} : { unverified: true }),
     startedAt: lane.startedAt,
     endedAt: lane.endedAt,
     line: lane.latest,
@@ -682,6 +707,7 @@ function jobNode(
     who: lane?.name ?? null,
     role: lane?.role ?? null,
     state: withApproval(known.state, approvalIds),
+    ...(execution.unverifiedCriteria === undefined ? {} : { unverified: true }),
     assignedAt: epoch(execution.assignedAt),
     startedAt: epoch(execution.startedAt),
     endedAt: isTerminalExecutionState(execution.state) ? epoch(execution.completedAt) : null,
@@ -863,7 +889,7 @@ function inPlanOrder(
 function lastReports(
   team: TeamDetail | null,
   executions: ReadonlyMap<string, TeamExecutionSummary>,
-): Map<string, string> {
+): Map<string, { line: string; failed: boolean }> {
   const newest = new Map<string, { seq: number; content: string }>();
   for (const { executionId, sourceAgentId, seq, content } of team?.messages ?? []) {
     if (executionId === null) continue;
@@ -873,9 +899,33 @@ function lastReports(
   return new Map(
     [...newest].flatMap(([id, { content }]) => {
       const line = reportLine(content);
-      return line === null ? [] : [[id, line] as const];
+      return line === null
+        ? []
+        : [[id, { line, failed: reportStatus(content) === 'failed' }] as const];
     }),
   );
+}
+
+/**
+ * What a job says under its name from its last report. A job that is at work again, or waits to
+ * be, has that report from its earlier try: what failed then is not said of the try that is going
+ * on now. It says that it is at it again instead. Parked for a person, it still says why.
+ */
+function reportOfThisTry(
+  execution: TeamExecutionSummary,
+  state: StageNodeState,
+  report: { line: string; failed: boolean } | undefined,
+): string | null {
+  if (state !== 'running' && state !== 'queued') return report?.line ?? null;
+  const again = begunAgain(execution);
+  if (
+    report !== undefined &&
+    !report.failed &&
+    again === null &&
+    execution.queueReason !== 'automatic_retry'
+  )
+    return report.line;
+  return state === 'running' && again !== null ? AGAIN_TEXT[again] : null;
 }
 
 function reportLine(content: string): string | null {
@@ -947,7 +997,10 @@ export type StageGraphBox = {
    * only a head.
    */
   form: 'large' | 'full' | 'compact' | 'line' | 'group' | 'group-line';
-  /** How many members a `group` has room to name. `stageGroupMembers` says which to name first. */
+  /**
+   * How many members a `group` has room to name, or a `group-line` under its line.
+   * `stageGroupMembers` says which to name first.
+   */
   rows: number;
   /** How many lines the title is given. 0 leaves it to the form. Only the request says. */
   titleLines: number;
@@ -1225,7 +1278,7 @@ export function stageGroupMembers(graph: StageGraph, box: StageGraphBox): StageG
     .map(({ item }) => item);
 }
 
-function urgency({ state, partial, quietSince }: StageGraphNode): number {
+function urgency({ state, partial, unverified, quietSince }: StageGraphNode): number {
   if (state === 'approval') return 0;
   if (quietSince !== null) return 1;
   const order: (StageNodeState | null)[] = [
@@ -1238,7 +1291,9 @@ function urgency({ state, partial, quietSince }: StageGraphNode): number {
     null,
     'completed',
   ];
-  return 2 + order.indexOf(state === 'completed' && partial === true ? 'stopped' : state);
+  return (
+    2 + order.indexOf(state === 'completed' && (partial ?? unverified) === true ? 'stopped' : state)
+  );
 }
 
 function usable(value: number): number {
@@ -1322,7 +1377,10 @@ function groupedSlots(
   }));
 }
 
-/** Groups with marks when they fit, then the rest as lines, then groups as lines too. */
+/**
+ * Groups with marks when they fit, then the rest as lines, then groups as lines too. Height that
+ * is left over names members: under the marks, or under the one line of a group without them.
+ */
 function fitGroups(
   slots: readonly Slot[],
   width: number,
@@ -1357,6 +1415,22 @@ function fitGroups(
         left -= S.groupRow;
         given = true;
       }
+  }
+  // Groups too many for their marks still name those to see first, in the height that is left:
+  // a narrow window is not left with one line each and an empty picture under them. The first
+  // name turns the line into a box with a head and a foot.
+  const opened = S.groupHead + S.groupPadding - S.line;
+  for (let given = true; given;) {
+    given = false;
+    for (const item of items) {
+      if (item.slot.form !== 'group-line' || item.rows >= item.slot.nodes.length) continue;
+      const cost = S.groupRow + (item.rows === 0 ? opened : 0);
+      if (left < cost) continue;
+      item.rows += 1;
+      item.height += cost;
+      left -= cost;
+      given = true;
+    }
   }
   return items;
 }

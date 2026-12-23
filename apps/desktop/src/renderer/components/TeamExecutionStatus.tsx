@@ -69,6 +69,16 @@ export function TeamExecutionStatus({
         <span className="team-exec-key">実行状態</span>
         <span className="team-exec-value">{display.stateLabel}</span>
       </p>
+      {execution.unverifiedCriteria !== undefined && (
+        <div data-testid="team-execution-unverified">
+          <p className="team-exec-row">担当に確かめる道具がなく、未確認の条件:</p>
+          {execution.unverifiedCriteria.map((criterion) => (
+            <p className="team-exec-row" key={criterion}>
+              <span className="team-exec-value">{criterion}</span>
+            </p>
+          ))}
+        </div>
+      )}
       <p className="team-exec-row" data-testid="team-execution-write-scope">
         <span className="team-exec-key">書き込み</span>
         <span className="team-exec-value">{display.writeScopeLabel}</span>
@@ -78,6 +88,12 @@ export function TeamExecutionStatus({
           後続{execution.workerQueueDepth}件が待機中
         </p>
       ) : null}
+      {execution.expectedMinutes !== undefined && (
+        <p className="team-exec-row" data-testid="team-execution-expected">
+          <span className="team-exec-key">見込み</span>
+          <span className="team-exec-value">{execution.expectedMinutes}分</span>
+        </p>
+      )}
       {display.attemptReasonLabel !== null && (
         <p className="team-exec-row" data-testid="team-execution-attempt-reason">
           <span className="team-exec-key">開始理由</span>

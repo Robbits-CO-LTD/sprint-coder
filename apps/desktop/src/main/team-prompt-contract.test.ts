@@ -6,8 +6,11 @@ import {
   BUILTIN_TEAM_SKILL_DIGEST,
   BUILTIN_TEAM_SKILL_FRAGMENT_ID,
 } from './team-skill';
-import { TEAM_ASSIGN_TASK_TOOL, TEAM_TOOLS } from './team-tools';
-import { TEAM_MCP_TOOL_NAMES } from '../runtime-host/team-mcp-server-source';
+import { TEAM_ASSIGN_TASK_TOOL, TEAM_TOOL_DESCRIPTIONS, TEAM_TOOLS } from './team-tools';
+import {
+  TEAM_MCP_SERVER_SOURCE,
+  TEAM_MCP_TOOL_NAMES,
+} from '../runtime-host/team-mcp-server-source';
 
 // The Leader's guidance is a promise about an API, and it is written by hand while the API is
 // generated from `TEAM_TOOLS`. Nothing makes the two agree, so they drift: a tool gets renamed, an
@@ -46,7 +49,7 @@ const INTENTIONALLY_UNDOCUMENTED = new Set([
  * one; the number is loose enough that ordinary edits pass and tight enough that a doubling does
  * not slip through unnoticed.
  */
-const GUIDANCE_TOKEN_BUDGET = 1_200;
+const GUIDANCE_TOKEN_BUDGET = 1_300;
 
 describe('Leader guidance names only tools that exist', () => {
   it('publishes every registered Team tool through the real Leader MCP', () => {
@@ -88,7 +91,7 @@ describe('Leader guidance describes the real assign-task arguments', () => {
   };
 
   it('names exactly the accepted arguments', () => {
-    const promised = ['workerId', 'objective', 'doneCriteria', 'access'];
+    const promised = ['workerId', 'objective', 'doneCriteria', 'access', 'expectedMinutes'];
     expect(Object.keys(schema.properties).slice().sort()).toEqual(promised.slice().sort());
     for (const argument of promised)
       expect(BUILTIN_TEAM_SKILL_CONTENT).toContain(`\`${argument}\``);
@@ -114,6 +117,21 @@ describe('Leader guidance describes the real assign-task arguments', () => {
     expect(BUILTIN_TEAM_SKILL_CONTENT).toContain(
       'まずread-onlyで確認し、変更が必要と分かってからworkspace-writeで割り当て直す',
     );
+  });
+});
+
+describe('what a Worker cannot do is told before work is assigned', () => {
+  it('says so in the guidance and in every assigning tool, for both kinds of Leader', () => {
+    expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('担当はファイルの読み書きと検索しかできず');
+    expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('統合の後に自分で行う');
+    expect(BUILTIN_TEAM_SKILL_CONTENT).toContain('worker-unverified-criteria');
+    for (const name of ['team_assign_task', 'team_assign_tasks', 'team_assign_mission'])
+      expect(TEAM_TOOL_DESCRIPTIONS[name]).toContain('コマンド（構文検査・テスト・ビルド）');
+    expect(TEAM_MCP_SERVER_SOURCE.match(/they cannot run commands/gu)).toHaveLength(3);
+    // A Worker given desktop control can check a screen, and the Leader is told to have it do so.
+    for (const name of ['team_assign_task', 'team_assign_tasks', 'team_assign_mission'])
+      expect(TEAM_TOOL_DESCRIPTIONS[name]).toContain('デスクトップ操作を渡した担当を除く');
+    expect(TEAM_MCP_SERVER_SOURCE.match(/unless given desktop control/gu)).toHaveLength(3);
   });
 });
 

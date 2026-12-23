@@ -7,6 +7,8 @@ import {
   MAIN_CONFIRMED_REPORT_EVIDENCE,
   MASKED_CRITERION_REASON,
   REPORT_ONLY_WORKER_ANSWER,
+  UNVERIFIED_CRITERIA_VERIFICATION,
+  UNVERIFIED_EVIDENCE_PREFIX,
   WORKER_SELF_REPORTED_EVIDENCE_PREFIX,
   WRITE_NOT_ATTEMPTED_VERIFICATION,
   allCriteriaDone,
@@ -629,6 +631,135 @@ describe('judgeWorkerCompletion', () => {
     );
     expect(judged.completion.status).toBe('succeeded');
     expect(judged.doneEvidence).toHaveLength(2);
+  });
+});
+
+describe('a criterion the Worker has no tool to check', () => {
+  const task = ['boss.js を作成する', 'node --check boss.js が成功している'];
+  const written = { criterion: task[0]!, status: 'done' as const, evidence: '読み戻して確認' };
+  const unchecked = {
+    criterion: task[1]!,
+    status: 'unverified' as const,
+    needs: 'command' as const,
+    evidence: '書き終えた。node --check boss.js を動かして確かめる必要がある',
+  };
+
+  it('is offered to a write execution only, with the fixed field that says what is missing', () => {
+    const prompt = workerCriteriaPrompt(task, undefined, true);
+    expect(prompt).toContain('"unverified"');
+    expect(prompt).toContain('"needs"');
+    expect(prompt).toContain('コマンドを動かす道具は渡されていません');
+    expect(workerCriteriaPrompt(task)).not.toContain('unverified');
+    // Told to report the same criterion both "not_done" and "unverified", a Worker would still fail.
+    expect(prompt).not.toContain('確かめられなかった条件は "not_done"');
+    expect(workerCriteriaPrompt(task)).toContain('確かめられなかった条件は "not_done"');
+  });
+
+  it('is read from the fixed fields, and refused without them', () => {
+    const report = (second: object) =>
+      parseWorkerCriteriaReport(
+        answer({ criteria: [{ index: 1, status: 'done', evidence: '読み戻して確認' }, second] }),
+        task,
+      );
+    const { criterion: _criterion, ...entry } = unchecked;
+    expect(report({ index: 2, ...entry })).toMatchObject({
+      ok: true,
+      criteria: [written, unchecked],
+    });
+    for (const broken of [
+      { index: 2, status: 'unverified', evidence: '道具が無い' },
+      { index: 2, status: 'unverified', needs: 'time', evidence: '道具が無い' },
+      { index: 2, status: 'unverified', needs: 'command', evidence: ' ' },
+    ])
+      expect(report(broken).ok).toBe(false);
+  });
+
+  it('keeps the work of a write execution and names what is still to be checked', () => {
+    const judged = judgeWorkerCompletion(task, completion({ criteria: [written, unchecked] }), {
+      write: true,
+    });
+    expect(judged.completion.status).toBe('succeeded');
+    expect(judged.completion.summary).toContain('1件は未確認');
+    expect(judged.completion.summary).toContain('node --check boss.js が成功している');
+    expect(judged.completion.verification).toContainEqual({
+      name: UNVERIFIED_CRITERIA_VERIFICATION,
+      outcome: 'skipped',
+      detail: expect.stringContaining('node --check boss.js が成功している'),
+    });
+    // What was not checked is never recorded as the Worker's claim that it is met.
+    expect(judged.doneEvidence).toEqual([
+      {
+        criterion: task[0],
+        evidence: `${WORKER_SELF_REPORTED_EVIDENCE_PREFIX}読み戻して確認`,
+      },
+      { criterion: task[1], evidence: `${UNVERIFIED_EVIDENCE_PREFIX}${unchecked.evidence}` },
+    ]);
+    expect(workerCompletionSchema.parse(judged.completion)).toEqual(judged.completion);
+  });
+
+  it('fails as before beside an unmet criterion, for a read-only run, or with the tool at hand', () => {
+    const judge = (
+      reports: NonNullable<WorkerCompletion['criteria']>,
+      run: Parameters<typeof judgeWorkerCompletion>[2],
+    ) => judgeWorkerCompletion(task, completion({ criteria: reports }), run);
+    const unmet = { criterion: task[0]!, status: 'not_done' as const, evidence: '途中まで' };
+    for (const judged of [
+      judge([unmet, unchecked], { write: true }),
+      judge([unchecked], { write: true }),
+      judge([written, unchecked], { write: false }),
+      judge([written, unchecked], undefined),
+      judge([written, { ...unchecked, needs: undefined }], { write: true }),
+      judge([written, { ...unchecked, needs: 'screen' }], { write: true, hasScreen: true }),
+      // The words alone change nothing: only the reported status does.
+      judge(
+        [
+          written,
+          { criterion: task[1]!, status: 'not_done', evidence: 'コマンドの道具が無く未確認' },
+        ],
+        { write: true },
+      ),
+    ]) {
+      expect(judged.completion.status).toBe('failed');
+      expect(judged.doneEvidence).toEqual([]);
+    }
+  });
+
+  it('passes on why it is unchecked when the same criterion was also reported done', () => {
+    const criterion = task[1]!;
+    const done = { criterion, status: 'done' as const, evidence: '問題なし' };
+    for (const criteria of [
+      [done, unchecked],
+      [unchecked, done],
+    ]) {
+      const judged = judgeWorkerCompletion([criterion, criterion], completion({ criteria }), {
+        write: true,
+      });
+      expect(judged.doneEvidence).toEqual([
+        { criterion, evidence: `${UNVERIFIED_EVIDENCE_PREFIX}${unchecked.evidence}` },
+      ]);
+      expect(judged.completion.verification.at(-1)?.detail).toContain(
+        'node --check boss.js を動かして',
+      );
+    }
+  });
+
+  it('stays within the completion limits however many there are', () => {
+    const many = Array.from({ length: 20 }, (_, index) => `${String(index)}${'あ'.repeat(990)}`);
+    const judged = judgeWorkerCompletion(
+      many,
+      completion({
+        criteria: many.map((criterion) => ({
+          criterion,
+          status: 'unverified',
+          needs: 'screen',
+          evidence: 'い'.repeat(4_000),
+        })),
+      }),
+      { write: true },
+    );
+    expect(judged.completion.status).toBe('succeeded');
+    expect(workerCompletionSchema.safeParse(judged.completion).success).toBe(true);
+    expect(judged.doneEvidence.every(({ evidence }) => evidence.length <= 4_000)).toBe(true);
   });
 });
 

@@ -3,6 +3,7 @@ import {
   approvalRiskLabel,
   approvalRiskLevel,
   approvalToolLine,
+  readApprovalWording,
 } from '../lib/approval-labels';
 import { composerField } from '../lib/stage-writing';
 import { stageOverInput } from '../lib/live-stage-preference';
@@ -240,6 +241,7 @@ function CommandApprovalCard({
   const executionIsLong = !stdinApproval && execution.length > 512;
   const userInput =
     approval.toolName === 'request_user_input' ? parseUserInput(approval.execution) : null;
+  const readWording = readApprovalWording(approval);
   const stdinNote = standardInputNote(approval);
   const shellCommand = approvalShellLine(approval);
   // A per-call approval covers everything it keeps, so it cannot be allowed while part of the
@@ -277,7 +279,7 @@ function CommandApprovalCard({
             {perCall !== null
               ? perCall.title
               : userInput === null
-                ? '実行の承認が必要です'
+                ? (readWording?.question ?? '実行の承認が必要です')
                 : userInput.question}
           </strong>
           <div className="approval-card__tool">
@@ -289,12 +291,13 @@ function CommandApprovalCard({
         </span>
       </div>
       {userInput === null && perCall === null && shellCommand === null ? (
-        <p>{approval.reason}</p>
+        <p>{readWording?.explanation ?? approval.reason}</p>
       ) : null}
       {approval.protectedPlace === undefined ? null : (
         <p className="approval-card__warning" role="note" data-testid="approval-protected-place">
-          保護された場所（{approval.protectedPlace}
-          ）のファイルです。許可すると内容がAIに送られます。読むたびに確認します。
+          保護された場所（{approval.protectedPlace}）
+          {readWording?.sends === '名前の一覧' ? '' : 'のファイル'}です。許可すると
+          {readWording?.sends ?? '内容'}がAIに送られます。読むたびに確認します。
         </p>
       )}
       {approval.capability === 'shell.execute' ? (
@@ -327,10 +330,18 @@ function CommandApprovalCard({
           <dt>対象</dt>
           <dd id={targetId}>{approval.target}</dd>
         </div>
-        <div>
-          <dt>影響</dt>
-          <dd>{perCall?.impact ?? approvalImpactLabel(approval.impact)}</dd>
-        </div>
+        {readWording === null || readWording.requestedPath === null ? null : (
+          <div>
+            <dt>AIの指定</dt>
+            <dd>{readWording.requestedPath}（実際の場所は上のとおり）</dd>
+          </div>
+        )}
+        {readWording !== null ? null : (
+          <div>
+            <dt>影響</dt>
+            <dd>{perCall?.impact ?? approvalImpactLabel(approval.impact)}</dd>
+          </div>
+        )}
         {shellCommand === null ? null : (
           <>
             <div>
@@ -349,27 +360,52 @@ function CommandApprovalCard({
             )}
           </>
         )}
-        <div>
-          <dt>{perCall?.contentLabel ?? '実行内容'}</dt>
-          <dd>
-            {shellCommand !== null && !executionExpanded ? null : (
-              <code className={executionIsLong && !executionExpanded ? 'is-collapsed' : undefined}>
-                {executionIsLong && !executionExpanded ? `${execution.slice(0, 512)}…` : execution}
-              </code>
-            )}
-            {executionIsLong || shellCommand !== null ? (
-              <button
-                type="button"
-                className="approval-card__disclosure"
-                aria-expanded={executionExpanded}
-                onClick={() => setExecutionExpanded((value) => !value)}
-              >
-                {executionExpanded ? '実行内容を折り畳む' : '実行内容をすべて表示'}
-              </button>
-            ) : null}
-          </dd>
-        </div>
+        {readWording !== null ? null : (
+          <div>
+            <dt>{perCall?.contentLabel ?? '実行内容'}</dt>
+            <dd>
+              {shellCommand !== null && !executionExpanded ? null : (
+                <code
+                  className={executionIsLong && !executionExpanded ? 'is-collapsed' : undefined}
+                >
+                  {executionIsLong && !executionExpanded
+                    ? `${execution.slice(0, 512)}…`
+                    : execution}
+                </code>
+              )}
+              {executionIsLong || shellCommand !== null ? (
+                <button
+                  type="button"
+                  className="approval-card__disclosure"
+                  aria-expanded={executionExpanded}
+                  onClick={() => setExecutionExpanded((value) => !value)}
+                >
+                  {executionExpanded ? '実行内容を折り畳む' : '実行内容をすべて表示'}
+                </button>
+              ) : null}
+            </dd>
+          </div>
+        )}
       </dl>
+      {readWording === null ? null : (
+        <details className="approval-card__details" data-testid="approval-read-details">
+          <summary id={`${ids}-details`} aria-labelledby={`${ids}-details ${labelledBy}`}>
+            詳しい情報
+          </summary>
+          <dl className="approval-card__facts">
+            <div>
+              <dt>道具</dt>
+              <dd>{approval.toolName}</dd>
+            </div>
+            <div>
+              <dt>実行内容</dt>
+              <dd>
+                <code>{execution}</code>
+              </dd>
+            </div>
+          </dl>
+        </details>
+      )}
       <ApprovalDecisionFeedback expired={expired} decisionError={decisionError} />
       {/* A question's answers are the AI's own sentences, of any length: marked, so a layout can
           give each one a line of its own. */}

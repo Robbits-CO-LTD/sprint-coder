@@ -161,6 +161,7 @@ describe('the sky of the live stage', () => {
       failed: 2,
       stopped: 0,
       partial: 0,
+      unverified: 0,
       paused: 0,
       blocked: 0,
     });
@@ -179,6 +180,12 @@ describe('the sky of the live stage', () => {
     expect(stageSkyLight(partly).sun).toBe(0);
     expect(shortfallText(stageShortfall(partly)!)).toBe('一部まで終えた担当 1');
     expect(laneStatusText(part, false)).toBe('一部まで');
+    // Finished work nobody could check is told as that, not as completed.
+    const unchecked = lane('a', { status: 'completed', unverified: 2 });
+    const open = stage('completed', [leader, unchecked]);
+    expect(stageSkyLight(open).sun).toBe(0);
+    expect(shortfallText(stageShortfall(open)!)).toBe('担当が確かめられなかった条件 2');
+    expect(laneStatusText(unchecked, false)).toBe('終了（未確認あり）');
     // A Worker standing by with nothing to do takes nothing from the completion.
     const idle = stage('completed', [
       leader,
