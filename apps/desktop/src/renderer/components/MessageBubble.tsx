@@ -36,7 +36,7 @@ export function MessageBubble({
   if (author === 'user' && content === TEAM_AUTO_CONTINUE_REQUEST && attachments.length === 0)
     return (
       <p className="sys-notice" role="note" data-testid="team-auto-continue-row">
-        担当の作業が終わったので、自動で続けました
+        担当の作業に合わせて、自動で続けました
       </p>
     );
 

@@ -88,6 +88,12 @@ export function TeamExecutionStatus({
           後続{execution.workerQueueDepth}件が待機中
         </p>
       ) : null}
+      {execution.expectedMinutes !== undefined && (
+        <p className="team-exec-row" data-testid="team-execution-expected">
+          <span className="team-exec-key">見込み</span>
+          <span className="team-exec-value">{execution.expectedMinutes}分</span>
+        </p>
+      )}
       {display.attemptReasonLabel !== null && (
         <p className="team-exec-row" data-testid="team-execution-attempt-reason">
           <span className="team-exec-key">開始理由</span>

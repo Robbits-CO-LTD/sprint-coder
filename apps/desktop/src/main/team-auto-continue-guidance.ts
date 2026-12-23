@@ -2,6 +2,8 @@
 export const TEAM_AUTO_CONTINUE_TURN_LIMIT = 12;
 /** 完了した作業が 1 件も増えない自動の Turn が続いてよい回数。 */
 export const TEAM_AUTO_CONTINUE_IDLE_TURN_LIMIT = 2;
+/** 人の発言を挟まずに、見込みの超過だけで起こしてよい回数。上の 2 つには数えない。画面には、過ぎた物が全部出る。 */
+export const TEAM_CHECK_IN_TURN_LIMIT = 4;
 /** 文脈に並べる実行の数。残りは件数だけにし、`team_get_status` で確かめてもらう。 */
 const LISTED_EXECUTIONS = 40;
 
@@ -14,6 +16,7 @@ type Outcome = Readonly<{ id: string; state: 'completed' | 'failed' | 'waiting_r
 export function teamAutoContinueGuidance(
   outcomes: readonly Outcome[],
   working = 0,
+  overdue: readonly Readonly<{ id: string; expectedMinutes: number | null }>[] = [],
   unverified: readonly Readonly<{ id: string; count: number }>[] = [],
 ): string {
   const count = (state: Outcome['state']) =>
@@ -29,6 +32,15 @@ export function teamAutoContinueGuidance(
     ...(working > 0
       ? [
           `動いている担当の作業: ${String(working)}件。\`team_get_status\`で確かめ、同じ作業を重ねて頼まない。`,
+        ]
+      : []),
+    ...(overdue.length > 0
+      ? [
+          `見込みより長くかかっている作業: ${String(overdue.length)}件`,
+          ...overdue
+            .slice(0, LISTED_EXECUTIONS)
+            .map(({ id, expectedMinutes }) => `- ${id}: 見込み ${String(expectedMinutes)}分`),
+          '長いだけで、止まったとは限らない。`team_get_status`で1回だけ様子を確かめ、必要な事だけを利用者へ短く伝えて終える。このTurnで終わりを待ち続けない（終わったら、アプリがまた知らせる）。',
         ]
       : []),
     ...(unverified.length > 0

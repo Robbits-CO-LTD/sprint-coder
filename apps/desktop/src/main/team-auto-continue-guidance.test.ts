@@ -43,7 +43,7 @@ describe('自動の続きの文', () => {
 
   it('未確認のまま終わった条件は、件数だけを並べ、確かめるまで完了と言わせない', () => {
     expect(teamAutoContinueGuidance([{ id: 'a', state: 'completed' }])).not.toContain('未確認');
-    const text = teamAutoContinueGuidance([], 0, [{ id: 'execution-a', count: 2 }]);
+    const text = teamAutoContinueGuidance([], 0, [], [{ id: 'execution-a', count: 2 }]);
     expect(text).toContain('- execution-a: 未確認 2件');
     expect(text).toContain('確かめて通るまで「完了」と言わない');
   });

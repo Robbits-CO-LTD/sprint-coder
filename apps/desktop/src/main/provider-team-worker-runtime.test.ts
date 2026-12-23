@@ -1783,6 +1783,7 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
       hasBusyWorkers: () => busy,
       hasRespondingWorkers: () => busy,
       quietWorkers: () => [],
+      takeOverdueWork: () => [],
       runWorkerTool: (_workerId: string, action: () => Promise<unknown>) => action(),
       teamLimitNotice: () => null,
     } as unknown as TeamCoordinator;

@@ -377,6 +377,13 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
   };
 }
 
+/** 動いている仕事が見込みを過ぎた時の知らせ。待ち時間を除いて Main が決め、画面では数えない。 */
+export function overdueText(execution: TeamExecutionSummary | null): string | null {
+  return execution?.overdue === true
+    ? `見込みより長くかかっています（見込み ${String(execution.expectedMinutes)}分）`
+    : null;
+}
+
 const STOPPED_REASON_MAX_CHARS = 60;
 
 /**
