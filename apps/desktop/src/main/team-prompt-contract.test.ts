@@ -98,6 +98,7 @@ describe('Leader guidance describes the real assign-task arguments', () => {
       'access',
       'expectedMinutes',
       'dependsOn',
+      'exclusive',
     ];
     expect(Object.keys(schema.properties).slice().sort()).toEqual(promised.slice().sort());
     for (const argument of promised)

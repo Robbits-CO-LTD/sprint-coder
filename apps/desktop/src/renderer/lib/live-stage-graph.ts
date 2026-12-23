@@ -80,7 +80,10 @@ export type StageNodeResume = {
 
 type MissionStep = TeamMissionSummary['steps'][number];
 /** `same-worker`: its own Worker has another job to finish first. */
-export type StageQueueReason = TeamQueueReason | 'same-worker';
+export type StageQueueReason =
+  | TeamQueueReason
+  | 'same-worker'
+  | `exclusive:${NonNullable<TeamExecutionSummary['waitingForResource']>}`;
 export type StageWaitReason = NonNullable<NonNullable<MissionStep['graph']>['waitReason']>;
 
 export type StageGraphNode = {
@@ -875,6 +878,8 @@ function queueReasonOf(
   state: StageNodeState | null,
 ): StageQueueReason | null {
   if (state !== 'queued') return null;
+  if (execution.waitingForResource !== undefined)
+    return `exclusive:${execution.waitingForResource}`;
   if (execution.waitingForWorker === true) return 'same-worker';
   if (execution.state === 'waiting_rate_limit') return 'rate_limit';
   if (execution.state === 'waiting_verification') return 'verification';

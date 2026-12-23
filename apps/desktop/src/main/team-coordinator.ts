@@ -51,6 +51,7 @@ import {
   type WorkerCompletion,
   type WorkerReport,
   type WorkerSummary,
+  type TeamExclusiveResource,
 } from '@sprint-coder/contracts';
 import { createHash } from 'node:crypto';
 import { lstat, realpath as fsRealpath } from 'node:fs/promises';
@@ -100,6 +101,7 @@ import {
   type TeamDependencyInput,
   type TeamDependencyRequest,
 } from './team-dependencies';
+import { TEAM_EXCLUSIVE_MANAGER_MESSAGE } from './team-exclusive';
 import { ExpectedTimeClock } from './team-expected-time';
 import { TeamInbox } from './team-inbox';
 import { TEAM_NUDGE_CONTENT, type TeamMessageKind } from './team-mail';
@@ -2089,6 +2091,7 @@ export class TeamCoordinator {
       accessMode?: TeamExecutionAccess;
       expectedMinutes?: number;
       dependsOn?: readonly TeamDependencyInput[];
+      exclusive?: TeamExclusiveResource;
     },
     requesterAgentId: string,
     contextOwner?: TeamContextOwner,
@@ -4524,6 +4527,7 @@ export class TeamCoordinator {
       accessMode?: TeamExecutionAccess;
       expectedMinutes?: number;
       dependsOn?: readonly TeamDependencyInput[];
+      exclusive?: TeamExclusiveResource;
     },
     requesterAgentId: string | null,
     contextOwner?: TeamContextOwner,
@@ -4543,6 +4547,7 @@ export class TeamCoordinator {
       accessMode?: TeamExecutionAccess;
       expectedMinutes?: number;
       dependsOn?: readonly TeamDependencyInput[];
+      exclusive?: TeamExclusiveResource;
     },
     requesterAgentId: string | null,
     contextOwner: TeamContextOwner | undefined,
@@ -4571,6 +4576,8 @@ export class TeamCoordinator {
         throw new Error('workspace-write execution requires a write-capable Worker');
       await requireWriteEligibility();
     }
+    if (input.exclusive !== undefined && worker.canDelegate)
+      throw new Error(TEAM_EXCLUSIVE_MANAGER_MESSAGE);
     assertRequester();
     if (
       this.persistence
@@ -4606,6 +4613,7 @@ export class TeamCoordinator {
       accessMode: input.accessMode ?? 'read-only',
       ...(input.expectedMinutes === undefined ? {} : { expectedMinutes: input.expectedMinutes }),
       ...(input.dependsOn === undefined ? {} : { dependencies: input.dependsOn }),
+      ...(input.exclusive === undefined ? {} : { exclusive: input.exclusive }),
       now,
       ...(contextOwner === undefined ? {} : { contextOwner }),
     });
@@ -6956,6 +6964,12 @@ export class TeamCoordinator {
       teamLimit: input.teamLimit,
       ...(input.paceKey === undefined ? {} : { paceKey: input.paceKey }),
       ...this.connectionSchedulingFields(execution, input.taskId, input.teamId),
+      ...(execution.exclusive === null
+        ? {}
+        : {
+            exclusive: execution.exclusive,
+            onResourceWaitChanged: () => this.emit(input.taskId, input.teamId),
+          }),
       isReady: () =>
         teamDependenciesMet(
           this.persistence.getTeamDependencyViews(input.teamId).get(input.executionId),
@@ -7990,6 +8004,10 @@ export class TeamCoordinator {
           : {}),
         ...(stalled.has(execution.id) ? { noMovement: true as const } : {}),
         waitingForWorker: waitingWorkers.has(execution.id),
+        ...(() => {
+          const waitingForResource = this.executionScheduler.waitingForResource(execution.id);
+          return waitingForResource === null ? {} : { waitingForResource };
+        })(),
         workerQueueDepth: waitingByWorker.get(execution.assigneeAgentId) ?? 0,
         connectionId: execution.modelSelection.connectionId,
         requestedModel: execution.modelSelection.requestedModel,

@@ -33,6 +33,7 @@ import {
   type StageResumeHow,
   type StageWaitReason,
 } from '../../lib/live-stage-graph';
+import { teamResourceWaitText } from '@sprint-coder/contracts';
 import type { LiveStageArtifact } from '../../lib/live-stage';
 import type { StageMotion } from '../../lib/live-stage-preference';
 import {
@@ -171,6 +172,10 @@ const WAIT_WORD: Record<StageWaitReason, string> = {
 };
 const QUEUE_WORD: Record<StageQueueReason, string> = {
   'same-worker': '同じ担当の前の仕事が終わるのを待っています',
+  'exclusive:full-test': teamResourceWaitText('full-test'),
+  'exclusive:game-engine': teamResourceWaitText('game-engine'),
+  'exclusive:build': teamResourceWaitText('build'),
+  'exclusive:device': teamResourceWaitText('device'),
   global_concurrency: '始める順番を待っています',
   connection_concurrency: '接続先が空くのを待っています',
   verification: '接続の確認を待っています',

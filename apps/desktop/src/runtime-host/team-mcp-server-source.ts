@@ -15,11 +15,15 @@
 //    TEAM_BRIDGE_SOCKET, authenticating with TEAM_BRIDGE_TOKEN. It never talks to
 //    TeamCoordinator/persistence directly and holds no taskId of its own — the bridge is the only
 //    thing that knows which Task/turn this socket connection belongs to.
-import { SKILL_INSTALL_INPUT_JSON_SCHEMA } from '@sprint-coder/contracts';
+import {
+  SKILL_INSTALL_INPUT_JSON_SCHEMA,
+  teamExclusiveResourceSchema,
+} from '@sprint-coder/contracts';
 import {
   DESKTOP_CONTROL_TEAM_CURSORS_VARIABLE,
   desktopControlTeamCursorsEnabled,
 } from '../main/desktop-control-build';
+import { TEAM_EXCLUSIVE_DESCRIPTION } from '../main/team-exclusive';
 import {
   TEAM_ASSIGN_TASKS_MAX,
   TEAM_ASSIGN_TASKS_MAX_BYTES,
@@ -29,6 +33,13 @@ import {
   TEAM_EXPECTED_MINUTES_DESCRIPTION,
 } from './team-mcp-tool-contract';
 export { TEAM_MCP_TOOL_NAMES } from './team-mcp-tool-contract';
+
+// API の道具（team-tools.ts）と同じ値と説明を、CLI の Leader にも見せる。
+const TEAM_MCP_EXCLUSIVE_PROPERTY = JSON.stringify({
+  type: 'string',
+  enum: teamExclusiveResourceSchema.options,
+  description: TEAM_EXCLUSIVE_DESCRIPTION,
+});
 
 // With the Team's desktop cursors on (by default where desktop control is built; off with
 // SPRINT_CODER_DESKTOP_TEAM_CURSORS=0 in the environment Main started with, which this host
@@ -205,6 +216,7 @@ const TOOLS = [
         access: { type: 'string', enum: ['read-only', 'workspace-write'] },
         expectedMinutes: { type: 'integer', minimum: 1, maximum: 1440, description: '${TEAM_EXPECTED_MINUTES_DESCRIPTION}' },
         dependsOn: { type: 'array', maxItems: 12, description: '${TEAM_DEPENDS_ON_DESCRIPTION}', items: { type: 'object', properties: { executionId: { type: 'string' }, kind: { type: 'string', enum: ['artifact', 'same-place', 'order'] }, reason: { type: 'string', maxLength: 200 } }, required: ['kind'], additionalProperties: false } },
+        exclusive: ${TEAM_MCP_EXCLUSIVE_PROPERTY},
       },
       required: ['workerId', 'objective', 'doneCriteria'],
       additionalProperties: false,
@@ -230,6 +242,7 @@ const TOOLS = [
               access: { type: 'string', enum: ['read-only', 'workspace-write'] },
               expectedMinutes: { type: 'integer', minimum: 1, maximum: 1440, description: '${TEAM_EXPECTED_MINUTES_DESCRIPTION}' },
               dependsOn: { type: 'array', maxItems: 12, description: '${TEAM_DEPENDS_ON_DESCRIPTION}', items: { type: 'object', properties: { executionId: { type: 'string' }, assignment: { type: 'integer', minimum: 0 }, kind: { type: 'string', enum: ['artifact', 'same-place', 'order'] }, reason: { type: 'string', maxLength: 200 } }, required: ['kind'], additionalProperties: false } },
+              exclusive: ${TEAM_MCP_EXCLUSIVE_PROPERTY},
             },
             required: ['workerId', 'objective', 'doneCriteria'],
             additionalProperties: false,

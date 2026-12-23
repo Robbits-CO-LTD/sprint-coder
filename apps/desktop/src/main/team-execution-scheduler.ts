@@ -1,4 +1,4 @@
-import type { ProviderConnection } from '@sprint-coder/contracts';
+import type { ProviderConnection, TeamExclusiveResource } from '@sprint-coder/contracts';
 import {
   nextRateWindowSlot,
   TEAM_ASSIGNMENT_RATE_LIMIT,
@@ -36,6 +36,9 @@ export type TeamExecutionJob = Readonly<{
   isReady?(): boolean;
   onReadinessError?(error: unknown): void;
   notBeforeMs?: number;
+  /** 同じ Team の中で、同じ値の作業は同時に 1 つだけ始める。 */
+  exclusive?: TeamExclusiveResource;
+  onResourceWaitChanged?(): void;
   /** Jobs sharing a key (a Team's fresh assignments) start at most `admissionPace.limit` per
    * window. Counted when the job actually starts, not when it was accepted, so a backlog that
    * waited for slots cannot all start at once (Issue #854). Beyond it the job waits, not fails. */
@@ -52,7 +55,11 @@ export type TeamExecutionSchedulerSnapshot = Readonly<{
   waitingWorkerExecutionIds: readonly string[];
 }>;
 
-type QueuedJob = TeamExecutionJob & { ordinal: number; waitingForWorker: boolean };
+type QueuedJob = TeamExecutionJob & {
+  ordinal: number;
+  waitingForWorker: boolean;
+  waitingForResource?: boolean;
+};
 
 /**
  * Core-only admission control for local Claude/Codex executions.
@@ -179,6 +186,8 @@ export class TeamExecutionScheduler {
     const index = this.queued.findIndex((job) => job.executionId === executionId);
     if (index !== -1) {
       this.queued.splice(index, 1);
+      // 資源を待っていた仕事を外した時は、その後ろで待つ同じ担当の仕事をすぐ始められる。
+      this.schedulePump();
       return true;
     }
     // Admission moves a job to active before Coordinator preflight changes its durable state to
@@ -215,7 +224,14 @@ export class TeamExecutionScheduler {
       throw new Error('A resumed job must keep its Worker and Team');
     if (this.requeueAfterRun.has(executionId))
       throw new Error('Execution already has a pending resume');
-    this.requeueAfterRun.set(executionId, replacement);
+    // やり直す作業も、同じ資源を使う。
+    this.requeueAfterRun.set(executionId, {
+      ...replacement,
+      ...(current.exclusive === undefined ? {} : { exclusive: current.exclusive }),
+      ...(current.onResourceWaitChanged === undefined
+        ? {}
+        : { onResourceWaitChanged: current.onResourceWaitChanged }),
+    });
     return true;
   }
 
@@ -228,9 +244,38 @@ export class TeamExecutionScheduler {
         .map(({ executionId }) => executionId),
       activeExecutionIds: [...this.active.keys()],
       waitingWorkerExecutionIds: this.queued
-        .filter((job) => workers.has(job.workerId))
+        .filter((job) => workers.has(job.workerId) || this.isBehindResourceWait(job))
         .map((job) => job.executionId),
     };
+  }
+
+  /** 順番待ちの作業が、空くのを待っている資源。待っていなければ null。 */
+  waitingForResource(executionId: string): TeamExclusiveResource | null {
+    const job = this.queued.find((queued) => queued.executionId === executionId);
+    return job !== undefined && this.isResourceBusy(job) ? job.exclusive! : null;
+  }
+
+  private isResourceBusy(job: TeamExecutionJob): boolean {
+    if (job.exclusive === undefined) return false;
+    return [...this.active.values()].some(
+      (holder) => holder.teamId === job.teamId && holder.exclusive === job.exclusive,
+    );
+  }
+
+  /** 同じ担当の前の仕事が資源を待つ間は、後の仕事を始めない（頼んだ順を変えない）。 */
+  private isBehindResourceWait(job: QueuedJob): boolean {
+    return this.queued
+      .slice(0, this.queued.indexOf(job))
+      .some((earlier) => earlier.workerId === job.workerId && this.isResourceBusy(earlier));
+  }
+
+  private notifyResourceWaits(): void {
+    for (const job of [...this.queued]) {
+      const waiting = this.isResourceBusy(job);
+      if (waiting === (job.waitingForResource ?? false)) continue;
+      job.waitingForResource = waiting;
+      job.onResourceWaitChanged?.();
+    }
   }
 
   private schedulePump(): void {
@@ -244,6 +289,11 @@ export class TeamExecutionScheduler {
 
   private pump(): void {
     this.rejectImpossibleJobs();
+    this.admitQueued();
+    this.notifyResourceWaits();
+  }
+
+  private admitQueued(): void {
     const globalLimit = this.currentGlobalLimit();
     while (this.active.size < globalLimit) {
       const index = this.nextAdmissibleIndex();
@@ -306,7 +356,7 @@ export class TeamExecutionScheduler {
   private nextAdmissibleIndex(): number {
     const activeWorkers = new Set([...this.active.values()].map((job) => job.workerId));
     for (const job of this.queued) {
-      const waiting = activeWorkers.has(job.workerId);
+      const waiting = activeWorkers.has(job.workerId) || this.isBehindResourceWait(job);
       if (waiting !== job.waitingForWorker) {
         job.waitingForWorker = waiting;
         job.onWorkerWaitChanged?.(waiting);
@@ -322,7 +372,8 @@ export class TeamExecutionScheduler {
       .map((job, index) => ({ job, index }))
       .filter(
         ({ job }) =>
-          !activeWorkers.has(job.workerId) &&
+          !job.waitingForWorker &&
+          !this.isResourceBusy(job) &&
           (activeByTeam.get(job.teamId) ?? 0) < this.teamLimitOf(job, teamLimits) &&
           ready.has(job),
       );
