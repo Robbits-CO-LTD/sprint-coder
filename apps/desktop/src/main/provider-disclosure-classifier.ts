@@ -2,15 +2,18 @@ import { createHash } from 'node:crypto';
 import { basename } from 'node:path';
 import {
   BLOCK_VALUE,
+  FILE_PATH,
   WIDE_KEY,
   findCredentialLabels,
   hideHarmlessLabels,
   isCodeFile,
   maskLikelyValues,
+  maskNamedWords,
   maskValues,
   widenLabels,
   type CredentialText,
 } from './code-credential-values';
+import { strictFileCopy } from './strict-file-copy';
 import {
   CREDENTIAL_FIELD,
   CREDENTIAL_NAME,
@@ -19,6 +22,8 @@ import {
 } from './secret-redactor';
 
 export const PROVIDER_DISCLOSURE_CLASSIFIER_VERSION = 'provider-disclosure-v7';
+/** The masked text is the strict copy, which may be handed over without asking. */
+export const STRICT_DISCLOSURE_VERSION = 'provider-disclosure-v7-strict';
 
 export type ProviderDisclosureClassification = 'safe' | 'sensitive' | 'uncertain';
 
@@ -29,11 +34,13 @@ export type ProviderDisclosureAssessment = Readonly<{
   disclosedDigest: string;
   redactedContent: string;
   preview: string;
-  classifierVersion: typeof PROVIDER_DISCLOSURE_CLASSIFIER_VERSION;
+  classifierVersion:
+    typeof PROVIDER_DISCLOSURE_CLASSIFIER_VERSION | typeof STRICT_DISCLOSURE_VERSION;
 }>;
 
 /** What stands for a file that is not handed over at all. */
 export const WITHHELD_FILE = '[REDACTED_UNCERTAIN_CREDENTIAL_FILE]';
+const DOCUMENT = /\.(?:md|markdown|txt|html?)$/iu;
 const CREDENTIAL_FILENAME =
   /^(?:\.env(?:\..+)?|\.npmrc|\.pypirc|\.netrc|credentials?|secrets?(?:\..+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|service[-_.]?account(?:\.json)?)$/iu;
 // A user name this app already masked (`://[REDACTED]@`) is not one.
@@ -87,6 +94,73 @@ export function assessProviderDisclosure(
 }
 
 /**
+ * The same for a file handed over without asking anyone. What is found in it is judged alike, but
+ * the copy of a file that holds a secret keeps only what is known to be no value, and there is none
+ * where that cannot be told (`strictFileCopy`). A file with nothing but references where a value would
+ * stand (`${DB_PASSWORD}`) holds no secret, and keeps the ordinary copy.
+ */
+export function assessStrictProviderDisclosure(
+  content: string,
+  relativePath: string,
+): ProviderDisclosureAssessment {
+  const assessed = assessProviderDisclosure(content, relativePath);
+  let { redactedContent } = assessed;
+  if (
+    assessed.classification !== 'safe' &&
+    redactedContent !== WITHHELD_FILE &&
+    assessProviderDisclosure(withoutReferences(content), relativePath).classification !== 'safe'
+  ) {
+    const copy = strictFileCopy(content, relativePath);
+    if (copy !== undefined)
+      redactedContent = copy.code
+        ? redactForSend(copy.text, 'code', relativePath)
+        : redactForSend(copy.text, 'plain', relativePath);
+    // A document where only a long path or hash was guessed at keeps the copy without that guess.
+    else if (!DOCUMENT.test(relativePath) || assessed.reasons.join() !== 'high-entropy-value')
+      redactedContent = WITHHELD_FILE;
+  }
+  return Object.freeze({
+    ...assessed,
+    disclosedDigest: sha256(redactedContent),
+    redactedContent,
+    preview: boundedPreview(redactedContent),
+    classifierVersion: STRICT_DISCLOSURE_VERSION,
+  });
+}
+
+const CREDENTIAL_SIGN = new RegExp(`["']?(${CREDENTIAL_NAME})["']?\\s*[:=]\\s*`, 'giu');
+const ID_TOKEN_SCOPE = /(?<![\w-])id-token[ \t]*:[ \t]*(?:write|read|none)(?=[ \t]*(?:[\r\n]|$))/gu;
+/** What stands for a value and is none: a reference, a word to be replaced, a word on a screen. */
+const REFERENCE = new RegExp(
+  String.raw`(["'\x60]?)(?:${[
+    String.raw`\$\{[A-Za-z_]\w*(?::?-|:?\?[\w ]{0,80})?\}|\$(?:\d|[A-Z_][A-Z\d_]*)|\$\{\{[\w\s.]{1,100}\}\}`,
+    'your(?:[-_][a-z]+){1,5}|x{3,40}|<[a-z][a-z _-]{1,40}>',
+    String.raw`[A-Za-z_]+(?:(?:\.|::?|->)[A-Za-z_]+){0,5}\((?:""|'')?\)`,
+    // A field is read by its name, checked or described.
+    `[A-Za-z_.]{1,60}(?:\\(["']${CREDENTIAL_NAME}["']\\)|\\[["']${CREDENTIAL_NAME}["']\\])`,
+    String.raw`z(?:\.[a-z]{1,20}\(\d{0,3}\)){1,5}|type:[ \t]*["']?string["']?`,
+    '(?<=["\'])([A-Za-z][A-Za-z ]{1,30}|パスワード|トークン)',
+  ].join('|')})\1(?=[ \t]*[,;]?[ \t]*(?:[\r\n]|$|\x60))`,
+  'uy',
+);
+
+/** The text without the names that stand before no value. */
+function withoutReferences(content: string): string {
+  const plain = (words: string): string => words.replace(/[\s_-]/gu, '').toLowerCase();
+  const text = content.replace(ID_TOKEN_SCOPE, 'scope');
+  return text.replace(CREDENTIAL_SIGN, (label: string, name: string, index: number) => {
+    REFERENCE.lastIndex = index + label.length;
+    const found = REFERENCE.exec(text);
+    const word = found?.[2];
+    if (found === null) return label;
+    // `"password": "Password"`
+    return word === undefined || /[^ -~]/u.test(word) || plain(word) === plain(name)
+      ? 'reference '
+      : label;
+  });
+}
+
+/**
  * Text as the send's secret scan reads it, by who wrote it: what Main already judged for this
  * Provider (`read_file`, `search_workspace`), what the model wrote, or anything else. Labels that
  * hold no value are hidden from the scan.
@@ -131,10 +205,102 @@ export const carried = (text: string, kind: CredentialText): string =>
  * inside its prompt: unchanged, unless it holds a value, which is masked.
  */
 export function sendableTeamText(text: string): string {
-  const report = reportIn(text);
-  if (report === undefined) return carried(text, 'model');
-  const masked = maskFields(report, 'model');
-  return masked === report ? text : JSON.stringify(masked);
+  return maskTeamTexts(text) as string;
+}
+
+/** What Main itself says of the work, and paths. A word that was masked elsewhere stays in them. */
+const STATED = /^(?:ok|status|outcome|kind|role|path|reference|changedFiles|seq|\w*Id)$/u;
+
+/**
+ * What models wrote, each text and each field of a report by itself: a value in one must not take
+ * along what stands in another. Only the value itself goes from the others too, and in a report that
+ * holds one also the word after every other name.
+ */
+export function maskTeamTexts(value: unknown): unknown {
+  const values = new Set<string>();
+  const mask =
+    (map: (text: string) => string) =>
+    (text: string): string => {
+      const sent = map(text);
+      if (sent !== text) for (const found of maskedValues(text, sent)) values.add(found);
+      return sent;
+    };
+  const maskText = mask((text) => carried(text, 'model'));
+  const maskReport = (entry: unknown): unknown => {
+    if (typeof entry === 'string') return maskText(entry);
+    if (Array.isArray(entry)) return entry.map(maskReport);
+    if (!isRecord(entry)) return entry;
+    return Object.fromEntries(
+      Object.entries(entry).map(([key, field]) => {
+        if (!isCredentialValue(key, field)) return [key, maskReport(field)];
+        if (typeof field === 'string' && field.length >= MIN_REPEATED) values.add(field);
+        return [key, '[REDACTED]'];
+      }),
+    );
+  };
+  const maskWhole = (report: unknown): unknown => {
+    const masked = maskReport(report);
+    return JSON.stringify(masked) === JSON.stringify(report)
+      ? report
+      : mapWritten(masked, mask(maskNamedWords));
+  };
+  const each =
+    (map: (text: string) => string, whole: (entry: unknown) => unknown) =>
+    (text: string): string => {
+      const report = reportIn(text);
+      return report === undefined ? map(text) : JSON.stringify(whole(report));
+    };
+  const masked = mapStrings(value, each(maskText, maskWhole));
+  if (JSON.stringify(masked) === JSON.stringify(value)) return value;
+  if (values.size === 0) return masked;
+  // The longest first: one may be the start of another.
+  const repeated =
+    values.size > MAX_REPEATED
+      ? /^[^]+$/u
+      : new RegExp(
+          [...values]
+            .sort((a, b) => b.length - a.length)
+            .map((found) => `(?<!\\w)${found.replace(/[\\^$.*+?()[\]{}|/]/gu, '\\$&')}(?!\\w)`)
+            .join('|'),
+          'giu',
+        );
+  const withoutRepeated = (text: string): string => text.replace(repeated, '[REDACTED]');
+  return mapWritten(
+    masked,
+    each(withoutRepeated, (report) => mapWritten(report, withoutRepeated)),
+  );
+}
+
+/** The texts someone wrote, without what Main states. */
+const mapWritten = (value: unknown, map: (text: string) => string): unknown =>
+  mapStrings(value, map, STATED);
+
+/** Shorter ones are left where they are repeated: they are found in too many other words. */
+const MIN_REPEATED = 6;
+/** With more no text is looked through for them: each goes whole. */
+const MAX_REPEATED = 4_000;
+/** A value after no name: the password in a URL or of a user argument, a bearer token, a cookie. */
+const UNNAMED_VALUE =
+  /:\/\/[^\s/@:]{1,256}:([^\s@]{1,256})@|\bBearer\s+([!-~]+)|(?<=cookie\b.{0,200})=([^\s;,"']+)|(?<![\w-])-[a-z]{0,8}u\s*["']?[^\s:"']{1,256}:["']?([^\s"']+)/giu;
+
+/** The values that `text` lost in `sent`: after each name its first word, or all of a quoted one. */
+function maskedValues(text: string, sent: string): string[] {
+  const words = [...text.matchAll(/[\w-]{8,}/gu)]
+    .map(([word]) => word)
+    .filter((word) => maskLikelyValues(word, false) !== word);
+  const unnamed = [...text.matchAll(UNNAMED_VALUE)].map(
+    ([, ...parts]) => parts.find(Boolean) ?? '',
+  );
+  const named = findCredentialLabels(text, 'model')
+    .filter(({ harmless }) => !harmless)
+    .map(({ at, end }) => {
+      const value = text.slice(at, end);
+      const quoted = /^(["'`])([^\n]*?)\1/u.exec(value)?.[2];
+      return quoted ?? /^["'`]?([!-~]*)/u.exec(value)![1]!.replace(/["'`,;.)\]}]+$/u, '');
+    });
+  return [...words, ...unnamed, ...named].filter(
+    (found) => found.length >= MIN_REPEATED && !sent.includes(found) && !FILE_PATH.test(found),
+  );
 }
 
 /**
@@ -175,12 +341,16 @@ export function losesValue(text: string): boolean {
   return isStopped(text, 'model') || sendableTeamText(text) !== text;
 }
 
-export function mapStrings(value: unknown, map: (text: string) => string): unknown {
+/** `left`: the fields that stay as they are. */
+export function mapStrings(value: unknown, map: (text: string) => string, left?: RegExp): unknown {
   if (typeof value === 'string') return map(value);
-  if (Array.isArray(value)) return value.map((entry) => mapStrings(entry, map));
+  if (Array.isArray(value)) return value.map((entry) => mapStrings(entry, map, left));
   if (!isRecord(value)) return value;
   return Object.fromEntries(
-    Object.entries(value).map(([key, entry]) => [key, mapStrings(entry, map)]),
+    Object.entries(value).map(([key, entry]) => [
+      key,
+      left?.test(key) === true ? entry : mapStrings(entry, map, left),
+    ]),
   );
 }
 
@@ -189,20 +359,21 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const CREDENTIAL_KEY = new RegExp(`${CREDENTIAL_NAME}$`, 'iu');
+/** Whether a field is itself the value its name tells. */
+const isCredentialValue = (key: string, field: unknown): boolean =>
+  CREDENTIAL_KEY.test(key) && field !== null && typeof field !== 'boolean';
 
 /**
  * Every text of a result or a call, masked when the send would stop any of them: they belong
  * together, so a value that is only known by its field or by the text beside it goes as well.
  */
 export function maskFields(value: unknown, kind: CredentialText): unknown {
-  const isValue = (name: RegExp, key: string, entry: unknown): boolean =>
-    name.test(key) && entry !== null && typeof entry !== 'boolean';
   const holds = (entry: unknown): boolean => {
     if (typeof entry === 'string') return isStopped(entry, kind);
     if (Array.isArray(entry)) return entry.some(holds);
     if (!isRecord(entry)) return false;
     return Object.entries(entry).some(
-      ([key, field]) => isValue(CREDENTIAL_KEY, key, field) || holds(field),
+      ([key, field]) => isCredentialValue(key, field) || holds(field),
     );
   };
   const mask = (entry: unknown): unknown => {
@@ -212,7 +383,7 @@ export function maskFields(value: unknown, kind: CredentialText): unknown {
     return Object.fromEntries(
       Object.entries(entry).map(([key, field]) => [
         key,
-        isValue(CREDENTIAL_KEY, key, field) || (typeof field === 'string' && WIDE_KEY.test(key))
+        isCredentialValue(key, field) || (typeof field === 'string' && WIDE_KEY.test(key))
           ? '[REDACTED]'
           : mask(field),
       ]),

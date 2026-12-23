@@ -18,7 +18,10 @@ import {
 } from './structured-patch';
 import { describeAnchorFailure } from './anchor-failure-message';
 import { isIssuedPathGuard, revalidatePathGuard, type PathGuard } from './path-guard';
-import { assessProviderDisclosure } from './provider-disclosure-classifier';
+import {
+  assessProviderDisclosure,
+  type ProviderDisclosureAssessment,
+} from './provider-disclosure-classifier';
 
 // The agent's edit tool.
 //
@@ -216,6 +219,8 @@ export type WorkspacePatchDeps = Readonly<{
     boundary?: PreparedWorkspaceBoundary;
   }) => Promise<unknown>;
   policyEpochFor: (taskId: string) => number;
+  /** What `read_file` hands over of a file in this Turn, where that is not the ordinary copy. */
+  assessFile?: (content: string, path: string) => ProviderDisclosureAssessment;
   newId?: () => string;
   now?: () => string;
 }>;
@@ -322,7 +327,10 @@ export async function executeWorkspacePatch(
     // without re-reading. Anything without one falls through as an ordinary failure.
     if (error instanceof PatchValidationError) {
       const described = describeAnchorFailure(
-        withoutHiddenText(error, revision.content, request.path),
+        withoutHiddenText(
+          error,
+          (deps.assessFile ?? assessProviderDisclosure)(revision.content, request.path),
+        ),
       );
       const line = error.recovery?.nearest?.line;
       throw new WorkspacePatchRejection(
@@ -462,12 +470,10 @@ const MOVED_MASK_MESSAGE =
  */
 function withoutHiddenText(
   error: PatchValidationError,
-  content: string,
-  path: string,
+  assessed: ProviderDisclosureAssessment,
 ): PatchValidationError {
   const nearest = error.recovery?.nearest;
   if (nearest === undefined || nearest === null) return error;
-  const assessed = assessProviderDisclosure(content, path);
   if (assessed.classification === 'safe' || assessed.redactedContent.includes(nearest.text))
     return error;
   throw new WorkspacePatchRejection(

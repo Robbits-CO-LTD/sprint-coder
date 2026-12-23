@@ -834,6 +834,7 @@ import {
   dispatchAfterClaudeProviderEgress,
   dispatchAfterGrokProviderEgress,
 } from './provider-egress';
+import { STRICT_DISCLOSURE_VERSION } from './provider-disclosure-classifier';
 import { TurnStreamingResources } from './turn-streaming-resources';
 import { projectContextProviderMessages } from './project-context-delivery';
 import { RetryableActionRegistry } from './retryable-action';
@@ -2369,6 +2370,7 @@ export class IpcRouter {
       proposeSettingsChange: (input, context, control) =>
         this.proposeSettingsChange(input, context, control),
       policyEpochFor: (taskId) => this.persistence.getPermissionPolicy(taskId).policyEpoch,
+      accessPresetFor: (taskId) => this.persistence.getPermissionPolicy(taskId).preset,
       authorizer: this.approvalCoordinator.authorizeTool.bind(this.approvalCoordinator),
       ...(this.graphs === null
         ? {}
@@ -6952,12 +6954,13 @@ export class IpcRouter {
       externalReadAuthorizationFacts(request.input) !== undefined &&
       facts.resource.kind === 'external-path' &&
       facts.resource.classification === 'external';
-    // Auto gives the Provider the masked copy instead of asking about each file: the person could
-    // only allow that same copy. Credential files and protected places are denied before this grant.
+    // Auto gives the Provider the strict copy instead of asking about each file (`strict-file-copy.ts`).
+    // Credential files and protected places are denied before this grant.
     const automaticRedactedRead =
       preset === 'auto' &&
       capability === 'workspace.read' &&
       facts.resource.kind === 'provider-disclosure' &&
+      facts.resource.classifierVersion === STRICT_DISCLOSURE_VERSION &&
       facts.resource.pathClassification === 'workspace';
     const automaticAuditReason = automaticCommand
       ? AUTO_SANDBOX_COMMAND

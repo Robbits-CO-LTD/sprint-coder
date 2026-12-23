@@ -480,13 +480,7 @@ describe('a tool result carried by the next API send', () => {
 
     it.each(tools)('loses only the value, in %s', (tool) => {
       const result = reports('DB_PASSWORD=Kx93mQ2pLw8z', audit, 'Kx93mQ2pLw8z で入れました。');
-      const masked = {
-        ...reports('DB_PASSWORD=[REDACTED]', audit, '[REDACTED] で入れました。'),
-      };
-      masked.reports[0]!.content = masked.reports[0]!.content.replace(
-        'auth: 期限切れの検査は未確認',
-        'auth: [REDACTED]',
-      );
+      const masked = reports('DB_PASSWORD=[REDACTED]', audit, '[REDACTED] で入れました。');
       expect(JSON.parse(formatProviderToolResult('openai', tool, result))).toEqual({
         ok: true,
         result: masked,
@@ -496,6 +490,92 @@ describe('a tool result carried by the next API send', () => {
         ...masked,
         outputRedacted: true,
       });
+    });
+
+    it('masks each field by itself, and what one gave away in the others', () => {
+      const written = (value: string) => ({
+        summary: `DB_PASSWORD=${value} にしました`,
+        verification: [{ name: `login(${value})`, outcome: 'pass' }],
+        risks: ['auth: 期限切れの検査は未確認', 'session の保存は未確認'],
+      });
+      const sent = JSON.parse(sendableTeamText(JSON.stringify(written('staplehorse'))));
+      expect(sent).toEqual({
+        ...written('[REDACTED]'),
+        summary: 'DB_PASSWORD=[REDACTED]',
+      });
+      expect(sendableTeamText('{"note":"ok","password":"staplehorse"}')).not.toContain('staple');
+    });
+
+    it.each([
+      'token: src/auth/login.ts で発行するように直しました',
+      '- password: completed\n- token: skipped\n- api_key: config',
+    ])('keeps what Main says of the work beside %j', (summary) => {
+      const result = {
+        status: 'completed',
+        reports: [
+          {
+            status: 'completed',
+            changedFiles: ['src/auth/login.ts', 'src/config.ts'],
+            content: JSON.stringify({
+              status: 'completed',
+              summary,
+              verification: [{ name: 'e2e', outcome: 'skipped' }],
+              artifacts: [{ kind: 'file', path: 'src/config.ts' }],
+              risks: ['src/auth/login.ts は未確認'],
+            }),
+          },
+        ],
+      };
+      const sent = JSON.parse(formatProviderToolResult('openai', 'team_wait_reports', result));
+      const [report] = sent.result.reports;
+      expect(sent.result.status).toBe('completed');
+      expect(report).toMatchObject({
+        status: 'completed',
+        changedFiles: ['src/auth/login.ts', 'src/config.ts'],
+      });
+      expect(JSON.parse(report.content)).toMatchObject({
+        status: 'completed',
+        verification: [{ name: 'e2e', outcome: 'skipped' }],
+        artifacts: [{ kind: 'file', path: 'src/config.ts' }],
+        risks: ['src/auth/login.ts は未確認'],
+      });
+    });
+
+    it.each(['DB_PASS: ', 'auth=', 'パスワード: ', 'session: "', "login('DB_PASS', "])(
+      'masks the value after %j in a report that holds another',
+      (name) => {
+        const written = {
+          summary: 'password: Kx7hunter22q',
+          risks: [
+            name.endsWith(', ') ? `${name}'staplehorse')` : `${name}staplehorse`,
+            'auth: 期限切れの検査は未確認',
+          ],
+        };
+        const sent = sendableTeamText(JSON.stringify(written));
+        expect(sent).not.toMatch(/staple|hunter22/u);
+        expect(sent).toContain('auth: 期限切れの検査は未確認');
+      },
+    );
+
+    it.each([
+      ['postgres://admin:staplehorse@db/app', 'staplehorse'],
+      ['Authorization: Bearer staplehorseabc', 'staplehorseabc'],
+      ['Cookie: sid=staplehorse', 'staplehorse'],
+      ['API_TOKEN=abcd1234 curl -u admin:staplehorse h', 'staplehorse'],
+      ['DB_PASSWORD=staplehorse', 'StapleHorse'],
+    ])('masks what %s gave away in the other fields', (summary, again) => {
+      const sent = sendableTeamText(JSON.stringify({ summary, risks: [`${again} を変える`] }));
+      expect(sent).not.toMatch(/staple/iu);
+      expect(sent).toContain('を変える');
+    });
+
+    it('takes a report of very many values', () => {
+      const summary = Array.from({ length: 24_000 }, (_, i) => `password: k${i}zz${i}q`).join('\n');
+      const sent = sendableTeamText(
+        JSON.stringify({ status: 'completed', summary, risks: ['k9zz9q'] }),
+      );
+      expect(sent).not.toMatch(/k\d+zz/u);
+      expect(sent).toContain('"status":"completed"');
     });
 
     it('keeps a report whose summary ends with a name', () => {
@@ -527,6 +607,30 @@ describe('a tool result carried by the next API send', () => {
         ok: true,
         result,
       });
+    });
+
+    it('masks the password of a user argument in what a command printed', () => {
+      const stdout = 'API_TOKEN=Kx7hunter22q\ncurl -u admin:staplehorse https://example.com\n';
+      const output = formatProviderToolResult('openai', 'exec_command', { stdout });
+      expect(output).not.toMatch(/hunter22|staple/u);
+      expect(output).toContain('https://example.com');
+    });
+
+    it.each([
+      'curl -uadmin:staplehorse h',
+      'curl -su admin:staplehorse h',
+      "curl -u 'admin':'staplehorse' h",
+      'curl -u "admin:two staplehorse" h',
+      'curl -u \\\n  admin:staplehorse h',
+      'mysql -u root -pstaplehorse db',
+      'sshpass -p staplehorse ssh h',
+      'docker login -u admin -p staplehorse',
+      'redis-cli -h db -a staplehorse',
+    ])('masks the password of %j in what a command printed', (line) => {
+      const stdout = `API_TOKEN=Kx7hunter22q\n${line}\n`;
+      expect(formatProviderToolResult('openai', 'exec_command', { stdout })).not.toContain(
+        'staple',
+      );
     });
 
     it('says so when a command shows less than it printed', () => {

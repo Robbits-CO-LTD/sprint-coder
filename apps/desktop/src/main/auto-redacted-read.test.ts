@@ -10,6 +10,7 @@ import { FileRevisionRegistry } from './file-revision';
 import { IpcRouter } from './ipc';
 import { PermissionBroker } from './permission-broker';
 import { ManagedCodingHarness } from './provider-workspace-tools';
+import { formatProviderToolResult } from './provider-tool-result';
 import type { ToolAuthorizationDecision, ToolAuthorizationRequest } from './tool-broker';
 
 vi.mock('electron', () => ({
@@ -63,6 +64,7 @@ async function setup(preset: AccessPreset, caller: 'leader' | 'worker') {
   const audits: { reason: string }[] = [];
   const autoRows: unknown[] = [];
   const cards: unknown[] = [];
+  const plans: unknown[] = [];
   const managedWorkerCall = new Map<string, unknown>();
   const router = Object.create(IpcRouter.prototype) as Router;
   Object.assign(router, {
@@ -112,6 +114,7 @@ async function setup(preset: AccessPreset, caller: 'leader' | 'worker') {
     workspaceFor: () => workspace,
     rootIdentityFor: () => undefined,
     policyEpochFor: () => 1,
+    accessPresetFor: () => preset,
     authorizer: async (request, control) => {
       const decision = await coordinator.authorizeTool(request, control);
       await beforeRun?.();
@@ -121,7 +124,8 @@ async function setup(preset: AccessPreset, caller: 'leader' | 'worker') {
       turnWorkspaceSetFor: () => workspace,
       turnRootMutationBindingsFor: () => new Map(),
       revisions: new FileRevisionRegistry(),
-      apply: async () => {
+      apply: async (request) => {
+        plans.push(request.plan);
         throw new Error('no edit in this test');
       },
       policyEpochFor: () => 1,
@@ -139,10 +143,22 @@ async function setup(preset: AccessPreset, caller: 'leader' | 'worker') {
     audits,
     autoRows,
     cards,
+    plans,
     onAuthorized: (action: () => Promise<void>) => {
       beforeRun = action;
     },
     write: (path: string, content: string) => writeFile(join(root, path), content),
+    patch: (path: string, oldText: string, newText: string) => {
+      const callId = `call-${(calls += 1)}`;
+      if (caller === 'worker')
+        managedWorkerCall.set(JSON.stringify([context.turnId, callId]), { workspace });
+      return harness.broker.dispatch({
+        ...context,
+        callId,
+        providerName: 'apply_patch',
+        input: { path, edits: [{ oldText, newText }] },
+      });
+    },
     read: (path: string) => {
       const callId = `call-${(calls += 1)}`;
       if (caller === 'worker')
@@ -174,6 +190,63 @@ describe.each(['leader', 'worker'] as const)('reading a file with a secret (%s)'
     expect(main.autoRows).toEqual([
       expect.objectContaining({ source: 'narrow_allow', decision: 'allow' }),
     ]);
+  });
+
+  const LETTERS = 'staplehorse';
+  it.each([
+    ['a.sh', `API_TOKEN=Kx7hunter22q\ncurl -u admin:${LETTERS} https://example.com\n`],
+    ['a.py', `token = "Kx7hunter22q"\np.add_argument("--db", default="${LETTERS}")\n`],
+    ['a.ts', `const token = "Kx7hunter22q";\nclient.login("admin", "${LETTERS}");\n`],
+    ['a.yml', `token: Kx7hunter22q\nrun: curl -u admin:${LETTERS} x\n`],
+    ['a.md', `token: Kx7hunter22q\n\nLog in as admin / ${LETTERS}.\n`],
+  ])('sends no value of letters alone from %s', async (path, text) => {
+    const main = await setup('auto', caller);
+    await main.write(path, text);
+    const result = await main.read(path);
+    expect(main.cards).toEqual([]);
+    expect(result).toMatchObject({ redacted: true });
+    for (const provider of ['openai', 'ollama', 'codex']) {
+      const sent = formatProviderToolResult(provider, 'read_file', result);
+      expect(sent).not.toMatch(/staplehorse|hunter22/u);
+    }
+  });
+
+  it('gives no value back where an edit misses, and takes no mask', async () => {
+    const main = await setup('auto', caller);
+    await main.write(
+      'a.ts',
+      `const token = "Kx7hunter22q";\nopen(server, options, retries);\nlogin("${LETTERS}");\nrun();\n`,
+    );
+    const missed = await main
+      .patch('a.ts', 'open(server, options, retries);\nlogin("[REDACTED]");', 'run();')
+      .catch((error: unknown) => error as Error);
+    expect((missed as Error).message).toContain('編集範囲から外して');
+    expect((missed as Error).message).not.toContain(LETTERS);
+    await expect(main.patch('a.ts', 'run();', 'login("[REDACTED]");')).rejects.toThrow(
+      '書き込もうとしたため、変更していません',
+    );
+    await expect(main.patch('a.ts', 'run();', 'stop();')).rejects.toThrow('no edit in this test');
+  });
+
+  it('edits what the copy shows, and keeps the values in the file', async () => {
+    const main = await setup('auto', caller);
+    const text = `const token = "Kx7hunter22q";\nlogin(token, "${LETTERS}");\nretry(user, limit);\n`;
+    await main.write('a.ts', text);
+    const { content } = await main.read('a.ts');
+    const line = String(content).split('\n')[2]!;
+    await main.patch('a.ts', line, 'retry(user, limit, delay);').catch(() => undefined);
+    expect(main.cards).toEqual([]);
+    expect(JSON.stringify(main.plans)).toContain(
+      JSON.stringify(text.replace('limit', 'limit, delay')).slice(1, -1),
+    );
+  });
+
+  it('still gives the copy the person allowed under Full', async () => {
+    const main = await setup('full', caller);
+    await main.write('a.ts', `const token = "Kx7hunter22q";\nlog("${LETTERS}");\n`);
+    expect((await main.read('a.ts'))['content']).toBe(
+      `const token = [REDACTED];\nlog("${LETTERS}");\n`,
+    );
   });
 
   it('adds no note to a file that only declares a password', async () => {

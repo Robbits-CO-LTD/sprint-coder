@@ -288,6 +288,12 @@ function isNamedType(text: string, from: number): boolean {
 /** Whether some line leaves a string, a comment or markup open, so that a later line may be text. */
 function holdsText(text: string, path: string): boolean {
   if (/\.(?:[jt]sx|js)$/iu.test(path)) return true;
+  // The marks of a template inside another are even on each line, and so may be those around `<'a>`.
+  if (
+    /`[^`\n]*\$\{[^}`\n]*`/u.test(text) ||
+    (/\.rs$/iu.test(path) && /<'\w+>\("[^"\n]*'/u.test(text))
+  )
+    return true;
   let comment = false;
   return text.split('\n').some((line) => {
     // A line that starts with `*` shows by itself that it is part of a comment.
@@ -555,6 +561,15 @@ const CODE_ID = /^[-_:]*(?:[A-Za-z]+|\d+|\w{1,3})(?:[-_:]+(?:[A-Za-z]+|\d+|\w{1,
 const NAME_AFTER = /^(?:["'`]?\]?[ \t]*(?:=>|[:=](?!=)[ \t]*[^\s"'`])|\(|\.[a-z][a-z0-9]{0,4}\b)/u;
 /** A password with a `/` in it, which the rule for URLs takes for the start of a path. */
 const URL_PASSWORD = /:\/\/[^\s/@:"'`]{1,256}:(?!\d{1,5}[/?#])[^\s@"'`]{1,256}@/gu;
+/** `curl -u admin:x`: what follows the user is a password whatever it looks like. */
+const USER = String.raw`((?<![\w-])(?:-[A-Za-z]{0,8}u|--(?:proxy-)?user(?=[\s=\\]))(?:[ \t=]|\\\r?\n){0,80}`;
+const USER_ARGUMENTS = [
+  new RegExp(String.raw`${USER}(["'])[^\s:"'[]{1,256}:)[^"'\n]+(?=\2)`, 'gu'),
+  new RegExp(String.raw`${USER}["']?[^\s:"'[]{1,256}["']?:["']?)[^\s"']+`, 'gu'),
+];
+/** The same for the tools that take the password alone. */
+const PASSWORD_ARGUMENT =
+  /(\b(?:(?:mysql\w*|mariadb)[ \t][^\n|;&]{0,200}?(?<=\s)-p|sshpass[ \t]+-p[ \t]*|docker login[ \t][^\n|;&]{0,200}?(?<=\s)-p[ \t]*|redis-cli[ \t][^\n|;&]{0,200}?(?<=\s)-a[ \t]+)["']?)[^\s"']+/gu;
 const LITERAL = /(?<=(["'`]))[\w:@!#$%^&*+=~?-]{8,128}(?=\1)/gu;
 const RUN = new RegExp(`${INTEGRITY}|[\\w-]{8,}`, 'gu');
 
@@ -576,6 +591,9 @@ export function maskLikelyValues(text: string, code: boolean): string {
   };
   const masked = text
     .replace(URL_PASSWORD, '://[REDACTED]@')
+    .replace(USER_ARGUMENTS[0]!, '$1[REDACTED]')
+    .replace(USER_ARGUMENTS[1]!, '$1[REDACTED]')
+    .replace(PASSWORD_ARGUMENT, '$1[REDACTED]')
     .replace(LITERAL, (value, _quote, index: number) =>
       mask(value, CODE_ID, text.slice(index + value.length, index + value.length + 40)),
     );
@@ -583,6 +601,30 @@ export function maskLikelyValues(text: string, code: boolean): string {
   return masked.replace(RUN, (value, index: number) =>
     mask(value, undefined, masked.slice(index + value.length, index + value.length + 40)),
   );
+}
+
+/** A file, which a sentence may name after a word such as `token:`. */
+export const FILE_PATH = /^[\w@.-]+(?:\/[\w@.-]+)+\.[a-z]{1,5}$/iu;
+const QUOTED_AFTER_NAME = new RegExp(
+  `(${WIDE_NAME}["'\`)\\]]{0,2}\\s?(?:=>|[,({:=])?\\s?)(["'\`])[^"'\`\\n]{4,}\\2`,
+  'gu',
+);
+
+/**
+ * For a sentence beside one that held a secret: only the first word after a wide name, or all of a
+ * quoted one, so that `auth: 期限切れの検査は未確認` stays.
+ */
+export function maskNamedWords(text: string): string {
+  const base = maskLikelyValues(text, false).replace(QUOTED_AFTER_NAME, '$1$2[REDACTED]$2');
+  const words = findCredentialLabels(base, 'model', '', true, WIDE_LABELS)
+    .filter(({ harmless }) => !harmless)
+    .map((label) => {
+      const word = at(/["'`]?[!-~]*[\w!#$%&*+=?@^~-]/uy, base, label.at) ?? '';
+      const kept = word.length < 4 || word.includes('[REDACTED') || FILE_PATH.test(word);
+      return { ...label, end: label.at + (kept ? 0 : word.length) };
+    })
+    .filter(({ at: from, end }) => end > from);
+  return maskValues(base, merge(words));
 }
 
 /**

@@ -7,10 +7,10 @@ import {
   isStopped,
   mapStrings,
   maskFields,
+  maskTeamTexts,
   redactForSend,
-  sendableTeamText,
 } from './provider-disclosure-classifier';
-import { maskLikelyValues, type CredentialText } from './code-credential-values';
+import type { CredentialText } from './code-credential-values';
 import { joinParts, partsOf, type PreparedContext } from './context-ledger';
 import {
   isModelTextTool,
@@ -62,7 +62,7 @@ export function sendable(toolName: string | undefined, content: string): string 
   if (!stopped(content)) return content;
   try {
     const parsed: unknown = JSON.parse(content);
-    for (const mask of isModelTextTool(toolName) ? [maskModelTexts, maskPlain] : [maskPlain]) {
+    for (const mask of isModelTextTool(toolName) ? [maskTeamTexts, maskPlain] : [maskPlain]) {
       const masked = JSON.stringify(marked(parsed, mask(parsed)));
       if (!stopped(masked)) return masked;
     }
@@ -84,25 +84,6 @@ const maskPlain = (value: unknown): unknown => maskFields(value, 'plain');
 /** The model is told that a result is not whole: a mask may stand for all that followed a value. */
 const marked = (value: unknown, masked: unknown): unknown =>
   masked === value || !isRecord(masked) ? masked : { ...masked, outputRedacted: true };
-
-/**
- * What models wrote, each text by itself: a value in one report must not take along what another
- * Worker reported. Only the value itself goes from the other texts too.
- */
-function maskModelTexts(value: unknown): unknown {
-  const values = new Set<string>();
-  const masked = mapStrings(value, (text) => {
-    const sent = sendableTeamText(text);
-    if (sent !== text)
-      for (const [word] of text.matchAll(/[\w-]{8,}/gu))
-        if (!sent.includes(word) && maskLikelyValues(word, false) !== word) values.add(word);
-    return sent;
-  });
-  if (JSON.stringify(masked) === JSON.stringify(value)) return value;
-  return mapStrings(masked, (text) =>
-    [...values].reduce((rest, word) => rest.replaceAll(word, '[REDACTED]'), text),
-  );
-}
 
 export function formatProviderToolResult(
   providerId: string,
@@ -192,7 +173,7 @@ function formatToolResult(
     return JSON.stringify({ ok: true, result: mapFileText(result, carriedFileText) });
   // Each text is masked before it is escaped: inside JSON, `\\"` hides where a quoted value ends.
   const plain: unknown = JSON.parse(JSON.stringify({ ok: true, result }));
-  const mask = isModelTextTool(toolName) ? maskModelTexts : maskPlain;
+  const mask = isModelTextTool(toolName) ? maskTeamTexts : maskPlain;
   return JSON.stringify(marked(plain, mask(plain)));
 }
 
