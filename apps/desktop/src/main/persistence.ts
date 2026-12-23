@@ -13,6 +13,8 @@ import {
   TEAM_CHECK_IN_TURN_LIMIT,
   teamAutoContinueGuidance,
 } from './team-auto-continue-guidance';
+import { TeamMailStore } from './team-mail-store';
+import { TEAM_MESSAGE_MIGRATION } from './team-message-migration';
 import { UNVERIFIED_EVIDENCE_PREFIX, unverifiedCriteriaOf } from './team-worker-criteria';
 import { goalResumeText } from './goal-resume';
 import { goalReportSchema, type GoalReport, PROJECT_FOLDER_LIMIT } from '@sprint-coder/contracts';
@@ -5124,6 +5126,7 @@ const migrations = [
       ALTER TABLE team_executions ADD COLUMN overdue_told_at TEXT;
     `,
   },
+  TEAM_MESSAGE_MIGRATION,
 ];
 
 /**
@@ -6531,6 +6534,8 @@ export interface PersistenceClient {
     started: StartedTurn | null;
     activitySeq: number;
   };
+  /** 連絡の種類・既読と、見張りの記録。 */
+  readonly teamMail: TeamMailStore;
   /** 自動の続きを保留にする。`keepExisting` は、先に入っている理由を残す。 */
   holdTeamAutoContinue(
     taskId: string,
@@ -7691,6 +7696,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
   }
   private readonly openedAt = new Date().toISOString();
   private readonly db: Database.Database;
+  private mailStore: TeamMailStore | null = null;
   // Older builds parse the entire Task history when resolving an approval. Keep
   // display details only for a live Turn; its durable rows use the existing stage.
   private readonly liveProgress = new Map<
@@ -17445,6 +17451,17 @@ ${stopNotice}`,
     );
   }
 
+  get teamMail(): TeamMailStore {
+    return (this.mailStore ??= new TeamMailStore(this.db));
+  }
+
+  private needsLeader(team: TeamRow): boolean {
+    return (
+      this.teamMail.untoldQuestions(team.id, team.leader_agent_id).length > 0 ||
+      this.teamMail.untoldStalls(team.id, team.leader_agent_id).length > 0
+    );
+  }
+
   getTeamAutoContinueStatus(taskId: string): TeamAutoContinueStatus {
     const idle: TeamAutoContinueStatus = {
       state: 'idle',
@@ -17474,6 +17491,7 @@ ${stopNotice}`,
         hold: team.auto_continue_hold,
         pending: true,
         goalWaitingSince: task.goal_updated_at,
+        ...(this.needsLeader(team) ? { overdue: true as const } : {}),
       };
     if (!this.getTeamAutoContinueEnabled()) return idle;
     // 動いている Turn・待ち行列が先。続きの無い Goal（一時停止・失敗など）は動かさず、担当の結果の
@@ -17493,7 +17511,10 @@ ${stopNotice}`,
       return idle;
     // 上限で止まった物だけが残る時は、利用者の番。Leader を起こしても、上げられず、続けられない。
     const settled = this.pendingLeaderOutcomes(team).some(({ limited }) => !limited);
-    const late = this.untoldOverdueExecutions(team.id, team.leader_agent_id).length > 0;
+    // 担当が動いていても起こす理由。見込みの超過・担当からの質問・声をかけても動きが無い担当。
+    const late =
+      this.untoldOverdueExecutions(team.id, team.leader_agent_id).length > 0 ||
+      this.needsLeader(team);
     const pending = settled || late;
     if (team.auto_continue_hold !== null)
       return { ...idle, state: 'held', hold: team.auto_continue_hold, pending };
@@ -17502,9 +17523,14 @@ ${stopNotice}`,
     const turns = this.db
       .prepare(
         `SELECT t.*, ${AUTO_STARTED_TURN_SQL} AS auto_started,
-           t.origin IS 'team_wake' AND EXISTS (
-             SELECT 1 FROM team_executions e
-             WHERE e.team_id = ? AND e.overdue_told_at = t.created_at
+           t.origin IS 'team_wake' AND (
+             EXISTS (
+               SELECT 1 FROM team_executions e
+               WHERE e.team_id = ?
+                 AND (e.overdue_told_at = t.created_at OR e.stalled_told_at = t.created_at)
+             ) OR EXISTS (
+               SELECT 1 FROM team_messages q WHERE q.team_id = ? AND q.told_at = t.created_at
+             )
            ) AS check_in
          FROM turns t
          JOIN messages m ON m.id = t.user_message_id AND m.author = 'user'
@@ -17513,6 +17539,7 @@ ${stopNotice}`,
       )
       .all(
         GOAL_AUTO_CONTINUE_REQUEST,
+        team.id,
         team.id,
         taskId,
         TEAM_AUTO_CONTINUE_TURN_LIMIT + TEAM_CHECK_IN_TURN_LIMIT,
@@ -17574,6 +17601,13 @@ ${stopNotice}`,
       if (status.goalWaitingSince !== null) {
         const goalTurnId = this.getTaskRow(taskId).goal_turn_id;
         const goal = goalTurnId === null ? null : this.continueGoalAfterTurn(taskId, goalTurnId);
+        const goalTeam = this.teamRowForTask(taskId);
+        if (goal?.started && goalTeam !== null)
+          this.teamMail.markTold(
+            goalTeam.id,
+            goalTeam.leader_agent_id,
+            this.getTurnCreatedAt(taskId, goal.started.turnId),
+          );
         return { status, started: goal?.started ?? null, activitySeq };
       }
       const started = this.startTurnInTransaction(
@@ -17588,12 +17622,11 @@ ${stopNotice}`,
       );
       // Turn の時刻で残すので、どの Turn が知らせたかが分かる。その Turn が失敗しても、同じ仕事では起こさない。
       const team = this.teamRowForTask(taskId);
-      if (status.overdue === true && team !== null)
-        this.takeOverdueTeamExecutions(
-          team.id,
-          team.leader_agent_id,
-          this.getTurnCreatedAt(taskId, started.turnId),
-        );
+      if (status.overdue === true && team !== null) {
+        const toldAt = this.getTurnCreatedAt(taskId, started.turnId);
+        this.takeOverdueTeamExecutions(team.id, team.leader_agent_id, toldAt);
+        this.teamMail.markTold(team.id, team.leader_agent_id, toldAt);
+      }
       return { status, started, activitySeq };
     })();
   }
@@ -23225,12 +23258,24 @@ ${stopNotice}`,
     const unverified = [...this.listUnverifiedTeamCriteria(team.id)]
       .filter(([id]) => recent.has(id) || outcomes.some((outcome) => outcome.id === id))
       .map(([id, criteria]) => ({ id, count: criteria.length }));
+    // 案内は知らせた記録の前に作るので、まだの物も並べる。ここへ来るのは、アプリが始めた Turn
+    // （起こした Turn と、Goal の続き）だけ。知らせた後に作り直す時は、Turn の時刻で拾う。
+    const told = this.teamMail.toldAt(team.id, this.getTurnCreatedAt(taskId, turnId));
+    const attention = {
+      questions: [
+        ...told.questions,
+        ...this.teamMail.untoldQuestions(team.id, team.leader_agent_id),
+      ],
+      stalled: [...told.stalled, ...this.teamMail.untoldStalls(team.id, team.leader_agent_id)],
+    };
     return this.isTeamWakeTurn(taskId, turnId) ||
       outcomes.length > 0 ||
       working > 0 ||
       overdue.length > 0 ||
-      unverified.length > 0
-      ? teamAutoContinueGuidance(outcomes, working, overdue, unverified)
+      unverified.length > 0 ||
+      attention.questions.length > 0 ||
+      attention.stalled.length > 0
+      ? teamAutoContinueGuidance(outcomes, working, overdue, unverified, attention)
       : null;
   }
 

@@ -98,6 +98,8 @@ function executionGist(execution: Execution) {
         ? undefined
         : isolation.phase,
     stoppedByLimit: limit?.stopped?.kind,
+    awaitingAnswer: execution.awaitingAnswer,
+    noMovement: execution.noMovement,
   });
 }
 
