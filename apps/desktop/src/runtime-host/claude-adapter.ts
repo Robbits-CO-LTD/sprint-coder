@@ -378,6 +378,7 @@ export class ClaudeRuntimeAdapter {
     void writeScope;
     const normalizer = new ClaudeJsonlNormalizer(
       claudeExpectedCapabilities(teamMcpArgs?.toolNames),
+      (usage) => emit({ type: 'usage', usage }),
     );
     const executable = this.cli?.executable ?? resolveClaudeCommand('claude');
     if (windowsCliExecutableMissing(executable, 'claude')) {

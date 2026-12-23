@@ -42,6 +42,7 @@ import {
   type RuntimeTeamMcpOption,
   type RuntimeWorkspaceSet,
 } from './protocol';
+import { grokTokenCounts, RuntimeUsageMeter } from './runtime-usage';
 
 type Emit = (event: RuntimeCanonicalEvent) => void;
 type Fail = (error: PublicError, diagnostic?: RuntimeFailureDiagnostic) => void;
@@ -864,7 +865,14 @@ export class GrokRuntimeAdapter {
           { sessionId, prompt: [{ type: 'text', text: payload }] },
           // The Turn's own deadline bounds the prompt, and only when there is one.
           null,
-          (value, frame) => trace.observePromptResult(value, frame),
+          (value, frame) => {
+            trace.observePromptResult(value, frame);
+            // Read before the checks below, which can still fail this Turn.
+            if (!failed && !control.canceled)
+              new RuntimeUsageMeter((usage) => emit({ type: 'usage', usage })).update(
+                grokTokenCounts(value),
+              );
+          },
         );
         const result = grokChecked('prompt_result_invalid', () => grokRecord(prompted));
         if (failed || control.canceled) return;

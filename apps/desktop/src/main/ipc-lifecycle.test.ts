@@ -112,6 +112,7 @@ it.each([false, true])(
     const policyCleanups = new Map([['task-1', { epoch: 3, confirm: vi.fn() }]]);
     const disposeGraphSources = vi.fn();
     const disposeExternalAcp = vi.fn(async () => undefined);
+    const saveRunningUsage = vi.fn();
     const fullAccessConfirmation = new FullAccessConfirmation();
     let confirmationSignal: AbortSignal | undefined;
     const pendingConfirmation = fullAccessConfirmation.confirm((signal) => {
@@ -132,6 +133,7 @@ it.each([false, true])(
       fullAccessConfirmation,
       closeAllPorts: vi.fn(),
       graphSourceMonitor: { dispose: disposeGraphSources },
+      teamCoordinator: { saveRunningUsage },
       externalAcpRuntimes: [{ dispose: disposeExternalAcp }, { dispose: disposeExternalAcp }],
     };
     for (const key of [
@@ -176,6 +178,8 @@ it.each([false, true])(
       text: 'safe tail\n',
       truncated: false,
     });
+    // What the Workers used is kept before a subsystem can hold up or fail the quit.
+    expect(saveRunningUsage).toHaveBeenCalledTimes(1);
     resumeDisposal();
     expect(await disposalOutcome).toBe(tailFails ? streamFailure : null);
     expect(providerAbort.signal.aborted).toBe(true);
@@ -183,6 +187,7 @@ it.each([false, true])(
     await expect(pendingConfirmation).resolves.toBe(false);
     await expect(fullAccessConfirmation.confirm(async () => true)).resolves.toBe(false);
     expect(dispose).toHaveBeenCalledTimes(10);
+    expect(saveRunningUsage).toHaveBeenCalledTimes(2);
     expect(disposeApprovals).toHaveBeenCalledTimes(1);
     expect(disposeGraphSources).toHaveBeenCalledTimes(1);
     expect(disposeExternalAcp).toHaveBeenCalledTimes(2);

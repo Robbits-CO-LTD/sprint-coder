@@ -647,3 +647,24 @@ describe('a long Grok Turn', () => {
     ]);
   });
 });
+
+describe('Grok usage of the prompt result', () => {
+  const usage = { inputTokens: 50, cachedReadTokens: 30, outputTokens: 4 };
+  it.each([
+    ['a completed Turn', 'end_turn', { usage }, 1, 0],
+    ['a Turn its stop reason fails', 'max_tokens', { usage }, 1, 1],
+    ['a result without usage', 'end_turn', {}, 0, 0],
+    ['a result with malformed usage', 'end_turn', { usage: { inputTokens: 'x' } }, 0, 0],
+  ] as const)('reports it for %s', async (_label, stopReason, meta, reports, failed) => {
+    const turn = await startTurn();
+    await turn.waitForPrompt();
+    turn.deliver(chunk('answer'));
+    turn.deliver(turn.promptReply({ result: { stopReason, _meta: meta } }));
+    await turn.settled();
+    const seen = turn.events.flatMap((event) => (event.type === 'usage' ? [event.usage] : []));
+    expect(seen).toHaveLength(reports);
+    if (reports === 1)
+      expect(seen[0]).toMatchObject({ inputTokens: 20, cacheReadTokens: 30, outputTokens: 4 });
+    expect(turn.failures).toHaveLength(failed);
+  });
+});

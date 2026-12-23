@@ -121,6 +121,36 @@ it('cancels the unanswered cards before a CLI Turn that ended moves to synthesiz
   expect(handleRuntimeFailure).not.toHaveBeenCalled();
 });
 
+it('goes on with a CLI Turn that reports its usage', async () => {
+  const { router } = fixture();
+  const changeStage = vi.fn(() => ({ type: 'stage.changed' }));
+  const handleRuntimeFailure = vi.fn();
+  const publish = vi.fn();
+  Object.assign(router, {
+    turnApprovals: { cancelTurn: vi.fn() },
+    persistence: { changeStage },
+    publish,
+    handleRuntimeFailure,
+  });
+  router.handleRuntimeEvent('codex', 'task', 'turn', {
+    type: 'usage',
+    usage: {
+      inputTokens: 1,
+      outputTokens: 1,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      reasoningTokens: null,
+      providerCost: null,
+      source: 'runtime_observed',
+    },
+  });
+  router.handleRuntimeEvent('codex', 'task', 'turn', { type: 'stage', stage: 'executing' });
+  await vi.waitFor(() => expect(publish).toHaveBeenCalledOnce());
+  // An event with no branch of its own is taken for the end of the Turn.
+  expect(changeStage).toHaveBeenCalledExactlyOnceWith('task', 'turn', 'executing');
+  expect(handleRuntimeFailure).not.toHaveBeenCalled();
+});
+
 it('checks captured watcher-group validity before reading files after replace, release or dispose', () => {
   const { resources, router, pushFileEdit } = fixture();
   const callbacks: Array<(path: string) => void> = [];

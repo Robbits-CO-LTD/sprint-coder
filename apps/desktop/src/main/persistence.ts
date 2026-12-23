@@ -925,6 +925,7 @@ type TeamAttemptRow = {
   resolved_model: string | null;
   resolution_json: string | null;
   provider_usage_json: string | null;
+  tool_call_count: number | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -5059,6 +5060,15 @@ const migrations = [
         );
     `,
   },
+  {
+    // 試行で実際に使った道具の回数。NULL は「不明」で、0 回とは違う。
+    version: 118,
+    checksum: 'team-attempt-tool-call-count-v118',
+    sql: `
+      ALTER TABLE team_attempts ADD COLUMN tool_call_count INTEGER
+        CHECK (tool_call_count IS NULL OR tool_call_count >= 0);
+    `,
+  },
 ];
 
 /**
@@ -5583,7 +5593,10 @@ export type TeamAttemptRecord = Readonly<{
   startReason: TeamAttemptStartReason;
   lastProgressAt: string | null;
   resolution: ExecutionResolution;
+  /** 実際に報告された tokens。null は「不明」。失敗・中断した試行では、そこまでの分。 */
   providerUsage: NormalizedProviderUsage | null;
+  /** 実際に始めた道具の回数。null は「不明」。 */
+  toolCallCount: number | null;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -6112,6 +6125,11 @@ export interface PersistenceClient {
     resolution: ExecutionResolution | undefined,
     usage: NormalizedProviderUsage | undefined,
   ): TeamAttemptRecord;
+  /** 試行で分かった使用量を残す。記録だけで、上限の計算には使わない。null の項目は今の値を保つ。 */
+  recordTeamAttemptUsage(
+    attemptId: string,
+    observed: { providerUsage: NormalizedProviderUsage | null; toolCallCount: number | null },
+  ): void;
   /**
    * Mission ではない再開待ちの実行を、もう一度待ち行列に戻す。状態を同じ DB 処理の中で確かめるので、
    * 二重に押されても 1 回しか戻らない。
@@ -13842,6 +13860,26 @@ export class SqlitePersistenceClient implements PersistenceClient {
     return this.getTeamAttempt(attemptId);
   }
 
+  recordTeamAttemptUsage(
+    attemptId: string,
+    observed: { providerUsage: NormalizedProviderUsage | null; toolCallCount: number | null },
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE team_attempts
+         SET provider_usage_json = COALESCE(?, provider_usage_json),
+             tool_call_count = COALESCE(?, tool_call_count)
+         WHERE id = ?`,
+      )
+      .run(
+        observed.providerUsage === null
+          ? null
+          : JSON.stringify(normalizedProviderUsageSchema.parse(observed.providerUsage)),
+        observed.toolCallCount,
+        attemptId,
+      );
+  }
+
   recoverInterruptedTeamExecutions(now: string): number {
     return this.db.transaction(() => {
       // These session Turns are terminal, so interruptActiveTurns cannot cancel their cards.
@@ -14672,12 +14710,13 @@ export class SqlitePersistenceClient implements PersistenceClient {
 
   getTeamUsageTotals(teamId: string): TeamUsageTotals {
     this.getTeam(teamId);
-    return this.usageTotals('team_id', teamId);
+    // 1 回の実行は、Team の行と担当の行の両方に同じ量を予約する。足すのは Team の行だけ。
+    return this.usageTotals('team', teamId);
   }
 
   getWorkerUsageTotals(agentId: string): TeamUsageTotals {
     this.getAgent(agentId);
-    return this.usageTotals('agent_id', agentId);
+    return this.usageTotals('worker', agentId);
   }
 
   createTeamDelivery(input: { messageId: string; now: string }): TeamDeliveryRecord {
@@ -24844,16 +24883,17 @@ ${stopNotice}`,
     return { committed: row.committed, reserved: row.reserved };
   }
 
-  private usageTotals(column: 'team_id' | 'agent_id', value: string): TeamUsageTotals {
+  private usageTotals(scope: 'team' | 'worker', id: string): TeamUsageTotals {
     const rows = this.db
       .prepare(
         `SELECT kind, COALESCE(SUM(COALESCE(settled_amount, amount)), 0) AS total
          FROM team_budget_reservations
-         WHERE ${column} = ? AND state = 'settled'
+         WHERE ${scope === 'team' ? 'team_id' : 'agent_id'} = ? AND scope = ?
+           AND state = 'settled'
            AND kind IN ('costCents', 'tokens', 'timeMs', 'toolCalls')
          GROUP BY kind`,
       )
-      .all(value) as { kind: BudgetKind; total: number }[];
+      .all(id, scope) as { kind: BudgetKind; total: number }[];
     const totals: TeamUsageTotals = { costCents: 0, tokens: 0, timeMs: 0, toolCalls: 0 };
     const mutable = totals as {
       costCents: number;
@@ -26039,6 +26079,7 @@ function toTeamAttempt(row: TeamAttemptRow): TeamAttemptRecord {
       row.provider_usage_json === null
         ? null
         : normalizedProviderUsageSchema.parse(JSON.parse(row.provider_usage_json)),
+    toolCallCount: row.tool_call_count,
     createdAt: row.created_at,
     startedAt: row.started_at,
     finishedAt: row.finished_at,

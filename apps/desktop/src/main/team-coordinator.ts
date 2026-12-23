@@ -143,6 +143,7 @@ export type TeamResultReadSource = Readonly<{
   integratedHead: string;
 }>;
 import { WORKER_ACTIVITY_LOG_LIMIT, workerActivityEntry } from './worker-activity-log';
+import { TeamAttemptUsageRecorder } from './worker-usage';
 import {
   desktopControlTeamCursors,
   desktopControlWorker,
@@ -228,6 +229,8 @@ export type WorkerActivityEvent =
   | { type: 'outputDelta'; text: string }
   | { type: 'reasoningPresence'; active: boolean }
   | { type: 'fileChange'; changes: { path: string; kind: 'add' | 'update' | 'delete' }[] }
+  /** What this `execute` call really used so far; see `WorkerObservedUsage`. Not progress. */
+  | { type: 'usage'; toolCalls: number; providerUsage?: NormalizedProviderUsage }
   | { type: 'completed' }
   | { type: 'failed'; error: string }
   | { type: 'canceled'; reason: string };
@@ -641,6 +644,7 @@ export class TeamCoordinator {
     string,
     { lastPublishedAt: number; pending: ReturnType<typeof setTimeout> | null }
   >();
+  private readonly runningUsage = new Set<TeamAttemptUsageRecorder>();
   private readonly executionScheduler: TeamExecutionScheduler;
   private readonly integrationScheduler: TeamIntegrationScheduler;
 
@@ -683,6 +687,11 @@ export class TeamCoordinator {
       (teamId) => this.persistence.getTeam(teamId).policy.maxConcurrentExecutions,
     );
     this.executionScheduler.holdWhile((job) => this.isStopping(job.teamId, job.workerId));
+  }
+
+  /** Keeps what the running Workers used so far, for a quit that does not wait for them to end. */
+  saveRunningUsage(): void {
+    for (const recorder of this.runningUsage) recorder.save();
   }
 
   /** Settings > Team changed the app-wide limit: a higher one may admit queued work now. */
@@ -789,7 +798,7 @@ export class TeamCoordinator {
     teamId: string,
     workerId: string,
     teamTaskId: string,
-    event: WorkerActivityEvent,
+    event: Exclude<WorkerActivityEvent, { type: 'usage' }>,
   ): void {
     const terminal =
       event.type === 'completed' || event.type === 'failed' || event.type === 'canceled';
@@ -6521,6 +6530,11 @@ export class TeamCoordinator {
         seq,
       );
       const changedFiles = new Set<string>();
+      const usageRecorder =
+        attemptId === undefined
+          ? undefined
+          : new TeamAttemptUsageRecorder(this.persistence, attemptId);
+      if (usageRecorder !== undefined) this.runningUsage.add(usageRecorder);
       try {
         // Enter running before invoking the runtime so adapters that do not emit the optional
         // accepted event still follow the durable task lifecycle. An accepted event is then an
@@ -6543,6 +6557,10 @@ export class TeamCoordinator {
               signal,
               onApprovalWait,
               onEvent: (event) => {
+                if (event.type === 'usage') {
+                  usageRecorder?.observe(event);
+                  return;
+                }
                 observe(event);
                 const direct = this.directOwners.get(worker.id);
                 if (
@@ -6586,7 +6604,7 @@ export class TeamCoordinator {
           simulated: result.simulated === true,
           usage: result.usage,
           resolution: result.resolution,
-          providerUsage: result.providerUsage,
+          providerUsage: usageRecorder?.providerUsage() ?? result.providerUsage,
           changedFiles: [...changedFiles],
         };
       } catch (error) {
@@ -6612,6 +6630,11 @@ export class TeamCoordinator {
         )
           break;
         break;
+      } finally {
+        if (usageRecorder !== undefined) {
+          usageRecorder.finish();
+          this.runningUsage.delete(usageRecorder);
+        }
       }
     }
     const failure = lastError instanceof Error ? lastError : new Error('Worker delivery failed');

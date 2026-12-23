@@ -861,6 +861,7 @@ describe('Claude Turn temporary folders', () => {
       compatibility: 'verified',
       capabilities: [],
     });
+    const emit = vi.fn();
     const failed = vi.fn();
     const exited = vi.fn();
     adapter.start(
@@ -870,7 +871,7 @@ describe('Claude Turn temporary folders', () => {
       vi.fn(),
       null,
       'auto',
-      vi.fn(),
+      emit,
       failed,
       exited,
       {
@@ -892,7 +893,7 @@ describe('Claude Turn temporary folders', () => {
         },
       ],
     );
-    return { adapter, failed, exited };
+    return { adapter, emit, failed, exited };
   }
 
   /** The same Turn, whose CLI leaves a link to `outside` in each folder the Turn owns. */
@@ -920,7 +921,7 @@ describe('Claude Turn temporary folders', () => {
       child.exitCode = code;
       child.emit('close', code);
     };
-    return { ...turn, close, temporary, outside, owned };
+    return { ...turn, child, close, temporary, outside, owned };
   }
 
   it('removes them without following a junction the CLI left inside when the CLI exits', async () => {
@@ -942,6 +943,28 @@ describe('Claude Turn temporary folders', () => {
       expect(removal.removeTreeWithoutFollowingLinksSync).toHaveBeenCalledWith(
         join(turn.temporary, name),
       );
+  });
+
+  it('hands on the usage of a failed result before the failure', async () => {
+    const turn = await startLinkingTurn('usage-before-failure');
+    turn.child.stdout.write(
+      `${JSON.stringify({
+        type: 'result',
+        is_error: true,
+        result: 'x',
+        usage: { input_tokens: 8, output_tokens: 2 },
+      })}\n`,
+    );
+    await vi.waitFor(() => expect(turn.failed).toHaveBeenCalledOnce());
+    expect(turn.emit).toHaveBeenCalledWith({
+      type: 'usage',
+      usage: expect.objectContaining({ inputTokens: 8, outputTokens: 2, cacheReadTokens: null }),
+    });
+    expect(turn.emit.mock.invocationCallOrder[0]).toBeLessThan(
+      turn.failed.mock.invocationCallOrder[0]!,
+    );
+    turn.close(1);
+    await vi.waitFor(() => expect(turn.exited).toHaveBeenCalledOnce());
   });
 
   it('removes them without following a junction after a Stop', async () => {
