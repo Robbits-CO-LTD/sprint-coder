@@ -284,6 +284,13 @@ export function hasLimitNotices(team: TeamDetail | null | undefined): boolean {
   return team != null && (teamLimitHold(team.limits) !== null || workLimitStops(team).length > 0);
 }
 
+/** 利用者が選ぶまで動かない作業が、実際にあるか。上限に届いただけの Team や、終わった Team は含まない。 */
+export function hasWorkHeldAtLimit(team: TeamDetail | null | undefined): boolean {
+  if (team == null || team.team.state !== 'active') return false;
+  const hold = teamLimitHold(team.limits);
+  return (hold !== null && hold.stopped + hold.waiting > 0) || workLimitStops(team).length > 0;
+}
+
 /**
  * 担当のカードの外（進行画面）に出す知らせ。Team の合計と、作業 1 件ごとの知らせを `max` 件まで。
  */

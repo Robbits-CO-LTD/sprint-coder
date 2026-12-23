@@ -6039,6 +6039,8 @@ export interface PersistenceClient {
    * 時に「中断」ではなく「止めた」として扱えるようにする。
    */
   requestTeamAttemptStop(executionId: string, now: string): void;
+  /** 止めた作業を利用者が再開した。新しい試行ができる前にアプリが閉じても、取り消しにしない。 */
+  clearTeamAttemptStop(executionId: string, now: string): void;
   /** 動いている試行に、上の印があるか。 */
   isTeamAttemptStopRequested(attemptId: string): boolean;
   /**
@@ -11666,6 +11668,15 @@ export class SqlitePersistenceClient implements PersistenceClient {
       .prepare(
         `UPDATE team_attempts SET terminal_reason = 'user_canceled', updated_at = ?
          WHERE id = ? AND state IN ('running', 'interrupted')`,
+      )
+      .run(now, this.listTeamAttempts(executionId).at(-1)?.id ?? null);
+  }
+
+  clearTeamAttemptStop(executionId: string, now: string): void {
+    this.db
+      .prepare(
+        `UPDATE team_attempts SET terminal_reason = 'resume_requested', updated_at = ?
+         WHERE id = ? AND state = 'interrupted' AND terminal_reason = 'user_canceled'`,
       )
       .run(now, this.listTeamAttempts(executionId).at(-1)?.id ?? null);
   }

@@ -27,7 +27,12 @@ import type { WritingWatch } from '../../lib/stage-writing';
 import { trustedPersistentOutcomes } from '../../lib/persistent-outcome';
 import { canStopAllTeamWork } from '../../lib/team-progress';
 import { limitStop } from '../../lib/team-limit-text';
-import { TeamLimitNotice, TeamLimitNotices, hasLimitNotices } from '../TeamLimitNotice';
+import {
+  TeamLimitNotice,
+  TeamLimitNotices,
+  hasLimitNotices,
+  hasWorkHeldAtLimit,
+} from '../TeamLimitNotice';
 import { useTheme } from '../../lib/theme';
 import type { ApprovalSummary } from '../../types/sprint-coder';
 
@@ -356,7 +361,7 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
   const stale = useAppStore((s) => s.teamLoadFailedByTask[taskId] === true);
   const retryTeamUpdates = useAppStore((s) => s.retryTeamUpdates);
   // Work the app stopped at a limit goes on only when the person says so: tell them here, too.
-  const stopped = useAppStore((s) => hasLimitNotices(s.teamByTask[taskId]));
+  const stopped = useAppStore((s) => hasWorkHeldAtLimit(s.teamByTask[taskId]));
   const live = isLivePhase(stage.phase);
   const teamWork = live && stage.lanes.some(({ role }) => role !== 'leader');
   useEffect(() => {

@@ -1058,6 +1058,12 @@ describe('buildLiveStage with a Team', () => {
       ).toBe('waiting');
     });
 
+    it('is paused when the limit of the whole Team holds a sequence that still runs', () => {
+      const held = execution('a', { state: 'queued', queueReason: 'budget', startedAt: null });
+      const steps = [{ execution: held }, { execution: next }];
+      expect(phaseOf(planned('sequential', steps, {}, 'running'))).toBe('paused');
+    });
+
     it('is paused also when one Worker holds the parked step and a later one', () => {
       const later = execution('a', {
         ...next,

@@ -16,7 +16,7 @@ import type {
   TeamExecutionSummary,
   WorkerSummary,
 } from '../../types/sprint-coder';
-import { limitExecution, limitTeam } from '../TeamLimitNotice.fixture';
+import { limitExecution, limitTeam, teamLimits } from '../TeamLimitNotice.fixture';
 import { LiveStageHost } from './LiveStageHost';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -447,6 +447,32 @@ describe('LiveStageHost', () => {
     expect(find('stage-entry')!.textContent).not.toContain('進んでいます');
     act(() => find('stage-entry-open')!.click());
     expect(find('live-stage')!.textContent).toContain('上げて続ける');
+  });
+
+  it('does not say work is stopped when only the limit is reached, or the Team has ended', () => {
+    const reached = { kinds: ['tokens' as const], raiseTo: null, waitingExecutions: 0 };
+    const quiet = {
+      ...team,
+      workers: team.workers.map((item) => ({ ...item, state: 'ready' as const })),
+      executions: [],
+      limits: teamLimits({ reached }),
+    };
+    const show = (detail: TeamDetail) =>
+      act(() =>
+        useAppStore.setState({
+          turnByTask: { [taskId]: { ...turn, status: 'completed', finishedAt: Date.now() } },
+          teamByTask: { [taskId]: detail },
+        }),
+      );
+    show(quiet);
+    act(() => root.render(<Harness />));
+    expect(find('live-stage')).toBeNull();
+    expect(find('stage-entry')).toBeNull();
+    const waiting = teamLimits({ reached: { ...reached, waitingExecutions: 2 } });
+    show({ ...quiet, limits: waiting });
+    expect(find('stage-entry')!.textContent).toContain('止まっている作業があります');
+    show({ ...quiet, team: { ...team.team, state: 'completed' }, limits: waiting });
+    expect(find('stage-entry')).toBeNull();
   });
 
   it('remembers a stage closed during work, and leaves the way in', () => {

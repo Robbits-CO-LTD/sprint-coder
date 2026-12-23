@@ -238,7 +238,7 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
       '担当の終わりを確かめられない間に「%s」と、合計を上げても動かない',
       async (how) => {
         const f = await limitedTeam({ workers: 2, team: { tokens: 500 } });
-        const { first } = await startGraph(f, 'read-only');
+        const { mission, first } = await startGraph(f, 'read-only');
         const runtime = Object.assign(f.runtime, { hasUnsettledTurn: (): boolean => true });
         f.runtime.use(f.workers[0]!, 600);
         await soon(() => expect(f.state(first)).toBe('waiting_resume'));
@@ -256,6 +256,11 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
         await new Promise((resolve) => setTimeout(resolve, 500));
         expect(f.runtime.inputs).toHaveLength(1);
         expect(f.state(first)).not.toBe('running');
+        // 利用者が計画の画面で再開すれば動き、開き直しても「止めた」とは扱わない。
+        await f.coordinator.resumeGraphStep(f.taskId, mission.id, 'a');
+        expect(f.reasons(first)[0]).toBe('resume_requested');
+        expect(f.persistence.listStopRequestedTeamExecutions()).toEqual([]);
+        await soon(() => expect(f.runtime.inputs).toHaveLength(2));
         await f.coordinator.stopAll(f.taskId);
       },
       60_000,

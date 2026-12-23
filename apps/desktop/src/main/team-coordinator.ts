@@ -1510,6 +1510,9 @@ export class TeamCoordinator {
       preserved === null
         ? undefined
         : await this.reviewGraphPreservedWorkspace(taskId, mission.id, step.key);
+    // ほかの作業を続けている間に、利用者がこの工程を止めていることがある。
+    if (this.persistence.listTeamAttempts(execution.id).at(-1)?.terminalReason === 'user_canceled')
+      throw new TeamResumeRefusedError('この作業は止められたため、続けていません。');
     await this.resumeGraphStep(taskId, mission.id, step.key, review?.digest);
   }
 
@@ -2935,6 +2938,7 @@ export class TeamCoordinator {
           this.graphWorkspaceResumeDigests.set(execution.id, workspaceReviewDigest);
         }
         await this.scheduleGraphMission(taskId, missionId, stepKey);
+        this.persistence.clearTeamAttemptStop(execution.id, this.isoNow());
       } catch (error) {
         this.graphWorkspaceResumeDigests.delete(execution.id);
         // The reservations are gone but the step is still `waiting_resume`, so the user can ask
@@ -4614,7 +4618,11 @@ export class TeamCoordinator {
       // Like a running step whose stop is unconfirmed, the step is not canceled: it waits to resume
       // and keeps its reservation until its Worker's exit is confirmed.
       // 利用者が止めた印を残す。上限で止まっていた工程でも、後の「上げて続ける」では動かさない。
-      this.persistence.requestTeamAttemptStop(execution.id, this.isoNow());
+      try {
+        this.persistence.requestTeamAttemptStop(execution.id, this.isoNow());
+      } catch {
+        // 印を残せなくても、止めるのはやめない。
+      }
       this.graphScheduledExecutions.delete(execution.id);
       const waiting = this.persistence.transitionTeamExecution({
         executionId: execution.id,
