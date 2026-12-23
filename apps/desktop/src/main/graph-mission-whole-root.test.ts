@@ -547,6 +547,102 @@ if (runsWithElectronAbi)
         gitScenarioTimeout,
       );
 
+      it.each(['全部止める', '担当を止める'])(
+        'グラフの取り込みの再開を押した直後の「%s」でも、終わった工程の成果を捨てない',
+        async (how) => {
+          const g = await wholeRootGraph(1, ['a', 'b'], [0]);
+          const runtime = new DeterministicTeamWorkerRuntime();
+          const original = runtime.execute.bind(runtime);
+          vi.spyOn(runtime, 'execute').mockImplementation(async (input) => {
+            if (input.worker.role === 'a')
+              writeFileSync(
+                join((input.workspacePath ?? input.workspaceSet?.roots[0]?.path)!, 'a.txt'),
+                'work\n',
+              );
+            return original(input);
+          });
+          const coordinator = g.coordinatorFor(runtime, 1);
+          // 1 回目の取り込みだけ失敗し、工程は取り込み待ちになる。
+          vi.spyOn(coordinator as never, 'queueIsolationIntegration').mockRejectedValueOnce(
+            new Error('Controlled integration failure') as never,
+          );
+          const mission = await g.start(coordinator);
+          await vi.waitFor(
+            () => expect(executionStates(g, mission.id)).toEqual(['waiting_resume', 'completed']),
+            { timeout: gitCheckpointTimeout },
+          );
+          await g.drain(coordinator);
+          const resumed = coordinator.resumeGraphIntegration(g.f.task.id, mission.id, 'a');
+          resumed.catch(() => undefined);
+          await (how === '全部止める'
+            ? coordinator.stopAll(g.f.task.id)
+            : coordinator.stopWorker(g.f.task.id, g.f.workers[0]!.id));
+          await resumed;
+          expect(executionStates(g, mission.id)).toEqual(['completed', 'completed']);
+          expect(existsSync(join(g.bindings[0]!.canonicalPath, 'a.txt'))).toBe(true);
+          expect(g.f.persistence.checkTeamIntegrity().inconsistencies).toEqual([]);
+          await g.finish(coordinator);
+        },
+        gitScenarioTimeout,
+      );
+
+      it(
+        'グラフの担当を 1 人止めて終わりを確かめられない時は、「止めた」と返さずに知らせる',
+        async () => {
+          const g = await wholeRootGraph(1, ['a', 'b'], []);
+          const runtime = new DeterministicTeamWorkerRuntime();
+          let kill: (() => void) | undefined;
+          vi.spyOn(runtime, 'execute').mockImplementation(
+            () => new Promise((_, reject) => (kill = () => reject(new Error('stopped')))),
+          );
+          vi.spyOn(runtime, 'stop').mockImplementation(async () => kill?.());
+          let unsettled = true;
+          Object.assign(runtime, { hasUnsettledTurn: () => unsettled });
+          const coordinator = g.coordinatorFor(runtime, 1);
+          const mission = await g.start(coordinator);
+          await vi.waitFor(() => expect(kill).toBeDefined(), { timeout: gitCheckpointTimeout });
+          const stop = () => coordinator.stopWorker(g.f.task.id, g.f.workers[0]!.id);
+          const worker = () =>
+            g.f.persistence
+              .getTeamSnapshot(mission.teamId)
+              .agents.find(({ id }) => id === g.f.workers[0]!.id)!.state;
+          await expect(stop()).rejects.toMatchObject({ reason: 'unconfirmed' });
+          expect(executionStates(g, mission.id)[0]).toBe('waiting_resume');
+          expect(worker()).not.toBe('stopped');
+          // 終わりを確かめられれば、次の停止で止まる。
+          unsettled = false;
+          expect((await stop()).state).toBe('stopped');
+          expect(executionStates(g, mission.id)[0]).toBe('canceled');
+          await coordinator.stopAll(g.f.task.id);
+          await g.finish(coordinator);
+        },
+        gitScenarioTimeout,
+      );
+
+      it(
+        '空いている担当を止める間に始めたグラフは、その担当の工程だけを取り消し、担当は止まる',
+        async () => {
+          const g = await wholeRootGraph(1, ['a', 'b'], []);
+          const runtime = new DeterministicTeamWorkerRuntime();
+          let finishStop!: () => void;
+          const stopping = new Promise<void>((resolve) => (finishStop = resolve));
+          const stopRuntime = vi.spyOn(runtime, 'stop').mockImplementation(() => stopping);
+          const execute = vi
+            .spyOn(runtime, 'execute')
+            .mockImplementation(() => new Promise(() => undefined));
+          const coordinator = g.coordinatorFor(runtime, 1);
+          const stopped = coordinator.stopWorker(g.f.task.id, g.f.workers[0]!.id);
+          await vi.waitFor(() => expect(stopRuntime).toHaveBeenCalled());
+          const mission = await g.start(coordinator);
+          finishStop();
+          expect((await stopped).state).toBe('stopped');
+          expect(executionStates(g, mission.id)[0]).toBe('canceled');
+          expect(execute.mock.calls.some(([{ worker }]) => worker.role === 'a')).toBe(false);
+          g.f.persistence.close();
+        },
+        gitScenarioTimeout,
+      );
+
       it(
         '担当を 1 人ずつ止めて全部の工程が終わったら、計画も閉じる',
         async () => {

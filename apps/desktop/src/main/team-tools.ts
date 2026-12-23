@@ -710,7 +710,8 @@ export type ExecuteTeamToolOptions = Readonly<{
   /** Access ceiling sealed by the caller's parent Team execution. Delegated callers default to
    * read-only when an older registration did not persist this field. */
   accessCeiling?: 'read-only' | 'workspace-write';
-  /** Immutable root Turn or parent Team execution context to inherit for newly-created work. */
+  /** Immutable root Turn or parent Team execution context to inherit for newly-created work. A Turn
+   * also names the Leader's reply that asks, so work it asked for is refused once it is stopped. */
   contextOwner?: { type: 'turn' | 'team_execution'; id: string };
   /** Long-poll team_wait_reports instead of returning immediately (real Leader over MCP). The
    * mock ToolBroker path always omits this (or passes false) to keep its synchronous,
@@ -1007,6 +1008,11 @@ export async function executeTeamTool(
   options: ExecuteTeamToolOptions = {},
 ): Promise<unknown> {
   if (!isTeamToolName(toolName)) throw new Error(`Unknown team tool: ${toolName}`);
+  // The Leader's reply this call belongs to, so what it asks for is refused once that reply is stopped.
+  const leaderTurn =
+    options.requesterAgentId === undefined && options.contextOwner !== undefined
+      ? [options.contextOwner]
+      : [];
   switch (toolName) {
     case 'team_list_models': {
       const request = listModelsArgsSchema.parse(args);
@@ -1105,6 +1111,7 @@ export async function executeTeamTool(
                       maxDirectChildren: request.managerPolicy.maxDirectChildren ?? null,
                     },
                 admission,
+                ...leaderTurn,
               )
             : await coordinator.hireWorkerAs(
                 hireInput,
@@ -1152,11 +1159,10 @@ export async function executeTeamTool(
         if (options.requesterAgentId !== undefined)
           throw new Error('Manager must use team_assign_task for child work');
         assertTextsHoldNoValue({ content: request.content });
-        const message = await coordinator.sendToWorker({
-          taskId,
-          targetAgentId: request.workerId,
-          content: request.content,
-        });
+        const message = await coordinator.sendToWorker(
+          { taskId, targetAgentId: request.workerId, content: request.content },
+          ...leaderTurn,
+        );
         return {
           ok: true,
           workerId: request.workerId,
@@ -1409,6 +1415,7 @@ export async function executeTeamTool(
           request.missionId,
           options.requesterAgentId ?? null,
           options.accessCeiling ?? 'read-only',
+          ...leaderTurn,
         );
         return {
           ok: true,
@@ -1428,6 +1435,7 @@ export async function executeTeamTool(
           executionId,
           options.requesterAgentId ?? null,
           options.accessCeiling ?? 'read-only',
+          ...leaderTurn,
         );
         return {
           ok: true,
@@ -1448,6 +1456,7 @@ export async function executeTeamTool(
           request.instruction,
           options.requesterAgentId ?? null,
           options.accessCeiling ?? 'read-only',
+          ...leaderTurn,
         );
         return { ok: true, executionId: execution.executionId, state: execution.state };
       } catch (error) {
@@ -1461,6 +1470,7 @@ export async function executeTeamTool(
           taskId,
           request.executionId,
           options.requesterAgentId ?? null,
+          ...leaderTurn,
         );
         return { ok: true, executionId: execution.executionId, state: execution.state };
       } catch (error) {
@@ -1585,6 +1595,7 @@ export function registerTeamTools(
     implementationKind: 'built-in',
     execute: (input, context, control) =>
       executeTeamTool(coordinator, context.taskId, 'team_hire_worker', input, {
+        contextOwner: { type: 'turn', id: context.turnId },
         ...(control.signal === undefined ? {} : { signal: control.signal }),
         ...(options.listModelCandidates === undefined
           ? {}
@@ -1624,25 +1635,33 @@ export function registerTeamTools(
     toolId: TEAM_RESUME_MISSION_TOOL.toolId,
     implementationKind: 'built-in',
     execute: (input, context) =>
-      executeTeamTool(coordinator, context.taskId, 'team_resume_mission', input),
+      executeTeamTool(coordinator, context.taskId, 'team_resume_mission', input, {
+        contextOwner: { type: 'turn', id: context.turnId },
+      }),
   });
   broker.registerImplementation({
     toolId: TEAM_RESUME_EXECUTION_TOOL.toolId,
     implementationKind: 'built-in',
     execute: (input, context) =>
-      executeTeamTool(coordinator, context.taskId, 'team_resume_execution', input),
+      executeTeamTool(coordinator, context.taskId, 'team_resume_execution', input, {
+        contextOwner: { type: 'turn', id: context.turnId },
+      }),
   });
   broker.registerImplementation({
     toolId: TEAM_STEER_EXECUTION_TOOL.toolId,
     implementationKind: 'built-in',
     execute: (input, context) =>
-      executeTeamTool(coordinator, context.taskId, 'team_steer_execution', input),
+      executeTeamTool(coordinator, context.taskId, 'team_steer_execution', input, {
+        contextOwner: { type: 'turn', id: context.turnId },
+      }),
   });
   broker.registerImplementation({
     toolId: TEAM_CANCEL_EXECUTION_TOOL.toolId,
     implementationKind: 'built-in',
     execute: (input, context) =>
-      executeTeamTool(coordinator, context.taskId, 'team_cancel_execution', input),
+      executeTeamTool(coordinator, context.taskId, 'team_cancel_execution', input, {
+        contextOwner: { type: 'turn', id: context.turnId },
+      }),
   });
   broker.registerImplementation({
     toolId: TEAM_GET_STATUS_TOOL.toolId,
@@ -1656,7 +1675,9 @@ export function registerTeamTools(
     toolId: TEAM_SEND_TO_WORKER_TOOL.toolId,
     implementationKind: 'built-in',
     execute: (input, context) =>
-      executeTeamTool(coordinator, context.taskId, 'team_send_to_worker', input),
+      executeTeamTool(coordinator, context.taskId, 'team_send_to_worker', input, {
+        contextOwner: { type: 'turn', id: context.turnId },
+      }),
   });
   broker.registerImplementation({
     toolId: TEAM_WAIT_EVENTS_TOOL.toolId,
