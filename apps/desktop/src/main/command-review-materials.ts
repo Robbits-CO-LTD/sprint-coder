@@ -1023,7 +1023,8 @@ class MaterialReader {
       )
         publish();
     } else if (/^(?:mvn|gradle|gradlew|mvnw)$/u.test(name)) {
-      if (has(/(?:^|:)(?:deploy|publish\w*)$/u)) publish();
+      // `publishToMavenLocal` stays on this computer.
+      if (has(/(?:^|:)(?:deploy|publish(?!\w*ToMavenLocal$)\w*)$/u)) publish();
     } else if (name === 'vercel' || name === 'vc') {
       if (sub === 'env' && /^(?:pull|ls|list)$/u.test(action)) this.credential();
       else if (
@@ -2888,11 +2889,11 @@ function workspaceFolders(
       }
     })
     .filter((folder) => !late() && isFile(join(folder, 'package.json')));
-  if (member === '*') return below.slice(0, 30);
+  if (member === '*') return below;
   const packages = byName ? [root, ...below] : below;
   const names = packages.map((folder) => String(read(join(folder, 'package.json')).name));
   const exact = packages.filter((_folder, i) => names[i] === member);
-  if (exact.length > 0 || !byName || member.startsWith('@')) return exact.slice(0, 30);
+  if (exact.length > 0 || !byName || member.startsWith('@')) return exact;
   // Another may have the name where these patterns are not followed to.
   if (!patterns.every((pattern) => /^[\w@./-]+(?:\/\*)?$/u.test(pattern))) return [];
   const bare = packages.filter((_folder, i) => names[i]!.replace(/^@[^/]+\//u, '') === member);

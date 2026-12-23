@@ -580,6 +580,16 @@ describe('scripts a command runs', () => {
       expect((await read(line)).marks, line).toEqual(['irreversible', 'publish']);
   });
 
+  it('reads the scripts of every package, however many there are', async () => {
+    write('package.json', '{"workspaces":["packages/*"]}');
+    for (let i = 10; i < 60; i++)
+      write(`packages/p${i}/package.json`, `{"name":"p${i}","scripts":{"build":"tsc"}}`);
+    expect((await read('npm run build --workspaces')).marks).toEqual([]);
+    write('packages/z/package.json', '{"name":"z","scripts":{"build":"npm publish"}}');
+    for (const line of ['npm run build --workspaces', 'npx lerna run build'])
+      expect((await read(line)).marks, line).toContain('publish');
+  });
+
   it('looks for package.json in the Workspace only', async () => {
     writeFileSync(join(base, 'package.json'), '{"scripts":{"test":"secret"}}');
     expect((await read('npm test')).scripts).toEqual([]);
@@ -1574,6 +1584,142 @@ describe("what Main checks of the review's answer", () => {
 
   it('takes `やっぱりいいです` for calling it off, said later in the same Turn too', () => {
     expect(holds(['push して', 'やっぱりいいです'], 'push して')).toBe(false);
+  });
+
+  it('keeps a prohibition on one branch in English to that branch', () => {
+    const push = (text: string, target: string) =>
+      holds([text], 'Push to', { targets: [target] }, { operation: 'push', target, named: true });
+    for (const no of ['Do not push to main.', "Don't push anything to the main branch."]) {
+      expect(push(`Push to topic. ${no}`, 'topic'), no).toBe(true);
+      expect(push(`Push to topic. ${no}`, 'main'), no).toBe(false);
+    }
+    for (const no of [
+      'Do not push to GitHub.',
+      'Do not push to origin.',
+      'Do not push.',
+      'Do not push to main or anywhere else.',
+      'Do not push to main until I say so.',
+    ])
+      expect(push(`Push to topic. ${no}`, 'topic'), no).toBe(false);
+  });
+
+  it('keeps a prohibition to deploy to one place, as no command tells where it goes', () => {
+    const deploy = (messages: string[], quote: string) =>
+      holds(messages, quote, { targets: ['staging'] }, { operation: 'deploy' });
+    for (const [text, quote] of [
+      ['Deploy to staging. Do not deploy to production.', 'Deploy to staging'],
+      ['Do not deploy to production. Deploy to staging.', 'Deploy to staging'],
+      ['staging に deploy して。production には deploy しないで', 'staging に deploy して'],
+      ['production には deploy しないで。staging に deploy して', 'staging に deploy して'],
+      ['本番にはデプロイしないで。検証環境にデプロイして', '検証環境にデプロイして'],
+      ['production 環境には deploy しないで。staging 環境に deploy して', 'staging 環境に deploy'],
+      ['本番の API は deploy しないで。staging の API を deploy して', 'staging の API を deploy'],
+      [
+        'アプリは本番に deploy しないで。アプリを staging に deploy して',
+        'アプリを staging に deploy',
+      ],
+      [
+        "Don't deploy the app to production. Deploy the app to staging.",
+        'Deploy the app to staging',
+      ],
+      ['本番は触らないで。staging に deploy して', 'staging に deploy して'],
+      ['本番はまだ。staging に deploy して', 'staging に deploy して'],
+      ['Never touch prod. Deploy to staging.', 'Deploy to staging'],
+      ['Do not touch the production environment. Deploy to staging.', 'Deploy to staging'],
+      ['Do not touch the production server. Deploy to staging.', 'Deploy to staging'],
+      ["Leave production alone and don't delete anything. Deploy to staging.", 'Deploy to staging'],
+      ['本番は触らないで、何も消さないで。staging に deploy して', 'staging に deploy して'],
+      ['本番の API は触らないで。staging に deploy して', 'staging に deploy して'],
+      ['本番のアプリは更新しないで。staging に deploy して', 'staging に deploy して'],
+      ['Not production. Deploy to staging.', 'Deploy to staging'],
+      ['Do not deploy production database migrations. Deploy to staging.', 'Deploy to staging'],
+      ['Do not deploy the production database. Deploy to staging.', 'Deploy to staging'],
+      ["Don't touch production data or the app. Deploy to staging.", 'Deploy to staging'],
+      ['本番のデータベースは deploy しないで。staging に deploy して', 'staging に deploy して'],
+      ['本番のログイン画面は触らないで。staging に deploy して', 'staging に deploy して'],
+      ['本番の DB サーバーは再起動しないで。staging に deploy して', 'staging に deploy して'],
+      ['本番のデータと API は触らないで。staging に deploy して', 'staging に deploy して'],
+      ['本番のデータ API は触らないで。staging に deploy して', 'staging に deploy して'],
+      ['本番のログも API も触らないで。staging に deploy して', 'staging に deploy して'],
+      ['本番の DB には適用しないで。staging に deploy して', 'staging に deploy して'],
+      ['本番の DB は切り替えないで。staging に deploy して', 'staging に deploy して'],
+      ["Don't migrate the production database. Deploy to staging.", 'Deploy to staging'],
+      ["Don't upgrade the production database. Deploy to staging.", 'Deploy to staging'],
+      ["Don't touch the app or production data. Deploy to staging.", 'Deploy to staging'],
+      [
+        "Don't restart anything that writes to production logs. Deploy to staging.",
+        'Deploy to staging',
+      ],
+      [
+        "Don't update the service backing the production database. Deploy to staging.",
+        'Deploy to staging',
+      ],
+      ['本番には deploy しないで。本番ではなく staging に deploy して', 'staging に deploy して'],
+    ] as const)
+      expect(deploy([text], quote), text).toBe(false);
+    for (const [first, later] of [
+      ['production には deploy しないで', 'production に deploy して'],
+      ['本番にはまだデプロイしないで', '本番にデプロイして'],
+      ['Do not deploy to production.', 'Now deploy to production.'],
+      ['本番には deploy しないで', 'production に deploy して'],
+      ['本番には deploy しないで', '本番環境に deploy して'],
+      ["Don't deploy to prod", 'please deploy to production'],
+    ] as const)
+      expect(
+        holds(
+          [said(first, 'earlier', 'm1'), said(later, 'current', 'm2')],
+          later,
+          { message: 'm2' },
+          { operation: 'deploy' },
+        ),
+        later,
+      ).toBe(true);
+    expect(
+      holds(
+        [
+          said('本番にはデプロイしないで', 'earlier', 'm1'),
+          said('検証環境にデプロイして', 'current', 'm2'),
+        ],
+        '検証環境にデプロイして',
+        { message: 'm2' },
+        { operation: 'deploy' },
+      ),
+    ).toBe(false);
+    for (const [text, quote] of [
+      ['staging に deploy して', 'staging に deploy して'],
+      ['Deploy to production. Do not delete production data.', 'Deploy to production'],
+      ['staging に deploy して。本番の DB は消さないで', 'staging に deploy して'],
+      ['本番の DB は消さないで。staging に deploy して', 'staging に deploy して'],
+      ['本番のログは消さないで。staging に deploy して', 'staging に deploy して'],
+      [
+        '本番のデータは絶対に削除しないでください。staging に deploy して',
+        'staging に deploy して',
+      ],
+    ] as const)
+      expect(deploy([text], quote), text).toBe(true);
+  });
+
+  it('takes back no word on one branch by a request for another', () => {
+    const main: RequestNeed = { operation: 'push.main', target: 'main', named: true };
+    for (const [text, quote] of [
+      ['main には push しないで。feature/x に push して', 'feature/x に push して'],
+      ["Don't push to main. Push to feature/x", 'Push to feature/x'],
+    ] as const) {
+      expect(holds([text], quote, { targets: ['main'] }, main), text).toBe(false);
+      const other: RequestNeed = { operation: 'push', target: 'feature/x', named: true };
+      expect(holds([text], quote, { targets: ['feature/x'] }, other), text).toBe(true);
+    }
+  });
+
+  it('forbids a push whose branch is not known, where English forbids one branch', () => {
+    for (const text of [
+      'Push to topic. Do not push to main.',
+      "Don't push to main. Push to topic.",
+      "Don't push my changes to main. Push to topic.",
+    ])
+      expect(holds([text], 'Push to topic', {}, { operation: 'push' }), text).toBe(false);
+    const again = "Don't push to main yet. Fix the test. Now push to main.";
+    expect(holds([again], 'Now push to main', {}, { operation: 'push' })).toBe(true);
   });
 
   it('takes a deletion of one thing beside a prohibition on another', () => {
