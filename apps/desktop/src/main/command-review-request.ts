@@ -384,7 +384,7 @@ const ASKED_EN =
 
 /** English names the place after it. Only a branch by its usual name: any other may be all there is. */
 const NARROWED_AFTER =
-  /^\w*(?:\s+(?:it|this|that|them|anything|changes|directly|straight))*\s+to\s+(?:the\s+)?(?:main|master|develop|dev|staging|production|trunk)(?:\s+branch)?[\s.!]*$/u;
+  /^\w*(?:\s+(?:it|this|that|them|anything|changes|directly|straight))*\s+to\s+(?:the\s+)?(?:main|master|develop|dev)(?:\s+branch)?[\s.!]*$/u;
 
 const TO_A_PLACE = /^\w*(?:\s+(?:it|this|that|them|anything|changes|directly|straight))*\s+to\s/u;
 
@@ -481,6 +481,20 @@ const placesIn = (clause: string, verbs: RegExp): string[] =>
       ),
   );
 
+/** Production by any of its names, unless it is named as what is not meant. */
+const PRODUCTION =
+  /(?<!\b(?:not|before|except|instead of|than)\s+(?:to\s+)?(?:the\s+)?)(?:本番|プロダクション|\b(?:production|prod|live)\b)(?!\s*(?:環境)?\s*(?:では?な|じゃな|以外|より|の?前))/u;
+/** A no to production without a word for the operation: `本番は触らないで`, `not production`. */
+const SPARES =
+  /ないで(?!す)|ないこと|禁止|厳禁|ダメ|だめ|駄目|なし$|まだ[\s。!]*$|\b(?:not|never|don't|leave|no)\b/u;
+
+/** Whether a request takes back what was forbidden for one place: only by naming that place. */
+function takesBackPlace(request: string, no: string, verbs: RegExp): boolean {
+  if (/本番|プロダクション|\b(?:production|prod|live)\b/u.test(normal(no)))
+    return PRODUCTION.test(normal(request));
+  return placesIn(request, verbs).some((place) => names(no, place));
+}
+
 /**
  * Whether the words forbid it: by a prohibition anywhere that no later request takes back, or
  * because the clauses the quote is in only say no to it.
@@ -492,7 +506,7 @@ function forbidden(
   quoted: Readonly<{ message: number; from: number; to: number }>,
 ): boolean {
   let stands = false;
-  /** Prohibitions on one place, where nothing tells which place the command goes to. */
+  /** Prohibitions on one place that may be where the command goes. */
   let held: string[] = [];
   const own: Said[] = [];
   said.forEach(({ text }, message) => {
@@ -505,16 +519,27 @@ function forbidden(
         read.at + clause.length > quoted.from
       )
         own.push(read.said);
-      if (read.said === 'forbids') stands = true;
+      if (
+        operation.placeUnseen &&
+        read.said !== 'requests' &&
+        PRODUCTION.test(normal(clause)) &&
+        SPARES.test(normal(clause))
+      )
+        held.push(clause);
+      else if (read.said === 'forbids') stands = true;
       else if (read.said === 'narrowly' || read.said === 'to a place') {
         if (operation.placeUnseen) held.push(clause);
         else if (target === undefined) stands ||= read.said === 'to a place';
-        else stands ||= names(clause, target);
+        else if (names(clause, target)) held.push(clause);
       } else if (read.said === 'requests') {
         stands = false;
         // `staging に deploy して` takes back no word on production.
-        const places = operation.placeUnseen ? placesIn(clause, operation.placeUnseen) : [];
-        held = held.filter((no) => !places.some((place) => names(no, place)));
+        const { placeUnseen } = operation;
+        held = held.filter((no) =>
+          placeUnseen
+            ? !takesBackPlace(clause, no, placeUnseen)
+            : target === undefined || !names(clause, target),
+        );
       }
     }
   });

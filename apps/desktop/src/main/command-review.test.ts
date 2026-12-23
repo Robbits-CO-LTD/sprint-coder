@@ -1613,12 +1613,28 @@ describe("what Main checks of the review's answer", () => {
       ['production には deploy しないで。staging に deploy して', 'staging に deploy して'],
       ['本番にはデプロイしないで。検証環境にデプロイして', '検証環境にデプロイして'],
       ['production 環境には deploy しないで。staging 環境に deploy して', 'staging 環境に deploy'],
+      ['本番の API は deploy しないで。staging の API を deploy して', 'staging の API を deploy'],
+      [
+        'アプリは本番に deploy しないで。アプリを staging に deploy して',
+        'アプリを staging に deploy',
+      ],
+      [
+        "Don't deploy the app to production. Deploy the app to staging.",
+        'Deploy the app to staging',
+      ],
+      ['本番は触らないで。staging に deploy して', 'staging に deploy して'],
+      ['本番はまだ。staging に deploy して', 'staging に deploy して'],
+      ['Never touch prod. Deploy to staging.', 'Deploy to staging'],
+      ['本番には deploy しないで。本番ではなく staging に deploy して', 'staging に deploy して'],
     ] as const)
       expect(deploy([text], quote), text).toBe(false);
     for (const [first, later] of [
       ['production には deploy しないで', 'production に deploy して'],
       ['本番にはまだデプロイしないで', '本番にデプロイして'],
       ['Do not deploy to production.', 'Now deploy to production.'],
+      ['本番には deploy しないで', 'production に deploy して'],
+      ['本番には deploy しないで', '本番環境に deploy して'],
+      ["Don't deploy to prod", 'please deploy to production'],
     ] as const)
       expect(
         holds(
@@ -1641,6 +1657,18 @@ describe("what Main checks of the review's answer", () => {
       ),
     ).toBe(false);
     expect(deploy(['staging に deploy して'], 'staging に deploy して')).toBe(true);
+  });
+
+  it('takes back no word on one branch by a request for another', () => {
+    const main: RequestNeed = { operation: 'push.main', target: 'main', named: true };
+    for (const [text, quote] of [
+      ['main には push しないで。feature/x に push して', 'feature/x に push して'],
+      ["Don't push to main. Push to feature/x", 'Push to feature/x'],
+    ] as const) {
+      expect(holds([text], quote, { targets: ['main'] }, main), text).toBe(false);
+      const other: RequestNeed = { operation: 'push', target: 'feature/x', named: true };
+      expect(holds([text], quote, { targets: ['feature/x'] }, other), text).toBe(true);
+    }
   });
 
   it('forbids a push whose branch is not known, where English forbids one branch', () => {
