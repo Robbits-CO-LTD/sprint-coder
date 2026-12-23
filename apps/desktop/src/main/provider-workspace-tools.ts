@@ -22,6 +22,7 @@ import {
   createToolDefinition,
   createToolId,
   isProtectedExternalReadAsk,
+  type AccessPreset,
   type Capability,
   type ToolCatalogSnapshot,
   type ToolExecutionContext,
@@ -41,6 +42,8 @@ import {
 } from './path-guard';
 import {
   assessProviderDisclosure,
+  assessStrictProviderDisclosure,
+  WITHHELD_FILE,
   type ProviderDisclosureAssessment,
 } from './provider-disclosure-classifier';
 import {
@@ -99,6 +102,12 @@ import { agentActionGuidance } from './agent-action-guidance';
 import { parseGithubChatInput } from '../github-issue-request';
 
 const MAX_LIST_ENTRIES = 500;
+const REDACTED_FILE_NOTE =
+  '秘密らしい値のあるファイルのため、値を [REDACTED…] に置き換えています。秘密でない文字列やコメントも含むことがあります。値が何行にも渡る所は空行に見えますが、元のファイルには中身があり、変わっていません。[REDACTED…] を書き戻さず、その行は編集範囲から外してください。読み直しても結果は同じです。';
+const WITHHELD_FILE_NOTE =
+  'このファイルは名前から認証情報の可能性があり、中身を渡していません。中身が要らない方法で進めてください。';
+const UNPROVABLE_FILE_NOTE =
+  'このファイルには秘密らしい値があり、値だけを確実に伏せられない書き方のため、中身を渡していません。読み直しても結果は同じです。値を見ずに進めてください（値は環境変数などの参照で書く）。中身を見ないと決められない所は、確かめてほしい所として報告してください。';
 const MAX_READ_BYTES = 4 * 1024 * 1024;
 const DEFAULT_READ_OUTPUT_BYTES = 256 * 1024;
 const MAX_READ_OUTPUT_BYTES = 1024 * 1024;
@@ -674,6 +683,8 @@ type WorkspaceToolDeps = Readonly<{
   ): Promise<T>;
   revokedCapabilitiesFor?(taskId: string): readonly Capability[];
   policyEpochFor(taskId: string): number;
+  /** Under Auto a file with a secret is handed over without asking, so only as its strict copy. */
+  accessPresetFor?(taskId: string): AccessPreset;
   authorizer: ToolAuthorizer;
   graphs?: GraphToolBoundary;
   lifecycle?: (event: ManagedToolLifecycleEvent) => void;
@@ -1033,7 +1044,10 @@ export class ManagedCodingHarness {
             return executeWorkspacePatch(
               prepared.raw,
               context,
-              deps.workspaceEdit!,
+              {
+                ...deps.workspaceEdit!,
+                assessFile: (content, path) => this.assessWorkspaceFile(context, content, path),
+              },
               prepared.guard,
               prepared.readGuard,
               {
@@ -1612,6 +1626,12 @@ export class ManagedCodingHarness {
     return assessed;
   }
 
+  private assessWorkspaceFile(context: ToolExecutionContext, content: string, path: string) {
+    return this.deps.accessPresetFor?.(context.taskId) === 'auto'
+      ? assessStrictProviderDisclosure(content, path)
+      : assessProviderDisclosure(content, path);
+  }
+
   private async prepareWorkspaceRead(
     kind: PreparedWorkspaceInput['kind'],
     request: ReturnType<typeof parseWorkspaceInput>,
@@ -1655,7 +1675,8 @@ export class ManagedCodingHarness {
     const disclosure =
       kind === 'read'
         ? disclosureFacts(
-            assessProviderDisclosure(
+            this.assessWorkspaceFile(
+              context,
               (
                 await this.revisions.readGuarded({
                   owner: { taskId: context.taskId, turnId: context.turnId },
@@ -1755,6 +1776,9 @@ export class ManagedCodingHarness {
     nextByteStart?: number;
     truncated: boolean;
     range: { unit: 'line' | 'byte'; start: number; end: number };
+    redacted?: true;
+    redactionNote?: string;
+    copiedAs?: 'code';
   }> {
     assertPreparedWorkspaceInput(input, 'read');
     const read = await this.revisions.readGuarded({
@@ -1768,7 +1792,7 @@ export class ManagedCodingHarness {
         'DISCLOSURE_NOT_PREPARED',
         'File disclosure was not prepared',
       );
-    const assessed = assessProviderDisclosure(read.content, input.relativePath);
+    const assessed = this.assessWorkspaceFile(context, read.content, input.relativePath);
     if (
       assessed.sourceDigest !== input.disclosure.sourceDigest ||
       assessed.disclosedDigest !== input.disclosure.disclosedDigest ||
@@ -1818,6 +1842,19 @@ export class ManagedCodingHarness {
       encoding: 'utf-8',
       byteLength: Buffer.byteLength(assessed.redactedContent, 'utf8'),
       lineCount: assessed.redactedContent.split(/\r?\n/u).length,
+      ...(assessed.classification === 'safe'
+        ? {}
+        : {
+            redacted: true as const,
+            // The send reads the text the same way (`mapFileText`).
+            ...(assessed.copiedAs === undefined ? {} : { copiedAs: assessed.copiedAs }),
+            redactionNote:
+              assessed.redactedContent !== WITHHELD_FILE
+                ? REDACTED_FILE_NOTE
+                : assessed.reasons.includes('credential-prone-filename')
+                  ? WITHHELD_FILE_NOTE
+                  : UNPROVABLE_FILE_NOTE,
+          }),
     };
   }
 

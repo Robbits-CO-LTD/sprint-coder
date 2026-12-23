@@ -14,6 +14,7 @@ import {
   RESUME_TURN_REQUEST,
   type ModelSelection,
   type ProviderTool,
+  type TeamDetail,
 } from '@sprint-coder/contracts';
 import {
   createToolDefinition,
@@ -43,6 +44,12 @@ import { maskTeamHiringMarkdown } from './team-hiring-markdown';
 import { TeamHireRevokedError, TeamWorkspaceRepositoryError } from './team-workspace-repository';
 import { leaderWriteLimitNote } from './workspace-write-limits';
 import { writeScopeNote } from './write-scope';
+import {
+  assertMissionHoldsNoValue,
+  assertTaskHoldsNoValue,
+  assertTextsHoldNoValue,
+  TeamTextHoldsValueError,
+} from './team-worker-criteria';
 import {
   TEAM_ASSIGN_TASKS_MAX,
   TEAM_ASSIGN_TASKS_MAX_BYTES,
@@ -455,10 +462,20 @@ export function teamToolError(error: unknown): {
     message: error instanceof Error ? error.message : String(error),
     ...(error instanceof TeamDelegationError ? { code: error.code, details: error.details } : {}),
     // A fixed, user-facing reason (issue #1241): the Leader can pass the message on as it is.
-    ...(error instanceof TeamWorkspaceRepositoryError || error instanceof TeamHireRevokedError
+    ...(error instanceof TeamWorkspaceRepositoryError ||
+    error instanceof TeamHireRevokedError ||
+    error instanceof TeamTextHoldsValueError
       ? { code: error.code }
       : {}),
   };
+}
+
+/** Whether a message goes to the Leader or to the Agent that hired its sender. */
+function isSentUpwards(team: TeamDetail | null, senderId: string, targetId: string): boolean {
+  return (
+    team?.team.leaderAgentId === targetId ||
+    team?.workers.find(({ id }) => id === senderId)?.parentAgentId === targetId
+  );
 }
 
 function readOnlyDelegationError(): TeamDelegationError {
@@ -1077,6 +1094,7 @@ async function runTeamTool(
           ),
         );
       try {
+        assertTextsHoldNoValue({ role: request.role, objective: request.objective });
         const admission = {
           delayMs: HIRE_PACING_MS,
           ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -1155,6 +1173,7 @@ async function runTeamTool(
       try {
         if (options.requesterAgentId !== undefined)
           throw new Error('Manager must use team_assign_task for child work');
+        assertTextsHoldNoValue({ content: request.content });
         const message = await coordinator.sendToWorker(
           { taskId, targetAgentId: request.workerId, content: request.content },
           ...leaderTurn,
@@ -1175,6 +1194,11 @@ async function runTeamTool(
       if (options.requesterAgentId === undefined)
         return teamToolError(new Error('team_send_message requires a caller-bound Agent identity'));
       try {
+        // A report upwards is masked on its way instead: refusing it would leave the Leader without it.
+        if (
+          !isSentUpwards(coordinator.get(taskId), options.requesterAgentId, request.targetAgentId)
+        )
+          assertTextsHoldNoValue({ content: request.content });
         const message = await coordinator.sendAgentMessageAs(
           taskId,
           options.requesterAgentId,
@@ -1227,6 +1251,7 @@ async function runTeamTool(
           request.access === 'workspace-write'
         )
           throw readOnlyDelegationError();
+        assertTaskHoldsNoValue(request);
         const assignInput = {
           taskId,
           targetAgentId: request.workerId,
@@ -1281,9 +1306,19 @@ async function runTeamTool(
       const readOnlyCeiling =
         options.requesterAgentId !== undefined &&
         (options.accessCeiling ?? 'read-only') === 'read-only';
+      const refusals = request.assignments.map((assignment) => {
+        if (readOnlyCeiling && assignment.access === 'workspace-write')
+          return readOnlyDelegationError();
+        try {
+          assertTaskHoldsNoValue(assignment);
+          return undefined;
+        } catch (error) {
+          return error;
+        }
+      });
       const admissible = request.assignments
         .map((assignment, index) => ({ assignment, index }))
-        .filter(({ assignment }) => !(readOnlyCeiling && assignment.access === 'workspace-write'));
+        .filter(({ index }) => refusals[index] === undefined);
       let outcomes: readonly TeamBatchAssignmentOutcome[];
       try {
         outcomes = await coordinator.assignTasks(
@@ -1306,7 +1341,7 @@ async function runTeamTool(
       const results = request.assignments.map((assignment, index) => {
         const outcome = outcomeByIndex.get(index);
         const base = { index, workerId: assignment.workerId, writeScope: assignment.access };
-        if (outcome === undefined) return { ...base, ...teamToolError(readOnlyDelegationError()) };
+        if (outcome === undefined) return { ...base, ...teamToolError(refusals[index]) };
         if (!outcome.ok) return { ...base, ...teamToolError(outcome.error) };
         return {
           ...base,
@@ -1342,6 +1377,7 @@ async function runTeamTool(
           request.steps.some(({ access }) => access === 'workspace-write')
         )
           throw readOnlyDelegationError();
+        assertMissionHoldsNoValue(request);
         const missionInput = {
           taskId,
           objective: request.objective,
@@ -1428,6 +1464,7 @@ async function runTeamTool(
     case 'team_steer_execution': {
       const request = steerExecutionArgsSchema.parse(args);
       try {
+        assertTextsHoldNoValue({ instruction: request.instruction });
         const execution = await coordinator.steerExecution(
           taskId,
           request.executionId,

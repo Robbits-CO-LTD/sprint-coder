@@ -9073,6 +9073,7 @@ describe('Provider workspace tool capability fallback', () => {
     expect(asks('preset_auto_safe')).toBe(true);
     expect(asks('narrow_allow')).toBe(true);
     expect(asks('preset_full_disclosure')).toBe(false);
+    expect(asks('preset_auto_redacted_read')).toBe(false);
     expect(
       providerDisclosureRequiresExplicitApproval({
         capability: 'workspace.read',
@@ -9095,6 +9096,7 @@ describe('Provider workspace tool capability fallback', () => {
 
     expect(source('preset_auto_safe')).toBe('narrow_allow');
     expect(source('preset_auto_safe_edit')).toBe('narrow_allow');
+    expect(source('preset_auto_redacted_read')).toBe('narrow_allow');
     expect(source('immutable_protected_resource')).toBe('policy');
     expect(source('preset_auto_unknown')).toBe('policy');
     expect(source('reviewer_safe', true)).toBe('reviewer');

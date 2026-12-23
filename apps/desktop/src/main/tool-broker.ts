@@ -122,6 +122,10 @@ export class ToolAuthorizationDeniedError extends Error {
   }
 }
 
+/** The card (or question) was closed by the clock because the person did not answer in time. */
+export const APPROVAL_UNANSWERED = 'approval_unanswered';
+export const USER_CHOICE_UNANSWERED = 'user_choice_unanswered';
+
 const NOT_ANSWERED =
   "The call was NOT run. It waited on the user's approval card, and the card was withdrawn before the user answered: the Turn ended, or the call was canceled, while it still waited. The user neither allowed nor refused it. Do not report it as run or as failed; say it was not run because no approval was given, and ask again if it is still needed.";
 
@@ -132,16 +136,20 @@ const NOT_ANSWERED =
  */
 export function describeToolDenial(reason: string): string {
   const explanation =
-    reason === 'approval_canceled' ||
-    reason === 'turn_ended' ||
-    reason === 'turn_finished' ||
-    reason === 'turn_canceled'
-      ? NOT_ANSWERED
-      : reason === 'approval_deny'
-        ? 'The call was NOT run: the user denied it on its approval card.'
-        : reason === 'policy_epoch_changed'
-          ? 'The call was NOT run: the permission settings changed while it waited for approval. Ask again if it is still needed.'
-          : null;
+    reason === APPROVAL_UNANSWERED
+      ? '実行していません。利用者の返事が時間内にありませんでした。同じ許可をもう一度求めず、残りの作業を進め、最後の報告に『できなかった事』として書いてください。'
+      : reason === USER_CHOICE_UNANSWERED
+        ? '利用者の返事がありませんでした。最も無難で後から変えられる選択で進め、何を選んだかを最後に報告してください。公開・削除・お金に関わる選択なら、選ばずに残りを進めてください。'
+        : reason === 'approval_canceled' ||
+            reason === 'turn_ended' ||
+            reason === 'turn_finished' ||
+            reason === 'turn_canceled'
+          ? NOT_ANSWERED
+          : reason === 'approval_deny'
+            ? 'The call was NOT run: the user denied it on its approval card. 同じ操作を繰り返さず、別の方法か残りの作業を進めてください。'
+            : reason === 'policy_epoch_changed'
+              ? 'The call was NOT run: the permission settings changed while it waited for approval. Ask again if it is still needed.'
+              : null;
   return explanation === null ? reason : `${reason}. ${explanation}`;
 }
 

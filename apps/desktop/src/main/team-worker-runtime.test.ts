@@ -7,7 +7,9 @@ import {
   type ToolDefinition,
 } from '@sprint-coder/domain';
 import type { AgentRecord } from './persistence';
+import type { PreparedContext } from './context-ledger';
 import { assessProviderEgressDisclosure } from './provider-disclosure-classifier';
+import { authorizeCodexProviderEgress, fragmentForEgressScan } from './provider-egress';
 import type * as PromptContextModule from './prompt-context';
 import {
   WORKSPACE_CREATE_DIRECTORY_TOOL,
@@ -583,6 +585,113 @@ describe('RuntimeHostTeamWorkerRuntime Manager MCP', () => {
 
     expect(runtimeHostMock.starts.map(({ kind }) => kind)).toEqual(['claude']);
   });
+
+  it('masks a value in a request that another model wrote, and keeps a type', async () => {
+    runtimeHostMock.starts.length = 0;
+    await runtime({}).execute({
+      worker: worker(false),
+      envelope,
+      content: '`password: string` を足す。\nDB_PASSWORD=hunter22 で試す',
+    });
+    const sent = JSON.stringify(runtimeHostMock.starts[0]!.args);
+    expect(sent).toContain('`password: string` を足す');
+    expect(sent).not.toContain('hunter22');
+  });
+
+  it.each(['codex', 'claude', 'grok'] as const)(
+    'sends %s the texts of the Team unchanged, and hides only harmless signs from the scan',
+    async (kind) => {
+      runtimeHostMock.starts.length = 0;
+      const texts = {
+        objective: 'Login 型に password: string を足す',
+        content: '`password: string` を足す。\napiKey: process.env.API_KEY',
+        received: 'token: string を渡す',
+        reported: 'secret: string を足しました。',
+        criterion: '型に password: string がある',
+        summary: 'token: string のまま\n',
+      };
+      const gate = vi.fn();
+      const run = (content: string) =>
+        runtime({
+          selectRuntimes: () => [{ kind, model: 'model' }],
+          contextFor: () => ({
+            fragments: [
+              {
+                id: 'summary',
+                taskId: 'task-1',
+                source: 'compaction',
+                trust: 'assistant',
+                tokenEstimate: 1,
+                content: texts.summary,
+                parts: [{ trust: 'assistant', content: texts.summary }],
+                createdAt: '2026-09-10T00:00:00.000Z',
+                messageId: null,
+              },
+            ],
+            projectItems: [],
+            projectSnapshotDigest: null,
+            usageEvents: [],
+            compacted: true,
+          }),
+          authorizeEgress: (_kind, _task, turnId, prompt, context, _roots, _labels, scanText) => {
+            gate(prompt, scanText);
+            return authorizeCodexProviderEgress({
+              broker: {
+                evaluate: ({ request }: { request: { resource: { secretScan: string } } }) =>
+                  request.resource.secretScan === 'clean'
+                    ? { decision: 'allow', permit: {} }
+                    : { decision: 'deny' },
+                revalidate: () => ({ valid: true }),
+              } as never,
+              task: { id: 'task-1', localOnly: false } as never,
+              turnId,
+              prompt,
+              scanText,
+              context,
+              now: '2026-09-10T00:00:00.000Z',
+            }).allowed;
+          },
+        }).execute({
+          worker: {
+            ...worker(false),
+            objective: texts.objective,
+            contextInheritancePolicy: 'full_fork',
+          },
+          envelope,
+          content,
+          priorConversation: [
+            { direction: 'received', role: 'Leader', content: texts.received },
+            { direction: 'sent', role: 'Leader', content: texts.reported },
+          ] as never,
+          doneCriteria: [texts.criterion],
+        });
+      await run(texts.content);
+      const { args } = runtimeHostMock.starts[0]!;
+      const payload = args[11] as { text: string };
+      const [prompt, scanText] = gate.mock.calls[0]! as [string, string];
+      // The gate audits the very text that goes out.
+      expect(prompt).toBe(payload.text);
+      for (const sent of [args[2] as string, payload.text])
+        for (const text of [
+          `目的: ${texts.objective}\n`,
+          `依頼: ${texts.content}\n`,
+          `]\n${texts.received}\n`,
+          `]\n${texts.reported}\n`,
+          `1. ${texts.criterion}\n`,
+        ])
+          expect(sent).toContain(text);
+      expect(payload.text).toContain(JSON.stringify(texts.summary));
+      expect(payload.text).not.toMatch(/[\uff1a\uff1d]/u);
+      const signs = (text: string) => text.replace(/[:=]+|[\uff1a\uff1d]/gu, '#');
+      expect(scanText).not.toBe(prompt);
+      expect(signs(scanText)).toBe(signs(prompt));
+
+      // A value never goes out.
+      runtimeHostMock.starts.length = 0;
+      await run('password = hunter2secret で試す');
+      expect(JSON.stringify(runtimeHostMock.starts[0]!.args)).not.toContain('hunter2secret');
+    },
+  );
 
   it('does not retry a read-only task after a Team MCP operation may have side effects', async () => {
     runtimeHostMock.starts.length = 0;
@@ -1700,6 +1809,8 @@ describe('RuntimeHostTeamWorkerRuntime Manager MCP', () => {
       runtimeWorkspaceSetFromLegacyPath('/workspace').roots.map(({ path }) => path),
       // And that root's label, as the guidance names it (issue #849).
       runtimeWorkspaceSetFromLegacyPath('/workspace').roots.map(({ label }) => label),
+      // Then the prompt as the secret scan reads it.
+      expect.any(String),
     );
     expect(runtimeHostMock.starts[0]?.args[6]).toMatchObject({
       projectItems: [{ id: 'project:one:instruction' }, { id: 'project:one:reference:one' }],
@@ -2100,6 +2211,206 @@ describe('RuntimeHostTeamWorkerRuntime Manager MCP', () => {
     expect(inherited.fragments).toEqual([]);
     expect(inherited.projectItems).toEqual(sealed.projectItems);
     expect(inherited.projectSnapshotDigest).toBe(sealed.projectSnapshotDigest);
+  });
+
+  describe('a summary of the parent conversation', () => {
+    const from = (
+      messages: readonly (readonly ['user' | 'assistant', string])[],
+    ): PreparedContext => ({
+      fragments: messages.map(([trust, content], index) => ({
+        id: `message-${index}`,
+        taskId: 'task-1',
+        source: 'history',
+        trust,
+        tokenEstimate: 1,
+        content,
+        createdAt: '2026-09-10T00:00:00.000Z',
+        messageId: `message-${index}`,
+      })),
+      projectItems: [],
+      projectSnapshotDigest: null,
+      usageEvents: [],
+      compacted: false,
+    });
+    const value = 'DB_PASSWORD=changeme で試す';
+    const broker = {
+      evaluate: ({ request }: { request: { resource: { secretScan: string } } }) =>
+        request.resource.secretScan === 'clean'
+          ? { decision: 'allow', permit: {} }
+          : { decision: 'deny' },
+      revalidate: () => ({ valid: true }),
+    } as never;
+    const run = async (
+      context: PreparedContext,
+      contentParts: readonly string[] = ['続ける'],
+    ): Promise<string> => {
+      runtimeHostMock.starts.length = 0;
+      const subject = runtime({
+        contextFor: () => context,
+        authorizeEgress: (_kind, _taskId, turnId, prompt, inherited, _roots, _labels, scanText) =>
+          authorizeCodexProviderEgress({
+            broker,
+            task: { id: 'task-1', localOnly: false } as never,
+            turnId,
+            prompt,
+            scanText,
+            context: inherited,
+            now: '2026-09-10T00:00:00.000Z',
+          }).allowed,
+      });
+      try {
+        await subject.execute({
+          worker: worker(false),
+          envelope,
+          content: contentParts.join('\n\n'),
+          contentParts,
+        });
+        return (runtimeHostMock.starts[0]!.args[11] as { text: string }).text;
+      } finally {
+        subject.dispose();
+      }
+    };
+
+    it('hands the request over whole, whatever the report of an earlier step holds', async () => {
+      const steps = [
+        [
+          'DB_PASSWORD=changeme で接続できます。',
+          'Add password: string to Login and update the serializer. Then run the tests.',
+        ],
+        ['password: 必須、8文字以上', 'ログイン画面に password の入力欄を足し、確認ボタンも置く'],
+        ['次に直すのは token:', 'ログインの検証を実装し、テストを足す'],
+        [
+          '検査を password: に変えました（途中',
+          '`src/login.ts` を直す\n- auth: 期限切れの検査を足す',
+        ],
+      ] as const;
+      for (const [report, request] of steps) {
+        const sent = await run(from([]), [report, request]);
+        expect(sent).toContain(request);
+        expect(sent).not.toContain('changeme');
+      }
+    });
+
+    it("goes on with the model's value masked, and stops for the user's", async () => {
+      const sent = await run(
+        from([
+          ['user', '直して'],
+          ['assistant', value],
+        ]),
+      );
+      expect(sent).toContain('DB_PASSWORD=[REDACTED]');
+      expect(sent).not.toContain('changeme');
+      await expect(
+        run(
+          from([
+            ['user', value],
+            ['assistant', '直しました'],
+          ]),
+        ),
+      ).rejects.toThrow(WorkerEgressDeniedError);
+      // The same words are harmless only where the model wrote them.
+      const typed = 'password: string を足す';
+      expect(
+        await run(
+          from([
+            ['user', '直して'],
+            ['assistant', typed],
+          ]),
+        ),
+      ).toContain(typed);
+      await expect(run(from([['user', typed]]))).rejects.toThrow(WorkerEgressDeniedError);
+    });
+
+    it('does not part a value from its name where the summary is cut', async () => {
+      const long = `${value}${'あ'.repeat(8_000 - 9)}`;
+      expect(await run(from([['assistant', long]]))).not.toContain('geme');
+      await expect(run(from([['user', long]]))).rejects.toThrow(WorkerEgressDeniedError);
+      // What is not sent at all does not stop the Worker.
+      expect(
+        await run(
+          from([
+            ['user', value],
+            ['assistant', 'あ'.repeat(8_000)],
+          ]),
+        ),
+      ).not.toContain('changeme');
+    });
+
+    it('is not stopped by lines of the cut message that are not sent', async () => {
+      const rest = `\n\n${'資料の続きです。\n'.repeat(1_000)}`;
+      for (const before of [value, 'password: string', 'https://admin:changeme@db.internal/']) {
+        const sent = await run(from([['user', `${before}${rest}`]]));
+        expect(sent).toContain('資料の続きです。');
+        expect(sent).not.toContain('changeme');
+      }
+      // A value the cut goes through, one that no line ends before it, and one after it still do.
+      for (const text of [
+        `password: "${'あ'.repeat(8_000)}"`,
+        `-----BEGIN PRIVATE KEY-----\n${'QUJD\n'.repeat(2_000)}`,
+        `${value}${rest}${value}`,
+      ])
+        await expect(run(from([['user', text]]))).rejects.toThrow(WorkerEgressDeniedError);
+      // Wherever the cut falls in the value or its name.
+      for (let cut = 0; cut < value.length; cut += 1)
+        await expect(
+          run(from([['user', `資料\n${value}\n${'あ'.repeat(7_999 - value.length + cut)}`]])),
+        ).rejects.toThrow(WorkerEgressDeniedError);
+    });
+  });
+
+  it('never leaves a part of a value the summary was cut in for clean', () => {
+    const secrets = [
+      'DB_PASSWORD=hunter22x',
+      'password = "correct horse battery"',
+      'password:\n  hunter22x',
+      '"password": "hunter22xhunter22x"',
+      'machine h login bob password hunter22x',
+      'https://admin:hunter22x@db.internal/x',
+      'Authorization: Bearer hunter22xhunter22x',
+      'Authorization: Basic YWRtaW46Y2hhbmdlbWU=',
+      'Cookie: a=1; sid=hunter22x; b=hunter22x',
+      'AKIAIOSFODNN7EXAMPLE',
+      'xoxb-hunter22xhunter22x',
+      'hooks.slack.com/services/T0/B0/hunter22xhunter',
+      'eyJhbGciOiJ9.eyJzdWIiOiIx.hunter22xhunter22x',
+      '-----BEGIN PRIVATE KEY-----\nQUJDREVG\nQUJDREVG\n-----END PRIVATE KEY-----',
+    ];
+    /** What follows the password in a URL is none of it. */
+    const after = (secret: string): number =>
+      secret.startsWith('https:') ? secret.length - secret.indexOf('@') : 0;
+    const stopped = (content: string): boolean => {
+      const { fragments } = applyWorkerContextInheritance(worker(false), {
+        fragments: [
+          {
+            id: 'message',
+            taskId: 'task-1',
+            source: 'history',
+            trust: 'user',
+            tokenEstimate: 1,
+            content,
+            createdAt: '2026-09-10T00:00:00.000Z',
+            messageId: 'message',
+          },
+        ],
+        projectItems: [],
+        projectSnapshotDigest: null,
+        usageEvents: [],
+        compacted: false,
+      });
+      return (
+        assessProviderEgressDisclosure(fragmentForEgressScan(fragments[0]!)).classification !==
+        'safe'
+      );
+    };
+    for (const secret of secrets)
+      for (const before of ['', '資料です。\n\n', 'a, '])
+        for (let left = 1 + after(secret); left <= secret.length; left += 1) {
+          const rest = `\n\n${'あ'.repeat(8_000 - 2 - left)}`;
+          expect(stopped(`${before}${secret}${rest}`), `${secret} ${left}`).toBe(true);
+        }
+    // With all of it before the cut, it stops nothing.
+    for (const secret of secrets)
+      expect(stopped(`${secret}\n\n${'あ'.repeat(8_000)}`), secret).toBe(false);
   });
 
   it("keeps the notice of the Leader's withdrawn calls from a forked Worker (issue #1303)", () => {

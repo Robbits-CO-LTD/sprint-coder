@@ -2,9 +2,15 @@ import { Buffer } from 'node:buffer';
 import type { ProviderExecutionRequest, TaskSummary } from '@sprint-coder/contracts';
 import type { PermissionEvaluation, PermissionRequest, ProviderEgress } from '@sprint-coder/domain';
 import { digestCanonical } from './context-compiler';
-import type { PreparedContext } from './context-ledger';
+import { joinParts, partsOf, type ContextFragment, type PreparedContext } from './context-ledger';
 import type { PermissionBroker } from './permission-broker';
-import { assessProviderEgressDisclosure } from './provider-disclosure-classifier';
+import {
+  assessProviderEgressDisclosure,
+  mapStrings,
+  teamTextForEgressScan,
+  textForEgressScan,
+} from './provider-disclosure-classifier';
+import { isCodeFile, type CredentialText } from './code-credential-values';
 
 export type ProviderEgressDecision = Readonly<{
   allowed: boolean;
@@ -55,7 +61,74 @@ export function describeProviderEgressDenial(
   return `送る内容（依頼の文や、このタスクのこれまでの会話）に${found.join('・')}が入っているため、AI に送りませんでした。このタスクからは送れないままなので、その部分を外して、新しいタスクで依頼してください。`;
 }
 
-/** Normalize Provider-owned transport values before scanning the egress policy projection. */
+/** Tools whose text Main classified, and masked where needed, before the model received it. */
+export const JUDGED_TEXT_TOOLS: ReadonlySet<string> = new Set([
+  'read_file',
+  'read_external_file',
+  'search_workspace',
+]);
+/** What these tools hand over was written by models: messages, reports, tasks, graphs and Skills. */
+export const isModelTextTool = (toolName: string | undefined): boolean =>
+  toolName !== undefined && /^(?:(?:team|graph)_|read_skill_reference$)/u.test(toolName);
+const VERBATIM_TEXT = '\n\nUntrusted file content (verbatim except secret redaction):\n';
+
+/**
+ * Text of files Main already judged, with the way to read it: in a code file a word may be a name,
+ * anywhere else it may be the value itself. The nearest object with a `path` around a text says which
+ * it is. For a language whose words are judged only in the strict copy, its name is not enough: Main
+ * says there that this is such a copy (`copiedAs`).
+ */
+export function mapFileText(
+  value: unknown,
+  map: (text: string, kind: CredentialText) => string,
+  kind: CredentialText = 'plain',
+): unknown {
+  if (typeof value === 'string') return map(value, kind);
+  if (Array.isArray(value)) return value.map((entry) => mapFileText(entry, map, kind));
+  if (typeof value !== 'object' || value === null) return value;
+  const own = 'path' in value && typeof value.path === 'string' ? kindOfFile(value) : kind;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [key, mapFileText(entry, map, own)]),
+  );
+}
+
+export const kindOfFile = (
+  file: Readonly<{ path?: unknown; copiedAs?: unknown }>,
+): CredentialText =>
+  isCodeFile(String(file.path)) || file.copiedAs === 'code' ? 'judged' : 'plain';
+
+/** A tool result as the secret scan reads it: file text Main already judged is not guessed at again. */
+export function toolResultForEgressScan(toolName: string | undefined, content: string): string {
+  const judged = toolName !== undefined && JUDGED_TEXT_TOOLS.has(toolName);
+  const verbatim = judged ? content.indexOf(VERBATIM_TEXT) : -1;
+  const [json, text] =
+    verbatim < 0
+      ? [content]
+      : [content.slice(0, verbatim), content.slice(verbatim + VERBATIM_TEXT.length)];
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (!judged)
+      return JSON.stringify(
+        mapStrings(parsed, (value) =>
+          isModelTextTool(toolName)
+            ? teamTextForEgressScan(value)
+            : textForEgressScan(value, 'plain'),
+        ),
+      );
+    // The header of a verbatim text names its file.
+    const file = text === undefined ? parsed : { ...(parsed as { result: object }).result, text };
+    return JSON.stringify(mapFileText(file, textForEgressScan));
+  } catch {
+    return textForEgressScan(content, 'plain');
+  }
+}
+
+/** What the model wrote, as the secret scan reads it: its code is judged as code, not as fields. */
+export function modelOutputForEgressScan(value: unknown): unknown {
+  return mapStrings(value, (text) => textForEgressScan(text, 'model'));
+}
+
+/** The messages with Provider-owned transport values normalized. Their texts are the ones sent. */
 export function providerMessagesForEgressPolicy(
   messages: ProviderExecutionRequest['messages'],
 ): readonly unknown[] {
@@ -81,11 +154,38 @@ export function providerMessagesForEgressPolicy(
   }));
 }
 
+/** The same messages as the secret scan reads them (`ProviderEgressInput.scanText`). */
+export function providerMessagesForEgressScan(
+  messages: ProviderExecutionRequest['messages'],
+): readonly unknown[] {
+  return providerMessagesForEgressPolicy(
+    messages.map((message) => ({
+      ...message,
+      ...(message.role === 'assistant'
+        ? { content: textForEgressScan(message.content, 'model') }
+        : {}),
+      ...(message.role === 'tool'
+        ? { content: toolResultForEgressScan(message.toolName, message.content) }
+        : {}),
+      ...(message.toolCalls === undefined
+        ? {}
+        : {
+            toolCalls: message.toolCalls.map((toolCall) => ({
+              ...toolCall,
+              input: modelOutputForEgressScan(toolCall.input) as typeof toolCall.input,
+            })),
+          }),
+    })),
+  );
+}
+
 export type ProviderEgressInput = {
   broker: PermissionBroker;
   task: TaskSummary;
   turnId: string;
   prompt: string;
+  /** `prompt` as the secret scan reads it, where that differs. The audit keeps the facts of `prompt`. */
+  scanText?: string;
   /**
    * Exact canonical roots from Main's sealed Turn workspace. The secret scan once exempted them from
    * its entropy guess; with that guess gone from egress they are only bound into the audit record.
@@ -209,6 +309,42 @@ function knownRootsDigest(
   return normalized.length === 0 ? null : digestCanonical(normalized);
 }
 
+/**
+ * What the secret scan reads. The model's own earlier texts come back in the context (its answers, a
+ * summary, a background result), and code quoted there is judged as code: in their own fragments, and
+ * in the prompt only where the payload carries the whole text as one JSON string, or as the `data`
+ * of a background message. The user's words are scanned as they are, even where
+ * they repeat an answer (`DB_PASSWORD=` filled in with a real value), and in the parts of a joined text.
+ */
+function contentForSecretScan({ prompt, scanText, context }: ProviderEgressInput): string {
+  let scanned = scanText ?? prompt;
+  const fragments = context.fragments.map((fragment) => {
+    const { content } = fragment;
+    const judged = fragmentForEgressScan(fragment);
+    if (judged !== content)
+      scanned = scanned
+        .replaceAll(JSON.stringify(content), () => JSON.stringify(judged))
+        .replaceAll(dataInMessage(content), () => dataInMessage(judged));
+    return judged;
+  });
+  return [scanned, ...fragments, ...context.projectItems.map((item) => item.content)].join('\n');
+}
+
+/** A fragment as the secret scan reads it: each part by who wrote it. */
+export function fragmentForEgressScan(fragment: ContextFragment): string {
+  return joinParts(
+    partsOf(fragment).map((part) =>
+      part.trust === 'assistant'
+        ? { ...part, content: textForEgressScan(part.content, 'model') }
+        : part,
+    ),
+  );
+}
+
+/** `{"data":…}` inside a message, which is escaped once more in the request. */
+const dataInMessage = (data: string): string =>
+  JSON.stringify(JSON.stringify({ data })).slice(1, -1);
+
 function authorizeProviderEgress(
   input: ProviderEgressInput,
   providerId: string,
@@ -221,7 +357,7 @@ function authorizeProviderEgress(
     ...input.context.fragments.map((fragment) => fragment.content),
     ...input.context.projectItems.map((item) => item.content),
   ].join('\n');
-  const disclosure = assessProviderEgressDisclosure(content);
+  const disclosure = assessProviderEgressDisclosure(contentForSecretScan(input));
   const secretScan =
     disclosure.classification === 'safe' ? ('clean' as const) : ('blocked' as const);
   const disclosureReasons = secretScan === 'clean' ? Object.freeze([]) : disclosure.reasons;

@@ -88,6 +88,7 @@ import {
 import { TeamRepeatGuard, waitsForTeam, type WorkerToolCall } from './team-repeat-guard';
 import { killProcessTree } from './process-tree';
 import { redactSecrets } from './secret-redactor';
+import { sendableTeamText } from './provider-disclosure-classifier';
 import { safeGitSpawnSync } from './safe-git';
 import { secureLogger } from './secure-logger';
 import { TeamExecutionScheduler, type TeamExecutionJob } from './team-execution-scheduler';
@@ -441,6 +442,11 @@ export interface TeamWorkerRuntime {
     worker: AgentRecord;
     envelope: TeamEnvelope;
     content: string;
+    /**
+     * `content` in the texts it was joined from, when there are several. Values are masked in each
+     * by itself: one in an earlier step's report must not take the request along.
+     */
+    contentParts?: readonly string[];
     accessMode?: TeamExecutionAccess;
     executionId?: string;
     workspacePath?: string | null;
@@ -5080,16 +5086,9 @@ export class TeamCoordinator {
     const mission = this.persistence.getTeamMissionForExecution(input.executionId);
     const missionStep =
       mission?.steps.find(({ executionId }) => executionId === input.executionId) ?? null;
-    const completedMissionContext =
-      mission === null
-        ? ''
-        : mission.steps
-            .filter(({ checkpoint }) => checkpoint !== null)
-            .map(
-              ({ ordinal, checkpoint }) =>
-                `工程${ordinal}チェックポイント: ${checkpoint?.summary ?? ''}`,
-            )
-            .join('\n');
+    const completedMissionContext = (mission?.steps ?? []).flatMap(({ ordinal, checkpoint }) =>
+      checkpoint === null ? [] : [`工程${ordinal}チェックポイント: ${checkpoint.summary}`],
+    );
     const snapshot = this.persistence.getTeamSnapshot(input.teamId);
     const leader = snapshot.agents.find(({ id }) => id === input.leaderId);
     const storedWorker = snapshot.agents.find(({ id }) => id === input.workerId);
@@ -5167,18 +5166,17 @@ export class TeamCoordinator {
         input.attemptStartReason === 'manual_resume' ||
         (input.attemptStartReason === 'app_restart' &&
           this.persistence.listTeamAttempts(input.executionId).length > 0);
-      const content = [
-        completedMissionContext,
-        interruptedBefore ? RESUME_INSTRUCTION : '',
-        interruptedBefore &&
+      const contentParts = [
+        ...completedMissionContext,
+        ...(interruptedBefore ? [RESUME_INSTRUCTION] : []),
+        ...(interruptedBefore &&
         this.persistence.listTeamAttempts(input.executionId).at(-1)?.terminalReason ===
           'repeated_operation'
-          ? REPEAT_RESUME_INSTRUCTION
-          : '',
+          ? [REPEAT_RESUME_INSTRUCTION]
+          : []),
         dispatchExecution.instruction.content,
-      ]
-        .filter((part) => part !== '')
-        .join('\n\n');
+      ];
+      const content = contentParts.join('\n\n');
       let attempt =
         input.resumeAttemptId === undefined
           ? this.persistence.createTeamAttempt(
@@ -5222,6 +5220,7 @@ export class TeamCoordinator {
               runtimeWorkspaceSetFromLegacyPath(missionWorktree.path)
             : this.runtimeWorkspaceForTask(input.taskId),
         budget,
+        contentParts,
       );
       if (this.executionInterruptions.has(input.executionId)) {
         budget.release();
@@ -7092,6 +7091,7 @@ export class TeamCoordinator {
     accessMode: TeamExecutionAccess = 'read-only',
     workspaceSet?: RuntimeWorkspaceSet,
     budget?: TeamExecutionBudgetScope,
+    contentParts?: readonly string[],
   ): Promise<{
     /** Already judged against `doneCriteria`: unmet criteria turn a success into a failure. */
     value: WorkerCompletion;
@@ -7170,6 +7170,7 @@ export class TeamCoordinator {
               worker,
               envelope,
               content,
+              ...(contentParts === undefined ? {} : { contentParts }),
               accessMode,
               ...(executionId === undefined ? {} : { executionId }),
               ...(workspacePath === undefined ? {} : { workspacePath }),
@@ -9582,7 +9583,11 @@ export function priorConversationForAgent(
     if (selected.length >= MAX_PRIOR_TEAM_CONVERSATION_ITEMS || remainingChars <= 0) break;
     const direction = message.sourceAgentId === agentId ? 'sent' : 'received';
     const otherAgentId = direction === 'sent' ? message.targetAgentId : message.sourceAgentId;
-    const content = message.content.slice(-remainingChars);
+    // Masked before it is cut: the cut could part a value from its name.
+    const content =
+      message.content.length > remainingChars
+        ? sendableTeamText(message.content).slice(-remainingChars)
+        : message.content;
     if (content.length === 0) continue;
     selected.push({
       direction,

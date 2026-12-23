@@ -8,6 +8,7 @@ import {
 } from '@sprint-coder/contracts';
 import type { TeamEnvelope } from '@sprint-coder/domain';
 import type { AgentRecord } from './persistence';
+import type { PreparedContext } from './context-ledger';
 import { MainProviderRegistry, type ProviderRuntime } from './provider-runtime';
 import type { ProviderVerificationService } from './provider-verification';
 import {
@@ -20,6 +21,11 @@ import {
   type TeamCoordinator,
   type WorkerActivityEvent,
 } from './team-coordinator';
+import {
+  assessProviderEgressDisclosure,
+  assessStrictProviderDisclosure,
+} from './provider-disclosure-classifier';
+import { authorizeOfficialApiProviderEgress } from './provider-egress';
 import { executeTeamTool } from './team-tools';
 import { normalizeGeminiContentStream } from './gemini-content-stream';
 
@@ -216,6 +222,399 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
       expect(release).toHaveBeenCalledOnce();
     },
   );
+
+  it('masks a Team tool result the next send would stop, so the Manager goes on', async () => {
+    const requests: ProviderExecutionRequest[] = [];
+    const runtime: ProviderRuntime = {
+      verify: vi.fn(),
+      listModels: vi.fn(),
+      cancel: vi.fn(async () => undefined),
+      async *execute(_connection, request) {
+        requests.push(structuredClone(request));
+        if (requests.length === 1) {
+          yield { type: 'tool_call', callId: 'ask', name: 'team_send_message', input: {} };
+          yield { type: 'completed', stopReason: 'tool_calls' };
+          return;
+        }
+        yield { type: 'output_delta', text: 'Done' };
+        yield { type: 'completed', stopReason: 'completed' };
+      },
+    };
+    const adapter = controlledProviderAdapter(runtime, {
+      workerTools: [
+        { name: 'team_send_message', description: 'send', inputSchema: { type: 'object' } },
+      ],
+      executeManagerTool: vi.fn(async () => ({ report: 'password: hunter22 を直しました' })),
+      authorizeEgress: ({ scanText }) =>
+        assessProviderEgressDisclosure(scanText).classification === 'safe',
+    });
+    const result = await adapter.execute({
+      worker: providerWorker(),
+      envelope,
+      content: 'manage',
+      workspaceSet: {
+        primaryRootId: 'root',
+        roots: [{ rootId: 'root', path: '/workspace', label: 'root', role: 'primary' }],
+        digest: 'a'.repeat(64),
+      },
+    });
+    expect(result.completion).toMatchObject({ summary: 'Done' });
+    expect(JSON.stringify(requests[1]!.messages)).toContain('password: [REDACTED]');
+    expect(JSON.stringify(requests[1]!.messages)).not.toContain('hunter22');
+  });
+
+  it('sends the names in the copy of a game on to the next round', async () => {
+    const cli: ProviderConnection = {
+      ...connection,
+      id: 'builtin:antigravity-cli',
+      providerId: 'antigravity',
+      runtimeKind: 'builtin_cli',
+    };
+    const registry = new MainProviderRegistry();
+    const requests: ProviderExecutionRequest[] = [];
+    const runtime: ProviderRuntime = {
+      verify: vi.fn(),
+      listModels: vi.fn(),
+      cancel: vi.fn(async () => undefined),
+      async *execute(_connection, request) {
+        requests.push(structuredClone(request));
+        if (requests.length === 1)
+          yield { type: 'tool_call', callId: 'read', name: 'read_file', input: {} };
+        else yield { type: 'output_delta', text: 'Done' };
+        yield { type: 'completed', stopReason: 'completed' };
+      },
+    };
+    registry.register({ runtimeKind: 'builtin_cli', providerId: 'antigravity', runtime });
+    const { redactedContent, copiedAs } = assessStrictProviderDisclosure(
+      'func add_token(token: int) -> void:\n\tgive("hunter22")\n',
+      'coin.gd',
+    );
+    const adapter = controlledProviderAdapter(runtime, {
+      registry,
+      getConnection: () => cli,
+      openCliWorkspace: async () => ({
+        tools: [{ name: 'read_file', description: 'read', inputSchema: { type: 'object' } }],
+        writable: false,
+        close: vi.fn(),
+        invoke: async () => ({ path: 'coin.gd', content: redactedContent, copiedAs }),
+      }),
+      authorizeEgress: ({ scanText }) =>
+        assessProviderEgressDisclosure(scanText).classification === 'safe',
+    });
+    const worker = {
+      ...providerWorker(),
+      modelSelection: {
+        connectionId: cli.id,
+        requestedProvider: cli.providerId,
+        requestedModel: 'test',
+      },
+    };
+    const result = await adapter.execute({ worker, envelope, content: 'inspect' });
+    expect(result.completion).toMatchObject({ summary: 'Done' });
+    const sent = JSON.stringify(requests[1]!.messages);
+    expect(sent).toContain('add_token(token: int) -> void:');
+    expect(sent).not.toContain('hunter22');
+  });
+
+  it('starts a Worker whose request, written by the Manager, names a type or a value', async () => {
+    const prompts: string[] = [];
+    const runtime: ProviderRuntime = {
+      verify: vi.fn(),
+      listModels: vi.fn(),
+      cancel: vi.fn(),
+      async *execute(_connection, request) {
+        prompts.push(workerPromptOf(request));
+        yield { type: 'output_delta', text: 'Done' };
+        yield { type: 'completed', stopReason: 'completed' };
+      },
+    };
+    const adapter = controlledProviderAdapter(runtime, {
+      authorizeEgress: ({ scanText }) =>
+        assessProviderEgressDisclosure(scanText).classification === 'safe',
+    });
+    await adapter.execute({
+      worker: providerWorker(),
+      envelope,
+      content: '「`password: string` を足しました。」 DB_PASSWORD=hunter22 で試す',
+    });
+    expect(prompts[0]).toContain('`password: string` を足しました');
+    expect(prompts[0]).not.toContain('hunter22');
+  });
+
+  it('sends the texts of the Team unchanged, and hides only harmless signs from the scan', async () => {
+    const texts = {
+      objective: 'Login 型に password: string を足す',
+      content: '`password: string` を足す。\napiKey: process.env.API_KEY',
+      received: 'token: string を渡す',
+      reported: 'secret: string を足しました。',
+      criterion: '型に password: string がある',
+      summary: 'token: string のまま\n',
+    };
+    const requests: ProviderExecutionRequest[] = [];
+    const gate = vi.fn();
+    const runtime: ProviderRuntime = {
+      verify: vi.fn(),
+      listModels: vi.fn(),
+      cancel: vi.fn(),
+      async *execute(_connection, request) {
+        requests.push(structuredClone(request));
+        if (requests.length === 1) {
+          yield { type: 'output_delta', text: 'password: string を見ます。' };
+          yield { type: 'tool_call', callId: 'ask', name: 'team_send_message', input: {} };
+          yield { type: 'completed', stopReason: 'tool_calls' };
+          return;
+        }
+        yield { type: 'output_delta', text: 'Done' };
+        yield { type: 'completed', stopReason: 'completed' };
+      },
+    };
+    const fragment = (source: 'compaction' | 'background') => ({
+      id: source,
+      taskId: 'task-1',
+      source,
+      trust: 'assistant' as const,
+      tokenEstimate: 1,
+      content: texts.summary,
+      parts: [{ trust: 'assistant' as const, content: texts.summary }],
+      createdAt: '2026-09-10T00:00:00.000Z',
+      messageId: null,
+    });
+    const adapter = controlledProviderAdapter(runtime, {
+      workerTools: [
+        { name: 'team_send_message', description: 'send', inputSchema: { type: 'object' } },
+      ],
+      executeManagerTool: vi.fn(async () => ({ ok: true })),
+      contextFor: () => ({
+        fragments: [fragment('compaction'), fragment('background')],
+        projectItems: [],
+        projectSnapshotDigest: null,
+        usageEvents: [],
+        compacted: true,
+      }),
+      authorizeEgress: ({ prompt, scanText, context, executionId }) => {
+        gate(prompt, scanText);
+        return authorizeOfficialApiProviderEgress(
+          {
+            broker: {
+              evaluate: ({ request }: { request: { resource: { secretScan: string } } }) =>
+                request.resource.secretScan === 'clean'
+                  ? { decision: 'allow', permit: {} }
+                  : { decision: 'deny' },
+              revalidate: () => ({ valid: true }),
+            } as never,
+            task: { id: 'task-1', localOnly: false } as never,
+            turnId: executionId,
+            prompt,
+            scanText,
+            context,
+            now: '2026-09-10T00:00:00.000Z',
+          },
+          'openai',
+        ).allowed;
+      },
+    });
+    await adapter.execute({
+      worker: {
+        ...providerWorker(),
+        objective: texts.objective,
+        contextInheritancePolicy: 'full_fork',
+      },
+      envelope,
+      content: texts.content,
+      priorConversation: [
+        { direction: 'received', role: 'Leader', content: texts.received },
+        { direction: 'sent', role: 'Leader', content: texts.reported },
+      ] as never,
+      doneCriteria: [texts.criterion],
+    });
+    expect(requests).toHaveLength(2);
+    for (const [index, { messages }] of requests.entries()) {
+      const sent = workerPromptOf({ messages } as ProviderExecutionRequest);
+      for (const text of [
+        `目的: ${texts.objective}\n`,
+        `依頼: ${texts.content}\n`,
+        `]\n${texts.received}\n`,
+        `]\n${texts.reported}\n`,
+        `1. ${texts.criterion}\n`,
+      ])
+        expect(sent).toContain(text);
+      expect(JSON.stringify(messages)).not.toMatch(/[\uff1a\uff1d]/u);
+      const [prompt, scanText] = gate.mock.calls[index]! as [string, string];
+      // The gate audits the texts that go out.
+      expect((JSON.parse(prompt) as typeof messages).map(({ content }) => content)).toEqual(
+        messages.map(({ content }) => content),
+      );
+      const signs = (text: string) => text.replace(/[:=]+|[\uff1a\uff1d]/gu, '#');
+      expect(scanText).not.toBe(prompt);
+      expect(signs(scanText)).toBe(signs(prompt));
+    }
+  });
+
+  describe('a summary of the parent conversation', () => {
+    const from = (
+      messages: readonly (readonly ['user' | 'assistant', string])[],
+    ): PreparedContext => ({
+      fragments: messages.map(([trust, content], index) => ({
+        id: `message-${index}`,
+        taskId: 'task-1',
+        source: 'history',
+        trust,
+        tokenEstimate: 1,
+        content,
+        createdAt: '2026-09-10T00:00:00.000Z',
+        messageId: `message-${index}`,
+      })),
+      projectItems: [],
+      projectSnapshotDigest: null,
+      usageEvents: [],
+      compacted: false,
+    });
+    const value = 'DB_PASSWORD=changeme で試す';
+    const broker = {
+      evaluate: ({ request }: { request: { resource: { secretScan: string } } }) =>
+        request.resource.secretScan === 'clean'
+          ? { decision: 'allow', permit: {} }
+          : { decision: 'deny' },
+      revalidate: () => ({ valid: true }),
+    } as never;
+    const run = async (
+      context: PreparedContext,
+      contentParts: readonly string[] = ['続ける'],
+    ): Promise<string> => {
+      let sent = '';
+      const adapter = controlledProviderAdapter(
+        {
+          verify: vi.fn(),
+          listModels: vi.fn(),
+          cancel: vi.fn(),
+          async *execute(_connection, request) {
+            sent = JSON.stringify(request.messages);
+            yield { type: 'output_delta', text: 'Done' };
+            yield { type: 'completed', stopReason: 'completed' };
+          },
+        },
+        {
+          contextFor: () => context,
+          authorizeEgress: ({ prompt, scanText, context: inherited, executionId }) =>
+            authorizeOfficialApiProviderEgress(
+              {
+                broker,
+                task: { id: 'task-1', localOnly: false } as never,
+                turnId: executionId,
+                prompt,
+                scanText,
+                context: inherited,
+                now: '2026-09-10T00:00:00.000Z',
+              },
+              'openai',
+            ).allowed,
+        },
+      );
+      await adapter.execute({
+        worker: providerWorker(),
+        envelope,
+        content: contentParts.join('\n\n'),
+        contentParts,
+      });
+      return sent;
+    };
+
+    it('hands the request over whole, whatever the report of an earlier step holds', async () => {
+      const steps = [
+        [
+          'DB_PASSWORD=changeme で接続できます。',
+          'Add password: string to Login and update the serializer. Then run the tests.',
+        ],
+        ['password: 必須、8文字以上', 'ログイン画面に password の入力欄を足し、確認ボタンも置く'],
+        ['次に直すのは token:', 'ログインの検証を実装し、テストを足す'],
+        [
+          '検査を password: に変えました（途中',
+          '`src/login.ts` を直す\n- auth: 期限切れの検査を足す',
+        ],
+      ] as const;
+      for (const [report, request] of steps) {
+        const sent = await run(from([]), [report, request]);
+        expect(sent).toContain(JSON.stringify(request).slice(1, -1));
+        expect(sent).not.toContain('changeme');
+      }
+    });
+
+    it('does not take what the user wrote next for the value of a name the model ended with', async () => {
+      const sent = await run(
+        from([
+          ['assistant', '次に直すのは token:'],
+          ['user', 'ログインの検証を続けて'],
+        ]),
+      );
+      expect(sent).toContain('次に直すのは token:\\nUser: ログインの検証を続けて');
+    });
+
+    it("goes on with the model's value masked, and stops for the user's", async () => {
+      const sent = await run(
+        from([
+          ['user', '直して'],
+          ['assistant', value],
+        ]),
+      );
+      expect(sent).toContain('DB_PASSWORD=[REDACTED]');
+      expect(sent).not.toContain('changeme');
+      await expect(
+        run(
+          from([
+            ['user', value],
+            ['assistant', '直しました'],
+          ]),
+        ),
+      ).rejects.toThrow(WorkerEgressDeniedError);
+      // The same words are harmless only where the model wrote them.
+      const typed = 'password: string を足す';
+      expect(
+        await run(
+          from([
+            ['user', '直して'],
+            ['assistant', typed],
+          ]),
+        ),
+      ).toContain(typed);
+      await expect(run(from([['user', typed]]))).rejects.toThrow(WorkerEgressDeniedError);
+    });
+
+    it('does not part a value from its name where the summary is cut', async () => {
+      const long = `${value}${'あ'.repeat(8_000 - 9)}`;
+      expect(await run(from([['assistant', long]]))).not.toContain('geme');
+      await expect(run(from([['user', long]]))).rejects.toThrow(WorkerEgressDeniedError);
+      // What is not sent at all does not stop the Worker.
+      expect(
+        await run(
+          from([
+            ['user', value],
+            ['assistant', 'あ'.repeat(8_000)],
+          ]),
+        ),
+      ).not.toContain('changeme');
+    });
+
+    it('is not stopped by lines of the cut message that are not sent', async () => {
+      const rest = `\n\n${'資料の続きです。\n'.repeat(1_000)}`;
+      for (const before of [value, 'password: string', 'https://admin:changeme@db.internal/']) {
+        const sent = await run(from([['user', `${before}${rest}`]]));
+        expect(sent).toContain('資料の続きです。');
+        expect(sent).not.toContain('changeme');
+      }
+      // A value the cut goes through, one that no line ends before it, and one after it still do.
+      for (const text of [
+        `password: "${'あ'.repeat(8_000)}"`,
+        `-----BEGIN PRIVATE KEY-----\n${'QUJD\n'.repeat(2_000)}`,
+        `${value}${rest}${value}`,
+      ])
+        await expect(run(from([['user', text]]))).rejects.toThrow(WorkerEgressDeniedError);
+      // Wherever the cut falls in the value or its name.
+      for (let cut = 0; cut < value.length; cut += 1)
+        await expect(
+          run(from([['user', `資料\n${value}\n${'あ'.repeat(7_999 - value.length + cut)}`]])),
+        ).rejects.toThrow(WorkerEgressDeniedError);
+    });
+  });
 
   // Team tools wait in the Team's queue, where a stop or a steer can be ahead of them: waiting for
   // the tool here would leave both waiting for each other.

@@ -4,7 +4,14 @@ import {
   type WorkspaceRuleReadPolicy,
 } from './prompt-context';
 import { randomUUID } from 'node:crypto';
-import { formatProviderToolResult, providerWorkspaceToolFailure } from './provider-tool-result';
+import {
+  formatProviderToolResult,
+  providerWorkspaceToolFailure,
+  sendable,
+  sendableContext,
+  sendableModelRound,
+} from './provider-tool-result';
+import { scannedTeamText, sendableTeamText } from './provider-disclosure-classifier';
 import { isExternalAcpConnection } from './external-acp-profile';
 import { assertNotRetiredManagedLocal } from './retired-managed-local';
 import type {
@@ -30,7 +37,7 @@ import {
   type WorkerRuntimeResult,
 } from './team-coordinator';
 import type { AgentRecord } from './persistence';
-import type { PreparedContext } from './context-ledger';
+import type { ContextFragment, PreparedContext } from './context-ledger';
 import type { RuntimeWorkspaceSet } from '../runtime-host/protocol';
 import { projectContextProviderMessages } from './project-context-delivery';
 import {
@@ -58,7 +65,11 @@ import {
   type ScreenshotPicture,
 } from './desktop-control-screenshot';
 import { ProviderStreamBudget } from './provider-stream-budget';
-import { providerMessagesForEgressPolicy } from './provider-egress';
+import {
+  fragmentForEgressScan,
+  providerMessagesForEgressPolicy,
+  providerMessagesForEgressScan,
+} from './provider-egress';
 import { readWorkerCriteriaReport, workerCriteriaPrompt } from './team-worker-criteria';
 import { mergeProviderUsage, providerUsageLikeCli } from './worker-usage';
 
@@ -72,6 +83,8 @@ export type ProviderTeamWorkerRuntimeDeps = Readonly<{
     executionId: string;
     connection: ProviderConnection;
     prompt: string;
+    /** `prompt` as the secret scan reads it (`ProviderEgressInput.scanText`). */
+    scanText: string;
     attachment?: { manifestDigest: string; byteCount: number };
     context: PreparedContext;
     knownWorkspaceRoots: readonly string[];
@@ -165,6 +178,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
     worker: AgentRecord;
     envelope: TeamEnvelope;
     content: string;
+    contentParts?: readonly string[];
     accessMode?: TeamExecutionAccess;
     executionId?: string;
     workspacePath?: string | null;
@@ -228,21 +242,59 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
     const inheritedContext = reserveTeamWorkerContext(
       applyWorkerContextInheritance(
         input.worker,
-        this.deps.contextFor?.(input.worker, input.executionId) ?? emptyPreparedContext(),
+        sendableContext(
+          this.deps.contextFor?.(input.worker, input.executionId) ?? emptyPreparedContext(),
+        ),
       ),
     );
     if (input.worker.writeCapable && (!externalCli || !this.deps.openCliWorkspace))
       throw new Error(
         'External API Worker cannot write to the workspace; select a built-in CLI Connection',
       );
-    const prompt = workerPrompt(
-      input.worker,
-      input.content,
-      input.priorConversation,
-      input.doneCriteria,
-      input.accessMode === 'workspace-write' && !externalCli,
-      externalCli,
+    const promptWith = (teamText: (text: string) => string): string =>
+      workerPrompt(
+        input.worker,
+        input.contentParts ?? [input.content],
+        input.priorConversation,
+        input.doneCriteria,
+        input.accessMode === 'workspace-write' && !externalCli,
+        externalCli,
+        teamText,
+      );
+    const prompt = promptWith(sendableTeamText);
+    const scannedPrompt = promptWith(scannedTeamText);
+    const promptMessage = { role: 'user' as const, content: prompt };
+    const inheritedMessage = (fragment: ContextFragment, content: string) => ({
+      role:
+        fragment.source === 'system'
+          ? ('system' as const)
+          : fragment.source === 'background'
+            ? ('user' as const)
+            : fragment.trust === 'assistant'
+              ? ('assistant' as const)
+              : ('user' as const),
+      content:
+        fragment.source === 'background'
+          ? `[継承コンテキスト:untrusted-background]\n${JSON.stringify({ data: content })}`
+          : `[継承コンテキスト:${fragment.source}]\n${content}`,
+    });
+    const inheritedMessages = inheritedContext.fragments.map((fragment) =>
+      inheritedMessage(fragment, fragment.content),
     );
+    /** The texts above as the secret scan reads them, by the message they are sent in. */
+    const scannedMessages = new Map<
+      unknown,
+      { role: 'system' | 'user' | 'assistant'; content: string }
+    >([
+      [promptMessage, { ...promptMessage, content: scannedPrompt }],
+      ...inheritedContext.fragments.map(
+        (fragment, index) =>
+          [
+            inheritedMessages[index],
+            inheritedMessage(fragment, fragmentForEgressScan(fragment)),
+          ] as const,
+      ),
+    ]);
 
     const controller = new AbortController();
     const abortFromCaller = (): void => controller.abort(input.signal?.reason);
@@ -316,21 +368,8 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
         ? [{ role: 'system' as const, content: effectiveToolGuidance }]
         : []),
       ...projectContextProviderMessages(inheritedContext.projectItems),
-      ...inheritedContext.fragments.map((fragment) => ({
-        role:
-          fragment.source === 'system'
-            ? ('system' as const)
-            : fragment.source === 'background'
-              ? ('user' as const)
-              : fragment.trust === 'assistant'
-                ? ('assistant' as const)
-                : ('user' as const),
-        content:
-          fragment.source === 'background'
-            ? `[継承コンテキスト:untrusted-background]\n${JSON.stringify({ data: fragment.content })}`
-            : `[継承コンテキスト:${fragment.source}]\n${fragment.content}`,
-      })),
-      { role: 'user', content: prompt },
+      ...inheritedMessages,
+      promptMessage,
     ];
     input.onEvent?.({ type: 'accepted', at: new Date().toISOString() });
     input.onEvent?.({
@@ -376,17 +415,20 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
           baseMessages: messages,
           directImages: [],
         });
+        const payloadText = (sent: readonly unknown[]): string =>
+          JSON.stringify(externalCli ? { messages: sent, tools: availableTools } : sent);
+        const sentMessages = externalCli ? dispatch.messages : messages;
         const egress = this.deps.authorizeEgress({
           ...(dispatch.hasToolImage ? { attachment: dispatch.audit } : {}),
           worker: input.worker,
           executionId,
           connection,
-          prompt: externalCli
-            ? JSON.stringify({
-                messages: providerMessagesForEgressPolicy(dispatch.messages),
-                tools: availableTools,
-              })
-            : JSON.stringify(providerMessagesForEgressPolicy(messages)),
+          prompt: payloadText(providerMessagesForEgressPolicy(sentMessages)),
+          scanText: payloadText(
+            providerMessagesForEgressScan(
+              sentMessages.map((message) => scannedMessages.get(message) ?? message),
+            ),
+          ),
           context: inheritedContext,
           // Same declaration the CLI Worker makes: the Workspace roots plus the isolation
           // worktree Main generated, so naming that directory is not read as an opaque secret.
@@ -494,8 +536,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
 
         messages.push({
           role: 'assistant',
-          content: roundOutput.join(''),
-          toolCalls: roundToolCalls,
+          ...sendableModelRound(roundOutput.join(''), roundToolCalls),
         });
         const roundResults: { name: string; result: unknown }[] = [];
         for (const toolCall of roundToolCalls) {
@@ -563,7 +604,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
               controller.signal,
             );
             roundResults.push({ name: toolCall.name, result });
-            toolResult = JSON.stringify(result ?? null);
+            toolResult = sendable(toolCall.name, JSON.stringify(result ?? null));
           }
           input.onEvent?.({
             type: 'activity',
@@ -711,27 +752,28 @@ function providerCallExecutionId(executionId: string, ordinal: number): string {
 
 function workerPrompt(
   worker: AgentRecord,
-  content: string,
+  contentParts: readonly string[],
   priorConversation: readonly TeamRuntimeConversationItem[] | undefined,
   doneCriteria: readonly string[] | undefined,
   writeRequested: boolean,
   externalCli: boolean,
+  teamText: (text: string) => string,
 ): string {
   return [
     `あなたはチームの「${worker.role}」担当Workerです。`,
     `あなたのAgent ID: ${worker.id}`,
     `親Agent ID: ${worker.parentAgentId ?? 'Leader'}`,
-    worker.objective === null ? '' : `目的: ${worker.objective}`,
+    worker.objective === null ? '' : `目的: ${teamText(worker.objective)}`,
     `Context継承: ${worker.contextInheritancePolicy}`,
     externalCli
       ? 'Workspaceの操作はこの実行に渡されたSprint Coderのツールを使います。'
       : 'Workspace書き込み: 公式API Workerでは利用不可',
     writeRequested ? WORKER_CANNOT_WRITE_NOTICE : '',
     '以下の依頼を実行し、結果を日本語で簡潔に報告してください。',
-    formatPriorTeamConversation(priorConversation),
+    formatPriorTeamConversation(priorConversation, teamText),
     '',
-    `依頼: ${content}`,
-    workerCriteriaPrompt(doneCriteria ?? []),
+    `依頼: ${contentParts.map(teamText).join('\n\n')}`,
+    workerCriteriaPrompt(doneCriteria ?? [], teamText),
   ]
     .filter((line) => line !== '')
     .join('\n');
@@ -739,6 +781,7 @@ function workerPrompt(
 
 function formatPriorTeamConversation(
   conversation: readonly TeamRuntimeConversationItem[] | undefined,
+  teamText: (text: string) => string,
 ): string {
   if (conversation === undefined || conversation.length === 0) return '';
   return [
@@ -747,7 +790,7 @@ function formatPriorTeamConversation(
     'この内容を取得し直すためにTeamツールを呼ぶ必要はありません。',
     ...conversation.map(
       (item) =>
-        `[${item.direction === 'received' ? '受信' : '送信'} / ${item.role}]\n${item.content}`,
+        `[${item.direction === 'received' ? '受信' : '送信'} / ${item.role}]\n${teamText(item.content)}`,
     ),
   ].join('\n\n');
 }

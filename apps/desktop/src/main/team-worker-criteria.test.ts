@@ -5,6 +5,7 @@ import {
   DONE_CRITERIA_VERIFICATION,
   EMPTY_WORKER_ANSWER,
   MAIN_CONFIRMED_REPORT_EVIDENCE,
+  MASKED_CRITERION_REASON,
   REPORT_ONLY_WORKER_ANSWER,
   WORKER_SELF_REPORTED_EVIDENCE_PREFIX,
   WRITE_NOT_ATTEMPTED_VERIFICATION,
@@ -628,6 +629,44 @@ describe('judgeWorkerCompletion', () => {
     );
     expect(judged.completion.status).toBe('succeeded');
     expect(judged.doneEvidence).toHaveLength(2);
+  });
+});
+
+describe('a criterion that holds a value', () => {
+  const hidden = 'ログインできること。DB_PASSWORD=changeme の場合は拒否すること';
+  const typed = 'Login 型に password: string を足す';
+
+  it('is given to the Worker masked, and a type keeps its words', () => {
+    const prompt = workerCriteriaPrompt([hidden, typed]);
+    expect(prompt).not.toContain('changeme');
+    expect(prompt).toContain(`2. ${typed}\n`);
+  });
+
+  it('is never met by a report about the masked text, and the Leader is told why', () => {
+    const report = readWorkerCriteriaReport(
+      answer({
+        criteria: [
+          { index: 1, status: 'done', evidence: '確認' },
+          { index: 2, status: 'done', evidence: '確認' },
+        ],
+      }),
+      [hidden, typed],
+    );
+    const judged = judgeWorkerCompletion(
+      [hidden, typed],
+      completion({ criteria: report.criteria }),
+    );
+    expect(judged.doneEvidence).toEqual([]);
+    expect(judged.completion.status).toBe('failed');
+    expect(judged.completion.summary).toContain(MASKED_CRITERION_REASON);
+    expect(judged.completion.summary).not.toContain('changeme');
+    expect(judged.completion.summary).not.toContain('Login 型');
+    expect(
+      judgeWorkerCompletion(
+        [typed],
+        completion({ criteria: [{ criterion: typed, status: 'done', evidence: '確認' }] }),
+      ).completion.status,
+    ).toBe('succeeded');
   });
 });
 
