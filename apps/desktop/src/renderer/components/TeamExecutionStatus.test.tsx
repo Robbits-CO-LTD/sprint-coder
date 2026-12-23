@@ -582,6 +582,24 @@ describe('TeamExecutionStatus', () => {
     });
   });
 
+  it('Mission ではない中断した作業に「続きから再開」を出し、隔離中の物には出さない', () => {
+    const interrupted = (phase: TeamExecutionIsolation['phase']) =>
+      renderToStaticMarkup(
+        <TeamExecutionStatus
+          execution={execution({
+            state: 'waiting_resume',
+            isolation: { phase, resumeKind: null, repositories: [], roots: [], reason: null },
+          })}
+          variant="list"
+          onResumeExecution={() => undefined}
+        />,
+      );
+    expect(interrupted('running')).toContain('続きから再開');
+    expect(interrupted('running')).toContain('途中の変更を残して再開待ち');
+    expect(interrupted('running')).not.toContain('隔離環境で実行中');
+    expect(interrupted('quarantined')).not.toContain('続きから再開');
+  });
+
   it('routes standalone integration and Worker resumes to distinct labeled actions', () => {
     const integration = execution({
       state: 'waiting_resume',

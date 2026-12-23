@@ -54,6 +54,7 @@ import {
   type TeamWorkerEgressVerdict,
   type WorkerWriteObservation,
 } from './team-worker-runtime';
+import { onlyWaitedForTeam } from './team-tools';
 import { ToolAuthorizationDeniedError, type ApprovalWaitObserver } from './tool-broker';
 import { removeSealedGuidancePrefix } from '../runtime-host/execution-payload';
 import { ToolImageBridge } from './tool-image-bridge';
@@ -396,7 +397,9 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
       const streamBudget = new ProviderStreamBudget();
       const imageBridge = new ToolImageBridge();
       let screenshotGrant: (() => boolean) | null = null;
-      while (providerCallCount < MAX_PROVIDER_MANAGER_ROUNDS) {
+      // 動いている配下を待っただけの回は、上限に数えない。
+      let waitingRounds = 0;
+      while (providerCallCount - waitingRounds < MAX_PROVIDER_MANAGER_ROUNDS) {
         controller.signal.throwIfAborted();
         providerCallCount += 1;
         const dispatch = imageBridge.consumeForNextDispatch({
@@ -524,6 +527,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
           role: 'assistant',
           ...sendableModelRound(roundOutput.join(''), roundToolCalls),
         });
+        const roundResults: { name: string; result: unknown }[] = [];
         for (const toolCall of roundToolCalls) {
           controller.signal.throwIfAborted();
           toolCallCount += 1;
@@ -572,21 +576,24 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
                 writes.denied++;
               toolResult = providerWorkspaceToolFailure(error);
             }
-          } else
-            toolResult = sendable(
-              toolCall.name,
-              JSON.stringify(
-                (await this.deps.executeManagerTool({
-                  worker: input.worker,
-                  name: toolCall.name,
-                  input: toolCall.input,
-                  signal: controller.signal,
-                  reportCursor,
-                  modelCatalogAudit,
-                  ...(input.executionId === undefined ? {} : { executionId: input.executionId }),
-                })) ?? null,
-              ),
+          } else {
+            // Team の道具は、Team の順番待ちの中で長く待つことがある。止められたら結果を待たずに終わる。
+            // 待つと、停止と道具が互いの終わりを待ち、停止が返らない。
+            const result = await untilAborted(
+              this.deps.executeManagerTool({
+                worker: input.worker,
+                name: toolCall.name,
+                input: toolCall.input,
+                signal: controller.signal,
+                reportCursor,
+                modelCatalogAudit,
+                ...(input.executionId === undefined ? {} : { executionId: input.executionId }),
+              }),
+              controller.signal,
             );
+            roundResults.push({ name: toolCall.name, result });
+            toolResult = sendable(toolCall.name, JSON.stringify(result ?? null));
+          }
           input.onEvent?.({
             type: 'activity',
             phase: 'executing',
@@ -601,6 +608,8 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
             toolName: toolCall.name,
           });
         }
+        if (roundResults.length === roundToolCalls.length && onlyWaitedForTeam(roundResults))
+          waitingRounds += 1;
       }
       if (!finished)
         throw new Error(
@@ -707,6 +716,20 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
     this.active.clear();
     const disposable = this.deps.fallback as TeamWorkerRuntime & { dispose?: () => void };
     disposable.dispose?.();
+  }
+}
+
+async function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let stop!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    stop = () => reject(signal.reason as Error);
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener('abort', stop);
   }
 }
 

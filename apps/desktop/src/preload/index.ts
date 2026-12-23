@@ -167,6 +167,7 @@ import {
   teamHireWorkerInputSchema,
   teamMissionSummarySchema,
   teamResumeMissionInputSchema,
+  teamResumeExecutionInputSchema,
   teamResumeExecutionIntegrationInputSchema,
   teamRetainedWorktreeInspectionSchema,
   teamRetainedWorktreeListSchema,
@@ -736,6 +737,13 @@ const api: SprintCoderApi = {
         IPC_CHANNELS.teamsResumeMission,
         teamResumeMissionInputSchema,
         teamMissionSummarySchema,
+        input,
+      ),
+    resumeExecution: (input) =>
+      invoke(
+        IPC_CHANNELS.teamsResumeExecution,
+        teamResumeExecutionInputSchema,
+        teamDetailSchema,
         input,
       ),
     resumeExecutionIntegration: (input) =>

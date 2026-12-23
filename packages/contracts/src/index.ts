@@ -750,13 +750,14 @@ export const teamAutoContinueHoldSchema = z.enum(['user_stop', 'restart', 'limit
 export type TeamAutoContinueHold = z.infer<typeof teamAutoContinueHoldSchema>;
 
 /**
- * 自動の続きについて、会話の画面に出すもの。`soon` はまもなく始まる、`held` は保留中、`changed` は
- * モデルや作業フォルダーが変わったので始めていない。何も出さない時は `idle`。
+ * 自動の続きについて、会話の画面に出すもの。`waiting` は Goal が担当の終わりを待っている、`soon` は
+ * まもなく始まる、`held` は保留中、`changed` はモデルや作業フォルダーが変わったので始めていない。何も
+ * 出さない時は `idle`。
  */
 export const teamAutoContinueStateSchema = z
   .object({
     taskId: idSchema,
-    view: z.enum(['idle', 'soon', 'held', 'changed']),
+    view: z.enum(['idle', 'waiting', 'soon', 'held', 'changed']),
     hold: teamAutoContinueHoldSchema.nullable(),
     runningWorkers: z.number().int().nonnegative(),
   })
@@ -1204,6 +1205,12 @@ export const teamResumeExecutionIntegrationInputSchema = z
 export type TeamResumeExecutionIntegrationInput = z.infer<
   typeof teamResumeExecutionIntegrationInputSchema
 >;
+
+/** 再開待ちの、Mission ではない担当の作業を、続きから再開する。 */
+export const teamResumeExecutionInputSchema = z
+  .object({ taskId: idSchema, executionId: idSchema })
+  .strict();
+export type TeamResumeExecutionInput = z.infer<typeof teamResumeExecutionInputSchema>;
 
 /** The most retained worktrees one listing returns; `total` still counts every one (issue #544). */
 export const TEAM_RETAINED_WORKTREE_LIST_LIMIT = 200;
@@ -5879,6 +5886,7 @@ export interface SprintCoderApi {
     updatePolicy(input: TeamPolicyUpdateInput): Promise<TeamDetail>;
     hireWorker(input: TeamHireWorkerInput): Promise<WorkerSummary>;
     resumeMission(input: TeamResumeMissionInput): Promise<TeamMissionSummary>;
+    resumeExecution(input: TeamResumeExecutionInput): Promise<TeamDetail>;
     resumeExecutionIntegration(input: TeamResumeExecutionIntegrationInput): Promise<TeamDetail>;
     /** Worktrees Team Workers left on disk for this Task (issue #544). */
     listRetainedWorktrees(
@@ -6199,6 +6207,7 @@ export const IPC_CHANNELS = {
   teamsAutoContinueControl: 'sprint-coder:teams:auto-continue-control',
   teamsAutoContinueChanged: 'sprint-coder:teams:auto-continue-changed',
   teamsResumeMission: 'sprint-coder:teams:resume-mission',
+  teamsResumeExecution: 'sprint-coder:teams:resume-execution',
   teamsResumeExecutionIntegration: 'sprint-coder:teams:resume-execution-integration',
   teamsListRetainedWorktrees: 'sprint-coder:teams:list-retained-worktrees',
   teamsInspectRetainedWorktree: 'sprint-coder:teams:inspect-retained-worktree',

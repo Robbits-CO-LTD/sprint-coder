@@ -696,6 +696,7 @@ type WorkspaceToolDeps = Readonly<{
     coordinator: TeamCoordinator;
     listModelCandidates?: ExecuteTeamToolOptions['listModelCandidates'];
     initialWaitCursor?(context: ToolExecutionContext): number;
+    longPollTimeoutMs?(context: ToolExecutionContext): number | undefined;
     onOutcomesSurfaced?(
       context: ToolExecutionContext,
       seqs: Parameters<TeamOutcomesSurfaced>[0],
@@ -938,6 +939,9 @@ export class ManagedCodingHarness {
         ...(deps.team.initialWaitCursor === undefined
           ? {}
           : { initialWaitCursor: deps.team.initialWaitCursor }),
+        ...(deps.team.longPollTimeoutMs === undefined
+          ? {}
+          : { longPollTimeoutMs: deps.team.longPollTimeoutMs }),
         ...(deps.team.onOutcomesSurfaced === undefined
           ? {}
           : { onOutcomesSurfaced: deps.team.onOutcomesSurfaced }),

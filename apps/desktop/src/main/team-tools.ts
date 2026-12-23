@@ -239,6 +239,13 @@ export const TEAM_RESUME_MISSION_TOOL = teamToolDefinition(
   ['missionId'],
 );
 
+export const TEAM_RESUME_EXECUTION_TOOL = teamToolDefinition(
+  'team_resume_execution',
+  'resume-execution',
+  { executionId: { type: 'string' } },
+  ['executionId'],
+);
+
 export const TEAM_STEER_EXECUTION_TOOL = teamToolDefinition(
   'team_steer_execution',
   'steer-execution',
@@ -286,6 +293,7 @@ export const TEAM_TOOLS: readonly ToolDefinition[] = Object.freeze([
   TEAM_ASSIGN_TASKS_TOOL,
   TEAM_ASSIGN_MISSION_TOOL,
   TEAM_RESUME_MISSION_TOOL,
+  TEAM_RESUME_EXECUTION_TOOL,
   TEAM_STEER_EXECUTION_TOOL,
   TEAM_CANCEL_EXECUTION_TOOL,
   TEAM_GET_STATUS_TOOL,
@@ -320,6 +328,8 @@ export const TEAM_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   team_assign_mission: `10〜30分単位の2〜12工程を順番に実行する永続Missionを作成します。長時間のコーディングに使います。${MANAGER_WRITE_REQUIREMENTS}`,
   team_resume_mission:
     '再開待ちのMissionを、既存の部分変更を検査する新しいAttemptとして再開します。',
+  team_resume_execution:
+    'Missionではない再開待ちのexecutionを、新しく割り当て直さず、残っている途中の変更を保ったまま続きから再開します。担当には、今の状態を確かめ、取り消せない操作を繰り返さないよう伝わります。拒否されたら、返った理由を利用者に伝えます。',
   team_steer_execution: '自分の配下で実行中または待機中のexecutionへ修正指示を送ります。',
   team_cancel_execution: '自分の配下のexecutionを取り消します。',
   team_get_status:
@@ -495,6 +505,7 @@ export type TeamToolName =
   | 'team_assign_tasks'
   | 'team_assign_mission'
   | 'team_resume_mission'
+  | 'team_resume_execution'
   | 'team_steer_execution'
   | 'team_cancel_execution'
   | 'team_get_status'
@@ -514,6 +525,7 @@ export function isTeamToolName(value: unknown): value is TeamToolName {
     value === 'team_assign_tasks' ||
     value === 'team_assign_mission' ||
     value === 'team_resume_mission' ||
+    value === 'team_resume_execution' ||
     value === 'team_steer_execution' ||
     value === 'team_cancel_execution' ||
     value === 'team_get_status' ||
@@ -666,6 +678,7 @@ const assignMissionArgsSchema = z
   })
   .strict();
 const resumeMissionArgsSchema = z.object({ missionId: z.string().min(1).max(128) }).strict();
+const resumeExecutionArgsSchema = z.object({ executionId: z.string().min(1).max(128) }).strict();
 const steerExecutionArgsSchema = z
   .object({
     executionId: z.string().min(1).max(128),
@@ -797,6 +810,25 @@ function quietWorkersNotice(
   };
 }
 
+const timedOutWaits = new WeakSet<object>();
+
+/** 反応のある担当を時間いっぱい待ち、何も届かなかった結果か。 */
+export function isTimedOutTeamWait(result: unknown): boolean {
+  return typeof result === 'object' && result !== null && timedOutWaits.has(result);
+}
+
+/** API の Leader の回のうち、動いている担当を待っただけの物か。呼び出しの回数の上限に数えない。 */
+export function onlyWaitedForTeam(
+  calls: readonly Readonly<{ name: string; result: unknown }>[],
+): boolean {
+  return (
+    calls.some(({ result }) => isTimedOutTeamWait(result)) &&
+    calls.every(({ name }) =>
+      ['team_wait_reports', 'team_wait_events', 'team_get_status'].includes(name),
+    )
+  );
+}
+
 async function executeWaitReports(
   coordinator: TeamCoordinator,
   taskId: string,
@@ -827,12 +859,24 @@ async function executeWaitReports(
     }
     // Executions parked for a person's resume already reported and will not report again until
     // resumed, so they do not keep the wait open (issue #852).
-    if (
-      !longPoll ||
-      !coordinator.hasBusyWorkers(taskId, { progressingOnly: true }) ||
-      Date.now() >= deadline
-    )
-      return { ok: true, reports: [], ...quietWorkersNotice(coordinator, taskId, options) };
+    const { requesterAgentId } = options;
+    const waiting =
+      longPoll &&
+      coordinator.hasBusyWorkers(taskId, {
+        progressingOnly: true,
+        ...(requesterAgentId === undefined ? {} : { requesterAgentId }),
+      });
+    if (!waiting || Date.now() >= deadline) {
+      const result = {
+        ok: true,
+        reports: [],
+        ...quietWorkersNotice(coordinator, taskId, options),
+      };
+      // 反応の無い担当や、席が空くのを待つ担当だけなら、待っても進まないかもしれない。回数の上限を残す。
+      if (waiting && coordinator.hasRespondingWorkers(taskId, requesterAgentId))
+        timedOutWaits.add(result);
+      return result;
+    }
     await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())), options.signal);
   }
 }
@@ -1376,6 +1420,24 @@ export async function executeTeamTool(
         return teamToolError(error);
       }
     }
+    case 'team_resume_execution': {
+      const { executionId } = resumeExecutionArgsSchema.parse(args);
+      try {
+        const detail = await coordinator.resumeExecution(
+          taskId,
+          executionId,
+          options.requesterAgentId ?? null,
+          options.accessCeiling ?? 'read-only',
+        );
+        return {
+          ok: true,
+          executionId,
+          state: detail.executions.find(({ id }) => id === executionId)?.state ?? 'queued',
+        };
+      } catch (error) {
+        return teamToolError(error);
+      }
+    }
     case 'team_steer_execution': {
       const request = steerExecutionArgsSchema.parse(args);
       try {
@@ -1454,6 +1516,8 @@ export function registerTeamTools(
   coordinator: TeamCoordinator,
   options: Pick<ExecuteTeamToolOptions, 'listModelCandidates'> & {
     modelSelectionRequired?: (context: ToolExecutionContext) => boolean;
+    /** 1 回の待ちの長さ。渡さなければ、ふだんの長さ。 */
+    longPollTimeoutMs?: (context: ToolExecutionContext) => number | undefined;
     /** この Turn の Leader が最後に扱った報告の番号。待ちは、その後の報告から渡す。 */
     initialWaitCursor?: (context: ToolExecutionContext) => number;
     onOutcomesSurfaced?: (
@@ -1489,6 +1553,10 @@ export function registerTeamTools(
   // provider-workspace-tools wiring that supplies it is the single place that knows that.
   const longPollFor = (context: ToolExecutionContext): boolean =>
     options.modelSelectionRequired?.(context) === true;
+  const longPollTimeoutFor = (context: ToolExecutionContext) => {
+    const longPollTimeoutMs = options.longPollTimeoutMs?.(context);
+    return longPollTimeoutMs === undefined ? {} : { longPollTimeoutMs };
+  };
   // The tools that only read or wait on the Team's own state (never the Workspace) claim only
   // that. The default claim is a read of the whole Workspace, so every write of it under this
   // Turn's gate, the Team Workers' calls included, waited out the whole ~60 s of a wait.
@@ -1559,6 +1627,12 @@ export function registerTeamTools(
       executeTeamTool(coordinator, context.taskId, 'team_resume_mission', input),
   });
   broker.registerImplementation({
+    toolId: TEAM_RESUME_EXECUTION_TOOL.toolId,
+    implementationKind: 'built-in',
+    execute: (input, context) =>
+      executeTeamTool(coordinator, context.taskId, 'team_resume_execution', input),
+  });
+  broker.registerImplementation({
     toolId: TEAM_STEER_EXECUTION_TOOL.toolId,
     implementationKind: 'built-in',
     execute: (input, context) =>
@@ -1591,6 +1665,7 @@ export function registerTeamTools(
     execute: (input, context, control) =>
       executeTeamTool(coordinator, context.taskId, 'team_wait_events', input, {
         longPoll: longPollFor(context),
+        ...longPollTimeoutFor(context),
         ...(control.signal === undefined ? {} : { signal: control.signal }),
         ...surfacedFor(context),
         waitReportsCursor: waitCursorFor(context),
@@ -1609,6 +1684,7 @@ export function registerTeamTools(
     execute: (input, context, control) =>
       executeTeamTool(coordinator, context.taskId, 'team_wait_reports', input, {
         longPoll: longPollFor(context),
+        ...longPollTimeoutFor(context),
         ...(control.signal === undefined ? {} : { signal: control.signal }),
         ...surfacedFor(context),
         waitReportsCursor: waitCursorFor(context),

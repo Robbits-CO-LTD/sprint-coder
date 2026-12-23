@@ -228,6 +228,67 @@ describe('TeamExecutionScheduler', () => {
     expect(scheduler.snapshot().queuedExecutionIds).toEqual([]);
   });
 
+  it('準備の失敗を記録できなくても、例外を外へ漏らさず、ほかの作業を始める', async () => {
+    const scheduler = new TeamExecutionScheduler(2);
+    const uncaught: unknown[] = [];
+    const listeners = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    process.on('uncaughtException', (error) => uncaught.push(error));
+    try {
+      scheduler.submit({
+        executionId: 'invalid',
+        workerId: 'a',
+        teamId: 'team',
+        teamLimit: 2,
+        isReady: () => {
+          throw new Error('Graph generation changed');
+        },
+        onReadinessError: () => {
+          throw new Error('Invalid transition');
+        },
+        run: vi.fn(),
+      });
+      const run = vi.fn(async () => undefined);
+      scheduler.submit({
+        executionId: 'independent',
+        workerId: 'b',
+        teamId: 'team',
+        teamLimit: 2,
+        run,
+      });
+      await settleScheduler();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(uncaught).toEqual([]);
+      expect(run).toHaveBeenCalledOnce();
+      // 準備のできない作業を、いつまでも試し続けない。
+      expect(scheduler.snapshot().queuedExecutionIds).toEqual([]);
+    } finally {
+      process.removeAllListeners('uncaughtException');
+      for (const listener of listeners) process.on('uncaughtException', listener);
+    }
+  });
+
+  it('止めている間の作業は始めず、止め終わったら始める', async () => {
+    const scheduler = new TeamExecutionScheduler(2);
+    const held = new Set(['a']);
+    scheduler.holdWhile((job) => held.has(job.workerId));
+    const runs: string[] = [];
+    for (const workerId of ['a', 'b'])
+      scheduler.submit({
+        executionId: workerId,
+        workerId,
+        teamId: 'team',
+        teamLimit: 2,
+        run: async () => void runs.push(workerId),
+      });
+    await settleScheduler();
+    expect(runs).toEqual(['b']);
+    held.clear();
+    scheduler.notifyReadinessChanged();
+    await settleScheduler();
+    expect(runs).toEqual(['b', 'a']);
+  });
+
   it('holds a Worker through preflight cancellation until its run settles while unrelated work proceeds', async () => {
     const scheduler = new TeamExecutionScheduler(4);
     const first = deferred();

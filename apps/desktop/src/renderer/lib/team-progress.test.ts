@@ -265,15 +265,15 @@ describe('canStopAllTeamWork', () => {
     ['canceled Leader, only stopped Workers', 'canceled', ['stopped'], 'active', false, false],
     ['finished Leader, completed Team', 'completed', ['done'], 'completed', false, false],
     ['canceling Leader, no Workers', 'canceling', [], 'active', false, false],
-    ['canceling Leader, busy Worker', 'canceling', ['busy'], 'active', false, false],
-    ['Team operation in flight, running Leader', 'running', [], 'active', true, false],
-    ['Team operation in flight, busy Worker', undefined, ['busy'], 'active', true, false],
-  ] as const)('%s', (_name, leaderTurnStatus, states, teamState, teamBusy, expected) => {
+    ['canceling Leader, busy Worker', 'canceling', ['busy'], 'active', false, true],
+    ['stop in flight, running Leader', 'running', [], 'active', true, false],
+    ['stop in flight, busy Worker', undefined, ['busy'], 'active', true, false],
+  ] as const)('%s', (_name, leaderTurnStatus, states, teamState, stopping, expected) => {
     const team = withState(
       detail(states.map((state, index) => worker(`w${index + 1}`, `role-${index + 1}`, state))),
       teamState,
     );
-    expect(canStopAllTeamWork({ detail: team, leaderTurnStatus, teamBusy })).toBe(expected);
+    expect(canStopAllTeamWork({ detail: team, leaderTurnStatus, stopping })).toBe(expected);
   });
 });
 

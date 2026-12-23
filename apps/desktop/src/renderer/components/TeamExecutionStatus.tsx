@@ -24,12 +24,14 @@ export function TeamExecutionStatus({
   execution,
   variant,
   onResume,
+  onResumeExecution,
   onResumeIntegration,
   resumeDisabled = false,
 }: {
   execution: TeamExecutionSummary | null;
   variant: 'canvas' | 'list';
   onResume?: (() => void) | undefined;
+  onResumeExecution?: (() => void) | undefined;
   onResumeIntegration?: (() => void) | undefined;
   resumeDisabled?: boolean;
 }) {
@@ -44,7 +46,7 @@ export function TeamExecutionStatus({
   const integratedRepositories =
     isolation?.repositories.filter((repository) => integrationOf(repository) === 'integrated')
       .length ?? 0;
-  const resume = isolationResumeAction(execution, onResume, onResumeIntegration);
+  const resume = isolationResumeAction(execution, onResume, onResumeExecution, onResumeIntegration);
 
   return (
     <div
@@ -117,7 +119,10 @@ export function TeamExecutionStatus({
             <span className="team-exec-key">Repository</span>
             <span className="team-exec-value">
               {integratedRepositories}/{isolation.repositories.length} repository統合済み ·{' '}
-              {isolationPhaseLabel(isolation, integrationOf)}
+              {/* 作業の途中で中断した時、隔離した作業場所の段階は「実行中」のまま残る。 */}
+              {execution.state === 'waiting_resume' && isolation.phase === 'running'
+                ? '途中の変更を残して再開待ち'
+                : isolationPhaseLabel(isolation, integrationOf)}
             </span>
           </p>
           <details className="team-exec-repositories">
@@ -174,6 +179,7 @@ export function TeamExecutionStatus({
 function isolationResumeAction(
   execution: TeamExecutionSummary,
   onResumeMission: (() => void) | undefined,
+  onResumeExecution: (() => void) | undefined,
   onResumeIntegration: (() => void) | undefined,
 ): { label: string; testId: string; onClick: () => void } | null {
   // Only a Worker actually waiting to resume gets a manual action at all — a running execution
@@ -195,9 +201,14 @@ function isolationResumeAction(
       ? null
       : { label: '統合を再開', testId: 'team-integration-resume', onClick };
   }
-  return execution.missionId !== null && onResumeMission !== undefined
-    ? { label: 'Workerを再開', testId: 'team-worker-resume', onClick: onResumeMission }
-    : null;
+  if (execution.missionId !== null)
+    return onResumeMission === undefined
+      ? null
+      : { label: 'Workerを再開', testId: 'team-worker-resume', onClick: onResumeMission };
+  // 隔離中の作業場所は、人が確かめるまで動かさない。
+  return onResumeExecution === undefined || isolation?.phase === 'quarantined'
+    ? null
+    : { label: '続きから再開', testId: 'team-worker-resume', onClick: onResumeExecution };
 }
 
 type IsolationRepository = TeamExecutionIsolation['repositories'][number];

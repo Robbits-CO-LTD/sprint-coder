@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtempSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -357,6 +357,237 @@ if (runsWithElectronAbi)
           );
           expect(starts.indexOf('b')).toBeGreaterThan(starts.indexOf('a'));
           await g.finish(coordinator);
+        },
+        gitScenarioTimeout,
+      );
+
+      const executionStates = (g: Awaited<ReturnType<typeof wholeRootGraph>>, missionId: string) =>
+        g.f.persistence
+          .getTeamMission(missionId)
+          .steps.map(({ executionId }) => g.f.persistence.getTeamExecution(executionId).state);
+
+      /** 工程を予約する前の、作業場所を確かめている間に `press` を呼ぶ。 */
+      const pressWhilePreparing = (coordinator: TeamCoordinator, press: () => void) => {
+        const scheduled = coordinator['graphScheduledExecutions'];
+        const add = scheduled.add.bind(scheduled);
+        let pressed = false;
+        scheduled.add = (id) => {
+          const result = add(id);
+          if (!pressed) {
+            pressed = true;
+            queueMicrotask(press);
+          }
+          return result;
+        };
+      };
+
+      it(
+        'グラフの工程を再開している途中に止めると、再開を断り、始めない',
+        async () => {
+          const g = await wholeRootGraph(1);
+          const { coordinator, mission, executionId, execute, unblock } = await parkedFirstStep(g);
+          unblock();
+          let stop: Promise<unknown> | undefined;
+          pressWhilePreparing(coordinator, () => {
+            stop = coordinator.stopWorker(g.f.task.id, g.f.workers[0]!.id);
+          });
+          await expect(coordinator.resumeGraphStep(g.f.task.id, mission.id, 'a')).rejects.toThrow(
+            '止められて',
+          );
+          await stop;
+          await g.drain(coordinator);
+          expect(g.f.persistence.getTeamExecution(executionId).state).toBe('canceled');
+          expect(execute).not.toHaveBeenCalled();
+          await g.finish(coordinator);
+        },
+        gitScenarioTimeout,
+      );
+
+      it(
+        '始める準備の間に 1 人だけ止めても、ほかの工程は始まって終わる',
+        async () => {
+          const g = await wholeRootGraph(1, ['a', 'b', 'c'], [0]);
+          const coordinator = g.coordinatorFor(new DeterministicTeamWorkerRuntime(), 3);
+          let stop: Promise<unknown> | undefined;
+          pressWhilePreparing(coordinator, () => {
+            stop = coordinator.stopWorker(g.f.task.id, g.f.workers[0]!.id);
+          });
+          const mission = await g.start(coordinator);
+          await stop;
+          await vi.waitFor(
+            () =>
+              expect(executionStates(g, mission.id)).toEqual([
+                'canceled',
+                'completed',
+                'completed',
+              ]),
+            { timeout: gitCheckpointTimeout },
+          );
+          await g.finish(coordinator);
+        },
+        gitScenarioTimeout,
+      );
+
+      it(
+        '取り込み直しの間に「全部止める」と、ほかの工程はすぐ止まり、取り込みは最後まで終わる',
+        async () => {
+          const g = await wholeRootGraph(1, ['a', 'b'], [0]);
+          const runtime = new DeterministicTeamWorkerRuntime();
+          const original = runtime.execute.bind(runtime);
+          let running = false;
+          vi.spyOn(runtime, 'execute').mockImplementation(async (input) => {
+            if (input.worker.role !== 'b') return original(input);
+            running = true;
+            return new Promise((_, reject) => {
+              vi.spyOn(runtime, 'stop').mockImplementation(async (id) => {
+                if (id === input.worker.id) reject(new Error('stopped'));
+              });
+            });
+          });
+          const coordinator = g.coordinatorFor(runtime, 3);
+          const target = coordinator as unknown as {
+            queueIsolationIntegration(input: unknown): Promise<unknown>;
+          };
+          const integrate = target.queueIsolationIntegration.bind(coordinator);
+          let reached = false;
+          let release!: () => void;
+          const gate = new Promise<void>((resolve) => (release = resolve));
+          target.queueIsolationIntegration = async (input) => {
+            if (!reached) {
+              reached = true;
+              throw new Error('Controlled integration failure');
+            }
+            await gate;
+            return integrate(input);
+          };
+          const mission = await g.start(coordinator);
+          await vi.waitFor(
+            () => {
+              expect(running).toBe(true);
+              expect(executionStates(g, mission.id)).toEqual(['waiting_resume', 'running']);
+            },
+            { timeout: gitCheckpointTimeout },
+          );
+          const resumed = coordinator.resumeGraphIntegration(g.f.task.id, mission.id, 'a');
+          await vi.waitFor(
+            () => expect(executionStates(g, mission.id)).toEqual(['running', 'running']),
+            { timeout: gitCheckpointTimeout },
+          );
+          const stop = coordinator.stopAll(g.f.task.id);
+          await vi.waitFor(
+            () => expect(executionStates(g, mission.id)).toEqual(['running', 'canceled']),
+            { timeout: gitCheckpointTimeout },
+          );
+          release();
+          await Promise.all([resumed, stop]);
+          expect(executionStates(g, mission.id)).toEqual(['completed', 'canceled']);
+          expect(g.f.persistence.getTeamMission(mission.id).state).toBe('canceled');
+          await g.finish(coordinator);
+        },
+        gitScenarioTimeout,
+      );
+
+      it.each(['止める', '再開する'])(
+        '「統合を再開」の途中で閉じても、開き直した後に%s事ができる',
+        async (how) => {
+          const g = await wholeRootGraph(1, ['a', 'b'], [0]);
+          const runtime = new DeterministicTeamWorkerRuntime();
+          const original = runtime.execute.bind(runtime);
+          vi.spyOn(runtime, 'execute').mockImplementation(async (input) => {
+            const path = input.workspacePath ?? input.workspaceSet?.roots[0]?.path;
+            if (input.worker.role === 'a') writeFileSync(join(path!, 'a.txt'), 'work\n');
+            return original(input);
+          });
+          const coordinator = g.coordinatorFor(runtime, 1);
+          const target = coordinator as unknown as {
+            queueIsolationIntegration(input: unknown): Promise<unknown>;
+          };
+          let calls = 0;
+          target.queueIsolationIntegration = () => {
+            calls += 1;
+            return calls === 1
+              ? Promise.reject(new Error('Controlled integration failure'))
+              : new Promise(() => undefined);
+          };
+          const mission = await g.start(coordinator);
+          await vi.waitFor(
+            () => expect(executionStates(g, mission.id)).toEqual(['waiting_resume', 'completed']),
+            { timeout: gitCheckpointTimeout },
+          );
+          await g.drain(coordinator);
+          void coordinator
+            .resumeGraphIntegration(g.f.task.id, mission.id, 'a')
+            .catch(() => undefined);
+          await vi.waitFor(() => expect(calls).toBe(2), { timeout: gitCheckpointTimeout });
+          g.f.persistence.close();
+
+          const reopened = new SqlitePersistenceClient(g.f.path);
+          reopened.initializeMutationRecovery('reopen', now);
+          const restarted = new TeamCoordinator(
+            reopened,
+            new DeterministicTeamWorkerRuntime(),
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            new WorkerWorktreeManager({ worktreesRoot: join(dirname(g.f.path), 'worktrees') }),
+          );
+          restarted.recoverOnStartup();
+          if (how === '再開する')
+            await restarted.resumeGraphIntegration(g.f.task.id, mission.id, 'a');
+          await restarted.stopAll(g.f.task.id);
+          const state = how === '再開する' ? 'completed' : 'canceled';
+          expect(reopened.getTeamExecution(mission.steps[0]!.executionId).state).toBe(state);
+          expect(reopened.getTeamMission(mission.id).state).toBe(state);
+          expect(existsSync(join(g.bindings[0]!.canonicalPath, 'a.txt'))).toBe(how === '再開する');
+          reopened.close();
+        },
+        gitScenarioTimeout,
+      );
+
+      it(
+        '担当を 1 人ずつ止めて全部の工程が終わったら、計画も閉じる',
+        async () => {
+          const g = await wholeRootGraph(1, ['a', 'b'], []);
+          const coordinator = g.coordinatorFor(new DeterministicTeamWorkerRuntime(), 1);
+          vi.spyOn(coordinator['executionScheduler'] as never, 'pump').mockImplementation(
+            () => undefined as never,
+          );
+          const mission = await g.start(coordinator);
+          await coordinator.stopWorker(g.f.task.id, g.f.workers[0]!.id);
+          expect(g.f.persistence.getTeamMission(mission.id).state).not.toBe('canceled');
+          await coordinator.stopWorker(g.f.task.id, g.f.workers[1]!.id);
+          expect(executionStates(g, mission.id)).toEqual(['canceled', 'canceled']);
+          expect(g.f.persistence.getTeamMission(mission.id).state).toBe('canceled');
+          g.f.persistence.close();
+        },
+        gitScenarioTimeout,
+      );
+
+      it(
+        '全部の工程を取り消した所で閉じても、開き直した後に計画が「再開待ち」で残らない',
+        async () => {
+          const g = await wholeRootGraph(1, ['a', 'b'], []);
+          const coordinator = g.coordinatorFor(
+            new DeterministicTeamWorkerRuntime(),
+            1,
+            // 使う物を押さえる前に止める。
+            undefined,
+          );
+          vi.spyOn(coordinator['executionScheduler'] as never, 'pump').mockImplementation(
+            () => undefined as never,
+          );
+          const mission = await g.start(coordinator);
+          void coordinator.stopAll(g.f.task.id).catch(() => undefined);
+          expect(executionStates(g, mission.id)).toEqual(['canceled', 'canceled']);
+          g.f.persistence.close();
+          const reopened = new SqlitePersistenceClient(g.f.path);
+          reopened.initializeMutationRecovery('reopen', now);
+          new TeamCoordinator(reopened, new DeterministicTeamWorkerRuntime()).recoverOnStartup();
+          expect(reopened.getTeamMission(mission.id).state).toBe('canceled');
+          reopened.close();
         },
         gitScenarioTimeout,
       );

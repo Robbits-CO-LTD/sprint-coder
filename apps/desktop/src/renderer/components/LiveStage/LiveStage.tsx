@@ -39,6 +39,7 @@ import {
   fileWord,
   filesAtLeast,
   isLivePhase,
+  goesOnByItself,
   pendingFollowUp,
   laneModelText,
   laneRowHeight,
@@ -773,7 +774,7 @@ function FlowView({
               </b>
             )}
             {ended === null && pending !== null && (
-              <b className={`ls-eyebrow${pending === 'soon' ? '' : ' is-wait'}`}>
+              <b className={`ls-eyebrow${goesOnByItself(pending) ? '' : ' is-wait'}`}>
                 {AUTO_CONTINUE_HEADING[pending]}
               </b>
             )}

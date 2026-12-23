@@ -2931,7 +2931,7 @@ if (runsWithElectronAbi)
         expect(
           persistence.getTeamSnapshot(worker.teamId!).agents.find((agent) => agent.id === worker.id)
             ?.currentActivity,
-        ).toContain('tokens_per_minute_capacity');
+        ).toContain('1分あたりに使える量');
         persistence.close();
       },
     );
@@ -6980,7 +6980,7 @@ if (runsWithElectronAbi)
       // The resumed write is finalized and integrated for real before the Mission completes.
       await waitFor(() => persistence.getTeamMission(mission.id).state === 'completed', 15_000);
       expect(runtime.executeCount).toBe(3);
-      expect(runtime.contents[1]).toContain('前回の部分変更を最初に検査');
+      expect(runtime.contents[1]).toContain('まず今の状態を見て');
       expect(persistence.listTeamAttempts(firstExecutionId)).toMatchObject([
         { ordinal: 1, state: 'failed', startReason: 'initial' },
         { ordinal: 2, state: 'completed', startReason: 'manual_resume' },
@@ -8336,7 +8336,6 @@ if (runsWithElectronAbi)
         contextInheritancePolicy: 'none',
         writeCapable: false,
       });
-      const reserveBudget = vi.spyOn(persistence, 'reserveTeamBudget');
       const submission = await coordinator.assignTask({
         taskId: task.id,
         targetAgentId: worker.id,
@@ -8357,7 +8356,12 @@ if (runsWithElectronAbi)
       );
 
       expect(runtime.activeStarts).toBe(0);
-      expect(reserveBudget).not.toHaveBeenCalled();
+      // 始める前に押さえた分は、取り消しで全部返す。
+      expect(
+        persistence
+          .getTeamBudgetStatus(worker.teamId!)
+          .every(({ committed, reserved }) => committed === 0 && reserved === 0),
+      ).toBe(true);
       expect(persistence.listTeamAttempts(submission.executionId)).toHaveLength(0);
       expect(persistence.getTeamExecution(submission.executionId).state).toBe('canceled');
       const dispatch = persistence.getTeamExecutionDispatch(submission.executionId);
@@ -12722,7 +12726,7 @@ if (runsWithElectronAbi)
       ]);
       expect(secondRuntime.contents[0]).toMatchObject({
         agentId: worker.id,
-        content: 'continue this exact instruction',
+        content: expect.stringMatching(/取り消せない操作[^]*continue this exact instruction$/u),
       });
       secondRuntime.complete(worker.id);
       await waitFor(() => reopened.getTeamExecution(submission.executionId).state === 'completed');

@@ -288,6 +288,7 @@ import {
   teamHireWorkerInputSchema,
   teamMissionSummarySchema,
   teamResumeMissionInputSchema,
+  teamResumeExecutionInputSchema,
   teamResumeExecutionIntegrationInputSchema,
   teamRetainedWorktreeInspectionSchema,
   teamRetainedWorktreeListSchema,
@@ -470,6 +471,11 @@ import { SettingsProposalService } from './settings-proposal-service';
 /** sha256 of nothing, used when a refusal has no file to hash. */
 const EMPTY_FILE_DIGEST = createHash('sha256').update('').digest('hex');
 const MAX_PROVIDER_LEADER_ROUNDS = 32;
+/**
+ * API の Leader と Manager が担当を 1 回に待つ長さ。待ちが明けるたびに会話の全部を送り直すので、道具の時間切れが
+ * ある CLI より長くする。報告が届けばすぐ明け、停止でもすぐ終わる。
+ */
+const PROVIDER_LEADER_WAIT_MS = 10 * 60_000;
 const PROVIDER_IMAGE_CAPABILITY_TIMEOUT_MS = 5_000;
 // Local draft ingestion can reuse a recent capability observation without probing the Provider.
 // Turn acceptance and egress still use the stricter send-time validators.
@@ -860,7 +866,13 @@ import {
   type GraphMissionReviewContext,
 } from './graph-mission-review';
 import { collectThreadImages } from './generated-image-collector';
-import { TeamCoordinator, type TeamResultReadSource } from './team-coordinator';
+import {
+  TeamCoordinator,
+  TeamResumeRefusedError,
+  TeamStopWaitingError,
+  TeamWorkStoppedError,
+  type TeamResultReadSource,
+} from './team-coordinator';
 import { TeamAutoContinue } from './team-auto-continue';
 import { RetainedWorktreeError } from './team-retained-worktrees';
 import { WorkerWorktreeManager } from './worker-worktree';
@@ -885,6 +897,7 @@ import {
   decodeTeamModelCursor,
   encodeTeamModelCursor,
   executeTeamTool,
+  onlyWaitedForTeam,
   teamModelListingDigest,
   teamToolError,
   type ExecuteTeamToolOptions,
@@ -1537,6 +1550,8 @@ export class IpcRouter {
   private readonly resolvedModelByTurn = new Map<string, string>();
   private readonly resolvedProviderByTurn = new Map<string, string>();
   private readonly providerAbortByTurn = new Map<string, AbortController>();
+  /** 下の `startProviderTurn` が道具の結果を自分で送り返す Turn。外部の CLI は入らない。 */
+  private readonly apiLeaderTurns = new Set<string>();
   private readonly providerExecutionIdByTurn = new Map<string, string>();
   private readonly providerCancellationByExecution = new Map<string, Promise<void>>();
   private readonly turnStreamingResources = this.createTurnStreamingResources();
@@ -2187,6 +2202,7 @@ export class IpcRouter {
           waitReportsCursor: reportCursor,
           listModelCandidates: (query) => this.listTeamModelCandidates(query),
           modelCatalogAudit,
+          longPollTimeoutMs: PROVIDER_LEADER_WAIT_MS,
         }),
     });
     // An addon that advertises a weaker capability than full mutation leaves Workers add-only
@@ -2199,11 +2215,16 @@ export class IpcRouter {
       hasProgressingWork: (taskId) =>
         this.teamCoordinator.hasBusyWorkers(taskId, { progressingOnly: true }),
       countRunningWorkers: (taskId) => this.teamCoordinator.countRunningWorkers(taskId),
+      hasRespondingWorkers: (taskId) => this.teamCoordinator.hasRespondingWorkers(taskId),
       isQuarantined: (taskId) => this.isAutoTurnQuarantined(taskId),
       isBlocked: (taskId) => this.isAutoTurnBlocked(taskId),
       runExclusive: (taskId, action) =>
         this.mailbox.run(taskId, () => this.updateInstallMutationGate.run(action)),
-      dispatch: (started) => this.dispatchStarted(started),
+      dispatch: (started) => {
+        const task = this.persistence.getTask(started.event.taskId);
+        if (task.goalState?.status === 'active') this.pushTaskUpdated(task);
+        this.dispatchStarted(started);
+      },
       publish: (state) => {
         if (this.window.isDestroyed() || this.window.webContents.isDestroyed()) return;
         this.window.webContents.send(IPC_CHANNELS.teamsAutoContinueChanged, state);
@@ -2410,6 +2431,8 @@ export class IpcRouter {
         coordinator: this.teamCoordinator,
         listModelCandidates: (query) => this.listTeamModelCandidates(query),
         initialWaitCursor: ({ taskId }) => this.persistence.getLeaderHandledMessageSeq(taskId),
+        longPollTimeoutMs: ({ turnId }) =>
+          this.apiLeaderTurns.has(turnId) ? PROVIDER_LEADER_WAIT_MS : undefined,
         onOutcomesSurfaced: ({ turnId }, seqs) => this.teamAutoContinue?.noteSurfaced(turnId, seqs),
       },
       auxiliary: {
@@ -2755,11 +2778,14 @@ export class IpcRouter {
           step?.generation !== input.generation
         )
           throw new Error('Graph integration agreement changed');
-        return this.teamCoordinator.resumeGraphStep(
+        return this.resumedByUser(
           input.taskId,
-          input.missionId,
-          input.stepKey,
-          input.workspaceReviewDigest,
+          this.teamCoordinator.resumeGraphStep(
+            input.taskId,
+            input.missionId,
+            input.stepKey,
+            input.workspaceReviewDigest,
+          ),
         );
       },
     );
@@ -2784,10 +2810,9 @@ export class IpcRouter {
           step?.generation !== input.generation
         )
           throw new Error('Graph integration agreement changed');
-        return this.teamCoordinator.resumeGraphIntegration(
+        return this.resumedByUser(
           input.taskId,
-          input.missionId,
-          input.stepKey,
+          this.teamCoordinator.resumeGraphIntegration(input.taskId, input.missionId, input.stepKey),
         );
       },
     );
@@ -4466,8 +4491,9 @@ export class IpcRouter {
           );
           if (cached.found) return cached.value as TaskSummary;
           this.teamAutoContinue?.hold(input.taskId, 'user_stop');
-          await this.stopTeamWakeTurn(input.taskId);
           const goal = this.persistence.getTask(input.taskId).goalState;
+          // Goal が動いていれば、その Turn は下で Goal と一緒に止める。
+          if (goal?.status !== 'active') await this.stopAutoStartedTurn(input.taskId);
           const controlledTurnId =
             goal?.status === 'active' ? this.persistence.getActiveTurnId(input.taskId) : null;
           const runtimeStopped =
@@ -4816,7 +4842,7 @@ export class IpcRouter {
     this.handle(IPC_CHANNELS.teamsGet, taskIdPayloadSchema, teamDetailSchema.nullable(), (input) =>
       this.teamCoordinator.get(input.taskId),
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsUpdatePolicy,
       teamPolicyUpdateInputSchema,
       teamDetailSchema,
@@ -4828,7 +4854,7 @@ export class IpcRouter {
     // converses with the Leader, the Leader drives the Team. These handlers stay until the
     // renderer is reworked to stop calling them directly. What comes through them the user wrote, so
     // a value in it is refused here: behind this point all text of the Team is taken for a model's.
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsHireWorker,
       teamHireWorkerInputSchema,
       workerSummarySchema,
@@ -4837,18 +4863,29 @@ export class IpcRouter {
         return this.teamCoordinator.hireWorker(input);
       },
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsResumeMission,
       teamResumeMissionInputSchema,
       teamMissionSummarySchema,
-      async (input) => this.teamCoordinator.resumeMission(input.taskId, input.missionId),
+      ({ taskId, missionId }) =>
+        this.resumedByUser(taskId, this.teamCoordinator.resumeMission(taskId, missionId)),
     );
-    this.handleMutation(
+    this.handleTeamMutation(
+      IPC_CHANNELS.teamsResumeExecution,
+      teamResumeExecutionInputSchema,
+      teamDetailSchema,
+      ({ taskId, executionId }) =>
+        this.resumedByUser(taskId, this.teamCoordinator.resumeExecution(taskId, executionId)),
+    );
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsResumeExecutionIntegration,
       teamResumeExecutionIntegrationInputSchema,
       teamDetailSchema,
-      async (input) =>
-        this.teamCoordinator.resumeExecutionIntegration(input.taskId, input.executionId),
+      ({ taskId, executionId }) =>
+        this.resumedByUser(
+          taskId,
+          this.teamCoordinator.resumeExecutionIntegration(taskId, executionId),
+        ),
     );
     // Worktrees Team Workers left on disk (issue #544): list and read them, show one in the OS file
     // manager, or discard one the user confirmed. The coordinator checks every path it touches.
@@ -4890,7 +4927,7 @@ export class IpcRouter {
         return undefined;
       },
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsDiscardRetainedWorktree,
       teamRetainedWorktreeRefSchema,
       teamRetainedWorktreeListSchema,
@@ -4901,7 +4938,7 @@ export class IpcRouter {
           input.repositoryOrdinal,
         ),
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsSend,
       teamSendMessageInputSchema,
       teamMessageSummarySchema,
@@ -4910,24 +4947,32 @@ export class IpcRouter {
         return this.teamCoordinator.sendToWorker(input);
       },
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsStopWorker,
       teamWorkerRefSchema,
       workerSummarySchema,
       (input) => this.teamCoordinator.stopWorker(input.taskId, input.agentId),
     );
-    this.handleMutation(
+    this.handleTeamMutation(
       IPC_CHANNELS.teamsStopAll,
       taskIdPayloadSchema,
       teamDetailSchema,
       async (input) => {
-        this.teamAutoContinue?.hold(input.taskId, 'user_stop');
+        // 担当と、アプリが始めた Turn を同時に止める。どちらかが長引いても失敗しても、もう片方は止める。
+        const [workers, turn] = await Promise.allSettled([
+          this.teamCoordinator.stopAll(input.taskId),
+          this.mailbox.run(input.taskId, () => {
+            this.teamAutoContinue?.hold(input.taskId, 'user_stop');
+            return this.stopAutoStartedTurn(input.taskId, false);
+          }),
+        ]);
+        if (workers.status === 'rejected') throw workers.reason;
+        if (turn.status === 'rejected') throw turn.reason;
         // 待ち行列の Turn は、担当を止め終えてから始める。先に始めると、新しい Leader が動く横で担当を
         // 止めることになる。
-        const stopped = await this.stopTeamWakeTurn(input.taskId, false);
-        const detail = await this.teamCoordinator.stopAll(input.taskId);
-        if (stopped) this.startQueuedWhenIdle(input.taskId);
-        return detail;
+        if (turn.value)
+          await this.mailbox.run(input.taskId, () => this.startQueuedWhenIdle(input.taskId));
+        return workers.value;
       },
     );
     this.handle(
@@ -4943,7 +4988,7 @@ export class IpcRouter {
       async ({ taskId, action }) => {
         if (action === 'stop') {
           this.teamAutoContinue.hold(taskId, 'user_stop');
-          await this.stopTeamWakeTurn(taskId);
+          await this.stopAutoStartedTurn(taskId);
         } else this.teamAutoContinue.continueNow(taskId);
         return this.teamAutoContinue.state(taskId);
       },
@@ -5541,11 +5586,11 @@ export class IpcRouter {
           const activeTurnId = this.persistence.getActiveTurnId(input.taskId);
           if (
             activeTurnId !== null &&
-            this.persistence.isTeamWakeTurn(input.taskId, activeTurnId)
+            this.persistence.isAutoStartedTurn(input.taskId, activeTurnId)
           ) {
             // 止める前に、渡された Turn がこの Task の物かを確かめる。
             this.persistence.getTurnCreatedAt(input.taskId, input.turnId);
-            await this.stopTeamWakeTurn(input.taskId, input.startNextQueued);
+            await this.stopAutoStartedTurn(input.taskId, input.startNextQueued);
           }
           // A successful no-op still binds this operation ID to the original Stop payload.
           const replay = this.runMutation(
@@ -6036,7 +6081,6 @@ export class IpcRouter {
       // 停止は、順番待ちに入る前に保留を保存する。先に並んだ自動の開始も、これを見て始めない。
       if (
         channel === IPC_CHANNELS.turnsCancel ||
-        channel === IPC_CHANNELS.teamsStopAll ||
         channel === IPC_CHANNELS.goalsPause ||
         channel === IPC_CHANNELS.goalsClear ||
         (channel === IPC_CHANNELS.teamsAutoContinueControl &&
@@ -6054,6 +6098,36 @@ export class IpcRouter {
           this.teamAutoContinue?.refresh(taskId);
       }
     });
+  }
+
+  /**
+   * 担当への操作。順番は `TeamCoordinator` が自分で守るので、Task の順番待ちには並ばない。並ぶと、変更の
+   * 取り込み直しや 1 人の停止を待つ間、「全部止める」も Leader の停止も効かなくなる。
+   */
+  private handleTeamMutation<TInput, TOutput>(
+    channel: string,
+    inputSchema: z.ZodType<TInput>,
+    outputSchema: z.ZodType<TOutput>,
+    handler: (input: TInput) => TOutput | Promise<TOutput>,
+  ): void {
+    this.handle(channel, inputSchema, outputSchema, async (input, _event, envelope) => {
+      const taskId = envelope.taskId ?? '__global__';
+      if (channel === IPC_CHANNELS.teamsStopAll) this.teamAutoContinue?.hold(taskId, 'user_stop');
+      try {
+        return await this.updateInstallMutationGate.run(() => handler(input));
+      } finally {
+        this.teamAutoContinue?.refresh(taskId);
+      }
+    });
+  }
+
+  /** 開き直した後の保留は、利用者が画面で続きを頼んだので解く。「止める」で止めた物は解かない。 */
+  private async resumedByUser<T>(taskId: string, resumed: Promise<T>): Promise<T> {
+    const result = await resumed;
+    this.persistence.releaseTeamRestartHold(taskId);
+    // 最後の知らせは保留を解く前に出ているので、続きを始めるかを、ここで見直す。
+    this.teamAutoContinue?.refresh(taskId);
+    return result;
   }
 
   private runMutation<TInput, TOutput>(
@@ -6653,7 +6727,9 @@ export class IpcRouter {
       if (queued !== null) this.dispatchQueueTransition(queued);
       else if (
         settled.state === 'completed' &&
-        settled.completion.task?.goalState?.report?.status === 'continue'
+        settled.completion.task?.goalState?.report?.status === 'continue' &&
+        // 担当が動いている間に続けると、待つだけの Turn で回数を使い切る。片付いた時に下で始まる。
+        this.teamAutoContinue?.defersGoal(taskId) !== true
       ) {
         // A refused start leaves the already committed Goal paused and manually resumable.
         let next;
@@ -7340,13 +7416,13 @@ export class IpcRouter {
   }
 
   /**
-   * 動いているのが自動の Turn なら止める。画面が持つ `turnId` は、自動の Turn が始まる直前の物のことが
+   * 動いているのがアプリの始めた Turn（Team の自動の続き・Goal の続き）なら止める。画面が持つ `turnId` は、自動の Turn が始まる直前の物のことが
    * あるので、停止の操作はどれも、`turnId` に頼らずこれも呼ぶ。利用者が始めた Turn には触らない。
    * 自動の Turn を止め、その停止を確かめられた時だけ true を返す。
    */
-  private async stopTeamWakeTurn(taskId: string, startNext?: boolean): Promise<boolean> {
+  private async stopAutoStartedTurn(taskId: string, startNext?: boolean): Promise<boolean> {
     const turnId = this.persistence.getActiveTurnId(taskId);
-    if (turnId === null || !this.persistence.isTeamWakeTurn(taskId, turnId)) return false;
+    if (turnId === null || !this.persistence.isAutoStartedTurn(taskId, turnId)) return false;
     this.notifyTurnEnded(taskId, turnId, 'canceled');
     const runtimeStopped = await this.cancelRuntime(taskId, turnId);
     const { event, task } = this.persistence.cancelTurnAndFinishGoal(taskId, turnId);
@@ -11527,6 +11603,7 @@ export class IpcRouter {
     const controller = new AbortController();
     const providerStartedAtMs = Date.now();
     this.providerAbortByTurn.set(started.turnId, controller);
+    if (!externalCli) this.apiLeaderTurns?.add(started.turnId);
     let synthesizing = false;
     let completedToolResults = 0;
     const messageId = randomUUID();
@@ -11826,7 +11903,9 @@ export class IpcRouter {
       let publishInput: (() => void) | undefined;
       let sequence = 0;
       let emptyToolRoundRetries = 0;
-      for (let ordinal = 1; ordinal <= MAX_PROVIDER_LEADER_ROUNDS; ordinal += 1) {
+      // 動いている担当を待っただけの回は、上限に数えない。
+      let waitingRounds = 0;
+      for (let ordinal = 1; ordinal - waitingRounds <= MAX_PROVIDER_LEADER_ROUNDS; ordinal += 1) {
         const executionId = providerTurnCallId(started.turnId, ordinal);
         this.providerExecutionIdByTurn.set(started.turnId, executionId);
         const toolImageDispatch = toolImageBridge.consumeForNextDispatch({
@@ -12169,7 +12248,7 @@ export class IpcRouter {
             shouldRetryEmptyOllamaToolRound({
               providerId: connection.providerId,
               error: roundError,
-              ordinal,
+              ordinal: ordinal - waitingRounds,
               retries: emptyToolRoundRetries,
               hasTools: roundTools.length > 0,
               hasImages: dispatchRound.messages.some(
@@ -12322,6 +12401,7 @@ export class IpcRouter {
             });
           continue;
         }
+        const roundResults: { name: string; result: unknown }[] = [];
         for (const toolCall of roundToolCalls) {
           const workspaceTool = workspaceToolSnapshot?.entries.some(
             ({ providerName }) => providerName === toolCall.name,
@@ -12422,8 +12502,10 @@ export class IpcRouter {
             toolName: toolCall.name,
           });
           toolResultDelivered(delivered);
+          roundResults.push({ name: toolCall.name, result: delivered });
           completedToolResults += 1;
         }
+        if (onlyWaitedForTeam(roundResults)) waitingRounds += 1;
       }
       if (!finished)
         throw new ProviderTurnFailureError(
@@ -12602,6 +12684,7 @@ export class IpcRouter {
       await modelLease?.release();
       if (workspaceToolSnapshot !== undefined)
         this.managedCodingHarness.finishTurn(taskId, started.turnId);
+      this.apiLeaderTurns?.delete(started.turnId);
       if (this.providerAbortByTurn.get(started.turnId) === controller) {
         this.providerAbortByTurn.delete(started.turnId);
         this.providerExecutionIdByTurn.delete(started.turnId);
@@ -14638,6 +14721,15 @@ export function toPublicError(error: unknown): PublicError {
   if (error instanceof SecurityError)
     return { code: 'FORBIDDEN', userMessage: 'この操作は許可されていません。', retryable: false };
   // A retained worktree refusal says why in Japanese, and the Team screen shows it as is (#544).
+  if (error instanceof TeamWorkStoppedError)
+    return {
+      code: 'INVALID_REQUEST',
+      userMessage:
+        '止めている途中のため、始められませんでした。止まってから、もう一度お試しください。',
+      retryable: true,
+    };
+  if (error instanceof TeamResumeRefusedError || error instanceof TeamStopWaitingError)
+    return { code: 'INVALID_REQUEST', userMessage: error.message, retryable: true };
   if (error instanceof RetainedWorktreeError)
     return {
       code: 'INVALID_REQUEST',
