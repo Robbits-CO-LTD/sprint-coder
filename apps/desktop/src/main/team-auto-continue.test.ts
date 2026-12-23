@@ -543,6 +543,55 @@ if (runsWithElectronAbi)
       expect(wakes(h)).toBe(0);
     });
 
+    it('team_get_status の要点に入らなかった報告は、処理済みにしない', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence);
+      const { turnId } = persistence.startTurn(t.taskId, 'Teamで進めて', [], true);
+      const h = routerFor(persistence);
+      // 同じ担当の 2 件が続けて終わると、要点に出るのは後の報告だけ。
+      settle(persistence, t, running(persistence, t), 'failed');
+      settle(persistence, t, running(persistence, t));
+      toolResultDelivered(
+        await executeTeamTool(
+          h.coordinator,
+          t.taskId,
+          'team_get_status',
+          {},
+          { onOutcomesSurfaced: (seqs) => h.auto.noteSurfaced(turnId, seqs) },
+        ),
+      );
+      streaming(persistence, t.taskId, turnId);
+      h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+      expect(persistence.getLeaderHandledMessageSeq(t.taskId)).toBe(0);
+      await wait();
+      expect(wakes(h)).toBe(1);
+    });
+
+    it('1 件ずつ終わるたびに team_get_status で見ていれば、全部を処理済みにする', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence);
+      const { turnId } = persistence.startTurn(t.taskId, 'Teamで進めて', [], true);
+      const h = routerFor(persistence);
+      for (const to of ['failed', 'completed'] as const) {
+        settle(persistence, t, running(persistence, t), to);
+        toolResultDelivered(
+          await executeTeamTool(
+            h.coordinator,
+            t.taskId,
+            'team_get_status',
+            {},
+            { onOutcomesSurfaced: (seqs) => h.auto.noteSurfaced(turnId, seqs) },
+          ),
+        );
+      }
+      streaming(persistence, t.taskId, turnId);
+      h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+      await wait(60_000);
+      expect(wakes(h)).toBe(0);
+    });
+
     it.each(['team_get_status', 'team_wait_reports'])(
       '%s の結果が Leader に届かなければ、Turn が完了しても未処理のまま残る',
       async (tool) => {

@@ -360,6 +360,7 @@ import {
   ToolImageBridge,
   toolImageNotPermittedMessage,
   toolImageEgressDenialCause,
+  workspaceImageForRuntime,
   type ToolImageAuditInput,
 } from './tool-image-bridge';
 import { AttachmentCustodyStore, type AttachmentCustodyLease } from './attachment-custody-store';
@@ -6235,7 +6236,8 @@ export class IpcRouter {
     signal: AbortSignal,
   ): Promise<unknown> {
     signal.throwIfAborted();
-    if (request.toolName === 'view_image')
+    const viewsImage = request.toolName === 'view_image';
+    if (viewsImage && !(await this.screenshotPictureAccepted(taskId, turnId)))
       return Object.freeze({
         kind: 'provider_image_tool',
         toolMessage: toolImageNotPermittedMessage(request.callId, request.toolName),
@@ -6248,7 +6250,7 @@ export class IpcRouter {
         turnId,
         request,
         signal,
-        undefined,
+        viewsImage ? 'cli-runtime' : undefined,
         undefined,
         (taken) => {
           picture = taken;
@@ -6261,6 +6263,8 @@ export class IpcRouter {
           name: request.toolName,
           input: request.arguments,
         }));
+    if (viewsImage)
+      return workspaceImageForRuntime(result as Parameters<typeof workspaceImageForRuntime>[0]);
     if (!isScreenshotToolResult(result)) return result;
     // A desktop-control screenshot's picture goes to the Turn's own model as an image (the CLI
     // adapters hand a `dataUrl` over as one), only when that model takes images, and only within
@@ -6456,13 +6460,15 @@ export class IpcRouter {
       catalogDigest?: string;
     }>,
     signal: AbortSignal,
-    providerImageBridge?: ToolImageBridge,
+    /** `cli-runtime`: the caller hands a `view_image` result to a CLI model that takes pictures. */
+    imageRoute?: ToolImageBridge | 'cli-runtime',
     publishProviderImageBinding?: () => void,
     onScreenshotPicture?: (picture: ScreenshotPicture) => void,
     onProgress?: ToolDispatchRequest['onProgress'],
   ): Promise<unknown> {
     if (isMainOnlyWebTool(request.toolName)) throw new Error('Main-only Web operation');
-    if (request.toolName === 'view_image' && providerImageBridge === undefined) {
+    const providerImageBridge = imageRoute === 'cli-runtime' ? undefined : imageRoute;
+    if (request.toolName === 'view_image' && imageRoute === undefined) {
       signal.throwIfAborted();
       return Object.freeze({
         kind: 'provider_image_tool',
@@ -6497,7 +6503,7 @@ export class IpcRouter {
         workspace: worker.workspace,
         mutationBindings: worker.mutationBindings,
       });
-    if (request.toolName === 'view_image') {
+    if (request.toolName === 'view_image' && providerImageBridge !== undefined) {
       try {
         const accepted = (await this.managedCodingHarness.broker.dispatch(
           {
@@ -6511,22 +6517,22 @@ export class IpcRouter {
             ...(worker === undefined ? {} : { resultOrderScope: worker }),
           },
           (result) =>
-            providerImageBridge!.stageToolResult({
+            providerImageBridge.stageToolResult({
               toolCallId: request.callId,
               toolName: request.toolName,
               result,
             }),
         )) as Awaited<ReturnType<ToolImageBridge['stageToolResult']>>;
         callSignal.throwIfAborted();
-        providerImageBridge!.commitStaged();
+        providerImageBridge.commitStaged();
         if (accepted.accepted) publishProviderImageBinding?.();
         return Object.freeze({ kind: 'provider_image_tool', ...accepted });
       } catch (error) {
-        providerImageBridge!.rollbackStaged();
+        providerImageBridge.rollbackStaged();
         if (callSignal.aborted) {
           throw error;
         }
-        const rejected = providerImageBridge!.invalidToolResult(request.callId, request.toolName);
+        const rejected = providerImageBridge.invalidToolResult(request.callId, request.toolName);
         return Object.freeze({ kind: 'provider_image_tool', ...rejected });
       } finally {
         if (worker !== undefined) this.managedWorkerCall.delete(workerCallKey);

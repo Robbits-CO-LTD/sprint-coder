@@ -1,4 +1,4 @@
-import type { ScreenshotPicture } from './desktop-control-screenshot';
+import { fitScreenshotPicture, type ScreenshotPicture } from './desktop-control-screenshot';
 import { createHash } from 'node:crypto';
 import type { ImageAttachmentMimeType, ProviderExecutionRequest } from '@sprint-coder/contracts';
 import { digestCanonical } from './context-compiler';
@@ -73,8 +73,27 @@ export function toolImageNotPermittedMessage(
     toolCallId,
     toolName,
     'VIEW_IMAGE_NOT_PERMITTED',
-    '画像の利用は許可されていません。',
+    'この接続では、AI に画像を渡せません。見た目は、画像の大きさや色を調べるコマンドで確かめるか、利用者に見てもらってください。',
   );
+}
+
+/**
+ * The result of `view_image` for a CLI runtime (Claude Code, Codex, Grok), whose adapter hands a
+ * `dataUrl` to the model as an image. The picture is made small enough for one runtime tool result.
+ */
+export async function workspaceImageForRuntime(
+  image: Readonly<{ path: string; dataUrl: string }>,
+): Promise<object> {
+  const source = Buffer.from(image.dataUrl.slice(image.dataUrl.indexOf(',') + 1), 'base64');
+  const fitted = await fitScreenshotPicture(source);
+  if (fitted === null) throw new Error('The image could not be made small enough to show');
+  return {
+    path: image.path,
+    mimeType: fitted.mimeType,
+    byteLength: fitted.bytes.byteLength,
+    sha256: createHash('sha256').update(fitted.bytes).digest('hex'),
+    dataUrl: `data:${fitted.mimeType};base64,${fitted.bytes.toString('base64')}`,
+  };
 }
 
 function invalidImageMessage(

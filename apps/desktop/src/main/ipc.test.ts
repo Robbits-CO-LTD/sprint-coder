@@ -3032,6 +3032,65 @@ describe('Main image attachment dispatch boundary', () => {
     expect(brokerDispatch).not.toHaveBeenCalled();
   });
 
+  it('hands a Workspace image to a CLI runtime whose model takes pictures', async () => {
+    const canonical = await canonicalizeProviderToolImage(
+      await sharp({ create: { width: 2400, height: 1200, channels: 3, background: '#204060' } })
+        .png()
+        .toBuffer(),
+    );
+    const stored = {
+      rootId: 'root-a',
+      rootLabel: 'Workspace',
+      path: 'shots/title.png',
+      mimeType: canonical.mimeType,
+      byteLength: canonical.bytes.byteLength,
+      sha256: canonical.sha256,
+      dataUrl: `data:image/png;base64,${canonical.bytes.toString('base64')}`,
+    };
+    const brokerDispatch = vi.fn(async (_request: unknown, _transform?: unknown) => stored);
+    const accepted = vi.fn(async () => true);
+    const router = Object.create(IpcRouter.prototype) as Record<string, unknown>;
+    Object.assign(router, {
+      managedWorkerTurn: new Map(),
+      managedCodingHarness: { broker: { dispatch: brokerDispatch } },
+      persistence: { readTurnWorkspaceSetForTask: () => null },
+      screenshotPictureAccepted: accepted,
+    });
+    const call = () =>
+      (
+        Reflect.get(IpcRouter.prototype, 'dispatchGenericManagedRuntimeTool') as (
+          this: typeof router,
+          ...args: unknown[]
+        ) => Promise<unknown>
+      ).call(
+        router,
+        'claude-runtime',
+        'task-1',
+        'turn-1',
+        { callId: 'call-1', toolName: 'view_image', arguments: { path: 'shots/title.png' } },
+        new AbortController().signal,
+      );
+
+    const result = (await call()) as { dataUrl: string; sha256: string; byteLength: number };
+    expect(brokerDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ providerName: 'view_image', input: { path: 'shots/title.png' } }),
+    );
+    const bytes = Buffer.from(result.dataUrl.slice(result.dataUrl.indexOf(',') + 1), 'base64');
+    expect(result).toMatchObject({
+      path: 'shots/title.png',
+      byteLength: bytes.byteLength,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+    });
+    expect(await sharp(bytes).metadata()).toMatchObject({ width: 1568, height: 784 });
+
+    accepted.mockResolvedValue(false);
+    expect(await call()).toMatchObject({
+      accepted: false,
+      toolMessage: { content: expect.stringContaining('VIEW_IMAGE_NOT_PERMITTED') },
+    });
+    expect(brokerDispatch).toHaveBeenCalledOnce();
+  });
+
   it('reports only policy-denied managed Worker calls to the CLI Worker runtime', async () => {
     const denied = new ToolAuthorizationDeniedError({
       decision: 'deny',
@@ -6881,7 +6940,8 @@ describe('Provider Team completion and model errors', () => {
           ok: false,
           error: {
             code: 'VIEW_IMAGE_NOT_PERMITTED',
-            message: '画像の利用は許可されていません。',
+            message:
+              'この接続では、AI に画像を渡せません。見た目は、画像の大きさや色を調べるコマンドで確かめるか、利用者に見てもらってください。',
           },
         });
         expect(JSON.stringify(requests)).not.toContain(canonical.bytes.toString('base64'));
@@ -7710,7 +7770,8 @@ describe('Provider Team completion and model errors', () => {
           ok: false,
           error: {
             code: 'VIEW_IMAGE_NOT_PERMITTED',
-            message: '画像の利用は許可されていません。',
+            message:
+              'この接続では、AI に画像を渡せません。見た目は、画像の大きさや色を調べるコマンドで確かめるか、利用者に見てもらってください。',
           },
         });
         expect(JSON.stringify(secondRequest), name).not.toMatch(
