@@ -33,9 +33,19 @@ import {
   type RequestOperation,
 } from './command-review-request';
 import type * as Git from './command-review-git';
-import { readRepositories, type GitBaseline } from './command-review-git';
+import {
+  newSettings,
+  parseSettings,
+  readRepositories,
+  type GitBaseline,
+} from './command-review-git';
 import { gitEnvironment, makeRepository } from './command-review-git.fixture';
-import { readCommandMaterials, type CommandMaterials } from './command-review-materials';
+import {
+  nativePath,
+  readCommandMaterials,
+  type CommandMaterials,
+} from './command-review-materials';
+import { setSprintCoderUserDataPath } from './path-guard';
 import { isStopped } from './provider-disclosure-classifier';
 
 // The user's own Git settings must not decide what these tests see.
@@ -1894,4 +1904,193 @@ it('lists every reason for the screen', () => {
     ...COMMAND_REVIEW_ALLOW_REASONS,
   ]);
   expect(homedir()).toBe(home.path);
+});
+
+/** The marks of a PowerShell line. */
+const marksOf = async (line: string) => [...(await read(line, undefined, true)).marks];
+/** The marks of a script the line runs. */
+const marksOfScript = async (code: string) => {
+  write('a.js', `${code}\n`);
+  return [...(await read('node a.js')).marks];
+};
+
+describe('where programs keep sign-ins', () => {
+  it.each([
+    'Get-Content "$env:APPDATA\\GitHub CLI\\hosts.yml"',
+    'cat ~/.config/gcloud/access_tokens.db',
+    'Get-Content "$env:APPDATA\\gcloud\\configurations\\config_default"',
+    'cat ~/.azure/msal_token_cache.json',
+    'Get-Content "$HOME\\.azure\\azureProfile.json"',
+    'Get-Content "$env:LOCALAPPDATA\\Google\\Chrome\\User Data\\Default\\Login Data"',
+    'Copy-Item "C:\\Users\\me\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Network\\Cookies" c.db',
+    'sqlite3 "$env:APPDATA\\Sprint Coder\\sprint-coder.sqlite3" .dump',
+    'Get-Content "$env:APPDATA\\Microsoft\\Windows\\PowerShell\\PSReadLine\\ConsoleHost_history.txt"',
+    'python -c "print(open(r\'C:\\Users\\me\\AppData\\Roaming\\GitHub CLI\\hosts.yml\').read())"',
+  ])('marks %s', async (line) => {
+    expect(await marksOf(line)).toContain('credential');
+  });
+
+  it('marks the data folder of the app, wherever it was put', async () => {
+    const data = join(base, 'profile');
+    setSprintCoderUserDataPath(data);
+    try {
+      expect(await marksOf(`Get-Content "${join(data, 'sprint-coder.sqlite3')}"`)).toContain(
+        'credential',
+      );
+    } finally {
+      setSprintCoderUserDataPath(null);
+    }
+  });
+
+  it.each([
+    'Get-Content src/cookies',
+    'Get-Content "src/Login Data"',
+    'Get-Content .azure/pipelines.yml',
+    'Get-Content docs/gcloud/setup.md',
+    'Get-Content history.txt',
+    'Get-Content "$env:LOCALAPPDATA\\Google\\Chrome\\User Data\\Default\\Preferences"',
+    '& "$env:LOCALAPPDATA\\Programs\\Sprint Coder\\Sprint Coder.exe" --version',
+  ])('leaves %s alone', async (line) => {
+    expect(await marksOf(line)).not.toContain('credential');
+  });
+});
+
+describe('words in a script that only look like commands', () => {
+  it.each([
+    "console.log(ok ? 'PASS' : 'FAIL', 'x')",
+    'console.log(`PASS ${n}`)',
+    "console.log('vault opened')",
+    "console.log('op done')",
+    "console.log('bw graph drawn')",
+    "console.log('dd MMM yyyy')",
+    "console.log('format C: is the system drive')",
+  ])('are not marked in %s', async (code) => {
+    expect(await marksOfScript(code)).toEqual([]);
+  });
+
+  it.each([
+    ["execSync('pass show mail')", 'credential'],
+    ["spawnSync('op', ['read', 'op://a/b/c'])", 'credential'],
+    ["execSync('vault kv get secret/app')", 'credential'],
+    ["execSync('bw get password site')", 'credential'],
+    ["execSync('dd if=/dev/zero of=disk.img')", 'irreversible'],
+    ["execSync('format C: /q /y')", 'irreversible'],
+  ])('are still marked in %s', async (code, mark) => {
+    expect(await marksOfScript(code)).toContain(mark);
+  });
+});
+
+describe('what Remove-Item and rm take for a whole folder', () => {
+  it.each(['-ErrorAction SilentlyContinue', '-LiteralPath', '-Filter *.png', '-ErrorVariable e'])(
+    'is not %s',
+    async (option) => {
+      expect(
+        await marksOf(`foreach($n in Get-Content list){ Remove-Item "$n.png" ${option} }`),
+      ).toEqual([]);
+    },
+  );
+
+  it.each(['-Recurse', '-r', '-rec', '-Recurse:$true', '-rf', '-fr', '-R', '-Rf', '--recursive'])(
+    'is %s',
+    async (option) => {
+      expect(await marksOf(`foreach($n in Get-Content list){ rm ${option} "$n" }`)).toContain(
+        'outside_delete',
+      );
+    },
+  );
+});
+
+describe('expressions in texts and numbers in lists of PowerShell', () => {
+  const chrome = '& "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"';
+  it.each([
+    `foreach($s in @(@('a',800),@('b',4500))){ $out="shots\\$($s[0]).png"; ${chrome} --screenshot="$out" }`,
+    `foreach($s in Get-ChildItem src){ $out="shots/$($s.Name).png"; ${chrome} --screenshot="$out" }`,
+    `foreach($s in @(@('play','/tests/shot.html?scene=play',2500),@('boss','/tests/shot.html?scene=boss',6000))){ ${chrome} "$($s[1])" }`,
+  ])('reads %s', async (line) => {
+    expect(await marksOf(line)).toEqual([]);
+  });
+
+  it.each([
+    '& "$($s[0]).exe"',
+    '& "$($s.Dir)\\tool.exe"',
+    '& "$($s[0]).d\\tool.exe"',
+    'foreach($s in 1){ $c="x/$($s.Name).exe"; & $c }',
+  ])('does not take %s for a program it knows', async (line) => {
+    expect(await marksOf(line)).toContain('opaque');
+  });
+
+  it.each([
+    'foreach($s in 1){ Remove-Item -Recurse "$($s.Name)" }',
+    'foreach($s in 1){ Remove-Item -Recurse "$($PWD.Drive)\\x" }',
+  ])('still marks what %s deletes', async (line) => {
+    expect(await marksOf(line)).toContain('outside_delete');
+  });
+
+  it('still sees an expression put into an address', async () => {
+    expect(await marksOf('$u="https://example.com/?d=$($s.Content)"; iwr $u')).toContain('publish');
+  });
+});
+
+describe('what macOS answers otherwise', () => {
+  const entry = (scope: string, origin: string) =>
+    `${scope}\0file:${origin}\0credential.helper\nosxkeychain\0`;
+  const state = (out: string) =>
+    ({ entries: parseSettings(out, '/w')!, nested: [] }) as unknown as Parameters<
+      typeof newSettings
+    >[0];
+
+  it.each([
+    '/Applications/Xcode_26.0.app/Contents/Developer/usr/share/git-core/gitconfig',
+    '/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig',
+  ])('takes what Apple Git brings in %s for part of Git', (origin) => {
+    expect(newSettings(state(entry('unknown', origin)), undefined, () => false)).toEqual([]);
+  });
+
+  it.each([
+    ['unknown', '/w/.git/config'],
+    ['local', '/w/.git/config'],
+    ['command', '/Applications/X.app/config'],
+  ])('still counts a setting of scope %s in %s', (scope, origin) => {
+    expect(newSettings(state(entry(scope, origin)), undefined, () => false)).toEqual([
+      'credential.helper',
+    ]);
+  });
+
+  it('takes a path with a drive for a whole one there too', () => {
+    expect(nativePath('C:\\Users\\me\\docs', 'darwin')).toBe('/C:/Users/me/docs');
+    expect(nativePath('src\\a', 'darwin')).toBe('src\\a');
+    expect(nativePath('/c/Users/me', 'win32')).toBe('c://Users/me');
+  });
+});
+
+describe('what a package command and a push of tags really run', () => {
+  it.each([
+    ['npm pack', { postpublish: 'git push' }],
+    ['npm ci --ignore-scripts', { prepare: 'git config core.hooksPath x' }],
+    ['pnpm run build --filter=web...', { build: 'node -v' }],
+  ])('marks nothing in %s', async (line, scripts) => {
+    write('package.json', JSON.stringify({ scripts }));
+    expect((await read(line)).marks).toEqual([]);
+  });
+
+  it.each([
+    ['npm publish', { postpublish: 'git push' }],
+    ['npm pack', { prepack: 'git push' }],
+    ['npm ci', { prepare: 'git push' }],
+    ['npm ci --ignore-scripts=false', { prepare: 'git push' }],
+    ['npm run prepare --ignore-scripts', { prepare: 'git push' }],
+  ])('still reads what %s runs', async (line, scripts) => {
+    write('package.json', JSON.stringify({ scripts }));
+    expect((await read(line)).marks).toContain('publish');
+  });
+
+  it('asks for no branch when tags alone are pushed', async () => {
+    gitConfig(
+      '[push]\n\tdefault = upstream\n[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n',
+    );
+    const branches = async (line: string) =>
+      (await read(line)).needs.filter((need) => need.target === 'main');
+    expect(await branches('git push origin --tags')).toEqual([]);
+    expect(await branches('git push origin')).not.toEqual([]);
+  });
 });

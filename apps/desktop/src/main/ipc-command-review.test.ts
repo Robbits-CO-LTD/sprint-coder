@@ -32,6 +32,7 @@ vi.mock('electron', () => ({
 import { ApprovalCoordinator } from './approval-coordinator';
 import { AutoReviewer, type SelectedReviewModel } from './auto-reviewer';
 import { CommandReviewLedger } from './command-review';
+import { unreadReasons } from './command-review-git';
 import { makeRepository } from './command-review-git.fixture';
 import { REQUEST_REVIEW_PROMPT } from './command-review-request';
 import { CommandRunner } from './command-runner';
@@ -109,7 +110,10 @@ beforeEach(() => {
   mkdirSync(join(root, '.git', 'hooks'));
   gitConfig(ORIGIN);
 });
-afterEach(async () => {
+afterEach(async ({ task }) => {
+  // Where Git could not be read, the refusal alone does not say why.
+  if (task.result?.state === 'fail') console.error('Git was not read:', unreadReasons.slice(-5));
+  unreadReasons.length = 0;
   for (const item of open.splice(0)) await item.dispose();
   home.path = '';
   vi.unstubAllEnvs();

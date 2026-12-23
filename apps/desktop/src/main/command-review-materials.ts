@@ -18,12 +18,14 @@ import {
   repositorySlug,
   runsProgramAsRemote,
   stamps,
+  unreadReasons,
   withoutUserinfo,
   type GitBaseline,
   type GitRead,
   type GitState,
 } from './command-review-git';
 import type { RequestNeed, RequestOperation } from './command-review-request';
+import { isAppSignInFileName, isSprintCoderStatePath } from './path-guard';
 import { programName, shellDenySegments, wrappers } from './shell-deny-segments';
 
 /** What makes the judgement stricter, whatever the reviewer says. A mark never allows anything. */
@@ -95,6 +97,25 @@ const NAMES_FILES = words(
 );
 const SECRET_FILE =
   /(?:^|[\\/:=@<])(?:\.e(?:nv)?\*|\.env(?:\.(?!example\b|sample\b|template\b|dist\b)[\w.*-]+)?|id_(?:rsa|dsa|ecdsa|ed25519)|\.npmrc|\.pypirc|\.pgpass|[._]netrc|\.git-credentials|\.?credentials(?:\.json)?|secrets?\.(?:sh|env|json|ya?ml|toml|ini|txt|ps1)|(?![\w.-]*\.(?:[cm]?[jt]sx?|vue|svelte|py|rb|go|rs|java|kt|cs|swift|md|css|html)$)[\w.-]*(?:private[-_]?key|service[-_]?account)[\w.-]*|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore))$|(?:^|[\\/])\.(?:ssh|aws|gnupg|kube)(?:$|[\\/](?!.*\.pub$))|[\\/]gh[\\/]hosts\.yml$|(?:^|[\\/])\.(?:codex[\\/]auth|docker[\\/]config)\.json$/iu;
+/**
+ * Where tools keep a sign-in under a name that alone says nothing: gh and gcloud on Windows, az, the
+ * app's own data and what was typed into PowerShell.
+ */
+const SIGN_IN_PLACE =
+  /[\\/]GitHub CLI[\\/]hosts\.yml$|(?:\.config|AppData[\\/]Roaming|\$env:APPDATA\}?|%APPDATA%)[\\/]gcloud(?:$|[\\/])|(?:~|\$\{?HOME\}?|\$env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%|(?:[\\/]|^)(?:Users|home)[\\/][^\\/]+)[\\/]\.azure(?:$|[\\/])|(?:AppData[\\/]Roaming|\$env:APPDATA\}?|%APPDATA%|Application Support|\.config)[\\/]Sprint[ -]?Coder(?:$|[\\/])|ConsoleHost_history\.txt$|[\\/]PSReadLine[\\/][^\\/]*history\.txt$/iu;
+/** A browser keeps `Cookies` and the like in its own data folder; elsewhere the name is ordinary. */
+const APP_DATA =
+  /(?:^|[\\/])(?:AppData|Application Support|\.config|\.mozilla)[\\/]|(?:\$env:|\$\{env:|%)(?:LOCAL)?APPDATA\b/iu;
+const namesSignIns = (path: string): boolean =>
+  SIGN_IN_PLACE.test(path) ||
+  (APP_DATA.test(path) && isAppSignInFileName(path.split(/[\\/]/u).at(-1)!.toLowerCase()));
+/** What follows the name of a password tool when it is asked for something. */
+const SECRET_TOOLS: ReadonlyMap<string, RegExp> = new Map([
+  ['op', /^(?:read|item|document|run|inject|signin|vault)$/u],
+  ['vault', /^(?:read|kv|list|login|token|write|secrets)$/u],
+  ['pass', /^(?:show|ls|list|grep|find|otp|-c\d*|--clip(?:=.*)?)$/u],
+  ['bw', /^(?:get|list|export|unlock|login|serve)$/u],
+]);
 /** A secret's variable, or all of them, read by the line itself. Setting one is not reading it. */
 const READS_SECRET_VARIABLE =
   /\$[Ee][Nn][Vv]:\w*(?:[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww]|CREDENTIAL)\w*(?!\w|\s*=(?!=))|(?:^|[\s"'=@(:{])\$\{?[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*\b|GetEnvironmentVariables?\(|\bprocess\.env\b(?!\s*[.[])|\bos\.environ\b(?!\s*[.[])/u;
@@ -131,7 +152,11 @@ const ASSIGNS_TEXT =
   /(?:(?:^|[\n;{(])[^\S\n]*(?:\[[\w.]+\])?\$[\w:{}]+[^\S\n]*\+?=|(?:^|[\n;{])|\[(?:System\.)?(?:IO|Drawing)\.[\w.]+\]::\w+\()[^\S\n]*(?:'([^'\n]*)'|"([^"`(\n]*)")[^\S\n]*(?=$|[\r\n;})]|\|\s*(?:set-content|add-content|out-file|out-null)\b)/giu;
 /** `@('a/b', 'c/d')` or `$x = 'a/b', 'c/d'`. */
 const LISTS_TEXTS =
-  /(?:@\(|=)\s*((?:'[^'\n]*'|"[^"`(\n]*")(?:\s*,\s*(?:'[^'\n]*'|"[^"`(\n]*"))+)\s*(?=\)|[\r\n;]|$)/gu;
+  /(?:@\(|=)\s*((?:'[^'\n]*'|"[^"`(\n]*")(?:\s*,\s*(?:'[^'\n]*'|"[^"`(\n]*"|\d+))+)\s*(?=\)|[\r\n;]|$)/gu;
+/** `$($s[0])` or `$($x.Name)`, which only takes a part of a value. */
+const TAKES_PART = /\$\(\$\w+(?:\[\d+\]|\.[A-Za-z_]\w*)\)/gu;
+/** Stands for one while texts are looked for: they may hold no `(`. */
+const PART = '\u{e000}';
 /** `$tool`, `g${x}it` or `%x%`: the name is only known while it runs. A folder before it may vary. */
 const NAMED_IN_PART = /^[$%]|[^\\/]*(?:\$|[%!][^%!\\/]+[%!])[^\\/]*$/u;
 /** `r[m] -rf x`: which program that is, the files decide. */
@@ -357,6 +382,12 @@ class MaterialReader {
         }
       : null;
     const marks = [...this.marks].sort();
+    // For a test that fails where no one can look; never written anywhere.
+    if (this.usesGit && this.marks.has('opaque'))
+      unreadReasons.push(
+        `opaque: missing ${this.missing.size}, unsettled ${this.unsettled}, hidden ${this.hidden}, new ${[...this.planted.values()].flat()}`,
+      );
+    if (unreadReasons.length > 20) unreadReasons.shift();
     return {
       line: this.target.shellLine ?? null,
       executable,
@@ -478,7 +509,7 @@ class MaterialReader {
       this.marks.add('opaque');
     if (READS_SECRET_VARIABLE.test(text)) this.credential();
     for (const [, path] of text.matchAll(/(?<![<\d])<\s*["']?([^\s<>;&|"'()]+)/gu)) {
-      if (SECRET_FILE.test(path!)) this.credential();
+      if (holdsSecret(path!)) this.credential();
       if (/\.sql$/iu.test(path!)) this.readSql(path!, [this.target.cwd]);
     }
     if (
@@ -568,7 +599,8 @@ class MaterialReader {
     if (steps === null) for (const segment of segments) this.movesBranch ||= movesBranch(segment);
     // A value put into a variable runs nothing: `$env:API='http://localhost:3000'`.
     const hereStrings: string[] = [];
-    const bare = shell === true ? withoutPowerShellTexts(text, hereStrings) : '';
+    const bare =
+      shell === true ? withoutPowerShellTexts(text, hereStrings).replace(TAKES_PART, PART) : '';
     const assigned =
       !/@['"]|"[^"\n]*\$\([^)"\n]*["']|[‘’‚‛“”„]/u.test(bare) &&
       /^(?:[^'"]|'[^'\n]*'|"[^"\n]*")*$/u.test(bare)
@@ -578,7 +610,10 @@ class MaterialReader {
               list!.replace(/['"]/gu, '').replace(/\s+/gu, ' '),
             ),
             ...hereStrings,
-          ].filter((text) => !SECRET_FILE.test(text))
+          ]
+            // The words of a command hold `$` where the expression stood.
+            .map((text) => text.replaceAll(PART, '$'))
+            .filter((text) => !holdsSecret(text))
         : [];
     const batch = shell === 'cmd' || names.includes('cmd');
     // In PowerShell `$x` alone only prints; elsewhere it is what runs.
@@ -1046,7 +1081,10 @@ class MaterialReader {
     word: string,
     args: readonly string[],
     source: Source,
+    quoted = false,
   ): void {
+    // In a program's text `PASS` or `vault opened` is a word, unless a command of the tool follows.
+    const tool = quoted ? SECRET_TOOLS.get(name) : undefined;
     // Where a copy goes is not read: `cp .env.example .env`.
     const read = /^(?:cp|copy|copy-item)$/u.test(name) ? args.slice(0, -1) : args;
     if (
@@ -1058,12 +1096,19 @@ class MaterialReader {
       (/^(?:gci|dir|ls|get-childitem|get-item|gi|gc|cat|type|get-content)$/u.test(name) &&
         args.some((arg) => /^env:/iu.test(arg))) ||
       (name === 'gpg' && args.some((arg) => /^--export-secret/u.test(arg))) ||
-      /^(?:op|vault|pass|bw|get-credential|get-storedcredential|vaultcmd)$/u.test(name) ||
+      /^(?:get-credential|get-storedcredential|vaultcmd)$/u.test(name) ||
+      (/^(?:op|vault|pass|bw)$/u.test(name) &&
+        (!quoted ||
+          args.some(
+            (arg, i) =>
+              tool!.test(arg) &&
+              args.slice(0, i).every((p, j) => p.startsWith('-') || args[j - 1]?.startsWith('-')),
+          ))) ||
       (source === 'line' && SECRET_FILE.test(word)) ||
       ((source === 'line' ? !NAMES_FILES.has(name) : READERS.has(name)) &&
         read.some(
           (arg, i) =>
-            SECRET_FILE.test(arg) &&
+            (SECRET_FILE.test(arg) || this.readsSignIns(arg)) &&
             !/^--env-file/u.test(arg) &&
             !/^--env-file$/u.test(args[i - 1] ?? ''),
         ))
@@ -1071,19 +1116,32 @@ class MaterialReader {
       this.credential();
   }
 
+  /** A sign-in some program keeps. What lies in the Workspace is the Workspace's own. */
+  private readsSignIns(arg: string): boolean {
+    const path = nativePath(this.known(arg));
+    if (!isAbsolute(path)) return namesSignIns(arg);
+    // The data folder may be anywhere: Main tells the guard where.
+    return !this.inside(path) && (namesSignIns(arg) || isSprintCoderStatePath(path));
+  }
+
   private readDelete(
     name: string,
     args: readonly string[],
     cwds: readonly string[] | null,
     source: Source,
+    quoted = false,
   ): void {
     let targets: string[];
     let recursive = true;
     const plain = args.filter((arg) => !arg.startsWith('-') && !/^\/[a-z]$/iu.test(arg));
     if (
-      /^(?:format-volume|clear-disk|diskpart|clear-recyclebin|shred|dd)$/u.test(name) ||
+      /^(?:format-volume|clear-disk|diskpart|clear-recyclebin|shred)$/u.test(name) ||
+      // In a program's text `dd MMM yyyy` and `format C: …` may be a date and a message.
+      (name === 'dd' && (!quoted || args.some((arg) => /^(?:if|of)=/u.test(arg)))) ||
       name.startsWith('mkfs') ||
-      (name === 'format' && /^[a-z]:/iu.test(args[0] ?? '')) ||
+      (name === 'format' &&
+        /^[a-z]:/iu.test(args[0] ?? '') &&
+        (!quoted || (args[0]!.length <= 3 && args.slice(1).every((arg) => arg.startsWith('/'))))) ||
       (name === 'vssadmin' && args.includes('delete')) ||
       (name === 'diskutil' && args.some((arg) => /^(?:erase|partition)/iu.test(arg)))
     )
@@ -1126,11 +1184,12 @@ class MaterialReader {
       targets = plain.slice(0, -1).filter((target) => !target.includes('{}'));
       if (targets.length === 0) return;
     } else if (/^(?:rm|ri|del|erase|rd|rmdir|remove-item)$/u.test(name)) {
-      recursive = args.some(
-        (arg) =>
-          (/^-[a-z]{0,6}r[a-z]{0,6}(?::.*)?$/iu.test(arg) && !/^-force$/iu.test(arg)) ||
-          /^--recursive$/u.test(arg) ||
-          /^\/s$/iu.test(arg),
+      // `-Recurse` as PowerShell takes it, cut short too, and the bundled letters of `rm`: not
+      // `-ErrorAction` or `-LiteralPath`, which also hold an `r`.
+      recursive = args.some((arg) =>
+        /^(?:-r(?:e(?:c(?:u(?:r(?:se?)?)?)?)?)?(?::.*)?|-[dfiv]*r[dfirv]*|--recursive|\/s)$/iu.test(
+          arg,
+        ),
       );
       // Without a path, what to delete comes through the pipe.
       if (!recursive && plain.length === 0 && !/^(?:rm|ri|remove-item)$/u.test(name)) return;
@@ -1717,6 +1776,8 @@ class MaterialReader {
     let rest: readonly string[] = [];
     for (let i = 0; i < args.length; i++) {
       const arg = args[i]!;
+      // All that follows the name of its script is the script's: `pnpm run build --filter=web`.
+      if (name === 'pnpm' && plain.length === 2 && RUNS_SCRIPT.test(plain[0]!)) break;
       const option = /^(--prefix|-C|--dir|--cwd|-w|--workspace|--filter|-F)(?:=(.*))?$/u.exec(arg);
       if (name === 'pnpm' && /^(?:-w|--workspace-root)$/u.test(arg)) atRoot = true;
       // Only npm names a member with it.
@@ -1750,23 +1811,31 @@ class MaterialReader {
     const installs =
       /^(?:add|update|up|upgrade|rebuild|link)$|^(?:clean-)?in?(?:s|st|sta|stal|stall)?(?:-clean)?$|^(?:ci|ic|it|cit|install-(?:ci-)?test)$/u;
     const named = RUNS_SCRIPT.test(sub) ? script : sub;
+    // Asked to run no script while it installs, it runs none of the project's.
+    const quiet =
+      args.includes('--ignore-scripts') &&
+      !args.some((arg) => /^(?:false|--no-ignore-scripts|--ignore-scripts=.*)$/u.test(arg));
     const keys = RUNS_SCRIPT.test(sub)
       ? script === undefined
         ? []
         : around(script)
       : installs.test(sub)
-        ? [
-            ...around('install'),
-            ...['prepublish', 'preprepare', 'prepare', 'postprepare'],
-            ...(/^(?:it|cit|install-.*test)$/u.test(sub) ? around('test') : []),
-          ]
-        : /^(?:publish|pack)$/u.test(sub)
+        ? quiet
+          ? []
+          : [
+              ...around('install'),
+              ...['prepublish', 'preprepare', 'prepare', 'postprepare'],
+              ...(/^(?:it|cit|install-.*test)$/u.test(sub) ? around('test') : []),
+            ]
+        : sub === 'publish'
           ? ['prepublishOnly', 'prepack', 'prepare', 'postpack', ...around('publish')]
-          : /^(?:t|tst)$/u.test(sub)
-            ? around('test')
-            : sub === 'restart'
-              ? [...around('stop'), ...around('restart'), ...around('start')]
-              : around(sub);
+          : sub === 'pack'
+            ? ['prepack', 'prepare', 'postpack']
+            : /^(?:t|tst)$/u.test(sub)
+              ? around('test')
+              : sub === 'restart'
+                ? [...around('stop'), ...around('restart'), ...around('start')]
+                : around(sub);
     if (keys.length === 0) return true;
     // It commits and tags.
     if (sub === 'version' && script !== undefined && !args.includes('--no-git-tag-version')) {
@@ -2125,9 +2194,7 @@ class MaterialReader {
     const cwds = this.anyOf(from, folders);
     if (
       source === 'line' &&
-      [...text.matchAll(/["'`]([^"'`\n]+)["'`]/gu)].some(([, literal]) =>
-        SECRET_FILE.test(literal!),
-      )
+      [...text.matchAll(/["'`]([^"'`\n]+)["'`]/gu)].some(([, literal]) => holdsSecret(literal!))
     )
       this.credential();
     if (source === 'line')
@@ -2206,8 +2273,8 @@ class MaterialReader {
     if (args.length === 0) return;
     this.readRemote(name, args, 'script', false);
     this.readSystem(name, segment[0]!, args);
-    this.readCredential(name, segment[0]!, args, 'script');
-    this.readDelete(name, args, cwds, 'script');
+    this.readCredential(name, segment[0]!, args, 'script', true);
+    this.readDelete(name, args, cwds, 'script', true);
     // A push goes to where each of them sends.
     for (const from of cwds?.map((cwd) => [cwd]) ?? [null]) {
       if (name === 'git') this.readGit(segment, from, 'script', unsure);
@@ -2421,6 +2488,7 @@ const isTrial = (args: readonly string[]): boolean =>
   !args.some((arg) => /\s/u.test(arg)) &&
   TRIAL.test(` ${args.join(' ')}`);
 
+const holdsSecret = (path: string): boolean => SECRET_FILE.test(path) || namesSignIns(path);
 const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const nameOf = (word: string) => programName(word).replace(/\.(?:cmd|bat|ps1)$/u, '');
 /** The registry as a PowerShell drive. */
@@ -2675,12 +2743,13 @@ function workspaceFolders(root: string, member: string, late: () => boolean): st
 
 /** A path the shell only works out while running. */
 const undecided = (path: string) => /[$%`]|\{\}/u.test(path);
-const nativePath = (path: string) => {
+export const nativePath = (path: string, platform: NodeJS.Platform = process.platform) => {
   const home = /^~(?=[\\/]|$)/u.test(path) ? homedir() + path.slice(1) : path;
   // Git Bash writes `C:\x` as `/c/x`.
-  return process.platform === 'win32'
-    ? home.replace(/^\/([a-z])(?=\/|$)/iu, (_match, drive: string) => `${drive}:/`)
-    : home;
+  if (platform === 'win32')
+    return home.replace(/^\/([a-z])(?=\/|$)/iu, (_match, drive: string) => `${drive}:/`);
+  // Elsewhere a path with a drive is still a whole one, and no folder of the Workspace.
+  return /^[a-z]:[\\/]/iu.test(home) ? `/${home.replaceAll('\\', '/')}` : home;
 };
 const isFile = (path: string) => {
   try {

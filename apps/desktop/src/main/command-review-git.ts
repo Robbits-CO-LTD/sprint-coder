@@ -169,6 +169,14 @@ const INDEX = '--no-pager -c core.fsmonitor=false ls-files -s -z --sparse --full
   ' ',
 );
 
+/** Why the last readings gave no answer. Kept in memory for the tests, never written anywhere. */
+export const unreadReasons: string[] = [];
+const unread = (reason: string): null => {
+  unreadReasons.push(reason.slice(0, 300));
+  if (unreadReasons.length > 20) unreadReasons.shift();
+  return null;
+};
+
 /** What Git said last, asked again only once a file it rests on, or the index, changed. */
 const lastRead = new Map<string, Readonly<{ read: GitRead; index: string }>>();
 const indexOf = (read: GitRead) =>
@@ -191,14 +199,15 @@ export async function readGitState(
     const started = Date.now();
     const read = await readOnce(folder, environment);
     if (read === null) return null;
-    if (since !== undefined && changedSince(read.files, since)) return null;
+    if (since !== undefined && changedSince(read.files, since))
+      return unread('a file changed after the Turn began');
     // Changed while Git was reading: its answers may not belong together.
     if (changedSince(read.files, started, true)) continue;
     if (lastRead.size >= 1_000) lastRead.clear();
     lastRead.set(key, { read, index: indexOf(read) });
     return read;
   }
-  return null;
+  return unread('the files kept changing while Git read them');
 }
 /** Which branch is out is no setting: only `withHead` counts it. */
 const changedSince = (files: Stamps, moment: number, withHead = false): boolean =>
@@ -234,28 +243,35 @@ async function readOnce(folder: string, given: Environment): Promise<GitRead> {
   };
   // By its full path: a bare name may start a `git.exe` lying in the folder.
   const git = await resolveBareExecutable('git', env).catch(() => null);
-  if (git === null) return null;
+  if (git === null) return unread('no git on PATH');
   const [places, settings, remotes, index] = await Promise.all([
     ...[PLACES, LIST, REMOTES].map((args) => ask(git, args, cwd, env)),
     askIndex(git, cwd, env),
   ]);
-  if (!places || !settings || !remotes) return null;
+  if (!places || !settings || !remotes)
+    return unread(
+      `${git}: no answer in time (places/config/remote ${[places, settings, remotes].map(Boolean)})`,
+    );
   if (/^fatal: not a git repository \(or any/mu.test(places.error))
     return { state: null, files: stamps(levels) };
   // Before the first commit Git says all of it and then fails.
   const lines = places.out.trimEnd().split(/\r?\n/u);
   const top = resolve(cwd, lines.length === 5 ? lines.shift()! : '');
   const [gitDir, commonDir, hooksDir] = lines.slice(0, 3).map(realPath);
-  if (lines.length !== 4 || !lines.slice(0, 3).every((path) => isAbsolute(path))) return null;
+  if (lines.length !== 4 || !lines.slice(0, 3).every((path) => isAbsolute(path)))
+    return unread(`${git}: rev-parse ${places.code} ${places.error}`);
   const entries = settings.code === 0 ? parseSettings(settings.out, top) : null;
-  if (entries === null || remotes.code !== 0) return null;
+  if (entries === null || remotes.code !== 0)
+    return unread(
+      `${git}: config ${settings.code} ${settings.error} remote ${remotes.code} ${remotes.error}`,
+    );
   // Older ways to write a remote down, which the settings do not show.
   const legacy = ['remotes', 'branches'].map((name) => join(commonDir!, name));
   if (legacy.some((path) => namesIn(path).length > 0)) return null;
   const links = index && linksIn(index, top);
-  if (!links) return null;
+  if (!links) return unread(`${git}: ls-files ${index?.code ?? 'timeout'} ${index?.error ?? ''}`);
   const nested = await readNested(git, env, commonDir!, links);
-  if (nested === null) return null;
+  if (nested === null) return unread(`${git}: a repository below`);
   const hooks = gitHooks(hooksDir!);
   const home = env['HOME'] ?? env['USERPROFILE'] ?? '';
   const own = join(gitDir!, 'HEAD');
@@ -298,7 +314,7 @@ async function readOnce(folder: string, given: Environment): Promise<GitRead> {
 }
 
 /** `scope, origin, key + newline + value`, each ended by NUL; null when a line could be mistaken. */
-function parseSettings(out: string, top: string): ConfigEntry[] | null {
+export function parseSettings(out: string, top: string): ConfigEntry[] | null {
   const parts = out.split('\0');
   const entries: ConfigEntry[] = [];
   for (let i = 0; i + 2 < parts.length; i += 3) {
@@ -307,13 +323,18 @@ function parseSettings(out: string, top: string): ConfigEntry[] | null {
     const key = end < 0 ? item : item.slice(0, end);
     const value = end < 0 ? 'true' : item.slice(end + 1);
     if (/^(?:remote|url)\./u.test(key) && /[\p{Cc}]/u.test(key + value)) return null;
+    const path = resolve(top, origin.replace(/^file:/u, ''));
+    // Apple's Git reads a file of its own from the developer tools, under the scope `unknown`.
+    const vendors =
+      scope === 'unknown' &&
+      /^file:(?:\/Applications\/[^/]+\.app|\/Library\/Developer)\//u.test(origin);
     entries.push({
       key,
       value,
-      path: resolve(top, origin.replace(/^file:/u, '')),
-      local: !/^(?:system|global)$/u.test(scope),
+      path,
+      local: !vendors && !/^(?:system|global)$/u.test(scope),
       ofWorktree: scope === 'worktree',
-      ofSystem: scope === 'system',
+      ofSystem: vendors || scope === 'system',
     });
   }
   return entries;
@@ -549,6 +570,7 @@ export function readPush(
 ): Readonly<{ urls: string[]; refs: string[] }> | null {
   let repo: string | undefined;
   const plain: string[] = [];
+  let tags = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (/^(?:--repo|-o|--push-option)$/u.test(arg)) {
@@ -558,6 +580,7 @@ export function readPush(
     } else if (!arg.startsWith('-')) plain.push(arg);
     else if (!PUSH_OPTION.test(arg)) return null;
     else if (arg.startsWith('--repo=')) repo = arg.slice('--repo='.length);
+    else if (arg === '--tags') tags = true;
   }
   const [named = repo, ...refs] = plain;
   if (named !== undefined && /[$%`*]/u.test(named)) return null;
@@ -571,11 +594,14 @@ export function readPush(
     ofBranch('remote') ??
     (remotes.size === 1 ? [...remotes.keys()][0]! : 'origin');
   const urls = remotes.get(name);
+  // With tags and no branch named, Git sends the tags alone: no setting adds a branch.
+  const tagsAlone = tags && refs.length === 0;
   // Both settings also say where a branch goes that is named without a place.
   const mapped = values(state, `remote.${name}.push`).filter(
-    (ref) => refs.length === 0 || !/^([^:+]+)(?::\1)?$/u.test(ref),
+    (ref) => !tagsAlone && (refs.length === 0 || !/^([^:+]+)(?::\1)?$/u.test(ref)),
   );
   const toUpstream =
+    !tagsAlone &&
     /^(?:upstream|tracking)$/u.test(last(state, 'push.default') ?? '') &&
     (refs.length === 0 || refs.some((ref) => /^(?:HEAD|@)$/u.test(ref) || ref === branch));
   if (urls !== undefined)
@@ -585,7 +611,9 @@ export function readPush(
         ...refs,
         ...(refs.every((ref) => !ref.includes(':')) ? mapped : []),
         ...(isOn(last(state, `remote.${name}.mirror`)) ? ['--mirror'] : []),
-        ...(refs.length === 0 && last(state, 'push.default') === 'matching' ? ['--all'] : []),
+        ...(!tags && refs.length === 0 && last(state, 'push.default') === 'matching'
+          ? ['--all']
+          : []),
         // The branch it was made from may be the main one.
         ...(toUpstream
           ? values(state, `branch.${branch}.merge`)

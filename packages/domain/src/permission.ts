@@ -481,7 +481,10 @@ const PROTECTED_PATH_CLASSIFICATIONS: readonly PathClassification[] = [
  * Protected places a read outside the Workspace asks about instead of refusing: app data such as
  * `~/.codex` or `.git`, and OS folders such as `/etc`. Each read is decided by the person on its
  * own card outside Full access — no preset allow, remembered or Task grant, or Auto reviewer
- * answers for them, but for the OS's own files under Auto (`AUTO_SYSTEM_READ_AUDIT_REASON`). Credential folders and files, signing and update keys, and paths that cannot
+ * answers for them, but for the OS's own files under Auto (`AUTO_SYSTEM_READ_AUDIT_REASON`). Under
+ * Auto, except on Linux, there is no card for the others: the read tool is refused
+ * (`protected_read_use_command`), and a command the model then runs outside the sandbox is judged by
+ * the command review. Credential folders and files, signing and update keys, and paths that cannot
  * be classified stay refused under all presets.
  */
 export const EXTERNAL_READ_ASK_CLASSIFICATIONS = [
