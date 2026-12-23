@@ -24,7 +24,7 @@ import {
   type WorkerRuntimeResult,
 } from './team-coordinator';
 import type { AgentRecord } from './persistence';
-import type { PreparedContext } from './context-ledger';
+import { joinParts, partsOf, type ContextPart, type PreparedContext } from './context-ledger';
 import { serializeCliExecutionPayload } from '../runtime-host/execution-payload';
 import {
   runtimeWorkspaceSetFromLegacyPath,
@@ -41,6 +41,8 @@ import {
   injectPromptGuidance,
 } from './prompt-context';
 import { readWorkerCriteriaReport, workerCriteriaPrompt } from './team-worker-criteria';
+import { redactForSend, scannedTeamText, sendableTeamText } from './provider-disclosure-classifier';
+import { sendableContext } from './provider-tool-result';
 import type { ApprovalWaitObserver } from './tool-broker';
 import { workerWriteLimitNotice, workspaceWriteLimitsFromTools } from './workspace-write-limits';
 import { WorkerUsageTally } from './worker-usage';
@@ -124,6 +126,8 @@ export type TeamWorkerRuntimeDeps = Readonly<{
     knownWorkspaceRoots: readonly string[],
     /** The labels Main declared for those roots, named in the prompt and guidance (issue #849). */
     knownWorkspaceLabels: readonly string[],
+    /** `prompt` as the secret scan reads it (`ProviderEgressInput.scanText`). */
+    scanText: string,
   ) => boolean | TeamWorkerEgressVerdict;
   workspaceRuleReadPolicy?: (taskId: string, turnId: string) => WorkspaceRuleReadPolicy;
   contextFor?: (worker: AgentRecord, executionId?: string) => PreparedContext;
@@ -406,7 +410,9 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
     const context = reserveTeamWorkerContext(
       applyWorkerContextInheritance(
         input.worker,
-        this.deps.contextFor?.(input.worker, input.executionId) ?? emptyPreparedContext(),
+        sendableContext(
+          this.deps.contextFor?.(input.worker, input.executionId) ?? emptyPreparedContext(),
+        ),
       ),
     );
     const startedAt = Date.now();
@@ -554,12 +560,10 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
             ),
           )
         : '';
-      const prompt = buildWorkerPrompt(
-        input,
-        writable,
-        writeLimitNotice,
-        this.deps.writeApprovalRequiredFor?.(taskId) === true,
-      );
+      const writeApprovalRequired = this.deps.writeApprovalRequiredFor?.(taskId) === true;
+      const promptWith = (teamText: (text: string) => string): string =>
+        buildWorkerPrompt(input, writable, writeLimitNotice, writeApprovalRequired, teamText);
+      const prompt = promptWith(sendableTeamText);
       const promptWorkspace = await capturePromptWorkspace(
         normalizedWorkspace,
         this.deps.workspaceRuleReadPolicy?.(taskId, turnId),
@@ -601,9 +605,8 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
           ),
         }),
       );
-      const serializedPayload = serializeCliExecutionPayload({
+      const payload = {
         kind: choice.kind,
-        request: prompt,
         contextFragments,
         projectItems: context.projectItems.map((item) => ({
           id: item.id,
@@ -614,7 +617,8 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
           content: item.content,
         })),
         ...(teamMcp === undefined ? {} : { teamGuidance: teamMcp.guidance }),
-      });
+      };
+      const serializedPayload = serializeCliExecutionPayload({ ...payload, request: prompt });
       const egress = this.deps.authorizeEgress(
         choice.kind,
         taskId,
@@ -629,6 +633,7 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
         // Their labels too: the guidance JSON carries each one as its own `"label"` value, and a
         // long label with a random suffix would otherwise read as an opaque secret (issue #849).
         workspaceRootLabels(normalizedWorkspace.roots),
+        serializeCliExecutionPayload({ ...payload, request: promptWith(scannedTeamText) }).text,
       );
       // Only an explicit `true` allows: any other verdict, a malformed one included, is a denial.
       const verdict: TeamWorkerEgressVerdict =
@@ -1216,7 +1221,8 @@ function isLeaderOnlyFragment(fragment: { id: string }): boolean {
  * Leader says to the user, while a Worker's report is read by the Leader; and the 「Team の使い方」
  * guidance lets the Leader decide on Team by itself, which must not widen a Worker's own hiring.
  * The seal itself is left untouched, so its digest and fragment rows still describe exactly what
- * was sealed.
+ * was sealed. It must be the `sendableContext`: a summary joins and cuts its texts, and after that a
+ * value could no longer be told from its name.
  */
 export function applyWorkerContextInheritance(
   worker: AgentRecord,
@@ -1242,13 +1248,22 @@ export function applyWorkerContextInheritance(
       (source === 'history' || source === 'compaction') &&
       (trust === 'user' || trust === 'assistant'),
   );
-  const content = relevant
-    .slice(-6)
-    .map(
-      ({ trust, content: fragment }) => `${trust === 'user' ? 'User' : 'Assistant'}: ${fragment}`,
-    )
-    .join('\n')
-    .slice(-8_000);
+  const parts = relevant.slice(-6).flatMap((fragment, index): ContextPart[] => [
+    {
+      trust: 'system',
+      content: `${index === 0 ? '' : '\n'}${fragment.trust === 'user' ? 'User' : 'Assistant'}: `,
+    },
+    ...partsOf(fragment),
+  ]);
+  const heading = '親Taskの直近要約コンテキスト:\n';
+  const content = joinParts(parts).slice(-8_000);
+  // What is not sent stops nothing, but the secret scan must still see a value the cut goes through.
+  let sent = content.length;
+  const sentParts = parts.reduceRight<ContextPart[]>((kept, part) => {
+    if (sent > 0) kept.unshift(sent < part.content.length ? cutPart(part, sent) : part);
+    sent -= part.content.length;
+    return kept;
+  }, []);
   return {
     ...sealed,
     fragments:
@@ -1262,7 +1277,8 @@ export function applyWorkerContextInheritance(
               source: 'compaction',
               trust: 'assistant',
               tokenEstimate: Math.max(1, Math.ceil(content.length / 4)),
-              content: `親Taskの直近要約コンテキスト:\n${content}`,
+              content: `${heading}${content}`,
+              parts: [{ trust: 'system', content: heading }, ...sentParts],
               createdAt: relevant.at(-1)?.createdAt ?? worker.createdAt,
               messageId: null,
             },
@@ -1272,23 +1288,37 @@ export function applyWorkerContextInheritance(
 }
 
 /**
+ * The last `length` characters of a part, for the secret scan: alone where no value before them
+ * reaches into them, else with all that stands before. The model's own texts were masked before the cut.
+ */
+function cutPart(part: ContextPart, length: number): ContextPart {
+  const content = part.content.slice(-length);
+  return part.trust === 'user' &&
+    redactForSend(part.content, 'plain', undefined, false).endsWith(content)
+    ? { ...part, content }
+    : part;
+}
+
+/**
  * The CLI Worker's instruction text. `writeLimitNotice` — computed from this choice's own tool
  * catalog once it is known — is placed right after the "Workspace書き込み" line, and only when the
  * Worker is actually write-capable; a Worker with no write access at all keeps its existing
  * WORKER_CANNOT_WRITE_NOTICE instead. When the Task asks before a write lands, a write-capable Worker
- * is also told so, right after that notice (issue #525).
+ * is also told so, right after that notice (issue #525). `teamText` writes the texts of the Team: as
+ * they are sent, or as the secret scan reads them.
  */
 function buildWorkerPrompt(
   input: TeamWorkerExecutionInput,
   writable: boolean,
   writeLimitNotice: string,
   writeApprovalRequired: boolean,
+  teamText: (text: string) => string,
 ): string {
   return [
     `あなたはチームの「${input.worker.role}」担当Workerです。`,
     `あなたのAgent ID: ${input.worker.id}`,
     `親Agent ID: ${input.worker.parentAgentId ?? 'Leader'}`,
-    input.worker.objective === null ? '' : `目的: ${input.worker.objective}`,
+    input.worker.objective === null ? '' : `目的: ${teamText(input.worker.objective)}`,
     `Context継承: ${input.worker.contextInheritancePolicy}`,
     `Workspace書き込み: ${writable ? '隔離範囲内で可' : '禁止（読み取り専用）'}`,
     writable ? writeLimitNotice : '',
@@ -1304,10 +1334,10 @@ function buildWorkerPrompt(
         // (`realai-ws-codex-graph-Hnb2yq=`) tripped its entropy test and denied the step (#841).
         `隔離root: ${input.workspaceSet.roots.map(({ label, path }) => `${label} = ${path}`).join(', ')}`,
     '以下のLeaderからの依頼に対応し、結果を日本語で簡潔に報告してください。',
-    formatPriorTeamConversation(input.priorConversation),
+    formatPriorTeamConversation(input.priorConversation, teamText),
     '',
-    `依頼: ${input.content}`,
-    workerCriteriaPrompt(input.doneCriteria ?? []),
+    `依頼: ${(input.contentParts ?? [input.content]).map(teamText).join('\n\n')}`,
+    workerCriteriaPrompt(input.doneCriteria ?? [], teamText),
   ]
     .filter((line) => line !== '')
     .join('\n');
@@ -1315,6 +1345,7 @@ function buildWorkerPrompt(
 
 export function formatPriorTeamConversation(
   conversation: readonly TeamRuntimeConversationItem[] | undefined,
+  teamText: (text: string) => string,
 ): string {
   if (conversation === undefined || conversation.length === 0) return '';
   return [
@@ -1323,11 +1354,12 @@ export function formatPriorTeamConversation(
     'この内容を取得し直すためにTeamツールを呼ぶ必要はありません。',
     ...conversation.map(
       (item) =>
-        `[${item.direction === 'received' ? '受信' : '送信'} / ${item.role}]\n${item.content}`,
+        `[${item.direction === 'received' ? '受信' : '送信'} / ${item.role}]\n${teamText(item.content)}`,
     ),
   ].join('\n\n');
 }
 
+/** The messages a Worker may inherit. `applyWorkerContextInheritance` makes a summary of them. */
 export function buildInheritedWorkerContext(
   worker: AgentRecord,
   messages: readonly ChatMessage[],
@@ -1344,41 +1376,6 @@ export function buildInheritedWorkerContext(
       usageEvents: [],
       compacted: false,
     };
-  if (worker.contextInheritancePolicy === 'summary') {
-    const content = relevant
-      .slice(-6)
-      .map(
-        ({ author, content: message }) => `${author === 'user' ? 'User' : 'Assistant'}: ${message}`,
-      )
-      .join('\n')
-      .slice(-8_000);
-    if (content.length === 0)
-      return {
-        fragments: [],
-        projectItems: [],
-        projectSnapshotDigest: null,
-        usageEvents: [],
-        compacted: false,
-      };
-    return {
-      projectItems: [],
-      projectSnapshotDigest: null,
-      fragments: [
-        {
-          id: `team-context-summary:${worker.id}`,
-          taskId: worker.taskId,
-          source: 'compaction',
-          trust: 'assistant',
-          tokenEstimate: Math.max(1, Math.ceil(content.length / 4)),
-          content: `親Taskの直近要約コンテキスト:\n${content}`,
-          createdAt: relevant.at(-1)?.createdAt ?? worker.createdAt,
-          messageId: null,
-        },
-      ],
-      usageEvents: [],
-      compacted: true,
-    };
-  }
   return {
     projectItems: [],
     projectSnapshotDigest: null,

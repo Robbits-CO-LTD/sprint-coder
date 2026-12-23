@@ -713,30 +713,7 @@ export function contextFragmentsForRuntime(
   return [...fragments];
 }
 
-export function providerMessagesForEgressPolicy(
-  messages: ProviderExecutionRequest['messages'],
-): readonly unknown[] {
-  return messages.map((message) => ({
-    ...message,
-    ...(message.toolCallId === undefined ? {} : { toolCallId: 'provider-tool-call-id' }),
-    ...(message.toolCalls === undefined
-      ? {}
-      : {
-          toolCalls: message.toolCalls.map((toolCall) => ({
-            ...toolCall,
-            callId: 'provider-tool-call-id',
-          })),
-        }),
-    ...(message.inlineImages === undefined
-      ? {}
-      : {
-          inlineImages: message.inlineImages.map(({ mimeType }) => ({
-            mimeType,
-            bytes: 'redacted-image-bytes',
-          })),
-        }),
-  }));
-}
+export { providerMessagesForEgressPolicy };
 
 export function providerMessagesFromContext(
   fragments: PreparedContext['fragments'],
@@ -857,16 +834,22 @@ import {
   authorizeGrokProviderEgress,
   authorizeOfficialApiProviderEgress,
   describeProviderEgressDenial,
+  providerMessagesForEgressPolicy,
+  providerMessagesForEgressScan,
   dispatchAfterCodexProviderEgress,
   dispatchAfterClaudeProviderEgress,
   dispatchAfterGrokProviderEgress,
 } from './provider-egress';
+import { STRICT_DISCLOSURE_VERSION } from './provider-disclosure-classifier';
+import { assertUserTextsHoldNoValue, UserTextHoldsValueError } from './team-worker-criteria';
 import { TurnStreamingResources } from './turn-streaming-resources';
 import { projectContextProviderMessages } from './project-context-delivery';
 import { RetryableActionRegistry } from './retryable-action';
 import { createStreamingSecretRedactor } from './secret-redactor';
 import {
   formatProviderToolResult,
+  sendableContext,
+  sendableModelRound,
   redactProviderCommandFailure,
   providerToolErrorContent,
   providerWorkspaceToolFailure,
@@ -1976,6 +1959,7 @@ export class IpcRouter {
         context,
         knownWorkspaceRoots,
         knownWorkspaceLabels,
+        scanText,
       ) => {
         const authorize =
           kind === 'grok'
@@ -1988,6 +1972,7 @@ export class IpcRouter {
           task: this.persistence.getTask(taskId),
           turnId,
           prompt,
+          scanText,
           // Exactly the roots Main handed this Worker — its Task root and its isolation worktree,
           // already canonicalized by the runtime. The Task's other roots were never given to this
           // dispatch, so exempting them would widen the secret scan's blind spot for nothing.
@@ -2047,6 +2032,7 @@ export class IpcRouter {
         executionId,
         connection,
         prompt,
+        scanText,
         attachment,
         context,
         knownWorkspaceRoots,
@@ -2058,6 +2044,7 @@ export class IpcRouter {
             task: this.persistence.getTask(worker.taskId),
             turnId: executionId,
             prompt,
+            scanText,
             ...(attachment
               ? {
                   attachmentManifestDigest: attachment.manifestDigest,
@@ -2405,6 +2392,7 @@ export class IpcRouter {
       proposeSettingsChange: (input, context, control) =>
         this.proposeSettingsChange(input, context, control),
       policyEpochFor: (taskId) => this.persistence.getPermissionPolicy(taskId).policyEpoch,
+      accessPresetFor: (taskId) => this.persistence.getPermissionPolicy(taskId).preset,
       authorizer: this.approvalCoordinator.authorizeTool.bind(this.approvalCoordinator),
       ...(this.graphs === null
         ? {}
@@ -4864,12 +4852,16 @@ export class IpcRouter {
     // is now the Leader's own tool use during its Turn (team_hire_worker/team_send_to_worker in
     // team-tools.ts, going through this same TeamCoordinator) per FR-TEAM-06/13 — the user
     // converses with the Leader, the Leader drives the Team. These handlers stay until the
-    // renderer is reworked to stop calling them directly.
+    // renderer is reworked to stop calling them directly. What comes through them the user wrote, so
+    // a value in it is refused here: behind this point all text of the Team is taken for a model's.
     this.handleTeamMutation(
       IPC_CHANNELS.teamsHireWorker,
       teamHireWorkerInputSchema,
       workerSummarySchema,
-      async (input) => this.teamCoordinator.hireWorker(input),
+      async (input) => {
+        assertUserTextsHoldNoValue({ 役割: input.role, 目的: input.objective });
+        return this.teamCoordinator.hireWorker(input);
+      },
     );
     this.handleTeamMutation(
       IPC_CHANNELS.teamsResumeMission,
@@ -4950,7 +4942,10 @@ export class IpcRouter {
       IPC_CHANNELS.teamsSend,
       teamSendMessageInputSchema,
       teamMessageSummarySchema,
-      async (input) => this.teamCoordinator.sendToWorker(input),
+      async (input) => {
+        assertUserTextsHoldNoValue({ 依頼: input.content });
+        return this.teamCoordinator.sendToWorker(input);
+      },
     );
     this.handleTeamMutation(
       IPC_CHANNELS.teamsStopWorker,
@@ -7047,6 +7042,21 @@ export class IpcRouter {
       externalReadAuthorizationFacts(request.input) !== undefined &&
       facts.resource.kind === 'external-path' &&
       facts.resource.classification === 'external';
+    // Auto gives the Provider the strict copy instead of asking about each file (`strict-file-copy.ts`).
+    // Credential files and protected places are denied before this grant.
+    const automaticRedactedRead =
+      preset === 'auto' &&
+      capability === 'workspace.read' &&
+      facts.resource.kind === 'provider-disclosure' &&
+      facts.resource.classifierVersion === STRICT_DISCLOSURE_VERSION &&
+      facts.resource.pathClassification === 'workspace';
+    const automaticAuditReason = automaticCommand
+      ? AUTO_SANDBOX_COMMAND
+      : automaticExternalRead
+        ? AUTO_EXTERNAL_READ
+        : automaticRedactedRead
+          ? AUTO_REDACTED_READ
+          : undefined;
     const evaluationInput: Parameters<PermissionBroker['evaluate']>[0] = {
       taskId: request.context.taskId,
       turnId: request.context.turnId,
@@ -7059,14 +7069,14 @@ export class IpcRouter {
         }),
       },
       basePolicy: {
-        ...(automaticCommand || automaticExternalRead
+        ...(automaticAuditReason !== undefined
           ? {
               allowRules: [
                 {
                   capability,
                   resourceSet: facts.resourceSet,
                   operations: [facts.operation],
-                  auditReason: automaticCommand ? AUTO_SANDBOX_COMMAND : AUTO_EXTERNAL_READ,
+                  auditReason: automaticAuditReason,
                 },
               ],
             }
@@ -10340,7 +10350,7 @@ export class IpcRouter {
       this.teamSkillExpectedTurns.add(turnId);
       this.teamSkillResolutionByTurn.set(turnId, BUILTIN_TEAM_SKILL_AUDIT);
     }
-    return prepared;
+    return sendableContext(prepared);
   }
 
   private acknowledgeRuntimeContext(
@@ -11932,12 +11942,17 @@ export class IpcRouter {
           messages: providerMessagesForEgressPolicy(dispatchRound.messages),
           tools: dispatchRound.tools,
         });
+        const initialScanText = JSON.stringify({
+          messages: providerMessagesForEgressScan(dispatchRound.messages),
+          tools: dispatchRound.tools,
+        });
         const initialEgress = authorizeOfficialApiProviderEgress(
           {
             broker: this.permissionBroker,
             task: this.persistence.getTask(taskId),
             turnId: started.turnId,
             prompt: initialPolicyPayload,
+            scanText: initialScanText,
             knownWorkspaceRoots: started.workspaceSet.roots.map((root) => root.path),
             knownWorkspaceLabels: workspaceRootLabels(started.workspaceSet.roots),
             context,
@@ -12047,6 +12062,10 @@ export class IpcRouter {
               turnId: started.turnId,
               prompt: JSON.stringify({
                 messages: providerMessagesForEgressPolicy(dispatchRound.messages),
+                tools: dispatchRound.tools,
+              }),
+              scanText: JSON.stringify({
+                messages: providerMessagesForEgressScan(dispatchRound.messages),
                 tools: dispatchRound.tools,
               }),
               context,
@@ -12321,7 +12340,10 @@ export class IpcRouter {
             this.teamCoordinator.hasUnfinishedTeamWork(taskId, { progressingOnly: true }),
           )
         ) {
-          messages.push({ role: 'assistant', content: roundOutput.join('') });
+          messages.push({
+            role: 'assistant',
+            content: sendableModelRound(roundOutput.join(''), []).content,
+          });
           messages.push({
             role: 'system',
             content:
@@ -12351,8 +12373,7 @@ export class IpcRouter {
         }
         messages.push({
           role: 'assistant',
-          content: roundOutput.join(''),
-          toolCalls: roundToolCalls,
+          ...sendableModelRound(roundOutput.join(''), roundToolCalls),
         });
         const invalidToolCall = roundToolCalls.find((toolCall) => {
           const definition = roundTools.find(({ name }) => name === toolCall.name);
@@ -14056,6 +14077,7 @@ export function autoPermissionDecisionSource(input: {
   if (input.reviewed) return 'reviewer';
   return input.evaluationReason === AUTO_SANDBOX_COMMAND ||
     input.evaluationReason === AUTO_EXTERNAL_READ ||
+    input.evaluationReason === AUTO_REDACTED_READ ||
     input.evaluationReason === 'preset_auto_safe' ||
     input.evaluationReason === AUTO_PRESET_WORKSPACE_EDIT_AUDIT_REASON
     ? 'narrow_allow'
@@ -14064,9 +14086,10 @@ export function autoPermissionDecisionSource(input: {
 
 /**
  * Disclosing a Workspace file to the Provider is asked about per file, because the classifier
- * cannot prove the redacted bytes are safe. The one exception is a Task on the Full preset, where
- * the policy engine has already allowed this exact disclosure lane (`preset_full_disclosure`) and
- * asking again would only repeat a question the user answered when they chose Full access.
+ * cannot prove the redacted bytes are safe. The exceptions are a Task on the Full preset
+ * (`preset_full_disclosure`) and one on Auto (`preset_auto_redacted_read`), where the policy engine
+ * has already allowed this disclosure and asking again would only repeat a question the user
+ * answered when they chose the preset. Both still disclose the masked copy only.
  */
 export function providerDisclosureRequiresExplicitApproval(input: {
   capability: Capability;
@@ -14076,7 +14099,8 @@ export function providerDisclosureRequiresExplicitApproval(input: {
   return (
     input.capability === 'workspace.read' &&
     input.hasDisclosure &&
-    input.evaluationReason !== FULL_PRESET_DISCLOSURE_AUDIT_REASON
+    input.evaluationReason !== FULL_PRESET_DISCLOSURE_AUDIT_REASON &&
+    input.evaluationReason !== AUTO_REDACTED_READ
   );
 }
 
@@ -14086,6 +14110,7 @@ export function providerDisclosureRequiresExplicitApproval(input: {
  */
 const AUTO_SANDBOX_COMMAND = 'preset_auto_sandboxed_command';
 const AUTO_EXTERNAL_READ = 'preset_auto_external_read';
+const AUTO_REDACTED_READ = 'preset_auto_redacted_read';
 export function requireExplicitProviderCommandApproval(
   decision: ToolAuthorizationDecision,
   providerProcessAuthority: boolean,
@@ -14497,7 +14522,11 @@ function providerProfileCreatePublicError(
 }
 
 export function toPublicError(error: unknown): PublicError {
-  if (error instanceof TeamWorkspaceRepositoryError || error instanceof OfficialSelectionError)
+  if (
+    error instanceof TeamWorkspaceRepositoryError ||
+    error instanceof OfficialSelectionError ||
+    error instanceof UserTextHoldsValueError
+  )
     return { code: 'INVALID_REQUEST', userMessage: error.message, retryable: false };
   if (error instanceof RetiredManagedLocalError)
     return { code: 'RUNTIME_UNAVAILABLE', userMessage: error.message, retryable: false };

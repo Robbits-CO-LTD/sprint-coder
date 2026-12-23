@@ -1,6 +1,7 @@
 import {
   authorizeOfficialApiProviderEgress,
   providerMessagesForEgressPolicy,
+  providerMessagesForEgressScan,
   type ProviderEgressInput,
 } from './provider-egress';
 import { digestCanonical } from './context-compiler';
@@ -197,6 +198,10 @@ export async function sendModelSupplement(
     messages: providerMessagesForEgressPolicy(request.messages),
     tools: [],
   });
+  const scanText = JSON.stringify({
+    messages: providerMessagesForEgressScan(request.messages),
+    tools: [],
+  });
   const permitted = () =>
     authorizeOfficialApiProviderEgress(
       {
@@ -204,6 +209,7 @@ export async function sendModelSupplement(
         task,
         turnId: executionId,
         prompt,
+        scanText,
         context,
         knownWorkspaceLabels: knownWorkspaceLabels ?? [],
         knownWorkspaceRoots: knownWorkspaceRoots ?? [],

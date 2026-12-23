@@ -12,6 +12,7 @@ import {
 } from './provider-workspace-tools';
 import type { TeamResultReadRequest, TeamResultReadSource } from './team-coordinator';
 import type { ToolAuthorizer, ToolAuthorizationRequest } from './tool-broker';
+import { WITHHELD_FILE } from './provider-disclosure-classifier';
 import { IpcRouter } from './ipc';
 import type { PermissionBroker } from './permission-broker';
 import { FileRevisionRegistry } from './file-revision';
@@ -299,7 +300,7 @@ describe('Manager integrated result read boundary', () => {
     });
     await writeFile(join(f.central, '.env'), 'password=hunter2\n');
     await expect(f.dispatch({ path: '.env' })).resolves.toMatchObject({
-      content: 'password=[REDACTED]\n',
+      content: WITHHELD_FILE,
     });
   });
 

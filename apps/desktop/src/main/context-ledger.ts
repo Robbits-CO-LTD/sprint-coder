@@ -21,7 +21,12 @@ export type ContextFragment = {
   content: string;
   createdAt: string;
   messageId: string | null;
+  /** Who wrote each part of a text joined from several. Whole here, where `content` was cut. */
+  parts?: readonly ContextPart[];
 };
+
+/** `system` marks what Main put between the parts. */
+export type ContextPart = Readonly<{ trust: ContextTrust; content: string }>;
 
 export type LedgerMessage = {
   id: string;
@@ -191,16 +196,19 @@ function planContext(
   const superseded = selectHistoryForCompaction(activeHistory, historyBudget);
   if (superseded.length === 0)
     return { persisted, before, compaction: null, supersededIds: [], finish: () => before };
-  const summaryContent = createCompactionStub(superseded);
-  const compaction = makeFragment(
-    taskId,
-    'compaction',
-    lowestTrust(superseded),
-    summaryContent,
-    now,
-    null,
-    nextId(),
-  );
+  const parts = compactionParts(superseded);
+  const compaction = {
+    ...makeFragment(
+      taskId,
+      'compaction',
+      lowestTrust(superseded),
+      joinParts(parts),
+      now,
+      null,
+      nextId(),
+    ),
+    parts,
+  };
   const supersededIds = new Set(superseded.map((fragment) => fragment.id));
   // Read live state after recording the compaction on the send path.
   const finish = (live: () => LiveState | null) => {
@@ -273,10 +281,25 @@ export function aggregateContextUsage(
   };
 }
 
-export function createCompactionStub(fragments: readonly ContextFragment[]): string {
-  return fragments
-    .map((fragment) => Array.from(fragment.content).slice(0, 80).join(''))
-    .join('\n---\n');
+/** The text of a compaction: the start of each message it stands for, by its author. */
+export function compactionParts(messages: readonly ContextPart[]): ContextPart[] {
+  return messages.flatMap(({ trust, content }, index) => [
+    ...(index === 0 ? [] : [{ trust: 'system' as const, content: '\n---\n' }]),
+    { trust, content: Array.from(content).slice(0, 80).join('') },
+  ]);
+}
+
+export const joinParts = (parts: readonly ContextPart[]): string =>
+  parts.map(({ content }) => content).join('');
+
+/** A fragment by author. A joined text whose authors are not known is read as the user's. */
+export function partsOf({
+  source,
+  trust,
+  content,
+  parts,
+}: Pick<ContextFragment, 'source' | 'trust' | 'content' | 'parts'>): readonly ContextPart[] {
+  return parts ?? [{ trust: source === 'compaction' ? 'user' : trust, content }];
 }
 
 export function defaultContextUsage(): ContextUsage {

@@ -6,6 +6,8 @@ import {
   LEADER_PROVIDER_TOOLS,
   MANAGER_PROVIDER_TOOLS,
   registerTeamTools,
+  type ExecuteTeamToolOptions,
+  type TeamToolName,
   TEAM_ASSIGN_TASKS_TOOL,
   TEAM_WAIT_EVENTS_TOOL,
   TEAM_WAIT_REPORTS_TOOL,
@@ -101,6 +103,8 @@ function fakeCoordinator(overrides: Partial<TeamCoordinator> = {}): TeamCoordina
     ...overrides,
   } as unknown as TeamCoordinator;
 }
+import { losesValue } from './provider-disclosure-classifier';
+import { sendable } from './provider-tool-result';
 
 describe('executeTeamTool routing', () => {
   it('passes the caller cancellation signal into Worker hire admission', async () => {
@@ -569,6 +573,167 @@ describe('executeTeamTool routing', () => {
       expect(coordinator.assignMission).not.toHaveBeenCalled();
     },
   );
+
+  it('refuses a done criterion whose value the Worker would not see, before it starts', async () => {
+    const coordinator = fakeCoordinator();
+    const work = { workerId: 'worker-1', objective: 'work', access: 'read-only' };
+    const hidden = { ...work, doneCriteria: ['DB_PASSWORD=changeme を拒否する'] };
+    const typed = { ...work, doneCriteria: ['Login 型に password: string がある'] };
+    const run = (
+      tool: 'team_assign_task' | 'team_assign_tasks' | 'team_assign_mission',
+      args: unknown,
+    ) => executeTeamTool(coordinator, 'task-1', tool, args);
+    const refusal = { ok: false, message: expect.stringContaining('値を書かずに') };
+    expect(await run('team_assign_task', hidden)).toMatchObject(refusal);
+    expect(
+      await run('team_assign_mission', {
+        objective: 'm',
+        doneCriteria: ['done'],
+        steps: [typed, hidden],
+      }),
+    ).toMatchObject(refusal);
+    expect(coordinator.assignTask).not.toHaveBeenCalled();
+    expect(coordinator.assignMission).not.toHaveBeenCalled();
+    expect(await run('team_assign_tasks', { assignments: [hidden, typed] })).toMatchObject({
+      assigned: 1,
+      failed: 1,
+      results: [refusal, { ok: true }],
+    });
+    expect(await run('team_assign_task', typed)).toMatchObject({ ok: true });
+  });
+
+  describe('a request the Worker would not see in full', () => {
+    const typed = 'Add password: string to Login and update the serializer';
+    const hidden = 'Login を直す。\npassword: 必須、8文字以上\nテストも直す';
+    const refusal = {
+      ok: false,
+      code: 'text_holds_value',
+      message: expect.stringMatching(/2行目の「password: \[REDACTED\]」/u),
+    };
+    const step = (objective: string) => ({
+      workerId: 'worker-1',
+      objective,
+      doneCriteria: ['done'],
+      access: 'read-only',
+    });
+    const mission = (objective: string, first: string) => ({
+      objective,
+      doneCriteria: ['done'],
+      steps: [step(first), step('work')],
+    });
+    const leader: ExecuteTeamToolOptions = {};
+    const manager: ExecuteTeamToolOptions = { requesterAgentId: 'manager-1' };
+    type Case = [TeamToolName, (text: string) => unknown, ExecuteTeamToolOptions[]];
+    const cases: Case[] = [
+      [
+        'team_hire_worker',
+        (text) => ({ agentKind: 'worker', role: 'A', objective: text }),
+        [leader, manager],
+      ],
+      ['team_send_to_worker', (text) => ({ workerId: 'worker-1', content: text }), [leader]],
+      ['team_send_message', (text) => ({ targetAgentId: 'worker-2', content: text }), [manager]],
+      ['team_assign_task', step, [leader, manager]],
+      ['team_assign_mission', (text) => mission(text, 'work'), [leader, manager]],
+      ['team_assign_mission', (text) => mission('m', text), [leader, manager]],
+      [
+        'team_steer_execution',
+        (text) => ({ executionId: 'execution-2', instruction: text }),
+        [leader, manager],
+      ],
+    ];
+
+    it.each(cases)('is refused by %s, and a type is not', async (tool, args, callers) => {
+      for (const options of callers) {
+        const coordinator = fakeCoordinator();
+        const run = (text: string) =>
+          executeTeamTool(coordinator, 'task-1', tool, args(text), {
+            modelSelectionRequired: false,
+            ...options,
+          });
+        expect(await run(hidden)).toMatchObject(refusal);
+        for (const [name, call] of Object.entries(coordinator))
+          if (/^(?:hire|send|assign|steer)/u.test(name)) expect(call, name).not.toHaveBeenCalled();
+        expect(await run(typed)).toMatchObject({ ok: true });
+      }
+    });
+
+    it('is refused alone in a batch', async () => {
+      expect(
+        await executeTeamTool(fakeCoordinator(), 'task-1', 'team_assign_tasks', {
+          assignments: [step(hidden), step(typed)],
+        }),
+      ).toMatchObject({ assigned: 1, failed: 1, results: [refusal, { ok: true }] });
+    });
+
+    it('says how to write it, in words that pass and carry no value', async () => {
+      const result = (await executeTeamTool(
+        fakeCoordinator(),
+        'task-1',
+        'team_assign_task',
+        step(`${hidden}\nDB_PASSWORD=changeme`),
+      )) as { message: string };
+      expect(result.message).toContain('4行目の「DB_PASSWORD=[REDACTED]」');
+      expect(result.message).not.toContain('changeme');
+      expect(losesValue(result.message)).toBe(false);
+      expect(sendable('team_assign_task', JSON.stringify(result))).toBe(JSON.stringify(result));
+      expect(
+        await executeTeamTool(
+          fakeCoordinator(),
+          'task-1',
+          'team_assign_task',
+          step('Login 型を直す。password は string 型で8文字以上'),
+        ),
+      ).toMatchObject({ ok: true });
+    });
+
+    it('names the words of a login entry it takes for one', async () => {
+      const result = (await executeTeamTool(
+        fakeCoordinator(),
+        'task-1',
+        'team_assign_task',
+        step('Fix login and password reset'),
+      )) as { message: string };
+      expect(result.message).toContain('1行目の「login and password」');
+      expect(losesValue(result.message)).toBe(false);
+    });
+
+    it('reaches the Leader whole where it names a cookie', async () => {
+      const result = await executeTeamTool(
+        fakeCoordinator(),
+        'task-1',
+        'team_assign_task',
+        step('cookie: HttpOnly, Secure を付ける'),
+      );
+      expect(result).toMatchObject({
+        code: 'text_holds_value',
+        message: expect.stringContaining('1行目の「cookie」'),
+      });
+      expect(sendable('team_assign_task', JSON.stringify(result))).toBe(JSON.stringify(result));
+    });
+
+    it('is not refused when it goes up to the Leader or the parent', async () => {
+      for (const targetAgentId of ['leader-1', 'manager-1']) {
+        const coordinator = fakeCoordinator({
+          get: vi.fn(
+            () =>
+              ({
+                team: { leaderAgentId: 'leader-1' },
+                workers: [{ id: 'worker-1', parentAgentId: 'manager-1' }],
+              }) as never,
+          ),
+        });
+        expect(
+          await executeTeamTool(
+            coordinator,
+            'task-1',
+            'team_send_message',
+            { targetAgentId, content: hidden },
+            { requesterAgentId: 'worker-1' },
+          ),
+        ).toMatchObject({ ok: true });
+      }
+    });
+  });
 
   it.each(['read-only', 'workspace-write'] as const)(
     'allows all Manager assignment routes within the %s ceiling',

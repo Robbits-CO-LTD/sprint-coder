@@ -14,6 +14,7 @@ import type { ToolBroker } from './tool-broker';
 import type { GraphRenderService } from './graph-render';
 import type { GraphView } from '@sprint-coder/contracts';
 import type { GraphSourceRef, GraphSourceRequest } from '@sprint-coder/contracts';
+import { assertMissionHoldsNoValue } from './team-worker-criteria';
 import { bindGraphSources, graphDocumentForModel } from './graph-sources';
 
 export const GRAPH_READ_TOOL = createToolDefinition({
@@ -179,6 +180,8 @@ export function registerGraphTools(
     resourceClaims: (_input, context) => [{ key: `graph:${context.taskId}`, mode: 'write' }],
     execute: (input, context, control) => {
       const parsed = graphProposeToolInputSchema.parse(input);
+      // Its steps are what the Workers are told once the plan is agreed to.
+      if (parsed.missionPlan) assertMissionHoldsNoValue(parsed.missionPlan);
       return boundary.propose(
         parsed,
         context,

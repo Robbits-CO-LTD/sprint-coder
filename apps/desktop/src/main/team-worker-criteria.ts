@@ -1,4 +1,10 @@
 import type { WorkerCompletion } from '@sprint-coder/contracts';
+import {
+  losesValue,
+  redactForSend,
+  sendableTeamText,
+  userTextHoldsValue,
+} from './provider-disclosure-classifier';
 
 // A Worker's success is proven one done criterion at a time (issue #550). Each runtime asks the
 // Worker to end its final answer with a per-criterion report, reads that report strictly, and Main
@@ -26,6 +32,109 @@ export const EMPTY_WORKER_ANSWER = '(空の応答)';
 /** The summary of a Worker whose whole answer was its per-criterion report block. */
 export const REPORT_ONLY_WORKER_ANSWER = 'Workerは完了条件ごとの報告だけを返しました。';
 
+/** Why a criterion the Worker saw with a part masked is never met by its report. */
+export const MASKED_CRITERION_REASON =
+  'この完了条件は値を含むため、一部を伏せて渡しました。値を書かずに条件を書き直してください。';
+
+/** A text for a Worker that would reach it with a part masked. The message never repeats a value. */
+export class TeamTextHoldsValueError extends Error {
+  readonly code = 'text_holds_value';
+  constructor(places: readonly string[]) {
+    const shown = places.slice(0, MAX_NAMED_PLACES).join('、');
+    const more = places.length - MAX_NAMED_PLACES;
+    super(
+      `秘密の値とみなされる部分があり、担当にはそこが欠けて届くため、始めていません: ${shown}${more > 0 ? `、ほか${more}か所` : ''}。その部分を、値を書かずに書き直してから送ってください。型や条件の説明なら、その名前のすぐ後ろに「:」や「=」を置かず、「login」と「password」を続けて並べず、文にします（例: password は string 型で8文字以上）。本当の値が要る作業なら、値の代わりに置き場所（ファイル名や環境変数の名前）を書きます。同じ文のままでは、何度送っても断られます。`,
+    );
+    this.name = 'TeamTextHoldsValueError';
+  }
+}
+
+const MAX_NAMED_PLACES = 8;
+/**
+ * A mask with the name before it, which is all of the text around it that is repeated. A `.netrc` entry
+ * and a cookie are named without their mask: the send would take what follows for a value again.
+ */
+const MASKED_PLACE =
+  /(?:login\s\S{1,64}\spassword\s|[\w$.-]{1,64}["'`]?\]?\s?[:=]\s?)?["'`]?\[REDACTED[A-Z_]*\]/giu;
+
+/**
+ * Refuses texts the Worker could not be told in full, before anything is started for them. The names
+ * are those of the tool's arguments.
+ */
+export function assertTextsHoldNoValue(texts: Readonly<Record<string, string | undefined>>): void {
+  const places = Object.entries(texts).flatMap(([name, text]) =>
+    text === undefined || !losesValue(text) ? [] : valuePlaces(name, text, 'model'),
+  );
+  if (places.length > 0) throw new TeamTextHoldsValueError(places);
+}
+
+/** Where the values of a text stand, by the line and the name before each. */
+function valuePlaces(name: string, text: string, kind: 'model' | 'plain'): string[] {
+  // Only what the send stops for: the wider masks would name places that need no change.
+  const lines = redactForSend(text, kind, undefined, false).split('\n');
+  const found = lines.flatMap((line, index) =>
+    [...line.matchAll(MASKED_PLACE)]
+      .map(([place]) => place)
+      .filter((place) => !text.includes(place))
+      .map(
+        (place) =>
+          `${name} の${index + 1}行目の「${place.replace(/(\spassword|cookie["'`]?\]?)\s?[\s:=]\s?\S+$/iu, '$1')}」`,
+      ),
+  );
+  return found.length > 0 ? found : [name];
+}
+
+/** Room for the places in a message to the user, which is cut after 500 characters. */
+const MAX_PLACES_LENGTH = 220;
+
+/** The user wrote a value into a text for a Worker. The message is shown to the user as it is. */
+export class UserTextHoldsValueError extends Error {
+  constructor(places: readonly string[]) {
+    let shown = places[0]!;
+    let count = 1;
+    while (count < places.length && shown.length + places[count]!.length < MAX_PLACES_LENGTH)
+      shown += `、${places[count++]!}`;
+    const more = places.length - count;
+    super(
+      `秘密の値とみなされる部分があるため、担当に送っていません: ${shown}${more > 0 ? `、ほか${more}か所` : ''}。値が要る作業なら、値の代わりに置き場所（ファイル名や環境変数の名前）を書きます。型や条件の説明なら、名前のすぐ後ろに「:」や「=」を置かず、文にします（例: password は string 型で8文字以上）。その部分を書き直してから、もう一度送ってください。`,
+    );
+    this.name = 'UserTextHoldsValueError';
+  }
+}
+
+/**
+ * The same for what the user writes to a Worker without the Leader. Nothing of it is ever masked on
+ * its way: the user would not learn that the Worker was told something else. `texts` by their labels.
+ */
+export function assertUserTextsHoldNoValue(texts: Readonly<Record<string, string>>): void {
+  const places = Object.entries(texts).flatMap(([name, text]) =>
+    userTextHoldsValue(text) ? valuePlaces(name, text, 'plain') : [],
+  );
+  if (places.length > 0) throw new UserTextHoldsValueError(places);
+}
+
+/** A task as the tools take it: its objective and its done criteria. */
+export function assertTaskHoldsNoValue(
+  task: Readonly<{ objective: string; doneCriteria: readonly string[] }>,
+  at = '',
+): void {
+  assertTextsHoldNoValue({
+    [`${at}objective`]: task.objective,
+    ...Object.fromEntries(
+      task.doneCriteria.map((text, index) => [`${at}doneCriteria[${index}]`, text]),
+    ),
+  });
+}
+
+/** The same for every step of a Mission, linear or graph. */
+export function assertMissionHoldsNoValue(
+  mission: Parameters<typeof assertTaskHoldsNoValue>[0] &
+    Readonly<{ steps: readonly Parameters<typeof assertTaskHoldsNoValue>[0][] }>,
+): void {
+  assertTaskHoldsNoValue(mission);
+  mission.steps.forEach((step, index) => assertTaskHoldsNoValue(step, `steps[${index}].`));
+}
+
 export type WorkerCriterionReport = NonNullable<WorkerCompletion['criteria']>[number];
 export type WorkerDoneEvidence = { criterion: string; evidence: string };
 
@@ -35,9 +144,13 @@ const MAX_QUOTED_LENGTH = 200;
 
 /**
  * The numbered done criteria and the report format, appended to a Worker prompt. Empty when the
- * task has no criteria, which leaves nothing to report.
+ * task has no criteria, which leaves nothing to report. Values are masked, as in the whole prompt;
+ * `teamText` is `scannedTeamText` in the copy the secret scan reads.
  */
-export function workerCriteriaPrompt(doneCriteria: readonly string[]): string {
+export function workerCriteriaPrompt(
+  doneCriteria: readonly string[],
+  teamText: (text: string) => string = sendableTeamText,
+): string {
   if (doneCriteria.length === 0) return '';
   const count = doneCriteria.length;
   const example = [
@@ -46,7 +159,7 @@ export function workerCriteriaPrompt(doneCriteria: readonly string[]): string {
   ];
   return [
     '完了条件（Leaderが決めたものです。番号で報告してください）:',
-    ...doneCriteria.map((criterion, index) => `${index + 1}. ${criterion}`),
+    ...doneCriteria.map((criterion, index) => `${index + 1}. ${teamText(criterion)}`),
     '',
     count === 1
       ? '最終回答の最後に、次の形式の ```json ブロックを1つだけ置き、完了条件1について報告してください。'
@@ -206,7 +319,9 @@ export function judgeWorkerCompletion(
     const reports = (completion.criteria ?? []).filter((report) => report.criterion === criterion);
     const notDone = reports.find(({ status }) => status !== 'done');
     const evidence = reports[0]?.evidence.trim() ?? '';
-    if (reports.length === 0) unmet.push(`「${clip(criterion)}」: 報告がありません`);
+    if (losesValue(criterion))
+      unmet.push(`${MASKED_CRITERION_REASON}（「${clip(sendableTeamText(criterion))}」）`);
+    else if (reports.length === 0) unmet.push(`「${clip(criterion)}」: 報告がありません`);
     else if (notDone !== undefined)
       unmet.push(
         `「${clip(criterion)}」: 未達と報告されました${notDone.evidence.trim() === '' ? '' : `（${clip(notDone.evidence.trim())}）`}`,
@@ -228,7 +343,7 @@ export function judgeWorkerCompletion(
           ({ name, outcome }) => name === CRITERIA_REPORT_VERIFICATION && outcome === 'fail',
         )?.detail
       : undefined;
-  const headline = `完了条件${unmet.length}件をWorkerが満たしたと報告していないため、失敗として記録しました。`;
+  const headline = `完了条件${unmet.length}件が満たされたと確かめられないため、失敗として記録しました。`;
   const detail = [
     headline,
     ...(reportProblem === undefined ? [] : [`報告の問題: ${reportProblem}`]),
