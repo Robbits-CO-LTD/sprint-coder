@@ -8,6 +8,12 @@ export const TEAM_ASSIGN_TASKS_MAX = TEAM_DEFAULT_CONCURRENT_EXECUTIONS;
 export const TEAM_EXPECTED_MINUTES_DESCRIPTION =
   'Optional estimate in minutes. Work past it is never stopped: the user sees that it takes longer than expected and you are told once. Set it for work you expect to be long.';
 
+/** 同じ失敗を繰り返した後の割り当てと、後任の雇用（どちらも任意）の説明。 */
+export const TEAM_REVISED_APPROACH_DESCRIPTION =
+  'Optional. After the same criteria failed twice, say what you changed in premises, method or split.';
+export const TEAM_CONTINUE_FROM_DESCRIPTION =
+  'Optional ID of an ended Worker. The new Worker gets its report summary and changed files as reference only; no permissions carry over.';
+
 /** The most bytes of unparsed request the Team MCP bridge holds before it drops the connection. */
 export const TEAM_BRIDGE_MAX_REQUEST_BYTES = 1024 * 1024;
 

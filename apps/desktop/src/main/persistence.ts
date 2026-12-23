@@ -363,6 +363,14 @@ import {
 } from './context-reminder';
 import { deriveLiveState } from './live-state';
 import { redactSecrets } from './secret-redactor';
+import type { TeamContinuation, TeamTry } from './team-failure';
+import {
+  claimRepeatRefusal,
+  insertTeamContinuation,
+  readTeamContinuations,
+  readTeamTries,
+  TEAM_FAILURE_MIGRATION,
+} from './team-failure-store';
 import { deriveTaskTitle } from './task-title';
 import { PROVIDER_STREAM_LIMITS, ProviderQuotaExceededError } from './provider-stream-budget';
 import {
@@ -5124,6 +5132,7 @@ const migrations = [
       ALTER TABLE team_executions ADD COLUMN overdue_told_at TEXT;
     `,
   },
+  TEAM_FAILURE_MIGRATION,
 ];
 
 /**
@@ -6043,6 +6052,12 @@ export interface PersistenceClient {
     now: string,
   ): readonly TeamExecutionRecord[];
   listTeamExecutions(teamId: string): readonly TeamExecutionRecord[];
+  /** 担当の報告を古い順に。同じ失敗の繰り返しと、後任への引き継ぎに使う。 */
+  listTeamTries(teamId: string): readonly TeamTry[];
+  listTeamContinuations(teamId: string): readonly TeamContinuation[];
+  recordTeamContinuation(workerId: string, fromWorkerId: string): void;
+  /** 同じ失敗の割り当てを断るのが初めてなら `true`。 */
+  claimTeamRepeatRefusal(teamId: string, key: string): boolean;
   listQueuedTeamExecutions(teamId: string): readonly TeamExecutionRecord[];
   getTeamExecutionDispatch(executionId: string): TeamExecutionDispatchRecord;
   listUnverifiedTeamCriteria(teamId: string): ReadonlyMap<string, readonly string[]>;
@@ -11376,6 +11391,22 @@ export class SqlitePersistenceClient implements PersistenceClient {
   }
 
   /** 担当が確かめる道具を持たず、未確認のまま終わった完了条件。`since` より前に終わった実行は除く。 */
+  listTeamTries(teamId: string): readonly TeamTry[] {
+    return readTeamTries(this.db, teamId);
+  }
+
+  listTeamContinuations(teamId: string): readonly TeamContinuation[] {
+    return readTeamContinuations(this.db, teamId);
+  }
+
+  recordTeamContinuation(workerId: string, fromWorkerId: string): void {
+    insertTeamContinuation(this.db, workerId, fromWorkerId);
+  }
+
+  claimTeamRepeatRefusal(teamId: string, key: string): boolean {
+    return claimRepeatRefusal(this.db, teamId, key);
+  }
+
   listUnverifiedTeamCriteria(teamId: string, since = ''): ReadonlyMap<string, readonly string[]> {
     const rows = this.db
       .prepare(

@@ -52,12 +52,15 @@ import {
   assertTextsHoldNoValue,
   TeamTextHoldsValueError,
 } from './team-worker-criteria';
+import { TeamRepeatedFailureError } from './team-failure';
 import {
   TEAM_ASSIGN_TASKS_MAX,
   TEAM_ASSIGN_TASKS_MAX_BYTES,
   TEAM_ASSIGN_TASKS_TOO_LARGE_MESSAGE,
   TEAM_CORE_MCP_TOOL_NAMES,
+  TEAM_CONTINUE_FROM_DESCRIPTION,
   TEAM_EXPECTED_MINUTES_DESCRIPTION,
+  TEAM_REVISED_APPROACH_DESCRIPTION,
 } from '../runtime-host/team-mcp-tool-contract';
 
 const teamToolDefinition = (
@@ -127,6 +130,7 @@ export const TEAM_HIRE_WORKER_TOOL = teamToolDefinition(
     },
     modelSelectionReason: { type: 'string' },
     blueprintRoleKey: { type: 'string' },
+    continueFrom: { type: 'string' },
     managerPolicy: {
       type: 'object',
       properties: {
@@ -177,6 +181,7 @@ export const TEAM_READ_MESSAGES_TOOL = teamToolDefinition(
 );
 
 const EXPECTED_MINUTES_PROPERTY = { type: 'integer', minimum: 1, maximum: 1_440 };
+const REVISED_APPROACH_PROPERTY = { type: 'string' };
 
 export const TEAM_ASSIGN_TASK_TOOL = teamToolDefinition(
   'team_assign_task',
@@ -187,6 +192,7 @@ export const TEAM_ASSIGN_TASK_TOOL = teamToolDefinition(
     doneCriteria: { type: 'array', items: { type: 'string' } },
     access: { type: 'string', enum: ['read-only', 'workspace-write'] },
     expectedMinutes: EXPECTED_MINUTES_PROPERTY,
+    revisedApproach: REVISED_APPROACH_PROPERTY,
   },
   ['workerId', 'objective', 'doneCriteria'],
 );
@@ -207,6 +213,7 @@ export const TEAM_ASSIGN_TASKS_TOOL = teamToolDefinition(
           doneCriteria: { type: 'array', items: { type: 'string' } },
           access: { type: 'string', enum: ['read-only', 'workspace-write'] },
           expectedMinutes: EXPECTED_MINUTES_PROPERTY,
+          revisedApproach: REVISED_APPROACH_PROPERTY,
         },
         required: ['workerId', 'objective', 'doneCriteria'],
         additionalProperties: false,
@@ -340,8 +347,8 @@ export const TEAM_TOOLS_UNAVAILABLE_MESSAGE =
 export const TEAM_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = Object.freeze({
   team_list_models:
     '利用可能なConnectionとモデルをsource付き能力情報で検索します。Worker雇用前の選定に使います。続きはnextCursorをそのままcursorに渡します。cursorのエラーが返ったら、cursorを省略して先頭からやり直します。',
-  team_hire_worker: `自分の直下にWorkerまたはManagerを雇用します。leafはagentKind=workerかつmanagerPolicyなし、ManagerはagentKind=managerかつmaxDelegationLevelsを自分より下へ許可する相対段数で指定します。${MANAGER_WRITE_REQUIREMENTS}`,
-  team_assign_task: `自分の直下Workerへtaskを割り当て、execution IDを返します。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS} expectedMinutes: ${TEAM_EXPECTED_MINUTES_DESCRIPTION}`,
+  team_hire_worker: `自分の直下にWorkerまたはManagerを雇用します。leafはagentKind=workerかつmanagerPolicyなし、ManagerはagentKind=managerかつmaxDelegationLevelsを自分より下へ許可する相対段数で指定します。${MANAGER_WRITE_REQUIREMENTS} continueFrom: ${TEAM_CONTINUE_FROM_DESCRIPTION}`,
+  team_assign_task: `自分の直下Workerへtaskを割り当て、execution IDを返します。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS} expectedMinutes: ${TEAM_EXPECTED_MINUTES_DESCRIPTION} revisedApproach: ${TEAM_REVISED_APPROACH_DESCRIPTION}`,
   team_assign_tasks: `複数の直下Workerへtaskを1回でまとめて割り当てます（1〜${TEAM_ASSIGN_TASKS_MAX}件）。複数のWorkerへ割り当てるときはteam_assign_taskを繰り返さずこれを使うと、全員が同時に動き始めます。各要素はteam_assign_taskと同じ検証を受けて個別に成否が決まるので、results[].okを確認し、原因を解消してから失敗した要素だけを出し直します。長い指示が多くて1回に収まらないときは、件数を減らして数回に分けます。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS}`,
   team_assign_mission: `10〜30分単位の2〜12工程を順番に実行する永続Missionを作成します。長時間のコーディングに使います。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS}`,
   team_resume_mission:
@@ -482,6 +489,7 @@ export function teamToolError(error: unknown): {
     ...(error instanceof TeamDelegationError ? { code: error.code, details: error.details } : {}),
     // A fixed, user-facing reason (issue #1241): the Leader can pass the message on as it is.
     ...(error instanceof TeamWorkspaceRepositoryError ||
+    error instanceof TeamRepeatedFailureError ||
     error instanceof TeamHireRevokedError ||
     error instanceof TeamTextHoldsValueError
       ? { code: error.code }
@@ -566,6 +574,7 @@ export function isTeamToolName(value: unknown): value is TeamToolName {
 // `sourceAgentId`/`taskId` — so identity can never be smuggled in through tool arguments; the
 // taskId always comes from the caller's own registration/context, never from `args`.
 const hireCommonShape = {
+  continueFrom: z.string().min(1).max(128).optional(),
   role: z.string().min(1).max(100),
   objective: z.string().min(1).max(10_000),
   contextInheritancePolicy: contextInheritancePolicySchema.optional(),
@@ -671,6 +680,7 @@ const assignArgsSchema = z
     doneCriteria: z.array(z.string().min(1).max(1_000)).min(1).max(20),
     access: z.enum(['read-only', 'workspace-write']).default('read-only'),
     expectedMinutes: teamExpectedMinutesSchema.optional(),
+    revisedApproach: z.string().min(1).max(1_000).optional(),
   })
   .strict();
 const assignTasksArgsSchema = z
@@ -1159,6 +1169,7 @@ async function runTeamTool(
           ...(request.blueprintRoleKey === undefined
             ? {}
             : { blueprintRoleKey: request.blueprintRoleKey }),
+          ...(request.continueFrom === undefined ? {} : { continueFrom: request.continueFrom }),
         };
         const worker =
           options.requesterAgentId === undefined
@@ -1297,6 +1308,8 @@ async function runTeamTool(
         )
           throw readOnlyDelegationError();
         assertTaskHoldsNoValue(request);
+        if (request.revisedApproach !== undefined)
+          assertTextsHoldNoValue({ revisedApproach: request.revisedApproach });
         const assignInput = {
           taskId,
           targetAgentId: request.workerId,
@@ -1306,6 +1319,9 @@ async function runTeamTool(
           ...(request.expectedMinutes === undefined
             ? {}
             : { expectedMinutes: request.expectedMinutes }),
+          ...(request.revisedApproach === undefined
+            ? {}
+            : { revisedApproach: request.revisedApproach }),
         };
         const execution =
           options.requesterAgentId === undefined
@@ -1359,6 +1375,8 @@ async function runTeamTool(
           return readOnlyDelegationError();
         try {
           assertTaskHoldsNoValue(assignment);
+          if (assignment.revisedApproach !== undefined)
+            assertTextsHoldNoValue({ revisedApproach: assignment.revisedApproach });
           return undefined;
         } catch (error) {
           return error;
@@ -1379,6 +1397,9 @@ async function runTeamTool(
             ...(assignment.expectedMinutes === undefined
               ? {}
               : { expectedMinutes: assignment.expectedMinutes }),
+            ...(assignment.revisedApproach === undefined
+              ? {}
+              : { revisedApproach: assignment.revisedApproach }),
           })),
           options.requesterAgentId ?? null,
           options.contextOwner,

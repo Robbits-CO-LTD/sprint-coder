@@ -98,6 +98,10 @@ function executionGist(execution: Execution) {
         ? undefined
         : isolation.phase,
     stoppedByLimit: limit?.stopped?.kind,
+    repeatedFailure:
+      execution.repeatedFailure === undefined
+        ? undefined
+        : `同じ所で${execution.repeatedFailure}回失敗`,
   });
 }
 
@@ -136,6 +140,9 @@ function nextSteps(detail: TeamDetail, viewerId: string): string[] {
       ? `再開待ちが${waiting.length - held}件。途中の成果を確かめ、team_resume_execution（Missionはteam_resume_mission）で続ける。`
       : null,
     failed > 0 ? `最後の作業が失敗した担当が${failed}人。報告で理由を確かめる。` : null,
+    own.some(({ repeatedFailure }) => repeatedFailure !== undefined)
+      ? '同じ所で2回以上失敗した作業がある。同じ中身で割り当て直さず、前提・やり方・分け方を見直す。'
+      : null,
     idle > 0 ? `まだ作業の無い担当が${idle}人。割り当てるか、停止する。` : null,
     working > 0
       ? `動いているか順番待ちの作業が${working}件。team_wait_reportsで報告を待つ。`

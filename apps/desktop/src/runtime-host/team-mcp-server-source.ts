@@ -25,7 +25,9 @@ import {
   TEAM_ASSIGN_TASKS_MAX_BYTES,
   TEAM_ASSIGN_TASKS_TOO_LARGE_MESSAGE,
   TEAM_BRIDGE_MAX_REQUEST_BYTES,
+  TEAM_CONTINUE_FROM_DESCRIPTION,
   TEAM_EXPECTED_MINUTES_DESCRIPTION,
+  TEAM_REVISED_APPROACH_DESCRIPTION,
 } from './team-mcp-tool-contract';
 export { TEAM_MCP_TOOL_NAMES } from './team-mcp-tool-contract';
 
@@ -169,6 +171,7 @@ const TOOLS = [
           description:
             'Required when a Team Skill Blueprint is active. Must exactly match one role key from the pinned Blueprint.',
         },
+        continueFrom: { type: 'string', description: '${TEAM_CONTINUE_FROM_DESCRIPTION}' },
         managerPolicy: {
           type: 'object',
           description:
@@ -203,6 +206,7 @@ const TOOLS = [
         doneCriteria: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20 },
         access: { type: 'string', enum: ['read-only', 'workspace-write'] },
         expectedMinutes: { type: 'integer', minimum: 1, maximum: 1440, description: '${TEAM_EXPECTED_MINUTES_DESCRIPTION}' },
+        revisedApproach: { type: 'string', description: '${TEAM_REVISED_APPROACH_DESCRIPTION}' },
       },
       required: ['workerId', 'objective', 'doneCriteria'],
       additionalProperties: false,
@@ -227,6 +231,7 @@ const TOOLS = [
               doneCriteria: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20 },
               access: { type: 'string', enum: ['read-only', 'workspace-write'] },
               expectedMinutes: { type: 'integer', minimum: 1, maximum: 1440, description: '${TEAM_EXPECTED_MINUTES_DESCRIPTION}' },
+              revisedApproach: { type: 'string', description: '${TEAM_REVISED_APPROACH_DESCRIPTION}' },
             },
             required: ['workerId', 'objective', 'doneCriteria'],
             additionalProperties: false,
