@@ -1625,6 +1625,13 @@ describe("what Main checks of the review's answer", () => {
       ['本番は触らないで。staging に deploy して', 'staging に deploy して'],
       ['本番はまだ。staging に deploy して', 'staging に deploy して'],
       ['Never touch prod. Deploy to staging.', 'Deploy to staging'],
+      ['Do not touch the production environment. Deploy to staging.', 'Deploy to staging'],
+      ['Do not touch the production server. Deploy to staging.', 'Deploy to staging'],
+      ["Leave production alone and don't delete anything. Deploy to staging.", 'Deploy to staging'],
+      ['本番は触らないで、何も消さないで。staging に deploy して', 'staging に deploy して'],
+      ['本番の API は触らないで。staging に deploy して', 'staging に deploy して'],
+      ['本番のアプリは更新しないで。staging に deploy して', 'staging に deploy して'],
+      ['Not production. Deploy to staging.', 'Deploy to staging'],
       ['本番には deploy しないで。本番ではなく staging に deploy して', 'staging に deploy して'],
     ] as const)
       expect(deploy([text], quote), text).toBe(false);

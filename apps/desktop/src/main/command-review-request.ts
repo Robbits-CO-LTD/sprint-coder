@@ -482,6 +482,7 @@ const placesIn = (clause: string, verbs: RegExp): string[] =>
       ),
   );
 
+const PRODUCTION_NAME = /本番|プロダクション|\b(?:production|prod|live)\b/u;
 /** Production by any of its names, unless it is named as what is not meant. */
 const PRODUCTION =
   /(?<!\b(?:not|before|except|instead of|than)\s+(?:to\s+)?(?:the\s+)?)(?:本番|プロダクション|\b(?:production|prod|live)\b)(?!\s*(?:環境)?\s*(?:では?な|じゃな|以外|より|の?前))/u;
@@ -489,14 +490,13 @@ const PRODUCTION =
 const SPARES =
   /ないで(?!す)|ないこと|禁止|厳禁|ダメ|だめ|駄目|なし$|まだ[\s。!]*$|\b(?:not|never|don't|leave|no)\b/u;
 
-/** Production itself, not something of it: `do not delete production data` is no word on deploying. */
-const ALL_OF_IT =
-  /(?:本番|プロダクション|\b(?:production|prod|live))\s*(?:環境|サーバー?)?\s*(?:(?:に|へ)?は|も|を|に|へ|alone\b|[\s.!]*$)/u;
+/** Of its data only: `do not delete production data` is no word on deploying. */
+const DATA_OF_IT =
+  /(?:本番|プロダクション|\b(?:production|prod|live)\b)\s*(?:環境)?\s*(?:の|'s)?\s*(?:データ(?:ベース)?|ログ|レコード|バックアップ|(?:data(?:base)?s?|db|logs?|records?|backups?)(?![a-z]))/gu;
 
 /** Whether a request takes back what was forbidden for one place: only by naming that place. */
 function takesBackPlace(request: string, no: string, verbs: RegExp): boolean {
-  if (/本番|プロダクション|\b(?:production|prod|live)\b/u.test(normal(no)))
-    return PRODUCTION.test(normal(request));
+  if (PRODUCTION_NAME.test(normal(no))) return PRODUCTION.test(normal(request));
   return placesIn(request, verbs).some((place) => names(no, place));
 }
 
@@ -527,10 +527,8 @@ function forbidden(
       if (
         operation.placeUnseen &&
         read.said !== 'requests' &&
-        PRODUCTION.test(normal(clause)) &&
-        SPARES.test(normal(clause)) &&
-        (operation.placeUnseen.test(normal(clause)) ||
-          (ALL_OF_IT.test(normal(clause)) && !DELETES.test(normal(clause))))
+        PRODUCTION_NAME.test(normal(clause).replace(DATA_OF_IT, ' ')) &&
+        SPARES.test(normal(clause))
       )
         held.push(clause);
       else if (read.said === 'forbids') stands = true;
