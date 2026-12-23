@@ -56,6 +56,7 @@ import {
   assertTextsHoldNoValue,
   TeamTextHoldsValueError,
 } from './team-worker-criteria';
+import { TeamRepeatedFailureError } from './team-failure';
 import {
   planTeamAssignmentOrder,
   TEAM_DEPENDENCY_KINDS,
@@ -71,6 +72,8 @@ import {
   TEAM_DEPENDS_ON_DESCRIPTION,
   TEAM_EXPECTED_MINUTES_DESCRIPTION,
   TEAM_REVIEW_OF_DESCRIPTION,
+  TEAM_CONTINUE_FROM_DESCRIPTION,
+  TEAM_REVISED_APPROACH_DESCRIPTION,
 } from '../runtime-host/team-mcp-tool-contract';
 
 const teamToolDefinition = (
@@ -140,6 +143,7 @@ export const TEAM_HIRE_WORKER_TOOL = teamToolDefinition(
     },
     modelSelectionReason: { type: 'string' },
     blueprintRoleKey: { type: 'string' },
+    continueFrom: { type: 'string' },
     managerPolicy: {
       type: 'object',
       properties: {
@@ -211,6 +215,7 @@ const dependsOnProperty = (batch: boolean) => ({
   },
 });
 const EXCLUSIVE_PROPERTY = { type: 'string', enum: teamExclusiveResourceSchema.options };
+const REVISED_APPROACH_PROPERTY = { type: 'string' };
 
 export const TEAM_ASSIGN_TASK_TOOL = teamToolDefinition(
   'team_assign_task',
@@ -224,6 +229,7 @@ export const TEAM_ASSIGN_TASK_TOOL = teamToolDefinition(
     dependsOn: dependsOnProperty(false),
     exclusive: EXCLUSIVE_PROPERTY,
     reviewOfExecutionId: { type: 'string' },
+    revisedApproach: REVISED_APPROACH_PROPERTY,
   },
   ['workerId', 'objective', 'doneCriteria'],
 );
@@ -247,6 +253,7 @@ export const TEAM_ASSIGN_TASKS_TOOL = teamToolDefinition(
           dependsOn: dependsOnProperty(true),
           exclusive: EXCLUSIVE_PROPERTY,
           reviewOfExecutionId: { type: 'string' },
+          revisedApproach: REVISED_APPROACH_PROPERTY,
         },
         required: ['workerId', 'objective', 'doneCriteria'],
         additionalProperties: false,
@@ -380,8 +387,8 @@ export const TEAM_TOOLS_UNAVAILABLE_MESSAGE =
 export const TEAM_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = Object.freeze({
   team_list_models:
     '利用可能なConnectionとモデルをsource付き能力情報で検索します。Worker雇用前の選定に使います。続きはnextCursorをそのままcursorに渡します。cursorのエラーが返ったら、cursorを省略して先頭からやり直します。',
-  team_hire_worker: `自分の直下にWorkerまたはManagerを雇用します。leafはagentKind=workerかつmanagerPolicyなし、ManagerはagentKind=managerかつmaxDelegationLevelsを自分より下へ許可する相対段数で指定します。${MANAGER_WRITE_REQUIREMENTS}`,
-  team_assign_task: `自分の直下Workerへtaskを割り当て、execution IDを返します。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS} expectedMinutes: ${TEAM_EXPECTED_MINUTES_DESCRIPTION} dependsOn: ${TEAM_DEPENDS_ON_DESCRIPTION} exclusive: ${TEAM_EXCLUSIVE_DESCRIPTION} reviewOfExecutionId: ${TEAM_REVIEW_OF_DESCRIPTION}`,
+  team_hire_worker: `自分の直下にWorkerまたはManagerを雇用します。leafはagentKind=workerかつmanagerPolicyなし、ManagerはagentKind=managerかつmaxDelegationLevelsを自分より下へ許可する相対段数で指定します。${MANAGER_WRITE_REQUIREMENTS} continueFrom: ${TEAM_CONTINUE_FROM_DESCRIPTION}`,
+  team_assign_task: `自分の直下Workerへtaskを割り当て、execution IDを返します。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS} expectedMinutes: ${TEAM_EXPECTED_MINUTES_DESCRIPTION} dependsOn: ${TEAM_DEPENDS_ON_DESCRIPTION} exclusive: ${TEAM_EXCLUSIVE_DESCRIPTION} reviewOfExecutionId: ${TEAM_REVIEW_OF_DESCRIPTION} revisedApproach: ${TEAM_REVISED_APPROACH_DESCRIPTION}`,
   team_assign_tasks: `複数の直下Workerへtaskを1回でまとめて割り当てます（1〜${TEAM_ASSIGN_TASKS_MAX}件）。複数のWorkerへ割り当てるときはteam_assign_taskを繰り返さずこれを使うと、全員が同時に動き始めます。各要素はteam_assign_taskと同じ検証を受けて個別に成否が決まるので、results[].okを確認し、原因を解消してから失敗した要素だけを出し直します。長い指示が多くて1回に収まらないときは、件数を減らして数回に分けます。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS} dependsOn: ${TEAM_DEPENDS_ON_DESCRIPTION}`,
   team_assign_mission: `10〜30分単位の2〜12工程を順番に実行する永続Missionを作成します。長時間のコーディングに使います。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS}`,
   team_resume_mission:
@@ -522,6 +529,7 @@ export function teamToolError(error: unknown): {
     ...(error instanceof TeamDelegationError ? { code: error.code, details: error.details } : {}),
     // A fixed, user-facing reason (issue #1241): the Leader can pass the message on as it is.
     ...(error instanceof TeamWorkspaceRepositoryError ||
+    error instanceof TeamRepeatedFailureError ||
     error instanceof TeamHireRevokedError ||
     error instanceof TeamTextHoldsValueError
       ? { code: error.code }
@@ -620,6 +628,7 @@ export function isTeamToolName(value: unknown): value is TeamToolName {
 // `sourceAgentId`/`taskId` — so identity can never be smuggled in through tool arguments; the
 // taskId always comes from the caller's own registration/context, never from `args`.
 const hireCommonShape = {
+  continueFrom: z.string().min(1).max(128).optional(),
   role: z.string().min(1).max(100),
   objective: z.string().min(1).max(10_000),
   contextInheritancePolicy: contextInheritancePolicySchema.optional(),
@@ -742,6 +751,7 @@ const assignArgsSchema = z
       .optional(),
     exclusive: teamExclusiveResourceSchema.optional(),
     reviewOfExecutionId: z.string().min(1).max(128).optional(),
+    revisedApproach: z.string().min(1).max(1_000).optional(),
   })
   .strict();
 const assignTasksArgsSchema = z
@@ -1247,6 +1257,7 @@ async function runTeamTool(
           ...(request.blueprintRoleKey === undefined
             ? {}
             : { blueprintRoleKey: request.blueprintRoleKey }),
+          ...(request.continueFrom === undefined ? {} : { continueFrom: request.continueFrom }),
         };
         const worker =
           options.requesterAgentId === undefined
@@ -1398,6 +1409,8 @@ async function runTeamTool(
           throw readOnlyDelegationError();
         assertTaskHoldsNoValue(request);
         assertReasonsHoldNoValue(request);
+        if (request.revisedApproach !== undefined)
+          assertTextsHoldNoValue({ revisedApproach: request.revisedApproach });
         const invalid = planTeamAssignmentOrder([request]).refused.get(0);
         if (invalid !== undefined) throw invalid;
         const assignInput = {
@@ -1422,6 +1435,9 @@ async function runTeamTool(
           ...(request.reviewOfExecutionId === undefined
             ? {}
             : { reviewOfExecutionId: request.reviewOfExecutionId }),
+          ...(request.revisedApproach === undefined
+            ? {}
+            : { revisedApproach: request.revisedApproach }),
         };
         const execution =
           options.requesterAgentId === undefined
@@ -1477,6 +1493,8 @@ async function runTeamTool(
         try {
           assertTaskHoldsNoValue(assignment);
           assertReasonsHoldNoValue(assignment);
+          if (assignment.revisedApproach !== undefined)
+            assertTextsHoldNoValue({ revisedApproach: assignment.revisedApproach });
           return invalid.get(index);
         } catch (error) {
           return error;
@@ -1531,6 +1549,9 @@ async function runTeamTool(
             ...(assignment.reviewOfExecutionId === undefined
               ? {}
               : { reviewOfExecutionId: assignment.reviewOfExecutionId }),
+            ...(assignment.revisedApproach === undefined
+              ? {}
+              : { revisedApproach: assignment.revisedApproach }),
           })),
           options.requesterAgentId ?? null,
           options.contextOwner,

@@ -1173,6 +1173,8 @@ export const teamExecutionSummarySchema = z
       })
       .strict()
       .optional(),
+    /** 同じ完了条件で 2 回以上失敗した仕事の、最後の失敗だけにある失敗の回数。 */
+    repeatedFailure: z.number().int().min(2).optional(),
     assignedAt: timestampSchema,
     queuedAt: timestampSchema.nullable(),
     startedAt: timestampSchema.nullable(),

@@ -32,6 +32,8 @@ import {
   TEAM_DEPENDS_ON_DESCRIPTION,
   TEAM_EXPECTED_MINUTES_DESCRIPTION,
   TEAM_REVIEW_OF_DESCRIPTION,
+  TEAM_CONTINUE_FROM_DESCRIPTION,
+  TEAM_REVISED_APPROACH_DESCRIPTION,
 } from './team-mcp-tool-contract';
 export { TEAM_MCP_TOOL_NAMES } from './team-mcp-tool-contract';
 
@@ -182,6 +184,7 @@ const TOOLS = [
           description:
             'Required when a Team Skill Blueprint is active. Must exactly match one role key from the pinned Blueprint.',
         },
+        continueFrom: { type: 'string', description: '${TEAM_CONTINUE_FROM_DESCRIPTION}' },
         managerPolicy: {
           type: 'object',
           description:
@@ -219,6 +222,7 @@ const TOOLS = [
         dependsOn: { type: 'array', maxItems: 12, description: '${TEAM_DEPENDS_ON_DESCRIPTION}', items: { type: 'object', properties: { executionId: { type: 'string' }, kind: { type: 'string', enum: ['artifact', 'same-place', 'order'] }, reason: { type: 'string', maxLength: 200 } }, required: ['kind'], additionalProperties: false } },
         exclusive: ${TEAM_MCP_EXCLUSIVE_PROPERTY},
         reviewOfExecutionId: { type: 'string', description: '${TEAM_REVIEW_OF_DESCRIPTION}' },
+        revisedApproach: { type: 'string', description: '${TEAM_REVISED_APPROACH_DESCRIPTION}' },
       },
       required: ['workerId', 'objective', 'doneCriteria'],
       additionalProperties: false,
@@ -246,6 +250,7 @@ const TOOLS = [
               dependsOn: { type: 'array', maxItems: 12, description: '${TEAM_DEPENDS_ON_DESCRIPTION}', items: { type: 'object', properties: { executionId: { type: 'string' }, assignment: { type: 'integer', minimum: 0 }, kind: { type: 'string', enum: ['artifact', 'same-place', 'order'] }, reason: { type: 'string', maxLength: 200 } }, required: ['kind'], additionalProperties: false } },
               exclusive: ${TEAM_MCP_EXCLUSIVE_PROPERTY},
               reviewOfExecutionId: { type: 'string', description: '${TEAM_REVIEW_OF_DESCRIPTION}' },
+              revisedApproach: { type: 'string', description: '${TEAM_REVISED_APPROACH_DESCRIPTION}' },
             },
             required: ['workerId', 'objective', 'doneCriteria'],
             additionalProperties: false,

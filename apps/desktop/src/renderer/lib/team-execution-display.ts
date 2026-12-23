@@ -387,6 +387,12 @@ export function overdueText(execution: TeamExecutionSummary | null): string | nu
     : null;
 }
 
+export function repeatedFailureText(execution: TeamExecutionSummary | null): string | null {
+  return execution?.repeatedFailure === undefined
+    ? null
+    : `同じ所で${execution.repeatedFailure}回失敗しています`;
+}
+
 const STOPPED_REASON_MAX_CHARS = 60;
 
 /**
