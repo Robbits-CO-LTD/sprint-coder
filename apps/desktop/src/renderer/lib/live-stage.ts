@@ -78,6 +78,9 @@ export function begunAgain(
   return reason === 'automatic_retry' || reason === 'manual_resume' ? reason : null;
 }
 
+/** How much of a request Main puts in `instructionPreview`, the 「…」 of a longer one included. */
+const PREVIEW_CHARS = 500;
+
 function reportFailed(content: string): boolean {
   try {
     return (JSON.parse(content) as { status?: unknown }).status === 'failed';
@@ -87,9 +90,29 @@ function reportFailed(content: string): boolean {
 }
 
 /**
+ * Whether what the Worker is said to be doing is still what it was asked. As a try begins the app
+ * puts the request there, as the last paragraphs behind what it adds itself; the Worker's own
+ * doing takes its place once it does something, and may well name the words of a short request.
+ */
+function saysTheRequest(activity: string | null, execution: TeamExecutionSummary | null): boolean {
+  if (activity === null || execution === null) return false;
+  const asked = execution.instructionPreview;
+  if (asked.trim() === '') return false;
+  const said = `\n\n${activity}`;
+  // A long request is recorded here by its beginning only.
+  return (
+    said.endsWith(`\n\n${asked}`) ||
+    (asked.length >= PREVIEW_CHARS &&
+      asked.endsWith('…') &&
+      said.includes(`\n\n${asked.slice(0, -1)}`))
+  );
+}
+
+/**
  * What a Worker's lane says it is doing. A Worker at work again has said nothing yet in this try:
- * its newest record is the report of the try before. A failure reported then is not shown beside
- * work that is going on now, where it reads as this try having failed.
+ * what stands there is the request itself, or its newest record is the report of the try before.
+ * A failure reported then is not shown beside work that is going on now, where it reads as this
+ * try having failed.
  */
 function laneLine(
   worker: WorkerSummary,
@@ -98,6 +121,14 @@ function laneLine(
   status: LiveStageLane['status'],
 ): string | null {
   const line = workerGlance(worker, thread, execution).line || null;
+  const again = begunAgain(execution);
+  if (
+    again !== null &&
+    status === 'running' &&
+    worker.quietSinceMs === undefined &&
+    saysTheRequest(worker.currentActivity, execution)
+  )
+    return AGAIN_TEXT[again];
   const newest = thread.at(-1);
   if (
     line === null ||
@@ -109,7 +140,6 @@ function laneLine(
     worker.quietSinceMs !== undefined
   )
     return line;
-  const again = begunAgain(execution);
   if (again === null && !reportFailed(newest.message.content)) return line;
   return again === null ? null : AGAIN_TEXT[again];
 }

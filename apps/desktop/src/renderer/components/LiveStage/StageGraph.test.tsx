@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -662,5 +664,73 @@ describe('StageGraph', () => {
     ]);
     // A failed job reports too: its line is a report like any other, never a mark of success.
     expect(wire('reported:判定>leader')?.getAttribute('class')).toBe('sg-wire is-reported');
+  });
+
+  it('keeps the keyboard in the picture when the button it pressed to go on leaves at the end', () => {
+    render(graphOf(base(), baseEdges()));
+    const view = host.querySelector<HTMLElement>('.sg-view')!;
+    // A room narrower than the picture: only what is within 300px of where it stands is in sight.
+    Object.defineProperty(view, 'clientWidth', { value: 300 });
+    Object.defineProperty(view, 'scrollWidth', { value: 4000 });
+    const scrollTo = (left: number) =>
+      act(() => {
+        view.scrollLeft = left;
+        view.dispatchEvent(new Event('scroll'));
+      });
+    const more = (side: 'left' | 'right') => host.querySelector<HTMLElement>(`.sg-more.is-${side}`);
+    scrollTo(0);
+    expect(more('left')).toBeNull();
+    more('right')!.focus();
+    expect(document.activeElement).toBe(more('right'));
+
+    // The last box comes into sight: there is nothing further, and the button goes.
+    scrollTo(4000);
+    expect(more('right')).toBeNull();
+    // No box is in sight here, so the button that is left has it.
+    expect(document.activeElement).toBe(more('left'));
+
+    // The same on the way back.
+    more('left')!.focus();
+    scrollTo(0);
+    expect(more('left')).toBeNull();
+    // The box at that edge has it, when one is in sight.
+    expect((document.activeElement as HTMLElement).dataset.node).toBe('request');
+
+    // A button that leaves without having the keyboard takes nothing with it.
+    const other = document.createElement('button');
+    document.body.append(other);
+    other.focus();
+    scrollTo(4000);
+    expect(document.activeElement).toBe(other);
+
+    // Nor does one that has it, once the person has gone on to something else.
+    more('left')!.focus();
+    act(() => {
+      view.scrollLeft = 0;
+      view.dispatchEvent(new Event('scroll'));
+      other.focus();
+    });
+    expect(more('left')).toBeNull();
+    expect(document.activeElement).toBe(other);
+    other.remove();
+  });
+
+  it('keeps what lies over the picture off 手前, and the line to an approval off a box that moves', () => {
+    const graphCss = readFileSync(resolve(__dirname, 'stage-graph.css'), 'utf8');
+    const stageCss = readFileSync(resolve(__dirname, 'live-stage.css'), 'utf8');
+    // The notices stand at the same corner as 手前: with both there, the notices stand above it.
+    const more = /\.sg-more \{[^}]*bottom: (\d+)px;[^}]*height: (\d+)px;/u.exec(graphCss)!;
+    const lifted =
+      /\n:where\(\.live-stage:has\(\.sg-more\.is-left\)\) \.ls-bars\.is-over-picture \{\s*bottom: (\d+)px;/u.exec(
+        stageCss,
+      )!;
+    expect(Number(lifted[1])).toBeGreaterThanOrEqual(Number(more[1]) + Number(more[2]) + 6);
+    // On a narrow stage they stand in the flow, and are not moved from there: that rule weighs the
+    // same (`:where` adds nothing) and comes later. Moved, they would cover what is above them.
+    const inFlow = /\n {2}\.ls-bars\.is-over-picture \{[^}]*bottom: auto;/u.exec(stageCss)!;
+    expect(inFlow.index).toBeGreaterThan(lifted.index);
+    // The line to an approval card is out of sight for as long as the boxes glide, however often
+    // they are moved on the way: not for a time of its own, which would run out before they stand.
+    expect(graphCss).toMatch(/\.is-gliding \.sg-approval-lines \{\s*visibility: hidden;\s*\}/u);
   });
 });

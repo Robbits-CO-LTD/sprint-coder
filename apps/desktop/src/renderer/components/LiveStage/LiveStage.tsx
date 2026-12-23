@@ -113,6 +113,8 @@ export type LiveStageProps = {
   stale?: boolean | undefined;
   /** Asks for the Team's updates again. */
   onRefresh?: (() => void) | undefined;
+  /** What is asked for again: every 取り直す with the same key is one asking. */
+  refreshKey?: string | undefined;
   /** Back to the conversation. */
   onBack: () => void;
   /** Back to the conversation, ready to write the next request. */
@@ -274,26 +276,46 @@ function measureStage(root: HTMLElement): StageGeometry {
 /** How long 取り直す says that it is asking, before it offers to ask once more. */
 const REFRESH_WAIT_MS = 4_000;
 
+/** When 取り直す was last pressed, by what is being asked for (a Task). */
+const refreshAskedAt = new Map<string, number>();
+
+/** Updates came back: nothing is being asked for any more. */
+export function forgetRefreshAsk(shareKey: string): void {
+  refreshAskedAt.delete(shareKey);
+}
+
 /**
  * 取り直す. Updates that come back take the whole notice away; until then nothing on screen would
  * say that the press was taken, so the button says that it is asking. Still here after a while,
- * it offers to ask once more.
+ * it offers to ask once more. Buttons with the same `shareKey` are one asking: the way in and the
+ * stage take each other's place, and a second press there would drop the answer on its way.
  */
 export function RefreshButton({
   onRefresh,
   className,
   testId,
+  shareKey,
 }: {
   onRefresh: () => void;
   className: string;
   testId: string;
+  shareKey?: string | undefined;
 }) {
-  const [asked, setAsked] = useState<'no' | 'asking' | 'unanswered'>('no');
+  const [askedAt, setAskedAt] = useState<number | null>(() =>
+    shareKey === undefined ? null : (refreshAskedAt.get(shareKey) ?? null),
+  );
+  const [waited, setWaited] = useState(
+    () => askedAt !== null && Date.now() - askedAt >= REFRESH_WAIT_MS,
+  );
   useEffect(() => {
-    if (asked !== 'asking') return;
-    const timer = setTimeout(() => setAsked('unanswered'), REFRESH_WAIT_MS);
+    if (askedAt === null || waited) return;
+    const timer = setTimeout(
+      () => setWaited(true),
+      Math.max(0, askedAt + REFRESH_WAIT_MS - Date.now()),
+    );
     return () => clearTimeout(timer);
-  }, [asked]);
+  }, [askedAt, waited]);
+  const asked = askedAt === null ? 'no' : waited ? 'unanswered' : 'asking';
   return (
     <button
       type="button"
@@ -303,7 +325,10 @@ export function RefreshButton({
       aria-busy={asked === 'asking'}
       onClick={() => {
         if (asked === 'asking') return;
-        setAsked('asking');
+        const now = Date.now();
+        if (shareKey !== undefined) refreshAskedAt.set(shareKey, now);
+        setAskedAt(now);
+        setWaited(false);
         onRefresh();
       }}
     >
@@ -465,6 +490,7 @@ export function LiveStage(props: LiveStageProps) {
                     className="ls-btn"
                     testId="live-stage-refresh"
                     onRefresh={props.onRefresh}
+                    shareKey={props.refreshKey}
                   />
                 )}
               </div>

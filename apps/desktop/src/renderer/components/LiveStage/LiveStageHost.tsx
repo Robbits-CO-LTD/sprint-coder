@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ComponentProps } from 'react';
 import './live-stage.css';
-import { LiveStage, RefreshButton } from './LiveStage';
+import { forgetRefreshAsk, LiveStage, RefreshButton } from './LiveStage';
 import { useAppStore } from '../../store/appStore';
 import { useTeamAutoContinue } from '../ChatSurface/TeamAutoContinueNotice';
 import { usePersistentHistoryEntries } from '../usePersistentHistoryEntries';
@@ -223,6 +223,13 @@ function useInputUnderStage(taskId: string): void {
   }, [overInput, taskId]);
 }
 
+/** Once updates arrive again, what 取り直す asked for is over: the next loss starts anew. */
+function useRefreshAskOver(taskId: string, stale: boolean): void {
+  useEffect(() => {
+    if (!stale) forgetRefreshAsk(taskId);
+  }, [taskId, stale]);
+}
+
 function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => void }) {
   const stage = useLiveStage(taskId, false, useDeadlineTurns(taskId));
   useInputUnderStage(taskId);
@@ -245,6 +252,7 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
   const stale = useAppStore((s) => s.teamLoadFailedByTask[taskId] === true);
   const retryTeamUpdates = useAppStore((s) => s.retryTeamUpdates);
   const refresh = useCallback(() => retryTeamUpdates(taskId), [retryTeamUpdates, taskId]);
+  useRefreshAskOver(taskId, stale);
   // The app's own continuation, as the conversation reads it. While a Turn is going on there is
   // nothing to wait for: the conversation shows no notice then either.
   const autoContinue = useTeamAutoContinue(taskId);
@@ -345,6 +353,7 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
       onDismissError={dismissError}
       stale={stale}
       onRefresh={refresh}
+      refreshKey={taskId}
       onBack={back}
       onContinue={toComposer}
       onResume={toResume}
@@ -360,6 +369,7 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
   const stage = useLiveStage(taskId, true);
   const stale = useAppStore((s) => s.teamLoadFailedByTask[taskId] === true);
   const retryTeamUpdates = useAppStore((s) => s.retryTeamUpdates);
+  useRefreshAskOver(taskId, stale);
   // Work the app stopped at a limit goes on only when the person says so: tell them here, too.
   const stopped = useAppStore((s) => hasWorkHeldAtLimit(s.teamByTask[taskId]));
   const live = isLivePhase(stage.phase);
@@ -416,6 +426,7 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
             className="stage-entry-refresh"
             testId="stage-entry-refresh"
             onRefresh={() => retryTeamUpdates(taskId)}
+            shareKey={taskId}
           />
         )}
         <button

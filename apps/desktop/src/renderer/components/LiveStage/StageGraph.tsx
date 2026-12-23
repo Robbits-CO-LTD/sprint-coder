@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -1373,6 +1374,7 @@ export function StageGraph({
   // How many boxes stand past each edge: with no scroll bar, nothing else says there are more.
   // A box counts once its middle is out of sight.
   const [beyond, setBeyond] = useState({ left: 0, right: 0 });
+  const goneMore = useRef<'left' | 'right' | null>(null);
   const countBeyond = useCallback(() => {
     const view = viewRef.current;
     let left = 0;
@@ -1386,10 +1388,43 @@ export function StageGraph({
         else if (middle > to) right += 1;
       }
     }
+    // The button the keyboard is on leaves with the last box past its edge.
+    const held = document.activeElement;
+    if (held !== null && rootRef.current?.contains(held) === true && held.matches('.sg-more'))
+      if (held.matches('.is-left') ? left === 0 : right === 0)
+        goneMore.current = held.matches('.is-left') ? 'left' : 'right';
     setBeyond((current) =>
       current.left === left && current.right === right ? current : { left, right },
     );
   }, [viewRef, layout, cover]);
+  // The keyboard then goes on from the box at that edge, or else from the button that is left:
+  // dropped, it would fall to the document, where Escape and Tab no longer reach the stage.
+  useLayoutEffect(() => {
+    const side = goneMore.current;
+    goneMore.current = null;
+    const root = rootRef.current;
+    const view = viewRef.current;
+    if (side === null || root === null || view === null) return;
+    // The person may have gone on to something else in the meantime: that keeps the keyboard.
+    if (document.activeElement !== null && document.activeElement !== document.body) return;
+    if (root.querySelector(`.sg-more.is-${side}`) !== null) return;
+    const from = view.scrollLeft - PAD;
+    const to = from + view.clientWidth - cover;
+    const inSight = layout.boxes
+      .filter(({ x, width }) => x + width / 2 >= from && x + width / 2 <= to)
+      .sort((a, b) => a.x - b.x || a.y - b.y);
+    const box = side === 'left' ? inSight[0] : inSight.at(-1);
+    // Ids are whatever the records hold, so they are compared, not written into a selector.
+    const marked = [...view.querySelectorAll<HTMLElement>('[data-node], [data-box]')];
+    const target =
+      box === undefined
+        ? undefined
+        : (marked
+            .find(({ dataset }) => dataset.box === box.id)
+            ?.querySelector<HTMLElement>('.sg-group-head') ??
+          marked.find(({ dataset }) => dataset.node === box.nodeIds[0]));
+    (target ?? root.querySelector<HTMLElement>('.sg-more'))?.focus({ preventScroll: true });
+  }, [beyond, viewRef, layout, cover]);
   // Counted on the next frame: by then the picture stands where it opens.
   useEffect(() => {
     if (typeof requestAnimationFrame !== 'function') return;
