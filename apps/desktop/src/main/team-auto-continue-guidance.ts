@@ -17,6 +17,7 @@ export function teamAutoContinueGuidance(
   outcomes: readonly Outcome[],
   working = 0,
   overdue: readonly Readonly<{ id: string; expectedMinutes: number | null }>[] = [],
+  unverified: readonly Readonly<{ id: string; count: number }>[] = [],
 ): string {
   const count = (state: Outcome['state']) =>
     outcomes.filter((outcome) => outcome.state === state).length;
@@ -40,6 +41,18 @@ export function teamAutoContinueGuidance(
             .slice(0, LISTED_EXECUTIONS)
             .map(({ id, expectedMinutes }) => `- ${id}: 見込み ${String(expectedMinutes)}分`),
           '長いだけで、止まったとは限らない。`team_get_status`で1回だけ様子を確かめ、必要な事だけを利用者へ短く伝えて終える。このTurnで終わりを待ち続けない（終わったら、アプリがまた知らせる）。',
+        ]
+      : []),
+    ...(unverified.length > 0
+      ? [
+          '担当に確かめる道具が無く、未確認のまま終わった完了条件がある作業:',
+          ...unverified
+            .slice(0, LISTED_EXECUTIONS)
+            .map(({ id, count }) => `- ${id}: 未確認 ${String(count)}件`),
+          ...(unverified.length > LISTED_EXECUTIONS
+            ? [`- ほか ${String(unverified.length - LISTED_EXECUTIONS)}件`]
+            : []),
+          'まだ確かめていなければ、終わる前に、統合後のファイルで自分で動かして確かめる（条件の文は`team_get_status`の`unverifiedCriteria`）。確かめて通るまで「完了」と言わない。確かめられない時は、どの条件が未確認かを利用者に伝える。',
         ]
       : []),
     '決まり:',

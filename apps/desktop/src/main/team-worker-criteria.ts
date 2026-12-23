@@ -14,6 +14,15 @@ import {
 /** Marks done evidence as the Worker's own claim, which Main has not checked (issue #527). */
 export const WORKER_SELF_REPORTED_EVIDENCE_PREFIX = 'Worker報告（Main未検証）: ';
 
+/**
+ * Marks the record of a criterion the Worker had no tool to check. It stands where evidence would,
+ * so the work can complete, and says that there is none yet.
+ */
+export const UNVERIFIED_EVIDENCE_PREFIX = '未確認（担当に確かめる道具がない）: ';
+
+/** Verification Main adds, as `skipped`, when it accepts work with unverified criteria. */
+export const UNVERIFIED_CRITERIA_VERIFICATION = 'worker-unverified-criteria';
+
 /** Verification a runtime adds when the Worker's per-criterion report is missing or invalid. */
 export const CRITERIA_REPORT_VERIFICATION = 'criteria-report';
 
@@ -145,11 +154,13 @@ const MAX_QUOTED_LENGTH = 200;
 /**
  * The numbered done criteria and the report format, appended to a Worker prompt. Empty when the
  * task has no criteria, which leaves nothing to report. Values are masked, as in the whole prompt;
- * `teamText` is `scannedTeamText` in the copy the secret scan reads.
+ * `teamText` is `scannedTeamText` in the copy the secret scan reads. Only a `write` execution may
+ * leave a criterion unverified: with no change there is no work to keep.
  */
 export function workerCriteriaPrompt(
   doneCriteria: readonly string[],
   teamText: (text: string) => string = sendableTeamText,
+  write = false,
 ): string {
   if (doneCriteria.length === 0) return '';
   const count = doneCriteria.length;
@@ -164,8 +175,17 @@ export function workerCriteriaPrompt(
     count === 1
       ? '最終回答の最後に、次の形式の ```json ブロックを1つだけ置き、完了条件1について報告してください。'
       : `最終回答の最後に、次の形式の \`\`\`json ブロックを1つだけ置き、完了条件の番号1〜${count}をちょうど1回ずつ報告してください。`,
-    '- status: 満たした条件は "done"、満たしていない・確かめられなかった条件は "not_done"',
+    write
+      ? '- status: 満たした条件は "done"、満たしていない条件は "not_done"、道具が無くて確かめられないことだけが残る条件は "unverified"（下の決まり）'
+      : '- status: 満たした条件は "done"、満たしていない・確かめられなかった条件は "not_done"',
     '- evidence: done なら何をしてどう確かめたか、not_done ならできなかった理由（4000文字以内）',
+    ...(write
+      ? [
+          'あなたにコマンドを動かす道具は渡されていません（個別に許可されたデスクトップ操作を除く）。必要な作業をすべて書き終えていて、動かして確かめる道具が無いことだけが残る条件は、"not_done" ではなく次の形で報告してください。確かめるのは依頼した側が行います。',
+          '{"index":番号,"status":"unverified","needs":"command","evidence":"書き終えた内容と、確かめるために動かす物"}（needs: コマンドの実行が要るなら "command"、アプリやブラウザーの画面の操作が要るなら "screen"、両方なら "command"）',
+          '書き終えていない条件、間違いが残っている条件、ファイルを読めば確かめられる条件を "unverified" にしないでください。',
+        ]
+      : []),
     '満たしていない条件を "done" と報告しないでください。報告が無い・形式が違う・"not_done" の条件は未達として扱われ、この実行は失敗になります。',
     'ツールの呼び出しをすべて終えてから、最後に報告ブロックを書いてください（報告のあとにツールを呼ぶと、その報告は使われません）。',
     '```json と ``` はそれぞれ単独の行に書いてください。このブロックのあとには何も書かないでください。',
@@ -226,17 +246,29 @@ export function parseWorkerCriteriaReport(
       return fail(`完了条件ごとの報告に、1〜${count}の番号ではない index があります。`);
     if (reports.has(index)) return fail(`完了条件${index}の報告が重複しています。`);
     const status = entry['status'];
-    if (status !== 'done' && status !== 'not_done')
-      return fail(`完了条件${index}の status が "done" でも "not_done" でもありません。`);
+    if (status !== 'done' && status !== 'not_done' && status !== 'unverified')
+      return fail(
+        `完了条件${index}の status が "done"・"not_done"・"unverified" のどれでもありません。`,
+      );
+    const needs = entry['needs'];
+    if (status === 'unverified' && needs !== 'command' && needs !== 'screen')
+      return fail(
+        `完了条件${index}は unverified ですが、needs が "command" でも "screen" でもありません。`,
+      );
     const evidence = entry['evidence'];
     if (typeof evidence !== 'string')
       return fail(`完了条件${index}の evidence が文字列ではありません。`);
     const trimmed = evidence.trim();
-    if (status === 'done' && trimmed === '')
-      return fail(`完了条件${index}は done ですが、evidence が空です。`);
+    if (status !== 'not_done' && trimmed === '')
+      return fail(`完了条件${index}は ${status} ですが、evidence が空です。`);
     if (trimmed.length > MAX_EVIDENCE_LENGTH)
       return fail(`完了条件${index}の evidence が${MAX_EVIDENCE_LENGTH}文字を超えています。`);
-    reports.set(index, { criterion: doneCriteria[index - 1]!, status, evidence: trimmed });
+    reports.set(index, {
+      criterion: doneCriteria[index - 1]!,
+      status,
+      ...(status === 'unverified' ? { needs: needs as 'command' | 'screen' } : {}),
+      evidence: trimmed,
+    });
   }
   const missing = doneCriteria.map((_, index) => index + 1).filter((index) => !reports.has(index));
   if (missing.length > 0) return fail(`完了条件${missing.join('、')}の報告がありません。`);
@@ -306,37 +338,54 @@ export function allCriteriaDone(
  * otherwise it is recorded as failed, naming each unmet criterion in its summary and verification,
  * so a completed task never lacks evidence and a write isolation is never integrated. Evidence is
  * built only from the criteria reported done, labelled as the Worker's unverified claim.
+ *
+ * A criterion may also be left `unverified`: a Worker has no command tool, so work it finished must
+ * not be thrown away because it could not run a check. That is read from the report's fixed fields,
+ * never from its words, and only for a `write` execution (whose change Main then confirms itself)
+ * that leaves nothing unmet. Such a criterion is recorded and passed on as unchecked, not as met.
+ * `hasScreen` is set for a Worker that was given desktop control, which can check a screen itself.
  */
 export function judgeWorkerCompletion(
   doneCriteria: readonly string[],
   completion: WorkerCompletion,
+  run: Readonly<{ write?: boolean; hasScreen?: boolean }> = {},
 ): { completion: WorkerCompletion; doneEvidence: WorkerDoneEvidence[] } {
   // A failed report proves no criterion, whatever it says about each one.
   if (completion.status !== 'succeeded') return { completion, doneEvidence: [] };
   const unmet: string[] = [];
+  const unverified: { criterion: string; evidence: string }[] = [];
   const doneEvidence: WorkerDoneEvidence[] = [];
   for (const criterion of new Set(doneCriteria)) {
     const reports = (completion.criteria ?? []).filter((report) => report.criterion === criterion);
-    const notDone = reports.find(({ status }) => status !== 'done');
-    const evidence = reports[0]?.evidence.trim() ?? '';
+    const notDone = reports.find(
+      (report) => report.status !== 'done' && !leftUnverified(report, run),
+    );
+    // One unchecked report is enough to leave the criterion unchecked, and then its reason is the one to pass on.
+    const unchecked = reports.find(({ status }) => status === 'unverified');
+    const evidence = (unchecked ?? reports[0])?.evidence.trim() ?? '';
     if (losesValue(criterion))
       unmet.push(`${MASKED_CRITERION_REASON}（「${clip(sendableTeamText(criterion))}」）`);
     else if (reports.length === 0) unmet.push(`「${clip(criterion)}」: 報告がありません`);
     else if (notDone !== undefined)
       unmet.push(
-        `「${clip(criterion)}」: 未達と報告されました${notDone.evidence.trim() === '' ? '' : `（${clip(notDone.evidence.trim())}）`}`,
+        `「${clip(criterion)}」: ${notDone.status === 'unverified' ? '確かめられていません' : '未達と報告されました'}${notDone.evidence.trim() === '' ? '' : `（${clip(notDone.evidence.trim())}）`}`,
       );
     else if (evidence === '') unmet.push(`「${clip(criterion)}」: 証拠が空です`);
-    else
+    else {
+      if (unchecked !== undefined) unverified.push({ criterion, evidence });
+      const prefix =
+        unchecked !== undefined ? UNVERIFIED_EVIDENCE_PREFIX : WORKER_SELF_REPORTED_EVIDENCE_PREFIX;
       doneEvidence.push({
         criterion,
-        evidence: `${WORKER_SELF_REPORTED_EVIDENCE_PREFIX}${evidence}`.slice(
-          0,
-          MAX_EVIDENCE_LENGTH,
-        ),
+        evidence: `${prefix}${evidence}`.slice(0, MAX_EVIDENCE_LENGTH),
       });
+    }
   }
-  if (unmet.length === 0) return { completion, doneEvidence };
+  if (unmet.length === 0)
+    return {
+      completion: unverified.length === 0 ? completion : withUnverified(completion, unverified),
+      doneEvidence,
+    };
   const reportProblem =
     completion.criteria === undefined
       ? completion.verification.find(
@@ -353,6 +402,54 @@ export function judgeWorkerCompletion(
     completion: failWorkerCompletion(completion, DONE_CRITERIA_VERIFICATION, headline, detail),
     doneEvidence: [],
   };
+}
+
+/** Whether a criterion was left unchecked for want of a tool the Worker really does not have. */
+function leftUnverified(
+  report: WorkerCriterionReport,
+  run: Readonly<{ write?: boolean; hasScreen?: boolean }>,
+): boolean {
+  return (
+    report.status === 'unverified' &&
+    run.write === true &&
+    (report.needs === 'command' || (report.needs === 'screen' && run.hasScreen !== true))
+  );
+}
+
+/** Accepted work that says first, to whoever asked for it, what is still to be checked. */
+function withUnverified(
+  completion: WorkerCompletion,
+  unverified: readonly { criterion: string; evidence: string }[],
+): WorkerCompletion {
+  const headline = `作業は終わりましたが、完了条件のうち${unverified.length}件は未確認です（担当に確かめる道具がありません）。`;
+  const names = unverified.map(({ criterion }) => `- 「${clip(criterion, 100)}」`);
+  const lines = unverified.map(
+    ({ criterion, evidence }) => `- 「${clip(criterion, 100)}」: ${clip(evidence)}`,
+  );
+  return {
+    ...completion,
+    summary:
+      `${headline}\n${names.join('\n')}\n依頼した側が統合後のファイルで確かめるまで、これらを満たしたとは扱わないでください。\n\nWorkerの報告:\n${completion.summary}`.slice(
+        0,
+        MAX_SUMMARY_LENGTH,
+      ),
+    verification: [
+      ...completion.verification.slice(0, 19),
+      {
+        name: UNVERIFIED_CRITERIA_VERIFICATION,
+        outcome: 'skipped',
+        detail: lines.join('\n').slice(0, 2_000),
+      },
+    ],
+    risks: [...completion.risks.slice(0, 19), headline],
+  };
+}
+
+/** The criteria a task's recorded evidence says were left unchecked. */
+export function unverifiedCriteriaOf(doneEvidence: readonly WorkerDoneEvidence[]): string[] {
+  return doneEvidence
+    .filter(({ evidence }) => evidence.startsWith(UNVERIFIED_EVIDENCE_PREFIX))
+    .map(({ criterion }) => criterion);
 }
 
 /**
@@ -490,8 +587,8 @@ function clipSummary(text: string): string {
   return text.length <= MAX_SUMMARY_LENGTH ? text : `${text.slice(0, MAX_SUMMARY_LENGTH - 1)}…`;
 }
 
-function clip(text: string): string {
-  return text.length <= MAX_QUOTED_LENGTH ? text : `${text.slice(0, MAX_QUOTED_LENGTH)}…`;
+function clip(text: string, length = MAX_QUOTED_LENGTH): string {
+  return text.length <= length ? text : `${text.slice(0, length)}…`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

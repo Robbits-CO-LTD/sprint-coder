@@ -1090,6 +1090,8 @@ export const teamExecutionSummarySchema = z
       .nullable(),
     lastProgressAt: timestampSchema.nullable(),
     terminalReason: z.string().min(1).max(128).nullable(),
+    /** Done criteria of a completed execution that its Worker had no tool to check. */
+    unverifiedCriteria: z.array(z.string().min(1).max(1_000)).max(50).optional(),
     missionId: idSchema.nullable(),
     missionStepOrdinal: z.number().int().min(1).max(12).nullable(),
     missionStepCount: z.number().int().min(2).max(12).nullable(),
@@ -1611,7 +1613,10 @@ export const workerCompletionSchema = z
         z
           .object({
             criterion: z.string().min(1).max(1_000),
-            status: z.enum(['done', 'not_done']),
+            /** `unverified`: written, but the Worker was given no tool that could check it. */
+            status: z.enum(['done', 'not_done', 'unverified']),
+            /** What checking an `unverified` criterion takes: a command run, or a screen operated. */
+            needs: z.enum(['command', 'screen']).optional(),
             evidence: z.string().max(4_000),
           })
           .strict(),
