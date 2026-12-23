@@ -99,6 +99,8 @@ export type StageGraphNode = {
   state: StageNodeState | null;
   /** Set on a `completed` node whose Worker answered that it did part of what it was asked. */
   partial?: true;
+  /** Set on a `completed` node with a done criterion its Worker had no tool to check. */
+  unverified?: true;
   assignedAt: number | null;
   startedAt: number | null;
   endedAt: number | null;
@@ -664,6 +666,7 @@ function laneNode(lane: LiveStageLane, stage: LiveStage, parentId: string | null
     role: lane.role,
     state: withApproval(laneState(lane), approvalIds),
     ...(lane.partial === true ? { partial: true } : {}),
+    ...(lane.unverified === undefined ? {} : { unverified: true }),
     startedAt: lane.startedAt,
     endedAt: lane.endedAt,
     line: lane.latest,
@@ -704,6 +707,7 @@ function jobNode(
     who: lane?.name ?? null,
     role: lane?.role ?? null,
     state: withApproval(known.state, approvalIds),
+    ...(execution.unverifiedCriteria === undefined ? {} : { unverified: true }),
     assignedAt: epoch(execution.assignedAt),
     startedAt: epoch(execution.startedAt),
     endedAt: isTerminalExecutionState(execution.state) ? epoch(execution.completedAt) : null,
@@ -1274,7 +1278,7 @@ export function stageGroupMembers(graph: StageGraph, box: StageGraphBox): StageG
     .map(({ item }) => item);
 }
 
-function urgency({ state, partial, quietSince }: StageGraphNode): number {
+function urgency({ state, partial, unverified, quietSince }: StageGraphNode): number {
   if (state === 'approval') return 0;
   if (quietSince !== null) return 1;
   const order: (StageNodeState | null)[] = [
@@ -1287,7 +1291,9 @@ function urgency({ state, partial, quietSince }: StageGraphNode): number {
     null,
     'completed',
   ];
-  return 2 + order.indexOf(state === 'completed' && partial === true ? 'stopped' : state);
+  return (
+    2 + order.indexOf(state === 'completed' && (partial ?? unverified) === true ? 'stopped' : state)
+  );
 }
 
 function usable(value: number): number {

@@ -1337,7 +1337,7 @@ function buildWorkerPrompt(
     formatPriorTeamConversation(input.priorConversation, teamText),
     '',
     `依頼: ${(input.contentParts ?? [input.content]).map(teamText).join('\n\n')}`,
-    workerCriteriaPrompt(input.doneCriteria ?? [], teamText),
+    workerCriteriaPrompt(input.doneCriteria ?? [], teamText, writable),
   ]
     .filter((line) => line !== '')
     .join('\n');

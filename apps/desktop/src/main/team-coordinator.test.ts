@@ -392,7 +392,7 @@ class TestWorkerRuntime implements TeamWorkerRuntime {
   spoofClaims = false;
   completionStatus: 'succeeded' | 'failed' | 'partial' = 'succeeded';
   /** How the Worker reports its task's done criteria (issue #550). */
-  criteriaReport: 'all-done' | 'last-not-done' | 'none' = 'all-done';
+  criteriaReport: 'all-done' | 'last-not-done' | 'last-unverified' | 'none' = 'all-done';
 
   async start(_worker: AgentRecord): Promise<{ pid: null }> {
     this.activeStarts += 1;
@@ -440,6 +440,13 @@ class TestWorkerRuntime implements TeamWorkerRuntime {
     const last = criteria.at(-1);
     if (this.criteriaReport === 'last-not-done' && last !== undefined)
       criteria[criteria.length - 1] = { ...last, status: 'not_done', evidence: 'not finished' };
+    if (this.criteriaReport === 'last-unverified' && last !== undefined)
+      criteria[criteria.length - 1] = {
+        ...last,
+        status: 'unverified',
+        needs: 'command',
+        evidence: 'no tool to run a command',
+      };
     return { criteria };
   }
 }
@@ -10810,6 +10817,56 @@ if (runsWithElectronAbi)
       expect(existsSync(join(workspace, 'worker-output.txt'))).toBe(false);
       persistence.close();
     });
+
+    it.each([
+      ['the work was written', new WorktreeWritingRuntime(), 'completed'],
+      ['nothing was written', new TestWorkerRuntime(), 'failed'],
+    ] as const)(
+      'keeps the work, with what the Worker had no tool to check left to the Leader, only when %s',
+      async (_name, runtime, state) => {
+        const persistence = createPersistence();
+        const task = persistence.createTask('Unverified criterion');
+        runtime.criteriaReport = 'last-unverified';
+        const { workspace, manager } = configureGitWorkspace(persistence, task.id);
+        const coordinator = coordinatorWithWorktrees(persistence, runtime, manager);
+        const writer = await coordinator.hireWorker({
+          taskId: task.id,
+          role: 'writer',
+          objective: 'write the output',
+          contextInheritancePolicy: 'none',
+          writeCapable: true,
+        });
+        const submission = await coordinator.assignTask({
+          taskId: task.id,
+          targetAgentId: writer.id,
+          content: 'write the output',
+          doneCriteria: ['worker-output.txt is written', 'node --check succeeds'],
+          accessMode: 'workspace-write',
+        });
+        await waitFor(
+          () => persistence.getTeamExecution(submission.executionId).state === state,
+          15_000,
+        );
+        await waitFor(() => coordinator.listWorkerReports(task.id, 0).length > 0);
+        const completed = state === 'completed';
+        expect(existsSync(join(workspace, 'worker-output.txt'))).toBe(completed);
+        const execution = coordinator
+          .get(task.id)!
+          .executions.find(({ id }) => id === submission.executionId)!;
+        expect(execution.unverifiedCriteria).toEqual(
+          completed ? ['node --check succeeds'] : undefined,
+        );
+        const report = JSON.parse(coordinator.listWorkerReports(task.id, 0).at(-1)!.content) as {
+          status: string;
+          verification: { name: string; outcome: string }[];
+        };
+        expect(report.status).toBe(completed ? 'succeeded' : 'failed');
+        expect(report.verification).toContainEqual(
+          expect.objectContaining({ name: 'worker-unverified-criteria', outcome: 'skipped' }),
+        );
+        persistence.close();
+      },
+    );
 
     it('fails a write execution whose isolation Main finds unchanged, without integrating it', async () => {
       const persistence = createPersistence();

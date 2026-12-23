@@ -13,6 +13,7 @@ import {
   TEAM_CHECK_IN_TURN_LIMIT,
   teamAutoContinueGuidance,
 } from './team-auto-continue-guidance';
+import { UNVERIFIED_EVIDENCE_PREFIX, unverifiedCriteriaOf } from './team-worker-criteria';
 import { goalResumeText } from './goal-resume';
 import { goalReportSchema, type GoalReport, PROJECT_FOLDER_LIMIT } from '@sprint-coder/contracts';
 import { secureLogger } from './secure-logger';
@@ -6044,6 +6045,7 @@ export interface PersistenceClient {
   listTeamExecutions(teamId: string): readonly TeamExecutionRecord[];
   listQueuedTeamExecutions(teamId: string): readonly TeamExecutionRecord[];
   getTeamExecutionDispatch(executionId: string): TeamExecutionDispatchRecord;
+  listUnverifiedTeamCriteria(teamId: string): ReadonlyMap<string, readonly string[]>;
   transitionTeamExecution(input: {
     executionId: string;
     to: TeamExecutionState;
@@ -11371,6 +11373,31 @@ export class SqlitePersistenceClient implements PersistenceClient {
         )
         .all(teamId) as TeamExecutionRow[]
     ).map((row) => this.toTeamExecution(row));
+  }
+
+  /** 担当が確かめる道具を持たず、未確認のまま終わった完了条件。`since` より前に終わった実行は除く。 */
+  listUnverifiedTeamCriteria(teamId: string, since = ''): ReadonlyMap<string, readonly string[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT e.id, tt.done_evidence_json FROM team_executions e
+         JOIN team_messages m ON m.execution_id = e.id
+         JOIN team_tasks tt ON tt.message_id = m.id AND tt.status = 'completed'
+         WHERE e.team_id = ? AND e.state = 'completed' AND COALESCE(e.completed_at, '') >= ?
+           AND instr(tt.done_evidence_json, ?) > 0
+         ORDER BY m.seq`,
+      )
+      .all(teamId, since, UNVERIFIED_EVIDENCE_PREFIX) as {
+      id: string;
+      done_evidence_json: string;
+    }[];
+    return new Map(
+      rows
+        .map(
+          ({ id, done_evidence_json }) =>
+            [id, unverifiedCriteriaOf(JSON.parse(done_evidence_json) as never)] as const,
+        )
+        .filter(([, criteria]) => criteria.length > 0),
+    );
   }
 
   getTeamExecutionDispatch(executionId: string): TeamExecutionDispatchRecord {
@@ -23080,8 +23107,24 @@ ${stopNotice}`,
         !['completed', 'failed', 'canceled', 'waiting_resume', 'assigned'].includes(state) &&
         (state !== 'queued' || this.getTeamMissionForExecution(id)?.mode !== 'graph'),
     ).length;
-    return this.isTeamWakeTurn(taskId, turnId) || outcomes.length > 0 || working > 0
-      ? teamAutoContinueGuidance(outcomes, working, overdue)
+    // 利用者が最後に話した後に終わった物。報告を読んだ後の Turn でも、確かめ忘れたまま終えない。
+    const { asked } = this.db
+      .prepare(
+        `SELECT MAX(t.created_at) AS asked FROM turns t
+         JOIN messages m ON m.id = t.user_message_id AND m.author = 'user'
+         WHERE t.task_id = ? AND ${AUTO_STARTED_TURN_SQL} IS NOT 1`,
+      )
+      .get(taskId, GOAL_AUTO_CONTINUE_REQUEST) as { asked: string | null };
+    const recent = this.listUnverifiedTeamCriteria(team.id, asked ?? '');
+    const unverified = [...this.listUnverifiedTeamCriteria(team.id)]
+      .filter(([id]) => recent.has(id) || outcomes.some((outcome) => outcome.id === id))
+      .map(([id, criteria]) => ({ id, count: criteria.length }));
+    return this.isTeamWakeTurn(taskId, turnId) ||
+      outcomes.length > 0 ||
+      working > 0 ||
+      overdue.length > 0 ||
+      unverified.length > 0
+      ? teamAutoContinueGuidance(outcomes, working, overdue, unverified)
       : null;
   }
 

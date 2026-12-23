@@ -248,10 +248,13 @@ const LANE_STATUS_TEXT: Record<LiveStageLaneStatus, string> = {
 
 /** Said of a job, and of its Worker, that cannot begin behind one that failed or was canceled. */
 export const BLOCKED_TEXT = '始められません';
+/** Said of finished work with a done criterion its Worker had no tool to check. */
+export const UNVERIFIED_TEXT = '終了（未確認あり）';
 
 export function laneStatusText(lane: LiveStageLane, awaitingApproval: boolean): string {
   if (lane.status === null) return '記録なし';
   if (lane.partial === true) return '一部まで';
+  if (lane.unverified !== undefined) return UNVERIFIED_TEXT;
   if (lane.blocked === true) return BLOCKED_TEXT;
   return lane.status === 'waiting' && awaitingApproval ? '承認待ち' : LANE_STATUS_TEXT[lane.status];
 }
@@ -291,7 +294,7 @@ export function stageInViewOrder(stage: LiveStage): LiveStage {
       case 'stopped':
         return 7;
       case 'completed':
-        return lane.partial === true ? 7 : 9;
+        return lane.partial === true || lane.unverified !== undefined ? 7 : 9;
       default:
         return 8;
     }
@@ -406,6 +409,8 @@ export type StageShortfall = {
   stopped: number;
   /** Ended with an answer that did part of the work. */
   partial: number;
+  /** Done criteria their Workers had no tool to check. */
+  unverified: number;
   paused: number;
   /** Left with a job that cannot begin (`LiveStageLane.blocked`). */
   blocked: number;
@@ -422,6 +427,7 @@ export function stageShortfall(stage: LiveStage): StageShortfall | null {
     failed: count('failed'),
     stopped: count('stopped'),
     partial: stage.lanes.filter(({ partial }) => partial === true).length,
+    unverified: stage.lanes.reduce((total, lane) => total + (lane.unverified ?? 0), 0),
     paused: count('paused'),
     blocked: stage.lanes.filter(({ blocked }) => blocked === true).length,
   };
@@ -433,6 +439,7 @@ export function shortfallText({
   failed,
   stopped,
   partial,
+  unverified,
   paused,
   blocked,
 }: StageShortfall): string {
@@ -440,6 +447,7 @@ export function shortfallText({
     failed > 0 ? `失敗した担当 ${failed}` : '',
     stopped > 0 ? `止まった担当 ${stopped}` : '',
     partial > 0 ? `一部まで終えた担当 ${partial}` : '',
+    unverified > 0 ? `担当が確かめられなかった条件 ${unverified}` : '',
     paused > 0 ? `再開待ちの担当 ${paused}` : '',
     blocked > 0 ? `始められなかった担当 ${blocked}` : '',
   ]
