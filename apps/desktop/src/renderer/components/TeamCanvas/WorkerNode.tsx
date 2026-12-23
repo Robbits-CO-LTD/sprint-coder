@@ -175,7 +175,7 @@ function WorkerNodeCard({
       data-depth={worker.depth}
       data-parent-agent-id={parent?.id ?? ''}
       tabIndex={-1}
-      aria-label={`Worker ${worker.role} · ${statusLabel}`}
+      aria-label={`担当 ${worker.role} · ${statusLabel}`}
       style={{ left: x, top: y }}
     >
       {/* Drag handle (Slice 6.1 layout persistence): TeamCanvas attaches a pointerdown listener
@@ -295,7 +295,7 @@ function WorkerNodeCard({
               ? '完了'
               : worker.state === 'stopped'
                 ? '停止済み'
-                : 'Leaderからの依頼を待っています'}
+                : 'まとめ役からの依頼を待っています'}
           </p>
         )}
       </div>
@@ -329,7 +329,7 @@ function WorkerNodeCard({
                 <span className="team-exec-value team-exec-instruction">{model.modelLabel}</span>
               </p>
               <p className="team-exec-row" data-testid="team-worker-model-connection">
-                <span className="team-exec-key">Connection</span>
+                <span className="team-exec-key">接続先</span>
                 <span className="team-exec-value team-exec-instruction">
                   {model.connectionLabel}
                 </span>
@@ -350,9 +350,9 @@ function WorkerNodeCard({
               />
             )}
             <dl>
-              <dt>Thread</dt>
+              <dt>会話ID</dt>
               <dd>{worker.threadId}</dd>
-              <dt>Token</dt>
+              <dt>トークン</dt>
               <dd>{worker.usage.tokens}</dd>
               <dt>更新</dt>
               <dd>

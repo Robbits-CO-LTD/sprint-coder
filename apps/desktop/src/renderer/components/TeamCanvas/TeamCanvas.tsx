@@ -30,10 +30,15 @@ import {
   TeamRetainedWorktreesDialog,
   TeamRetainedWorktreesTrigger,
 } from '../TeamRetainedWorktrees';
-import { latestExecutionForWorker } from '../../lib/team-execution-display';
+import {
+  latestExecutionForWorker,
+  teamStateLabel,
+  workerStatusLabel,
+} from '../../lib/team-execution-display';
 import {
   canStopAllTeamWork,
   currentTeamWorkerCount,
+  teamHeadcountText,
   teamWorkPhaseSummary,
 } from '../../lib/team-progress';
 import { retainedWorktreeCount } from '../../lib/team-retained-worktrees';
@@ -396,7 +401,7 @@ export function TeamCanvas({
       // events below, which are reduced-motion-only substitutes for their own animation) since
       // there is no other animation standing in for it under full motion.
       const role = workers.find((w) => w.id === workerId)?.role ?? workerId;
-      announceCableEvent(`Leaderが ${role} を雇用しました`, true);
+      announceCableEvent(`まとめ役が ${role} を担当に加えました`, true);
     },
     [
       animateCamTo,
@@ -755,11 +760,11 @@ export function TeamCanvas({
             const text =
               outcome === 'danger'
                 ? fromLeader
-                  ? `Leader → ${role}: 配信に失敗しました`
-                  : `${role} → Leader: 配信に失敗しました`
+                  ? `まとめ役 → ${role}: 配信に失敗しました`
+                  : `${role} → まとめ役: 配信に失敗しました`
                 : fromLeader
-                  ? `Leader → ${role}: 依頼を送信`
-                  : `${role} → Leader: 報告を受信 (ack)`;
+                  ? `まとめ役 → ${role}: 依頼を送信`
+                  : `${role} → まとめ役: 報告を受信`;
             announceCableEvent(text, reduced);
           },
         });
@@ -839,7 +844,7 @@ export function TeamCanvas({
     const leaderEl = leaderRef.current;
     if (!leaderEl || !detail) return;
     leaderEl.classList.toggle('node-selected', selectedNodeId === detail.team.leaderAgentId);
-    leaderEl.setAttribute('aria-label', `Leader · ${detail.team.state}`);
+    leaderEl.setAttribute('aria-label', `まとめ役 · ${teamStateLabel(detail.team.state)}`);
   }, [selectedNodeId, detail, leaderRef]);
 
   const rectForNode = useCallback(
@@ -853,11 +858,13 @@ export function TeamCanvas({
 
   const describeNode = useCallback(
     (nodeId: string): string => {
-      if (nodeId === leaderAgentId) return 'Leader';
+      if (nodeId === leaderAgentId) return 'まとめ役';
       const worker = workers.find((w) => w.id === nodeId);
-      return worker ? `${worker.role} (${worker.state})` : nodeId;
+      if (!worker) return nodeId;
+      const execution = latestExecutionForWorker(detail?.executions ?? [], worker.id);
+      return `${worker.role} (${workerStatusLabel(worker, execution)})`;
     },
-    [leaderAgentId, workers],
+    [leaderAgentId, workers, detail],
   );
 
   // Moves DOM focus *into* the selected node's primary interactive element (Enter's second
@@ -994,8 +1001,8 @@ export function TeamCanvas({
   // Worker headcount limit, so it must not stand in as one either.
   const selectionText = selectedNodeId ? `選択: ${describeNode(selectedNodeId)}` : '';
   const liveText = detail
-    ? `Team status: ${detail.team.state}, workers ${workerCount}${phaseSummary === null ? '' : `, ${phaseSummary}`}${
-        selectionText ? `. ${selectionText}` : ''
+    ? `Teamの状態: ${teamStateLabel(detail.team.state)}、${teamHeadcountText(detail)}${phaseSummary === null ? '' : `、${phaseSummary}`}${
+        selectionText ? `。${selectionText}` : ''
       }`
     : '';
 
@@ -1004,13 +1011,13 @@ export function TeamCanvas({
       className={`team-canvas${exitingFade ? ' exiting' : ''}`}
       ref={canvasRef}
       data-testid="team-list"
-      aria-label="Team canvas"
+      aria-label="Teamの画面"
       tabIndex={0}
       onKeyDown={handleCanvasKeyDown}
     >
       {detail && loadFailed && (
         <p className="sys-notice team-stale-notice" role="alert" data-testid="team-stale-notice">
-          Teamの更新を受信できません。Chatに戻って開き直してください
+          Teamの更新を受信できません。会話に戻って開き直してください
         </p>
       )}
       {detail && (
@@ -1033,7 +1040,7 @@ export function TeamCanvas({
             data-testid="team-back"
             onClick={onRequestExit}
           >
-            Chatに戻る
+            会話に戻る
           </button>
           <button
             type="button"
@@ -1041,7 +1048,7 @@ export function TeamCanvas({
             data-testid="team-view-toggle"
             onClick={onSwitchToListView}
           >
-            List表示
+            一覧で表示
           </button>
         </div>
       ) : (
@@ -1089,7 +1096,6 @@ export function TeamCanvas({
             phaseSummary={phaseSummary}
             task={task}
             detail={detail}
-            workerCount={workerCount}
             canStopAll={canStopAllTeamWork({ detail, leaderTurnStatus, stopping: stoppingAll })}
             onBack={onRequestExit}
             onStopAll={() => void stopAllTeamWorkers(task.id)}
@@ -1116,8 +1122,12 @@ export function TeamCanvas({
           {showEmptyTeamHint && (
             <div className="team-empty-hint">
               <span className="team-empty-hint-copy">
-                <strong>Teamは待機中</strong>
-                Leaderに依頼すると、必要に応じてWorkerを雇用します
+                <strong>
+                  {detail.workers.some((w) => w.kind === 'worker')
+                    ? 'いまの担当はいません'
+                    : 'Teamは待機中'}
+                </strong>
+                まとめ役に依頼すると、必要に応じて担当を雇います
               </span>
             </div>
           )}
@@ -1167,7 +1177,6 @@ function TeamHeaderOverlay({
   phaseSummary,
   task,
   detail,
-  workerCount,
   canStopAll,
   onBack,
   onStopAll,
@@ -1179,7 +1188,6 @@ function TeamHeaderOverlay({
   phaseSummary: string | null;
   task: TaskSummary;
   detail: TeamDetail;
-  workerCount: number;
   canStopAll: boolean;
   onBack: () => void;
   onStopAll: () => void;
@@ -1191,12 +1199,12 @@ function TeamHeaderOverlay({
   return (
     <div className="team-header-overlay">
       <button type="button" className="team-back-btn" data-testid="team-back" onClick={onBack}>
-        <ArrowLeft size={14} /> Chatに戻る
+        <ArrowLeft size={14} /> 会話に戻る
       </button>
       <span className="team-title">{task.title}</span>
-      <span className="team-badge">Team · {workerCount} workers</span>
-      <span className="team-status-chip">
-        {`${detail.team.state} · Worker ${workerCount}人`}
+      <span className="team-badge">Team</span>
+      <span className="team-status-chip" title={teamHeadcountText(detail)}>
+        {`${teamStateLabel(detail.team.state)} · ${teamHeadcountText(detail)}`}
         {phaseSummary !== null && (
           <span className="team-work-counts" data-testid="team-work-counts">
             {phaseSummary.split(' · ').map((part, index) => (
@@ -1212,9 +1220,9 @@ function TeamHeaderOverlay({
         className="team-view-toggle-btn"
         data-testid="team-view-toggle"
         onClick={onSwitchToListView}
-        title="Team List Viewに切り替え"
+        title="一覧の表示に切り替え"
       >
-        <List size={14} /> List表示
+        <List size={14} /> 一覧で表示
       </button>
       <TeamGraphButton key={task.id} taskId={task.id} />
       <TeamPolicyTrigger onOpen={onOpenPolicy} />
@@ -1247,7 +1255,7 @@ function CanvasControlsOverlay({
     <div className="team-canvas-controls">
       <div className="cc-row">
         <button type="button" className="cc-btn" data-testid="team-canvas-fit" onClick={onFit}>
-          Fit view
+          全体を表示
         </button>
         <button
           type="button"
@@ -1255,12 +1263,12 @@ function CanvasControlsOverlay({
           data-testid="team-canvas-focus-leader"
           onClick={onFocusLeader}
         >
-          Leaderへ
+          まとめ役へ
         </button>
       </div>
       <div className="cc-hint">
-        ドラッグで移動 · ホイール/ピンチでズーム · ↑↓←→/Tabで選択 · Enterで開く · F: フィット · L:
-        Leaderへ · Esc: 選択解除
+        ドラッグで移動 · ホイール/ピンチでズーム · ↑↓←→/Tabで選択 · Enterで開く · F: 全体を表示 · L:
+        まとめ役へ · Esc: 選択解除
       </div>
     </div>
   );

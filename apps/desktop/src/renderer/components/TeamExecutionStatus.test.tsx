@@ -83,7 +83,7 @@ describe('latestExecutionForWorker', () => {
     });
     expect(latestExecutionForWorker([queued, completed, running], 'worker-1')?.id).toBe('active');
     expect(latestExecutionForWorker([completed, queued], 'worker-1')?.id).toBe('next');
-    expect(describeExecution(queued).waitReasonLabel).toContain('同じWorker');
+    expect(describeExecution(queued).waitReasonLabel).toContain('同じ担当');
     for (const variant of ['canvas', 'list'] as const)
       expect(
         renderToStaticMarkup(<TeamExecutionStatus execution={running} variant={variant} />),
@@ -263,18 +263,18 @@ describe('describeExecution', () => {
       '読み取り専用（依頼どおり）',
     );
     expect(describeExecution(execution({ accessMode: 'workspace-write' })).writeScopeLabel).toBe(
-      'Workspaceへ書き込み（隔離worktreeで変更し、完了後に統合）',
+      '作業フォルダーへ書き込み（別の作業場所で変更し、完了後に統合）',
     );
   });
 
   it('translates a known terminalReason code into Japanese (issue #551)', () => {
     expect(
       describeExecution(execution({ terminalReason: 'heartbeat_timeout' })).terminalReasonLabel,
-    ).toBe('Workerの応答が途絶えたため停止');
+    ).toBe('担当の応答が途絶えたため停止');
     expect(
       describeExecution(execution({ terminalReason: 'worker_reported_failure' }))
         .terminalReasonLabel,
-    ).toBe('Workerが失敗を報告');
+    ).toBe('担当が失敗を報告');
     // Main's own write check (requireWorkspaceWrite) overriding a reported success is a distinct
     // reason from a Worker reporting failure itself (issue #584).
     expect(
@@ -306,7 +306,7 @@ describe('TeamExecutionStatus', () => {
   it('shows the write scope row for both accessMode values (issue #551)', () => {
     for (const [accessMode, expectedText] of [
       ['read-only', '読み取り専用（依頼どおり）'],
-      ['workspace-write', 'Workspaceへ書き込み（隔離worktreeで変更し、完了後に統合）'],
+      ['workspace-write', '作業フォルダーへ書き込み（別の作業場所で変更し、完了後に統合）'],
     ] as const) {
       const row = execution({ accessMode });
       for (const variant of ['canvas', 'list'] as const) {
@@ -391,7 +391,7 @@ describe('TeamExecutionStatus', () => {
       const html = renderToStaticMarkup(
         <TeamExecutionStatus execution={row} variant={variant} onResume={() => undefined} />,
       );
-      expect(html).toContain('1/2 repository統合済み');
+      expect(html).toContain('1/2 リポジトリ統合済み');
       expect(html).toContain('Primary integration failed');
       expect(html).toContain('data-testid="team-integration-resume"');
       expect(html).toContain('統合を再開');
@@ -426,7 +426,7 @@ describe('TeamExecutionStatus', () => {
       const html = renderToStaticMarkup(
         <TeamExecutionStatus execution={reclaimed} variant={variant} />,
       );
-      expect(html).toContain('0/1 repository統合済み');
+      expect(html).toContain('0/1 リポジトリ統合済み');
       expect(html).toContain('片付け済み（統合なし）');
       expect(html).not.toContain('統合・片付け済み');
       expect(html).not.toContain('隔離して要確認');
@@ -442,7 +442,7 @@ describe('TeamExecutionStatus', () => {
         variant="list"
       />,
     );
-    expect(mixed).toContain('1/2 repository統合済み');
+    expect(mixed).toContain('1/2 リポジトリ統合済み');
     expect(mixed).toContain('統合・片付け済み');
     expect(mixed).toContain('隔離して要確認');
     expect(mixed).not.toContain('片付け済み（統合なし）');
@@ -458,7 +458,7 @@ describe('TeamExecutionStatus', () => {
         variant="list"
       />,
     );
-    expect(partlyIntegrated).toContain('1/2 repository統合済み · 隔離して要確認');
+    expect(partlyIntegrated).toContain('1/2 リポジトリ統合済み · 隔離して要確認');
     expect(partlyIntegrated).toContain('統合・片付け済み');
     expect(partlyIntegrated).toContain('片付け済み（統合なし）');
   });
@@ -504,7 +504,7 @@ describe('TeamExecutionStatus', () => {
         const html = renderToStaticMarkup(
           <TeamExecutionStatus execution={cleanupFailed} variant={variant} />,
         );
-        expect(html).toContain('2/2 repository統合済み · 統合後の片付けに失敗');
+        expect(html).toContain('2/2 リポジトリ統合済み · 統合後の片付けに失敗');
         expect(html).toContain('統合済み（片付けに失敗）');
         expect(html).not.toContain('隔離して要確認');
         expect(html).not.toContain('隔離済み');
@@ -517,7 +517,7 @@ describe('TeamExecutionStatus', () => {
           variant="list"
         />,
       );
-      expect(discarded).toContain('1/1 repository統合済み · 統合・片付け済み');
+      expect(discarded).toContain('1/1 リポジトリ統合済み · 統合・片付け済み');
       expect(discarded).not.toContain('片付けに失敗');
 
       // A kept worktree that never integrated still needs review, next to one that did.
@@ -530,7 +530,7 @@ describe('TeamExecutionStatus', () => {
           variant="list"
         />,
       );
-      expect(mixed).toContain('1/2 repository統合済み · 隔離して要確認');
+      expect(mixed).toContain('1/2 リポジトリ統合済み · 隔離して要確認');
       expect(mixed).toContain('統合済み（片付けに失敗）');
       expect(mixed).toContain('隔離済み');
     });
@@ -545,7 +545,9 @@ describe('TeamExecutionStatus', () => {
           submodules: false,
         }).replace(`${EXECUTION_STATE_LABELS.completed} · `, '');
       expect(listed('confirmed')).toBe('統合済み（片付けに失敗）');
-      expect(listed('unconfirmed')).toBe('統合を確認できません（Workspaceの履歴に見つかりません）');
+      expect(listed('unconfirmed')).toBe(
+        '統合を確認できません（作業フォルダーの履歴に見つかりません）',
+      );
       // The record keeps the integrated HEAD, but the Workspace history no longer has it (e.g. a
       // failed revalidation quarantined it): the card says what the retained worktree list says.
       const unconfirmed = row([kept], [{ repositoryOrdinal: 1, integration: 'unconfirmed' }]);
@@ -553,7 +555,7 @@ describe('TeamExecutionStatus', () => {
         const html = renderToStaticMarkup(
           <TeamExecutionStatus execution={unconfirmed} variant={variant} />,
         );
-        expect(html).toContain('0/1 repository統合済み · 統合を確認できません');
+        expect(html).toContain('0/1 リポジトリ統合済み · 統合を確認できません');
         expect(html).toContain(listed('unconfirmed'));
         expect(html).not.toContain('統合済み（片付けに失敗）');
         expect(html).not.toContain('統合後の片付けに失敗');
@@ -562,7 +564,7 @@ describe('TeamExecutionStatus', () => {
       const confirmed = renderToStaticMarkup(
         <TeamExecutionStatus execution={row([kept])} variant="list" />,
       );
-      expect(confirmed).toContain('1/1 repository統合済み · 統合後の片付けに失敗');
+      expect(confirmed).toContain('1/1 リポジトリ統合済み · 統合後の片付けに失敗');
       expect(confirmed).toContain(listed('confirmed'));
 
       // Main has not checked it yet: neither integrated nor missing, only being checked.
@@ -571,7 +573,7 @@ describe('TeamExecutionStatus', () => {
         const html = renderToStaticMarkup(
           <TeamExecutionStatus execution={checking} variant="list" />,
         );
-        expect(html).toContain('0/1 repository統合済み · 統合を確認中');
+        expect(html).toContain('0/1 リポジトリ統合済み · 統合を確認中');
         expect(html).not.toContain('統合済み（片付けに失敗）');
         expect(html).not.toContain('統合を確認できません');
       }
@@ -590,9 +592,9 @@ describe('TeamExecutionStatus', () => {
           variant="list"
         />,
       );
-      expect(mixed).toContain('1/2 repository統合済み · 統合を確認できません');
+      expect(mixed).toContain('1/2 リポジトリ統合済み · 統合を確認できません');
       expect(mixed).toContain('統合済み（片付けに失敗）');
-      expect(mixed).toContain('統合を確認できません（Workspaceの履歴に見つかりません）');
+      expect(mixed).toContain('統合を確認できません（作業フォルダーの履歴に見つかりません）');
     });
   });
 
@@ -640,7 +642,7 @@ describe('TeamExecutionStatus', () => {
       <TeamExecutionStatus execution={worker} variant="canvas" onResume={() => undefined} />,
     );
     expect(html).toContain('data-testid="team-worker-resume"');
-    expect(html).toContain('Workerを再開');
+    expect(html).toContain('担当を再開');
   });
 
   // issue #571: a hand-written renderer type omitted `waiting_integration` from `TeamExecutionIsolation`,
@@ -684,10 +686,10 @@ describe('TeamExecutionStatus', () => {
           <TeamExecutionStatus execution={row} variant={variant} />,
         );
         expect(html).toContain('data-testid="team-execution-isolation"');
-        expect(html).toContain('0/1 repository統合済み · 統合の順番待ち');
+        expect(html).toContain('0/1 リポジトリ統合済み · 統合の順番待ち');
         // The bug rendered this row's value as nothing at all — assert against that shape directly,
         // not just for the presence of the label above.
-        expect(html).not.toMatch(/repository統合済み\s*·\s*<\/span>/);
+        expect(html).not.toMatch(/リポジトリ統合済み\s*·\s*<\/span>/);
       }
     });
 
@@ -711,7 +713,7 @@ describe('TeamExecutionStatus', () => {
           }),
         });
         const html = renderToStaticMarkup(<TeamExecutionStatus execution={row} variant="list" />);
-        expect(html).not.toMatch(/repository統合済み\s*·\s*<\/span>/);
+        expect(html).not.toMatch(/リポジトリ統合済み\s*·\s*<\/span>/);
       }
     });
 
@@ -835,7 +837,7 @@ describe('TeamExecutionStatus', () => {
         <TeamExecutionStatus execution={row} variant={variant} onResume={() => undefined} />,
       );
       expect(html).toContain('data-testid="team-worker-resume"');
-      expect(html).toContain('Workerを再開');
+      expect(html).toContain('担当を再開');
       expect(html).toContain('再開待ち');
     }
   });
@@ -854,7 +856,7 @@ describe('TeamExecutionStatus', () => {
           variant="list"
         />,
       );
-      expect(html).toContain('Connectionの同時実行上限');
+      expect(html).toContain('接続先の同時実行上限');
       expect(html).toContain(formatClockTime('2026-07-28T02:30:00.000Z'));
       expect(html).toContain('Codex CLI');
     },
@@ -907,7 +909,7 @@ describe('TeamExecutionStatus', () => {
     expect(html).not.toContain('<button');
     // The summary carries the same facts as the visible rows, in words.
     expect(html).toContain('実行状態 レート制限待ち');
-    expect(html).toContain('Provider rate limit');
+    expect(html).toContain('接続先の利用制限');
   });
 
   it('renders the same execution facts on Canvas and List', () => {
