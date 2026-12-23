@@ -272,8 +272,11 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
 
     it('「上げて続ける」で 1 件目を続けている間に「ここで終える」を押した工程は動かない', async () => {
       const f = await limitedTeam({ workers: 2, team: { tokens: 500 } });
-      const { first: later, second: earlier } = await startGraph(f, 'read-only', true);
-      const [laterWorker, earlierWorker] = f.workers as [string, string];
+      await startGraph(f, 'read-only', true);
+      // 続ける順番は一覧の順。同じ時刻に作った工程の並びは決まっていないので、実際の順番を読む。
+      const [ahead, behind] = f.persistence.listTeamExecutions(f.teamId);
+      const { id: earlier, assigneeAgentId: earlierWorker } = ahead!;
+      const { id: later, assigneeAgentId: laterWorker } = behind!;
       await soon(() => expect(f.workers.every((id) => f.runtime.isRunning(id))).toBe(true));
       const unsettled = new Set(f.workers);
       Object.assign(f.runtime, { hasUnsettledTurn: (id: string) => unsettled.has(id) });
