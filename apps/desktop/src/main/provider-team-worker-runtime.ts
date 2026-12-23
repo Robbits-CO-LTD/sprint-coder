@@ -60,6 +60,7 @@ import {
 import { ProviderStreamBudget } from './provider-stream-budget';
 import { providerMessagesForEgressPolicy } from './provider-egress';
 import { readWorkerCriteriaReport, workerCriteriaPrompt } from './team-worker-criteria';
+import { mergeProviderUsage } from './worker-usage';
 
 export type ProviderTeamWorkerRuntimeDeps = Readonly<{
   fallback: TeamWorkerRuntime;
@@ -258,6 +259,12 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
     let providerCallCount = 0;
     let toolCallCount = 0;
     let finished = false;
+    const reportUsage = (): void =>
+      input.onEvent?.({
+        type: 'usage',
+        toolCalls: toolCallCount,
+        ...(providerUsage === undefined ? {} : { providerUsage }),
+      });
     // The output of the round that ended without a tool call: the Worker's final answer.
     let finalRound: readonly string[] = [];
     let reportCursorValue = 0;
@@ -448,9 +455,10 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
               input.onEvent?.({ type: 'reasoningPresence', active: true });
             }
           } else if (event.type === 'resolution') resolution = event.resolution;
-          else if (event.type === 'usage')
+          else if (event.type === 'usage') {
             providerUsage = mergeProviderUsage(providerUsage, event.usage);
-          else if (event.type === 'error') {
+            reportUsage();
+          } else if (event.type === 'error') {
             if (event.error.category === 'rate_limited')
               throw new ProviderRateLimitedError(event.error.message, event.error.retryAfterMs);
             throw new Error(event.error.message);
@@ -466,6 +474,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
             });
           } else if (event.type === 'completed') {
             completed = true;
+            reportUsage();
             break;
           }
         }
@@ -490,6 +499,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
         for (const toolCall of roundToolCalls) {
           controller.signal.throwIfAborted();
           toolCallCount += 1;
+          reportUsage();
           input.onEvent?.({
             type: 'activity',
             phase: 'executing',
@@ -695,39 +705,6 @@ async function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T
 function providerCallExecutionId(executionId: string, ordinal: number): string {
   const suffix = `:provider-call:${ordinal}`;
   return `${executionId.slice(0, 256 - suffix.length)}${suffix}`;
-}
-
-function mergeProviderUsage(
-  current: NormalizedProviderUsage | undefined,
-  next: NormalizedProviderUsage,
-): NormalizedProviderUsage {
-  if (current === undefined) return next;
-  return {
-    inputTokens: addNullable(current.inputTokens, next.inputTokens),
-    outputTokens: addNullable(current.outputTokens, next.outputTokens),
-    cacheReadTokens: addNullable(current.cacheReadTokens, next.cacheReadTokens),
-    cacheWriteTokens: addNullable(current.cacheWriteTokens, next.cacheWriteTokens),
-    reasoningTokens: addNullable(current.reasoningTokens, next.reasoningTokens),
-    providerCost:
-      current.providerCost !== null &&
-      next.providerCost !== null &&
-      current.providerCost.currency === next.providerCost.currency
-        ? {
-            amount: current.providerCost.amount + next.providerCost.amount,
-            currency: current.providerCost.currency,
-          }
-        : (current.providerCost ?? next.providerCost),
-    source:
-      current.source === 'unknown'
-        ? next.source
-        : next.source === 'unknown' || current.source === next.source
-          ? current.source
-          : 'runtime_observed',
-  };
-}
-
-function addNullable(left: number | null, right: number | null): number | null {
-  return left === null && right === null ? null : (left ?? 0) + (right ?? 0);
 }
 
 function workerPrompt(

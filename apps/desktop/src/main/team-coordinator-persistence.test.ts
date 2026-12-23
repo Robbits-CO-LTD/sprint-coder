@@ -232,7 +232,8 @@ if (runsWithElectronAbi)
 
       expect(persistence.getTeamUsageTotals(teamId)).toEqual({
         costCents: 80,
-        tokens: 400,
+        // Reserved for the Worker alone here, so it is no part of the Team's own amount.
+        tokens: 0,
         timeMs: 200,
         toolCalls: 0,
       });
@@ -691,13 +692,8 @@ if (runsWithElectronAbi)
         });
         budget.settle({ costCents: 0, tokens: 7 });
         const usage = { costCents: 0, tokens: 7, timeMs: 60_000, toolCalls: 10 };
-        // The existing Team total aggregates both its team and worker reservation rows.
-        expect(persistence.getTeamUsageTotals(teamId)).toEqual({
-          costCents: 0,
-          tokens: 14,
-          timeMs: 120_000,
-          toolCalls: 20,
-        });
+        // The same amount is reserved for the Team and for the Worker, and counts once.
+        expect(persistence.getTeamUsageTotals(teamId)).toEqual(usage);
         expect(statusFor(persistence, teamId, 'team', 'tokens').committed).toBe(7);
         expect(persistence.getWorkerUsageTotals(workerId)).toEqual(usage);
         budget.release();
@@ -791,7 +787,7 @@ if (runsWithElectronAbi)
         first.settle({ tokens: 3 });
         expect(statusFor(persistence, teamId, 'team', 'tokens').reserved).toBe(20_000);
         second.release();
-        expect(persistence.getTeamUsageTotals(teamId).tokens).toBe(6);
+        expect(persistence.getTeamUsageTotals(teamId).tokens).toBe(3);
         expect(statusFor(persistence, teamId, 'team', 'tokens').committed).toBe(3);
         expect(persistence.getWorkerUsageTotals(workerId).tokens).toBe(3);
         expect(

@@ -15,7 +15,11 @@ import {
   type ProviderTeamWorkerRuntimeDeps,
 } from './provider-team-worker-runtime';
 import { SCREENSHOT_PICTURE_UNAVAILABLE } from './desktop-control-screenshot';
-import { WorkerEgressDeniedError, type TeamCoordinator } from './team-coordinator';
+import {
+  WorkerEgressDeniedError,
+  type TeamCoordinator,
+  type WorkerActivityEvent,
+} from './team-coordinator';
 import { executeTeamTool } from './team-tools';
 import { normalizeGeminiContentStream } from './gemini-content-stream';
 
@@ -640,6 +644,68 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
       (requests[0] as { messages: Array<{ content: string }> }).messages.at(-1)?.content,
     ).toContain('この内容を取得し直すためにTeamツールを呼ぶ必要はありません。');
   });
+
+  it.each([false, true])(
+    'reports the usage of every round as it goes, a failed run included (fails: %s)',
+    async (fails) => {
+      const usage = (inputTokens: number) => ({
+        type: 'usage' as const,
+        usage: {
+          inputTokens,
+          outputTokens: 1,
+          cacheReadTokens: null,
+          cacheWriteTokens: null,
+          reasoningTokens: null,
+          providerCost: null,
+          source: 'provider_api' as const,
+        },
+      });
+      let round = 0;
+      const adapter = controlledProviderAdapter(
+        {
+          verify: vi.fn(),
+          listModels: vi.fn(),
+          cancel: vi.fn(),
+          async *execute() {
+            round += 1;
+            if (round === 1) {
+              yield { type: 'tool_call', callId: 'one', name: 'team_send_message', input: {} };
+              yield usage(10);
+              yield { type: 'completed', stopReason: 'tool_calls' };
+              return;
+            }
+            yield usage(30);
+            if (fails) throw new Error('connection lost');
+            yield { type: 'output_delta', text: '完了' };
+            yield { type: 'completed', stopReason: 'completed' };
+          },
+        },
+        {
+          workerTools: [
+            { name: 'team_send_message', description: 'send', inputSchema: { type: 'object' } },
+          ],
+          executeManagerTool: vi.fn(async () => ({ ok: true })),
+        },
+      );
+      const seen: WorkerActivityEvent[] = [];
+      const outcome = await adapter
+        .execute({
+          worker: providerWorker(),
+          envelope,
+          content: '調査',
+          onEvent: (event) => {
+            if (event.type === 'usage') seen.push(event);
+          },
+        })
+        .catch((error: unknown) => error);
+      expect(seen.at(-1)).toMatchObject({
+        toolCalls: 1,
+        providerUsage: { inputTokens: 40, outputTokens: 2, cacheReadTokens: null },
+      });
+      if (fails) expect(outcome).toBeInstanceOf(Error);
+      else expect(outcome).toMatchObject({ usage: { tokens: 42, toolCalls: 1 } });
+    },
+  );
 
   it('asks an external Worker for a per-criterion report and returns it', async () => {
     const prompts: string[] = [];

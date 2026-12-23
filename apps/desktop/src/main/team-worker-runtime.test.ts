@@ -35,6 +35,7 @@ const runtimeHostMock = vi.hoisted(() => ({
       defer?: boolean;
       emitOperation?: boolean;
       emitReadOperation?: boolean;
+      events?: Array<Record<string, unknown>>;
       diagnostic?: unknown;
     }
   >(),
@@ -100,6 +101,7 @@ vi.mock('./runtime-host', () => ({
             label: 'Claude tool call started (Read)',
             sideEffect: false,
           });
+        for (const event of failure.events ?? []) this.onEvent(taskId, turnId, event);
         if (failure.defer === true)
           queueMicrotask(() => this.onFailure(taskId, turnId, failure, failure.diagnostic));
         else this.onFailure(taskId, turnId, failure, failure.diagnostic);
@@ -148,6 +150,8 @@ import {
   WorkerRuntimeExitUnconfirmedError,
   WorkerRuntimeFailureError,
   runtimeStopConfirmed,
+  type WorkerActivityEvent,
+  type WorkerRuntimeResult,
 } from './team-coordinator';
 import type { RuntimeTeamMcpOption, RuntimeWorkspaceSet } from '../runtime-host/protocol';
 import { runtimeWorkspaceSetFromLegacyPath } from '../runtime-host/protocol';
@@ -362,6 +366,85 @@ describe('RuntimeHostTeamWorkerRuntime Manager MCP', () => {
     expect(releaseTeamMcp).toHaveBeenCalledTimes(2);
     expect(availability.isAvailable('claude', Date.parse('2099-08-10T01:59:59.000Z'))).toBe(false);
     expect(availability.isAvailable('claude', Date.parse('2099-08-10T02:00:00.000Z'))).toBe(true);
+  });
+
+  describe('the usage a run was seen to take', () => {
+    const usage = (inputTokens: number, outputTokens: number) => ({
+      type: 'usage',
+      usage: {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        reasoningTokens: null,
+        providerCost: null,
+        source: 'runtime_observed',
+      },
+    });
+    const tool = { type: 'operation', phase: 'tool_call_start', label: 'tool', sideEffect: false };
+    const toolEnd = { ...tool, phase: 'tool_call_end' };
+    const run = async (choices: ReturnType<TeamWorkerRuntimeDeps['selectRuntimes']>) => {
+      const seen: Array<Extract<WorkerActivityEvent, { type: 'usage' }>> = [];
+      const outcome = await runtime({ selectRuntimes: () => choices })
+        .execute({
+          worker: worker(false),
+          envelope: { ...envelope, targetAgentId: 'worker-1' },
+          content: '調査',
+          onEvent: (event) => {
+            if (event.type === 'usage') seen.push(event);
+          },
+        })
+        .catch((error: unknown) => error as Error);
+      return { last: seen.at(-1), outcome };
+    };
+
+    it('takes the last total and counts the tools, and leaves the settled amount as it was', async () => {
+      runtimeHostMock.stream = [
+        tool,
+        usage(5_000_000, 10),
+        toolEnd,
+        tool,
+        usage(9_000_000, 40),
+        { type: 'delta', delta: '完了' },
+      ];
+      const { last, outcome } = await run([{ kind: 'codex', model: 'gpt-test' }]);
+      expect(last).toMatchObject({
+        toolCalls: 2,
+        providerUsage: { inputTokens: 9_000_000, outputTokens: 40, cacheReadTokens: null },
+      });
+      const settled = (outcome as WorkerRuntimeResult).usage!;
+      // Still the text estimate and no tool count: the limits must not see the real amounts yet.
+      expect(settled).toMatchObject({ costCents: 0, toolCalls: 0 });
+      expect(settled.tokens).toBeLessThan(5_000);
+      expect(outcome).not.toHaveProperty('providerUsage');
+    });
+
+    it('keeps what a failed run took, and adds the runtime that took over', async () => {
+      runtimeHostMock.failures.set('claude', {
+        code: 'RUNTIME_RATE_LIMIT',
+        userMessage: 'limit',
+        retryable: false,
+        events: [usage(100, 1), tool],
+      });
+      const failed = await run([{ kind: 'claude', model: 'claude-opus-5' }]);
+      expect(failed.outcome).toBeInstanceOf(Error);
+      expect(failed.last).toMatchObject({ toolCalls: 1, providerUsage: { inputTokens: 100 } });
+
+      runtimeHostMock.stream = [tool, usage(7, 2), { type: 'delta', delta: '完了' }];
+      const took = await run([
+        { kind: 'claude', model: 'claude-opus-5' },
+        { kind: 'codex', model: 'gpt-test' },
+      ]);
+      expect(took.last).toMatchObject({
+        toolCalls: 2,
+        providerUsage: { inputTokens: 107, outputTokens: 3 },
+      });
+    });
+
+    it('names no tokens for a CLI that reported none', async () => {
+      const { last } = await run([{ kind: 'grok', model: 'grok-test' }]);
+      expect(last).toEqual({ type: 'usage', toolCalls: 0 });
+    });
   });
 
   it('does not cool down Grok or switch runtimes when the balance is exhausted', async () => {

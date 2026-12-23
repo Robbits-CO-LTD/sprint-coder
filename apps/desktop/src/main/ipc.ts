@@ -5930,6 +5930,8 @@ export class IpcRouter {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    // Before anything below can fail, and again once the Workers can report no more.
+    this.teamCoordinator.saveRunningUsage();
     this.teamAutoContinue?.dispose();
     this.settingsProposals?.dispose();
     let streamingFailure: { cause: unknown } | undefined;
@@ -5964,6 +5966,7 @@ export class IpcRouter {
     this.taskTitleRuntimes.dispose();
     this.codexRuntime.dispose();
     this.teamWorkerRuntime.dispose();
+    this.teamCoordinator.saveRunningUsage();
     await this.compatibleRuntime.dispose();
     await Promise.all(this.externalAcpRuntimes.map((runtime) => runtime.dispose()));
     this.claudeRuntime.dispose();
@@ -12947,7 +12950,7 @@ export class IpcRouter {
       .run(taskId, async () => {
         if (this.canceledRuntimeTurns.has(turnId)) return;
         if (this.turnRuntimes.get(turnId) !== kind) return;
-        if (runtimeEvent.type === 'heartbeat') return;
+        if (runtimeEvent.type === 'heartbeat' || runtimeEvent.type === 'usage') return;
         if (runtimeEvent.type === 'quiet') {
           this.pushRuntimeStatus({
             kind,
