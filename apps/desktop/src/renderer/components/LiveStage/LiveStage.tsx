@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent, ReactNode, RefObject } from 'react';
 import './live-stage.css';
 import { ApprovalCard } from '../ApprovalCard';
@@ -45,17 +45,20 @@ import {
   laneRowHeight,
   laneStatusText,
   laneTimeText,
+  REDONE_SHORT_TEXT,
+  redoneText,
   shortfallText,
   spanText,
   splitPath,
   stageAxisEnd,
   stageFileGroups,
   stageInViewOrder,
+  stageRedone,
   stageShortfall,
   stageSkyLight,
   unnamedFilesText,
 } from '../../lib/live-stage-view';
-import type { PendingFollowUp } from '../../lib/live-stage-view';
+import type { PendingFollowUp, StageRedone } from '../../lib/live-stage-view';
 import {
   QUIET_TURN_ANNOUNCEMENT,
   QUIET_WORKER_ANNOUNCEMENT,
@@ -110,6 +113,8 @@ export type LiveStageProps = {
   stale?: boolean | undefined;
   /** Asks for the Team's updates again. */
   onRefresh?: (() => void) | undefined;
+  /** What is asked for again: every 取り直す with the same key is one asking. */
+  refreshKey?: string | undefined;
   /** Back to the conversation. */
   onBack: () => void;
   /** Back to the conversation, ready to write the next request. */
@@ -271,26 +276,46 @@ function measureStage(root: HTMLElement): StageGeometry {
 /** How long 取り直す says that it is asking, before it offers to ask once more. */
 const REFRESH_WAIT_MS = 4_000;
 
+/** When 取り直す was last pressed, by what is being asked for (a Task). */
+const refreshAskedAt = new Map<string, number>();
+
+/** Updates came back: nothing is being asked for any more. */
+export function forgetRefreshAsk(shareKey: string): void {
+  refreshAskedAt.delete(shareKey);
+}
+
 /**
  * 取り直す. Updates that come back take the whole notice away; until then nothing on screen would
  * say that the press was taken, so the button says that it is asking. Still here after a while,
- * it offers to ask once more.
+ * it offers to ask once more. Buttons with the same `shareKey` are one asking: the way in and the
+ * stage take each other's place, and a second press there would drop the answer on its way.
  */
 export function RefreshButton({
   onRefresh,
   className,
   testId,
+  shareKey,
 }: {
   onRefresh: () => void;
   className: string;
   testId: string;
+  shareKey?: string | undefined;
 }) {
-  const [asked, setAsked] = useState<'no' | 'asking' | 'unanswered'>('no');
+  const [askedAt, setAskedAt] = useState<number | null>(() =>
+    shareKey === undefined ? null : (refreshAskedAt.get(shareKey) ?? null),
+  );
+  const [waited, setWaited] = useState(
+    () => askedAt !== null && Date.now() - askedAt >= REFRESH_WAIT_MS,
+  );
   useEffect(() => {
-    if (asked !== 'asking') return;
-    const timer = setTimeout(() => setAsked('unanswered'), REFRESH_WAIT_MS);
+    if (askedAt === null || waited) return;
+    const timer = setTimeout(
+      () => setWaited(true),
+      Math.max(0, askedAt + REFRESH_WAIT_MS - Date.now()),
+    );
     return () => clearTimeout(timer);
-  }, [asked]);
+  }, [askedAt, waited]);
+  const asked = askedAt === null ? 'no' : waited ? 'unanswered' : 'asking';
   return (
     <button
       type="button"
@@ -300,7 +325,10 @@ export function RefreshButton({
       aria-busy={asked === 'asking'}
       onClick={() => {
         if (asked === 'asking') return;
-        setAsked('asking');
+        const now = Date.now();
+        if (shareKey !== undefined) refreshAskedAt.set(shareKey, now);
+        setAskedAt(now);
+        setWaited(false);
         onRefresh();
       }}
     >
@@ -462,6 +490,7 @@ export function LiveStage(props: LiveStageProps) {
                     className="ls-btn"
                     testId="live-stage-refresh"
                     onRefresh={props.onRefresh}
+                    shareKey={props.refreshKey}
                   />
                 )}
               </div>
@@ -660,7 +689,16 @@ function FlowView({
   const ticksRef = useRef<HTMLDivElement>(null);
   const ticksWidth = useElementSize(ticksRef, mode).width;
   // Before the track is measured, a width any window has room for.
-  const labels = start === null ? [] : axisLabels(start, axisEnd, ticksWidth || 240);
+  // Only work that goes on has a present; work that is over has an end, where one is recorded.
+  const endWord = isLivePhase(stage.phase)
+    ? 'いま'
+    : stage.endedAt !== null && pending === null
+      ? '終了'
+      : '';
+  const labels = start === null ? [] : axisLabels(start, axisEnd, ticksWidth || 240, endWord);
+  // The canvas measures the rows to draw each line in its own: a new height of the rows, or the
+  // rows coming into view, is measured again.
+  useLayoutEffect(() => onLayout(), [mode, rowHeight, onLayout]);
   // The lane silent the longest speaks for all of them at the top; each silent lane says so itself.
   // A lane waiting on an approval is waiting on the person: that is what its row says.
   const silentSince = useCallback(
@@ -693,7 +731,9 @@ function FlowView({
             stallStop,
           );
   const active = stage.lanes.length > 1 && ended === null ? activeLanesText(stage) : '';
-  const gone = stage.artifacts.filter(({ deleted }) => deleted === true).length;
+  const gone = new Set(
+    stage.artifacts.flatMap((item) => (item.deleted && !item.unmerged ? [item.label] : [])),
+  ).size;
   const announcement =
     (ended !== null
       ? `${ended.word}。`
@@ -1008,6 +1048,7 @@ function FlowView({
                       name={names.get(lane.id) ?? lane.name}
                       model={laneModelText(lane)}
                       status={lane.status}
+                      redone={lane.status === 'failed' && lane.redone !== undefined}
                       statusText={laneStatusText(lane, waitingLanes.has(lane.id))}
                       timeText={laneTimeText(lane, axisEnd)}
                       quiet={ended === null ? quietText(silentSince(lane), now) : ''}
@@ -1111,6 +1152,7 @@ const LaneRow = memo(function LaneRow({
   name,
   model,
   status,
+  redone,
   statusText,
   timeText,
   quiet,
@@ -1124,6 +1166,8 @@ const LaneRow = memo(function LaneRow({
   name: string;
   model: string;
   status: LiveStageLane['status'];
+  /** Failed, and its work finished by a later Worker: said, and not drawn as something left. */
+  redone: boolean;
   statusText: string;
   timeText: string;
   /** Says the lane has been silent, and for how long. Empty while it responds. */
@@ -1138,7 +1182,7 @@ const LaneRow = memo(function LaneRow({
     <li>
       <button
         type="button"
-        className={`ls-row is-${status ?? 'unknown'}${tall ? ' is-tall' : ''}${quiet === '' ? '' : ' is-quiet'}`}
+        className={`ls-row is-${status ?? 'unknown'}${redone ? ' is-redone' : ''}${tall ? ' is-tall' : ''}${quiet === '' ? '' : ' is-quiet'}`}
         data-stage-row
         aria-expanded={open}
         onClick={() => onToggle(id)}
@@ -1164,9 +1208,12 @@ const LaneRow = memo(function LaneRow({
   );
 });
 
+/** Said of a changed file that the records say never reached the workspace. */
+const UNMERGED_TEXT = '未反映';
+
 function artifactWord(artifact: LiveStageArtifact): string {
   return artifact.kind === 'file'
-    ? fileWord(artifact)
+    ? `${fileWord(artifact)}${artifact.unmerged ? `（${UNMERGED_TEXT}）` : ''}`
     : artifact.kind === 'check'
       ? '実行したコマンド'
       : '画像';
@@ -1404,7 +1451,12 @@ function Stats({ stage, axisEnd }: { stage: LiveStageState; axisEnd: number }) {
       )}
       <div>
         <dt>変わったファイル</dt>
-        <dd>{amountText(counts.files, filesAtLeast(stage))}</dd>
+        <dd>
+          {amountText(counts.files, filesAtLeast(stage))}
+          {counts.filesUnmerged !== undefined && (
+            <small>未反映 {counts.filesUnmerged}件は数えていません</small>
+          )}
+        </dd>
       </div>
       {counts.images > 0 && (
         <div>
@@ -1488,7 +1540,13 @@ function FileGroups({
               <ul>
                 {files.slice(-limit).map((file) => {
                   const path = splitPath(file.label);
-                  const under = [file.deleted ? '削除' : '', path.dir].filter(Boolean).join(' · ');
+                  const under = [
+                    file.unmerged ? UNMERGED_TEXT : '',
+                    file.deleted ? '削除' : '',
+                    path.dir,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
                   return (
                     <li
                       key={file.id}
@@ -1543,8 +1601,11 @@ function DoneView({
   const shownCommands = commands.slice(0, 5);
   const shortfall = stageShortfall(stage);
   const short = shortfall === null ? '' : shortfallText(shortfall);
+  const redone = stageRedone(stage);
   const nothingMade =
-    stage.counts.files === 0 && stage.unnamedFiles.length === 0 && allImages.length === 0;
+    !stage.artifacts.some(({ kind }) => kind === 'file') &&
+    stage.unnamedFiles.length === 0 &&
+    allImages.length === 0;
   // The Workers that fell short lead the list, so none of them is cut off its end.
   const crew = useMemo(
     () =>
@@ -1558,6 +1619,7 @@ function DoneView({
     <div className="ls-view ls-done">
       <p className="sr-only" role="status">
         {shortfall === null ? '完了しました。' : `終了しました。${short}。`}
+        {redone.length > 0 && `${redoneText(redone)}。`}
       </p>
       <header className="ls-head" data-stage-text>
         <div className="ls-head-row">
@@ -1581,6 +1643,7 @@ function DoneView({
             {short}。くわしい内容は会話に残っています。
           </p>
         )}
+        <RedoneNote redone={redone} names={names} />
         <Stats stage={stage} axisEnd={axisEnd} />
       </header>
       {/* What was made is the subject of this view: the images largest, then each lane's files. */}
@@ -1636,11 +1699,18 @@ function DoneView({
           <ul className={`ls-crew${crew.length > 4 ? ' is-two' : ''}`}>
             {crew.map((lane) => {
               const name = names.get(lane.id) ?? lane.name;
+              // Failed, and made good by a later Worker: not the red of something left undone.
+              const redone = lane.status === 'failed' && lane.redone !== undefined;
               return (
-                <li key={lane.id} title={[name, laneModelText(lane)].filter(Boolean).join(' · ')}>
+                <li
+                  key={lane.id}
+                  title={[name, redone ? laneStatusText(lane, false) : '', laneModelText(lane)]
+                    .filter(Boolean)
+                    .join(' · ')}
+                >
                   <b>{name}</b>
-                  <em className={`is-${lane.status ?? 'unknown'}`}>
-                    {laneStatusText(lane, false)}
+                  <em className={`is-${redone ? 'redone' : (lane.status ?? 'unknown')}`}>
+                    {redone ? REDONE_SHORT_TEXT : laneStatusText(lane, false)}
                   </em>
                   {lane.startedAt !== null && lane.endedAt !== null && (
                     <small>{spanText(lane.endedAt - lane.startedAt)}</small>
@@ -1669,6 +1739,31 @@ function DoneView({
   );
 }
 
+/**
+ * `失敗 1（やり直して完了）：A → B`: the Workers that failed and whose work a later one finished.
+ * Said calmly, beside what is complete: it is a record, not something left to do.
+ */
+function RedoneNote({
+  redone,
+  names,
+  fact = false,
+}: {
+  redone: readonly StageRedone[];
+  names: ReadonlyMap<string, string>;
+  fact?: boolean;
+}) {
+  if (redone.length === 0) return null;
+  const name = (lane: LiveStageLane) => names.get(lane.id) ?? lane.name;
+  return (
+    <p className={fact ? 'ls-fact' : 'ls-sub'} data-testid="live-stage-redone">
+      {redoneText(redone)}：
+      {redone
+        .map(({ lane, by }) => (by === null ? name(lane) : `${name(lane)} → ${name(by)}`))
+        .join('、')}
+    </p>
+  );
+}
+
 function StoppedView({
   stage,
   onBack,
@@ -1689,10 +1784,16 @@ function StoppedView({
   const leaderFailed = stage.lanes.some(
     ({ role, status }) => role === 'leader' && status === 'failed',
   );
+  // A Worker that failed and whose work a later one finished left nothing undone: it is said
+  // under its own words, and is neither a reason nor a place where the work stopped.
+  const redone = stageRedone(stage);
   const failedWorkers = stage.lanes.filter(
-    ({ role, status }) => role !== 'leader' && status === 'failed',
+    ({ role, status, redone: made }) =>
+      role !== 'leader' && status === 'failed' && made === undefined,
   );
-  const rest = stage.lanes.filter(({ status }) => status !== 'completed');
+  const rest = stage.lanes.filter(
+    ({ status, redone: made }) => status !== 'completed' && made === undefined,
+  );
   const commands = stage.artifacts
     .filter(({ kind }) => kind === 'check')
     .slice(-5)
@@ -1764,6 +1865,7 @@ function StoppedView({
                   {failedWorkers.map((lane) => names.get(lane.id) ?? lane.name).join('、')}
                 </p>
               )}
+              <RedoneNote redone={redone} names={names} fact />
               <p className="ls-fact">くわしい内容は会話に残っています。</p>
             </>
           ) : (

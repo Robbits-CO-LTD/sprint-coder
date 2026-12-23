@@ -99,6 +99,12 @@
   width: max-content;
   max-width: min(480px, calc(100% - 36px));
 }
+/* 手前 (stage-graph.css) stands at the same corner: with it there, the notices stand above it,
+   and both can be pressed. `:where` keeps the rule as light as the one above, so that on a narrow
+   stage, where they stand in the flow, the rule for that still holds. */
+:where(.live-stage:has(.sg-more.is-left)) .ls-bars.is-over-picture {
+  bottom: 82px;
+}
 .live-stage .ls-error {
   display: flex;
   flex: none;
@@ -581,6 +587,10 @@
 .ls-row.is-failed .ls-now em {
   color: var(--ls-ng);
 }
+/* A failure a later Worker made good is on record, and is not the red of work left undone. */
+.ls-row.is-failed.is-redone .ls-now em {
+  color: var(--ls-mute);
+}
 .ls-row.is-quiet .ls-now em {
   margin-right: 0;
   color: var(--ls-wait);
@@ -716,6 +726,8 @@
   overflow: hidden auto;
   scrollbar-color: var(--ls-line2) transparent;
   scrollbar-width: thin;
+  /* An approval card is measured against the panel's own height (see .ls-approval below). */
+  container: ls-side / size;
 }
 .is-beside .ls-side {
   margin: 8px 4px 0 0;
@@ -762,6 +774,76 @@
 }
 .ls-approvals > h3 {
   margin-bottom: 4px;
+}
+/* A card is never taller than the panel shows at once: who asks, the heading and the answers stay
+   where they are, and only what the card says about the call moves between them. So the answers
+   of a long command are in sight without sending the panel down, and all of the command can still
+   be read. 76px is what stands around a card in the panel: the count above it and the edges. */
+.ls-approval .approval-card {
+  --ls-card-room: calc(100cqh - 76px);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  max-height: max(260px, var(--ls-card-room));
+  /* The last resort: what cannot move takes more than the card has. Nothing is drawn over the
+     card below, and every answer can still be brought into sight. */
+  overflow: hidden auto;
+}
+/* Over the picture a card leaves the lower part of what it lies on in sight. */
+.is-over .ls-approval .approval-card {
+  --ls-card-room: min(100cqh - 76px, 76cqh);
+}
+/* With more than one, the top of the next card shows under the first: there is more to answer. */
+.ls-approvals:has(.ls-approval + .ls-approval) .approval-card {
+  max-height: max(260px, var(--ls-card-room) - 52px);
+}
+.ls-approval .approval-card > * {
+  flex: none;
+}
+.ls-approval .approval-card > .approval-card__body {
+  flex: 0 1 auto;
+  /* A few lines at least, or all of it when it is shorter: never squeezed out of sight. */
+  min-height: calc-size(max-content, min(size, 84px));
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-color: var(--ls-line2) transparent;
+  scrollbar-width: thin;
+}
+/* The answers to a question are what there is to read: they get all the room there is. */
+.ls-approval .approval-card:has(> [data-answers='choices']) {
+  --ls-card-room: calc(100cqh - 24px);
+}
+.ls-approval .approval-card:has(> [data-answers='choices']) > .approval-card__body {
+  min-height: calc-size(max-content, min(size, 40px));
+}
+/* A low panel: the answers stand in one row, and the lines they give up go to the call. */
+@container ls-side (max-height: 520px) {
+  .live-stage .ls-approval .approval-card__actions:not([data-answers='choices']) {
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .live-stage .ls-approval .approval-card__actions:not([data-answers='choices']) button {
+    min-height: 34px;
+    padding: 0 6px;
+    font-size: 13px;
+  }
+}
+/* Marked by the card only while it has more than fits: a line where the rest goes under. */
+.ls-approval .approval-card > .approval-card__body[tabindex] {
+  margin-right: -8px;
+  padding-right: 8px;
+  border-bottom: 1px solid var(--ls-line2);
+}
+.ls-approval .approval-card > .approval-card__body[tabindex]:focus-visible {
+  outline-offset: -2px;
+}
+.ls-approval .approval-card__risk {
+  flex: none;
+}
+/* The panel is narrow: a name stands above its value, so a command has the card's whole width. */
+.ls-approval .approval-card__facts div {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
 }
 /* The app's own approval card, unchanged in what it does. Here its answers are drawn alike: to
    allow and to refuse are the same size and weight, and neither is the suggested one. */

@@ -7302,6 +7302,10 @@ export class TeamCoordinator {
         const judged = judgeWorkerCompletion(
           doneCriteria,
           workerCompletionSchema.parse(result.completion),
+          {
+            write: accessMode === 'workspace-write',
+            hasScreen: desktopControlWorker(leader.taskId, worker.id) !== undefined,
+          },
         );
         if (run !== undefined && run.stopReason !== null) {
           run.stopping = true;
@@ -7712,6 +7716,7 @@ export class TeamCoordinator {
         );
     const lifecycles = this.persistence.listTeamWorkerLifecycles(teamId);
     const limits = this.limitSummaries(teamId, executions);
+    const unverified = this.persistence.listUnverifiedTeamCriteria(teamId);
     return teamDetailSchema.parse({
       team: snapshot.team,
       workers: snapshot.agents.map((agent) => {
@@ -7768,6 +7773,9 @@ export class TeamCoordinator {
             ? 'budget'
             : execution.queueReason,
         ...limits.execution(execution),
+        ...(unverified.has(execution.id)
+          ? { unverifiedCriteria: unverified.get(execution.id) }
+          : {}),
         ...(execution.expectedMinutes === null
           ? {}
           : { expectedMinutes: execution.expectedMinutes }),
@@ -8424,8 +8432,9 @@ export class TeamCoordinator {
       }
       // Main verifies the Worker's Edit Sagas while the isolated worktree still exists. After integration
       // the worktree is removed and the Leader Turn's completion gate skips these Sagas (issue #516), so
-      // their verification evidence is recorded here. An unverified Saga does not stop integration: it
-      // records nothing and keeps the Leader Turn from completing, as a Leader-written Saga would.
+      // their verification evidence is recorded here. An unverified Saga does not stop integration. It
+      // never becomes evidence, and it is judged at the end as a Leader-written one is: files changed
+      // after the edit do not keep the Leader Turn from completing, files Main could not look at do.
       // A verification error is treated the same way: nothing is recorded (the transaction rolls
       // back), so the completion gate still holds, and the Worker's work is integrated regardless.
       // Both outcomes leave a diagnostic, since the worktree cannot be observed after integration.

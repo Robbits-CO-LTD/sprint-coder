@@ -66,11 +66,13 @@
 .stage-graph .is-approval,
 .stage-graph .is-resume,
 .stage-graph .is-partial,
+.stage-graph .is-unverified,
 .stage-graph .is-blocked,
 .stage-graph .is-quiet,
 .sg-detail .is-approval,
 .sg-detail .is-resume,
 .sg-detail .is-partial,
+.sg-detail .is-unverified,
 .sg-detail .is-blocked,
 .sg-detail .is-quiet {
   --sg-c: var(--warning);
@@ -577,11 +579,18 @@ button.sg-rest:hover {
 .sg-node.is-completed {
   border-color: color-mix(in srgb, var(--success) 46%, var(--sg-edge));
 }
-.sg-node.is-partial {
+.sg-node.is-partial,
+.sg-node.is-unverified {
   border-color: color-mix(in srgb, var(--warning) 60%, var(--sg-edge));
 }
 .sg-node.is-queued,
 .sg-node.is-standby {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  box-shadow: none;
+}
+/* A failure a later Worker made good: on record, and nothing to act on. No red, no glow. */
+.sg-node.is-redone {
   border-style: dashed;
   border-color: var(--border-strong);
   box-shadow: none;
@@ -1035,6 +1044,12 @@ button.sg-rest:hover {
 }
 .stage-graph[data-motion='full'].is-gliding .sg-wires {
   animation: sg-fade 0.3s ease-out 0.24s both;
+}
+/* A line to an approval card says whose approval it is: it stays out of sight until the box it
+   starts from stands, so it never points from where the box is not yet. The class outlasts the
+   last move, also when the boxes are moved again on the way. */
+.stage-graph[data-motion='full'].is-gliding .sg-approval-lines {
+  visibility: hidden;
 }
 .stage-graph:not([data-motion='full']) .sg-still {
   display: block;

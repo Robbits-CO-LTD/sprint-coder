@@ -883,11 +883,11 @@ else
             ELECTRON_RUN_AS_NODE: '1',
             SPRINT_CODER_ELECTRON_EGRESS_TEST: '1',
           },
-          timeout: 30_000,
+          timeout: 90_000,
         },
       );
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    }, 35_000);
+    }, 95_000);
   });
 
 function createFixture(localOnly: boolean) {

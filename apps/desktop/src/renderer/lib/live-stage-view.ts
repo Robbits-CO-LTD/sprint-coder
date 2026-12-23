@@ -121,7 +121,16 @@ export function axisLabelBox(
  * another, or leave the track, is shortened or left out, so whatever the length of the work and
  * the width of the window, no two of them overlap. The start is also in the stage's heading.
  */
-export function axisLabels(start: number, end: number, trackWidth: number): AxisLabel[] {
+export function axisLabels(
+  start: number,
+  end: number,
+  trackWidth: number,
+  /**
+   * What the right end is said to be: the present while work goes on, `終了` at a recorded end,
+   * and nothing but the time where no record says when the work ended.
+   */
+  endWord = 'いま',
+): AxisLabel[] {
   const placed: { label: AxisLabel; left: number; right: number }[] = [];
   const place = (label: AxisLabel): boolean => {
     const { left, right } = axisLabelBox(label, trackWidth);
@@ -138,7 +147,7 @@ export function axisLabels(start: number, end: number, trackWidth: number): Axis
   const span = axisSpan(start, end);
   const now = {
     kind: 'now',
-    text: `いま ${clockText(end)}`,
+    text: endWord === '' ? clockText(end) : `${endWord} ${clockText(end)}`,
     fraction: (end - start) / span,
   } as const;
   // Left of the present's line where there is room, right of it in the work's first minutes.
@@ -181,14 +190,17 @@ export function fileWord({ deleted }: Pick<LiveStageArtifact, 'deleted'>): strin
 }
 
 /** Whether there may be more changed files than `counts.files`. */
-export function filesAtLeast({ unnamedFiles }: LiveStage): boolean {
-  return unnamedFiles.some(({ atLeast }) => atLeast);
+export function filesAtLeast({ unnamedFiles, counts }: LiveStage): boolean {
+  return (
+    counts.filesAtLeast === true ||
+    unnamedFiles.some(({ atLeast, unmerged }) => atLeast && unmerged !== true)
+  );
 }
 
 /** Everything that has arrived, the files that are only counted included. */
 export function arrivedText(stage: LiveStage, unit = ''): string {
-  const unnamed = stage.unnamedFiles.reduce((sum, { count }) => sum + count, 0);
-  return amountText(stage.artifacts.length + unnamed, filesAtLeast(stage), unit);
+  const { files, checks, images } = stage.counts;
+  return amountText(files + checks + images, filesAtLeast(stage), unit);
 }
 
 /** The line under a list of files for those its record counts without naming. */
@@ -248,11 +260,15 @@ const LANE_STATUS_TEXT: Record<LiveStageLaneStatus, string> = {
 
 /** Said of a job, and of its Worker, that cannot begin behind one that failed or was canceled. */
 export const BLOCKED_TEXT = '始められません';
+/** Said of finished work with a done criterion its Worker had no tool to check. */
+export const UNVERIFIED_TEXT = '終了（未確認あり）';
 
 export function laneStatusText(lane: LiveStageLane, awaitingApproval: boolean): string {
   if (lane.status === null) return '記録なし';
   if (lane.partial === true) return '一部まで';
+  if (lane.unverified !== undefined) return UNVERIFIED_TEXT;
   if (lane.blocked === true) return BLOCKED_TEXT;
+  if (lane.status === 'failed' && lane.redone !== undefined) return REDONE_STATUS_TEXT;
   return lane.status === 'waiting' && awaitingApproval ? '承認待ち' : LANE_STATUS_TEXT[lane.status];
 }
 
@@ -291,7 +307,7 @@ export function stageInViewOrder(stage: LiveStage): LiveStage {
       case 'stopped':
         return 7;
       case 'completed':
-        return lane.partial === true ? 7 : 9;
+        return lane.partial === true || lane.unverified !== undefined ? 7 : 9;
       default:
         return 8;
     }
@@ -406,6 +422,8 @@ export type StageShortfall = {
   stopped: number;
   /** Ended with an answer that did part of the work. */
   partial: number;
+  /** Done criteria their Workers had no tool to check. */
+  unverified: number;
   paused: number;
   /** Left with a job that cannot begin (`LiveStageLane.blocked`). */
   blocked: number;
@@ -419,9 +437,13 @@ export function stageShortfall(stage: LiveStage): StageShortfall | null {
   const count = (status: LiveStageLaneStatus) =>
     stage.lanes.filter((lane) => lane.role !== 'leader' && lane.status === status).length;
   const shortfall = {
-    failed: count('failed'),
+    // A failure a later Worker made good is told by `stageRedone`: it is not work left undone.
+    failed: stage.lanes.filter(
+      (lane) => lane.role !== 'leader' && lane.status === 'failed' && lane.redone === undefined,
+    ).length,
     stopped: count('stopped'),
     partial: stage.lanes.filter(({ partial }) => partial === true).length,
+    unverified: stage.lanes.reduce((total, lane) => total + (lane.unverified ?? 0), 0),
     paused: count('paused'),
     blocked: stage.lanes.filter(({ blocked }) => blocked === true).length,
   };
@@ -433,6 +455,7 @@ export function shortfallText({
   failed,
   stopped,
   partial,
+  unverified,
   paused,
   blocked,
 }: StageShortfall): string {
@@ -440,11 +463,48 @@ export function shortfallText({
     failed > 0 ? `失敗した担当 ${failed}` : '',
     stopped > 0 ? `止まった担当 ${stopped}` : '',
     partial > 0 ? `一部まで終えた担当 ${partial}` : '',
+    unverified > 0 ? `担当が確かめられなかった条件 ${unverified}` : '',
     paused > 0 ? `再開待ちの担当 ${paused}` : '',
     blocked > 0 ? `始められなかった担当 ${blocked}` : '',
   ]
     .filter(Boolean)
     .join(' · ');
+}
+
+export type StageRedone = { lane: LiveStageLane; by: LiveStageLane | null };
+
+/**
+ * The Workers that failed and whose work a later Worker finished, each with that Worker. They are
+ * not a shortfall, and they are not hidden either: the stage says them under their own words.
+ */
+export function stageRedone(stage: LiveStage): StageRedone[] {
+  return stage.lanes.flatMap((lane) =>
+    lane.redone === undefined
+      ? []
+      : [{ lane, by: stage.lanes.find(({ id }) => id === lane.redone?.by) ?? null }],
+  );
+}
+
+/** `失敗 1（やり直して完了）`. Empty when there is none. */
+export function redoneText(redone: readonly StageRedone[]): string {
+  return redone.length === 0 ? '' : `失敗 ${redone.length}（${REDONE_TEXT}）`;
+}
+export const REDONE_TEXT = 'やり直して完了';
+/** What a lane, a box or a row says of such a Worker: the failure first, then what became of it. */
+export const REDONE_STATUS_TEXT = '失敗・やり直し済み';
+/** The same where a row has room for a few letters only; the full words go in its tooltip. */
+export const REDONE_SHORT_TEXT = 'やり直し済み';
+
+/**
+ * The Workers whose work counts, and how many of them finished. A Worker that failed and was
+ * replaced is not counted: its work is the replacement's, and is counted there once.
+ */
+export function crewProgress(stage: LiveStage): { done: number; total: number } | null {
+  const workers = stage.lanes.filter(
+    ({ role, redone }) => role !== 'leader' && redone === undefined,
+  );
+  const done = workers.filter(({ status }) => status === 'completed').length;
+  return workers.length > 0 ? { done, total: workers.length } : null;
 }
 
 const NIGHT = 0.06;
@@ -456,9 +516,7 @@ const NIGHT = 0.06;
  * to dawn, so the change shows early.
  */
 export function stageSkyLight(stage: LiveStage): StageSkyLight {
-  const workers = stage.lanes.filter(({ role }) => role !== 'leader');
-  const done = workers.filter(({ status }) => status === 'completed').length;
-  const finished = workers.length > 0 ? { done, total: workers.length } : null;
+  const finished = crewProgress(stage);
   const rising =
     finished === null ? NIGHT : NIGHT + 0.8 * Math.pow(finished.done / finished.total, 0.8);
   // Full daylight and the sun say "all of it is done": not over a Worker that failed or stopped.

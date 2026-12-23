@@ -26,7 +26,7 @@ import {
   latestExecutionForWorker,
   type TeamQueueReason,
 } from './team-execution-display';
-import { workerReportText } from './worker-thread';
+import { finalReportText } from './worker-thread';
 
 // The live stage as a picture of how the work hangs together: who handed what to whom, what waits
 // for what, and what came back. Like the stage itself it holds recorded facts only. Every line
@@ -99,6 +99,13 @@ export type StageGraphNode = {
   state: StageNodeState | null;
   /** Set on a `completed` node whose Worker answered that it did part of what it was asked. */
   partial?: true;
+  /**
+   * Set on a `failed` node whose work a Worker hired afterwards finished (`LiveStageLane.redone`):
+   * that Worker's name. The node stays `failed`.
+   */
+  redoneBy?: string;
+  /** Set on a `completed` node with a done criterion its Worker had no tool to check. */
+  unverified?: true;
   assignedAt: number | null;
   startedAt: number | null;
   endedAt: number | null;
@@ -211,7 +218,10 @@ export function stageGraphGoingOn(graph: StageGraph): StageGraph {
   return {
     ...graph,
     nodes: graph.nodes.map((item) =>
-      leads(item) ? { ...item, state: 'running', endedAt: null, line: GOES_ON_TEXT } : item,
+      // Its time is not counted on from the Turn that is over: the Workers went on after that.
+      leads(item)
+        ? { ...item, state: 'running', startedAt: null, endedAt: null, line: GOES_ON_TEXT }
+        : item,
     ),
   };
 }
@@ -657,6 +667,11 @@ function node(
   };
 }
 
+function redoneBy(lane: LiveStageLane | undefined, stage: LiveStage): { redoneBy?: string } {
+  const by = stage.lanes.find(({ id }) => id === lane?.redone?.by);
+  return by === undefined ? {} : { redoneBy: by.name };
+}
+
 function laneNode(lane: LiveStageLane, stage: LiveStage, parentId: string | null): StageGraphNode {
   const approvalIds = stage.approvals.filter(({ by }) => by === lane.id).map(({ id }) => id);
   return node(lane.id, lane.role === 'leader' ? 'leader' : 'agent', lane.name, {
@@ -664,6 +679,8 @@ function laneNode(lane: LiveStageLane, stage: LiveStage, parentId: string | null
     role: lane.role,
     state: withApproval(laneState(lane), approvalIds),
     ...(lane.partial === true ? { partial: true } : {}),
+    ...redoneBy(lane, stage),
+    ...(lane.unverified === undefined ? {} : { unverified: true }),
     startedAt: lane.startedAt,
     endedAt: lane.endedAt,
     line: lane.latest,
@@ -704,11 +721,17 @@ function jobNode(
     who: lane?.name ?? null,
     role: lane?.role ?? null,
     state: withApproval(known.state, approvalIds),
+    ...(known.state === 'failed' ? redoneBy(lane, stage) : {}),
+    ...(execution.unverifiedCriteria === undefined ? {} : { unverified: true }),
     assignedAt: epoch(execution.assignedAt),
     startedAt: epoch(execution.startedAt),
     endedAt: isTerminalExecutionState(execution.state) ? epoch(execution.completedAt) : null,
-    // While it is the Worker's only job, what the Worker does is what the job does.
-    line: known.only && current ? unlessInstruction(lane?.latest ?? null, text) : known.report,
+    // While it is the Worker's only job, what the Worker does is what the job does. Until it
+    // does something, the job says that it is at work again when it is.
+    line:
+      known.only && current
+        ? (unlessInstruction(lane?.latest ?? null, text) ?? againLine(execution))
+        : known.report,
     quietSince: current ? (lane?.quietSince ?? null) : null,
     approvalIds,
     files:
@@ -921,11 +944,16 @@ function reportOfThisTry(
     execution.queueReason !== 'automatic_retry'
   )
     return report.line;
-  return state === 'running' && again !== null ? AGAIN_TEXT[again] : null;
+  return state === 'running' ? againLine(execution) : null;
+}
+
+function againLine(execution: TeamExecutionSummary): string | null {
+  const again = begunAgain(execution);
+  return again === null ? null : AGAIN_TEXT[again];
 }
 
 function reportLine(content: string): string | null {
-  return titleOf(workerReportText(content)).slice(0, LINE_CHARS) || null;
+  return titleOf(finalReportText(content)).slice(0, LINE_CHARS) || null;
 }
 
 /** What an answer that did part of the work reported, said to be that. Null for any other. */
@@ -1274,7 +1302,13 @@ export function stageGroupMembers(graph: StageGraph, box: StageGraphBox): StageG
     .map(({ item }) => item);
 }
 
-function urgency({ state, partial, quietSince }: StageGraphNode): number {
+function urgency({
+  state,
+  partial,
+  unverified,
+  redoneBy: redone,
+  quietSince,
+}: StageGraphNode): number {
   if (state === 'approval') return 0;
   if (quietSince !== null) return 1;
   const order: (StageNodeState | null)[] = [
@@ -1287,7 +1321,11 @@ function urgency({ state, partial, quietSince }: StageGraphNode): number {
     null,
     'completed',
   ];
-  return 2 + order.indexOf(state === 'completed' && partial === true ? 'stopped' : state);
+  // A failure made good by a later Worker asks for nobody's eyes first.
+  const settled =
+    (state === 'completed' && (partial ?? unverified) === true) ||
+    (state === 'failed' && redone !== undefined);
+  return 2 + order.indexOf(settled ? 'stopped' : state);
 }
 
 function usable(value: number): number {

@@ -1149,9 +1149,9 @@ const char* UnapprovedDataReason(HANDLE object, const wchar_t* allowed = nullptr
   return nullptr;
 }
 
-// Whether two DACLs grant the same access: the same entries in the same order. The inherited flag
-// only records where an entry came from, which a protected re-application does not keep.
-bool SameAccess(PACL left, PACL right) {
+// Whether two DACLs are the same entries in the same order. The inherited flag only records where an
+// entry came from, which a protected re-application does not keep.
+bool SameEntries(PACL left, PACL right) {
   if (left == nullptr || right == nullptr || left->AceCount != right->AceCount) return false;
   for (DWORD index = 0; index < left->AceCount; ++index) {
     void* first = nullptr;
@@ -1167,6 +1167,43 @@ bool SameAccess(PACL left, PACL right) {
       return false;
   }
   return true;
+}
+
+// What a file's DACL grants each trustee, when it is made only of plain allow entries. Such entries
+// add up whatever their order and however often a trustee is named. False when the DACL holds
+// anything else: a deny entry is decided by its position, a conditional one by its condition.
+bool PlainGrants(PACL dacl, std::vector<std::pair<std::vector<unsigned char>, ACCESS_MASK>>* output) {
+  for (DWORD index = 0; index < dacl->AceCount; ++index) {
+    void* raw = nullptr;
+    if (!GetAce(dacl, index, &raw)) return false;
+    const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+    constexpr ACCESS_MASK kUnmapped = GENERIC_ALL | GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE;
+    if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE ||
+        (ace->Header.AceFlags & INHERIT_ONLY_ACE) != 0 || (ace->Mask & kUnmapped) != 0)
+      return false;
+    const PSID sid = reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart));
+    if (!IsValidSid(sid)) return false;
+    const std::vector<unsigned char> trustee(
+        static_cast<unsigned char*>(sid), static_cast<unsigned char*>(sid) + GetLengthSid(sid));
+    const auto known = std::find_if(output->begin(), output->end(),
+                                    [&](const auto& grant) { return grant.first == trustee; });
+    if (known == output->end())
+      output->emplace_back(trustee, ace->Mask);
+    else
+      known->second |= ace->Mask;
+  }
+  std::sort(output->begin(), output->end());
+  return true;
+}
+
+// Whether two file DACLs grant the same access. The entries a file took from its folder and the ones
+// recomputed for it now can differ in order or repetition alone: programs that rewrite a folder's
+// DACL without passing it on (a browser or CLI sandbox does) leave exactly that behind.
+bool SameAccess(PACL left, PACL right) {
+  if (SameEntries(left, right)) return true;
+  if (left == nullptr || right == nullptr) return false;
+  std::vector<std::pair<std::vector<unsigned char>, ACCESS_MASK>> first, second;
+  return PlainGrants(left, &first) && PlainGrants(right, &second) && first == second;
 }
 
 // A DACL together with its protection and owner, as a file carries them.
@@ -1236,6 +1273,27 @@ bool ReadLabel(HANDLE object, LabelFacts* output, bool* explicit_label) {
   return true;
 }
 
+// The explicit label the kernel gives a file created inside the command sandbox (an AppContainer runs
+// at Low): Low, no-write-up. A staged update is given the same label before any byte is written, which
+// needs no privilege because it lowers the file. Any other explicit label is refused.
+bool IsSandboxLabel(const LabelFacts& label) {
+  if (!label.present || label.policy != SYSTEM_MANDATORY_LABEL_NO_WRITE_UP) return false;
+  const PSID sid = const_cast<unsigned char*>(label.sid.data());
+  return IsWellKnownSid(sid, WinLowLabelSid) != FALSE;
+}
+
+bool ApplyLabel(HANDLE file, const LabelFacts& label) {
+  const auto size = static_cast<DWORD>(sizeof(ACL) + sizeof(SYSTEM_MANDATORY_LABEL_ACE) +
+                                       label.sid.size());
+  std::vector<uint64_t> storage(size / sizeof(uint64_t) + 1, 0);
+  auto* acl = reinterpret_cast<PACL>(storage.data());
+  return InitializeAcl(acl, static_cast<DWORD>(storage.size() * sizeof(uint64_t)), ACL_REVISION) &&
+         AddMandatoryAce(acl, ACL_REVISION, 0, label.policy,
+                         const_cast<unsigned char*>(label.sid.data())) &&
+         SetSecurityInfo(file, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr,
+                         acl) == ERROR_SUCCESS;
+}
+
 // The label a file created in `parent` now inherits: the parent's label entry when it is marked
 // to pass to files. A file moved in from a labelled directory keeps the label inherited there,
 // which a staged copy or a re-created file would not get back.
@@ -1268,10 +1326,21 @@ bool InheritedLabelIn(HANDLE parent, LabelFacts* output) {
   return true;
 }
 
-// Resource attribute and central access policy entries can narrow access, and neither a stage nor
-// a re-create carries them. Audit entries grant nothing and are not readable without privilege.
-bool HasPolicyEntries(HANDLE object, bool* present) {
-  *present = false;
+// Resource attribute and central access policy entries can narrow access. Audit entries grant
+// nothing and are not readable without privilege. A staged or re-created file gets a resource
+// attribute back only when its folder passes the same one down, as Downloads does with the
+// "IMAGELOAD" Windows puts on it. The inherited flag is not asked for: a folder whose descriptor was
+// never auto-inherited passes entries down without it.
+struct PolicyFacts {
+  // Resource attribute entries without their inheritance flags: mask, SID and attribute data.
+  std::vector<std::vector<unsigned char>> attributes;
+  // A central access policy, which is never carried.
+  bool scoped = false;
+};
+
+// Reads the policy entries of a file, or (`passed_down`) those a folder passes to its new files.
+bool ReadPolicy(HANDLE object, bool passed_down, PolicyFacts* output) {
+  *output = PolicyFacts{};
   bool persistent = false;
   if (!PersistentAcls(object, &persistent)) return false;
   if (!persistent) return true;
@@ -1285,11 +1354,35 @@ bool HasPolicyEntries(HANDLE object, bool* present) {
   for (DWORD index = 0; sacl != nullptr && index < sacl->AceCount; ++index) {
     void* ace = nullptr;
     if (!GetAce(sacl, index, &ace)) return false;
-    const BYTE type = static_cast<ACE_HEADER*>(ace)->AceType;
-    if (type == SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE || type == SYSTEM_SCOPED_POLICY_ID_ACE_TYPE)
-      *present = true;
+    const auto* header = static_cast<ACE_HEADER*>(ace);
+    if (header->AceType == SYSTEM_SCOPED_POLICY_ID_ACE_TYPE) output->scoped = true;
+    if (header->AceType != SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE ||
+        (passed_down && (header->AceFlags & OBJECT_INHERIT_ACE) == 0))
+      continue;
+    const auto* bytes = static_cast<const unsigned char*>(ace);
+    output->attributes.emplace_back(bytes + sizeof(ACE_HEADER), bytes + header->AceSize);
   }
+  std::sort(output->attributes.begin(), output->attributes.end());
   return true;
+}
+
+bool PolicyPassedDownBy(HANDLE parent, PolicyFacts* output) {
+  HANDLE raw = INVALID_HANDLE_VALUE;
+  // READ_CONTROL is outside share-mode checks, so this reopens the pinned parent itself.
+  if (OpenRelative(parent, std::wstring(), READ_CONTROL | SYNCHRONIZE, kObserveShare, FILE_OPEN,
+                   FILE_DIRECTORY_FILE, FILE_ATTRIBUTE_NORMAL, &raw) < 0)
+    return false;
+  const OwnedHandle parent_security(raw);
+  return ReadPolicy(parent_security.get(), true, output);
+}
+
+// Whether a file with the attributes of `available` gives the access one with `wanted` does. More
+// attributes change nothing by themselves, so a file moved into Downloads stays editable; but a
+// conditional entry of the DACL may grant by one, so then (`exact`) they have to be the same.
+bool CarriesPolicy(const PolicyFacts& available, const PolicyFacts& wanted, bool exact) {
+  if (exact) return available.attributes == wanted.attributes;
+  return std::includes(available.attributes.begin(), available.attributes.end(),
+                       wanted.attributes.begin(), wanted.attributes.end());
 }
 
 // The owner, DACL and protection a new file gets: what a staged update is given, or what an undone
@@ -1303,6 +1396,12 @@ struct PredictedSecurity {
   std::vector<unsigned char> owner_storage;
   PSID owner = nullptr;
   LabelFacts label;
+  // The label is the source's own and has to be put on the staged copy.
+  bool own_label = false;
+  // The source's resource attributes, which the staged copy has to get from the folder.
+  PolicyFacts policy;
+  // The source's DACL has entries that may depend on resource attributes.
+  bool exact_policy = false;
 };
 
 bool CopySidInto(PSID sid, std::vector<unsigned char>* storage, PSID* output) {
@@ -1444,6 +1543,31 @@ bool MatchesLabel(HANDLE file, const PredictedSecurity& prediction) {
   return ReadLabel(file, &actual, &explicit_label) && SameLabel(actual, prediction.label);
 }
 
+// Whether the DACL holds anything but plain allow and deny entries, such as a conditional one. False
+// is returned when it cannot be read.
+bool ReadConditional(HANDLE object, bool* conditional) {
+  *conditional = false;
+  bool persistent = false;
+  if (!PersistentAcls(object, &persistent)) return false;
+  if (!persistent) return true;
+  DaclFacts facts;
+  if (!ReadDacl(object, 0, &facts)) return false;
+  for (DWORD index = 0; facts.dacl != nullptr && index < facts.dacl->AceCount; ++index) {
+    void* ace = nullptr;
+    if (!GetAce(facts.dacl, index, &ace)) return false;
+    const BYTE type = static_cast<ACE_HEADER*>(ace)->AceType;
+    if (type != ACCESS_ALLOWED_ACE_TYPE && type != ACCESS_DENIED_ACE_TYPE) *conditional = true;
+  }
+  return true;
+}
+
+// Whether a file has the source's resource attributes.
+bool MatchesPolicy(HANDLE file, const PredictedSecurity& prediction) {
+  PolicyFacts actual;
+  return ReadPolicy(file, false, &actual) && !actual.scoped &&
+         CarriesPolicy(actual, prediction.policy, prediction.exact_policy);
+}
+
 // Whether a file's owner, DACL and protection are the predicted ones.
 bool MatchesPrediction(HANDLE file, const PredictedSecurity& prediction) {
   if (!prediction.applies) return true;
@@ -1481,15 +1605,30 @@ const char* IrreversibleEffectReason(bool deleting, HANDLE content, HANDLE secur
   if (!QueryFacts(content, &facts) || (facts.attributes & FILE_ATTRIBUTE_ENCRYPTED) != 0)
     return kEncryptionRefusal;
   LabelFacts label;
-  if (!ReadLabel(security, &label, &labelled) || labelled) return kIntegrityLabelRefusal;
-  bool policy = true;
-  if (!HasPolicyEntries(security, &policy) || policy) return kPolicyRefusal;
+  if (!ReadLabel(security, &label, &labelled)) return kIntegrityLabelRefusal;
+  // An undone delete re-creates the file without a label of its own, so only an update carries one.
+  if (labelled && (deleting || !IsSandboxLabel(label))) return kIntegrityLabelRefusal;
+  PolicyFacts policy, passed_down;
+  bool conditional = true;
+  if (!ReadPolicy(security, false, &policy) || policy.scoped ||
+      !ReadConditional(security, &conditional))
+    return kPolicyRefusal;
+  if ((conditional || !policy.attributes.empty()) &&
+      (!PolicyPassedDownBy(parent, &passed_down) ||
+       !CarriesPolicy(passed_down, policy, conditional)))
+    return kPolicyRefusal;
   if (deleting && (facts.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0)
     return kHiddenSystemRefusal;
   PredictedSecurity local;
   PredictedSecurity* predicted = prediction == nullptr ? &local : prediction;
   if (const char* reason = AccessControlReason(deleting, security, parent, predicted))
     return reason;
+  predicted->policy = std::move(policy);
+  predicted->exact_policy = conditional;
+  if (labelled) {
+    predicted->label = label;
+    predicted->own_label = true;
+  }
   return !predicted->applies || SameLabel(label, predicted->label) ? nullptr
                                                                    : kIntegrityLabelCarryRefusal;
 }
@@ -1716,7 +1855,8 @@ bool ApplyUpdate(const std::shared_ptr<MutationSession>& session, const EffectIn
           : IrreversibleEffectReason(false, previous.get(), previous_security.get(), parent.get(),
                                      &prediction);
   if (reason == nullptr && (!MatchesPrediction(staged_security.get(), prediction) ||
-                            !MatchesLabel(staged_security.get(), prediction)))
+                            !MatchesLabel(staged_security.get(), prediction) ||
+                            !MatchesPolicy(staged_security.get(), prediction)))
     reason = kAccessControlChangedRefusal;
   if (reason != nullptr) return Fail(failure, resuming ? "UNSAFE_PATH" : "EFFECT_REFUSED", reason);
   if (ProbeName(parent.get(), resuming ? source_leaf : swap_leaf) != EndpointResult::kAbsent)
@@ -2275,7 +2415,8 @@ napi_value WindowsMutationStageIntentArtifact(napi_env env, napi_callback_info i
   const NTSTATUS status = OpenRelative(
       parent.get(), leaf, FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
                               FILE_WRITE_ATTRIBUTES | DELETE | READ_CONTROL | WRITE_DAC |
-                              (carried.owner != nullptr ? WRITE_OWNER : 0) | SYNCHRONIZE,
+                              (carried.owner != nullptr || prediction.own_label ? WRITE_OWNER : 0) |
+                              SYNCHRONIZE,
       FILE_SHARE_READ, FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_ATTRIBUTE_NORMAL, &raw,
       carried.applies ? &carried.creation : nullptr);
   if (status == kStatusObjectNameCollision)
@@ -2296,9 +2437,12 @@ napi_value WindowsMutationStageIntentArtifact(napi_env env, napi_callback_info i
       SetSecurityInfo(file.get(), SE_FILE_OBJECT, carried.information, carried.owner, nullptr,
                       carried.dacl, nullptr) != ERROR_SUCCESS)
     return discard("UNSAFE_PATH", "NativeSafeFs cannot carry the update source access control");
+  if (prediction.own_label && !ApplyLabel(file.get(), prediction.label))
+    return discard("EFFECT_REFUSED", kIntegrityLabelCarryRefusal);
   // Nothing is written until the staged file demonstrably has the source's access control.
   if (source_handle &&
-      (!MatchesPrediction(file.get(), prediction) || !MatchesLabel(file.get(), prediction)))
+      (!MatchesPrediction(file.get(), prediction) || !MatchesLabel(file.get(), prediction) ||
+       !MatchesPolicy(file.get(), prediction)))
     return discard("EFFECT_REFUSED", kAccessControlUpdateRefusal);
   DWORD written = 0;
   if ((length > 0 &&

@@ -143,7 +143,7 @@ export function managedCommandDescription(platform: NodeJS.Platform): string {
       : 'Sandboxed commands can write the Workspace and normally use the network. Auto runs them without asking.';
   const windows =
     platform === 'win32'
-      ? ' AppContainer can block PATH children and piped child stdio. Use an absolute .exe path and direct file I/O. For node --test put --experimental-test-isolation=none (22.8–23.5) or --test-isolation=none (23.6+) first.'
+      ? ' AppContainer can block PATH children and piped child stdio. Use an absolute .exe path and direct file I/O. Each sandboxed command gets a new, empty temp folder: keep files a later command needs in the Workspace and delete them when done. For node --test put --experimental-test-isolation=none (22.8–23.5) or --test-isolation=none (23.6+) first.'
       : '';
   return `Use command (one ${shell} line), or executable + argv (arguments only, must not repeat executable). ${sandbox} Use escalate:true to request one run outside the sandbox. Full Access already runs outside. Set waitMs (0–600000, default 120000) before backgrounding, or background:true to return immediately. If running, use poll_command with sessionId and afterSeq=nextCursor until exit. Process success never creates Edit Saga assurance.${windows}`;
 }

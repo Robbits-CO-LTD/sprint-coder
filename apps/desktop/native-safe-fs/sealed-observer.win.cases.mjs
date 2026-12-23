@@ -259,7 +259,7 @@ winTest('refuses shared-link files, active writers and invalid segments', (t) =>
 });
 
 winTest(
-  'handles empty and maximum-size post-images but refuses oversized files and missing parents',
+  'handles empty and maximum-size post-images, tells oversized files apart and refuses missing parents',
   (t) => {
     const { root, open } = fixture(t);
     const session = open();
@@ -272,7 +272,7 @@ winTest(
       );
     }
     writeFileSync(join(root, 'file'), Buffer.alloc(1024 * 1024 + 1));
-    assert.throws(() => observe(session, 'file'), { code: 'UNSAFE_PATH' });
+    assert.deepEqual(observe(session, 'file'), { kind: 'other' });
     assert.throws(() => observe(session, 'missing-parent', 'leaf'), { code: 'UNSAFE_PATH' });
   },
 );

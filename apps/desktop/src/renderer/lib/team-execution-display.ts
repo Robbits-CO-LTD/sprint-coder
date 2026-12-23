@@ -320,7 +320,9 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
       ? WORK_PHASE_LABELS[phase]
       : workerWaiting
         ? '担当Workerの終了待ち'
-        : executionStateLabel(execution.state);
+        : (execution.unverifiedCriteria?.length ?? 0) > 0
+          ? '完了（未確認あり）'
+          : executionStateLabel(execution.state);
   const connection = connectionLabel(execution.connectionId);
   const instruction = instructionLabel(execution.instructionPreview);
 

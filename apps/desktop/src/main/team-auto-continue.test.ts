@@ -15,6 +15,7 @@ import {
   LOCAL_PROVIDER_TEST_SELECTION,
   localProviderTestConnection,
 } from './provider-connection-test-fixture';
+import { UNVERIFIED_EVIDENCE_PREFIX } from './team-worker-criteria';
 import { TeamAutoContinue } from './team-auto-continue';
 import { DeterministicTeamWorkerRuntime, TeamCoordinator } from './team-coordinator';
 import { RetryableActionRegistry } from './retryable-action';
@@ -217,7 +218,6 @@ function routerFor(persistence: SqlitePersistenceClient) {
     'teamSkillResolutionByTurn',
     'resolvedModelByTurn',
     'resolvedProviderByTurn',
-    'commandRefusedTurnByTask',
     'runtimeDiagnosticContextByTurn',
     'pendingProjectMemoriesByTurn',
     'managedWorkerTurn',
@@ -537,6 +537,55 @@ if (runsWithElectronAbi)
           },
         ),
       );
+      streaming(persistence, t.taskId, turnId);
+      h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+      await wait(60_000);
+      expect(wakes(h)).toBe(0);
+    });
+
+    it('team_get_status の要点に入らなかった報告は、処理済みにしない', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence);
+      const { turnId } = persistence.startTurn(t.taskId, 'Teamで進めて', [], true);
+      const h = routerFor(persistence);
+      // 同じ担当の 2 件が続けて終わると、要点に出るのは後の報告だけ。
+      settle(persistence, t, running(persistence, t), 'failed');
+      settle(persistence, t, running(persistence, t));
+      toolResultDelivered(
+        await executeTeamTool(
+          h.coordinator,
+          t.taskId,
+          'team_get_status',
+          {},
+          { onOutcomesSurfaced: (seqs) => h.auto.noteSurfaced(turnId, seqs) },
+        ),
+      );
+      streaming(persistence, t.taskId, turnId);
+      h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+      expect(persistence.getLeaderHandledMessageSeq(t.taskId)).toBe(0);
+      await wait();
+      expect(wakes(h)).toBe(1);
+    });
+
+    it('1 件ずつ終わるたびに team_get_status で見ていれば、全部を処理済みにする', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence);
+      const { turnId } = persistence.startTurn(t.taskId, 'Teamで進めて', [], true);
+      const h = routerFor(persistence);
+      for (const to of ['failed', 'completed'] as const) {
+        settle(persistence, t, running(persistence, t), to);
+        toolResultDelivered(
+          await executeTeamTool(
+            h.coordinator,
+            t.taskId,
+            'team_get_status',
+            {},
+            { onOutcomesSurfaced: (seqs) => h.auto.noteSurfaced(turnId, seqs) },
+          ),
+        );
+      }
       streaming(persistence, t.taskId, turnId);
       h.router.finishAndAdvance(t.taskId, turnId, 'completed');
       await wait(60_000);
@@ -1497,6 +1546,65 @@ if (runsWithElectronAbi)
         const guidance = fragments.find(({ id }) => id.startsWith('team-auto-continue:'));
         expect(guidance?.content).toContain(work.executionId);
         expect(guidance?.content).not.toContain(REPORT_BODY);
+      });
+
+      it('未確認の条件は、報告を読んだ後の続きの Turn にも渡り、利用者が次に話すまで残る', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        const message = persistence.createTeamMessage({
+          teamId: t.teamId,
+          sourceAgentId: t.leaderId,
+          targetAgentId: work.workerId,
+          content: 'Do the slice.',
+          executionId: work.executionId,
+        });
+        const criterion = '秘密ではない条件の本文YYY';
+        const teamTask = persistence.createTeamTask({
+          teamId: t.teamId,
+          messageId: message.id,
+          assigneeAgentId: work.workerId,
+          createdByAgentId: t.leaderId,
+          description: 'Do the slice.',
+          doneCriteria: [criterion],
+          now: now(),
+        });
+        persistence.transitionTeamTask(teamTask.id, 'running', now());
+        const doneEvidence = [{ criterion, evidence: `${UNVERIFIED_EVIDENCE_PREFIX}node --check` }];
+        persistence.completeTeamTaskWithReport({
+          teamTaskId: teamTask.id,
+          agentId: work.workerId,
+          report: {
+            status: 'completed',
+            summary: 'done',
+            findings: [],
+            changedFiles: [],
+            artifacts: [],
+            verification: [],
+            risks: [],
+            nextActions: [],
+            doneEvidence,
+          },
+          doneEvidence,
+          now: now(),
+        });
+        settle(persistence, t, work);
+        finishGoalTurn(h, t, turnId);
+        const guidance = () =>
+          persistence
+            .prepareContext(t.taskId, persistence.getActiveTurnId(t.taskId)!)
+            .fragments.find((fragment) => fragment.id.startsWith('team-auto-continue:'))?.content;
+        const line = `- ${work.executionId}: 未確認 1件`;
+        expect(guidance()).toContain(line);
+        expect(guidance()).not.toContain(criterion);
+        // 報告は処理済みになっても、確かめたかどうかは残る。
+        persistence.markLeaderHandledTeamOutcomes(
+          t.taskId,
+          persistence.getLatestTeamSeqs(t.taskId),
+        );
+        finishGoalTurn(h, t, persistence.getActiveTurnId(t.taskId)!, 2);
+        await wait();
+        expect(guidance()).toContain(line);
+        expect(guidance()).not.toContain(`- ${work.executionId}: completed`);
       });
 
       it('動いている担当がいなければ、今までどおりすぐ続ける', () => {

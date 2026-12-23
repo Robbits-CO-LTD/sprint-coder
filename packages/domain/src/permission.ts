@@ -481,7 +481,7 @@ const PROTECTED_PATH_CLASSIFICATIONS: readonly PathClassification[] = [
  * Protected places a read outside the Workspace asks about instead of refusing: app data such as
  * `~/.codex` or `.git`, and OS folders such as `/etc`. Each read is decided by the person on its
  * own card outside Full access — no preset allow, remembered or Task grant, or Auto reviewer
- * answers for them. Credential folders and files, signing and update keys, and paths that cannot
+ * answers for them, but for the OS's own files under Auto (`AUTO_SYSTEM_READ_AUDIT_REASON`). Credential folders and files, signing and update keys, and paths that cannot
  * be classified stay refused under all presets.
  */
 export const EXTERNAL_READ_ASK_CLASSIFICATIONS = [
@@ -491,6 +491,27 @@ export const EXTERNAL_READ_ASK_CLASSIFICATIONS = [
 
 /** Evaluation reason for a read of a protected place outside the Workspace outside Full access. */
 export const PROTECTED_EXTERNAL_READ_APPROVAL_REASON = 'protected_external_read_approval';
+
+/**
+ * Audit reason of the one allow Auto has among those places: Main judged this exact path to be the
+ * operating system's or an installed tool's own (`shared-system-places.ts`).
+ */
+export const AUTO_SYSTEM_READ_AUDIT_REASON = 'preset_auto_system_read';
+
+function isAutoSystemReadAllow(
+  rule: PermissionRule,
+  request: PermissionRequest,
+  policy: PermissionPolicy,
+): boolean {
+  return (
+    policy.approvalPolicy === 'auto' &&
+    rule.auditReason === AUTO_SYSTEM_READ_AUDIT_REASON &&
+    rule.resourceSet.kind === 'path-exact' &&
+    request.resource.kind === 'external-path' &&
+    request.resource.classification === 'os-protected' &&
+    ruleMatches(rule, request)
+  );
+}
 
 /** True for a read outside the Workspace that lands in a protected place a person may allow. */
 export function isProtectedExternalReadAsk(
@@ -709,6 +730,16 @@ export function evaluatePermissionPolicy(input: {
   }
 
   if (isProtectedExternalReadAsk(request.capability, request.resource)) {
+    if (policy.allowRules.some((rule) => isAutoSystemReadAllow(rule, request, policy))) {
+      trace.push('narrow-allow');
+      return evaluation(
+        'allow',
+        AUTO_SYSTEM_READ_AUDIT_REASON,
+        policy.policyEpoch,
+        trace,
+        createPermit(request, policy, 'narrow_allow', [parentEntry.expiresAt, modeEntry.expiresAt]),
+      );
+    }
     trace.push('approval-policy');
     return evaluation(
       'approval_required',

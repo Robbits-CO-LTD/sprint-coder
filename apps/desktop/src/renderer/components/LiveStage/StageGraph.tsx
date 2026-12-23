@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -36,6 +37,8 @@ import type { LiveStageArtifact } from '../../lib/live-stage';
 import type { StageMotion } from '../../lib/live-stage-preference';
 import {
   BLOCKED_TEXT,
+  REDONE_STATUS_TEXT,
+  UNVERIFIED_TEXT,
   amountText,
   clockText,
   commandResultText,
@@ -124,7 +127,7 @@ const RAIL = 12;
  * What a box shows: its state, with an answer that did part of the work told apart, and so a job
  * that waits for its turn behind one that will not let it begin.
  */
-type ShownState = StageNodeState | 'partial' | 'blocked';
+type ShownState = StageNodeState | 'partial' | 'unverified' | 'blocked' | 'redone';
 
 const STATE_WORD: Record<ShownState, string> = {
   approval: '承認待ち',
@@ -135,7 +138,9 @@ const STATE_WORD: Record<ShownState, string> = {
   resume: '再開待ち',
   completed: '終了',
   partial: '一部まで',
+  unverified: UNVERIFIED_TEXT,
   failed: '失敗',
+  redone: REDONE_STATUS_TEXT,
   stopped: '停止',
 };
 /** The order in which a box that holds several says who is in it. */
@@ -148,7 +153,9 @@ const STATE_ORDER: readonly ShownState[] = [
   'queued',
   'standby',
   'partial',
+  'unverified',
   'stopped',
+  'redone',
   'completed',
 ];
 /** Why a job cannot begin: how the job it waits for, or one further back, ended. */
@@ -198,9 +205,18 @@ function isQuiet(node: StageGraphNode): boolean {
   return node.quietSince !== null && node.state === 'running';
 }
 
-function shownState({ state, partial, blockedBy }: StageGraphNode): ShownState | null {
+function shownState({
+  state,
+  partial,
+  unverified,
+  blockedBy,
+  redoneBy,
+}: StageGraphNode): ShownState | null {
   if (state === 'queued' && blockedBy !== null) return 'blocked';
-  return state === 'completed' && partial === true ? 'partial' : state;
+  // Failed, and finished by a later Worker: said as both, and not drawn as something to act on.
+  if (state === 'failed' && redoneBy !== undefined) return 'redone';
+  if (state !== 'completed') return state;
+  return partial === true ? 'partial' : unverified === true ? 'unverified' : state;
 }
 
 function markOf(node: StageGraphNode): Mark {
@@ -308,10 +324,23 @@ function MarkIcon({ mark }: { mark: Mark }) {
         <path d="M8 2a6 6 0 0 0 0 12Z" stroke="none" />
       </>
     ),
+    unverified: (
+      <>
+        <circle cx="8" cy="8" r="6" fill="none" />
+        <path d="M8 4.6v4.2 M8 11.2v.2" fill="none" />
+      </>
+    ),
     failed: (
       <>
         <rect x="1.5" y="1.5" width="13" height="13" rx="2.5" fill="none" />
         <path d="M5 5l6 6 M11 5l-6 6" fill="none" />
+      </>
+    ),
+    // The mark of a failure, with the check of what came after it.
+    redone: (
+      <>
+        <rect x="1.5" y="1.5" width="13" height="13" rx="2.5" fill="none" />
+        <path d="M4.6 8.2 7 10.6 11.4 5.8" fill="none" />
       </>
     ),
     stopped: <rect x="3.5" y="3.5" width="9" height="9" rx="1" stroke="none" />,
@@ -937,6 +966,11 @@ function Detail({
           <b>{resumeWord?.(how) ?? '再開する'}</b>
         </button>
       )}
+      {shownState(node) === 'redone' && (
+        <p className="sg-line" data-testid="stage-graph-redone">
+          この後、{node.redoneBy} がやり直して完了しました。
+        </p>
+      )}
       {line !== null && <p className="sg-line">{line}</p>}
       {node.text !== null && node.text !== name && (
         <>
@@ -1190,7 +1224,7 @@ export function StageGraph({
         ? 0
         : isQuiet(node)
           ? 1
-          : node.state === 'failed'
+          : shownState(node) === 'failed'
             ? 2
             : node.state === 'resume'
               ? 3
@@ -1356,6 +1390,7 @@ export function StageGraph({
   // How many boxes stand past each edge: with no scroll bar, nothing else says there are more.
   // A box counts once its middle is out of sight.
   const [beyond, setBeyond] = useState({ left: 0, right: 0 });
+  const goneMore = useRef<'left' | 'right' | null>(null);
   const countBeyond = useCallback(() => {
     const view = viewRef.current;
     let left = 0;
@@ -1369,10 +1404,43 @@ export function StageGraph({
         else if (middle > to) right += 1;
       }
     }
+    // The button the keyboard is on leaves with the last box past its edge.
+    const held = document.activeElement;
+    if (held !== null && rootRef.current?.contains(held) === true && held.matches('.sg-more'))
+      if (held.matches('.is-left') ? left === 0 : right === 0)
+        goneMore.current = held.matches('.is-left') ? 'left' : 'right';
     setBeyond((current) =>
       current.left === left && current.right === right ? current : { left, right },
     );
   }, [viewRef, layout, cover]);
+  // The keyboard then goes on from the box at that edge, or else from the button that is left:
+  // dropped, it would fall to the document, where Escape and Tab no longer reach the stage.
+  useLayoutEffect(() => {
+    const side = goneMore.current;
+    goneMore.current = null;
+    const root = rootRef.current;
+    const view = viewRef.current;
+    if (side === null || root === null || view === null) return;
+    // The person may have gone on to something else in the meantime: that keeps the keyboard.
+    if (document.activeElement !== null && document.activeElement !== document.body) return;
+    if (root.querySelector(`.sg-more.is-${side}`) !== null) return;
+    const from = view.scrollLeft - PAD;
+    const to = from + view.clientWidth - cover;
+    const inSight = layout.boxes
+      .filter(({ x, width }) => x + width / 2 >= from && x + width / 2 <= to)
+      .sort((a, b) => a.x - b.x || a.y - b.y);
+    const box = side === 'left' ? inSight[0] : inSight.at(-1);
+    // Ids are whatever the records hold, so they are compared, not written into a selector.
+    const marked = [...view.querySelectorAll<HTMLElement>('[data-node], [data-box]')];
+    const target =
+      box === undefined
+        ? undefined
+        : (marked
+            .find(({ dataset }) => dataset.box === box.id)
+            ?.querySelector<HTMLElement>('.sg-group-head') ??
+          marked.find(({ dataset }) => dataset.node === box.nodeIds[0]));
+    (target ?? root.querySelector<HTMLElement>('.sg-more'))?.focus({ preventScroll: true });
+  }, [beyond, viewRef, layout, cover]);
   // Counted on the next frame: by then the picture stands where it opens.
   useEffect(() => {
     if (typeof requestAnimationFrame !== 'function') return;

@@ -2098,6 +2098,7 @@ body.is-resizing-sidebar iframe {
 }
 .approval-card__icon {
   display: grid;
+  flex: none;
   place-items: center;
   width: 28px;
   height: 28px;
@@ -2168,7 +2169,9 @@ body.is-resizing-sidebar iframe {
   background: var(--neutral-wash);
 }
 .approval-card__risk {
+  flex: none;
   margin-left: auto;
+  white-space: nowrap;
   padding: 2px 8px;
   border-radius: var(--r-xs);
   font: 600 12px/1.6 var(--font-mono);
@@ -4015,6 +4018,35 @@ button.composer-permission-chip[aria-expanded='true'] {
     opacity: 1;
   }
 }
+/* While the rows of the search before are still listed: they step back, and the word stands on
+   a plate of its own near the top, where the first answers will appear. */
+.mpv2-list {
+  transition: opacity var(--t-quick) var(--ease-ui);
+}
+.mpv2-list-wrap[data-looking] .mpv2-list {
+  opacity: 0.4;
+}
+.mpv2-list-wrap[data-looking] .mpv2-loading {
+  inset: 12px auto auto 50%;
+  flex-direction: row;
+  gap: 8px;
+  padding: 7px 14px 7px 10px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  translate: -50% 0;
+  white-space: nowrap;
+}
+.mpv2-list-wrap[data-looking] .mpv2-spinner {
+  width: 14px;
+  height: 14px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mpv2-list {
+    transition: none;
+  }
+}
 .mpv2-spinner {
   width: 22px;
   height: 22px;
@@ -4524,7 +4556,6 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .turn-diff-drift-note {
   margin: 8px 0 0;
-  color: var(--danger);
 }
 
 .turn-diff-line-stats {
@@ -4596,8 +4627,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--success);
 }
 
-.turn-diff-kind--delete,
-.turn-diff-drift {
+.turn-diff-kind--delete {
   border-color: var(--danger-line);
   color: var(--danger);
 }

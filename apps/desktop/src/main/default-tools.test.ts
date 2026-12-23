@@ -24,6 +24,7 @@ describe('managed exec command guidance', () => {
       '--test-isolation=none',
       '--experimental-test-isolation=none',
       'AppContainer',
+      'new, empty temp folder',
     ])
       expect(windows).toContain(text);
     for (const platform of ['darwin', 'linux'] as const) {

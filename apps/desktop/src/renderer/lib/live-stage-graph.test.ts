@@ -1398,6 +1398,53 @@ describe('what a first look must not get wrong', () => {
     }
   });
 
+  it('says a job is at work again while its Worker still shows only what it was asked', () => {
+    // As the try begins the app puts the request itself where the Worker's doing is said.
+    const asked = '前の担当が途中まで進めた所で中断しました。\n\none をしてください';
+    const lineOf = (
+      reason: TeamExecutionSummary['attemptStartReason'],
+      currentActivity: string | null,
+      planned: boolean,
+      preview?: string,
+    ) => {
+      // One job for the Worker, which is how a plan usually gives them out.
+      const all = [
+        execution('one', 'a', {
+          attemptStartReason: reason,
+          ...(planned ? { missionId: 'mission' } : {}),
+          ...(preview === undefined ? {} : { instructionPreview: preview }),
+        }),
+      ];
+      const graph = graphOf(
+        team([worker('a', { currentActivity })], all, {
+          missions: planned ? [mission(all, { one: [] })] : [],
+        }),
+      );
+      return at(graph, planned ? 'job:one' : 'a').line;
+    };
+    // Under a plan the request is the step's own words; without one it follows what the app adds.
+    expect(lineOf('manual_resume', 'one の指示', true)).toBe('続きから進めています');
+    expect(lineOf('automatic_retry', 'one の指示', true)).toBe('自動でやり直しています');
+    expect(lineOf('manual_resume', asked, false)).toBe('続きから進めています');
+    expect(lineOf('automatic_retry', 'one をしてください', false)).toBe('自動でやり直しています');
+    // A long request is recorded by its beginning.
+    const long = 'あ'.repeat(700);
+    expect(
+      lineOf('manual_resume', `中断しました。\n\n${long}`, false, `${long.slice(0, 499)}…`),
+    ).toBe('続きから進めています');
+    // What the Worker does itself takes its place.
+    for (const planned of [true, false]) {
+      expect(lineOf('manual_resume', '依頼を受理', planned)).toBe('依頼を受理');
+      expect(lineOf('automatic_retry', '編集 src/a.ts', planned)).toBe('編集 src/a.ts');
+    }
+    // Also when that has the words of the request in it.
+    for (const said of ['確認: one をしてください', 'one をしてください、を読んでいます'])
+      expect(lineOf('manual_resume', said, false)).toBe(said);
+    // A first try says nothing of the kind.
+    expect(lineOf('initial', 'one の指示', true)).toBeNull();
+    expect(lineOf('initial', 'one をしてください', false)).not.toBe('続きから進めています');
+  });
+
   it('shows the one that leads at work while the app is about to go on by itself', () => {
     const done = execution('one', 'a', { state: 'completed', completedAt: iso(6) });
     const graph = graphOf(team([worker('a', { state: 'done' })], [done]), {
@@ -1405,8 +1452,10 @@ describe('what a first look must not get wrong', () => {
     });
     expect(at(graph, LEADER_LANE_ID).state).toBe('completed');
     const going = stageGraphGoingOn(graph);
+    // Its time is not counted on from the Turn that is over: the Workers' time is not its own.
     expect(at(going, LEADER_LANE_ID)).toMatchObject({
       state: 'running',
+      startedAt: null,
       endedAt: null,
       line: GOES_ON_TEXT,
     });
@@ -1414,5 +1463,43 @@ describe('what a first look must not get wrong', () => {
     // At work already, nothing is changed.
     const live = graphOf(team([worker('a')], [execution('one', 'a')]));
     expect(stageGraphGoingOn(live)).toBe(live);
+  });
+});
+
+describe('a failed job a later Worker did over', () => {
+  const goal = 'ボスの動きを boss.js に実装する';
+  const detail = team(
+    [
+      worker('a', { role: 'ボス戦担当', state: 'failed', objective: goal }),
+      worker('b', {
+        role: 'ボス戦担当（後任）',
+        state: 'done',
+        objective: goal,
+        createdAt: iso(6),
+      }),
+    ],
+    [
+      execution('first', 'a', { state: 'failed', completedAt: iso(5) }),
+      execution('again', 'b', { state: 'completed', assignedAt: iso(7), completedAt: iso(12) }),
+    ],
+  );
+
+  it('keeps the failure on its box and says who finished the work', () => {
+    const graph = graphOf(detail);
+    const failed = graph.nodes.filter(({ state }) => state === 'failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ laneId: 'a', redoneBy: 'ボス戦担当（後任）' });
+    expect(graph.nodes.filter(({ redoneBy }) => redoneBy !== undefined)).toHaveLength(1);
+  });
+
+  it('says nothing of the kind while nobody has finished it', () => {
+    const graph = graphOf({
+      ...detail,
+      workers: detail.workers.map((item) => (item.id === 'b' ? { ...item, state: 'busy' } : item)),
+      executions: detail.executions.map((item) =>
+        item.id === 'again' ? { ...item, state: 'running', completedAt: null } : item,
+      ),
+    });
+    expect(graph.nodes.some(({ redoneBy }) => redoneBy !== undefined)).toBe(false);
   });
 });

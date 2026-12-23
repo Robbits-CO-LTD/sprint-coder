@@ -3032,6 +3032,65 @@ describe('Main image attachment dispatch boundary', () => {
     expect(brokerDispatch).not.toHaveBeenCalled();
   });
 
+  it('hands a Workspace image to a CLI runtime whose model takes pictures', async () => {
+    const canonical = await canonicalizeProviderToolImage(
+      await sharp({ create: { width: 2400, height: 1200, channels: 3, background: '#204060' } })
+        .png()
+        .toBuffer(),
+    );
+    const stored = {
+      rootId: 'root-a',
+      rootLabel: 'Workspace',
+      path: 'shots/title.png',
+      mimeType: canonical.mimeType,
+      byteLength: canonical.bytes.byteLength,
+      sha256: canonical.sha256,
+      dataUrl: `data:image/png;base64,${canonical.bytes.toString('base64')}`,
+    };
+    const brokerDispatch = vi.fn(async (_request: unknown, _transform?: unknown) => stored);
+    const accepted = vi.fn(async () => true);
+    const router = Object.create(IpcRouter.prototype) as Record<string, unknown>;
+    Object.assign(router, {
+      managedWorkerTurn: new Map(),
+      managedCodingHarness: { broker: { dispatch: brokerDispatch } },
+      persistence: { readTurnWorkspaceSetForTask: () => null },
+      screenshotPictureAccepted: accepted,
+    });
+    const call = () =>
+      (
+        Reflect.get(IpcRouter.prototype, 'dispatchGenericManagedRuntimeTool') as (
+          this: typeof router,
+          ...args: unknown[]
+        ) => Promise<unknown>
+      ).call(
+        router,
+        'claude-runtime',
+        'task-1',
+        'turn-1',
+        { callId: 'call-1', toolName: 'view_image', arguments: { path: 'shots/title.png' } },
+        new AbortController().signal,
+      );
+
+    const result = (await call()) as { dataUrl: string; sha256: string; byteLength: number };
+    expect(brokerDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ providerName: 'view_image', input: { path: 'shots/title.png' } }),
+    );
+    const bytes = Buffer.from(result.dataUrl.slice(result.dataUrl.indexOf(',') + 1), 'base64');
+    expect(result).toMatchObject({
+      path: 'shots/title.png',
+      byteLength: bytes.byteLength,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+    });
+    expect(await sharp(bytes).metadata()).toMatchObject({ width: 1568, height: 784 });
+
+    accepted.mockResolvedValue(false);
+    expect(await call()).toMatchObject({
+      accepted: false,
+      toolMessage: { content: expect.stringContaining('VIEW_IMAGE_NOT_PERMITTED') },
+    });
+    expect(brokerDispatch).toHaveBeenCalledOnce();
+  });
+
   it('reports only policy-denied managed Worker calls to the CLI Worker runtime', async () => {
     const denied = new ToolAuthorizationDeniedError({
       decision: 'deny',
@@ -6881,7 +6940,8 @@ describe('Provider Team completion and model errors', () => {
           ok: false,
           error: {
             code: 'VIEW_IMAGE_NOT_PERMITTED',
-            message: '画像の利用は許可されていません。',
+            message:
+              'この接続では、AI に画像を渡せません。見た目は、画像の大きさや色を調べるコマンドで確かめるか、利用者に見てもらってください。',
           },
         });
         expect(JSON.stringify(requests)).not.toContain(canonical.bytes.toString('base64'));
@@ -7710,7 +7770,8 @@ describe('Provider Team completion and model errors', () => {
           ok: false,
           error: {
             code: 'VIEW_IMAGE_NOT_PERMITTED',
-            message: '画像の利用は許可されていません。',
+            message:
+              'この接続では、AI に画像を渡せません。見た目は、画像の大きさや色を調べるコマンドで確かめるか、利用者に見てもらってください。',
           },
         });
         expect(JSON.stringify(secondRequest), name).not.toMatch(
@@ -10785,7 +10846,7 @@ describe('Turn completion when Edit Saga verification evidence is missing', () =
   function createCompletionHarness(
     openCriterionIds: readonly string[],
     activeCommandSessions = false,
-    committedEditSagas = true,
+    unconfirmedEdits?: { changed: string[]; unconfirmed: string[] },
   ) {
     const publish = vi.fn();
     const pushRuntimeStatus = vi.fn();
@@ -10795,7 +10856,11 @@ describe('Turn completion when Edit Saga verification evidence is missing', () =
     const completeTurnAndFinishGoal = vi.fn((_taskId: string, _turnId: string, state: string) => {
       if (state === 'completed' && openCriterionIds.length > 0)
         throw new AcceptanceEvidenceMissingError(openCriterionIds);
-      return { event: { type: 'turn.completed', state }, task: null };
+      return {
+        event: { type: 'turn.completed', state },
+        task: null,
+        ...(state === 'completed' && unconfirmedEdits ? { unconfirmedEdits } : {}),
+      };
     });
     const cancelTurn = vi.fn().mockResolvedValue(undefined);
     const terminateTurn = vi.fn().mockResolvedValue(undefined);
@@ -10839,7 +10904,6 @@ describe('Turn completion when Edit Saga verification evidence is missing', () =
       persistence: {
         completeTurnAndFinishGoal,
         startNextQueued,
-        hasCommittedEditSagas: vi.fn(() => committedEditSagas),
         getActiveTurnId: vi.fn(() => 'turn-466'),
       },
       handleRuntimeFailure,
@@ -10868,7 +10932,7 @@ describe('Turn completion when Edit Saga verification evidence is missing', () =
   it.each([true, false])(
     'passes a model pair only to successful completion, refusal=%s',
     (refuse) => {
-      const harness = createCompletionHarness([], refuse, true);
+      const harness = createCompletionHarness(refuse ? ['verification:saga-466'] : []);
       harness.router.turnRuntimes = new Map([['turn-466', 'provider']]);
       const pair = {
         taskId: 'task-466',
@@ -10888,11 +10952,10 @@ describe('Turn completion when Edit Saga verification evidence is missing', () =
         undefined,
         pair,
       );
-      expect(harness.completeTurnAndFinishGoal).toHaveBeenCalledExactlyOnceWith(
-        pair.taskId,
-        pair.turnId,
-        ...(refuse ? ['failed', undefined] : ['completed', undefined, undefined, pair]),
-      );
+      expect(harness.completeTurnAndFinishGoal.mock.calls).toEqual([
+        [pair.taskId, pair.turnId, 'completed', undefined, undefined, pair],
+        ...(refuse ? [[pair.taskId, pair.turnId, 'failed', undefined]] : []),
+      ]);
       expect(JSON.stringify(harness.publish.mock.calls)).not.toContain('beta');
     },
   );
@@ -10907,6 +10970,7 @@ describe('Turn completion when Edit Saga verification evidence is missing', () =
       });
       await vi.waitFor(() => expect(harness.completeTurnAndFinishGoal).toHaveBeenCalled());
       await new Promise((resolve) => setTimeout(resolve, 0));
+      return { warnings: [...warn.mock.calls] };
     } finally {
       warn.mockRestore();
       log.mockRestore();
@@ -10944,39 +11008,19 @@ describe('Turn completion when Edit Saga verification evidence is missing', () =
     expect(harness.startNextQueued).not.toHaveBeenCalled();
   });
 
-  it('completes a Turn whose background command edited nothing', async () => {
-    // Starting a dev server and reporting back is the background contract working as intended.
-    // There is no post-image a running process could contradict, so there is nothing to refuse.
-    const harness = createCompletionHarness([], true, false);
-
-    await settleCompletedEvent(harness);
-
-    expect(harness.completeTurnAndFinishGoal).toHaveBeenCalledExactlyOnceWith(
-      'task-466',
-      'turn-466',
-      'completed',
-      'ファイルを作成しました',
-    );
-    expect(harness.startNextQueued).toHaveBeenCalledWith('task-466');
-    expect(harness.pushRuntimeStatus).toHaveBeenCalledWith(
-      expect.objectContaining({ state: 'idle', errorCode: null }),
-    );
-  });
-
   it.each([
-    ['task-466', 'running', true, true, true],
-    ['another-task', 'running', true, true, true],
-    ['task-466', 'starting', true, true, true],
-    ['another-task', 'starting', true, true, true],
-    ['task-466', 'unconfirmed', true, true, true],
-    ['another-task', 'unconfirmed', true, true, true],
-    ['task-466', 'running', false, true, false],
-    ['another-task', 'running', false, true, false],
-    ['task-466', 'running', true, false, false],
-    ['another-task', 'exited', true, true, false],
+    ['task-466', 'running', true, true],
+    ['another-task', 'running', true, true],
+    ['task-466', 'starting', true, true],
+    ['another-task', 'starting', true, true],
+    ['task-466', 'unconfirmed', true, true],
+    ['another-task', 'unconfirmed', true, true],
+    ['task-466', 'running', false, false],
+    ['another-task', 'running', false, false],
+    ['another-task', 'exited', true, false],
   ] as const)(
-    'gates completion after a finished Turn of %s: %s, same Workspace=%s, edits=%s, refused=%s',
-    async (writerTaskId, commandState, sameWorkspace, committedEditSagas, refused) => {
+    'completes a Turn while a command of %s is %s, same Workspace=%s, evidence withheld=%s',
+    async (writerTaskId, commandState, sameWorkspace, writersActive) => {
       const root = await mkdtemp(join(tmpdir(), 'sprint-coder-completion-writer-'));
       const writerRoot = join(root, 'writer');
       const editRoot = sameWorkspace ? writerRoot : join(root, 'writer-other');
@@ -11061,7 +11105,7 @@ describe('Turn completion when Edit Saga verification evidence is missing', () =
           await sessions.wait(sessionId, writer);
         }
         tools.finishTurn(writer.taskId, writer.turnId);
-        const harness = createCompletionHarness([], false, committedEditSagas);
+        const harness = createCompletionHarness([]);
         harness.router['managedCodingHarness'] = tools;
 
         await settleCompletedEvent(harness);
@@ -11069,10 +11113,11 @@ describe('Turn completion when Edit Saga verification evidence is missing', () =
         expect(harness.completeTurnAndFinishGoal).toHaveBeenCalledExactlyOnceWith(
           'task-466',
           'turn-466',
-          refused ? 'failed' : 'completed',
+          'completed',
           'ファイルを作成しました',
+          ...(writersActive ? [undefined, undefined, true] : []),
         );
-        expect(harness.startNextQueued).toHaveBeenCalledTimes(refused ? 0 : 1);
+        expect(harness.startNextQueued).toHaveBeenCalledOnce();
         expect(harness.handleRuntimeFailure).not.toHaveBeenCalled();
         expect(sessions.poll(sessionId, writer).state).toBe(
           commandState === 'unconfirmed' ? 'failed' : commandState,
@@ -11103,7 +11148,7 @@ describe('Turn completion when Edit Saga verification evidence is missing', () =
   );
 
   it('flushes the safe reasoning tail and stops previews before generated images and completion', async () => {
-    const harness = createCompletionHarness([], false, false);
+    const harness = createCompletionHarness([]);
     const order: string[] = [];
     const resources = new TurnStreamingResources((_task, _turn, flush) => {
       expect(flush.text).toBe('safe tail\n');
@@ -11127,65 +11172,85 @@ describe('Turn completion when Edit Saga verification evidence is missing', () =
     }
   });
 
-  it('refuses to complete a Turn that still owns a running command, and leaves it running', async () => {
-    const harness = createCompletionHarness([], true);
+  it('completes a Turn that leaves a command running, without asking for evidence', async () => {
+    const harness = createCompletionHarness([], true, {
+      changed: [],
+      unconfirmed: ['saga-466'],
+    });
+    // What continues a Team and marks its delivered reports as handled hears the real outcome.
+    const turnEnded = vi.fn();
+    harness.router.teamAutoContinue = { turnEnded, refresh: vi.fn(), defersGoal: () => false };
 
-    await settleCompletedEvent(harness);
+    const { warnings } = await settleCompletedEvent(harness);
 
-    // Nothing verified can be trusted while a process the Turn started is still writing, so the
-    // gate never even asks for `completed`.
+    // A dev server that stays up is an ordinary end of a Turn. Persistence is told that a process
+    // is still writing, so it records no evidence (the last argument).
     expect(harness.completeTurnAndFinishGoal).toHaveBeenCalledExactlyOnceWith(
       'task-466',
       'turn-466',
-      'failed',
+      'completed',
       'ファイルを作成しました',
+      undefined,
+      undefined,
+      true,
     );
-    // The command is not cancelled to let the Turn end. A background `exec_command` outlives the
-    // Turn that started it by design and its completion is delivered at the next safe point;
-    // killing it here would take a result the user asked for away from them.
+    expect(warnings).toContainEqual([
+      'Turn completed with edits that could not be confirmed',
+      expect.objectContaining({ writersActive: true, unconfirmedSagaIds: ['saga-466'] }),
+    ]);
+    expect(turnEnded).toHaveBeenCalledExactlyOnceWith('task-466', 'turn-466', 'completed');
+    // The command is not cancelled to let the Turn end: a background `exec_command` outlives the
+    // Turn that started it by design.
     expect(harness.cancelTurn).not.toHaveBeenCalled();
     expect(harness.terminateTurn).not.toHaveBeenCalled();
-    // And the Workspace is not handed to the next queued Turn while that command is still writing.
-    expect(harness.startNextQueued).not.toHaveBeenCalled();
-    expect(harness.handleRuntimeFailure).not.toHaveBeenCalled();
-    const status = harness.pushRuntimeStatus.mock.calls.at(-1)?.[0] as {
-      state: string;
-      errorCode: string | null;
-      userMessage: string | null;
-    };
-    expect(status.state).toBe('failed');
-    expect(status.errorCode).toBe('COMMAND_STILL_RUNNING');
-    expect(status.userMessage).not.toContain('無効なイベント');
+    expect(harness.startNextQueued).toHaveBeenCalledOnce();
+    expect(harness.publish).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'turn.completed', state: 'completed' }),
+    );
+    expect(harness.pushRuntimeStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+      state: 'idle',
+      errorCode: null,
+    });
   });
 
-  it.each([false, true])(
-    'describes unmet completion evidence without assuming files changed (committed=%s)',
-    async (committed) => {
-      const harness = createCompletionHarness(['criterion:requested-edit'], false, committed);
+  it('still refuses a Turn with a running command when a criterion stays open', async () => {
+    const harness = createCompletionHarness(['edit-saga:saga-466'], true);
+    await settleCompletedEvent(harness);
+    expect(harness.completeTurnAndFinishGoal.mock.calls.map((call) => call[2])).toEqual([
+      'completed',
+      'failed',
+    ]);
+    expect(harness.pushRuntimeStatus.mock.calls.at(-1)?.[0]).toMatchObject({
+      state: 'failed',
+      errorCode: 'ACCEPTANCE_EVIDENCE_MISSING',
+    });
+  });
 
-      await settleCompletedEvent(harness);
+  it('describes unmet completion evidence without assuming files changed', async () => {
+    const harness = createCompletionHarness(['criterion:requested-edit']);
 
-      const status = harness.pushRuntimeStatus.mock.calls.at(-1)?.[0] as {
-        state: string;
-        errorCode: string;
-        userMessage: string;
-      };
-      expect(status.state).toBe('failed');
-      expect(status.errorCode).toBe('ACCEPTANCE_EVIDENCE_MISSING');
-      expect(status.userMessage).toBe(
-        '完了条件を満たす検証結果がないため、Turnを完了として扱えません。未達の条件を確認してから再実行してください。',
-      );
-      expect(harness.completeTurnAndFinishGoal).toHaveBeenLastCalledWith(
-        'task-466',
-        'turn-466',
-        'failed',
-        expect.any(String),
-      );
-      expect(harness.handleRuntimeFailure).not.toHaveBeenCalled();
-      expect(harness.cancelTurn).not.toHaveBeenCalled();
-      expect(harness.terminateTurn).not.toHaveBeenCalled();
-    },
-  );
+    await settleCompletedEvent(harness);
+
+    const status = harness.pushRuntimeStatus.mock.calls.at(-1)?.[0] as {
+      state: string;
+      errorCode: string;
+      userMessage: string;
+    };
+    expect(status.state).toBe('failed');
+    expect(status.errorCode).toBe('ACCEPTANCE_EVIDENCE_MISSING');
+    expect(status.userMessage).toBe(
+      '完了条件を満たす検証結果がないため、Turnを完了として扱えません。未達の条件を確認してから再実行してください。',
+    );
+    expect(harness.completeTurnAndFinishGoal).toHaveBeenLastCalledWith(
+      'task-466',
+      'turn-466',
+      'failed',
+      expect.any(String),
+    );
+    expect(harness.handleRuntimeFailure).not.toHaveBeenCalled();
+    expect(harness.cancelTurn).not.toHaveBeenCalled();
+    expect(harness.terminateTurn).not.toHaveBeenCalled();
+  });
 
   it('never blames the Runtime Host for a completion its own Acceptance Contract refused', async () => {
     const harness = createCompletionHarness(['verification:saga-466']);
@@ -11381,24 +11446,6 @@ describe('completed file edit frames', () => {
       startQueuedWhenIdle.call(harness.router, 'task-1584');
 
       expect(harness.startNextQueued).not.toHaveBeenCalled();
-    });
-
-    it('leaves the queue alone while the command that refused the last Turn still runs', () => {
-      const harness = createQueueHarness(null);
-      let running = true;
-      const hasActiveCommandSessions = vi.fn(() => running);
-      Object.assign(harness.router, {
-        commandRefusedTurnByTask: new Map([['task-1584', 'turn-1584']]),
-        managedCodingHarness: { hasActiveCommandSessions },
-      });
-
-      startQueuedWhenIdle.call(harness.router, 'task-1584');
-      expect(hasActiveCommandSessions).toHaveBeenCalledWith('task-1584', 'turn-1584');
-      expect(harness.startNextQueued).not.toHaveBeenCalled();
-
-      running = false;
-      startQueuedWhenIdle.call(harness.router, 'task-1584');
-      expect(harness.startNextQueued).toHaveBeenCalledOnce();
     });
 
     it('leaves the queue alone while the runtime stop is unconfirmed or an update installs', () => {

@@ -7011,7 +7011,7 @@ if (runsWithElectronAbi)
       },
     );
 
-    it('keeps an isolated Worker Saga criterion open when its worktree post-image no longer holds before integration', async () => {
+    it('completes a Leader Turn whose Worker changed its own edit afterwards, without evidence', async () => {
       const fixture = await commitIsolatedWorkerEdit({
         phase: 'completed',
         repositoryState: 'cleaned',
@@ -7031,9 +7031,18 @@ if (runsWithElectronAbi)
             .listEvidenceRecords(fixture.taskId, fixture.turnId)
             .some(({ kind }) => kind === 'verification_passed'),
         ).toBe(false);
-        expect(refusedTurnCompletion(fixture).openCriterionIds).toEqual([
-          `verification:${fixture.sagaId}`,
-        ]);
+        // Main looked before integration and saw a different file: recorded once, never as evidence.
+        expect(
+          fixture.persistence
+            .listAssuranceRounds(fixture.taskId, fixture.turnId, fixture.sagaId)
+            .map(({ outcome, failureClass }) => ({ outcome, failureClass })),
+        ).toEqual([{ outcome: 'failed', failureClass: 'verification' }]);
+        completeLeaderTurn(fixture);
+        expect(
+          fixture.persistence
+            .listEvidenceRecords(fixture.taskId, fixture.turnId)
+            .some(({ kind }) => kind === 'verification_passed'),
+        ).toBe(false);
       } finally {
         fixture.persistence.close();
       }
@@ -7224,9 +7233,15 @@ if (runsWithElectronAbi)
             ).toEqual([`verification:${leader.sagaId}`]);
           } else {
             writeFileSync(leader.workspaceFile, 'clobbered');
-            expect(refusedTurnCompletion(fixture).openCriterionIds).toEqual([
-              `verification:${leader.sagaId}`,
-            ]);
+            // Re-read, seen to be different, and marked: neither verified nor a failed Turn.
+            const event = completeLeaderTurn(fixture);
+            expect(turnDiffPaths(event)).toEqual(['leader.txt']);
+            expect(event).toMatchObject({ diff: [{ status: 'external_drift' }] });
+            expect(
+              fixture.persistence
+                .listEvidenceRecords(fixture.taskId, fixture.turnId)
+                .some(({ kind }) => kind === 'verification_passed'),
+            ).toBe(false);
           }
         } finally {
           fixture.persistence.close();
@@ -7258,9 +7273,19 @@ if (runsWithElectronAbi)
           })),
           now: '2026-07-23T00:00:11.000Z',
         });
-        expect([...refusedTurnCompletion(fixture).openCriterionIds].sort()).toEqual(
-          [`verification:${fixture.sagaId}`, `verification:${leader.sagaId}`].sort(),
-        );
+        expect(
+          [
+            ...fixture.persistence.verifyCommittedEditSagaPostImages({
+              taskId: fixture.taskId,
+              turnId: fixture.turnId,
+              createdAt: '2026-07-23T00:00:12.000Z',
+            }),
+          ].sort(),
+        ).toEqual([`verification:${fixture.sagaId}`, `verification:${leader.sagaId}`].sort());
+        // The Leader's file was seen to be changed; only the Worker's Saga cannot be judged.
+        expect(refusedTurnCompletion(fixture).openCriterionIds).toEqual([
+          `verification:${fixture.sagaId}`,
+        ]);
       } finally {
         fixture.persistence.close();
       }
@@ -7421,63 +7446,76 @@ if (runsWithElectronAbi)
       }
     });
 
-    artifactIt(
-      'keeps the criterion open when a committed post-image no longer matches on disk',
-      async () => {
-        const { persistence, path } = createPersistence();
-        const task = persistence.createTask();
-        const workspacePath = dirname(path);
-        bindMutationWorkspace(persistence, task.id, workspacePath, 'c'.repeat(64));
-        const turn = persistence.startTurn(task.id, 'an edit that does not survive the Turn');
-        const workspaceFile = join(workspacePath, 'issue-466-clobbered.txt');
-        writeFileSync(workspaceFile, 'before');
-        const artifacts = await EditArtifactStore.open({
-          rootPath: join(workspacePath, 'issue-466-clobbered-artifacts'),
-          quotaBytes: 4096,
-        });
-        const saga = await new EditSagaExecutor(
-          new PersistenceEditSagaStore(persistence),
-          fileBoundary(workspaceFile, artifacts),
-          artifacts,
-          undefined,
-          new SqliteEditSagaLeaseGuard(persistence, 'issue-466-clobbered-lease'),
-        ).apply({
-          id: 'issue-466-clobbered-saga',
+    it('completes a Turn whose edited file was changed afterwards, without evidence and marked in the diff', async () => {
+      const { persistence, path } = createPersistence();
+      const task = persistence.createTask();
+      const workspacePath = dirname(path);
+      bindMutationWorkspace(persistence, task.id, workspacePath, 'c'.repeat(64));
+      const turn = persistence.startTurn(task.id, 'an edit that does not survive the Turn');
+      const workspaceFile = join(workspacePath, 'issue-466-clobbered.txt');
+      writeFileSync(workspaceFile, 'before');
+      const artifacts = new PersistenceTestArtifacts();
+      const saga = await new EditSagaExecutor(
+        new PersistenceEditSagaStore(persistence),
+        fileBoundary(workspaceFile, artifacts),
+        artifacts,
+        undefined,
+        new SqliteEditSagaLeaseGuard(persistence, 'issue-466-clobbered-lease'),
+      ).apply({
+        id: 'issue-466-clobbered-saga',
+        taskId: task.id,
+        turnId: turn.turnId,
+        operationId: 'issue-466-clobbered-operation',
+        plan: persistedEditPlan('before', 'after', workspaceFile, workspaceFile),
+        createdAt: '2026-07-23T00:00:00.000Z',
+      });
+
+      writeFileSync(workspaceFile, 'reverted by something else');
+      expect(
+        persistence.verifyCommittedEditSagaPostImages({
           taskId: task.id,
           turnId: turn.turnId,
-          operationId: 'issue-466-clobbered-operation',
-          plan: persistedEditPlan('before', 'after', workspaceFile, workspaceFile),
-          createdAt: '2026-07-23T00:00:00.000Z',
-        });
+          createdAt: '2026-07-23T00:00:01.000Z',
+        }),
+      ).toEqual([`verification:${saga.id}`]);
+      expect(
+        persistence
+          .listEvidenceRecords(task.id, turn.turnId)
+          .some(({ kind }) => kind === 'verification_passed'),
+      ).toBe(false);
 
-        writeFileSync(workspaceFile, 'reverted by something else');
-        expect(
-          persistence.verifyCommittedEditSagaPostImages({
-            taskId: task.id,
-            turnId: turn.turnId,
-            createdAt: '2026-07-23T00:00:01.000Z',
-          }),
-        ).toEqual([`verification:${saga.id}`]);
-        expect(
-          persistence
-            .listEvidenceRecords(task.id, turn.turnId)
-            .some(({ kind }) => kind === 'verification_passed'),
-        ).toBe(false);
-        expect(() => persistence.completeTurn(task.id, turn.turnId, 'completed')).toThrow(
-          AcceptanceEvidenceMissingError,
-        );
+      rmSync(workspaceFile);
+      expect(
+        persistence.verifyCommittedEditSagaPostImages({
+          taskId: task.id,
+          turnId: turn.turnId,
+          createdAt: '2026-07-23T00:00:02.000Z',
+        }),
+      ).toEqual([`verification:${saga.id}`]);
 
-        rmSync(workspaceFile);
-        expect(
-          persistence.verifyCommittedEditSagaPostImages({
-            taskId: task.id,
-            turnId: turn.turnId,
-            createdAt: '2026-07-23T00:00:02.000Z',
-          }),
-        ).toEqual([`verification:${saga.id}`]);
-        persistence.close();
-      },
-    );
+      // The edit landed and something in the Turn replaced it later (a clean-up here). That is not
+      // a failure of the work, so the Turn completes; it is not verification either.
+      for (const stage of ['understanding', 'planning', 'executing', 'synthesizing'] as const)
+        persistence.changeStage(task.id, turn.turnId, stage);
+      const completion = persistence.completeTurnAndFinishGoal(task.id, turn.turnId, 'completed');
+      expect(completion.unconfirmedEdits).toEqual({ changed: [saga.id], unconfirmed: [] });
+      expect(completion.event).toMatchObject({
+        type: 'turn.completed',
+        state: 'completed',
+        diff: [{ kind: 'update', status: 'external_drift', actualHash: null }],
+      });
+      expect(
+        persistence
+          .listEvidenceRecords(task.id, turn.turnId)
+          .some(({ kind }) => kind === 'verification_passed'),
+      ).toBe(false);
+      // The mark is what completion saw, so it survives a reload even if the file comes back.
+      writeFileSync(workspaceFile, 'after');
+      expect(persistence.snapshot(task.id).latestTurnDiff?.entries).toMatchObject([
+        { kind: 'update', status: 'external_drift', actualHash: null },
+      ]);
+      persistence.close();
+    });
 
     artifactIt(
       'withholds a batch Saga verification until every one of its operations still holds',
@@ -7528,9 +7566,6 @@ if (runsWithElectronAbi)
             .listEvidenceRecords(task.id, turn.turnId)
             .some(({ kind }) => kind === 'verification_passed'),
         ).toBe(false);
-        expect(() => persistence.completeTurn(task.id, turn.turnId, 'completed')).toThrow(
-          AcceptanceEvidenceMissingError,
-        );
 
         rmSync(deletePath);
         expect(
@@ -7607,9 +7642,6 @@ if (runsWithElectronAbi)
             }),
           ].sort(),
         ).toEqual([`verification:${first.id}`, `verification:${second.id}`].sort());
-        expect(() => persistence.completeTurn(task.id, turn.turnId, 'completed')).toThrow(
-          AcceptanceEvidenceMissingError,
-        );
 
         // C restored: the last writer for the path holds, so both Sagas in the chain hold with it.
         writeFileSync(workspaceFile, 'C');
@@ -7649,9 +7681,6 @@ if (runsWithElectronAbi)
           expect
             .soft([...verify()].sort())
             .toEqual([`verification:${first.id}`, `verification:${second.id}`].sort());
-          expect(() => persistence.completeTurn(first.taskId, first.turnId, 'completed')).toThrow(
-            AcceptanceEvidenceMissingError,
-          );
           persistence.close();
           const raw = new Database(path);
           raw.exec('VACUUM');
@@ -8114,6 +8143,209 @@ if (runsWithElectronAbi)
       },
     );
 
+    describe('completion with edits that cannot be confirmed', () => {
+      async function committedEdit(folder: string, bindNative = false) {
+        const { persistence, path } = createPersistence();
+        const task = persistence.createTask();
+        const workspacePath = join(dirname(path), 'gate-root');
+        mkdirSync(join(workspacePath, folder), { recursive: true });
+        const identity = currentWorkspaceRootIdentityDigest(workspacePath)!;
+        const workspaceKey = bindMutationWorkspace(persistence, task.id, workspacePath, identity);
+        const turn = persistence.startTurn(task.id, 'edit, then run commands');
+        const { rootId } = persistence.readTurnWorkspaceSetForTask(task.id, turn.turnId)!.roots[0]!;
+        const mutationBinding = {
+          rootId,
+          workspacePath,
+          workspaceKey,
+          rootIdentityDigest: identity,
+        };
+        const workspaceFile = join(workspacePath, folder, 'scratch.js');
+        writeFileSync(workspaceFile, 'before');
+        const artifacts = new PersistenceTestArtifacts();
+        const apply = (id: string, from: string, to: string, boundary: EditEffectBoundary) =>
+          new EditSagaExecutor(
+            new PersistenceEditSagaStore(persistence),
+            boundary,
+            artifacts,
+            undefined,
+            new SqliteEditSagaLeaseGuard(persistence, `${id}-lease`),
+          ).apply({
+            id,
+            taskId: task.id,
+            turnId: turn.turnId,
+            operationId: `${id}-operation`,
+            plan: persistedEditPlan(from, to, workspaceFile, workspaceFile),
+            mutationBinding,
+            createdAt: '2026-07-23T00:00:00.000Z',
+          });
+        const saga = await apply(
+          'gate-saga',
+          'before',
+          'after',
+          fileBoundary(workspaceFile, artifacts),
+        );
+        if (bindNative) {
+          const native = loadNativeSafeFs({
+            addonPath: nativeSafeFsAddonPath(),
+            ...(process.platform === 'win32' ? { lockDirectoryPath: dirname(path) } : {}),
+          });
+          persistence.setSealedPostImageObserver((root) => {
+            const stat = lstatSync(root.workspacePath, { bigint: true });
+            const session = native.openReadSession({
+              rootId: root.rootId,
+              workspacePath: root.workspacePath,
+              rootDev: stat.dev.toString(),
+              rootIno: stat.ino.toString(),
+              workspaceKey: root.workspaceKey,
+            });
+            return {
+              rootIdentityDigest: session.rootIdentityDigest,
+              observe: (segments: readonly string[]) =>
+                native.observeSealedPostImage(session, segments),
+              close: () => native.closeReadSession(session),
+            };
+          });
+        }
+        for (const stage of ['understanding', 'planning', 'executing', 'synthesizing'] as const)
+          persistence.changeStage(task.id, turn.turnId, stage);
+        return { persistence, artifacts, apply, saga, task, turn, workspacePath, workspaceFile };
+      }
+
+      it('does not let a restored edit keep the Turn from completing', async () => {
+        const f = await committedEdit('');
+        try {
+          const boundary = fileBoundary(f.workspaceFile, f.artifacts, 'after', 'again');
+          const failed = await f.apply('restored-saga', 'after', 'again', {
+            ...boundary,
+            apply: () => Promise.reject(new Error('refused before writing')),
+          });
+          expect(failed.state).toBe('restored');
+          const completion = f.persistence.completeTurnAndFinishGoal(
+            f.task.id,
+            f.turn.turnId,
+            'completed',
+          );
+          expect(completion.event).toMatchObject({ state: 'completed' });
+          expect(completion.unconfirmedEdits).toBeUndefined();
+          // Skipped, not satisfied: nothing was recorded for the edit that never happened.
+          expect(
+            f.persistence
+              .listEvidenceRecords(f.task.id, f.turn.turnId)
+              .map(({ criterionId }) => criterionId)
+              .sort(),
+          ).toEqual(['edit-saga:gate-saga', 'verification:gate-saga']);
+        } finally {
+          f.persistence.close();
+        }
+      });
+
+      it.each([false, true])(
+        'completes after a command removed the folder an edit was in (native session: %s)',
+        async (bindNative) => {
+          const f = await committedEdit(join('.qa', 'run'), bindNative);
+          try {
+            rmSync(join(f.workspacePath, '.qa'), { recursive: true });
+            const completion = f.persistence.completeTurnAndFinishGoal(
+              f.task.id,
+              f.turn.turnId,
+              'completed',
+            );
+            expect(completion.unconfirmedEdits?.changed).toEqual([f.saga.id]);
+          } finally {
+            f.persistence.close();
+          }
+        },
+      );
+
+      it('completes after a command grew the edited file past the size an edit can write', async () => {
+        const f = await committedEdit('', true);
+        try {
+          writeFileSync(f.workspaceFile, Buffer.alloc(1024 * 1024 + 1, 'a'));
+          const completion = f.persistence.completeTurnAndFinishGoal(
+            f.task.id,
+            f.turn.turnId,
+            'completed',
+          );
+          expect(completion.unconfirmedEdits?.changed).toEqual([f.saga.id]);
+          expect(completion.event).toMatchObject({ diff: [{ status: 'external_drift' }] });
+        } finally {
+          f.persistence.close();
+        }
+      });
+
+      it('records no evidence while a command is still running in the Workspace', async () => {
+        const f = await committedEdit('');
+        try {
+          const completion = f.persistence.completeTurnAndFinishGoal(
+            f.task.id,
+            f.turn.turnId,
+            'completed',
+            undefined,
+            undefined,
+            undefined,
+            true,
+          );
+          expect(completion.event).toMatchObject({ state: 'completed' });
+          expect(completion.unconfirmedEdits).toEqual({ changed: [], unconfirmed: [f.saga.id] });
+          expect(
+            f.persistence
+              .listEvidenceRecords(f.task.id, f.turn.turnId)
+              .some(({ kind }) => kind === 'verification_passed'),
+          ).toBe(false);
+        } finally {
+          f.persistence.close();
+        }
+      });
+
+      it.each([false, true])(
+        'still refuses when the Workspace root was replaced (command running: %s)',
+        async (writersActive) => {
+          const f = await committedEdit('');
+          try {
+            renameSync(f.workspacePath, `${f.workspacePath}-moved`);
+            mkdirSync(f.workspacePath);
+            writeFileSync(f.workspaceFile, 'after');
+            expect(() =>
+              f.persistence.completeTurnAndFinishGoal(
+                f.task.id,
+                f.turn.turnId,
+                'completed',
+                undefined,
+                undefined,
+                undefined,
+                writersActive,
+              ),
+            ).toThrow(AcceptanceEvidenceMissingError);
+          } finally {
+            f.persistence.close();
+          }
+        },
+      );
+
+      it('still refuses while an edit is waiting for recovery', async () => {
+        const f = await committedEdit('');
+        try {
+          const boundary = fileBoundary(f.workspaceFile, f.artifacts, 'after', 'again');
+          await f
+            .apply('stuck-saga', 'after', 'again', {
+              ...boundary,
+              apply: async (...input: Parameters<EditEffectBoundary['apply']>) => {
+                await boundary.apply(...input);
+                writeFileSync(f.workspaceFile, 'someone else');
+                throw new Error('interrupted');
+              },
+            })
+            .catch(() => undefined);
+          expect(f.persistence.getEditSaga('stuck-saga').state).toBe('recovery_required');
+          expect(() => f.persistence.completeTurn(f.task.id, f.turn.turnId, 'completed')).toThrow(
+            AcceptanceEvidenceMissingError,
+          );
+        } finally {
+          f.persistence.close();
+        }
+      });
+    });
+
     // These pin the refusal contract the completion path depends on. The substitution race itself
     // (a path that turns into a symlink, fifo or huge file between two syscalls) is closed by
     // construction rather than by timing: every check below is made against the descriptor the
@@ -8439,12 +8671,16 @@ if (runsWithElectronAbi)
       ).toBe(false);
 
       // What the command cannot do is stand in for the post-image. Take the file the Saga committed
-      // away and the Turn is refused, however cleanly the command exited — the only thing that can
-      // close the criterion is Main reading those bytes back.
+      // away and the edit stays unverified, however cleanly the command exited — the only thing that
+      // can close the criterion is Main reading those bytes back.
       rmSync(workspaceFile);
-      expect(() => persistence.completeTurn(task.id, turn.turnId, 'completed')).toThrow(
-        AcceptanceEvidenceMissingError,
-      );
+      expect(
+        persistence.verifyCommittedEditSagaPostImages({
+          taskId: task.id,
+          turnId: turn.turnId,
+          createdAt: '2099-07-23T00:00:01.300Z',
+        }),
+      ).toEqual(['verification:command-is-not-assurance-saga']);
 
       // Restored, the Turn completes on Main's own read, and the evidence names the assurance
       // controller as its producer rather than anything the command did.

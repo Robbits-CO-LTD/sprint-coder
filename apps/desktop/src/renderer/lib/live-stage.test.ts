@@ -19,9 +19,17 @@ import {
   FOLLOW_UP_TEXT,
   liveStageInput,
   LEADER_LANE_ID,
+  redoneWorkers,
   type LiveStageInput,
 } from './live-stage';
-import { shortfallText, stageShortfall, stageSkyLight } from './live-stage-view';
+import {
+  redoneText,
+  shortfallText,
+  stageRedone,
+  stageShortfall,
+  stageSkyLight,
+} from './live-stage-view';
+import { finalReportText } from './worker-thread';
 
 const base = Date.UTC(2026, 9, 20, 1, 0, 0);
 const ms = (minute: number) => base + minute * 60_000;
@@ -1888,5 +1896,374 @@ describe('what the stage says about a failure, a silence and a command', () => {
     expect(outline.lanes.every(({ marks, latest }) => marks.length === 0 && latest === null)).toBe(
       true,
     );
+  });
+});
+
+// As the records of 2026-12-23 had it: a Worker failed, the Leader hired another for the same
+// goal and gave it the job again, and that one finished.
+describe('a failed Worker whose goal a later Worker finished', () => {
+  const goal = 'ボスの動きを boss.js に実装する';
+  const failed = (overrides: Partial<WorkerSummary> = {}) =>
+    worker('a', { role: 'ボス戦担当', state: 'failed', objective: goal, ...overrides });
+  const failure = execution('a', { state: 'failed', completedAt: iso(5) });
+  const heir = (overrides: Partial<WorkerSummary> = {}) =>
+    worker('b', {
+      role: 'ボス戦担当（後任）',
+      state: 'done',
+      objective: `${goal}（前任の失敗による交代）`,
+      createdAt: iso(6),
+      ...overrides,
+    });
+  const again = (overrides: Partial<TeamExecutionSummary> = {}) =>
+    execution('b', { assignedAt: iso(7), startedAt: iso(7), ...done(12), ...overrides });
+  const other = worker('c', { state: 'done' });
+  const otherJob = execution('c', done(9));
+  const build = (workers: WorkerSummary[], executions: TeamExecutionSummary[]) =>
+    buildLiveStage(
+      input({
+        turn: turn({ status: 'completed', finishedAt: ms(14) }),
+        messages: [message('turn-1', 0)],
+        team: team(workers, executions),
+      }),
+    );
+
+  it('says whose work it became, and no longer counts the failure as work left', () => {
+    const stage = build([failed(), heir(), other], [failure, again(), otherJob]);
+    expect(lane(stage, 'a')).toMatchObject({ status: 'failed', redone: { by: 'b' } });
+    expect(lane(stage, 'b')?.redone).toBeUndefined();
+    expect(stage.phase).toBe('completed');
+    // The failure stays on record, under its own words.
+    expect(stage.counts.failed).toBe(1);
+    expect(stageShortfall(stage)).toBeNull();
+    expect(stageRedone(stage).map(({ lane: { id }, by }) => [id, by?.id])).toEqual([['a', 'b']]);
+    expect(redoneText(stageRedone(stage))).toBe('失敗 1（やり直して完了）');
+    // Two pieces of work, both finished: the Worker that was replaced is not a third.
+    expect(stageSkyLight(stage)).toEqual({ light: 1, sun: 1, finished: { done: 2, total: 2 } });
+  });
+
+  it('takes the same goal word for word as well', () => {
+    const stage = build([failed(), heir({ objective: ` ${goal} ` })], [failure, again()]);
+    expect(lane(stage, 'a')?.redone).toEqual({ by: 'b' });
+  });
+
+  it.each([
+    '（後任）',
+    '（前任の失敗によるやり直し）',
+    ' (replacement for the failed worker)',
+    '(retry)',
+  ])('reads the note %s as one on the replacement only', (note) => {
+    const stage = build([failed(), heir({ objective: `${goal}${note}` })], [failure, again()]);
+    expect(lane(stage, 'a')?.redone).toEqual({ by: 'b' });
+  });
+
+  it.each<[string, WorkerSummary[], TeamExecutionSummary[]]>([
+    [
+      'the later Worker has not finished',
+      [failed(), heir({ state: 'busy' })],
+      [failure, again({ state: 'running', completedAt: null })],
+    ],
+    [
+      'the later Worker failed too',
+      [failed(), heir({ state: 'failed' })],
+      [failure, again({ state: 'failed' })],
+    ],
+    [
+      'its goal is another one',
+      [failed(), heir({ objective: '効果音を付ける' })],
+      [failure, again()],
+    ],
+    [
+      'its goal only resembles it',
+      [failed(), heir({ objective: 'ボスの動きを boss2.js に実装する' })],
+      [failure, again()],
+    ],
+    [
+      // The rest of the failed goal was never given to anybody.
+      'its goal is only a part of it',
+      [failed({ objective: `${goal}。音も付ける` }), heir({ objective: goal })],
+      [failure, again()],
+    ],
+    [
+      'its goal adds words that do not speak of a replacement',
+      [failed(), heir({ objective: `${goal}（当たり判定は除く）` })],
+      [failure, again()],
+    ],
+    [
+      'its note on the replacement also narrows the job',
+      [failed(), heir({ objective: `${goal}（後任は当たり判定を除く）` })],
+      [failure, again()],
+    ],
+    [
+      // Cut at 500 characters: the two jobs may differ after that.
+      'the failed Worker had two jobs whose previews are cut short',
+      [failed(), heir()],
+      [
+        { ...failure, id: 'a-0', instructionPreview: `${'あ'.repeat(499)}…` },
+        { ...failure, instructionPreview: `${'あ'.repeat(499)}…` },
+        again(),
+      ],
+    ],
+    [
+      'it only looked at what was to be written',
+      [failed(), heir()],
+      [{ ...failure, accessMode: 'workspace-write' }, again({ accessMode: 'read-only' })],
+    ],
+    [
+      'the job it was given after the failure did not finish',
+      [failed(), heir()],
+      [failure, again({ state: 'canceled' }), again({ id: 'b-2', createdByAgentId: 'c' })],
+    ],
+    [
+      'the failed job came after another one of the same Worker',
+      [failed(), heir()],
+      [
+        execution('a', { id: 'a-0', ...done(3) }),
+        { ...failure, assignedAt: iso(4), updatedAt: iso(5) },
+        again(),
+      ],
+    ],
+    [
+      'no goal is on record',
+      [failed({ objective: null }), heir({ objective: null })],
+      [failure, again()],
+    ],
+    [
+      'it was hired before the failure',
+      [failed(), heir({ createdAt: iso(3) })],
+      [failure, again()],
+    ],
+    [
+      'another one hired it',
+      [failed(), heir({ parentAgentId: 'c' }), other],
+      [failure, again(), otherJob],
+    ],
+    [
+      'another one gave it the job',
+      [failed(), heir(), other],
+      [failure, again({ createdByAgentId: 'c' }), otherJob],
+    ],
+    [
+      'its job was given before the failure',
+      [failed(), heir()],
+      [failure, again({ assignedAt: iso(4) })],
+    ],
+    [
+      'the failure has no recorded time',
+      [failed(), heir()],
+      [{ ...failure, completedAt: null }, again()],
+    ],
+  ])('keeps the failure as it is when %s', (_, workers, executions) => {
+    const stage = build(workers, executions);
+    expect(lane(stage, 'a')).toMatchObject({ status: 'failed' });
+    expect(lane(stage, 'a')?.redone).toBeUndefined();
+    expect(stageShortfall(stage)?.failed).toBeGreaterThanOrEqual(1);
+    expect(stageRedone(stage)).toEqual([]);
+    expect(stageSkyLight(stage).sun).toBe(0);
+    expect(stageSkyLight(stage).finished?.total).toBe(workers.length);
+  });
+
+  it('lets one finished Worker stand for one failure, not for every one with the same goal', () => {
+    const twin = worker('t', { role: 'ボス戦担当 2', state: 'failed', objective: goal });
+    const stage = build(
+      [failed(), twin, heir()],
+      [failure, execution('t', { state: 'failed', completedAt: iso(5) }), again()],
+    );
+    expect(stageRedone(stage)).toHaveLength(1);
+    expect(stageShortfall(stage)?.failed).toBe(1);
+    expect(stageSkyLight(stage)).toMatchObject({ sun: 0, finished: { done: 1, total: 2 } });
+  });
+
+  it('does not call the work done over when the later Worker did a part of it', () => {
+    const stage = build([failed(), heir()], [failure, again()]);
+    const whole = lane(stage, 'b')!;
+    expect(whole.partial).toBeUndefined();
+    expect(
+      redoneWorkers(
+        [failed(), heir()],
+        new Map([
+          ['a', [failure]],
+          ['b', [again()]],
+        ]),
+        new Map([
+          ['a', { status: 'failed' }],
+          ['b', { status: 'completed', partial: true }],
+        ]),
+      ).size,
+    ).toBe(0);
+  });
+
+  it('follows a second replacement to the one that finished', () => {
+    const third = worker('d', { state: 'done', objective: goal, createdAt: iso(14) });
+    const stage = build(
+      [failed(), heir({ state: 'failed' }), third],
+      [
+        failure,
+        again({ state: 'failed', completedAt: iso(12) }),
+        execution('d', { assignedAt: iso(15), ...done(20) }),
+      ],
+    );
+    expect(lane(stage, 'a')?.redone).toEqual({ by: 'd' });
+    expect(lane(stage, 'b')?.redone).toEqual({ by: 'd' });
+    expect(redoneText(stageRedone(stage))).toBe('失敗 2（やり直して完了）');
+    expect(stageSkyLight(stage).finished).toEqual({ done: 1, total: 1 });
+  });
+
+  it('still says what else fell short', () => {
+    const stage = build(
+      [failed(), heir(), worker('c', { state: 'failed' })],
+      [failure, again(), execution('c', { state: 'failed', completedAt: iso(9) })],
+    );
+    expect(shortfallText(stageShortfall(stage)!)).toBe('失敗した担当 1');
+    expect(redoneText(stageRedone(stage))).toBe('失敗 1（やり直して完了）');
+    expect(stageSkyLight(stage)).toMatchObject({ sun: 0, finished: { done: 1, total: 2 } });
+  });
+});
+
+describe('what the stage says of finished work', () => {
+  const copy = (changedFiles: string[], taken: boolean) =>
+    ({
+      phase: taken ? 'completed' : 'quarantined',
+      resumeKind: null,
+      roots: [],
+      repositories: [
+        {
+          ordinal: 1,
+          repoPath: 'C:\\repo',
+          worktreePath: 'C:\\wt',
+          baseHead: 'a'.repeat(40),
+          workerHead: null,
+          integratedHead: taken ? 'b'.repeat(40) : null,
+          state: taken ? 'cleaned' : 'quarantined',
+          changedFiles,
+        },
+      ],
+    }) as unknown as TeamExecutionSummary['isolation'];
+  const team = (
+    executions: TeamExecutionSummary[],
+    workers: WorkerSummary[],
+    messages: TeamDetail['messages'] = [],
+  ) =>
+    ({
+      team: { id: 'team', leaderAgentId: 'lead' },
+      workers,
+      executions,
+      messages,
+      activities: [],
+      missions: [],
+    }) as unknown as TeamDetail;
+  const stageOf = (detail: TeamDetail, extra: Partial<LiveStageInput> = {}) =>
+    buildLiveStage(input({ messages: [message('turn-1', 0)], team: detail, ...extra }));
+
+  it('counts a file that several lanes changed once, with and without its folder', () => {
+    const stage = stageOf(
+      team(
+        [
+          execution('a', { ...done(5), isolation: copy(['js/render.js', 'a.js'], true) }),
+          execution('b', { ...done(9), isolation: copy(['js/render.js'], true) }),
+        ],
+        [worker('a', { state: 'done' }), worker('b', { state: 'done' })],
+      ),
+      {
+        fileChanges: [
+          {
+            seq: 1,
+            turnId: 'turn-1',
+            changes: [{ rootId: 'r', rootLabel: 'game', path: 'js/render.js', kind: 'update' }],
+          },
+        ] as unknown as LiveStageInput['fileChanges'],
+      },
+    );
+    // Each lane still lists what it changed.
+    expect(stage.artifacts.filter(({ kind }) => kind === 'file')).toHaveLength(4);
+    expect(stage.counts.files).toBe(2);
+    expect(stage.counts.filesAtLeast).toBeUndefined();
+  });
+
+  it('leaves out a file the records say never reached the workspace', () => {
+    const stage = stageOf(
+      team(
+        [
+          execution('a', {
+            state: 'failed',
+            completedAt: iso(5),
+            isolation: copy(['boss.js', 'old.js'], false),
+          }),
+          execution('b', { ...done(9), isolation: copy(['boss.js'], true) }),
+        ],
+        [worker('a', { state: 'failed' }), worker('b', { state: 'done' })],
+      ),
+    );
+    expect(stage.counts.files).toBe(1);
+    expect(stage.counts.filesUnmerged).toBe(1);
+    expect(stage.artifacts.filter(({ unmerged }) => unmerged).map(({ label }) => label)).toEqual([
+      'boss.js',
+      'old.js',
+    ]);
+  });
+
+  const report = (seq: number, source: string, content: string) =>
+    ({
+      id: `message-${seq}`,
+      seq,
+      sourceAgentId: source,
+      targetAgentId: source === 'lead' ? 'a' : 'lead',
+      executionId: 'execution-a',
+      content,
+      createdAt: iso(5),
+    }) as unknown as TeamDetail['messages'][number];
+
+  it('says of an ended Worker its report, not what it said it was about to do', () => {
+    const summary =
+      'ファイルを作成したので、読み戻して確認します。\n\n今、主人公の描画を差し替えます。\n\nrender.js を差し替えました。';
+    const stage = stageOf(
+      team(
+        [execution('a', done(5))],
+        [
+          worker('a', {
+            state: 'done',
+            activityLog: [{ kind: 'tool', label: 'read', at: iso(6) }] as never,
+          }),
+        ],
+        [report(1, 'a', JSON.stringify({ status: 'succeeded', summary }))],
+      ),
+    );
+    expect(stage.lanes.find(({ id }) => id === 'a')?.latest).toBe('render.js を差し替えました。');
+  });
+
+  it('keeps a report whose first paragraph tells what the work now does', () => {
+    const tail = 'render.js を差し替えました。';
+    const said = (first: string) =>
+      finalReportText(JSON.stringify({ status: 'succeeded', summary: `${first}\n\n${tail}` }));
+    for (const first of [
+      '保存を押すと値が更新されます。',
+      '次回の起動から設定が反映されます。',
+      '起動時にこの設定が読み込まれます。',
+      '起動時にこの設定を読み込みます。',
+    ])
+      expect(said(first)).toBe(`${first}\n\n${tail}`);
+    for (const first of [
+      '読み戻して確認します。',
+      'まず構成を調べます。',
+      '続けてテストを実行していきます。',
+      '修正を始めます。',
+    ])
+      expect(said(first)).toBe(tail);
+  });
+
+  it('shortens the home folder in a command, whichever way it is written', () => {
+    const label = (argv: string[]) =>
+      buildLiveStage(
+        input({
+          messages: [message('turn-1', 0)],
+          commands: [command('c', { executable: 'node', argv })],
+        }),
+      ).artifacts[0]!.label;
+    expect(label(['C:\\Users\\someone\\a.js', '--out=C:/Users/someone/b'])).toBe(
+      'node ~\\a.js --out=~/b',
+    );
+    expect(label(['/c/Users/someone/a', '/home/someone/b', 'https://x.test/home/page'])).toBe(
+      'node ~/a ~/b https://x.test/home/page',
+    );
+    expect(label(['"C:\\Users\\Some One\\a.js"'])).toBe('node "~\\a.js"');
   });
 });
