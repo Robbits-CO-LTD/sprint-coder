@@ -1045,6 +1045,12 @@ button.sg-rest:hover {
 .stage-graph[data-motion='full'].is-gliding .sg-wires {
   animation: sg-fade 0.3s ease-out 0.24s both;
 }
+/* A line to an approval card says whose approval it is: it stays out of sight until the box it
+   starts from stands, so it never points from where the box is not yet. The class outlasts the
+   last move, also when the boxes are moved again on the way. */
+.stage-graph[data-motion='full'].is-gliding .sg-approval-lines {
+  visibility: hidden;
+}
 .stage-graph:not([data-motion='full']) .sg-still {
   display: block;
 }

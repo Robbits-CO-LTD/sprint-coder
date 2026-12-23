@@ -218,7 +218,10 @@ export function stageGraphGoingOn(graph: StageGraph): StageGraph {
   return {
     ...graph,
     nodes: graph.nodes.map((item) =>
-      leads(item) ? { ...item, state: 'running', endedAt: null, line: GOES_ON_TEXT } : item,
+      // Its time is not counted on from the Turn that is over: the Workers went on after that.
+      leads(item)
+        ? { ...item, state: 'running', startedAt: null, endedAt: null, line: GOES_ON_TEXT }
+        : item,
     ),
   };
 }
@@ -723,8 +726,12 @@ function jobNode(
     assignedAt: epoch(execution.assignedAt),
     startedAt: epoch(execution.startedAt),
     endedAt: isTerminalExecutionState(execution.state) ? epoch(execution.completedAt) : null,
-    // While it is the Worker's only job, what the Worker does is what the job does.
-    line: known.only && current ? unlessInstruction(lane?.latest ?? null, text) : known.report,
+    // While it is the Worker's only job, what the Worker does is what the job does. Until it
+    // does something, the job says that it is at work again when it is.
+    line:
+      known.only && current
+        ? (unlessInstruction(lane?.latest ?? null, text) ?? againLine(execution))
+        : known.report,
     quietSince: current ? (lane?.quietSince ?? null) : null,
     approvalIds,
     files:
@@ -937,7 +944,12 @@ function reportOfThisTry(
     execution.queueReason !== 'automatic_retry'
   )
     return report.line;
-  return state === 'running' && again !== null ? AGAIN_TEXT[again] : null;
+  return state === 'running' ? againLine(execution) : null;
+}
+
+function againLine(execution: TeamExecutionSummary): string | null {
+  const again = begunAgain(execution);
+  return again === null ? null : AGAIN_TEXT[again];
 }
 
 function reportLine(content: string): string | null {

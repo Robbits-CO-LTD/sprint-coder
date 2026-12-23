@@ -1,5 +1,6 @@
 import {
   approvalImpactLabel,
+  approvalReasonText,
   approvalRiskLabel,
   approvalRiskLevel,
   approvalToolLine,
@@ -243,6 +244,7 @@ function CommandApprovalCard({
     approval.toolName === 'request_user_input' ? parseUserInput(approval.execution) : null;
   const readWording = readApprovalWording(approval);
   const stdinNote = standardInputNote(approval);
+  const explanation = readWording?.explanation ?? approvalReasonText(approval);
   const shellCommand = approvalShellLine(approval);
   // A per-call approval covers everything it keeps, so it cannot be allowed while part of the
   // content is folded away: the rest of a long memory, or a later file of a draft, is exactly where
@@ -291,8 +293,8 @@ function CommandApprovalCard({
         </span>
       </div>
       <ApprovalCardBody>
-        {userInput === null && perCall === null && shellCommand === null ? (
-          <p>{readWording?.explanation ?? approval.reason}</p>
+        {userInput === null && perCall === null && shellCommand === null && explanation !== null ? (
+          <p>{explanation}</p>
         ) : null}
         {approval.protectedPlace === undefined ? null : (
           <p className="approval-card__warning" role="note" data-testid="approval-protected-place">

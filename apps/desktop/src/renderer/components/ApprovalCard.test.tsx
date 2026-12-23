@@ -101,6 +101,40 @@ describe('ApprovalCard of a shell command', () => {
   });
 });
 
+describe('ApprovalCard reason line', () => {
+  const render = (value: ApprovalSummary) =>
+    renderToStaticMarkup(
+      <ApprovalCard approval={value} busy={false} onDecision={() => undefined} />,
+    );
+
+  it.each([
+    ['exec_command', 'shell.execute'],
+    ['apply_patch', 'workspace.write'],
+    ['create_file', 'workspace.write'],
+    ['mcp_tool', 'network.fetch'],
+  ] as const)('does not show Main’s internal sentence for %s', (toolName, capability) => {
+    const html = render({
+      ...approval,
+      toolName,
+      capability,
+      reason: `Tool ${toolName} requests ${capability}`,
+      execution: JSON.stringify({ argv: ['--version'], executable: '/usr/bin/git' }),
+    });
+    expect(html).not.toContain(`requests ${capability}`);
+    expect(html).toContain('data-testid="approval-card"');
+  });
+
+  it('keeps any other reason', () => {
+    const html = render({
+      ...approval,
+      toolName: 'apply_patch',
+      capability: 'workspace.write',
+      reason: '設定ファイルを書き換えます',
+    });
+    expect(html).toContain('<p>設定ファイルを書き換えます</p>');
+  });
+});
+
 describe('ApprovalCard of a Team Worker’s call', () => {
   const write: ApprovalSummary = {
     ...approval,

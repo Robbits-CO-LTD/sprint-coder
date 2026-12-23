@@ -86,17 +86,19 @@ export function TurnDiffCard({
         </span>
       </div>
 
-      {lineStats !== null && (
-        <p className="turn-diff-line-stats" data-testid="turn-diff-line-stats">
-          <span className="turn-diff-added">+{lineStats.added}</span>{' '}
-          <span className="turn-diff-deleted">-{lineStats.deleted}</span>
-          {lineStats.incomplete && <span className="turn-diff-partial">（一部不明）</span>}
-        </p>
-      )}
+      {/* Nothing counted is not zero lines: a partial count of 0/0 says nothing, so no line. */}
+      {lineStats !== null &&
+        !(lineStats.incomplete && lineStats.added + lineStats.deleted === 0) && (
+          <p className="turn-diff-line-stats" data-testid="turn-diff-line-stats">
+            <span className="turn-diff-added">+{lineStats.added}</span>{' '}
+            <span className="turn-diff-deleted">-{lineStats.deleted}</span>
+            {lineStats.incomplete && <span className="turn-diff-partial">（一部不明）</span>}
+          </p>
+        )}
 
       {driftCount > 0 && (
         <p className="turn-diff-drift-note" data-testid="turn-diff-drift-note">
-          編集の後で変わったファイル {driftCount}件
+          編集の後に内容が変わっているファイル {driftCount}件
         </p>
       )}
 
@@ -125,7 +127,7 @@ export function TurnDiffCard({
               </>
             )}
             {entry.status === 'external_drift' && (
-              <span className="turn-diff-drift">編集後に変更あり</span>
+              <span className="turn-diff-drift">内容が変化</span>
             )}
           </li>
         ))}
@@ -135,8 +137,8 @@ export function TurnDiffCard({
         <div className="turn-diff-workers" data-testid="turn-diff-workers">
           <span className="turn-diff-workers-title">Team内訳</span>
           <ul>
-            {workerBreakdown.map((worker) => (
-              <li key={`${worker.role}:${worker.status}`}>
+            {workerBreakdown.map((worker, index) => (
+              <li key={index}>
                 <span>{worker.role}</span>
                 <span>{worker.status}</span>
               </li>
