@@ -738,12 +738,13 @@ export const GOAL_AUTO_CONTINUE_REQUEST =
  * 文を足した発言は新しい依頼として扱う。
  */
 export function isSameWorkContinuationRequest(content: string): boolean {
-  return (
-    content === TEAM_AUTO_CONTINUE_REQUEST ||
-    content === GOAL_AUTO_CONTINUE_REQUEST ||
-    content === RESUME_TURN_REQUEST
-  );
+  return SAME_WORK_CONTINUATION_REQUESTS.includes(content);
 }
+export const SAME_WORK_CONTINUATION_REQUESTS: readonly string[] = [
+  TEAM_AUTO_CONTINUE_REQUEST,
+  GOAL_AUTO_CONTINUE_REQUEST,
+  RESUME_TURN_REQUEST,
+];
 
 /**
  * 自動モードで、サンドボックス外のコマンドを AI が審査した結果の理由コード。自動判定の記録の

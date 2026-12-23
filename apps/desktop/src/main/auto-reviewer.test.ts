@@ -252,35 +252,43 @@ describe('AutoReviewer', () => {
     const commandBase = { ...requestBase, risk: 'high' } as const;
     const reviewCommand = (
       generate: SelectedReviewModel['generate'],
-      command: Partial<CommandReviewCase> = {},
+      review: CommandReviewCase['review'] = async (ask) => {
+        const raw = await ask('instructions', 'facts');
+        return raw === 'bad' ? null : { allow: raw === 'yes', reason: `command_${raw}` };
+      },
       timeoutMs = 100,
+      signal?: AbortSignal,
     ) =>
       AutoReviewer.createForTesting({
         timeoutMs,
         selectModel: () => ({ name: 'provider/model', generate }),
-      }).review({
-        reviewRequestId: 'review-command',
-        ...reviewBinding,
-        request: {
-          ...commandBase,
-          reviewerInputDigest: autoReviewerInputDigest({
-            request: commandBase,
-            tool,
-            policyEpoch: 3,
-            commandReviewDigest: 'd',
-          }),
+      }).review(
+        {
+          reviewRequestId: 'review-command',
+          ...reviewBinding,
+          request: {
+            ...commandBase,
+            reviewerInputDigest: autoReviewerInputDigest({
+              request: commandBase,
+              tool,
+              policyEpoch: 3,
+              commandReviewDigest: 'd',
+            }),
+          },
+          tool,
+          policyEpoch: 3,
+          command: { digest: 'd', review },
         },
-        tool,
-        policyEpoch: 3,
-        command: {
-          digest: 'd',
-          prompt: 'instructions',
-          subject: { text: 'facts' },
-          conclude: (raw) =>
-            raw === 'bad' ? null : { allow: raw === 'yes', reason: `command_${raw}` },
-          ...command,
-        },
-      });
+        signal,
+      );
+    /** Two questions at once, as for a command that needs a request. */
+    const both: CommandReviewCase['review'] = async (ask) => {
+      const request = ask('request', 'words');
+      request.catch(() => undefined);
+      const raw = await ask('instructions', 'facts');
+      if (raw === 'early') return { allow: false, reason: 'command_early' };
+      return { allow: (await request) === 'yes', reason: 'command_both' };
+    };
 
     it('is judged although its risk is high, under its own version', async () => {
       const generate = vi.fn(async () => 'yes');
@@ -309,6 +317,14 @@ describe('AutoReviewer', () => {
       quick.mockResolvedValueOnce('yes');
       await expect(reviewCommand(quick)).resolves.toMatchObject({ decision: 'allow_once' });
       expect(quick).toHaveBeenCalledTimes(2);
+      // A stop ends the moment waited before that.
+      const stop = new AbortController();
+      const busy = vi.fn(async () => {
+        setTimeout(() => stop.abort(new Error('Stop')), 5);
+        return null;
+      });
+      await expect(reviewCommand(busy, undefined, 4_000, stop.signal)).rejects.toThrow('Stop');
+      expect(busy).toHaveBeenCalledOnce();
       const failing = vi.fn(async () => Promise.reject(new Error('provider failed')));
       await expect(reviewCommand(failing)).resolves.toMatchObject({ decision: 'model_failure' });
       expect(failing).toHaveBeenCalledTimes(2);
@@ -316,16 +332,76 @@ describe('AutoReviewer', () => {
       await expect(reviewCommand(slow)).resolves.toMatchObject({ decision: 'model_failure' });
       expect(slow).toHaveBeenCalledOnce();
       const never = vi.fn(() => new Promise<null>(() => {}));
-      await expect(reviewCommand(never, {}, 20)).resolves.toMatchObject({ decision: 'timeout' });
+      await expect(reviewCommand(never, undefined, 20)).resolves.toMatchObject({
+        decision: 'timeout',
+      });
       expect(never).toHaveBeenCalledOnce();
     });
 
     it('asks no model for a reason already settled', async () => {
       const generate = vi.fn(async () => 'yes');
       await expect(
-        reviewCommand(generate, { subject: { reason: 'command_review_stopped' } }),
+        reviewCommand(generate, async () => ({ allow: false, reason: 'command_review_stopped' })),
       ).resolves.toMatchObject({ decision: 'deny', reason: 'command_review_stopped' });
       expect(generate).not.toHaveBeenCalled();
+    });
+
+    it('asks two questions at once, and all of them within the same time', async () => {
+      const waiting: ((raw: string) => void)[] = [];
+      const together = () =>
+        new Promise<string>((resolve) => {
+          if (waiting.push(resolve) === 2) for (const go of waiting) go('yes');
+        });
+      await expect(reviewCommand(together, both)).resolves.toMatchObject({
+        decision: 'allow_once',
+      });
+      // One after the other they still end at twice the time of one.
+      const never = vi.fn(() => new Promise<null>(() => {}));
+      const chain: CommandReviewCase['review'] = async (ask) => {
+        for (let i = 0; i < 9; i++) await ask('instructions', 'facts').catch(() => undefined);
+        await ask('instructions', 'facts');
+        return { allow: true, reason: 'command_yes' };
+      };
+      await expect(reviewCommand(never, chain, 40)).resolves.toMatchObject({ decision: 'timeout' });
+      expect(never.mock.calls.length).toBeLessThan(12);
+    });
+
+    it.each([
+      ['no answer', () => Promise.resolve(null), 'model_failure'],
+      ['no answer in time', () => new Promise<null>(() => {}), 'timeout'],
+    ] as const)(
+      'allows nothing with %s to the second question',
+      async (_what, second, decision) => {
+        await expect(
+          reviewCommand(
+            async (_text, _signal, prompt): Promise<string | null> =>
+              prompt === 'request' ? second() : 'yes',
+            both,
+          ),
+        ).resolves.toMatchObject({ decision });
+      },
+    );
+
+    it('stops the question that is no longer needed, and both when the user stops', async () => {
+      const open: AbortSignal[] = [];
+      const waits =
+        (first: Promise<string>): SelectedReviewModel['generate'] =>
+        (_text, signal, prompt) => {
+          open.push(signal);
+          return prompt === 'request' ? new Promise<null>(() => {}) : first;
+        };
+      await expect(
+        reviewCommand(waits(Promise.resolve('early')), both, 10_000),
+      ).resolves.toMatchObject({ reason: 'command_early' });
+      expect(open.map(({ aborted }) => aborted)).toEqual([true, true]);
+      open.length = 0;
+      const stop = new AbortController();
+      const pending = reviewCommand(waits(new Promise(() => {})), both, 10_000, stop.signal);
+      const outcome = expect(pending).rejects.toThrow('Stop');
+      await vi.waitFor(() => expect(open).toHaveLength(2));
+      stop.abort(new Error('Stop'));
+      await outcome;
+      expect(open.map(({ aborted }) => aborted)).toEqual([true, true]);
     });
   });
 

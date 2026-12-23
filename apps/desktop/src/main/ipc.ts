@@ -342,8 +342,6 @@ import {
   type MainTurnFailureReason,
   mainTurnFailureReasonSchema,
   type TurnSkillSelection,
-  isSameWorkContinuationRequest,
-  RESUME_TURN_REQUEST,
 } from '@sprint-coder/contracts';
 import { expandSkillArguments } from '../runtime-host/skill-arguments';
 import { estimateInitialRequest, previewIdentity } from './context-preview';
@@ -837,17 +835,13 @@ import {
   type CommandReviewCase,
 } from './auto-reviewer';
 import {
-  COMMAND_REVIEW_PROMPT,
   CommandReviewLedger,
   commandHoldsCredential,
-  commandReviewFacts,
-  commandReviewText,
-  concludeCommandReview,
   digestOf,
-  parseCommandReviewAnswer,
+  reviewCommand,
 } from './command-review';
-import { readGitBaseline, type GitBaseline } from './command-review-git';
 import { readCommandMaterials } from './command-review-materials';
+import { GitBaselines } from './git-baselines';
 import { MutationLeaseBusyError, MutationQuarantinedError } from './mutation-lease';
 import {
   authorizeClaudeProviderEgress,
@@ -1643,8 +1637,7 @@ export class IpcRouter {
     },
   );
   private readonly commandReviews = new CommandReviewLedger();
-  /** The Workspace's Git settings as each Task's last request from the user began. */
-  private readonly gitBaselines = new Map<string, GitBaseline>();
+  private readonly gitBaselines: GitBaselines;
   private readonly teamCoordinator: TeamCoordinator;
   private readonly teamAutoContinue: TeamAutoContinue;
   // Team events go out as patches against the detail each subscriber already holds (issue #863).
@@ -2389,6 +2382,13 @@ export class IpcRouter {
       this.projectPermissionTrust,
     );
     void warmCommandEnvironment();
+    this.gitBaselines = new GitBaselines(
+      this.persistence,
+      (taskId, turnId) =>
+        this.quarantinedRuntimeTasks.has(taskId) ||
+        this.teamCoordinator.hasBusyWorkers(taskId) ||
+        this.managedCodingHarness.hasActiveCommandSessions(taskId, turnId),
+    );
     this.managedCodingHarness = new ManagedCodingHarness({
       revokedCapabilitiesFor: (taskId) =>
         this.persistence.getPermissionPolicy(taskId).revokedCapabilities,
@@ -5958,6 +5958,17 @@ export class IpcRouter {
     this.githubActions.get(turnId)?.abort();
     this.approvalCoordinator.turnEnded(taskId, turnId, outcome);
     this.commandReviews?.end(turnId);
+    // A canceled one may still write: it is read once released.
+    if (outcome === 'finished') this.noteGitAfter(turnId);
+  }
+
+  private noteGitAfter(turnId?: string): void {
+    try {
+      if (turnId === undefined) this.gitBaselines?.endAll();
+      else this.gitBaselines?.end(turnId);
+    } catch {
+      // Unread, what changed is not taken for the user's.
+    }
   }
 
   async dispose(): Promise<void> {
@@ -6003,6 +6014,7 @@ export class IpcRouter {
     await Promise.all(this.externalAcpRuntimes.map((runtime) => runtime.dispose()));
     this.claudeRuntime.dispose();
     this.grokRuntime.dispose();
+    this.noteGitAfter();
     this.graphGenerationUnsubscribe?.();
     this.graphGenerationUnsubscribe = null;
     this.graphSourceMonitor.dispose();
@@ -7405,6 +7417,9 @@ export class IpcRouter {
         checkProjectSettings,
         // The person answers for the files that were reviewed, not for later ones.
         ...(commandReview === undefined ? {} : { beforeExecute: commandReview.filesUnchanged }),
+        ...(commandReview === undefined || evaluation.reason !== 'command_redirect_unclear'
+          ? {}
+          : { newGitSettings: commandReview.newSettings }),
         reason:
           evaluation.decision === 'allow_once'
             ? 'permission_allow_once_missing_permit'
@@ -7434,7 +7449,7 @@ export class IpcRouter {
       const goal = this.persistence.getTask(taskId).goalState;
       return {
         messages: this.persistence.listUserAuthoredMessages(taskId, turnId),
-        goal: goal === null || goal.status === 'completed' ? null : goal.objective,
+        goal: goal?.status === 'active' ? goal.objective : null,
       };
     };
     const readMaterials = () =>
@@ -7446,7 +7461,7 @@ export class IpcRouter {
           ...(command.shellLine === undefined ? {} : { shellLine: command.shellLine }),
         },
         roots,
-        this.gitBaselines.get(taskId),
+        this.gitBaselines,
       );
     const words = readWords();
     const materials = readMaterials();
@@ -7480,30 +7495,30 @@ export class IpcRouter {
     };
     const settled =
       this.commandReviews.settled(turnId, said, key) ??
-      (commandHoldsCredential(materials) ? 'command_redirect_credential' : null);
+      // Whatever the reviewer would answer, this is the conclusion.
+      (materials.marks.includes('opaque')
+        ? 'command_redirect_unclear'
+        : commandHoldsCredential(materials)
+          ? 'command_redirect_credential'
+          : null);
+    const asked = this.commandReviews.asked(turnId, said);
     const reviewCase: CommandReviewCase = {
-      prompt: COMMAND_REVIEW_PROMPT,
-      subject:
-        settled === null
-          ? {
-              text: commandReviewText(
-                commandReviewFacts({ ...words, materials, workspaceRoots: roots }),
-              ),
-            }
-          : { reason: settled },
-      conclude: (raw) => {
-        const answer = parseCommandReviewAnswer(raw);
-        if (answer === null) return null;
-        const reason = concludeCommandReview(answer, materials, words);
+      review: async (ask) => {
+        if (settled !== null) return { allow: false, reason: settled };
+        const reason = await reviewCommand({ materials, words, workspaceRoots: roots, asked }, ask);
+        if (reason === null) return null;
         // Said, stopped or changed while the reviewer was reading: nothing it concluded holds.
-        return stillValid()
-          ? { allow: isCommandReviewAllow(reason), reason }
-          : { allow: false, reason: 'command_review_stale' };
+        if (!stillValid()) return { allow: false, reason: 'command_review_stale' };
+        if (reason === 'command_allow_requested')
+          this.gitBaselines.sent(turnId, materials.git?.pushDestinations ?? []);
+        return { allow: isCommandReviewAllow(reason), reason };
       },
     };
     return {
       ...reviewCase,
       digest: digestOf([said, key]),
+      /** Names only: a value may be a secret. */
+      newSettings: materials.git?.newSettings ?? [],
       record: (decision: Awaited<ReturnType<AutoReviewer['review']>>) =>
         this.commandReviews.record(
           turnId,
@@ -7518,28 +7533,18 @@ export class IpcRouter {
     };
   }
 
-  /**
-   * Notes where the Workspace's repositories send to as the user asks for something. A Turn that
-   * goes on with the same work keeps the note: what changed in between was not the user's request.
-   */
-  private rememberGitBaseline(started: StartedTurn): void {
+  /** Notes which Git settings are the user's before a Turn can change them. */
+  private rememberGitBaseline({ turnId, text, event: { taskId } }: StartedTurn): void {
     if (process.platform === 'linux' || this.gitBaselines === undefined) return;
-    const { taskId } = started.event;
-    if (
-      isSameWorkContinuationRequest(started.text) &&
-      (started.text !== RESUME_TURN_REQUEST || this.gitBaselines.has(taskId))
-    )
-      return;
-    this.gitBaselines.delete(taskId);
     try {
-      this.gitBaselines.set(
+      this.gitBaselines.begin(
         taskId,
-        readGitBaseline(
-          this.persistence.getEffectiveWorkspaceSet(taskId).roots.map(({ path }) => path),
-        ),
+        turnId,
+        this.persistence.getEffectiveWorkspaceSet(taskId).roots.map(({ path }) => path),
+        text,
       );
     } catch {
-      // Without a note, a destination counts as changed.
+      // Without a note, a destination counts as unknown.
     }
   }
 
@@ -11228,6 +11233,7 @@ export class IpcRouter {
     this.githubActions.delete(turnId);
     this.turnRuntimes.delete(turnId);
     this.canceledRuntimeTurns.delete(turnId);
+    this.noteGitAfter(turnId);
   }
 
   private cancelProviderExecution(

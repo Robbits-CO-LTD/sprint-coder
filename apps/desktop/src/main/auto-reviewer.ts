@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout } from 'node:timers/promises';
 import {
   COMMAND_REVIEW_TEMPLATE_VERSION,
   permissionRequestFingerprint,
@@ -48,12 +49,16 @@ const COMMAND_REVIEW_TIMEOUT_MS = 60_000;
 
 /** A command outside the sandbox, read by `command-review.ts`. */
 export type CommandReviewCase = Readonly<{
-  prompt: string;
-  /** The one text for the model, or the reason already settled without it. */
-  subject: Readonly<{ text: string }> | Readonly<{ reason: string }>;
-  /** Main's own conclusion from the raw answer; null when the answer is not in the asked form. */
-  conclude: (raw: string) => Readonly<{ allow: boolean; reason: string }> | null;
+  /** Main's own conclusion from what it asks the model; null when an answer is not in the asked form. */
+  review: (
+    ask: (prompt: string, text: string) => Promise<string>,
+  ) => Promise<Readonly<{ allow: boolean; reason: string }> | null>;
 }>;
+class CommandReviewFailure extends Error {
+  constructor(readonly decision: 'timeout' | 'model_failure') {
+    super(decision);
+  }
+}
 
 export type AutoReviewerModel = (input: AutoReviewerInput) => Promise<unknown> | unknown;
 export type SelectedReviewModel = Readonly<{
@@ -189,55 +194,73 @@ export class AutoReviewer {
     return decision;
   }
 
-  /** 30 秒を 1 回。すぐ失敗した時だけもう 1 回で、合わせて 60 秒まで。 */
+  /** 1 つの問いは 30 秒を 1 回。すぐ失敗した時だけ、少し待ってもう 1 回。全部の問いを合わせて 60 秒まで。 */
   private async reviewCommand(
     review: ReviewRequest,
     command: CommandReviewCase,
     signal?: AbortSignal,
   ): Promise<Readonly<ReviewerDecision>> {
-    const { subject } = command;
-    if ('reason' in subject)
-      return this.boundDecision(review, { decision: 'deny', reason: subject.reason });
-    const selected = this.selectModel?.(review) ?? null;
-    if (selected === null) return this.boundDecision(review, { decision: 'model_failure' });
     const total = AbortSignal.timeout(Math.min(COMMAND_REVIEW_TIMEOUT_MS, this.timeoutMs * 2));
-    let raw: string | null = null;
-    for (let attempt = 0; attempt < 2 && raw === null; attempt++) {
-      const startedAt = Date.now();
-      const deadline = AbortSignal.any([total, AbortSignal.timeout(this.timeoutMs)]);
-      const stop = signal ? AbortSignal.any([deadline, signal]) : deadline;
-      let onAbort: (() => void) | undefined;
-      try {
-        raw = await Promise.race([
-          selected.generate(subject.text, stop, command.prompt),
-          new Promise<never>((_resolve, reject) => {
-            onAbort = () => reject(stop.reason);
-            if (stop.aborted) onAbort();
-            else stop.addEventListener('abort', onAbort, { once: true });
-          }),
+    // Stops a question still open once the conclusion no longer needs it.
+    const concludedEarly = new AbortController();
+    let modelName = MODEL_NAME;
+    const ask = async (prompt: string, text: string): Promise<string> => {
+      const selected = this.selectModel?.(review) ?? null;
+      if (selected === null) throw new CommandReviewFailure('model_failure');
+      modelName = selected.name;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const startedAt = Date.now();
+        const deadline = AbortSignal.any([total, AbortSignal.timeout(this.timeoutMs)]);
+        const stop = AbortSignal.any([
+          deadline,
+          concludedEarly.signal,
+          ...(signal ? [signal] : []),
         ]);
-      } catch {
-        // Told apart below: a stop, the clock, or the model itself.
-      } finally {
-        if (onAbort) stop.removeEventListener('abort', onAbort);
+        let onAbort: (() => void) | undefined;
+        try {
+          const raw = await Promise.race([
+            selected.generate(text, stop, prompt),
+            new Promise<never>((_resolve, reject) => {
+              onAbort = () => reject(stop.reason);
+              if (stop.aborted) onAbort();
+              else stop.addEventListener('abort', onAbort, { once: true });
+            }),
+          ]);
+          if (raw !== null && !stop.aborted) return raw;
+        } catch {
+          // Told apart below: a stop, the clock, or the model itself.
+        } finally {
+          if (onAbort) stop.removeEventListener('abort', onAbort);
+        }
+        const failedFast = Date.now() - startedAt <= this.timeoutMs / 3;
+        // A busy provider needs a moment.
+        if (attempt === 0 && failedFast)
+          await setTimeout(this.timeoutMs / 20, undefined, { signal: stop }).catch(() => undefined);
+        signal?.throwIfAborted();
+        if (deadline.aborted) throw new CommandReviewFailure('timeout');
+        if (concludedEarly.signal.aborted || !failedFast) break;
       }
+      throw new CommandReviewFailure('model_failure');
+    };
+    try {
+      const concluded = await command.review(ask);
       signal?.throwIfAborted();
-      if (deadline.aborted)
-        return this.boundDecision(review, { decision: 'timeout' }, selected.name);
-      if (Date.now() - startedAt > this.timeoutMs / 3) break;
+      if (concluded === null)
+        return this.boundDecision(review, { decision: 'schema_failure' }, modelName);
+      return this.boundDecision(
+        review,
+        concluded.allow
+          ? { decision: 'allow_once', reason: concluded.reason, decisionNonce: randomUUID() }
+          : { decision: 'deny', reason: concluded.reason },
+        modelName,
+      );
+    } catch (error) {
+      if (error instanceof CommandReviewFailure)
+        return this.boundDecision(review, { decision: error.decision }, modelName);
+      throw error;
+    } finally {
+      concludedEarly.abort();
     }
-    if (raw === null)
-      return this.boundDecision(review, { decision: 'model_failure' }, selected.name);
-    const concluded = command.conclude(raw);
-    if (concluded === null)
-      return this.boundDecision(review, { decision: 'schema_failure' }, selected.name);
-    return this.boundDecision(
-      review,
-      concluded.allow
-        ? { decision: 'allow_once', reason: concluded.reason, decisionNonce: randomUUID() }
-        : { decision: 'deny', reason: concluded.reason },
-      selected.name,
-    );
   }
 
   private async invokeModel(

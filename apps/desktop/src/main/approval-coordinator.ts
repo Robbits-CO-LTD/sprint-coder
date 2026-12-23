@@ -309,7 +309,10 @@ export class ApprovalCoordinator {
     // The first refusal's reason reaches the model as its tool error, so a refusal that explains
     // itself (a Workspace in a protected place, Issue #836) is not reduced to a bare denial.
     const denied = evaluations.find(({ decision }) => decision.decision === 'deny');
-    if (denied !== undefined) return { decision: 'deny', reason: denied.decision.reason };
+    if (denied !== undefined) {
+      const { reason, newGitSettings } = denied.decision;
+      return { decision: 'deny', reason, ...(newGitSettings ? { newGitSettings } : {}) };
+    }
     const revalidators: (() => boolean)[] = [];
     let approvalDecision: ToolAuthorizationDecision['approvalDecision'];
     let userInputSelection: number | undefined;

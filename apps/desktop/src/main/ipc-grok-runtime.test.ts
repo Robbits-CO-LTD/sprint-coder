@@ -12,6 +12,7 @@ import { createEmptyToolCatalogSnapshot, MANAGED_EXEC_COMMAND_TOOL } from './def
 import * as editBaseline from './edit-baseline';
 import * as promptContext from './prompt-context';
 import { COMMAND_REVIEW_PROMPT } from './command-review';
+import { REQUEST_REVIEW_PROMPT } from './command-review-request';
 import { ModelCatalogService } from './model-catalog-service';
 import type { StartedTurn } from './persistence';
 import type { RuntimeHostClient } from './runtime-host';
@@ -784,9 +785,14 @@ describe('Grok CLI Main routing', () => {
     );
   });
 
-  it.each(['codex', 'claude', 'grok'] as const)(
-    'gives the %s CLI the command and what the user said, at low effort',
-    async (kind) => {
+  it.each(
+    (['codex', 'claude', 'grok'] as const).flatMap((kind) => [
+      [kind, 'the command', COMMAND_REVIEW_PROMPT] as const,
+      [kind, 'the request', REQUEST_REVIEW_PROMPT] as const,
+    ]),
+  )(
+    'gives the %s CLI %s and what the user said, at low effort',
+    async (kind, _what, reviewPrompt) => {
       // The harness runs every auxiliary call on this one host.
       const { router, grok: host, codex } = createHarness();
       host.start.mockImplementation((taskId, turnId) => {
@@ -813,14 +819,14 @@ describe('Grok CLI Main routing', () => {
       const text = '{"command":{"line":"git push"},"userMessages":[{"text":"push して"}]}';
       await expect(
         router.generateCliText(
-          { ...started, text, taskId: 'task-grok', reviewPrompt: COMMAND_REVIEW_PROMPT },
+          { ...started, text, taskId: 'task-grok', reviewPrompt },
           kind,
           `${kind === 'codex' ? 'gpt' : kind}-test`,
           'permission-review',
         ),
       ).resolves.toBe('{}');
       const call = host.start.mock.calls[0]!;
-      expect(call[2]).toBe(COMMAND_REVIEW_PROMPT);
+      expect(call[2]).toBe(reviewPrompt);
       expect(call[5].entries).toEqual([]);
       expect(call[8]).toBe(kind === 'grok' ? undefined : 'low');
       // The payload the CLI is really started with, not only the request.
@@ -829,7 +835,10 @@ describe('Grok CLI Main routing', () => {
     },
   );
 
-  it('gives an API model the command and what the user said', async () => {
+  it.each([
+    ['the command', COMMAND_REVIEW_PROMPT],
+    ['the request', REQUEST_REVIEW_PROMPT],
+  ])('gives an API model %s and what the user said', async (_what, reviewPrompt) => {
     const { router, persistence } = createHarness();
     const connection = { id: 'connection', providerId: 'provider' };
     const execute = vi.fn(async function* (_connection: unknown, _request: unknown) {
@@ -851,7 +860,7 @@ describe('Grok CLI Main routing', () => {
           ...started,
           text,
           taskId: 'task-grok',
-          reviewPrompt: COMMAND_REVIEW_PROMPT,
+          reviewPrompt,
           modelSelection: {
             connectionId: connection.id,
             requestedProvider: connection.providerId,
@@ -865,7 +874,7 @@ describe('Grok CLI Main routing', () => {
     ).resolves.toBe('{}');
     expect(execute.mock.calls[0]![1]).toMatchObject({
       messages: [
-        { role: 'system', content: COMMAND_REVIEW_PROMPT },
+        { role: 'system', content: reviewPrompt },
         { role: 'user', content: text },
       ],
     });

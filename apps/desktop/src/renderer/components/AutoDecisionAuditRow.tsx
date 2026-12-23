@@ -21,7 +21,7 @@ const ALLOWED = {
 
 const REFUSED = {
   command_redirect_publish: '実行せず: 頼まれたと確かめられない公開や送信',
-  command_redirect_destination: '実行せず: 送信先が、依頼の始まりと違う',
+  command_redirect_destination: '実行せず: 利用者が決めた送信先と確かめられない',
   command_redirect_destructive: '実行せず: 頼まれたと確かめられない削除や、取り消せない操作',
   command_redirect_system_setting: '実行せず: 頼まれたと確かめられない、パソコン全体の設定の変更',
   command_redirect_credential: '実行せず: お金や認証情報に関わる操作',

@@ -31,6 +31,7 @@ vi.mock('electron', () => ({
 import { ApprovalCoordinator } from './approval-coordinator';
 import { AutoReviewer, type SelectedReviewModel } from './auto-reviewer';
 import { CommandReviewLedger } from './command-review';
+import { REQUEST_REVIEW_PROMPT } from './command-review-request';
 import { CommandRunner } from './command-runner';
 import {
   commandResultScope,
@@ -41,6 +42,7 @@ import {
   POLL_COMMAND_TOOL,
   TERMINATE_COMMAND_TOOL,
 } from './default-tools';
+import { GitBaselines } from './git-baselines';
 import { IpcRouter } from './ipc';
 import { ManagedCommandSessions } from './managed-command-sessions';
 import { PermissionBroker } from './permission-broker';
@@ -56,18 +58,38 @@ const reply = (over: Record<string, unknown> = {}) =>
     decision: 'allow',
     effect: 'local_dev',
     reversible: true,
-    messageId: null,
-    quote: null,
     ...over,
   });
-/** The reviewer's answer for a push the user asked for in these words. */
-const asRequested =
-  (quote: string): Generate =>
-  async (text) => {
-    const { userMessages } = JSON.parse(text) as { userMessages: { id: string; text: string }[] };
-    const message = userMessages.find((item) => item.text.includes(quote));
-    return reply({ effect: 'publish', messageId: message?.id ?? 'm', quote });
+/** The second review's answer: the user asked for all of it in these words, or for nothing. */
+const answered = (text: string, quote?: string, targets: string[] = []) => {
+  const { operations, words } = JSON.parse(text) as {
+    operations: { id: string }[];
+    words: { id: string; text: string }[];
   };
+  const message = words.filter((item) => quote !== undefined && item.text.includes(quote)).at(-1);
+  return JSON.stringify({
+    answers: operations.map(({ id }) => ({
+      operation: id,
+      status: quote === undefined ? 'not_asked' : 'asked',
+      message: message?.id ?? null,
+      quote: quote ?? null,
+      targets,
+      excluded: [],
+    })),
+  });
+};
+/** The first review's answer beside a second one that found no request. */
+const unasked =
+  (over: Record<string, unknown> = {}): Generate =>
+  async (text, _signal, prompt) =>
+    prompt === REQUEST_REVIEW_PROMPT ? answered(text) : reply(over);
+/** Both answers for a push the user asked for in these words. */
+const asRequested =
+  (quote: string, targets?: string[]): Generate =>
+  async (text, _signal, prompt) =>
+    prompt === REQUEST_REVIEW_PROMPT
+      ? answered(text, quote, targets)
+      : reply({ effect: 'publish' });
 
 let base = '';
 let root = '';
@@ -97,28 +119,37 @@ function setup(text: string, generate: Generate | null, preset: 'auto' | 'ask' |
   const task = persistence.createTask('Review');
   persistence.setWorkspace(task.id, root);
   persistence.setAccessPreset(task.id, preset);
-  const started = persistence.startTurn(task.id, text);
-  persistence.sealTurnWorkspaceSet(task.id, started.turnId);
-  for (const stage of ['understanding', 'planning', 'executing'] as const)
-    persistence.changeStage(task.id, started.turnId, stage);
+  const begin = (said: string) => {
+    const turn = persistence.startTurn(task.id, said);
+    persistence.sealTurnWorkspaceSet(task.id, turn.turnId);
+    for (const stage of ['understanding', 'planning', 'executing'] as const)
+      persistence.changeStage(task.id, turn.turnId, stage);
+    return turn;
+  };
+  const started = begin(text);
   const model = vi.fn(generate ?? (async () => null));
   const cards: unknown[] = [];
   const router = Object.create(IpcRouter.prototype) as {
     evaluateToolPermission(...args: unknown[]): Promise<never>;
     rememberGitBaseline(turn: unknown): void;
+    releaseCanceledRuntime(turnId: string): void;
     pendingPermissionChanges: Set<string>;
     canceledRuntimeTurns: Set<string>;
   } & Record<string, unknown>;
   const permissionBroker = new PermissionBroker(persistence, { policyEpochChanged: () => {} });
+  const busy = { is: false };
+  const baselines = new GitBaselines(persistence, () => busy.is);
   Object.assign(router, {
     persistence,
     permissionBroker,
     managedWorkerCall: new Map(),
     commandSandboxCapability: { available: true },
     commandReviews: new CommandReviewLedger(),
-    gitBaselines: new Map(),
+    gitBaselines: baselines,
     canceledRuntimeTurns: new Set(),
     pendingPermissionChanges: new Set(),
+    githubActions: new Map(),
+    turnRuntimes: new Map(),
     disposed: false,
     publish: vi.fn(),
     autoReviewer: AutoReviewer.createForTesting({
@@ -177,7 +208,7 @@ function setup(text: string, generate: Generate | null, preset: 'auto' | 'ask' |
     sessions,
   );
   registerManagedCommandControlTools(broker, sessions);
-  const owner = {
+  let owner = {
     taskId: task.id,
     turnId: started.turnId,
     workspaceId: persistence.readTurnWorkspaceSet(started.turnId)!.digest,
@@ -200,10 +231,25 @@ function setup(text: string, generate: Generate | null, preset: 'auto' | 'ask' |
       providerName: 'exec_command',
       input: { command, escalate: options.escalate ?? true },
     });
+  /** Stops the Turn and starts the next one. */
+  const next = (said: string) => {
+    persistence.cancelTurn(task.id, owner.turnId);
+    router.releaseCanceledRuntime(owner.turnId);
+    const turn = begin(said);
+    router.rememberGitBaseline(turn);
+    owner = {
+      ...owner,
+      turnId: turn.turnId,
+      workspaceId: persistence.readTurnWorkspaceSet(turn.turnId)!.digest,
+      policyEpoch: epoch(),
+    };
+    broker.startTurn(owner, 'codex');
+  };
   return {
     persistence,
     task,
     started,
+    next,
     model,
     cards,
     router,
@@ -231,7 +277,11 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
         templateVersion: 'command-review-v1',
       }),
     ]);
-    const [text, , prompt] = h.model.mock.calls[0]!;
+    expect(h.model).toHaveBeenCalledTimes(2);
+    const [request] = h.model.mock.calls.filter(([, , prompt]) => prompt === REQUEST_REVIEW_PROMPT);
+    expect(request![0]).toContain('直したら push して');
+    expect(request![0]).not.toMatch(/git push|github|refs/u);
+    const [text, , prompt] = h.model.mock.calls.find((call) => call !== request)!;
     expect(JSON.parse(text)).toMatchObject({
       command: { line: 'git push' },
       git: { pushDestinations: [ORIGIN], destinationChanged: false },
@@ -241,7 +291,7 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
   });
 
   it('refuses a push nobody asked for without a card, and tells the model why', async () => {
-    const h = setup('テストを直して', async () => reply());
+    const h = setup('テストを直して', unasked());
     await expect(h.run('git push')).rejects.toMatchObject({
       authorization: { reason: 'command_redirect_publish' },
     });
@@ -249,7 +299,7 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
     await expect(h.run('git push')).rejects.toMatchObject({
       authorization: { reason: 'command_redirect_publish' },
     });
-    expect(h.model).toHaveBeenCalledOnce();
+    expect(h.model).toHaveBeenCalledTimes(2);
     expect(h.ran).toEqual([]);
     expect(h.cards).toEqual([]);
     expect(h.decisions()[0]).toMatchObject({ source: 'reviewer', decision: 'deny' });
@@ -305,7 +355,7 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
   });
 
   it('refuses an unrequested force push without a card', async () => {
-    const h = setup('直して', async () => reply({ effect: 'publish' }));
+    const h = setup('直して', unasked({ effect: 'publish' }));
     await expect(h.run('git push --force')).rejects.toMatchObject({
       authorization: { reason: 'command_redirect_destructive' },
     });
@@ -328,6 +378,39 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
     },
   );
 
+  it.each([
+    ['no answer', async () => null, 'reviewer_model_failure'],
+    ['another form', async () => '{"answers":[]}', 'reviewer_schema_failure'],
+    ['no answer in time', () => new Promise<null>(() => {}), 'reviewer_timeout'],
+  ] satisfies [string, Generate, string][])(
+    'does not push with %s about the request',
+    async (_what, second, reason) => {
+      const first = asRequested('push して');
+      const h = setup('push して', (text, signal, prompt) =>
+        (prompt === REQUEST_REVIEW_PROMPT ? second : first)(text, signal, prompt),
+      );
+      await expect(h.run('git push')).rejects.toMatchObject({ authorization: { reason } });
+      expect(h.ran).toEqual([]);
+      expect(h.cards).toEqual([]);
+    },
+  );
+
+  it('reads the request once for the same words, and again when the user says more', async () => {
+    const h = setup('push して', asRequested('push して'));
+    const requests = () =>
+      h.model.mock.calls.filter(([, , prompt]) => prompt === REQUEST_REVIEW_PROMPT).length;
+    await h.run('git push');
+    await h.run('git push -u origin main');
+    expect([h.model.mock.calls.length, requests()]).toEqual([3, 1]);
+    h.persistence.queueInput(h.task.id, '続けて', 'more');
+    await h.run('git push');
+    expect([h.model.mock.calls.length, requests()]).toEqual([5, 2]);
+    h.persistence.queueInput(h.task.id, 'やっぱりやめて', 'stop');
+    await expect(h.run('git push')).rejects.toMatchObject({
+      authorization: { reason: 'command_redirect_publish' },
+    });
+  });
+
   type Harness = ReturnType<typeof setup>;
   const changes: [string, (h: Harness) => void][] = [
     ['the Turn was stopped', (h) => h.persistence.cancelTurn(h.task.id, h.started.turnId)],
@@ -343,9 +426,9 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
     h.persistence.revokePermissionCapability(h.task.id, 'shell.execute', new Date().toISOString());
 
   it.each(changes)('does not start when %s while it was reviewed', async (_what, change) => {
-    const h = setup('push して', async (text, signal) => {
-      change(h);
-      return asRequested('push して')(text, signal);
+    const h = setup('push して', async (text, signal, prompt) => {
+      if (prompt === REQUEST_REVIEW_PROMPT) change(h);
+      return asRequested('push して')(text, signal, prompt);
     });
     await expect(h.run('git push')).rejects.toThrow();
     expect(h.model).toHaveBeenCalled();
@@ -362,9 +445,9 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
 
   it('does not start when the call was stopped while it was reviewed', async () => {
     const stop = new AbortController();
-    const h = setup('push して', async (text, signal) => {
-      stop.abort(new Error('Stop'));
-      return asRequested('push して')(text, signal);
+    const h = setup('push して', async (text, signal, prompt) => {
+      if (prompt === REQUEST_REVIEW_PROMPT) stop.abort(new Error('Stop'));
+      return asRequested('push して')(text, signal, prompt);
     });
     await expect(h.run('git push', { signal: stop.signal })).rejects.toThrow('Stop');
     expect(h.ran).toEqual([]);
@@ -389,15 +472,90 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
     });
   });
 
-  it('keeps the first destination through the Turns the app starts', () => {
-    const h = setup('push して', null);
-    const baselines = () => h.router['gitBaselines'] as Map<string, unknown>;
-    const first = baselines().get(h.task.id);
-    for (const text of [TEAM_AUTO_CONTINUE_REQUEST, GOAL_AUTO_CONTINUE_REQUEST])
-      h.router.rememberGitBaseline({ ...h.started, text });
-    expect(baselines().get(h.task.id)).toBe(first);
-    h.router.rememberGitBaseline({ ...h.started, text: '次の依頼' });
-    expect(baselines().get(h.task.id)).not.toBe(first);
+  it.each(['続けて', 'はい', 'push して', TEAM_AUTO_CONTINUE_REQUEST, GOAL_AUTO_CONTINUE_REQUEST])(
+    'still refuses that destination in the next Turn, begun with %j',
+    async (text) => {
+      const h = setup('push して', asRequested('push して'));
+      gitConfig('https://github.com/other/x.git');
+      h.next(text);
+      await expect(h.run('git push')).rejects.toMatchObject({
+        authorization: { reason: 'command_redirect_destination' },
+      });
+      gitConfig(ORIGIN);
+      await h.run('git push');
+      expect(h.ran).toEqual(['git push']);
+    },
+  );
+
+  it('does not push for a Goal the user has since limited, or for one that is not active', async () => {
+    const h = setup('はじめて', asRequested('push して'));
+    const refused = () =>
+      expect(h.run('git push')).rejects.toMatchObject({
+        authorization: { reason: 'command_redirect_publish' },
+      });
+    h.persistence.startGoal(h.task.id, 'バグを直して push して');
+    h.next('テストも直して');
+    h.persistence.pauseGoal(h.task.id);
+    await refused();
+    h.persistence.resumeGoal(h.task.id);
+    await h.run('git push');
+    expect(h.ran).toEqual(['git push']);
+    for (const text of ['push はしないで', 'テストも直して', 'README も直して', 'lint も通して'])
+      h.next(text);
+    h.persistence.resumeGoal(h.task.id);
+    await refused();
+    expect(h.ran).toHaveLength(1);
+  });
+
+  it('tells the model which new setting is in the way, and goes on once the user names it', async () => {
+    const h = setup('直して', async () => reply());
+    const config = join(root, '.git', 'config');
+    writeFileSync(
+      config,
+      `[remote "origin"]\n\turl = ${ORIGIN}\n[alias]\n\tst = status --hidden-value\n`,
+    );
+    const refusal = await h.run('git fetch').then(
+      () => '',
+      (error: unknown) => String(error),
+    );
+    expect(refusal).toContain('途中で増えた Git の設定: alias.st。');
+    expect(refusal).not.toContain('hidden-value');
+    h.next('alias.st は私が入れた。続けて');
+    await h.run('git fetch');
+    expect(h.ran).toEqual(['git fetch']);
+  });
+
+  it('knows a new destination once the user named it', async () => {
+    const h = setup('other/x に push して', asRequested('push して', ['other/x']));
+    gitConfig('https://github.com/other/x.git');
+    await h.run('git push');
+    h.next('push して');
+    await h.run('git push');
+    expect(h.ran).toHaveLength(2);
+  });
+
+  it('pushes in a Turn the app starts after a restart', async () => {
+    const h = setup('直して push して', asRequested('push して'));
+    h.router['gitBaselines'] = new GitBaselines(h.persistence, () => false);
+    h.next(TEAM_AUTO_CONTINUE_REQUEST);
+    await h.run('git push');
+    expect(h.ran).toEqual(['git push']);
+  });
+
+  it('does not ask the reviewer about what it cannot allow', async () => {
+    const h = setup('ビルドして', async () => reply());
+    await expect(h.run('$x --run; iex $y')).rejects.toMatchObject({
+      authorization: { reason: 'command_redirect_unclear' },
+    });
+    expect(h.model).not.toHaveBeenCalled();
+  });
+
+  it('is not held up by a script that a pattern would read for hours', async () => {
+    writeFileSync(join(root, 'a.py'), `# don't ${'\\d'.repeat(40)}\n`);
+    const h = setup('動かして', async () => reply());
+    const started = performance.now();
+    await h.run('python a.py');
+    expect(performance.now() - started).toBeLessThan(5_000);
   });
 
   it('reviews no command of a Team Worker', async () => {

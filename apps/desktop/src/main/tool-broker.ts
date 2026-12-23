@@ -87,6 +87,8 @@ export type ToolAuthorizationDecision = Readonly<{
   commandAuthority?: 'auto_review';
   /** See `ToolExecutionControl.commandAuthorityValid`. */
   commandAuthorityValid?: () => boolean;
+  /** Names of Git settings that appeared during the work, told with the refusal they caused. */
+  newGitSettings?: readonly string[];
 }>;
 export type ToolAuthorizer = (
   request: ToolAuthorizationRequest,
@@ -120,7 +122,7 @@ export type ManagedToolLifecycleEvent = Readonly<{
 export class ToolAuthorizationDeniedError extends Error {
   constructor(readonly authorization: ToolAuthorizationDecision) {
     super(
-      `Tool authorization ${authorization.decision}: ${describeToolDenial(authorization.reason)}`,
+      `Tool authorization ${authorization.decision}: ${describeToolDenial(authorization.reason, authorization.newGitSettings)}`,
     );
     this.name = 'ToolAuthorizationDeniedError';
   }
@@ -140,19 +142,19 @@ const AUTO_DENIALS: Readonly<Record<string, string>> = {
   command_redirect_publish:
     '利用者の発言の中に、この公開や送信を頼む言葉を確かめられませんでした。手元で済む所まで進め、最後の報告に書いてください。利用者に頼むつもりがあるなら、「はい」ではなく「push して」「example.com に送って」のように、操作と送り先を書いてもらってください。',
   command_redirect_destination:
-    '送信先が、この依頼の始まりには無かったか、その後に変わっています。変えたのなら元に戻してください。新しい送信先が要るなら、「owner/repo に push して」のように書いてもらうよう、最後の報告で利用者に伝えてください。',
+    '利用者が決めた送信先だと確かめられませんでした。作業の途中で増えたか変わった送信先は、次の依頼でも、利用者が名前を書くまで使えません。変えたのなら元に戻してください。新しい送信先が要るなら、「owner/repo に push して」のように書いてもらうよう、最後の報告で利用者に伝えてください。gh なら、--repo owner/repo で利用者のリポジトリを指せば、途中で足した remote は関係しません。',
   command_redirect_destructive:
     '作業フォルダーの外を消す操作や、取り消せない操作で、利用者がそれを頼んだ事を確かめられませんでした。消さずに済む方法で進めてください。',
   command_redirect_system_setting:
     'OS や利用者全体の設定を変える操作です。作業フォルダー内の設定で済ませてください。',
   command_redirect_credential: '認証情報に触れる操作です。値を使わない方法で進めてください。',
   command_redirect_unclear:
-    '何が起きるか確かめられません。中身を 1 つずつの普通のコマンドに分けてください。ファイルや Git の設定を書き換えるコマンドと、それを使うコマンドも分けてください。作業フォルダーの中の実行ファイルは、python -m や cargo run のような形で動かしてください。',
+    '何が起きるか確かめられません。中身を 1 つずつの普通のコマンドに分けてください。ファイルや Git の設定を書き換えるコマンドと、それを使うコマンドも分けてください。作業の途中で増えた Git の設定や hook が、別のプログラムを動かすか送信先を変え得る時も断るので、足したのなら元に戻してください。作業フォルダーの中の実行ファイルは、python -m や cargo run のような形で動かしてください。',
   command_redirect_not_needed: 'サンドボックスの中か、作業フォルダーへの出力でやり直してください。',
   command_review_stale:
     '審査の後に、依頼かファイルが変わりました。必要ならもう一度出してください。',
   command_review_stopped:
-    'この作業では、外での実行をもう求めないでください。残りを進め、できなかった事を最後に書いてください。',
+    '利用者が次に何か言うまで、外での実行をもう求めないでください。残りを進め、できなかった事を最後に書いてください。',
   reviewer_timeout: REVIEW_FAILED,
   reviewer_model_failure: REVIEW_FAILED,
   reviewer_schema_failure: REVIEW_FAILED,
@@ -167,7 +169,7 @@ const AUTO_DENIALS: Readonly<Record<string, string>> = {
  * withdrawn unanswered reads as neither a refusal nor a failure. The code stays first, so anything
  * matching on it still does; any other reason is passed on as it is.
  */
-export function describeToolDenial(reason: string): string {
+export function describeToolDenial(reason: string, newGitSettings: readonly string[] = []): string {
   const explanation =
     reason === APPROVAL_UNANSWERED
       ? '実行していません。利用者の返事が時間内にありませんでした。同じ許可をもう一度求めず、残りの作業を進め、最後の報告に『できなかった事』として書いてください。'
@@ -185,7 +187,16 @@ export function describeToolDenial(reason: string): string {
               : Object.hasOwn(AUTO_DENIALS, reason)
                 ? `実行していません。${AUTO_DENIALS[reason]}`
                 : null;
-  return explanation === null ? reason : `${reason}. ${explanation}`;
+  if (explanation === null) return reason;
+  // A name comes from a file: only what a plain name is made of goes along.
+  const names = newGitSettings
+    .slice(0, 5)
+    .map((name) => name.replace(/[^\w./-]/gu, '_').slice(0, 80));
+  const settings =
+    names.length === 0
+      ? ''
+      : `途中で増えた Git の設定: ${names.join('、')}。利用者が自分で入れた物なら、「${names[0]} は私が入れた」のように、次の依頼に名前を書いてもらってください。`;
+  return `${reason}. ${explanation}${settings}`;
 }
 
 /**

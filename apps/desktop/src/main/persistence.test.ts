@@ -3589,6 +3589,39 @@ if (runsWithElectronAbi)
       }
     });
 
+    it('finds what the user said behind any number of Turns the app began', () => {
+      const { persistence } = createPersistence();
+      try {
+        const task = persistence.createTask('Long work');
+        persistence.cancelTurn(task.id, persistence.startTurn(task.id, 'push して').turnId);
+        let last = '';
+        for (let i = 0; i < 150; i++) {
+          last = persistence.startTurn(task.id, GOAL_AUTO_CONTINUE_REQUEST).turnId;
+          persistence.cancelTurn(task.id, last);
+        }
+        expect(persistence.listUserAuthoredMessages(task.id, last).map(({ text }) => text)).toEqual(
+          ['push して'],
+        );
+      } finally {
+        persistence.close();
+      }
+    });
+
+    it('keeps the note of a repository until it is taken away', () => {
+      const { persistence, path } = createPersistence();
+      persistence.writeGitNote('a', 'one');
+      persistence.writeGitNote('a', 'two');
+      persistence.close();
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.readGitNote('a')).toBe('two');
+        reopened.writeGitNote('a', null);
+        expect(reopened.readGitNote('a')).toBeNull();
+      } finally {
+        reopened.close();
+      }
+    });
+
     it.each(['direct', 'queued'] as const)(
       'resumes missing input via a %s reply and continues the next step exactly once',
       (replyPath) => {

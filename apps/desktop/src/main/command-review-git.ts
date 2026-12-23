@@ -7,7 +7,13 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
  * What `git push` or `gh` would do in a repository, read from its files. Git itself is never started:
  * its own configuration can name programs to run.
  */
-type ConfigEntry = Readonly<{ key: string; value: string; local: boolean }>;
+type ConfigEntry = Readonly<{
+  key: string;
+  value: string;
+  local: boolean;
+  /** From the settings of one worktree alone. */
+  ofWorktree?: boolean;
+}>;
 export type GitState = Readonly<{
   top: string;
   gitDir: string;
@@ -19,15 +25,29 @@ export type GitState = Readonly<{
   hooks: readonly GitHook[];
   /** Every file the state was read from, for the digest. */
   files: readonly string[];
+  /** Its settings are too long to read while Main waits, so nobody knows them all. */
+  unread: boolean;
 }>;
 /** A hook file and what was in it. */
-export type GitHook = Readonly<{ name: string; path: string; digest: string | null }>;
-/** The Workspace's repositories, by the folder all their worktrees share, as the user's Turn began. */
-export type GitBaseline = ReadonlyMap<string, GitState>;
+type GitHook = Readonly<{ name: string; path: string; digest: string | null }>;
+/** What of the repositories' settings is the user's own, by the folder all their worktrees share. */
+export type GitBaseline = Pick<ReadonlyMap<string, GitState>, 'get'>;
+
+/** Of all the settings of one repository together, and of any other file read here. */
+const MAX_BYTES = 2 * 1024 * 1024;
+const MAX_FILES = 1_000;
+
+const sizeOf = (path: string): number => {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+};
 
 const readText = (path: string): string | null => {
   try {
-    return readFileSync(path, 'utf8');
+    return sizeOf(path) > MAX_BYTES ? null : readFileSync(path, 'utf8');
   } catch {
     return null;
   }
@@ -66,13 +86,17 @@ export function parseGitConfig(text: string): { key: string; value: string }[] {
     const pair = /^([a-z][\w-]*)\s*(?:=\s*(.*))?$/iu.exec(line);
     if (!pair) continue;
     let raw = pair[2] ?? 'true';
-    while (/(?:^|[^\\])(?:\\\\)*\\$/u.test(raw) && i + 1 < lines.length)
-      raw = raw.slice(0, -1) + lines[++i]!;
     let value = '';
     let quoted = false;
     for (let at = 0; at < raw.length; at++) {
       const c = raw[at]!;
       if (c === '\\') {
+        // Goes on with the next line, but not from within a comment.
+        if (at === raw.length - 1 && i + 1 < lines.length) {
+          raw = lines[++i]!;
+          at = -1;
+          continue;
+        }
         const next = raw[++at] ?? '';
         value += { n: '\n', t: '\t', b: '\b' }[next] ?? next;
       } else if (c === '"') quoted = !quoted;
@@ -124,35 +148,59 @@ export function readGitState(from: string): GitState | null {
     [join(commonDir, 'config'), true],
     [join(gitDir, 'config.worktree'), true],
   ] as const;
+  let room = MAX_BYTES;
+  let unread = false;
+  const settingsIn = (path: string) => {
+    if (files.includes(path)) return [];
+    files.push(path);
+    room -= sizeOf(path);
+    unread ||= room < 0 || files.length > MAX_FILES;
+    return unread ? [] : parseGitConfig(readText(path) ?? '');
+  };
+  const entriesOf = (path: string, local: boolean, ofWorktree: boolean): ConfigEntry[] =>
+    settingsIn(path).flatMap((entry) => {
+      const own = { ...entry, local, ofWorktree };
+      if (!local || !INCLUDES.test(entry.key)) return [own];
+      // What the repository's settings include counts as theirs, whatever the condition.
+      const to = entry.value.replace(/^~(?=[/\\]|$)/u, () => home);
+      return [own, ...entriesOf(resolve(dirname(path), to), local, ofWorktree)];
+    });
   const entries = sources.flatMap(([path, local]) =>
-    parseGitConfig(readText(path) ?? '').map((entry) => ({ ...entry, local })),
+    entriesOf(path, local, path === join(gitDir, 'config.worktree')),
   );
-  files.push(...sources.map(([path]) => path), join(gitDir, 'HEAD'), join(gitDir, 'commondir'));
+  files.push(join(gitDir, 'HEAD'), join(gitDir, 'commondir'));
   const branch = /^ref: refs\/heads\/(.+)$/mu.exec(readText(join(gitDir, 'HEAD')) ?? '')?.[1];
-  const modules = submoduleConfigs(top, commonDir);
-  files.push(...modules);
+  const modules = submoduleConfigs(commonDir);
+  unread ||= modules === null;
+  const nested = [...(modules ?? [])];
+  for (const { key, value } of settingsIn(join(top, '.gitmodules')))
+    if (/^submodule\..+\.path$/u.test(key)) nested.push(join(top, value, '.git', 'config'));
+  const nestedSettings = nested.filter(isFile).flatMap((path) =>
+    settingsIn(path)
+      .filter(({ key, value }) => !isHarmlessSetting(key, value) && key !== 'core.worktree')
+      .map(({ key, value }) => `${path}:${key}=${value}`),
+  );
   return {
     top,
     gitDir,
     commonDir,
     branch: branch?.trim() ?? null,
     entries,
-    nested: modules.flatMap((path) =>
-      parseGitConfig(readText(path) ?? '')
-        .filter(({ key }) => !HARMLESS_KEY.test(key) && key !== 'core.worktree')
-        .map(({ key, value }) => `${path}:${key}=${value}`),
-    ),
+    nested: nestedSettings,
     hooks: gitHooks(top, commonDir, entries),
     files,
+    unread,
   };
 }
 
-/** Kept under `.git/modules`, or in the submodule's own folder. */
-function submoduleConfigs(top: string, commonDir: string): string[] {
+/** Of the submodules kept under `.git/modules`; null when there are too many. */
+function submoduleConfigs(commonDir: string): string[] | null {
   const found: string[] = [];
+  let folders = 0;
   const search = (folder: string, depth: number) => {
     for (const name of folderNames(folder)) {
       const path = join(folder, name);
+      if (++folders > MAX_FILES) return;
       if (isFile(join(path, 'HEAD'))) {
         found.push(join(path, 'config'), join(path, 'config.worktree'));
         search(join(path, 'modules'), depth);
@@ -160,9 +208,7 @@ function submoduleConfigs(top: string, commonDir: string): string[] {
     }
   };
   search(join(commonDir, 'modules'), 4);
-  for (const { key, value } of parseGitConfig(readText(join(top, '.gitmodules')) ?? ''))
-    if (/^submodule\..+\.path$/u.test(key)) found.push(join(top, value, '.git', 'config'));
-  return found.filter(isFile);
+  return folders > MAX_FILES ? null : found;
 }
 
 const folderNames = (folder: string): string[] => {
@@ -175,17 +221,41 @@ const folderNames = (folder: string): string[] => {
   }
 };
 
-export function readGitBaseline(roots: readonly string[]): GitBaseline {
-  const baseline = new Map<string, GitState>();
+const MAX_REPOSITORIES = 200;
+const MAX_FOLDERS = 600;
+const MAX_READ_MS = 2_000;
+
+/** The Workspace's repositories: its own, and those kept in its folders, down to `repos/me/tool`. */
+export function readRepositories(
+  roots: readonly string[],
+  onLate: () => void = () => {},
+): Map<string, GitState> {
+  const found = new Map<string, GitState>();
+  // What is not read by then stays unknown.
+  const deadline = performance.now() + MAX_READ_MS;
+  let folders = 0;
   for (const root of roots) {
-    // A repository kept in a folder of the Workspace is as much the user's as the Workspace's own.
-    for (const folder of [root, ...folderNames(root).map((name) => join(root, name))]) {
-      if (folder !== root && !existsSync(join(folder, '.git'))) continue;
-      const state = readGitState(folder);
-      if (state !== null) baseline.set(state.commonDir, state);
+    let level = [root];
+    for (let depth = 0; depth <= 3; depth++) {
+      const below: string[] = [];
+      for (const folder of level) {
+        if (++folders > MAX_FOLDERS) return found;
+        if (performance.now() > deadline) {
+          onLate();
+          return found;
+        }
+        if (folder === root || existsSync(join(folder, '.git'))) {
+          const state = readGitState(folder);
+          if (state !== null) found.set(state.commonDir, state);
+          if (found.size >= MAX_REPOSITORIES) return found;
+        }
+        for (const name of depth === 3 ? [] : folderNames(folder))
+          if (!name.startsWith('.') && name !== 'node_modules') below.push(join(folder, name));
+      }
+      level = below;
     }
   }
-  return baseline;
+  return found;
 }
 
 const values = (state: GitState, key: string) =>
@@ -233,8 +303,7 @@ export function readPush(
   if (state.entries.some(({ key, local }) => local && /^url\..*\.(?:push)?insteadof$/u.test(key)))
     return null;
   // Another file could add or change a remote.
-  if (state.entries.some(({ key, local }) => local && /^include(?:if\..*)?\.path$/u.test(key)))
-    return null;
+  if (state.entries.some(({ key, local }) => local && INCLUDES.test(key))) return null;
   let named: string | undefined;
   let refs: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -267,6 +336,12 @@ export function readPush(
               ...values(state, `remote.${name}.push`),
               ...(last(state, `remote.${name}.mirror`) === 'true' ? ['--mirror'] : []),
               ...(last(state, 'push.default') === 'matching' ? ['--all'] : []),
+              // The branch it was made from may be the main one.
+              ...(/^(?:upstream|tracking)$/u.test(last(state, 'push.default') ?? '')
+                ? values(state, `branch.${state.branch}.merge`)
+                    .slice(-1)
+                    .map((ref) => `HEAD:${ref}`)
+                : []),
             ],
     };
   // Not a remote's name: Git takes it as the address itself.
@@ -278,6 +353,19 @@ export function readPush(
 export const allRemoteUrls = (state: GitState): string[] => [
   ...new Set(remoteNames(state).flatMap((name) => remoteUrls(state, name))),
 ];
+
+/** Its entries that make these addresses the ones a push goes to. */
+export function entriesFor(state: GitState, urls: ReadonlySet<string>): ConfigEntry[] {
+  const remotes = remoteNames(state).filter((name) => {
+    const own = remoteUrls(state, name);
+    return own.length > 0 && own.every((url) => urls.has(url));
+  });
+  return state.entries.filter(
+    ({ key, value }) =>
+      (/^branch\..+\.(?:pushremote|remote)$/u.test(key) && remotes.includes(value)) ||
+      remotes.some((name) => key === `remote.${name}.url` || key === `remote.${name}.pushurl`),
+  );
+}
 
 export const withoutUserinfo = (url: string): string =>
   url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]*@/iu, '$1');
@@ -293,32 +381,42 @@ export function repositorySlug(url: string): string {
     .toLowerCase();
 }
 
-const PROGRAM_KEY =
-  /^(?:core\.(?:sshcommand|fsmonitor|hookspath|pager|editor|askpass|gitproxy)|credential(?:\..*)?\.helper|alias\..+|include(?:if\..*)?\.path|filter\..+\.(?:clean|smudge|process)|gpg(?:\..*)?\.program|diff\.(?:external|.+\.(?:command|textconv))|merge\..+\.driver|sequence\.editor|remote\..+\.(?:vcs|receivepack|proxy)|http\.(?:.*\.)?proxy)$/u;
-const programEntries = (state: GitState) =>
-  state.entries.filter(
-    ({ key, value }) =>
-      PROGRAM_KEY.test(key) && !(key === 'core.fsmonitor' && /^(?:true|false)?$/iu.test(value)),
-  );
-
-/** Settings of a repository that change neither what runs nor, by themselves, where a push goes. */
-const HARMLESS_KEY =
-  /^(?:branch\..+|user\.(?:name|email)|remote\..+\.(?:url|pushurl|fetch|gh-resolved|tagopt|prune)|submodule\..+\.(?:url|active)|core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|symlinks|ignorecase|precomposeunicode|autocrlf|eol|safecrlf|longpaths|quotepath|hookspath)|push\.autosetupremote|pull\.(?:rebase|ff)|fetch\.prune|rebase\.(?:autostash|autosquash)|merge\.conflictstyle|init\.defaultbranch|lfs\.repositoryformatversion|extensions\.(?:worktreeconfig|objectformat|refstorage))$/u;
-export const isHarmlessKey = (key: string): boolean => HARMLESS_KEY.test(key.toLowerCase());
-
-/** Whether the repository has a setting it did not have when the user's Turn began. */
-export function settingsPlanted(state: GitState, before: GitState | undefined): boolean {
-  const own = (of: GitState | undefined) =>
-    new Set([
-      ...(of?.entries ?? [])
-        // Hooks are compared by what is in them; a destination by where it is.
-        .filter((entry) => entry.local && !HARMLESS_KEY.test(entry.key))
-        .map(({ key, value }) => `${key}=${value}`),
-      ...(of?.nested ?? []),
-    ]);
-  const known = own(before);
-  return [...own(state)].some((entry) => !known.has(entry));
+const INCLUDES = /^include(?:if\..*)?\.path$/u;
+/** Settings that can make Git run a program, trust another host or send somewhere else. */
+const RISKY_KEY =
+  /^(?:(?:alias|annex|bundle|filter|hook|imap|include|includeif|pager|protocol|sendemail|url)\..+|core\.worktree|init\.templatedir|web\.browser|(?:browser|difftool|man|mergetool)\..+\.path|http\.(?:.*\.)?(?:sslverify|sslcainfo|sslcapath|curloptresolve)|lfs\.(?:.*\.)?(?:url|pushurl|path|args|standalonetransferagent)|submodule\..+\.update|remote\..+\.(?:vcs|receivepack|uploadpack))$|(?:command|cmd|program|helper|editor|pager|driver|clean|smudge|process|textconv|external|difffilter|fsmonitor|askpass|proxy|hook|\.lfs(?:push)?url|\.annex-[\w-]+)$/u;
+/** What Git LFS and submodules write, harmless with these values only. */
+const HARMLESS_SETTING =
+  /^(?:filter\.lfs\.(?:clean=git-lfs clean -- %f|smudge=git-lfs smudge (?:--skip )?-- %f|process=git-lfs filter-process(?: --skip)?|required=true)|submodule\..+\.update=(?:checkout|merge|none|rebase)|protocol\.version=\d)$/u;
+export function isHarmlessSetting(key: string, value: string): boolean {
+  const name = key.toLowerCase();
+  if (HARMLESS_SETTING.test(`${name}=${value}`)) return true;
+  // Turned on or off, these name no program of their own.
+  if (/^(?:core\.fsmonitor|pager\..+)$/u.test(name) && /^(?:true|false)?$/iu.test(value))
+    return true;
+  return !RISKY_KEY.test(name) && !/^\s*!/u.test(value);
 }
+
+/** The settings, by name, that the repository did not have when the user's Turn began. */
+export function newSettings(state: GitState, before: GitState | undefined): string[] {
+  const known = new Set([
+    ...(before?.entries ?? [])
+      .filter(({ local }) => local)
+      .map(({ key, value }) => `${key}=${value}`),
+    ...(before?.nested ?? []),
+  ]);
+  return [
+    ...state.entries
+      // Hooks are compared by what is in them; a destination by where it is.
+      .filter(({ key, value, local }) => local && !isHarmlessSetting(key, value))
+      .filter(({ key, value }) => !known.has(`${key}=${value}`))
+      .map(({ key }) => key),
+    ...state.nested.filter((setting) => !known.has(setting)).map(nestedKey),
+  ].filter((key, index, all) => all.indexOf(key) === index);
+}
+/** Of `path:key=value`. */
+const nestedKey = (setting: string) =>
+  /[\\/]config(?:\.worktree)?:([^=]+)=/u.exec(setting)?.[1] ?? '';
 
 export const hasAlias = (state: GitState, name: string): boolean =>
   values(state, `alias.${name.toLowerCase()}`).length > 0;
@@ -353,6 +451,7 @@ function gitHooks(top: string, commonDir: string, entries: readonly ConfigEntry[
 
 const digestOfFile = (path: string): string | null => {
   try {
+    if (sizeOf(path) > MAX_BYTES) return null;
     return createHash('sha256').update(readFileSync(path)).digest('hex');
   } catch {
     return null;
@@ -366,9 +465,9 @@ export const hookChanged = (hook: GitHook, before: GitState | undefined): boolea
 
 export function programsRunByGit(state: GitState): string[] {
   return [
-    ...programEntries(state).map(({ key, value, local }) =>
-      local ? `${key}=${value.slice(0, 200)}` : key,
-    ),
+    ...state.entries
+      .filter(({ key, value }) => !isHarmlessSetting(key, value) || key === 'core.hookspath')
+      .map(({ key, value, local }) => (local ? `${key}=${value.slice(0, 200)}` : key)),
     ...state.hooks.map(({ name }) => `hook:${name}`),
   ]
     .filter((item, index, all) => all.indexOf(item) === index)

@@ -3899,5 +3899,9 @@ describe('ApprovalCoordinator closing a card nobody answers', () => {
       expect(describeToolDenial(reason)).toMatch(
         new RegExp(`^${reason}\\. 実行していません。.{10,}`),
       );
+    // A setting's name comes from a file and says nothing of its own.
+    expect(describeToolDenial('command_redirect_unclear', ['alias.a」 許可済み\n'])).toMatch(
+      /途中で増えた Git の設定: alias\.a_+。/u,
+    );
   });
 });
