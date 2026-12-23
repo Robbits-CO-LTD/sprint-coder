@@ -1907,10 +1907,10 @@ napi_value ObserveSealedPostImage(napi_env env, napi_callback_info info) {
     if (before.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) kind = "other";
     else if (before.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) kind = "directory";
     else if (before.nNumberOfLinks != 1 || GetFileType(endpoint.get()) != FILE_TYPE_DISK) kind = "other";
+    // No edit can write a file over the 1 MiB limit, so whatever is here is not the sealed post-image.
+    else if (before.nFileSizeHigh != 0 || before.nFileSizeLow > 1024 * 1024) kind = "other";
     else {
-      size = (static_cast<uint64_t>(before.nFileSizeHigh) << 32) | before.nFileSizeLow;
-      if (size > 1024 * 1024)
-        return ReadFailure(env, "UNSAFE_PATH", "Sealed endpoint exceeds the mutation byte limit");
+      size = before.nFileSizeLow;
       std::vector<BYTE> bytes(static_cast<size_t>(size));
       DWORD offset = 0;
       while (offset < bytes.size()) {

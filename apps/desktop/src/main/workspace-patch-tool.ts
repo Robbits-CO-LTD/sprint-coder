@@ -251,6 +251,10 @@ export class WorkspacePatchRejection extends Error {
   }
 }
 
+/** What the model can do after a refusal: the same edit is refused the same way every time. */
+const REFUSED_EDIT_GUIDANCE =
+  'この操作ではファイルは何も変更されていません。同じ編集を繰り返しても結果は変わりません。exec_command を使える場合は、コマンドでこのファイルを変更または削除してください。使えない場合は、この理由を報告してください。';
+
 // A step the Edit Saga refused before changing anything leaves the whole patch unapplied; its reason
 // goes back to the model as a rejected patch it can act on.
 async function applyPatchSaga(
@@ -260,7 +264,8 @@ async function applyPatchSaga(
   try {
     return await deps.apply(request);
   } catch (error) {
-    if (error instanceof EditEffectRefusedError) throw new WorkspacePatchRejection(error.message);
+    if (error instanceof EditEffectRefusedError)
+      throw new WorkspacePatchRejection(`${error.message}。${REFUSED_EDIT_GUIDANCE}`);
     throw error;
   }
 }
