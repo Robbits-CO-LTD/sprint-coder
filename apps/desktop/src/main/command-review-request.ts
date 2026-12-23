@@ -379,6 +379,10 @@ const REQUESTS_EN =
 const ASKED_EN =
   /^(?:\s*(?:$|[.!?,;])|\s+(?:it|this|that|them|the|these|my|our|your|to|now|please|again|and|origin|upstream|main|changes|a|-{1,2}\w|[\w.-]+\/)(?![\w]))/u;
 
+/** English names the place after it. Only a branch by its usual name: any other may be all there is. */
+const NARROWED_AFTER =
+  /^\w*(?:\s+(?:it|this|that|them|anything|changes|directly|straight))*\s+to\s+(?:the\s+)?(?:main|master|develop|dev|staging|production|trunk)(?:\s+branch)?[\s.!]*$/u;
+
 type Said = 'forbids' | 'narrowly' | 'requests' | null;
 
 /** Whether this clause says no to the operation, asks for it, or neither. */
@@ -410,7 +414,8 @@ function readClause(clause: string, { words, self = words }: Operation): Said {
       )
     ) {
       const lead = before.replace(NARROWS_NOTHING, '');
-      if (NARROWED.test(lead)) return requested ? 'requests' : 'narrowly';
+      if (NARROWED.test(lead) || (reaches && NARROWED_AFTER.test(after)))
+        return requested ? 'requests' : 'narrowly';
       return 'forbids';
     }
     requested ||=

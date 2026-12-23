@@ -580,6 +580,16 @@ describe('scripts a command runs', () => {
       expect((await read(line)).marks, line).toEqual(['irreversible', 'publish']);
   });
 
+  it('reads the scripts of every package, however many there are', async () => {
+    write('package.json', '{"workspaces":["packages/*"]}');
+    for (let i = 10; i < 60; i++)
+      write(`packages/p${i}/package.json`, `{"name":"p${i}","scripts":{"build":"tsc"}}`);
+    expect((await read('npm run build --workspaces')).marks).toEqual([]);
+    write('packages/z/package.json', '{"name":"z","scripts":{"build":"npm publish"}}');
+    for (const line of ['npm run build --workspaces', 'npx lerna run build'])
+      expect((await read(line)).marks, line).toContain('publish');
+  });
+
   it('looks for package.json in the Workspace only', async () => {
     writeFileSync(join(base, 'package.json'), '{"scripts":{"test":"secret"}}');
     expect((await read('npm test')).scripts).toEqual([]);
@@ -1574,6 +1584,23 @@ describe("what Main checks of the review's answer", () => {
 
   it('takes `やっぱりいいです` for calling it off, said later in the same Turn too', () => {
     expect(holds(['push して', 'やっぱりいいです'], 'push して')).toBe(false);
+  });
+
+  it('keeps a prohibition on one branch in English to that branch', () => {
+    const push = (text: string, target: string) =>
+      holds([text], 'Push to', { targets: [target] }, { operation: 'push', target, named: true });
+    for (const no of ['Do not push to main.', "Don't push anything to the main branch."]) {
+      expect(push(`Push to topic. ${no}`, 'topic'), no).toBe(true);
+      expect(push(`Push to topic. ${no}`, 'main'), no).toBe(false);
+    }
+    for (const no of [
+      'Do not push to GitHub.',
+      'Do not push to origin.',
+      'Do not push.',
+      'Do not push to main or anywhere else.',
+      'Do not push to main until I say so.',
+    ])
+      expect(push(`Push to topic. ${no}`, 'topic'), no).toBe(false);
   });
 
   it('takes a deletion of one thing beside a prohibition on another', () => {
