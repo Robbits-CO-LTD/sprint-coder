@@ -105,6 +105,67 @@ export function workerReportText(content: string): string {
   }
 }
 
+/**
+ * A paragraph that only says what is about to be done (「読み戻して確認します。」). A CLI Worker's
+ * summary holds everything it wrote, so these can stand before the report itself. Only the
+ * writer's own active forms count: 「反映されます」 says what the work now does.
+ */
+const INTERIM_JA =
+  /(?:(?:確認|作成|修正|調査|追加|実行|実装|検証|整理|反映|更新|着手|テスト)(?:し|いたし|を(?:始め|進め|行い)|に(?:入り|移り|取り掛かり))|(?:して|読んで|調べて|見て|書いて|直して|試して)(?:いき|おき|み)|調べ|読み(?:込み|直し|返し)?|見(?:直し)?|書き(?:直し|換え|足し)?|(?:作り)?直し|差し替え|進め|始め|取り掛かり|試し)(?:ます|ましょう)[。：:…]*$/u;
+/** A sentence about when something happens describes behaviour, not the writer's next step. */
+const BEHAVIOUR_JA = /(?:すると|押すと|すれば|次回|以降|毎回|自動で|自動的に|(?:時|とき|たび)に)/u;
+const INTERIM_EN = /^(?:I['’]ll|I will|Let me|Now,? (?:I|let)|Next,)\b/iu;
+/** What did not come off, or is asked of the reader, is never taken for narration. */
+const TO_KEEP_JA = /(?:ません|なかった|失敗|エラー|できず|未|必要|ください)/u;
+const TO_KEEP_EN =
+  /\b(?:you|your|need(?:s|ed)?|require[sd]?|must|not|cannot|fail(?:s|ed|ure)?|errors?|unable|blocked)\b|n['’]t\b/iu;
+/** Where one sentence ends and the next begins. */
+const SENTENCE_END = /(?<=[。！？])|(?<=[.!?])\s+/u;
+
+/**
+ * The report a Worker's completion carries, without the narration of work still to come that
+ * leads it. When every paragraph is narration, the last one. A failure keeps its first words,
+ * which say what went wrong.
+ */
+export function finalReportText(content: string): string {
+  const text = workerReportText(content);
+  let status: unknown;
+  try {
+    status = (JSON.parse(content) as { status?: unknown }).status;
+  } catch {
+    return text;
+  }
+  if (status !== 'succeeded' && status !== 'partial') return text;
+  const paragraphs = text
+    .split(/\r?\n\s*\r?\n/u)
+    .map((part) => part.trim())
+    .filter((part) => part !== '');
+  const narration = (sentence: string): boolean =>
+    INTERIM_EN.test(sentence)
+      ? !TO_KEEP_EN.test(sentence) && !TO_KEEP_JA.test(sentence)
+      : INTERIM_JA.test(sentence) && !BEHAVIOUR_JA.test(sentence) && !TO_KEEP_JA.test(sentence);
+  // A paragraph goes only when all of it is narration: a result written beside it would be lost.
+  const interim = (part: string): boolean =>
+    !part.includes('\n') &&
+    part
+      .split(SENTENCE_END)
+      .map((sentence) => sentence.trim())
+      .filter((sentence) => sentence !== '')
+      .every(narration);
+  const start = paragraphs.findIndex((part) => !interim(part));
+  return start < 0 ? (paragraphs.at(-1) ?? '') : paragraphs.slice(start).join('\n\n');
+}
+
+/** The first line of that report as plain text. Null when the message is not a report. */
+export function finalReportLine(content: string): string | null {
+  try {
+    if (typeof (JSON.parse(content) as { summary?: unknown }).summary !== 'string') return null;
+  } catch {
+    return null;
+  }
+  return firstMarkdownLine(finalReportText(content)) || null;
+}
+
 export type WorkerGlance = { state: string; line: string };
 
 type GlanceWorker = Pick<
@@ -246,7 +307,7 @@ export function workerGlance(
     state,
     line:
       worker.state === 'ready' || worker.state === 'waiting'
-        ? 'Leaderからの依頼を待っています'
+        ? 'まとめ役からの依頼を待っています'
         : '',
   };
 }

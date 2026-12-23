@@ -99,6 +99,12 @@
   width: max-content;
   max-width: min(480px, calc(100% - 36px));
 }
+/* 手前 (stage-graph.css) stands at the same corner: with it there, the notices stand above it,
+   and both can be pressed. `:where` keeps the rule as light as the one above, so that on a narrow
+   stage, where they stand in the flow, the rule for that still holds. */
+:where(.live-stage:has(.sg-more.is-left)) .ls-bars.is-over-picture {
+  bottom: 82px;
+}
 .live-stage .ls-error {
   display: flex;
   flex: none;

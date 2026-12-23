@@ -24,9 +24,9 @@ export type TeamActivityType = TeamActivitySummary['type'];
 export type TeamActivityQueueReason = NonNullable<TeamActivitySummary['queueReason']>;
 
 /** `actorRole` is the agent that acted — unnamed actors are the Team's Leader. */
-export const UNKNOWN_ACTOR_ROLE_LABEL = 'Leader';
+export const UNKNOWN_ACTOR_ROLE_LABEL = 'まとめ役';
 /** `subjectRole` is the agent acted upon — unnamed subjects are a generic Agent. */
-export const UNKNOWN_SUBJECT_ROLE_LABEL = 'Agent';
+export const UNKNOWN_SUBJECT_ROLE_LABEL = '担当';
 /** A `type` outside the persisted union (a newer backend against an older renderer) still gets a
  * readable line instead of a blank card; the raw value is shown as a supplement. */
 export const UNKNOWN_ACTIVITY_HEADLINE = 'Teamの活動が記録されました';
@@ -169,7 +169,7 @@ export function describeWorkerModel(
   return {
     modelLabel,
     connectionLabel: connection,
-    ariaSummary: `モデル ${modelLabel}、Connection ${connection}`,
+    ariaSummary: `モデル ${modelLabel}、接続先 ${connection}`,
   };
 }
 
@@ -185,11 +185,11 @@ export function describeWorkerModel(
 // ---------------------------------------------------------------------------------------------
 
 /** The Team's root agent, matched by `team.leaderAgentId` — never by engine/provider/model. */
-export const LEADER_MESSAGE_PEER_LABEL = 'Leader';
+export const LEADER_MESSAGE_PEER_LABEL = 'まとめ役';
 /** A peer id that matches neither the Leader nor any known agent (a legacy or corrupted row). The
  * line still names a counterpart rather than going blank, but nothing about WHICH agent it was is
  * invented — an id, a Connection or a model id is not a role. */
-export const UNKNOWN_MESSAGE_PEER_LABEL = 'Agent';
+export const UNKNOWN_MESSAGE_PEER_LABEL = '担当';
 
 export type TeamMessageDirection = 'incoming' | 'outgoing';
 
@@ -314,7 +314,7 @@ export function activityDetails(activity: TeamActivitySummary): string[] {
       details.push(`モデル ${requestedModelLabel(activity.requestedModel)}`);
     }
     if (recorded(activity.connectionId) !== null) {
-      details.push(`Connection ${requestedConnectionLabel(activity.connectionId)}`);
+      details.push(`接続先 ${requestedConnectionLabel(activity.connectionId)}`);
     }
     const reason = modelSelectionReasonLabel(activity.modelSelectionReason);
     if (reason !== null) details.push(`選定理由 ${reason}`);

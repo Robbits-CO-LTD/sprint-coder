@@ -149,7 +149,7 @@ describe('turn status with a pending approval', () => {
     expect(stopping.querySelector('.run-stage-inline')).toBeNull();
     const resumed = renderStatus('running').card;
     expect(resumed.querySelector('.run-title')?.textContent).toBe('Team実行中');
-    expect(resumed.querySelector('.run-stage-inline')?.textContent).toBe('Workerを編成中');
+    expect(resumed.querySelector('.run-stage-inline')?.textContent).toBe('担当を編成中');
   });
 
   const nextApproval = { ...approval, id: 'approval-next', turnId: 'turn-next' };

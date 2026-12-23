@@ -7,7 +7,7 @@ import type { TeamDetail } from '../types/sprint-coder';
  */
 export const RETAINED_WORKTREE_INTEGRATION_LABELS = {
   confirmed: '統合済み（片付けに失敗）',
-  unconfirmed: '統合を確認できません（Workspaceの履歴に見つかりません）',
+  unconfirmed: '統合を確認できません（作業フォルダーの履歴に見つかりません）',
 } as const;
 
 /**

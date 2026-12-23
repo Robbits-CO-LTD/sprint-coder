@@ -10,7 +10,7 @@
 
 - 前提: Mockの「チームテスト」で3Worker完了済み。
 - 操作: Canvasで各role/目的/state/往復message/team chipを記録しListへ切り替えて比較。
-- 合格条件: 両viewのWorker role集合3件、目的・state・message行・Team chipが完全一致。各WorkerにLeaderから/Leaderへ各1行（計2行）。Listは「現在:」activity、tokens/tools usageを追加表示しtimeline6件。
+- 合格条件: 両viewのWorker role集合3件、目的・state・message行・Team chipが完全一致。各Workerに「まとめ役から」「まとめ役へ」各1行（計2行）。Listは「現在:」activity、tokens/tools usageを追加表示しtimeline6件。
 - 証拠・制約: 両view画面と項目別比較。
 
 <a id="team-honeycomb-01"></a>
@@ -162,7 +162,7 @@
 
 - 前提: 未割当Worker実装1人。
 - 操作: nodeをドラッグ、camera pan/zoom後再起動。縮小時hoverも確認。
-- 合格条件: LOD1で本文は隠れるがrole/statusは見える。hoverに実装/待機中/「Leaderからの依頼を待っています」。保存revision≥1。再起動後Worker0、保存nodePositions一致、camera xy差≤5px/scale差≤0.05、revision後≥前。
+- 合格条件: LOD1で本文は隠れるがrole/statusは見える。hoverに実装/待機中/「まとめ役からの依頼を待っています」。保存revision≥1。再起動後Worker0、保存nodePositions一致、camera xy差≤5px/scale差≤0.05、revision後≥前。
 - 証拠・制約: 座標/LOD/hover/再起動の画面と保存値。
 
 <a id="team-canvas-layout-04"></a>
@@ -171,9 +171,9 @@
 
 旧ケース: `tests/e2e/team-canvas-layout.spec.ts` — List表示 reflects a hired and dispatched Worker exactly like Canvas表示 does
 
-- 前提: 空Team、List表示。
+- 前提: 空Team、「一覧で表示」。
 - 操作: Leader経由のfixtureでWorker1人を雇用・割当し完了後Canvasへ。
-- 合格条件: List中もComposerあり、手動雇用UIなし。Worker1人doneが見え、Canvas切替後も同1人。toggleラベルは切替先（Canvas表示/List表示）。
+- 合格条件: List中もComposerあり、手動雇用UIなし。Worker1人「完了」が見え、Canvas切替後も同1人。toggleラベルは切替先（「キャンバスで表示」/「一覧で表示」）。
 - 証拠・制約: 両view画面とrole/state照合。
 
 <a id="team-canvas-layout-05"></a>

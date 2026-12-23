@@ -176,7 +176,9 @@ describe('Grok settings and Team display', () => {
       const detection = container.querySelector('[data-testid="settings-cli-grok"]');
       expect(detection?.textContent).toContain('Grok CLI');
       expect(detection?.textContent).toContain('grok login');
-      expect(detection?.querySelector('.settings-ok')).not.toBeNull();
+      // ログインが要る間は、成功の印ではなく注意の印。
+      expect(detection?.querySelector('.settings-attention')).not.toBeNull();
+      expect(detection?.querySelector('.settings-ok')).toBeNull();
       expect(container.querySelector('[data-testid="settings-effort"]')).toBeNull();
       expect(container.textContent).toContain('Grok CLIの既定の推論設定を使用します');
       expect(

@@ -29,6 +29,7 @@ import {
   stageShortfall,
   stageSkyLight,
 } from './live-stage-view';
+import { finalReportText } from './worker-thread';
 
 const base = Date.UTC(2026, 9, 20, 1, 0, 0);
 const ms = (minute: number) => base + minute * 60_000;
@@ -1453,6 +1454,27 @@ describe('the changed files', () => {
     expect(result(['削除 old.ts', '編集 a.ts ほか1件'])).toEqual(['app › a.ts', 'app › old.ts']);
   });
 
+  it('counts once a file the Leader and a Worker changed in one of several folders', () => {
+    const roots = [
+      { label: 'web', sourcePath: 'C:\\repo1', ordinal: 1 },
+      { label: 'api', sourcePath: 'C:\\repo2', ordinal: 2 },
+    ];
+    const stage = buildLiveStage(
+      input({
+        turn: turn(),
+        // Main numbers the Leader's folder labels the same way when there are several.
+        fileChanges: [
+          { seq: 1, turnId: 'turn-1', changes: [change('src/app.ts', 'update', 'web [01]')] },
+        ],
+        team: team(
+          [worker('w')],
+          [execution('w', { ...done(8), isolation: isolation(roots, { 1: ['src/app.ts'] }) })],
+        ),
+      }),
+    );
+    expect(stage.counts.files).toBe(1);
+  });
+
   it('names the first file of a step once, and counts the rest without inventing names', () => {
     const one = byWorker(['作成 a.ts ほか2件']);
     expect(named(one)).toEqual(['a.ts']);
@@ -1524,6 +1546,28 @@ describe('the changed files', () => {
       expect(named(stage)).toEqual(['app › a.ts', 'app › b.ts', 'app › c.ts']);
       expect(stage).toMatchObject({ unnamedFiles: [], counts: { files: 3 } });
       expect(stage.artifacts.every(({ by }) => by === 'w')).toBe(true);
+    });
+
+    it('keeps out of what arrived what only the log of a stopped, set aside job tells', () => {
+      const empty = isolation(app, { 1: [] })!;
+      const setAside = {
+        ...empty,
+        phase: 'quarantined',
+        repositories: empty.repositories.map((repository) => ({
+          ...repository,
+          state: 'quarantined' as const,
+        })),
+      } as TeamExecutionSummary['isolation'];
+      const stage = both(
+        [changedAt(4, '編集 a.ts'), changedAt(12, '作成 c.ts ほか2件')],
+        [first(['a.ts']), second({ state: 'canceled', completedAt: iso(13), isolation: setAside })],
+      );
+      expect(stage.artifacts.map(({ label, unmerged }) => [label, unmerged === true])).toEqual([
+        ['app › a.ts', false],
+        ['app › c.ts', true],
+      ]);
+      expect(stage.unnamedFiles).toEqual([{ by: 'w', count: 1, atLeast: true, unmerged: true }]);
+      expect(stage.counts).toMatchObject({ files: 1, filesUnmerged: 2 });
     });
 
     it('does not list a file twice that both jobs changed', () => {
@@ -2115,5 +2159,154 @@ describe('a failed Worker whose goal a later Worker finished', () => {
     expect(shortfallText(stageShortfall(stage)!)).toBe('失敗した担当 1');
     expect(redoneText(stageRedone(stage))).toBe('失敗 1（やり直して完了）');
     expect(stageSkyLight(stage)).toMatchObject({ sun: 0, finished: { done: 1, total: 2 } });
+  });
+});
+
+describe('what the stage says of finished work', () => {
+  const copy = (changedFiles: string[], taken: boolean) =>
+    ({
+      phase: taken ? 'completed' : 'quarantined',
+      resumeKind: null,
+      roots: [],
+      repositories: [
+        {
+          ordinal: 1,
+          repoPath: 'C:\\repo',
+          worktreePath: 'C:\\wt',
+          baseHead: 'a'.repeat(40),
+          workerHead: null,
+          integratedHead: taken ? 'b'.repeat(40) : null,
+          state: taken ? 'cleaned' : 'quarantined',
+          changedFiles,
+        },
+      ],
+    }) as unknown as TeamExecutionSummary['isolation'];
+  const team = (
+    executions: TeamExecutionSummary[],
+    workers: WorkerSummary[],
+    messages: TeamDetail['messages'] = [],
+  ) =>
+    ({
+      team: { id: 'team', leaderAgentId: 'lead' },
+      workers,
+      executions,
+      messages,
+      activities: [],
+      missions: [],
+    }) as unknown as TeamDetail;
+  const stageOf = (detail: TeamDetail, extra: Partial<LiveStageInput> = {}) =>
+    buildLiveStage(input({ messages: [message('turn-1', 0)], team: detail, ...extra }));
+
+  it('counts a file that several lanes changed once, with and without its folder', () => {
+    const stage = stageOf(
+      team(
+        [
+          execution('a', { ...done(5), isolation: copy(['js/render.js', 'a.js'], true) }),
+          execution('b', { ...done(9), isolation: copy(['js/render.js'], true) }),
+        ],
+        [worker('a', { state: 'done' }), worker('b', { state: 'done' })],
+      ),
+      {
+        fileChanges: [
+          {
+            seq: 1,
+            turnId: 'turn-1',
+            changes: [{ rootId: 'r', rootLabel: 'game', path: 'js/render.js', kind: 'update' }],
+          },
+        ] as unknown as LiveStageInput['fileChanges'],
+      },
+    );
+    // Each lane still lists what it changed.
+    expect(stage.artifacts.filter(({ kind }) => kind === 'file')).toHaveLength(4);
+    expect(stage.counts.files).toBe(2);
+    expect(stage.counts.filesAtLeast).toBeUndefined();
+  });
+
+  it('leaves out a file the records say never reached the workspace', () => {
+    const stage = stageOf(
+      team(
+        [
+          execution('a', {
+            state: 'failed',
+            completedAt: iso(5),
+            isolation: copy(['boss.js', 'old.js'], false),
+          }),
+          execution('b', { ...done(9), isolation: copy(['boss.js'], true) }),
+        ],
+        [worker('a', { state: 'failed' }), worker('b', { state: 'done' })],
+      ),
+    );
+    expect(stage.counts.files).toBe(1);
+    expect(stage.counts.filesUnmerged).toBe(1);
+    expect(stage.artifacts.filter(({ unmerged }) => unmerged).map(({ label }) => label)).toEqual([
+      'boss.js',
+      'old.js',
+    ]);
+  });
+
+  const report = (seq: number, source: string, content: string) =>
+    ({
+      id: `message-${seq}`,
+      seq,
+      sourceAgentId: source,
+      targetAgentId: source === 'lead' ? 'a' : 'lead',
+      executionId: 'execution-a',
+      content,
+      createdAt: iso(5),
+    }) as unknown as TeamDetail['messages'][number];
+
+  it('says of an ended Worker its report, not what it said it was about to do', () => {
+    const summary =
+      'ファイルを作成したので、読み戻して確認します。\n\n今、主人公の描画を差し替えます。\n\nrender.js を差し替えました。';
+    const stage = stageOf(
+      team(
+        [execution('a', done(5))],
+        [
+          worker('a', {
+            state: 'done',
+            activityLog: [{ kind: 'tool', label: 'read', at: iso(6) }] as never,
+          }),
+        ],
+        [report(1, 'a', JSON.stringify({ status: 'succeeded', summary }))],
+      ),
+    );
+    expect(stage.lanes.find(({ id }) => id === 'a')?.latest).toBe('render.js を差し替えました。');
+  });
+
+  it('keeps a report whose first paragraph tells what the work now does', () => {
+    const tail = 'render.js を差し替えました。';
+    const said = (first: string) =>
+      finalReportText(JSON.stringify({ status: 'succeeded', summary: `${first}\n\n${tail}` }));
+    for (const first of [
+      '保存を押すと値が更新されます。',
+      '次回の起動から設定が反映されます。',
+      '起動時にこの設定が読み込まれます。',
+      '起動時にこの設定を読み込みます。',
+    ])
+      expect(said(first)).toBe(`${first}\n\n${tail}`);
+    for (const first of [
+      '読み戻して確認します。',
+      'まず構成を調べます。',
+      '続けてテストを実行していきます。',
+      '修正を始めます。',
+    ])
+      expect(said(first)).toBe(tail);
+  });
+
+  it('shortens the home folder in a command, whichever way it is written', () => {
+    const label = (argv: string[]) =>
+      buildLiveStage(
+        input({
+          messages: [message('turn-1', 0)],
+          commands: [command('c', { executable: 'node', argv })],
+        }),
+      ).artifacts[0]!.label;
+    expect(label(['C:\\Users\\someone\\a.js', '--out=C:/Users/someone/b'])).toBe(
+      'node ~\\a.js --out=~/b',
+    );
+    expect(label(['/c/Users/someone/a', '/home/someone/b', 'https://x.test/home/page'])).toBe(
+      'node ~/a ~/b https://x.test/home/page',
+    );
+    expect(label(['"C:\\Users\\Some One\\a.js"'])).toBe('node "~\\a.js"');
   });
 });

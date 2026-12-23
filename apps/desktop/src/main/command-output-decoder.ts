@@ -18,12 +18,15 @@ export type CommandOutputReader = Readonly<{ write(data: Buffer): string; end():
  * decided what is hidden: the line is replaced only when that reading shows all of it. The code
  * page can then add characters in place of unreadable ones, and never a letter that was hidden.
  * A line with a secret stays as the UTF-8 reading shows it, unreadable characters included.
+ *
+ * Code page text can look like a control sequence that the UTF-8 reading leaves out with all that
+ * follows; see `codePageText` of the sanitizer for what is given back.
  */
 export function createCommandOutputReader(legacyEncoding?: string): CommandOutputReader {
   const utf8 = new StringDecoder('utf8');
-  const sanitizer = sanitizeTerminalOutput.createStream();
   const redactor = createStreamingSecretRedactor();
   const legacy = legacyEncoding === undefined ? undefined : legacyDecoder(legacyEncoding);
+  const sanitizer = sanitizeTerminalOutput.createStream({ codePageText: legacy !== undefined });
   const lines = new WaitingLines();
   let binary = false;
   const reread = (shown: string, final: boolean): string => {
@@ -112,6 +115,11 @@ const TERMINAL_CONTROL =
  * control sequence is not listed: what the sanitizer then removes stays removed.
  */
 const UNSEEN = /[\u0080-\u008f\u0091-\u009a\u009c\u202a-\u202e\u2066-\u2069]/gu;
+/** The C1 characters that open a control sequence. */
+const OPENERS = /[\u0090\u009b\u009d-\u009f]/gu;
+/** One that the sanitizer took for code page text, and left out on its own. */
+// eslint-disable-next-line no-control-regex
+const CODE_PAGE_OPENER = /(?<=[^\u0000-\u007f])[\u0090\u009b\u009d-\u009f]/gu;
 
 /** `data` in the code page, or undefined when `shown` is not all of it or is to stay. */
 function legacyLine(
@@ -126,7 +134,7 @@ function legacyLine(
     .split(TERMINAL_CONTROL)
     .map((part) => Buffer.from(part, 'latin1'));
   const text = parts.map((part) => part.toString('utf8')).join('');
-  if (text.replace(UNSEEN, '') !== shown) return undefined;
+  if (text.replace(CODE_PAGE_OPENER, '').replace(UNSEEN, '') !== shown) return undefined;
   if (isUtf8(data)) return undefined;
   // Output that ends inside a UTF-8 character ends in a replacement character.
   if (cutOff && [1, 2, 3].some((size) => isCutUtf8(data.subarray(-size), data.subarray(0, -size))))
@@ -135,7 +143,9 @@ function legacyLine(
     parts
       .map((part) => mixedText(legacy, part))
       .join('')
-      .replace(UNSEEN, ''),
+      .replace(UNSEEN, '')
+      // UTF-8 can also read them in a run that is taken for text; none is ever shown.
+      .replace(OPENERS, ''),
   );
 }
 
