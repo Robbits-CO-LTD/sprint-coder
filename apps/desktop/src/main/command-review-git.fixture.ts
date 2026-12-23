@@ -1,6 +1,9 @@
+import { execFile } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import type * as Git from './command-review-git';
+import { commandEnvironmentFor, resolveBareExecutable } from './command-runner';
 
 /** What a command would start with, but for a home of the test's own. */
 export const gitEnvironment = (home: string): Record<string, string> => ({
@@ -34,3 +37,15 @@ export function remembered(git: typeof Git): typeof Git.readGitState {
     return read;
   };
 }
+
+/**
+ * Starts the Git the app would start, once and with time to spare, before a file of tests that read
+ * with real Git: on macOS `/usr/bin/git` may take longer to start the first time than a question to
+ * Git is given.
+ */
+export async function warmGit(): Promise<void> {
+  const env = await commandEnvironmentFor([]);
+  const git = await resolveBareExecutable('git', env).catch(() => null);
+  if (git !== null) await promisify(execFile)(git, ['--version'], { env, timeout: WARM_MS });
+}
+export const WARM_MS = 60_000;

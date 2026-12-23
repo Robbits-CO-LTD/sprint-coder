@@ -3,12 +3,22 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import type * as Os from 'node:os';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
 import { GOAL_AUTO_CONTINUE_REQUEST, TEAM_AUTO_CONTINUE_REQUEST } from '@sprint-coder/contracts';
 import { ToolRegistry } from '@sprint-coder/domain';
 
 // The user's own Git settings must not decide what these tests see.
 const home = vi.hoisted(() => ({ path: '' }));
+/** How many of the coming readings of Git get no answer, as where it starts too slowly. */
+const git = vi.hoisted(() => ({ unanswered: 0 }));
+vi.mock('./command-review-git', async (original) => {
+  const real = await original<typeof Git>();
+  return {
+    ...real,
+    readGitState: (...asked: Parameters<typeof real.readGitState>) =>
+      git.unanswered-- > 0 ? Promise.resolve(null) : real.readGitState(...asked),
+  };
+});
 vi.mock('node:os', async (original) => {
   const os = await original<typeof Os>();
   return { ...os, homedir: () => home.path || os.homedir() };
@@ -32,8 +42,9 @@ vi.mock('electron', () => ({
 import { ApprovalCoordinator } from './approval-coordinator';
 import { AutoReviewer, type SelectedReviewModel } from './auto-reviewer';
 import { CommandReviewLedger } from './command-review';
+import type * as Git from './command-review-git';
 import { unreadReasons } from './command-review-git';
-import { makeRepository } from './command-review-git.fixture';
+import { makeRepository, WARM_MS, warmGit } from './command-review-git.fixture';
 import { REQUEST_REVIEW_PROMPT } from './command-review-request';
 import { CommandRunner } from './command-runner';
 import {
@@ -100,6 +111,7 @@ const open: { dispose(): Promise<unknown> }[] = [];
 const gitConfig = (url: string) =>
   writeFileSync(join(root, '.git', 'config'), `[remote "origin"]\n\turl = ${url}\n`);
 
+beforeAll(warmGit, WARM_MS);
 beforeEach(() => {
   base = realpathSync.native(mkdtempSync(join(tmpdir(), 'sc-ipc-review-')));
   home.path = join(base, 'home');
@@ -116,6 +128,7 @@ afterEach(async ({ task }) => {
   unreadReasons.length = 0;
   for (const item of open.splice(0)) await item.dispose();
   home.path = '';
+  git.unanswered = 0;
   vi.unstubAllEnvs();
   rmSync(base, { recursive: true, force: true });
 });
@@ -383,6 +396,19 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
     await h.run('npm --version');
     expect(h.model).toHaveBeenCalledTimes(2);
     expect(h.ran).toHaveLength(2);
+  });
+
+  it('reviews the same command again where Git did not answer the first time', async () => {
+    const h = setup('git push して', asRequested('push して'));
+    await h.ready();
+    git.unanswered = 1;
+    await expect(h.run('git push')).rejects.toMatchObject({
+      authorization: { reason: 'command_redirect_unclear' },
+    });
+    expect(h.model).not.toHaveBeenCalled();
+    await h.run('git push');
+    expect(h.model).toHaveBeenCalled();
+    expect(h.ran).toEqual(['git push']);
   });
 
   it('asks the person about a requested force push, and runs nothing until then', async () => {

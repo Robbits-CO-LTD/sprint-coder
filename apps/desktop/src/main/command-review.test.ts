@@ -41,7 +41,7 @@ import {
   readRepositories,
   type GitBaseline,
 } from './command-review-git';
-import { gitEnvironment, makeRepository } from './command-review-git.fixture';
+import { gitEnvironment, makeRepository, WARM_MS, warmGit } from './command-review-git.fixture';
 import {
   nativePath,
   readCommandMaterials,
@@ -73,6 +73,7 @@ const write = (path: string, text: string) => {
 const gitConfig = (extra = '', url = ORIGIN) =>
   write('.git/config', `[remote "origin"]\n\turl = ${url}\n${extra}`);
 
+beforeAll(warmGit, WARM_MS);
 // The place stays the same, so that what Git said of it can be used again.
 beforeAll(() => {
   base = realpathSync.native(mkdtempSync(join(tmpdir(), 'sc-review-')));

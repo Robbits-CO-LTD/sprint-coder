@@ -1,8 +1,8 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { gitEnvironment, makeRepository } from './command-review-git.fixture';
+import { afterEach, beforeEach, describe, expect, it, beforeAll } from 'vitest';
+import { gitEnvironment, makeRepository, WARM_MS, warmGit } from './command-review-git.fixture';
 import { readCommandMaterials } from './command-review-materials';
 import { GitBaselines } from './git-baselines';
 
@@ -59,6 +59,7 @@ const turn = async (
   await end(baselines, id);
 };
 
+beforeAll(warmGit, WARM_MS);
 beforeEach(() => {
   base = realpathSync.native(mkdtempSync(join(tmpdir(), 'sc-baselines-')));
   root = join(base, 'work');
@@ -455,4 +456,37 @@ it('counts what is written as soon as the reading is over, however quick that wa
   });
   await begin(baselines, 'task', 't2', [root]);
   expect(await changed(baselines, 'git -C new push')).toEqual([OTHER]);
+});
+
+describe('gh pr create after `git push -u` in the same Turn', () => {
+  const upstream = '[branch "feat"]\n\tremote = origin\n\tmerge = refs/heads/feat\n';
+  const later = () => new Promise((done) => setTimeout(done, 30));
+  const reading = (baselines: GitBaselines, line: string) =>
+    readCommandMaterials(
+      { executable: '/bin/zsh', argv: [], shellLine: line, cwd: root, env: environment() },
+      [root],
+      baselines.of('t1'),
+    );
+
+  // `push -u` writes .git/config, newer then than the Turn. What it is held against was taken before:
+  // as the Turn began, or, where Git did not answer then, as the push itself was reviewed.
+  it.each(['as the Turn began', 'for the push itself'])('is read, compared %s', async (when) => {
+    write('.git/HEAD', 'ref: refs/heads/feat\n');
+    await later();
+    let answers = when === 'as the Turn began';
+    const baselines = new GitBaselines(
+      store,
+      () => false,
+      async () => (answers ? environment() : { ...environment(), PATH: base }),
+    );
+    await begin(baselines, 'task', 't1', [root]);
+    answers = true;
+    const push = await reading(baselines, 'git push -u origin feat');
+    expect(push.git?.changedDestinations).toEqual([]);
+    await later();
+    config(OWN, upstream);
+    const pr = await reading(baselines, 'gh pr create --fill');
+    expect(pr.marks).toEqual(['publish']);
+    expect(pr.git).toMatchObject({ changedDestinations: [], newSettings: [] });
+  });
 });

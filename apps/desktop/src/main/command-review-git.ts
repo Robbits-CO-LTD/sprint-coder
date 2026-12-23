@@ -437,8 +437,10 @@ async function readNested(
     else if (!open.some((other) => other.folder === folder)) open.push({ gitDir, folder });
   };
   links.forEach(follow);
+  // One that is checked out is read by its folder already, and counts once.
+  const taken = new Set(open.map(({ gitDir }) => realPath(linkedTo(gitDir))));
   for (const gitDir of submodules(join(commonDir, 'modules'), looked))
-    open.push({ gitDir, folder: undefined });
+    if (!taken.has(realPath(gitDir))) open.push({ gitDir, folder: undefined });
   const all: Nested[] = [];
   // Grows while it is read.
   for (let done = 0; done < open.length; done += MAX_ASKED_AT_ONCE) {
@@ -527,9 +529,15 @@ const MAX_READ_MS = 5_000;
 export async function readRepositories(
   roots: readonly string[],
   environment: Environment,
-  { since, onLate = () => {} }: Readonly<{ since?: number; onLate?: () => void }> = {},
+  {
+    since,
+    onLate = () => {},
+    limitMs = MAX_READ_MS,
+  }: Readonly<{ since?: number; onLate?: () => void; limitMs?: number }> = {},
 ): Promise<Map<string, GitState>> {
-  const deadline = performance.now() + MAX_READ_MS;
+  const deadline = performance.now() + limitMs;
+  // Also ends the Git still running then: the app does not close before this is over.
+  const limit = AbortSignal.timeout(limitMs);
   const places: string[] = [];
   let folders = 0;
   search: for (const root of roots) {
@@ -559,7 +567,9 @@ export async function readRepositories(
   const work = async () => {
     for (let at = next++; at < places.length; at = next++) {
       const read =
-        performance.now() > deadline ? null : await readGitState(places[at]!, environment, since);
+        performance.now() > deadline
+          ? null
+          : await readGitState(places[at]!, environment, since, limit);
       if (read === null) onLate();
       found[at] = read?.state ?? null;
     }

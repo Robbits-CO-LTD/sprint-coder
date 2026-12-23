@@ -14,7 +14,7 @@ import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type * as Git from './command-review-git';
 import { readGitState, readRepositories, type GitBaseline } from './command-review-git';
-import { gitEnvironment, makeRepository } from './command-review-git.fixture';
+import { gitEnvironment, makeRepository, WARM_MS, warmGit } from './command-review-git.fixture';
 import { readCommandMaterials } from './command-review-materials';
 
 vi.mock('./command-review-git', async (original) => {
@@ -49,6 +49,7 @@ const read = (line: string, windows = false, cwd = root) =>
   );
 const marks = async (line: string, windows = false) => (await read(line, windows)).marks;
 
+beforeAll(warmGit, WARM_MS);
 beforeAll(async () => {
   base = realpathSync.native(mkdtempSync(join(tmpdir(), 'sc-shortcuts-')));
   root = join(base, 'work');

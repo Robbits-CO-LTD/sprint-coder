@@ -1,9 +1,11 @@
 import * as childProcess from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import { makeRepository, WARM_MS, warmGit } from './command-review-git.fixture';
+import { readGitState, readRepositories } from './command-review-git';
 import { readCommandMaterials } from './command-review-materials';
 
 /** While set, every question to Git goes to a process that never answers, or answers late. */
@@ -30,6 +32,7 @@ vi.mock('node:child_process', async (original) => {
 
 const env = process.env as Record<string, string>;
 let root: string;
+beforeAll(warmGit, WARM_MS);
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'review-stop-'));
   childProcess.execFileSync('git', ['init', '-q', root]);
@@ -122,4 +125,31 @@ describe('collecting what the review reads', () => {
     const { materials } = await collect({ signal: new AbortController().signal });
     expect(materials.marks).not.toContain('opaque');
   });
+});
+
+describe('reading the repositories of a Workspace', () => {
+  it('ends the Git still running at its limit, and tells that some are missing', async () => {
+    hung.on = true;
+    const onLate = vi.fn();
+    const started = performance.now();
+    expect((await readRepositories([root], env, { onLate, limitMs: 300 })).size).toBe(0);
+    expect(performance.now() - started).toBeLessThan(1500);
+    expect(onLate).toHaveBeenCalled();
+    await ended();
+  });
+
+  it('counts an initialized submodule once', async () => {
+    const names = Array.from({ length: 101 }, (_, i) => `s${i}`);
+    for (const name of names) {
+      makeRepository(join(root, '.git', 'modules', name));
+      mkdirSync(join(root, name));
+      writeFileSync(join(root, name, '.git'), `gitdir: ../.git/modules/${name}\n`);
+    }
+    const sha = '1'.repeat(40);
+    childProcess.execFileSync('git', [
+      ...['-C', root, 'update-index', '--add'],
+      ...names.flatMap((name) => ['--cacheinfo', `160000,${sha},${name}`]),
+    ]);
+    expect((await readGitState(root, env))?.state).toBeTruthy();
+  }, 60_000);
 });
