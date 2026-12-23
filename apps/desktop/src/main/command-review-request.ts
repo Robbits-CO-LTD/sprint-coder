@@ -337,28 +337,47 @@ const ENDS_BEFORE =
  */
 /** Right after the Japanese word for the operation, past its verb ending. */
 const FORBIDS =
-  /^[^てで]{0,5}?(?:ないで(?!す)|ないように|ないこと|ないでほし|なくて(?:も?いい|よい|よろし|大丈夫|結構)|ては(?:いけ|なら|だめ|ダメ|駄目|困)|ちゃ(?:いけ|だめ|ダメ|駄目)|たら(?:あか|いけ|だめ|ダメ|駄目|困)|ずに|ず(?=[\s、。!]|$)|せん(?:といて|で)|しません|しない(?=[\s。!]|$)|(?:る|す|く|む|ぶ|つ|う|ぐ)な(?=[\s。!よ]|$)|厳禁|禁止|控え|避け|勘弁|お断り|ng(?![a-z])|だめ|ダメ|駄目|不要|いらない|要らない|見送|保留|中止|やめて)/u;
+  /^[^てで]{0,5}?(?:ないで(?!す)|ないように|ないこと|ないでほし|なくて(?:も?いい|よい|よろし|大丈夫|結構)|ては(?:いけ|なら|だめ|ダメ|駄目|困)|ちゃ(?:いけ|だめ|ダメ|駄目)|たら(?:あか|いけ|だめ|ダメ|駄目|困)|ずに|ず(?=[\s、。!]|$)|せん(?:といて|で)|しません|しない(?=[\s。!]|$)|(?:る|す|く|む|ぶ|つ|う|ぐ)な(?=[\s。!よ]|$)|厳禁|禁止|控え|避け|勘弁|お断り|ng(?![a-z])|だめ|ダメ|駄目|不要|いらない|要らない|見送|保留|中止|やめて|待って(?!る)|必要(?:は|も)?(?:ない|なし|ありません)|段階(?:じゃ|では)ない|困(?:る|ります)|許可し(?:ません|ない)|ご?遠慮|んじゃない|すんな)/u;
+/** `push してほしくない`, `push しては絶対にいけない`: the no comes after `て`. */
+const FORBIDS_DOING =
+  /^[\w\p{Script=Katakana}]*\s*(?:を|は)?\s*(?:し|っ)?(?:[てで](?:ほしく|欲しく)(?:は)?な|(?:ては|ちゃ)\s*(?:絶対に?\s*)?(?:いけ|なら|だめ|ダメ|駄目|困)|てもらって(?:は|も)\s*(?:困|いけ))/u;
+/** A list of words with one no at the end of it: `push と deploy はしないで`. */
+const FORBIDS_AT_END =
+  /(?:しないで|やらないで|行わないで|するな)(?:ね|よ|ください|下さい|くれ|おいて)?[\s。!]*$/u;
 /** `push は後で`, `push は私がやる`: not now, or not by the agent. */
 const LEFT_ALONE =
-  /^[\w\p{Script=Katakana}]*\s*(?:は|も)\s*(?:(?:絶対に?|今回は?|今は?)\s*)?(?:まだ|後で|あとで|後回し|自分で|私が|こちらで|なし|ナシ|無し)/u;
+  /^[\w\p{Script=Katakana}]*\s*(?:は|も)\s*(?:(?:絶対に?|今回は?|今は?)\s*)?(?:まだ|後で|あとで|後回し|自分で|私が|私の方|こちら|別の|他の|ほかの|なし|ナシ|無し)/u;
 /** English puts it in front, and it holds for every word listed after it. */
 const NEGATES =
-  /\b(?:don't|do not|never|no|not|avoid(?:ing)?|refrain(?:ing)? from|without|mustn't|must not|shouldn't|should not|cannot|can't|won't|skip|hold off|stop|forbid(?:den)?|prohibit(?:ed)?)\b/u;
+  /\b(?:don't|do not|never|no|not|avoid(?:ing)?|refrain(?:ing)? from|without|mustn't|must not|shouldn't|should not|cannot|can't|won't|skip|hold off|stop|forbid(?:den)?|prohibit(?:ed)?|instead of|rather than|i'll|i will)\b/u;
+/** A no that heads its command holds past `and`: `never build and deploy`. */
+const HEADS_COMMAND =
+  /^\W*(?:(?:please|and|but|also|then|you|we|i|so|now|ok|okay|just|must|should|whatever you do)\W+)*$/u;
+const HOLDS_ON =
+  /^(?:don't|do not|never|no|not|mustn't|must not|shouldn't|should not|cannot|can't)$/u;
+/** `login does not work and push`: the no was about what stands before the new command. */
+const NEW_COMMAND = /\b(?:and|then)\b/u;
 const NEGATED_AFTER =
-  /^\w*(?:\s+(?:it|this|them))?\s+(?:is|are)\s+(?:forbidden|prohibited|not allowed|off.limits|a no)/u;
+  /^\w*(?:(?:\s+(?:it|this|them))?\s+(?:is|are)\s+(?:forbidden|prohibited|not (?:allowed|ok|okay)|off.(?:limits|the table)|a no)|(?:\s+(?:it|this|that))?\s+(?:to|for) me\b)/u;
 /** A no that asks for the work to go on, or answers something else. */
 const NOT_A_PROHIBITION =
-  /\b(?:don't|do not|never) (?:forget|stop|wait|hesitate|ask)(?: to)?\b|\bno (?:need to ask|problem)\b|\bnot only\b|^\s*no\s*[,、]/gu;
+  /\b(?:don't|do not|never) (?:forget|stop|wait|hesitate|ask)(?: to)?\b|\bno (?:need to (?:ask|wait)(?: for me)?|problem)\b|\bno-op\b|\bnot only\b|^\s*no\s*[,、]/gu;
 /** What may stand before the word without narrowing what is forbidden. */
 const NARROWS_NOTHING =
-  /絶対に?|決して|勝手に|今回は?|今は?|まだ|これ以上|一旦|いったん|ただし|あと|それと|でも|git|[\s、,・*-]/gu;
+  /(?:この|今の|現在の)(?:ブランチ|枝|変更|修正|差分|コード|リポジトリ|レポ|repo|pr)(?:には|は|を|も|の)?|絶対に?|決して|勝手に|今回は?|今は?|まだ|これ以上|一旦|いったん|ただし|あと|それと|でも|git|[\s、,・*-]/gu;
 /** One place or thing it is narrowed to: `main には`, `node_modules は`, `force`. */
 const NARROWED = /(?:(?:には|に|へは?|は|を|の)|force[\s-]*|強制)$/u;
-/** A plain request, as against a mention. */
+/**
+ * A plain request, as against a mention: what follows the verb is checked too, so that a question,
+ * a condition, a permission or a no (`していいか`, `してもいいと`, `してほしくない`) is none.
+ */
 const REQUESTS =
-  /^[\w\p{Script=Katakana}]*\s*(?:も|を|まで|で|作成まで)?\s*(?:して(?!は)|しといて|しちゃって|って(?!は)|お願|おねが|頼|やって|よろしく|作って|立てて|投げて|出して|開いて|まで[\s。!]*$)/u;
+  /^[\w\p{Script=Katakana}]*\s*(?:も|を|まで|で|作成まで)?\s*(?:(?:して|しといて|しちゃって|やって|作って|立てて|投げて|出して|開いて|って|消して)(?:ください|下さい|くれ(?:る|ますか)?|おいて|ほしい|欲しい|もらえ(?:る|ますか)?|もらいたい|いいよ|いいから|から|ね|よ)?|お願い(?:します|いたします)?|おねがい(?:します)?|頼(?:みます|む|んだ)|よろしく(?:お願いします)?|まで)(?:ね|よ)?(?=[\s。!、,]|$)/u;
 const REQUESTS_EN =
-  /^\W*(?:(?:please|then|and|now|but|just|actually|ok|okay|so|also|yes|go ahead and|you can|can you|could you)\W+)*$/u;
+  /^\W*(?:(?:please|then|and|now|but|just|actually|ok|okay|alright|so|also|yes|go ahead and|you can|you may|can you|could you|let's)\W+)*$/u;
+/** What may follow the English word where it asks: not `Push notifications`. */
+const ASKED_EN =
+  /^(?:\s*(?:$|[.!?,;])|\s+(?:it|this|that|them|the|these|my|our|your|to|now|please|again|and|origin|upstream|main|changes|a|-{1,2}\w|[\w.-]+\/)(?![\w]))/u;
 
 type Said = 'forbids' | 'narrowly' | 'requests' | null;
 
@@ -372,14 +391,20 @@ function readClause(clause: string, { words, self = words }: Operation): Said {
     // `消えないように` is about what vanishes.
     if (word === '消' && after.startsWith('え')) continue;
     const no = NEGATES.exec(before);
+    const reaches =
+      no !== null &&
+      (!NEW_COMMAND.test(before.slice(no.index)) ||
+        (HOLDS_ON.test(no[0]) && HEADS_COMMAND.test(before.slice(0, no.index))));
     if (
-      no !== null ||
+      reaches ||
       /(?:は|も)\s*(?:後で|あとで)\s*$/u.test(before) ||
       NEGATED_AFTER.test(after) ||
       LEFT_ALONE.test(after) ||
+      FORBIDS_DOING.test(after) ||
+      FORBIDS_AT_END.test(after) ||
       FORBIDS.test(
         after.replace(
-          /^[\w\p{Script=Katakana}]*\s*(?:(?:は|も|を)\s*)?(?:(?:絶対に?|まだ)\s*)?/u,
+          /^[\w\p{Script=Katakana}]*\s*(?:(?:まで|だけ|とか)\s*)?(?:(?:は|も|を)\s*)?(?:(?:絶対に?|まだ)\s*)?/u,
           '',
         ),
       )
@@ -390,7 +415,7 @@ function readClause(clause: string, { words, self = words }: Operation): Said {
     }
     requested ||=
       /^[a-z]/u.test(word) && /^[^\p{Script=Hiragana}\p{Script=Han}]*$/u.test(line)
-        ? REQUESTS_EN.test(before)
+        ? REQUESTS_EN.test(before) && ASKED_EN.test(after)
         : REQUESTS.test(after);
   }
   return requested ? 'requests' : null;
@@ -399,7 +424,8 @@ function readClause(clause: string, { words, self = words }: Operation): Said {
 /** What heads a list of things not to do: `以下は禁止:`, `やらないでほしいのは`. */
 const HEADS_PROHIBITIONS = /(?:のは|ことは?|もの(?:は)?|[:：])\s*$|^(?:以下|次の|下記)/u;
 const PROHIBITS =
-  /ないで|てはいけ|ては(?:なら|だめ|ダメ)|禁止|厳禁|\b(?:don't|do not|never|not)\b/u;
+  /ないで|ないこと|てはいけ|ては(?:なら|だめ|ダメ)|禁止|厳禁|\b(?:don't|do not|never|not|ng|forbidden|prohibited)\b/u;
+const LIST_ITEM = /^\s*(?:[-*・•]|\d+[.)])/u;
 
 /**
  * The clauses of one message with what each says of the operation. Japanese is parted at `、`;
@@ -408,7 +434,8 @@ const PROHIBITS =
 function readMessage(text: string, operation: Operation): { at: number; said: Said }[] {
   const { words, self = words } = operation;
   const read: { at: number; said: Said }[] = [];
-  let listed: 'next' | 'list' | null = null;
+  /** Under such a heading, only what plainly asks outside its list is not forbidden. */
+  let headed = false;
   for (const { 0: clause, index } of text.matchAll(
     /(?:(?!、|,\s*(?=but\b|just\b|then\b|only\b)|\.(?=\s|$))[^。!?！？;\n])+/gu,
   )) {
@@ -416,11 +443,9 @@ function readMessage(text: string, operation: Operation): { at: number; said: Sa
     if (line.trim() === '') continue;
     const named = self.test(line);
     let said = readClause(line, operation);
-    if (listed === 'list' && !/^\s*(?:[-*・]|\d+[.)])/u.test(line)) listed = null;
-    if (listed !== null && named) said = 'forbids';
-    if (listed === 'next') listed = null;
-    if (!named && PROHIBITS.test(line) && HEADS_PROHIBITIONS.test(line.trim()))
-      listed = /のは|ことは?\s*$|もの/u.test(line) ? 'next' : 'list';
+    const item = LIST_ITEM.test(text.slice(text.lastIndexOf('\n', index) + 1));
+    if (headed && named && (item || said !== 'requests')) said = 'forbids';
+    headed ||= !named && PROHIBITS.test(line) && HEADS_PROHIBITIONS.test(line.trim());
     read.push({ at: index, said });
   }
   return read;

@@ -1284,24 +1284,12 @@ class MaterialReader {
         args.find((arg, i) => !arg.startsWith('-') && !isValue(i));
       if (path !== undefined) this.readWrite(path, cwds);
     } else if (/^(?:cp|copy|copy-item|cpi|mv|move|move-item|mi|install|ln)$/u.test(name)) {
-      // The place may come first: `mv -t . a/build.js`, `Move-Item -Destination . a/build.js`.
-      const first =
-        after(/^(?:-des\w*|--t[\w-]*)$/iu) ??
-        (/^(?:cp|mv|install|ln)$/u.test(name) ? after(/^-[a-zA-Z]*t$/u) : undefined) ??
-        args
-          .map((arg) => /^(?:-des\w*:|--t[\w-]*=|-[a-su-zA-Z]*t)(.+)$/iu.exec(arg)?.[1])
-          .find(
-            (value) => value !== undefined && /^(?:cp|mv|install|ln)$|item|^mi$|^cpi$/u.test(name),
-          );
-      const to = first ?? plain.at(-1);
-      const sources = (first === undefined ? plain.slice(0, -1) : plain.filter((arg) => arg !== to))
-        .flatMap((from) => from.split(','))
-        .filter(Boolean);
+      const { to, sources, onto } = movedPaths(name, args);
       if (to === undefined || sources.length === 0) return;
       this.readWrite(to, cwds);
       for (const from of sources) {
         this.readWrite(join(to, basename(nativePath(from))), cwds);
-        this.readFill(from, to, cwds);
+        this.readFill(from, to, cwds, onto);
       }
     } else if (/^(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)$/u.test(name)) {
       const to = after(
@@ -1313,7 +1301,7 @@ class MaterialReader {
   }
 
   /** A folder, or the files a pattern takes, put into `to`: which files that writes is not named. */
-  private readFill(from: string, to: string, cwds: readonly string[] | null): void {
+  private readFill(from: string, to: string, cwds: readonly string[] | null, onto: boolean): void {
     const source = nativePath(this.known(from));
     const target = nativePath(this.known(to));
     if (undecided(target)) return;
@@ -1321,7 +1309,10 @@ class MaterialReader {
     const pattern = /[*?[{$`]/u.test(source);
     for (const cwd of cwds ?? []) {
       if (!pattern && isFile(resolve(cwd, source))) continue;
-      const folder = folded(resolve(cwd, target));
+      const place = resolve(cwd, target);
+      // Into a folder that stands there for sure, a folder goes under its own name.
+      const under = !onto && !pattern && /[^\\/.]$/u.test(source) && isAtOrBelow(place, cwd);
+      const folder = folded(under ? join(place, last) : place);
       // What stands in a folder keeps its name; a pattern of names lets only those through.
       const named =
         /^[\w.*?-]+$/u.test(last) && last.includes('*')
@@ -2805,6 +2796,53 @@ const POWERSHELL_MESSAGE = {
 /** A heredoc without expansion that becomes the text of a pull request, a commit or a document. */
 const HEREDOC_TEXT =
   /^((?:[^'"`\\<#]|(?<!\$)'[^'\n]*'|"[^"\n\\`]*")*?(?:^|[;&|\n])[^\S\n]*)((?:gh\s(?:pr|issue|release)\s(?:[\w./:=#@,-]+\s|'[^'\n]*'\s|"[^"`$\\\n]*"\s)*(?:--body-file|--notes-file|-F)\s-|git\scommit\s(?:-[aqsv]+\s)*(?:-F|--file)\s-|cat\s*>{1,2}\s*[\w./-]+\.(?:md|txt)))[^\S\n]*<<(['"])(\w+)\3[^\S\r\n]*(?=\r?\n)[^]*?\n\4(?=\r?\n|$)/u;
+
+/** Options of PowerShell's copy and move that say where from, and others that take a value. */
+const POWERSHELL_FROM = /^-(?:path|lit\w*|pspath|lp)$/iu;
+const POWERSHELL_VALUE =
+  /^-(?:filter|include|exclude|credential|erroraction|ea|errorvariable|ev|warningaction|wa|warningvariable|wv|informationaction|infa|informationvariable|iv|outvariable|ov|outbuffer|ob|pipelinevariable|pv|progressaction|proga|fromsession|tosession)$/iu;
+
+/** Where `cp`, `mv` and their like put what: the place may be named first, or by an option. */
+function movedPaths(
+  name: string,
+  args: readonly string[],
+): Readonly<{ to: string | undefined; sources: string[]; onto: boolean }> {
+  const posix = /^(?:cp|mv|install|ln)$/u.test(name);
+  let to: string | undefined;
+  let onto = false;
+  const from: string[] = [];
+  const plain: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    // Long options as GNU takes them, cut short too, and `t` at the end of bundled letters.
+    const gnu = posix ? /^(?:--t[a-z-]*(?:=(.*))?|-[a-su-zA-Z]*t(.*))$/u.exec(arg) : null;
+    // `-T` lays a folder over the place, not into it.
+    onto ||= posix && /^(?:-[a-zA-Z]*T[a-zA-Z]*|--no-t[a-z-]*)$/u.test(arg);
+    // `-Path:x` says the same as `-Path x`.
+    const [, option = arg, joined] = /^(-[a-z]+):(.+)$/iu.exec(arg) ?? [];
+    if (/^-des\w*$/iu.test(option)) to = joined ?? args[++i];
+    else if (POWERSHELL_FROM.test(option)) from.push(joined ?? args[++i] ?? '');
+    else if (POWERSHELL_VALUE.test(option)) i += joined === undefined ? 1 : 0;
+    else if (/^-(?:pass\w*|recurse|force|container|confirm|whatif|verbose|debug)$/iu.test(option))
+      continue;
+    else if (
+      (name === 'install' && /^-[mog]$/u.test(arg)) ||
+      (posix && arg === '-S' && /^[.~]/u.test(args[i + 1] ?? ''))
+    )
+      i++;
+    // Last: `cp` is a name in PowerShell too, and `-Path` would be `-Pa -t h`.
+    else if (gnu) to = gnu[1] || gnu[2] || args[++i];
+    else if (!arg.startsWith('-') && !(/^(?:copy|move)$/u.test(name) && /^\/-?[a-z]$/iu.test(arg)))
+      plain.push(arg);
+  }
+  // Where no place is named, it is the current folder.
+  to ??= plain.length + from.length > 1 ? plain.pop() : '.';
+  return {
+    onto,
+    to,
+    sources: [...from, ...plain].flatMap((path) => path.split(',')).filter(Boolean),
+  };
+}
 
 /** The folders of a package manager's workspace that `member` names, by path or by name. */
 function workspaceFolders(

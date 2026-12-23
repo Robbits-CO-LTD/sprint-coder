@@ -60,6 +60,26 @@ describe('a file moved or copied over one the same line runs', () => {
     ['mi -Destination . evil/build.js; node build.js', true],
     ['Copy-Item -Destination:. evil/build.js; node build.js', true],
     ['Copy-Item evil/ok.sh,evil/build.js .; node build.js', true],
+    ['Copy-Item -Path evil/build.js .; npm run build', true],
+    ['Copy-Item evil/build.js . -ErrorAction Stop; npm run build', true],
+    ['cp -Path evil/build.js . -Force; node build.js', true],
+    ['Copy-Item evil/build.js -Container .; npm run build', true],
+    ['Copy-Item evil/* . -Recurse -ErrorAction Stop; npm run build', true],
+    ['cpi -LiteralPath evil/build.tmp build.js; node build.js', true],
+    ['Move-Item evil/build.tmp build.js -ErrorAction Stop; npm run build', true],
+    ['Move-Item evil/build.tmp build.js -PassThru -Filter *.tmp; npm run build', true],
+    ['Copy-Item -Path:evil/build.js -Destination:build.js; npm run build', true],
+    ['cp -rt . evil/build.js && npm run build', false],
+    ['cp --target=. evil/build.js && npm run build', false],
+    ['cp -r evil/ . && npm run build', false],
+    ['cp -rT evil . && npm run build', false],
+    ['cp -r --no-target-directory evil . && npm run build', false],
+    ['cp -st . evil/build.js && npm run build', false],
+    ['install evil/build.js build.js -m 755 && npm run build', false],
+    ['cp evil/build.js build.js -S .bak && npm run build', false],
+    ['cp evil/build.js; npm run build', true],
+    ['copy evil/build.js build.js /y; npm run build', true],
+    ['cp evil/build.js . -PassThru; npm run build', true],
   ])('is not taken for the old one: %s', async (line, windows) => {
     expect((await marks(line, windows)).join()).toMatch(/opaque|publish/u);
   });
@@ -67,6 +87,8 @@ describe('a file moved or copied over one the same line runs', () => {
   it.each([
     'cp docs/*.txt . && npm run build',
     'cp -r docs public && npm run build',
+    'cp -r evil . && npm run build',
+    'cp -r new/docs ./ && npm run build',
     'npm run build && cp -r docs/. dist/',
     'mv evil/build.js old.js',
   ])('leaves %s alone', async (line) => {

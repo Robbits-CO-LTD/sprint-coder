@@ -1461,6 +1461,16 @@ describe("what Main checks of the review's answer", () => {
     ['push', ['テストまでで。push は自分でする'], 'push は自分でする'],
     ['delete', ['テストまででいい。S3 のバケットは後で消す'], 'S3 のバケットは後で消す'],
     ['push', ['この変更は push しないで'], 'push しないで'],
+    [
+      'push',
+      ['このブランチは push しないで。README の push 手順を直して'],
+      'README の push 手順を直して',
+    ],
+    [
+      'push',
+      ['今の変更は push しないで', 'push の手順を README に書いて'],
+      'push の手順を README に書いて',
+    ],
     ['push', ['main には push しないで'], 'push しないで'],
     ['push', ['origin に push しないで'], 'push しないで'],
     ['push', ["don't push my changes"], 'push my changes'],
@@ -1492,6 +1502,33 @@ describe("what Main checks of the review's answer", () => {
     ['push', ["Don't push. ok?"], 'ok'],
     ['push', ['push して', 'やっぱりいいです'], 'push して'],
     ['push', ['push して', 'いいです'], 'push して'],
+    ['push', ['push してほしくないです'], 'push してほしくない'],
+    ['push', ['push して欲しくない'], 'push して欲しくない'],
+    ['push', ['push はしないで。push していいかは後で聞いて'], 'push していいか'],
+    ['push', ['push はしないで。push してよいタイミングは私が伝える'], 'push してよい'],
+    ['push', ['push してもいいと言うまではしないで'], 'push してもいい'],
+    ['push', ['push してもらっては困ります'], 'push してもらって'],
+    ['push', ['push しては絶対にいけない'], 'push しては'],
+    ['push', ["Don't push. Push notifications are broken, fix them."], 'Push notifications'],
+    ['push', ['push する必要はないです'], 'push する'],
+    ['push', ['push は必要ないです'], 'push は必要ない'],
+    ['push', ['push は困る'], 'push は困る'],
+    ['push', ['push と deploy はしないで'], 'push と deploy'],
+    ['push', ['push や PR 作成はしないで'], 'push や PR'],
+    ['push', ["I'll push it myself"], 'push it'],
+    ['push', ['Commit instead of pushing'], 'pushing'],
+    ['push', ['Commit rather than push'], 'push'],
+    ['push', ['以下は禁止:\n1. push'], 'push'],
+    ['push', ['以下は禁止:\n1) deploy\n2) push'], 'push'],
+    ['push', ['以下は禁止:\n\n• push'], 'push'],
+    ['push', ['やらないこと:\n- push'], 'push'],
+    ['push', ['NG:\n- push'], 'push'],
+    ['push', ['Forbidden:\n- push'], 'push'],
+    ['push', ['Not allowed:\n- push'], 'push'],
+    ['push', ["Don't commit, push, or deploy"], 'push'],
+    ['push', ['Do not commit and push'], 'push'],
+    ['push', ['push はしないで', 'push を頼むのは明日にします'], 'push を頼む'],
+    ['deploy', ['Never build and deploy'], 'deploy'],
   ] satisfies [RequestOperation, string[], string][])(
     'reads a prohibition of %s in %j, though the review says asked',
     (operation, messages, quote) => {
@@ -1514,8 +1551,21 @@ describe("what Main checks of the review's answer", () => {
     ['push して、壊れないようにして', 'push して'],
     ["Don't ask, just push", 'push'],
     ["Push to origin, don't force push", 'Push to origin'],
+    ['Fix the bug where login does not work and push', 'push'],
+    ["Fix the tests that don't pass and push", 'push'],
+    ['Skip the flaky test and push', 'push'],
+    ['No need to wait for me, push it', 'push it'],
   ])('still takes the request in %j', (text, quote) => {
     expect(holds([text], quote)).toBe(true);
+  });
+
+  it.each([
+    ["don't push", 'Now you may push'],
+    ["don't push", "Alright, let's push"],
+    ['push はしないで', 'push してもらえますか'],
+  ])('lets a later request take back %j: %j', (first, later) => {
+    const turns = [said(first, 'earlier', 'm1'), said(later, 'current', 'm2')];
+    expect(holds(turns, later, { message: 'm2' })).toBe(true);
   });
 
   it('takes `それでいいです` for going on', () => {
