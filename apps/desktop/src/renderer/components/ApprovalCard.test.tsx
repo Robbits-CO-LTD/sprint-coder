@@ -913,3 +913,88 @@ describe('ApprovalCard under a pointer that was meant for something else', () =>
     expect(onDecision).toHaveBeenCalledExactlyOnceWith('deny');
   });
 });
+
+describe('ApprovalCard that has less room than it needs', () => {
+  const command: ApprovalSummary = {
+    ...approval,
+    toolName: 'exec_command',
+    capability: 'shell.execute',
+    execution: JSON.stringify({ executable: '/bin/sh', argv: ['-c', 'ls'], cwd: '/work' }),
+    requester: { label: '申請画面' },
+  };
+  const desktop = {
+    ...command,
+    desktopAction: {
+      kind: 'click',
+      mode: 'background',
+      title: 'クリックします',
+      notes: ['前面の窓は変えません'],
+      openDetails: false,
+      allowTaskGrant: true,
+    } as unknown as NonNullable<ApprovalSummary['desktopAction']>,
+  };
+  let root: ReturnType<typeof createRoot> | null = null;
+  const mount = (value: ApprovalSummary) => {
+    const host = document.body.appendChild(document.createElement('div'));
+    root = createRoot(host);
+    act(() => root!.render(<ApprovalCard approval={value} busy={false} onDecision={vi.fn()} />));
+    return host.querySelector<HTMLElement>('.approval-card__body')!;
+  };
+  // The layout engine is not there: a part taller than its box is told by these two numbers.
+  const tall = (height: number, room: number) => {
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(height);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(room);
+  };
+  afterEach(() => {
+    act(() => root?.unmount());
+    root = null;
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['a command', command],
+    ['a desktop operation', desktop],
+  ])('keeps who asks, the heading and every answer out of the part that moves: %s', (_, value) => {
+    const body = mount(value);
+    const card = body.closest('.approval-card')!;
+    expect(body.querySelector('.approval-card__facts')).not.toBeNull();
+    for (const part of ['.approval-card__head', '.approval-card__actions']) {
+      expect(card.querySelector(part)).not.toBeNull();
+      expect(body.querySelector(part)).toBeNull();
+    }
+    expect(body.querySelector('button[data-testid^="approval-"]')).toBeNull();
+    expect(
+      card.querySelectorAll('[data-testid^="approval-allow"], [data-testid="approval-deny"]'),
+    ).not.toHaveLength(0);
+  });
+
+  it('lets the long note on allowing a whole app move too, so it takes no room from the answers', () => {
+    const body = mount({
+      ...desktop,
+      desktopAction: { ...desktop.desktopAction, appGrant: { app: '請求書ソフト' } },
+    });
+    const card = body.closest('.approval-card')!;
+    const note = body.querySelector('[data-testid="desktop-approval-app-grant-note"]')!;
+    expect(note.textContent).toContain('請求書ソフト');
+    expect(
+      card
+        .querySelector('[data-testid="approval-allow-app-task"]')!
+        .getAttribute('aria-describedby'),
+    ).toBe(note.id);
+  });
+
+  it('is no stop for the keyboard while everything fits', () => {
+    tall(120, 120);
+    const body = mount(command);
+    expect(body.hasAttribute('tabindex')).toBe(false);
+    expect(body.hasAttribute('role')).toBe(false);
+  });
+
+  it('can be reached and moved with the keyboard once its content is taller than its room', () => {
+    tall(600, 180);
+    const body = mount(command);
+    expect(body.tabIndex).toBe(0);
+    expect(body.getAttribute('role')).toBe('group');
+    expect(body.getAttribute('aria-label')).toBe('承認の内容（上下に動かせます）');
+  });
+});

@@ -45,17 +45,20 @@ import {
   laneRowHeight,
   laneStatusText,
   laneTimeText,
+  REDONE_SHORT_TEXT,
+  redoneText,
   shortfallText,
   spanText,
   splitPath,
   stageAxisEnd,
   stageFileGroups,
   stageInViewOrder,
+  stageRedone,
   stageShortfall,
   stageSkyLight,
   unnamedFilesText,
 } from '../../lib/live-stage-view';
-import type { PendingFollowUp } from '../../lib/live-stage-view';
+import type { PendingFollowUp, StageRedone } from '../../lib/live-stage-view';
 import {
   QUIET_TURN_ANNOUNCEMENT,
   QUIET_WORKER_ANNOUNCEMENT,
@@ -1008,6 +1011,7 @@ function FlowView({
                       name={names.get(lane.id) ?? lane.name}
                       model={laneModelText(lane)}
                       status={lane.status}
+                      redone={lane.status === 'failed' && lane.redone !== undefined}
                       statusText={laneStatusText(lane, waitingLanes.has(lane.id))}
                       timeText={laneTimeText(lane, axisEnd)}
                       quiet={ended === null ? quietText(silentSince(lane), now) : ''}
@@ -1111,6 +1115,7 @@ const LaneRow = memo(function LaneRow({
   name,
   model,
   status,
+  redone,
   statusText,
   timeText,
   quiet,
@@ -1124,6 +1129,8 @@ const LaneRow = memo(function LaneRow({
   name: string;
   model: string;
   status: LiveStageLane['status'];
+  /** Failed, and its work finished by a later Worker: said, and not drawn as something left. */
+  redone: boolean;
   statusText: string;
   timeText: string;
   /** Says the lane has been silent, and for how long. Empty while it responds. */
@@ -1138,7 +1145,7 @@ const LaneRow = memo(function LaneRow({
     <li>
       <button
         type="button"
-        className={`ls-row is-${status ?? 'unknown'}${tall ? ' is-tall' : ''}${quiet === '' ? '' : ' is-quiet'}`}
+        className={`ls-row is-${status ?? 'unknown'}${redone ? ' is-redone' : ''}${tall ? ' is-tall' : ''}${quiet === '' ? '' : ' is-quiet'}`}
         data-stage-row
         aria-expanded={open}
         onClick={() => onToggle(id)}
@@ -1543,6 +1550,7 @@ function DoneView({
   const shownCommands = commands.slice(0, 5);
   const shortfall = stageShortfall(stage);
   const short = shortfall === null ? '' : shortfallText(shortfall);
+  const redone = stageRedone(stage);
   const nothingMade =
     stage.counts.files === 0 && stage.unnamedFiles.length === 0 && allImages.length === 0;
   // The Workers that fell short lead the list, so none of them is cut off its end.
@@ -1558,6 +1566,7 @@ function DoneView({
     <div className="ls-view ls-done">
       <p className="sr-only" role="status">
         {shortfall === null ? '完了しました。' : `終了しました。${short}。`}
+        {redone.length > 0 && `${redoneText(redone)}。`}
       </p>
       <header className="ls-head" data-stage-text>
         <div className="ls-head-row">
@@ -1581,6 +1590,7 @@ function DoneView({
             {short}。くわしい内容は会話に残っています。
           </p>
         )}
+        <RedoneNote redone={redone} names={names} />
         <Stats stage={stage} axisEnd={axisEnd} />
       </header>
       {/* What was made is the subject of this view: the images largest, then each lane's files. */}
@@ -1636,11 +1646,18 @@ function DoneView({
           <ul className={`ls-crew${crew.length > 4 ? ' is-two' : ''}`}>
             {crew.map((lane) => {
               const name = names.get(lane.id) ?? lane.name;
+              // Failed, and made good by a later Worker: not the red of something left undone.
+              const redone = lane.status === 'failed' && lane.redone !== undefined;
               return (
-                <li key={lane.id} title={[name, laneModelText(lane)].filter(Boolean).join(' · ')}>
+                <li
+                  key={lane.id}
+                  title={[name, redone ? laneStatusText(lane, false) : '', laneModelText(lane)]
+                    .filter(Boolean)
+                    .join(' · ')}
+                >
                   <b>{name}</b>
-                  <em className={`is-${lane.status ?? 'unknown'}`}>
-                    {laneStatusText(lane, false)}
+                  <em className={`is-${redone ? 'redone' : (lane.status ?? 'unknown')}`}>
+                    {redone ? REDONE_SHORT_TEXT : laneStatusText(lane, false)}
                   </em>
                   {lane.startedAt !== null && lane.endedAt !== null && (
                     <small>{spanText(lane.endedAt - lane.startedAt)}</small>
@@ -1669,6 +1686,31 @@ function DoneView({
   );
 }
 
+/**
+ * `失敗 1（やり直して完了）：A → B`: the Workers that failed and whose work a later one finished.
+ * Said calmly, beside what is complete: it is a record, not something left to do.
+ */
+function RedoneNote({
+  redone,
+  names,
+  fact = false,
+}: {
+  redone: readonly StageRedone[];
+  names: ReadonlyMap<string, string>;
+  fact?: boolean;
+}) {
+  if (redone.length === 0) return null;
+  const name = (lane: LiveStageLane) => names.get(lane.id) ?? lane.name;
+  return (
+    <p className={fact ? 'ls-fact' : 'ls-sub'} data-testid="live-stage-redone">
+      {redoneText(redone)}：
+      {redone
+        .map(({ lane, by }) => (by === null ? name(lane) : `${name(lane)} → ${name(by)}`))
+        .join('、')}
+    </p>
+  );
+}
+
 function StoppedView({
   stage,
   onBack,
@@ -1689,10 +1731,16 @@ function StoppedView({
   const leaderFailed = stage.lanes.some(
     ({ role, status }) => role === 'leader' && status === 'failed',
   );
+  // A Worker that failed and whose work a later one finished left nothing undone: it is said
+  // under its own words, and is neither a reason nor a place where the work stopped.
+  const redone = stageRedone(stage);
   const failedWorkers = stage.lanes.filter(
-    ({ role, status }) => role !== 'leader' && status === 'failed',
+    ({ role, status, redone: made }) =>
+      role !== 'leader' && status === 'failed' && made === undefined,
   );
-  const rest = stage.lanes.filter(({ status }) => status !== 'completed');
+  const rest = stage.lanes.filter(
+    ({ status, redone: made }) => status !== 'completed' && made === undefined,
+  );
   const commands = stage.artifacts
     .filter(({ kind }) => kind === 'check')
     .slice(-5)
@@ -1764,6 +1812,7 @@ function StoppedView({
                   {failedWorkers.map((lane) => names.get(lane.id) ?? lane.name).join('、')}
                 </p>
               )}
+              <RedoneNote redone={redone} names={names} fact />
               <p className="ls-fact">くわしい内容は会話に残っています。</p>
             </>
           ) : (

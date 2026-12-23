@@ -21,7 +21,7 @@ import {
   useStageMotion,
   useStageOverInput,
 } from '../../lib/live-stage-preference';
-import { arrivedText, isLivePhase } from '../../lib/live-stage-view';
+import { arrivedText, crewProgress, isLivePhase } from '../../lib/live-stage-view';
 import { COMPOSER, composerField, watchWriting } from '../../lib/stage-writing';
 import type { WritingWatch } from '../../lib/stage-writing';
 import { trustedPersistentOutcomes } from '../../lib/persistent-outcome';
@@ -382,10 +382,7 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
   }, [teamWork, taskId, writing]);
 
   if (!live && !stopped) return null;
-  const finished = stage.lanes.filter(
-    ({ role, status }) => role !== 'leader' && status === 'completed',
-  ).length;
-  const workers = stage.lanes.filter(({ role }) => role !== 'leader').length;
+  const crew = crewProgress(stage);
   return (
     <div
       className="stage-entry"
@@ -409,7 +406,7 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
         </b>
         <span>
           {stale ? '最後に届いた時点 · ' : ''}
-          {workers > 0 ? `担当 ${finished} / ${workers} 終了 · ` : ''}
+          {crew === null ? '' : `担当 ${crew.done} / ${crew.total} 終了 · `}
           届いた成果 {arrivedText(stage)}
         </span>
       </span>

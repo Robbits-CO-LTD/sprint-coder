@@ -960,6 +960,7 @@ import {
   projectMemoryGuidance,
 } from './project-memory-guidance';
 import type { RuntimeManagedToolDefinition, RuntimeTeamMcpOption } from '../runtime-host/protocol';
+import { modelCatalogReads, type ModelCatalogRead } from './model-catalog-read';
 import { ModelCatalogService, teamModelIdentityKey } from './model-catalog-service';
 import {
   PROVIDER_TOOL_RETRY_GUIDANCE,
@@ -3554,9 +3555,19 @@ export class IpcRouter {
         // here would re-probe every Provider per page, and a Provider that flickers between
         // success and failure would move the revision under the cursor on every page (#906).
         // Revision 0 means no catalog has been built yet in this process, so it is built once.
+        // A search is a first page too, and one comes with every pause in the typing: it is
+        // answered from the reading the picker just made instead of starting every external CLI
+        // again (`modelCatalogReads`).
+        const built = this.modelCatalog.revision !== 0;
         const unavailableSubscriptions =
-          input.cursor === null || this.modelCatalog.revision === 0
-            ? await this.refreshModelCatalog()
+          input.cursor === null || !built
+            ? await this.readModelCatalogForPicker({
+                search:
+                  input.cursor === null && input.text.trim() !== ''
+                    ? JSON.stringify([input.text, input.accessTypes, input.connectionIds])
+                    : null,
+                built,
+              })
             : undefined;
         const result = this.modelCatalog.query(input);
         const runtimeKind = this.persistence.getRuntime();
@@ -9821,6 +9832,20 @@ export class IpcRouter {
       this.providerEndpointChallenges.cancel(prepared.challenge);
       throw error;
     }
+  }
+
+  private modelPickerCatalogReads?: ReturnType<
+    typeof modelCatalogReads<NonNullable<ModelCatalogQueryResult['unavailableSubscriptions']>>
+  >;
+
+  private readModelCatalogForPicker(request: Omit<ModelCatalogRead, 'connections'>) {
+    this.modelPickerCatalogReads ??= modelCatalogReads(() => this.refreshModelCatalog());
+    const connections = JSON.stringify(
+      this.providerConnections
+        .list()
+        .map(({ id, enabled, secretReference }) => [id, enabled, secretReference]),
+    );
+    return this.modelPickerCatalogReads({ ...request, connections });
   }
 
   private async refreshModelCatalog(): Promise<

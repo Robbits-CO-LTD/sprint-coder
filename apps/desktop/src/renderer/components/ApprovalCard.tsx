@@ -10,7 +10,7 @@ import { useAppStore } from '../store/appStore';
 import { shellLineOf } from '../store/command-projection';
 import { APPROVAL_DECISION_FAILED_MESSAGE } from '../../approval-feedback';
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import type { MouseEvent, RefObject } from 'react';
+import type { MouseEvent, ReactNode, RefObject } from 'react';
 import { Monitor, TriangleAlert } from './icons';
 import type { ApprovalDecision, ApprovalSummary } from '../types/sprint-coder';
 import { desktopModeLabel, desktopTargetText, desktopTextLabel } from '../lib/desktop-action';
@@ -288,88 +288,98 @@ function CommandApprovalCard({
           {approvalRiskLabel(approval.risk)}
         </span>
       </div>
-      {userInput === null && perCall === null && shellCommand === null ? (
-        <p>{approval.reason}</p>
-      ) : null}
-      {approval.protectedPlace === undefined ? null : (
-        <p className="approval-card__warning" role="note" data-testid="approval-protected-place">
-          保護された場所（{approval.protectedPlace}
-          ）のファイルです。許可すると内容がAIに送られます。読むたびに確認します。
-        </p>
-      )}
-      {approval.capability === 'shell.execute' ? (
-        <p className="approval-card__warning" role="note">
-          コマンドの実行または実行中プロセスへの入力を許可します。対象と実行内容を確認してください。
-        </p>
-      ) : null}
-      {stdinNote === null ? null : (
-        <p className="approval-card__warning" role="note">
-          {stdinNote}
-        </p>
-      )}
-      {liveDetailMissing ? (
-        <p className="approval-card__warning" role="alert" data-testid="approval-stdin-withheld">
-          入力内容を再取得できないため承認できません。拒否して、送り直してもらってください。
-        </p>
-      ) : null}
-      {perCallContentMissing ? (
-        <p className="approval-card__warning" role="alert" data-testid="approval-content-withheld">
-          内容を表示できないため許可できません。拒否してください。
-        </p>
-      ) : null}
-      {perCallContentCollapsed ? (
-        <p className="approval-card__warning" role="note" data-testid="approval-expand-to-allow">
-          内容をすべて表示すると、許可できるようになります。
-        </p>
-      ) : null}
-      <dl className="approval-card__facts">
-        <div>
-          <dt>対象</dt>
-          <dd id={targetId}>{approval.target}</dd>
-        </div>
-        <div>
-          <dt>影響</dt>
-          <dd>{perCall?.impact ?? approvalImpactLabel(approval.impact)}</dd>
-        </div>
-        {shellCommand === null ? null : (
-          <>
-            <div>
-              <dt>コマンド</dt>
-              <dd>
-                <code data-testid="approval-shell-command">{shellCommand.line}</code>
-              </dd>
-            </div>
-            {shellCommand.cwd === null ? null : (
+      <ApprovalCardBody>
+        {userInput === null && perCall === null && shellCommand === null ? (
+          <p>{approval.reason}</p>
+        ) : null}
+        {approval.protectedPlace === undefined ? null : (
+          <p className="approval-card__warning" role="note" data-testid="approval-protected-place">
+            保護された場所（{approval.protectedPlace}
+            ）のファイルです。許可すると内容がAIに送られます。読むたびに確認します。
+          </p>
+        )}
+        {approval.capability === 'shell.execute' ? (
+          <p className="approval-card__warning" role="note">
+            コマンドの実行または実行中プロセスへの入力を許可します。対象と実行内容を確認してください。
+          </p>
+        ) : null}
+        {stdinNote === null ? null : (
+          <p className="approval-card__warning" role="note">
+            {stdinNote}
+          </p>
+        )}
+        {liveDetailMissing ? (
+          <p className="approval-card__warning" role="alert" data-testid="approval-stdin-withheld">
+            入力内容を再取得できないため承認できません。拒否して、送り直してもらってください。
+          </p>
+        ) : null}
+        {perCallContentMissing ? (
+          <p
+            className="approval-card__warning"
+            role="alert"
+            data-testid="approval-content-withheld"
+          >
+            内容を表示できないため許可できません。拒否してください。
+          </p>
+        ) : null}
+        {perCallContentCollapsed ? (
+          <p className="approval-card__warning" role="note" data-testid="approval-expand-to-allow">
+            内容をすべて表示すると、許可できるようになります。
+          </p>
+        ) : null}
+        <dl className="approval-card__facts">
+          <div>
+            <dt>対象</dt>
+            <dd id={targetId}>{approval.target}</dd>
+          </div>
+          <div>
+            <dt>影響</dt>
+            <dd>{perCall?.impact ?? approvalImpactLabel(approval.impact)}</dd>
+          </div>
+          {shellCommand === null ? null : (
+            <>
               <div>
-                <dt>実行場所</dt>
+                <dt>コマンド</dt>
                 <dd>
-                  <code>{shellCommand.cwd}</code>
+                  <code data-testid="approval-shell-command">{shellCommand.line}</code>
                 </dd>
               </div>
-            )}
-          </>
-        )}
-        <div>
-          <dt>{perCall?.contentLabel ?? '実行内容'}</dt>
-          <dd>
-            {shellCommand !== null && !executionExpanded ? null : (
-              <code className={executionIsLong && !executionExpanded ? 'is-collapsed' : undefined}>
-                {executionIsLong && !executionExpanded ? `${execution.slice(0, 512)}…` : execution}
-              </code>
-            )}
-            {executionIsLong || shellCommand !== null ? (
-              <button
-                type="button"
-                className="approval-card__disclosure"
-                aria-expanded={executionExpanded}
-                onClick={() => setExecutionExpanded((value) => !value)}
-              >
-                {executionExpanded ? '実行内容を折り畳む' : '実行内容をすべて表示'}
-              </button>
-            ) : null}
-          </dd>
-        </div>
-      </dl>
+              {shellCommand.cwd === null ? null : (
+                <div>
+                  <dt>実行場所</dt>
+                  <dd>
+                    <code>{shellCommand.cwd}</code>
+                  </dd>
+                </div>
+              )}
+            </>
+          )}
+          <div>
+            <dt>{perCall?.contentLabel ?? '実行内容'}</dt>
+            <dd>
+              {shellCommand !== null && !executionExpanded ? null : (
+                <code
+                  className={executionIsLong && !executionExpanded ? 'is-collapsed' : undefined}
+                >
+                  {executionIsLong && !executionExpanded
+                    ? `${execution.slice(0, 512)}…`
+                    : execution}
+                </code>
+              )}
+              {executionIsLong || shellCommand !== null ? (
+                <button
+                  type="button"
+                  className="approval-card__disclosure"
+                  aria-expanded={executionExpanded}
+                  onClick={() => setExecutionExpanded((value) => !value)}
+                >
+                  {executionExpanded ? '実行内容を折り畳む' : '実行内容をすべて表示'}
+                </button>
+              ) : null}
+            </dd>
+          </div>
+        </dl>
+      </ApprovalCardBody>
       <ApprovalDecisionFeedback expired={expired} decisionError={decisionError} />
       {/* A question's answers are the AI's own sentences, of any length: marked, so a layout can
           give each one a line of its own. */}
@@ -422,6 +432,42 @@ function CommandApprovalCard({
         </span>
       ) : null}
     </section>
+  );
+}
+
+/**
+ * What a card says about the call, between its heading and its answers. A place that gives the
+ * card less room than it needs (the stage's panel) lets this part alone move, so who asks, the
+ * heading and every answer stay where they are and the whole of a long command can still be read.
+ * Only while it does move is it a stop for the keyboard, with a name, so the arrow keys reach all
+ * of it; where everything fits it is a plain box.
+ */
+function ApprovalCardBody({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [moves, setMoves] = useState(false);
+  const check = useCallback(() => {
+    const body = ref.current;
+    if (body !== null) setMoves(body.scrollHeight > body.clientHeight + 1);
+  }, []);
+  // After every render: what is folded away or shown in full changes the height of the content.
+  useLayoutEffect(check);
+  useEffect(() => {
+    const body = ref.current;
+    if (body === null || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(check);
+    observer.observe(body);
+    return () => observer.disconnect();
+  }, [check]);
+  return (
+    <div
+      ref={ref}
+      className="approval-card__body"
+      {...(moves
+        ? { tabIndex: 0, role: 'group', 'aria-label': '承認の内容（上下に動かせます）' }
+        : {})}
+    >
+      {children}
+    </div>
   );
 }
 
@@ -504,66 +550,68 @@ function DesktopControlApprovalCard({
           </span>
         )}
       </div>
-      <DesktopStepFacts step={action} targetId={targetId} />
-      {action.steps === undefined || action.steps.length === 0 ? null : (
-        <ol className="approval-card__steps" data-testid="desktop-approval-steps">
-          {action.steps.map((step, index) => (
-            <li key={index}>
-              <strong>{step.title}</strong>
-              {step.mode === 'foreground' && action.mode === 'foreground' ? null : badgeFor(step)}
-              <DesktopStepFacts step={step} />
-            </li>
-          ))}
-        </ol>
-      )}
-      {action.notes.map((note) => (
-        <p key={note} className="approval-card__warning" role="note">
-          {note}
-        </p>
-      ))}
-      <details
-        className="approval-card__details"
-        open={action.openDetails}
-        data-testid="desktop-approval-details"
-      >
-        {/* Named with the card's heading and target, so each card's details read apart. */}
-        <summary id={`${ids}-details`} aria-labelledby={`${ids}-details ${labelledBy}`}>
-          詳細（実行内容）
-        </summary>
-        <dl className="approval-card__facts">
-          <div>
-            <dt>実行ファイル</dt>
-            <dd>{approval.target}</dd>
-          </div>
-          <div>
-            <dt>影響</dt>
-            <dd>{approvalImpactLabel(approval.impact)}</dd>
-          </div>
-          <div>
-            <dt>実行内容</dt>
-            <dd>
-              <code>{approval.execution}</code>
-            </dd>
-          </div>
-          <div>
-            <dt>道具</dt>
-            <dd>{approvalToolLine(approval.toolName, approval.capability)}</dd>
-          </div>
-          <div>
-            <dt>危険度</dt>
-            <dd>{approvalRiskLevel(approval.risk)}</dd>
-          </div>
-        </dl>
-      </details>
-      {appGrant === undefined ? null : (
-        <p
-          id={`${ids}-app-note`}
-          className="approval-card__note"
-          data-testid="desktop-approval-app-grant-note"
+      <ApprovalCardBody>
+        <DesktopStepFacts step={action} targetId={targetId} />
+        {action.steps === undefined || action.steps.length === 0 ? null : (
+          <ol className="approval-card__steps" data-testid="desktop-approval-steps">
+            {action.steps.map((step, index) => (
+              <li key={index}>
+                <strong>{step.title}</strong>
+                {step.mode === 'foreground' && action.mode === 'foreground' ? null : badgeFor(step)}
+                <DesktopStepFacts step={step} />
+              </li>
+            ))}
+          </ol>
+        )}
+        {action.notes.map((note) => (
+          <p key={note} className="approval-card__warning" role="note">
+            {note}
+          </p>
+        ))}
+        <details
+          className="approval-card__details"
+          open={action.openDetails}
+          data-testid="desktop-approval-details"
         >
-          {desktopAppGrantNote(appGrant.app)}
-        </p>
-      )}
+          {/* Named with the card's heading and target, so each card's details read apart. */}
+          <summary id={`${ids}-details`} aria-labelledby={`${ids}-details ${labelledBy}`}>
+            詳細（実行内容）
+          </summary>
+          <dl className="approval-card__facts">
+            <div>
+              <dt>実行ファイル</dt>
+              <dd>{approval.target}</dd>
+            </div>
+            <div>
+              <dt>影響</dt>
+              <dd>{approvalImpactLabel(approval.impact)}</dd>
+            </div>
+            <div>
+              <dt>実行内容</dt>
+              <dd>
+                <code>{approval.execution}</code>
+              </dd>
+            </div>
+            <div>
+              <dt>道具</dt>
+              <dd>{approvalToolLine(approval.toolName, approval.capability)}</dd>
+            </div>
+            <div>
+              <dt>危険度</dt>
+              <dd>{approvalRiskLevel(approval.risk)}</dd>
+            </div>
+          </dl>
+        </details>
+        {appGrant === undefined ? null : (
+          <p
+            id={`${ids}-app-note`}
+            className="approval-card__note"
+            data-testid="desktop-approval-app-grant-note"
+          >
+            {desktopAppGrantNote(appGrant.app)}
+          </p>
+        )}
+      </ApprovalCardBody>
       <ApprovalDecisionFeedback expired={expired} decisionError={decisionError} />
       <div className="approval-card__actions">
         <button

@@ -586,6 +586,12 @@ button.sg-rest:hover {
   border-color: var(--border-strong);
   box-shadow: none;
 }
+/* A failure a later Worker made good: on record, and nothing to act on. No red, no glow. */
+.sg-node.is-redone {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  box-shadow: none;
+}
 .sg-node.is-stopped {
   border-style: dotted;
   border-color: var(--border-strong);

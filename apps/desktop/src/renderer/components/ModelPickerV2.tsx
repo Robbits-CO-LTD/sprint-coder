@@ -52,6 +52,8 @@ const PAGE_LIMIT = 50;
 const SEARCH_DEBOUNCE_MS = 180;
 
 const UNKNOWN = '不明';
+/** What the picker says while a search has not answered yet. */
+const LOOKING_TEXT = '探しています';
 
 /**
  * The three ways a Task can reach a model: a subscription the user is already signed in to, an API
@@ -333,6 +335,9 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
   const [accessType, setAccessType] = useState<ModelCatalogAccessType>(DEFAULT_ACCESS_TYPE);
   const [page, setPage] = useState<CatalogPage>(EMPTY_PAGE);
   const [loading, setLoading] = useState(false);
+  // The search text the rows on screen answer. While it is not the text being asked for, the rows
+  // are those of the search before: they stay where they are, marked as not the answer yet.
+  const [rowsText, setRowsText] = useState('');
   const [failed, setFailed] = useState(false);
   const [nextPageFailure, setNextPageFailure] = useState<NextPageFailure | null>(null);
   const [preferredActiveIndex, setActiveIndex] = useState(0);
@@ -474,6 +479,7 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
         nextPageFailureRef.current = null;
         setNextPageFailure(null);
         if (replace) {
+          setRowsText(searchText);
           setActiveIndex(0);
           setScrollTop(0);
           if (listRef.current) listRef.current.scrollTop = 0;
@@ -731,11 +737,16 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
   // to screen readers only — the list itself shows what loaded, so on screen only a failure is
   // printed.
   const searching = (loading || text !== query) && page.items.length === 0;
-  const countMessage = searching
-    ? '検索中'
-    : failed
-      ? 'モデル一覧を取得できませんでした'
-      : `${page.total}件中${page.items.length}件を読み込み済み`;
+  // The same wait with the rows of the search before still listed: through the pause before the
+  // request and until its answer lands. Without a word here the old rows read as the answer.
+  // Opening the picker again reads the same search anew and is not this: its rows stay as they are.
+  const looking = page.items.length > 0 && (text !== query || (loading && rowsText !== query));
+  const countMessage =
+    searching || looking
+      ? LOOKING_TEXT
+      : failed
+        ? 'モデル一覧を取得できませんでした'
+        : `${page.total}件中${page.items.length}件を読み込み済み`;
 
   return (
     <div ref={wrapRef}>
@@ -806,12 +817,17 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
           >
             {topGroup?.label}
           </div>
-          <div className="mpv2-list-wrap" style={{ height: `${MODEL_LIST_VIEWPORT_PX}px` }}>
+          <div
+            className="mpv2-list-wrap"
+            style={{ height: `${MODEL_LIST_VIEWPORT_PX}px` }}
+            data-looking={looking ? '' : undefined}
+          >
             <div
               ref={listRef}
               id={listboxId}
               role="listbox"
               aria-label="モデル候補"
+              aria-busy={searching || looking}
               className="mpv2-list"
               style={{ height: `${listViewportPx}px` }}
               onScroll={(e) => {
@@ -889,14 +905,14 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
               })}
               <div style={{ height: `${range.bottomPadPx}px` }} aria-hidden="true" />
             </div>
-            {searching && (
+            {(searching || looking) && (
               <div
                 className="mpv2-loading"
                 data-testid="model-picker-v2-loading"
                 aria-hidden="true"
               >
                 <span className="mpv2-spinner" />
-                <span>検索中</span>
+                <span>{LOOKING_TEXT}</span>
               </div>
             )}
             <div
@@ -981,7 +997,7 @@ export function ModelPickerV2({ taskId, footer }: { taskId: string; footer?: Rea
                   </button>
                 </div>
               )}
-              {loading && page.items.length > 0 && nextPageFailure === null && (
+              {loading && !looking && page.items.length > 0 && nextPageFailure === null && (
                 <div className="mpv2-more">読み込み中…</div>
               )}
             </div>

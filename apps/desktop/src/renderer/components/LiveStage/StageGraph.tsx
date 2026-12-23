@@ -36,6 +36,7 @@ import type { LiveStageArtifact } from '../../lib/live-stage';
 import type { StageMotion } from '../../lib/live-stage-preference';
 import {
   BLOCKED_TEXT,
+  REDONE_STATUS_TEXT,
   amountText,
   clockText,
   commandResultText,
@@ -124,7 +125,7 @@ const RAIL = 12;
  * What a box shows: its state, with an answer that did part of the work told apart, and so a job
  * that waits for its turn behind one that will not let it begin.
  */
-type ShownState = StageNodeState | 'partial' | 'blocked';
+type ShownState = StageNodeState | 'partial' | 'blocked' | 'redone';
 
 const STATE_WORD: Record<ShownState, string> = {
   approval: '承認待ち',
@@ -136,6 +137,7 @@ const STATE_WORD: Record<ShownState, string> = {
   completed: '終了',
   partial: '一部まで',
   failed: '失敗',
+  redone: REDONE_STATUS_TEXT,
   stopped: '停止',
 };
 /** The order in which a box that holds several says who is in it. */
@@ -149,6 +151,7 @@ const STATE_ORDER: readonly ShownState[] = [
   'standby',
   'partial',
   'stopped',
+  'redone',
   'completed',
 ];
 /** Why a job cannot begin: how the job it waits for, or one further back, ended. */
@@ -198,8 +201,10 @@ function isQuiet(node: StageGraphNode): boolean {
   return node.quietSince !== null && node.state === 'running';
 }
 
-function shownState({ state, partial, blockedBy }: StageGraphNode): ShownState | null {
+function shownState({ state, partial, blockedBy, redoneBy }: StageGraphNode): ShownState | null {
   if (state === 'queued' && blockedBy !== null) return 'blocked';
+  // Failed, and finished by a later Worker: said as both, and not drawn as something to act on.
+  if (state === 'failed' && redoneBy !== undefined) return 'redone';
   return state === 'completed' && partial === true ? 'partial' : state;
 }
 
@@ -312,6 +317,13 @@ function MarkIcon({ mark }: { mark: Mark }) {
       <>
         <rect x="1.5" y="1.5" width="13" height="13" rx="2.5" fill="none" />
         <path d="M5 5l6 6 M11 5l-6 6" fill="none" />
+      </>
+    ),
+    // The mark of a failure, with the check of what came after it.
+    redone: (
+      <>
+        <rect x="1.5" y="1.5" width="13" height="13" rx="2.5" fill="none" />
+        <path d="M4.6 8.2 7 10.6 11.4 5.8" fill="none" />
       </>
     ),
     stopped: <rect x="3.5" y="3.5" width="9" height="9" rx="1" stroke="none" />,
@@ -937,6 +949,11 @@ function Detail({
           <b>{resumeWord?.(how) ?? '再開する'}</b>
         </button>
       )}
+      {shownState(node) === 'redone' && (
+        <p className="sg-line" data-testid="stage-graph-redone">
+          この後、{node.redoneBy} がやり直して完了しました。
+        </p>
+      )}
       {line !== null && <p className="sg-line">{line}</p>}
       {node.text !== null && node.text !== name && (
         <>
@@ -1190,7 +1207,7 @@ export function StageGraph({
         ? 0
         : isQuiet(node)
           ? 1
-          : node.state === 'failed'
+          : shownState(node) === 'failed'
             ? 2
             : node.state === 'resume'
               ? 3

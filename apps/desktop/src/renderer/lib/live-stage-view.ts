@@ -253,6 +253,7 @@ export function laneStatusText(lane: LiveStageLane, awaitingApproval: boolean): 
   if (lane.status === null) return '記録なし';
   if (lane.partial === true) return '一部まで';
   if (lane.blocked === true) return BLOCKED_TEXT;
+  if (lane.status === 'failed' && lane.redone !== undefined) return REDONE_STATUS_TEXT;
   return lane.status === 'waiting' && awaitingApproval ? '承認待ち' : LANE_STATUS_TEXT[lane.status];
 }
 
@@ -419,7 +420,10 @@ export function stageShortfall(stage: LiveStage): StageShortfall | null {
   const count = (status: LiveStageLaneStatus) =>
     stage.lanes.filter((lane) => lane.role !== 'leader' && lane.status === status).length;
   const shortfall = {
-    failed: count('failed'),
+    // A failure a later Worker made good is told by `stageRedone`: it is not work left undone.
+    failed: stage.lanes.filter(
+      (lane) => lane.role !== 'leader' && lane.status === 'failed' && lane.redone === undefined,
+    ).length,
     stopped: count('stopped'),
     partial: stage.lanes.filter(({ partial }) => partial === true).length,
     paused: count('paused'),
@@ -447,6 +451,42 @@ export function shortfallText({
     .join(' · ');
 }
 
+export type StageRedone = { lane: LiveStageLane; by: LiveStageLane | null };
+
+/**
+ * The Workers that failed and whose work a later Worker finished, each with that Worker. They are
+ * not a shortfall, and they are not hidden either: the stage says them under their own words.
+ */
+export function stageRedone(stage: LiveStage): StageRedone[] {
+  return stage.lanes.flatMap((lane) =>
+    lane.redone === undefined
+      ? []
+      : [{ lane, by: stage.lanes.find(({ id }) => id === lane.redone?.by) ?? null }],
+  );
+}
+
+/** `失敗 1（やり直して完了）`. Empty when there is none. */
+export function redoneText(redone: readonly StageRedone[]): string {
+  return redone.length === 0 ? '' : `失敗 ${redone.length}（${REDONE_TEXT}）`;
+}
+export const REDONE_TEXT = 'やり直して完了';
+/** What a lane, a box or a row says of such a Worker: the failure first, then what became of it. */
+export const REDONE_STATUS_TEXT = '失敗・やり直し済み';
+/** The same where a row has room for a few letters only; the full words go in its tooltip. */
+export const REDONE_SHORT_TEXT = 'やり直し済み';
+
+/**
+ * The Workers whose work counts, and how many of them finished. A Worker that failed and was
+ * replaced is not counted: its work is the replacement's, and is counted there once.
+ */
+export function crewProgress(stage: LiveStage): { done: number; total: number } | null {
+  const workers = stage.lanes.filter(
+    ({ role, redone }) => role !== 'leader' && redone === undefined,
+  );
+  const done = workers.filter(({ status }) => status === 'completed').length;
+  return workers.length > 0 ? { done, total: workers.length } : null;
+}
+
 const NIGHT = 0.06;
 
 /**
@@ -456,9 +496,7 @@ const NIGHT = 0.06;
  * to dawn, so the change shows early.
  */
 export function stageSkyLight(stage: LiveStage): StageSkyLight {
-  const workers = stage.lanes.filter(({ role }) => role !== 'leader');
-  const done = workers.filter(({ status }) => status === 'completed').length;
-  const finished = workers.length > 0 ? { done, total: workers.length } : null;
+  const finished = crewProgress(stage);
   const rising =
     finished === null ? NIGHT : NIGHT + 0.8 * Math.pow(finished.done / finished.total, 0.8);
   // Full daylight and the sun say "all of it is done": not over a Worker that failed or stopped.
