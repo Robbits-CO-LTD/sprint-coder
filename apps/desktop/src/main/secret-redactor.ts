@@ -36,99 +36,219 @@ const NETRC_PASSWORD = /\b(login\s+\S+\s+password\s+)\S+/gi;
 const OPEN_NETRC_ENTRY =
   /\bl(?:o(?:g(?:i(?:n(?: (?:\S+(?: (?:p(?:a(?:s(?:s(?:w(?:o(?:r(?:d ?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/i;
 
+// A name's value may be on a later line. This matches text, with its whitespace collapsed, that ends
+// between the two.
+const OPEN_LABEL = new RegExp(
+  `(?:(?<![a-z0-9])(?:${COMPOUND}|${WHOLE})(?: | ?[:=] ?)|\\bBearer )$`,
+  'i',
+);
+
+/** A secret, after what is shown of it (group 1). Group 2 is there when only the text ended. */
+type SecretShape = {
+  pattern: RegExp;
+  mark: string;
+  /** Where a secret too long to hold ends. One with no `end` cannot be that long. */
+  end?: RegExp;
+  /** What of the dropped text is kept, for an `end` that may be split. */
+  keep?: RegExp;
+};
+// A key right after a run of token characters is not a part of that run.
+const runEnd = (other: string) => ({
+  end: new RegExp(`(?=${other}|-----BEGIN )`, 'i'),
+  keep: /-{1,5}(?:B(?:E(?:G(?:IN?)?)?)?)?$/i,
+});
+type Cut = { at: number; secret?: SecretShape | undefined };
+const LABEL = `((?<![a-z0-9])(?:${COMPOUND}|${WHOLE})\\s*[:=]\\s*)`;
+const NETRC_SHAPE: SecretShape = {
+  pattern: /(\blogin\s+\S+\s+password\s+)\S+/gi,
+  mark: '[REDACTED]',
+  ...runEnd('\\s'),
+};
+// Of two that begin at the same place, the first here says where the secret ends.
+const SECRET_SHAPES: readonly SecretShape[] = [
+  {
+    pattern: new RegExp(
+      `()${PRIVATE_KEY_BEGIN.source}[\\s\\S]*?(?:${PRIVATE_KEY_END.source}|($))`,
+      'gi',
+    ),
+    mark: '[REDACTED_PRIVATE_KEY]',
+    end: PRIVATE_KEY_END,
+    keep: /[\s\S]{0,128}$/,
+  },
+  ...['"', "'"].map((quote) => ({
+    pattern: new RegExp(`${LABEL}${quote}(?:\\\\.|[^${quote}\\\\])*(?:${quote}|(\\\\?$))`, 'gi'),
+    mark: '[REDACTED]',
+    // A quote that is still open after that much text may never close, and must not take the rest of
+    // the output with it: the value also ends before a line of words, or before a key.
+    end: new RegExp(
+      `^(?:\\\\(?:[^\\r\\n]|(?=[\\r\\n]))|[^${quote}\\\\])*?(?:${quote}|(?=\\r?\\n[^\\n${quote}]*[^\\s${quote}][ \\t][^\\s${quote}]|-----BEGIN ))`,
+      'i',
+    ),
+    // A line that may still turn out to be one of words, the start of a key, or half an escape.
+    keep: /\r?\n[^\n]{0,4096}$|\r$|-{1,5}(?:B(?:E(?:G(?:IN?)?)?)?)?$|\\$(?<=(?<!\\)(?:\\\\)*\\)/i,
+  })),
+  { pattern: new RegExp(`${LABEL}[^\\s,;]{4,}`, 'gi'), mark: '[REDACTED]', ...runEnd('[\\s,;]') },
+  {
+    pattern: /(\bBearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi,
+    mark: '[REDACTED]',
+    ...runEnd('[^A-Za-z0-9._~+/=-]'),
+  },
+  {
+    pattern: /()\b(?:(?:sk|gh[pousr]|github_pat|glpat)[_-]|xox[baprs]-)[A-Za-z0-9_-]{10,}/g,
+    mark: '[REDACTED_TOKEN]',
+    ...runEnd('[^A-Za-z0-9_-]'),
+  },
+  {
+    // Without a dot by then it is other base64 of JSON, such as an inline source map.
+    pattern: /()\beyJ[A-Za-z0-9_-]{8,4000}(?:\.[A-Za-z0-9_.-]*|$)/g,
+    mark: '[REDACTED_JWT]',
+    ...runEnd('[^A-Za-z0-9_.-]'),
+  },
+  // These are short, so one that is cut is only held.
+  { pattern: /()-----BEGIN [A-Z0-9 ]{0,200}-{0,4}($)/gi, mark: '' },
+  { pattern: /()\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, mark: '' },
+  {
+    pattern: /()\b[a-z][a-z0-9+.-]{0,31}:\/\/[^\s/@:]{1,256}(?::[^\s/@]{0,256})?@/gi,
+    mark: '',
+  },
+];
+
 class Redactor implements StreamingSecretRedactor {
+  // As it arrived: redacted text put back here would hide the beginning of a secret from its rest.
   private pending = '';
-  private discardingPrivateKey = false;
+  private dropping: SecretShape | undefined;
   private openNetrcEntry = '';
+  private openLabel = '';
 
   write(chunk: string): string {
-    return this.remember(this.advance(chunk));
+    this.pending += chunk;
+    let output = '';
+    for (;;) {
+      if (this.dropping !== undefined) {
+        const end = this.dropping.end?.exec(this.pending);
+        if (end == null) {
+          this.pending = this.dropping.keep?.exec(this.pending)?.[0] ?? '';
+          return output;
+        }
+        output += this.emit(this.dropping.mark);
+        this.dropping = undefined;
+        this.pending = this.pending.slice(end.index + end[0].length);
+      }
+      const { at, secret } = this.cut();
+      if (at > 0) {
+        output += this.redact(this.pending.slice(0, at));
+        this.pending = this.pending.slice(at);
+      } else if (secret?.end !== undefined && this.pending.length > CARRY_CHARACTERS) {
+        this.dropping = secret;
+        // Without its first character, an opening quote is not taken for the closing one.
+        this.pending = this.pending.slice(1);
+      } else return output;
+    }
   }
 
   end(): string {
-    const output = this.finish();
+    let output: string;
+    if (this.dropping !== undefined) output = this.dropping.mark;
+    else {
+      const closed = lastPrivateKeyEnd(this.pending);
+      const open = PRIVATE_KEY_BEGIN.exec(this.pending.slice(closed));
+      output =
+        open === null
+          ? this.redact(this.pending)
+          : `${this.redact(this.pending.slice(0, this.before(closed + open.index).at))}[REDACTED_PRIVATE_KEY]`;
+    }
+    this.pending = '';
+    this.dropping = undefined;
     this.openNetrcEntry = '';
+    this.openLabel = '';
     return output;
   }
 
-  private remember(output: string): string {
-    if (output === '') return output;
+  /** How much of `pending` may go out, and the secret that begins there if one stopped it. */
+  private cut(): Cut {
+    const { pending } = this;
+    let at = Math.max(pending.lastIndexOf('\n'), pending.lastIndexOf('\r')) + 1;
+    if (at === 0) {
+      if (pending.length <= CARRY_CHARACTERS) return { at };
+      // No secret but a quoted value or a key has whitespace in it, so that is the best place.
+      // Without any, half is kept: far more than shows what a cut would split, and each cut is worth
+      // its cost when the text comes in small pieces.
+      const least = pending.length - CARRY_CHARACTERS / 2;
+      at = pending.length;
+      while (at > least && !/\s/.test(pending[at - 1]!)) at -= 1;
+    }
+    return this.before(at);
+  }
+
+  /** The last place up to `at` that is not inside a secret. */
+  private before(at: number): Cut {
+    const { pending } = this;
+    const spans: { start: number; end: number; secret?: SecretShape }[] = [];
+    const find = (secret: SecretShape, before: string) => {
+      for (const match of (before + pending).matchAll(secret.pattern)) {
+        const start = match.index - before.length;
+        const value = start + match[1]!.length;
+        const end = match[2] === undefined ? start + match[0].length : Infinity;
+        spans.push({ start: value, end, secret });
+        // What was shown up to whitespace is remembered. A name that is cut in two is not.
+        if (secret !== NETRC_SHAPE && value > start) spans.push({ start, end: value });
+      }
+    };
+    find(NETRC_SHAPE, this.openNetrcEntry);
+    for (const shape of SECRET_SHAPES) find(shape, this.openLabel);
+    // From the last to begin, so that moving back never enters one that was already passed.
+    spans.sort((a, b) => b.start - a.start);
+    let secret: SecretShape | undefined;
+    for (const span of spans) {
+      if (span.start >= at || span.end <= at) continue;
+      if (span.secret === undefined && /\s/.test(pending[at - 1]!)) continue;
+      at = Math.max(0, span.start);
+      secret = span.secret;
+    }
+    return { at, secret };
+  }
+
+  /** Remembers the entry or the name that `output` leaves open. */
+  private emit(output: string, input = output): string {
     // Collapsed first, so padding longer than the carry does not push the entry out of it.
     const tail = (this.openNetrcEntry + output).replace(/\s+/g, ' ').slice(-CARRY_CHARACTERS);
-    this.openNetrcEntry = OPEN_NETRC_ENTRY.exec(tail)?.[0] ?? '';
+    // The login name is shown, and only that there is one matters: a long one is not kept.
+    this.openNetrcEntry = (OPEN_NETRC_ENTRY.exec(tail)?.[0] ?? '').replace(
+      /^(login \S{9})\S+/i,
+      '$1',
+    );
+    const label = OPEN_LABEL.exec((this.openLabel + input).replace(/\s+/g, ' ').slice(-64));
+    this.openLabel = (label?.[0] ?? '').replace(/ (?=[:=])/, '');
     return output;
   }
 
   /**
-   * Redacts `input`, and the password of an entry that earlier output began. The latter runs on
-   * text that is already redacted, so it cannot undo what the rules in `redactSecrets` hid.
+   * Redacts `input`, and the value of a name or an entry that earlier output began. The entry's runs
+   * on text that is already redacted, so it cannot undo what the rules in `redactSecrets` hid.
    */
   private redact(input: string): string {
-    const redacted = redactSecrets(input);
-    if (this.openNetrcEntry === '') return redacted;
-    return (this.openNetrcEntry + redacted)
-      .replace(NETRC_PASSWORD, '$1[REDACTED]')
-      .slice(this.openNetrcEntry.length);
+    if (input === '') return '';
+    const label = this.openLabel;
+    const joined = redactSecrets(label + input);
+    // Redacting a value also takes the whitespace before it.
+    let output = joined.slice(joined.startsWith(label) ? label.length : label.trimEnd().length);
+    if (this.openNetrcEntry !== '')
+      output = (this.openNetrcEntry + output)
+        .replace(NETRC_PASSWORD, '$1[REDACTED]')
+        .slice(this.openNetrcEntry.length);
+    return this.emit(output, input);
   }
+}
 
-  private advance(chunk: string): string {
-    this.pending += chunk;
-    if (this.discardingPrivateKey) {
-      const end = PRIVATE_KEY_END.exec(this.pending);
-      if (end === null) {
-        this.pending = this.pending.slice(-128);
-        return '';
-      }
-      this.discardingPrivateKey = false;
-      this.pending = this.pending.slice(end.index + end[0].length);
-      this.openNetrcEntry = '';
-      return `[REDACTED_PRIVATE_KEY]${this.advance('')}`;
-    }
-    const begin = PRIVATE_KEY_BEGIN.exec(this.pending);
-    const privateKeyOpen = begin !== null;
-    const privateKeyClosed = PRIVATE_KEY_END.test(this.pending);
-    if (privateKeyOpen && !privateKeyClosed && this.pending.length > CARRY_CHARACTERS) {
-      const safePrefix = this.redact(this.pending.slice(0, begin.index));
-      this.pending = this.pending.slice(-128);
-      this.discardingPrivateKey = true;
-      return safePrefix;
-    }
-    if (!privateKeyOpen || privateKeyClosed) {
-      const newline = Math.max(this.pending.lastIndexOf('\n'), this.pending.lastIndexOf('\r'));
-      if (newline >= 0) {
-        const output = this.redact(this.pending.slice(0, newline + 1));
-        this.pending = this.pending.slice(newline + 1);
-        return output;
-      }
-    }
-    if (this.pending.length <= CARRY_CHARACTERS) return '';
-    const redacted = this.redact(this.pending);
-    const emitLength = Math.max(0, redacted.length - CARRY_CHARACTERS);
-    const output = redacted.slice(0, emitLength);
-    this.pending = redacted.slice(emitLength);
-    return output;
-  }
-
-  private finish(): string {
-    if (
-      this.discardingPrivateKey ||
-      (PRIVATE_KEY_BEGIN.test(this.pending) && !PRIVATE_KEY_END.test(this.pending))
-    ) {
-      this.pending = '';
-      this.discardingPrivateKey = false;
-      return '[REDACTED_PRIVATE_KEY]';
-    }
-    const output = this.redact(this.pending);
-    this.pending = '';
-    return output;
-  }
+function lastPrivateKeyEnd(input: string): number {
+  const last = [...input.matchAll(new RegExp(PRIVATE_KEY_END, 'gi'))].at(-1);
+  return last === undefined ? 0 : last.index + last[0].length;
 }
 
 /** `labels`: also mask the value after a credential name. A caller that masks those itself says no. */
 export function redactSecrets(input: string, labels = true): string {
   // No key is closed after the last end, and each beginning there would be read to the end of the text.
-  const last = [...input.matchAll(new RegExp(PRIVATE_KEY_END, 'gi'))].at(-1);
-  const closed = last === undefined ? 0 : last.index + last[0].length;
+  const closed = lastPrivateKeyEnd(input);
   return (
     `${input.slice(0, closed).replace(PRIVATE_KEY_BLOCK, '[REDACTED_PRIVATE_KEY]')}${input.slice(closed)}`
       .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, 'Bearer [REDACTED]')
