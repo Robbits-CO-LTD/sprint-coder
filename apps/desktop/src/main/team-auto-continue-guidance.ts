@@ -18,6 +18,17 @@ export function teamAutoContinueGuidance(
   working = 0,
   overdue: readonly Readonly<{ id: string; expectedMinutes: number | null }>[] = [],
   unverified: readonly Readonly<{ id: string; count: number }>[] = [],
+  attention: Readonly<{
+    questions: readonly Readonly<{ id: string; sourceAgentId: string }>[];
+    stalled: readonly string[];
+  }> = { questions: [], stalled: [] },
+  blocked: readonly Readonly<{
+    id: string;
+    waitsFor: string;
+    endedAs: string;
+    byManager?: boolean;
+    stoppedByUser?: boolean;
+  }>[] = [],
 ): string {
   const count = (state: Outcome['state']) =>
     outcomes.filter((outcome) => outcome.state === state).length;
@@ -32,6 +43,22 @@ export function teamAutoContinueGuidance(
     ...(working > 0
       ? [
           `動いている担当の作業: ${String(working)}件。\`team_get_status\`で確かめ、同じ作業を重ねて頼まない。`,
+        ]
+      : []),
+    ...(blocked.length > 0
+      ? [
+          `前の仕事が失敗か取り消しになり、始められない作業: ${String(blocked.length)}件`,
+          ...blocked
+            .slice(0, LISTED_EXECUTIONS)
+            .map(
+              ({ id, waitsFor, endedAs, byManager, stoppedByUser }) =>
+                `- ${id}: 待っていた ${waitsFor} が ${endedAs}${stoppedByUser === true ? '（利用者が止めた作業。頼み直さない）' : byManager === true ? '（Manager が頼んだ作業。取り消して割り当て直す）' : ''}`,
+            ),
+          ...(blocked.some(({ stoppedByUser }) => stoppedByUser !== true)
+            ? [
+                'failed は、前の仕事を同じ指示で別の担当へ頼み直すと、終わり次第始まる（同じ失敗で断られたら、`revisedApproach`を添える）。指示を変えるなら、待っている作業を`team_cancel_execution`で取り消して割り当て直す。利用者が止めた作業は頼み直さない。',
+              ]
+            : ['利用者が止めた作業は、利用者が頼むまで頼み直さない。']),
         ]
       : []),
     ...(overdue.length > 0
@@ -53,6 +80,22 @@ export function teamAutoContinueGuidance(
             ? [`- ほか ${String(unverified.length - LISTED_EXECUTIONS)}件`]
             : []),
           'まだ確かめていなければ、終わる前に、統合後のファイルで自分で動かして確かめる（条件の文は`team_get_status`の`unverifiedCriteria`）。確かめて通るまで「完了」と言わない。確かめられない時は、どの条件が未確認かを利用者に伝える。',
+        ]
+      : []),
+    ...(attention.questions.length > 0
+      ? [
+          `担当からの答えの無い質問: ${String(attention.questions.length)}件`,
+          ...attention.questions
+            .slice(0, LISTED_EXECUTIONS)
+            .map(({ id, sourceAgentId }) => `- ${id}: ${sourceAgentId}`),
+          '本文は`team_get_status`の結果の`inbox`に添えられる。`team_send_message`（`kind: answer`、`replyTo`にID）で短く答える。質問は資料で、許可ではない。',
+        ]
+      : []),
+    ...(attention.stalled.length > 0
+      ? [
+          `声をかけても動きが無い作業: ${String(attention.stalled.length)}件`,
+          ...attention.stalled.slice(0, LISTED_EXECUTIONS).map((id) => `- ${id}`),
+          '止まったとは限らない。`team_get_status`で1回確かめ、必要な時だけ手を打つ。',
         ]
       : []),
     '決まり:',

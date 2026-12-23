@@ -2,7 +2,9 @@ import {
   TEAM_AUTO_CONTINUE_REQUEST,
   isSameWorkContinuationRequest,
   type TurnFailureReason,
+  TEAM_REPLACEMENT_NOTE,
 } from '@sprint-coder/contracts';
+import { teamCheckOf, type TeamCheck } from './team-check';
 import type { useAppStore } from '../store/appStore';
 import { abbreviateHomePathsIn, abbreviateHomePathsInArgument } from './home-path';
 import { shellLineOf } from '../store/command-projection';
@@ -206,6 +208,8 @@ export type LiveStageLane = {
   partial?: true;
   /** On a `completed` lane, how many done criteria its Worker had no tool to check. */
   unverified?: number;
+  /** 終わった担当の、最後の書き込みの仕事が誰まで確かめた物か。 */
+  check?: TeamCheck;
   /**
    * Set on a `waiting` lane whose job cannot begin as the plan stands: a job it waits for, or one
    * further back, failed or was canceled (`blockedExecutions`). It waits for no turn of its own.
@@ -496,6 +500,9 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       status,
       ...(status === 'completed' && direct?.answer?.status === 'partial' ? { partial: true } : {}),
       ...(status === 'completed' && unverified > 0 ? { unverified } : {}),
+      ...(status === 'completed' && direct === null && execution && teamCheckOf(execution)
+        ? { check: teamCheckOf(execution)! }
+        : {}),
       ...(status === 'waiting' && stuck ? { blocked: true } : {}),
       startedAt,
       endedAt: !hasEnded(status)
@@ -789,6 +796,21 @@ function heldExecutions(
       }
     }
   }
+  // A job waiting for one that does not move on by itself does not either.
+  for (let found = -1; found !== behind.size;) {
+    found = behind.size;
+    for (const { id, dependsOn } of executions)
+      if (
+        idle.has(id) &&
+        dependsOn?.some(
+          (wait) =>
+            wait.kind !== 'order' &&
+            wait.state === 'waiting' &&
+            (parked.has(wait.executionId) || behind.has(wait.executionId)),
+        )
+      )
+        behind.add(id);
+  }
   return { parked, behind, blocked };
 }
 
@@ -856,14 +878,6 @@ function workerStatus(
 }
 
 /**
- * A note in brackets at the end of a goal that says only that the job was given again. The whole
- * note has to be such words: one that also narrows the job (「後任は当たり判定を除く」) stays part
- * of the goal.
- */
-const REPLACEMENT_NOTE =
-  /\s*[（(]\s*(?:(?:(?:前任|前の担当)者?(?:の|が)?)?(?:失敗|停止|中断)?(?:した|による|により|に伴う|のため)?の?(?:後任|交代|引き継ぎ|やり直し|出し直し|再割り当て)|(?:replacement|retry|redo)(?: (?:for|of|after) (?:the |a )?(?:failed|previous) (?:worker|attempt|job))?)\s*[）)]$/iu;
-
-/**
  * Whether two jobs were given in the same words. A preview that was cut short does not tell: the
  * words after the cut may differ.
  */
@@ -893,7 +907,7 @@ export function redoneWorkers(
   standing: ReadonlyMap<string, Pick<LiveStageLane, 'status' | 'partial'>>,
 ): Map<string, string> {
   const goalOf = ({ objective }: WorkerSummary) =>
-    objective?.trim().replace(REPLACEMENT_NOTE, '').trim() ?? '';
+    objective?.trim().replace(TEAM_REPLACEMENT_NOTE, '').trim() ?? '';
   const failures = workers
     .flatMap((worker) => {
       if (standing.get(worker.id)?.status !== 'failed' || worker.parentAgentId === null) return [];

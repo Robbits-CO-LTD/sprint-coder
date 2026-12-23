@@ -55,6 +55,7 @@ import {
   type WorkerWriteObservation,
 } from './team-worker-runtime';
 import { onlyWaitedForTeam } from './team-tools';
+import { toolResultDelivered } from './tool-result-delivery';
 import { ToolAuthorizationDeniedError, type ApprovalWaitObserver } from './tool-broker';
 import { removeSealedGuidancePrefix } from '../runtime-host/execution-payload';
 import { ToolImageBridge } from './tool-image-bridge';
@@ -551,6 +552,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
             at: new Date().toISOString(),
           });
           let toolResult: string;
+          let teamResult: unknown;
           if (workspace?.tools.some((tool) => tool.name === toolCall.name)) {
             try {
               let picture: ScreenshotPicture | undefined;
@@ -605,6 +607,7 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
               controller.signal,
             );
             roundResults.push({ name: toolCall.name, result });
+            teamResult = result;
             toolResult = sendable(toolCall.name, JSON.stringify(result ?? null));
           }
           input.onEvent?.({
@@ -620,6 +623,8 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
             toolCallId: toolCall.callId,
             toolName: toolCall.name,
           });
+          // 会話に積んだので、添えた連絡は既読にできる。
+          toolResultDelivered(teamResult);
         }
         if (roundResults.length === roundToolCalls.length && onlyWaitedForTeam(roundResults))
           waitingRounds += 1;

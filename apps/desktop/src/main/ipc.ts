@@ -889,6 +889,7 @@ import {
   type TeamResultReadSource,
 } from './team-coordinator';
 import { TeamAutoContinue } from './team-auto-continue';
+import { teamInboxEgress } from './team-inbox-egress';
 import { RetainedWorktreeError } from './team-retained-worktrees';
 import { WorkerWorktreeManager } from './worker-worktree';
 import {
@@ -2385,6 +2386,11 @@ export class IpcRouter {
       },
       this.projectPermissionTrust,
     );
+    this.teamCoordinator.inbox.egress = teamInboxEgress({
+      persistence,
+      broker: this.permissionBroker,
+      trustFor: this.providerEgressTrustForConnection,
+    });
     void warmCommandEnvironment();
     this.gitBaselines = new GitBaselines(
       this.persistence,
@@ -5020,7 +5026,7 @@ export class IpcRouter {
       IPC_CHANNELS.teamsStopWorker,
       teamWorkerRefSchema,
       workerSummarySchema,
-      (input) => this.teamCoordinator.stopWorker(input.taskId, input.agentId),
+      (input) => this.teamCoordinator.stopWorker(input.taskId, input.agentId, { byUser: true }),
     );
     this.handleTeamMutation(
       IPC_CHANNELS.teamsStopAll,
