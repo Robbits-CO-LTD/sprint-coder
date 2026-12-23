@@ -4536,7 +4536,6 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .turn-diff-drift-note {
   margin: 8px 0 0;
-  color: var(--danger);
 }
 
 .turn-diff-line-stats {
@@ -4608,8 +4607,7 @@ button.composer-permission-chip[aria-expanded='true'] {
   color: var(--success);
 }
 
-.turn-diff-kind--delete,
-.turn-diff-drift {
+.turn-diff-kind--delete {
   border-color: var(--danger-line);
   color: var(--danger);
 }

@@ -76,6 +76,21 @@ export function approvalToolLine(toolName: string, capability: string): string {
     : `${tool} · ${approvalCapabilityLabel(capability)}`;
 }
 
+/**
+ * The reason to show on the card, or null when there is nothing to tell the reader. Main records
+ * `Tool <name> requests <capability>` for every call; the line under the heading already says both
+ * in words. The stored value is left as it is (it is part of the request's digest).
+ */
+export function approvalReasonText(approval: {
+  toolName: string;
+  capability: string;
+  reason: string;
+}): string | null {
+  return approval.reason === `Tool ${approval.toolName} requests ${approval.capability}`
+    ? null
+    : approval.reason;
+}
+
 /** Main's own sentences (already in words) and unknown values pass through. */
 export function approvalImpactLabel(impact: string): string {
   return IMPACT_LABEL[impact] ?? impact;
