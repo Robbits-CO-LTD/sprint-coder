@@ -210,10 +210,13 @@ const QUIET = words(
 /** Each may show another folder in which the command uses Git. */
 const MAX_ROUNDS = 3;
 /**
- * A question to Git may take 0.8 s twice, and in each round a repository is asked and then compared:
- * 3 x 2 x 1.6 s. Above that something hangs.
+ * All the waiting for Git of one collection. A question may take 3 s twice, so one that had to be
+ * asked again still leaves time to compare what was read.
  */
 const MAX_COLLECT_MS = 10_000;
+/** Options of `kubectl` and `oc` whose value is the next word. */
+const KUBE_VALUE =
+  /^(?:-n|-s|-v|--(?:namespace|context|cluster|user|kubeconfig|server|token|as|as-group|as-uid|username|password|certificate-authority|client-certificate|client-key|request-timeout|cache-dir|tls-server-name|profile|profile-output|log-flush-frequency|loglevel))$/u;
 
 /** The command as the reviewer reads it, and everything Main itself can tell about it. */
 export async function readCommandMaterials(
@@ -817,7 +820,7 @@ class MaterialReader {
     if (name === 'task') this.showTasks(cwds, source);
     if (/^(?:turbo|lerna|nx)$/u.test(name))
       for (const cwd of cwds ?? [])
-        for (const at of [cwd, ...workspaceFolders(cwd, '*', () => this.overtime())])
+        for (const at of [cwd, ...workspaceFolders(cwd, '*', () => this.overtime(), false)])
           this.readScripts(
             at,
             args.flatMap((arg) => (arg.startsWith('-') ? [] : arg.split(/[,:#]/u))),
@@ -1011,10 +1014,17 @@ class MaterialReader {
       if (/^(?:destroy|remove|down)$/u.test(sub) || has(/^-destroy$/u)) destroy();
       else if (/^(?:apply|up|deploy)$/u.test(sub)) deploy();
     } else if (/^(?:kubectl|oc)$/u.test(name)) {
+      // The values of the options before the verb are not the verb.
+      const words = args.filter(
+        (arg, i) => !arg.startsWith('-') && !KUBE_VALUE.test(args[i - 1] ?? ''),
+      );
+      const [verb = '', ...what] = words.map((word) => word.toLowerCase());
       if (has(/^delete$/u)) destroy();
-      else if (sub && !/^(?:get|describe|logs?|explain|version|config|diff|top)$/u.test(sub))
+      else if (verb && !/^(?:get|describe|logs?|explain|version|config|diff|top)$/u.test(verb))
         deploy();
-      if (sub === 'get' && /secret/u.test(action)) this.credential();
+      // The value of an option may stand before it: `get -o yaml secret app`.
+      if (verb === 'get' && what.some((word) => /(?:^|,)secrets?(?:$|[,./])/u.test(word)))
+        this.credential();
     } else if (/^(?:aws|gcloud|gsutil|az|doctl|heroku)$/u.test(name)) {
       if (has(/^(?:rb|rm|remove|delete[\w-]*|terminate[\w-]*|destroy)$/u)) destroy();
       else if (
@@ -1836,10 +1846,18 @@ class MaterialReader {
     const quiet =
       args.includes('--ignore-scripts') &&
       !args.some((arg) => /^(?:false|--no-ignore-scripts|--ignore-scripts=.*)$/u.test(arg));
+    // npm then runs the script alone. What stands after `--` is the script's.
+    const end = args.indexOf('--');
+    const alone =
+      name === 'npm' &&
+      quiet &&
+      args.slice(0, end < 0 ? undefined : end).includes('--ignore-scripts');
     const keys = RUNS_SCRIPT.test(sub)
       ? script === undefined
         ? []
-        : around(script)
+        : alone
+          ? [script]
+          : around(script)
       : installs.test(sub)
         ? quiet
           ? []
@@ -1884,7 +1902,7 @@ class MaterialReader {
         }
       if (elsewhere.length === 0) return [at];
       const members = elsewhere.flatMap((member) =>
-        workspaceFolders(at, member, () => this.overtime()),
+        workspaceFolders(at, member, () => this.overtime(), name === 'pnpm'),
       );
       // The script of a package that is not found cannot be shown.
       if (members.length === 0 && RUNS_SCRIPT.test(sub)) {
@@ -2722,7 +2740,13 @@ const HEREDOC_TEXT =
   /^((?:[^'"`\\<#]|(?<!\$)'[^'\n]*'|"[^"\n\\`]*")*?(?:^|[;&|\n])[^\S\n]*)((?:gh\s(?:pr|issue|release)\s(?:[\w./:=#@,-]+\s|'[^'\n]*'\s|"[^"`$\\\n]*"\s)*(?:--body-file|--notes-file|-F)\s-|git\scommit\s(?:-[aqsv]+\s)*(?:-F|--file)\s-|cat\s*>{1,2}\s*[\w./-]+\.(?:md|txt)))[^\S\n]*<<(['"])(\w+)\3[^\S\r\n]*(?=\r?\n)[^]*?\n\4(?=\r?\n|$)/u;
 
 /** The folders of a package manager's workspace that `member` names, by path or by name. */
-function workspaceFolders(root: string, member: string, late: () => boolean): string[] {
+function workspaceFolders(
+  root: string,
+  member: string,
+  late: () => boolean,
+  /** pnpm takes a name without its scope where only one package has it. */
+  unscoped: boolean,
+): string[] {
   const direct = join(root, member);
   if (member !== '*' && isFile(join(direct, 'package.json'))) return [direct];
   const read = (path: string): { name?: unknown; workspaces?: unknown } => {
@@ -2746,7 +2770,7 @@ function workspaceFolders(root: string, member: string, late: () => boolean): st
     ...(Array.isArray(listed) ? listed.map(String) : []),
     ...[...pnpm.matchAll(/^[^\S\r\n]*-\s*["']?([^"'\s#]+)/gmu)].map(([, pattern]) => pattern!),
   ];
-  return [...new Set(patterns)]
+  const packages = [...new Set(patterns)]
     .flatMap((pattern) => {
       if (late()) return [];
       const parent = join(root, pattern.replace(/\/\*{1,2}$/u, ''));
@@ -2757,9 +2781,13 @@ function workspaceFolders(root: string, member: string, late: () => boolean): st
         return [];
       }
     })
-    .filter((folder) => !late() && isFile(join(folder, 'package.json')))
-    .filter((folder) => member === '*' || read(join(folder, 'package.json')).name === member)
-    .slice(0, 30);
+    .filter((folder) => !late() && isFile(join(folder, 'package.json')));
+  if (member === '*') return packages.slice(0, 30);
+  const names = packages.map((folder) => String(read(join(folder, 'package.json')).name));
+  const exact = packages.filter((_folder, i) => names[i] === member);
+  if (exact.length > 0 || !unscoped || member.startsWith('@')) return exact.slice(0, 30);
+  const bare = packages.filter((_folder, i) => names[i]!.replace(/^@[^/]+\//u, '') === member);
+  return bare.length === 1 ? bare : [];
 }
 
 /** A path the shell only works out while running. */
@@ -3152,12 +3180,15 @@ const changesRemotes = (sub: string | undefined, args: readonly string[]): boole
 
 /** Besides those of its own command, these run whenever Git writes its index or a branch. */
 function hooksRunBy(sub = ''): RegExp {
+  // A commit merges, checks out and rebases nothing.
+  if (sub === 'commit')
+    return /^(?:pre-commit|prepare-commit-msg|commit-msg|post-commit|post-rewrite|pre-auto-gc|post-index-change|reference-transaction|fsmonitor-watchman)$/u;
   const own =
     sub === 'push'
       ? 'pre-push'
       : /^(?:fetch|gc|maintenance)$/u.test(sub)
         ? 'pre-auto-gc'
-        : /^(?:commit|merge|pull|cherry-pick|revert|rebase|am)$/u.test(sub)
+        : /^(?:merge|pull|cherry-pick|revert|rebase|am)$/u.test(sub)
           ? '(?:applypatch|commit|prepare-commit)-msg|pre-(?:applypatch|auto-gc|commit|merge-commit|rebase)|post-(?:applypatch|commit|merge|checkout|rewrite)'
           : /^(?:checkout|switch|restore|worktree|clone|submodule|bisect|stash)$/u.test(sub)
             ? 'post-checkout'

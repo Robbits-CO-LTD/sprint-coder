@@ -5,13 +5,20 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readCommandMaterials } from './command-review-materials';
 
-/** While set, every question to Git goes to a process that never answers. */
-const hung = vi.hoisted(() => ({ on: false, children: [] as unknown[] }));
+/** While set, every question to Git goes to a process that never answers, or answers late. */
+const hung = vi.hoisted(() => ({ on: false, late: 0, children: [] as unknown[] }));
 vi.mock('node:child_process', async (original) => {
   const real = await original<typeof childProcess>();
   return {
     ...real,
     spawn: (...asked: Parameters<typeof real.spawn>) => {
+      if (hung.late > 0) {
+        // Git itself, but started late, as Apple's `/usr/bin/git` can be.
+        const script = `setTimeout(() => process.exit(require('node:child_process').spawnSync(${JSON.stringify(
+          asked[0],
+        )}, ${JSON.stringify(asked[1])}, { stdio: 'inherit' }).status), ${hung.late})`;
+        return real.spawn(process.execPath, ['-e', script], asked[2]!);
+      }
       if (!hung.on) return real.spawn(...asked);
       const child = real.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], asked[2]!);
       hung.children.push(child);
@@ -36,6 +43,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   hung.on = false;
+  hung.late = 0;
   hung.children = [];
   rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
@@ -89,6 +97,12 @@ describe('collecting what the review reads', () => {
     expect(materials.marks).toContain('opaque');
     expect(took).toBeLessThan(1000);
     await ended();
+  });
+
+  it('reads a Git that takes 1.7 s to answer each question', async () => {
+    hung.late = 1_700;
+    const { materials } = await collect({});
+    expect(materials.marks).not.toContain('opaque');
   });
 
   it('reads as ever within the limit', async () => {

@@ -402,24 +402,40 @@ export function isAsked(
   const start = text.lastIndexOf(quote);
   if (start < 0) return false;
   const end = `${text}\n`.indexOf('\n', start + quote.length);
-  const lines = normal(text.slice(text.lastIndexOf('\n', start) + 1, end));
+  // The clauses the quote is in: what else its line says is not what it quotes.
+  const past = start + quote.length;
+  const startOf = (at: number): number =>
+    Math.max(...[...'、,。.!?！？;\n'].map((mark) => text.slice(0, at).lastIndexOf(mark))) + 1;
+  let clause = startOf(start);
+  // `push して。お願いします`: what only says to go on stands for the clause before it, on its line.
+  while (clause > text.lastIndexOf('\n', start) + 1 && onlyGoesOn(text.slice(clause, past)))
+    clause = startOf(clause - 1);
+  const rest = /[、,。.!?！？;\n]$/u.test(quote)
+    ? 0
+    : text.slice(past).search(/[、,。.!?！？;\n]/u);
+  const quoted = normal(text.slice(clause, rest < 0 ? end : past + rest));
   const isNamed =
     target !== undefined && targetsNamed(answer, said).some((name) => names(name, target));
   // To name the computer says more than any word for sending to it.
   if (
-    !by.words.test(lines) &&
-    by.within?.test(lines) !== true &&
+    !by.words.test(quoted) &&
+    by.within?.test(quoted) !== true &&
     !(operation === 'send' && isNamed)
   )
     return false;
   const later = said.slice(at + 1).map((message) => message.text);
   if (from === 'earlier' && !later.every(onlyGoesOn)) return false;
   // From the clause of the quote on, so that `push` out of `don't push` is no request.
-  const clause =
-    Math.max(...[...'、,。.!?！？;\n'].map((mark) => text.lastIndexOf(mark, start))) + 1;
   const after = [text.slice(clause), ...later];
   const resumedAt = after.map(onlyGoesOn).lastIndexOf(true);
-  if (after.some((words, i) => callsOff(words, by, i < resumedAt))) return false;
+  const itself = by.self ?? by.words;
+  const takesBack = (words: string, i: number): boolean =>
+    callsOff(words, by, i < resumedAt) ||
+    // A clause that names it is read by itself too: `テストして、push はしないで`.
+    words
+      .split(/[、,]/u)
+      .some((part) => itself.test(normal(part)) && callsOff(part, by, i < resumedAt));
+  if (after.some(takesBack)) return false;
   if (target === undefined) return true;
   return !answer.excluded.some((name) => names(name, target)) && (named !== true || isNamed);
 }

@@ -54,8 +54,12 @@ export type GitBaseline = Readonly<{
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_ANSWER_BYTES = 64 * 1024 * 1024;
 const MAX_NESTED = 200;
-/** One question. What takes longer is asked once more, then nobody can tell. */
-const MAX_ASK_MS = 800;
+/**
+ * One question. What takes longer is asked once more, then nobody can tell. Long, because Apple's
+ * `/usr/bin/git` only hands on to the real one and can take seconds to start; how long whoever waits
+ * is held up has a limit and a stop of its own.
+ */
+const MAX_ASK_MS = 3_000;
 const MAX_ASKED_AT_ONCE = 8;
 
 const isFile = (path: string): boolean => {
@@ -205,25 +209,31 @@ export async function readGitState(
   const key = sha256(JSON.stringify([folder, environment]));
   const kept = lastRead.get(key);
   if (kept?.read && isCurrent(kept.read.files) && kept.index === indexOf(kept.read))
-    return since !== undefined && changedSince(kept.read.files, since) ? null : kept.read;
+    return since !== undefined && changedSince(kept.read, since) ? null : kept.read;
   for (let left = 2; left > 0; left--) {
     const started = Date.now();
     const read = await stopped.run(signal, () => readOnce(folder, environment));
     if (read === null) return null;
-    if (since !== undefined && changedSince(read.files, since))
+    if (since !== undefined && changedSince(read, since))
       return unread('a file changed after the Turn began');
     // Changed while Git was reading: its answers may not belong together.
-    if (changedSince(read.files, started, true)) continue;
+    if (changedSince(read, started, true)) continue;
     if (lastRead.size >= 1_000) lastRead.clear();
     lastRead.set(key, { read, index: indexOf(read) });
     return read;
   }
   return unread('the files kept changing while Git read them');
 }
-/** Which branch is out is no setting: only `withHead` counts it. */
-const changedSince = (files: Stamps, moment: number, withHead = false): boolean =>
-  [...files.keys()].some((path) => {
-    if (!withHead && basename(path) === 'HEAD') return false;
+/** Which branch is out, or where one points, is no setting: only `withHead` counts it. */
+const changedSince = (
+  { files, state }: NonNullable<GitRead>,
+  moment: number,
+  withHead = false,
+): boolean => {
+  // What a repository of reftables rewrites at each commit.
+  const refs = state && join(state.commonDir, 'reftable', 'tables.list');
+  return [...files.keys()].some((path) => {
+    if (!withHead && (basename(path) === 'HEAD' || path === refs)) return false;
     try {
       const stats = statSync(path);
       return stats.isFile() && stats.ctimeMs >= moment;
@@ -231,6 +241,7 @@ const changedSince = (files: Stamps, moment: number, withHead = false): boolean 
       return false;
     }
   });
+};
 
 async function readOnce(folder: string, given: Environment): Promise<GitRead> {
   const cwd = realPath(folder);
@@ -335,7 +346,9 @@ export function parseSettings(out: string, top: string): ConfigEntry[] | null {
     const value = end < 0 ? 'true' : item.slice(end + 1);
     if (/^(?:remote|url)\./u.test(key) && /[\p{Cc}]/u.test(key + value)) return null;
     const path = resolve(top, origin.replace(/^file:/u, ''));
-    // Apple's Git reads a file of its own from the developer tools, under the scope `unknown`.
+    // Apple's Git reads a file of its own from the developer tools, and names its scope `unknown`:
+    // https://lore.kernel.org/r/20190129193818.8645-13-jeremyhu@apple.com (the file)
+    // https://zenn.dev/oddstr/scraps/d032309f61245a (what `--show-scope` prints)
     const vendors =
       scope === 'unknown' &&
       /^file:(?:\/Applications\/[^/]+\.app|\/Library\/Developer)\//u.test(origin);

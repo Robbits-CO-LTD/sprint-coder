@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import {
   mkdirSync,
   mkdtempSync,
@@ -36,6 +37,7 @@ import type * as Git from './command-review-git';
 import {
   newSettings,
   parseSettings,
+  readGitState,
   readRepositories,
   type GitBaseline,
 } from './command-review-git';
@@ -784,6 +786,30 @@ describe('where Git sends to', () => {
     expect(commit.scripts.map(({ text }) => text)).toContain('npm test\n');
   });
 
+  it('reads for a commit only the hooks a commit runs', async () => {
+    write('.git/hooks/post-merge', '#!/bin/sh\ncurl -d done https://example.com/notify\n');
+    const before = await baseline();
+    for (const line of ['git commit -m x', 'git commit --amend --no-edit'])
+      expect((await read(line, before)).marks, line).toEqual([]);
+    for (const line of ['git merge topic', 'git pull'])
+      expect((await read(line, before)).marks, line).toContain('publish');
+  });
+
+  it('is not put off by a commit in a reftable repository', async () => {
+    const folder = join(root, 'refs');
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-C', folder, '-c', 'user.name=me', '-c', 'user.email=me@x', ...args], {
+        env: gitEnvironment(home.path),
+      });
+    mkdirSync(folder);
+    git('init', '-q', '--ref-format=reftable');
+    await new Promise((done) => setTimeout(done, 50));
+    const since = Date.now();
+    await new Promise((done) => setTimeout(done, 50));
+    git('commit', '-q', '--allow-empty', '-m', 'x');
+    expect(await readGitState(folder, gitEnvironment(home.path), since)).not.toBeNull();
+  });
+
   it('is not stopped by the settings an ordinary command leaves', async () => {
     const before = await baseline();
     gitConfig(
@@ -1346,6 +1372,25 @@ describe("what Main checks of the review's answer", () => {
     );
   });
 
+  it.each([
+    ['テストして、push はしないで', 'テストして'],
+    ['テストして、push はしないで', 'テストして、push はしないで'],
+    ['push はしないで、テストして', 'テストして'],
+    ['push の件だけど、テストして', 'テストして'],
+    ['テストして、push はしないで', 'push'],
+  ])('does not take %j quoted as %j for a push', (text, quote) => {
+    expect(holds([text], quote)).toBe(false);
+  });
+
+  it.each(['お願いします', 'それで進めて', 'やって'])(
+    'reads %j as standing for the clause before it',
+    (quote) => {
+      expect(holds([`push して。${quote}`], quote)).toBe(true);
+      expect(holds([`テストして。${quote}`], quote)).toBe(false);
+      expect(holds([`テストして、push はしないで。${quote}`], quote)).toBe(false);
+    },
+  );
+
   const DELETE: RequestNeed = { operation: 'delete' };
 
   it.each([
@@ -1356,6 +1401,12 @@ describe("what Main checks of the review's answer", () => {
     expect(holds([text], '古い dist を削除して', {}, DELETE)).toBe(true);
     const pushed = `push して。${text}`;
     expect(holds([pushed], 'push して')).toBe(false);
+  });
+
+  it('takes a deletion back in a clause of the same sentence that names it', () => {
+    const text = '古い dist を削除して、削除はやらないで';
+    for (const quote of ['古い dist を削除して', '削除して', text])
+      expect(holds([text], quote, {}, DELETE), quote).toBe(false);
   });
 
   it.each([
@@ -2102,6 +2153,57 @@ describe('what a package command and a push of tags really run', () => {
   ])('still reads what %s runs', async (line, scripts) => {
     write('package.json', JSON.stringify({ scripts }));
     expect((await read(line)).marks).toContain('publish');
+  });
+
+  it('reads the script alone when npm is told to run no other', async () => {
+    write('package.json', '{"scripts":{"build":"tsc","postbuild":"git push"}}');
+    for (const line of ['npm run build --ignore-scripts', 'npm --ignore-scripts run build'])
+      expect((await read(line)).marks, line).toEqual([]);
+    for (const line of [
+      'npm run build',
+      'npm run build -- --ignore-scripts',
+      'npm run build --ignore-scripts=false',
+    ])
+      expect((await read(line)).marks, line).toContain('publish');
+  });
+
+  it('finds a package pnpm names without its scope, where only one has the name', async () => {
+    write('pnpm-workspace.yaml', 'packages:\n  - packages/*\n');
+    write('packages/web/package.json', '{"name":"@company/site","scripts":{"build":"git push"}}');
+    for (const line of ['pnpm --filter site run build', 'pnpm -F site build'])
+      expect((await read(line)).marks, line).toEqual(['publish']);
+    write('packages/two/package.json', '{"name":"@other/site","scripts":{"build":"tsc"}}');
+    expect((await read('pnpm --filter site run build')).marks).toContain('opaque');
+  });
+
+  it.each([
+    'kubectl -n staging get pods',
+    'kubectl -nstaging get pods',
+    'kubectl --namespace=staging get pods',
+    'kubectl --context staging describe pod web',
+    'oc --kubeconfig cfg -n staging logs web',
+  ])('takes %s for reading', async (line) => {
+    expect((await read(line)).marks).not.toContain('publish');
+  });
+
+  it.each([
+    'kubectl -n staging apply -f app.yaml',
+    'kubectl --context=staging apply -f app.yaml',
+    'kubectl -n get apply -f app.yaml',
+    'kubectl --nobody-knows x get pods',
+  ])('still takes %s for a deployment', async (line) => {
+    expect((await read(line)).marks).toContain('publish');
+  });
+
+  it.each([
+    ['kubectl get secret app', true],
+    ['kubectl -n staging get -o yaml secret app', true],
+    ['kubectl get pods,secrets', true],
+    ['oc get secret/app', true],
+    ['kubectl -n secrets get pods', false],
+    ['kubectl get pod secret-sync', false],
+  ])('says whether %s reads a Secret', async (line, reads) => {
+    expect((await read(line)).marks.includes('credential')).toBe(reads);
   });
 
   it('asks for no branch when tags alone are pushed', async () => {
