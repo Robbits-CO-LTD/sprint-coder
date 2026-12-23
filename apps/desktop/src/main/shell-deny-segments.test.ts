@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { shellDenySegments } from './shell-deny-segments';
+import { shellDenyReadings, shellDenySegments } from './shell-deny-segments';
 
 const names = (line: string, windows = false) =>
   shellDenySegments(line, windows).filter(([name]) => /(?:^|[\\/])rm(?:\.exe)?$/u.test(name!));
@@ -203,5 +203,29 @@ describe('quotes, comments and heredocs as the shell itself reads them', () => {
     expect(sure("git commit -m 'it’s'", true)).toBe(false);
     expect(sure('echo ""<#a #>; git push', true)).toBe(false);
     expect(sure('echo "a', false)).toBe(false);
+  });
+});
+
+describe('what stands in `${…}` of a POSIX shell', () => {
+  const PUSH = ['git', 'push', '--force'];
+  it.each([
+    'echo ${x:-$(git push --force)}',
+    'echo ${x:-`git push --force`}',
+    'cat ${x:-<(git push --force)}',
+    ': ${a:-${b:-$(git push --force)}}',
+    'echo "${x:-$(git push --force)}"',
+    'echo ${x:-$(ls; git push --force)}',
+    'echo ${x:- #}; git push --force',
+  ])('reads the substitution in %j', (line) => {
+    expect(shellDenySegments(line, false)).toContainEqual(PUSH);
+  });
+  it('splits no words of a text there, but the deny rules see it split too', () => {
+    expect(shellDenySegments('echo ${x// /;}', false)).toEqual([['echo', '${x// /;}']]);
+    for (const line of ['echo ${x:-a; git push --force}', 'echo ${x:-a\ngit push --force}'])
+      expect(shellDenyReadings(line, false).map((words) => words.slice(0, 3))).toContainEqual([
+        'git',
+        'push',
+        '--force}',
+      ]);
   });
 });

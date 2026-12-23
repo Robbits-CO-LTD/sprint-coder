@@ -795,20 +795,31 @@ describe('where Git sends to', () => {
       expect((await read(line, before)).marks, line).toContain('publish');
   });
 
-  it('is not put off by a commit in a reftable repository', async () => {
-    const folder = join(root, 'refs');
-    const git = (...args: string[]) =>
-      execFileSync('git', ['-C', folder, '-c', 'user.name=me', '-c', 'user.email=me@x', ...args], {
-        env: gitEnvironment(home.path),
-      });
-    mkdirSync(folder);
-    git('init', '-q', '--ref-format=reftable');
-    await new Promise((done) => setTimeout(done, 50));
-    const since = Date.now();
-    await new Promise((done) => setTimeout(done, 50));
-    git('commit', '-q', '--allow-empty', '-m', 'x');
-    expect(await readGitState(folder, gitEnvironment(home.path), since)).not.toBeNull();
-  });
+  // `git init --ref-format` came with Git 2.45.
+  const [major = 0, minor = 0] = execFileSync('git', ['--version'], { encoding: 'utf8' })
+    .match(/\d+/gu)!
+    .map(Number);
+  it.skipIf(major === 2 ? minor < 45 : major < 2)(
+    'is not put off by a commit in a reftable repository',
+    async () => {
+      const folder = join(root, 'refs');
+      const git = (...args: string[]) =>
+        execFileSync(
+          'git',
+          ['-C', folder, '-c', 'user.name=me', '-c', 'user.email=me@x', ...args],
+          {
+            env: gitEnvironment(home.path),
+          },
+        );
+      mkdirSync(folder);
+      git('init', '-q', '--ref-format=reftable');
+      await new Promise((done) => setTimeout(done, 50));
+      const since = Date.now();
+      await new Promise((done) => setTimeout(done, 50));
+      git('commit', '-q', '--allow-empty', '-m', 'x');
+      expect(await readGitState(folder, gitEnvironment(home.path), since)).not.toBeNull();
+    },
+  );
 
   it('is not stopped by the settings an ordinary command leaves', async () => {
     const before = await baseline();
@@ -986,6 +997,18 @@ describe('what the reviewer receives', () => {
       ['earlier', 5_000],
       ['current', 3_000],
     ]);
+  });
+
+  it('leaves the Goal out where not all said since fits', async () => {
+    const goal = 'バグを直して push して';
+    const materials = await read('npm test');
+    const facts = (messages: UserAuthoredMessage[]) =>
+      commandReviewFacts({ messages, goal, materials, workspaceRoots: [] });
+    const limit = said('push はしないで', 'earlier', 'l');
+    const start = said(goal, 'earlier', 'g');
+    expect(facts([start, limit, said('直して')]).goal).toBe(goal);
+    expect(facts([start, limit, said('x'.repeat(8_000))]).goal).toBeNull();
+    expect(facts(Array<UserAuthoredMessage>(100).fill(said('直して'))).goal).toBeNull();
   });
 
   it('is not asked about a command that carries a value itself', async () => {
@@ -2153,6 +2176,31 @@ describe('what a package command and a push of tags really run', () => {
   ])('still reads what %s runs', async (line, scripts) => {
     write('package.json', JSON.stringify({ scripts }));
     expect((await read(line)).marks).toContain('publish');
+  });
+
+  it.each([
+    'mv deploy.sh backup.sh',
+    'move deploy.sh backup.sh',
+    'Move-Item deploy.sh backup.sh',
+    'Rename-Item deploy.sh backup.sh',
+    'ren deploy.sh backup.sh',
+    'cp deploy.sh backup.sh',
+    'chmod +x deploy.sh',
+    'chown me deploy.sh',
+  ])('takes no script for run that %s only moves or changes', async (line) => {
+    write('deploy.sh', 'npm publish\n');
+    expect((await read(line)).marks).toEqual([]);
+  });
+
+  it.each([
+    'sh deploy.sh',
+    'chmod +x deploy.sh && ./deploy.sh',
+    'cp deploy.sh x.sh && sh x.sh',
+    'mv deploy.sh x.sh && sh x.sh',
+  ])('still doubts or reads what %s runs', async (line) => {
+    write('deploy.sh', 'npm publish\n');
+    write('x.sh', 'echo ok\n');
+    expect((await read(line)).marks.join()).toMatch(/publish|opaque/u);
   });
 
   it('reads the script alone when npm is told to run no other', async () => {

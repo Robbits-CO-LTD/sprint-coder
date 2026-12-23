@@ -88,6 +88,8 @@ const PACKAGE_MANAGERS = words('npm pnpm yarn bun');
 const PACKAGE_RUNNERS = words('npx pnpx bunx');
 /** Tools whose arguments are files to read or change, never to run. */
 const FILE_TOOLS = words('git gh eslint prettier tsc');
+/** Move a file or change what is noted of it, and run nothing in it. */
+const MOVERS = words('mv move move-item mi ren rename rename-item rni chmod chown chgrp');
 const READERS = words(
   'cat type gc get-content more less head tail bat strings xxd od hexdump base64 cp copy copy-item grep egrep rg findstr select-string sls awk sed sort nl tac curl certutil openssl jq diff',
 );
@@ -244,8 +246,15 @@ export async function readCommandMaterials(
   for (let round = 0; ; round++) {
     const current = reader();
     const materials = current.read();
-    if (current.missing.size === 0 || round === MAX_ROUNDS)
-      return { ...materials, isCurrent: () => reader().read().digest === materials.digest };
+    if (current.missing.size === 0 || round === MAX_ROUNDS) {
+      // What could not be asked may be answered the next time: no refusal of it is to be kept.
+      const passing = [...states.values()].includes(null);
+      return {
+        ...materials,
+        ...(passing ? { digest: `${materials.digest}:${unique}` } : {}),
+        isCurrent: () => reader().read().digest === materials.digest,
+      };
+    }
     const readAll = Promise.all(
       [...current.missing].map(async (folder) => {
         // What cannot be asked stays unknown, and what is not compared is nobody's.
@@ -260,7 +269,7 @@ export async function readCommandMaterials(
       // Nothing is confirmed: a repository may have been read and not yet compared.
       const cut = reader().read();
       const marks = [...new Set([...cut.marks, 'opaque' as const])].sort();
-      return { ...cut, marks, isCurrent: () => false };
+      return { ...cut, marks, digest: `${cut.digest}:${unique}`, isCurrent: () => false };
     }
   }
 }
@@ -2018,7 +2027,7 @@ class MaterialReader {
       return;
     }
     if (/[\\/]/u.test(word) || SCRIPT.test(word)) this.readProgram(word, cwds, source);
-    if (FILE_TOOLS.has(name) || READERS.has(name)) return;
+    if (FILE_TOOLS.has(name) || READERS.has(name) || MOVERS.has(name)) return;
     for (const arg of args)
       if (SCRIPT.test(arg) && !undecided(arg))
         for (const cwd of cwds ?? []) {

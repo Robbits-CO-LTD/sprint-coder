@@ -1,5 +1,6 @@
 import * as childProcess from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -41,11 +42,12 @@ beforeEach(() => {
     'https://github.com/me/app.git',
   ]);
 });
-afterEach(() => {
+afterEach(async () => {
   hung.on = false;
   hung.late = 0;
   hung.children = [];
-  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  // A Git killed by a stop may hold the folder for a moment yet.
+  await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 });
 
 const collect = async (
@@ -97,6 +99,17 @@ describe('collecting what the review reads', () => {
     expect(materials.marks).toContain('opaque');
     expect(took).toBeLessThan(1000);
     await ended();
+  });
+
+  it('gives what was cut off a digest of its own, so that no refusal of it is kept', async () => {
+    // Before anything was read and kept.
+    hung.on = true;
+    const unread = (await collect({ limitMs: 300 })).materials.digest;
+    expect((await collect({ limitMs: 300 })).materials.digest).not.toBe(unread);
+    hung.on = false;
+    const cut = () => collect({ limitMs: 1500 }, forever);
+    const first = (await cut()).materials.digest;
+    expect((await cut()).materials.digest).not.toBe(first);
   });
 
   it('reads a Git that takes 1.7 s to answer each question', async () => {

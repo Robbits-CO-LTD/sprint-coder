@@ -69,9 +69,11 @@ export function shellDenySegments(
   depth = 0,
   seen = new Set<string>(),
   onUnsure?: () => void,
+  /** Whether `${…}` of a POSIX shell is read as one word, as the shell reads it. */
+  braces = true,
 ): string[][] {
   // Nested wrappers name the same inner line many times over; once is enough.
-  const key = `${depth} ${windows} ${line}`;
+  const key = `${depth} ${windows} ${braces} ${line}`;
   if (seen.has(key)) return [];
   seen.add(key);
   const cmd = windows === 'cmd';
@@ -111,7 +113,7 @@ export function shellDenySegments(
   };
   const nested = (text: string) => {
     if (depth < 4)
-      for (const segment of shellDenySegments(text, windows, depth + 1, seen))
+      for (const segment of shellDenySegments(text, windows, depth + 1, seen, undefined, braces))
         segments.push(segment);
   };
   // `for /f %i in ('git push')` runs what is quoted; cmd keeps these quotes anywhere else.
@@ -172,7 +174,7 @@ export function shellDenySegments(
     } else if (!windows && c === '$' && line[i + 1] === '$') {
       frame.word += '$$';
       i++;
-    } else if (!windows && !frame.quote && c === '$' && /^\$\{[^\s|]/u.test(rest(i, 3))) {
+    } else if (braces && !windows && !frame.quote && c === '$' && /^\$\{[^\s|]/u.test(rest(i, 3))) {
       frame.word += '${';
       frame.braces++;
       i++;
@@ -195,7 +197,7 @@ export function shellDenySegments(
       frame.begun = true;
       // `."git" push` runs it, as `. git push` does.
       if (powerShell && frame.word === '.' && frame.words.length === 0) frame.word = '';
-    } else if (frame.braces > 0) {
+    } else if (frame.braces > 0 && !(c === '(' && /[<>]/u.test(line[i - 1] ?? ''))) {
       frame.word += c;
       if (c === '}') frame.braces--;
     } else if (powerShell && c === '<' && line[i + 1] === '#') {
@@ -345,8 +347,20 @@ export function shellDenySegments(
     });
     if (depth < 4)
       for (const { text, windows } of inner)
-        for (const segment of shellDenySegments(text, windows, depth + 1, seen))
+        for (const segment of shellDenySegments(text, windows, depth + 1, seen, undefined, braces))
           result.push(segment);
     return result;
   });
 }
+
+/**
+ * For the person's deny rules, which only ever refuse: a line with `${…}` is also read with no regard
+ * to the braces, so that nothing written between them is out of a rule's reach.
+ */
+export const shellDenyReadings = (
+  line: string,
+  windows: boolean | 'cmd' = process.platform === 'win32',
+): string[][] => [
+  ...shellDenySegments(line, windows),
+  ...(line.includes('${') ? shellDenySegments(line, windows, 0, undefined, undefined, false) : []),
+];

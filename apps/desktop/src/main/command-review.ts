@@ -130,6 +130,15 @@ function messagesForReview(words: UserWords): UserAuthoredMessage[] {
   return kept;
 }
 
+/** The Goal, only where all that was said since goes with it: any of that may limit it. */
+function goalForReview(words: UserWords): string | null {
+  const since = words.goal === null ? null : messagesSinceGoal(words);
+  const fits = since?.reduce((sum, { text }) => sum + text.length, 0);
+  return fits === undefined || fits > MAX_USER_CHARS
+    ? null
+    : plain(words.goal!.slice(0, MAX_USER_CHARS));
+}
+
 export function commandReviewFacts(input: {
   messages: readonly UserAuthoredMessage[];
   goal: string | null;
@@ -143,7 +152,7 @@ export function commandReviewFacts(input: {
       turn,
       text: plain(text),
     })),
-    goal: input.goal === null ? null : plain(input.goal.slice(0, MAX_USER_CHARS)),
+    goal: goalForReview(input),
     command: {
       line: materials.line === null ? null : masked(materials.line),
       executable: materials.executable,
