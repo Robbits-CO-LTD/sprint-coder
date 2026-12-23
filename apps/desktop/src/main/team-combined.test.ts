@@ -59,6 +59,7 @@ describe('待ちが重なる仕事', () => {
     const nudge = vi.fn();
     const watch = new TeamWorkerWatch({
       estimated: false,
+      nudged: false,
       isOverdue: () => false,
       isAwaitingAnswer: () => asking,
       nudge,

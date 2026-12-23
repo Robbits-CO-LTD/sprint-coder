@@ -920,7 +920,7 @@ export class TeamCoordinator {
   ): TeamWorkerWatch | null {
     if (executionId === undefined) return null;
     this.persistence.teamMail.restartWatch(executionId);
-    const { estimated } = this.persistence.teamMail.watchState(executionId);
+    const state = this.persistence.teamMail.watchState(executionId);
     const safely = (action: () => void) => () => {
       try {
         action();
@@ -933,7 +933,8 @@ export class TeamCoordinator {
       }
     };
     return new TeamWorkerWatch({
-      estimated,
+      estimated: state.estimated,
+      nudged: state.nudged,
       isAwaitingAnswer: () => {
         try {
           const { assigneeAgentId } = this.persistence.getTeamExecution(executionId);

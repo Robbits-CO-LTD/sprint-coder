@@ -24,10 +24,11 @@ const MINUTE = 60_000;
 const fakeClock = () =>
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] });
 
-function watch(options: { estimated?: boolean } = {}) {
+function watch(options: { estimated?: boolean; nudged?: boolean } = {}) {
   const calls = { nudge: 0, escalate: 0, resumed: 0, overdue: false };
   const target = new TeamWorkerWatch({
     estimated: options.estimated ?? false,
+    nudged: options.nudged ?? false,
     isOverdue: () => calls.overdue,
     nudge: () => (calls.nudge += 1),
     escalate: () => (calls.escalate += 1),
@@ -87,16 +88,18 @@ describe('担当の見張り', () => {
     target.stop();
   });
 
-  it('見込みのある仕事は、超過の時だけ 1 回声をかける', () => {
+  it('見込みのある仕事は超過の時だけ声をかけ、声をかけ済みなら二度としない', () => {
     fakeClock();
     const estimated = watch({ estimated: true });
     vi.advanceTimersByTime(120 * MINUTE);
     expect(estimated.calls.nudge).toBe(0);
     estimated.calls.overdue = true;
     vi.advanceTimersByTime(MINUTE);
+    const again = watch({ nudged: true });
     vi.advanceTimersByTime(300 * MINUTE);
-    expect(estimated.calls.nudge).toBe(1);
+    expect(again.calls).toMatchObject({ nudge: 0, escalate: 0 });
     estimated.target.stop();
+    again.target.stop();
   });
 });
 

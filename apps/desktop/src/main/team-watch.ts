@@ -21,12 +21,13 @@ export class TeamWorkerWatch {
   private pauses = 0;
   private commands = 0;
   private started = false;
-  private phase: 'watching' | 'nudged' | 'done' = 'watching';
+  private phase: 'watching' | 'nudged' | 'done';
   private escalated = false;
 
   constructor(
     private readonly options: {
       estimated: boolean;
+      nudged: boolean;
       isOverdue(): boolean;
       /** Leader への質問の返事を待っている間は、`TEAM_STALL_AWAIT_MS` まで数えない。 */
       isAwaitingAnswer?(): boolean;
@@ -36,6 +37,7 @@ export class TeamWorkerWatch {
       resumed(): void;
     },
   ) {
+    this.phase = options.nudged ? 'done' : 'watching';
     this.timer = setInterval(() => this.flush(), TEAM_WATCH_CHECK_MS);
     this.timer.unref?.();
     if (options.isOverdue()) this.overdue();
