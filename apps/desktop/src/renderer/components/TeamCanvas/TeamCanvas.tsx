@@ -1203,7 +1203,7 @@ function TeamHeaderOverlay({
       </button>
       <span className="team-title">{task.title}</span>
       <span className="team-badge">Team</span>
-      <span className="team-status-chip">
+      <span className="team-status-chip" title={teamHeadcountText(detail)}>
         {`${teamStateLabel(detail.team.state)} · ${teamHeadcountText(detail)}`}
         {phaseSummary !== null && (
           <span className="team-work-counts" data-testid="team-work-counts">
