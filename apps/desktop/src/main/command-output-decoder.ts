@@ -1,7 +1,9 @@
 import { execFile } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { win32 } from 'node:path';
+import { sanitizeTerminalOutput } from './ansi-sanitizer';
 import { getTrustedWindowsSystemDirectory } from './prepared-execution-image';
+import { CREDENTIAL_NAME, redactSecrets } from './secret-redactor';
 
 export type CommandOutputDecoder = Readonly<{ write(data: Buffer): string; end(): string }>;
 
@@ -14,6 +16,10 @@ export type CommandOutputDecoder = Readonly<{ write(data: Buffer): string; end()
  * valid UTF-8 are therefore always read as UTF-8, exactly as before. Only bytes that UTF-8 would
  * turn into replacement characters are read in the code page. A stream with a NUL byte is binary
  * or UTF-16; from there on it stays with the UTF-8 decoder.
+ *
+ * A two-byte character may take an ASCII letter as its second byte. After a character that was cut
+ * off, that letter can be the first of a secret, which the redactor then would not know. Such a
+ * letter is kept whenever the text from it on reads as a secret (`startsSecret`).
  */
 export function createCommandOutputDecoder(legacyEncoding?: string): CommandOutputDecoder {
   const utf8 = new StringDecoder('utf8');
@@ -22,6 +28,7 @@ export function createCommandOutputDecoder(legacyEncoding?: string): CommandOutp
   let held: Buffer = Buffer.alloc(0);
   let binary = false;
   let sawLegacy = false;
+  let checks = 0;
   const decode = (data: Buffer, final: boolean): string => {
     let text = '';
     let start = 0;
@@ -58,7 +65,24 @@ export function createCommandOutputDecoder(legacyEncoding?: string): CommandOutp
       // A UTF-8 character that was cut off, or a Latin-1 letter, must not take the ASCII letter after
       // it: that letter can be the first of a secret, which the redactor then would not know.
       const cut = !sawLegacy && data[index]! >= 0xe0 && data[index + 1]! < 0x80;
-      const character = cut ? 'invalid' : legacy(data, index);
+      let character = cut ? 'invalid' : legacy(data, index);
+      if (
+        typeof character === 'object' &&
+        character.length === 2 &&
+        data[index + 1]! < 0x80 &&
+        // A space or a character beyond ASCII next: no secret starts with this one letter.
+        !(data[index + 2]! >= 0x80 || [0x09, 0x0a, 0x0d, 0x20].includes(data[index + 2]!))
+      ) {
+        const rest = data.subarray(index + 1, index + 1 + SECRET_LOOKAHEAD);
+        // The redactor holds an unfinished line anyway, so waiting for the rest delays nothing.
+        if (!final && rest.length < SECRET_LOOKAHEAD && !rest.includes(0x0a)) {
+          held = Buffer.from(data.subarray(index));
+          return text;
+        }
+        checks += 1;
+        if (checks > MAX_SECRET_CHECKS || startsSecret(rest.toString('utf8')))
+          character = 'invalid';
+      }
       if (character === 'incomplete' && !final) {
         held = Buffer.from(data.subarray(index));
         return text;
@@ -75,6 +99,7 @@ export function createCommandOutputDecoder(legacyEncoding?: string): CommandOutp
   };
   return {
     write(data) {
+      checks = 0;
       if (binary) return utf8.write(data);
       const joined = held.length === 0 ? data : Buffer.concat([held, data]);
       if (joined.includes(0)) {
@@ -86,6 +111,19 @@ export function createCommandOutputDecoder(legacyEncoding?: string): CommandOutp
     },
     end: () => (binary ? utf8.end() : decode(held, true)),
   };
+}
+
+/** As much of a line as the redactor keeps together. */
+const SECRET_LOOKAHEAD = 4_096;
+/** Per chunk. Beyond it every such letter is kept, so hostile output cannot buy much work. */
+const MAX_SECRET_CHECKS = 256;
+const SECRET_LABEL = new RegExp(`^(?:login\\s|${CREDENTIAL_NAME})`, 'iu');
+
+/** Whether the redactor hides something in `text` that it would miss without the first letter. */
+function startsSecret(text: string): boolean {
+  const line = sanitizeTerminalOutput(text);
+  const hidden = (value: string): number => redactSecrets(value).split('[REDACTED').length;
+  return SECRET_LABEL.test(line) || hidden(line) > hidden(line.slice(1));
 }
 
 /** The valid UTF-8 characters (each beyond ASCII) that follow each other from `start`. */
@@ -144,7 +182,7 @@ function legacyDecoder(encoding: string): LegacyDecoder | undefined {
       try {
         value = decoder.decode(Uint8Array.from(bytes));
         // C1 controls are not text; a code page only maps a stray byte to them.
-        if (/^[\u0080-\u009f]$/u.test(value)) value = null;
+        if (/[\u0080-\u009f]/u.test(value)) value = null;
       } catch {
         value = null;
       }

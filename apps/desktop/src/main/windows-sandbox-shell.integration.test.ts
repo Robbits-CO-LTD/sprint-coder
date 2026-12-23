@@ -275,6 +275,29 @@ describe.skipIf(!available)('shell lines in the Windows command sandbox', () => 
     await expect(writeFile(join(second, 'node.exe'), 'x')).rejects.toThrow();
   }, 60_000);
 
+  it('keeps the copy in use when another Node is prepared', async () => {
+    const other = join(base, 'other node');
+    await cp(installation, other, { recursive: true });
+    await writeFile(join(other, 'node_modules', 'npm', 'extra.js'), '// another version');
+    const root = join(base, 'two tools');
+    configureWindowsSandboxTools(root);
+    try {
+      await mkdir(join(root, 'node-older'), { recursive: true });
+      const directories = await Promise.all(
+        [installation, other].map((from) => windowsSandboxToolsDirectory(join(from, 'node.exe'))),
+      );
+      expect(new Set(directories).size).toBe(2);
+      expect((await readdir(root)).sort()).toEqual(
+        directories.map((path) => basename(path!)).sort(),
+      );
+      for (const directory of directories)
+        for (const path of ['node.exe', 'npm.cmd', 'node_modules/npm/bin/npm-cli.js'])
+          expect(existsSync(join(directory!, path))).toBe(true);
+    } finally {
+      configureWindowsSandboxTools(tools);
+    }
+  }, 60_000);
+
   it('makes no copy of a Node the sandbox can already read', async () => {
     const readable = join(base, 'readable');
     await mkdir(readable);

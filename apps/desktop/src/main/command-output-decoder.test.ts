@@ -5,6 +5,7 @@ import {
   legacyEncodingForCodePage,
   windowsConsoleEncoding,
 } from './command-output-decoder';
+import { sanitizeTerminalOutput } from './ansi-sanitizer';
 import { createStreamingSecretRedactor } from './secret-redactor';
 
 // 用語 'node' は、コマンドレットとして認識されません。(cp932, as Windows PowerShell writes it)
@@ -87,6 +88,75 @@ describe('createCommandOutputDecoder', () => {
     const secret = `ghp_${'a1B2'.repeat(9)}`;
     const data = Buffer.concat([Buffer.from([0xe6]), Buffer.from(secret)]);
     for (const chunks of [[data], bytes(data)]) expect(decode(chunks)).toBe(`\ufffd${secret}`);
+  });
+
+  it('hides every secret after a cut-off character, whatever came before it', () => {
+    const value = 'a1B2c3D4e5F6g7H8';
+    const secrets = [
+      `password=${value}`,
+      `DB_PASSWORD: ${value}`,
+      `secret=${value} token=second-${value}`,
+      `p\u001b[0massword=${value}`,
+      `ghp_${value}${value}`,
+      `sk-ant-${value}`,
+      `AKIA${'ABCD1234'.repeat(2)}`,
+      `Bearer ${value}`,
+      `eyJ${value}.${value.repeat(60)}.${value}`,
+      `login me password ${value}`,
+    ];
+    const before = [
+      cp932,
+      Buffer.from('日本'),
+      Buffer.from('あ'),
+      Buffer.from('ascii'),
+      Buffer.of(),
+    ];
+    // Cut UTF-8 (one, two and three bytes) and cut code page characters.
+    const cuts = ['e6', 'e697', 'f09f98', 'c3', '95', '95e697'];
+    for (const encoding of ['shift_jis', 'gbk', 'big5', 'euc-kr'])
+      for (const secret of secrets)
+        for (const start of before)
+          for (const cut of cuts) {
+            const head = Buffer.concat([start, Buffer.from(cut, 'hex')]);
+            const data = Buffer.concat([head, Buffer.from(`${secret}\nnext\n`)]);
+            const near = [0, 1, 2, 3, 9].map((extra) => head.length + extra);
+            const splits = near.map((at) => [data.subarray(0, at), data.subarray(at)]);
+            for (const chunks of [[data], ...splits, bytes(data)]) {
+              const decoder = createCommandOutputDecoder(encoding);
+              const redactor = createStreamingSecretRedactor();
+              const sanitizer = sanitizeTerminalOutput.createStream();
+              const text =
+                chunks
+                  .map((chunk) => redactor.write(sanitizer.write(decoder.write(chunk))))
+                  .join('') +
+                redactor.write(sanitizer.write(decoder.end()) + sanitizer.end()) +
+                redactor.end();
+              expect(text, `${encoding} ${cut} ${secret}`).toContain('[REDACTED');
+              expect(text).not.toContain(value);
+              expect(text).not.toContain('ABCD1234');
+            }
+          }
+  });
+
+  it('keeps code page characters whose second byte is an ASCII letter', () => {
+    // 表table 予password 行spassword=1234 (the letter belongs to the character)
+    const line = Buffer.concat([
+      Buffer.from('955c', 'hex'),
+      Buffer.from('table '),
+      Buffer.from('975c', 'hex'),
+      Buffer.from('password '),
+      Buffer.from('8d73', 'hex'),
+      Buffer.from('password=1234\n'),
+    ]);
+    for (const chunks of [[line], bytes(line)])
+      expect(decode(chunks)).toBe('表table 予password 行password=1234\n');
+  });
+
+  it('stays fast on output made of such characters', () => {
+    const data = Buffer.concat(Array(40_000).fill(Buffer.from('97' + '7070', 'hex')) as Buffer[]);
+    const started = performance.now();
+    decode([data]);
+    expect(performance.now() - started).toBeLessThan(5_000);
   });
 
   it('is the plain UTF-8 decoder without a known code page', () => {

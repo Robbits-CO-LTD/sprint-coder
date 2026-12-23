@@ -31,11 +31,16 @@ type Source = Readonly<{ files: ReadonlyMap<string, string>; digest: string }>;
 let toolsRoot: string | undefined;
 const prepared = new Map<string, Promise<string | null>>();
 const held: (() => void)[] = [];
+/** Copies handed out since the app started. Another Node's preparation must leave them alone. */
+const inUse = new Set<string>();
+/** One preparation at a time: they share the folder and clear old copies out of it. */
+let queue: Promise<unknown> = Promise.resolve();
 
 /** Where the copy is kept. Until Main names a folder, sandboxed commands get none. */
 export function configureWindowsSandboxTools(root: string | undefined): void {
   toolsRoot = root;
   prepared.clear();
+  inUse.clear();
   for (const release of held.splice(0)) release();
 }
 
@@ -49,7 +54,8 @@ export async function windowsSandboxToolsDirectory(node: string | null): Promise
   const key = node ?? '';
   let pending = prepared.get(key);
   if (pending === undefined) {
-    pending = prepare(root, node).catch((error: unknown) => {
+    const turn = queue.then(() => prepare(root, node));
+    pending = turn.catch((error: unknown) => {
       secureLogger.warn(
         'Node.js could not be prepared for the command sandbox',
         { reason: error instanceof Error ? error.message : String(error) },
@@ -57,6 +63,7 @@ export async function windowsSandboxToolsDirectory(node: string | null): Promise
       );
       return null;
     });
+    queue = pending;
     prepared.set(key, pending);
   }
   return pending;
@@ -74,7 +81,8 @@ async function prepare(root: string, node: string | null): Promise<string | null
   let directory: string | undefined;
   for (const entry of entries) {
     if (entry !== name && !entry.startsWith(`${name}-`)) {
-      // An older copy, or one left half made. Another app instance may still use it.
+      // An older copy, or one left half made.
+      if (inUse.has(join(root, entry))) continue;
       await rm(join(root, entry), { recursive: true, force: true }).catch(() => undefined);
       continue;
     }
@@ -83,7 +91,8 @@ async function prepare(root: string, node: string | null): Promise<string | null
       () => false,
     );
     if (matches && directory === undefined) directory = join(root, entry);
-    else await rm(join(root, entry), { recursive: true, force: true }).catch(() => undefined);
+    else if (!inUse.has(join(root, entry)))
+      await rm(join(root, entry), { recursive: true, force: true }).catch(() => undefined);
   }
   if (directory === undefined) {
     const temporary = join(root, `tmp-${randomUUID()}`);
@@ -101,6 +110,7 @@ async function prepare(root: string, node: string | null): Promise<string | null
     throw new Error('The copied Node.js changed');
   }
   held.push(image.release);
+  inUse.add(directory);
   return directory;
 }
 
