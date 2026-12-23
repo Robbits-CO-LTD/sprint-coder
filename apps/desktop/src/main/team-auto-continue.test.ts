@@ -126,6 +126,7 @@ function settle(
   t: Team,
   work: Work,
   to: 'completed' | 'failed' | 'waiting_resume' = 'completed',
+  reason = 'test',
 ) {
   persistence.createTeamMessage({
     teamId: t.teamId,
@@ -139,7 +140,7 @@ function settle(
     attemptId: work.attemptId,
     to: to === 'completed' ? 'completed' : 'failed',
     now: now(),
-    ...(to === 'completed' ? {} : { terminalReason: 'test' }),
+    ...(to === 'completed' ? {} : { terminalReason: reason }),
   });
   persistence.transitionTeamExecution({ executionId: work.executionId, to, now: now() });
 }
@@ -1222,7 +1223,14 @@ if (runsWithElectronAbi)
       ['計画', IPC_CHANNELS.teamsResumeMission, 'resumeMission', { missionId: 'm' }],
       ['作業', IPC_CHANNELS.teamsResumeExecution, 'resumeExecution', { executionId: 'e' }],
       [
+        '上限で止まった作業',
+        IPC_CHANNELS.teamsContinuePastLimit,
+        'continuePastLimit',
+        { executionId: null, expectedRevision: 1 },
+      ],
+      [
         '取り込み',
+
         IPC_CHANNELS.teamsResumeExecutionIntegration,
         'resumeExecutionIntegration',
         { executionId: 'e' },
@@ -1340,6 +1348,26 @@ if (runsWithElectronAbi)
       expect(persistence.getTask(t.taskId).goalState?.status).toBe('waiting');
     });
 
+    it.each(['limit_work_tokens', 'limit_team_tool_calls', 'repeated_operation'])(
+      '上限で止まった作業だけが残る時は始めず、ほかの結果があれば始める（%s）',
+      async (reason) => {
+        fakeTimers();
+        const persistence = openPersistence();
+        const t = team(persistence);
+        const h = routerFor(persistence);
+        userTurn(persistence, t.taskId);
+        settle(persistence, t, running(persistence, t), 'waiting_resume', reason);
+        h.auto.refresh(t.taskId);
+        await wait(120_000);
+        expect(wakes(h)).toBe(0);
+        expect(h.auto.state(t.taskId)).toMatchObject({ view: 'idle' });
+        settle(persistence, t, running(persistence, t, 1));
+        h.auto.refresh(t.taskId);
+        await wait();
+        expect(wakes(h)).toBe(1);
+      },
+    );
+
     describe('Goal の続きは、担当が片付くまで待つ', () => {
       /** Goal の Turn を、次の作業を残して終える。 */
       const finishGoalTurn = (h: ReturnType<typeof routerFor>, t: Team, turnId: string, n = 1) => {
@@ -1405,6 +1433,26 @@ if (runsWithElectronAbi)
         await wait(120_000);
         expect(wakes(h)).toBe(1);
       });
+
+      it.each(['先に止まった', '後から止まった'])(
+        '上限で止まった作業だけが残る間は続けず、ほかの作業が片付けば続ける（%s）',
+        async (order) => {
+          const { persistence, t, h, turnId } = start();
+          const work = running(persistence, t);
+          const stop = () => settle(persistence, t, work, 'waiting_resume', 'limit_work_tokens');
+          if (order === '先に止まった') stop();
+          finishGoalTurn(h, t, turnId);
+          if (order === '後から止まった') stop();
+          h.auto.refresh(t.taskId);
+          await wait(120_000);
+          expect(wakes(h)).toBe(0);
+          expect(goalRow(persistence, t.taskId).goal_auto_turns).toBe(0);
+          settle(persistence, t, running(persistence, t, 1));
+          h.auto.refresh(t.taskId);
+          await wait();
+          expect(wakes(h)).toBe(1);
+        },
+      );
 
       it('続きの Turn には、片付いた作業の案内と Team の道具が渡る', async () => {
         const { persistence, t, h, turnId } = start();

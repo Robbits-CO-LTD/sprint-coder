@@ -26,6 +26,8 @@ import { COMPOSER, composerField, watchWriting } from '../../lib/stage-writing';
 import type { WritingWatch } from '../../lib/stage-writing';
 import { trustedPersistentOutcomes } from '../../lib/persistent-outcome';
 import { canStopAllTeamWork } from '../../lib/team-progress';
+import { limitStop } from '../../lib/team-limit-text';
+import { TeamLimitNotice, TeamLimitNotices, hasLimitNotices } from '../TeamLimitNotice';
 import { useTheme } from '../../lib/theme';
 import type { ApprovalSummary } from '../../types/sprint-coder';
 
@@ -263,6 +265,21 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
     [onOpenTeam, resumeTeamExecutionIntegration, resumeTeamMission, taskId],
   );
 
+  const stopTeamWorker = useAppStore((s) => s.stopTeamWorker);
+  const stopWorker = useCallback(
+    (workerId: string) => void stopTeamWorker(taskId, workerId),
+    [stopTeamWorker, taskId],
+  );
+  const limitNoticeFor = useCallback(
+    (executionId: string) => {
+      const execution = team?.executions.find(({ id }) => id === executionId);
+      return team == null || execution === undefined || limitStop(execution) === null ? null : (
+        <TeamLimitNotice taskId={taskId} team={team} execution={execution} />
+      );
+    },
+    [taskId, team],
+  );
+
   // The same stops the conversation and the Team views use: the whole Team when there is one, the
   // Task's own Turn otherwise.
   const canStop =
@@ -305,6 +322,13 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
       team={team ?? null}
       request={request}
       onResumeJob={team != null ? resumeJob : undefined}
+      limitNotice={
+        team != null && hasLimitNotices(team) ? (
+          <TeamLimitNotices taskId={taskId} team={team} />
+        ) : null
+      }
+      limitNoticeFor={team != null ? limitNoticeFor : undefined}
+      onStopWorker={team != null ? stopWorker : undefined}
       approvals={pending}
       resolving={resolving}
       onDecision={(approvalId, decision, userInputSelection, grantScope) =>

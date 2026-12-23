@@ -106,7 +106,7 @@ export type GraphStepInterruption = Readonly<{
   generation: number;
   reservationId: string;
   attemptId: string;
-  outcome: 'failed' | 'canceled';
+  outcome: 'failed' | 'canceled' | 'interrupted';
   reason: string;
   confirmation: { kind: 'attempt-stopped'; attemptId: string } | { kind: 'unconfirmed' };
   now: string;

@@ -98,6 +98,8 @@ function fakeCoordinator(overrides: Partial<TeamCoordinator> = {}): TeamCoordina
     quietWorkers: vi.fn(() => []),
     stopWorker: vi.fn(async () => ({ id: 'worker-1', state: 'stopped' }) as never),
     workspaceWriteLimits: null,
+    runWorkerTool: (_workerId: string, action: () => Promise<unknown>) => action(),
+    teamLimitNotice: () => null,
     ...overrides,
   } as unknown as TeamCoordinator;
 }

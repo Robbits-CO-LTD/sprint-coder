@@ -282,7 +282,11 @@ function WorkerNodeCard({
               )}
           </div>
         )}
-        <WorkerQuietNotice worker={worker} />
+        <WorkerQuietNotice
+          worker={worker}
+          onStop={() => onStop(workerId)}
+          stopDisabled={!canStop}
+        />
         {thread.length === 0 && worker.liveOutput === '' && worker.state !== 'busy' && (
           <p className="w-empty">
             {worker.state === 'done'

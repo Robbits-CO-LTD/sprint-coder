@@ -33,5 +33,6 @@ export function teamAutoContinueGuidance(outcomes: readonly Outcome[], working =
     '- 元の依頼に無い作業を足さない。',
     '- 取り消せない操作と、本人だけが決められることは、聞いて終える。',
     '- 再開待ちは、割り当て直さず`team_resume_execution`か`team_resume_mission`で続きから再開する。できない時は、理由と画面での再開を案内して終える。',
+    '- 使う量の上限か、同じ操作の繰り返しで止まった作業は、利用者が画面で「上げて続ける」か「続ける」を押すまで続けられない。割り当て直さず、そのことを伝える。',
   ].join('\n');
 }

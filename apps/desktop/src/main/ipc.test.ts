@@ -103,6 +103,9 @@ import {
   teamResumeMissionInputSchema,
   teamResumeExecutionInputSchema,
   teamResumeExecutionIntegrationInputSchema,
+  teamContinuePastLimitInputSchema,
+  teamEndAtLimitInputSchema,
+  teamSwitchLimitRuleInputSchema,
   teamRetainedWorktreeRefSchema,
   teamRetainedWorktreeListInputSchema,
   teamPolicySchema,
@@ -190,6 +193,7 @@ import {
   AcceptanceEvidenceMissingError,
   ImageAttachmentAcceptanceError,
   ImageAttachmentLimitError,
+  TeamConflictError,
 } from './persistence';
 import {
   buildImageAttachmentSelectionIdentity,
@@ -4571,6 +4575,9 @@ describe('Main image attachment dispatch boundary', () => {
       const router = Object.create(IpcRouter.prototype) as Record<string, unknown>;
       Object.assign(router, {
         managedWorkerTurn: new Map(),
+        teamCoordinator: {
+          runWorkerTool: (_id: string, action: () => Promise<unknown>) => action(),
+        },
         managedWorkerCall: new Map(),
         managedCodingHarness: { broker },
         cliTeamWorkerRuntime: {
@@ -4610,6 +4617,35 @@ describe('Main image attachment dispatch boundary', () => {
         approvals[index]!({ decision: 'allow', reason: 'test_allow', beforeExecute: () => true });
       return { router, broker, catalog, execute, approvals, call, allow };
     }
+
+    it('古い画面からの Team の操作は、状態が変わっていたと伝える', () => {
+      expect(toPublicError(new TeamConflictError())).toMatchObject({
+        code: 'OPERATION_CONFLICT',
+        userMessage: expect.stringContaining('先に変わっていました'),
+      });
+    });
+
+    it('担当の道具は、名前と引数を付けて Team の見張りを通し、Leader の道具は通さない', async () => {
+      const runWorkerTool = vi.fn((_id: string, action: () => Promise<unknown>) => action());
+      const router = Object.create(IpcRouter.prototype) as Record<string, unknown>;
+      Object.assign(router, {
+        managedWorkerTurn: new Map([['runtime-worker', { workerId: 'worker-1' }]]),
+        teamCoordinator: { runWorkerTool },
+        dispatchManagedRuntimeTool: async () => ({ content: 'a' }),
+      });
+      const { cliTeam } = createHandlers.call(router) as unknown as {
+        cliTeam(...args: unknown[]): Promise<unknown>;
+      };
+      const request = { callId: 'c', toolName: 'read_file', arguments: { path: 'a.ts' } };
+      const { signal } = new AbortController();
+      await expect(cliTeam('task-1', 'runtime-worker', request, signal)).resolves.toEqual({
+        content: 'a',
+      });
+      await cliTeam('task-1', 'leader-turn', request, signal);
+      expect(runWorkerTool.mock.calls).toEqual([
+        ['worker-1', expect.any(Function), { name: 'read_file', input: { path: 'a.ts' } }],
+      ]);
+    });
 
     it('gives the command tool only to a CLI Worker the Leader marked, with the Team cursors on', async () => {
       const registry = new ToolRegistry();
@@ -9729,6 +9765,9 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.teamsResumeMission]: teamResumeMissionInputSchema,
   [IPC_CHANNELS.teamsResumeExecution]: teamResumeExecutionInputSchema,
   [IPC_CHANNELS.teamsResumeExecutionIntegration]: teamResumeExecutionIntegrationInputSchema,
+  [IPC_CHANNELS.teamsContinuePastLimit]: teamContinuePastLimitInputSchema,
+  [IPC_CHANNELS.teamsEndAtLimit]: teamEndAtLimitInputSchema,
+  [IPC_CHANNELS.teamsSwitchLimitRule]: teamSwitchLimitRuleInputSchema,
   [IPC_CHANNELS.teamsListRetainedWorktrees]: teamRetainedWorktreeListInputSchema,
   [IPC_CHANNELS.teamsInspectRetainedWorktree]: teamRetainedWorktreeRefSchema,
   [IPC_CHANNELS.teamsOpenRetainedWorktree]: teamRetainedWorktreeRefSchema,

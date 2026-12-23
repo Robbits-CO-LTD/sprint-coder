@@ -574,6 +574,8 @@ export const teamPolicyUpdateInputSchema = z
     taskId: idSchema,
     policy: teamPolicySchema,
     expectedRevision: z.number().int().nonnegative(),
+    /** 「上限を決めない」から「決める」に変える時、これまでに使った分も上限に含める。省くと含めない。 */
+    countPastUsage: z.boolean().optional(),
   })
   .strict();
 export type TeamPolicyUpdateInput = z.infer<typeof teamPolicyUpdateInputSchema>;
@@ -661,6 +663,84 @@ export const teamBudgetStatusSchema = z
   })
   .strict();
 export type TeamBudgetStatus = z.infer<typeof teamBudgetStatusSchema>;
+
+export const teamLimitKindSchema = z.enum(['tokens', 'toolCalls', 'costCents']);
+export type TeamLimitKind = z.infer<typeof teamLimitKindSchema>;
+/** `tokens` は上限用の量（再利用された入力は 1/10 で数える）。 */
+export const teamLimitAmountsSchema = z
+  .object({
+    tokens: z.number().int().nonnegative(),
+    toolCalls: z.number().int().nonnegative(),
+    costCents: z.number().int().nonnegative(),
+  })
+  .strict();
+export type TeamLimitAmounts = z.infer<typeof teamLimitAmountsSchema>;
+
+/** Team の合計の上限。 */
+export const teamLimitsSchema = z
+  .object({
+    /** 1 は前の数え方（時間でも止まり、量は見積り）。2 は使った量で止め、時間では止めない。 */
+    rule: z.union([z.literal(1), z.literal(2)]),
+    /** 上限を決めているか。`false` なら、量は見せるだけ。 */
+    bounded: z.boolean(),
+    used: teamLimitAmountsSchema,
+    limit: teamLimitAmountsSchema,
+    /** 作業 1 件の、最初の上限。 */
+    workLimit: teamLimitAmountsSchema,
+    /** 量の分からない作業がある。`used` は「少なくともこれだけ」。 */
+    incomplete: z.boolean(),
+    /**
+     * 合計の上限に届いている時。順番待ちの作業は始まらず、`queueReason` が `budget` になる。
+     * rule 1 では上げられないので、`raiseTo` は `null`（切り替えるか、上限を決めないようにする）。
+     */
+    reached: z
+      .object({
+        kinds: z.array(teamLimitKindSchema),
+        raiseTo: teamLimitAmountsSchema.nullable(),
+        /** 上げると始まる、順番待ちの作業の数。 */
+        waitingExecutions: z.number().int().nonnegative(),
+      })
+      .strict()
+      .nullable(),
+    /** 合計の上限で途中で止まっていて、`continuePastLimit` で続く作業の数。 */
+    stoppedExecutions: z.number().int().nonnegative(),
+    /** rule 1 の Team だけ。切り替えた時の上限と、今の時間の上限。 */
+    switchTo: z
+      .object({
+        limit: teamLimitAmountsSchema,
+        workLimit: teamLimitAmountsSchema,
+        currentTimeMs: z.number().int().nonnegative(),
+        currentWorkTimeMs: z.number().int().nonnegative(),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+export type TeamLimits = z.infer<typeof teamLimitsSchema>;
+
+/** 作業 1 件の量と上限。やり直し・再開・指示の変更は同じ 1 件、計画では 1 工程が 1 件。 */
+export const teamExecutionLimitSchema = z
+  .object({
+    used: teamLimitAmountsSchema,
+    limit: teamLimitAmountsSchema,
+    incomplete: z.boolean(),
+    /** 使う量の上限か、同じ操作の繰り返しで止まり、利用者を待っている。 */
+    stopped: z
+      .object({
+        /** `team` は合計の上限。続けるのは Team の `continuePastLimit`（`executionId: null`）。 */
+        scope: z.enum(['work', 'team']),
+        /** `repeat` は同じ操作の繰り返し。上限は関係なく、`continuePastLimit` で上げずに続ける。 */
+        kind: z.enum([...teamLimitKindSchema.options, 'repeat']),
+        /** `work` で「上げて続ける」を押した後の上限。上げなくても続けられる時は、今の上限と同じ。 */
+        raiseTo: teamLimitAmountsSchema,
+        /** 今は続けられない理由。`null` なら押せる。 */
+        blockedReason: z.string().min(1).max(500).nullable(),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+export type TeamExecutionLimit = z.infer<typeof teamExecutionLimitSchema>;
 
 /** One step of a Worker's work log — a tool call or a file change, as the Worker reported it. */
 export const workerActivityEntrySchema = z
@@ -1031,6 +1111,8 @@ export const teamExecutionSummarySchema = z
       )
       .max(PROJECT_FOLDER_LIMIT)
       .optional(),
+    /** 使った量で止める Team にある。前の数え方の Team では、繰り返しで止まっている間だけ。 */
+    limit: teamExecutionLimitSchema.optional(),
     assignedAt: timestampSchema,
     queuedAt: timestampSchema.nullable(),
     startedAt: timestampSchema.nullable(),
@@ -1211,6 +1293,30 @@ export const teamResumeExecutionInputSchema = z
   .object({ taskId: idSchema, executionId: idSchema })
   .strict();
 export type TeamResumeExecutionInput = z.infer<typeof teamResumeExecutionInputSchema>;
+/**
+ * 「上げて続ける」。`executionId` は 1 件の上限で止まった作業、`null` は Team の合計。画面に見せていた
+ * Team の `revision` を渡すので、二度押しても上がるのは 1 回だけ。
+ */
+export const teamContinuePastLimitInputSchema = z
+  .object({
+    taskId: idSchema,
+    executionId: idSchema.nullable(),
+    expectedRevision: z.number().int().nonnegative(),
+    /** 指示を変えて続ける時の、新しい指示。作業 1 件の時だけ。 */
+    instruction: z.string().trim().min(1).max(100_000).optional(),
+  })
+  .strict();
+export type TeamContinuePastLimitInput = z.infer<typeof teamContinuePastLimitInputSchema>;
+/** 「ここで終える」。上限で止まった作業を取り消す。変更は、残った作業場所の一覧に残る。 */
+export const teamEndAtLimitInputSchema = z
+  .object({ taskId: idSchema, executionId: idSchema })
+  .strict();
+export type TeamEndAtLimitInput = z.infer<typeof teamEndAtLimitInputSchema>;
+/** 前の数え方の Team を、使った量で止める形に切り替える。戻す操作は無い。 */
+export const teamSwitchLimitRuleInputSchema = z
+  .object({ taskId: idSchema, expectedRevision: z.number().int().nonnegative() })
+  .strict();
+export type TeamSwitchLimitRuleInput = z.infer<typeof teamSwitchLimitRuleInputSchema>;
 
 /** The most retained worktrees one listing returns; `total` still counts every one (issue #544). */
 export const TEAM_RETAINED_WORKTREE_LIST_LIMIT = 200;
@@ -1457,6 +1563,8 @@ export const teamDetailSchema = z
     missions: z.array(teamMissionSummarySchema),
     activities: z.array(teamActivitySummarySchema),
     budgets: z.array(teamBudgetStatusSchema),
+    /** Main はいつも入れる。担当や Manager に見せる物では省く。 */
+    limits: teamLimitsSchema.optional(),
   })
   .strict();
 export type TeamDetail = z.infer<typeof teamDetailSchema>;
@@ -1644,6 +1752,7 @@ export const teamDetailPatchSchema = z
     missions: teamCollectionPatchSchema(teamMissionSummarySchema).optional(),
     activities: teamCollectionPatchSchema(teamActivitySummarySchema).optional(),
     budgets: z.array(teamBudgetStatusSchema).optional(),
+    limits: teamLimitsSchema.optional(),
   })
   .strict();
 export type TeamDetailPatch = z.infer<typeof teamDetailPatchSchema>;
@@ -1732,6 +1841,7 @@ export function diffTeamDetail(base: TeamDetail, next: TeamDetail): TeamDetailPa
     detail.activities,
   ]);
   if (!collections.every(hasUniqueIds)) return null;
+  if (base.limits !== undefined && next.limits === undefined) return null;
   const patch: TeamDetailPatch = {};
   if (!sameJson(base.team, next.team)) patch.team = next.team;
   const workers = diffCollection(
@@ -1756,6 +1866,7 @@ export function diffTeamDetail(base: TeamDetail, next: TeamDetail): TeamDetailPa
   const activities = diffCollection(base.activities, next.activities);
   if (activities !== undefined) patch.activities = activities;
   if (!sameJson(base.budgets, next.budgets)) patch.budgets = next.budgets;
+  if (next.limits !== undefined && !sameJson(base.limits, next.limits)) patch.limits = next.limits;
   return patch;
 }
 
@@ -1826,6 +1937,7 @@ export function applyTeamDetailPatch(base: TeamDetail, patch: TeamDetailPatch): 
       return { ...fields, liveOutput };
     });
   }
+  const limits = patch.limits ?? base.limits;
   return {
     team: patch.team ?? base.team,
     workers,
@@ -1834,6 +1946,7 @@ export function applyTeamDetailPatch(base: TeamDetail, patch: TeamDetailPatch): 
     missions: applyCollection(base.missions, patch.missions),
     activities: applyCollection(base.activities, patch.activities),
     budgets: patch.budgets ?? base.budgets,
+    ...(limits === undefined ? {} : { limits }),
   };
 }
 
@@ -5888,6 +6001,9 @@ export interface SprintCoderApi {
     resumeMission(input: TeamResumeMissionInput): Promise<TeamMissionSummary>;
     resumeExecution(input: TeamResumeExecutionInput): Promise<TeamDetail>;
     resumeExecutionIntegration(input: TeamResumeExecutionIntegrationInput): Promise<TeamDetail>;
+    continuePastLimit(input: TeamContinuePastLimitInput): Promise<TeamDetail>;
+    endAtLimit(input: TeamEndAtLimitInput): Promise<TeamDetail>;
+    switchLimitRule(input: TeamSwitchLimitRuleInput): Promise<TeamDetail>;
     /** Worktrees Team Workers left on disk for this Task (issue #544). */
     listRetainedWorktrees(
       taskId: string,
@@ -6209,6 +6325,9 @@ export const IPC_CHANNELS = {
   teamsResumeMission: 'sprint-coder:teams:resume-mission',
   teamsResumeExecution: 'sprint-coder:teams:resume-execution',
   teamsResumeExecutionIntegration: 'sprint-coder:teams:resume-execution-integration',
+  teamsContinuePastLimit: 'sprint-coder:teams:continue-past-limit',
+  teamsEndAtLimit: 'sprint-coder:teams:end-at-limit',
+  teamsSwitchLimitRule: 'sprint-coder:teams:switch-limit-rule',
   teamsListRetainedWorktrees: 'sprint-coder:teams:list-retained-worktrees',
   teamsInspectRetainedWorktree: 'sprint-coder:teams:inspect-retained-worktree',
   teamsOpenRetainedWorktree: 'sprint-coder:teams:open-retained-worktree',

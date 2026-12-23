@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, KeyboardEvent, RefObject } from 'react';
+import type { CSSProperties, KeyboardEvent, ReactNode, RefObject } from 'react';
 import './live-stage.css';
 import { ApprovalCard } from '../ApprovalCard';
 import { StageCanvas } from './StageCanvas';
@@ -59,6 +59,7 @@ import type { PendingFollowUp } from '../../lib/live-stage-view';
 import {
   QUIET_TURN_ANNOUNCEMENT,
   QUIET_WORKER_ANNOUNCEMENT,
+  isStalled,
   quietMinutes,
   quietSinceText,
   quietTurnText,
@@ -125,6 +126,12 @@ export type LiveStageProps = {
   request?: StageRequest | null | undefined;
   /** Resume a job that waits for a person. Without it the picture offers no resume. */
   onResumeJob?: ((resume: StageNodeResume & { how: StageResumeHow }) => void) | undefined;
+  /** 30 分動きの無い担当を止める。無ければ、その知らせにボタンを出さない。 */
+  onStopWorker?: ((workerId: string) => void) | undefined;
+  /** 上限のことで人を待っている物の知らせ。ほかの知らせと同じ帯に出す。 */
+  limitNotice?: ReactNode;
+  /** 上限で止まった作業 1 件の知らせ。止まっていなければ null。選んだ工程の詳細に出す。 */
+  limitNoticeFor?: ((executionId: string) => ReactNode) | undefined;
   /**
    * How the app's own continuation of Team work stands, while the Leader has no Turn going on:
    * about to begin, or held back until a person says so. The stage shows the conversation's own
@@ -262,7 +269,7 @@ function measureStage(root: HTMLElement): StageGeometry {
 }
 
 export function LiveStage(props: LiveStageProps) {
-  const { theme, motion, onBack } = props;
+  const { theme, motion, onBack, limitNotice } = props;
   // The picture and the rows are the same lanes in the same order.
   // Work the app is about to go on with, or would have, is not shown as over.
   const noticeView =
@@ -385,7 +392,7 @@ export function LiveStage(props: LiveStageProps) {
         measure={measure}
       />
       <div className="ls-ui">
-        {(hasError || stale || noticeView !== null) && (
+        {(hasError || stale || noticeView !== null || limitNotice != null) && (
           // Above the picture the bars lie over its foot: a bar in the flow would move every box.
           <div className={`ls-bars${overPicture ? ' is-over-picture' : ''}`}>
             {noticeView !== null && (
@@ -396,6 +403,7 @@ export function LiveStage(props: LiveStageProps) {
                 buttonClassName="ls-btn"
               />
             )}
+            {limitNotice}
             {stale && (
               <div
                 className={`ls-error is-stale${overPicture ? ' is-over-picture' : ''}`}
@@ -549,6 +557,8 @@ function FlowView({
   onBack,
   onOpenTeam,
   onResumeJob,
+  limitNoticeFor,
+  onStopWorker,
   now,
   small,
   onLayout,
@@ -623,12 +633,22 @@ function FlowView({
             ? { lane, since }
             : longest;
         }, null);
+  // 30 分動きの無い担当は、同じ知らせの中から止められる。
+  const stallStop =
+    quietest !== null &&
+    quietest.lane.role !== 'leader' &&
+    onStopWorker !== undefined &&
+    isStalled(quietMinutes(quietest.since, now));
   const quietNotice =
     quietest === null
       ? null
       : quietest.lane.role === 'leader'
         ? quietTurnText(quietMinutes(quietest.since, now))
-        : quietWorkerElsewhereText(quietest.lane.name, quietMinutes(quietest.since, now));
+        : quietWorkerElsewhereText(
+            quietest.lane.name,
+            quietMinutes(quietest.since, now),
+            stallStop,
+          );
   const active = stage.lanes.length > 1 && ended === null ? activeLanesText(stage) : '';
   const gone = stage.artifacts.filter(({ deleted }) => deleted === true).length;
   const announcement =
@@ -861,6 +881,17 @@ function FlowView({
       {quietNotice !== null && mode === 'time' && (
         <p className="ls-quiet-bar" role="note" data-testid="live-stage-quiet">
           {quietNotice}
+          {stallStop && quietest !== null && (
+            <button
+              type="button"
+              className="ls-btn"
+              data-testid="live-stage-quiet-stop"
+              aria-label={`${quietest.lane.name}を止める`}
+              onClick={() => onStopWorker?.(quietest.lane.id)}
+            >
+              止める
+            </button>
+          )}
         </p>
       )}
       <div className="ls-flow">
@@ -886,6 +917,11 @@ function FlowView({
                   : (_node, resume) => onResumeJob(resume)
               }
               resumeWord={resumeWord}
+              nodeNotice={
+                limitNoticeFor === undefined || ended !== null
+                  ? undefined
+                  : ({ resume }) => (resume === null ? null : limitNoticeFor(resume.executionId))
+              }
               detailContainer={slot}
               coverRight={cover}
               lead={modes}

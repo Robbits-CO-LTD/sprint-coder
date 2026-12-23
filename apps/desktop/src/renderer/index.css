@@ -5048,6 +5048,139 @@ button.composer-permission-chip[aria-expanded='true'] {
   font-size: 12px;
   color: var(--text-secondary);
 }
+/* 上限か、同じ操作の繰り返しで止まった作業の知らせ（TeamLimitNotice.tsx）。担当のカード、Team の
+   一覧、進行画面の帯が同じ箱を使う。状態は文で伝え、色は左の線だけ。動きは付けない。 */
+.limit-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 4px 0;
+  padding: 9px 11px;
+  border: 1px solid var(--hairline-strong);
+  border-left: 3px solid var(--warning);
+  border-radius: var(--r-sm);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.55;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.limit-notice p {
+  margin: 0;
+}
+.limit-notice .limit-notice-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+.limit-notice .limit-notice-who {
+  margin-right: 8px;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.limit-notice .limit-notice-text {
+  color: var(--text-secondary);
+}
+.limit-notice .limit-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.limit-notice .limit-notice-btn {
+  min-height: 28px;
+  padding: 4px 11px;
+  border: 1px solid var(--hairline-hover);
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.limit-notice .limit-notice-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.limit-notice .limit-notice-btn.is-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.limit-notice .limit-notice-btn.is-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+.limit-notice .limit-notice-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.limit-notice .limit-notice-btn:focus-visible,
+.limit-notice textarea:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.limit-notice-form {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.limit-notice-form label {
+  color: var(--text-secondary);
+}
+.limit-notice-form textarea {
+  width: 100%;
+  min-height: 64px;
+  padding: 6px 8px;
+  border: 1px solid var(--hairline-hover);
+  border-radius: var(--r-sm);
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font: inherit;
+  resize: vertical;
+}
+.limit-rule-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+}
+.limit-rule-lines > div {
+  display: flex;
+  gap: 8px;
+}
+.limit-rule-lines dt {
+  flex: none;
+  width: 6.5em;
+  color: var(--text-secondary);
+}
+.limit-rule-lines dd {
+  min-width: 0;
+  margin: 0;
+}
+/* Team の合計の知らせ。Canvas では見出しの下に重ね、一覧では流れの中に置く。 */
+.team-limit-banner:empty {
+  display: none;
+}
+.team-canvas > .team-limit-banner {
+  position: absolute;
+  top: 58px;
+  left: 50%;
+  z-index: 6;
+  width: min(560px, calc(100% - 32px));
+  transform: translateX(-50%);
+  box-shadow: var(--shadow-2);
+}
+.team-list-view > .team-limit-banner {
+  flex: none;
+  width: min(720px, calc(100% - 32px));
+  margin: 8px auto 0;
+}
+.team-limit-banner > .limit-notice {
+  margin: 0;
+}
 .team-exec-canvas {
   flex: none;
   padding: 7px 15px;
@@ -5487,6 +5620,10 @@ button.composer-permission-chip[aria-expanded='true'] {
   overscroll-behavior: contain;
   border-bottom: 1px solid var(--hairline);
   background: color-mix(in srgb, var(--warning) 4%, transparent);
+}
+/* 上限の知らせは、ボタンまで送らずに見える高さにする。 */
+.w-attention:has(.limit-notice) {
+  max-height: 250px;
 }
 .w-footer {
   position: relative;
@@ -6257,6 +6394,49 @@ button.composer-permission-chip[aria-expanded='true'] {
   flex: 1;
   margin: 0;
   font-size: 16px;
+  font-weight: 600;
+}
+/* 上限の数字と、使った量。狭い窓では、文字を折り返す。 */
+.team-policy-limits {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.team-policy-limits caption {
+  padding-bottom: 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-align: left;
+}
+.team-policy-limits th,
+.team-policy-limits td {
+  padding: 5px 8px 5px 0;
+  border-bottom: 1px solid var(--hairline);
+  font-weight: 400;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.team-policy-limits thead th {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.team-policy-limits tbody th {
+  color: var(--text-secondary);
+}
+.team-policy-switch {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-sm);
+  font-size: 12.5px;
+}
+.team-policy-switch strong {
+  color: var(--text-primary);
   font-weight: 600;
 }
 .team-policy-actions {

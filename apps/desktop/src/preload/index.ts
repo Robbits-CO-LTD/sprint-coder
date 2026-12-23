@@ -167,6 +167,9 @@ import {
   teamHireWorkerInputSchema,
   teamMissionSummarySchema,
   teamResumeMissionInputSchema,
+  teamContinuePastLimitInputSchema,
+  teamEndAtLimitInputSchema,
+  teamSwitchLimitRuleInputSchema,
   teamResumeExecutionInputSchema,
   teamResumeExecutionIntegrationInputSchema,
   teamRetainedWorktreeInspectionSchema,
@@ -750,6 +753,22 @@ const api: SprintCoderApi = {
       invoke(
         IPC_CHANNELS.teamsResumeExecutionIntegration,
         teamResumeExecutionIntegrationInputSchema,
+        teamDetailSchema,
+        input,
+      ),
+    continuePastLimit: (input) =>
+      invoke(
+        IPC_CHANNELS.teamsContinuePastLimit,
+        teamContinuePastLimitInputSchema,
+        teamDetailSchema,
+        input,
+      ),
+    endAtLimit: (input) =>
+      invoke(IPC_CHANNELS.teamsEndAtLimit, teamEndAtLimitInputSchema, teamDetailSchema, input),
+    switchLimitRule: (input) =>
+      invoke(
+        IPC_CHANNELS.teamsSwitchLimitRule,
+        teamSwitchLimitRuleInputSchema,
         teamDetailSchema,
         input,
       ),

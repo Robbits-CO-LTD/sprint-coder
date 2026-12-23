@@ -851,10 +851,12 @@ async function executeWaitReports(
         ...(requesterAgentId === undefined ? {} : { requesterAgentId }),
       });
     if (!waiting || Date.now() >= deadline) {
+      const limitNotice = coordinator.teamLimitNotice(taskId);
       const result = {
         ok: true,
         reports: [],
         ...quietWorkersNotice(coordinator, taskId, options),
+        ...(limitNotice === null ? {} : { limitNotice }),
       };
       // 反応の無い担当や、席が空くのを待つ担当だけなら、待っても進まないかもしれない。回数の上限を残す。
       if (waiting && coordinator.hasRespondingWorkers(taskId, requesterAgentId))
@@ -989,6 +991,19 @@ export async function executeTeamTool(
   toolName: string,
   args: unknown,
   options: ExecuteTeamToolOptions = {},
+): Promise<unknown> {
+  const run = () => runTeamTool(coordinator, taskId, toolName, args, options);
+  return options.requesterAgentId === undefined
+    ? run()
+    : coordinator.runWorkerTool(options.requesterAgentId, run, { name: toolName, input: args });
+}
+
+async function runTeamTool(
+  coordinator: TeamCoordinator,
+  taskId: string,
+  toolName: string,
+  args: unknown,
+  options: ExecuteTeamToolOptions,
 ): Promise<unknown> {
   if (!isTeamToolName(toolName)) throw new Error(`Unknown team tool: ${toolName}`);
   // The Leader's reply this call belongs to, so what it asks for is refused once that reply is stopped.

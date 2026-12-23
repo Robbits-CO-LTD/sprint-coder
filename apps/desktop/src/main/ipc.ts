@@ -288,6 +288,9 @@ import {
   teamHireWorkerInputSchema,
   teamMissionSummarySchema,
   teamResumeMissionInputSchema,
+  teamContinuePastLimitInputSchema,
+  teamEndAtLimitInputSchema,
+  teamSwitchLimitRuleInputSchema,
   teamResumeExecutionInputSchema,
   teamResumeExecutionIntegrationInputSchema,
   teamRetainedWorktreeInspectionSchema,
@@ -416,6 +419,7 @@ import {
   SteerStaleError,
   TaskAssignmentBlockedError,
   TaskStillRunningError,
+  TeamConflictError,
   TurnActiveError,
 } from './persistence';
 import { MockRuntimeAdapter } from './runtime';
@@ -2172,19 +2176,24 @@ export class IpcRouter {
           },
           tools: providerToolsFromSnapshot(snapshot).filter(({ name }) => name !== 'view_image'),
           invoke: (call, signal, onPicture) =>
-            this.dispatchManagedRuntimeTool(
-              worker.taskId,
-              turnId,
-              {
-                callId: call.callId,
-                toolName: call.name,
-                arguments: call.input,
-                catalogDigest: snapshot.digest,
-              },
-              signal,
-              undefined,
-              undefined,
-              onPicture,
+            this.teamCoordinator.runWorkerTool(
+              worker.id,
+              () =>
+                this.dispatchManagedRuntimeTool(
+                  worker.taskId,
+                  turnId,
+                  {
+                    callId: call.callId,
+                    toolName: call.name,
+                    arguments: call.input,
+                    catalogDigest: snapshot.digest,
+                  },
+                  signal,
+                  undefined,
+                  undefined,
+                  onPicture,
+                ),
+              call,
             ),
           close: () => this.releaseManagedWorkerTurn(turnId),
         };
@@ -4895,6 +4904,25 @@ export class IpcRouter {
           this.teamCoordinator.resumeExecutionIntegration(taskId, executionId),
         ),
     );
+    // 上限を変えられるのは、画面の人の操作だけ。同じ事をする Leader や担当の道具は作らない。
+    this.handleTeamMutation(
+      IPC_CHANNELS.teamsContinuePastLimit,
+      teamContinuePastLimitInputSchema,
+      teamDetailSchema,
+      (input) => this.resumedByUser(input.taskId, this.teamCoordinator.continuePastLimit(input)),
+    );
+    this.handleTeamMutation(
+      IPC_CHANNELS.teamsEndAtLimit,
+      teamEndAtLimitInputSchema,
+      teamDetailSchema,
+      ({ taskId, executionId }) => this.teamCoordinator.endAtLimit(taskId, executionId),
+    );
+    this.handleTeamMutation(
+      IPC_CHANNELS.teamsSwitchLimitRule,
+      teamSwitchLimitRuleInputSchema,
+      teamDetailSchema,
+      (input) => this.teamCoordinator.switchLimitRule(input),
+    );
     // Worktrees Team Workers left on disk (issue #544): list and read them, show one in the OS file
     // manager, or discard one the user confirmed. The coordinator checks every path it touches.
     this.handle(
@@ -6227,17 +6255,25 @@ export class IpcRouter {
         accepted: false,
       } satisfies ProviderImageBridgeDispatchResult);
     let picture: ScreenshotPicture | undefined;
-    const result = await this.dispatchManagedRuntimeTool(
-      taskId,
-      turnId,
-      request,
-      signal,
-      undefined,
-      undefined,
-      (taken) => {
-        picture = taken;
-      },
-    );
+    const dispatch = () =>
+      this.dispatchManagedRuntimeTool(
+        taskId,
+        turnId,
+        request,
+        signal,
+        undefined,
+        undefined,
+        (taken) => {
+          picture = taken;
+        },
+      );
+    const workerId = this.managedWorkerTurn.get(turnId)?.workerId;
+    const result = await (workerId === undefined
+      ? dispatch()
+      : this.teamCoordinator.runWorkerTool(workerId, dispatch, {
+          name: request.toolName,
+          input: request.arguments,
+        }));
     if (!isScreenshotToolResult(result)) return result;
     // A desktop-control screenshot's picture goes to the Turn's own model as an image (the CLI
     // adapters hand a `dataUrl` over as one), only when that model takes images, and only within
@@ -14701,6 +14737,12 @@ export function toPublicError(error: unknown): PublicError {
       code: 'INVALID_REQUEST',
       userMessage:
         '止めている途中のため、始められませんでした。止まってから、もう一度お試しください。',
+      retryable: true,
+    };
+  if (error instanceof TeamConflictError)
+    return {
+      code: 'OPERATION_CONFLICT',
+      userMessage: 'Teamの状態が先に変わっていました。今の表示を確かめて、もう一度お試しください。',
       retryable: true,
     };
   if (error instanceof TeamResumeRefusedError || error instanceof TeamStopWaitingError)
