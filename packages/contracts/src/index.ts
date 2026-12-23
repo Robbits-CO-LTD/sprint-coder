@@ -818,12 +818,35 @@ export const GOAL_AUTO_CONTINUE_REQUEST =
  * 文を足した発言は新しい依頼として扱う。
  */
 export function isSameWorkContinuationRequest(content: string): boolean {
-  return (
-    content === TEAM_AUTO_CONTINUE_REQUEST ||
-    content === GOAL_AUTO_CONTINUE_REQUEST ||
-    content === RESUME_TURN_REQUEST
-  );
+  return SAME_WORK_CONTINUATION_REQUESTS.includes(content);
 }
+export const SAME_WORK_CONTINUATION_REQUESTS: readonly string[] = [
+  TEAM_AUTO_CONTINUE_REQUEST,
+  GOAL_AUTO_CONTINUE_REQUEST,
+  RESUME_TURN_REQUEST,
+];
+
+/**
+ * 自動モードで、サンドボックス外のコマンドを AI が審査した結果の理由コード。自動判定の記録の
+ * `reason` に入る（`templateVersion` は `command-review-v1`）。`command_ask_*` は人の確認に回るので、
+ * 自動判定の行は残らない。
+ */
+export const COMMAND_REVIEW_REASONS = [
+  'command_allow_local',
+  'command_allow_requested',
+  'command_ask_irreversible',
+  'command_ask_sensitive',
+  'command_redirect_publish',
+  'command_redirect_destination',
+  'command_redirect_destructive',
+  'command_redirect_system_setting',
+  'command_redirect_credential',
+  'command_redirect_unclear',
+  'command_redirect_not_needed',
+  'command_review_stale',
+  'command_review_stopped',
+] as const;
+export type CommandReviewReason = (typeof COMMAND_REVIEW_REASONS)[number];
 
 /** 自動の続きを保留にした理由。解けるのは、利用者の発言か「続ける」だけ。 */
 export const teamAutoContinueHoldSchema = z.enum(['user_stop', 'restart', 'limit', 'failed']);

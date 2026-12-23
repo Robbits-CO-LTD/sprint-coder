@@ -49,11 +49,12 @@ export function commandSandboxDescription(
       capability.backend === 'windows-appcontainer'
         ? '作業フォルダーへの書き込みとネットワーク通信ができます。Windows の制限で使えない機能があります。'
         : '作業フォルダー、一時フォルダー、パッケージのキャッシュに書き込めます。ネットワーク通信やローカルサーバーの起動もできます。';
-    return (
-      approval +
-      scope +
-      '保護された認証情報は読めません。サンドボックスの外で実行するときは許可を求めます。'
-    );
+    // Under Auto a command outside the sandbox is reviewed by the AI (command-review.ts).
+    const outside =
+      preset === 'auto'
+        ? 'サンドボックスの外での実行は、AI があなたの依頼と照らして判断します。頼まれていない公開や送信はしません。頼まれた操作でも、取り消せないものと、お金・認証情報に関わるものは、あなたに確認します。'
+        : 'サンドボックスの外で実行するときは許可を求めます。';
+    return approval + scope + '保護された認証情報は読めません。' + outside;
   }
   if (capability === null || capability.reason === 'not_probed')
     return '安全に実行できるか確認が済んでいないため、コマンドは使えません。';

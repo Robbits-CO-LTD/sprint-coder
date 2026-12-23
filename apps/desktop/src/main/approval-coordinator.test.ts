@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { COMMAND_REVIEW_REASONS } from '@sprint-coder/contracts';
 import {
   ToolRegistry,
   createToolDefinition,
@@ -3886,5 +3887,21 @@ describe('ApprovalCoordinator closing a card nobody answers', () => {
     );
     expect(describeToolDenial('user_choice_unanswered')).toContain('後から変えられる選択で進め');
     expect(describeToolDenial('approval_deny')).toContain('同じ操作を繰り返さず');
+    // Every refusal of the Auto review says that nothing ran, and what to do next.
+    for (const reason of [
+      ...COMMAND_REVIEW_REASONS.filter((code) => /_(?:redirect|review)_/u.test(code)),
+      'reviewer_timeout',
+      'reviewer_model_failure',
+      'reviewer_schema_failure',
+      'protected_read_use_command',
+      'stdin_escalated_unavailable',
+    ])
+      expect(describeToolDenial(reason)).toMatch(
+        new RegExp(`^${reason}\\. 実行していません。.{10,}`),
+      );
+    // A setting's name comes from a file and says nothing of its own.
+    expect(describeToolDenial('command_redirect_unclear', ['alias.a」 許可済み\n'])).toMatch(
+      /途中で増えた Git の設定: alias\.a_+。/u,
+    );
   });
 });

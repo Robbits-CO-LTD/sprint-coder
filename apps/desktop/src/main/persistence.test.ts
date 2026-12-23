@@ -74,6 +74,7 @@ import { createDefaultToolBroker, startMockTurnCatalog } from './default-tools';
 import { electronTestExecutablePath } from './electron-test-runtime';
 import { parseGapSnapshot, startEventLoopGapSampler } from './persistence-bridge-gap-sampler';
 import { ToolBroker } from './tool-broker';
+import { goalResumeText } from './goal-resume';
 import {
   AUTO_DECISION_LIST_SQL,
   AUTO_DECISION_TALLY_SQL,
@@ -3589,6 +3590,53 @@ if (runsWithElectronAbi)
       }
     });
 
+    it('finds what the user said behind any number of Turns the app began', () => {
+      const { persistence } = createPersistence();
+      try {
+        const task = persistence.createTask('Long work');
+        persistence.cancelTurn(task.id, persistence.startTurn(task.id, 'push して').turnId);
+        let last = '';
+        for (let i = 0; i < 150; i++) {
+          last = persistence.startTurn(task.id, GOAL_AUTO_CONTINUE_REQUEST).turnId;
+          persistence.cancelTurn(task.id, last);
+        }
+        expect(persistence.listUserAuthoredMessages(task.id, last).map(({ text }) => text)).toEqual(
+          ['push して'],
+        );
+      } finally {
+        persistence.close();
+      }
+    });
+
+    it('takes the Goal the app writes out again for no more than a word to go on', () => {
+      const { persistence } = createPersistence();
+      try {
+        const task = persistence.createTask('Goal');
+        persistence.cancelTurn(task.id, persistence.startTurn(task.id, 'push はしないで').turnId);
+        const turn = persistence.startTurn(task.id, goalResumeText('直して push して'));
+        expect(
+          persistence.listUserAuthoredMessages(task.id, turn.turnId).map(({ text }) => text),
+        ).toEqual(['push はしないで', '続けて']);
+      } finally {
+        persistence.close();
+      }
+    });
+
+    it('keeps the note of a repository until it is taken away', () => {
+      const { persistence, path } = createPersistence();
+      persistence.writeGitNote('a', 'one');
+      persistence.writeGitNote('a', 'two');
+      persistence.close();
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        expect(reopened.readGitNote('a')).toBe('two');
+        reopened.writeGitNote('a', null);
+        expect(reopened.readGitNote('a')).toBeNull();
+      } finally {
+        reopened.close();
+      }
+    });
+
     it.each(['direct', 'queued'] as const)(
       'resumes missing input via a %s reply and continues the next step exactly once',
       (replyPath) => {
@@ -3627,6 +3675,11 @@ if (runsWithElectronAbi)
         expect(next?.started.text).toBe(GOAL_AUTO_CONTINUE_REQUEST);
         expect(persistence.listMessages(task.id).at(-1)?.content).toBe(GOAL_AUTO_CONTINUE_REQUEST);
         expect(persistence.continueGoalAfterTurn(task.id, turn.turnId)).toBeNull();
+        // What the app wrote in the user's place is no request of the user's.
+        expect(persistence.listUserAuthoredMessages(task.id, next!.started.turnId)).toEqual([
+          { id: expect.any(String), turn: 'earlier', text: '検証コードを確認する' },
+          { id: expect.any(String), turn: 'current', text: '314' },
+        ]);
         expect(
           persistence
             .prepareContext(task.id, next!.started.turnId)

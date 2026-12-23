@@ -232,6 +232,8 @@ import {
   type TeamModelRestriction,
   DEFAULT_TEAM_USAGE_MODE,
   GOAL_AUTO_CONTINUE_REQUEST,
+  isSameWorkContinuationRequest,
+  SAME_WORK_CONTINUATION_REQUESTS,
   TEAM_AUTO_CONTINUE_REQUEST,
   teamAutoContinueHoldSchema,
   teamUsageModeSchema,
@@ -346,6 +348,7 @@ import {
   compactionParts,
   joinParts,
 } from './context-ledger';
+import { MAX_USER_MESSAGES } from './command-review-request';
 import { BUILTIN_TEAM_SKILL_CONTENT, BUILTIN_TEAM_SKILL_FRAGMENT_ID } from './team-skill';
 import { BUILTIN_SKILL_CREATOR_ID } from './skill-creator-builtin';
 import {
@@ -6571,6 +6574,9 @@ export interface PersistenceClient {
   setRuntime(kind: RuntimeKind): void;
   getModel(): string;
   setModel(model: string): void;
+  /** What of a repository's Git settings the app knows to be the user's, as `GitBaselines` wrote it. */
+  readGitNote(repository: string): string | null;
+  writeGitNote(repository: string, note: string | null): void;
   reconcileBuiltinModelCatalog(
     kind: Extract<RuntimeKind, 'codex' | 'claude' | 'grok'>,
     availableModelIds: readonly string[],
@@ -6893,6 +6899,15 @@ export interface PersistenceClient {
   ): NativeMutationIntentSnapshot;
   listRecoverableNativeMutationIntents(): readonly NativeMutationIntentSnapshot[];
   listMessages(taskId: string): ChatMessage[];
+  /**
+   * What the user wrote for this Turn and before it, oldest first: never the text the app sends in
+   * the user's place. In a Turn the app started, the user's last Turn is the current one. Messages
+   * still waiting in the queue count as said now.
+   */
+  listUserAuthoredMessages(
+    taskId: string,
+    turnId: string,
+  ): readonly Readonly<{ id: string; turn: 'current' | 'earlier'; text: string }>[];
   startTurn(
     taskId: string,
     text: string,
@@ -17313,6 +17328,25 @@ ${stopNotice}`,
     })();
   }
 
+  readGitNote(repository: string): string | null {
+    const row = this.db
+      .prepare('SELECT value FROM settings WHERE key = ?')
+      .get(`git.note.${repository}`) as { value: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  writeGitNote(repository: string, note: string | null): void {
+    const key = `git.note.${repository}`;
+    if (note === null) this.db.prepare('DELETE FROM settings WHERE key = ?').run(key);
+    else
+      this.db
+        .prepare(
+          `INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        )
+        .run(key, note, new Date().toISOString());
+  }
+
   // The selected model is scoped per Runtime kind (its settings key), so switching between
   // Codex and Claude does not clobber the other's remembered preference. 'mock' has no model
   // concept and shares Codex's key, matching pre-Claude behavior exactly.
@@ -21746,6 +21780,44 @@ ${stopNotice}`,
         imageAttachmentMetadataListSchema.parse(attachmentsByMessage.get(row.id) ?? []),
       ),
     );
+  }
+
+  listUserAuthoredMessages(
+    taskId: string,
+    turnId: string,
+  ): readonly Readonly<{ id: string; turn: 'current' | 'earlier'; text: string }>[] {
+    this.getTurn(taskId, turnId);
+    const rows = this.db
+      .prepare(
+        `SELECT m.id, m.turn_id, m.content FROM messages m
+         JOIN turns t ON t.id = m.turn_id AND t.task_id = m.task_id
+         WHERE m.task_id = ? AND m.author = 'user'
+           AND NOT (t.origin IS 'team_wake' AND t.user_message_id = m.id)
+           AND m.content NOT IN (SELECT value FROM json_each(?))
+         ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?`,
+      )
+      .all(taskId, JSON.stringify(SAME_WORK_CONTINUATION_REQUESTS), MAX_USER_MESSAGES) as {
+      id: string;
+      turn_id: string;
+      content: string;
+    }[];
+    const said = rows.reverse();
+    const current = said.at(-1)?.turn_id;
+    return [
+      ...said.map(({ id, turn_id, content }) => ({
+        id,
+        turn: turn_id === current ? ('current' as const) : ('earlier' as const),
+        // The app writes the Goal out again. All the user did was to have it go on.
+        text: content.startsWith(goalResumeText('')) ? '続けて' : content,
+      })),
+      ...this.listQueued(taskId)
+        .filter(({ text }) => !isSameWorkContinuationRequest(text))
+        .map(({ ordinal, text }) => ({
+          id: `queued-${ordinal}`,
+          turn: 'current' as const,
+          text,
+        })),
+    ];
   }
 
   startTurn(

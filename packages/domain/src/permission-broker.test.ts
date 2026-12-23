@@ -3,6 +3,8 @@ import {
   AUTO_PRESET_WORKSPACE_EDIT_AUDIT_REASON,
   AUTO_SYSTEM_READ_AUDIT_REASON,
   FULL_PRESET_AUDIT_REASON,
+  COMMAND_REVIEW_ALLOW_REASONS,
+  COMMAND_REVIEW_TEMPLATE_VERSION,
   PROTECTED_EXTERNAL_READ_APPROVAL_REASON,
   PermissionBroker,
   createSessionGrant,
@@ -390,6 +392,59 @@ describe('PermissionBroker policy evaluation', () => {
     expect(result).toMatchObject({
       decision: 'deny',
       reason: 'reviewer_binding_invalid_or_high_risk',
+    });
+  });
+
+  describe('the review of a command outside the sandbox', () => {
+    const command = {
+      ...workspaceWriteRequest,
+      capability: 'shell.execute',
+      operation: 'execute',
+      risk: 'high',
+    } as const satisfies PermissionRequest;
+    const reviewed = {
+      ...reviewerAllow(command),
+      templateVersion: COMMAND_REVIEW_TEMPLATE_VERSION,
+    };
+    const decide = (reviewerDecision: NonNullable<PermissionPolicy['reviewerDecision']>) =>
+      evaluatePermissionPolicy({
+        request: command,
+        policy: { ...basePolicy(), approvalPolicy: 'auto', reviewerDecision },
+        now: NOW,
+      });
+
+    it('allows a high-risk command once, only by its own version and reasons', () => {
+      for (const reason of COMMAND_REVIEW_ALLOW_REASONS)
+        expect(decide({ ...reviewed, reason })).toMatchObject({
+          decision: 'allow_once',
+          reason,
+          permit: { source: 'reviewer_allow_once' },
+        });
+      for (const other of [
+        { ...reviewed, reason: 'command_allow_everything' },
+        { ...reviewed, reason: 'command_allow_local', templateVersion: '2' },
+        { ...reviewed, reason: 'command_allow_local', executionSpecDigest: '0'.repeat(64) },
+      ])
+        expect(decide(other)).toMatchObject({
+          decision: 'deny',
+          reason: 'reviewer_binding_invalid_or_high_risk',
+        });
+    });
+
+    it('gives the person only a request that cannot be undone or is sensitive', () => {
+      const { decisionNonce: _nonce, reason: _reason, ...facts } = reviewed;
+      const denied = (reason: string) => decide({ ...facts, decision: 'deny', reason });
+      for (const reason of ['command_ask_irreversible', 'command_ask_sensitive'])
+        expect(denied(reason)).toMatchObject({
+          decision: 'approval_required',
+          reason: `reviewer_escalated_${reason}`,
+        });
+      for (const reason of ['command_redirect_publish', 'command_review_stale'])
+        expect(denied(reason)).toMatchObject({ decision: 'deny', reason });
+      expect(decide({ ...facts, decision: 'timeout' })).toMatchObject({
+        decision: 'deny',
+        reason: 'reviewer_timeout',
+      });
     });
   });
 

@@ -24,7 +24,7 @@ import {
 } from './project-permission-settings';
 import type { ProjectPermissionTrust } from './project-permission-trust';
 import type { PermissionPolicyRecord, PersistenceClient } from './persistence';
-import { shellDenySegments } from './shell-deny-segments';
+import { shellDenyReadings } from './shell-deny-segments';
 import { LocalGithubPushError, readLocalGithubPush } from './local-github-push';
 import {
   pathGuardIdentityDigest,
@@ -78,7 +78,7 @@ function projectShellDecision(
       argv: [...argv],
       trustedExecutableName: executable,
     });
-  if (shellDenySegments(line).some(([executable, ...argv]) => decide(executable!, argv) === 'deny'))
+  if (shellDenyReadings(line).some(([executable, ...argv]) => decide(executable!, argv) === 'deny'))
     return 'deny';
   // An allow covers the exact words the person approved: a leading `NAME=value` or shell keyword
   // changes what runs, so it is compared as written and matches no narrower rule.

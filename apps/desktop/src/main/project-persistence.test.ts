@@ -323,8 +323,15 @@ if (runsWithElectronAbi)
             });
           };
 
+          // Auto shows no card (but on Linux): the model is told to read it with a reviewed command.
+          const refused = preset === 'auto' && process.platform !== 'linux';
           for (const _read of [0, 1]) {
             const pending = read(skill);
+            if (refused) {
+              await expect(pending).rejects.toThrow('protected_read_use_command');
+              expect(persistence.listPendingApprovals(task.id)).toEqual([]);
+              continue;
+            }
             if (preset !== 'full') {
               await vi.waitFor(() =>
                 expect(persistence.listPendingApprovals(task.id)).toHaveLength(1),

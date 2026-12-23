@@ -11,6 +11,8 @@ import {
 import { createEmptyToolCatalogSnapshot, MANAGED_EXEC_COMMAND_TOOL } from './default-tools';
 import * as editBaseline from './edit-baseline';
 import * as promptContext from './prompt-context';
+import { COMMAND_REVIEW_PROMPT } from './command-review';
+import { REQUEST_REVIEW_PROMPT } from './command-review-request';
 import { ModelCatalogService } from './model-catalog-service';
 import type { StartedTurn } from './persistence';
 import type { RuntimeHostClient } from './runtime-host';
@@ -35,6 +37,8 @@ vi.mock('electron', () => ({
 }));
 vi.mock('./provider-egress', async (importOriginal) => ({
   ...(await importOriginal<typeof ProviderEgressModule>()),
+  authorizeCodexProviderEgress: vi.fn(() => ({ allowed: true })),
+  authorizeClaudeProviderEgress: vi.fn(() => ({ allowed: true })),
   authorizeGrokProviderEgress: vi.fn(() => ({ allowed: true })),
   authorizeOfficialApiProviderEgress: vi.fn(() => ({ allowed: true })),
   dispatchAfterGrokProviderEgress: vi.fn((_input: unknown, dispatch: () => void) => {
@@ -46,6 +50,7 @@ vi.mock('./provider-egress', async (importOriginal) => ({
 type CliKind = Exclude<RuntimeKind, 'mock'>;
 type TitleRequest = Pick<StartedTurn, 'text' | 'runtimeKind' | 'model' | 'modelSelection'> & {
   taskId: string;
+  reviewPrompt?: string;
 };
 type Handler = (input: Record<string, unknown>, event?: unknown, envelope?: unknown) => unknown;
 type RouterProbe = {
@@ -778,6 +783,101 @@ describe('Grok CLI Main routing', () => {
         modelId: 'grok-test',
       }),
     );
+  });
+
+  it.each(
+    (['codex', 'claude', 'grok'] as const).flatMap((kind) => [
+      [kind, 'the command', COMMAND_REVIEW_PROMPT] as const,
+      [kind, 'the request', REQUEST_REVIEW_PROMPT] as const,
+    ]),
+  )(
+    'gives the %s CLI %s and what the user said, at low effort',
+    async (kind, _what, reviewPrompt) => {
+      // The harness runs every auxiliary call on this one host.
+      const { router, grok: host, codex } = createHarness();
+      host.start.mockImplementation((taskId, turnId) => {
+        router.routeCliTaskTitleEvent(kind, taskId, turnId, { type: 'completed', finalText: '{}' });
+        return true;
+      });
+      if (kind === 'codex')
+        codex.probe.mockResolvedValue({
+          available: true,
+          readiness: 'ready',
+          models: [
+            {
+              id: 'gpt-test',
+              displayName: 'x',
+              description: '',
+              efforts: [
+                { id: 'low', description: '' },
+                { id: 'high', description: '' },
+              ],
+              defaultEffort: 'high',
+            },
+          ],
+        } as never);
+      const text = '{"command":{"line":"git push"},"userMessages":[{"text":"push して"}]}';
+      await expect(
+        router.generateCliText(
+          { ...started, text, taskId: 'task-grok', reviewPrompt },
+          kind,
+          `${kind === 'codex' ? 'gpt' : kind}-test`,
+          'permission-review',
+        ),
+      ).resolves.toBe('{}');
+      const call = host.start.mock.calls[0]!;
+      expect(call[2]).toBe(reviewPrompt);
+      expect(call[5].entries).toEqual([]);
+      expect(call[8]).toBe(kind === 'grok' ? undefined : 'low');
+      // The payload the CLI is really started with, not only the request.
+      expect(Buffer.from(call[11]!.bytes).toString('utf8')).toContain('git push');
+      expect(Buffer.from(call[11]!.bytes).toString('utf8')).toContain('push して');
+    },
+  );
+
+  it.each([
+    ['the command', COMMAND_REVIEW_PROMPT],
+    ['the request', REQUEST_REVIEW_PROMPT],
+  ])('gives an API model %s and what the user said', async (_what, reviewPrompt) => {
+    const { router, persistence } = createHarness();
+    const connection = { id: 'connection', providerId: 'provider' };
+    const execute = vi.fn(async function* (_connection: unknown, _request: unknown) {
+      yield { type: 'output_delta', text: '{}' };
+      yield { type: 'completed' };
+    });
+    Object.assign(persistence, { getProviderConnection: () => connection });
+    Object.assign(router, {
+      taskTitleProviderAborts: { track: () => () => undefined },
+      ensureProviderEndpointConsent: async () => connection,
+      providerVerification: { requireVerifiedForExecution: async () => connection },
+      providerEgressTrustForConnection: () => 'trusted-local',
+      providerRegistry: { resolve: () => ({ cancel: async () => undefined, execute }) },
+    });
+    const text = '{"command":{"line":"git push"},"userMessages":[{"text":"push して"}]}';
+    await expect(
+      router.generateProviderText(
+        {
+          ...started,
+          text,
+          taskId: 'task-grok',
+          reviewPrompt,
+          modelSelection: {
+            connectionId: connection.id,
+            requestedProvider: connection.providerId,
+            requestedModel: 'model',
+          },
+        },
+        connection.id,
+        'permission-review',
+        new AbortController().signal,
+      ),
+    ).resolves.toBe('{}');
+    expect(execute.mock.calls[0]![1]).toMatchObject({
+      messages: [
+        { role: 'system', content: reviewPrompt },
+        { role: 'user', content: text },
+      ],
+    });
   });
 
   it('cancels just the review CLI execution when its tool call stops', async () => {

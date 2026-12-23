@@ -309,13 +309,20 @@ export class ApprovalCoordinator {
     // The first refusal's reason reaches the model as its tool error, so a refusal that explains
     // itself (a Workspace in a protected place, Issue #836) is not reduced to a bare denial.
     const denied = evaluations.find(({ decision }) => decision.decision === 'deny');
-    if (denied !== undefined) return { decision: 'deny', reason: denied.decision.reason };
+    if (denied !== undefined) {
+      const { reason, newGitSettings } = denied.decision;
+      return { decision: 'deny', reason, ...(newGitSettings ? { newGitSettings } : {}) };
+    }
     const revalidators: (() => boolean)[] = [];
     let approvalDecision: ToolAuthorizationDecision['approvalDecision'];
     let userInputSelection: number | undefined;
     let expectedWindowOwner: string | undefined;
     let desktopControlAuthority: ToolAuthorizationDecision['desktopControlAuthority'];
     const fullAccessRevalidators: (() => boolean)[] = [];
+    let commandReview: Pick<
+      ToolAuthorizationDecision,
+      'commandAuthority' | 'commandAuthorityValid'
+    > = {};
     const desktopControl = isDesktopControlCall(request);
     // A desktop-control run that takes the foreground, the cursor or the keyboard is never covered
     // by a Task grant, including one given before this rule: outside the Full preset it is decided
@@ -397,6 +404,12 @@ export class ApprovalCoordinator {
         (!desktopControl || desktopTaskGrant)
       ) {
         revalidators.push(evaluation.decision.beforeExecute ?? (() => false));
+        // The Auto review's allowance, never a decision of the person.
+        if (evaluation.decision.commandAuthority !== undefined)
+          commandReview = {
+            commandAuthority: evaluation.decision.commandAuthority,
+            commandAuthorityValid: evaluation.decision.commandAuthorityValid ?? (() => false),
+          };
         if (
           desktopTaskGrant ||
           (evaluation.decision.reason === 'remembered_grant' &&
@@ -413,6 +426,9 @@ export class ApprovalCoordinator {
         control,
       );
       if (decision.decision !== 'allow') return decision;
+      // The person allowed what the review read, not what the files say by the time it starts.
+      if (evaluation.decision.commandAuthorityValid !== undefined)
+        commandReview = { commandAuthorityValid: evaluation.decision.commandAuthorityValid };
       if (
         approvalDecision !== undefined &&
         decision.approvalDecision !== undefined &&
@@ -447,6 +463,7 @@ export class ApprovalCoordinator {
       ...(expectedWindowOwner === undefined
         ? {}
         : { desktopControlExpectedWindowOwner: expectedWindowOwner }),
+      ...commandReview,
       ...(desktopControlAuthority === undefined
         ? {}
         : {

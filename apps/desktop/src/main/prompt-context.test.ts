@@ -385,6 +385,20 @@ describe('prompt context compiler', () => {
     expect(auto.content).not.toContain('フルアクセスでは');
     expect(ask.content).toContain('確認する設定では許可を得て');
     expect(ask.content).not.toContain('自動では通常のコマンド');
+    expect(ask.content).toContain('escalate:trueでその1件の承認を求める');
+    for (const [platform, reviewed] of [
+      ['darwin', true],
+      ['win32', true],
+      ['linux', false],
+    ] as const) {
+      const { content } = compilePromptGuidance({
+        ...input,
+        writeScope: 'workspace-write',
+        platform,
+      });
+      expect(content.includes('AIが依頼と照らして審査する')).toBe(reviewed);
+      expect(content.includes('その1件の承認を求める')).toBe(!reviewed);
+    }
     const full = compilePromptGuidance({ ...input, writeScope: 'full' });
     expect(full.digest).not.toBe(auto.digest);
     expect(full.content).toContain('フルアクセスではサンドボックスも確認もなく');

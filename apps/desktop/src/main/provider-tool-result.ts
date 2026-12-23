@@ -230,7 +230,7 @@ export function providerWorkspaceToolFailure(error: unknown): string {
   if (error instanceof ToolAuthorizationDeniedError)
     return providerToolErrorContent(
       'PERMISSION_DENIED',
-      describeToolDenial(error.authorization.reason),
+      describeToolDenial(error.authorization.reason, error.authorization.newGitSettings),
     );
   // The schema hint names paths, types and keys but never input values, so the model can fix the
   // call instead of seeing an opaque failure (issue #870).

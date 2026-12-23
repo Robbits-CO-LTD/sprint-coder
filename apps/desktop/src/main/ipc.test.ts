@@ -11613,9 +11613,11 @@ describe('managed command permission boundary', () => {
       revoked.pop();
       for (const value of ['auto', 'ask'] as const) {
         preset = value;
-        expect(await authorize(await prepare('echo ok', 'escalated'))).toMatchObject({
-          decision: 'approval_required',
-        });
+        // In Auto the command is reviewed instead (`ipc-command-review.test.ts`).
+        if (value === 'ask' || process.platform === 'linux')
+          expect(await authorize(await prepare('echo ok', 'escalated'))).toMatchObject({
+            decision: 'approval_required',
+          });
         expect(await authorize(await prepare('a && rm x', 'escalated'))).toMatchObject({
           decision: 'deny',
         });
