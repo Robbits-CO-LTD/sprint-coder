@@ -16,6 +16,7 @@ import type {
   TeamExecutionSummary,
   WorkerSummary,
 } from '../../types/sprint-coder';
+import { limitExecution, limitTeam } from '../TeamLimitNotice.fixture';
 import { LiveStageHost } from './LiveStageHost';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -422,6 +423,30 @@ describe('LiveStageHost', () => {
     // Nothing is going on: the stage does not open by itself and no way in claims progress.
     expect(container.innerHTML).toBe('');
     expect(stageChoice(taskId)).toBeUndefined();
+  });
+
+  it('leaves the way in to work stopped at a limit after everything else has ended', () => {
+    const stopped = limitTeam([limitExecution()]);
+    useAppStore.setState({
+      turnByTask: { [taskId]: { ...turn, status: 'completed', finishedAt: Date.now() } },
+      teamByTask: {
+        [taskId]: {
+          ...team,
+          workers: team.workers.map((item) => ({ ...item, state: 'ready' as const })),
+          executions: stopped.executions.map((item) => ({
+            ...item,
+            assigneeAgentId: team.workers.find(({ kind }) => kind === 'worker')!.id,
+          })),
+          limits: stopped.limits,
+        },
+      },
+    });
+    act(() => root.render(<Harness />));
+    expect(find('live-stage')).toBeNull();
+    expect(find('stage-entry')!.textContent).toContain('止まっている作業があります');
+    expect(find('stage-entry')!.textContent).not.toContain('進んでいます');
+    act(() => find('stage-entry-open')!.click());
+    expect(find('live-stage')!.textContent).toContain('上げて続ける');
   });
 
   it('remembers a stage closed during work, and leaves the way in', () => {

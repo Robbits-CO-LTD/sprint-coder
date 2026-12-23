@@ -608,9 +608,11 @@ function heldExecutions(
     executions
       .filter(
         (execution) =>
-          execution.state === 'waiting_resume' &&
-          executionWorkPhase(execution) === null &&
-          !admitted.has(execution.id),
+          // Held by the Team's own limit: like a parked job, it waits for the person.
+          (execution.state === 'queued' && execution.queueReason === 'budget') ||
+          (execution.state === 'waiting_resume' &&
+            executionWorkPhase(execution) === null &&
+            !admitted.has(execution.id)),
       )
       .map(({ id }) => id),
   );

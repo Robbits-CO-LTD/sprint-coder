@@ -233,6 +233,33 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
       ).rejects.toThrow();
       expect(f.runtime.inputs).toHaveLength(1);
     }, 60_000);
+
+    it.each(['ここで終える', '担当を止める'])(
+      '担当の終わりを確かめられない間に「%s」と、合計を上げても動かない',
+      async (how) => {
+        const f = await limitedTeam({ workers: 2, team: { tokens: 500 } });
+        const { first } = await startGraph(f, 'read-only');
+        const runtime = Object.assign(f.runtime, { hasUnsettledTurn: (): boolean => true });
+        f.runtime.use(f.workers[0]!, 600);
+        await soon(() => expect(f.state(first)).toBe('waiting_resume'));
+        await (how === 'ここで終える'
+          ? f.coordinator.endAtLimit(f.taskId, first)
+          : f.coordinator.stopWorker(f.taskId, f.workers[0]!).catch(() => undefined));
+        expect(f.reasons(first)).toEqual(['user_canceled']);
+        expect(f.detail().limits!.stoppedExecutions).toBe(0);
+        runtime.hasUnsettledTurn = () => false;
+        await f.coordinator.continuePastLimit({
+          taskId: f.taskId,
+          executionId: null,
+          expectedRevision: f.revision(),
+        });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        expect(f.runtime.inputs).toHaveLength(1);
+        expect(f.state(first)).not.toBe('running');
+        await f.coordinator.stopAll(f.taskId);
+      },
+      60_000,
+    );
   });
 else
   describe('グラフの計画と上限 Electron ABI bridge', () => {

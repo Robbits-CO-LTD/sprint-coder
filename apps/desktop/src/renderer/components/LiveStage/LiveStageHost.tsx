@@ -355,6 +355,8 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
   const stage = useLiveStage(taskId, true);
   const stale = useAppStore((s) => s.teamLoadFailedByTask[taskId] === true);
   const retryTeamUpdates = useAppStore((s) => s.retryTeamUpdates);
+  // Work the app stopped at a limit goes on only when the person says so: tell them here, too.
+  const stopped = useAppStore((s) => hasLimitNotices(s.teamByTask[taskId]));
   const live = isLivePhase(stage.phase);
   const teamWork = live && stage.lanes.some(({ role }) => role !== 'leader');
   useEffect(() => {
@@ -374,7 +376,7 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
     };
   }, [teamWork, taskId, writing]);
 
-  if (!live) return null;
+  if (!live && !stopped) return null;
   const finished = stage.lanes.filter(
     ({ role, status }) => role !== 'leader' && status === 'completed',
   ).length;
@@ -385,7 +387,7 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
       role="region"
       aria-label="進行画面への入口"
       data-testid="stage-entry"
-      data-phase={stage.phase}
+      data-phase={live ? stage.phase : 'waiting'}
       data-stale={stale ? '' : undefined}
     >
       <span className="stage-entry-dot" aria-hidden="true" />
@@ -396,7 +398,9 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
             ? 'Team の更新が届いていません'
             : stage.approvals.length > 0
               ? '承認を待っています'
-              : '作業が進んでいます'}
+              : stopped
+                ? '止まっている作業があります。続きは進行画面で選べます'
+                : '作業が進んでいます'}
         </b>
         <span>
           {stale ? '最後に届いた時点 · ' : ''}

@@ -11665,9 +11665,9 @@ export class SqlitePersistenceClient implements PersistenceClient {
     this.db
       .prepare(
         `UPDATE team_attempts SET terminal_reason = 'user_canceled', updated_at = ?
-         WHERE execution_id = ? AND state = 'running'`,
+         WHERE id = ? AND state IN ('running', 'interrupted')`,
       )
-      .run(now, executionId);
+      .run(now, this.listTeamAttempts(executionId).at(-1)?.id ?? null);
   }
 
   isTeamAttemptStopRequested(attemptId: string): boolean {

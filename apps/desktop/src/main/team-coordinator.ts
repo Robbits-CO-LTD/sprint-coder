@@ -4613,6 +4613,8 @@ export class TeamCoordinator {
     if (!stopped) {
       // Like a running step whose stop is unconfirmed, the step is not canceled: it waits to resume
       // and keeps its reservation until its Worker's exit is confirmed.
+      // 利用者が止めた印を残す。上限で止まっていた工程でも、後の「上げて続ける」では動かさない。
+      this.persistence.requestTeamAttemptStop(execution.id, this.isoNow());
       this.graphScheduledExecutions.delete(execution.id);
       const waiting = this.persistence.transitionTeamExecution({
         executionId: execution.id,
@@ -9895,9 +9897,9 @@ const LIMIT_REACHED_MESSAGE =
   '使う量の上限に達しているため、始められません。続ける時は、画面で「上げて続ける」を選んでください。ここまでの変更は残っています。';
 /** Leader や Manager にも届く。 */
 const LIMIT_NEEDS_USER_MESSAGE =
-  '使う量の上限に達したため、途中で止めました。ここまでの変更は残っています。利用者が画面で「上げて続ける」を押すと、続きから始まります。再開・割り当て直しはせず、このことを利用者に伝えてください。';
+  '使う量の上限に達したため、途中で止めました。ここまでの変更は残っています。利用者が画面で「上げて続ける」を押すと、続きから始まります。再開・割り当て直しはせず、このことを利用者に伝えてください。Goal の途中なら、waiting ではなく continue で終えてください。担当が終わった後に、続きが自動で始まります。';
 const REPEAT_NEEDS_USER_MESSAGE =
-  '同じ操作を、同じ結果のまま繰り返していたため、途中で止めました。ここまでの変更は残っています。利用者が画面で「続ける」を押すと、続きから始まります。再開・割り当て直しはせず、このことを利用者に伝えてください。';
+  '同じ操作を、同じ結果のまま繰り返していたため、途中で止めました。ここまでの変更は残っています。利用者が画面で「続ける」を押すと、続きから始まります。再開・割り当て直しはせず、このことを利用者に伝えてください。Goal の途中なら、waiting ではなく continue で終えてください。担当が終わった後に、続きが自動で始まります。';
 const limitStoppedActivity = (reason: TeamLimitStopReason | null): string =>
   reason === 'repeated_operation'
     ? '同じ操作を繰り返していたため止まりました。ここまでの変更は残っています。'

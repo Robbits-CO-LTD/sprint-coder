@@ -951,6 +951,22 @@ describe('buildLiveStage with a Team', () => {
     expect(lane(stage, 'w1')?.status).toBe('failed');
   });
 
+  it('calls work held by the limit of the whole Team paused, but not work waiting for its turn', () => {
+    const finished = turn({ status: 'completed', finishedAt: ms(9) });
+    const phase = (queueReason: TeamExecutionSummary['queueReason']) =>
+      buildLiveStage(
+        input({
+          turn: finished,
+          team: team(
+            [worker('w', { state: 'ready' })],
+            [execution('w', { state: 'queued', queueReason })],
+          ),
+        }),
+      ).phase;
+    expect(phase('budget')).toBe('paused');
+    expect(phase(null)).toBe('waiting');
+  });
+
   it('calls work parked for a resume paused, not going on', () => {
     const finished = turn({ status: 'completed', finishedAt: ms(9) });
     const parked = execution('w', { state: 'waiting_resume' });
