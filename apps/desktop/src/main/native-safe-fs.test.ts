@@ -1430,6 +1430,45 @@ describe('NativeSafeFs authority boundary', () => {
       await boundary.closeSession(session);
     });
 
+    it('refuses a file whose conditional entry would see an attribute it does not have', async () => {
+      const input = await fixture();
+      const sourcePath = join(input.workspace, 'moved.js');
+      await writeFile(sourcePath, 'before\n');
+      const boundary = mutationBoundary(fixtureBoundary(input));
+      const session = await boundary.openSession({ ...input, fence: '875' });
+      const preflight = async (kind: 'update' | 'delete', id: string) =>
+        boundary.preflightIntentEffect(
+          session,
+          nativeIntent({
+            session,
+            kind,
+            sourceSegments: ['moved.js'],
+            expectedSource: await revision(sourcePath),
+            ...(kind === 'update' ? { artifactBytes: Buffer.from('after\n') } : {}),
+            id,
+          }),
+        );
+      const refused = {
+        allowed: false,
+        reason:
+          'このファイルは追加のアクセス制御の設定を持つため、Windows では更新・削除できません',
+      };
+      // Moved into a folder that marks its new files: the file itself has no mark.
+      await windowsResourceAttributes(input.workspace, 'S:(RA;OICI;;;;WD;("IMAGELOAD",TU,0x0,1))');
+      await expect(windowsResourceAttributes(sourcePath)).resolves.not.toContain('IMAGELOAD');
+      await expect(preflight('update', 'intent-moved-plain')).resolves.toEqual({ allowed: true });
+      // Everyone may read it once it has the mark, which the new copy would get.
+      const grant = '(XA;;FR;;;WD;(@RESOURCE.IMAGELOAD == 1))';
+      await windowsRawDacl(sourcePath, `D:P(A;;FA;;;{user})${grant}`);
+      await expect(preflight('update', 'intent-moved-update')).resolves.toEqual(refused);
+      await expect(preflight('delete', 'intent-moved-delete')).resolves.toEqual(refused);
+      // With the same marks on both sides, the entry decides as it did.
+      await windowsResourceAttributes(sourcePath, 'S:(RA;;;;;WD;("IMAGELOAD",TU,0x0,1))');
+      await expect(preflight('update', 'intent-moved-same')).resolves.toEqual({ allowed: true });
+      await expect(readFile(sourcePath, 'utf8')).resolves.toBe('before\n');
+      await boundary.closeSession(session);
+    });
+
     it('updates a file a sandboxed command created and keeps its Low label, but refuses to delete it', async () => {
       const input = await fixture();
       const sourcePath = join(input.workspace, 'sandboxed.txt');

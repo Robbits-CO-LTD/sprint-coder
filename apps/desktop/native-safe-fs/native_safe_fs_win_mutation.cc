@@ -1376,8 +1376,11 @@ bool PolicyPassedDownBy(HANDLE parent, PolicyFacts* output) {
   return ReadPolicy(parent_security.get(), true, output);
 }
 
-// Whether every entry of `wanted` is among those of `available`.
-bool CoversPolicy(const PolicyFacts& available, const PolicyFacts& wanted) {
+// Whether a file with the attributes of `available` gives the access one with `wanted` does. More
+// attributes change nothing by themselves, so a file moved into Downloads stays editable; but a
+// conditional entry of the DACL may grant by one, so then (`exact`) they have to be the same.
+bool CarriesPolicy(const PolicyFacts& available, const PolicyFacts& wanted, bool exact) {
+  if (exact) return available.attributes == wanted.attributes;
   return std::includes(available.attributes.begin(), available.attributes.end(),
                        wanted.attributes.begin(), wanted.attributes.end());
 }
@@ -1397,6 +1400,8 @@ struct PredictedSecurity {
   bool own_label = false;
   // The source's resource attributes, which the staged copy has to get from the folder.
   PolicyFacts policy;
+  // The source's DACL has entries that may depend on resource attributes.
+  bool exact_policy = false;
 };
 
 bool CopySidInto(PSID sid, std::vector<unsigned char>* storage, PSID* output) {
@@ -1538,11 +1543,29 @@ bool MatchesLabel(HANDLE file, const PredictedSecurity& prediction) {
   return ReadLabel(file, &actual, &explicit_label) && SameLabel(actual, prediction.label);
 }
 
+// Whether the DACL holds anything but plain allow and deny entries, such as a conditional one. False
+// is returned when it cannot be read.
+bool ReadConditional(HANDLE object, bool* conditional) {
+  *conditional = false;
+  bool persistent = false;
+  if (!PersistentAcls(object, &persistent)) return false;
+  if (!persistent) return true;
+  DaclFacts facts;
+  if (!ReadDacl(object, 0, &facts)) return false;
+  for (DWORD index = 0; facts.dacl != nullptr && index < facts.dacl->AceCount; ++index) {
+    void* ace = nullptr;
+    if (!GetAce(facts.dacl, index, &ace)) return false;
+    const BYTE type = static_cast<ACE_HEADER*>(ace)->AceType;
+    if (type != ACCESS_ALLOWED_ACE_TYPE && type != ACCESS_DENIED_ACE_TYPE) *conditional = true;
+  }
+  return true;
+}
+
 // Whether a file has the source's resource attributes.
 bool MatchesPolicy(HANDLE file, const PredictedSecurity& prediction) {
   PolicyFacts actual;
   return ReadPolicy(file, false, &actual) && !actual.scoped &&
-         CoversPolicy(actual, prediction.policy);
+         CarriesPolicy(actual, prediction.policy, prediction.exact_policy);
 }
 
 // Whether a file's owner, DACL and protection are the predicted ones.
@@ -1586,9 +1609,13 @@ const char* IrreversibleEffectReason(bool deleting, HANDLE content, HANDLE secur
   // An undone delete re-creates the file without a label of its own, so only an update carries one.
   if (labelled && (deleting || !IsSandboxLabel(label))) return kIntegrityLabelRefusal;
   PolicyFacts policy, passed_down;
-  if (!ReadPolicy(security, false, &policy) || policy.scoped) return kPolicyRefusal;
-  if (!policy.attributes.empty() &&
-      (!PolicyPassedDownBy(parent, &passed_down) || !CoversPolicy(passed_down, policy)))
+  bool conditional = true;
+  if (!ReadPolicy(security, false, &policy) || policy.scoped ||
+      !ReadConditional(security, &conditional))
+    return kPolicyRefusal;
+  if ((conditional || !policy.attributes.empty()) &&
+      (!PolicyPassedDownBy(parent, &passed_down) ||
+       !CarriesPolicy(passed_down, policy, conditional)))
     return kPolicyRefusal;
   if (deleting && (facts.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0)
     return kHiddenSystemRefusal;
@@ -1597,6 +1624,7 @@ const char* IrreversibleEffectReason(bool deleting, HANDLE content, HANDLE secur
   if (const char* reason = AccessControlReason(deleting, security, parent, predicted))
     return reason;
   predicted->policy = std::move(policy);
+  predicted->exact_policy = conditional;
   if (labelled) {
     predicted->label = label;
     predicted->own_label = true;
