@@ -196,4 +196,400 @@ describe('secret redactor', () => {
     const prose = 'The token bucket algorithm limits requests; see the keyboard shortcut docs.';
     expect(redactSecrets(prose)).toBe(prose);
   });
+
+  const stream = (chunks: string[]) => {
+    const redactor = createStreamingSecretRedactor();
+    return chunks.map((chunk) => redactor.write(chunk)).join('') + redactor.end();
+  };
+  const bytes = (input: string) => stream([...input]);
+  const JWT = `eyJ${'h'.repeat(20)}.${'p'.repeat(30)}.${'s'.repeat(30)}`;
+  const KEY = '-----BEGIN RSA PRIVATE KEY-----\nMIIEsynthetic\n-----END RSA PRIVATE KEY-----';
+
+  it('redacts a private key whose last newline is missing or comes later', () => {
+    for (const input of [KEY, `before\n${KEY}`, `${KEY}\n${KEY}`, `${KEY} tail`]) {
+      const whole = redactSecrets(input);
+      expect(stream([input])).toBe(whole);
+      expect(stream([input, '\n'])).toBe(`${whole}\n`);
+      for (let at = 1; at < input.length; at += 1)
+        expect(stream([input.slice(0, at), input.slice(at)])).toBe(whole);
+    }
+  });
+
+  it('withholds an open key after a closed one, and keeps the text before it', () => {
+    expect(stream([`${KEY}\nsafe -----BEGIN PRIVATE KEY-----\nMIIEsynthetic`])).toBe(
+      '[REDACTED_PRIVATE_KEY]\nsafe [REDACTED_PRIVATE_KEY]',
+    );
+  });
+
+  it('hides a quoted value that is closed only inside an open key', () => {
+    const input = `token='correct horse\n-----BEGIN PRIVATE KEY-----\nMIIE'\n`;
+    expect(stream([input])).toBe('token=[REDACTED_PRIVATE_KEY]');
+    expect(bytes(input)).toBe('token=[REDACTED_PRIVATE_KEY]');
+  });
+
+  it.each([
+    ['a provider token', 'sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'],
+    ['a bearer token', 'Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'],
+    ['a JWT', JWT],
+    ['a label', 'password=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'],
+    ['a quoted value', 'password="ABCDEFGH IJKLMNOPQRS TUVWXYZ 0123456789"'],
+    ['a URL', 'https://ABCDEFGHIJKLMNOP:QRSTUVWXYZ0123456789@host/x'],
+    ['a netrc entry', 'login octo password ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'],
+    ['a private key', KEY.replaceAll('\n', ' ')],
+  ])('redacts %s at the cut of a line without a newline', (_name, secret) => {
+    for (let length = 4_096 - secret.length - 2; length <= 4_098; length += 1) {
+      for (const pad of ['A'.repeat(length), 'ab '.repeat(length / 3)]) {
+        const input = `${pad}\t${secret} tail${',B'.repeat(2_100)}\n`;
+        const at = pad.length + 1 + Math.floor(secret.length / 2);
+        const whole = redactSecrets(input);
+        expect(stream([input.slice(0, at), input.slice(at)])).toBe(whole);
+        if (length % 16 === 0) expect(bytes(input)).toBe(whole);
+      }
+    }
+  });
+
+  it.each([
+    ['a provider token', 'sk-', '', '[REDACTED_TOKEN]'],
+    ['a bearer token', 'Bearer ', '', 'Bearer [REDACTED]'],
+    ['a JWT', 'eyJhhhhhhhhh.pppppppp.', '', '[REDACTED_JWT]'],
+    ['a label', 'password=', '', 'password=[REDACTED]'],
+    ['a quoted value', 'password="a \\" b\n', '\\\\"', 'password=[REDACTED]'],
+    ['a netrc entry', 'login octo password ', '', 'login octo password [REDACTED]'],
+  ])('drops all of %s longer than the carry', (_name, start, end, shown) => {
+    const input = `safe ${start}${'S'.repeat(20_000)}${end} tail\n`;
+    for (const size of [1, 1_000, 30_000]) {
+      const chunks = input.match(new RegExp(`[^]{1,${size}}`, 'g')) ?? [];
+      expect(stream(chunks)).toBe(`safe ${shown} tail\n`);
+    }
+    expect(stream([`safe ${start}${'S'.repeat(20_000)}`])).toBe(`safe ${shown}`);
+  });
+
+  it.each([
+    ['a label', 'password:\n', 'hunter2-secret', '\nnext\n'],
+    ['a label before its separator', 'password\n', '= hunter2-secret', '\nnext\n'],
+    ['a bearer token', 'token: Bearer\n', 'hunter2-secret-value', '\nnext\n'],
+    ['a quoted value', 'password="correct\n', 'hunter2 staple', '"\nnext\n'],
+  ])('redacts a value that is on the line after %s', (_name, label, value, rest) => {
+    const input = label + value + rest;
+    expect(redactSecrets(input)).not.toContain('hunter2');
+    for (const out of [bytes(input), stream([label, value + rest])]) {
+      expect(out).not.toMatch(/hunter2|staple/);
+      expect(out).toMatch(/\nnext\n$/);
+    }
+  });
+
+  it('withholds a private key right after a dropped token', () => {
+    for (const start of ['sk-', 'Bearer ', 'password=', 'login octo password ']) {
+      const input = `${start}${'S'.repeat(9_000)}${KEY}\n`;
+      expect(bytes(input)).not.toMatch(/SSS|synthetic/);
+      expect(stream([input])).not.toMatch(/SSS|synthetic/);
+    }
+  });
+
+  it('keeps a netrc entry open when its name looks like the start of another', () => {
+    const input = 'login login login\nocto password hunter2\n';
+    expect(bytes(input)).toBe(redactSecrets(input));
+    expect(bytes(input)).not.toContain('hunter2');
+  });
+
+  it('does not delay a line that ends with a label', () => {
+    const redactor = createStreamingSecretRedactor();
+    expect(redactor.write('Enter password:\n')).toBe('Enter password:\n');
+    expect(redactor.write('sk-')).toBe('');
+    expect(redactor.write('ABCDEFGHIJKLMNOP\n')).toBe('[REDACTED]\n');
+  });
+
+  it.each([1, 100, 65_536])('keeps the output after a quote that never closes (%i)', (size) => {
+    const log = Array.from({ length: 900 }, (_, line) => `[${line}] built module ok\n`).join('');
+    const split = (input: string) => input.match(new RegExp(`[^]{1,${size}}`, 'g')) ?? [];
+    for (const quote of ['"', "'"])
+      expect(stream(split(`bad token: ${quote}hunter2\n${log}`))).toBe(
+        `bad token: [REDACTED]\n${log}`,
+      );
+    // Wrapped text without words is still the value, and so is an encrypted key with its headers.
+    const wrapped = `${'S'.repeat(76)}\n`.repeat(200);
+    expect(stream(split(`token="${wrapped}" tail\n`))).toBe('token=[REDACTED] tail\n');
+    const key = `-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\n${wrapped}-----END RSA PRIVATE KEY-----`;
+    expect(stream(split(`token="${key}" tail\n`))).not.toContain('SSS');
+    expect(stream(split(`token="${key}" tail\n`))).toMatch(/ tail\n$/);
+  });
+
+  // A header with certificates in it (`x5c`) is longer than what is held for one without a dot yet.
+  describe.each([5_000, 20_000])('a JWT with a header of %i characters', (length) => {
+    const header = `eyJ${'A'.repeat(length)}`;
+    const tails = [
+      ['whole', `.eyJ${'Z'.repeat(16)}.${'Q'.repeat(16)}`],
+      ['with a long payload and signature', `.eyJ${'Z'.repeat(9_000)}.${'Q'.repeat(9_000)}`],
+      ['that stops after its payload', `.eyJ${'Z'.repeat(16)}`],
+      ['with an encrypted key as its second part', `.${'Z'.repeat(342)}.${'Q'.repeat(16)}`],
+      ['with an empty key part', `..${'Z'.repeat(16)}.${'Q'.repeat(40)}`],
+    ] as const;
+    const split = (input: string, size: () => number) => {
+      const chunks: string[] = [];
+      for (let at = 0; at < input.length;) {
+        const next = at + size();
+        chunks.push(input.slice(at, next));
+        at = next;
+      }
+      return chunks;
+    };
+
+    it.each(tails)('%s is hidden whole when its dot is there with it', (_name, tail) => {
+      for (const after of ['', '\n', ' tail', ' tail\n']) {
+        const input = `safe ${header}${tail}${after}`;
+        // An unfinished one that is not held to the end is for `redactSecrets`, which needs all three.
+        if (redactSecrets(input).includes('AAAA')) continue;
+        expect(stream([input])).toBe(`safe [REDACTED_JWT]${after}`);
+        expect(stream([input, '\n'])).toBe(`safe [REDACTED_JWT]${after}\n`);
+      }
+    });
+
+    it.each(tails)('%s shows nothing from its dot on, however it is split', (_name, tail) => {
+      let state = 0x2545f491;
+      const random = (below: number) => {
+        state ^= state << 13;
+        state ^= state >>> 17;
+        state ^= state << 5;
+        return (state >>> 0) % below;
+      };
+      for (const after of ['', '\n', ' tail', ' tail\n', '\nnext.line\n']) {
+        const input = `safe ${header}${tail}${after}`;
+        const dot = 5 + header.length;
+        const splits = [
+          [...input],
+          [input.slice(0, dot), input.slice(dot)],
+          [input.slice(0, dot + 1), input.slice(dot + 1)],
+          [input.slice(0, 4_102), input.slice(4_102, dot), ...input.slice(dot)],
+          ...[8, 300, 6_000].map((size) => split(input, () => 1 + random(size))),
+        ];
+        for (const chunks of splits) {
+          const out = stream(chunks);
+          // What of the header went out before its dot came is all that may be left of the token.
+          const shown = /^safe (?:eyJA*)?/.exec(out)![0];
+          const rest = out.slice(shown.length);
+          // One that is not three parts, came with its newline, and was never cut, is left as
+          // `redactSecrets` leaves it.
+          if (out === input && redactSecrets(input) === input) continue;
+          expect(rest).toBe(`[REDACTED_JWT]${after}`);
+        }
+      }
+    });
+
+    it('is left as it is when no dot follows, however it is split', () => {
+      for (const after of ['', '\n', ' . done\n', '\n.hidden\n', '==\n', '" />.\n']) {
+        const input = `safe ${header}${after}`;
+        for (const size of [1, 7, 4_096, 65_536])
+          expect(stream(split(input, () => size))).toBe(input);
+      }
+    });
+
+    // A source map at the end of a sentence, in a file name, or before a method of its string.
+    it.each([
+      '.',
+      '.\n',
+      '. Next sentence.\n',
+      '.txt ok\n',
+      '.jpg HTTP/1.1\n',
+      '.concat(y);\n',
+      '...',
+    ])('is left as it is before %j, however it is split', (after) => {
+      for (const start of ['The map is ', 'x=', '/img/']) {
+        const input = `${start}${header}${after}`;
+        const dot = start.length + header.length;
+        for (const chunks of [
+          [input],
+          [input.slice(0, dot), input.slice(dot)],
+          [input.slice(0, dot + 1), input.slice(dot + 1)],
+          ...[7, 4_096, 6_000].map((size) => split(input, () => size)),
+        ])
+          expect(stream(chunks)).toBe(input);
+      }
+    });
+  });
+
+  it('hides the rest of a header wherever the cut of its line falls', () => {
+    const header = `eyJ${'A'.repeat(9_000)}`;
+    const pad = 'x,'.repeat(3_000);
+    for (let first = 1; first < header.length; first += 97) {
+      const out = stream([
+        pad + header.slice(0, first),
+        `${header.slice(first)}.eyJ${'Z'.repeat(16)}`,
+      ]);
+      expect(out.startsWith(pad)).toBe(true);
+      expect(out.slice(pad.length)).toMatch(/^(?:eyJA*)?\[REDACTED_JWT\]$/);
+    }
+  });
+
+  // The run of a JWT takes dots, hyphens and letters, so it also takes the name of what follows it.
+  describe.each([
+    ['a short header and a long payload', `eyJ${'A'.repeat(40)}.eyJ${'Z'.repeat(5_000)}.SIGNATURE`],
+    ['a long header', `eyJ${'A'.repeat(5_000)}.eyJ${'Z'.repeat(16)}.SIGNATURE`],
+    ['a long header and payload', `eyJ${'A'.repeat(9_000)}.eyJ${'Z'.repeat(9_000)}.SIGNATURE`],
+  ])('what follows a JWT with %s', (_name, jwt) => {
+    it.each([
+      ['a label', '.password=fakehunter2 x'],
+      ['a label after a hyphen', '-password: fakehunter2'],
+      ['a label with its value on the next line', '.password=\nfakehunter2'],
+      ['a label with its separator on the next line', '.password\n= fakehunter2'],
+      ['a name of several words', '.aws_secret_access_key=fakehunter2'],
+      ['a netrc entry', '.login bob password fakehunter2'],
+      ['a netrc entry after a hyphen', '-login bob password fakehunter2'],
+      ['a netrc entry over lines', '-login\nbob\npassword\nfakehunter2'],
+      ['a bearer token', '-Bearer fakehunter2fakehunter2'],
+      ['a URL', '.https://bob:fakehunter2@example.test/'],
+      ['a private key', '-----BEGIN PRIVATE KEY-----\nfakehunter2\n-----END PRIVATE KEY-----'],
+    ])('is still redacted: %s', (_kind, next) => {
+      for (const after of ['', '\n']) {
+        const input = `safe ${jwt}${next}${after}`;
+        const end = 5 + jwt.length;
+        const splits = [
+          [input],
+          ...[11, 4_102, 4_500, end - 3, end, end + 4, end + 7].map((at) => [
+            input.slice(0, at),
+            input.slice(at),
+          ]),
+          ...[1, 7, 300].map((size) => input.match(new RegExp(`[^]{1,${size}}`, 'g')) ?? []),
+        ];
+        for (const chunks of splits) {
+          const out = stream(chunks);
+          expect(out).not.toMatch(/fakehunter2|ZZZZ|SIGNATURE/);
+          expect(out).toContain('[REDACTED_JWT]');
+          expect(out.endsWith(after)).toBe(true);
+        }
+      }
+    });
+  });
+
+  it.each([
+    ['a label', 'token:', '.password=fakehunter2'],
+    ['a label', 'token:', ':Bearer fakehunter2fakehunter2'],
+    ['a provider token', 'sk-', '-Bearer fakehunter2fakehunter2'],
+    ['a netrc entry', 'login octo password ', '-token: fakehunter2'],
+    ['a netrc entry', 'login octo password ', '=Bearer fakehunter2fakehunter2'],
+    ['a netrc entry', 'login octo password ', '.password="a fakehunter2",'],
+    ['a netrc entry', 'login octo password ', "=token: 'a fakehunter2'"],
+  ])('still redacts what follows %s too long to hold (%s%s)', (_name, start, next) => {
+    const input = `safe ${start}${'S'.repeat(9_000)}${next}\n`;
+    for (const size of [1, 7, 1_000, 4_500, 30_000]) {
+      const out = stream(input.match(new RegExp(`[^]{1,${size}}`, 'g')) ?? []);
+      expect(out).not.toMatch(/fakehunter2|SSSS/);
+      expect(out.endsWith('\n')).toBe(true);
+    }
+  });
+
+  it.each([
+    ['API_KEY=\n', "PASSWORD='fakehunter2 fakehunter2'\n"],
+    ['api_key=\n', 'export DB_PASSWORD="a fakehunter2"\n'],
+    ['password:\n', 'login bob password fakehunter2\n'],
+  ])('redacts the line after an empty %j when it names its own secret', (first, second) => {
+    expect(stream([first, second])).not.toContain('fakehunter2');
+    expect(stream([first, second]).startsWith(first)).toBe(true);
+  });
+
+  it('takes a token on the same line for the value, though a name is glued to it', () => {
+    for (const start of ['x, Bearer ', 'password=']) {
+      const out = stream([start, 'fakehunter2fakehunter2-password=abcdefgh.\n']);
+      expect(out).not.toContain('fakehunter2');
+    }
+  });
+
+  it('keeps an entry open that follows a password ending in login', () => {
+    const input = 'Bearer abcdefghijkl=login a password b:login c password fakehunter2';
+    const at = input.indexOf('fakehunter2');
+    expect(stream([`${'x, '.repeat(1_400)}${input.slice(0, at)}`, input.slice(at)])).not.toContain(
+      'fakehunter2',
+    );
+  });
+
+  it.each([
+    ['_Bearer is no scheme', 'Bearer ', '_Bearer word.token:fakehunter2'],
+    [
+      'a label value that ends in login',
+      'token:',
+      '.login a password login a password fakehunter2',
+    ],
+    [
+      'a bearer token that ends in Bearer',
+      'Bearer ',
+      '=Bearer word=https://bob:fakehunter2@example.test/',
+    ],
+    [
+      'a password that ends in login',
+      'login a password ',
+      '=login a password login a password fakehunter2',
+    ],
+  ])('takes no name from the end of a dropped value: %s', (_name, start, next) => {
+    const input = `${start}${'S'.repeat(9_000)}${next}\n`;
+    for (const size of [1, 4_500, 30_000]) {
+      const chunks = input.match(new RegExp(`[^]{1,${size}}`, 'g')) ?? [];
+      expect(stream(chunks)).not.toContain('fakehunter2');
+    }
+  });
+
+  it('keeps long base64 of JSON, such as an inline source map', () => {
+    const map = JSON.stringify({ version: 3, mappings: 'AAAA,CAAC;EACE'.repeat(2_000) });
+    const input = `x\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(map).toString('base64')}\nafter\n`;
+    for (const size of [1, 100, 4_096, 65_536])
+      expect(stream(input.match(new RegExp(`[^]{1,${size}}`, 'g')) ?? [])).toBe(input);
+  });
+
+  it('never shows a secret that the whole text would hide, however it is split', () => {
+    let state = 0x9e3779b9;
+    const random = (below: number) => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return (state >>> 0) % below;
+    };
+    // Each secret is a run of one marker, so any part of it that survives is seen.
+    const S = () => 'Zq7'.repeat(6 + random(random(8) === 0 ? 2_000 : 12));
+    const parts = [
+      () => `sk-${S()}`,
+      () => `Bearer${random(2) ? ' ' : '\n'}${S()}`,
+      () => `eyJ${S().slice(0, 3_000)}.${S()}.${S()}`,
+      () => `password${random(2) ? '=' : ' :\n'}${S()}`,
+      () => `token='${S()} ${S()}\n${S()}'`,
+      () => `login octo${random(2) ? ' ' : '\n'}password ${S()}`,
+      () => `https://user:${S().slice(0, 200)}@host/`,
+      () => `-----BEGIN EC PRIVATE KEY-----\n${S()}\n${S()}\n-----END EC PRIVATE KEY-----`,
+      () => 'A'.repeat(random(5_000)),
+      () => 'word, '.repeat(random(900)),
+      () => 'plain text',
+    ];
+    const gaps = [' ', '\n', '\r\n', ', ', '\t'];
+    for (let round = 0; round < 400; round += 1) {
+      let input = '';
+      for (let count = 1 + random(6); count > 0; count -= 1)
+        input += parts[random(parts.length)]!() + gaps[random(gaps.length)]!;
+      if (random(2) === 0) input = input.trimEnd();
+      if (redactSecrets(input).includes('Zq7')) continue;
+      const chunks: string[] = [];
+      const size = [8, 300, 6_000][random(3)]!;
+      for (let at = 0; at < input.length;) {
+        const next = at + 1 + random(size);
+        chunks.push(input.slice(at, next));
+        at = next;
+      }
+      expect(stream(chunks)).not.toMatch(/Zq7|7Zq|q7Z/);
+    }
+  });
+
+  it.each([
+    ['one long line', 'A'.repeat(64)],
+    ['key headers alone', '-----BEGIN PRIVATE KEY-----'],
+    ['key headers on lines', '-----BEGIN PRIVATE KEY-----\n'],
+    ['open quotes', 'password="a\npassword=\'b\n'],
+    ['labels', 'password='],
+    ['words', 'login a '],
+    ['one long token header', 'A'.repeat(64), 'eyJ'],
+    ['a long token after its dot', 'A'.repeat(64), 'eyJAAAAAAAA.'],
+    ['long headers that stop', `eyJ${'A'.repeat(5_000)}. `],
+    ['backslashes in an open quote', '\\', 'password="'],
+  ])('stays linear on megabytes of %s', (_name, unit, open = '') => {
+    const chunk = unit.repeat(Math.ceil(65_536 / unit.length));
+    const start = performance.now();
+    stream([open, ...Array.from({ length: 48 }, () => chunk)]);
+    stream([open + chunk.repeat(48)]);
+    expect(performance.now() - start).toBeLessThan(5_000);
+  });
 });
