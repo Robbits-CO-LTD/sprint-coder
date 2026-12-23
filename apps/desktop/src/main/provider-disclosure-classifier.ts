@@ -15,7 +15,7 @@ import {
   type CredentialText,
 } from './code-credential-values';
 import { strictFileCopy, valuelessFileCopy } from './strict-file-copy';
-import { valuelessIn } from './valueless-source';
+import { valuelessIn, withPlainSigns } from './valueless-source';
 import {
   CREDENTIAL_FIELD,
   CREDENTIAL_NAME,
@@ -114,10 +114,11 @@ export function assessStrictProviderDisclosure(
   if (
     assessed.classification !== 'safe' &&
     redactedContent !== WITHHELD_FILE &&
-    assessProviderDisclosure(withoutReferences(content), relativePath).classification !== 'safe'
+    assessProviderDisclosure(withoutReferences(content, relativePath), relativePath)
+      .classification !== 'safe'
   ) {
     const isValueless =
-      assessProviderDisclosure(withoutReferences(content, relativePath), relativePath)
+      assessProviderDisclosure(withoutReferences(content, relativePath, true), relativePath)
         .classification === 'safe';
     const copy = (isValueless ? valuelessFileCopy : strictFileCopy)(content, relativePath);
     if (copy !== undefined) {
@@ -159,11 +160,11 @@ const REFERENCE = new RegExp(
   'uy',
 );
 
-/** The text without the names that stand before no value. */
-function withoutReferences(content: string, path?: string): string {
+/** The text without the names that stand before no value. `strict`: as for `valuelessFileCopy`. */
+function withoutReferences(content: string, relativePath: string, strict = false): string {
   const plain = (words: string): string => words.replace(/[\s_-]/gu, '').toLowerCase();
-  const text = content.replace(ID_TOKEN_SCOPE, 'scope');
-  const isValueless = path === undefined ? undefined : valuelessIn(text, path);
+  const text = withPlainSigns(content, relativePath, !strict).replace(ID_TOKEN_SCOPE, 'scope');
+  const isValueless = strict ? valuelessIn(text, relativePath) : undefined;
   return text.replace(CREDENTIAL_SIGN, (label: string, name: string, index: number) => {
     REFERENCE.lastIndex = index + label.length;
     const found = REFERENCE.exec(text);
@@ -199,10 +200,11 @@ export function redactForSend(
   around = true,
 ): string {
   const base = withoutTokens(withoutKeys(content));
-  const labels = findCredentialLabels(base, kind, path);
+  const read = withPlainSigns(base, path);
+  const labels = findCredentialLabels(read, kind, path);
   if (!around) return maskValues(base, labels);
   return maskLikelyValues(
-    maskValues(base, widenLabels(base, labels, kind, path)),
+    maskValues(base, widenLabels(read, labels, kind, path)),
     kind === 'code' || kind === 'judged',
   );
 }
@@ -528,7 +530,9 @@ function assessDisclosure(
   const reasons = new Set<string>();
   const base = withoutKeys(content);
   const found = kind === 'plain' ? undefined : findCredentialLabels(base, kind, relativePath);
-  const labels = scanned ?? (found === undefined ? content : hideHarmlessLabels(base, found));
+  const labels =
+    scanned ??
+    (found === undefined ? withPlainSigns(content, relativePath) : hideHarmlessLabels(base, found));
   if (kind === 'code' && found!.some(({ harmless }) => !harmless)) reasons.add('credential-field');
   if (scanEntropy && kind === 'plain' && matches(BLOCK_FIELD, content))
     reasons.add('credential-field');
