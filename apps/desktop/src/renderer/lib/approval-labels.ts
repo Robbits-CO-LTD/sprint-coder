@@ -90,3 +90,80 @@ export function approvalRiskLevel(risk: string): string {
 export function approvalRiskLabel(risk: string): string {
   return `危険度 ${approvalRiskLevel(risk)}`;
 }
+
+export type ReadApprovalWording = {
+  question: string;
+  /** What happens when it is allowed, for a reader who knows no tool names. */
+  explanation: string;
+  /** What reaches the AI from a protected place. */
+  sends: '内容' | '名前の一覧';
+  /** Where the AI asked to look, when that is another spelling of, or a link to, the place shown. */
+  requestedPath: string | null;
+};
+
+const READ_WORDING: Readonly<
+  Record<string, Pick<ReadApprovalWording, 'question' | 'explanation'>>
+> = {
+  list: {
+    question: 'フォルダーの中を見てもよいですか？',
+    explanation: 'AIが、このフォルダーにある名前の一覧を見ます。ファイルの中身は読みません。',
+  },
+  read: {
+    question: 'ファイルを読んでもよいですか？',
+    explanation: 'AIが、このファイルの内容を読みます。書き換えはしません。',
+  },
+  masked: {
+    question: 'ファイルを読んでもよいですか？',
+    explanation:
+      '秘密かもしれない値が見つかりました。その値を伏せた写しをAIが読みます。書き換えはしません。',
+  },
+  search: {
+    question: 'ファイルの中を検索してもよいですか？',
+    explanation:
+      'AIが、ここにあるファイルから言葉を探し、見つかった行を読みます。書き換えはしません。',
+  },
+  image: {
+    question: '画像を見てもよいですか？',
+    explanation: 'AIが、この画像を見ます。書き換えはしません。',
+  },
+};
+
+const READ_KIND: Readonly<Record<string, keyof typeof READ_WORDING>> = {
+  read_file: 'read',
+  read_external_file: 'read',
+  list_workspace: 'list',
+  list_external_directory: 'list',
+  search_workspace: 'search',
+  view_image: 'image',
+};
+
+/** The words of a card of a tool that only reads, or null for any other card. */
+export function readApprovalWording(approval: {
+  toolName: string;
+  capability: string;
+  execution: string;
+}): ReadApprovalWording | null {
+  if (
+    approval.capability !== 'workspace.read' &&
+    approval.capability !== 'filesystem.external.read'
+  )
+    return null;
+  let details: Record<string, unknown> = {};
+  try {
+    const value: unknown = JSON.parse(approval.execution);
+    if (typeof value === 'object' && value !== null) details = value as Record<string, unknown>;
+  } catch {
+    // The details are shown as they came; the words above them need nothing from them.
+  }
+  const isMasked =
+    details['classification'] === 'sensitive' || details['classification'] === 'uncertain';
+  const kind = READ_KIND[approval.toolName];
+  // A tool that also writes asks for its read by itself; it is not told as a mere read.
+  if (kind === undefined) return null;
+  const requested = details['requestedPath'];
+  return {
+    ...READ_WORDING[kind === 'read' && isMasked ? 'masked' : kind]!,
+    sends: kind === 'list' ? '名前の一覧' : '内容',
+    requestedPath: typeof requested === 'string' ? requested : null,
+  };
+}
