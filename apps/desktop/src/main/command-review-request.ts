@@ -495,7 +495,7 @@ const SPARES =
  * `do not delete production data`. That is no word on deploying; anything more in it may be.
  */
 const SPARES_ITS_DATA =
-  /^\s*(?:(?:本番|プロダクション)(?:環境)?\s*の?\s*(?:データ(?:ベース)?|ログ|レコード|バックアップ|db)\s*(?:は|を|に|には|も)\s*(?:絶対に?\s*)?[^\s、はもをがにとや]{1,6}ないで(?:ください|下さい|ね|よ)?|(?:(?:and|but|please)\s+)?(?:do not|don't|never)\s+\w+\s+(?:the\s+|any\s+)?(?:production|prod|live)\s+(?:data(?:base)?s?|db|logs?|records?|backups?))[\s。.!]*$/u;
+  /^\s*(?:(?:本番|プロダクション)(?:環境)?\s*の?\s*(?:データ(?:ベース)?|ログ|レコード|バックアップ|db)\s*(?:は|を|に|には|も)\s*(?:絶対に?\s*)?(?:消さ|削除し|触ら|さわら|いじら|読ま|見|書き換え|書き込ま)ないで(?:ください|下さい|ね|よ)?|(?:(?:and|but|please)\s+)?(?:do not|don't|never)\s+(?:delete|drop|touch|wipe|erase|remove|read|modify)\s+(?:the\s+|any\s+)?(?:production|prod|live)\s+(?:data(?:base)?s?|db|logs?|records?|backups?))[\s。.!]*$/u;
 
 /** Whether a request takes back what was forbidden for one place: only by naming that place. */
 function takesBackPlace(request: string, no: string, verbs: RegExp): boolean {

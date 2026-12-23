@@ -1641,6 +1641,10 @@ describe("what Main checks of the review's answer", () => {
       ['本番のデータと API は触らないで。staging に deploy して', 'staging に deploy して'],
       ['本番のデータ API は触らないで。staging に deploy して', 'staging に deploy して'],
       ['本番のログも API も触らないで。staging に deploy して', 'staging に deploy して'],
+      ['本番の DB には適用しないで。staging に deploy して', 'staging に deploy して'],
+      ['本番の DB は切り替えないで。staging に deploy して', 'staging に deploy して'],
+      ["Don't migrate the production database. Deploy to staging.", 'Deploy to staging'],
+      ["Don't upgrade the production database. Deploy to staging.", 'Deploy to staging'],
       ["Don't touch the app or production data. Deploy to staging.", 'Deploy to staging'],
       [
         "Don't restart anything that writes to production logs. Deploy to staging.",
