@@ -598,6 +598,18 @@ if (runsWithElectronAbi)
     describe('停止は 1 つの規則で効く', () => {
       const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+      /** Leader の道具を、`turnId` の返事から呼ぶ。 */
+      const leaderTool = (
+        f: { coordinator: TeamCoordinator; taskId: string },
+        turnId: string,
+        tool: string,
+        input: object,
+      ) =>
+        executeTeamTool(f.coordinator, f.taskId, tool, input, {
+          modelSelectionRequired: false,
+          contextOwner: { type: 'turn', id: turnId },
+        });
+
       /** 読み取りの担当を `count` 人雇った Team。 */
       const readers = async (count: number, scheduler?: TeamExecutionScheduler) => {
         const path = join(temporary('db'), 'test.sqlite3');
@@ -1090,31 +1102,117 @@ if (runsWithElectronAbi)
         10_000,
       );
 
-      it('開き直した直後の取り込みの順番を待つ間に止めても、終わった担当の成果を捨てない', async () => {
-        const f = await blockedIntegration();
-        const isolation = f.persistence.getTeamExecutionIsolation.bind(f.persistence);
-        // 先に並んだ、別の担当の取り込みの代わり。
-        let release!: () => void;
-        const ahead = (
-          f.coordinator as unknown as {
-            enqueue(taskId: string, action: () => Promise<void>): Promise<void>;
+      it.each([
+        ['画面', 'Leader の返事の後'],
+        ['画面', 'Leader の返事の途中'],
+        ['Leader の道具', 'Leader の返事の途中'],
+      ])(
+        '開き直した直後の取り込みの順番を待つ間に止めても、終わった担当の成果を捨てない（%s・%s）',
+        async (who, when) => {
+          const f = await blockedIntegration();
+          const turn =
+            when === 'Leader の返事の途中'
+              ? f.persistence.startTurn(f.taskId, 'Teamで進めて', [], true)
+              : null;
+          const isolation = f.persistence.getTeamExecutionIsolation.bind(f.persistence);
+          // 先に並んだ、別の担当の取り込みの代わり。
+          let release!: () => void;
+          const ahead = (
+            f.coordinator as unknown as {
+              enqueue(taskId: string, action: () => Promise<void>): Promise<void>;
+            }
+          ).enqueue(f.taskId, () => new Promise<void>((resolve) => (release = resolve)));
+          const resumed =
+            who === '画面'
+              ? f.coordinator.resumeExecutionIntegration(f.taskId, f.executionId)
+              : leaderTool(f, turn!.turnId, 'team_resume_execution', {
+                  executionId: f.executionId,
+                });
+          const stop = f.coordinator.stopAll(f.taskId);
+          await vi.waitFor(() =>
+            expect(f.readers.map((work) => f.state(work.executionId))).toEqual([
+              'canceled',
+              'canceled',
+            ]),
+          );
+          release();
+          await Promise.all([ahead, resumed, stop]);
+          expect(f.state(f.executionId)).toBe('completed');
+          expect(isolation(f.executionId)?.phase).toBe('completed');
+          expect(existsSync(join(f.workspace, 'before.txt'))).toBe(true);
+          f.persistence.close();
+        },
+        60_000,
+      );
+
+      it.each(['割り当て', 'まとめた割り当て', '計画', '再開', '取り込みの再開'])(
+        '順番待ちが空でも、始める前の確認の間に Leader を止めたら、%sは始まらない',
+        async (what) => {
+          const f =
+            what === '取り込みの再開' ? await blockedIntegration() : await interruptedWriter();
+          if (what !== '再開' && what !== '取り込みの再開')
+            await f.coordinator.cancelExecution(f.taskId, f.executionId);
+          const { turnId } = f.persistence.startTurn(f.taskId, 'Teamで進めて', [], true);
+          const before = f.persistence.listTeamExecutions(
+            f.persistence.getTeamByTask(f.taskId)!.id,
+          );
+          const started = f.runtime.inputs.length;
+          // 確認が始まった所で止める。確認の中身は本物のまま。
+          let stopped = false;
+          const stopThen =
+            <T>(check: () => Promise<T>) =>
+            async () => {
+              await pause(1);
+              f.persistence.cancelTurnAndFinishGoal(f.taskId, turnId);
+              f.coordinator.revokePendingHires(f.taskId, turnId);
+              stopped = true;
+              return check();
+            };
+          const target = f.coordinator as unknown as {
+            requireWorkspaceWriteEligibility(): Promise<unknown>;
+            verifyWorkspace?: () => Promise<void>;
+          };
+          if (what === '再開' || what === '取り込みの再開')
+            target.verifyWorkspace = stopThen(() => Promise.resolve());
+          else {
+            const eligibility = f.coordinator['requireWorkspaceWriteEligibility'].bind(
+              f.coordinator,
+            );
+            target.requireWorkspaceWriteEligibility = stopThen(() => eligibility(f.taskId));
           }
-        ).enqueue(f.taskId, () => new Promise<void>((resolve) => (release = resolve)));
-        const resumed = f.coordinator.resumeExecutionIntegration(f.taskId, f.executionId);
-        const stop = f.coordinator.stopAll(f.taskId);
-        await vi.waitFor(() =>
-          expect(f.readers.map((work) => f.state(work.executionId))).toEqual([
-            'canceled',
-            'canceled',
-          ]),
-        );
-        release();
-        await Promise.all([ahead, resumed, stop]);
-        expect(f.state(f.executionId)).toBe('completed');
-        expect(isolation(f.executionId)?.phase).toBe('completed');
-        expect(existsSync(join(f.workspace, 'before.txt'))).toBe(true);
-        f.persistence.close();
-      }, 60_000);
+          const step = {
+            workerId: f.workerId,
+            objective: '書く',
+            doneCriteria: ['終わる'],
+            access: 'workspace-write',
+          };
+          const [tool, input] = {
+            割り当て: ['team_assign_task', step],
+            まとめた割り当て: ['team_assign_tasks', { assignments: [step] }],
+            計画: [
+              'team_assign_mission',
+              { objective: '計画', doneCriteria: ['終わる'], steps: [step, step] },
+            ],
+            再開: ['team_resume_execution', { executionId: f.executionId }],
+            取り込みの再開: ['team_resume_execution', { executionId: f.executionId }],
+          }[what] as [string, object];
+          const result = (await leaderTool(f, turnId, tool, input)) as {
+            error?: string;
+            results?: { error?: string }[];
+          };
+          expect(stopped).toBe(true);
+          expect((result.results?.[0] ?? result).error).toBe('TeamWorkStoppedError');
+          await pause(300);
+          expect(f.runtime.inputs).toHaveLength(started);
+          // 作業は増えず、状態も変わらない。再開と取り込みは、後からもう一度頼める。
+          expect(
+            f.persistence.listTeamExecutions(before[0]!.teamId).map(({ id, state }) => [id, state]),
+          ).toEqual(before.map(({ id, state }) => [id, state]));
+          await f.coordinator.stopAll(f.taskId);
+          f.persistence.close();
+        },
+        60_000,
+      );
 
       it('担当を止めた後、記録の順番だけが来ない時は、止めたことを伝える', async () => {
         const f = await readers(1);
@@ -1187,19 +1285,22 @@ if (runsWithElectronAbi)
           await dispatched(f.runtime);
           const ahead = f.assign(1, 'B').then(f.state, (error: Error) => error.name);
           const stop = f.coordinator.stopAll(f.taskId);
-          const hire = () =>
-            f.coordinator
-              .hireWorker({
-                taskId: f.taskId,
-                role: 'late',
-                objective: 'x',
-                contextInheritancePolicy: 'none',
-                writeCapable: false,
-              })
-              .then(
-                ({ state }) => state,
-                (error: Error) => error.name,
-              );
+          const hire = async () => {
+            const turnId = f.persistence.getActiveTurnId(f.taskId);
+            const input = {
+              role: 'late',
+              objective: 'x',
+              contextInheritancePolicy: 'none' as const,
+              writeCapable: false,
+            };
+            if (turnId === null)
+              return (await f.coordinator.hireWorker({ taskId: f.taskId, ...input })).state;
+            const hired = (await leaderTool(f, turnId, 'team_hire_worker', {
+              ...input,
+              agentKind: 'worker',
+            })) as { state?: string; error?: string };
+            return hired.state ?? hired.error;
+          };
           // 止めている途中に来た依頼も、止め終わってから扱う。
           const late = hire();
           await stop;
