@@ -29,8 +29,8 @@ import type {
 } from '../types/sprint-coder';
 
 const UNINTEGRATED_WARNING =
-  'このworktreeの変更はWorkspaceに統合されていません。破棄すると元に戻せません。';
-const INTEGRATED_WARNING = '変更はWorkspaceに統合済みです。残っている隔離worktreeを削除します。';
+  'この作業場所の変更は作業フォルダーに統合されていません。破棄すると元に戻せません。';
+const INTEGRATED_WARNING = '変更は作業フォルダーに統合済みです。残っている作業場所を削除します。';
 
 function worktree(overrides: Partial<TeamRetainedWorktree> = {}): TeamRetainedWorktree {
   return {
@@ -247,12 +247,12 @@ describe('TeamRetainedWorktreesTrigger (issue #544)', () => {
       '',
     );
     const html = renderToStaticMarkup(<TeamRetainedWorktreesTrigger count={2} onOpen={() => {}} />);
-    expect(html).toContain('残っているworktree（2件）');
+    expect(html).toContain('残っている作業場所（2件）');
     expect(html).toContain('data-testid="team-retained-worktrees-open"');
     // It stays while its list is open, so focus can go back to it after the last discard.
     expect(
       renderToStaticMarkup(<TeamRetainedWorktreesTrigger count={0} open onOpen={() => {}} />),
-    ).toContain('残っているworktree（0件）');
+    ).toContain('残っている作業場所（0件）');
   });
 });
 
@@ -270,7 +270,7 @@ describe('retainedWorktreeDiscardWarning (issue #544)', () => {
       submodules: false,
     });
     expect(unconfirmed.body).toBe(UNINTEGRATED_WARNING);
-    expect(unconfirmed.note).toContain('今のWorkspaceの履歴には見つかりません');
+    expect(unconfirmed.note).toContain('今の作業フォルダーの履歴には見つかりません');
     // A submodule takes the reassurance away from an integrated change and warns every case.
     const integratedWithSubmodule = retainedWorktreeDiscardWarning({
       integration: 'confirmed',
@@ -297,9 +297,9 @@ describe('TeamRetainedWorktreesDialog (issue #544)', () => {
     expect(api.listRetainedWorktrees).toHaveBeenCalledWith('task-1');
     const dialog = container.querySelector('[data-testid="team-retained-worktrees-dialog"]');
     expect(dialog?.hasAttribute('open')).toBe(true);
-    expect(dialog?.textContent).toContain('残っているworktree（3件）');
+    expect(dialog?.textContent).toContain('残っている作業場所（3件）');
     const [first, second, third] = items();
-    expect(first!.textContent).toContain('writer · Repo 1');
+    expect(first!.textContent).toContain('writer · リポジトリ 1');
     expect(first!.textContent).toContain('/repo');
     expect(first!.textContent).toContain('失敗 · 未統合（変更を保持）');
     expect(first!.textContent).toContain('Worker failed after writing');
@@ -406,9 +406,9 @@ describe('TeamRetainedWorktreesDialog (issue #544)', () => {
     });
     expect(container.querySelector('[data-testid="team-retained-confirm"]')).toBeNull();
     expect(items()).toHaveLength(2);
-    expect(container.textContent).toContain('残っているworktree（2件）');
+    expect(container.textContent).toContain('残っている作業場所（2件）');
     expect(container.querySelector('[data-testid="team-retained-notice"]')?.textContent).toContain(
-      'worktreeを破棄しました',
+      '作業場所を破棄しました',
     );
   });
 
@@ -447,7 +447,7 @@ describe('TeamRetainedWorktreesDialog (issue #544)', () => {
     await renderDialog();
     const [item] = items();
     expect(item!.querySelector('[data-testid="team-retained-state"]')?.textContent).toBe(
-      '完了 · 統合を確認できません（Workspaceの履歴に見つかりません）',
+      '完了 · 統合を確認できません（作業フォルダーの履歴に見つかりません）',
     );
     await click(button(item!, 'team-retained-discard'));
     expect(
@@ -485,7 +485,7 @@ describe('TeamRetainedWorktreesDialog (issue #544)', () => {
 
     await click(button(integratedItem!, 'team-retained-discard'));
     let confirm = container.querySelector('[data-testid="team-retained-confirm"]');
-    expect(confirm?.textContent).toContain('submoduleのあるworktreeを破棄しますか？');
+    expect(confirm?.textContent).toContain('submoduleのある作業場所を破棄しますか？');
     expect(
       confirm?.querySelector('[data-testid="team-retained-confirm-warning"]')?.textContent,
     ).toBe(SUBMODULE_DISCARD_WARNING);
@@ -855,7 +855,7 @@ describe('retained worktree pagination (#966)', () => {
     await settle(() => discarded.resolve({ worktrees: [], total: 0, nextCursor: null }));
     await settle(() => nextTask.resolve({ worktrees: [integrated], total: 1, nextCursor: null }));
     expect(container.textContent).toContain('finisher');
-    expect(container.textContent).not.toContain('worktreeを破棄しました');
+    expect(container.textContent).not.toContain('作業場所を破棄しました');
     expect(container.querySelector('[data-testid="team-retained-confirm"]')).toBeNull();
   });
 
@@ -866,7 +866,7 @@ describe('retained worktree pagination (#966)', () => {
     await renderDialog();
     more()!.focus();
     await act(async () => more()!.click());
-    expect(document.activeElement?.textContent).toBe('last worker · Repo 1');
+    expect(document.activeElement?.textContent).toBe('last worker · リポジトリ 1');
     expect(document.activeElement?.tagName).toBe('H3');
   });
 

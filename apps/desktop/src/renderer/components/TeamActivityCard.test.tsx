@@ -135,16 +135,16 @@ describe('activity headlines', () => {
     }
   });
 
-  it('falls back to Leader / Agent for unnamed roles, never to a blank', () => {
+  it('falls back to まとめ役 / 担当 for unnamed roles, never to a blank', () => {
     expect(
       activityHeadline(activity({ type: 'worker_hired', actorRole: null, subjectRole: null })),
-    ).toBe('Leaderが「Agent」を雇いました');
+    ).toBe('まとめ役が「担当」を雇いました');
     expect(
       activityHeadline(activity({ type: 'task_assigned', actorRole: '  ', subjectRole: '' })),
-    ).toBe('LeaderがAgentへ作業を任せました');
+    ).toBe('まとめ役が担当へ作業を任せました');
     for (const type of ALL_TYPES) {
       const headline = activityHeadline(activity({ type, actorRole: null, subjectRole: null }));
-      expect(headline).toMatch(/Leader|Agent/);
+      expect(headline).toMatch(/まとめ役|担当/);
     }
   });
 
@@ -223,7 +223,7 @@ describe('worker model selection', () => {
     );
     expect(display.modelLabel).toBe('gpt-5');
     expect(display.connectionLabel).toBe('conn-openai-prod');
-    expect(display.ariaSummary).toBe('モデル gpt-5、Connection conn-openai-prod');
+    expect(display.ariaSummary).toBe('モデル gpt-5、接続先 conn-openai-prod');
   });
 
   it('names built-in Connections with the same map the execution card uses', () => {
@@ -262,7 +262,7 @@ describe('worker_hired model supplements', () => {
       }),
     );
     expect(display.detailLabel).toBe(
-      `モデル gpt-5-codex · Connection ${BUILTIN_CONNECTION_LABELS['builtin:codex-cli']} · 選定理由 コードレビュー向けに推論の強いモデルを選定`,
+      `モデル gpt-5-codex · 接続先 ${BUILTIN_CONNECTION_LABELS['builtin:codex-cli']} · 選定理由 コードレビュー向けに推論の強いモデルを選定`,
     );
     expect(display.ariaSummary).toContain('選定理由');
   });
@@ -330,7 +330,7 @@ describe('worker_hired model supplements', () => {
     );
     expect(html).toContain('data-testid="team-activity-detail"');
     expect(html).toContain('モデル gpt-5');
-    expect(html).toContain('Connection conn-1');
+    expect(html).toContain('接続先 conn-1');
     expect(html).toContain('選定理由 短時間で終わる作業のため');
     // Still inert: the supplement added no control and no new live-region urgency.
     expect(html).not.toContain('<button');

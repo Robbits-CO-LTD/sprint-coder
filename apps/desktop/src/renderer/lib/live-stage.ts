@@ -4,7 +4,7 @@ import {
   type TurnFailureReason,
 } from '@sprint-coder/contracts';
 import type { useAppStore } from '../store/appStore';
-import { abbreviateHomePathsIn } from './home-path';
+import { abbreviateHomePathsIn, abbreviateHomePathsInArgument } from './home-path';
 import { shellLineOf } from '../store/command-projection';
 import type { TurnRuntimeState } from '../store/task-turn-projection';
 import type {
@@ -20,9 +20,11 @@ import type {
   WorkerSummary,
 } from '../types/sprint-coder';
 import {
+  distinctFiles,
   executionFiles,
   leaderFiles,
   loggedFiles,
+  logPath,
   removedInLog,
   type ListedFiles,
   type StageFile,
@@ -38,7 +40,6 @@ import {
   uniqueById,
 } from './live-stage-records';
 import { WORKER_ACTIVITY_LOG_LIMIT } from '../../worker-activity-log-limit';
-import { normalizeWorkspaceDisplayRelativePath } from '../../workspace-display-path';
 import { STAGE_LABEL, runningAnnouncement } from './stages';
 import {
   executionWorkPhase,
@@ -1091,7 +1092,6 @@ function stageArtifacts(
     const paths = new Set<string>();
     // By file, whether every job that lists it kept it out of the workspace.
     const keptOut = new Map<string, boolean>();
-    const allKeptOut = own.length > 0 && own.every((job) => neverTakenIn(job));
     for (const execution of own) {
       const files = executionFiles(execution);
       if (files.length > 0) collected.push(execution);
@@ -1111,12 +1111,15 @@ function stageArtifacts(
       collected.length === 0
         ? loggedFiles(worker, own, inWindow)
         : uncollectedFiles(worker, own, collected, { count: listed.size, paths }, inWindow);
-    for (const file of logged.files) addFile(worker.id, file, allKeptOut);
+    // What the log adds is of the jobs with no result: only their records say where it went.
+    const pending = own.filter((job) => !collected.includes(job));
+    const logKeptOut = pending.length > 0 && pending.every((job) => neverTakenIn(job));
+    for (const file of logged.files) addFile(worker.id, file, logKeptOut);
     if (logged.unnamed.count > 0 || logged.unnamed.atLeast)
       unnamedFiles.push({
         by: worker.id,
         ...logged.unnamed,
-        ...(allKeptOut ? { unmerged: true as const } : {}),
+        ...(logKeptOut ? { unmerged: true as const } : {}),
       });
   }
 
@@ -1185,23 +1188,6 @@ function neverTakenIn({ state, isolation }: TeamExecutionSummary, fileKey?: stri
   );
 }
 
-/**
- * How many files a list names, each counted once however many lanes changed it. The same path
- * with and without its workspace folder is one file; in two named folders it is two.
- */
-function distinctFiles(artifacts: readonly LiveStageArtifact[]): number {
-  const folders = new Map<string, Set<string>>();
-  for (const { label } of artifacts) {
-    const cut = label.indexOf(' › ');
-    const path = cut < 0 ? label : label.slice(cut + 3).replaceAll('››', '›');
-    const key = logPath(path);
-    const found = folders.get(key) ?? new Set<string>();
-    if (cut >= 0) found.add(label.slice(0, cut));
-    folders.set(key, found);
-  }
-  return [...folders.values()].reduce((sum, { size }) => sum + Math.max(1, size), 0);
-}
-
 /** The totals of the changed files, over all lanes. */
 function fileCounts(
   artifacts: readonly LiveStageArtifact[],
@@ -1229,11 +1215,6 @@ function fileCounts(
     ...(files < sum ? { filesAtLeast: true } : {}),
     ...(unmerged > 0 ? { filesUnmerged: unmerged } : {}),
   };
-}
-
-/** A path as the work log's steps are keyed by it. */
-function logPath(path: string): string {
-  return normalizeWorkspaceDisplayRelativePath(path, 'win32') ?? path;
 }
 
 /**
@@ -1293,7 +1274,9 @@ const COMMAND_LABEL_CHARS = 160;
 function commandLabel({ executable, argv }: CommandSummary): string {
   const line =
     shellLineOf(executable, argv) ??
-    [executable.split(/[\\/]/u).at(-1) ?? executable, ...argv].join(' ');
+    [executable.split(/[\\/]/u).at(-1) ?? executable, ...argv]
+      .map((part) => abbreviateHomePathsInArgument(part.slice(0, COMMAND_LABEL_CHARS * 6)))
+      .join(' ');
   // The person's home folder is not shown: it names them. Shortened before the cut, so that the
   // cut cannot leave half of it behind.
   const text = abbreviateHomePathsIn(line.slice(0, COMMAND_LABEL_CHARS * 6))

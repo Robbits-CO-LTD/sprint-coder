@@ -20,8 +20,8 @@ import { taskHasEffectiveWorkspaceRoot } from '../../lib/effective-workspace-roo
 const SOURCE_LABEL: Record<ContextUsage['fragments'][number]['source'], string> = {
   system: 'システム',
   history: '履歴',
-  goal: 'Goal',
-  compaction: '圧縮済み',
+  goal: '目標',
+  compaction: '要約した会話',
   background: 'バックグラウンド',
   skill: 'Skill',
 };
@@ -775,14 +775,17 @@ function ContextUsageChip({ taskId }: { taskId: string }) {
       ? Math.min(999, Math.ceil((usage.usedTokens / usage.hardCapTokens) * 100))
       : null;
   const warning = pct !== null && pct > WARNING_THRESHOLD_PCT;
-  const tokens = input ? input.inputTokens.toLocaleString('ja-JP') + ' tokens' : '不明';
+  const tokens = input ? input.inputTokens.toLocaleString('ja-JP') + 'トークン' : null;
   const limit = input?.effectiveLimit;
   const report = input?.report;
   const ratio = (value: number) =>
     value.toLocaleString('ja-JP') +
-    ' tokens（' +
+    'トークン（' +
     (((input?.inputTokens ?? 0) / value) * 100).toFixed(1) +
     '%）';
+
+  // どちらも分からない間は、何も出さない。
+  if (tokens === null && pct === null) return null;
 
   return (
     <div
@@ -801,34 +804,34 @@ function ContextUsageChip({ taskId }: { taskId: string }) {
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        title="コンテキスト使用量の内訳を表示"
+        title="AIに送る量の内訳を表示"
       >
-        直近入力 {tokens}
+        {tokens !== null && <>前回送った量 {tokens}</>}
         {pct !== null && (
-          <span className={warning ? 'ctx-usage-warning' : undefined}> 内部予算 {pct}%</span>
+          <span className={warning ? 'ctx-usage-warning' : undefined}> 引き継ぎ {pct}%</span>
         )}
       </button>
       {open && (
-        <div className="ctx-usage-popover" role="dialog" aria-label="コンテキスト使用量の内訳">
+        <div className="ctx-usage-popover" role="dialog" aria-label="AIに送る量の内訳">
           <div className="ctx-usage-total">
-            <div>直近入力（実測） {tokens}</div>
-            <div>実効上限 {limit ? ratio(limit) : '不明'}</div>
+            {tokens !== null && <div>前回送った量（実測） {tokens}</div>}
+            {limit ? <div>一度に送れる上限 {ratio(limit)}</div> : null}
             {report && (
               <div>
-                参考 Strata申告上限 {ratio(report.reportedLimit)}
+                参考: Strataが示した上限 {ratio(report.reportedLimit)}
                 <br />
                 取得日時 {new Date(report.observedAt).toLocaleString('ja-JP')}
               </div>
             )}
           </div>
-          {usage && pct !== null ? (
+          {usage && pct !== null && (
             <>
               <div className={warning ? 'ctx-usage-total ctx-usage-warning' : 'ctx-usage-total'}>
-                内部予算（送信前推定）
+                引き継ぐ内容（送る前の目安）
                 <br />
                 {usage.usedTokens.toLocaleString()} / {usage.hardCapTokens.toLocaleString()}{' '}
-                tokens（{pct}%）
-                <div>アプリが管理するコンテキスト断片とプロジェクト分の推定</div>
+                トークン（{pct}%）
+                <div>会話の記録や目標など、依頼に添える分の上限に対する割合です</div>
               </div>
               <ul className="ctx-usage-list">
                 {usage.fragments.map((fragment) => (
@@ -843,8 +846,6 @@ function ContextUsageChip({ taskId }: { taskId: string }) {
                 </li>
               </ul>
             </>
-          ) : (
-            <div>内部予算 不明</div>
           )}
         </div>
       )}

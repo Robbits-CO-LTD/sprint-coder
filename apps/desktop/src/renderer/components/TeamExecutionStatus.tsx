@@ -125,7 +125,7 @@ export function TeamExecutionStatus({
       )}
       {execution.worktree !== null && (
         <p className="team-exec-row" data-testid="team-execution-worktree">
-          <span className="team-exec-key">Worktree</span>
+          <span className="team-exec-key">作業場所</span>
           <span className="team-exec-value">
             {worktreeStateLabel(execution.worktree.state)}
             {execution.worktree.changedFiles.length > 0 &&
@@ -137,9 +137,9 @@ export function TeamExecutionStatus({
       {isolation !== null && (
         <div className="team-exec-isolation" data-testid="team-execution-isolation">
           <p className="team-exec-row">
-            <span className="team-exec-key">Repository</span>
+            <span className="team-exec-key">リポジトリ</span>
             <span className="team-exec-value">
-              {integratedRepositories}/{isolation.repositories.length} repository統合済み ·{' '}
+              {integratedRepositories}/{isolation.repositories.length} リポジトリ統合済み ·{' '}
               {/* 作業の途中で中断した時、隔離した作業場所の段階は「実行中」のまま残る。 */}
               {execution.state === 'waiting_resume' && isolation.phase === 'running'
                 ? '途中の変更を残して再開待ち'
@@ -147,11 +147,11 @@ export function TeamExecutionStatus({
             </span>
           </p>
           <details className="team-exec-repositories">
-            <summary>repository別の状態</summary>
+            <summary>リポジトリごとの状態</summary>
             <div>
               {isolation.repositories.map((repository) => (
                 <p className="team-exec-row" key={repository.ordinal}>
-                  <span className="team-exec-key">Repo {repository.ordinal}</span>
+                  <span className="team-exec-key">リポジトリ {repository.ordinal}</span>
                   <span className="team-exec-value">
                     {isolationRepositoryStateLabel(repository, integrationOf(repository))} ·{' '}
                     {repository.changedFiles.length}件変更
@@ -186,7 +186,7 @@ export function TeamExecutionStatus({
         </p>
       )}
       <p className="team-exec-row" data-testid="team-execution-connection">
-        <span className="team-exec-key">Connection</span>
+        <span className="team-exec-key">接続先</span>
         <span className="team-exec-value">{display.connectionLabel}</span>
       </p>
       <p className="team-exec-row" data-testid="team-execution-instruction">
@@ -225,7 +225,7 @@ function isolationResumeAction(
   if (execution.missionId !== null)
     return onResumeMission === undefined
       ? null
-      : { label: 'Workerを再開', testId: 'team-worker-resume', onClick: onResumeMission };
+      : { label: '担当を再開', testId: 'team-worker-resume', onClick: onResumeMission };
   // 隔離中の作業場所は、人が確かめるまで動かさない。
   return onResumeExecution === undefined || isolation?.phase === 'quarantined'
     ? null
@@ -271,12 +271,12 @@ const ISOLATION_PHASE_LABEL: Record<
 > = {
   preparing: () => '隔離環境を準備中',
   running: () => '隔離環境で実行中',
-  finalizing: () => 'commitを確定中',
+  finalizing: () => '変更を確定中',
   // The execution itself may still be `running` (or have resumed and be `waiting_resume`) while its
   // isolation sits in this phase — it means the Workspace-wide integration order has not reached
   // this repository set yet, distinct from `integrating` (its turn has come).
   waiting_integration: () => '統合の順番待ち',
-  integrating: () => 'repositoryを統合中',
+  integrating: () => 'リポジトリを統合中',
   waiting_resume: () => '再開待ち',
   completed: () => '統合完了',
   quarantined: (isolation, integrationOf) => {
@@ -358,7 +358,7 @@ function worktreeStateLabel(state: TeamMissionWorktreeSummary['state']): string 
     case 'ready':
       return '統合待ち';
     case 'integrated':
-      return 'Workspaceへ統合済み';
+      return '作業フォルダーへ統合済み';
     case 'cleaned':
       return '統合・片付け済み';
     case 'quarantined':

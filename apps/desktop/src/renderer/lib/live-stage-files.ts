@@ -32,6 +32,29 @@ export type ListedFiles = { count: number; paths: ReadonlySet<string> };
 
 type ChangeRecord = { seq: number; turnId: string; changes: readonly FileChange[] };
 
+/** A path as the work log's steps are keyed by it. */
+export function logPath(path: string): string {
+  return normalizeWorkspaceDisplayRelativePath(path, 'win32') ?? path;
+}
+
+/**
+ * How many files a list names, each counted once however many lanes changed it. The same path
+ * with and without its workspace folder is one file; in two named folders it is two. Every count
+ * of named files over several lanes is this one.
+ */
+export function distinctFiles(artifacts: readonly { label: string }[]): number {
+  const folders = new Map<string, Set<string>>();
+  for (const { label } of artifacts) {
+    const cut = label.indexOf(' › ');
+    const path = cut < 0 ? label : label.slice(cut + 3).replaceAll('››', '›');
+    const key = logPath(path);
+    const found = folders.get(key) ?? new Set<string>();
+    if (cut >= 0) found.add(label.slice(0, cut));
+    folders.set(key, found);
+  }
+  return [...folders.values()].reduce((sum, { size }) => sum + Math.max(1, size), 0);
+}
+
 /**
  * The Leader's changes, each file as it stands after the last of them — the conversation's own
  * count (`summarizeRuntimeChanges`), over every Turn on the stage. A deletion is a change; only a
@@ -137,7 +160,7 @@ function logSteps(worker: WorkerSummary): LogStep[] {
       {
         kind: LOG_KIND[found![1] as keyof typeof LOG_KIND],
         path,
-        key: normalizeWorkspaceDisplayRelativePath(path, 'win32') ?? path,
+        key: logPath(path),
         rest: Number(found![3] ?? 0),
         cut: path.endsWith('…'),
         at: epoch(at),

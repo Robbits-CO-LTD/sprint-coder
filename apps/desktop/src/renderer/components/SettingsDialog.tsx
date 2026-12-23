@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useAppStore } from '../store/appStore';
 import type { TurnRuntimeState } from '../store/task-turn-projection';
-import { Check, X } from './icons';
+import { Check, TriangleAlert, X } from './icons';
 import {
   CLI_CHECKING_LABEL,
   EFFORT_DESC,
@@ -107,7 +107,7 @@ export const SETTINGS_SECTIONS: readonly {
   {
     id: 'models',
     label: 'モデルと接続',
-    description: 'モデル・Effort・API',
+    description: 'モデル・考える深さ・API',
   },
   {
     id: 'replies',
@@ -550,7 +550,8 @@ function ModelGroup() {
           ))}
         </select>
       </label>
-      {selectedModel !== undefined && selectedModel.description !== '' && (
+      {/* CLI が返す英語の説明は出さない。モデル名はそのまま出す。 */}
+      {selectedModel !== undefined && /[ぁ-んァ-ヶ一-龠]/.test(selectedModel.description) && (
         <p className="settings-hint">{selectedModel.description}</p>
       )}
       {runtime.kind === 'grok' && runtime.grokCli !== null && (
@@ -608,7 +609,7 @@ function EffortGroup() {
   return (
     <div className="settings-group">
       <label className="settings-field" htmlFor="settings-effort">
-        <span className="settings-field-label">Effort</span>
+        <span className="settings-field-label">考える深さ</span>
         <select
           id="settings-effort"
           data-testid="settings-effort"
@@ -657,7 +658,7 @@ function AccessDefaultGroup() {
       </label>
       <p className="settings-hint">
         「前回選択した設定」は直近の選択を引き継ぎます。フルアクセスを新しいタスクへ
-        適用するときも、Mainプロセスの確認ダイアログを表示します。
+        適用するときも、確認の画面を表示します。
       </p>
     </div>
   );
@@ -672,18 +673,29 @@ function CliDetectionGroup() {
       <ul className="settings-status" aria-busy={detectionStatus === 'checking'}>
         {(['codex', 'claude', 'grok'] as const).map((kind) => {
           const { available, reason } = availabilityOf(kind, runtime);
+          // ログインが要る CLI は使い始められないので、成功の印にしない。
+          const loginNeeded = runtime[`${kind}Readiness`] === 'authentication_required';
           return (
             <li key={kind} data-testid={`settings-cli-${kind}`}>
               <span
                 className={
-                  detectionStatus === 'ready'
-                    ? available
-                      ? 'settings-ok'
-                      : 'settings-missing'
-                    : undefined
+                  detectionStatus !== 'ready'
+                    ? undefined
+                    : loginNeeded
+                      ? 'settings-attention'
+                      : available
+                        ? 'settings-ok'
+                        : 'settings-missing'
                 }
               >
-                {detectionStatus === 'ready' && (available ? <Check size={14} /> : <X size={14} />)}
+                {detectionStatus === 'ready' &&
+                  (loginNeeded ? (
+                    <TriangleAlert size={14} />
+                  ) : available ? (
+                    <Check size={14} />
+                  ) : (
+                    <X size={14} />
+                  ))}
               </span>
               <span>{RUNTIME_LABEL[kind]}</span>
               <span className="settings-hint">
@@ -781,7 +793,7 @@ export function UpdateHealthGroup() {
       </p>
       {health !== null && (
         <p className="settings-hint">
-          成功 {health.successfulChecks}回 / 失敗 {health.failedChecks}回
+          更新の確認: 成功 {health.successfulChecks}回・失敗 {health.failedChecks}回
         </p>
       )}
       <div className="settings-update-actions">
@@ -990,7 +1002,7 @@ export function DiagnosticsGroup() {
           <span className="settings-hint">{versionText(appVersion)}</span>
         </li>
         <li data-testid="settings-diagnostic-runtime">
-          <span>Runtimeプロセス</span>
+          <span>AIの実行プロセス</span>
           <span className="settings-hint">{runtimeStatusText(runtimeStatus)}</span>
         </li>
         <li data-testid="settings-diagnostic-recovery">
@@ -1300,7 +1312,7 @@ function TeamDefaultPolicySetting({ active }: { active: boolean }) {
 
       <div className="team-default-policy-grid">
         <label className="settings-field" htmlFor={`${uid}-depth`}>
-          <span className="settings-field-label">Workerの階層の深さ</span>
+          <span className="settings-field-label">担当の階層の深さ</span>
           <select
             id={`${uid}-depth`}
             data-testid="settings-team-default-depth"
@@ -1316,12 +1328,12 @@ function TeamDefaultPolicySetting({ active }: { active: boolean }) {
             ))}
           </select>
           <small id={`${uid}-depth-desc`}>
-            Workerがさらに下のWorkerを雇える段数です。1ならLeaderが直接雇うWorkerだけになります。
+            担当がさらに下の担当を雇える段数です。1ならまとめ役が直接雇う担当だけになります。
           </small>
         </label>
 
         <label className="settings-field" htmlFor={`${uid}-concurrency`}>
-          <span className="settings-field-label">同時に動かせるWorkerの数</span>
+          <span className="settings-field-label">同時に動かせる担当の数</span>
           <select
             id={`${uid}-concurrency`}
             data-testid="settings-team-default-concurrency"
@@ -1337,8 +1349,8 @@ function TeamDefaultPolicySetting({ active }: { active: boolean }) {
             ))}
           </select>
           <small id={`${uid}-concurrency-desc`}>
-            1つのTeamで同じ時間に作業できるWorkerの上限です。少なくすると順番待ちは増えますが負荷は下がります。
-            下の「アプリ全体で同時に動かせるWorkerの数」を超えては動きません。
+            1つのTeamで同じ時間に作業できる担当の上限です。少なくすると順番待ちは増えますが負荷は下がります。
+            下の「アプリ全体で同時に動かせる担当の数」を超えては動きません。
           </small>
         </label>
       </div>
@@ -1353,8 +1365,8 @@ function TeamDefaultPolicySetting({ active }: { active: boolean }) {
           onChange={(e) => patch({ allowWorkerDirectMessages: e.target.checked })}
         />
         <span>
-          <strong>Worker同士が直接やり取りすることを許可する</strong>
-          <small id={`${uid}-dm-desc`}>オフにすると、やり取りはかならずLeaderを通ります。</small>
+          <strong>担当どうしが直接やり取りすることを許可する</strong>
+          <small id={`${uid}-dm-desc`}>オフにすると、やり取りはかならずまとめ役を通ります。</small>
         </span>
       </label>
 
@@ -1462,7 +1474,7 @@ export function TeamConcurrencySetting({ active }: { active: boolean }) {
         setPhase('idle');
       } catch {
         if (request !== generation.current) return;
-        setError('同時に動かせるWorkerの数を読み込めませんでした。設定を開き直してください。');
+        setError('同時に動かせる担当の数を読み込めませんでした。設定を開き直してください。');
         setPhase('idle');
       }
     })();
@@ -1483,7 +1495,7 @@ export function TeamConcurrencySetting({ active }: { active: boolean }) {
       await api.setTeamConcurrency({ maxConcurrentExecutions: next });
       if (request !== generation.current) return;
       setCanonical(next);
-      setStatus(`アプリ全体で同時に動かせるWorkerを${next}人にしました。`);
+      setStatus(`アプリ全体で同時に動かせる担当を${next}人にしました。`);
     } catch {
       if (request !== generation.current) return;
       // Restore the last value Main confirmed, not the one just attempted.
@@ -1505,7 +1517,7 @@ export function TeamConcurrencySetting({ active }: { active: boolean }) {
       aria-busy={phase === 'loading'}
     >
       <label className="settings-field" htmlFor={`${uid}-global-concurrency`}>
-        <span className="settings-field-label">アプリ全体で同時に動かせるWorkerの数</span>
+        <span className="settings-field-label">アプリ全体で同時に動かせる担当の数</span>
         <select
           id={`${uid}-global-concurrency`}
           data-testid="settings-team-concurrency-select"
@@ -1533,13 +1545,13 @@ export function TeamConcurrencySetting({ active }: { active: boolean }) {
         </small>
       </label>
       <p className="settings-hint" id={`${uid}-global-concurrency-desc`}>
-        すべてのTeamを合わせて、同じ時間に作業できるWorkerの上限です（{TEAM_CONCURRENCY_RANGE.min}〜
+        すべてのTeamを合わせて、同じ時間に作業できる担当の上限です（{TEAM_CONCURRENCY_RANGE.min}〜
         {TEAM_CONCURRENCY_RANGE.max}
-        人）。上限を超えたWorkerは順番待ちになり、空きができしだい自動で始まります。
+        人）。上限を超えた担当は順番待ちになり、空きができしだい自動で始まります。
         数を増やすほど、このPCのCPU・メモリの負荷が上がり、Claude /
         Codexのサブスクリプションの利用上限（レート制限）にも早く達します。PCが重くなる、
-        または利用上限に達しやすいときは少なくしてください。変更は次に始まるWorkerから適用され、
-        動いているWorkerは止まりません。
+        または利用上限に達しやすいときは少なくしてください。変更は次に始まる担当から適用され、
+        動いている担当は止まりません。
       </p>
       {error !== null && (
         <p
@@ -1974,7 +1986,7 @@ function TeamModelSelectionGuidanceSetting({ active }: { active: boolean }) {
       <div className="settings-section-heading">
         <div>
           <h3>AIを選ぶときの指示</h3>
-          <p>LeaderとManagerが新しいWorkerのAIを選ぶ際に参照します。</p>
+          <p>まとめ役と取りまとめ役が、新しい担当のAIを選ぶ際に参照します。</p>
         </div>
         <span className="settings-count-badge">{draft.length} / 4000</span>
       </div>
@@ -2098,7 +2110,7 @@ function SprintCoderPrePromptSetting({ active }: { active: boolean }) {
       </label>
       <div className="settings-inline-actions">
         <p className="settings-hint">
-          内蔵の安全・権限・Teamルールは維持されます。保存後に始まるTurnから適用されます。
+          内蔵の安全・権限・Teamルールは維持されます。保存した後の依頼から適用されます。
         </p>
         <button
           type="submit"
@@ -2181,8 +2193,8 @@ function TeamResearchSetting({ active }: { active: boolean }) {
       setCanonical(next);
       setStatus(
         next
-          ? 'Worker採用前のWeb調査を有効にしました。'
-          : 'Worker採用前のWeb調査を無効にしました。',
+          ? '担当を雇う前のWeb調査を有効にしました。'
+          : '担当を雇う前のWeb調査を無効にしました。',
       );
     } catch {
       if (request !== generation.current) return;
@@ -2215,7 +2227,7 @@ function TeamResearchSetting({ active }: { active: boolean }) {
           onChange={(e) => void save(e.target.checked)}
         />
         <span>
-          <strong>Worker採用前にWebで調査する</strong>
+          <strong>担当を雇う前にWebで調査する</strong>
           <small data-testid="settings-team-research-state">
             {unavailable
               ? 'この環境では変更できません'
@@ -2232,7 +2244,7 @@ function TeamResearchSetting({ active }: { active: boolean }) {
         </span>
       </label>
       <p className="settings-hint" id="settings-team-research-hint">
-        ONにすると、LeaderやManagerがWorkerを採用する前に、担当させるモデルごとにWebを検索して
+        ONにすると、まとめ役や取りまとめ役が担当を雇う前に、担当させるモデルごとにWebを検索して
         最新の情報を確認し、参照した情報源を記録します。そのぶんTeamの開始が遅くなることがあります。
         OFFにするとWeb調査は行わず、これまでどおりカタログにあるモデル情報だけで担当を決めます。
       </p>

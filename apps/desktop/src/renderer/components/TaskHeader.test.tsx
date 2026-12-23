@@ -292,3 +292,57 @@ describe('TaskHeader of a Task opened again', () => {
     }
   });
 });
+
+describe('TaskHeader while the app holds back its own continuation', () => {
+  const said = (author: 'user' | 'assistant') => ({
+    id: author,
+    taskId: task.id,
+    turnId: 'turn-1',
+    author,
+    content: 'text',
+    attachments: [],
+    createdAt: task.createdAt,
+  });
+
+  async function shown(view: string, turn?: TurnRuntimeState): Promise<string> {
+    Object.defineProperty(window, 'sprintCoder', {
+      configurable: true,
+      value: {
+        teams: {
+          getAutoContinue: async () => ({ taskId: task.id, view, runningWorkers: 0 }),
+          onAutoContinueChanged: () => () => {},
+        },
+      },
+    });
+    withTeam(false);
+    useAppStore.setState({
+      turnByTask: turn ? { [task.id]: turn } : {},
+      messagesByTask: { [task.id]: [said('user'), said('assistant')] },
+      turnOutcomesByTask: {},
+    });
+    const host = document.createElement('div');
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<TaskHeader task={task} onToggleTeam={() => {}} />));
+      return host.querySelector('.task-header-status')!.textContent!;
+    } finally {
+      act(() => root.unmount());
+      Reflect.deleteProperty(window, 'sprintCoder');
+      useAppStore.setState({ turnByTask: {}, messagesByTask: {} });
+    }
+  }
+
+  it('says what the live stage says of a Task opened again', async () => {
+    expect(await shown('held')).toBe('再開待ち');
+    expect(await shown('changed')).toBe('再開待ち');
+    expect(await shown('soon')).toBe('進行中');
+    expect(await shown('idle')).toBe('完了');
+  });
+
+  it('says the same of a Turn completed in this session', async () => {
+    const turn = { turnId: 'turn-1', status: 'completed' } as unknown as TurnRuntimeState;
+    expect(await shown('held', turn)).toBe('再開待ち');
+    expect(await shown('waiting', turn)).toBe('進行中');
+    expect(await shown('idle', turn)).toBe('完了');
+  });
+});

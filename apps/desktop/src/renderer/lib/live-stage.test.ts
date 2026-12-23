@@ -1454,6 +1454,27 @@ describe('the changed files', () => {
     expect(result(['削除 old.ts', '編集 a.ts ほか1件'])).toEqual(['app › a.ts', 'app › old.ts']);
   });
 
+  it('counts once a file the Leader and a Worker changed in one of several folders', () => {
+    const roots = [
+      { label: 'web', sourcePath: 'C:\\repo1', ordinal: 1 },
+      { label: 'api', sourcePath: 'C:\\repo2', ordinal: 2 },
+    ];
+    const stage = buildLiveStage(
+      input({
+        turn: turn(),
+        // Main numbers the Leader's folder labels the same way when there are several.
+        fileChanges: [
+          { seq: 1, turnId: 'turn-1', changes: [change('src/app.ts', 'update', 'web [01]')] },
+        ],
+        team: team(
+          [worker('w')],
+          [execution('w', { ...done(8), isolation: isolation(roots, { 1: ['src/app.ts'] }) })],
+        ),
+      }),
+    );
+    expect(stage.counts.files).toBe(1);
+  });
+
   it('names the first file of a step once, and counts the rest without inventing names', () => {
     const one = byWorker(['作成 a.ts ほか2件']);
     expect(named(one)).toEqual(['a.ts']);
@@ -1525,6 +1546,28 @@ describe('the changed files', () => {
       expect(named(stage)).toEqual(['app › a.ts', 'app › b.ts', 'app › c.ts']);
       expect(stage).toMatchObject({ unnamedFiles: [], counts: { files: 3 } });
       expect(stage.artifacts.every(({ by }) => by === 'w')).toBe(true);
+    });
+
+    it('keeps out of what arrived what only the log of a stopped, set aside job tells', () => {
+      const empty = isolation(app, { 1: [] })!;
+      const setAside = {
+        ...empty,
+        phase: 'quarantined',
+        repositories: empty.repositories.map((repository) => ({
+          ...repository,
+          state: 'quarantined' as const,
+        })),
+      } as TeamExecutionSummary['isolation'];
+      const stage = both(
+        [changedAt(4, '編集 a.ts'), changedAt(12, '作成 c.ts ほか2件')],
+        [first(['a.ts']), second({ state: 'canceled', completedAt: iso(13), isolation: setAside })],
+      );
+      expect(stage.artifacts.map(({ label, unmerged }) => [label, unmerged === true])).toEqual([
+        ['app › a.ts', false],
+        ['app › c.ts', true],
+      ]);
+      expect(stage.unnamedFiles).toEqual([{ by: 'w', count: 1, atLeast: true, unmerged: true }]);
+      expect(stage.counts).toMatchObject({ files: 1, filesUnmerged: 2 });
     });
 
     it('does not list a file twice that both jobs changed', () => {

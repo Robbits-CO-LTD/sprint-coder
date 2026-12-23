@@ -14,6 +14,7 @@ import type {
   LiveStageMark,
 } from '../../lib/live-stage';
 import { FOLLOW_UP_TEXT } from '../../lib/live-stage';
+import { distinctFiles } from '../../lib/live-stage-files';
 import { buildStageGraph, stageGraphGoingOn } from '../../lib/live-stage-graph';
 import type {
   StageGraph as StageGraphModel,
@@ -731,9 +732,7 @@ function FlowView({
             stallStop,
           );
   const active = stage.lanes.length > 1 && ended === null ? activeLanesText(stage) : '';
-  const gone = new Set(
-    stage.artifacts.flatMap((item) => (item.deleted && !item.unmerged ? [item.label] : [])),
-  ).size;
+  const gone = distinctFiles(stage.artifacts.filter((item) => item.deleted && !item.unmerged));
   const announcement =
     (ended !== null
       ? `${ended.word}。`

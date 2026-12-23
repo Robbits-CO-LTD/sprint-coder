@@ -3,7 +3,11 @@ import type { ApprovalSummary, CommandOutputRecord } from '../types/sprint-coder
 import { desktopActionSummary, desktopTargetText, desktopTextLabel } from '../lib/desktop-action';
 import type { CommandCardState } from '../store/appStore';
 import { WorkerAvatar } from './WorkerAvatar';
-import { abbreviateHomePath, abbreviateHomePathsIn } from '../lib/home-path';
+import {
+  abbreviateHomePath,
+  abbreviateHomePathsIn,
+  abbreviateHomePathsInArgument,
+} from '../lib/home-path';
 import {
   commandDurationMs,
   exactArgvDisplay,
@@ -106,6 +110,15 @@ export function CommandCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [expanded, tail.lastOutputSeq]);
 
+  // Shortened for the screen only; Copy gives `exactCommand`. An argument is shortened before it
+  // is quoted as JSON, so that a home folder with spaces is taken whole.
+  const shownCommand =
+    shellLine === null
+      ? exactArgvDisplay(
+          abbreviateHomePathsInArgument(command.executable),
+          command.argv.map(abbreviateHomePathsInArgument),
+        )
+      : abbreviateHomePathsIn(shellLine);
   const fullLines = useMemo(() => projectCommandLines(outputs), [outputs]);
   const firstVisible = Math.max(0, Math.floor(scrollTop / LINE_HEIGHT) - OVERSCAN);
   const lastVisible = Math.min(
@@ -123,7 +136,7 @@ export function CommandCard({
       </div>
       <div className="command-card__fact">
         <span>{shellLine === null ? 'argv' : 'cmd'}</span>
-        <code>{abbreviateHomePathsIn(exactCommand)}</code>
+        <code>{shownCommand}</code>
         <button
           type="button"
           className="command-card__copy"

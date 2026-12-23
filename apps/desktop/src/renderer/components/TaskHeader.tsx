@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAppStore } from '../store/appStore';
 import { activityLabel } from '../lib/stages';
-import { stageShortfall } from '../lib/live-stage-view';
+import {
+  goesOnByItself,
+  pendingFollowUp,
+  stageBeforeFollowUp,
+  stageShortfall,
+} from '../lib/live-stage-view';
+import { useTeamAutoContinue } from './ChatSurface/TeamAutoContinueNotice';
 import { useLiveStage } from '../lib/use-live-stage';
 import type { LiveStage } from '../lib/live-stage';
 import { PanelLeft } from './icons';
@@ -105,11 +111,23 @@ export function TaskHeader({
     undefined,
     turn === undefined && !task.activeTurnId && hasWork,
   );
-  const recorded = stage === null ? null : recordedStatus(stage);
+  // Work the app holds back, or is about to go on with, is not called 完了: as on the live stage.
+  const followUpView = useTeamAutoContinue(task.id).state?.view ?? null;
+  const followUp = turn?.status === 'completed' ? pendingFollowUp('completed', followUpView) : null;
+  const recorded =
+    followUp !== null
+      ? goesOnByItself(followUp)
+        ? { status: 'running' as const, label: '進行中' }
+        : { status: 'interrupted' as const, label: '再開待ち' }
+      : stage === null
+        ? null
+        : recordedStatus(stageBeforeFollowUp(stage, followUpView));
   const activity =
     task.activeTurnId && task.activeTurnId !== turn?.turnId
       ? 'running'
-      : (turn?.status ?? recorded?.status ?? 'idle');
+      : followUp !== null
+        ? recorded!.status
+        : (turn?.status ?? recorded?.status ?? 'idle');
   // A Mission can still request approval after the conversation ends. Only suppress
   // approvals belonging to the stopping or finished conversation turn.
   const visibleApprovals =

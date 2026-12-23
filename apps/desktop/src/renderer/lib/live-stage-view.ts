@@ -203,12 +203,32 @@ export function arrivedText(stage: LiveStage, unit = ''): string {
   return amountText(files + checks + images, filesAtLeast(stage), unit);
 }
 
-/** The line under a list of files for those its record counts without naming. */
-export function unnamedFilesText(unnamed: readonly UnnamedFiles[]): string {
+/**
+ * The line under a list of files for those its record counts without naming. Those that never
+ * reached the workspace are said apart.
+ */
+export function unnamedFilesText(
+  unnamed: readonly (UnnamedFiles & { unmerged?: true | undefined })[],
+): string {
+  return [
+    unnamedLine(
+      unnamed.filter(({ unmerged }) => unmerged !== true),
+      '',
+    ),
+    unnamedLine(
+      unnamed.filter(({ unmerged }) => unmerged === true),
+      '（未反映）',
+    ),
+  ]
+    .filter(Boolean)
+    .join('。');
+}
+
+function unnamedLine(unnamed: readonly UnnamedFiles[], mark: string): string {
   const count = unnamed.reduce((sum, item) => sum + item.count, 0);
   const atLeast = unnamed.some((item) => item.atLeast);
-  if (count > 0) return `ほか、名前の記録がないファイル ${amountText(count, atLeast, '件')}`;
-  return atLeast ? 'ほかにも、名前の記録がないファイルがあるかもしれません' : '';
+  if (count > 0) return `ほか、名前の記録がないファイル ${amountText(count, atLeast, '件')}${mark}`;
+  return atLeast ? `ほかにも、名前の記録がないファイル${mark}があるかもしれません` : '';
 }
 
 export type StageFileGroup = {
