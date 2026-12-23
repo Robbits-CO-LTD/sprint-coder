@@ -1416,3 +1416,41 @@ describe('what a first look must not get wrong', () => {
     expect(stageGraphGoingOn(live)).toBe(live);
   });
 });
+
+describe('a failed job a later Worker did over', () => {
+  const goal = 'ボスの動きを boss.js に実装する';
+  const detail = team(
+    [
+      worker('a', { role: 'ボス戦担当', state: 'failed', objective: goal }),
+      worker('b', {
+        role: 'ボス戦担当（後任）',
+        state: 'done',
+        objective: goal,
+        createdAt: iso(6),
+      }),
+    ],
+    [
+      execution('first', 'a', { state: 'failed', completedAt: iso(5) }),
+      execution('again', 'b', { state: 'completed', assignedAt: iso(7), completedAt: iso(12) }),
+    ],
+  );
+
+  it('keeps the failure on its box and says who finished the work', () => {
+    const graph = graphOf(detail);
+    const failed = graph.nodes.filter(({ state }) => state === 'failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ laneId: 'a', redoneBy: 'ボス戦担当（後任）' });
+    expect(graph.nodes.filter(({ redoneBy }) => redoneBy !== undefined)).toHaveLength(1);
+  });
+
+  it('says nothing of the kind while nobody has finished it', () => {
+    const graph = graphOf({
+      ...detail,
+      workers: detail.workers.map((item) => (item.id === 'b' ? { ...item, state: 'busy' } : item)),
+      executions: detail.executions.map((item) =>
+        item.id === 'again' ? { ...item, state: 'running', completedAt: null } : item,
+      ),
+    });
+    expect(graph.nodes.some(({ redoneBy }) => redoneBy !== undefined)).toBe(false);
+  });
+});

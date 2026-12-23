@@ -163,6 +163,11 @@ export type LiveStageLane = {
    * further back, failed or was canceled (`blockedExecutions`). It waits for no turn of its own.
    */
   blocked?: true;
+  /**
+   * Set on a `failed` lane whose goal a Worker hired afterwards finished (`redoneWorkers`): `by`
+   * is that Worker's lane. The lane stays `failed`: this only says its work is not left undone.
+   */
+  redone?: { by: string };
   /** May precede the stage's own start: a Worker resumed from earlier work. */
   startedAt: number | null;
   /** Null while unfinished, and also when it finished at an unrecorded time: read `status`. */
@@ -497,7 +502,15 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
     input.turn !== undefined && input.turn.turnId === current?.id && !isLive(input.turn)
       ? notBefore(epoch(input.turn.finishedAt), leaderStart)
       : null;
-  const lanes = built.map(({ lane }) => lane);
+  const redone = redoneWorkers(
+    laneWorkers,
+    executionsByWorker,
+    new Map(built.map(({ lane }) => [lane.id, lane])),
+  );
+  const lanes = built.map(({ lane }) => {
+    const by = redone.get(lane.id);
+    return by === undefined ? lane : { ...lane, redone: { by } };
+  });
   if (current !== undefined || lanes.length > 0)
     lanes.unshift({
       id: LEADER_LANE_ID,
@@ -782,6 +795,109 @@ function workerStatus(
     return execution === null ? 'waiting' : executionStatus(execution, parked);
   }
   return executionStatus(execution, parked);
+}
+
+/**
+ * A note in brackets at the end of a goal that says only that the job was given again. The whole
+ * note has to be such words: one that also narrows the job (「後任は当たり判定を除く」) stays part
+ * of the goal.
+ */
+const REPLACEMENT_NOTE =
+  /\s*[（(]\s*(?:(?:(?:前任|前の担当)者?(?:の|が)?)?(?:失敗|停止|中断)?(?:した|による|により|に伴う|のため)?の?(?:後任|交代|引き継ぎ|やり直し|出し直し|再割り当て)|(?:replacement|retry|redo)(?: (?:for|of|after) (?:the |a )?(?:failed|previous) (?:worker|attempt|job))?)\s*[）)]$/iu;
+
+/**
+ * Whether two jobs were given in the same words. A preview that was cut short does not tell: the
+ * words after the cut may differ.
+ */
+function sameInstruction(a: TeamExecutionSummary, b: TeamExecutionSummary): boolean {
+  return (
+    a.id === b.id ||
+    (a.instructionPreview === b.instructionPreview && !a.instructionPreview.endsWith('…'))
+  );
+}
+
+/**
+ * The failed Workers whose work a later Worker finished, each with the Worker that finished it.
+ *
+ * Nothing on record names a replacement, so this reads only what the records do hold, and all of
+ * it has to be there: the Worker did nothing but fail at the one job it had, at a recorded time;
+ * after that time the one that had hired it hired another Worker with the same goal, word for word
+ * but for a note on the replacement itself; the one that had given the failed job gave that Worker
+ * a job after the failure, with leave to write if the failed job had it; and that job finished,
+ * whole. A replacement that failed as well is followed to its own. One Worker stands for one
+ * failure: two that failed at the same goal are not both made good by a single later one.
+ * Anything less leaves the failure as it is: a goal that only resembles it, or is a part of it, is
+ * not read.
+ */
+export function redoneWorkers(
+  workers: readonly WorkerSummary[],
+  executionsByWorker: ReadonlyMap<string, readonly TeamExecutionSummary[]>,
+  standing: ReadonlyMap<string, Pick<LiveStageLane, 'status' | 'partial'>>,
+): Map<string, string> {
+  const goalOf = ({ objective }: WorkerSummary) =>
+    objective?.trim().replace(REPLACEMENT_NOTE, '').trim() ?? '';
+  const failures = workers
+    .flatMap((worker) => {
+      if (standing.get(worker.id)?.status !== 'failed' || worker.parentAgentId === null) return [];
+      const own = executionsByWorker.get(worker.id) ?? [];
+      const job = latestExecutionForWorker(own, worker.id);
+      const at = epoch(job?.completedAt ?? null);
+      const goal = goalOf(worker);
+      // Of a Worker that had other jobs too, the goal does not say which of them failed.
+      const onlyThis = own.every(
+        (one) => one.state === 'failed' && job !== null && sameInstruction(one, job),
+      );
+      return job === null || at === null || goal === '' || !onlyThis
+        ? []
+        : [{ worker, job, at, goal }];
+    })
+    .sort((a, b) => a.at - b.at);
+  const taken = new Set<string>();
+  const next = new Map<string, { id: string; finished: boolean }>();
+  for (const { worker, job, at, goal } of failures) {
+    let found: { id: string; hiredAt: number; finished: boolean } | null = null;
+    for (const later of workers) {
+      const hiredAt = epoch(later.createdAt);
+      if (
+        taken.has(later.id) ||
+        later.id === worker.id ||
+        later.parentAgentId !== worker.parentAgentId ||
+        hiredAt === null ||
+        hiredAt <= at ||
+        (found !== null && found.hiredAt <= hiredAt) ||
+        goalOf(later) !== goal
+      )
+        continue;
+      const again = (executionsByWorker.get(later.id) ?? []).filter(
+        ({ createdByAgentId, assignedAt, accessMode }) =>
+          createdByAgentId === job.createdByAgentId &&
+          (epoch(assignedAt) ?? 0) > at &&
+          (job.accessMode === 'read-only' || accessMode === job.accessMode),
+      );
+      if (again.length === 0) continue;
+      const lane = standing.get(later.id);
+      found = {
+        id: later.id,
+        hiredAt,
+        finished:
+          lane?.status === 'completed' &&
+          lane.partial !== true &&
+          again.some(({ state }) => state === 'completed'),
+      };
+    }
+    if (found === null) continue;
+    taken.add(found.id);
+    next.set(worker.id, found);
+  }
+  const redone = new Map<string, string>();
+  for (const { worker } of failures) {
+    let heir = next.get(worker.id);
+    // Each was hired after the one before had failed, so this ends; the count is for bad records.
+    for (let step = 0; heir !== undefined && !heir.finished && step < workers.length; step += 1)
+      heir = next.get(heir.id);
+    if (heir?.finished === true) redone.set(worker.id, heir.id);
+  }
+  return redone;
 }
 
 function stagePhase(
