@@ -17,6 +17,7 @@ import {
   type StructuredPatchOperation,
 } from './structured-patch';
 import { describeAnchorFailure } from './anchor-failure-message';
+import { MaskedCopies } from './masked-copies';
 import { isIssuedPathGuard, revalidatePathGuard, type PathGuard } from './path-guard';
 import {
   assessProviderDisclosure,
@@ -284,6 +285,7 @@ export async function executeWorkspacePatch(
   state: string;
   edits: number;
   kind: 'update';
+  note?: string;
 }> {
   const request = parseInput(input);
   const workspace = boundary?.workspace ?? deps.turnWorkspaceSetFor(context.taskId, context.turnId);
@@ -379,6 +381,7 @@ export async function executeWorkspacePatch(
     state: saga.state,
     edits: request.edits.length,
     kind: 'update',
+    ...noteOfMasks(deps, context, plan, saga),
   };
 }
 
@@ -395,6 +398,7 @@ export async function executeWorkspacePatchBatch(
   state: string;
   operations: number;
   changes: readonly { path: string; kind: 'add' | 'update' | 'delete' }[];
+  note?: string;
 }> {
   const request = parseBatchInput(input);
   const workspace = boundary?.workspace ?? deps.turnWorkspaceSetFor(context.taskId, context.turnId);
@@ -425,6 +429,7 @@ export async function executeWorkspacePatchBatch(
     plan,
     request.operations.map((operation) => (operation.kind === 'update' ? operation.edits : [])),
   );
+  await assertNoCopiedValueLost(plan, context.taskId, MaskedCopies.of(deps.revisions));
   const saga = await applyPatchSaga(deps, {
     id: (deps.newId ?? randomUUID)(),
     taskId: context.taskId,
@@ -451,6 +456,7 @@ export async function executeWorkspacePatchBatch(
     sagaId: saga.id,
     state: saga.state,
     operations: plan.operations.length,
+    ...noteOfMasks(deps, context, plan, saga),
     changes: plan.operations.flatMap((operation) => {
       if (operation.kind === 'mkdir') return [];
       if (operation.kind === 'rename')
@@ -479,6 +485,44 @@ const LOST_VALUE_MESSAGE =
 
 const MASKED_ANCHOR_MESSAGE =
   'oldText の伏せ字 [REDACTED…] が、伏せ字にした別の値の行とも同じに見え、どちらの行か決められないため、変更していません。伏せ字の無い前後の行を目印として oldText に足してください（次の行の項目名だけでも構いません）。値の行は元のまま残してください。';
+
+type StructuredPatchPlan = Awaited<ReturnType<typeof prepareStructuredPatch>>;
+
+/** What a committed patch wrote is remembered, and whoever wrote a mask is told where the value is. */
+function noteOfMasks(
+  { revisions }: WorkspacePatchDeps,
+  { taskId }: WorkspacePatchContext,
+  { operations }: StructuredPatchPlan,
+  { state }: EditSagaSnapshot,
+): { note?: string } {
+  if (state !== 'committed') return {};
+  const note = MaskedCopies.of(revisions).record(taskId, operations);
+  return note === undefined ? {} : { note };
+}
+
+/** Refuses to delete a file whose masked copy an earlier call wrote: only that file has the values. */
+async function assertNoCopiedValueLost(
+  { operations }: StructuredPatchPlan,
+  taskId: string,
+  copies: MaskedCopies,
+): Promise<void> {
+  if (!copies.has(taskId)) return;
+  for (const { path, preImage, postImage } of operations) {
+    if (preImage === null || postImage !== null) continue;
+    const held = new Set(preImage.split(/\r?\n/u).map((line) => line.trim()));
+    const masks = new Set(
+      [assessProviderDisclosure, assessStrictProviderDisclosure]
+        .flatMap((assess) => assess(preImage, path).redactedContent.split(/\r?\n/u))
+        .map((line) => line.trim())
+        .filter((line) => line.includes('[REDACTED') && !held.has(line)),
+    );
+    const copy = masks.size === 0 ? undefined : await copies.find(taskId, masks, operations);
+    if (copy !== undefined)
+      throw new WorkspacePatchRejection(
+        `前に書いた「${copy}」に伏せ字 [REDACTED…] があり、本当の値は「${path}」にしか残っていないため、削除していません。ファイルを移す時は、「${copy}」を消してから rename を使ってください。値が要らない時は、「${copy}」の伏せ字を環境変数などの参照に書き直してから削除してください。`,
+      );
+  }
+}
 
 type TextEdits = readonly Readonly<{ oldText: string; newText: string }>[];
 
@@ -889,6 +933,7 @@ export async function executeWorkspaceCreateFile(
   sagaId: string;
   state: string;
   kind: 'add';
+  note?: string;
   /** Approved destination of this committed add. Content read-back is a separate check. */
   absolutePath?: string;
 }> {
@@ -978,6 +1023,7 @@ export async function executeWorkspaceCreateFile(
     sagaId: saga.id,
     state: saga.state,
     kind: 'add',
+    ...noteOfMasks(deps, context, plan, saga),
     ...(approvedGuard.rootId === root.rootId && matchesCommittedAdd(issued, saga, expected)
       ? { absolutePath: approvedGuard.resolvedPath }
       : {}),

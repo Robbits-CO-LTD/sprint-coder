@@ -15017,6 +15017,7 @@ if (runsWithElectronAbi)
         { version: 116 },
         { version: 117 },
         { version: 118 },
+        { version: 119 },
       ]);
       expect(
         migrated

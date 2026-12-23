@@ -196,6 +196,44 @@ button.sg-rest:hover {
 .sg-view.is-tall {
   overflow-y: auto;
 }
+/* More boxes past an edge: said in words where they are, and one press goes there. */
+.sg-more {
+  position: absolute;
+  bottom: 46px;
+  left: 14px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--sg-edge);
+  border-radius: 999px;
+  background: var(--sg-panel);
+  box-shadow: 0 8px 18px -8px var(--sg-shadow);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.sg-more.is-right {
+  left: auto;
+}
+.sg-more:hover {
+  background: var(--sg-over);
+}
+.sg-more > b {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+.sg-more > svg {
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 .sg-canvas {
   position: relative;
   /* The room on its right is added to its width, so the last column can be brought out from
@@ -598,7 +636,7 @@ button.sg-rest:hover {
   text-align: left;
   white-space: nowrap;
 }
-.sg-group.is-group-line {
+.sg-group.is-group-line:not(.has-names) {
   padding-bottom: 0;
   justify-content: center;
 }
@@ -985,6 +1023,19 @@ button.sg-rest:hover {
     sg-grow 0.7s cubic-bezier(0.2, 0.9, 0.3, 1) both,
     sg-breathe 2.6s ease-in-out 0.7s infinite;
 }
+/* Somebody joined and the others make room: they glide there, and the lines come back once they
+   stand. Only with しっかり; the script sets the class for as long (GLIDE_MS). */
+.stage-graph[data-motion='full'].is-gliding .sg-node,
+.stage-graph[data-motion='full'].is-gliding .sg-group {
+  transition:
+    left 0.42s cubic-bezier(0.2, 0.8, 0.2, 1),
+    top 0.42s cubic-bezier(0.2, 0.8, 0.2, 1),
+    width 0.42s cubic-bezier(0.2, 0.8, 0.2, 1),
+    height 0.42s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.stage-graph[data-motion='full'].is-gliding .sg-wires {
+  animation: sg-fade 0.3s ease-out 0.24s both;
+}
 .stage-graph:not([data-motion='full']) .sg-still {
   display: block;
 }
@@ -992,8 +1043,13 @@ button.sg-rest:hover {
   .stage-graph .sg-pulse,
   .stage-graph .sg-node,
   .stage-graph .sg-dot,
+  .stage-graph .sg-wires,
   .stage-graph .sg-wire > path {
     animation: none !important;
+  }
+  .stage-graph .sg-node,
+  .stage-graph .sg-group {
+    transition: none !important;
   }
   .stage-graph .sg-still {
     display: block;

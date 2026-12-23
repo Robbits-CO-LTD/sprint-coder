@@ -20,6 +20,8 @@ import {
   layoutStageGraph,
   REQUEST_NODE_ID,
   STAGE_GRAPH_SIZE,
+  GOES_ON_TEXT,
+  stageGraphGoingOn,
   stageGraphWires,
   stageGroupMembers,
   stageRequest,
@@ -1325,5 +1327,92 @@ describe('layoutStageGraph', () => {
     const members = stageGroupMembers(graph, boxIn(layout, 'w1')).map(({ id }) => id);
     expect(members.slice(0, 4)).toEqual(['w90', 'w70', 'w80', 'w2']);
     expect(members.at(-1)).toBe('w1');
+  });
+});
+
+describe('what a first look must not get wrong', () => {
+  it('names members under the line of a group too many for its marks, in the height left', () => {
+    const graph = graphOf(crowd(5));
+    // Narrow: the marks of 19 members do not fit five times over, the room under the lines is free.
+    const layout = layoutStageGraph(graph, { width: 664, height: 620 });
+    const groups = layout.boxes.filter(({ form }) => form === 'group-line');
+    expect(groups).toHaveLength(5);
+    for (const box of groups) {
+      expect(box.rows).toBeGreaterThan(0);
+      expect(box.height).toBe(28 + 12 + box.rows * STAGE_GRAPH_SIZE.groupRow);
+    }
+    check(graph, layout);
+    // With no height to spare the line stays a line.
+    const low = layoutStageGraph(graph, { width: 664, height: 240 });
+    for (const box of low.boxes.filter(({ form }) => form === 'group-line'))
+      expect(box).toMatchObject({ rows: 0, height: STAGE_GRAPH_SIZE.line });
+  });
+
+  it('says a job cannot begin behind one whose stopped Worker left it open', () => {
+    const { executions, workers, after } = chain(3);
+    const stopped = workers.map((item) =>
+      item.id === 'w-s1' ? { ...item, state: 'stopped' as const } : item,
+    );
+    const graph = graphOf(team(stopped, executions, { missions: [mission(executions, after)] }));
+    expect(at(graph, 'job:s1').state).toBe('stopped');
+    for (const id of ['job:s2', 'job:s3'])
+      expect(at(graph, id)).toMatchObject({ state: 'queued', blockedBy: 'canceled' });
+  });
+
+  it('does not say the failure of the try before on a job that is at work again', () => {
+    const failed = {
+      ...report(1, 'a', 'one'),
+      content: completion('failed', '試験が失敗しました'),
+    };
+    const jobs = (first: Partial<TeamExecutionSummary>) => [
+      execution('one', 'a', first),
+      execution('two', 'a', { state: 'queued', startedAt: null }),
+    ];
+    const lineOf = (
+      first: Partial<TeamExecutionSummary>,
+      planned: boolean,
+      state: WorkerSummary['state'] = 'busy',
+    ) => {
+      const all = planned
+        ? jobs(first).map((item) => ({ ...item, missionId: 'mission' }))
+        : [execution('one', 'a', first)];
+      const graph = graphOf(
+        team([worker('a', { state })], all, {
+          messages: [failed],
+          missions: planned ? [mission(all, { one: [], two: ['one'] })] : [],
+        }),
+      );
+      return at(graph, planned ? 'job:one' : 'a').line;
+    };
+    // Under a plan the job says it; without one the Worker's own box does.
+    for (const planned of [true, false]) {
+      expect(lineOf({ attemptStartReason: 'automatic_retry' }, planned)).toBe(
+        '自動でやり直しています',
+      );
+      expect(lineOf({ attemptStartReason: 'manual_resume' }, planned)).toBe('続きから進めています');
+      expect(lineOf({}, planned)).toBeNull();
+      // Over, it says how it ended.
+      expect(lineOf({ state: 'failed', completedAt: iso(9) }, planned, 'failed')).toBe(
+        '試験が失敗しました',
+      );
+    }
+  });
+
+  it('shows the one that leads at work while the app is about to go on by itself', () => {
+    const done = execution('one', 'a', { state: 'completed', completedAt: iso(6) });
+    const graph = graphOf(team([worker('a', { state: 'done' })], [done]), {
+      turn: { ...turn, status: 'completed', finishedAt: ms(8) },
+    });
+    expect(at(graph, LEADER_LANE_ID).state).toBe('completed');
+    const going = stageGraphGoingOn(graph);
+    expect(at(going, LEADER_LANE_ID)).toMatchObject({
+      state: 'running',
+      endedAt: null,
+      line: GOES_ON_TEXT,
+    });
+    expect(going.key).toBe(graph.key);
+    // At work already, nothing is changed.
+    const live = graphOf(team([worker('a')], [execution('one', 'a')]));
+    expect(stageGraphGoingOn(live)).toBe(live);
   });
 });
