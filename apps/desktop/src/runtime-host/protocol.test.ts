@@ -131,6 +131,33 @@ describe('Runtime Host protocol', () => {
       expect(hostTools(fields)).toBe(false);
   });
 
+  it('accepts a usage report of whole counts and unknowns only', () => {
+    const usage = {
+      inputTokens: 12,
+      outputTokens: null,
+      cacheReadTokens: 0,
+      cacheWriteTokens: null,
+      reasoningTokens: null,
+      providerCost: null,
+      source: 'runtime_observed',
+    };
+    const event = (value: unknown) => ({
+      protocolVersion: RUNTIME_PROTOCOL_VERSION,
+      runtimeInstanceId: 'runtime-1',
+      taskId: 'task-1',
+      turnId: 'turn-1',
+      seq: 1,
+      operationId: 'operation-1',
+      type: 'event',
+      event: { type: 'usage', usage: value },
+    });
+    expect(isRuntimeToMainEnvelope(event(usage))).toBe(true);
+    expect(isRuntimeToMainEnvelope(event({ ...usage, inputTokens: -1 }))).toBe(false);
+    expect(isRuntimeToMainEnvelope(event({ ...usage, inputTokens: 1.5 }))).toBe(false);
+    expect(isRuntimeToMainEnvelope(event({ ...usage, text: 'private' }))).toBe(false);
+    expect(isRuntimeToMainEnvelope(event(undefined))).toBe(false);
+  });
+
   it('accepts a silence notice with a time, or null when it is over', () => {
     const quiet = (event: Record<string, unknown>) =>
       isRuntimeToMainEnvelope({

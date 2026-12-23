@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import type { TurnStage } from '@sprint-coder/contracts';
+import type { NormalizedProviderUsage, TurnStage } from '@sprint-coder/contracts';
 import type { RuntimeCanonicalEvent } from './protocol';
+import {
+  claudeTokenCounts,
+  laterTokenCounts,
+  RuntimeUsageMeter,
+  sumTokenCounts,
+  type RuntimeTokenCounts,
+} from './runtime-usage';
 
 const stages: TurnStage[] = ['understanding', 'planning', 'executing', 'synthesizing'];
 
@@ -55,7 +62,17 @@ export class ClaudeJsonlNormalizer {
   // a new paragraph — mirror CodexAgentMessageBoundary so the blocks are not glued together.
   private emittedText = false;
   private textBlockBoundaryPending = false;
-  constructor(private readonly expected: ClaudeExpectedCapabilities = MANAGED_CAPABILITIES) {}
+  // One entry per API call: the CLI reports the same message's usage several times as it grows.
+  private readonly usageByMessage = new Map<string, RuntimeTokenCounts>();
+  private streamingMessageId: string | null = null;
+  private readonly usage: RuntimeUsageMeter;
+  constructor(
+    private readonly expected: ClaudeExpectedCapabilities = MANAGED_CAPABILITIES,
+    // Called while a line is read, so a failed result's usage is out before `push` throws.
+    onUsage: (usage: NormalizedProviderUsage) => void = () => undefined,
+  ) {
+    this.usage = new RuntimeUsageMeter(onUsage);
+  }
 
   hasPendingManagedTools(): boolean {
     return this.pendingManagedTools.size > 0;
@@ -72,6 +89,7 @@ export class ClaudeJsonlNormalizer {
       throw new ClaudeOutputError('Claude emitted an invalid JSONL event');
 
     const type = value['type'];
+    this.observeUsage(value);
     if (type === 'system' && readString(value, 'subtype') === 'init') {
       assertExpectedCapabilities(value, this.expected);
       const model = readString(value, 'model');
@@ -92,6 +110,31 @@ export class ClaudeJsonlNormalizer {
     // assistant (full message; superseded by the stream_event deltas we already emitted),
     // Other system subtypes (e.g. post_turn_summary) carry nothing the canonical protocol needs.
     return [];
+  }
+
+  private observeUsage(value: Record<string, unknown>): void {
+    if (value['type'] === 'result') {
+      this.usage.update(claudeTokenCounts(value['usage']));
+      return;
+    }
+    const event = value['type'] === 'stream_event' ? value['event'] : value;
+    if (!isRecord(event)) return;
+    let reported: unknown;
+    if (event['type'] === 'message_delta') reported = event['usage'];
+    else if (event['type'] === 'message_start' || event['type'] === 'assistant') {
+      const message = event['message'];
+      if (!isRecord(message)) return;
+      this.streamingMessageId = readString(message, 'id');
+      reported = message['usage'];
+    }
+    if (reported === undefined || this.streamingMessageId === null) return;
+    const counts = claudeTokenCounts(reported);
+    const known = this.usageByMessage.get(this.streamingMessageId);
+    this.usageByMessage.set(
+      this.streamingMessageId,
+      known === undefined ? counts : laterTokenCounts(known, counts),
+    );
+    this.usage.update(sumTokenCounts(this.usageByMessage.values()));
   }
 
   private pushStreamEvent(value: Record<string, unknown>): RuntimeCanonicalEvent[] {

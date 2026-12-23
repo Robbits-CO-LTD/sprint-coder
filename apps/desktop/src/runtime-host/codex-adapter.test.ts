@@ -2380,6 +2380,55 @@ describe('persistent total', () => {
       rpc,
     };
   }
+  it.each(['completed', 'failed', 'broken'] as const)(
+    'reports the thread total of a Turn that ends %s',
+    async (end) => {
+      const t = await launch('normal');
+      await t.accept();
+      const usage = (threadId: string, inputTokens: number, outputTokens: number) =>
+        t.child.stdout.write(
+          JSON.stringify({
+            method: 'thread/tokenUsage/updated',
+            params: {
+              threadId,
+              turnId: 'one',
+              tokenUsage: { total: { inputTokens, cachedInputTokens: 10, outputTokens } },
+            },
+          }) + '\n',
+        );
+      if (end === 'broken')
+        for (const params of [null, undefined, { threadId: 'thread', tokenUsage: 'x' }])
+          t.child.stdout.write(
+            JSON.stringify({ method: 'thread/tokenUsage/updated', params }) + '\n',
+          );
+      else {
+        usage('thread', 30, 5);
+        usage('other', 900, 900);
+        usage('thread', 70, 8);
+      }
+      if (end === 'failed')
+        t.child.stdout.write(
+          JSON.stringify({
+            method: 'turn/completed',
+            params: { turn: { status: 'failed', error: { message: 'x' } } },
+          }) + '\n',
+        );
+      else t.complete();
+      await t.close();
+      expect(
+        t.events('usage').map(([{ usage }]) => [usage.inputTokens, usage.outputTokens]),
+      ).toEqual(
+        end === 'broken'
+          ? []
+          : [
+              [20, 5],
+              [60, 8],
+            ],
+      );
+      expect(t.fail).toHaveBeenCalledTimes(end === 'failed' ? 1 : 0);
+      expect(t.events('completed')).toHaveLength(end === 'failed' ? 0 : 1);
+    },
+  );
   it.each(['normal', 'team', 'effort'] as const)(
     'outlives 11 and 61 minutes of work without a user limit (%s)',
     async (mode) => {

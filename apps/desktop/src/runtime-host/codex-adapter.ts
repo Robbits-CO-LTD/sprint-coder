@@ -36,6 +36,7 @@ import type {
   RuntimeWorkspaceSet,
 } from './protocol';
 import { runtimeWorkspaceSetFromLegacyPath } from './protocol';
+import { codexTokenCounts, RuntimeUsageMeter } from './runtime-usage';
 import {
   RUNTIME_AUTH_PROBE_TIMEOUT_MS,
   RUNTIME_VERSION_PROBE_TIMEOUT_MS,
@@ -549,6 +550,7 @@ export class CodexRuntimeAdapter {
     const managedDynamicTools =
       toolCatalogSnapshot === undefined ? [] : buildCodexManagedDynamicTools(toolCatalogSnapshot);
     let activeThreadId: string | null = null;
+    const usageMeter = new RuntimeUsageMeter((usage) => emit({ type: 'usage', usage }));
     const send = (method: string, params: unknown): Promise<unknown> =>
       new Promise((resolve, reject) => {
         if (closing || control.canceled || failed || sawCompletion) {
@@ -716,6 +718,13 @@ export class CodexRuntimeAdapter {
         }
         if (typeof message['method'] === 'string')
           diagnostics.recordNotification(message['method']);
+        if (message['method'] === 'thread/tokenUsage/updated') {
+          // Not put in the pre-accept event buffer, whose overflow fails the Turn: each report is
+          // the thread's total, so the next one covers a report skipped here.
+          if (localImages === undefined || imagesAccepted)
+            usageMeter.update(codexTokenCounts(message['params'], activeThreadId));
+          return;
+        }
         if (
           message['method'] === 'skills/changed' &&
           skillIsolationReady &&

@@ -43,6 +43,7 @@ import {
 import { readWorkerCriteriaReport, workerCriteriaPrompt } from './team-worker-criteria';
 import type { ApprovalWaitObserver } from './tool-broker';
 import { workerWriteLimitNotice, workspaceWriteLimitsFromTools } from './workspace-write-limits';
+import { WorkerUsageTally } from './worker-usage';
 
 // Real Worker execution (Phase 7 follow-up: "Team must work without mocks"). Each dispatched
 // Worker task runs one ephemeral, read-only/no-tools turn on a production runtime (Claude/Codex)
@@ -201,6 +202,7 @@ type PendingRun = {
   writeScope: RuntimeWriteScope;
   writes: WorkerWriteObservation;
   output: WorkerOutputObservation;
+  usage: WorkerUsageTally;
 };
 
 class TeamRuntimeExecutionError extends WorkerRuntimeFailureError {
@@ -269,6 +271,10 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
           run.onEvent?.({ type: 'quiet', sinceMs: event.sinceMs });
           return;
         }
+        if (event.type === 'usage') {
+          run.usage.turnUsage(event.usage);
+          return;
+        }
         if (event.type === 'stage')
           run.onEvent?.({
             type: 'activity',
@@ -281,6 +287,7 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
           // Codex tool and command items, Grok tool_call).
           run.output.lastToolAt = run.output.length;
           if (event.sideEffect === true) run.sideEffectsObserved = true;
+          if (event.phase === 'tool_call_start') run.usage.toolCall();
           run.onEvent?.({
             type: 'activity',
             phase: event.phase,
@@ -407,6 +414,7 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
     input.onEvent?.({ type: 'accepted', at: new Date().toISOString() });
 
     let lastAvailabilityError: Error | null = null;
+    const usage = new WorkerUsageTally(input.onEvent);
     for (const [index, choice] of choices.entries()) {
       const capability = await this.client(choice.kind).probe();
       if (!capability.available || capability.readiness !== 'ready') {
@@ -435,6 +443,7 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
           workspacePath,
           runtimeWorkspace,
           writeScope,
+          usage,
         );
         const report = readWorkerCriteriaReport(finalText, input.doneCriteria, { reportFrom });
         const summary = report.summary;
@@ -491,6 +500,7 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
     workspacePath: string | null,
     runtimeWorkspace: RuntimeWorkspaceSet | string | null,
     writeScope: RuntimeWriteScope,
+    usage: WorkerUsageTally,
   ): Promise<{
     finalText: string;
     writes: WorkerWriteObservation;
@@ -645,6 +655,7 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
           writeScope,
           writes,
           output,
+          usage,
         });
         this.activeByAgent.set(input.worker.id, {
           kind: choice.kind,
@@ -669,6 +680,7 @@ export class RuntimeHostTeamWorkerRuntime implements TeamWorkerRuntime {
         );
         const run = this.pending.get(turnId);
         if (run !== undefined) run.runtimeStarted = runtimeStarted;
+        if (runtimeStarted) usage.turnStarted();
       });
       return { finalText, writes, reportFrom: output.lastToolAt, prompt };
     } catch (error) {

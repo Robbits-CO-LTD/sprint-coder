@@ -1,5 +1,6 @@
 import {
   effortOptionSchema,
+  normalizedProviderUsageSchema,
   codexModelIdSchema,
   codexModelOptionSchema,
   publicErrorSchema,
@@ -7,6 +8,7 @@ import {
   turnStageSchema,
   type PublicError,
   type CodexModelOption,
+  type NormalizedProviderUsage,
   type TurnStage,
   PROJECT_FOLDER_LIMIT,
 } from '@sprint-coder/contracts';
@@ -434,6 +436,9 @@ export type RuntimeCanonicalEvent =
   //
   // Additive: runtime-host and main ship in the same app, so RUNTIME_PROTOCOL_VERSION stays put.
   | { type: 'reasoning'; text: string }
+  // The tokens the CLI itself reported for this Turn so far (cumulative; see runtime-usage.ts).
+  // Absent when the CLI reported none, which means unknown and not zero.
+  | { type: 'usage'; usage: NormalizedProviderUsage }
   // Codex's thread id, captured from its structured `thread.started` event (issue #11).
   //
   // This is how generated images are located, and the reason it is an *id* rather than a path is
@@ -1590,6 +1595,8 @@ function isRuntimeCanonicalEvent(value: unknown): value is RuntimeCanonicalEvent
         value.sideEffect === undefined ||
         typeof value.sideEffect === 'boolean')
     );
+  if (value.type === 'usage')
+    return 'usage' in value && normalizedProviderUsageSchema.safeParse(value.usage).success;
   if (value.type === 'reasoning')
     return (
       'text' in value &&
