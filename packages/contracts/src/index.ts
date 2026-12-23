@@ -1121,6 +1121,10 @@ export const teamExecutionSummarySchema = z
     expectedMinutes: teamExpectedMinutesSchema.optional(),
     /** 動いている仕事が、待ち時間を除いて見込みを過ぎた時だけある。 */
     overdue: z.literal(true).optional(),
+    /** 担当の質問が返事待ちの時だけある。 */
+    awaitingAnswer: z.literal(true).optional(),
+    /** 声をかけても担当の動きが無い時だけある。担当は止めていない。 */
+    noMovement: z.literal(true).optional(),
     assignedAt: timestampSchema,
     queuedAt: timestampSchema.nullable(),
     startedAt: timestampSchema.nullable(),

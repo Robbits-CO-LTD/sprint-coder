@@ -27,6 +27,7 @@ import {
 } from './provider-disclosure-classifier';
 import { authorizeOfficialApiProviderEgress } from './provider-egress';
 import { executeTeamTool } from './team-tools';
+import { whenToolResultDelivered } from './tool-result-delivery';
 import { normalizeGeminiContentStream } from './gemini-content-stream';
 
 const connection: ProviderConnection = {
@@ -448,6 +449,31 @@ describe('ProviderAwareTeamWorkerRuntime', () => {
       expect(scanText).not.toBe(prompt);
       expect(signs(scanText)).toBe(signs(prompt));
     }
+  });
+
+  it('tells that a Team tool result reached the API Worker, so its inbox is read once', async () => {
+    const delivered = vi.fn();
+    let round = 0;
+    const runtime: ProviderRuntime = {
+      verify: vi.fn(),
+      listModels: vi.fn(),
+      cancel: vi.fn(),
+      async *execute() {
+        round += 1;
+        if (round === 1)
+          yield { type: 'tool_call', callId: 'ask', name: 'team_send_message', input: {} };
+        else yield { type: 'output_delta', text: 'Done' };
+        yield { type: 'completed', stopReason: round === 1 ? 'tool_calls' : 'completed' };
+      },
+    };
+    const adapter = controlledProviderAdapter(runtime, {
+      workerTools: [
+        { name: 'team_send_message', description: 'send', inputSchema: { type: 'object' } },
+      ],
+      executeManagerTool: vi.fn(async () => whenToolResultDelivered({ ok: true }, delivered)),
+    });
+    await adapter.execute({ worker: providerWorker(), envelope, content: 'do it' });
+    expect(delivered).toHaveBeenCalledTimes(1);
   });
 
   describe('a summary of the parent conversation', () => {
