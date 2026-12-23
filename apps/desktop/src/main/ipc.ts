@@ -508,19 +508,12 @@ const SKILL_INSTALL_UNAVAILABLE_MESSAGE =
 export const SCREENSHOT_CATALOG_TIMEOUT_MS = 5_000;
 /**
  * Shown when the completion gate refuses a Turn. The edits are kept either way; what the Turn does
- * not get is the claim that it finished, so each reason has to say which of the two it was.
+ * not get is the claim that it finished.
  */
-const COMPLETION_REFUSALS = Object.freeze({
-  acceptance_evidence: {
-    errorCode: 'ACCEPTANCE_EVIDENCE_MISSING',
-    userMessage:
-      '完了条件を満たす検証結果がないため、Turnを完了として扱えません。未達の条件を確認してから再実行してください。',
-  },
-  active_command: {
-    errorCode: 'COMMAND_STILL_RUNNING',
-    userMessage:
-      'バックグラウンドのコマンドが実行中のため、完了として扱えません。停止してから再試行してください。',
-  },
+const COMPLETION_REFUSAL = Object.freeze({
+  errorCode: 'ACCEPTANCE_EVIDENCE_MISSING',
+  userMessage:
+    '完了条件を満たす検証結果がないため、Turnを完了として扱えません。未達の条件を確認してから再実行してください。',
 } as const);
 
 type ProviderImageAttachmentDispatch = Readonly<{
@@ -1530,8 +1523,6 @@ export class IpcRouter {
   /** A failed stop confirmation blocks new work until the app is relaunched. */
   private readonly quarantinedRuntimeKinds = new Set<'codex' | 'claude' | 'grok'>();
   private readonly quarantinedRuntimeTasks = new Set<string>();
-  /** The last Turn of a Task, when a command still running in its Workspace refused its completion. */
-  private readonly commandRefusedTurnByTask = new Map<string, string>();
   /** First-Turn requests awaiting successful completion before title generation begins. */
   private readonly pendingTaskTitles = new Map<string, TaskTitleRequest>();
   /** Synthetic CLI executions use isolated Runtime Hosts and never enter Turn persistence. */
@@ -6719,21 +6710,19 @@ export class IpcRouter {
       }
     }
     if (ownsComparison) this.turnRuntimes.delete(turnId);
-    if (settled.refusal === 'active_command') this.commandRefusedTurnByTask?.set(taskId, turnId);
-    else this.commandRefusedTurnByTask?.delete(taskId);
     // Back to idle on a clean finish. A Runtime failure already pushed its own `failed` status with
     // the reason attached (see handleRuntimeFailure) and must not be overwritten by an idle here;
     // a completion the gate refused has pushed nothing yet, so it states its own reason.
     if (kind !== undefined && kind !== 'provider' && state === 'completed')
       this.pushRuntimeStatus(
-        settled.refusal === null
+        !settled.refused
           ? { kind, state: 'idle', taskId, errorCode: null, userMessage: null }
           : {
               kind,
               state: 'failed',
               taskId,
               turnId,
-              ...COMPLETION_REFUSALS[settled.refusal],
+              ...COMPLETION_REFUSAL,
             },
       );
     this.runtimeDiagnosticContextByTurn.delete(turnId);
@@ -6760,10 +6749,9 @@ export class IpcRouter {
     if (settled.state === 'completed') onCompleted?.();
     if (!authorizationTurnIsActive(null, taskId, turnId, this.managedWorkerTurn.values()))
       this.notifyTurnEnded(taskId, turnId, 'finished');
-    // Keep the queue in place if a command or runtime may still be running. The
-    // queue stays as it is and the user restarts it — by stopping the command and retrying, or by
-    // sending the next message themselves.
-    if (settled.refusal !== 'active_command' && !this.quarantinedRuntimeTasks.has(taskId)) {
+    // Keep the queue in place if the runtime may still be running. The queue stays as it is and the
+    // user restarts it by sending the next message themselves.
+    if (!this.quarantinedRuntimeTasks.has(taskId)) {
       const queued = this.persistence.startNextQueued(taskId);
       if (queued !== null) this.dispatchQueueTransition(queued);
       else if (
@@ -6801,17 +6789,18 @@ export class IpcRouter {
    * does, Claude Code often does not — so a file that was created exactly as asked still failed its
    * Turn (issue #466).
    *
-   * Two things can refuse a completion here, and neither is a Runtime fault:
+   * One thing can refuse a completion here, and it is not a Runtime fault: a criterion that is
+   * genuinely still open — an edit that never landed or needs recovery, or one Main could not look
+   * at because the Workspace root or the path to it is not the one it wrote to. A file that was
+   * changed after its edit, by the Turn's own formatter or clean-up, is not a failure of the work:
+   * the Turn completes, the file is marked in its diff, and no evidence is written.
    *
-   *   - **A command sharing the Workspace.** `finishTurn` releases the Turn's tools but leaves a
-   *     background `exec_command` running, and a process from any Turn or Task can contradict
-   *     anything verified while it runs. The command is left alone — it outlives its Turn by design
-   *     and its completion is delivered at the next safe point — so it is the *Turn* that does not
-   *     complete, and the user is told to stop the command and retry.
-   *   - **A criterion that is genuinely still open** (the write was reverted, clobbered, or never
-   *     landed), which is the gate Standard Assurance is there to provide.
+   * A command still running in the Workspace does not refuse it either. `finishTurn` leaves a
+   * background `exec_command` running by design, and a Turn that ends with its dev server up is an
+   * ordinary one. What such a command takes away is the evidence: bytes read now may be gone a
+   * moment later, so persistence is told and records none.
    *
-   * What neither may do is escape as an unhandled exception: the generic `handleRuntimeEvent` catch
+   * What the refusal may not do is escape as an unhandled exception: the generic `handleRuntimeEvent` catch
    * turned that into `RUNTIME_PROTOCOL_ERROR` and told the user the Runtime Host had sent an invalid
    * event, when the event was valid and Main's own completion gate had refused it.
    */
@@ -6825,73 +6814,62 @@ export class IpcRouter {
   ): {
     state: 'completed' | 'failed';
     completion: ReturnType<PersistenceClient['completeTurnAndFinishGoal']>;
-    refusal: 'acceptance_evidence' | 'active_command' | null;
+    refused: boolean;
   } {
-    // Only a Turn with something to verify. A Turn that started a dev server in the background and
-    // then answered has no post-image to be contradicted, and refusing it would break the very
-    // background contract it is using. One that committed an Edit Saga does: re-reading its
-    // post-images while a process sharing its Workspace may still write them would produce evidence
-    // nobody should trust, so no verification is attempted and the Turn does not complete.
-    if (
-      state === 'completed' &&
-      this.persistence.hasCommittedEditSagas(taskId, turnId) &&
-      this.managedCodingHarness.hasActiveCommandSessions(taskId, turnId)
-    )
-      return this.refuseCompletion(taskId, turnId, finalText, 'active_command', {
-        message: 'Turn completion was refused while its Workspace had an active command',
-      });
     try {
-      return {
-        state,
-        completion:
-          state === 'completed' && comparison
-            ? this.persistence.completeTurnAndFinishGoal(
+      const writersActive =
+        state === 'completed' && this.managedCodingHarness.hasActiveCommandSessions(taskId, turnId);
+      const completion = writersActive
+        ? this.persistence.completeTurnAndFinishGoal(
+            taskId,
+            turnId,
+            state,
+            finalText,
+            undefined,
+            comparison,
+            true,
+          )
+        : state === 'completed' && comparison
+          ? this.persistence.completeTurnAndFinishGoal(
+              taskId,
+              turnId,
+              state,
+              finalText,
+              undefined,
+              comparison,
+            )
+          : failureReason === undefined
+            ? this.persistence.completeTurnAndFinishGoal(taskId, turnId, state, finalText)
+            : this.persistence.completeTurnAndFinishGoal(
                 taskId,
                 turnId,
                 state,
                 finalText,
-                undefined,
-                comparison,
-              )
-            : failureReason === undefined
-              ? this.persistence.completeTurnAndFinishGoal(taskId, turnId, state, finalText)
-              : this.persistence.completeTurnAndFinishGoal(
-                  taskId,
-                  turnId,
-                  state,
-                  finalText,
-                  failureReason,
-                ),
-        refusal: null,
-      };
+                failureReason,
+              );
+      if (completion.unconfirmedEdits !== undefined)
+        secureLogger.warn('Turn completed with edits that could not be confirmed', {
+          taskId,
+          turnId,
+          writersActive,
+          changedSagaIds: completion.unconfirmedEdits.changed,
+          unconfirmedSagaIds: completion.unconfirmedEdits.unconfirmed,
+        });
+      return { state, completion, refused: false };
     } catch (error) {
       if (!(error instanceof AcceptanceEvidenceMissingError)) throw error;
-      return this.refuseCompletion(taskId, turnId, finalText, 'acceptance_evidence', {
-        message: 'Turn completion was refused by the Acceptance Contract',
+      secureLogger.error('Turn completion was refused by the Acceptance Contract', {
+        taskId,
+        turnId,
         openCriterionIds: error.openCriterionIds,
         error,
       });
+      return {
+        state: 'failed',
+        completion: this.persistence.completeTurnAndFinishGoal(taskId, turnId, 'failed', finalText),
+        refused: true,
+      };
     }
-  }
-
-  private refuseCompletion(
-    taskId: string,
-    turnId: string,
-    finalText: string | undefined,
-    refusal: 'acceptance_evidence' | 'active_command',
-    context: Record<string, unknown> & { message: string },
-  ): {
-    state: 'failed';
-    completion: ReturnType<PersistenceClient['completeTurnAndFinishGoal']>;
-    refusal: 'acceptance_evidence' | 'active_command';
-  } {
-    const { message, ...detail } = context;
-    secureLogger.error(message, { taskId, turnId, ...detail });
-    return {
-      state: 'failed',
-      completion: this.persistence.completeTurnAndFinishGoal(taskId, turnId, 'failed', finalText),
-      refusal,
-    };
   }
 
   /**
@@ -7453,13 +7431,10 @@ export class IpcRouter {
 
   /** 今だけ自動の Turn を始められない理由があるか。どれも、しばらくすれば終わる。 */
   private isAutoTurnBlocked(taskId: string): boolean {
-    const refusedTurnId = this.commandRefusedTurnByTask.get(taskId);
     return (
       this.pendingPermissionChanges.has(taskId) ||
       this.webSearchAttempts.has(taskId) ||
-      this.supplementAttempts.has(taskId) ||
-      (refusedTurnId !== undefined &&
-        this.managedCodingHarness.hasActiveCommandSessions(taskId, refusedTurnId))
+      this.supplementAttempts.has(taskId)
     );
   }
 
@@ -7487,14 +7462,6 @@ export class IpcRouter {
       this.persistence.getActiveTurnId(taskId) !== null ||
       this.quarantinedRuntimeTasks.has(taskId) ||
       !this.updateInstallMutationGate.isAccepting()
-    )
-      return;
-    // As in finishAndAdvance: the command that refused the last Turn may still be writing to the
-    // Workspace. An ordinary background command refused nothing and holds nothing back.
-    const refusedTurnId = this.commandRefusedTurnByTask?.get(taskId);
-    if (
-      refusedTurnId !== undefined &&
-      this.managedCodingHarness.hasActiveCommandSessions(taskId, refusedTurnId)
     )
       return;
     this.dispatchQueueTransition(this.persistence.startNextQueued(taskId));

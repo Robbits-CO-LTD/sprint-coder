@@ -98,12 +98,10 @@ describe('mergeWorkspaceDiffs', () => {
     expect(result?.entries).toHaveLength(2);
   });
 
-  it('does not hide exact-path external drift behind a Runtime applied row', () => {
-    const result = mergeWorkspaceDiffs(
-      diff(entry('project › src/index.ts', { status: 'external_drift' })),
-      diff(entry('project › src/index.ts')),
-    );
+  it('shows a file changed after its edit once, as changed', () => {
+    const changed = entry('project › src/index.ts', { status: 'external_drift' });
+    const result = mergeWorkspaceDiffs(diff(changed), diff(entry('project › src/index.ts')));
 
-    expect(result?.entries).toHaveLength(2);
+    expect(result?.entries).toEqual([changed]);
   });
 });

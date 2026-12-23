@@ -218,7 +218,6 @@ function routerFor(persistence: SqlitePersistenceClient) {
     'teamSkillResolutionByTurn',
     'resolvedModelByTurn',
     'resolvedProviderByTurn',
-    'commandRefusedTurnByTask',
     'runtimeDiagnosticContextByTurn',
     'pendingProjectMemoriesByTurn',
     'managedWorkerTurn',
