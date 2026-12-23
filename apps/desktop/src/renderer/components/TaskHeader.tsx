@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAppStore } from '../store/appStore';
 import { activityLabel } from '../lib/stages';
+import { stageShortfall } from '../lib/live-stage-view';
+import { useLiveStage } from '../lib/use-live-stage';
+import type { LiveStage } from '../lib/live-stage';
 import { PanelLeft } from './icons';
 import { TeamGraphButton } from './TeamGraphPanel';
 import { SIDEBAR_SHORTCUT_ARIA, SIDEBAR_SHORTCUT_LABEL } from '../lib/sidebar-preference';
@@ -17,6 +20,34 @@ const statusLabels: Record<TurnStatus | 'idle' | 'waiting', string> = {
   failed: 'エラー',
   interrupted: '中断',
 };
+
+/**
+ * How a Task stands that has no Turn in this session, such as one opened again: read from the same
+ * records as the live stage, so the two say the same. A Task never asked anything is waiting.
+ */
+function recordedStatus(stage: LiveStage): { status: keyof typeof statusLabels; label: string } {
+  const of = (status: keyof typeof statusLabels, label = statusLabels[status]) => ({
+    status,
+    label,
+  });
+  switch (stage.phase) {
+    case 'completed':
+      return of('completed', stageShortfall(stage) === null ? '完了' : '終了');
+    case 'running':
+      return of('running');
+    // Jobs still in line: the live stage calls this 進行中, so the header does too.
+    case 'waiting':
+      return of('running', '進行中');
+    case 'failed':
+      return of('failed');
+    case 'stopped':
+      return of('canceled');
+    case 'paused':
+      return of('interrupted', '再開待ち');
+    default:
+      return of('idle');
+  }
+}
 
 function revealTaskApproval(taskId: string, index: number): void {
   const timeline = Array.from(
@@ -68,8 +99,17 @@ export function TaskHeader({
     (s) => s.turnByTask[task.id] !== undefined || (s.messagesByTask[task.id]?.length ?? 0) > 0,
   );
   const approvals = useAppStore((s) => s.approvalsByTask[task.id]) ?? [];
+  const stage = useLiveStage(
+    task.id,
+    true,
+    undefined,
+    turn === undefined && !task.activeTurnId && hasWork,
+  );
+  const recorded = stage === null ? null : recordedStatus(stage);
   const activity =
-    task.activeTurnId && task.activeTurnId !== turn?.turnId ? 'running' : (turn?.status ?? 'idle');
+    task.activeTurnId && task.activeTurnId !== turn?.turnId
+      ? 'running'
+      : (turn?.status ?? recorded?.status ?? 'idle');
   // A Mission can still request approval after the conversation ends. Only suppress
   // approvals belonging to the stopping or finished conversation turn.
   const visibleApprovals =
@@ -83,7 +123,12 @@ export function TaskHeader({
       ? activityLabel(turn, s.commandsByTask[task.id])
       : undefined,
   );
-  const statusLabel = status === 'running' && progress ? progress : statusLabels[status];
+  const statusLabel =
+    status === 'running' && progress
+      ? progress
+      : status === recorded?.status
+        ? recorded.label
+        : statusLabels[status];
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState(task.title);
   const [syncedTitle, setSyncedTitle] = useState(task.title);

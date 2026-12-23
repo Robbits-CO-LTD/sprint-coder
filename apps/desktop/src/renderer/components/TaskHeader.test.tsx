@@ -202,3 +202,93 @@ describe('confirmed command progress (#1645)', () => {
     }
   });
 });
+
+describe('TaskHeader of a Task opened again', () => {
+  const render = () => renderToStaticMarkup(<TaskHeader task={task} onToggleTeam={() => {}} />);
+
+  it('says what the live stage says, and keeps 待機中 for a Task never asked anything', () => {
+    withTeam(false);
+    useAppStore.setState({ turnByTask: {}, messagesByTask: {}, turnOutcomesByTask: {} });
+    expect(render()).toContain('待機中');
+    const said = (author: 'user' | 'assistant') => ({
+      id: author,
+      taskId: task.id,
+      turnId: 'turn-1',
+      author,
+      content: 'text',
+      attachments: [],
+      createdAt: task.createdAt,
+    });
+    try {
+      useAppStore.setState({
+        messagesByTask: { [task.id]: [said('user'), said('assistant')] },
+      });
+      expect(render()).toContain('完了');
+      expect(render()).not.toContain('待機中');
+      useAppStore.setState({
+        turnOutcomesByTask: { [task.id]: new Map([['turn-1', 'failed' as const]]) },
+      });
+      expect(render()).toContain('エラー');
+    } finally {
+      useAppStore.setState({ messagesByTask: {}, turnOutcomesByTask: {} });
+    }
+  });
+
+  it('calls work still in line 進行中, as the live stage does', () => {
+    const at = task.createdAt;
+    useAppStore.setState({
+      turnByTask: {},
+      messagesByTask: {
+        [task.id]: [
+          {
+            id: 'user',
+            taskId: task.id,
+            turnId: 'turn-1',
+            author: 'user',
+            content: 'text',
+            attachments: [],
+            createdAt: at,
+          },
+        ],
+      },
+      teamByTask: {
+        [task.id]: {
+          team: { id: 'team', leaderAgentId: 'lead' },
+          workers: [
+            {
+              id: 'w',
+              kind: 'worker',
+              role: '担当',
+              state: 'waiting',
+              parentAgentId: 'lead',
+              createdAt: at,
+            },
+          ],
+          executions: [
+            {
+              id: 'e',
+              assigneeAgentId: 'w',
+              state: 'queued',
+              queueReason: null,
+              missionId: null,
+              isolation: null,
+              assignedAt: at,
+              queuedAt: at,
+              startedAt: null,
+              completedAt: null,
+              updatedAt: at,
+            },
+          ],
+          activities: [],
+          messages: [],
+        },
+      } as never,
+    });
+    try {
+      expect(render()).toContain('進行中');
+      expect(render()).not.toContain('待機中');
+    } finally {
+      useAppStore.setState({ messagesByTask: {}, teamByTask: {} });
+    }
+  });
+});

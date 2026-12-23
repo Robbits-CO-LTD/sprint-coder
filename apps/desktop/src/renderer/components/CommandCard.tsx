@@ -3,6 +3,7 @@ import type { ApprovalSummary, CommandOutputRecord } from '../types/sprint-coder
 import { desktopActionSummary, desktopTargetText, desktopTextLabel } from '../lib/desktop-action';
 import type { CommandCardState } from '../store/appStore';
 import { WorkerAvatar } from './WorkerAvatar';
+import { abbreviateHomePath, abbreviateHomePathsIn } from '../lib/home-path';
 import {
   commandDurationMs,
   exactArgvDisplay,
@@ -117,11 +118,12 @@ export function CommandCard({
     <>
       <div className="command-card__fact">
         <span>cwd</span>
-        <code>{command.cwd}</code>
+        {/* The home folder names the person: it is shortened where it is only shown. */}
+        <code>{abbreviateHomePath(command.cwd)}</code>
       </div>
       <div className="command-card__fact">
         <span>{shellLine === null ? 'argv' : 'cmd'}</span>
-        <code>{exactCommand}</code>
+        <code>{abbreviateHomePathsIn(exactCommand)}</code>
         <button
           type="button"
           className="command-card__copy"
