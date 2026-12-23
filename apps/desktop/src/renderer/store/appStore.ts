@@ -446,6 +446,24 @@ type AppState = {
   resumeTeamExecution(taskId: string, executionId: string): Promise<void>;
   resumeTeamExecutionIntegration(taskId: string, executionId: string): Promise<void>;
   stopAllTeamWorkers(taskId: string): Promise<void>;
+  /**
+   * 上限か繰り返しで止まった作業を続ける。`executionId` が `null` なら Team の合計を上げる。
+   * `instruction` は、指示を変えて続ける時だけ。
+   */
+  continueTeamPastLimit(
+    taskId: string,
+    executionId: string | null,
+    /** 画面に見せていた Team の版。二度押しても、上がるのは 1 回だけになる。 */
+    expectedRevision: number,
+    instruction?: string,
+  ): Promise<void>;
+  /** 上限で止まった作業を、ここで終える。取り消しと同じで、ほかの操作を待たない。 */
+  endTeamExecutionAtLimit(taskId: string, executionId: string): Promise<void>;
+  /** 前の数え方の Team を、使った量で止める形に切り替える。 */
+  switchTeamLimitRule(
+    taskId: string,
+    expectedRevision: number,
+  ): Promise<{ ok: true } | { ok: false; message: string }>;
   /** Writes the whole policy under an optimistic-concurrency check (Team v2 Core C4b).
    *
    * Resolves rather than throws, and reports the failure to the CALLER instead of the global
@@ -455,6 +473,8 @@ type AppState = {
     taskId: string,
     policy: TeamPolicyValues,
     expectedRevision: number,
+    /** 「上限を決めない」から「決める」に戻す時、これまでに使った分も数えるか。 */
+    countPastUsage?: boolean,
   ): Promise<{ ok: true } | { ok: false; message: string }>;
   setDraft(taskId: string, text: string): void;
   requestGraphOpen(taskId: string): void;
@@ -3618,10 +3638,68 @@ export const useAppStore = create<AppState>((set, get) => {
       });
     },
 
+    async continueTeamPastLimit(
+      taskId: string,
+      executionId: string | null,
+      expectedRevision: number,
+      instruction?: string,
+    ) {
+      const teams = window.sprintCoder?.teams;
+      if (!teams || !beginTeamOperation(taskId)) return;
+      const isCurrentView = captureTaskView(taskId);
+      set({ error: null });
+      try {
+        const detail = await teams.continuePastLimit({
+          taskId,
+          executionId,
+          expectedRevision,
+          ...(instruction === undefined ? {} : { instruction }),
+        });
+        set((state) => ({ teamByTask: { ...state.teamByTask, [taskId]: detail } }));
+      } catch (error) {
+        if (isCurrentView()) set({ error: describeError(error) });
+      } finally {
+        finishTeamOperation(taskId);
+      }
+    },
+
+    async endTeamExecutionAtLimit(taskId: string, executionId: string) {
+      const teams = window.sprintCoder?.teams;
+      if (!teams) return;
+      const isCurrentView = captureTaskView(taskId);
+      await runTeamStop(executionId, async () => {
+        try {
+          const detail = await teams.endAtLimit({ taskId, executionId });
+          set((state) => ({ teamByTask: { ...state.teamByTask, [taskId]: detail } }));
+        } catch (err) {
+          if (isCurrentView()) set({ error: describeError(err) });
+        }
+      });
+    },
+
+    async switchTeamLimitRule(taskId: string, expectedRevision: number) {
+      const teams = window.sprintCoder?.teams;
+      if (!teams || !beginTeamOperation(taskId))
+        return {
+          ok: false as const,
+          message: 'いまは切り替えられません。少し待ってからお試しください。',
+        };
+      try {
+        const detail = await teams.switchLimitRule({ taskId, expectedRevision });
+        set((state) => ({ teamByTask: { ...state.teamByTask, [taskId]: detail } }));
+        return { ok: true as const };
+      } catch (err) {
+        return { ok: false as const, message: `切り替えられませんでした: ${describeError(err)}` };
+      } finally {
+        finishTeamOperation(taskId);
+      }
+    },
+
     async updateTeamPolicy(
       taskId: string,
       policy: TeamPolicyValues,
       expectedRevision: number,
+      countPastUsage?: boolean,
     ): Promise<{ ok: true } | { ok: false; message: string }> {
       if (typeof window.sprintCoder?.teams?.updatePolicy !== 'function')
         return { ok: false, message: 'この環境ではTeamのポリシーを変更できません。' };
@@ -3634,6 +3712,7 @@ export const useAppStore = create<AppState>((set, get) => {
           taskId,
           policy,
           expectedRevision,
+          ...(countPastUsage === true ? { countPastUsage } : {}),
         });
         set((state) => ({ teamByTask: { ...state.teamByTask, [taskId]: detail } }));
         return { ok: true };

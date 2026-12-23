@@ -6,6 +6,14 @@ import {
   TEAM_CONCURRENCY_RANGE,
   concurrencyOptions,
 } from '../lib/team-concurrency';
+import {
+  TEAM_LIMIT_KINDS,
+  TEAM_LIMIT_KIND_LABELS,
+  limitAmountText,
+  switchRuleLines,
+  usedAmountText,
+} from '../lib/team-limit-text';
+import { RuleLines } from './TeamLimitNotice';
 import type { TeamDetail } from '../types/sprint-coder';
 
 // Team Policy settings UI (Team v2 Core C4b). The backend contract
@@ -94,6 +102,7 @@ export function TeamPolicyDialog({
   onClose: () => void;
 }) {
   const updateTeamPolicy = useAppStore((state) => state.updateTeamPolicy);
+  const switchTeamLimitRule = useAppStore((state) => state.switchTeamLimitRule);
   const dialogRef = useRef<HTMLDialogElement>(null);
   // The element focused when the dialog opened. Chromium's <dialog> restores focus on its own, but
   // capturing it makes the guarantee explicit and independently testable — same as SettingsDialog.
@@ -102,7 +111,13 @@ export function TeamPolicyDialog({
   const fieldId = useId();
 
   const [values, setValues] = useState<TeamPolicyValues>(() => readPolicy(detail.team));
-  const [revision] = useState(detail.team.revision);
+  const [revision, setRevision] = useState(detail.team.revision);
+  // 開いた時に「上限を決めない」だった Team だけ、決める側へ戻す時に、前の分を数えるかを選べる。
+  const [wasUnlimited] = useState(values.budgetMode === 'unlimited');
+  const [countPastUsage, setCountPastUsage] = useState(false);
+  const limits = detail.limits;
+  const ruleLines = limits === undefined ? null : switchRuleLines(limits);
+  const returningToBounded = wasUnlimited && values.budgetMode === 'bounded';
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -152,6 +167,21 @@ export function TeamPolicyDialog({
     });
   }
 
+  async function switchRule() {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    const result = await switchTeamLimitRule(taskId, revision);
+    setSaving(false);
+    if (!result.ok) {
+      setError(result.message);
+      return;
+    }
+    // 切り替えで版が進む。このまま保存できるように、新しい版に合わせる。
+    const next = useAppStore.getState().teamByTask[taskId]?.team.revision;
+    if (next !== undefined) setRevision(next);
+  }
+
   async function save() {
     // Guards a double-submit: Enter in a field and a click on 保存 both land here, and the second
     // one would carry the same now-consumed `expectedRevision` and fail for a reason the user did
@@ -159,7 +189,12 @@ export function TeamPolicyDialog({
     if (saving) return;
     setSaving(true);
     setError(null);
-    const result = await updateTeamPolicy(taskId, values, revision);
+    const result = await updateTeamPolicy(
+      taskId,
+      values,
+      revision,
+      returningToBounded && limits?.rule === 2 && countPastUsage,
+    );
     if (result.ok) {
       // teamByTask has already been replaced with the canonical detail the backend returned.
       setSaving(false);
@@ -324,6 +359,76 @@ export function TeamPolicyDialog({
               </span>
             </label>
           ))}
+          {returningToBounded && limits?.rule === 2 && (
+            <label className="settings-skill-row">
+              <input
+                type="checkbox"
+                data-testid="team-policy-count-past"
+                aria-describedby={`${fieldId}-count-past-desc`}
+                checked={countPastUsage}
+                disabled={saving}
+                onChange={(e) => setCountPastUsage(e.target.checked)}
+              />
+              <span>
+                <strong>これまでに使った分も上限に含める</strong>
+                <small id={`${fieldId}-count-past-desc`}>
+                  含めない時は、保存した後に使う分だけを数えます。
+                </small>
+              </span>
+            </label>
+          )}
+          {limits !== undefined && (
+            <>
+              <table className="team-policy-limits" data-testid="team-policy-limits">
+                <caption>
+                  {ruleLines === null ? '上限と、これまでに使った量' : '前の数え方での上限と量'}
+                </caption>
+                <thead>
+                  <tr>
+                    <td />
+                    <th scope="col">Team 全体の上限</th>
+                    <th scope="col">使用済み</th>
+                    <th scope="col">作業 1 件の上限</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {TEAM_LIMIT_KINDS.map((kind) => (
+                    <tr key={kind} data-testid={`team-policy-limit-${kind}`}>
+                      <th scope="row">{TEAM_LIMIT_KIND_LABELS[kind]}</th>
+                      <td>{limitAmountText(kind, limits.limit[kind])}</td>
+                      <td>{usedAmountText(kind, limits.used[kind], limits.incomplete)}</td>
+                      <td>{limitAmountText(kind, limits.workLimit[kind])}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="settings-hint">
+                {limits.incomplete &&
+                  '量の分からない作業があるため、使用済みは少なくともの値です。'}
+                使う量は、AI とやり取りした文の量です。同じ文の読み直しは 10 分の 1
+                で数えます。費用は、料金が返る接続の分だけ数えます。
+                {!limits.bounded && '「上限を決めない」の間は、この上限では止めません。'}
+              </p>
+              {ruleLines !== null && (
+                <div className="team-policy-switch" data-testid="team-policy-switch">
+                  <p className="settings-hint">
+                    <strong>数え方が変わりました。</strong>
+                    時間では止めず、使った量で止めます。切り替える前に使った分は数えません。元の数え方には戻せません。
+                  </p>
+                  <RuleLines lines={ruleLines} />
+                  <button
+                    type="button"
+                    className="settings-secondary-button"
+                    data-testid="team-policy-switch-rule"
+                    disabled={saving}
+                    onClick={() => void switchRule()}
+                  >
+                    新しい数え方に切り替える
+                  </button>
+                </div>
+              )}
+            </>
+          )}
         </fieldset>
 
         {/* Failure surface. `role="alert"` so it is announced without moving focus off the field

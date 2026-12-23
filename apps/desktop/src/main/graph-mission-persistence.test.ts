@@ -770,13 +770,19 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
               graph: NonNullable<ReturnType<SqlitePersistenceClient['getGraphTeamMission']>>,
               stepKey: string,
               reservation: typeof owner,
+              budget: unknown,
               reason: 'manual_resume',
             ) => Promise<void>;
+            const reserveBudget = Reflect.get(
+              TeamCoordinator.prototype,
+              'reserveExecutionBudget',
+            ) as (this: TeamCoordinator, execution: unknown) => unknown;
             await dispatch.call(
               coordinator,
               f.persistence.getGraphTeamMission(mission.id)!,
               'a',
               owner,
+              reserveBudget.call(coordinator, f.persistence.getTeamExecution(executionId)),
               'manual_resume',
             );
           } else {
@@ -2499,8 +2505,22 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
             input.executionId,
           ).parentTurnId,
         );
+        input.onEvent?.({
+          type: 'usage',
+          toolCalls: 1,
+          providerUsage: {
+            inputTokens: 5,
+            outputTokens: 1,
+            cacheReadTokens: null,
+            cacheWriteTokens: null,
+            reasoningTokens: null,
+            providerCost: null,
+            source: 'runtime_observed',
+          },
+        });
         return execute(input);
       });
+
       const coordinator = new TeamCoordinator(
         f.persistence,
         runtime,

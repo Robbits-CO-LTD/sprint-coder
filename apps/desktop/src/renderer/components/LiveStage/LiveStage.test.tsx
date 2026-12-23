@@ -512,6 +512,42 @@ describe('LiveStage', () => {
     expect(container.querySelector('[data-testid="live-stage-error"]')).toBeNull();
   });
 
+  it('30 分動きの無い担当には、同じ知らせの中に止めるボタンを出す', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(t0 + 60 * MINUTE);
+      const onStopWorker = vi.fn();
+      const quiet = (minutes: number) =>
+        stage('running', {
+          lanes: [lane('leader'), lane('通知', { quietSince: t0 + (60 - minutes) * MINUTE })],
+        });
+      render(quiet(29), { onStopWorker });
+      byTime();
+      expect(container.querySelector('[data-testid="live-stage-quiet-stop"]')).toBeNull();
+
+      render(quiet(31), { onStopWorker });
+      const bars = container.querySelectorAll('[data-testid="live-stage-quiet"]');
+      expect(bars).toHaveLength(1);
+      expect(bars[0]!.textContent).toContain('Worker「通知」から31分間、動きがありません。');
+      click('[data-testid="live-stage-quiet-stop"]');
+      expect(onStopWorker).toHaveBeenCalledExactlyOnceWith('通知');
+
+      // 止める手段が無ければ、ボタンは出さない。
+      render(quiet(31));
+      expect(container.querySelector('[data-testid="live-stage-quiet-stop"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('上限のことで人を待っている物の知らせを、ほかの知らせと同じ帯に出す', () => {
+    render(stage('running'), { limitNotice: <p data-testid="limit-sample">上限の知らせ</p> });
+    const sample = container.querySelector('[data-testid="limit-sample"]')!;
+    expect(sample.closest('.ls-bars')).not.toBeNull();
+    render(stage('running'), { limitNotice: null });
+    expect(container.querySelector('.ls-bars')).toBeNull();
+  });
+
   it('says a lane has gone silent on its row, above the lanes and to a screen reader', () => {
     vi.useFakeTimers();
     try {
@@ -1244,6 +1280,11 @@ describe('LiveStage when the updates stop', () => {
       expect(bar.getAttribute('role')).toBe('alert');
       expect(bar.textContent).toContain('Team の更新が届いていません');
       expect(bar.textContent).toContain('最後に届いた時点');
+      click('[data-testid="live-stage-refresh"]');
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+      // The press is seen to be taken, and a second one while it asks asks nothing more.
+      const refresh = container.querySelector('[data-testid="live-stage-refresh"]')!;
+      expect(refresh.textContent).toBe('取り直しています…');
       click('[data-testid="live-stage-refresh"]');
       expect(onRefresh).toHaveBeenCalledTimes(1);
       // Stopping stays in reach while the stage is not sure of what it shows.

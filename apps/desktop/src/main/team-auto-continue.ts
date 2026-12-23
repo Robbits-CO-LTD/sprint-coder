@@ -55,6 +55,8 @@ export class TeamAutoContinue {
   /** Turn ごとに、Leader に届いた番号。Turn が完了した時だけ保存する。 */
   private readonly surfaced = new Map<string, Seqs[]>();
   private readonly published = new Map<string, string>();
+  /** 担当が動いている間に、見込みの超過を知らせるために始めた Turn。担当を待たずに終わってよい。 */
+  private readonly checkIns = new Set<string>();
   private disposed = false;
 
   constructor(private readonly deps: TeamAutoContinueDeps) {}
@@ -66,12 +68,19 @@ export class TeamAutoContinue {
   /** 止めた Turn が渡した番号は捨てる。報告は未処理のまま残る。 */
   forgetTurn(turnId: string): void {
     this.surfaced.delete(turnId);
+    this.checkIns.delete(turnId);
+  }
+
+  /** 動いている担当がいても、待たずに終わってよい Turn か。待たせると、その間の費用が掛かる。 */
+  isCheckIn(turnId: string): boolean {
+    return this.checkIns.has(turnId);
   }
 
   /** Turn の終わりを保存した直後、次の Turn を決める前に呼ぶ。 */
   turnEnded(taskId: string, turnId: string, state: 'completed' | 'failed'): void {
     const seqs = this.surfaced.get(turnId);
     this.surfaced.delete(turnId);
+    const checkIn = this.checkIns.delete(turnId);
     try {
       if (state === 'completed') {
         if (seqs !== undefined)
@@ -79,7 +88,8 @@ export class TeamAutoContinue {
             taskId,
             handledSeqs(seqs, this.deps.persistence.getLeaderHandledMessageSeq(taskId)),
           );
-      } else if (this.deps.persistence.isAutoStartedTurn(taskId, turnId))
+        // 見込みの超過を知らせるだけの Turn の失敗では、片付いた後のまとめまで止めない。
+      } else if (!checkIn && this.deps.persistence.isAutoStartedTurn(taskId, turnId))
         this.deps.persistence.holdTeamAutoContinue(taskId, 'failed', { keepExisting: true });
     } catch (error) {
       // 呼び出し元はこの後に待ち行列と Goal を進める。保存できなくても、そこまで止めない。
@@ -160,13 +170,14 @@ export class TeamAutoContinue {
     this.timers.clear();
     this.rechecks.clear();
     this.surfaced.clear();
+    this.checkIns.clear();
   }
 
   private evaluate(taskId: string): TeamAutoContinueState {
     const { persistence } = this.deps;
     const idle: TeamAutoContinueState = { taskId, view: 'idle', hold: null, runningWorkers: 0 };
     const status = persistence.getTeamAutoContinueStatus(taskId);
-    if (status.state === 'idle') return idle;
+    if (status.state === 'idle' || status.state === 'limited') return idle;
     const runningWorkers = this.deps.countRunningWorkers(taskId);
     const progressing = this.deps.hasProgressingWork(taskId);
     if (status.state === 'held') {
@@ -178,7 +189,7 @@ export class TeamAutoContinue {
         : idle;
     }
     if (this.deps.isQuarantined(taskId)) return idle;
-    if (progressing) {
+    if (progressing && !(status.state === 'ready' && status.overdue === true)) {
       if (status.goalWaitingSince === null || status.state === 'changed') return idle;
       const waitedMs = Date.now() - Date.parse(status.goalWaitingSince);
       if (
@@ -237,6 +248,7 @@ export class TeamAutoContinue {
     try {
       const claimed = this.deps.persistence.claimTeamWake(taskId);
       started = claimed.started;
+      if (started !== null && claimed.status.overdue === true) this.checkIns.add(started.turnId);
       // 報告を出さない失敗は、起こしたことで扱った事にする。確定するのは Turn が完了した時だけ。
       if (started !== null)
         this.noteSurfaced(started.turnId, { messageSeq: 0, activitySeq: claimed.activitySeq });

@@ -5,6 +5,8 @@ import type {
 } from '../types/sprint-coder';
 import { describeExecution, executionWorkPhase } from '../lib/team-execution-display';
 import { RETAINED_WORKTREE_INTEGRATION_LABELS } from '../lib/team-retained-worktrees';
+import { limitStop } from '../lib/team-limit-text';
+import { ExecutionLimitNotice } from './TeamLimitNotice';
 
 /**
  * Team Activity Card (Core C1b): the persisted execution row behind a Worker, rendered identically
@@ -46,6 +48,7 @@ export function TeamExecutionStatus({
   const integratedRepositories =
     isolation?.repositories.filter((repository) => integrationOf(repository) === 'integrated')
       .length ?? 0;
+  const limitStopped = limitStop(execution) !== null;
   const resume = isolationResumeAction(execution, onResume, onResumeExecution, onResumeIntegration);
 
   return (
@@ -60,6 +63,8 @@ export function TeamExecutionStatus({
       <p className="visually-hidden" aria-live="polite" data-testid="team-execution-live">
         {display.ariaSummary}
       </p>
+      {/* 上限で止まった作業は、ふつうの再開の代わりに、続ける・終えるを選ぶ。いちばん上に出す。 */}
+      {limitStopped && <ExecutionLimitNotice execution={execution} />}
       <p className="team-exec-row" data-testid="team-execution-state">
         <span className="team-exec-key">実行状態</span>
         <span className="team-exec-value">{display.stateLabel}</span>
@@ -73,6 +78,12 @@ export function TeamExecutionStatus({
           後続{execution.workerQueueDepth}件が待機中
         </p>
       ) : null}
+      {execution.expectedMinutes !== undefined && (
+        <p className="team-exec-row" data-testid="team-execution-expected">
+          <span className="team-exec-key">見込み</span>
+          <span className="team-exec-value">{execution.expectedMinutes}分</span>
+        </p>
+      )}
       {display.attemptReasonLabel !== null && (
         <p className="team-exec-row" data-testid="team-execution-attempt-reason">
           <span className="team-exec-key">開始理由</span>
@@ -91,7 +102,7 @@ export function TeamExecutionStatus({
           <span className="team-exec-value">{display.terminalReasonLabel}</span>
         </p>
       )}
-      {resume !== null && (
+      {!limitStopped && resume !== null && (
         <button
           type="button"
           className="w-stop-btn"

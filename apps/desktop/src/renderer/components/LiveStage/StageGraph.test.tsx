@@ -338,6 +338,28 @@ describe('StageGraph', () => {
     slot.remove();
   });
 
+  it('上限で止まった工程の詳細には、再開のボタンの代わりに知らせを出す', () => {
+    const nodes = [
+      ...base().slice(0, 2),
+      node('表示', 'agent', { state: 'resume', resume: parked('mission') }),
+      node('音', 'agent', { state: 'resume', resume: parked('mission') }),
+    ];
+    const graph = graphOf(nodes, [
+      ...baseEdges(),
+      assigned('leader', '表示'),
+      assigned('leader', '音'),
+    ]);
+    const nodeNotice = (shown: StageGraphNode) =>
+      shown.id === '表示' ? <p data-testid="limit-sample">上限の知らせ</p> : null;
+    render(graph, { onResume: vi.fn(), nodeNotice, selectedId: '表示' });
+    const detail = host.querySelector('[data-testid="stage-graph-detail"]')!;
+    expect(detail.querySelector('[data-testid="limit-sample"]')).not.toBeNull();
+    expect(all('.sg-act').some((button) => button.textContent === '再開する')).toBe(false);
+    // 知らせの無い工程は、前と同じ再開を出す。
+    render(graph, { onResume: vi.fn(), nodeNotice, selectedId: '音' });
+    expect(all('.sg-act').some((button) => button.textContent === '再開する')).toBe(true);
+  });
+
   it('says at once how many approvals wait and whose, also one no box is credited with', () => {
     const onOpenApproval = vi.fn();
     const nodes = [
@@ -553,7 +575,7 @@ describe('StageGraph', () => {
     // One stop for the keyboard, however many are in it.
     expect(all('.sg-dot').filter((dot) => dot.tabIndex === 0)).toHaveLength(1);
     const named = all('.sg-group > .sg-named').map((row) => row.querySelector('em')?.textContent);
-    expect(named.slice(0, 5)).toEqual(['承認待ち', '反応なし 30分', '失敗', '再開待ち', '進行中']);
+    expect(named.slice(0, 5)).toEqual(['承認待ち', '動きなし 30分', '失敗', '再開待ち', '進行中']);
     // Every one of them can be reached: the box opens as a list.
     act(() => host.querySelector<HTMLElement>('.sg-group-head')?.click());
     const id = onSelect.mock.lastCall?.[0];

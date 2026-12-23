@@ -25,6 +25,7 @@ import {
 import { ArrowLeft, List } from '../icons';
 import { TeamGraphButton } from '../TeamGraphPanel';
 import { TeamPolicyDialog, TeamPolicyTrigger } from '../TeamPolicyDialog';
+import { TeamLimitTotalNotice } from '../TeamLimitNotice';
 import {
   TeamRetainedWorktreesDialog,
   TeamRetainedWorktreesTrigger,
@@ -1011,6 +1012,11 @@ export function TeamCanvas({
         <p className="sys-notice team-stale-notice" role="alert" data-testid="team-stale-notice">
           Teamの更新を受信できません。Chatに戻って開き直してください
         </p>
+      )}
+      {detail && (
+        <div className="team-limit-banner">
+          <TeamLimitTotalNotice taskId={task.id} team={detail} />
+        </div>
       )}
       {!detail ? (
         <div className="team-canvas-notice">

@@ -71,7 +71,7 @@ import {
   providerMessagesForEgressScan,
 } from './provider-egress';
 import { readWorkerCriteriaReport, workerCriteriaPrompt } from './team-worker-criteria';
-import { mergeProviderUsage } from './worker-usage';
+import { mergeProviderUsage, providerUsageLikeCli } from './worker-usage';
 
 export type ProviderTeamWorkerRuntimeDeps = Readonly<{
   fallback: TeamWorkerRuntime;
@@ -315,7 +315,9 @@ export class ProviderAwareTeamWorkerRuntime implements TeamWorkerRuntime {
       input.onEvent?.({
         type: 'usage',
         toolCalls: toolCallCount,
-        ...(providerUsage === undefined ? {} : { providerUsage }),
+        ...(providerUsage === undefined
+          ? {}
+          : { providerUsage: providerUsageLikeCli(providerUsage, connection.providerId) }),
       });
     // The output of the round that ended without a tool call: the Worker's final answer.
     let finalRound: readonly string[] = [];

@@ -15,6 +15,7 @@ import {
 } from '../../lib/team-activity-display';
 import { describeHierarchy } from './placement';
 import { WorkStep } from '../WorkStep';
+import { WorkerOverdueNotice } from '../WorkerOverdueNotice';
 import { WorkerQuietNotice } from '../WorkerQuietNotice';
 import {
   executionNeedsAttention,
@@ -282,7 +283,12 @@ function WorkerNodeCard({
               )}
           </div>
         )}
-        <WorkerQuietNotice worker={worker} />
+        <WorkerOverdueNotice execution={execution} />
+        <WorkerQuietNotice
+          worker={worker}
+          onStop={() => onStop(workerId)}
+          stopDisabled={!canStop}
+        />
         {thread.length === 0 && worker.liveOutput === '' && worker.state !== 'busy' && (
           <p className="w-empty">
             {worker.state === 'done'

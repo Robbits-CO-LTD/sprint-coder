@@ -27,7 +27,7 @@ export const QUEUE_REASON_LABELS: Readonly<Record<TeamQueueReason, string>> = {
   connection_concurrency: 'Connectionの同時実行上限',
   verification: '接続の再確認',
   rate_limit: 'Provider rate limit',
-  budget: '予算上限',
+  budget: 'Team全体の上限に達したため待機',
   recovery: '再起動から復元',
   automatic_retry: '安全な自動再試行',
 };
@@ -104,7 +104,16 @@ export const TERMINAL_REASON_LABELS: Readonly<Record<string, string>> = {
   egress_denied: '送信前の検査で送信を止めた',
   steered: '修正指示により中断',
   app_restart: 'アプリ再起動で中断',
+  resume_requested: '再開を頼んだ後、始まる前に中断',
   superseded_by_resume: '再開で新しい実行に置き換え',
+  // 上限と、同じ操作の繰り返し（packages/domain/src/team-limits.ts の teamLimitStopReasons）。
+  limit_work_tokens: '使う量の上限で停止',
+  limit_work_tool_calls: '道具を使う回数の上限で停止',
+  limit_work_cost: '費用の上限で停止',
+  limit_team_tokens: 'Team全体の使う量の上限で停止',
+  limit_team_tool_calls: 'Team全体の道具を使う回数の上限で停止',
+  limit_team_cost: 'Team全体の費用の上限で停止',
+  repeated_operation: '同じ操作の繰り返しで停止',
 };
 
 /** 辞書に無い値（未知のコードや Graph Mission の自由記述の理由）はコードのまま表示する。 */
@@ -319,7 +328,11 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
   const waitingSinceLabel = waitingSinceIso === null ? null : formatClockTime(waitingSinceIso);
   const waitReasonLabel = isWaiting
     ? execution.state === 'waiting_resume'
-      ? '既存変更を確認してから再開'
+      ? execution.limit?.stopped == null
+        ? '既存変更を確認してから再開'
+        : execution.limit.stopped.kind === 'repeat'
+          ? '同じ操作の繰り返しで停止'
+          : '上限に達して停止'
       : workerWaiting
         ? '同じWorkerの先行実行が終了するまで待機'
         : queueReasonLabel(execution.queueReason)
@@ -360,6 +373,13 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
     writeScopeLabel: writeScopeLabel(execution.accessMode),
     ariaSummary: parts.join('、'),
   };
+}
+
+/** 動いている仕事が見込みを過ぎた時の知らせ。待ち時間を除いて Main が決め、画面では数えない。 */
+export function overdueText(execution: TeamExecutionSummary | null): string | null {
+  return execution?.overdue === true
+    ? `見込みより長くかかっています（見込み ${String(execution.expectedMinutes)}分）`
+    : null;
 }
 
 const STOPPED_REASON_MAX_CHARS = 60;

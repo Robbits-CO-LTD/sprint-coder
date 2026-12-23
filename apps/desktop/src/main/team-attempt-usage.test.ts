@@ -2,7 +2,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { NormalizedProviderUsage } from '@sprint-coder/contracts';
+import { DEFAULT_TEAM_BUDGET_LIMITS } from '@sprint-coder/domain';
 import Database from 'better-sqlite3';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runTestFileInElectron } from './electron-test-runtime';
 import { SqlitePersistenceClient, type TeamAttemptRecord } from './persistence';
@@ -175,7 +177,10 @@ async function until(predicate: () => boolean): Promise<void> {
   await vi.waitFor(() => expect(predicate()).toBe(true), { timeout: 10_000 });
 }
 
-async function started(runtime: ReportingRuntime) {
+async function started(
+  runtime: ReportingRuntime,
+  prepare?: (persistence: SqlitePersistenceClient, teamId: string, path: string) => void,
+) {
   const directory = mkdtempSync(join(tmpdir(), 'sprint-coder-attempt-usage-'));
   cleanup.push(directory);
   const path = join(directory, 'test.sqlite3');
@@ -190,6 +195,7 @@ async function started(runtime: ReportingRuntime) {
     contextInheritancePolicy: 'none',
     writeCapable: false,
   });
+  prepare?.(persistence, worker.teamId, path);
   const { executionId } = await coordinator.assignTask({
     taskId: task.id,
     targetAgentId: worker.id,
@@ -217,11 +223,32 @@ async function started(runtime: ReportingRuntime) {
 
 if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
   describe('usage kept with an Attempt', () => {
-    it('records what was really used and judges the limits as before', async () => {
+    it('settles what was really used, once per Attempt', async () => {
+      const t = await started(
+        new ReportingRuntime((report) => {
+          report(observed(3, { ...tokens(600), cacheReadTokens: 1_009, cacheWriteTokens: 20 }));
+        }),
+      );
+      await until(() => t.state() === 'completed');
+      // 600 + 20 + 1 + 1,009 / 10
+      const total = { costCents: 1, tokens: 721, timeMs: 3, toolCalls: 3 };
+      expect(t.persistence.getTeamUsageTotals(t.worker.teamId)).toEqual(total);
+      expect(t.persistence.getWorkerUsageTotals(t.worker.id)).toEqual(total);
+    });
+
+    it('judges a Team from before the change as before, until the user switches it', async () => {
       const settle = vi.spyOn(SqlitePersistenceClient.prototype, 'settleTeamBudget');
       // Far above every Team and Worker limit.
       const t = await started(
         new ReportingRuntime((report) => report(observed(50_000, tokens(900_000_000)))),
+        (_persistence, teamId, path) => {
+          const db = new Database(path);
+          db.prepare('UPDATE teams SET budget_json = ? WHERE id = ?').run(
+            JSON.stringify(DEFAULT_TEAM_BUDGET_LIMITS),
+            teamId,
+          );
+          db.close();
+        },
       );
       await until(() => t.state() === 'completed');
       expect(t.recorded()).toEqual([[900_000_000, 50_000]]);
@@ -289,12 +316,12 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
       await t.coordinator.cancelExecution(t.taskId, t.executionId);
       expect(t.state()).toBe('canceled');
       expect(t.recorded()).toEqual([[70, 2]]);
-      // The budget still gives a stopped run back, as before.
+      expect(t.persistence.getTeamUsageTotals(t.worker.teamId)).toMatchObject({
+        tokens: 71,
+        toolCalls: 2,
+      });
       expect(
-        t.persistence
-          .getTeamBudgetStatus(t.worker.teamId)
-          .filter(({ kind }) => kind !== 'spawnSlots')
-          .every(({ committed, reserved }) => committed === 0 && reserved === 0),
+        t.persistence.getTeamBudgetStatus(t.worker.teamId).every(({ reserved }) => reserved === 0),
       ).toBe(true);
     });
 
@@ -315,6 +342,10 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
           report(observed(1, tokens(call === 1 ? Number.MAX_SAFE_INTEGER : 5)));
           if (call === 1) throw new ProviderRateLimitedError('fixture rate limit', 0);
         }),
+        (persistence, teamId) => {
+          const { policy, revision } = persistence.getTeam(teamId);
+          persistence.updateTeamPolicy(teamId, { ...policy, budgetMode: 'unlimited' }, revision);
+        },
       );
       await until(() => ['completed', 'failed', 'waiting_resume'].includes(t.state()));
       expect(t.state()).toBe('completed');

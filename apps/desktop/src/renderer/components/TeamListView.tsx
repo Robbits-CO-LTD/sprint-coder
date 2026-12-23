@@ -3,10 +3,13 @@ import { useAppStore } from '../store/appStore';
 import { ArrowLeft, LayoutGrid } from './icons';
 import { TeamExecutionStatus } from './TeamExecutionStatus';
 import { WorkStep } from './WorkStep';
+import { WorkerOverdueNotice } from './WorkerOverdueNotice';
 import { WorkerQuietNotice } from './WorkerQuietNotice';
 import { executionNeedsAttention } from '../lib/worker-thread';
 import { TeamMessageMarkdown } from './TeamMessageMarkdown';
 import { TeamPolicyDialog, TeamPolicyTrigger } from './TeamPolicyDialog';
+import { TeamLimitTotalNotice } from './TeamLimitNotice';
+import { TEAM_LIMIT_KIND_LABELS, limitAmountText, usedAmountText } from '../lib/team-limit-text';
 import { TeamRetainedWorktreesDialog, TeamRetainedWorktreesTrigger } from './TeamRetainedWorktrees';
 import {
   latestExecutionForWorker,
@@ -197,6 +200,9 @@ export function TeamListView({
           Teamの更新を受信できません。Chatに戻って開き直してください
         </p>
       )}
+      <div className="team-limit-banner">
+        <TeamLimitTotalNotice taskId={task.id} team={detail} />
+      </div>
       <div aria-live="polite" className="visually-hidden">
         {`Team status: ${detail.team.state}, workers ${currentWorkerCount}${phaseSummary === null ? '' : `, ${phaseSummary}`}`}
       </div>
@@ -278,7 +284,12 @@ export function TeamListView({
                           ? '停止済み'
                           : '待機'))}
                 </p>
-                <WorkerQuietNotice worker={worker} />
+                <WorkerOverdueNotice execution={execution} />
+                <WorkerQuietNotice
+                  worker={worker}
+                  onStop={() => void stopTeamWorker(task.id, worker.id)}
+                  stopDisabled={!canStop}
+                />
                 {/* An execution that needs the user stays in view; everything else about how
                     the Worker runs is behind 詳細, exactly as on the Canvas card. */}
                 {attention && (
@@ -358,20 +369,39 @@ export function TeamListView({
                     />
                   )}
                 </details>
-                <dl className="tlv-usage">
-                  <div>
-                    <dt>Tokens</dt>
-                    <dd>{worker.usage.tokens}</dd>
-                  </div>
-                  <div>
-                    <dt>時間</dt>
-                    <dd>{worker.usage.timeMs}ms</dd>
-                  </div>
-                  <div>
-                    <dt>Tools</dt>
-                    <dd>{worker.usage.toolCalls}</dd>
-                  </div>
-                </dl>
+                {detail.limits?.rule === 2 && execution?.limit !== undefined ? (
+                  // 使った量で止める Team では、いまの作業の量と上限を出す。
+                  <dl className="tlv-usage" data-testid="team-worker-limit">
+                    {(['tokens', 'toolCalls'] as const).map((kind) => (
+                      <div key={kind}>
+                        <dt>{TEAM_LIMIT_KIND_LABELS[kind]}</dt>
+                        <dd>
+                          {usedAmountText(
+                            kind,
+                            execution.limit!.used[kind],
+                            execution.limit!.incomplete,
+                          )}
+                          {` / 上限 ${limitAmountText(kind, execution.limit!.limit[kind])}`}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                ) : (
+                  <dl className="tlv-usage">
+                    <div>
+                      <dt>Tokens</dt>
+                      <dd>{worker.usage.tokens}</dd>
+                    </div>
+                    <div>
+                      <dt>時間</dt>
+                      <dd>{worker.usage.timeMs}ms</dd>
+                    </div>
+                    <div>
+                      <dt>Tools</dt>
+                      <dd>{worker.usage.toolCalls}</dd>
+                    </div>
+                  </dl>
+                )}
                 {relevant.length > 0 && (
                   <ul className="tlv-recent" aria-label={`${worker.role}との最近のやり取り`}>
                     {relevant.map((m) => {

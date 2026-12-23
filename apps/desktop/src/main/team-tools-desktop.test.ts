@@ -75,6 +75,7 @@ function team() {
     hireWorkerAs: vi.fn(async (input: HireInput) => hired(input)),
     get: () => ({ team: { state: state.team }, workers }),
     notifyDesktopControlMarked: vi.fn(),
+    runWorkerTool: (_workerId: string, action: () => Promise<unknown>) => action(),
   } as unknown as TeamCoordinator;
   return Object.assign(coordinator, { workers, state });
 }

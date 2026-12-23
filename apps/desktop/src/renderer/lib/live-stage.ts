@@ -64,6 +64,56 @@ export const LEADER_LANE_ID = 'leader';
  */
 export const FOLLOW_UP_TEXT = '担当の結果を受けて、続きを進めています';
 
+/** What a job says while it is at work once more, until its Worker says something itself. */
+export const AGAIN_TEXT = {
+  automatic_retry: '自動でやり直しています',
+  manual_resume: '続きから進めています',
+} as const;
+
+/** Whether the job was begun once more: by the app after a failure, or by a person from where it stopped. */
+export function begunAgain(
+  execution: Pick<TeamExecutionSummary, 'attemptStartReason'> | null | undefined,
+): keyof typeof AGAIN_TEXT | null {
+  const reason = execution?.attemptStartReason;
+  return reason === 'automatic_retry' || reason === 'manual_resume' ? reason : null;
+}
+
+function reportFailed(content: string): boolean {
+  try {
+    return (JSON.parse(content) as { status?: unknown }).status === 'failed';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What a Worker's lane says it is doing. A Worker at work again has said nothing yet in this try:
+ * its newest record is the report of the try before. A failure reported then is not shown beside
+ * work that is going on now, where it reads as this try having failed.
+ */
+function laneLine(
+  worker: WorkerSummary,
+  thread: ReturnType<typeof workerThread>,
+  execution: TeamExecutionSummary | null,
+  status: LiveStageLane['status'],
+): string | null {
+  const line = workerGlance(worker, thread, execution).line || null;
+  const newest = thread.at(-1);
+  if (
+    line === null ||
+    status !== 'running' ||
+    newest?.kind !== 'message' ||
+    newest.message.sourceAgentId !== worker.id ||
+    worker.currentActivity !== null ||
+    worker.liveOutput.trim() !== '' ||
+    worker.quietSinceMs !== undefined
+  )
+    return line;
+  const again = begunAgain(execution);
+  if (again === null && !reportFailed(newest.message.content)) return line;
+  return again === null ? null : AGAIN_TEXT[again];
+}
+
 /**
  * `running` and `waiting` are work going on. `paused` is work that only moves again when a person
  * resumes it (after a restart of the app, or an integration that stopped): nothing is going on.
@@ -388,11 +438,12 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
           ),
       latest: outline
         ? null
-        : workerGlance(
+        : laneLine(
             worker,
             workerThread(messagesByWorker.get(worker.id) ?? [], worker.activityLog ?? []),
             execution,
-          ).line || null,
+            status,
+          ),
       quietSince:
         (status === 'running' || status === 'waiting') && worker.quietSinceMs !== undefined
           ? worker.quietSinceMs
@@ -604,17 +655,27 @@ function heldExecutions(
       steps.flatMap((step) => (step.graph?.stepResumePending === true ? [step.executionId] : [])),
     ),
   );
+  const blocked = new Set(blockedExecutions(team, executions).keys());
+  const atTeamLimit = new Set(
+    executions
+      .filter(
+        ({ id, state, queueReason }) =>
+          state === 'queued' && queueReason === 'budget' && !blocked.has(id),
+      )
+      .map(({ id }) => id),
+  );
   const parked = new Set(
     executions
       .filter(
         (execution) =>
-          execution.state === 'waiting_resume' &&
-          executionWorkPhase(execution) === null &&
-          !admitted.has(execution.id),
+          // Held by the Team's own limit: like a parked job, it waits for the person.
+          atTeamLimit.has(execution.id) ||
+          (execution.state === 'waiting_resume' &&
+            executionWorkPhase(execution) === null &&
+            !admitted.has(execution.id)),
       )
       .map(({ id }) => id),
   );
-  const blocked = new Set(blockedExecutions(team, executions).keys());
   const behind = new Set(blocked);
   const idle = new Set(
     executions
@@ -630,7 +691,9 @@ function heldExecutions(
   for (const mission of missions) {
     if (mission.mode === 'sequential') {
       const current = mission.steps.find(({ ordinal }) => ordinal === mission.currentStepOrdinal);
-      if (mission.state !== 'waiting_resume' || !parked.has(current?.executionId ?? '')) continue;
+      const id = current?.executionId ?? '';
+      // The Team's limit holds a sequence that still counts as running.
+      if (!atTeamLimit.has(id) && (mission.state !== 'waiting_resume' || !parked.has(id))) continue;
       for (const { ordinal, executionId } of mission.steps)
         if (ordinal > mission.currentStepOrdinal && idle.has(executionId)) behind.add(executionId);
       continue;

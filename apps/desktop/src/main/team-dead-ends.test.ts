@@ -464,30 +464,53 @@ if (runsWithElectronAbi)
       f.persistence.close();
     }, 30_000);
 
-    it('計画の途中で Team の上限に達したら、理由を 1 回知らせて再開待ちになり、上限を外せば続く', async () => {
-      // 1 工程目が使った 45 回と合わせると、2 工程目の分が残らない。
-      const f = await twoSteps((persistence, teamId) => spendTeamBudget(persistence, teamId, 11));
-      await vi.waitFor(() => expect(f.state()).toBe('waiting_resume'), 10_000);
-      expect(f.started).toHaveLength(1);
-      const reports = f.coordinator.listWorkerReports(f.taskId, 0);
-      expect(reports).toHaveLength(2);
-      expect(reports[1]!.content).toContain('使う量の上限');
-      expect(reports[1]!.content).toContain('再開待ち');
-      expect(f.coordinator.hasBusyWorkers(f.taskId, { progressingOnly: true })).toBe(false);
-      await expect(f.coordinator.resumeMission(f.taskId, f.mission.id)).rejects.toThrow(
-        '使う量の上限',
+    const waitsForLimit = (f: Awaited<ReturnType<typeof twoSteps>>) =>
+      vi.waitFor(
+        () =>
+          expect(f.coordinator.get(f.taskId)!.executions.map((e) => e.queueReason)).toContain(
+            'budget',
+          ),
+        10_000,
       );
-      expect(f.state()).toBe('waiting_resume');
-      allowUnlimited(f.persistence, f.teamId);
-      await f.coordinator.resumeMission(f.taskId, f.mission.id);
+
+    it('計画の途中で Team の上限に達したら、次の工程は失敗せずに待ち、上限を上げれば続く', async () => {
+      // 1 工程目が使った 45 回と合わせると、上限に届く。
+      const f = await twoSteps((persistence, teamId) => spendTeamBudget(persistence, teamId, 11));
+      await waitsForLimit(f);
+      expect(f.started).toHaveLength(1);
+      expect(f.coordinator.listWorkerReports(f.taskId, 0)).toHaveLength(1);
+      expect(f.coordinator.hasBusyWorkers(f.taskId, { progressingOnly: true })).toBe(false);
+      expect(
+        await executeTeamTool(
+          f.coordinator,
+          f.taskId,
+          'team_wait_reports',
+          {},
+          {
+            longPoll: true,
+            waitReportsCursor: { read: () => 1_000, advance: () => undefined },
+          },
+        ),
+      ).toMatchObject({ reports: [], limitNotice: expect.stringContaining('上限') });
+      const { team, limits } = f.coordinator.get(f.taskId)!;
+      expect(limits!.reached).toMatchObject({
+        kinds: ['toolCalls'],
+        raiseTo: { toolCalls: 40_000 },
+        waitingExecutions: 1,
+      });
+      await f.coordinator.continuePastLimit({
+        taskId: f.taskId,
+        executionId: null,
+        expectedRevision: team.revision,
+      });
       await vi.waitFor(() => expect(f.state()).toBe('completed'), 10_000);
       expect(f.started).toHaveLength(2);
       f.persistence.close();
     }, 30_000);
 
-    it('上限で再開待ちになった計画も、「全部止める」が返って止まる', async () => {
+    it('上限で待っている計画も、「全部止める」が返って止まる', async () => {
       const f = await twoSteps((persistence, teamId) => spendTeamBudget(persistence, teamId, 11));
-      await vi.waitFor(() => expect(f.state()).toBe('waiting_resume'), 10_000);
+      await waitsForLimit(f);
       await f.coordinator.stopAll(f.taskId);
       expect(f.state()).toBe('canceled');
       f.persistence.close();
@@ -519,7 +542,7 @@ if (runsWithElectronAbi)
     it('使う量が残っていない時の再開は断り、作業は再開待ちのまま残る', async () => {
       const f = await interruptedWriter();
       const teamId = f.persistence.getTeamByTask(f.taskId)!.id;
-      spendTeamBudget(f.persistence, teamId, 5);
+      spendTeamBudget(f.persistence, teamId, 0);
       await expect(f.coordinator.resumeExecution(f.taskId, f.executionId)).rejects.toThrow(
         '使う量の上限',
       );
@@ -532,44 +555,57 @@ if (runsWithElectronAbi)
       f.persistence.close();
     }, 60_000);
 
-    it.each(['上限', '準備の失敗'])(
-      '再開した作業が担当へ渡る前に止まったら、隔離せず再開待ちに戻る（%s）',
-      async (kind) => {
-        const f = await interruptedWriter();
-        const resume = f.persistence.prepareTeamExecutionResume.bind(f.persistence);
-        const teamId = f.persistence.getTeamByTask(f.taskId)!.id;
-        let seal: { mockRestore(): void } | undefined;
-        // 確認の後、担当が始まるまでの間に状況が変わる。
-        vi.spyOn(f.persistence, 'prepareTeamExecutionResume').mockImplementationOnce((input) => {
-          if (kind === '上限') spendTeamBudget(f.persistence, teamId, 5);
-          else
-            seal = vi
-              .spyOn(f.persistence, 'sealTeamExecutionContext')
-              .mockImplementationOnce(() => {
-                throw new Error('temporarily unavailable');
-              });
-          return resume(input);
+    it('再開した作業が担当へ渡る前に止まったら、隔離せず再開待ちに戻る', async () => {
+      const f = await interruptedWriter();
+      const resume = f.persistence.prepareTeamExecutionResume.bind(f.persistence);
+      let seal: { mockRestore(): void } | undefined;
+      // 確認の後、担当が始まるまでの間に状況が変わる。
+      vi.spyOn(f.persistence, 'prepareTeamExecutionResume').mockImplementationOnce((input) => {
+        seal = vi.spyOn(f.persistence, 'sealTeamExecutionContext').mockImplementationOnce(() => {
+          throw new Error('temporarily unavailable');
         });
-        await f.coordinator.resumeExecution(f.taskId, f.executionId);
-        await vi.waitFor(() =>
-          expect(f.persistence.getTeamExecution(f.executionId).state).toBe('waiting_resume'),
-        );
-        expect(f.runtime.inputs).toEqual([]);
-        expect(f.persistence.getTeamExecutionIsolation(f.executionId)?.phase).not.toBe(
-          'quarantined',
-        );
-        const reports = f.coordinator.listWorkerReports(f.taskId, 0);
-        expect(reports).toHaveLength(1);
-        expect(reports[0]!.content).toContain('再開待ち');
-        seal?.mockRestore();
-        if (kind === '上限') allowUnlimited(f.persistence, teamId);
-        await f.coordinator.resumeExecution(f.taskId, f.executionId);
-        await dispatched(f.runtime);
-        await f.coordinator.stopAll(f.taskId);
-        f.persistence.close();
-      },
-      60_000,
-    );
+        return resume(input);
+      });
+      await f.coordinator.resumeExecution(f.taskId, f.executionId);
+      await vi.waitFor(() =>
+        expect(f.persistence.getTeamExecution(f.executionId).state).toBe('waiting_resume'),
+      );
+      expect(f.runtime.inputs).toEqual([]);
+      expect(f.persistence.getTeamExecutionIsolation(f.executionId)?.phase).not.toBe('quarantined');
+      const reports = f.coordinator.listWorkerReports(f.taskId, 0);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]!.content).toContain('再開待ち');
+      seal?.mockRestore();
+      await f.coordinator.resumeExecution(f.taskId, f.executionId);
+      await dispatched(f.runtime);
+      await f.coordinator.stopAll(f.taskId);
+      f.persistence.close();
+    }, 60_000);
+
+    it('再開した作業が始まる前に Team の上限に届いたら、順番待ちのまま残り、上限を外せば続く', async () => {
+      const f = await interruptedWriter();
+      const resume = f.persistence.prepareTeamExecutionResume.bind(f.persistence);
+      const { id: teamId, policy } = f.persistence.getTeamByTask(f.taskId)!;
+      vi.spyOn(f.persistence, 'prepareTeamExecutionResume').mockImplementationOnce((input) => {
+        spendTeamBudget(f.persistence, teamId, 0);
+        return resume(input);
+      });
+      await f.coordinator.resumeExecution(f.taskId, f.executionId);
+      const summary = () => f.coordinator.get(f.taskId)!.executions[0]!;
+      await vi.waitFor(() =>
+        expect(summary()).toMatchObject({ state: 'queued', queueReason: 'budget' }),
+      );
+      expect(f.runtime.inputs).toEqual([]);
+      expect(f.persistence.getTeamExecutionIsolation(f.executionId)?.phase).not.toBe('quarantined');
+      await f.coordinator.updatePolicy({
+        taskId: f.taskId,
+        policy: { ...policy, budgetMode: 'unlimited' },
+        expectedRevision: f.persistence.getTeam(teamId).revision,
+      });
+      await dispatched(f.runtime);
+      await f.coordinator.stopAll(f.taskId);
+      f.persistence.close();
+    }, 60_000);
 
     it('止めている途中でアプリが閉じた作業は、開き直した後に再開できない', async () => {
       const f = await interruptedWriter();

@@ -10,12 +10,37 @@ import { goalTurnGuidance, parseGoalConclusion, goalDecision } from './goal-outc
 import {
   TEAM_AUTO_CONTINUE_IDLE_TURN_LIMIT,
   TEAM_AUTO_CONTINUE_TURN_LIMIT,
+  TEAM_CHECK_IN_TURN_LIMIT,
   teamAutoContinueGuidance,
 } from './team-auto-continue-guidance';
 import { goalResumeText } from './goal-resume';
 import { goalReportSchema, type GoalReport, PROJECT_FOLDER_LIMIT } from '@sprint-coder/contracts';
 import { secureLogger } from './secure-logger';
-import { graphMissionConstraintUpdate } from '@sprint-coder/domain';
+import {
+  baseTeamLimit,
+  graphMissionConstraintUpdate,
+  newTeamBudget,
+  nextTeamLimit,
+  parseTeamLimitStopReason,
+  raisedTeamLimit,
+  switchedTeamBudget,
+  TeamBudgetExceededError,
+  teamLimitKinds,
+  teamLimitRaises,
+  teamLimitRule,
+  type TeamLimitAmounts,
+  type TeamLimitExclusion,
+  type TeamLimitKind,
+  type TeamLimitStop,
+} from '@sprint-coder/domain';
+import { TEAM_EXECUTION_ESTIMATE } from './team-execution-budget';
+import {
+  NO_TEAM_USAGE,
+  TeamLimitView,
+  teamExecutionPurpose,
+  type TeamLimitHold,
+  type TeamLimitRecord,
+} from './team-limit-view';
 import { graphMissionRecordSchema } from './graph-mission-record';
 import {
   graphUpdateRequestSchema,
@@ -743,12 +768,24 @@ function teamAutoContinueSettingsDigest(settings: readonly (string | null)[]): s
 }
 /** 何が Turn を始めたか。利用者の発言だけが、自動の続きの保留を解く。 */
 type TurnStart = 'user' | 'goal_continue' | 'team_wake';
+type PendingLeaderOutcome = Readonly<{
+  id: string;
+  state: 'completed' | 'failed' | 'waiting_resume';
+  /** 使う量の上限で止まっている。 */
+  limited: boolean;
+}>;
 /** 担当の作業が片付いた後に、Leader の Turn を自動で始めてよいか。`idle` は何もする事が無い。 */
 export type TeamAutoContinueStatus = Readonly<{
-  state: 'idle' | 'held' | 'changed' | 'ready';
+  /** `limited` は、上限で止まった作業だけが残っていて、利用者が上げるまで続きを始めない。 */
+  state: 'idle' | 'held' | 'limited' | 'changed' | 'ready';
   hold: TeamAutoContinueHold | null;
   /** Leader がまだ扱っていない、担当の作業の結果があるか。 */
   pending: boolean;
+  /**
+   * 見込みを過ぎた仕事を、Leader へまだ知らせていない。担当が動いている間でも 1 回だけ起こす。Goal が
+   * 担当を待つ間は無い（様子を見るだけの Turn で、Goal の回数を使い、進みが無いと止まるため）。
+   */
+  overdue?: true;
   /** 続きを残して終わった Goal の Turn の終わりの時刻。担当が片付いたら、この Goal を続ける。 */
   goalWaitingSince: string | null;
 }>;
@@ -902,6 +939,10 @@ type TeamExecutionRow = {
   started_at: string | null;
   completed_at: string | null;
   updated_at: string;
+  expected_minutes: number | null;
+  worked_ms: number;
+  overdue_at: string | null;
+  overdue_told_at: string | null;
 };
 type TeamInstructionRow = {
   execution_id: string;
@@ -1381,6 +1422,7 @@ const TEAM_BUDGET_STRUCTURED_SEED = JSON.stringify({
   team: DEFAULT_TEAM_BUDGET_LIMITS.team,
   worker: DEFAULT_TEAM_BUDGET_LIMITS.worker,
 });
+const NEW_TEAM_BUDGET = JSON.stringify(newTeamBudget());
 const TEAM_POLICY_SEED = JSON.stringify(DEFAULT_TEAM_POLICY);
 /** Key in a Team's budget JSON: the highest concurrency its cumulative budget is sized for. */
 const BUDGET_CONCURRENCY_KEY = 'sizedForConcurrency';
@@ -5072,6 +5114,18 @@ const migrations = [
         CHECK (tool_call_count IS NULL OR tool_call_count >= 0);
     `,
   },
+  {
+    // 仕事の見込みの分。`worked_ms` は待ち時間を除いて動いていた時間で、見込みのある仕事だけ数える。
+    version: 119,
+    checksum: 'team-execution-expected-time-v119',
+    sql: `
+      ALTER TABLE team_executions ADD COLUMN expected_minutes INTEGER
+        CHECK (expected_minutes IS NULL OR expected_minutes BETWEEN 1 AND 1440);
+      ALTER TABLE team_executions ADD COLUMN worked_ms INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE team_executions ADD COLUMN overdue_at TEXT;
+      ALTER TABLE team_executions ADD COLUMN overdue_told_at TEXT;
+    `,
+  },
 ];
 
 /**
@@ -5575,6 +5629,9 @@ export type TeamExecutionRecord = Readonly<{
   startedAt: string | null;
   completedAt: string | null;
   updatedAt: string;
+  expectedMinutes: number | null;
+  /** 待ち時間を除いて、見込みを過ぎた時刻。 */
+  overdueAt: string | null;
 }>;
 export const teamAttemptStartReasons = [
   'initial',
@@ -5931,7 +5988,16 @@ export interface PersistenceClient {
   /** Re-forms a completed or failed Team for a new run once `hiringAgentId`'s runtime started:
    * its done and failed Workers become stopped history. A failed Team with leftovers is refused. */
   reformEndedTeam(teamId: string, hiringAgentId: string): TeamRecord;
-  updateTeamPolicy(teamId: string, policy: TeamPolicy, expectedRevision: number): TeamRecord;
+  /**
+   * `pastUsage` は、「上限を決めない」から決め直す時（rule 2 だけ）に、それまでに使った分を上限に入れるか。
+   * 入れるなら、前に除いた分も入れる。
+   */
+  updateTeamPolicy(
+    teamId: string,
+    policy: TeamPolicy,
+    expectedRevision: number,
+    pastUsage?: { count: boolean; live: ReadonlyMap<string, TeamLimitAmounts> },
+  ): TeamRecord;
   getTeamBlueprint(teamId: string): TeamBlueprintBindingRecord | null;
   bindTeamBlueprint(input: {
     teamId: string;
@@ -5962,10 +6028,22 @@ export interface PersistenceClient {
     createdByAgentId: string;
     instruction: string;
     accessMode?: TeamMissionAccess;
+    expectedMinutes?: number;
     now: string;
     contextOwner?: { type: ContextSealOwnerType; id: string };
   }): TeamExecutionRecord;
   getTeamExecution(executionId: string): TeamExecutionRecord;
+  /** 見込みのある仕事が動いていた時間を足す。今ちょうど見込みを過ぎた時だけ true。 */
+  addTeamExecutionWorkedTime(executionId: string, workedMs: number, now: string): boolean;
+  /**
+   * 見込みを過ぎて動いている仕事のうち、頼んだ Agent へまだ知らせていない物を返し、知らせた事にする。
+   * 1 つの仕事につき 1 回しか返さない。
+   */
+  takeOverdueTeamExecutions(
+    teamId: string,
+    createdByAgentId: string,
+    now: string,
+  ): readonly TeamExecutionRecord[];
   listTeamExecutions(teamId: string): readonly TeamExecutionRecord[];
   listQueuedTeamExecutions(teamId: string): readonly TeamExecutionRecord[];
   getTeamExecutionDispatch(executionId: string): TeamExecutionDispatchRecord;
@@ -6001,6 +6079,8 @@ export interface PersistenceClient {
    * 時に「中断」ではなく「止めた」として扱えるようにする。
    */
   requestTeamAttemptStop(executionId: string, now: string): void;
+  /** 止めた作業を利用者が再開した。新しい試行ができる前にアプリが閉じても、取り消しにしない。 */
+  clearTeamAttemptStop(executionId: string, now: string): void;
   /** 動いている試行に、上の印があるか。 */
   isTeamAttemptStopRequested(attemptId: string): boolean;
   /**
@@ -6213,6 +6293,38 @@ export interface PersistenceClient {
     reservationIds: readonly string[];
     now: string;
   }): TeamBudgetReservationRecord[];
+  /** 動いている担当の、ここまでの量。予約のまま残し、落ちた後の起動で確定する。 */
+  saveTeamBudgetUsage(amounts: Readonly<Record<string, number>>): void;
+  /** 上限と、終わった分の量。動いている分は `TeamCoordinator` が足す。 */
+  getTeamLimitRecord(teamId: string): TeamLimitRecord;
+  /** 前の数え方の Team で、合計の上限が、次の 1 件を始める分に足りない時の理由。 */
+  legacyTeamBudgetHold(teamId: string): TeamLimitHold;
+  /** 上限か、同じ操作の繰り返しで止まっている作業なら、その理由。 */
+  getTeamLimitStop(
+    execution: Pick<TeamExecutionRecord, 'id' | 'state'>,
+    view: TeamLimitView,
+  ): TeamLimitStop | null;
+  /**
+   * 利用者が画面で上限を上げる。確かめることと書き込みを 1 つの DB 処理で行う。`executionId` が `null` なら
+   * Team の合計。上限に届いている種類が無ければ、上げない。`instruction` があれば、作業の指示も変える。
+   */
+  raiseTeamLimit(input: {
+    teamId: string;
+    executionId: string | null;
+    expectedRevision: number;
+    instruction?: string | undefined;
+    live: ReadonlyMap<string, TeamLimitAmounts>;
+    now: string;
+  }): TeamRecord;
+  /** 前の数え方の Team を、使った量で止める形に変える。これまでに使った分は数えない。 */
+  switchTeamLimitRule(input: {
+    teamId: string;
+    expectedRevision: number;
+    live: ReadonlyMap<string, TeamLimitAmounts>;
+    now: string;
+  }): TeamRecord;
+  /** 量の一部でも分からない作業。合計は、少なくともこれだけ、という値になる。 */
+  listTeamExecutionsWithUnknownUsage(teamId: string, countedFrom: string | null): string[];
   getTeamBudgetStatus(teamId: string): TeamBudgetStatus[];
   getTeamUsageTotals(teamId: string): TeamUsageTotals;
   getWorkerUsageTotals(agentId: string): TeamUsageTotals;
@@ -10425,7 +10537,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
           teamId,
           taskId,
           leader.id,
-          TEAM_BUDGET_STRUCTURED_SEED,
+          NEW_TEAM_BUDGET,
           JSON.stringify(this.getDefaultTeamPolicy()),
           now,
           now,
@@ -10631,7 +10743,12 @@ export class SqlitePersistenceClient implements PersistenceClient {
     })();
   }
 
-  updateTeamPolicy(teamId: string, policy: TeamPolicy, expectedRevision: number): TeamRecord {
+  updateTeamPolicy(
+    teamId: string,
+    policy: TeamPolicy,
+    expectedRevision: number,
+    pastUsage?: { count: boolean; live: ReadonlyMap<string, TeamLimitAmounts> },
+  ): TeamRecord {
     const parsed = assertTeamPolicy(policy);
     return this.db.transaction(() => {
       const current = this.getTeam(teamId);
@@ -10664,8 +10781,197 @@ export class SqlitePersistenceClient implements PersistenceClient {
         .run(JSON.stringify(parsed), now, teamId, expectedRevision);
       if (updated.changes !== 1) throw new TeamConflictError();
       this.keepBudgetSizedFor(current, parsed.maxConcurrentExecutions);
+      if (
+        pastUsage !== undefined &&
+        teamLimitRule(current.budget) === 2 &&
+        current.policy.budgetMode === 'unlimited' &&
+        parsed.budgetMode === 'bounded'
+      ) {
+        const { excluded: _before, ...budget } = this.getTeam(teamId).budget;
+        this.writeTeamBudget(
+          teamId,
+          pastUsage.count
+            ? budget
+            : { ...budget, excluded: this.teamUsageSoFar(teamId, pastUsage.live, now) },
+        );
+      }
       return this.getTeam(teamId);
     })();
+  }
+
+  private writeTeamBudget(teamId: string, budget: Readonly<Record<string, unknown>>): void {
+    this.db
+      .prepare('UPDATE teams SET budget_json = ? WHERE id = ?')
+      .run(JSON.stringify(budget), teamId);
+  }
+
+  private teamUsageSoFar(
+    teamId: string,
+    live: ReadonlyMap<string, TeamLimitAmounts>,
+    now: string,
+  ): TeamLimitExclusion {
+    const view = new TeamLimitView(this.getTeamLimitRecord(teamId), live);
+    return {
+      at: now,
+      team: view.usedBy(null),
+      work: Object.fromEntries(
+        this.listTeamExecutions(teamId)
+          .filter(({ state }) => !['completed', 'failed', 'canceled'].includes(state))
+          .map(({ id }) => {
+            const purpose = teamExecutionPurpose(id);
+            return [purpose, view.usedBy(purpose)] as const;
+          })
+          .filter(([, used]) => teamLimitKinds.some((kind) => used[kind] > 0)),
+      ),
+    };
+  }
+
+  getTeamLimitRecord(teamId: string): TeamLimitRecord {
+    const team = this.getTeam(teamId);
+    const settled = new Map<string, TeamLimitAmounts>();
+    // 1 回の実行は、Team の行と担当の行の両方に同じ量を残す。読むのは Team の行だけ。
+    for (const { purpose, kind, total } of this.db
+      .prepare(
+        `SELECT purpose, kind, SUM(COALESCE(settled_amount, amount)) AS total
+         FROM team_budget_reservations
+         WHERE team_id = ? AND scope = 'team' AND state = 'settled'
+           AND kind IN ('tokens', 'toolCalls', 'costCents')
+         GROUP BY purpose, kind`,
+      )
+      .all(teamId) as { purpose: string; kind: TeamLimitKind; total: number }[])
+      settled.set(purpose, { ...(settled.get(purpose) ?? NO_TEAM_USAGE), [kind]: total });
+    return {
+      budget: team.budget,
+      bounded: team.policy.budgetMode !== 'unlimited',
+      concurrency: this.budgetConcurrency(team),
+      settled,
+    };
+  }
+
+  legacyTeamBudgetHold(teamId: string): TeamLimitHold {
+    const team = this.getTeam(teamId);
+    if (teamLimitRule(team.budget) === 2 || team.policy.budgetMode === 'unlimited') return null;
+    const globalLimits = this.getGlobalLimits();
+    let hold: TeamLimitHold = null;
+    for (const [name, amount] of Object.entries(TEAM_EXECUTION_ESTIMATE)) {
+      const kind = name as keyof typeof TEAM_EXECUTION_ESTIMATE;
+      const { committed, reserved } = this.budgetTotals('team', kind, team.id, null);
+      const cap = this.budgetCap(team, globalLimits, 'team', kind);
+      if (committed + amount > cap) return 'reached';
+      if (committed + reserved + amount > cap) hold = 'estimate';
+    }
+    return hold;
+  }
+
+  getTeamLimitStop(
+    execution: Pick<TeamExecutionRecord, 'id' | 'state'>,
+    view: TeamLimitView,
+  ): TeamLimitStop | null {
+    if (execution.state !== 'waiting_resume') return null;
+    const latest = this.listTeamAttempts(execution.id).at(-1);
+    // 完了した試行の再開待ちは、変更の取り込みだけが残っている物。
+    if (
+      latest === undefined ||
+      latest.state === 'completed' ||
+      latest.terminalReason === 'user_canceled'
+    )
+      return null;
+    const stopped = parseTeamLimitStopReason(latest.terminalReason);
+    if (stopped?.scope === 'work' && stopped.kind !== 'repeat') return stopped;
+    // 1 件の上限にも届いていれば、ほかの理由で止まっていても、それを上げるまで続けられない。止める前に
+    // アプリが閉じた時などは、理由も残っていない。
+    const kind = view.reached(teamExecutionPurpose(execution.id));
+    return kind === null ? stopped : { scope: 'work', kind };
+  }
+
+  raiseTeamLimit(input: {
+    teamId: string;
+    executionId: string | null;
+    expectedRevision: number;
+    instruction?: string | undefined;
+    live: ReadonlyMap<string, TeamLimitAmounts>;
+    now: string;
+  }): TeamRecord {
+    return this.db.transaction(() => {
+      const team = this.getTeam(input.teamId);
+      if (team.revision !== input.expectedRevision) throw new TeamConflictError();
+      if (team.state !== 'active') throw new Error('Team must be active');
+      const view = new TeamLimitView(this.getTeamLimitRecord(team.id), input.live);
+      let purpose: string | null = null;
+      if (input.executionId !== null) {
+        const execution = this.getTeamExecution(input.executionId);
+        if (
+          execution.teamId !== team.id ||
+          this.getTeamLimitStop(execution, view)?.scope !== 'work'
+        )
+          throw new Error('Execution is not stopped by its own limit');
+        purpose = teamExecutionPurpose(execution.id);
+        if (input.instruction !== undefined)
+          this.reviseQueuedTeamExecution({
+            executionId: execution.id,
+            createdByAgentId: execution.createdByAgentId,
+            instruction: input.instruction,
+            now: input.now,
+          });
+      }
+      const over = view.enforced ? view.over(purpose) : [];
+      if (over.length === 0 && input.instruction === undefined) return team;
+      const raises = over.map((kind) => {
+        const { base, limit, used } = view.level(purpose, kind);
+        return { at: input.now, purpose, kind, from: limit, to: nextTeamLimit(base, limit, used) };
+      });
+      if (raises.length > 0)
+        this.writeTeamBudget(team.id, {
+          ...team.budget,
+          raises: [...teamLimitRaises(team.budget), ...raises],
+        });
+      this.bumpTeamRevision(team, input.now);
+      return this.getTeam(team.id);
+    })();
+  }
+
+  switchTeamLimitRule(input: {
+    teamId: string;
+    expectedRevision: number;
+    live: ReadonlyMap<string, TeamLimitAmounts>;
+    now: string;
+  }): TeamRecord {
+    return this.db.transaction(() => {
+      const team = this.getTeam(input.teamId);
+      if (team.revision !== input.expectedRevision) throw new TeamConflictError();
+      if (teamLimitRule(team.budget) === 2) return team;
+      this.writeTeamBudget(
+        team.id,
+        switchedTeamBudget(team.budget, this.teamUsageSoFar(team.id, input.live, input.now)),
+      );
+      this.bumpTeamRevision(team, input.now);
+      return this.getTeam(team.id);
+    })();
+  }
+
+  private bumpTeamRevision(team: TeamRecord, now: string): void {
+    const updated = this.db
+      .prepare(
+        'UPDATE teams SET revision = revision + 1, updated_at = ? WHERE id = ? AND revision = ?',
+      )
+      .run(now, team.id, team.revision);
+    if (updated.changes !== 1) throw new TeamConflictError();
+  }
+
+  listTeamExecutionsWithUnknownUsage(teamId: string, countedFrom: string | null): string[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT DISTINCT a.execution_id AS id FROM team_attempts a
+           JOIN team_executions e ON e.id = a.execution_id
+           WHERE e.team_id = ? AND a.started_at IS NOT NULL AND a.state <> 'running'
+             AND (? IS NULL OR a.created_at >= ?)
+             AND (a.provider_usage_json IS NULL
+               OR json_extract(a.provider_usage_json, '$.inputTokens') IS NULL
+               OR json_extract(a.provider_usage_json, '$.outputTokens') IS NULL)`,
+        )
+        .all(teamId, countedFrom, countedFrom) as { id: string }[]
+    ).map(({ id }) => id);
   }
 
   /** The concurrency a Team's cumulative budget is sized for: the highest it has been allowed.
@@ -10929,6 +11235,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
     createdByAgentId: string;
     instruction: string;
     accessMode?: TeamMissionAccess;
+    expectedMinutes?: number;
     now: string;
     contextOwner?: { type: ContextSealOwnerType; id: string };
   }): TeamExecutionRecord {
@@ -10953,9 +11260,10 @@ export class SqlitePersistenceClient implements PersistenceClient {
              id, team_id, assignee_agent_id, created_by_agent_id, access_mode, state,
              instruction_revision, queue_ordinal, queue_reason,
              connection_id, requested_provider, requested_model,
-             revision, assigned_at, queued_at, started_at, completed_at, updated_at
+             revision, assigned_at, queued_at, started_at, completed_at, updated_at,
+             expected_minutes
            ) VALUES (
-             ?, ?, ?, ?, ?, 'assigned', 1, NULL, NULL, ?, ?, ?, 1, ?, NULL, NULL, NULL, ?
+             ?, ?, ?, ?, ?, 'assigned', 1, NULL, NULL, ?, ?, ?, 1, ?, NULL, NULL, NULL, ?, ?
            )`,
         )
         .run(
@@ -10969,6 +11277,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
           assignee.modelSelection.requestedModel,
           input.now,
           input.now,
+          input.expectedMinutes ?? null,
         );
       this.db
         .prepare(
@@ -10999,6 +11308,54 @@ export class SqlitePersistenceClient implements PersistenceClient {
       });
       return this.getTeamExecution(id);
     })();
+  }
+
+  addTeamExecutionWorkedTime(executionId: string, workedMs: number, now: string): boolean {
+    return this.db.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE team_executions SET worked_ms = worked_ms + ?
+           WHERE id = ? AND expected_minutes IS NOT NULL AND overdue_at IS NULL`,
+        )
+        .run(workedMs, executionId);
+      return (
+        this.db
+          .prepare(
+            `UPDATE team_executions SET overdue_at = ?
+             WHERE id = ? AND state = 'running' AND overdue_at IS NULL
+               AND worked_ms > expected_minutes * 60000`,
+          )
+          .run(now, executionId).changes === 1
+      );
+    })();
+  }
+
+  takeOverdueTeamExecutions(
+    teamId: string,
+    createdByAgentId: string,
+    now: string,
+  ): readonly TeamExecutionRecord[] {
+    return this.db.transaction(() => {
+      const rows = this.untoldOverdueExecutions(teamId, createdByAgentId);
+      for (const { id } of rows)
+        this.db.prepare('UPDATE team_executions SET overdue_told_at = ? WHERE id = ?').run(now, id);
+      return rows.map((row) => this.toTeamExecution(row));
+    })();
+  }
+
+  /** 止まっている Team の仕事と、終わった・待っている仕事は入らない。 */
+  private untoldOverdueExecutions(
+    teamId: string,
+    createdByAgentId: string,
+  ): readonly TeamExecutionRow[] {
+    return this.db
+      .prepare(
+        `SELECT e.* FROM team_executions e JOIN teams t ON t.id = e.team_id AND t.state = 'active'
+         WHERE e.team_id = ? AND e.created_by_agent_id = ? AND e.state = 'running'
+           AND e.overdue_at IS NOT NULL AND e.overdue_told_at IS NULL
+         ORDER BY e.overdue_at, e.id`,
+      )
+      .all(teamId, createdByAgentId) as TeamExecutionRow[];
   }
 
   getTeamExecution(executionId: string): TeamExecutionRecord {
@@ -11413,9 +11770,18 @@ export class SqlitePersistenceClient implements PersistenceClient {
     this.db
       .prepare(
         `UPDATE team_attempts SET terminal_reason = 'user_canceled', updated_at = ?
-         WHERE execution_id = ? AND state = 'running'`,
+         WHERE id = ? AND state IN ('running', 'interrupted')`,
       )
-      .run(now, executionId);
+      .run(now, this.listTeamAttempts(executionId).at(-1)?.id ?? null);
+  }
+
+  clearTeamAttemptStop(executionId: string, now: string): void {
+    this.db
+      .prepare(
+        `UPDATE team_attempts SET terminal_reason = 'resume_requested', updated_at = ?
+         WHERE id = ? AND state = 'interrupted' AND terminal_reason = 'user_canceled'`,
+      )
+      .run(now, this.listTeamAttempts(executionId).at(-1)?.id ?? null);
   }
 
   isTeamAttemptStopRequested(attemptId: string): boolean {
@@ -12548,7 +12914,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
   /** Pause this invocation only. Independent siblings remain running and no checkpoint is made. */
   interruptGraphStep(input: GraphStepInterruption): GraphResourceReservation {
     if (
-      !['failed', 'canceled'].includes(input.outcome) ||
+      !['failed', 'canceled', 'interrupted'].includes(input.outcome) ||
       input.reason.trim() === '' ||
       input.reason.length > 2_000 ||
       !Number.isFinite(Date.parse(input.now)) ||
@@ -14581,6 +14947,10 @@ export class SqlitePersistenceClient implements PersistenceClient {
     return this.db.transaction(() => {
       const team = this.getTeam(input.teamId);
       const globalLimits = this.getGlobalLimits();
+      const limits =
+        teamLimitRule(team.budget) === 2
+          ? new TeamLimitView(this.getTeamLimitRecord(team.id))
+          : null;
       const created: TeamBudgetReservationRecord[] = [];
       const insert = this.db.prepare(
         `INSERT INTO team_budget_reservations(
@@ -14590,7 +14960,24 @@ export class SqlitePersistenceClient implements PersistenceClient {
       );
       for (const entry of input.entries) {
         const agentId = entry.scope === 'worker' ? (entry.agentId ?? null) : null;
-        if (team.policy.budgetMode !== 'unlimited') {
+        if (limits !== null && entry.kind !== 'spawnSlots' && entry.scope !== 'global') {
+          // 使った量で止める Team は、上限に届くまで始められる。時間は記録だけで、止める理由にしない。
+          if (entry.kind !== 'timeMs' && limits.enforced) {
+            const { limit, used } = limits.level(
+              entry.scope === 'team' ? null : input.purpose,
+              entry.kind,
+            );
+            if (used >= limit)
+              throw new TeamBudgetExceededError({
+                scope: entry.scope,
+                kind: entry.kind,
+                cap: limit,
+                committed: used,
+                reserved: 0,
+                requested: entry.amount,
+              });
+          }
+        } else if (team.policy.budgetMode !== 'unlimited') {
           const cap = this.budgetCap(team, globalLimits, entry.scope, entry.kind);
           // 担当の上限は、作業 1 件ごとに数える。同じ担当が続ける長い計画が、前の工程の分で止まらない。
           // 合計の歯止めは Team の上限が受け持つ。
@@ -14652,6 +15039,16 @@ export class SqlitePersistenceClient implements PersistenceClient {
         settled.push(this.getBudgetReservation(id));
       }
       return settled;
+    })();
+  }
+
+  saveTeamBudgetUsage(amounts: Readonly<Record<string, number>>): void {
+    this.db.transaction(() => {
+      const save = this.db.prepare(
+        `UPDATE team_budget_reservations SET settled_amount = ?
+         WHERE id = ? AND state = 'reserved'`,
+      );
+      for (const [id, amount] of Object.entries(amounts)) save.run(amount, id);
     })();
   }
 
@@ -15011,10 +15408,12 @@ export class SqlitePersistenceClient implements PersistenceClient {
         }
       }
 
+      // 使った量を保存していた物は、その量で確定する。落ちる前に使った分を 0 に戻さない。
       this.db
         .prepare(
           `UPDATE team_budget_reservations
-           SET state = 'released', revision = revision + 1, updated_at = ?
+           SET state = CASE WHEN settled_amount IS NULL THEN 'released' ELSE 'settled' END,
+               revision = revision + 1, updated_at = ?
            WHERE state = 'reserved'`,
         )
         .run(now);
@@ -16967,10 +17366,8 @@ ${stopNotice}`,
    * 容量不足など）は、止まった出来事の番号で拾う。報告が届いている作業は報告だけで判定し、Leader が
    * 自分の Turn の中で扱った失敗を、出来事の番号でもう一度数えない。
    */
-  private pendingLeaderOutcomes(
-    team: TeamRow,
-  ): readonly { id: string; state: 'completed' | 'failed' | 'waiting_resume' }[] {
-    return this.db
+  private pendingLeaderOutcomes(team: TeamRow): readonly PendingLeaderOutcome[] {
+    const outcomes = this.db
       .prepare(
         `SELECT e.id, e.state FROM team_executions e
          WHERE e.team_id = @teamId AND e.created_by_agent_id = @leaderId
@@ -17016,7 +17413,26 @@ ${stopNotice}`,
         leaderId: team.leader_agent_id,
         handled: team.leader_handled_message_seq,
         woken: team.leader_woken_activity_seq,
-      }) as { id: string; state: 'completed' | 'failed' | 'waiting_resume' }[];
+      }) as Omit<PendingLeaderOutcome, 'limited'>[];
+    if (!outcomes.some(({ state }) => state === 'waiting_resume'))
+      return outcomes.map((outcome) => ({ ...outcome, limited: false }));
+    const view = new TeamLimitView(this.getTeamLimitRecord(team.id));
+    return outcomes.map((outcome) => ({
+      ...outcome,
+      limited: this.getTeamLimitStop(outcome, view) !== null,
+    }));
+  }
+
+  /** 担当の作業のうち、残っているのが、使う量の上限で止まっている物だけか。続けられるのは利用者だけ。 */
+  private onlyLimitStopsRemain(team: TeamRow): boolean {
+    if (this.pendingLeaderOutcomes(team).some(({ limited }) => !limited)) return false;
+    const executions = this.listTeamExecutions(team.id);
+    const view = new TeamLimitView(this.getTeamLimitRecord(team.id));
+    return (
+      executions.some((execution) => this.getTeamLimitStop(execution, view) !== null) ||
+      (executions.some(({ state }) => state === 'queued') &&
+        (view.reached(null) !== null || this.legacyTeamBudgetHold(team.id) === 'reached'))
+    );
   }
 
   getTeamAutoContinueStatus(taskId: string): TeamAutoContinueStatus {
@@ -17040,9 +17456,11 @@ ${stopNotice}`,
         state:
           team.auto_continue_hold !== null
             ? 'held'
-            : this.keepsAutoContinueSettings(team, goalTurn)
-              ? 'ready'
-              : 'changed',
+            : this.onlyLimitStopsRemain(team)
+              ? 'limited'
+              : this.keepsAutoContinueSettings(team, goalTurn)
+                ? 'ready'
+                : 'changed',
         hold: team.auto_continue_hold,
         pending: true,
         goalWaitingSince: task.goal_updated_at,
@@ -17063,20 +17481,35 @@ ${stopNotice}`,
     // 外部の接続は runtimeKind が mock のことがあるので、接続の無い mock だけを除く。
     if (selection.modelSelection.connectionId === null && selection.runtimeKind === 'mock')
       return idle;
-    const pending = this.pendingLeaderOutcomes(team).length > 0;
+    // 上限で止まった物だけが残る時は、利用者の番。Leader を起こしても、上げられず、続けられない。
+    const settled = this.pendingLeaderOutcomes(team).some(({ limited }) => !limited);
+    const late = this.untoldOverdueExecutions(team.id, team.leader_agent_id).length > 0;
+    const pending = settled || late;
     if (team.auto_continue_hold !== null)
       return { ...idle, state: 'held', hold: team.auto_continue_hold, pending };
     if (!pending) return idle;
     // Mission の内部の Turn は会話の Turn ではないので数えない。
     const turns = this.db
       .prepare(
-        `SELECT t.*, ${AUTO_STARTED_TURN_SQL} AS auto_started FROM turns t
+        `SELECT t.*, ${AUTO_STARTED_TURN_SQL} AS auto_started,
+           t.origin IS 'team_wake' AND EXISTS (
+             SELECT 1 FROM team_executions e
+             WHERE e.team_id = ? AND e.overdue_told_at = t.created_at
+           ) AS check_in
+         FROM turns t
          JOIN messages m ON m.id = t.user_message_id AND m.author = 'user'
          WHERE t.task_id = ?
          ORDER BY t.created_at DESC, t.rowid DESC LIMIT ?`,
       )
-      .all(GOAL_AUTO_CONTINUE_REQUEST, taskId, TEAM_AUTO_CONTINUE_TURN_LIMIT) as (TurnRow & {
+      .all(
+        GOAL_AUTO_CONTINUE_REQUEST,
+        team.id,
+        taskId,
+        TEAM_AUTO_CONTINUE_TURN_LIMIT + TEAM_CHECK_IN_TURN_LIMIT,
+      ) as (TurnRow & {
       auto_started: 0 | 1;
+      /** 見込みの超過を知らせた Turn。失敗も回数も、片付いた作業のまとめを止めない。 */
+      check_in: 0 | 1;
     })[];
     const previous = turns[0];
     if (previous === undefined) return idle;
@@ -17089,14 +17522,18 @@ ${stopNotice}`,
     // 「続ける」が押された後は、それより前の Turn の終わり方・回数を問わず、設定は押した時と比べる。
     const [baseTurnId] = team.auto_continue_base_turn_id?.split(':') ?? [];
     if (previous.id !== baseTurnId) {
-      if (previous.auto_started === 1 && previous.state === 'failed') return held('failed');
+      if (previous.auto_started === 1 && previous.check_in === 0 && previous.state === 'failed')
+        return held('failed');
       if (previous.state !== 'completed' && previous.state !== 'failed') return idle;
     }
     if (!this.keepsAutoContinueSettings(team, previous))
       return { ...idle, state: 'changed', pending };
     // Goal の続きは、Goal が自分の回数を数える。
     const end = turns.findIndex(({ id, origin }) => origin !== 'team_wake' || id === baseTurnId);
-    const wakes = end === -1 ? turns : turns.slice(0, end);
+    const series = end === -1 ? turns : turns.slice(0, end);
+    const wakes = series.filter(({ check_in }) => check_in === 0);
+    const overdue = late && series.length - wakes.length < TEAM_CHECK_IN_TURN_LIMIT;
+    if (!settled && !overdue) return idle;
     if (wakes.length >= TEAM_AUTO_CONTINUE_TURN_LIMIT) return held('limit');
     const since = wakes[TEAM_AUTO_CONTINUE_IDLE_TURN_LIMIT - 1];
     if (
@@ -17110,7 +17547,7 @@ ${stopNotice}`,
         .get(team.id, team.leader_agent_id, since.created_at) === undefined
     )
       return held('limit');
-    return { ...idle, state: 'ready', pending };
+    return { ...idle, state: 'ready', pending, ...(overdue ? { overdue } : {}) };
   }
 
   claimTeamWake(taskId: string): {
@@ -17139,6 +17576,14 @@ ${stopNotice}`,
         false,
         'team_wake',
       );
+      // Turn の時刻で残すので、どの Turn が知らせたかが分かる。その Turn が失敗しても、同じ仕事では起こさない。
+      const team = this.teamRowForTask(taskId);
+      if (status.overdue === true && team !== null)
+        this.takeOverdueTeamExecutions(
+          team.id,
+          team.leader_agent_id,
+          this.getTurnCreatedAt(taskId, started.turnId),
+        );
       return { status, started, activitySeq };
     })();
   }
@@ -22689,13 +23134,26 @@ ${stopNotice}`,
     if (team === null) return null;
     const outcomes = this.pendingLeaderOutcomes(team);
     // 前の工程を待つだけの物は数えない。再開待ちの後ろにいる工程まで「動いている」と伝えることになる。
-    const working = this.listTeamExecutions(team.id).filter(
+    const executions = this.listTeamExecutions(team.id);
+    // この Turn で初めて知らせる作業だけ（最初の案内は、知らせた記録の前に作る）。
+    const overdue = (
+      this.db
+        .prepare(
+          `SELECT e.* FROM team_executions e JOIN turns t ON t.id = ? AND t.origin = 'team_wake'
+           WHERE e.team_id = ? AND e.created_by_agent_id = ? AND e.state = 'running'
+             AND e.overdue_at IS NOT NULL
+             AND (e.overdue_told_at IS NULL OR e.overdue_told_at = t.created_at)
+           ORDER BY e.overdue_at, e.id`,
+        )
+        .all(turnId, team.id, team.leader_agent_id) as TeamExecutionRow[]
+    ).map((row) => this.toTeamExecution(row));
+    const working = executions.filter(
       ({ id, state }) =>
         !['completed', 'failed', 'canceled', 'waiting_resume', 'assigned'].includes(state) &&
         (state !== 'queued' || this.getTeamMissionForExecution(id)?.mode !== 'graph'),
     ).length;
     return this.isTeamWakeTurn(taskId, turnId) || outcomes.length > 0 || working > 0
-      ? teamAutoContinueGuidance(outcomes, working)
+      ? teamAutoContinueGuidance(outcomes, working, overdue)
       : null;
   }
 
@@ -24845,6 +25303,8 @@ ${stopNotice}`,
       startedAt: row.started_at,
       completedAt: row.completed_at,
       updatedAt: row.updated_at,
+      expectedMinutes: row.expected_minutes,
+      overdueAt: row.overdue_at,
     };
   }
 
@@ -24901,6 +25361,13 @@ ${stopNotice}`,
     scope: BudgetScope,
     kind: BudgetKind,
   ): number {
+    if (scope !== 'global' && kind !== 'spawnSlots' && teamLimitRule(team.budget) === 2) {
+      if (kind === 'timeMs') return Number.MAX_SAFE_INTEGER;
+      return scope === 'team'
+        ? baseTeamLimit(team.budget, 'team', kind, this.budgetConcurrency(team)) +
+            raisedTeamLimit(team.budget, null, kind)
+        : baseTeamLimit(team.budget, 'work', kind, this.budgetConcurrency(team));
+    }
     let storedCap: number;
     if (scope === 'global') {
       const value = globalLimits[kind];

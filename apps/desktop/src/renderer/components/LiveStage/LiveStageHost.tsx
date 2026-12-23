@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ComponentProps } from 'react';
 import './live-stage.css';
-import { LiveStage } from './LiveStage';
+import { LiveStage, RefreshButton } from './LiveStage';
 import { useAppStore } from '../../store/appStore';
 import { useTeamAutoContinue } from '../ChatSurface/TeamAutoContinueNotice';
 import { usePersistentHistoryEntries } from '../usePersistentHistoryEntries';
@@ -26,6 +26,13 @@ import { COMPOSER, composerField, watchWriting } from '../../lib/stage-writing';
 import type { WritingWatch } from '../../lib/stage-writing';
 import { trustedPersistentOutcomes } from '../../lib/persistent-outcome';
 import { canStopAllTeamWork } from '../../lib/team-progress';
+import { limitStop } from '../../lib/team-limit-text';
+import {
+  TeamLimitNotice,
+  TeamLimitNotices,
+  hasLimitNotices,
+  hasWorkHeldAtLimit,
+} from '../TeamLimitNotice';
 import { useTheme } from '../../lib/theme';
 import type { ApprovalSummary } from '../../types/sprint-coder';
 
@@ -263,6 +270,21 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
     [onOpenTeam, resumeTeamExecutionIntegration, resumeTeamMission, taskId],
   );
 
+  const stopTeamWorker = useAppStore((s) => s.stopTeamWorker);
+  const stopWorker = useCallback(
+    (workerId: string) => void stopTeamWorker(taskId, workerId),
+    [stopTeamWorker, taskId],
+  );
+  const limitNoticeFor = useCallback(
+    (executionId: string) => {
+      const execution = team?.executions.find(({ id }) => id === executionId);
+      return team == null || execution === undefined || limitStop(execution) === null ? null : (
+        <TeamLimitNotice taskId={taskId} team={team} execution={execution} />
+      );
+    },
+    [taskId, team],
+  );
+
   // The same stops the conversation and the Team views use: the whole Team when there is one, the
   // Task's own Turn otherwise.
   const canStop =
@@ -305,6 +327,13 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
       team={team ?? null}
       request={request}
       onResumeJob={team != null ? resumeJob : undefined}
+      limitNotice={
+        team != null && hasLimitNotices(team) ? (
+          <TeamLimitNotices taskId={taskId} team={team} />
+        ) : null
+      }
+      limitNoticeFor={team != null ? limitNoticeFor : undefined}
+      onStopWorker={team != null ? stopWorker : undefined}
       approvals={pending}
       resolving={resolving}
       onDecision={(approvalId, decision, userInputSelection, grantScope) =>
@@ -331,6 +360,8 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
   const stage = useLiveStage(taskId, true);
   const stale = useAppStore((s) => s.teamLoadFailedByTask[taskId] === true);
   const retryTeamUpdates = useAppStore((s) => s.retryTeamUpdates);
+  // Work the app stopped at a limit goes on only when the person says so: tell them here, too.
+  const stopped = useAppStore((s) => hasWorkHeldAtLimit(s.teamByTask[taskId]));
   const live = isLivePhase(stage.phase);
   const teamWork = live && stage.lanes.some(({ role }) => role !== 'leader');
   useEffect(() => {
@@ -350,7 +381,7 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
     };
   }, [teamWork, taskId, writing]);
 
-  if (!live) return null;
+  if (!live && !stopped) return null;
   const finished = stage.lanes.filter(
     ({ role, status }) => role !== 'leader' && status === 'completed',
   ).length;
@@ -361,7 +392,7 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
       role="region"
       aria-label="進行画面への入口"
       data-testid="stage-entry"
-      data-phase={stage.phase}
+      data-phase={live ? stage.phase : 'waiting'}
       data-stale={stale ? '' : undefined}
     >
       <span className="stage-entry-dot" aria-hidden="true" />
@@ -372,7 +403,9 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
             ? 'Team の更新が届いていません'
             : stage.approvals.length > 0
               ? '承認を待っています'
-              : '作業が進んでいます'}
+              : stopped
+                ? '止まっている作業があります。続きは進行画面で選べます'
+                : '作業が進んでいます'}
         </b>
         <span>
           {stale ? '最後に届いた時点 · ' : ''}
@@ -382,14 +415,11 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
       </span>
       <span className="stage-entry-actions">
         {stale && (
-          <button
-            type="button"
+          <RefreshButton
             className="stage-entry-refresh"
-            data-testid="stage-entry-refresh"
-            onClick={() => retryTeamUpdates(taskId)}
-          >
-            取り直す
-          </button>
+            testId="stage-entry-refresh"
+            onRefresh={() => retryTeamUpdates(taskId)}
+          />
         )}
         <button
           type="button"

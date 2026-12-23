@@ -130,6 +130,32 @@ describe('Team detail patches (issue #863)', () => {
     expect(applied.workers[3]).not.toBe(base.workers[3]);
   });
 
+  it('sends the usage limits only when they changed', () => {
+    const amounts = { tokens: 1, toolCalls: 2, costCents: 3 };
+    const base: TeamDetail = {
+      ...largeTeamDetail(2, 0),
+      limits: {
+        rule: 2,
+        bounded: true,
+        used: amounts,
+        limit: amounts,
+        workLimit: amounts,
+        incomplete: false,
+        reached: null,
+        stoppedExecutions: 0,
+        switchTo: null,
+      },
+    };
+    const next = structuredClone(base);
+    next.workers[1]!.currentActivity = 'testing';
+    expect(Object.keys(diffTeamDetail(base, next)!)).toEqual(['workers']);
+    expect(applyTeamDetailPatch(base, diffTeamDetail(base, next)!)).toEqual(next);
+    next.limits!.used.tokens = 5;
+    const patch = teamDetailPatchSchema.parse(diffTeamDetail(base, next));
+    expect(patch.limits).toEqual(next.limits);
+    expect(applyTeamDetailPatch(base, patch)).toEqual(next);
+  });
+
   it('sends only the new text of a live output, also once old text falls off its front', () => {
     const base = largeTeamDetail(2, 0);
     const grown = structuredClone(base);

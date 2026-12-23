@@ -8,8 +8,8 @@ export const WORKER_USAGE_SAVE_INTERVAL_MS = 30_000;
 
 /**
  * What a Worker run was seen to use so far: cumulative for the one `execute` call that reports it.
- * It is a record only. No limit reads it, and `usage`, the settled amount, is worked out apart from
- * it. A missing amount is unknown, never 0.
+ * A Team that is limited by what it used is judged by it (`TeamExecutionBudgetScope`). It is never a
+ * sign of progress. A missing amount is unknown, never 0.
  */
 export type WorkerObservedUsage = Omit<Extract<WorkerActivityEvent, { type: 'usage' }>, 'type'>;
 
@@ -39,6 +39,29 @@ export function mergeProviderUsage(
         : next.source === 'unknown' || current.source === next.source
           ? current.source
           : 'runtime_observed',
+  };
+}
+
+/**
+ * The one place that gives an API's amounts the meaning the CLIs' already have: input without what was
+ * read back from the cache. Anthropic reports it that way; the others count cached input inside the
+ * input. Gemini also leaves its thinking out of the output.
+ */
+export function providerUsageLikeCli(
+  usage: NormalizedProviderUsage,
+  providerId: string,
+): NormalizedProviderUsage {
+  if (providerId === 'anthropic') return usage;
+  return {
+    ...usage,
+    inputTokens:
+      usage.inputTokens === null
+        ? null
+        : Math.max(0, usage.inputTokens - (usage.cacheReadTokens ?? 0)),
+    outputTokens:
+      providerId === 'google' && usage.outputTokens !== null
+        ? usage.outputTokens + (usage.reasoningTokens ?? 0)
+        : usage.outputTokens,
   };
 }
 
