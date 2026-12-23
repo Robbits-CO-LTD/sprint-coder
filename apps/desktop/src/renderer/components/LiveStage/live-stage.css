@@ -1725,8 +1725,18 @@
     gap: 12px 16px;
     padding: 14px 16px 12px;
   }
+  /* In a low window the foot gives way, and the next step leads it: what to do next is never
+     the part that is cut. The two lists under it scroll. */
+  .live-stage .ls-ground {
+    flex: 0 1 auto;
+    min-height: 104px;
+    overflow: hidden auto;
+    scrollbar-color: var(--ls-line2) transparent;
+    scrollbar-width: thin;
+  }
   .ls-ground > section:last-child {
     grid-column: 1 / -1;
+    order: -1;
   }
   .ls-ground .ls-nexts {
     grid-template-columns: 1fr 1fr;
@@ -1814,6 +1824,12 @@
 }
 .stage-entry-refresh:hover {
   background: var(--bg-hover);
+}
+/* 取り直す while it asks: taken, and not to be pressed again. */
+.ls-btn[aria-busy='true'],
+.stage-entry-refresh[aria-busy='true'] {
+  opacity: 0.72;
+  cursor: progress;
 }
 .stage-entry-text {
   flex: 1;

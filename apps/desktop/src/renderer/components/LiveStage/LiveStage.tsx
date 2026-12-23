@@ -14,7 +14,7 @@ import type {
   LiveStageMark,
 } from '../../lib/live-stage';
 import { FOLLOW_UP_TEXT } from '../../lib/live-stage';
-import { buildStageGraph } from '../../lib/live-stage-graph';
+import { buildStageGraph, stageGraphGoingOn } from '../../lib/live-stage-graph';
 import type {
   StageGraph as StageGraphModel,
   StageNodeResume,
@@ -268,6 +268,51 @@ function measureStage(root: HTMLElement): StageGeometry {
   };
 }
 
+/** How long 取り直す says that it is asking, before it offers to ask once more. */
+const REFRESH_WAIT_MS = 4_000;
+
+/**
+ * 取り直す. Updates that come back take the whole notice away; until then nothing on screen would
+ * say that the press was taken, so the button says that it is asking. Still here after a while,
+ * it offers to ask once more.
+ */
+export function RefreshButton({
+  onRefresh,
+  className,
+  testId,
+}: {
+  onRefresh: () => void;
+  className: string;
+  testId: string;
+}) {
+  const [asked, setAsked] = useState<'no' | 'asking' | 'unanswered'>('no');
+  useEffect(() => {
+    if (asked !== 'asking') return;
+    const timer = setTimeout(() => setAsked('unanswered'), REFRESH_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [asked]);
+  return (
+    <button
+      type="button"
+      className={className}
+      data-testid={testId}
+      // Not disabled: the keyboard stays on it while it asks.
+      aria-busy={asked === 'asking'}
+      onClick={() => {
+        if (asked === 'asking') return;
+        setAsked('asking');
+        onRefresh();
+      }}
+    >
+      {asked === 'asking'
+        ? '取り直しています…'
+        : asked === 'unanswered'
+          ? 'もう一度取り直す'
+          : '取り直す'}
+    </button>
+  );
+}
+
 export function LiveStage(props: LiveStageProps) {
   const { theme, motion, onBack, limitNotice } = props;
   // The picture and the rows are the same lanes in the same order.
@@ -282,10 +327,11 @@ export function LiveStage(props: LiveStageProps) {
     [props.stage, pending],
   );
   // The picture is placed from the records' own order, which a change of state does not shuffle.
-  const graph = useMemo(
-    () => buildStageGraph(props.stage, props.team ?? null, props.request ?? null),
-    [props.stage, props.team, props.request],
-  );
+  const goesOn = goesOnByItself(pending);
+  const graph = useMemo(() => {
+    const built = buildStageGraph(props.stage, props.team ?? null, props.request ?? null);
+    return goesOn ? stageGraphGoingOn(built) : built;
+  }, [props.stage, props.team, props.request, goesOn]);
   const [mode, setMode] = useState<StageMode>('graph');
   // Work that is over shows what was made, or why it stopped; the picture is one step away.
   const [looksBack, setLooksBack] = useState(false);
@@ -412,14 +458,11 @@ export function LiveStage(props: LiveStageProps) {
               >
                 <span>{STALE_TEXT}</span>
                 {props.onRefresh !== undefined && (
-                  <button
-                    type="button"
+                  <RefreshButton
                     className="ls-btn"
-                    data-testid="live-stage-refresh"
-                    onClick={props.onRefresh}
-                  >
-                    取り直す
-                  </button>
+                    testId="live-stage-refresh"
+                    onRefresh={props.onRefresh}
+                  />
                 )}
               </div>
             )}
