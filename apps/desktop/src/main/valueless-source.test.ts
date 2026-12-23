@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { assessStrictProviderDisclosure, WITHHELD_FILE } from './provider-disclosure-classifier';
+import {
+  assessProviderDisclosure,
+  assessStrictProviderDisclosure,
+  WITHHELD_FILE,
+} from './provider-disclosure-classifier';
 
 const copy = (path: string, text: string): string =>
   assessStrictProviderDisclosure(text, path).redactedContent;
@@ -47,6 +51,12 @@ const VALUELESS = {
     'var token: Node3D',
     'static var token: int = 0',
     'func set_token(token: Token) -> void:\n\t_token = token',
+    'var token = OS.get_environment("API_TOKEN")',
+    'var password := OS.get_environment("DB_PASSWORD")',
+    'var token = preload("res://items/coin.tscn")',
+    'var token: PackedScene = load("res://items/coin-2.tscn")',
+    'var token = config.get_value("auth", "session_token", "")',
+    'var secret = ProjectSettings.get_setting("network/api/secret")',
   ],
   lua: [
     'local token = exports.auth:getToken(source)',
@@ -81,6 +91,12 @@ const VALUELESS = {
     'local token <const> = getToken()',
     'TriggerServerEvent("token:request")',
     'RegisterNetEvent("bank:token:set", function(t) token = t end)',
+    "local token = GetConvar('my_token', '')",
+    'local token = GetConvar("my_token", "")',
+    "Config.Token = GetConvar('discord:bot_token', nil)",
+    "local password = os.getenv('DB_PASSWORD')",
+    "local password = os.getenv('DB_PASSWORD') or ''",
+    "local t = { token = GetConvar('my_token', ''), port = GetConvarInt('my_port', 80) }",
   ],
   php: [
     '$password = $_POST["password"];',
@@ -102,6 +118,9 @@ const VALUELESS = {
     '$token = isset($_POST["token"]) ? $_POST["token"] : null;',
     "$token = getenv('API_KEY');",
     "$apiKey = $_ENV['STRIPE_API_KEY'];",
+    "$password = getenv('DB_PASSWORD');",
+    "$password = env('DB_PASSWORD', '');",
+    "$secret = config('services.stripe.secret');",
     '$q = "UPDATE users SET password = :password WHERE id = :id";',
     'echo "Token: " . $token;',
     'function f($password = null, $x = 1) {}',
@@ -153,6 +172,19 @@ const VALUES = {
     'var token = "" # staplehorse',
     'var a = "x\npassword: staplehorse\n"',
     'var token: String = foo(x) if y else "hunter22abc"',
+    'var password := "hunter22abc"',
+    'var password:="staplehorse"',
+    "const API_KEY := 'hunter22abc'",
+    'var password := &"staplehorse"',
+    'var password := """staplehorse"""',
+    'var token := decrypt("hunter22abc")',
+    'var token := \\\n\t"hunter22abc"',
+    'var token := 104729381',
+    'var token = OS.get_environment("API_TOKEN") + "hunter22abc"',
+    'var token = OS.get_environment("hunter22abc")',
+    'var token = load("hunter22abc")',
+    'var token = config.get_value("auth", "token", "hunter22abc")',
+    'data["password"] = "hunter22abc"',
   ],
   lua: [
     "local token = 'hunter22abc'",
@@ -167,7 +199,11 @@ const VALUES = {
     'local token = string.char(104, 117, 110, 116)',
     "local token = decrypt 'hunter22abc'",
     'local token = f{"hunter22abc"}',
-    "local token = GetConvar('my_token', '')",
+    "local token = GetConvar('my_token', 'hunter22abc')",
+    "local token = os.getenv('MY_TOKEN') or 'hunter22abc'",
+    "local token = GetConvar('my_token', '') .. 'hunter22abc'",
+    "local token = GetConvar('my_token', ''), 'hunter22abc'",
+    "local t = { ['password'] = 'hunter22abc' }",
     'local token = foo("staplehorse")',
     'local token = foo(x) -- hunter22abc',
     "MySQL.query('... token = @token', { ['@token'] = 'hunter22abc' })",
@@ -202,6 +238,7 @@ const VALUES = {
     '$q = "SET password = :password WHERE a = b"; $db->run($q, ["hunter22abc"]);',
     '$token = $_POST["hunter22abc"];',
     "$token = $value ?: 'staplehorse';",
+    "$token = env('API_TOKEN', 'staplehorse');",
     '$token = $value\n  . "hunter22abc";',
   ],
   sql: [
@@ -246,6 +283,54 @@ describe('a name before no value in the source of a game or a site', () => {
   it.each(cases(VALUELESS))('withholds a file of %s with a value beside %j', (extension, line) => {
     const text = `${fileOf(extension, line)}password: "hunter22abc"\n`;
     expect(copy(`a.${extension}`, text)).toBe(WITHHELD_FILE);
+  });
+
+  it.each<[string, string, string]>([
+    ['gd', 'func a():\n\tif password == "§":\n\t\topen_door()', 'open_door()'],
+    ['gd', 'func a():\n\tif password != "§":\n\t\topen_door()', 'open_door()'],
+    ['gd', 'func a():\n\tif data["password"] == "§":\n\t\topen_door()', 'open_door()'],
+    ['gd', 'func a():\n\treturn auth_token=="§"', 'return auth_token'],
+    ['lua', 'if password == "§" then openDoor() end', 'openDoor()'],
+    ['lua', "if data.password ~= '§' then openDoor() end", 'openDoor()'],
+    ['lua', "if data['secret'] == '§' then openDoor() end", 'openDoor()'],
+    ['lua', '-- password == "§"\nopenDoor()', 'openDoor()'],
+  ])('masks a value compared with a name in %s: %j', (extension, line, kept) => {
+    for (const value of ['hunter22abc', 'staplehorse', 'x y z 1']) {
+      const text = fileOf(extension, line.replaceAll('§', value));
+      const assessed = assessStrictProviderDisclosure(text, `a.${extension}`);
+      expect(assessed.classification).toBe('sensitive');
+      expect(assessed.redactedContent).not.toContain(value);
+      expect(assessed.redactedContent).toContain(kept);
+      const ordinary = assessProviderDisclosure(text, `a.${extension}`).redactedContent;
+      expect(ordinary).not.toContain(value);
+    }
+  });
+
+  it('keeps the sign of a masked value, so that an edit still finds the line', () => {
+    const text = 'var a := 1\nvar password := "hunter22abc"\n';
+    expect(assessProviderDisclosure(text, 'a.gd').redactedContent).toBe(
+      'var a := 1\nvar password := [REDACTED]\n',
+    );
+  });
+
+  it.each<[string, string]>([
+    ['gd', 'if token == "coin":\n\tpass'],
+    ['gd', 'if token == "(":\n\tpass'],
+    ['gd', 'if password == "":\n\tpass'],
+    ['gd', 'if password == confirm.text:\n\tpass'],
+    ['gd', 'var token := preload("res://items/coin.tscn")'],
+    ['gd', 'var token := ""'],
+    ['gd', 'var token := get_token()'],
+    ['gd', 'var token := $Panel as Token'],
+    ['gd', 'var token_name := "coin"'],
+    ['lua', "if token == 'gold' then end"],
+    ['lua', "if password == '' then end"],
+    ['lua', "Locales['en'] = { ['enter_password'] = 'Enter password', ['token'] = 'Token' }"],
+    ['cs', 'class A { public int token; void B() { token += 1; } }'],
+    ['cs', 'class A { [SerializeField] private GameObject token; }'],
+  ])('hands over an ordinary file of %s unchanged: %j', (extension, line) => {
+    const text = fileOf(extension, line);
+    expect(copy(`a.${extension}`, text)).toBe(text);
   });
 
   it('keeps the rest of whole files readable', () => {
@@ -393,14 +478,22 @@ describe('a name before no value in the source of a game or a site', () => {
     'token = ((((',
     '--[[',
     '"token: ".. ',
+    'token := f("\n',
+    'token := ',
+    '["token"] == "a1b2" ',
     '?>',
     '"',
-  ])('is bounded for 512 KB of %j', (part) => {
-    const text = `token = a.token\n${part.repeat(Math.ceil((1 << 19) / part.length))}`;
-    for (const path of ['a.gd', 'a.lua', 'a.php']) {
-      const started = performance.now();
-      copy(path, text);
-      expect(performance.now() - started).toBeLessThan(6_000);
-    }
-  });
+  ])(
+    'is bounded for 512 KB of %j',
+    (part) => {
+      const text = `token = a.token\n${part.repeat(Math.ceil((1 << 19) / part.length))}`;
+      for (const path of ['a.gd', 'a.lua', 'a.php']) {
+        const started = performance.now();
+        copy(path, text);
+        expect(performance.now() - started).toBeLessThan(6_000);
+      }
+      // Three files, each within its own limit.
+    },
+    20_000,
+  );
 });

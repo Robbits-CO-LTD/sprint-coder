@@ -12,6 +12,7 @@ import {
   contextInheritancePolicySchema,
   modelSelectionSchema,
   RESUME_TURN_REQUEST,
+  teamExpectedMinutesSchema,
   type ModelSelection,
   type ProviderTool,
   type TeamDetail,
@@ -56,6 +57,7 @@ import {
   TEAM_ASSIGN_TASKS_MAX_BYTES,
   TEAM_ASSIGN_TASKS_TOO_LARGE_MESSAGE,
   TEAM_CORE_MCP_TOOL_NAMES,
+  TEAM_EXPECTED_MINUTES_DESCRIPTION,
 } from '../runtime-host/team-mcp-tool-contract';
 
 const teamToolDefinition = (
@@ -171,6 +173,8 @@ export const TEAM_READ_MESSAGES_TOOL = teamToolDefinition(
   [],
 );
 
+const EXPECTED_MINUTES_PROPERTY = { type: 'integer', minimum: 1, maximum: 1_440 };
+
 export const TEAM_ASSIGN_TASK_TOOL = teamToolDefinition(
   'team_assign_task',
   'assign-task',
@@ -179,6 +183,7 @@ export const TEAM_ASSIGN_TASK_TOOL = teamToolDefinition(
     objective: { type: 'string' },
     doneCriteria: { type: 'array', items: { type: 'string' } },
     access: { type: 'string', enum: ['read-only', 'workspace-write'] },
+    expectedMinutes: EXPECTED_MINUTES_PROPERTY,
   },
   ['workerId', 'objective', 'doneCriteria'],
 );
@@ -198,6 +203,7 @@ export const TEAM_ASSIGN_TASKS_TOOL = teamToolDefinition(
           objective: { type: 'string' },
           doneCriteria: { type: 'array', items: { type: 'string' } },
           access: { type: 'string', enum: ['read-only', 'workspace-write'] },
+          expectedMinutes: EXPECTED_MINUTES_PROPERTY,
         },
         required: ['workerId', 'objective', 'doneCriteria'],
         additionalProperties: false,
@@ -332,7 +338,7 @@ export const TEAM_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   team_list_models:
     '利用可能なConnectionとモデルをsource付き能力情報で検索します。Worker雇用前の選定に使います。続きはnextCursorをそのままcursorに渡します。cursorのエラーが返ったら、cursorを省略して先頭からやり直します。',
   team_hire_worker: `自分の直下にWorkerまたはManagerを雇用します。leafはagentKind=workerかつmanagerPolicyなし、ManagerはagentKind=managerかつmaxDelegationLevelsを自分より下へ許可する相対段数で指定します。${MANAGER_WRITE_REQUIREMENTS}`,
-  team_assign_task: `自分の直下Workerへtaskを割り当て、execution IDを返します。${MANAGER_WRITE_REQUIREMENTS}`,
+  team_assign_task: `自分の直下Workerへtaskを割り当て、execution IDを返します。${MANAGER_WRITE_REQUIREMENTS} expectedMinutes: ${TEAM_EXPECTED_MINUTES_DESCRIPTION}`,
   team_assign_tasks: `複数の直下Workerへtaskを1回でまとめて割り当てます（1〜${TEAM_ASSIGN_TASKS_MAX}件）。複数のWorkerへ割り当てるときはteam_assign_taskを繰り返さずこれを使うと、全員が同時に動き始めます。各要素はteam_assign_taskと同じ検証を受けて個別に成否が決まるので、results[].okを確認し、原因を解消してから失敗した要素だけを出し直します。長い指示が多くて1回に収まらないときは、件数を減らして数回に分けます。${MANAGER_WRITE_REQUIREMENTS}`,
   team_assign_mission: `10〜30分単位の2〜12工程を順番に実行する永続Missionを作成します。長時間のコーディングに使います。${MANAGER_WRITE_REQUIREMENTS}`,
   team_resume_mission:
@@ -660,6 +666,7 @@ const assignArgsSchema = z
     objective: z.string().min(1).max(10_000),
     doneCriteria: z.array(z.string().min(1).max(1_000)).min(1).max(20),
     access: z.enum(['read-only', 'workspace-write']).default('read-only'),
+    expectedMinutes: teamExpectedMinutesSchema.optional(),
   })
   .strict();
 const assignTasksArgsSchema = z
@@ -825,6 +832,21 @@ function quietWorkersNotice(
   };
 }
 
+/** 見込みを過ぎた仕事を、頼んだ側に 1 回だけ添える。ここで知らせた仕事では、後で Leader を起こさない。 */
+function overdueWorkNotice(
+  coordinator: TeamCoordinator,
+  taskId: string,
+  options: ExecuteTeamToolOptions,
+): object {
+  const overdue = coordinator.takeOverdueWork(taskId, options.requesterAgentId);
+  if (overdue.length === 0) return {};
+  return {
+    overdueWork: overdue,
+    overdueWorkNote:
+      'overdueWorkは、見込みより長くかかっている仕事です。担当は動き続けていて、長いだけで止まったとは限りません。知らせるのは仕事ごとに1回だけです。',
+  };
+}
+
 const timedOutWaits = new WeakSet<object>();
 
 /** 反応のある担当を時間いっぱい待ち、何も届かなかった結果か。 */
@@ -865,7 +887,11 @@ async function executeWaitReports(
       const surfaced = Math.max(...reports.map((report) => report.seq));
       cursor?.advance(Math.max(after, cursor.read(), surfaced));
       // Manager や Worker が自分宛ての報告を読んでも、Leader が扱ったことにはしない。
-      const result = { ok: true, reports: reports.map(reportPayload) };
+      const result = {
+        ok: true,
+        reports: reports.map(reportPayload),
+        ...overdueWorkNotice(coordinator, taskId, options),
+      };
       return options.requesterAgentId === undefined
         ? whenToolResultDelivered(result, () =>
             options.onOutcomesSurfaced?.({ messageSeq: surfaced, activitySeq: 0, afterSeq: after }),
@@ -887,6 +913,7 @@ async function executeWaitReports(
         ok: true,
         reports: [],
         ...quietWorkersNotice(coordinator, taskId, options),
+        ...overdueWorkNotice(coordinator, taskId, options),
         ...(limitNotice === null ? {} : { limitNotice }),
       };
       // 反応の無い担当や、席が空くのを待つ担当だけなら、待っても進まないかもしれない。回数の上限を残す。
@@ -1272,6 +1299,9 @@ async function runTeamTool(
           content: request.objective,
           doneCriteria: request.doneCriteria,
           accessMode: request.access,
+          ...(request.expectedMinutes === undefined
+            ? {}
+            : { expectedMinutes: request.expectedMinutes }),
         };
         const execution =
           options.requesterAgentId === undefined
@@ -1342,6 +1372,9 @@ async function runTeamTool(
             content: assignment.objective,
             doneCriteria: assignment.doneCriteria,
             accessMode: assignment.access,
+            ...(assignment.expectedMinutes === undefined
+              ? {}
+              : { expectedMinutes: assignment.expectedMinutes }),
           })),
           options.requesterAgentId ?? null,
           options.contextOwner,

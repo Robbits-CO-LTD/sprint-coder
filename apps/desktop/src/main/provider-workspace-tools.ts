@@ -2267,7 +2267,8 @@ export class ManagedCodingHarness {
       }
     }
     // The Codex bridge serializes this object directly, without provider-tool-result.
-    return { rootId, path, sagaId, state, kind };
+    const { note } = result;
+    return { rootId, path, sagaId, state, kind, ...(note === undefined ? {} : { note }) };
   }
 
   /** Main must transfer this once before finishTurn clears it, then discard it unless

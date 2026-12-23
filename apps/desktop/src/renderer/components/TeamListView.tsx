@@ -3,6 +3,7 @@ import { useAppStore } from '../store/appStore';
 import { ArrowLeft, LayoutGrid } from './icons';
 import { TeamExecutionStatus } from './TeamExecutionStatus';
 import { WorkStep } from './WorkStep';
+import { WorkerOverdueNotice } from './WorkerOverdueNotice';
 import { WorkerQuietNotice } from './WorkerQuietNotice';
 import { executionNeedsAttention } from '../lib/worker-thread';
 import { TeamMessageMarkdown } from './TeamMessageMarkdown';
@@ -283,6 +284,7 @@ export function TeamListView({
                           ? '停止済み'
                           : '待機'))}
                 </p>
+                <WorkerOverdueNotice execution={execution} />
                 <WorkerQuietNotice
                   worker={worker}
                   onStop={() => void stopTeamWorker(task.id, worker.id)}

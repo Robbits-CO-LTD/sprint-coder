@@ -12379,7 +12379,9 @@ export class IpcRouter {
           shouldBlockProviderLeaderCompletion(
             teamTurn,
             // 人の再開を待つだけの作業は Leader には終わらせられないので、理由を書いて終われる。
-            this.teamCoordinator.hasUnfinishedTeamWork(taskId, { progressingOnly: true }),
+            // 見込みの超過を確かめるだけの Turn は、担当の終わりを待たせない。
+            this.teamAutoContinue?.isCheckIn(started.turnId) !== true &&
+              this.teamCoordinator.hasUnfinishedTeamWork(taskId, { progressingOnly: true }),
           )
         ) {
           messages.push({

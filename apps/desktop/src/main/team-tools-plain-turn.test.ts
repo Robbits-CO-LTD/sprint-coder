@@ -42,6 +42,7 @@ function fakeCoordinator(): TeamCoordinator {
     assignTaskAs: vi.fn(async () => ({ executionId: 'execution-1', state: 'queued' })),
     assignTasks: vi.fn(async () => []),
     listWorkerReports: vi.fn(() => []),
+    takeOverdueWork: vi.fn(() => []),
     listAgentMessages: vi.fn(() => []),
     hasBusyWorkers: vi.fn(() => false),
     stopWorker: vi.fn(async () => ({ id: 'worker-1', state: 'stopped' })),
