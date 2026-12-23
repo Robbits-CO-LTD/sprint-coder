@@ -1047,6 +1047,8 @@ export const teamExecutionIsolationSchema = z
   });
 export type TeamExecutionIsolation = z.infer<typeof teamExecutionIsolationSchema>;
 
+/** 仕事の見込みの分（最大 1 日）。 */
+export const teamExpectedMinutesSchema = z.number().int().min(1).max(1_440);
 export const teamExecutionSummarySchema = z
   .object({
     waitingForWorker: z.boolean().optional(),
@@ -1088,6 +1090,8 @@ export const teamExecutionSummarySchema = z
       .nullable(),
     lastProgressAt: timestampSchema.nullable(),
     terminalReason: z.string().min(1).max(128).nullable(),
+    /** Done criteria of a completed execution that its Worker had no tool to check. */
+    unverifiedCriteria: z.array(z.string().min(1).max(1_000)).max(50).optional(),
     missionId: idSchema.nullable(),
     missionStepOrdinal: z.number().int().min(1).max(12).nullable(),
     missionStepCount: z.number().int().min(2).max(12).nullable(),
@@ -1113,6 +1117,10 @@ export const teamExecutionSummarySchema = z
       .optional(),
     /** 使った量で止める Team にある。前の数え方の Team では、繰り返しで止まっている間だけ。 */
     limit: teamExecutionLimitSchema.optional(),
+    /** まとめ役が付けた見込みの分。付けていない仕事には無い。 */
+    expectedMinutes: teamExpectedMinutesSchema.optional(),
+    /** 動いている仕事が、待ち時間を除いて見込みを過ぎた時だけある。 */
+    overdue: z.literal(true).optional(),
     assignedAt: timestampSchema,
     queuedAt: timestampSchema.nullable(),
     startedAt: timestampSchema.nullable(),
@@ -1605,7 +1613,10 @@ export const workerCompletionSchema = z
         z
           .object({
             criterion: z.string().min(1).max(1_000),
-            status: z.enum(['done', 'not_done']),
+            /** `unverified`: written, but the Worker was given no tool that could check it. */
+            status: z.enum(['done', 'not_done', 'unverified']),
+            /** What checking an `unverified` criterion takes: a command run, or a screen operated. */
+            needs: z.enum(['command', 'screen']).optional(),
             evidence: z.string().max(4_000),
           })
           .strict(),

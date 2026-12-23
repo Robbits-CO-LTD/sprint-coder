@@ -244,6 +244,34 @@ describe('#906: models catalog query rebuilds the catalog only for a first page'
     expect(listModels).toHaveBeenCalledTimes(4);
   });
 
+  it('answers a search from the reading the picker was opened with, and reads anew without one', async () => {
+    const { query, probe, listModels } = makeRouter();
+    await query({ ...listing, cursor: null, limit: 100 });
+    expect(listModels).toHaveBeenCalledTimes(2);
+
+    // Each pause in the typing is a first page of its own: none of them starts the Providers.
+    for (const text of ['m', 'mo', 'model 1']) {
+      const found = await query({ ...listing, text, cursor: null, limit: 100 });
+      expect(found.items.length).toBeGreaterThan(0);
+    }
+    expect(probe).toHaveBeenCalledTimes(3);
+    expect(listModels).toHaveBeenCalledTimes(2);
+
+    // Cleared, or opened again: read anew.
+    await query({ ...listing, cursor: null, limit: 100 });
+    expect(listModels).toHaveBeenCalledTimes(4);
+  });
+
+  it('reads anew when the picker is opened again with its search still in the field', async () => {
+    const { query, listModels } = makeRouter();
+    await query({ ...listing, cursor: null, limit: 100 });
+    await query({ ...listing, text: 'model', cursor: null, limit: 100 });
+    expect(listModels).toHaveBeenCalledTimes(2);
+    // As after a connection was added in the settings, or a CLI was signed in to.
+    await query({ ...listing, text: 'model', cursor: null, limit: 100 });
+    expect(listModels).toHaveBeenCalledTimes(4);
+  });
+
   it('builds the catalog once when a cursor arrives before any catalog exists', async () => {
     const { query, listModels } = makeRouter();
 

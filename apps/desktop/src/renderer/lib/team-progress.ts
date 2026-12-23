@@ -12,6 +12,23 @@ export function currentTeamWorkerCount(detail: TeamDetail): number {
     .length;
 }
 
+/**
+ * 画面に出す人数。総数には、作業面から外した担当（stopped）も入る。進行画面の「担当」の数え方と
+ * 同じにするため。稼働中は、準備中か、作業・統合の途中にいる担当だけ。
+ */
+export function teamHeadcountText(detail: TeamDetail): string {
+  const workers = detail.workers.filter(({ kind }) => kind === 'worker');
+  const present = workers.filter(({ state }) => state !== 'stopped');
+  const active = present.filter(
+    (worker) =>
+      worker.state === 'invited' ||
+      worker.state === 'spawning' ||
+      workerWorkPhase(worker, latestExecutionForWorker(detail.executions, worker.id)) !== null,
+  ).length;
+  const ended = workers.length - present.length;
+  return `担当 ${workers.length}人 · 稼働中 ${active}人${ended > 0 ? ` · 終了した担当 ${ended}人` : ''}`;
+}
+
 /** Whether the Team's "すべて停止" has anything to stop. The Leader runs as the Task's own Turn,
  * so it can be working (and about to hire) before any Worker exists (issue #962). `stopping` means
  * this very stop is already in flight. Nothing else (a resume, another stop) holds it back. */
@@ -62,13 +79,13 @@ export function teamRunProgress(detail: TeamDetail | null | undefined): TeamRunP
   const workers = detail.workers.filter(
     ({ kind, state }) => kind === 'worker' && state !== 'stopped',
   );
-  if (workers.length === 0) return { label: 'Team実行中', detail: 'Workerを編成中' };
+  if (workers.length === 0) return { label: 'Team実行中', detail: '担当を編成中' };
 
   const spawning = workers.filter(({ state }) => state === 'invited' || state === 'spawning');
   if (spawning.length > 0) {
     return {
       label: 'Team実行中',
-      detail: `Workerを編成中（${workers.length}人）`,
+      detail: `担当を編成中（${workers.length}人）`,
     };
   }
 
@@ -111,5 +128,5 @@ export function teamRunProgress(detail: TeamDetail | null | undefined): TeamRunP
     };
   }
 
-  return { label: 'Team実行中', detail: `${workers.length}人のWorkerへ依頼中` };
+  return { label: 'Team実行中', detail: `${workers.length}人の担当へ依頼中` };
 }

@@ -238,9 +238,9 @@ export function computeHierarchyLayout(
 // state the same facts in the same wording by construction (the same reason TeamListView reuses the
 // Canvas's testids — see its header comment).
 
-export const LEADER_LABEL = 'Leader';
-export const MANAGER_LABEL = 'Manager';
-export const WORKER_LABEL = 'Worker';
+export const LEADER_LABEL = 'まとめ役';
+export const MANAGER_LABEL = '取りまとめ役';
+export const WORKER_LABEL = '担当';
 
 /** Manager vs plain Worker, from the recorded delegation capability ONLY — never from the engine,
  * provider, model or role name. */

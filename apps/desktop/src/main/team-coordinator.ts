@@ -92,6 +92,7 @@ import { sendableTeamText } from './provider-disclosure-classifier';
 import { safeGitSpawnSync } from './safe-git';
 import { secureLogger } from './secure-logger';
 import { TeamExecutionScheduler, type TeamExecutionJob } from './team-execution-scheduler';
+import { ExpectedTimeClock } from './team-expected-time';
 import { TeamIntegrationScheduler } from './team-integration-scheduler';
 import { ConnectionAdmissionController, type ConnectionWaitReason } from './connection-admission';
 import {
@@ -211,6 +212,8 @@ export type TeamTaskAssignment = Readonly<{
   content: string;
   doneCriteria: readonly string[];
   accessMode?: TeamExecutionAccess;
+  /** 見込みの分（任意）。過ぎても実行は止めず、画面と頼んだ側に知らせるだけ。 */
+  expectedMinutes?: number;
 }>;
 /** One element of a batched assignment (issue #864): its execution, or why it was refused. */
 export type TeamBatchAssignmentOutcome =
@@ -1970,6 +1973,7 @@ export class TeamCoordinator {
     input: TeamSendMessageInput & {
       doneCriteria: readonly string[];
       accessMode?: TeamExecutionAccess;
+      expectedMinutes?: number;
     },
     contextOwner?: TeamContextOwner,
   ): Promise<TeamExecutionSubmission> {
@@ -1980,6 +1984,7 @@ export class TeamCoordinator {
     input: TeamSendMessageInput & {
       doneCriteria: readonly string[];
       accessMode?: TeamExecutionAccess;
+      expectedMinutes?: number;
     },
     requesterAgentId: string,
     contextOwner?: TeamContextOwner,
@@ -4395,6 +4400,7 @@ export class TeamCoordinator {
     input: TeamSendMessageInput & {
       doneCriteria: readonly string[];
       accessMode?: TeamExecutionAccess;
+      expectedMinutes?: number;
     },
     requesterAgentId: string | null,
     contextOwner?: TeamContextOwner,
@@ -4412,6 +4418,7 @@ export class TeamCoordinator {
     input: TeamSendMessageInput & {
       doneCriteria: readonly string[];
       accessMode?: TeamExecutionAccess;
+      expectedMinutes?: number;
     },
     requesterAgentId: string | null,
     contextOwner: TeamContextOwner | undefined,
@@ -4459,6 +4466,7 @@ export class TeamCoordinator {
       createdByAgentId: requester.id,
       instruction: input.content,
       accessMode: input.accessMode ?? 'read-only',
+      ...(input.expectedMinutes === undefined ? {} : { expectedMinutes: input.expectedMinutes }),
       now,
       ...(contextOwner === undefined ? {} : { contextOwner }),
     });
@@ -7057,6 +7065,49 @@ export class TeamCoordinator {
     });
   }
 
+  /** 見込みを過ぎた仕事のうち、頼んだ側へまだ知らせていない物。1 つの仕事につき 1 回だけ返す。 */
+  takeOverdueWork(
+    taskId: string,
+    requesterAgentId?: string,
+  ): readonly Readonly<{
+    executionId: string;
+    workerId: string;
+    expectedMinutes: number | null;
+  }>[] {
+    const team = this.persistence.getTeamByTask(taskId);
+    if (team === null) return [];
+    return this.persistence
+      .takeOverdueTeamExecutions(team.id, requesterAgentId ?? team.leaderAgentId, this.isoNow())
+      .map(({ id, assigneeAgentId, expectedMinutes }) => ({
+        executionId: id,
+        workerId: assigneeAgentId,
+        expectedMinutes,
+      }));
+  }
+
+  /** 見込みのある仕事だけ、動いている時間を数える。過ぎた時は画面と、自動の続きに知らせる。 */
+  private startExpectedTime(
+    taskId: string,
+    teamId: string,
+    executionId: string | undefined,
+  ): ExpectedTimeClock | null {
+    if (executionId === undefined) return null;
+    const { expectedMinutes, overdueAt } = this.persistence.getTeamExecution(executionId);
+    if (expectedMinutes === null || overdueAt !== null) return null;
+    return new ExpectedTimeClock((workedMs) => {
+      try {
+        if (this.persistence.addTeamExecutionWorkedTime(executionId, workedMs, this.isoNow()))
+          this.emit(taskId, teamId);
+      } catch (error) {
+        // 数えられなくても、担当の実行は続ける。
+        secureLogger.warn('Expected time could not be recorded', {
+          executionId,
+          error: error instanceof Error ? error.name : 'unknown',
+        });
+      }
+    });
+  }
+
   private quietSinceMs(agent: Pick<AgentRecord, 'id' | 'state'>): number | null {
     return agent.state === 'busy'
       ? (this.transientWorkerActivity.get(agent.id)?.quietSinceMs ?? null)
@@ -7179,6 +7230,7 @@ export class TeamCoordinator {
               continues: false,
             };
       if (run !== undefined) this.workerRuns.set(worker.id, run);
+      const clock = this.startExpectedTime(leader.taskId, teamId, executionId);
       try {
         // Enter running before invoking the runtime so adapters that do not emit the optional
         // accepted event still follow the durable task lifecycle. An accepted event is then an
@@ -7199,7 +7251,14 @@ export class TeamCoordinator {
               priorConversation,
               doneCriteria,
               signal,
-              onApprovalWait,
+              onApprovalWait: () => {
+                const endWait = onApprovalWait();
+                const endPause = clock?.pause();
+                return () => {
+                  endWait();
+                  endPause?.();
+                };
+              },
               onEvent: (event) => {
                 if (event.type === 'usage') {
                   usageRecorder?.observe(event);
@@ -7243,6 +7302,10 @@ export class TeamCoordinator {
         const judged = judgeWorkerCompletion(
           doneCriteria,
           workerCompletionSchema.parse(result.completion),
+          {
+            write: accessMode === 'workspace-write',
+            hasScreen: desktopControlWorker(leader.taskId, worker.id) !== undefined,
+          },
         );
         if (run !== undefined && run.stopReason !== null) {
           run.stopping = true;
@@ -7291,6 +7354,7 @@ export class TeamCoordinator {
           break;
         break;
       } finally {
+        clock?.stop();
         if (usageRecorder !== undefined) {
           usageRecorder.finish();
           this.runningUsage.delete(usageRecorder);
@@ -7652,6 +7716,7 @@ export class TeamCoordinator {
         );
     const lifecycles = this.persistence.listTeamWorkerLifecycles(teamId);
     const limits = this.limitSummaries(teamId, executions);
+    const unverified = this.persistence.listUnverifiedTeamCriteria(teamId);
     return teamDetailSchema.parse({
       team: snapshot.team,
       workers: snapshot.agents.map((agent) => {
@@ -7708,6 +7773,15 @@ export class TeamCoordinator {
             ? 'budget'
             : execution.queueReason,
         ...limits.execution(execution),
+        ...(unverified.has(execution.id)
+          ? { unverifiedCriteria: unverified.get(execution.id) }
+          : {}),
+        ...(execution.expectedMinutes === null
+          ? {}
+          : { expectedMinutes: execution.expectedMinutes }),
+        ...(execution.state === 'running' && execution.overdueAt !== null
+          ? { overdue: true as const }
+          : {}),
         waitingForWorker: waitingWorkers.has(execution.id),
         workerQueueDepth: waitingByWorker.get(execution.assigneeAgentId) ?? 0,
         connectionId: execution.modelSelection.connectionId,
@@ -8358,8 +8432,9 @@ export class TeamCoordinator {
       }
       // Main verifies the Worker's Edit Sagas while the isolated worktree still exists. After integration
       // the worktree is removed and the Leader Turn's completion gate skips these Sagas (issue #516), so
-      // their verification evidence is recorded here. An unverified Saga does not stop integration: it
-      // records nothing and keeps the Leader Turn from completing, as a Leader-written Saga would.
+      // their verification evidence is recorded here. An unverified Saga does not stop integration. It
+      // never becomes evidence, and it is judged at the end as a Leader-written one is: files changed
+      // after the edit do not keep the Leader Turn from completing, files Main could not look at do.
       // A verification error is treated the same way: nothing is recorded (the transaction rolls
       // back), so the completion gate still holds, and the Worker's work is integrated regardless.
       // Both outcomes leave a diagnostic, since the worktree cannot be observed after integration.

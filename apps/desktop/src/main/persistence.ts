@@ -10,8 +10,10 @@ import { goalTurnGuidance, parseGoalConclusion, goalDecision } from './goal-outc
 import {
   TEAM_AUTO_CONTINUE_IDLE_TURN_LIMIT,
   TEAM_AUTO_CONTINUE_TURN_LIMIT,
+  TEAM_CHECK_IN_TURN_LIMIT,
   teamAutoContinueGuidance,
 } from './team-auto-continue-guidance';
+import { UNVERIFIED_EVIDENCE_PREFIX, unverifiedCriteriaOf } from './team-worker-criteria';
 import { goalResumeText } from './goal-resume';
 import { goalReportSchema, type GoalReport, PROJECT_FOLDER_LIMIT } from '@sprint-coder/contracts';
 import { secureLogger } from './secure-logger';
@@ -777,6 +779,11 @@ export type TeamAutoContinueStatus = Readonly<{
   hold: TeamAutoContinueHold | null;
   /** Leader がまだ扱っていない、担当の作業の結果があるか。 */
   pending: boolean;
+  /**
+   * 見込みを過ぎた仕事を、Leader へまだ知らせていない。担当が動いている間でも 1 回だけ起こす。Goal が
+   * 担当を待つ間は無い（様子を見るだけの Turn で、Goal の回数を使い、進みが無いと止まるため）。
+   */
+  overdue?: true;
   /** 続きを残して終わった Goal の Turn の終わりの時刻。担当が片付いたら、この Goal を続ける。 */
   goalWaitingSince: string | null;
 }>;
@@ -930,6 +937,10 @@ type TeamExecutionRow = {
   started_at: string | null;
   completed_at: string | null;
   updated_at: string;
+  expected_minutes: number | null;
+  worked_ms: number;
+  overdue_at: string | null;
+  overdue_told_at: string | null;
 };
 type TeamInstructionRow = {
   execution_id: string;
@@ -5101,6 +5112,18 @@ const migrations = [
         CHECK (tool_call_count IS NULL OR tool_call_count >= 0);
     `,
   },
+  {
+    // 仕事の見込みの分。`worked_ms` は待ち時間を除いて動いていた時間で、見込みのある仕事だけ数える。
+    version: 119,
+    checksum: 'team-execution-expected-time-v119',
+    sql: `
+      ALTER TABLE team_executions ADD COLUMN expected_minutes INTEGER
+        CHECK (expected_minutes IS NULL OR expected_minutes BETWEEN 1 AND 1440);
+      ALTER TABLE team_executions ADD COLUMN worked_ms INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE team_executions ADD COLUMN overdue_at TEXT;
+      ALTER TABLE team_executions ADD COLUMN overdue_told_at TEXT;
+    `,
+  },
 ];
 
 /**
@@ -5604,6 +5627,9 @@ export type TeamExecutionRecord = Readonly<{
   startedAt: string | null;
   completedAt: string | null;
   updatedAt: string;
+  expectedMinutes: number | null;
+  /** 待ち時間を除いて、見込みを過ぎた時刻。 */
+  overdueAt: string | null;
 }>;
 export const teamAttemptStartReasons = [
   'initial',
@@ -6000,13 +6026,26 @@ export interface PersistenceClient {
     createdByAgentId: string;
     instruction: string;
     accessMode?: TeamMissionAccess;
+    expectedMinutes?: number;
     now: string;
     contextOwner?: { type: ContextSealOwnerType; id: string };
   }): TeamExecutionRecord;
   getTeamExecution(executionId: string): TeamExecutionRecord;
+  /** 見込みのある仕事が動いていた時間を足す。今ちょうど見込みを過ぎた時だけ true。 */
+  addTeamExecutionWorkedTime(executionId: string, workedMs: number, now: string): boolean;
+  /**
+   * 見込みを過ぎて動いている仕事のうち、頼んだ Agent へまだ知らせていない物を返し、知らせた事にする。
+   * 1 つの仕事につき 1 回しか返さない。
+   */
+  takeOverdueTeamExecutions(
+    teamId: string,
+    createdByAgentId: string,
+    now: string,
+  ): readonly TeamExecutionRecord[];
   listTeamExecutions(teamId: string): readonly TeamExecutionRecord[];
   listQueuedTeamExecutions(teamId: string): readonly TeamExecutionRecord[];
   getTeamExecutionDispatch(executionId: string): TeamExecutionDispatchRecord;
+  listUnverifiedTeamCriteria(teamId: string): ReadonlyMap<string, readonly string[]>;
   transitionTeamExecution(input: {
     executionId: string;
     to: TeamExecutionState;
@@ -6373,7 +6412,8 @@ export interface PersistenceClient {
     finalText?: string,
     failureReason?: TurnFailureReason,
     comparison?: TurnModelComparison,
-  ): { event: TurnEvent | ComparedTurnCompletion; task: TaskSummary | null };
+    writersActive?: boolean,
+  ): TurnCompletion;
   recordRuntimeFailureDiagnostic(
     taskId: string,
     turnId: string,
@@ -6737,7 +6777,6 @@ export interface PersistenceClient {
     executionId: string;
     createdAt: string;
   }): readonly string[];
-  hasCommittedEditSagas(taskId: string, turnId: string): boolean;
   updateEditSaga(
     id: string,
     expectedRevision: number,
@@ -11183,6 +11222,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
     createdByAgentId: string;
     instruction: string;
     accessMode?: TeamMissionAccess;
+    expectedMinutes?: number;
     now: string;
     contextOwner?: { type: ContextSealOwnerType; id: string };
   }): TeamExecutionRecord {
@@ -11207,9 +11247,10 @@ export class SqlitePersistenceClient implements PersistenceClient {
              id, team_id, assignee_agent_id, created_by_agent_id, access_mode, state,
              instruction_revision, queue_ordinal, queue_reason,
              connection_id, requested_provider, requested_model,
-             revision, assigned_at, queued_at, started_at, completed_at, updated_at
+             revision, assigned_at, queued_at, started_at, completed_at, updated_at,
+             expected_minutes
            ) VALUES (
-             ?, ?, ?, ?, ?, 'assigned', 1, NULL, NULL, ?, ?, ?, 1, ?, NULL, NULL, NULL, ?
+             ?, ?, ?, ?, ?, 'assigned', 1, NULL, NULL, ?, ?, ?, 1, ?, NULL, NULL, NULL, ?, ?
            )`,
         )
         .run(
@@ -11223,6 +11264,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
           assignee.modelSelection.requestedModel,
           input.now,
           input.now,
+          input.expectedMinutes ?? null,
         );
       this.db
         .prepare(
@@ -11255,6 +11297,54 @@ export class SqlitePersistenceClient implements PersistenceClient {
     })();
   }
 
+  addTeamExecutionWorkedTime(executionId: string, workedMs: number, now: string): boolean {
+    return this.db.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE team_executions SET worked_ms = worked_ms + ?
+           WHERE id = ? AND expected_minutes IS NOT NULL AND overdue_at IS NULL`,
+        )
+        .run(workedMs, executionId);
+      return (
+        this.db
+          .prepare(
+            `UPDATE team_executions SET overdue_at = ?
+             WHERE id = ? AND state = 'running' AND overdue_at IS NULL
+               AND worked_ms > expected_minutes * 60000`,
+          )
+          .run(now, executionId).changes === 1
+      );
+    })();
+  }
+
+  takeOverdueTeamExecutions(
+    teamId: string,
+    createdByAgentId: string,
+    now: string,
+  ): readonly TeamExecutionRecord[] {
+    return this.db.transaction(() => {
+      const rows = this.untoldOverdueExecutions(teamId, createdByAgentId);
+      for (const { id } of rows)
+        this.db.prepare('UPDATE team_executions SET overdue_told_at = ? WHERE id = ?').run(now, id);
+      return rows.map((row) => this.toTeamExecution(row));
+    })();
+  }
+
+  /** 止まっている Team の仕事と、終わった・待っている仕事は入らない。 */
+  private untoldOverdueExecutions(
+    teamId: string,
+    createdByAgentId: string,
+  ): readonly TeamExecutionRow[] {
+    return this.db
+      .prepare(
+        `SELECT e.* FROM team_executions e JOIN teams t ON t.id = e.team_id AND t.state = 'active'
+         WHERE e.team_id = ? AND e.created_by_agent_id = ? AND e.state = 'running'
+           AND e.overdue_at IS NOT NULL AND e.overdue_told_at IS NULL
+         ORDER BY e.overdue_at, e.id`,
+      )
+      .all(teamId, createdByAgentId) as TeamExecutionRow[];
+  }
+
   getTeamExecution(executionId: string): TeamExecutionRecord {
     const row = this.db.prepare('SELECT * FROM team_executions WHERE id = ?').get(executionId) as
       TeamExecutionRow | undefined;
@@ -11283,6 +11373,31 @@ export class SqlitePersistenceClient implements PersistenceClient {
         )
         .all(teamId) as TeamExecutionRow[]
     ).map((row) => this.toTeamExecution(row));
+  }
+
+  /** 担当が確かめる道具を持たず、未確認のまま終わった完了条件。`since` より前に終わった実行は除く。 */
+  listUnverifiedTeamCriteria(teamId: string, since = ''): ReadonlyMap<string, readonly string[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT e.id, tt.done_evidence_json FROM team_executions e
+         JOIN team_messages m ON m.execution_id = e.id
+         JOIN team_tasks tt ON tt.message_id = m.id AND tt.status = 'completed'
+         WHERE e.team_id = ? AND e.state = 'completed' AND COALESCE(e.completed_at, '') >= ?
+           AND instr(tt.done_evidence_json, ?) > 0
+         ORDER BY m.seq`,
+      )
+      .all(teamId, since, UNVERIFIED_EVIDENCE_PREFIX) as {
+      id: string;
+      done_evidence_json: string;
+    }[];
+    return new Map(
+      rows
+        .map(
+          ({ id, done_evidence_json }) =>
+            [id, unverifiedCriteriaOf(JSON.parse(done_evidence_json) as never)] as const,
+        )
+        .filter(([, criteria]) => criteria.length > 0),
+    );
   }
 
   getTeamExecutionDispatch(executionId: string): TeamExecutionDispatchRecord {
@@ -15736,7 +15851,8 @@ export class SqlitePersistenceClient implements PersistenceClient {
     finalText?: string,
     failureReason?: TurnFailureReason,
     comparison?: TurnModelComparison,
-  ): { event: TurnEvent | ComparedTurnCompletion; task: TaskSummary | null } {
+    writersActive = false,
+  ): TurnCompletion {
     // Opened before the transaction and closed after it commits: the shared locks the observation
     // sessions hold have to outlive the decision they justify.
     const observation = state === 'completed' ? this.openSealedObservation(taskId, turnId) : null;
@@ -15749,6 +15865,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
         observation,
         failureReason,
         comparison,
+        writersActive,
       );
     } finally {
       observation?.close();
@@ -15763,7 +15880,8 @@ export class SqlitePersistenceClient implements PersistenceClient {
     observation: TurnSealedObservation | null,
     failureReason?: TurnFailureReason,
     comparison?: TurnModelComparison,
-  ): { event: TurnEvent | ComparedTurnCompletion; task: TaskSummary | null } {
+    writersActive = false,
+  ): TurnCompletion {
     return this.db.transaction(() => {
       const current = this.getTaskRow(taskId);
       const ownsGoal =
@@ -15772,7 +15890,11 @@ export class SqlitePersistenceClient implements PersistenceClient {
         current.goal_turn_id === turnId;
       // Read before the Turn closes: closing rewrites updated_at to now.
       const lastTurnActivityAt = ownsGoal ? this.getTurn(taskId, turnId).updated_at : null;
-      const { event: storedEvent, goalReport } = this.completeTurnInTransaction(
+      const {
+        event: storedEvent,
+        goalReport,
+        verification,
+      } = this.completeTurnInTransaction(
         taskId,
         turnId,
         state,
@@ -15780,6 +15902,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
         observation ?? undefined,
         ownsGoal,
         failureReason,
+        writersActive,
       );
       // Keep persisted event JSON readable by older versions. Only the live
       // notification can carry the safe resolved model after this commit.
@@ -15827,7 +15950,16 @@ export class SqlitePersistenceClient implements PersistenceClient {
           throw new TurnModelComparisonWriteError('Turn model comparison could not be saved');
         }
       }
-      if (!ownsGoal) return { event, task: null };
+      const unconfirmed =
+        verification === null || verification.changed.length + verification.unconfirmed.length === 0
+          ? {}
+          : {
+              unconfirmedEdits: {
+                changed: verification.changed,
+                unconfirmed: verification.unconfirmed,
+              },
+            };
+      if (!ownsGoal) return { event, task: null, ...unconfirmed };
       const now = new Date();
       // An interrupted Turn was closed by the next launch, so the time the app stayed closed is not
       // Goal time: count only up to the last time the app recorded the Turn as running
@@ -15871,7 +16003,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
           now.toISOString(),
           taskId,
         );
-      return { event, task: this.getTask(taskId) };
+      return { event, task: this.getTask(taskId), ...unconfirmed };
     })();
   }
 
@@ -17360,20 +17492,34 @@ ${stopNotice}`,
     if (selection.modelSelection.connectionId === null && selection.runtimeKind === 'mock')
       return idle;
     // 上限で止まった物だけが残る時は、利用者の番。Leader を起こしても、上げられず、続けられない。
-    const pending = this.pendingLeaderOutcomes(team).some(({ limited }) => !limited);
+    const settled = this.pendingLeaderOutcomes(team).some(({ limited }) => !limited);
+    const late = this.untoldOverdueExecutions(team.id, team.leader_agent_id).length > 0;
+    const pending = settled || late;
     if (team.auto_continue_hold !== null)
       return { ...idle, state: 'held', hold: team.auto_continue_hold, pending };
     if (!pending) return idle;
     // Mission の内部の Turn は会話の Turn ではないので数えない。
     const turns = this.db
       .prepare(
-        `SELECT t.*, ${AUTO_STARTED_TURN_SQL} AS auto_started FROM turns t
+        `SELECT t.*, ${AUTO_STARTED_TURN_SQL} AS auto_started,
+           t.origin IS 'team_wake' AND EXISTS (
+             SELECT 1 FROM team_executions e
+             WHERE e.team_id = ? AND e.overdue_told_at = t.created_at
+           ) AS check_in
+         FROM turns t
          JOIN messages m ON m.id = t.user_message_id AND m.author = 'user'
          WHERE t.task_id = ?
          ORDER BY t.created_at DESC, t.rowid DESC LIMIT ?`,
       )
-      .all(GOAL_AUTO_CONTINUE_REQUEST, taskId, TEAM_AUTO_CONTINUE_TURN_LIMIT) as (TurnRow & {
+      .all(
+        GOAL_AUTO_CONTINUE_REQUEST,
+        team.id,
+        taskId,
+        TEAM_AUTO_CONTINUE_TURN_LIMIT + TEAM_CHECK_IN_TURN_LIMIT,
+      ) as (TurnRow & {
       auto_started: 0 | 1;
+      /** 見込みの超過を知らせた Turn。失敗も回数も、片付いた作業のまとめを止めない。 */
+      check_in: 0 | 1;
     })[];
     const previous = turns[0];
     if (previous === undefined) return idle;
@@ -17386,14 +17532,18 @@ ${stopNotice}`,
     // 「続ける」が押された後は、それより前の Turn の終わり方・回数を問わず、設定は押した時と比べる。
     const [baseTurnId] = team.auto_continue_base_turn_id?.split(':') ?? [];
     if (previous.id !== baseTurnId) {
-      if (previous.auto_started === 1 && previous.state === 'failed') return held('failed');
+      if (previous.auto_started === 1 && previous.check_in === 0 && previous.state === 'failed')
+        return held('failed');
       if (previous.state !== 'completed' && previous.state !== 'failed') return idle;
     }
     if (!this.keepsAutoContinueSettings(team, previous))
       return { ...idle, state: 'changed', pending };
     // Goal の続きは、Goal が自分の回数を数える。
     const end = turns.findIndex(({ id, origin }) => origin !== 'team_wake' || id === baseTurnId);
-    const wakes = end === -1 ? turns : turns.slice(0, end);
+    const series = end === -1 ? turns : turns.slice(0, end);
+    const wakes = series.filter(({ check_in }) => check_in === 0);
+    const overdue = late && series.length - wakes.length < TEAM_CHECK_IN_TURN_LIMIT;
+    if (!settled && !overdue) return idle;
     if (wakes.length >= TEAM_AUTO_CONTINUE_TURN_LIMIT) return held('limit');
     const since = wakes[TEAM_AUTO_CONTINUE_IDLE_TURN_LIMIT - 1];
     if (
@@ -17407,7 +17557,7 @@ ${stopNotice}`,
         .get(team.id, team.leader_agent_id, since.created_at) === undefined
     )
       return held('limit');
-    return { ...idle, state: 'ready', pending };
+    return { ...idle, state: 'ready', pending, ...(overdue ? { overdue } : {}) };
   }
 
   claimTeamWake(taskId: string): {
@@ -17436,6 +17586,14 @@ ${stopNotice}`,
         false,
         'team_wake',
       );
+      // Turn の時刻で残すので、どの Turn が知らせたかが分かる。その Turn が失敗しても、同じ仕事では起こさない。
+      const team = this.teamRowForTask(taskId);
+      if (status.overdue === true && team !== null)
+        this.takeOverdueTeamExecutions(
+          team.id,
+          team.leader_agent_id,
+          this.getTurnCreatedAt(taskId, started.turnId),
+        );
       return { status, started, activitySeq };
     })();
   }
@@ -19956,8 +20114,14 @@ ${stopNotice}`,
       });
   }
 
-  private getDisplayTurnDiff(taskId: string, turnId: string): readonly TurnDiffEntry[] {
-    const sagas = this.listWorkspaceTurnSagas(taskId, turnId);
+  private getDisplayTurnDiff(
+    taskId: string,
+    turnId: string,
+    changedPaths: ChangedPostImages = new Map(),
+  ): readonly TurnDiffEntry[] {
+    const sagas = this.listWorkspaceTurnSagas(taskId, turnId).map((saga) =>
+      markChangedPostImages(saga, changedPaths),
+    );
     const workspace = this.readTurnWorkspaceSetForTask(taskId, turnId);
     if (workspace === null) return aggregateTurnDiff(sagas.map((saga) => saga.diff));
     const rootsBySaga = sagas.map((saga) => {
@@ -19989,6 +20153,36 @@ ${stopNotice}`,
         .flatMap((diffs) => aggregateTurnDiff(diffs))
         .map((entry, index) => Object.freeze({ ...entry, ordinal: index + 1 })),
     );
+  }
+
+  /**
+   * A finished Turn's diff, with the files completion found changed after their edit still marked.
+   * That was observed once, at completion, and is only stored in the `turn.completed` event.
+   */
+  private getCompletedTurnDiff(taskId: string, turnId: string): readonly TurnDiffEntry[] {
+    const entries = this.getDisplayTurnDiff(taskId, turnId);
+    const row = this.db
+      .prepare(
+        `SELECT payload_json FROM turn_events
+         WHERE task_id = ? AND turn_id = ? AND type = 'turn.completed' ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(taskId, turnId) as { payload_json: string } | undefined;
+    const event =
+      row === undefined ? null : turnEventSchema.safeParse(JSON.parse(row.payload_json));
+    if (event?.success !== true || event.data.type !== 'turn.completed') return entries;
+    const keyOf = (entry: Pick<TurnDiffEntry, 'path' | 'destination'>) =>
+      JSON.stringify([entry.path, entry.destination]);
+    const marked = new Map(
+      event.data.diff
+        .filter(({ status }) => status === 'external_drift')
+        .map((entry) => [keyOf(entry), entry.actualHash] as const),
+    );
+    return entries.map((entry) => {
+      const actualHash = marked.get(keyOf(entry));
+      return actualHash === undefined
+        ? entry
+        : Object.freeze({ ...entry, status: 'external_drift' as const, actualHash });
+    });
   }
 
   getAcceptanceContract(taskId: string, turnId: string): AcceptanceContract {
@@ -20203,8 +20397,9 @@ ${stopNotice}`,
    *
    * This is not a weaker gate than the trusted read it replaces: the evidence is still
    * Main-observed and still requires every sealed post-image to be present on disk as written, so
-   * a write that was reverted, clobbered or superseded records nothing and keeps its criterion
-   * open. Only the dependency on the model's behaviour is removed.
+   * a write that was reverted, clobbered or superseded records nothing and is reported here as
+   * unverified. Whether that also stops the Turn is decided by the completion gate, which tells a
+   * file that was changed afterwards from one that could not be observed.
    */
   verifyCommittedEditSagaPostImages(input: {
     taskId: string;
@@ -20213,14 +20408,17 @@ ${stopNotice}`,
   }): readonly string[] {
     const observation = this.openSealedObservation(input.taskId, input.turnId);
     try {
-      return this.db.transaction(() =>
-        this.verifyEditSagaPostImagesInTransaction(
+      return this.db.transaction(() => {
+        const { open, changed } = this.verifyEditSagaPostImagesInTransaction(
           input.taskId,
           input.turnId,
           input.createdAt,
           observation,
-        ),
-      )();
+        );
+        return Object.freeze([
+          ...new Set([...open, ...changed.map((sagaId) => `verification:${sagaId}`)]),
+        ]);
+      })();
     } finally {
       observation.close();
     }
@@ -20230,7 +20428,10 @@ ${stopNotice}`,
    * Verifies the committed Edit Sagas a Team Worker sealed inside one isolation, while that
    * worktree still exists. Issue #516 follow-up: this is the last point where Main can observe
    * these post-images. After integration the worktree is removed and the Leader Turn's completion
-   * gate no longer re-reads them. An unverified Saga records nothing and keeps its criterion open.
+   * gate no longer re-reads them. A Saga whose files were changed after it was committed (the
+   * Worker's own formatter, say) gets a failed Assurance round: never evidence, but a durable record
+   * that Main looked and saw a different file, which the Leader Turn's gate can tell from "never
+   * looked". A Saga that could not be observed records nothing and keeps its criterion open.
    */
   verifyTeamExecutionIsolationEditSagaPostImages(input: {
     executionId: string;
@@ -20300,14 +20501,24 @@ ${stopNotice}`,
           (rootId) => (rootId === null ? null : (rootPaths.get(rootId)?.canonical_path ?? null)),
           observation,
         );
-        const holds = turnPostImageVerifier(observation.sagas, observation.observe);
+        const { verdictOf } = turnPostImageVerifier(observation.sagas, observation.observe);
         const unverified: string[] = [];
         for (const saga of observation.sagas) {
-          if (!rootIsSealed(saga) || !holds(saga)) {
+          const verdict = rootIsSealed(saga) ? verdictOf(saga) : 'unobservable';
+          const settled = this.listAssuranceRounds(saga.taskId, saga.turnId, saga.id).at(-1);
+          if (verdict !== 'holds') {
             unverified.push(`verification:${saga.id}`);
+            if (verdict === 'changed' && settled === undefined)
+              this.recordAssuranceVerification({
+                taskId: saga.taskId,
+                turnId: saga.turnId,
+                sagaId: saga.id,
+                outcome: 'failed',
+                failureClass: 'verification',
+                createdAt: input.createdAt,
+              });
             continue;
           }
-          const settled = this.listAssuranceRounds(saga.taskId, saga.turnId, saga.id).at(-1);
           if (settled?.decision === 'complete' || settled?.decision === 'blocked') continue;
           this.recordAssuranceVerification({
             taskId: saga.taskId,
@@ -20325,18 +20536,6 @@ ${stopNotice}`,
     }
   }
 
-  /** Whether the Turn committed any Edit Saga, i.e. whether it has a post-image to verify. */
-  hasCommittedEditSagas(taskId: string, turnId: string): boolean {
-    return (
-      this.db
-        .prepare(
-          `SELECT 1 AS present FROM edit_sagas
-           WHERE task_id = ? AND turn_id = ? AND state = 'committed' LIMIT 1`,
-        )
-        .get(taskId, turnId) !== undefined
-    );
-  }
-
   /**
    * The body of the verification, so the completion gate can run it inside the transaction that
    * decides and writes the Turn's outcome rather than in one of its own.
@@ -20346,7 +20545,25 @@ ${stopNotice}`,
    * Evidence is a record of what was true when it was written, not a standing promise:
    * `apply_patch(A→B)`, a trusted `read_file(B)` that closed the criterion, then `apply_patch(B→C)`
    * leaves the first Saga's evidence valid while the B it attested to no longer exists anywhere.
-   * A Saga that no longer holds has its criterion reported open however much evidence it carries.
+   *
+   * What a Saga that no longer holds means for the Turn depends on what was seen:
+   *
+   *   - **Changed**: the root is the sealed one, the path could be observed, and something else is
+   *     there now. That is what a formatter, a build or a clean-up run by the same Turn leaves
+   *     behind. The edit itself landed (its `edit_saga_committed` evidence still gates the Turn), so
+   *     this is not a failure of the work and does not keep the Turn from completing — the same
+   *     position issue #547 took for changes made outside the Harness. It never becomes evidence
+   *     either: no `verification_passed` is written, and the file is marked in the Turn's diff.
+   *   - **Unobservable**: the root was replaced, a parent became a link, the native session could not
+   *     look. Nothing is known about where the edit went, so its criterion stays open.
+   *
+   * A `restored` Saga changed nothing in the Workspace, so neither of its criteria gates the Turn.
+   * `restored` is only written when no step was applied or every applied one was observed back at its
+   * pre-image; a Saga still being applied or compensated, or one that needs recovery, keeps the Turn
+   * from completing.
+   *
+   * `writersActive` says a command is still running in the Workspace. Bytes read now may be gone a
+   * moment later, so nothing observed then is recorded as evidence.
    *
    * Supersession is resolved per path rather than per Saga: the last operation in the Turn to touch
    * a path owns that path's final state, and every earlier operation on it is judged by that final
@@ -20375,32 +20592,57 @@ ${stopNotice}`,
     turnId: string,
     createdAt: string,
     observation: TurnSealedObservation,
-  ): readonly string[] {
+    writersActive = false,
+  ): EditSagaVerification {
     const sagas = observation.sagas;
     const rootIsSealed = this.sealedTurnRootPredicate(taskId, turnId, observation);
     const isolationState = this.teamIsolationSagaStates(taskId, turnId);
     const failed: string[] = [];
-    const outsideWorkspace = new Set<string>();
-    const holds = turnPostImageVerifier(sagas, observation.observe);
+    const notGating = new Set<string>();
+    const changed: string[] = [];
+    const unconfirmed: string[] = [];
+    const { verdictOf, changedPaths } = turnPostImageVerifier(sagas, observation.observe);
+    const restored = this.db
+      .prepare(`SELECT id FROM edit_sagas WHERE task_id = ? AND turn_id = ? AND state = 'restored'`)
+      .all(taskId, turnId) as { id: string }[];
+    for (const { id } of restored) notGating.add(`edit-saga:${id}`).add(`verification:${id}`);
     for (const saga of sagas) {
       const state = isolationState(saga);
       if (state === 'unintegrated') {
-        outsideWorkspace.add(`verification:${saga.id}`);
+        notGating.add(`verification:${saga.id}`);
         continue;
       }
+      const settled = this.listAssuranceRounds(taskId, turnId, saga.id).at(-1);
       // The isolated worktree is not the Turn's Workspace root and is removed after integration;
       // re-checking rootIsSealed/holds here would fail the Turn on paths outside its Workspace. The
-      // evidence Main recorded before integration still gates it.
-      if (state !== null) continue;
-      if (!rootIsSealed(saga) || !holds(saga)) {
+      // evidence Main recorded before integration still gates it, unless Main saw there that the
+      // Worker's files had been changed after the edit.
+      if (state !== null) {
+        if (settled?.outcome === 'failed' && settled.failureClass === 'verification') {
+          notGating.add(`verification:${saga.id}`);
+          changed.push(saga.id);
+        }
+        continue;
+      }
+      const verdict = rootIsSealed(saga) ? verdictOf(saga) : 'unobservable';
+      if (verdict === 'unobservable') {
         failed.push(`verification:${saga.id}`);
+        continue;
+      }
+      if (verdict === 'changed') {
+        notGating.add(`verification:${saga.id}`);
+        changed.push(saga.id);
         continue;
       }
       // A Saga whose Assurance is already settled must not be advanced again: a second round on a
       // `complete` or `blocked` decision is rejected by the state machine, and a Turn with one
       // such Saga would otherwise take the whole verification pass down with it.
-      const settled = this.listAssuranceRounds(taskId, turnId, saga.id).at(-1);
       if (settled?.decision === 'complete' || settled?.decision === 'blocked') continue;
+      if (writersActive) {
+        notGating.add(`verification:${saga.id}`);
+        unconfirmed.push(saga.id);
+        continue;
+      }
       this.recordAssuranceVerification({
         taskId,
         turnId,
@@ -20413,8 +20655,13 @@ ${stopNotice}`,
     const open = decideCompletion(
       this.getAcceptanceContract(taskId, turnId),
       this.listEvidenceRecords(taskId, turnId),
-    ).openCriterionIds.filter((criterionId) => !outsideWorkspace.has(criterionId));
-    return Object.freeze([...new Set([...open, ...failed])]);
+    ).openCriterionIds.filter((criterionId) => !notGating.has(criterionId));
+    return Object.freeze({
+      open: Object.freeze([...new Set([...open, ...failed])]),
+      changed: Object.freeze(changed),
+      unconfirmed: Object.freeze(unconfirmed),
+      changedPaths,
+    });
   }
 
   /**
@@ -20522,7 +20769,7 @@ ${stopNotice}`,
         try {
           return session.observe(segments);
         } catch {
-          return null;
+          return removedAncestorObservation(session, segments);
         }
       },
       close: () => {
@@ -22049,7 +22296,7 @@ ${stopNotice}`,
           ? null
           : {
               turnId: latestCompletedTurn.id,
-              entries: this.getDisplayTurnDiff(taskId, latestCompletedTurn.id),
+              entries: this.getCompletedTurnDiff(taskId, latestCompletedTurn.id),
             },
       interruptedTurnIds: interruptedTurns.map(({ id }) => id),
       canceledTurnIds: canceledTurns.map(({ id }) => id),
@@ -22948,13 +23195,42 @@ ${stopNotice}`,
     if (team === null) return null;
     const outcomes = this.pendingLeaderOutcomes(team);
     // 前の工程を待つだけの物は数えない。再開待ちの後ろにいる工程まで「動いている」と伝えることになる。
-    const working = this.listTeamExecutions(team.id).filter(
+    const executions = this.listTeamExecutions(team.id);
+    // この Turn で初めて知らせる作業だけ（最初の案内は、知らせた記録の前に作る）。
+    const overdue = (
+      this.db
+        .prepare(
+          `SELECT e.* FROM team_executions e JOIN turns t ON t.id = ? AND t.origin = 'team_wake'
+           WHERE e.team_id = ? AND e.created_by_agent_id = ? AND e.state = 'running'
+             AND e.overdue_at IS NOT NULL
+             AND (e.overdue_told_at IS NULL OR e.overdue_told_at = t.created_at)
+           ORDER BY e.overdue_at, e.id`,
+        )
+        .all(turnId, team.id, team.leader_agent_id) as TeamExecutionRow[]
+    ).map((row) => this.toTeamExecution(row));
+    const working = executions.filter(
       ({ id, state }) =>
         !['completed', 'failed', 'canceled', 'waiting_resume', 'assigned'].includes(state) &&
         (state !== 'queued' || this.getTeamMissionForExecution(id)?.mode !== 'graph'),
     ).length;
-    return this.isTeamWakeTurn(taskId, turnId) || outcomes.length > 0 || working > 0
-      ? teamAutoContinueGuidance(outcomes, working)
+    // 利用者が最後に話した後に終わった物。報告を読んだ後の Turn でも、確かめ忘れたまま終えない。
+    const { asked } = this.db
+      .prepare(
+        `SELECT MAX(t.created_at) AS asked FROM turns t
+         JOIN messages m ON m.id = t.user_message_id AND m.author = 'user'
+         WHERE t.task_id = ? AND ${AUTO_STARTED_TURN_SQL} IS NOT 1`,
+      )
+      .get(taskId, GOAL_AUTO_CONTINUE_REQUEST) as { asked: string | null };
+    const recent = this.listUnverifiedTeamCriteria(team.id, asked ?? '');
+    const unverified = [...this.listUnverifiedTeamCriteria(team.id)]
+      .filter(([id]) => recent.has(id) || outcomes.some((outcome) => outcome.id === id))
+      .map(([id, criteria]) => ({ id, count: criteria.length }));
+    return this.isTeamWakeTurn(taskId, turnId) ||
+      outcomes.length > 0 ||
+      working > 0 ||
+      overdue.length > 0 ||
+      unverified.length > 0
+      ? teamAutoContinueGuidance(outcomes, working, overdue, unverified)
       : null;
   }
 
@@ -24617,8 +24893,14 @@ ${stopNotice}`,
     observation?: TurnSealedObservation,
     goalTurn = false,
     failureReason?: TurnFailureReason,
-  ): { event: TurnEvent; goalReport: GoalReport | null } {
+    writersActive = false,
+  ): {
+    event: TurnEvent;
+    goalReport: GoalReport | null;
+    verification: EditSagaVerification | null;
+  } {
     const turn = this.getTurn(taskId, turnId);
+    let verification: EditSagaVerification | null = null;
     if (state === 'completed') {
       // One gate, one transaction. Observing the post-images in a transaction of their own and then
       // deciding in this one would leave a window where a writer could change a file between the
@@ -24626,13 +24908,14 @@ ${stopNotice}`,
       // moment ago. The observation sessions are opened before this transaction and closed after it
       // commits, so the reads, the evidence they produce, and the terminal state they justify all
       // commit together or not at all (issue #466 review).
-      const open = this.verifyEditSagaPostImagesInTransaction(
+      verification = this.verifyEditSagaPostImagesInTransaction(
         taskId,
         turnId,
         new Date().toISOString(),
         observation ?? this.openSealedObservation(taskId, turnId),
+        writersActive,
       );
-      if (open.length > 0) throw new AcceptanceEvidenceMissingError(open);
+      if (verification.open.length > 0) throw new AcceptanceEvidenceMissingError(verification.open);
     }
     this.cancelPendingApprovals(taskId, turnId, new Date().toISOString());
     transitionTurn(turn.state, state);
@@ -24660,7 +24943,7 @@ ${stopNotice}`,
       this.db.prepare('UPDATE messages SET content=? WHERE id=?').run(conclusion.text, row.id);
       row.content = conclusion.text;
     }
-    const diff = this.getDisplayTurnDiff(taskId, turnId);
+    const diff = this.getDisplayTurnDiff(taskId, turnId, verification?.changedPaths);
     const event = this.appendEvent({
       type: 'turn.completed',
       taskId,
@@ -24671,7 +24954,7 @@ ${stopNotice}`,
       ...(state === 'failed' && failureReason !== undefined ? { failureReason } : {}),
     });
     this.liveProgress.delete(turnId);
-    return { event, goalReport: conclusion?.report ?? null };
+    return { event, goalReport: conclusion?.report ?? null, verification };
   }
 
   private requeueUnacknowledgedBackgroundInTransaction(taskId: string, turnId: string): void {
@@ -25104,6 +25387,8 @@ ${stopNotice}`,
       startedAt: row.started_at,
       completedAt: row.completed_at,
       updatedAt: row.updated_at,
+      expectedMinutes: row.expected_minutes,
+      overdueAt: row.overdue_at,
     };
   }
 
@@ -25354,6 +25639,30 @@ export type SealedPostImageObserver = (
   root: Readonly<{ rootId: string; workspacePath: string; workspaceKey: string }>,
 ) => SealedPostImageSession | null;
 
+/** Whether a sealed path is as the edit left it, seen to be different, or could not be seen. */
+type PostImageVerdict = 'holds' | 'changed' | 'unobservable';
+
+/** A path that no longer holds what its last edit wrote, and the edit step that wrote it. */
+type ChangedPostImage = Readonly<{ sagaId: string; ordinal: number; actualHash: string | null }>;
+type ChangedPostImages = ReadonlyMap<string, ChangedPostImage>;
+
+type EditSagaVerification = Readonly<{
+  /** Criteria that keep the Turn from completing. */
+  open: readonly string[];
+  /** Sagas whose files were changed after the edit. Not evidence, and not a failure. */
+  changed: readonly string[];
+  /** Sagas that looked right while a command was still running, so nothing was recorded. */
+  unconfirmed: readonly string[];
+  changedPaths: ChangedPostImages;
+}>;
+
+export type TurnCompletion = {
+  event: TurnEvent | ComparedTurnCompletion;
+  task: TaskSummary | null;
+  /** Edits the Turn completed without confirming, for the log. Absent when every edit held. */
+  unconfirmedEdits?: Readonly<{ changed: readonly string[]; unconfirmed: readonly string[] }>;
+};
+
 /** What one sealed operation says a single path should look like once the Saga has committed. */
 type SealedPathExpectation =
   | Readonly<{ path: string; kind: 'content'; contentHash: string | null }>
@@ -25408,26 +25717,69 @@ function ambiguousLegacyPostImagePaths(
 function turnPostImageVerifier(
   sagas: readonly EditSagaSnapshot[],
   observe: SealedObservationSource,
-): (saga: EditSagaSnapshot) => boolean {
-  const finalExpectations = new Map<string, SealedPathExpectation>();
+): Readonly<{
+  verdictOf: (saga: EditSagaSnapshot) => PostImageVerdict;
+  /** Filled as verdicts are asked for. */
+  changedPaths: ChangedPostImages;
+}> {
+  const finalExpectations = new Map<
+    string,
+    { expectation: SealedPathExpectation; sagaId: string; ordinal: number }
+  >();
   for (const saga of sagas)
-    for (const { operation } of saga.steps)
+    for (const { ordinal, operation } of saga.steps)
       for (const expectation of sealedPathExpectations(operation))
-        finalExpectations.set(expectation.path, expectation);
-  const observed = new Map<string, boolean>();
-  const satisfied = (path: string): boolean => {
-    const cached = observed.get(path);
+        finalExpectations.set(expectation.path, { expectation, sagaId: saga.id, ordinal });
+  const verdicts = new Map<string, PostImageVerdict>();
+  const changedPaths = new Map<string, ChangedPostImage>();
+  const verdictAt = (path: string): PostImageVerdict => {
+    const cached = verdicts.get(path);
     if (cached !== undefined) return cached;
-    const expectation = finalExpectations.get(path);
-    const holds = expectation === undefined ? false : expectationHolds(expectation, observe(path));
-    observed.set(path, holds);
-    return holds;
+    const final = finalExpectations.get(path);
+    const observation = observe(path);
+    const verdict =
+      final === undefined ? 'unobservable' : postImageVerdict(final.expectation, observation);
+    if (final !== undefined && verdict === 'changed')
+      changedPaths.set(path, {
+        sagaId: final.sagaId,
+        ordinal: final.ordinal,
+        actualHash: observation?.kind === 'file' ? observation.contentHash : null,
+      });
+    verdicts.set(path, verdict);
+    return verdict;
   };
-  return (saga) =>
-    saga.steps.length > 0 &&
-    saga.steps.every(({ operation }) =>
-      sealedPathExpectations(operation).every(({ path }) => satisfied(path)),
-    );
+  return Object.freeze({
+    changedPaths,
+    verdictOf: (saga: EditSagaSnapshot) => {
+      const paths = saga.steps.flatMap(({ operation }) =>
+        sealedPathExpectations(operation).map(({ path }) => verdictAt(path)),
+      );
+      if (paths.length === 0 || paths.includes('unobservable')) return 'unobservable';
+      return paths.includes('changed') ? 'changed' : 'holds';
+    },
+  });
+}
+
+/** Marks the diff entries whose final file completion found changed after the edit. */
+function markChangedPostImages(
+  saga: EditSagaSnapshot,
+  changedPaths: ChangedPostImages,
+): EditSagaSnapshot {
+  const changed = new Map(
+    [...changedPaths.values()]
+      .filter(({ sagaId }) => sagaId === saga.id)
+      .map(({ ordinal, actualHash }) => [ordinal, actualHash] as const),
+  );
+  if (changed.size === 0) return saga;
+  return {
+    ...saga,
+    diff: saga.diff.map((entry) => {
+      const actualHash = changed.get(entry.ordinal);
+      return actualHash === undefined
+        ? entry
+        : Object.freeze({ ...entry, status: 'external_drift' as const, actualHash });
+    }),
+  };
 }
 
 /**
@@ -25463,25 +25815,43 @@ function sealedPathExpectations(
 /**
  * Compares one sealed expectation with what was observed. Pure: the observation is made outside, so
  * a build that can pin the object it reads and one that can only name it produce the same verdict
- * from the same facts. A null observation is "could not be observed", which is never a pass.
+ * from the same facts. A null observation is "could not be observed", which is never a pass and
+ * never "changed" either.
  */
-function expectationHolds(
+function postImageVerdict(
   expectation: SealedPathExpectation,
   observation: SealedPostImageObservation | null,
-): boolean {
-  if (observation === null) return false;
-  switch (expectation.kind) {
-    case 'absent':
-      return observation.kind === 'absent';
-    case 'directory':
-      return observation.kind === 'directory';
-    default:
-      return (
-        expectation.contentHash !== null &&
-        observation.kind === 'file' &&
-        observation.contentHash === expectation.contentHash
-      );
+): PostImageVerdict {
+  if (observation === null) return 'unobservable';
+  if (expectation.kind !== 'content')
+    return observation.kind === expectation.kind ? 'holds' : 'changed';
+  // Nothing was sealed to compare with, so no observation can say whether the file changed.
+  if (expectation.contentHash === null) return 'unobservable';
+  return observation.kind === 'file' && observation.contentHash === expectation.contentHash
+    ? 'holds'
+    : 'changed';
+}
+
+/**
+ * Why a sealed path could not be observed, when the reason is only that a directory above it is
+ * gone (`rm -rf` of a scratch folder). Each prefix is observed through the same pinned session, so
+ * a parent that became a link is not mistaken for a missing one: only "this component is absent"
+ * counts, and anything else stays unobservable.
+ */
+function removedAncestorObservation(
+  session: SealedPostImageSession,
+  segments: readonly string[],
+): SealedPostImageObservation | null {
+  try {
+    for (let length = 1; length < segments.length; length += 1) {
+      const { kind } = session.observe(segments.slice(0, length));
+      if (kind === 'absent') return Object.freeze({ kind: 'absent' });
+      if (kind !== 'directory') return null;
+    }
+  } catch {
+    // Not observable either.
   }
+  return null;
 }
 
 /**
@@ -25494,14 +25864,22 @@ function expectationHolds(
  * ends. Node has no `openat`; `observeSealedPostImage` exists because of exactly this.
  */
 function pathSealedObservation(path: string): SealedPostImageObservation | null {
-  if (!parentChainIsUnchanged(path)) return null;
+  if (!parentChainIsUnchanged(path)) {
+    // A parent that is simply gone takes the file with it, as long as what is left above it is
+    // still the sealed chain.
+    let missing = dirname(path);
+    if (statKindOf(missing) !== 'absent') return null;
+    while (statKindOf(dirname(missing)) === 'absent') missing = dirname(missing);
+    return parentChainIsUnchanged(missing) ? Object.freeze({ kind: 'absent' }) : null;
+  }
   const kind = statKindOf(path);
   if (kind === 'unknown') return null;
   if (kind === 'absent') return Object.freeze({ kind: 'absent' });
   if (kind === 'directory') return Object.freeze({ kind: 'directory' });
   const bytes = readVerifiablePostImage(path);
+  // Unreadable, oversized, linked or still being written: this reader cannot say which.
   return bytes === null
-    ? Object.freeze({ kind: 'other' })
+    ? null
     : Object.freeze({
         kind: 'file',
         contentHash: createHash('sha256').update(bytes).digest('hex'),

@@ -42,6 +42,7 @@ function fakeCoordinator(): TeamCoordinator {
     assignTaskAs: vi.fn(async () => ({ executionId: 'execution-1', state: 'queued' })),
     assignTasks: vi.fn(async () => []),
     listWorkerReports: vi.fn(() => []),
+    takeOverdueWork: vi.fn(() => []),
     listAgentMessages: vi.fn(() => []),
     hasBusyWorkers: vi.fn(() => false),
     stopWorker: vi.fn(async () => ({ id: 'worker-1', state: 'stopped' })),
@@ -103,7 +104,13 @@ describe('what a Leader has been handed', () => {
       const harness = managedHarness(coordinator, surfaced);
       harness.startTurn(context('turn-team'), 'claude', { teamTools: true });
       const call = (callId: string, content: string) => {
-        vi.mocked(coordinator.get).mockReturnValue({ content } as never);
+        vi.mocked(coordinator.get).mockReturnValue({
+          team: { id: content, state: 'active', leaderAgentId: 'leader-1' },
+          workers: [],
+          messages: [],
+          executions: [],
+          missions: [],
+        } as never);
         vi.mocked(coordinator.listWorkerReports).mockReturnValue([
           { sourceAgentId: 'worker-1', seq: 1, content, executionId: null, attemptId: null },
         ] as never);

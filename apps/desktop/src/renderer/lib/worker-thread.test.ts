@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { TeamExecutionSummary, TeamMessageSummary } from '../types/sprint-coder';
 import {
   executionNeedsAttention,
+  finalReportText,
   workerGlance,
   workerReportText,
   workerThread,
@@ -93,7 +94,7 @@ describe('workerGlance', () => {
   it('names the state in words and says what an idle Worker is waiting for', () => {
     expect(workerGlance(idle, [])).toEqual({
       state: '待機中',
-      line: 'Leaderからの依頼を待っています',
+      line: 'まとめ役からの依頼を待っています',
     });
     expect(workerGlance({ ...idle, state: 'done' }, [])).toEqual({ state: '完了', line: '' });
     expect(workerGlance({ ...idle, state: 'stopped' }, []).state).toBe('停止済み');
@@ -177,5 +178,34 @@ describe('workerGlance', () => {
     expect(workerReportText(JSON.stringify({ summary: '完了しました' }))).toBe('完了しました');
     expect(workerReportText('{"other":1}')).toBe('{"other":1}');
     expect(workerReportText('ただの文')).toBe('ただの文');
+  });
+});
+
+describe('finalReportText', () => {
+  const said = (summary: string) => finalReportText(JSON.stringify({ status: 'partial', summary }));
+  const tail = '単体テストはすべて通りました。';
+
+  it('keeps a paragraph that holds a result beside what is about to be done', () => {
+    for (const first of [
+      'Windowsでの起動は確認できませんでした。続けてログを確認します。',
+      'Windowsでの起動は確認できませんでしたが、ログを確認します。',
+      '起動に失敗。ログを確認します。',
+      'The build passed. I will check the logs.',
+      'I will check the logs. The app did not start.',
+    ])
+      expect(said(`${first}\n\n${tail}`)).toBe(`${first}\n\n${tail}`);
+  });
+
+  it('keeps what is asked of the reader', () => {
+    for (const first of [
+      'I will need you to set DATABASE_URL before the migration can run.',
+      'I will need DATABASE_URL to be set before the migration can run.',
+    ])
+      expect(said(`${first}\n\nThe migration code is ready.`)).toContain('DATABASE_URL');
+  });
+
+  it('still leaves out a paragraph that is narration in every sentence', () => {
+    expect(said(`ログを確認します。続けて render.js を修正します。\n\n${tail}`)).toBe(tail);
+    expect(said(`I'll read the file. Let me check render.js.\n\n${tail}`)).toBe(tail);
   });
 });

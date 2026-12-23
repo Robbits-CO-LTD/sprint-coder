@@ -161,6 +161,7 @@ describe('the sky of the live stage', () => {
       failed: 2,
       stopped: 0,
       partial: 0,
+      unverified: 0,
       paused: 0,
       blocked: 0,
     });
@@ -179,6 +180,12 @@ describe('the sky of the live stage', () => {
     expect(stageSkyLight(partly).sun).toBe(0);
     expect(shortfallText(stageShortfall(partly)!)).toBe('一部まで終えた担当 1');
     expect(laneStatusText(part, false)).toBe('一部まで');
+    // Finished work nobody could check is told as that, not as completed.
+    const unchecked = lane('a', { status: 'completed', unverified: 2 });
+    const open = stage('completed', [leader, unchecked]);
+    expect(stageSkyLight(open).sun).toBe(0);
+    expect(shortfallText(stageShortfall(open)!)).toBe('担当が確かめられなかった条件 2');
+    expect(laneStatusText(unchecked, false)).toBe('終了（未確認あり）');
     // A Worker standing by with nothing to do takes nothing from the completion.
     const idle = stage('completed', [
       leader,
@@ -507,4 +514,14 @@ describe('work the app has not gone on with yet', () => {
       expect(soon.lanes).toEqual([leader, worker]);
     },
   );
+});
+
+describe('the right end of the time axis of work that is over', () => {
+  it('is called the end, or nothing where no record says when it ended', () => {
+    const start = new Date(2026, 11, 22, 20, 24).getTime();
+    const texts = (endWord: string) =>
+      axisLabels(start, start + 47 * MINUTE, 200, endWord).map(({ text }) => text);
+    expect(texts('終了')).toEqual(['20:24 開始', '終了 21:11']);
+    expect(texts('')).toEqual(['20:24 開始', '21:11']);
+  });
 });

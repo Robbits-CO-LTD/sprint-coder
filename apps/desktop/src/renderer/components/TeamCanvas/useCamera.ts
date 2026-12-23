@@ -50,6 +50,24 @@ export function preservesNestedScroll(target: EventTarget | null): boolean {
   return scrollport.scrollHeight > scrollport.clientHeight + 1;
 }
 
+/**
+ * Scrolls the header's row sideways when a wheel over it finds some of its buttons out of view; a
+ * mouse wheel has only the vertical turn to do it with. False when there is nothing to scroll.
+ */
+export function scrollsHeaderRow({
+  target,
+  deltaX,
+  deltaY,
+  ctrlKey,
+}: Pick<WheelEvent, 'target' | 'deltaX' | 'deltaY' | 'ctrlKey'>): boolean {
+  const element = target as { closest?: (selectors: string) => Element | null } | null;
+  if (ctrlKey || typeof element?.closest !== 'function') return false;
+  const row = element.closest('.team-header-overlay');
+  if (row === null || row.scrollWidth <= row.clientWidth + 1) return false;
+  row.scrollLeft += Math.abs(deltaX) > Math.abs(deltaY) ? deltaX : deltaY;
+  return true;
+}
+
 export function useCamera(onSettle?: () => void) {
   const canvasRef = useRef<HTMLElement>(null);
   const worldRef = useRef<HTMLDivElement>(null);
@@ -289,6 +307,7 @@ export function useCamera(onSettle?: () => void) {
       // chaining into the canvas or the surrounding app.
       if (preservesNestedScroll(e.target)) return;
       e.preventDefault();
+      if (scrollsHeaderRow(e)) return;
       claimUserOwnership(); // manual input: same ownership claim as a pan start, every tick
       const current = camRef.current;
       if (e.ctrlKey || Math.abs(e.deltaY) > Math.abs(e.deltaX)) {

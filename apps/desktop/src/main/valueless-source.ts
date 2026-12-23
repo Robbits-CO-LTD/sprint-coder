@@ -69,6 +69,24 @@ const MEMBER = /(?:\??\.|\??->|::?)(?=[A-Za-z_])/uy;
 /** The field of a form or of the environment, and the name of a resource. */
 const FIELD = new RegExp(`(["'])(?:[A-Za-z]+[_-]){0,4}${CREDENTIAL_NAME}\\1[ \\t]*\\]`, 'iuy');
 const NAME_ARGUMENT = new RegExp(`(["'])${CREDENTIAL_NAME}\\1[ \\t]*\\)`, 'iuy');
+/** What looks a setting up by its name, or loads a file of the game by its path, and how many names. */
+const LOOKUPS: Readonly<Record<string, number>> = {
+  getenv: 1,
+  get_environment: 1,
+  env: 1,
+  config: 1,
+  get_setting: 1,
+  get_value: 2,
+  GetConvar: 1,
+  GetConvarInt: 1,
+  GetConvarBool: 1,
+  GetConvarFloat: 1,
+  load: 1,
+  preload: 1,
+};
+/** Not one with a digit inside a word, which may be a value. */
+const LOOKUP_NAME = /(["'])(?![^"']*[a-z]\d+[a-z])[A-Za-z_]\w*(?:[.:/-]\w+)*\1[ \t]*/iuy;
+const LOOKUP_PATH = /(["'])(?:res|user|uid):\/\/[\w./ -]+\1[ \t]*/uy;
 const ANY_FIELD = /(["'])[A-Za-z]+(?:[_-][A-Za-z]+){0,5}\1[ \t]*\]/uy;
 const KEYED = /^(?:exports|_(?:POST|GET|REQUEST|SERVER|ENV|SESSION|COOKIE))$/u;
 const CREDENTIAL_END = new RegExp(`${CREDENTIAL_NAME}$`, 'iu');
@@ -132,6 +150,60 @@ export function valuelessIn(text: string, path: string): ValuelessTest | undefin
     const end = newline < 0 ? text.length : from + newline;
     return new Reader(text, line, from, end, source, isCode).read(name, prefix, sign);
   };
+}
+
+/** A sign that the rules for a label do not know: `:=`, a comparison, and `=` after `["password"]`. */
+const OTHER_SIGN = new RegExp(
+  `((?:\\[["'][\\w:@.-]{0,40}?)?)(${CREDENTIAL_NAME})(["']?\\]?[ \\t]{0,20})(:=|[=~!]=|=(?!=))[ \\t]{0,20}(?:\\\\\\r?\\n[ \\t]{0,99})?`,
+  'giu',
+);
+const EMPTY_TEXT = /(["'])\1(?!\1)/gu;
+/** A text, a long number, or a value that goes on below. */
+const MAY_HOLD_VALUE = /["']|\d{4}|[\\([{,][ \t]*$/u;
+const TEXT = /^[&^r]?(["'])((?:\\.|(?!\1)[^\\])+)\1/u;
+
+/**
+ * The source of Godot or Lua with the other signs before a value written as `=`, each place where it
+ * was: `var password := "x"`, `password == "x"`, `["password"] = "x"`. It is only read, never handed over.
+ * `compared`: whether a comparison counts. All texts are masked in a strict copy, so there it need not.
+ */
+export function withPlainSigns(text: string, path: string | undefined, compared = true): string {
+  const extension = /\.(gd|lua)$/iu.exec(path ?? '')?.[1]?.toLowerCase();
+  if (extension === undefined) return text;
+  let isValueless: ValuelessTest | undefined;
+  return text.replace(
+    OTHER_SIGN,
+    (label: string, key: string, name: string, gap: string, sign: string, index: number) => {
+      if (sign === '=' && !gap.includes(']') && !label.includes('\n')) return label;
+      const from = index + label.length;
+      const line = /^[^\r\n]*/u.exec(text.slice(from, from + MAX_LINE))![0];
+      const value = TEXT.exec(line)?.[2];
+      const signed =
+        (key + name + gap).replace(/[[\]"']/gu, ' ') +
+        '='.padStart(sign.length) +
+        label.slice(key.length + name.length + gap.length + sign.length).replace('\\', ' ');
+      if (sign === ':=') {
+        if (extension !== 'gd' || !MAY_HOLD_VALUE.test(line.replace(EMPTY_TEXT, ''))) return label;
+        isValueless ??= valuelessIn(text, path!);
+        return isValueless!(name, label.replace(':', ' '), from) ? label : signed;
+      }
+      if (sign === '=' && label.includes('\n')) return signed;
+      if (value === undefined) return label;
+      // What is masked already names nothing.
+      if (value.startsWith('[REDACTED'))
+        return sign === '=' ? label : label.replace(name, 'x'.repeat(name.length));
+      if (sign === '=')
+        // Words in such a table are what a game shows (`["password"] = "Password"`).
+        return /^(?=.*\d)\S{4,}$/u.test(value) ? signed : label;
+      // `token == "coin"` asks for the kind of a thing, as a parser and a game do.
+      const isKind =
+        /^token$/iu.test(name) &&
+        !/[\w-]/u.test(key.at(-1) ?? text[index - 1] ?? '') &&
+        !/^(?:\S*\d\S*|\S{16,}|.*\s.*)$/u.test(value);
+      if (isKind) return label;
+      return compared ? signed : label.replace(name, 'compared');
+    },
+  );
 }
 
 /** `password: ` of Unity: the next line is a field beside it, so it has no value. */
@@ -252,7 +324,12 @@ class Reader {
         if (last === undefined || UNBROKEN.test(last)) return false;
         members += 1;
       } else if (this.take(/\([ \t]*/uy) !== undefined) {
-        if (this.take(NAME_ARGUMENT) === undefined && !this.list(/[ \t]*\)/uy)) return false;
+        if (
+          this.take(NAME_ARGUMENT) === undefined &&
+          !this.lookup(last) &&
+          !this.list(/[ \t]*\)/uy)
+        )
+          return false;
         sure = true;
       } else if (this.take(/\[[ \t]*/uy) !== undefined) {
         const field = this.take(KEYED.test(last) ? ANY_FIELD : FIELD);
@@ -266,6 +343,20 @@ class Reader {
       (members > 0 && CREDENTIAL_END.test(last)) ||
       (members === 0 && plain(last) === this.name)
     );
+  }
+
+  /** The arguments of a call that takes the name of a setting. What it falls back to is no name. */
+  private lookup(call: string): boolean {
+    if (!Object.hasOwn(LOOKUPS, call)) return false;
+    const name = call.endsWith('load') ? LOOKUP_PATH : LOOKUP_NAME;
+    const { index } = this;
+    for (let left = LOOKUPS[call]!; left > 0 && this.take(name) !== undefined; left -= 1) {
+      if (this.take(/\)/uy) !== undefined) return true;
+      if (this.take(/,[ \t]*/uy) === undefined) break;
+      if (left === 1) return this.list(/[ \t]*\)/uy);
+    }
+    this.index = index;
+    return false;
   }
 
   /** The names and small numbers up to `close`. */

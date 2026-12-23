@@ -624,7 +624,17 @@ Command sandboxはmacOS Seatbelt、Linux bubblewrap、Windows AppContainerを使
 
 Harnessがcommitしたファイルは`files.changed` TurnEventとして永続化する。pathとpost-imageはBroker／Edit Sagaの結果だけを正本とし、CLI eventやmodel proseから推測しない。
 
-Turnの完了判定は、commit済みEdit Sagaのpost-imageを完了時に読み直して確かめる。Team Workerの隔離worktreeで書いたSagaは例外で、統合後に隔離worktreeを削除するため完了時には読み直さず、Mainが統合の直前に隔離worktree上で検証して残した証拠で判定する（検証されていないSagaは完了条件を開いたままにする）。そのため、統合からLeader Turnの完了までの間に、外部のエディターやシェルでWorkspaceのファイルが書き換えられても検出しない。Harness外でのこうした書き換えはTurnの完了判定の対象外とする（#547）。
+Turnの完了判定は、commit済みEdit Sagaのpost-imageを完了時に読み直し、次の3つに分ける。
+
+- **書いた通りに残っている**: `verification_passed` の証拠を残す。
+- **変わったことが確かめられた**: 封印したrootの中で観測でき、内容が違う・ファイルが無い。同じTurnのformatter、build、片付けのコマンドで普通に起きるので、仕事の失敗とは扱わずTurnをcompletedにする。証拠は作らない。編集一覧の該当行を `external_drift` にして「編集の後に内容が変わっているファイル n件」と示し、ログにSaga IDを残す。AI自身のコマンドでも普通に起き、誰が変えたかは記録から分からないため、赤い異常の色は使わず、誰が変えたとも言わない。
+- **観測できない**: rootや親ディレクトリが入れ替わった、nativeの観測が拒まれた、など。書き込み先そのものが疑わしいので、完了条件を開いたままにしてTurnをfailedにする。
+
+完了のカードは確かな数と状態だけを示す。行数が一部しか分からず、足した数も消した数も0の時は、行数を出さない。Teamの内訳は日本語で示し、Leaderは進行画面と同じ呼び方（まとめ役。1人だけなら担当）にする。停止した担当は、記録された最後の実行の結果（完了・失敗・取り消し）で示し、実行の記録が無ければ「停止（作業の記録なし）」とする。承認カードは、Mainが記録する `Tool <name> requests <capability>` という理由の文を画面に出さない（記録する値は変えない）。
+
+`restored` のSagaはWorkspaceを変えていないので、そのSagaの2つの条件は完了条件にしない。`applying`、`compensating`、`recovery_required` のように戻せたか分からないSagaは完了を止める。Workspaceでバックグラウンドのコマンドが動いている間は、読んだ内容が直後に変わり得るため、完了は止めずに証拠だけを残さない。
+
+Team Workerの隔離worktreeで書いたSagaは例外で、統合後に隔離worktreeを削除するため完了時には読み直さず、Mainが統合の直前に隔離worktree上で検証して残した証拠で判定する（検証されていないSagaは完了条件を開いたままにする。編集の後で変わったことをMainが確かめたSagaは、失敗のAssurance roundとして残し、上と同じく完了を止めない）。そのため、統合からLeader Turnの完了までの間に、外部のエディターやシェルでWorkspaceのファイルが書き換えられても検出しない。Harness外でのこうした書き換えはTurnの完了判定の対象外とする（#547）。
 
 統合したあと片付けだけに失敗して隔離がquarantinedになった場合（統合したHEADが記録されている）と、Workerの変更をcommitした（WorkerのHEADがある）が統合を記録しないまま隔離がquarantinedになった場合も、完了時には読み直さず統合前の証拠で判定する。Workerの変更をcommitする前に隔離がquarantinedで終わり、実行がfailedまたはcanceledの場合は、その変更はWorkspaceに無いので、そのSagaの検証をLeader Turnの完了条件にしない。統合を記録しないまま隔離が止まったWorkerの変更は、Turnの編集一覧にも、圧縮後にLeaderへ再掲する「このTurnで変えたファイル」にも出さない（残ったworktreeはTeam画面の一覧で分かる）。記録が読めない・Sagaの束縛と一致しない・Turn自身のWorkspace rootを指す場合や、Graph Missionのように実行がまだ再開できる場合は、Workspaceへの書き込みとして扱い、完了条件を開いたままにする（#568）。
 

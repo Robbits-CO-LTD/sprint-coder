@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ComponentProps } from 'react';
 import './live-stage.css';
-import { LiveStage } from './LiveStage';
+import { forgetRefreshAsk, LiveStage, RefreshButton } from './LiveStage';
 import { useAppStore } from '../../store/appStore';
 import { useTeamAutoContinue } from '../ChatSurface/TeamAutoContinueNotice';
 import { usePersistentHistoryEntries } from '../usePersistentHistoryEntries';
-import { buildLiveStage, liveStageInput } from '../../lib/live-stage';
+import { useLiveStage } from '../../lib/use-live-stage';
 import { stageRequest } from '../../lib/live-stage-graph';
 import type { StageNodeResume, StageResumeHow } from '../../lib/live-stage-graph';
-import type { LiveStage as LiveStageState } from '../../lib/live-stage';
 import {
   useReducedStageMotion,
   dismissStage,
@@ -21,7 +20,7 @@ import {
   useStageMotion,
   useStageOverInput,
 } from '../../lib/live-stage-preference';
-import { arrivedText, isLivePhase } from '../../lib/live-stage-view';
+import { arrivedText, crewProgress, isLivePhase } from '../../lib/live-stage-view';
 import { COMPOSER, composerField, watchWriting } from '../../lib/stage-writing';
 import type { WritingWatch } from '../../lib/stage-writing';
 import { trustedPersistentOutcomes } from '../../lib/persistent-outcome';
@@ -37,62 +36,6 @@ import { useTheme } from '../../lib/theme';
 import type { ApprovalSummary } from '../../types/sprint-coder';
 
 const NO_APPROVALS: readonly ApprovalSummary[] = [];
-
-/**
- * The Task's stage, rebuilt only when one of the records it is made from changes.
- *
- * `outline` is for the way in above the conversation, which shows a phase and a few counts. It
- * does not follow the reply as it streams — the Turn's record changes with every piece of text —
- * only the fields that say how the Turn stands, and it leaves each lane's text unread.
- */
-function useLiveStage(
-  taskId: string,
-  outline: boolean,
-  deadlineTurns?: ReadonlySet<string>,
-): LiveStageState {
-  const title = useAppStore((s) => s.tasks.find(({ id }) => id === taskId)?.title);
-  const turn = useAppStore((s) => {
-    const turn = s.turnByTask[taskId];
-    if (!outline || turn === undefined) return turn;
-    return `${turn.turnId}\n${turn.status}\n${turn.stage}\n${turn.startedAt}\n${turn.finishedAt ?? ''}`;
-  });
-  const messages = useAppStore((s) => s.messagesByTask[taskId]);
-  const turnOutcomes = useAppStore((s) => s.turnOutcomesByTask[taskId]);
-  const interrupted = useAppStore((s) => s.interruptedTurnIdsByTask[taskId]);
-  const canceled = useAppStore((s) => s.canceledTurnIdsByTask[taskId]);
-  const failed = useAppStore((s) => s.latestFailedTurnIdByTask[taskId]);
-  const failures = useAppStore((s) => s.turnFailuresByTask[taskId]);
-  const quiet = useAppStore((s) => s.quietTurnByTask[taskId]);
-  const commands = useAppStore((s) => s.commandsByTask[taskId]);
-  const images = useAppStore((s) => s.imagesByTask[taskId]);
-  const fileChanges = useAppStore((s) => s.fileChangesByTask[taskId]);
-  const approvals = useAppStore((s) => s.approvalsByTask[taskId]);
-  const team = useAppStore((s) => s.teamByTask[taskId]);
-  return useMemo(
-    () => buildLiveStage(liveStageInput(useAppStore.getState(), taskId, deadlineTurns), outline),
-    // The store is read whole inside; these are the parts of it the stage is made from.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [
-      taskId,
-      outline,
-      deadlineTurns,
-      title,
-      turn,
-      messages,
-      turnOutcomes,
-      interrupted,
-      canceled,
-      failed,
-      failures,
-      quiet,
-      commands,
-      images,
-      fileChanges,
-      approvals,
-      team,
-    ],
-  );
-}
 
 const NO_TURNS: ReadonlySet<string> = new Set();
 
@@ -223,6 +166,13 @@ function useInputUnderStage(taskId: string): void {
   }, [overInput, taskId]);
 }
 
+/** Once updates arrive again, what 取り直す asked for is over: the next loss starts anew. */
+function useRefreshAskOver(taskId: string, stale: boolean): void {
+  useEffect(() => {
+    if (!stale) forgetRefreshAsk(taskId);
+  }, [taskId, stale]);
+}
+
 function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => void }) {
   const stage = useLiveStage(taskId, false, useDeadlineTurns(taskId));
   useInputUnderStage(taskId);
@@ -245,6 +195,7 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
   const stale = useAppStore((s) => s.teamLoadFailedByTask[taskId] === true);
   const retryTeamUpdates = useAppStore((s) => s.retryTeamUpdates);
   const refresh = useCallback(() => retryTeamUpdates(taskId), [retryTeamUpdates, taskId]);
+  useRefreshAskOver(taskId, stale);
   // The app's own continuation, as the conversation reads it. While a Turn is going on there is
   // nothing to wait for: the conversation shows no notice then either.
   const autoContinue = useTeamAutoContinue(taskId);
@@ -345,6 +296,7 @@ function OpenStage({ taskId, onOpenTeam }: { taskId: string; onOpenTeam: () => v
       onDismissError={dismissError}
       stale={stale}
       onRefresh={refresh}
+      refreshKey={taskId}
       onBack={back}
       onContinue={toComposer}
       onResume={toResume}
@@ -360,6 +312,7 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
   const stage = useLiveStage(taskId, true);
   const stale = useAppStore((s) => s.teamLoadFailedByTask[taskId] === true);
   const retryTeamUpdates = useAppStore((s) => s.retryTeamUpdates);
+  useRefreshAskOver(taskId, stale);
   // Work the app stopped at a limit goes on only when the person says so: tell them here, too.
   const stopped = useAppStore((s) => hasWorkHeldAtLimit(s.teamByTask[taskId]));
   const live = isLivePhase(stage.phase);
@@ -382,10 +335,7 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
   }, [teamWork, taskId, writing]);
 
   if (!live && !stopped) return null;
-  const finished = stage.lanes.filter(
-    ({ role, status }) => role !== 'leader' && status === 'completed',
-  ).length;
-  const workers = stage.lanes.filter(({ role }) => role !== 'leader').length;
+  const crew = crewProgress(stage);
   return (
     <div
       className="stage-entry"
@@ -409,20 +359,18 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
         </b>
         <span>
           {stale ? '最後に届いた時点 · ' : ''}
-          {workers > 0 ? `担当 ${finished} / ${workers} 終了 · ` : ''}
+          {crew === null ? '' : `担当 ${crew.done} / ${crew.total} 終了 · `}
           届いた成果 {arrivedText(stage)}
         </span>
       </span>
       <span className="stage-entry-actions">
         {stale && (
-          <button
-            type="button"
+          <RefreshButton
             className="stage-entry-refresh"
-            data-testid="stage-entry-refresh"
-            onClick={() => retryTeamUpdates(taskId)}
-          >
-            取り直す
-          </button>
+            testId="stage-entry-refresh"
+            onRefresh={() => retryTeamUpdates(taskId)}
+            shareKey={taskId}
+          />
         )}
         <button
           type="button"

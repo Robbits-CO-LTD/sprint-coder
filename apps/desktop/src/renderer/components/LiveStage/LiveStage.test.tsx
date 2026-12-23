@@ -778,6 +778,37 @@ describe('LiveStage', () => {
     expect(container.querySelector('.ls-stats')!.textContent).toContain('変わったファイル3以上');
   });
 
+  it('counts a removed file once, and marks unnamed files that never arrived', () => {
+    const file = (by: string, label: string) => ({
+      id: `file:${by}::${label}`,
+      kind: 'file' as const,
+      label,
+      by,
+      at: t0 + 30 * MINUTE,
+      ok: null,
+      exitCode: null,
+      deleted: true as const,
+    });
+    const running = stage('running', {
+      lanes: [lane('leader', { role: 'leader' }), lane('通知')],
+      artifacts: [file('leader', 'game › old.ts'), file('通知', 'old.ts')],
+    });
+    render({ ...running, counts: { ...running.counts, files: 1 } });
+    expect(container.querySelector('[role="status"]')!.textContent).toContain(
+      '届いた成果 1件（削除したファイル 1件を含む）。',
+    );
+
+    const done = stage('completed', {
+      lanes: [lane('leader', { status: 'completed' }), lane('通知', { status: 'completed' })],
+      artifacts: [file('leader', 'a.ts')],
+      unnamedFiles: [{ by: '通知', count: 2, atLeast: false, unmerged: true }],
+    });
+    render({ ...done, counts: { ...done.counts, files: 1, filesUnmerged: 2 } });
+    expect(
+      [...container.querySelectorAll('.ls-group .ls-more')].map((line) => line.textContent),
+    ).toEqual(['ほか、名前の記録がないファイル 2件（未反映）']);
+  });
+
   it('makes what was made the subject of finished work: files under each lane, images first', () => {
     const file = (by: string, label: string) => ({
       id: `file:${by}::${label}`,
@@ -1270,6 +1301,18 @@ describe('LiveStage at any width', () => {
   });
 });
 
+describe('LiveStage approval card with more fixed parts than room', () => {
+  // Seen at 1182x801 with an approval that offers a whole app: the target had no line left, and
+  // the refusal was drawn over the next card.
+  it('never squeezes what the card says out of sight, and draws nothing outside the card', () => {
+    const css = readFileSync(resolve(__dirname, 'live-stage.css'), 'utf8');
+    expect(css).toMatch(/\.ls-approval \.approval-card \{[^}]*overflow: hidden auto;/u);
+    expect(css).toMatch(
+      /\.approval-card > \.approval-card__body \{[^}]*min-height: calc-size\(max-content, min\(size, \d+px\)\);/u,
+    );
+  });
+});
+
 describe('LiveStage when the updates stop', () => {
   it.each(['running', 'waiting', 'completed', 'failed', 'paused'] as const)(
     'says on the %s stage that it shows what arrived last, and offers to ask again',
@@ -1280,6 +1323,11 @@ describe('LiveStage when the updates stop', () => {
       expect(bar.getAttribute('role')).toBe('alert');
       expect(bar.textContent).toContain('Team の更新が届いていません');
       expect(bar.textContent).toContain('最後に届いた時点');
+      click('[data-testid="live-stage-refresh"]');
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+      // The press is seen to be taken, and a second one while it asks asks nothing more.
+      const refresh = container.querySelector('[data-testid="live-stage-refresh"]')!;
+      expect(refresh.textContent).toBe('取り直しています…');
       click('[data-testid="live-stage-refresh"]');
       expect(onRefresh).toHaveBeenCalledTimes(1);
       // Stopping stays in reach while the stage is not sure of what it shows.
@@ -1367,5 +1415,53 @@ describe('LiveStage images', () => {
     expect(read).toHaveBeenCalledTimes(6);
     expect(stageImageCache.get('t1')).toBeUndefined();
     expect(stageImageCache.get('t6')).toBeDefined();
+  });
+});
+
+describe('LiveStage after a failed Worker was replaced and the work finished', () => {
+  const lanes = (leader: Partial<LiveStageLane> = {}) => [
+    lane('leader', { status: 'completed', endedAt: t0 + 20 * MINUTE, ...leader }),
+    lane('ボス戦担当', { status: 'failed', endedAt: t0 + 5 * MINUTE, redone: { by: '後任' } }),
+    lane('後任', { name: 'ボス戦担当（後任）', status: 'completed', endedAt: t0 + 12 * MINUTE }),
+    lane('演出', { status: 'completed', endedAt: t0 + 9 * MINUTE }),
+  ];
+
+  it('calls the work complete, and says the failure and who made it good', () => {
+    render(stage('completed', { endedAt: t0 + 20 * MINUTE, lanes: lanes() }));
+    expect(container.querySelector('.ls-head .ls-eyebrow')!.textContent).toContain('完了');
+    expect(container.querySelector('[data-testid="live-stage-shortfall"]')).toBeNull();
+    const redone = container.querySelector('[data-testid="live-stage-redone"]')!;
+    expect(redone.textContent).toBe('失敗 1（やり直して完了）：ボス戦担当 → ボス戦担当（後任）');
+    expect(container.querySelector('[role="status"]')!.textContent).toBe(
+      '完了しました。失敗 1（やり直して完了）。',
+    );
+    expect(text()).not.toContain('失敗した担当');
+    expect(text()).not.toContain('2 / 3');
+  });
+
+  it('does not list it as work left when the Turn itself failed', () => {
+    render(stage('failed', { endedAt: t0 + 20 * MINUTE, lanes: lanes({ status: 'failed' }) }));
+    expect(text()).not.toContain('失敗で終わった担当');
+    expect(container.querySelector('[data-testid="live-stage-redone"]')!.textContent).toBe(
+      '失敗 1（やり直して完了）：ボス戦担当 → ボス戦担当（後任）',
+    );
+    // Only the Leader is left: both pieces of the Workers' work finished.
+    expect(container.querySelector('.ls-left')!.textContent).not.toContain('ボス戦担当');
+    expect(text()).toContain('2 / 2');
+  });
+
+  it('counts the work, not the Worker that was replaced, while the rest goes on', () => {
+    render(
+      stage('running', {
+        lanes: [
+          lane('leader'),
+          lane('ボス戦担当', { status: 'failed', redone: { by: '後任' } }),
+          lane('後任', { status: 'completed', endedAt: t0 + 12 * MINUTE }),
+          lane('演出'),
+        ],
+      }),
+    );
+    expect(text()).toContain('1/ 2');
+    expect(container.querySelector('.sg-chip.is-failed')).toBeNull();
   });
 });

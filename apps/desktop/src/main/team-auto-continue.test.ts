@@ -15,6 +15,7 @@ import {
   LOCAL_PROVIDER_TEST_SELECTION,
   localProviderTestConnection,
 } from './provider-connection-test-fixture';
+import { UNVERIFIED_EVIDENCE_PREFIX } from './team-worker-criteria';
 import { TeamAutoContinue } from './team-auto-continue';
 import { DeterministicTeamWorkerRuntime, TeamCoordinator } from './team-coordinator';
 import { RetryableActionRegistry } from './retryable-action';
@@ -92,13 +93,19 @@ type Team = ReturnType<typeof team>;
 const now = () => new Date().toISOString();
 
 /** Leader が作った、実行中の作業 1 件。 */
-function running(persistence: SqlitePersistenceClient, t: Team, index = 0) {
+function running(
+  persistence: SqlitePersistenceClient,
+  t: Team,
+  index = 0,
+  expectedMinutes?: number,
+) {
   const execution = persistence.createTeamExecution({
     teamId: t.teamId,
     assigneeAgentId: t.workerIds[index]!,
     createdByAgentId: t.leaderId,
     instruction: 'Do the slice.',
     accessMode: 'read-only',
+    ...(expectedMinutes === undefined ? {} : { expectedMinutes }),
     now: now(),
   });
   persistence.transitionTeamExecution({
@@ -120,6 +127,13 @@ function streaming(persistence: SqlitePersistenceClient, taskId: string, turnId:
 }
 
 type Work = ReturnType<typeof running>;
+
+/** 見込みの 1 分を過ぎて、まだ動いている作業。 */
+function overdue(persistence: SqlitePersistenceClient, t: Team, index = 0) {
+  const work = running(persistence, t, index, 1);
+  expect(persistence.addTeamExecutionWorkedTime(work.executionId, 61_000, now())).toBe(true);
+  return work;
+}
 
 function settle(
   persistence: SqlitePersistenceClient,
@@ -204,7 +218,6 @@ function routerFor(persistence: SqlitePersistenceClient) {
     'teamSkillResolutionByTurn',
     'resolvedModelByTurn',
     'resolvedProviderByTurn',
-    'commandRefusedTurnByTask',
     'runtimeDiagnosticContextByTurn',
     'pendingProjectMemoriesByTurn',
     'managedWorkerTurn',
@@ -524,6 +537,55 @@ if (runsWithElectronAbi)
           },
         ),
       );
+      streaming(persistence, t.taskId, turnId);
+      h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+      await wait(60_000);
+      expect(wakes(h)).toBe(0);
+    });
+
+    it('team_get_status の要点に入らなかった報告は、処理済みにしない', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence);
+      const { turnId } = persistence.startTurn(t.taskId, 'Teamで進めて', [], true);
+      const h = routerFor(persistence);
+      // 同じ担当の 2 件が続けて終わると、要点に出るのは後の報告だけ。
+      settle(persistence, t, running(persistence, t), 'failed');
+      settle(persistence, t, running(persistence, t));
+      toolResultDelivered(
+        await executeTeamTool(
+          h.coordinator,
+          t.taskId,
+          'team_get_status',
+          {},
+          { onOutcomesSurfaced: (seqs) => h.auto.noteSurfaced(turnId, seqs) },
+        ),
+      );
+      streaming(persistence, t.taskId, turnId);
+      h.router.finishAndAdvance(t.taskId, turnId, 'completed');
+      expect(persistence.getLeaderHandledMessageSeq(t.taskId)).toBe(0);
+      await wait();
+      expect(wakes(h)).toBe(1);
+    });
+
+    it('1 件ずつ終わるたびに team_get_status で見ていれば、全部を処理済みにする', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence);
+      const { turnId } = persistence.startTurn(t.taskId, 'Teamで進めて', [], true);
+      const h = routerFor(persistence);
+      for (const to of ['failed', 'completed'] as const) {
+        settle(persistence, t, running(persistence, t), to);
+        toolResultDelivered(
+          await executeTeamTool(
+            h.coordinator,
+            t.taskId,
+            'team_get_status',
+            {},
+            { onOutcomesSurfaced: (seqs) => h.auto.noteSurfaced(turnId, seqs) },
+          ),
+        );
+      }
       streaming(persistence, t.taskId, turnId);
       h.router.finishAndAdvance(t.taskId, turnId, 'completed');
       await wait(60_000);
@@ -1454,6 +1516,20 @@ if (runsWithElectronAbi)
         },
       );
 
+      it('見込みを過ぎた作業があっても、Goal は担当を待ち、回数を使わない', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = overdue(persistence, t);
+        finishGoalTurn(h, t, turnId);
+        await wait(120_000);
+        expect(wakes(h)).toBe(0);
+        expect(h.auto.state(t.taskId).view).toBe('waiting');
+        expect(goalRow(persistence, t.taskId).goal_auto_turns).toBe(0);
+        settle(persistence, t, work);
+        h.auto.refresh(t.taskId);
+        await wait();
+        expect(wakes(h)).toBe(1);
+      });
+
       it('続きの Turn には、片付いた作業の案内と Team の道具が渡る', async () => {
         const { persistence, t, h, turnId } = start();
         const work = running(persistence, t);
@@ -1470,6 +1546,65 @@ if (runsWithElectronAbi)
         const guidance = fragments.find(({ id }) => id.startsWith('team-auto-continue:'));
         expect(guidance?.content).toContain(work.executionId);
         expect(guidance?.content).not.toContain(REPORT_BODY);
+      });
+
+      it('未確認の条件は、報告を読んだ後の続きの Turn にも渡り、利用者が次に話すまで残る', async () => {
+        const { persistence, t, h, turnId } = start();
+        const work = running(persistence, t);
+        const message = persistence.createTeamMessage({
+          teamId: t.teamId,
+          sourceAgentId: t.leaderId,
+          targetAgentId: work.workerId,
+          content: 'Do the slice.',
+          executionId: work.executionId,
+        });
+        const criterion = '秘密ではない条件の本文YYY';
+        const teamTask = persistence.createTeamTask({
+          teamId: t.teamId,
+          messageId: message.id,
+          assigneeAgentId: work.workerId,
+          createdByAgentId: t.leaderId,
+          description: 'Do the slice.',
+          doneCriteria: [criterion],
+          now: now(),
+        });
+        persistence.transitionTeamTask(teamTask.id, 'running', now());
+        const doneEvidence = [{ criterion, evidence: `${UNVERIFIED_EVIDENCE_PREFIX}node --check` }];
+        persistence.completeTeamTaskWithReport({
+          teamTaskId: teamTask.id,
+          agentId: work.workerId,
+          report: {
+            status: 'completed',
+            summary: 'done',
+            findings: [],
+            changedFiles: [],
+            artifacts: [],
+            verification: [],
+            risks: [],
+            nextActions: [],
+            doneEvidence,
+          },
+          doneEvidence,
+          now: now(),
+        });
+        settle(persistence, t, work);
+        finishGoalTurn(h, t, turnId);
+        const guidance = () =>
+          persistence
+            .prepareContext(t.taskId, persistence.getActiveTurnId(t.taskId)!)
+            .fragments.find((fragment) => fragment.id.startsWith('team-auto-continue:'))?.content;
+        const line = `- ${work.executionId}: 未確認 1件`;
+        expect(guidance()).toContain(line);
+        expect(guidance()).not.toContain(criterion);
+        // 報告は処理済みになっても、確かめたかどうかは残る。
+        persistence.markLeaderHandledTeamOutcomes(
+          t.taskId,
+          persistence.getLatestTeamSeqs(t.taskId),
+        );
+        finishGoalTurn(h, t, persistence.getActiveTurnId(t.taskId)!, 2);
+        await wait();
+        expect(guidance()).toContain(line);
+        expect(guidance()).not.toContain(`- ${work.executionId}: completed`);
       });
 
       it('動いている担当がいなければ、今までどおりすぐ続ける', () => {
@@ -2066,6 +2201,49 @@ if (runsWithElectronAbi)
         action: 'continue',
       } as never);
       expect(wakes(h)).toBe(2);
+    });
+
+    it('見込みの超過を知らせる Turn が失敗しても、作業が片付いた後のまとめは始まる', async () => {
+      fakeTimers();
+      const persistence = openPersistence();
+      const t = team(persistence);
+      userTurn(persistence, t.taskId);
+      const work = overdue(persistence, t);
+      const h = routerFor(persistence);
+      h.auto.refresh(t.taskId);
+      await wait();
+      expect(wakes(h)).toBe(1);
+      h.router.finishAndAdvance(t.taskId, persistence.getActiveTurnId(t.taskId)!, 'failed');
+      await wait(120_000);
+      expect(wakes(h)).toBe(1);
+      expect(savedHold(persistence, t)).toBeNull();
+      settle(persistence, t, work);
+      h.auto.refresh(t.taskId);
+      await wait();
+      expect(wakes(h)).toBe(2);
+    });
+
+    it('見込みの超過の知らせは 4 回までで、片付いた後のまとめの回数を減らさない', () => {
+      const persistence = openPersistence();
+      const t = team(persistence, 6);
+      userTurn(persistence, t.taskId);
+      const works = [];
+      for (let index = 0; index < 6; index += 1) {
+        const work = overdue(persistence, t, index);
+        works.push(work);
+        const { started } = persistence.claimTeamWake(t.taskId);
+        expect(started !== null, String(index)).toBe(index < 4);
+        if (started === null) continue;
+        // 案内に載るのは、この Turn で初めて知らせる作業だけ。
+        const guidance = persistence
+          .prepareContext(t.taskId, started.turnId)
+          .fragments.find(({ id }) => id.startsWith('team-auto-continue:'))!.content;
+        expect(guidance).toContain('見込みより長くかかっている作業: 1件');
+        expect(guidance).toContain(work.executionId);
+        end(persistence, t.taskId, started.turnId, 'completed');
+      }
+      for (const work of works) settle(persistence, t, work, 'failed');
+      expect(persistence.claimTeamWake(t.taskId).started).not.toBeNull();
     });
 
     it('8a. 完了した作業が増えない自動の Turn が 2 回続いたら止まり、発言で戻る', () => {

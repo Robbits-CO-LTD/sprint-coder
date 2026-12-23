@@ -4,6 +4,7 @@ import {
   type TurnFailureReason,
 } from '@sprint-coder/contracts';
 import type { useAppStore } from '../store/appStore';
+import { abbreviateHomePathsIn, abbreviateHomePathsInArgument } from './home-path';
 import { shellLineOf } from '../store/command-projection';
 import type { TurnRuntimeState } from '../store/task-turn-projection';
 import type {
@@ -19,9 +20,11 @@ import type {
   WorkerSummary,
 } from '../types/sprint-coder';
 import {
+  distinctFiles,
   executionFiles,
   leaderFiles,
   loggedFiles,
+  logPath,
   removedInLog,
   type ListedFiles,
   type StageFile,
@@ -37,14 +40,13 @@ import {
   uniqueById,
 } from './live-stage-records';
 import { WORKER_ACTIVITY_LOG_LIMIT } from '../../worker-activity-log-limit';
-import { normalizeWorkspaceDisplayRelativePath } from '../../workspace-display-path';
 import { STAGE_LABEL, runningAnnouncement } from './stages';
 import {
   executionWorkPhase,
   isTerminalExecutionState,
   latestExecutionForWorker,
 } from './team-execution-display';
-import { workStepLabel, workerGlance, workerThread } from './worker-thread';
+import { finalReportLine, workStepLabel, workerGlance, workerThread } from './worker-thread';
 
 // The state the live stage draws, assembled from what the store already holds. Everything here is a
 // recorded fact: a value no record carries is null, never an estimate, and there is deliberately no
@@ -63,6 +65,102 @@ export const LEADER_LANE_ID = 'leader';
  * That is all the record says of such a Turn: it was begun for the results the Workers left.
  */
 export const FOLLOW_UP_TEXT = '担当の結果を受けて、続きを進めています';
+
+/** What a job says while it is at work once more, until its Worker says something itself. */
+export const AGAIN_TEXT = {
+  automatic_retry: '自動でやり直しています',
+  manual_resume: '続きから進めています',
+} as const;
+
+/** Whether the job was begun once more: by the app after a failure, or by a person from where it stopped. */
+export function begunAgain(
+  execution: Pick<TeamExecutionSummary, 'attemptStartReason'> | null | undefined,
+): keyof typeof AGAIN_TEXT | null {
+  const reason = execution?.attemptStartReason;
+  return reason === 'automatic_retry' || reason === 'manual_resume' ? reason : null;
+}
+
+/** How much of a request Main puts in `instructionPreview`, the 「…」 of a longer one included. */
+const PREVIEW_CHARS = 500;
+
+function reportFailed(content: string): boolean {
+  try {
+    return (JSON.parse(content) as { status?: unknown }).status === 'failed';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether what the Worker is said to be doing is still what it was asked. As a try begins the app
+ * puts the request there, as the last paragraphs behind what it adds itself; the Worker's own
+ * doing takes its place once it does something, and may well name the words of a short request.
+ */
+function saysTheRequest(activity: string | null, execution: TeamExecutionSummary | null): boolean {
+  if (activity === null || execution === null) return false;
+  const asked = execution.instructionPreview;
+  if (asked.trim() === '') return false;
+  const said = `\n\n${activity}`;
+  // A long request is recorded here by its beginning only.
+  return (
+    said.endsWith(`\n\n${asked}`) ||
+    (asked.length >= PREVIEW_CHARS &&
+      asked.endsWith('…') &&
+      said.includes(`\n\n${asked.slice(0, -1)}`))
+  );
+}
+
+/**
+ * The line of the report that closed the Worker's work: its newest message, the work-log steps
+ * aside. Null when something was asked of it since, or it reported nothing.
+ */
+function lastReport(workerId: string, thread: ReturnType<typeof workerThread>): string | null {
+  const newest = thread.filter((item) => item.kind === 'message').at(-1);
+  return newest?.kind === 'message' && newest.message.sourceAgentId === workerId
+    ? finalReportLine(newest.message.content)
+    : null;
+}
+
+/**
+ * What a Worker's lane says it is doing. A Worker at work again has said nothing yet in this try:
+ * what stands there is the request itself, or its newest record is the report of the try before.
+ * A failure reported then is not shown beside work that is going on now, where it reads as this
+ * try having failed.
+ */
+function laneLine(
+  worker: WorkerSummary,
+  thread: ReturnType<typeof workerThread>,
+  execution: TeamExecutionSummary | null,
+  status: LiveStageLane['status'],
+): string | null {
+  // Work that is over says what was reported of it, not the last thing done on the way.
+  if (status === 'completed' || status === 'failed' || status === 'stopped') {
+    const report = lastReport(worker.id, thread);
+    if (report !== null) return report;
+  }
+  const line = workerGlance(worker, thread, execution).line || null;
+  const again = begunAgain(execution);
+  if (
+    again !== null &&
+    status === 'running' &&
+    worker.quietSinceMs === undefined &&
+    saysTheRequest(worker.currentActivity, execution)
+  )
+    return AGAIN_TEXT[again];
+  const newest = thread.at(-1);
+  if (
+    line === null ||
+    status !== 'running' ||
+    newest?.kind !== 'message' ||
+    newest.message.sourceAgentId !== worker.id ||
+    worker.currentActivity !== null ||
+    worker.liveOutput.trim() !== '' ||
+    worker.quietSinceMs !== undefined
+  )
+    return line;
+  if (again === null && !reportFailed(newest.message.content)) return line;
+  return again === null ? null : AGAIN_TEXT[again];
+}
 
 /**
  * `running` and `waiting` are work going on. `paused` is work that only moves again when a person
@@ -106,11 +204,18 @@ export type LiveStageLane = {
    * ended, and is neither a failure nor the whole of the work.
    */
   partial?: true;
+  /** On a `completed` lane, how many done criteria its Worker had no tool to check. */
+  unverified?: number;
   /**
    * Set on a `waiting` lane whose job cannot begin as the plan stands: a job it waits for, or one
    * further back, failed or was canceled (`blockedExecutions`). It waits for no turn of its own.
    */
   blocked?: true;
+  /**
+   * Set on a `failed` lane whose goal a Worker hired afterwards finished (`redoneWorkers`): `by`
+   * is that Worker's lane. The lane stays `failed`: this only says its work is not left undone.
+   */
+  redone?: { by: string };
   /** May precede the stage's own start: a Worker resumed from earlier work. */
   startedAt: number | null;
   /** Null while unfinished, and also when it finished at an unrecorded time: read `status`. */
@@ -137,6 +242,11 @@ export type LiveStageArtifact = {
   exitCode: number | null;
   /** Set on a file that was there before the work, and that the work removed. */
   deleted?: true;
+  /**
+   * Set on a Worker's file that the records say never reached the workspace: its job failed or was
+   * canceled, and its separate copy was kept without being taken in.
+   */
+  unmerged?: true;
 };
 
 export type LiveStageApproval = {
@@ -162,8 +272,15 @@ export type LiveStageCounts = {
   /** Assignments handed to Workers, and how many of them completed. 0 without a Team. */
   assignments: number;
   assignmentsCompleted: number;
-  /** The changed files, those only counted (`unnamedFiles`) included. */
+  /**
+   * The changed files, those only counted (`unnamedFiles`) included. A file that several lanes
+   * changed counts once, and one that never reached the workspace (`unmerged`) not at all.
+   */
   files: number;
+  /** Set where counted files of one lane may be another's: `files` is then the certain least. */
+  filesAtLeast?: true;
+  /** Changed files left out of `files` because they never reached the workspace. */
+  filesUnmerged?: number;
   checks: number;
   checksPassed: number;
   checksFailed: number;
@@ -195,7 +312,7 @@ export type LiveStage = {
   lanes: LiveStageLane[];
   artifacts: LiveStageArtifact[];
   /** By lane, the changed files its record counts without naming. No artifact stands for them. */
-  unnamedFiles: ({ by: string } & UnnamedFiles)[];
+  unnamedFiles: ({ by: string; unmerged?: true } & UnnamedFiles)[];
   approvals: LiveStageApproval[];
   counts: LiveStageCounts;
 };
@@ -352,6 +469,10 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
     const recorded = stuck && standing === 'completed' ? ('waiting' as const) : standing;
     const status =
       recorded === 'running' && waitingLanes.has(worker.id) ? ('waiting' as const) : recorded;
+    const unverified = own.reduce(
+      (total, { unverifiedCriteria }) => total + (unverifiedCriteria?.length ?? 0),
+      0,
+    );
     const activities = activitiesByWorker.get(worker.id) ?? [];
     const stoppedAt = workerStoppedAt(worker, activities);
     const startedAt = min([
@@ -374,6 +495,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       model: worker.requestedModel,
       status,
       ...(status === 'completed' && direct?.answer?.status === 'partial' ? { partial: true } : {}),
+      ...(status === 'completed' && unverified > 0 ? { unverified } : {}),
       ...(status === 'waiting' && stuck ? { blocked: true } : {}),
       startedAt,
       endedAt: !hasEnded(status)
@@ -388,11 +510,12 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
           ),
       latest: outline
         ? null
-        : workerGlance(
+        : laneLine(
             worker,
             workerThread(messagesByWorker.get(worker.id) ?? [], worker.activityLog ?? []),
             execution,
-          ).line || null,
+            status,
+          ),
       quietSince:
         (status === 'running' || status === 'waiting') && worker.quietSinceMs !== undefined
           ? worker.quietSinceMs
@@ -439,7 +562,15 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
     input.turn !== undefined && input.turn.turnId === current?.id && !isLive(input.turn)
       ? notBefore(epoch(input.turn.finishedAt), leaderStart)
       : null;
-  const lanes = built.map(({ lane }) => lane);
+  const redone = redoneWorkers(
+    laneWorkers,
+    executionsByWorker,
+    new Map(built.map(({ lane }) => [lane.id, lane])),
+  );
+  const lanes = built.map(({ lane }) => {
+    const by = redone.get(lane.id);
+    return by === undefined ? lane : { ...lane, redone: { by } };
+  });
   if (current !== undefined || lanes.length > 0)
     lanes.unshift({
       id: LEADER_LANE_ID,
@@ -519,9 +650,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       stopped: laneCount('stopped'),
       assignments: assignments.length,
       assignmentsCompleted: assignments.filter(({ state }) => state === 'completed').length,
-      files:
-        artifacts.filter(({ kind }) => kind === 'file').length +
-        unnamedFiles.reduce((sum, { count }) => sum + count, 0),
+      ...fileCounts(artifacts, unnamedFiles),
       checks: checks.length,
       checksPassed: checks.filter(({ ok }) => ok === true).length,
       checksFailed: checks.filter(({ ok }) => ok === false).length,
@@ -726,6 +855,109 @@ function workerStatus(
   return executionStatus(execution, parked);
 }
 
+/**
+ * A note in brackets at the end of a goal that says only that the job was given again. The whole
+ * note has to be such words: one that also narrows the job (「後任は当たり判定を除く」) stays part
+ * of the goal.
+ */
+const REPLACEMENT_NOTE =
+  /\s*[（(]\s*(?:(?:(?:前任|前の担当)者?(?:の|が)?)?(?:失敗|停止|中断)?(?:した|による|により|に伴う|のため)?の?(?:後任|交代|引き継ぎ|やり直し|出し直し|再割り当て)|(?:replacement|retry|redo)(?: (?:for|of|after) (?:the |a )?(?:failed|previous) (?:worker|attempt|job))?)\s*[）)]$/iu;
+
+/**
+ * Whether two jobs were given in the same words. A preview that was cut short does not tell: the
+ * words after the cut may differ.
+ */
+function sameInstruction(a: TeamExecutionSummary, b: TeamExecutionSummary): boolean {
+  return (
+    a.id === b.id ||
+    (a.instructionPreview === b.instructionPreview && !a.instructionPreview.endsWith('…'))
+  );
+}
+
+/**
+ * The failed Workers whose work a later Worker finished, each with the Worker that finished it.
+ *
+ * Nothing on record names a replacement, so this reads only what the records do hold, and all of
+ * it has to be there: the Worker did nothing but fail at the one job it had, at a recorded time;
+ * after that time the one that had hired it hired another Worker with the same goal, word for word
+ * but for a note on the replacement itself; the one that had given the failed job gave that Worker
+ * a job after the failure, with leave to write if the failed job had it; and that job finished,
+ * whole. A replacement that failed as well is followed to its own. One Worker stands for one
+ * failure: two that failed at the same goal are not both made good by a single later one.
+ * Anything less leaves the failure as it is: a goal that only resembles it, or is a part of it, is
+ * not read.
+ */
+export function redoneWorkers(
+  workers: readonly WorkerSummary[],
+  executionsByWorker: ReadonlyMap<string, readonly TeamExecutionSummary[]>,
+  standing: ReadonlyMap<string, Pick<LiveStageLane, 'status' | 'partial'>>,
+): Map<string, string> {
+  const goalOf = ({ objective }: WorkerSummary) =>
+    objective?.trim().replace(REPLACEMENT_NOTE, '').trim() ?? '';
+  const failures = workers
+    .flatMap((worker) => {
+      if (standing.get(worker.id)?.status !== 'failed' || worker.parentAgentId === null) return [];
+      const own = executionsByWorker.get(worker.id) ?? [];
+      const job = latestExecutionForWorker(own, worker.id);
+      const at = epoch(job?.completedAt ?? null);
+      const goal = goalOf(worker);
+      // Of a Worker that had other jobs too, the goal does not say which of them failed.
+      const onlyThis = own.every(
+        (one) => one.state === 'failed' && job !== null && sameInstruction(one, job),
+      );
+      return job === null || at === null || goal === '' || !onlyThis
+        ? []
+        : [{ worker, job, at, goal }];
+    })
+    .sort((a, b) => a.at - b.at);
+  const taken = new Set<string>();
+  const next = new Map<string, { id: string; finished: boolean }>();
+  for (const { worker, job, at, goal } of failures) {
+    let found: { id: string; hiredAt: number; finished: boolean } | null = null;
+    for (const later of workers) {
+      const hiredAt = epoch(later.createdAt);
+      if (
+        taken.has(later.id) ||
+        later.id === worker.id ||
+        later.parentAgentId !== worker.parentAgentId ||
+        hiredAt === null ||
+        hiredAt <= at ||
+        (found !== null && found.hiredAt <= hiredAt) ||
+        goalOf(later) !== goal
+      )
+        continue;
+      const again = (executionsByWorker.get(later.id) ?? []).filter(
+        ({ createdByAgentId, assignedAt, accessMode }) =>
+          createdByAgentId === job.createdByAgentId &&
+          (epoch(assignedAt) ?? 0) > at &&
+          (job.accessMode === 'read-only' || accessMode === job.accessMode),
+      );
+      if (again.length === 0) continue;
+      const lane = standing.get(later.id);
+      found = {
+        id: later.id,
+        hiredAt,
+        finished:
+          lane?.status === 'completed' &&
+          lane.partial !== true &&
+          again.some(({ state }) => state === 'completed'),
+      };
+    }
+    if (found === null) continue;
+    taken.add(found.id);
+    next.set(worker.id, found);
+  }
+  const redone = new Map<string, string>();
+  for (const { worker } of failures) {
+    let heir = next.get(worker.id);
+    // Each was hired after the one before had failed, so this ends; the count is for bad records.
+    for (let step = 0; heir !== undefined && !heir.finished && step < workers.length; step += 1)
+      heir = next.get(heir.id);
+    if (heir?.finished === true) redone.set(worker.id, heir.id);
+  }
+  return redone;
+}
+
 function stagePhase(
   leader: LiveStageLaneStatus | null,
   workers: readonly { status: LiveStageLaneStatus | null; unfinished: boolean }[],
@@ -835,8 +1067,9 @@ function stageArtifacts(
 ): Pick<LiveStage, 'artifacts' | 'unnamedFiles'> {
   const files: LiveStageArtifact[] = [];
   const unnamedFiles: LiveStage['unnamedFiles'] = [];
-  const addFile = (by: string, { key, label, deleted, at }: StageFile) =>
+  const addFile = (by: string, { key, label, deleted, at }: StageFile, unmerged = false) =>
     files.push({
+      ...(unmerged ? { unmerged: true } : {}),
       id: stageFileId(by, key),
       kind: 'file',
       label,
@@ -857,6 +1090,8 @@ function stageArtifacts(
     const listed = new Map<string, StageFile>();
     const collected: TeamExecutionSummary[] = [];
     const paths = new Set<string>();
+    // By file, whether every job that lists it kept it out of the workspace.
+    const keptOut = new Map<string, boolean>();
     for (const execution of own) {
       const files = executionFiles(execution);
       if (files.length > 0) collected.push(execution);
@@ -864,10 +1099,11 @@ function stageArtifacts(
         listed.delete(key);
         const at = epoch(execution.completedAt);
         listed.set(key, { key, label, deleted: removed.has(inRoot), at });
+        keptOut.set(key, (keptOut.get(key) ?? true) && neverTakenIn(execution, key));
         paths.add(logPath(inRoot));
       }
     }
-    for (const file of listed.values()) addFile(worker.id, file);
+    for (const file of listed.values()) addFile(worker.id, file, keptOut.get(file.key) === true);
     // Until a job's result is collected, the Worker's work log is the only record of its files.
     // Each job is read by its own record: the log speaks for the jobs that have no result yet.
     if (collected.length > 0 && collected.length === own.length) continue;
@@ -875,9 +1111,16 @@ function stageArtifacts(
       collected.length === 0
         ? loggedFiles(worker, own, inWindow)
         : uncollectedFiles(worker, own, collected, { count: listed.size, paths }, inWindow);
-    for (const file of logged.files) addFile(worker.id, file);
+    // What the log adds is of the jobs with no result: only their records say where it went.
+    const pending = own.filter((job) => !collected.includes(job));
+    const logKeptOut = pending.length > 0 && pending.every((job) => neverTakenIn(job));
+    for (const file of logged.files) addFile(worker.id, file, logKeptOut);
     if (logged.unnamed.count > 0 || logged.unnamed.atLeast)
-      unnamedFiles.push({ by: worker.id, ...logged.unnamed });
+      unnamedFiles.push({
+        by: worker.id,
+        ...logged.unnamed,
+        ...(logKeptOut ? { unmerged: true as const } : {}),
+      });
   }
 
   // A Worker's command is recorded under the Leader's Turn without its name, so with Workers on
@@ -927,9 +1170,51 @@ function stageArtifacts(
   };
 }
 
-/** A path as the work log's steps are keyed by it. */
-function logPath(path: string): string {
-  return normalizeWorkspaceDisplayRelativePath(path, 'win32') ?? path;
+/**
+ * Whether the records say that what a job wrote never reached the workspace: it ended without
+ * completing, and its separate copy is kept with nothing integrated. With `fileKey`, only the
+ * repository of that file is asked. Anything the records do not say this of is not claimed.
+ */
+function neverTakenIn({ state, isolation }: TeamExecutionSummary, fileKey?: string): boolean {
+  if (state !== 'failed' && state !== 'canceled') return false;
+  const repositories = (isolation?.repositories ?? []).filter(
+    ({ repoPath }) => fileKey === undefined || fileKey.startsWith(`${repoPath}:`),
+  );
+  return (
+    repositories.length > 0 &&
+    repositories.every(
+      (repository) => repository.integratedHead === null && repository.state === 'quarantined',
+    )
+  );
+}
+
+/** The totals of the changed files, over all lanes. */
+function fileCounts(
+  artifacts: readonly LiveStageArtifact[],
+  unnamedFiles: LiveStage['unnamedFiles'],
+): Pick<LiveStageCounts, 'files' | 'filesAtLeast' | 'filesUnmerged'> {
+  const all = artifacts.filter(({ kind }) => kind === 'file');
+  const taken = all.filter(({ unmerged }) => unmerged !== true);
+  const named = distinctFiles(taken);
+  const counted = unnamedFiles.filter(({ unmerged }) => unmerged !== true);
+  const sum = named + counted.reduce((total, { count }) => total + count, 0);
+  // The files one lane only counts can be files another lane names or counts: what is certain is
+  // the most any single lane accounts for, or all the names.
+  const files = Math.max(
+    named,
+    ...counted.map(
+      ({ by, count }) => count + distinctFiles(taken.filter((item) => item.by === by)),
+    ),
+  );
+  const unmerged =
+    distinctFiles(all) -
+    named +
+    unnamedFiles.reduce((total, item) => total + (item.unmerged ? item.count : 0), 0);
+  return {
+    files,
+    ...(files < sum ? { filesAtLeast: true } : {}),
+    ...(unmerged > 0 ? { filesUnmerged: unmerged } : {}),
+  };
 }
 
 /**
@@ -989,8 +1274,12 @@ const COMMAND_LABEL_CHARS = 160;
 function commandLabel({ executable, argv }: CommandSummary): string {
   const line =
     shellLineOf(executable, argv) ??
-    [executable.split(/[\\/]/u).at(-1) ?? executable, ...argv].join(' ');
-  const text = line
+    [executable.split(/[\\/]/u).at(-1) ?? executable, ...argv]
+      .map((part) => abbreviateHomePathsInArgument(part.slice(0, COMMAND_LABEL_CHARS * 6)))
+      .join(' ');
+  // The person's home folder is not shown: it names them. Shortened before the cut, so that the
+  // cut cannot leave half of it behind.
+  const text = abbreviateHomePathsIn(line.slice(0, COMMAND_LABEL_CHARS * 6))
     .slice(0, COMMAND_LABEL_CHARS * 2)
     .replace(/\s+/gu, ' ')
     .trim();

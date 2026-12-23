@@ -641,4 +641,34 @@ describe('LiveStageHost', () => {
     expect(find('stage-entry-refresh')).toBeNull();
     expect(find('stage-entry')!.textContent).toContain('作業が進んでいます');
   });
+
+  it('keeps one press of 取り直す through the way in and the stage, and offers it again later', () => {
+    vi.useFakeTimers();
+    try {
+      const retryTeamUpdates = vi.fn();
+      useAppStore.setState({ retryTeamUpdates, teamLoadFailedByTask: { [taskId]: true } });
+      act(() => root.render(<Harness />));
+      act(() => find('stage-entry-refresh')!.click());
+      expect(retryTeamUpdates).toHaveBeenCalledTimes(1);
+
+      // The stage opened right after: its button knows that the asking is going on.
+      act(() => find('stage-entry-open')!.click());
+      expect(find('live-stage-refresh')!.textContent).toBe('取り直しています…');
+      act(() => find('live-stage-refresh')!.click());
+      expect(retryTeamUpdates).toHaveBeenCalledTimes(1);
+
+      // Still unanswered a while after the first press, it can be asked once more.
+      act(() => vi.advanceTimersByTime(4_000));
+      expect(find('live-stage-refresh')!.textContent).toBe('もう一度取り直す');
+      act(() => find('live-stage-refresh')!.click());
+      expect(retryTeamUpdates).toHaveBeenCalledTimes(2);
+
+      // Updates came back and stopped again: nothing is left of the asking before.
+      act(() => useAppStore.setState({ teamLoadFailedByTask: { [taskId]: false } }));
+      act(() => useAppStore.setState({ teamLoadFailedByTask: { [taskId]: true } }));
+      expect(find('live-stage-refresh')!.textContent).toBe('取り直す');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
