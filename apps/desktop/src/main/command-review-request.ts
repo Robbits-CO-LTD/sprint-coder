@@ -15,6 +15,8 @@ type Operation = Readonly<{
   within?: RegExp;
   /** It is done on this computer: ending before what leaves it does not take it back. */
   local?: true;
+  /** Its verbs, where Main cannot tell which place a command goes to. */
+  placeUnseen?: RegExp;
 }>;
 
 /** As many messages as Main reads. With more, an older one that takes something back may be missing. */
@@ -96,6 +98,7 @@ const OPERATIONS = {
   },
   deploy: {
     is: 'deploy this project, or change what runs on a server or in the cloud',
+    placeUnseen: either(RELEASES, PUSHES),
     words: either(
       RELEASES,
       PUSHES,
@@ -383,10 +386,18 @@ const ASKED_EN =
 const NARROWED_AFTER =
   /^\w*(?:\s+(?:it|this|that|them|anything|changes|directly|straight))*\s+to\s+(?:the\s+)?(?:main|master|develop|dev|staging|production|trunk)(?:\s+branch)?[\s.!]*$/u;
 
-type Said = 'forbids' | 'narrowly' | 'requests' | null;
+const TO_A_PLACE = /^\w*(?:\s+(?:it|this|that|them|anything|changes|directly|straight))*\s+to\s/u;
+
+type Said = 'forbids' | 'narrowly' | 'to a place' | 'requests' | null;
 
 /** Whether this clause says no to the operation, asks for it, or neither. */
-function readClause(clause: string, { words, self = words }: Operation): Said {
+function readClause(clause: string, operation: Operation, verbs?: RegExp): Said {
+  const { words, self = verbs ?? words, placeUnseen } = operation;
+  if (placeUnseen && !verbs) {
+    // By its verbs first: `本番` is a word for it, and the place in `本番には deploy しないで`.
+    const said = readClause(clause, operation, placeUnseen);
+    if (said === 'narrowly' || said === 'to a place') return said;
+  }
   const line = clause.replace(GOES_ON_WITHOUT_STOP, ' ').replace(NOT_A_PROHIBITION, ' ');
   let requested = false;
   for (const { 0: word, index } of line.matchAll(new RegExp(self.source, 'gu'))) {
@@ -414,8 +425,8 @@ function readClause(clause: string, { words, self = words }: Operation): Said {
       )
     ) {
       const lead = before.replace(NARROWS_NOTHING, '');
-      if (NARROWED.test(lead) || (reaches && NARROWED_AFTER.test(after)))
-        return requested ? 'requests' : 'narrowly';
+      if (NARROWED.test(lead)) return requested ? 'requests' : 'narrowly';
+      if (reaches && (placeUnseen ? TO_A_PLACE : NARROWED_AFTER).test(after)) return 'to a place';
       return 'forbids';
     }
     requested ||=
@@ -456,6 +467,20 @@ function readMessage(text: string, operation: Operation): { at: number; said: Sa
   return read;
 }
 
+/** What names a place in a clause, without what any clause may say of one. */
+const placesIn = (clause: string, verbs: RegExp): string[] =>
+  (
+    normal(clause).match(
+      /[\p{Script=Han}ー々]+|\p{Script=Katakana}[\p{Script=Katakana}ー]*|[\w./-]{3,}/gu,
+    ) ?? []
+  ).filter(
+    (word) =>
+      !verbs.test(word) &&
+      !/^(?:the|now|then|and|but|for|not|please|just|can|you|lets?|yes|don|this|that|branch|server|site|env\w*|環境|枝|今|後|前|回|度|作業|時|側|方|絶対|出|上|サーバー?|ブランチ|サイト)$/u.test(
+        word,
+      ),
+  );
+
 /**
  * Whether the words forbid it: by a prohibition anywhere that no later request takes back, or
  * because the clauses the quote is in only say no to it.
@@ -467,6 +492,8 @@ function forbidden(
   quoted: Readonly<{ message: number; from: number; to: number }>,
 ): boolean {
   let stands = false;
+  /** Prohibitions on one place, where nothing tells which place the command goes to. */
+  let held: string[] = [];
   const own: Said[] = [];
   said.forEach(({ text }, message) => {
     for (const read of readMessage(text, operation)) {
@@ -479,13 +506,20 @@ function forbidden(
       )
         own.push(read.said);
       if (read.said === 'forbids') stands = true;
-      else if (read.said === 'narrowly' && target !== undefined && names(clause, target))
-        stands = true;
-      else if (read.said === 'requests') stands = false;
+      else if (read.said === 'narrowly' || read.said === 'to a place') {
+        if (operation.placeUnseen) held.push(clause);
+        else if (target === undefined) stands ||= read.said === 'to a place';
+        else stands ||= names(clause, target);
+      } else if (read.said === 'requests') {
+        stands = false;
+        // `staging に deploy して` takes back no word on production.
+        const places = operation.placeUnseen ? placesIn(clause, operation.placeUnseen) : [];
+        held = held.filter((no) => !places.some((place) => names(no, place)));
+      }
     }
   });
-  const no = own.some((read) => read === 'forbids' || read === 'narrowly');
-  return stands || (no && !own.includes('requests'));
+  const no = own.some((read) => read !== null && read !== 'requests');
+  return stands || held.length > 0 || (no && !own.includes('requests'));
 }
 
 /**

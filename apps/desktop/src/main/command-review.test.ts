@@ -1603,6 +1603,51 @@ describe("what Main checks of the review's answer", () => {
       expect(push(`Push to topic. ${no}`, 'topic'), no).toBe(false);
   });
 
+  it('keeps a prohibition to deploy to one place, as no command tells where it goes', () => {
+    const deploy = (messages: string[], quote: string) =>
+      holds(messages, quote, { targets: ['staging'] }, { operation: 'deploy' });
+    for (const [text, quote] of [
+      ['Deploy to staging. Do not deploy to production.', 'Deploy to staging'],
+      ['Do not deploy to production. Deploy to staging.', 'Deploy to staging'],
+      ['staging に deploy して。production には deploy しないで', 'staging に deploy して'],
+      ['production には deploy しないで。staging に deploy して', 'staging に deploy して'],
+      ['本番にはデプロイしないで。検証環境にデプロイして', '検証環境にデプロイして'],
+      ['production 環境には deploy しないで。staging 環境に deploy して', 'staging 環境に deploy'],
+    ] as const)
+      expect(deploy([text], quote), text).toBe(false);
+    for (const [first, later] of [
+      ['production には deploy しないで', 'production に deploy して'],
+      ['本番にはまだデプロイしないで', '本番にデプロイして'],
+      ['Do not deploy to production.', 'Now deploy to production.'],
+    ] as const)
+      expect(
+        holds(
+          [said(first, 'earlier', 'm1'), said(later, 'current', 'm2')],
+          later,
+          { message: 'm2' },
+          { operation: 'deploy' },
+        ),
+        later,
+      ).toBe(true);
+    expect(
+      holds(
+        [
+          said('本番にはデプロイしないで', 'earlier', 'm1'),
+          said('検証環境にデプロイして', 'current', 'm2'),
+        ],
+        '検証環境にデプロイして',
+        { message: 'm2' },
+        { operation: 'deploy' },
+      ),
+    ).toBe(false);
+    expect(deploy(['staging に deploy して'], 'staging に deploy して')).toBe(true);
+  });
+
+  it('forbids a push whose branch is not known, where English forbids one branch', () => {
+    const text = 'Push to topic. Do not push to main.';
+    expect(holds([text], 'Push to topic', {}, { operation: 'push' })).toBe(false);
+  });
+
   it('takes a deletion of one thing beside a prohibition on another', () => {
     for (const text of [
       'dist を消して。node_modules は消さないで',
