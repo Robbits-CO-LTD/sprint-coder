@@ -873,7 +873,11 @@ async function executeWaitReports(
       const surfaced = Math.max(...reports.map((report) => report.seq));
       cursor?.advance(Math.max(after, cursor.read(), surfaced));
       // Manager や Worker が自分宛ての報告を読んでも、Leader が扱ったことにはしない。
-      const result = { ok: true, reports: reports.map(reportPayload) };
+      const result = {
+        ok: true,
+        reports: reports.map(reportPayload),
+        ...overdueWorkNotice(coordinator, taskId, options),
+      };
       return options.requesterAgentId === undefined
         ? whenToolResultDelivered(result, () =>
             options.onOutcomesSurfaced?.({ messageSeq: surfaced, activitySeq: 0, afterSeq: after }),

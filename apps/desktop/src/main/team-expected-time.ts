@@ -35,9 +35,10 @@ export class ExpectedTimeClock {
 
   private flush(): void {
     const now = performance.now();
-    // PC が眠っていた間は、担当も動いていない。
-    const elapsed = Math.min(now - this.last, EXPECTED_TIME_CHECK_MS * 2);
+    const elapsed = now - this.last;
     this.last = now;
-    if (this.pauses === 0 && elapsed > 0) this.add(Math.round(elapsed));
+    // 間が長く空くのは PC が眠っていた時で、担当も動いていない。どこから眠ったかは分からないので、数えない。
+    if (this.pauses > 0 || elapsed <= 0 || elapsed > EXPECTED_TIME_CHECK_MS * 2) return;
+    this.add(Math.round(elapsed));
   }
 }

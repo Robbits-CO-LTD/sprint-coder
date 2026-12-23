@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runTestFileInElectron } from './electron-test-runtime';
 import { TeamAutoContinue } from './team-auto-continue';
-import { EXPECTED_TIME_CHECK_MS, ExpectedTimeClock } from './team-expected-time';
+import { ExpectedTimeClock } from './team-expected-time';
 import {
   cleanUpLimitFixtures,
   limitedTeam,
@@ -38,7 +38,7 @@ describe('見込みの時間の数え方', () => {
     const now = performance.now();
     vi.spyOn(performance, 'now').mockReturnValue(now + 8 * 60 * MINUTE);
     clock.stop();
-    expect(worked).toBe(6 * MINUTE + 2 * EXPECTED_TIME_CHECK_MS);
+    expect(worked).toBe(6 * MINUTE);
   });
 });
 
@@ -168,6 +168,30 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
       });
       expect(await wait()).not.toHaveProperty('overdueWork');
       expect(autoContinue(f).pass()).toBe('idle');
+    }, 70_000);
+
+    it('ほかの担当の報告と一緒に、過ぎた仕事も 1 回だけ知らせる', async () => {
+      const f = await teamAfterTurn(2);
+      fakeClock();
+      const late = await assign(f, 0, 1);
+      const done = await assign(f, 1, null);
+      vi.advanceTimersByTime(3 * MINUTE);
+      f.runtime.finish(f.workers[1]!);
+      await soon(() => expect(f.state(done)).toBe('completed'));
+      let seq = 0;
+      const wait = () =>
+        executeTeamTool(
+          f.coordinator,
+          f.taskId,
+          'team_wait_reports',
+          {},
+          { waitReportsCursor: { read: () => seq, advance: (next) => (seq = next) } },
+        );
+      const first = (await wait()) as { reports: unknown[]; overdueWork: unknown[] };
+      expect(first.reports).toHaveLength(1);
+      expect(first.overdueWork).toMatchObject([{ executionId: late, expectedMinutes: 1 }]);
+      expect(await wait()).not.toHaveProperty('overdueWork');
+      expect(f.persistence.getTeamAutoContinueStatus(f.taskId).overdue).toBeUndefined();
     }, 70_000);
 
     it('終わった仕事・止めた Team・設定が「切」・利用者の停止の後では起こさない', async () => {
