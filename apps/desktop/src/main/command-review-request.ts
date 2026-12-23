@@ -384,9 +384,10 @@ const ASKED_EN =
 
 /** English names the place after it. Only a branch by its usual name: any other may be all there is. */
 const NARROWED_AFTER =
-  /^\w*(?:\s+(?:it|this|that|them|anything|changes|directly|straight))*\s+to\s+(?:the\s+)?(?:main|master|develop|dev)(?:\s+branch)?[\s.!]*$/u;
+  /^\w*(?:\s+(?:it|this|that|them|any|anything|my|our|the|changes?|work|code|commits?|directly|straight))*\s+to\s+(?:the\s+)?(?:main|master|develop|dev)(?:\s+branch)?[\s.!]*$/u;
 
-const TO_A_PLACE = /^\w*(?:\s+(?:it|this|that|them|anything|changes|directly|straight))*\s+to\s/u;
+const TO_A_PLACE =
+  /^\w*(?:\s+(?:it|this|that|them|any|anything|my|our|the|changes?|work|code|commits?|directly|straight))*\s+to\s/u;
 
 type Said = 'forbids' | 'narrowly' | 'to a place' | 'requests' | null;
 
@@ -488,6 +489,10 @@ const PRODUCTION =
 const SPARES =
   /ないで(?!す)|ないこと|禁止|厳禁|ダメ|だめ|駄目|なし$|まだ[\s。!]*$|\b(?:not|never|don't|leave|no)\b/u;
 
+/** Production itself, not something of it: `do not delete production data` is no word on deploying. */
+const ALL_OF_IT =
+  /(?:本番|プロダクション|\b(?:production|prod|live))\s*(?:環境|サーバー?)?\s*(?:(?:に|へ)?は|も|を|に|へ|alone\b|[\s.!]*$)/u;
+
 /** Whether a request takes back what was forbidden for one place: only by naming that place. */
 function takesBackPlace(request: string, no: string, verbs: RegExp): boolean {
   if (/本番|プロダクション|\b(?:production|prod|live)\b/u.test(normal(no)))
@@ -523,14 +528,16 @@ function forbidden(
         operation.placeUnseen &&
         read.said !== 'requests' &&
         PRODUCTION.test(normal(clause)) &&
-        SPARES.test(normal(clause))
+        SPARES.test(normal(clause)) &&
+        (operation.placeUnseen.test(normal(clause)) ||
+          (ALL_OF_IT.test(normal(clause)) && !DELETES.test(normal(clause))))
       )
         held.push(clause);
       else if (read.said === 'forbids') stands = true;
       else if (read.said === 'narrowly' || read.said === 'to a place') {
         if (operation.placeUnseen) held.push(clause);
-        else if (target === undefined) stands ||= read.said === 'to a place';
-        else if (names(clause, target)) held.push(clause);
+        else if (target === undefined ? read.said === 'to a place' : names(clause, target))
+          held.push(clause);
       } else if (read.said === 'requests') {
         stands = false;
         // `staging に deploy して` takes back no word on production.
@@ -538,7 +545,7 @@ function forbidden(
         held = held.filter((no) =>
           placeUnseen
             ? !takesBackPlace(clause, no, placeUnseen)
-            : target === undefined || !names(clause, target),
+            : !names(clause, target ?? /\bto\s+(?:the\s+)?(\w+)/u.exec(normal(no))?.[1] ?? no),
         );
       }
     }

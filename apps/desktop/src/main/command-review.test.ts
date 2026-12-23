@@ -1656,7 +1656,13 @@ describe("what Main checks of the review's answer", () => {
         { operation: 'deploy' },
       ),
     ).toBe(false);
-    expect(deploy(['staging に deploy して'], 'staging に deploy して')).toBe(true);
+    for (const [text, quote] of [
+      ['staging に deploy して', 'staging に deploy して'],
+      ['Deploy to production. Do not delete production data.', 'Deploy to production'],
+      ['staging に deploy して。本番の DB は消さないで', 'staging に deploy して'],
+      ['本番の DB は消さないで。staging に deploy して', 'staging に deploy して'],
+    ] as const)
+      expect(deploy([text], quote), text).toBe(true);
   });
 
   it('takes back no word on one branch by a request for another', () => {
@@ -1672,8 +1678,14 @@ describe("what Main checks of the review's answer", () => {
   });
 
   it('forbids a push whose branch is not known, where English forbids one branch', () => {
-    const text = 'Push to topic. Do not push to main.';
-    expect(holds([text], 'Push to topic', {}, { operation: 'push' })).toBe(false);
+    for (const text of [
+      'Push to topic. Do not push to main.',
+      "Don't push to main. Push to topic.",
+      "Don't push my changes to main. Push to topic.",
+    ])
+      expect(holds([text], 'Push to topic', {}, { operation: 'push' }), text).toBe(false);
+    const again = "Don't push to main yet. Fix the test. Now push to main.";
+    expect(holds([again], 'Now push to main', {}, { operation: 'push' })).toBe(true);
   });
 
   it('takes a deletion of one thing beside a prohibition on another', () => {
