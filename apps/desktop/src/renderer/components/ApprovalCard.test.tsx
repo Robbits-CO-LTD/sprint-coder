@@ -182,6 +182,52 @@ describe('ApprovalCard of a Team Worker’s call', () => {
     expect(html).toContain('読むたびに確認します');
   });
 
+  it('asks to read in plain words and folds the call away', () => {
+    const list: ApprovalSummary = {
+      ...write,
+      toolName: 'list_external_directory',
+      reason: 'Tool list_external_directory requests filesystem.external.read',
+      target: 'C:\\ProgramData',
+      impact: 'read',
+      execution: '{"path":"C:\\\\ProgramData","tool":"list_external_directory"}',
+      risk: 'low',
+      capability: 'filesystem.external.read',
+      protectedPlace: 'OS のシステムフォルダー',
+    };
+    const html = render(list);
+    const [shown, folded] = html.split('<details') as [string, string];
+    expect(shown).toContain('フォルダーの中を見てもよいですか？');
+    expect(shown).toContain('ファイルの中身は読みません');
+    expect(shown).toContain('C:\\ProgramData');
+    expect(shown).toContain('許可すると名前の一覧がAIに送られます');
+    expect(shown).not.toMatch(/のファイルです|list_external_directory|requests|&quot;/u);
+    // Closed at first, and nothing of the call is lost.
+    expect(folded).toMatch(/^[^>]*data-testid="approval-read-details">/u);
+    expect(folded).toContain('{&quot;path&quot;:');
+    expect(html).toContain('data-testid="approval-allow-once"');
+
+    // Where the AI pointed is not hidden when a link leads somewhere else.
+    const linked = render({
+      ...list,
+      execution: '{"path":"C:\\\\ProgramData","requestedPath":"C:\\\\work\\\\docs"}',
+    });
+    expect(linked.split('<details')[0]).toContain('C:\\work\\docs（実際の場所は上のとおり）');
+
+    const masked = render({
+      ...write,
+      toolName: 'read_file',
+      capability: 'workspace.read',
+      execution: '{"classification":"sensitive","path":"/w/login.ts"}',
+    });
+    expect(masked).toContain('その値を伏せた写しをAIが読みます');
+    // A card that is not a read keeps its own layout.
+    expect(render(write)).not.toContain('approval-read-details');
+    // Nor is a tool that goes on to write told as one that changes nothing.
+    expect(
+      render({ ...write, toolName: 'workspace_patch', capability: 'workspace.read' }),
+    ).not.toContain('書き換えはしません');
+  });
+
   it('gives every color of the palette an initial that reads on it', () => {
     const contrast = (first: number, second: number) =>
       (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);

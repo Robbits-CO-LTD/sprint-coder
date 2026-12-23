@@ -110,6 +110,7 @@ import {
   workspacePermissionResourceFromGuard,
   type PathGuard,
 } from './path-guard';
+import { AUTO_SYSTEM_READ, isSharedSystemRead } from './shared-system-places';
 import { configureApprovalDigestKey } from './approval-digest-key';
 import { pathComparisonKey } from '../path-comparison';
 import { TeamSubscriptionRegistry } from './team-subscription-registry';
@@ -7083,12 +7084,19 @@ export class IpcRouter {
     // Auto reads the disk as freely as its sandboxed commands already do, so asking a reviewer that
     // sees neither the path nor the reason only produced chance cards. Protected places, deny rules
     // and a revoked capability are still decided before this grant.
+    const externalRead =
+      preset === 'auto' && capability === 'filesystem.external.read'
+        ? externalReadAuthorizationFacts(request.input)
+        : undefined;
+    // The OS and the installed tools are protected from changes, not from being looked at.
     const automaticExternalRead =
-      preset === 'auto' &&
-      capability === 'filesystem.external.read' &&
-      externalReadAuthorizationFacts(request.input) !== undefined &&
-      facts.resource.kind === 'external-path' &&
-      facts.resource.classification === 'external';
+      externalRead === undefined || facts.resource.kind !== 'external-path'
+        ? undefined
+        : facts.resource.classification === 'external'
+          ? AUTO_EXTERNAL_READ
+          : isSharedSystemRead(externalRead.guard)
+            ? AUTO_SYSTEM_READ
+            : undefined;
     // Auto gives the Provider the strict copy instead of asking about each file (`strict-file-copy.ts`).
     // Credential files and protected places are denied before this grant.
     const automaticRedactedRead =
@@ -7099,8 +7107,8 @@ export class IpcRouter {
       facts.resource.pathClassification === 'workspace';
     const automaticAuditReason = automaticCommand
       ? AUTO_SANDBOX_COMMAND
-      : automaticExternalRead
-        ? AUTO_EXTERNAL_READ
+      : automaticExternalRead !== undefined
+        ? automaticExternalRead
         : automaticRedactedRead
           ? AUTO_REDACTED_READ
           : undefined;

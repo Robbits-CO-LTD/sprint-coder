@@ -1945,6 +1945,16 @@ describe('a failed Worker whose goal a later Worker finished', () => {
     expect(lane(stage, 'a')?.redone).toEqual({ by: 'b' });
   });
 
+  it.each([
+    '（後任）',
+    '（前任の失敗によるやり直し）',
+    ' (replacement for the failed worker)',
+    '(retry)',
+  ])('reads the note %s as one on the replacement only', (note) => {
+    const stage = build([failed(), heir({ objective: `${goal}${note}` })], [failure, again()]);
+    expect(lane(stage, 'a')?.redone).toEqual({ by: 'b' });
+  });
+
   it.each<[string, WorkerSummary[], TeamExecutionSummary[]]>([
     [
       'the later Worker has not finished',
@@ -1976,6 +1986,21 @@ describe('a failed Worker whose goal a later Worker finished', () => {
       'its goal adds words that do not speak of a replacement',
       [failed(), heir({ objective: `${goal}（当たり判定は除く）` })],
       [failure, again()],
+    ],
+    [
+      'its note on the replacement also narrows the job',
+      [failed(), heir({ objective: `${goal}（後任は当たり判定を除く）` })],
+      [failure, again()],
+    ],
+    [
+      // Cut at 500 characters: the two jobs may differ after that.
+      'the failed Worker had two jobs whose previews are cut short',
+      [failed(), heir()],
+      [
+        { ...failure, id: 'a-0', instructionPreview: `${'あ'.repeat(499)}…` },
+        { ...failure, instructionPreview: `${'あ'.repeat(499)}…` },
+        again(),
+      ],
     ],
     [
       'it only looked at what was to be written',

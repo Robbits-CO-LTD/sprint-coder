@@ -20,6 +20,7 @@ import { createTailFollower, isPinnedToBottom } from '../../lib/scroll-follow';
 import { groupActivatedSkillsByTurn } from '../../lib/activated-skill-names';
 import { groupActivitiesByMessage } from '../../lib/team-activity-display';
 import {
+  describeExecution,
   executionStateLabel,
   latestExecutionForWorker,
   stoppedExecutionReason,
@@ -1346,7 +1347,9 @@ function workerBreakdownStatus(
   if (execution === null || execution.state !== 'waiting_resume')
     return worker.state === 'busy'
       ? workerStatusLabel(worker, execution)
-      : workerStateLabel(worker.state);
+      : worker.state === 'done' && execution?.unverifiedCriteria !== undefined
+        ? describeExecution(execution).stateLabel
+        : workerStateLabel(worker.state);
   // A graph step resumed by hand stays waiting_resume, with its old failure, until the scheduler
   // admits it; the old reason would read as the step still being stopped.
   const resumePending = (team?.missions ?? []).some((mission) =>

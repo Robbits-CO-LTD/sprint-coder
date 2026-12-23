@@ -49,6 +49,20 @@ function execution(overrides: Partial<TeamExecutionSummary> = {}): TeamExecution
   };
 }
 
+describe('a completed execution with criteria its Worker could not check', () => {
+  it('says so beside the completion, names them, and stays in view', () => {
+    const done = execution({ state: 'completed' });
+    const open = execution({ state: 'completed', unverifiedCriteria: ['node --check が通る'] });
+    expect(describeExecution(done).stateLabel).toBe('完了');
+    expect(describeExecution(open).stateLabel).toBe('完了（未確認あり）');
+    expect(executionNeedsAttention(done)).toBe(false);
+    expect(executionNeedsAttention(open)).toBe(true);
+    const markup = renderToStaticMarkup(<TeamExecutionStatus execution={open} variant="list" />);
+    expect(markup).toContain('未確認の条件');
+    expect(markup).toContain('node --check が通る');
+  });
+});
+
 describe('latestExecutionForWorker', () => {
   it('keeps running work visible above a newer waiter and pending work above completed history', () => {
     const running = execution({
