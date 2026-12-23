@@ -422,6 +422,7 @@ describe('Provider tool-call continuation (issue #1647)', () => {
           hasBusyWorkers: () => busy,
           hasRespondingWorkers: () => busy,
           quietWorkers: () => [],
+          takeOverdueWork: () => [],
           teamLimitNotice: () => null,
         } as unknown as TeamCoordinator,
         'task-1647',

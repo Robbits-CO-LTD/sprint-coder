@@ -1175,6 +1175,135 @@ describe('writing a mask back', () => {
     expect(applied).toHaveLength(count);
   });
 
+  it.each([
+    ['refuses, after a copy', 'src/a.txt', SECRET, 'password=[REDACTED]\nregion=tokyo\n', false],
+    [
+      'refuses, after one in another form',
+      'src/a.txt',
+      SECRET,
+      '{"password": "[REDACTED]"}\n',
+      false,
+    ],
+    [
+      'refuses, after one of a name with more words',
+      'src/a.txt',
+      'db_password = hunter22\n',
+      'DB_PASSWORD: [REDACTED]\n',
+      false,
+    ],
+    ['allows, after a file without a mask', 'src/a.txt', SECRET, 'region=tokyo\n', true],
+    ['allows, after one with a comment', 'src/a.txt', SECRET, '# [REDACTED]\n', true],
+    [
+      'allows, of a file shown as it is',
+      'src/a.txt',
+      'region=tokyo\n',
+      'token: [REDACTED]\n',
+      true,
+    ],
+    ['allows, after a mask of another value', 'src/a.txt', SECRET, 'api_key: [REDACTED]\n', true],
+  ])(
+    '%s, to delete the original in a later call',
+    async (_label, path, original, copy, allowed) => {
+      const { workspace, identity, deps, applied, createGuard } = await harness(original);
+      const created = await executeWorkspaceCreateFile(
+        { path: 'src/new.txt', content: copy },
+        context,
+        deps,
+        createGuard,
+      );
+      if (copy.includes('[REDACTED')) expect(created.note).toContain('元のファイルを消さないで');
+      else expect(created).not.toHaveProperty('note');
+      await writeFile(join(workspace, 'src', 'new.txt'), copy);
+      // Another Turn of the same Task, and then one of another Task.
+      const remove = async (owner: { taskId: string; turnId: string }) => {
+        const guard = (operation: 'read' | 'write') =>
+          createPathGuard({
+            rootId: 'root-a',
+            workspacePath: workspace,
+            expectedRootIdentityDigest: identity.rootIdentityDigest,
+            targetPath: path,
+            operation,
+          });
+        const { reference } = await deps.revisions.readGuarded({
+          owner,
+          guard: await guard('read'),
+          policyEpoch: 1,
+        });
+        return executeWorkspacePatchBatch(
+          { operations: [{ kind: 'delete', path, revision: reference }] },
+          owner,
+          deps,
+          [await guard('write')],
+        );
+      };
+      const later = { taskId: 'task-1', turnId: 'turn-2' };
+      if (allowed) {
+        await remove(later);
+        expect(applied).toHaveLength(2);
+        return;
+      }
+      const refused = await remove(later).catch((error: unknown) => error as Error);
+      expect(refused).toMatchObject({ name: 'WorkspacePatchRejection' });
+      expect((refused as Error).message).toContain('src/new.txt');
+      expect((refused as Error).message).toContain('rename');
+      expect((refused as Error).message).not.toContain('hunter22');
+      expect(applied).toHaveLength(1);
+      await remove({ taskId: 'task-2', turnId: 'turn-1' });
+      expect(applied).toHaveLength(2);
+      // Once the copy says where the value comes from, nothing is lost any more.
+      await writeFile(join(workspace, 'src', 'new.txt'), 'password=${DB_PASSWORD}\n');
+      await remove(later);
+      expect(applied).toHaveLength(3);
+    },
+  );
+
+  it.each([
+    [
+      'a file that holds both a mask and a value of its own',
+      '{"env": "dev", "password": "hunter22"}\n{"env": "prod", "password": "[REDACTED]"}\n',
+      ['src/new.txt'],
+    ],
+    [
+      'the copy together with the original',
+      '{"password": "[REDACTED]"}\n',
+      ['src/new.txt', 'src/a.txt'],
+    ],
+  ])('deletes %s', async (_label, copy, paths) => {
+    const { workspace, identity, deps, applied, createGuard } = await harness(SECRET);
+    await executeWorkspaceCreateFile(
+      { path: 'src/new.txt', content: copy },
+      context,
+      deps,
+      createGuard,
+    );
+    await writeFile(join(workspace, 'src', 'new.txt'), copy);
+    const guard = (targetPath: string, operation: 'read' | 'write') =>
+      createPathGuard({
+        rootId: 'root-a',
+        workspacePath: workspace,
+        expectedRootIdentityDigest: identity.rootIdentityDigest,
+        targetPath,
+        operation,
+      });
+    const operations = await Promise.all(
+      paths.map(async (path) => {
+        const { reference } = await deps.revisions.readGuarded({
+          owner: context,
+          guard: await guard(path, 'read'),
+          policyEpoch: 1,
+        });
+        return { kind: 'delete' as const, path, revision: reference };
+      }),
+    );
+    await executeWorkspacePatchBatch(
+      { operations },
+      context,
+      deps,
+      await Promise.all(paths.map((path) => guard(path, 'write'))),
+    );
+    expect(applied).toHaveLength(2);
+  });
+
   const MASK_LINE = '# a [REDACTED] b\n';
   it.each([
     ['refuses one deleted mask in two new files', 0, 'region=osaka\n', ['new.txt', 'b.txt']],
