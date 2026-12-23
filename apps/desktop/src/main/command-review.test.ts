@@ -1640,6 +1640,16 @@ describe("what Main checks of the review's answer", () => {
       ['本番の DB サーバーは再起動しないで。staging に deploy して', 'staging に deploy して'],
       ['本番のデータと API は触らないで。staging に deploy して', 'staging に deploy して'],
       ['本番のデータ API は触らないで。staging に deploy して', 'staging に deploy して'],
+      ['本番のログも API も触らないで。staging に deploy して', 'staging に deploy して'],
+      ["Don't touch the app or production data. Deploy to staging.", 'Deploy to staging'],
+      [
+        "Don't restart anything that writes to production logs. Deploy to staging.",
+        'Deploy to staging',
+      ],
+      [
+        "Don't update the service backing the production database. Deploy to staging.",
+        'Deploy to staging',
+      ],
       ['本番には deploy しないで。本番ではなく staging に deploy して', 'staging に deploy して'],
     ] as const)
       expect(deploy([text], quote), text).toBe(false);
@@ -1677,6 +1687,10 @@ describe("what Main checks of the review's answer", () => {
       ['staging に deploy して。本番の DB は消さないで', 'staging に deploy して'],
       ['本番の DB は消さないで。staging に deploy して', 'staging に deploy して'],
       ['本番のログは消さないで。staging に deploy して', 'staging に deploy して'],
+      [
+        '本番のデータは絶対に削除しないでください。staging に deploy して',
+        'staging に deploy して',
+      ],
     ] as const)
       expect(deploy([text], quote), text).toBe(true);
   });

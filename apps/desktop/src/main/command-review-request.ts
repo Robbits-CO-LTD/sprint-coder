@@ -491,11 +491,11 @@ const SPARES =
   /ないで(?!す)|ないこと|禁止|厳禁|ダメ|だめ|駄目|なし$|まだ[\s。!]*$|\b(?:not|never|don't|leave|no)\b/u;
 
 /**
- * Of its data and nothing more, the noun ending there: `do not delete production data` is no word
- * on deploying, while one on its `DB サーバー`, its `ログイン` or its `data or the app` may be.
+ * Only its data is to be left alone, by the exact form of the whole clause: `本番の DB は消さないで`,
+ * `do not delete production data`. That is no word on deploying; anything more in it may be.
  */
-const DATA_OF_IT =
-  /(?:本番|プロダクション|\b(?:production|prod|live)\b)\s*(?:環境)?\s*(?:の|'s)?\s*(?:(?:データ(?:ベース)?|ログ|レコード|バックアップ|db)\s*(?:は|を|も|には)|(?:data(?:base)?s?|db|logs?|records?|backups?)[\s.!]*$)/gu;
+const SPARES_ITS_DATA =
+  /^\s*(?:(?:本番|プロダクション)(?:環境)?\s*の?\s*(?:データ(?:ベース)?|ログ|レコード|バックアップ|db)\s*(?:は|を|に|には|も)\s*(?:絶対に?\s*)?[^\s、はもをがにとや]{1,6}ないで(?:ください|下さい|ね|よ)?|(?:(?:and|but|please)\s+)?(?:do not|don't|never)\s+\w+\s+(?:the\s+|any\s+)?(?:production|prod|live)\s+(?:data(?:base)?s?|db|logs?|records?|backups?))[\s。.!]*$/u;
 
 /** Whether a request takes back what was forbidden for one place: only by naming that place. */
 function takesBackPlace(request: string, no: string, verbs: RegExp): boolean {
@@ -530,11 +530,8 @@ function forbidden(
       if (
         operation.placeUnseen &&
         read.said !== 'requests' &&
-        PRODUCTION_NAME.test(
-          operation.placeUnseen.test(normal(clause))
-            ? normal(clause)
-            : normal(clause).replace(DATA_OF_IT, ' '),
-        ) &&
+        PRODUCTION_NAME.test(normal(clause)) &&
+        (operation.placeUnseen.test(normal(clause)) || !SPARES_ITS_DATA.test(normal(clause))) &&
         SPARES.test(normal(clause))
       )
         held.push(clause);
