@@ -1,17 +1,22 @@
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
 import {
   isHarmlessSetting,
   nestedId,
   readGitState,
   readRepositories,
   repositoryPlace,
+  settingName,
   type GitBaseline,
   type GitState,
 } from './command-review-git';
 import { claimsSetting } from './command-review-request';
 import { commandEnvironmentFor } from './command-runner';
+
+/** How far the time a file system notes may be from the clock's: Windows counts in steps of 16 ms. */
+const CLOCK_MS = 20;
 
 type Note = {
   /** What the user set, as far as Main can tell. */
@@ -112,8 +117,8 @@ export class GitBaselines implements GitBaseline {
   /** `said` is what the user starts the Turn with, before the app does anything in it. */
   begin(taskId: string, turnId: string, folders: readonly string[], said = ''): void {
     this.settle();
-    // What changes from here on may be the app's; no Turn gets to write anything this soon.
-    const since = Date.now() + 20;
+    // What changes from here on may be the app's; what the user wrote just now is theirs.
+    const since = Date.now() + CLOCK_MS;
     const roots = folders.map(real);
     const turn: Turn = {
       taskId,
@@ -129,6 +134,10 @@ export class GitBaselines implements GitBaseline {
     };
     this.turns.set(turnId, turn);
     turn.open = this.later(async () => {
+      // Whatever waits for this may write next: by then the files, too, tell a later time.
+      // A clock put back would have it wait long: twice is enough.
+      for (let i = 0; i < 2 && Date.now() < since + CLOCK_MS; i++)
+        await setTimeout(Math.min(since + CLOCK_MS - Date.now(), 3 * CLOCK_MS));
       for (const [repository, note] of this.notes) {
         if (note.seen === null || !holds(turn, repository, note.seen)) continue;
         turn.left.set(repository, note.seen);
@@ -157,7 +166,7 @@ export class GitBaselines implements GitBaseline {
           (entry) =>
             !own.has(entryId(entry)) &&
             !isHarmlessSetting(entry.key, entry.value) &&
-            claimsSetting(turn.said, entry.key),
+            claimsSetting(turn.said, settingName(entry.key)),
         );
         const all = { ...trusted, entries: [...trusted.entries, ...claimed] };
         this.notes.set(repository, { trusted: all, seen: null });

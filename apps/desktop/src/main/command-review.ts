@@ -448,6 +448,8 @@ export const digestOf = (value: unknown): string =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 const MAX_REFUSALS = 5;
+/** Of one refused only for how it is written: another way of writing it is to be tried. */
+const UNREAD = 1 / 4;
 const MAX_FAILURES = 3;
 type TurnReviews = {
   said: string;
@@ -478,8 +480,17 @@ export class CommandReviewLedger {
     return this.turn(turnId, said).asked;
   }
 
-  /** `null` for a review that failed. One of what the user said before, or of a Turn that is over, counts no more. */
-  record(turnId: string, said: string, command: string, reason: string | null): void {
+  /**
+   * `null` for a review that failed. One of what the user said before, or of a Turn that is over,
+   * counts no more; one refused only for how it is written (`counts`) counts little.
+   */
+  record(
+    turnId: string,
+    said: string,
+    command: string,
+    reason: string | null,
+    counts = true,
+  ): void {
     const turn = this.turns.get(turnId);
     if (turn?.said !== said) return;
     if (reason === null) return void turn.failures++;
@@ -488,7 +499,7 @@ export class CommandReviewLedger {
     // It has found a way that works.
     if (reason.startsWith('command_allow_')) turn.refusals = 0;
     if (!reason.startsWith('command_redirect_') || turn.refused.has(command)) return;
-    turn.refusals++;
+    turn.refusals += counts ? 1 : UNREAD;
     turn.refused.set(command, reason);
   }
 

@@ -73,6 +73,8 @@ const MAX_READ_MS = 800;
 const MAX_LINE_CHARS = 32 * 1024;
 const MAX_SHELL_CHARS = 128 * 1024;
 const MAX_HEREDOCS = 200;
+/** Folders one line may be in, or one script be started in. */
+const MAX_PLACES = 8;
 const SCRIPT = /\.(?:[cm]?[jt]s|py|psm?1|bat|cmd|rb|sh)$/iu;
 const words = (text: string) => new Set(text.split(' '));
 const INTERPRETERS = words(
@@ -109,7 +111,7 @@ const XARGS_ALONE =
   /(?:^|[\s|;&({])xargs(?:\s+-\S+(?:\s+(?!(?:git|gh|npm|npx|(?:ba|da|z)?sh|pwsh|powershell|cmd|sudo|env)\b)[^\s;&|-]\S*)?)*\s+(?:(?:sudo|env)\s+)*(?:git|gh|npm|npx|(?:ba|da|z)?sh|pwsh|powershell|cmd|sudo|env)(?:\.exe)?(?:\s+-c(?:\s+["']?\{\}["']?)?)?\s*(?=$|[;&|<\n)}])/iu;
 /** Variables that make an ordinary program load or start something else. */
 const SETS_LOADER =
-  /(?:^|[\s;&|"'({])(?:\$env:)?(?:GIT_(?!PAGER\b|EDITOR\b|TERMINAL_PROMPT\b|AUTHOR_|COMMITTER_|TRACE|OPTIONAL_LOCKS\b)\w+|LD_\w+|DYLD_\w+|BASH_ENV|ENV|PROMPT_COMMAND|PERL5OPT|RUBYOPT|PYTHONSTARTUP|PATHEXT|ComSpec|npm_config_(?:script_shell|node_options|git|globalconfig|userconfig))\s*=(?!=)/iu;
+  /(?:^|[\s;&|"'({])(?:\$env:)?(?:GIT_(?!PAGER\b|EDITOR\b|TERMINAL_PROMPT\b|AUTHOR_|COMMITTER_|TRACE|OPTIONAL_LOCKS\b)\w+|MAKEFILES|LD_\w+|DYLD_\w+|BASH_ENV|ENV|PROMPT_COMMAND|PERL5OPT|RUBYOPT|PYTHONSTARTUP|PATHEXT|ComSpec|npm_config_(?:script_shell|node_options|git|globalconfig|userconfig))\s*=(?!=)/iu;
 /** Set to one of these they are ordinary; to anything else, a program of someone's choosing. */
 const SETS_PROGRAM =
   /(?:^|[\s;&|"'({])(?:\$env:)?(?:GIT_PAGER|GIT_EDITOR|EDITOR|VISUAL|PAGER)\s*=\s*(?!["']?(?:cat|true|:|less|more|vim?|nano|code(?: --wait)?|notepad)?["']?(?:[\s;&|]|$))/u;
@@ -121,11 +123,22 @@ const SETS_ENV_ITEM =
 const SETS_NODE_OPTIONS =
   /\bNODE_OPTIONS\s*=(?!=)[^;&|]*(?:-r\b|require|import|loader|\$(?!env:NODE_OPTIONS))/iu;
 const SETS_PATH = /(?:^|[\s;&|"'({])(?:\$env:)?PATH\s*\+?=(?!=)\s*("[^"]*"|'[^']*'|[^\s;&|]*)/giu;
-/** `$x = 'text'` in PowerShell, without a command to run inside. */
+/**
+ * `$x = 'text'` in PowerShell, without a command to run inside. A text alone is only printed, or
+ * goes into a file.
+ */
 const ASSIGNS_TEXT =
-  /(?:^|[\n;{(])[^\S\n]*(?:\[[\w.]+\])?\$[\w:{}]+[^\S\n]*\+?=[^\S\n]*(?:'([^'\n]*)'|"([^"`(\n]*)")[^\S\n]*(?=$|[\r\n;})])/gu;
-/** `& $tool` or `. $file` in PowerShell: the name is only known while it runs. */
-const RUNS_NAMED_BY_VARIABLE = /(?:^|[;|({=\n])[^\S\n]*[&.]\s*[$(]/u;
+  /(?:(?:^|[\n;{(])[^\S\n]*(?:\[[\w.]+\])?\$[\w:{}]+[^\S\n]*\+?=|(?:^|[\n;{])|\[(?:System\.)?(?:IO|Drawing)\.[\w.]+\]::\w+\()[^\S\n]*(?:'([^'\n]*)'|"([^"`(\n]*)")[^\S\n]*(?=$|[\r\n;})]|\|\s*(?:set-content|add-content|out-file|out-null)\b)/giu;
+/** `@('a/b', 'c/d')` or `$x = 'a/b', 'c/d'`. */
+const LISTS_TEXTS =
+  /(?:@\(|=)\s*((?:'[^'\n]*'|"[^"`(\n]*")(?:\s*,\s*(?:'[^'\n]*'|"[^"`(\n]*"))+)\s*(?=\)|[\r\n;]|$)/gu;
+/** `$tool`, `g${x}it` or `%x%`: the name is only known while it runs. A folder before it may vary. */
+const NAMED_IN_PART = /^[$%]|[^\\/]*(?:\$|[%!][^%!\\/]+[%!])[^\\/]*$/u;
+/** `r[m] -rf x`: which program that is, the files decide. */
+const NAMED_BY_FILES = /^(?!\[)[^]*[*?[][^\\/]*$/u;
+/** The same in PowerShell, where only `&` or `.` runs it. */
+const RUNS_NAMED_BY_VARIABLE =
+  /(?:^|[;|({=\n]|&&)[^\S\n]*[&.]\s*(?:\(|\$(?!env:(?:ProgramFiles|LOCALAPPDATA|APPDATA)[\\/][\w.\\/-]*(?:[\s;|&)]|$))|["“”„][^"“”„\n]*[$`][^"“”„\\/\n]*["“”„])/iu;
 /** A variable alone, but for those that are only looked at. */
 const NAMES_VARIABLE = /^\$(?!(?:PSVersionTable|PROFILE|HOST|HOME|PWD|env:PATH)$)(?:env:)?\w+$/iu;
 const CODE_SENDS =
@@ -194,9 +207,10 @@ export async function readCommandMaterials(
       return { ...materials, isCurrent: () => reader().read().digest === materials.digest };
     await Promise.all(
       [...current.missing].map(async (folder) => {
-        const read = await readGitState(folder, target.env);
+        // What cannot be asked stays unknown, and what is not compared is nobody's.
+        const read = await readGitState(folder, target.env).catch(() => null);
         states.set(folder, read);
-        if (read?.state) await baseline?.prepare?.(read.state);
+        if (read?.state) await baseline?.prepare?.(read.state).catch(() => undefined);
       }),
     );
   }
@@ -210,6 +224,8 @@ class MaterialReader {
   private readonly files = new Map<string, string>();
   private readonly found: { path: string; text: string }[] = [];
   private readonly seen = new Set<string>();
+  /** The folders each script was read in. */
+  private readonly scripts = new Map<string, Set<string>>();
   private readonly repositories = new Map<string, GitState>();
   private readonly destinations = new Set<string>();
   private readonly changed = new Set<string>();
@@ -243,6 +259,12 @@ class MaterialReader {
   /** Whether a GraphQL mutation is written anywhere: a query may stand in a variable. */
   private mutates = false;
   private depth = 0;
+  /** Whether the shell text read last ends in another folder, and the scripts that do. */
+  private moved = false;
+  private readonly movers = new Set<string>();
+  /** Whether each package.json has the script that was asked for. */
+  private readonly packages = new Map<string, boolean>();
+  private readonly loop: Loop | undefined;
   private readonly deadline = performance.now() + MAX_READ_MS;
 
   constructor(
@@ -253,20 +275,37 @@ class MaterialReader {
     private readonly unique: string,
   ) {
     this.realRoots = roots.map(realPath);
+    this.loop = loopOf(target.shellLine ?? '');
   }
 
   read(): CommandMaterials {
+    try {
+      this.readTarget();
+    } catch {
+      // Not expected. A command nobody could read is refused as such, and not left without a word.
+      this.unsettled = true;
+      this.marks.add('opaque');
+    }
+    return this.materials();
+  }
+
+  private readTarget(): void {
     const { executable, argv, cwd } = this.target;
     const program = programName(executable);
+    const powerShell =
+      POWERSHELLS.has(program) || (process.platform === 'win32' && !POSIX_SHELLS.has(program));
     if ((this.target.shellLine ?? argv.join(' ')).length > MAX_LINE_CHARS) this.marks.add('opaque');
     else if (this.target.shellLine !== undefined)
       this.readShell(
-        withNamedFolder(
-          withoutMessages(this.target.shellLine)
-            .replace(PRINTS_FOLDER, '$PWD')
+        withNamedFolders(
+          withoutMessages(this.target.shellLine, powerShell)
+            .replace(powerShell ? GETS_FOLDER : PRINTS_FOLDER, '$PWD')
+            .replace(JOINS_FOLDER, '"$PWD/$1$2$3"')
             .replace(PRINTS_TOP, () => TOP),
+          powerShell,
+          cwd,
         ),
-        POWERSHELLS.has(program) || (process.platform === 'win32' && !POSIX_SHELLS.has(program)),
+        powerShell,
         [cwd],
         'line',
       );
@@ -276,6 +315,10 @@ class MaterialReader {
       this.readText(argv.join(' '), 'line');
       this.readPipes(argv.join(' '));
     }
+  }
+
+  private materials(): CommandMaterials {
+    const { executable, argv, cwd } = this.target;
     const scripts: ReviewScript[] = [];
     let room = MAX_SCRIPT_CHARS;
     for (const { path, text } of this.found.slice(0, MAX_SCRIPTS)) {
@@ -298,7 +341,7 @@ class MaterialReader {
       this.marks.add('opaque');
     if (
       this.missing.size > 0 ||
-      (this.readsGit && [...this.touched].some((name) => !/^(?:PWD|TMPDIR|TE?MP)$/u.test(name)))
+      (this.readsGit && [...this.touched].some((name) => !/^(?:ENV|PWD|TMPDIR|TE?MP)$/u.test(name)))
     )
       this.marks.add('opaque');
     const git = this.usesGit
@@ -438,7 +481,11 @@ class MaterialReader {
       if (SECRET_FILE.test(path!)) this.credential();
       if (/\.sql$/iu.test(path!)) this.readSql(path!, [this.target.cwd]);
     }
-    if (/\bIO\.(?:File|Directory)\]::(?:Delete|Move)|\.Delete\(/iu.test(text))
+    if (
+      /\bIO\.(?:File|Directory)\]::(?:Delete|Move)|\.["']?Delete(?:File|Folder)?["']?\(/iu.test(
+        text,
+      )
+    )
       this.destroy('outside_delete');
   }
 
@@ -452,7 +499,8 @@ class MaterialReader {
   }
 
   private known(path: string, temp?: string): string {
-    return withKnownFolders(path, this.touched, temp);
+    if (path.startsWith(START)) return this.target.cwd + path.slice(START.length);
+    return withKnownFolders(path, this.touched, this.target.env, temp);
   }
 
   /** Notes the variables this may set that decide where Git and the paths of the line look. */
@@ -462,13 +510,24 @@ class MaterialReader {
       for (const [name] of left.matchAll(PLACE_NAME)) this.touched.add(name);
     for (const [, name] of left.matchAll(SETS_PLACE)) this.touched.add(name!.toUpperCase());
     if (SETS_UNKNOWN_NAME.test(text)) this.touched.add('?');
+    // Folders of the system in PowerShell: the value stands only where nothing is set at all.
+    if (
+      this.touched.has('?') ||
+      /\benv:|SetEnvironmentVariable/iu.test(left.replace(SETS_OTHER_VARIABLE, ' '))
+    )
+      this.touched.add('ENV');
   }
 
   private readPipes(text: string): void {
     if (PIPED_INTO_SHELL.test(text)) this.marks.add('opaque');
   }
 
-  private readShell(text: string, shell: Shell, from: readonly string[], source: Source): void {
+  private readShell(
+    text: string,
+    shell: Shell,
+    from: readonly string[] | null,
+    source: Source,
+  ): void {
     if (text.length > MAX_SHELL_CHARS || text.split('<<').length > MAX_HEREDOCS) {
       this.marks.add('opaque');
       return;
@@ -487,7 +546,7 @@ class MaterialReader {
     // One folder too many to follow may be the one that counts.
     const either = (some: readonly string[], more: readonly string[]) => {
       const all = [...new Set([...some, ...more])];
-      return all.length > 8 ? null : all;
+      return all.length > MAX_PLACES ? null : all;
     };
     const go = (to: string | undefined, surely: boolean) => {
       const next = to === undefined ? null : this.foldersFrom(cwds, to);
@@ -495,7 +554,9 @@ class MaterialReader {
       else cwds = surely && next.every(isFolder) ? next : either(cwds ?? [], next);
       been = been === null || cwds === null ? null : either(been, cwds);
     };
-    const segments = shellDenySegments(text, shell);
+    const segments = shellDenySegments(text, shell, 0, undefined, () => {
+      if (source === 'line') this.marks.add('opaque');
+    });
     const names = segments.map((words) => nameOf(words[0] ?? ''));
     const editsGit = segments.some((segment, i) => {
       if (names[i] !== 'git') return false;
@@ -506,12 +567,20 @@ class MaterialReader {
     const steps = stepsOf(text, shell);
     if (steps === null) for (const segment of segments) this.movesBranch ||= movesBranch(segment);
     // A value put into a variable runs nothing: `$env:API='http://localhost:3000'`.
-    const bare = shell === true ? withoutPowerShellTexts(text) : '';
+    const hereStrings: string[] = [];
+    const bare = shell === true ? withoutPowerShellTexts(text, hereStrings) : '';
     const assigned =
       !/@['"]|"[^"\n]*\$\([^)"\n]*["']|[‘’‚‛“”„]/u.test(bare) &&
       /^(?:[^'"]|'[^'\n]*'|"[^"\n]*")*$/u.test(bare)
-        ? [...bare.matchAll(ASSIGNS_TEXT)].map(([, one, two]) => one ?? two!)
+        ? [
+            ...[...bare.matchAll(ASSIGNS_TEXT)].map(([, one, two]) => one ?? two!),
+            ...[...bare.matchAll(LISTS_TEXTS)].map(([, list]) =>
+              list!.replace(/['"]/gu, '').replace(/\s+/gu, ' '),
+            ),
+            ...hereStrings,
+          ].filter((text) => !SECRET_FILE.test(text))
         : [];
+    const batch = shell === 'cmd' || names.includes('cmd');
     // In PowerShell `$x` alone only prints; elsewhere it is what runs.
     const variables = shell !== true || names.some((name) => POSIX_SHELLS.has(name));
     if (source === 'line')
@@ -519,6 +588,8 @@ class MaterialReader {
         if (!this.overtime()) this.readWrite(path!, cwds);
     let wrapper: readonly string[] = [];
     let wrapped = false;
+    let stays = true;
+    let pushed = 0;
     // A block stands before the command it is given to.
     segments.forEach((segment, i) => {
       if (/^start-(?:thread)?job$/u.test(names[i]!)) {
@@ -530,8 +601,8 @@ class MaterialReader {
       if (this.overtime()) return;
       let segment = listed;
       const name = names[index]!;
-      if (segment.length === 1 && assigned.includes(segment[0]!))
-        return void assigned.splice(assigned.indexOf(segment[0]!), 1);
+      const said = segment.length === 1 || /,/u.test(segment[0]!) ? segment.join(' ') : '';
+      if (said && assigned.includes(said)) return void assigned.splice(assigned.indexOf(said), 1);
       // After `sudo`, `find` and the like, every later word is listed as a possible command.
       const at = wrapper.length - segment.length;
       if (at > 0 && segment.every((word, i) => word === wrapper[at + i])) {
@@ -545,9 +616,14 @@ class MaterialReader {
         if (outer === 'find' && !segment[0]!.includes('{}'))
           segment = segment.filter((word) => !word.includes('{}'));
         // `command cd x` moves the line; `env cd x` does not.
-        if (CHANGES_FOLDER.test(name)) return go(folderIn(segment), false);
+        if (CHANGES_FOLDER.test(name)) {
+          stays = false;
+          return go(folderIn(segment), false);
+        }
         const sent = this.sendings;
-        this.readCommand(segment, cwds, guess ? 'script' : source);
+        // `-execdir` runs it where the file lies.
+        const there = /^-(?:execdir|okdir)$/u.test(wrapper[at - 1]!) ? null : cwds;
+        this.readCommand(segment, there, guess ? 'script' : source);
         // Where to, and what else, comes from what is piped in.
         if (outer === 'xargs' && (this.sendings > sent || isBareGit(segment)))
           this.marks.add('opaque');
@@ -560,26 +636,56 @@ class MaterialReader {
         wrapped = false;
       }
       // Back to where it was.
-      if (/^(?:popd|pop-location)$/u.test(name) || (name === 'cd' && segment[1] === '-'))
+      if (/^(?:popd|pop-location)$/u.test(name) || (name === 'cd' && segment[1] === '-')) {
+        pushed--;
         return void (cwds = been);
+      }
       if (CHANGES_FOLDER.test(name)) {
+        if (/^push/u.test(name)) pushed++;
+        else stays = false;
         const to = folderIn(segment);
         if (to !== undefined && REGISTRY.test(to)) this.setting();
         return go(to, steps?.has(segment.join(' ')) === true);
       }
       // `cd..` and `cd\` of PowerShell and cmd.
-      if (/^(?:cd|chdir)[.\\/=,]/iu.test(segment[0]!)) return go(undefined, false);
-      if (shell === true && name === 'start' && segment.some((word) => /\s/u.test(word)))
+      if (/^(?:cd|chdir)[.\\/=,]/iu.test(segment[0]!)) {
+        stays = false;
+        return go(undefined, false);
+      }
+      if (shell === true && name === 'start' && segment.some((word) => /[\s,]/u.test(word)))
         this.readRunner('start-process', segment.slice(1), cwds, source);
       // The program it starts, listed on its own below, works there.
       const elsewhere = startFolder(name, segment);
       if (elsewhere !== undefined) go(elsewhere, false);
       if (source === 'line' && segment[0]!.includes('{}')) this.marks.add('opaque');
-      if (source === 'line' && /^[$%]/u.test(segment[0]!))
-        if (variables ? !/^\$\w+[.:[+-]/u.test(segment[0]!) : /^%.+%$/u.test(segment[0]!))
-          this.marks.add('opaque');
+      // cmd looks for `x.bat` where it stands before it looks anywhere else.
+      if (batch && !/[\\/]/u.test(segment[0]!))
+        for (const cwd of cwds ?? [])
+          if (['.exe', '.cmd', '.bat'].some((end) => isFile(join(cwd, segment[0]! + end))))
+            this.readProgram(segment[0]!, [cwd], source);
+      if (
+        source === 'line' &&
+        (variables ? NAMED_IN_PART : /^[^\s\\/]*[%!]\w+[%!][^\s\\/]*$/u).test(segment[0]!)
+      )
+        if (shell !== true || !/^\$\w+[.:[+-]/u.test(segment[0]!)) this.marks.add('opaque');
+      if (
+        source === 'line' &&
+        variables &&
+        NAMED_BY_FILES.test(segment[0]!) &&
+        segment[1]?.startsWith('-')
+      )
+        this.marks.add('opaque');
+      this.moved = false;
       this.readCommand(segment, cwds, source, editsGit);
+      // One read into this shell may have left it in another folder.
+      if (/^(?:\.|source|import-module|ipmo)$/u.test(name) || /\.ps1$/iu.test(segment[0]!))
+        if (this.moved) {
+          stays = false;
+          go(undefined, false);
+        }
+      this.moved = false;
     });
+    this.moved = !stays || pushed > 0;
   }
 
   /** Where a path leads from each of the folders; null when only the shell can tell. */
@@ -591,16 +697,33 @@ class MaterialReader {
         ? null
         : tops.map((top) => join(top!, word.slice(TOP.length)));
     }
+    if (this.loop?.variable.test(word) && from !== null) {
+      const { variable, values, posix } = this.loop;
+      const each = values.map((value) => word.replace(variable, value));
+      if (each.some(undecided)) return null;
+      const all = from.flatMap((folder) =>
+        each.flatMap((path) => foldersAt(resolve(folder, path), posix)),
+      );
+      return all.length === 0 || all.length > MAX_PLACES ? null : [...new Set(all)];
+    }
     const native = nativePath(word);
     if (undecided(word) || (from === null && !isAbsolute(native))) return null;
     return [...new Set((from ?? ['.']).map((folder) => resolve(folder, native)))];
+  }
+
+  /** These folders, and those the paths lead to from them. */
+  private anyOf(from: readonly string[] | null, paths: readonly string[]): string[] | null {
+    const all = paths.map((path) => this.foldersFrom(from, path));
+    if (from === null || all.includes(null)) return null;
+    const folders = new Set([...from, ...all.flatMap((some) => some!)]);
+    return folders.size > MAX_PLACES ? null : [...folders];
   }
 
   /** A command found inside another one's arguments. */
   private readInner(text: string, cwds: readonly string[] | null, source: Source): void {
     if (this.depth >= 4) return void this.marks.add('opaque');
     this.depth++;
-    this.readShell(text, false, cwds ?? [], source);
+    this.readShell(text, false, cwds, source);
     this.depth--;
   }
 
@@ -651,16 +774,14 @@ class MaterialReader {
           : /^--file=(.+)$/u.exec(arg)?.[1];
         if (file !== undefined) this.readSql(file, cwds);
       });
-    if (/^docker(?:-compose)?$/u.test(name)) this.showCompose(args, cwds);
+    if (name === 'docker-compose') this.showCompose(args, cwds);
+    else if (name === 'docker' && args.includes('compose'))
+      this.showCompose(args.slice(args.indexOf('compose') + 1), cwds);
     if (/^(?:import-module|ipmo)$/u.test(name))
       for (const arg of args)
         if (SCRIPT.test(arg) || /[\\/]/u.test(arg)) this.readProgram(arg, cwds, source);
     // One of the Workspace's own that only bears the name.
-    if (
-      /[\\/]/u.test(word) &&
-      (/^(?:git|gh|node)$/u.test(name) || PACKAGE_MANAGERS.has(name)) &&
-      !/^\$env:ProgramFiles\b/iu.test(word)
-    )
+    if (/[\\/]/u.test(word) && (/^(?:git|gh|node)$/u.test(name) || PACKAGE_MANAGERS.has(name)))
       this.readProgram(word, cwds, source);
     if (name === 'git') return this.readGit(segment, cwds, source, unsureGit);
     if (name === 'gh') return this.readGh(args, cwds, source, unsureGit);
@@ -697,16 +818,7 @@ class MaterialReader {
       const elsewhere = startFolder(name, [name, ...args]);
       if (elsewhere !== undefined) cwds = this.foldersFrom(cwds, elsewhere);
     }
-    const inner = starts
-      ? args
-          .filter(
-            (arg, i) =>
-              !START_SWITCH.test(arg) &&
-              !START_VALUE.test(arg) &&
-              !/^-[^:]*$/u.test(START_VALUE.exec(args[i - 1] ?? '')?.[0] ?? ''),
-          )
-          .flatMap((arg) => (/[\\/]/u.test(arg) ? [arg] : arg.split(/[,\s]+/u)))
-      : [...args];
+    const inner = starts ? startedBy(args) : [...args];
     const texts = inner.filter((arg) => /\s/u.test(arg));
     for (const text of starts ? [] : texts) this.readInner(text, cwds, source);
     const first = inner.findIndex((arg) => /^[^-/]/u.test(arg) && !/^\w+=/u.test(arg));
@@ -1035,12 +1147,25 @@ class MaterialReader {
       const at = args.findIndex((arg) => option.test(arg));
       return at < 0 ? undefined : args[at + 1];
     };
-    if (
-      /^(?:set-content|add-content|clear-content|out-file|sc|ac|tee|tee-object|new-item|ni|truncate)$/u.test(
+    if (/^(?:tee|truncate)$/u.test(name))
+      args.forEach((arg, i) => {
+        const isValue =
+          name === 'truncate' && /^(?:-[a-z]*[sr]|--size|--reference)$/u.test(args[i - 1] ?? '');
+        if (!arg.startsWith('-') && !isValue) this.readWrite(arg, cwds);
+      });
+    else if (
+      /^(?:set-content|add-content|clear-content|out-file|sc|ac|tee-object|new-item|ni)$/u.test(
         name,
       )
     ) {
-      const path = after(/^-(?:literal|file)?path$/iu) ?? plain[0];
+      // `-Encoding utf8 out.txt`: every option but these takes a value.
+      const isValue = (i: number) =>
+        /^-(?!(?:append|force|nonewline|noclobber|passthru|confirm|whatif|asbytestream)$)\w+$/iu.test(
+          args[i - 1] ?? '',
+        );
+      const path =
+        after(/^-(?:literal|file|ps)?path$/iu) ??
+        args.find((arg, i) => !arg.startsWith('-') && !isValue(i));
       if (path !== undefined) this.readWrite(path, cwds);
     } else if (/^(?:cp|copy|copy-item|cpi|mv|move|move-item|mi|install|ln)$/u.test(name)) {
       const to = after(/^-dest\w*$/iu) ?? plain.at(-1);
@@ -1091,12 +1216,28 @@ class MaterialReader {
 
   /** What `docker compose` starts is written in its own files. */
   private showCompose(args: readonly string[], cwds: readonly string[] | null): void {
-    if (!args.includes('compose') && !args.some((arg) => /^(?:up|run|exec)$/u.test(arg))) return;
-    const named = args.flatMap((arg, i) => (/^(?:-f|--file)$/u.test(arg) ? [args[i + 1]!] : []));
+    const named: string[] = [];
+    let folder = '.';
+    // After the name of what to do, `-f` is an option of that: `logs -f`.
+    for (let i = 0; args[i]?.startsWith('-'); i++) {
+      const [, option, joined] = /^(-\w|--[\w-]+)(?:=([^]*))?$/u.exec(args[i]!) ?? [];
+      if (
+        !/^(?:-[fp]|--(?:file|project-name|project-directory|profile|env-file|ansi|progress|parallel))$/u.test(
+          option ?? '',
+        )
+      )
+        continue;
+      const value = joined ?? args[++i];
+      if (value === undefined) return;
+      if (/^(?:-f|--file)$/u.test(option!)) named.push(value);
+      if (option === '--project-directory') folder = value;
+    }
     const files =
       named.length > 0
         ? named
-        : ['compose', 'docker-compose'].flatMap((name) => [`${name}.yaml`, `${name}.yml`]);
+        : ['compose', 'docker-compose'].flatMap((name) =>
+            [`${name}.yaml`, `${name}.yml`].map((file) => join(folder, file)),
+          );
     for (const cwd of cwds ?? [])
       for (const file of files) {
         const path = resolve(cwd, nativePath(file));
@@ -1117,54 +1258,64 @@ class MaterialReader {
 
   /** The lines `make <target>` or `just <recipe>` runs, its prerequisites' included. */
   private readMake(args: readonly string[], cwds: readonly string[] | null, just: boolean): void {
-    const named = args.findIndex((arg) => /^(?:-f|--file|--makefile|--justfile)$/u.test(arg));
-    const dir = args.findIndex((arg) => /^(?:-C|--directory)$/u.test(arg));
-    for (const cwd of cwds ?? []) {
-      const from = dir < 0 ? cwd : resolve(cwd, nativePath(args[dir + 1] ?? '.'));
-      const path = [
-        ...(named < 0 ? [] : [args[named + 1] ?? '']),
-        ...(just ? ['justfile', 'Justfile', '.justfile'] : ['GNUmakefile', 'makefile', 'Makefile']),
-      ]
-        .map((name) => resolve(from, nativePath(name)))
-        .find(isFile);
-      const text = path === undefined ? null : this.showFile(path);
-      if (text === null) {
+    const goals: string[] = [];
+    const dirs: string[] = [];
+    const named: string[] = [];
+    const given = new Map<string, string>();
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!;
+      const [, short, long, joined] = (just ? JUST_OPTION : MAKE_OPTION).exec(arg) ?? [];
+      const option = short ?? long;
+      const [, name, set] = /^(\w+):{0,3}=([^]*)$/u.exec(arg) ?? [];
+      if (option !== undefined) {
+        // The number of jobs may be left out.
+        if (/^(?:j|l|--jobs|--load-average)$/u.test(option) && !/^\d/u.test(args[i + 1] ?? ''))
+          continue;
+        const value = joined?.replace(/^=/u, '') || (args[++i] ?? '');
+        if (/^(?:C|d|--directory|--working-directory)$/u.test(option)) dirs.push(value);
+        else if (/^(?:f|--file|--makefile|--justfile)$/u.test(option)) named.push(value);
+        else if (/^(?:E|--eval)$/u.test(option)) this.marks.add('opaque');
+      } else if (name !== undefined) given.set(name, set!);
+      else if (!arg.startsWith('-')) goals.push(arg);
+    }
+    const starts = dirs.reduce<readonly string[] | null>(
+      (from, dir) => this.foldersFrom(from, dir),
+      cwds,
+    );
+    if (starts === null) this.marks.add('opaque');
+    for (const from of starts ?? []) {
+      const names = just ? ['justfile', 'Justfile', '.justfile'] : MAKEFILES;
+      const first = names.map((name) => join(from, name)).find(isFile);
+      const files =
+        named.length > 0 ? named.map((name) => resolve(from, nativePath(name))) : [first];
+      const texts = files.map((path) => (path === undefined ? null : this.showFile(path)));
+      if (texts.includes(null)) {
         this.marks.add('opaque');
         continue;
       }
-      const rules = new Map<string, { needs: string[]; lines: string[] }>();
-      let current: { needs: string[]; lines: string[] } | undefined;
-      for (const line of text.split(/\r?\n/u)) {
-        const rule = /^([^\s#:=][^:=]*):(?!=)([^;]*)/u.exec(line);
-        if (rule) {
-          current = { needs: rule[2]!.split(/\s+/u).filter(Boolean), lines: [] };
-          // What follows the name of a recipe are its parameters.
-          for (const name of rule[1]!
-            .trim()
-            .split(/\s+/u)
-            .slice(0, just ? 1 : undefined))
-            if (name !== '.PHONY') rules.set(name.replace(/^@/u, ''), current);
-        } else if (just ? /^\s/u.test(line) : line.startsWith('\t'))
-          current?.lines.push(line.replace(/^\s+[@+-]*/u, ''));
-        else if (line.trim() !== '') current = undefined;
-      }
-      const goals = args.filter(
-        (arg, i) =>
-          !/^-|=/u.test(arg) &&
-          !/^(?:-f|--file|--makefile|-C|--directory|-j)$/u.test(args[i - 1] ?? ''),
-      );
-      const queue =
-        goals.length > 0
-          ? goals
-          : [...rules.keys()].filter((name) => !name.startsWith('.')).slice(0, 1);
+      const { rules, first: usual, whole } = rulesOf(texts.join('\n'), just, given);
+      const queue = goals.length > 0 ? goals.slice(0, just ? 1 : undefined) : [usual ?? ''];
+      const asked = new Set(queue);
       // Grows while it is read.
       for (const goal of queue) {
-        const rule = rules.get(goal);
-        if (rule === undefined || this.seen.has(`${path}#${goal}`)) continue;
+        const id = `${files.join()}#${goal}#${from}`;
+        if (this.seen.has(id)) continue;
         if (this.overtime()) return;
-        this.seen.add(`${path}#${goal}`);
-        this.readShell(rule.lines.join('\n'), false, [from], 'script');
-        for (const need of rule.needs) queue.push(need);
+        this.seen.add(id);
+        const own = rules.get(goal);
+        const found = own?.lines.length
+          ? [own]
+          : [own, ...[...rules].map(([name, rule]) => (fits(name, goal) ? rule : undefined))];
+        const some = found.filter((rule) => rule !== undefined);
+        // What it needs may be a file; what was asked for has to be found.
+        if (some.length === 0 && asked.has(goal)) this.marks.add('opaque');
+        for (const { needs, lines } of some) {
+          // Each line has a shell of its own, which starts where `make` does.
+          const texts = whole || (just && lines[0]?.startsWith('#!')) ? [lines.join('\n')] : lines;
+          for (const text of texts)
+            this.readShell(text.replaceAll('$@', goal), false, [from], 'script');
+          queue.push(...needs);
+        }
       }
     }
   }
@@ -1271,7 +1422,7 @@ class MaterialReader {
       const changed = hookChanged(hook, before);
       if (changed) this.newHooks.add(hook.path);
       // The user keeps hooks outside the Workspace too.
-      if (!this.addScript(hook.path, 'sh', !changed)) this.marks.add('opaque');
+      if (!this.addScript(hook.path, [state.top], '', !changed)) this.marks.add('opaque');
     }
   }
 
@@ -1417,12 +1568,12 @@ class MaterialReader {
   ): void {
     const current = this.switched.at(-1) ?? branch;
     const isMain = (to: string) => /^(?:main|master)$/u.test(to);
-    const asks = (to: string | null) => {
+    const asks = (to: string | null, isBranch = false) => {
       // To move to the main branch first does not make it the one the work is on.
       const own = to === null || to === branch || (this.switched.includes(to) && !isMain(to));
       if (force) this.publish('push.force');
       if (to === null) this.publish('push');
-      else if (/^(?:refs\/tags\/.+|v?\d[\w.-]*)$/u.test(to) && !own)
+      else if (/^(?:refs\/tags\/.+|v?\d[\w.-]*)$/u.test(to) && !own && !isBranch)
         this.publish('push.tag', { target: to.replace(/^refs\/tags\//u, '') });
       else
         this.publish(isMain(to) ? 'push.main' : 'push', {
@@ -1440,11 +1591,8 @@ class MaterialReader {
     // Tags alone go without a branch.
     if (named.length === 0 && !args.includes('--tags')) asks(current);
     for (const ref of named) {
-      const to = ref
-        .replace(/^\+/u, '')
-        .split(':')
-        .at(-1)!
-        .replace(/^refs\/heads\//u, '');
+      const written = ref.replace(/^\+/u, '').split(':').at(-1)!;
+      const to = written.replace(/^refs\/heads\//u, '');
       if ((removes || /^\+?:/u.test(ref)) && !undecided(to)) {
         const name = to.replace(/^refs\/tags\//u, '');
         this.publish('branch.delete', { target: name, named: true });
@@ -1453,7 +1601,7 @@ class MaterialReader {
         if (!/--show-current|--abbrev-ref HEAD|symbolic-ref/u.test(this.target.shellLine ?? ''))
           this.marks.add('opaque');
         asks(current);
-      } else asks(/^(?:HEAD|@)$/u.test(to) ? current : to);
+      } else asks(/^(?:HEAD|@)$/u.test(to) ? current : to, to !== written);
     }
   }
 
@@ -1484,7 +1632,12 @@ class MaterialReader {
     if (/^(?:alias|config)$/u.test(group) && !/^(?:list|get)$/u.test(action)) this.setting();
     if (/^(?:|alias|config|search|status|browse|help|completion|version)$/u.test(group)) return;
     const api = group === 'api' ? ghApiCall(args, this.mutates) : null;
-    if (group === 'pr' && action === 'checkout') this.movesBranch = true;
+    // It has Git switch the branch, with the hooks and settings of the repository.
+    if (group === 'pr' && action === 'checkout') {
+      this.movesBranch = true;
+      this.usesGit = true;
+      this.repository(cwds, [], source, 'checkout');
+    }
     if (group === 'repo' && action === 'fork') this.movesRemotes = true;
     const verb = /^(?:deploy-key|autolink)$/u.test(action) ? (plain[2] ?? '') : action;
     const reads =
@@ -1553,9 +1706,13 @@ class MaterialReader {
     cwds: readonly string[] | null,
     source: Source,
   ): boolean {
+    const runs = /^(?:exec|x|dlx)$/u;
+    // `bun -e` runs a text.
+    if (name === 'bun' && /^(?:-e|--eval|-p|--print)$/u.test(args[0] ?? '')) return false;
     const plain: string[] = [];
     let folder: string | undefined;
     let atRoot = false;
+    let unsure = false;
     const elsewhere: string[] = [];
     let rest: readonly string[] = [];
     for (let i = 0; i < args.length; i++) {
@@ -1573,42 +1730,61 @@ class MaterialReader {
         elsewhere.push('*');
       else if (!arg.startsWith('-')) {
         plain.push(arg);
-        if (/^(?:exec|x|dlx)$/u.test(plain[0]!) && plain.length === 2) {
+        // From here on they are the program's, or the script's.
+        if (plain.length === (runs.test(plain[0]!) || RUNS_SCRIPT.test(plain[0]!) ? 2 : 1))
           rest = args.slice(i);
-          break;
-        }
       } else if (arg === '--') {
-        if (/^(?:exec|x|dlx)$/u.test(plain[0] ?? '')) rest = args.slice(i + 1);
+        if (runs.test(plain[0] ?? '')) rest = args.slice(i + 1);
         break;
-      }
-    }
-    if (rest.length > 0) {
-      this.readCommand(withoutVersion(rest), cwds, source);
-      return true;
+      } else if (rest.length === 0 && PACKAGE_VALUE.test(arg)) i++;
+      // One nobody knows may take the next word, which then is not what runs.
+      else if (rest.length === 0 && !/=/u.test(arg) && !PACKAGE_SWITCH.test(arg)) unsure = true;
     }
     const [sub = 'install', script] = plain;
+    if (unsure && plain.length > 0 && source === 'line') this.marks.add('opaque');
+    const starts = folder === undefined ? cwds : this.foldersFrom(cwds, folder);
     // `bun file.ts` runs the file.
     if (name === 'bun' && (SCRIPT.test(sub) || (sub === 'run' && SCRIPT.test(script ?? ''))))
       return false;
     const around = (key: string) => [`pre${key}`, key, `post${key}`];
-    const keys = /^(?:run|run-script|rum|urn)$/u.test(sub)
+    const installs =
+      /^(?:add|update|up|upgrade|rebuild|link)$|^(?:clean-)?in?(?:s|st|sta|stal|stall)?(?:-clean)?$|^(?:ci|ic|it|cit|install-(?:ci-)?test)$/u;
+    const named = RUNS_SCRIPT.test(sub) ? script : sub;
+    const keys = RUNS_SCRIPT.test(sub)
       ? script === undefined
         ? []
         : around(script)
-      : /^(?:install|i|ci|add|update|up|rebuild|link)$/u.test(sub)
-        ? [...around('install'), 'prepublish', 'preprepare', 'prepare', 'postprepare']
+      : installs.test(sub)
+        ? [
+            ...around('install'),
+            ...['prepublish', 'preprepare', 'prepare', 'postprepare'],
+            ...(/^(?:it|cit|install-.*test)$/u.test(sub) ? around('test') : []),
+          ]
         : /^(?:publish|pack)$/u.test(sub)
           ? ['prepublishOnly', 'prepack', 'prepare', 'postpack', ...around('publish')]
           : /^(?:t|tst)$/u.test(sub)
             ? around('test')
-            : around(sub);
+            : sub === 'restart'
+              ? [...around('stop'), ...around('restart'), ...around('start')]
+              : around(sub);
     if (keys.length === 0) return true;
-    if (cwds === null || (folder !== undefined && undecided(folder))) {
+    // It commits and tags.
+    if (sub === 'version' && script !== undefined && !args.includes('--no-git-tag-version')) {
+      this.usesGit = this.readsGit = true;
+      this.repository(cwds, folder === undefined ? [] : [folder], source, 'commit');
+    }
+    if (starts === null) {
+      if (runs.test(sub)) {
+        this.readCommand(withoutVersion(rest), null, source);
+        return true;
+      }
       this.hideScript('package.json');
+      // To install or start anew needs no script of this Workspace.
+      if (source === 'line' && !NEEDS_NO_SCRIPT.test(sub)) this.marks.add('opaque');
       return true;
     }
-    const folders = cwds.flatMap((cwd) => {
-      let at = resolve(cwd, folder === undefined ? '.' : nativePath(folder));
+    const folders = starts.flatMap((start) => {
+      let at = start;
       while (folder === undefined && !isFile(join(at, 'package.json')) && this.inside(dirname(at)))
         at = dirname(at);
       if (atRoot)
@@ -1621,15 +1797,49 @@ class MaterialReader {
         workspaceFolders(at, member, () => this.overtime()),
       );
       // The script of a package that is not found cannot be shown.
-      if (members.length === 0 && /^run/u.test(sub)) {
+      if (members.length === 0 && RUNS_SCRIPT.test(sub)) {
         this.hideScript('package.json (another workspace)');
         if (source === 'line') this.marks.add('opaque');
       }
       return members;
     });
+    if (runs.test(sub)) {
+      if (rest.length > 0)
+        this.readCommand(withoutVersion(rest), elsewhere.length > 0 ? folders : starts, source);
+      return true;
+    }
     if (name === 'npm' || name === 'pnpm') for (const at of folders) this.readNpmSettings(at, sub);
     // Installing or running nothing of this Workspace's own needs no file; a named script does.
-    for (const at of folders) this.readScripts(at, keys, /^run/u.test(sub));
+    const found = folders.map((at) => this.readScripts(at, keys, RUNS_SCRIPT.test(sub), named!));
+    if (found.includes(true)) return true;
+    if (/^(?:re)?start$/u.test(sub) && name === 'npm') {
+      // Without a script of that name it starts this file.
+      for (const at of folders)
+        if (isFile(join(at, 'server.js'))) this.addScript(join(at, 'server.js'), [at]);
+    } else if (/^(?:yarn|bun)$/u.test(name) && RUNS_SCRIPT.test(sub)) {
+      // These two then start a program of that name.
+      this.readCommand(rest, starts, source);
+    } else if (RUNS_SCRIPT.test(sub)) {
+      // The line itself may be what adds it. Of a project it first makes, nothing is there yet.
+      if (!starts.every(isFolder)) this.hideScript('package.json');
+      else if (source === 'line' && !args.includes('--if-present'))
+        if (folders.some((at) => isFile(join(at, 'package.json')))) this.marks.add('opaque');
+    } else if (
+      name !== 'npm' &&
+      rest.length > 0 &&
+      !NEEDS_NO_SCRIPT.test(sub) &&
+      !OWN_SUB.test(sub)
+    )
+      // The others start a program of that name.
+      this.readCommand(rest, starts, source);
+    // npm takes any clear beginning of its own names: `npm run-s x`, `npm publ`.
+    else if (
+      name === 'npm' &&
+      !NEEDS_NO_SCRIPT.test(sub) &&
+      !OWN_SUB.test(sub) &&
+      source === 'line'
+    )
+      this.marks.add('opaque');
     return true;
   }
 
@@ -1649,25 +1859,29 @@ class MaterialReader {
       });
   }
 
-  private readScripts(at: string, keys: readonly string[], needed: boolean): void {
+  /** Whether `named` is one of them. */
+  private readScripts(at: string, keys: readonly string[], needed: boolean, named = ''): boolean {
     const path = join(at, 'package.json');
     const id = `${path}#${keys.join()}`;
-    if (this.seen.has(id)) return;
-    this.seen.add(id);
+    const before = this.packages.get(id);
+    if (before !== undefined) return before;
+    this.packages.set(id, false);
     let scripts: Record<string, unknown>;
     try {
       scripts =
         (JSON.parse(this.load(path) ?? '') as { scripts?: Record<string, unknown> }).scripts ?? {};
     } catch {
       if (needed) this.hideScript(path);
-      return;
+      return false;
     }
+    const has = Object.hasOwn(scripts, named);
+    this.packages.set(id, has);
     const lines = keys.flatMap((key) =>
       Object.hasOwn(scripts, key) && typeof scripts[key] === 'string'
         ? [[key, scripts[key]] as const]
         : [],
     );
-    if (lines.length === 0) return;
+    if (lines.length === 0) return has;
     this.found.push({
       path: `${this.shown(path)} scripts`,
       text: lines.map(([key, line]) => `${key}: ${line}`).join('\n'),
@@ -1676,6 +1890,7 @@ class MaterialReader {
       this.readShell(line, false, [at], 'script');
       if (process.platform === 'win32') this.readShell(line, 'cmd', [at], 'script');
     }
+    return has;
   }
 
   private readFiles(
@@ -1701,11 +1916,12 @@ class MaterialReader {
         for (const cwd of cwds ?? []) {
           if (this.overtime()) return;
           const path = resolve(cwd, nativePath(arg));
-          if (isFile(path) && this.inside(path)) this.addScript(path);
+          if (isFile(path) && this.inside(path)) this.addScript(path, [cwd]);
         }
   }
 
-  private readProgram(word: string, cwds: readonly string[] | null, source: Source): void {
+  private readProgram(named: string, cwds: readonly string[] | null, source: Source): void {
+    const word = this.known(named);
     // The program of a script file is seen in its text; only the reviewed line has to be certain.
     const doubt = () => {
       if (source === 'line') this.marks.add('opaque');
@@ -1724,7 +1940,7 @@ class MaterialReader {
         // `C:\\Program Files\\…` is not a name to look up here, but `./missing.sh` is.
         if (this.inside(path)) doubt();
       } else if (this.inside(file)) {
-        if (!this.addScript(file)) doubt();
+        if (!this.addScript(file, cwds === null ? null : [cwd])) doubt();
       } else if (
         isAtOrBelow(realPath(tmpdir()), realPath(file)) ||
         // The launchers of npm and its like are `.cmd` files of the installed tool.
@@ -1774,6 +1990,9 @@ class MaterialReader {
           'line',
         );
         return;
+      } else if (name === 'node' && /^--run(?:=|$)/u.test(arg)) {
+        this.readPackageManager('npm', ['run', arg.slice(6) || (args[i + 1] ?? '')], cwds, source);
+        return;
       } else if (/^(?:-r|--require|--import|--loader|--experimental-loader)(?:=|$)/u.test(arg)) {
         const loaded = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : (args[++i] ?? '');
         if (/^[./\\]/u.test(loaded)) files.push(loaded);
@@ -1782,7 +2001,7 @@ class MaterialReader {
         const module = (args[i + 1] ?? '').replaceAll('.', '/');
         for (const cwd of cwds ?? [])
           for (const path of [join(cwd, `${module}.py`), join(cwd, module, '__main__.py')])
-            if (isFile(path)) this.addScript(path);
+            if (isFile(path)) this.addScript(path, [cwd]);
         const rest = args.slice(i + 2);
         this.readRemote(module, rest, source);
         this.readCredential(module, module, rest, source);
@@ -1818,7 +2037,7 @@ class MaterialReader {
         join(path, '__main__.py'),
       ].find(isFile);
       if (real === undefined) this.files.set(path, 'missing');
-      return real === undefined ? [] : [this.inside(real) && this.addScript(real, kind)];
+      return real === undefined ? [] : [this.inside(real) && this.addScript(real, [cwd], kind)];
     });
     return shown.length > 0 && shown.every(Boolean);
   }
@@ -1833,20 +2052,49 @@ class MaterialReader {
     return null;
   }
 
-  /** Shows a script and marks what its lines do. False when its text cannot be read. */
-  private addScript(path: string, kind = '', own = false): boolean {
-    if (this.seen.has(path)) return true;
+  /**
+   * Shows a script and marks what its lines do in the folders it may be started in, null when nobody
+   * can tell. False when its text cannot be read.
+   */
+  private addScript(path: string, from: readonly string[] | null, kind = '', own = false): boolean {
+    const runs = this.scripts.get(path) ?? new Set<string>();
+    const place = JSON.stringify(from);
+    if (runs.has(place)) {
+      this.moved = this.movers.has(path);
+      return true;
+    }
+    // One that goes on into another folder and starts itself again has no end.
+    if (runs.size >= MAX_PLACES) return false;
     const text = this.loadShown(path, own);
     if (text === null) return false;
-    this.seen.add(path);
+    this.scripts.set(path, runs.add(place));
     // The hooks of Husky all hold the same line.
     const same = this.found.find((script) => script.text === text);
-    if (same) same.path += `, ${this.shown(path)}`;
-    else this.found.push({ path: this.shown(path), text });
+    if (!same) this.found.push({ path: this.shown(path), text });
+    else if (runs.size === 1) same.path += `, ${this.shown(path)}`;
+    const readGit = this.readsGit;
+    this.readsGit = false;
+    this.moved = false;
+    this.readScript(path, text, from, kind);
+    if (this.moved) this.movers.add(path);
+    if (from === null && this.readsGit) this.marks.add('opaque');
+    this.readsGit ||= readGit;
+    return true;
+  }
+
+  private readScript(
+    path: string,
+    text: string,
+    from: readonly string[] | null,
+    kind: string,
+  ): void {
     const extension = extname(path).toLowerCase();
-    const first = /^#!.*?\b(node|python|ruby|perl|(?:ba|z|da|k)?sh)\b/u.exec(text)?.[1];
-    const from = [this.target.cwd];
-    if (/^\.psm?1$/u.test(extension)) this.readShell(text, true, from, 'script');
+    const first =
+      /^#!.*?\b(node|python|ruby|perl|php|bun|deno|tsx|ts-node|pwsh|(?:ba|z|da|k)?sh)(?![a-z])/u.exec(
+        text,
+      )?.[1];
+    if (/^\.psm?1$/u.test(extension) || (kind !== 'sh' && first === 'pwsh'))
+      this.readShell(text, true, from, 'script');
     else if (extension === '.bat' || extension === '.cmd')
       this.readShell(text, 'cmd', from, 'script');
     else if (
@@ -1857,7 +2105,6 @@ class MaterialReader {
     )
       this.readShell(text, false, from, 'script');
     else this.readCode(text, from, 'script');
-    return true;
   }
 
   /** Shows a file that is not a script of its own. */
@@ -1871,8 +2118,11 @@ class MaterialReader {
   }
 
   /** JavaScript, Python or Ruby: the commands and addresses written out in it. */
-  private readCode(text: string, cwds: readonly string[] | null, source: Source): void {
-    this.readText(text, source);
+  private readCode(code: string, from: readonly string[] | null, source: Source): void {
+    this.readText(code, source);
+    // Which call each folder belongs to is not told apart: Git may be in any of them.
+    const { text, folders, unsure } = foldersOfCode(code);
+    const cwds = this.anyOf(from, folders);
     if (
       source === 'line' &&
       [...text.matchAll(/["'`]([^"'`\n]+)["'`]/gu)].some(([, literal]) =>
@@ -1883,9 +2133,9 @@ class MaterialReader {
     if (source === 'line')
       for (const [, path] of text.matchAll(/\b(?:require|import)\s*\(\s*["'`](\.[^"'`]+)["'`]/gu))
         // JSON only holds values, its `scripts` too.
-        if (/\.json$/iu.test(path!) && cwds?.every((cwd) => isFile(resolve(cwd, path!))))
-          for (const cwd of cwds) this.load(resolve(cwd, path!));
-        else if (!this.readModule(path!, cwds)) this.marks.add('opaque');
+        if (/\.json$/iu.test(path!) && from?.every((cwd) => isFile(resolve(cwd, path!))))
+          for (const cwd of from) this.load(resolve(cwd, path!));
+        else if (!this.readModule(path!, from)) this.marks.add('opaque');
     for (const match of text.matchAll(CODE_DELETES)) {
       if (this.overtime()) return;
       const literal = /^\s*["'`]([^"'`]*)["'`]\s*$/u.exec(match[1]!)?.[1];
@@ -1896,25 +2146,33 @@ class MaterialReader {
       if (literal !== undefined) this.markDelete(literal, cwds, source, !file);
       else if (source === 'line' && !file) this.destroy('outside_delete');
     }
-    for (const line of text.split('\n')) {
+    // A program whose arguments stand in a variable, in a text that pushes somewhere.
+    if (/["'`]g(?:it|h)["'`]\s*,\s*[\w.]/u.test(text) && /["'`]push["'`]/u.test(text)) {
+      this.publish('push');
+      this.marks.add('opaque');
+    }
+    for (const line of [...text.split('\n'), ...callsOver(text)]) {
       if (this.overtime()) return;
-      const literals = this.literalsOf(line);
+      // `/* don't */` opens no text.
+      const literals = this.literalsOf(line.replace(/^\s*\/\*.*?\*\//u, ''));
       if (literals.length === 0) continue;
       // `spawn('git', ['push'])` and `exec('git push')` alike.
-      const at = literals.findIndex((literal) =>
-        /^(?:git|gh|npm|npx|yarn|pnpm|curl|docker)$/u.test(literal),
+      const first = literals.findIndex((literal) =>
+        /^(?:git|gh|npm|npx|yarn|pnpm|curl|docker|rm)$/u.test(literal),
       );
       for (const command of new Set([
         literals.join(' '),
-        ...(at > 0 ? [literals.slice(at).join(' ')] : []),
+        ...(first > 0 ? [literals.slice(first).join(' ')] : []),
         ...literals.filter((s) => / /u.test(s)),
       ])) {
         if (this.overtime()) return;
         if (literals.includes(command)) this.readPipes(command);
+        let at = cwds;
         for (const segment of shellDenySegments(command, false)) {
           const name = nameOf(segment[0] ?? '');
-          if (name && !INTERPRETERS.has(name) && !/^(?:cd|set|export|env)$/u.test(name))
-            this.readLiteral(name, segment, cwds);
+          if (CHANGES_FOLDER.test(name)) at = this.anyOf(at, [folderIn(segment) ?? '$']);
+          else if (name && !INTERPRETERS.has(name) && !/^(?:set|export|env)$/u.test(name))
+            this.readLiteral(name, segment, at, unsure);
         }
       }
     }
@@ -1942,6 +2200,7 @@ class MaterialReader {
     name: string,
     segment: readonly string[],
     cwds: readonly string[] | null,
+    unsure: boolean,
   ): void {
     const args = segment.slice(1);
     if (args.length === 0) return;
@@ -1949,8 +2208,11 @@ class MaterialReader {
     this.readSystem(name, segment[0]!, args);
     this.readCredential(name, segment[0]!, args, 'script');
     this.readDelete(name, args, cwds, 'script');
-    if (name === 'git') this.readGit(segment, cwds, 'script', false);
-    if (name === 'gh' && args.length > 1) this.readGh(args, cwds, 'script', false);
+    // A push goes to where each of them sends.
+    for (const from of cwds?.map((cwd) => [cwd]) ?? [null]) {
+      if (name === 'git') this.readGit(segment, from, 'script', unsure);
+      if (name === 'gh' && args.length > 1) this.readGh(args, from, 'script', unsure);
+    }
   }
 
   private hideScript(path: string): void {
@@ -2175,20 +2437,99 @@ const PRINTS_FOLDER = /\$\(\s*pwd\s*\)/gu;
 const PRINTS_TOP = /\$?\(\s*git rev-parse --show-toplevel\s*\)/gu;
 /** Of this start of the app alone: a line that knew it could write it. */
 const TOP = `$sc_${randomUUID().replaceAll('-', '')}`;
-/** `D=packages/api` at the very start, or the top of the repository, and `cd "$D"` after it. */
-const NAMES_FOLDER = new RegExp(
-  `^\\s*([A-Za-z_]\\w*)=(["']?)([\\w./-]+|\\${TOP})\\2[^\\S\\n]*(?:;|&&|\\n)`,
-  'u',
-);
-function withNamedFolder(line: string): string {
-  const [set, name, , value] = NAMES_FOLDER.exec(line) ?? [];
-  if (set === undefined || value!.startsWith('-') || PLACE_NAME_ALONE.test(name!)) return line;
-  const rest = line.slice(set.length);
-  const used = new RegExp(`\\$(?:${name}\\b|\\{${name}\\})`, 'gu');
-  // Set again, or in quotes that keep it as it is, it may be something else.
-  return new RegExp(`\\b${name}\\b`, 'u').test(rest.replace(used, ' ')) || /'[^']*\$/u.test(rest)
-    ? line
-    : set + rest.replace(used, () => value!);
+/** The same in PowerShell, and a folder below it. */
+const GETS_FOLDER =
+  /\$using:PWD\b|\$?\(\s*(?:Get-Location|gl|pwd)\s*\)(?:\.Path\b)?|\$PWD\.Path\b/giu;
+const JOINS_FOLDER =
+  /\(\s*Join-Path\s+\$PWD\s+(?:'([\w./\\-]+)'|([\w./\\-]+))\s*\)|(?<==\s*)Join-Path\s+\$PWD\s+'([\w./\\-]+)'(?=\s*(?:[;\n]|$))/giu;
+/** The folder the line starts in, kept in a variable for later. */
+const START = `$sc_${randomUUID().replaceAll('-', '')}`;
+/** What a line may begin with: a folder in a variable, `D=packages/api`, or an option of the shell. */
+const FIRST_STEPS = [
+  new RegExp(
+    `^\\s*(?:set [-+]\\w+(?: pipefail)?|(?:export )?([A-Za-z_]\\w*)=(["']?)([\\w./:-]+|\\$PWD(?:/[\\w./-]+)?|\\${TOP})\\2)[^\\S\\n]*(?:;|&&|\\n)`,
+    'u',
+  ),
+  /^\s*\$([a-z_]\w*)[^\S\n]*=[^\S\n]*(?:(["'])((?:\$PWD[\\/])?[\w./\\:-]+)\2|(\$PWD|Get-Location))[^\S\n]*(?:;|\r?\n)/iu,
+] as const;
+/** The line with these folders written out where it uses the variables. */
+function withNamedFolders(line: string, powerShell: boolean, cwd: string): string {
+  let done = '';
+  let rest = line;
+  for (let i = 0; i < 8; i++) {
+    const [step, name, quote, text, here] = FIRST_STEPS[powerShell ? 1 : 0].exec(rest) ?? [];
+    if (step === undefined) break;
+    done += step;
+    rest = rest.slice(step.length);
+    const value = (here === undefined ? text : '$PWD')?.replace('$PWD', () => START);
+    if (quote === "'" && value?.includes('$')) continue;
+    // `$a = 'push'` names no folder.
+    if (powerShell && !/[\\/$]/u.test(value ?? '') && !isFolder(resolve(cwd, value ?? '')))
+      continue;
+    if (name === undefined || value!.startsWith('-') || PLACE_NAME_ALONE.test(name)) continue;
+    const flags = powerShell ? 'giu' : 'gu';
+    const used = new RegExp(`\\$(?:${name}\\b|\\{${name}\\})(?:\\.Path\\b)?`, flags);
+    // Set again, a part of it taken, or in quotes that keep it as it is, it may be something else.
+    if (
+      new RegExp(`\\b${name}\\b`, flags).test(rest.replace(used, ' ')) ||
+      (powerShell &&
+        new RegExp(
+          `\\$\\{?${name}\\}?(?!\\.Path\\b)(?:\\s*(?:[-+*/%?]*=|\\+\\+|--|in\\b|,[^;\\n]*=)|[.:[(])|\\[ref\\]|\\bparam\\b`,
+          'iu',
+        ).test(rest)) ||
+      /'[^']*\$/u.test(rest)
+    )
+      continue;
+    // Where a statement begins with it, PowerShell only prints it.
+    rest = rest.replace(used, (whole, at: number) =>
+      powerShell && /(?:^|[;\n{(|])\s*$/u.test(rest.slice(Math.max(0, at - 50), at))
+        ? whole
+        : value!,
+    );
+  }
+  return done + rest;
+}
+/** The loop a line begins with, over folders written out in it, and how it names the one it is at. */
+type Loop = Readonly<{ variable: RegExp; values: readonly string[]; posix: boolean }>;
+const LOOP =
+  /^\s*(?:set -\w+(?: pipefail)?\s*[;\n]\s*)?for ([a-z_]\w*) in ([\w./* -]+?)\s*[;\n]\s*do\s|^\s*foreach\s*\(\s*\$([a-z_]\w*) in (?:@\()?((?:(['"])[\w./-]+\5\s*,?\s*)+)\)?\)\s*\{|^\s*(?:get-childitem|gci) (?:-directory )?([\w./-]+)(?: -directory)?\s*\|\s*(?:foreach-object|%)\s*\{[^{}|]*\}\s*$/iu;
+/** `Push-Location $d; …; Pop-Location`: whatever fails in between, it goes back. */
+const THERE_AND_BACK =
+  /\b(?:pushd|push-location)\s+"?\$\w+(?:\.FullName)?"?(?:\s*>\s*\/dev\/null)?\s*[;\n](?:(?!\b(?:cd|chdir|sl|pushd|popd|set-location|(?:push|pop)-location|exit|return|break|continue)\b)[^{}])*[;\n]\s*(?:popd|pop-location)\b/giu;
+function loopOf(line: string): Loop | undefined {
+  const [whole, posix, words = '', name = posix, texts = words, , parent] = LOOP.exec(line) ?? [];
+  if (whole === undefined) return undefined;
+  const values = parent === undefined ? texts.split(/["',\s]+/u).filter(Boolean) : [`${parent}/*`];
+  const variable =
+    parent === undefined
+      ? new RegExp(`\\$(?:${name}\\b|\\{${name}\\})`, posix === undefined ? 'iu' : 'u')
+      : /\$_\.FullName\b/iu;
+  const rest = line.replace(whole, parent === undefined ? ' ' : '');
+  // Named otherwise it may be set again. Moving there would count from the folder before, unless in
+  // a shell of its own; in quotes that keep it as it is, the variable is a mere text.
+  const named = new RegExp(`(?<!\\$\\{?)\\b${name}\\b|\\$\\{?${name}\\}?\\s*[-+*/%?]*=`, 'iu');
+  if (
+    values.some((value) => !/^(?:\w[\w.-]*\/)*(?:\w[\w.-]*|\*)\/?$/u.test(value)) ||
+    named.test(rest) ||
+    /\bfor(?:each)?\b|\bGIT_|'[^']*\$/iu.test(rest) ||
+    /(?<!\(\s*)\b(?:cd|chdir|sl|pushd|set-location|push-location)\b/iu.test(
+      line.replace(THERE_AND_BACK, ' '),
+    )
+  )
+    return undefined;
+  return { variable, values, posix: posix !== undefined };
+}
+/** The folder, or for `packages/*` every one in it. */
+function foldersAt(path: string, posix: boolean): string[] {
+  const parent = path.replace(/[\\/]\*$/u, '');
+  if (parent === path) return [path];
+  try {
+    return readdirSync(parent, { withFileTypes: true })
+      .filter((entry) => !entry.isFile() && !(posix && entry.name.startsWith('.')))
+      .map(({ name }) => join(parent, name));
+  } catch {
+    return [];
+  }
 }
 /** Variables that decide what Git reads, but for those that name no file and no program. */
 const PLACE_NAMES =
@@ -2205,7 +2546,8 @@ const SETS_PLACE = new RegExp(
 );
 /** The ways of only reading a variable. Whatever else names one may set it. */
 const READS_VARIABLE =
-  /\$(?:env:|(?!env:))\w+\b(?!\s*[-+*/%]?=(?!=))|\$\{(?:env:)?\w+(?::?[-+][^{}]*)?\}(?!\s*=(?!=))|%\w+%/giu;
+  /\$(?:env:|(?!env:))\w+\b(?!\s*[-+*/%]?=(?!=))|\$\{(?:env:)?\w+(?:\(x86\)|:?[-+][^{}]*)?\}(?!\s*=(?!=))|%\w+%/giu;
+const SETS_OTHER_VARIABLE = /\$env:(?!(?:ProgramFiles|LOCALAPPDATA|APPDATA)\b)\w+\s*\+?=/giu;
 const SETS_UNKNOWN_NAME =
   /\b(?:export|declare|typeset|readonly|local|read|unset|printf\s+-v)\s+(?:-\w+\s+)*(?:[^\s=;&|]*[$`{]|(?:[^;&|\n]{0,200}\s)?["']?\w*[$`{][^\s=;&|]*=)|(?<![$\w{])env:[\\/]?(?:\s|["']?\w*[$({])|SetEnvironmentVariable\(\s*(?:[^'"\s]|"[^"]*\$)/iu;
 /** What makes a new folder, and what may put a repository of someone else's into it. */
@@ -2215,13 +2557,26 @@ const COPIES_FOLDER =
   /(?:^|[\s;&|({])(?:mv|cp|ln|tar|unzip|7z|rsync|robocopy|xcopy|move|copy|(?:move|copy)-item|mi|cpi|expand-archive|mklink|curl|wget)\s/iu;
 
 /** The user's folder and the temporary one written as variables, unless the command sets those. */
-function withKnownFolders(path: string, changed: ReadonlySet<string>, temp = tmpdir()): string {
+function withKnownFolders(
+  path: string,
+  changed: ReadonlySet<string>,
+  env: Readonly<Record<string, string>>,
+  temp = tmpdir(),
+): string {
   const kept = (...names: string[]) => !names.some((name) => changed.has(name));
   let known = path;
   if (kept('PWD')) known = known.replace(/^(?:\$PWD\b|\$\{PWD\})(?=[\\/]|$)/iu, '.');
   if (kept('HOME', 'USERPROFILE'))
     known = known.replace(/^(?:\$HOME\b|\$\{HOME\}|\$env:USERPROFILE\b|%USERPROFILE%)/iu, () =>
       homedir(),
+    );
+  if (kept('ENV'))
+    known = known.replace(
+      /^(?:\$env:(ProgramFiles|LOCALAPPDATA|APPDATA)\b|\$\{env:(ProgramFiles(?:\(x86\))?|LOCALAPPDATA|APPDATA)\})(?=[\\/])/iu,
+      (whole, one?: string, two?: string) =>
+        Object.entries(env).find(
+          ([name]) => name.toLowerCase() === (one ?? two)!.toLowerCase(),
+        )?.[1] ?? whole,
     );
   if (kept('TMPDIR', 'TEMP', 'TMP'))
     known = known.replace(/^(?:\$env:TE?MP\b|%TE?MP%|\$TMPDIR\b|\$\{TMPDIR\})/iu, (name) =>
@@ -2230,31 +2585,52 @@ function withKnownFolders(path: string, changed: ReadonlySet<string>, temp = tmp
   return known;
 }
 /**
- * The line without the words of a commit or a pull request, which run nothing. One in double quotes
- * stays when it could hold a command.
+ * The line without the words of a commit or a pull request, which run nothing. Each stays unless it
+ * is written in a form that ends where this shell ends it, and holds nothing the shell would run.
  */
-function withoutMessages(line: string): string {
-  const message =
-    /(\b(?:git(?:\.exe)?\s(?:'message'|[^;&|\n'"])*?\s(?:-[a-z]*m|--message)|gh(?:\.exe)?\s(?:'message'|[^;&|\n'"])*?\s(?:--title|--body|--notes|-t|-b|-n))(?:\s+|=))(?!'message')(@'\r?\n[^]*?\r?\n'@|"\$\(cat <<-?\s*(['"])(\w+)\3\r?\n[^]*?\r?\n\s*\4\s*\)"|'[^']*'|"(?:[^"`$\\]|\\[^`$]|\$(?!\())*")/u;
+function withoutMessages(line: string, powerShell: boolean): string {
+  const { message, outside } = powerShell ? POWERSHELL_MESSAGE : POSIX_MESSAGE;
   let text = line;
   for (let i = 0; i < 20; i++) {
     const found = message.exec(text);
     // Inside another text, or a comment, it is no message.
-    if (found === null || !OUTSIDE_QUOTES.test(text.slice(0, found.index) + found[1]!)) break;
+    if (found === null || !outside.test(text.slice(0, found.index) + found[1]!)) break;
     text = text.replace(message, "$1'message'");
   }
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 20 && !powerShell; i++) {
     const next = text.replace(HEREDOC_TEXT, '$1$2');
     if (next === text) break;
     text = next;
   }
   return text;
 }
-const OUTSIDE_QUOTES =
-  /^(?:[^'"`\\#]|(?<!\$)'[^']*'|"(?:[^"`\\$]|\$(?!\())*"|\\[^'"\n]|(?<=[^\s;&|(){}<])#)*$/u;
+const messageIn = (...forms: readonly RegExp[]) =>
+  new RegExp(
+    `(\\b(?:git(?:\\.exe)?\\s(?:'message'|[^;&|\\n'"])*?\\s(?:-[a-z]*m|--message)|gh(?:\\.exe)?\\s(?:'message'|[^;&|\\n'"])*?\\s(?:--title|--body|--notes|-t|-b|-n))(?:\\s+|=))(?!'message')(?:${forms.map(({ source }) => source).join('|')})(?=[\\s;&|)]|$)`,
+    'u',
+  );
+const POSIX_MESSAGE = {
+  message: messageIn(
+    /"\$\(cat <<[^\S\n]*(?<quote>['"])(?<end>\w+)\k<quote>\r?\n(?:(?!\k<end>\b)[^\n]*\n)*\k<end>\s*\)"/u,
+    /'[^']*'/u,
+    /"(?:[^"`$\\]|\\[^`$]|\$(?!\())*"/u,
+  ),
+  outside:
+    /^(?:[^'"`\\#]|(?<!\$)'[^']*'|"(?:[^"`\\$]|\$(?!\())*"|\\[^'"\n]|(?<=[^\s;&|(){}<>])#)*$/u,
+};
+/** Curled quotes end a text as the plain ones do, and `\` is an ordinary character. */
+const POWERSHELL_MESSAGE = {
+  message: messageIn(
+    /@'[^\S\n]*\n(?:(?!['‘’‚‛]@)[^\n]*\n)*'@/u,
+    /'[^'‘’‚‛]*'/u,
+    /"(?:[^"“”„`$]|\$(?![({]))*"/u,
+  ),
+  outside:
+    /^(?:[^'"`#@‘’‚‛“”„]|@(?!['"‘’‚‛“”„])|@'[^\S\n]*\n(?:(?!['‘’‚‛]@)[^\n]*\n)*'@|'[^'‘’‚‛]*'|"(?:[^"“”„`$]|\$(?![({]))*"|(?<=[\w./:-])#)*$/u,
+};
 /** A heredoc without expansion that becomes the text of a pull request, a commit or a document. */
 const HEREDOC_TEXT =
-  /^((?:[^'"`\\<#]|(?<!\$)'[^'\n]*'|"[^"\n\\`]*")*?(?:^|[;&|\n])[^\S\n]*)((?:gh\s(?:pr|issue|release)\s(?:[\w./:=#@,-]+\s|'[^'\n]*'\s|"[^"`$\\\n]*"\s)*(?:--body-file|--notes-file|-F)\s-|git\scommit\s(?:-[aqsv]+\s)*(?:-F|--file)\s-|cat\s*>{1,2}\s*[\w./-]+\.(?:md|txt)))[^\S\n]*<<-?(['"])(\w+)\3[^\S\r\n]*(?=\r?\n)[^]*?\n\t*\4(?=\r?\n|$)/u;
+  /^((?:[^'"`\\<#]|(?<!\$)'[^'\n]*'|"[^"\n\\`]*")*?(?:^|[;&|\n])[^\S\n]*)((?:gh\s(?:pr|issue|release)\s(?:[\w./:=#@,-]+\s|'[^'\n]*'\s|"[^"`$\\\n]*"\s)*(?:--body-file|--notes-file|-F)\s-|git\scommit\s(?:-[aqsv]+\s)*(?:-F|--file)\s-|cat\s*>{1,2}\s*[\w./-]+\.(?:md|txt)))[^\S\n]*<<(['"])(\w+)\3[^\S\r\n]*(?=\r?\n)[^]*?\n\4(?=\r?\n|$)/u;
 
 /** The folders of a package manager's workspace that `member` names, by path or by name. */
 function workspaceFolders(root: string, member: string, late: () => boolean): string[] {
@@ -2407,6 +2783,164 @@ const folderIn = (segment: readonly string[]): string | undefined =>
 /** Options of `Start-Process` that take a value and say nothing of what runs. */
 const START_VALUE = /^-(?:wo\w*|wi\w*|redirect\w*|cred\w*|verb?)(?::.*)?$/iu;
 const START_SWITCH = /^-(?:a|ar\w*|f|fi\w*|nonew\w*|wait|pas\w*|usen\w*|load\w*)$/iu;
+/** The program `Start-Process` starts, in one piece, and the words handed to it. */
+function startedBy(given: readonly string[]): string[] {
+  const args = given.flatMap((arg) => {
+    const [, option, value] = /^(-(?:a|ar\w*|f|fi\w*)):([^]+)$/iu.exec(arg) ?? [];
+    return option === undefined ? [arg] : [option, value!];
+  });
+  const words = args.flatMap((arg, i) => {
+    const before = args[i - 1] ?? '';
+    if (START_SWITCH.test(arg) || START_VALUE.test(arg)) return [];
+    if (/^-[^:]*$/u.test(START_VALUE.exec(before)?.[0] ?? '')) return [];
+    const rank = /^-f\w*$/iu.test(before)
+      ? 0
+      : /^-ar?\w*$/iu.test(before) || /,$/u.test(before)
+        ? 2
+        : 1;
+    return [{ arg, rank }];
+  });
+  const program = words.find(({ rank }) => rank === 0) ?? words.find(({ rank }) => rank === 1);
+  return [
+    ...(program ? [program.arg] : []),
+    ...words.flatMap((word) =>
+      word === program ? [] : word.arg.split(/[,\s]+/u).filter((part) => part !== ''),
+    ),
+  ];
+}
+const MAKEFILES = ['GNUmakefile', 'makefile', 'Makefile'];
+/** The options that take a value, joined to them or not. */
+const MAKE_OPTION =
+  /^(?:-[bmBdeiknpqrRsStvwL]*([fCIoWljE])|(--(?:file|makefile|directory|include-dir|old-file|what-if|jobs|load-average|eval)(?==|$)))([^]*)$/u;
+const JUST_OPTION =
+  /^(?:-([fd])|(--(?:justfile|working-directory|dotenv-path|dotenv-filename|shell|shell-arg|color)(?==|$)))([^]*)$/u;
+type Rule = { needs: string[]; lines: string[] };
+/** Whether `name` is a pattern, `deploy-%`, for this goal. */
+const fits = (name: string, goal: string): boolean => {
+  const [start, end, more] = name.split('%');
+  return (
+    end !== undefined &&
+    more === undefined &&
+    goal.length > start!.length + end.length &&
+    goal.startsWith(start!) &&
+    goal.endsWith(end)
+  );
+};
+/**
+ * What a Makefile or a justfile says to run. Of a condition both sides count, and of a name that
+ * stands twice both rules. `whole` when a rule runs as one text.
+ */
+function rulesOf(text: string, just: boolean, given: ReadonlyMap<string, string>) {
+  const rules = new Map<string, Rule>();
+  const values = new Map<string, string>(just ? [] : [['MAKE', 'make']]);
+  const expand = (line: string): string => {
+    let left = line;
+    for (let i = 0; i < 4 && left.length < MAX_LINE_CHARS; i++)
+      left = left.replace(
+        just ? /\{\{\s*(\w+)\s*\}\}/gu : /(?<!\$)\$(?:\((\w+)\)|\{(\w+)\})/gu,
+        (whole, one?: string, two?: string) =>
+          given.get((one ?? two)!) ?? values.get((one ?? two)!) ?? whole,
+      );
+    return left;
+  };
+  let current: Rule[] = [];
+  let first: string | undefined;
+  let unsure = false;
+  const recipes: (() => void)[] = [];
+  for (const line of text.replace(/\\\r?\n/gu, '\\\n').split(/(?<!\\)\r?\n/u)) {
+    if (just ? /^\s/u.test(line) : line.startsWith('\t')) {
+      const own = current;
+      const run = line.replace(/^\s+[@+-]*/u, '');
+      // Values are put in when it runs, those set further below as well.
+      if (run !== '')
+        recipes.push(() => {
+          const said = just ? expand(run) : expand(run).replaceAll('$$', '$');
+          for (const rule of own) rule.lines.push(said);
+        });
+      continue;
+    }
+    const plain = line.replaceAll('\\\n', ' ');
+    const [, name, value] =
+      /^\s*(?:(?:export|override|alias)\s+)*([\w.-]+)\s*(?::{0,3}|[?+!])=\s*([^]*)$/u.exec(plain) ??
+      [];
+    if (name !== undefined) {
+      if (just && /^\s*alias\s/u.test(plain)) rules.set(name, { needs: [value!], lines: [] });
+      else if (/\+=/u.test(plain.slice(0, plain.length - value!.length)))
+        values.set(name, `${values.get(name) ?? ''} ${value}`);
+      else values.set(name, just ? value!.replace(/^(["'])(.*)\1$/u, '$2') : value!);
+      continue;
+    }
+    // Before the first rule it may hold the one that runs without a name.
+    if (/^\s*(?:-?include|sinclude|import|mod)\b(?!.*\.env\b)/u.test(plain))
+      unsure ||= rules.size === 0;
+    const [, heads, needs, run] =
+      (just
+        ? /^(@?[\w-]+)(?:\s[^:]*)?:(?!=)([^#]*)/u
+        : /^([^\s#:=][^:=#]*)::?(?!=)([^;#]*)(?:;([^]*))?/u
+      ).exec(expand(plain)) ?? [];
+    if (heads === undefined) continue;
+    current = heads
+      .split(/[\s&]+/u)
+      .filter(Boolean)
+      .map((head) => {
+        const name = head.replace(/^@/u, '');
+        if (!/^\.|%/u.test(name)) first ??= name;
+        const rule = rules.get(name) ?? { needs: [], lines: [] };
+        rules.set(name, rule);
+        rule.needs.push(...needs!.split(just ? /[\s()&]+/u : /\s+/u).filter(Boolean));
+        if (run?.trim()) rule.lines.push(run.trim().replaceAll('$$', '$'));
+        return rule;
+      });
+  }
+  for (const add of recipes) add();
+  const usual = values.get('.DEFAULT_GOAL') ?? (unsure ? undefined : first);
+  return {
+    rules,
+    first: usual === undefined ? undefined : expand(usual),
+    whole: rules.has('.ONESHELL'),
+  };
+}
+/** What puts a program's own children into another folder, or gives them other settings of Git. */
+const PLACE_IN_CODE = new RegExp(
+  `(?:\\bcwd["']?\\s*[:=](?!=)|\\bchdir\\b\\s*\\(?)\\s*(?:["'\`]([^"'\`$\\\\\\n]*)["'\`](?=\\s*(?:[,;)}\\n]|$))|(?:None|undefined)\\b)?|\\bcwd\\b|\\b(?:${PLACE_NAMES})\\b["'\\]]*\\s*[:=](?!=)`,
+  'gu',
+);
+/**
+ * The folders named in JavaScript, Python or Ruby for what it starts, and the text without them.
+ * `unsure` when one is only known while it runs.
+ */
+function foldersOfCode(code: string) {
+  const folders: string[] = [];
+  let unsure = false;
+  const text = code
+    .replace(/\b(?:process|os|Deno|Dir|Path)\.(?:getcwd|cwd|pwd)\b(?:\(\))?/gu, "'.'")
+    .replace(PLACE_IN_CODE, (whole, folder?: string) => {
+      if (folder !== undefined) folders.push(folder);
+      else unsure ||= !/(?:None|undefined)$/u.test(whole);
+      return folder === undefined ? whole : ' ';
+    });
+  return { text, folders, unsure };
+}
+/** Calls that go over several lines, each as one: `spawnSync('git', [` and what follows. */
+function callsOver(text: string): string[] {
+  const list =
+    /["'`](?:git|gh|npm|npx|yarn|pnpm|curl|docker|rm)["'`]\s*,\s*(?:\[\s*)?(?:\n|["'`])/gu;
+  const lists = [...text.matchAll(list)].flatMap(({ index }) => {
+    const near = text.slice(index, index + 2_000);
+    // Up to the end of the call, but for one in a text.
+    const call = /^(?:"[^"\n]*"|'[^'\n]*'|`[^`]*`|[^"'`)])*/u.exec(near)![0];
+    return call.includes('\n') ? [call.replace(/\s*\n\s*/gu, ' ')] : [];
+  });
+  const texts = [
+    ...text.matchAll(/\w\s*\(\s*[a-z]?(`|"{3}|'{3})((?:(?!\1)[^]){0,8000})\1/giu),
+  ].flatMap(([, , body]) =>
+    (body!.includes('\n') ? body! : '')
+      .replace(/\\{1,2}\n/gu, ' ')
+      .split('\n')
+      .map((line) => `"${line.trim().replace(/["\\]/gu, "'")}"`),
+  );
+  return [...lists, ...texts];
+}
 /** The folder a program is started in, where an option says so. */
 function startFolder(name: string, segment: readonly string[]): string | undefined {
   const option =
@@ -2458,11 +2992,29 @@ function stepsOf(text: string, shell: Shell): ReadonlySet<string> | null {
 }
 
 /** The line without here-strings and comments, read as PowerShell does: from the left. */
-const withoutPowerShellTexts = (text: string): string =>
+const withoutPowerShellTexts = (text: string, hereStrings: string[]): string =>
   text.replace(
     /@(['"])[^\S\r\n]*\r?\n(?:[^]*?\n)?\1@|'[^']*'|"(?:[^"`]|`[^])*"|`[^]|<#[^]*?#>|(?<![^\s;&|(){}])#[^\n]*/gu,
-    (part) => (part.startsWith('@') ? '0' : /^(?:#|<#)/u.test(part) ? '' : part),
+    (part, _quote, at: number) => {
+      if (!part.startsWith('@')) return /^(?:#|<#)/u.test(part) ? '' : part;
+      if (/(?:^|[\n;{=])[^\S\n]*$/u.test(text.slice(Math.max(0, at - 200), at)))
+        if (part[1] === "'" || !/`|\$\(/u.test(part))
+          hereStrings.push(part.slice(part.indexOf('\n'), -3));
+      return '0';
+    },
   );
+/** `npm run` as it may be written. */
+const RUNS_SCRIPT = /^(?:run(?:-(?:s|sc|scr|scri|scrip|script))?|rum|urn)$/u;
+/** Options of the package managers that take the next word, and those that take none. */
+const PACKAGE_VALUE =
+  /^--(?:loglevel|cache|cache-dir|cache-folder|registry|reporter|omit|include|tag|access|otp|store-dir|network-concurrency|workspace-concurrency|child-concurrency|mutex|modules-folder|package|call|config|env-file)$/u;
+const PACKAGE_SWITCH =
+  /^(?:-[a-zA-Z]|-[yswdq]{2,}|--(?:silent|quiet|verbose|json|yes|offline|prefer-offline|if-present|include-workspace-root|parallel|stream|sequential|aggregate-output|bun|watch|hot|smol|force|ignore-scripts|global|production|prod|dev|frozen-lockfile|foreground-scripts|color|bail|version|help|immutable|exact|legacy-peer-deps|save(?:-\w+)?|workspace-root|report-summary|use-stderr|no-[\w-]+))$/u;
+/** Commands of the managers themselves that name no script and hand on no program. */
+const OWN_SUB =
+  /^(?:test|t|tst|start|stop|restart|run|install-test|it|cit|ci|ic|clean-install|install-clean|install-ci-test|in|ins|inst|insta|instal|publish|unpublish|pack|version|v|exec|x|dlx|dist-tag|dist-tags|deprecate|access|team|owner|org|token|login|adduser|logout|doctor|pkg|set|get|repo|docs|bugs|issues|home|diff|query|sbom|star|stars|unstar|hook|profile|completion|shrinkwrap|find-dupes|ddp|r|rb|ln|la|ll|c|s|se|trust|stage|approve-scripts|approve-builds|store|patch|patch-commit|deploy|import|licenses|fetch|setup|env|self-update|upgrade-interactive|global|plugin|policies|workspaces|node-gyp|pm|build|server|autoclean|generate-lock-entry|constraints|unplug|cat-file|cat-index|root|bin)$/u;
+const NEEDS_NO_SCRIPT =
+  /^(?:install|i|ci|add|update|up|upgrade|rebuild|link|init|create|view|info|show|ls|list|outdated|audit|why|explain|config|cache|remove|uninstall|un|rm|fund|ping|search|whoami|help|prune|dedupe|store|root|bin|prefix)$/u;
 /** `vercel@latest`: the same program. */
 const withoutVersion = (words: readonly string[]): string[] =>
   words.map((word, i) => (i === 0 ? word.replace(/(?<=[^\\/])@[^\\/]*$/u, '') : word));
@@ -2517,7 +3069,7 @@ function hooksRunBy(sub = ''): RegExp {
         ? 'pre-auto-gc'
         : /^(?:commit|merge|pull|cherry-pick|revert|rebase|am)$/u.test(sub)
           ? '(?:applypatch|commit|prepare-commit)-msg|pre-(?:applypatch|auto-gc|commit|merge-commit|rebase)|post-(?:applypatch|commit|merge|checkout|rewrite)'
-          : /^(?:checkout|switch|worktree|clone|submodule|bisect|stash)$/u.test(sub)
+          : /^(?:checkout|switch|restore|worktree|clone|submodule|bisect|stash)$/u.test(sub)
             ? 'post-checkout'
             : 'sendemail-validate';
   return new RegExp(`^(?:${own}|post-index-change|reference-transaction|fsmonitor-watchman)$`, 'u');

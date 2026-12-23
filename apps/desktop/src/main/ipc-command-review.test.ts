@@ -683,6 +683,17 @@ describe.skipIf(process.platform === 'linux')('a command outside the sandbox in 
     expect(h.model).toHaveBeenCalledTimes(6);
   });
 
+  it('does not stop a Turn for lines that only have to be written otherwise', async () => {
+    const h = setup('直して', async () => reply());
+    for (let i = 0; i < 7; i++)
+      await expect(h.run(`$t = 'node'; & $t x${i}.js`)).rejects.toMatchObject({
+        authorization: { reason: 'command_redirect_unclear' },
+      });
+    expect(h.model).not.toHaveBeenCalled();
+    await h.run('npm run y');
+    expect(h.ran).toEqual(['npm run y']);
+  });
+
   it('sends no command that carries a value to the reviewer', async () => {
     const h = setup('送って', async () => reply());
     await expect(

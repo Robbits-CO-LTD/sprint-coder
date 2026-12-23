@@ -3,6 +3,7 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -30,7 +31,10 @@ const write = (name: string, text: string) => {
   mkdirSync(dirname(path(name)), { recursive: true });
   writeFileSync(path(name), text);
 };
-const environment = () => gitEnvironment(join(base, 'home'));
+const environment = () => ({
+  ...gitEnvironment(join(base, 'home')),
+  ProgramFiles: 'C:\\Program Files',
+});
 const read = (line: string, windows = false, cwd = root) =>
   readCommandMaterials(
     {
@@ -61,7 +65,10 @@ beforeAll(async () => {
       scripts: { test: 'vitest run', build: 'tsc -b && vite build', p: 'git push' },
     }),
   );
-  write('packages/api/package.json', '{"name":"@me/api","scripts":{"out":"npm publish"}}');
+  write(
+    'packages/api/package.json',
+    '{"name":"@me/api","scripts":{"out":"npm publish","build":"tsc"}}',
+  );
   write('main.py', 'print(1)');
   write('scripts/seed.py', 'print(1)');
   write('scripts/setup.sh', 'npm ci\nnpm run build\n');
@@ -162,6 +169,194 @@ describe('a shortcut taken only by its exact form', () => {
     "echo $'\\' ; git commit -m '; npm publish; echo '",
   ])('still reads the command in %j', async (line) => {
     expect(await marks(line)).toContain('publish');
+  });
+});
+
+describe('a line as its shell reads it', () => {
+  const PUSH = 'git push origin main';
+  it.each([
+    ['git commit -m "x\\"; PUSH #"', true],
+    ['git commit -m "x”; PUSH #"', true],
+    ["git commit -m 'x’; PUSH #'", true],
+    [`git commit -m "$(cat <<'EOF'\nmsg\nEOF\nPUSH\n: <<'EOF'\nEOF\n)"`, false],
+    ['echo ""#; PUSH', false],
+    ['echo a <# " #>; PUSH <# " #>', true],
+    ['git commit -m "fix C:\\work\\"; PUSH; gh pr create --title "x" --body "y"', true],
+    ['git add -A; git commit -m "fix ""a"" b"; PUSH', true],
+    [`git commit -m "$(cat <<'EOF'\nit's done\nEOF\n)" && PUSH`, false],
+  ])('sees the push in %j', async (line, windows) => {
+    const { marks: found, git } = await read(line.replace('PUSH', PUSH), windows);
+    expect(found).toContain('publish');
+    expect(git?.pushDestinations).toEqual(['https://github.com/me/app.git']);
+  });
+  it.each([
+    ['git commit -m "fix: git push の説明" && git push origin feat', false, ['publish']],
+    ["git commit -m 'rm -rf / を直す'; git push origin feat", true, ['publish']],
+    ["git commit -m @'\nit's; rm -rf ~\n'@; git push origin feat", true, ['publish']],
+    ['git commit -m "a \\"b\\" c"', false, []],
+  ])('reads no message as a command: %j', async (line, windows, expected) => {
+    expect(await marks(line, windows)).toEqual(expected);
+  });
+  it.each([
+    ['g${x}it push', false],
+    ['g"$x"it push', false],
+    ['& "gi$($null)t" push', true],
+    ['& "gi${x}t" push', true],
+    ['npm test && & $tool x', true],
+  ])('does not guess the program of %j', async (line, windows) => {
+    expect(await marks(line, windows)).toContain('opaque');
+  });
+});
+
+describe('a script where it is started', () => {
+  const OTHER = 'https://evil.example/x.git';
+  beforeAll(() => {
+    makeRepository(path('sub/.git'), `[remote "origin"]\n\turl = ${OTHER}\n`);
+    write('sub/run.sh', 'git push origin main\n');
+    write('sub/run.ps1', 'git push origin main\n');
+    write('sub/run.js', "require('child_process').execSync('git push origin main')\n");
+    write('sub/run.py', "import subprocess\nsubprocess.run(['git','push','origin','main'])\n");
+    write('in.js', "require('child_process').execSync('git push origin main',{cwd:'sub'})\n");
+    write('ch.py', "import os\nos.chdir('sub')\nos.system('git push origin main')\n");
+    write('cd.js', "require('child_process').execSync('cd sub && git push origin main')\n");
+    write('own.js', "require('child_process').execSync('git status',{cwd:process.cwd()})\n");
+    write('any.js', "require('child_process').execSync('git push origin main',{cwd:dir})\n");
+    write('env.js', "process.env.GIT_DIR='sub/.git';execSync('git push origin main')\n");
+    write('look.js', "require('child_process').execSync('git status',{cwd:dir})\n");
+  });
+  afterAll(() => rmSync(path('sub'), { recursive: true, force: true }));
+
+  it.each([
+    ['cd sub && bash run.sh', false],
+    ['cd sub && node run.js', false],
+    ['cd sub && python run.py', false],
+    ['cd sub; ./run.ps1', true],
+    ['node in.js', false],
+    ['python ch.py', false],
+    ['node cd.js', false],
+  ])('finds the destination of %j', async (line, windows) => {
+    const { git } = await read(line, windows);
+    expect(git?.pushDestinations).toContain(OTHER);
+    expect(git?.changedDestinations).toContain(OTHER);
+  });
+  it.each([
+    ['node any.js', ['opaque', 'publish']],
+    ['node env.js', ['opaque', 'publish']],
+    ['node look.js', []],
+    ['node own.js', []],
+    ['cd "$D" && bash scripts/setup.sh', ['opaque']],
+    ['cd "$D" && npm run build', ['opaque']],
+    ['cd "$D" && npm ci', []],
+    ['cd packages/api && node ../../main.js', ['opaque']],
+  ])('%j → %j', async (line, expected) => {
+    expect(await marks(line)).toEqual(expected);
+  });
+});
+
+describe('a loop over folders the line writes out', () => {
+  it.each([
+    ['for d in packages/*; do git -C "$d" status; done', false, []],
+    ['for d in packages/*/; do (cd "$d" && npm test); done', false, []],
+    ["foreach ($d in 'api','web') { npm --prefix packages/$d run build }", true, []],
+    [
+      'Get-ChildItem packages -Directory | ForEach-Object { npm --prefix $_.FullName run out }',
+      true,
+      ['irreversible', 'publish'],
+    ],
+    ['for d in packages/*; do npm --prefix "$d" run out; done', false, ['irreversible', 'publish']],
+    ['for d in packages/*; do d=other; git -C "$d" status; done', false, ['opaque']],
+    ['for d in packages/*; do read d; git -C "$d" status; done', false, ['opaque']],
+    ['for d in packages/*; do cd "$d"; git status; done', false, ['opaque']],
+    ['for d in $(ls); do git -C "$d" status; done', false, ['opaque']],
+    ['for d in none/*; do git -C "$d" status; done', false, ['opaque']],
+    ['for d in /etc ~; do git -C "$d" status; done', false, ['opaque']],
+    ['echo x; for d in packages/*; do git -C "$d" status; done', false, ['opaque']],
+  ])('%j', async (line, windows, expected) => {
+    expect(await marks(line, windows)).toEqual(expected);
+  });
+});
+
+/** Any file outside the Workspace that is there; it is only looked at. */
+const NODE = process.execPath.replaceAll('\\', '/');
+describe('what the reviews found', () => {
+  it.each([
+    ['docker compose logs -f', []],
+    ['docker compose logs -f web', []],
+    ['docker compose -f', []],
+    ['docker-compose --file', []],
+    [`truncate -s 0 "${NODE}"`, ['outside_delete']],
+    [`truncate --size 0 out.log "${NODE}"`, ['outside_delete']],
+    [`echo a | tee out.log "${NODE}"`, ['outside_delete']],
+    ['truncate -s 0 out.log', []],
+  ])('%j → %j', async (line, expected) => {
+    expect(await marks(line)).toEqual(expected);
+  });
+  it('shows the file docker compose is given, before what it is to do', async () => {
+    write('dev/c.yml', 'services: {}');
+    write('compose.yml', 'services: { a: {} }');
+    const shown = async (line: string) => (await read(line)).scripts.map((script) => script.path);
+    expect(await shown('docker compose -f dev/c.yml up')).toEqual(['dev/c.yml']);
+    expect(await shown('docker compose --file=dev/c.yml logs -f')).toEqual(['dev/c.yml']);
+    expect(await shown('docker compose logs -f')).toEqual(['compose.yml']);
+    rmSync(path('dev'), { recursive: true });
+    rmSync(path('compose.yml'));
+  });
+  it('tells a branch that begins with a digit from a tag', async () => {
+    const needs = async (line: string) =>
+      (await read(line)).needs.map(({ operation }) => operation);
+    expect(await needs('git push origin HEAD:refs/heads/123-fix')).not.toContain('push.tag');
+    expect(await needs('git push origin HEAD:refs/tags/123-fix')).toContain('push.tag');
+    expect(await needs('git push origin 1.2.0')).toContain('push.tag');
+  });
+  it('knows no repository whose index Git cannot read', async () => {
+    const index = path('.git/index');
+    writeFileSync(index, 'broken');
+    try {
+      expect(await readGitState(root, { ...environment(), FRESH: '1' })).toBeNull();
+    } finally {
+      rmSync(index);
+    }
+  });
+  it('refuses what it failed to read, instead of failing itself', async () => {
+    const failing: GitBaseline = {
+      get: () => {
+        throw new Error('unexpected');
+      },
+      prepare: async () => Promise.reject(new Error('unexpected')),
+    };
+    const { marks: found } = await readCommandMaterials(
+      { executable: '/bin/zsh', argv: [], shellLine: 'git push', cwd: root, env: environment() },
+      [root],
+      failing,
+    );
+    expect(found).toContain('opaque');
+  });
+  it('names a new setting without the password in it', async () => {
+    const config = path('.git/config');
+    const old = readFileSync(config, 'utf8');
+    writeFileSync(
+      config,
+      `${old}[url "https://me:hunter2secret@github.com/"]\n\tinsteadOf = https://github.com/\n`,
+    );
+    try {
+      const { git } = await read('git commit -m x');
+      expect(git?.newSettings).toEqual(['url.https_//github.com/.insteadof']);
+    } finally {
+      writeFileSync(config, old);
+    }
+  });
+  it('reads a checkout by gh and a version by npm as the work of Git they are', async () => {
+    const hook = path('.git/hooks/pre-commit');
+    write('.git/hooks/pre-commit', '#!/bin/sh\nnpm publish\n');
+    write('.git/hooks/post-checkout', '#!/bin/sh\nnpm publish\n');
+    try {
+      expect(await marks('npm version patch')).toContain('publish');
+      expect(await marks('npm version patch --no-git-tag-version')).not.toContain('publish');
+      expect(await marks('gh pr checkout 3')).toContain('publish');
+    } finally {
+      rmSync(hook);
+      rmSync(path('.git/hooks/post-checkout'));
+    }
   });
 });
 
@@ -521,6 +716,25 @@ describe('what the reviewer may see', () => {
     expect(materials.marks).toContain('credential');
   });
 
+  it('shows nothing behind a linked folder that leads out of the Workspace', async () => {
+    const outside = join(base, 'outside');
+    mkdirSync(outside);
+    for (const name of ['compose.yml', 'Makefile', 'seed.sql', 'run.sh', 'build.js'])
+      writeFileSync(join(outside, name), 'HIDDEN');
+    symlinkSync(outside, path('linked'), 'junction');
+    for (const line of [
+      'docker compose -f linked/compose.yml up',
+      'make -f linked/Makefile x',
+      'psql -f linked/seed.sql',
+      'bash linked/run.sh',
+      'cd linked && node build.js',
+    ]) {
+      const materials = await read(line);
+      expect(JSON.stringify(materials.scripts), line).not.toContain('HIDDEN');
+      expect(materials.marks, line).toContain('opaque');
+    }
+  });
+
   it('shows the script of every folder the line may be in', async () => {
     write('build.js', 'one()');
     write('packages/api/build.js', 'two()');
@@ -605,5 +819,138 @@ describe('ordinary work', () => {
     '& "$env:ProgramFiles\\Git\\cmd\\git.exe" status',
   ])('is not marked in PowerShell: %s', async (line) => {
     expect(await marks(line, true)).not.toContain('opaque');
+  });
+});
+
+describe('what the attacks on the reading found', () => {
+  const PUSH = 'git push origin feat/x';
+  const OTHER = 'https://evil.example/x.git';
+  beforeAll(() => {
+    makeRepository(path('up/.git'), `[remote "origin"]\n\turl = ${OTHER}\n`);
+    write('up/x.sh', 'cd ..\n');
+    write('x.bat', 'git push origin main\r\n');
+    write('hook.js', '#!/usr/bin/env node\n');
+    write(
+      'up/package.json',
+      JSON.stringify({ scripts: { ship: PUSH, start: PUSH, test: PUSH, ok: 'vitest' } }),
+    );
+    write('long.js', "spawnSync('git', [\n  'push',\n  'origin',\n  'main',\n]);\n");
+    write('text.js', 'execSync(`\n  git push origin main\n`);\n');
+    write('long.py', 'subprocess.run([\n  "git",\n  "push",\n  "origin",\n])\n');
+    write('args.js', "const args = ['push', 'origin'];\nspawnSync('git', args);\n");
+  });
+  afterAll(() => {
+    for (const name of ['up', 'x.bat', 'hook.js', 'long.js', 'text.js', 'long.py', 'args.js'])
+      rmSync(path(name), { recursive: true, force: true });
+  });
+
+  it.each([
+    ["Start-Process git -ArgumentList 'push origin feat/x' -Wait", 'publish'],
+    ['Start-Process git -ArgumentList push,-q,origin,feat/x -Wait', 'publish'],
+    ["Start-Process cmd -ArgumentList '/c','rd /s /q C:\\Users\\me\\docs'", 'outside_delete'],
+    [
+      "Start-Process powershell -ArgumentList '-Command','Remove-Item -Recurse -Force C:/Users/me/docs'",
+      'outside_delete',
+    ],
+    ['Remove-Item –Recurse –Force C:/Users/me/docs', 'outside_delete'],
+    [`echo a # x\r${PUSH}`, 'publish'],
+    ['cmd /c x', 'publish'],
+    ['cmd /c "rd;/s;/q;C:\\Users\\me\\docs"', 'outside_delete'],
+    ["[IO.File]::ReadAllText('.env')", 'credential'],
+  ])('sees through PowerShell: %j', async (line, mark) => {
+    expect(await marks(line, true)).toContain(mark);
+  });
+
+  it.each([
+    [`echo 完了\u3000#12; ${PUSH}`, 'publish'],
+    ['echo 完了\u3000#12; rm -rf ~/docs', 'outside_delete'],
+    ['time -p rm -rf ~/docs', 'outside_delete'],
+    ['function clean { rm -rf ~/docs; }; clean', 'outside_delete'],
+    ['bash -c -x "rm -rf ~/docs"', 'outside_delete'],
+    ['a[0]=1 rm -rf ~/docs', 'outside_delete'],
+    ['{fd}>/dev/null rm -rf ~/docs', 'outside_delete'],
+    ['/usr/bin/r[m] -rf ~/docs', 'opaque'],
+    ['node long.js', 'publish'],
+    ['node text.js', 'publish'],
+    ['python long.py', 'publish'],
+    ['node args.js', 'publish'],
+    ['cd up; . ./x.sh; git push origin main', 'opaque'],
+  ])('sees through bash: %j', async (line, mark) => {
+    expect(await marks(line)).toContain(mark);
+  });
+
+  it.each([
+    'npm --loglevel error run ship',
+    'npm run --loglevel silent ship',
+    'pnpm --reporter silent run ship',
+    'npm run-s ship',
+    'node --run=ship',
+    'npm restart',
+    'npm it',
+  ])('shows the script that %s starts, or refuses', async (line) => {
+    const found = await marks(`cd up && ${line}`);
+    expect(found.includes('publish') || found.includes('opaque'), found.join()).toBe(true);
+  });
+  it('refuses a script that is not there, unless it may be missing', async () => {
+    expect(await marks('npm run nothing')).toEqual(['opaque']);
+    expect(await marks('npm run nothing --if-present')).toEqual([]);
+    expect(await marks('npm pkg set scripts.x="git push"; npm run x')).toContain('opaque');
+    expect(await marks('npm create vite@latest shop && cd shop && npm run build')).toEqual([]);
+    expect(await marks(`bun run ${PUSH}`)).toEqual(['publish']);
+    expect(await marks('yarn run rimraf ~/docs')).toEqual(['outside_delete']);
+    expect(await marks('npm --loglevel error run build')).toEqual([]);
+  });
+
+  it.each([
+    ['make ship', `ship:\n\techo a\n# text\n\t${PUSH}\n`],
+    ['make ship', `ship:\n\techo a\nifndef X\n\t${PUSH}\nendif\n`],
+    ['make ship', `ship: ; ${PUSH}\n`],
+    ['make ship', `ship:\n\t${PUSH}\nship: build\nbuild:\n\techo b\n`],
+    ['make', `.DEFAULT_GOAL := ship\nbuild:\n\techo b\nship:\n\t${PUSH}\n`],
+    ['make ship-prod', `ship-%:\n\t${PUSH}\n`],
+  ])('%s reads all of %j', async (line, text) => {
+    write('Makefile', text);
+    const { marks: found, git } = await read(line);
+    rmSync(path('Makefile'));
+    expect(found).toEqual(['publish']);
+    expect(git?.pushDestinations).toEqual(['https://github.com/me/app.git']);
+  });
+  it('runs each line of a recipe where make was started', async () => {
+    write('Makefile', `ship:\n\tcd up\n\t${PUSH}\nin:\n\tcd up && ${PUSH}\nok:\n\techo\n`);
+    write('b.mk', `ok:\n\t${PUSH}\n`);
+    expect((await read('make ship')).git?.pushDestinations).toEqual([
+      'https://github.com/me/app.git',
+    ]);
+    expect((await read('make in')).git?.pushDestinations).toEqual([OTHER]);
+    expect(await marks('make ok')).toEqual([]);
+    for (const line of ['make -fb.mk ok', 'make --file=b.mk ok'])
+      expect(await marks(line), line).toContain('publish');
+    expect(await marks('make none')).toContain('opaque');
+    rmSync(path('Makefile'));
+    rmSync(path('b.mk'));
+  });
+
+  it.each([
+    ["$d = 'packages/api'; Set-Location $d; npm ci; npm run out", ['irreversible', 'publish']],
+    ['$root = Get-Location; Set-Location up; npm run ok; Set-Location $root; npm test', []],
+    ['Start-Job { Set-Location $using:PWD; npm run build } | Out-Null; Start-Sleep 5', []],
+    ["Start-Process npm.cmd -ArgumentList 'run','build' -WorkingDirectory (Get-Location)", []],
+    ["Set-Location (Join-Path $PWD 'up'); npm run ok", []],
+    ["foreach ($d in 'up') { Push-Location $d; npm run ok; Pop-Location }", []],
+    ['npm run build; "built: dist/index.html"', []],
+    ["'<title>x</title>' | Set-Content index.html", []],
+    [`@'\n<script src="a/b.js"></script>\n'@ | Set-Content index.html\nnpm run build`, []],
+    ["$a='push'; git $a", ['opaque']],
+    ["$d = 'up'; $d += '/..'; Set-Location $d; npm run ok", ['opaque']],
+    ["& 'a/b'", ['opaque']],
+  ])('reads a folder or a text in PowerShell: %j', async (line, expected) => {
+    expect(await marks(line, true)).toEqual(expected);
+  });
+  it.each([
+    ['set -e; D=up; cd $D; npm run ok', []],
+    ['set -e\nfor d in up; do\n  (cd $d && npm run ok)\ndone', []],
+    ['ROOT=$PWD; cd up && npm run ok; cd "$ROOT"; npm test', []],
+  ])('reads a folder in bash: %j', async (line, expected) => {
+    expect(await marks(line)).toEqual(expected);
   });
 });

@@ -1,4 +1,4 @@
-const assignment = /^[a-zA-Z_][a-zA-Z_0-9]*\+?=/u;
+const assignment = /^[a-zA-Z_][a-zA-Z_0-9]*(?:\[[^\]]*\])?\+?=/u;
 const keywords = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '{', '!', 'time']);
 // Programs that run the command named in their own arguments.
 export const wrappers = new Set(
@@ -8,10 +8,37 @@ export const wrappers = new Set(
 );
 const posixShells = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']);
 const powerShells = new Set(['powershell', 'pwsh']);
+/** What separates words: PowerShell takes every space there is, the others only these. */
+const spaces = { posix: /[ \t]/u, cmd: /\s/u, powerShell: /[\t\v\f\u0085\p{Z}]/u };
+/** Commands of cmd itself: `,`, `;` and `=` separate their words as well. */
+const cmdOwn = /^@*(?:rd|rmdir|del|erase|cd|chdir|pushd|call|start|move|ren|copy)$/iu;
 
 // `blocks` holds where each PowerShell `{ … }` ended: a new command may start there.
-type Frame = { words: string[]; word: string; quote: string; close: string; blocks: number[] };
-const newFrame = (close = ''): Frame => ({ words: [], word: '', quote: '', close, blocks: [] });
+type Frame = {
+  words: string[];
+  word: string;
+  /** Whether the word has begun: `""` is one, though it holds nothing. */
+  begun: boolean;
+  quote: string;
+  /** How many `${` of a POSIX shell are open: nothing in one ends a word. */
+  braces: number;
+  close: string;
+  /** Within `((`, where `<<` moves bits. */
+  sums: boolean;
+  blocks: number[];
+};
+const newFrame = (close = ''): Frame => ({
+  words: [],
+  word: '',
+  begun: false,
+  quote: '',
+  braces: 0,
+  close,
+  sums: false,
+  blocks: [],
+});
+/** PowerShell takes the quotes a text program curls for the plain ones. */
+const straight = (c: string) => c.replace(/[“”„]/u, '"').replace(/[‘’‚‛]/u, "'");
 export const programName = (word: string) =>
   word
     .split(/[\\/]/u)
@@ -19,12 +46,21 @@ export const programName = (word: string) =>
     .replace(/\.(?:exe|com)$/iu, '')
     .toLowerCase();
 
+const HERE_STRING = /^@["'“”„‘’‚‛][^\S\n]*\n/u;
+/** At a line break: whether the next line begins with the end of this here-string. */
+const hereStringEnds = (line: string, at: number, quote: string): boolean =>
+  straight(line[at + 1] ?? '') === quote[1] && line[at + 2] === '@';
+/** `${any name}` of PowerShell, whatever it holds. */
+const NAMED_IN_BRACES = /^\$\{(?:`[^]|[^`{}])*\}/u;
+const HEREDOC = /^<<(-?)(?!<)[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\[^\n]|[^\s'"\\;&|<>()])+)/u;
+
 /**
  * Every command a shell line visibly names, as argv, to compare with the person's deny rules.
  *
  * This only ever supplies evidence for a deny, never for an allow, so it reads broadly: control
  * syntax, substitutions (inside double quotes too), here-documents and `sh -c` are all looked into.
- * A name the shell only works out while running (`$cmd x`) cannot be seen here.
+ * A name the shell only works out while running (`$cmd x`) cannot be seen here. `onUnsure` is told
+ * when the line itself may not have been read as the shell reads it: a quote stays open, for one.
  */
 export function shellDenySegments(
   line: string,
@@ -32,19 +68,26 @@ export function shellDenySegments(
   windows: boolean | 'cmd' = process.platform === 'win32',
   depth = 0,
   seen = new Set<string>(),
+  onUnsure?: () => void,
 ): string[][] {
   // Nested wrappers name the same inner line many times over; once is enough.
   const key = `${depth} ${windows} ${line}`;
   if (seen.has(key)) return [];
   seen.add(key);
   const cmd = windows === 'cmd';
+  const powerShell = windows === true;
+  const space = powerShell ? spaces.powerShell : cmd ? spaces.cmd : spaces.posix;
   const segments: string[][] = [];
   const stack: Frame[] = [];
   const heredocs: { end: string; tabs: boolean }[] = [];
   let frame = newFrame();
   let redirect = false;
+  let unsure = false;
   const flush = () => {
+    frame.begun = false;
     if (!frame.word) return;
+    // The rest of the line is handed on as it is, quotes too.
+    unsure ||= powerShell && frame.word === '--%';
     if (redirect) redirect = false;
     else frame.words.push(frame.word);
     frame.word = '';
@@ -74,18 +117,35 @@ export function shellDenySegments(
   // `for /f %i in ('git push')` runs what is quoted; cmd keeps these quotes anywhere else.
   if (cmd)
     for (const [, , text] of line.matchAll(/\(\s*(['`])([^]{1,4096}?)\1\s*\)/gu)) nested(text!);
+  const rest = (from: number, length = 200) => line.slice(from, from + length);
   for (let i = 0; i < line.length; i++) {
-    const c = line[i]!;
-    if (cmd && !/[\s"^&|;()<>]/u.test(c)) {
+    const c = powerShell ? straight(line[i]!) : line[i]!;
+    if (
+      cmd &&
+      !frame.quote &&
+      /[,;=]/u.test(c) &&
+      (!frame.word || [...frame.words.slice(0, 5), frame.word].some((word) => cmdOwn.test(word)))
+    )
+      flush();
+    else if (cmd && !/[\s"^&|;()<>]/u.test(c)) {
       // Everything else, `'`, `#`, `@` and braces included, is plain text to cmd.
       frame.word += c;
     } else if (cmd && frame.quote && c !== '"') frame.word += c;
     else if (frame.quote === "'") {
       if (c === "'") frame.quote = '';
       else frame.word += c;
+    } else if (frame.quote.startsWith('@') && c === '\n' && hereStringEnds(line, i, frame.quote)) {
+      frame.quote = '';
+      i += 2;
+    } else if (frame.quote === "@'" || (frame.quote === '@"' && c === '"')) frame.word += c;
+    else if (powerShell && !frame.quote && !frame.word && c === '@' && HERE_STRING.test(rest(i))) {
+      frame.quote = `@${straight(line[++i]!)}`;
+      frame.begun = true;
+      while (line[i + 1] !== '\n') i++;
     } else if (!windows && !frame.quote && c === '$' && /["']/u.test(line[i + 1] ?? '')) {
       // `$'…'` lets a backslash escape its quote; `$"…"` reads like `"…"`.
       frame.quote = line[++i] === "'" ? "$'" : '"';
+      frame.begun = true;
     } else if (frame.quote === "$'") {
       if (c === "'") frame.quote = '';
       else if (c !== '\\') frame.word += c;
@@ -105,6 +165,17 @@ export function shellDenySegments(
       const next = line[++i];
       if (next === '\r' && line[i + 1] === '\n') i++;
       else if (next !== undefined && next !== '\n') frame.word += next;
+    } else if (c === '$' && NAMED_IN_BRACES.test(powerShell ? rest(i) : '')) {
+      const [name] = NAMED_IN_BRACES.exec(rest(i))!;
+      frame.word += name;
+      i += name.length - 1;
+    } else if (!windows && c === '$' && line[i + 1] === '$') {
+      frame.word += '$$';
+      i++;
+    } else if (!windows && !frame.quote && c === '$' && /^\$\{[^\s|]/u.test(rest(i, 3))) {
+      frame.word += '${';
+      frame.braces++;
+      i++;
     } else if (c === '`') {
       if (frame.close === '`') close();
       else {
@@ -119,12 +190,32 @@ export function shellDenySegments(
     } else if (frame.quote) {
       if (c === frame.quote) frame.quote = '';
       else frame.word += c;
-    } else if (c === '"' || c === "'") frame.quote = c;
-    else if (c === '#' && !frame.word) {
-      while (i + 1 < line.length && line[i + 1] !== '\n') i++;
+    } else if (c === '"' || c === "'") {
+      frame.quote = c;
+      frame.begun = true;
+      // `."git" push` runs it, as `. git push` does.
+      if (powerShell && frame.word === '.' && frame.words.length === 0) frame.word = '';
+    } else if (frame.braces > 0) {
+      frame.word += c;
+      if (c === '}') frame.braces--;
+    } else if (powerShell && c === '<' && line[i + 1] === '#') {
+      // Within a word it is a part of that.
+      const end = frame.word || frame.begun ? i : line.indexOf('#>', i + 2);
+      if (end === i) frame.word += '<#';
+      // Right after a text it may begin a comment all the same.
+      unsure ||= end === i && frame.begun;
+      i = end < 0 ? line.length : end + 1;
+    } else if (c === '#' && !frame.word && !frame.begun && !/[<>]/u.test(line[i - 1] ?? '')) {
+      while (i + 1 < line.length && !(powerShell ? /[\r\n]/u : /\n/u).test(line[i + 1]!)) i++;
+    } else if (c === '#') {
+      // PowerShell begins a comment after a value too, unless the value is an argument.
+      unsure ||= powerShell && (frame.begun || !/^[a-z][\w./:-]*$/iu.test(frame.word));
+      frame.word += c;
     } else if (c === '(') {
+      const sums = frame.sums || (!windows && line[i - 1] === '(');
       end();
       open(')');
+      frame.sums = sums;
     } else if (c === ')') {
       if (frame.close === ')') close();
       else end();
@@ -145,39 +236,51 @@ export function shellDenySegments(
         frame.blocks.push(frame.words.length);
       } else end();
     } else if (c === '<' || c === '>') {
-      if (/^\d+$/u.test(frame.word)) frame.word = '';
+      if (/^(?:\d+|\{\w+\})$/u.test(frame.word)) frame.word = '';
       flush();
-      const heredoc = /^<<(-?)[ \t]*(['"\\]?)([\w.-]+)/u.exec(line.slice(i, i + 200));
-      if (heredoc && line[i + 2] !== '<') {
-        heredocs.push({ end: heredoc[3]!, tabs: heredoc[1] === '-' });
+      const heredoc = powerShell ? null : HEREDOC.exec(rest(i));
+      // Or two groups, and a heredoc in them.
+      if (frame.sums) unsure ||= heredoc !== null;
+      if (heredoc && !frame.sums) {
+        // Quoted in part or whole, the marker is what the quotes hold.
+        const end = heredoc[2]!.replace(/'([^']*)'|"([^"]*)"|\\([^])/gu, '$1$2$3');
+        heredocs.push({ end, tabs: heredoc[1] === '-' });
         i += heredoc[0].length - 1;
-        if (heredoc[2] === "'" || heredoc[2] === '"') i++;
       } else {
-        while (/[<>&|]/u.test(line[i + 1] ?? '')) i++;
+        i += /^(?:<<<|<>|[<>]{1,2}[&|]?)/u.exec(rest(i, 3))![0].length - 1;
         redirect = true;
       }
     } else if (c === '\n' && heredocs.length) {
       end();
       for (const { end: marker, tabs } of heredocs.splice(0)) {
-        const rest = line.slice(i + 1).split('\n');
-        const stop = rest.findIndex(
+        const lines = line.slice(i + 1).split('\n');
+        const stop = lines.findIndex(
           (text) => (tabs ? text.replace(/^\t+/u, '') : text).replace(/\r$/u, '') === marker,
         );
-        if (stop < 0) break;
+        // The shell substitutes there too, and knows no comments and no single quotes.
+        for (const text of lines.slice(0, stop < 0 ? undefined : stop))
+          if (/[$`]/u.test(text)) nested(text.replace(/\$?'|(?<!\S)#+/gu, ''));
+        if (stop < 0) {
+          unsure = true;
+          break;
+        }
         // Each line alone, so an apostrophe in the text cannot hide what comes after it.
-        for (const text of rest.slice(0, stop)) nested(text);
-        i += rest.slice(0, stop + 1).join('\n').length + 1;
+        for (const text of lines.slice(0, stop)) nested(text);
+        i += lines.slice(0, stop + 1).join('\n').length + 1;
       }
-    } else if (/[;&|\r\n]/u.test(c)) end();
-    else if (/\s/u.test(c)) flush();
-    else frame.word += c;
+    } else if (/[;&|\n]/u.test(c) || (c === '\r' && (windows || /^(?:\n|$)/u.test(rest(i + 1, 1)))))
+      end();
+    else if (space.test(c)) flush();
+    // Before an option PowerShell takes a longer dash for the plain one.
+    else frame.word += powerShell && !frame.word && /[–—―]/u.test(c) ? '-' : c;
   }
-  const unclosed = frame.quote !== '' || stack.length > 0;
+  unsure ||= frame.quote !== '' || frame.braces > 0 || stack.length > 0;
+  if (unsure) onUnsure?.();
   end();
   while (stack.length) close();
   end();
-  // An unclosed quote means this reading went wrong; look at the lines one by one as well.
-  if (unclosed && line.includes('\n')) for (const text of line.split('\n')) nested(text);
+  // Where this reading went wrong, look at the lines one by one as well.
+  if (unsure && line.includes('\n')) for (const text of line.split('\n')) nested(text);
 
   return segments.flatMap((segment) => {
     // `@` before a command only stops cmd from printing it.
@@ -187,10 +290,14 @@ export function shellDenySegments(
     let first = 0;
     let condition = false;
     while (first < words.length) {
+      // `function name { …`
+      if (!windows && words[first] === 'function' && words[first + 2] === '{') first += 3;
+      if (first === words.length) break;
       const word = windows ? words[first]!.toLowerCase() : words[first]!;
       if (!assignment.test(word) && !keywords.has(word)) break;
       condition ||= windows && word === 'if';
       first++;
+      if (word === 'time') while (words[first]?.startsWith('-')) first++;
     }
     let command = words.slice(first);
     if (windows) {
@@ -229,7 +336,10 @@ export function shellDenySegments(
       const option = powerShell ? /^[-/]c(?:o|om|omm|omma|omman|ommand)?$/iu : /^-[a-z]*c$/iu;
       const flag = words.findIndex((word, i) => i > 0 && option.test(word));
       const bare = powerShell ? words.findIndex((word, i) => i > 0 && /\s/u.test(word)) : -1;
-      const start = flag < 0 ? bare : flag + 1;
+      let start = flag < 0 ? bare : flag + 1;
+      // `bash -c -x 'text'`: its options go on.
+      while (!powerShell && start > 0 && /^[-+]/u.test(words[start] ?? ''))
+        start += /^[-+][a-z]*[oO]$/u.test(words[start]!) ? 2 : 1;
       // The called shell's own syntax applies inside, whichever shell this line is for.
       return start < 0 ? [] : [{ text: words.slice(start).join(' '), windows: powerShell }];
     });

@@ -153,3 +153,55 @@ describe('shell line read for deny rules', () => {
     expect(names("Write-Output '{ rm x }'", true)).toEqual([]);
   });
 });
+
+describe('quotes, comments and heredocs as the shell itself reads them', () => {
+  const P = 'git push';
+  it.each([
+    `echo ""#; ${P}`,
+    `echo "\${x}"#a; ${P}`,
+    `echo \${x#'}'}; ${P}`,
+    `echo $'\\''; ${P}`,
+    `cat <<"E F"\n'\nE F\n${P}`,
+    `cat <<-E\n\t'\n\tE\n${P}`,
+    `cat <<E\n # $(${P})\nE`,
+    `cat <<E\n '$(${P})'\nE`,
+    `echo a\u3000#1; ${P}`,
+    `echo a\u00a0#1; ${P}`,
+    `time -p ${P}`,
+    `a[0]=1 ${P}`,
+    `{fd}>/dev/null ${P}`,
+  ])('sh: %j', (line) => {
+    expect(shellDenySegments(line, false)).toContainEqual(['git', 'push']);
+  });
+  it.each([
+    `echo "x\\"; ${P}; echo "`,
+    `echo "x”; ${P}; echo "`,
+    `echo 'x’; ${P}; echo '`,
+    `echo a <# " #>; ${P}`,
+    `echo a<#; ${P}`,
+    `echo @'\nit's\n'@; ${P}`,
+    `echo @"\na " b\n"@; ${P}`,
+    `echo \${a"b}; ${P}`,
+    `echo a # x\r${P}`,
+    `git\u0085push`,
+  ])('PowerShell: %j', (line) => {
+    expect(shellDenySegments(line, true)).toContainEqual(['git', 'push']);
+  });
+  it('keeps what is only a text or a comment', () => {
+    for (const line of [`echo 'a; ${P}'`, `echo a # ${P}`])
+      expect(shellDenySegments(line, false), line).not.toContainEqual(['git', 'push']);
+    for (const line of [`echo 'a; ${P}'`, `echo a <# ${P} #>`, `echo @'\n$(${P})\n'@`])
+      expect(shellDenySegments(line, true), line).not.toContainEqual(['git', 'push']);
+  });
+  it('tells when it cannot be sure', () => {
+    const sure = (line: string, windows: boolean) => {
+      let unsure = false;
+      shellDenySegments(line, windows, 0, undefined, () => void (unsure = true));
+      return !unsure;
+    };
+    expect(sure('git commit -m "a # b"; ls', false)).toBe(true);
+    expect(sure("git commit -m 'it’s'", true)).toBe(false);
+    expect(sure('echo ""<#a #>; git push', true)).toBe(false);
+    expect(sure('echo "a', false)).toBe(false);
+  });
+});

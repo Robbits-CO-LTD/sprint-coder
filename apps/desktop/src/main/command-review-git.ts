@@ -235,10 +235,11 @@ async function readOnce(folder: string, given: Environment): Promise<GitRead> {
   // By its full path: a bare name may start a `git.exe` lying in the folder.
   const git = await resolveBareExecutable('git', env).catch(() => null);
   if (git === null) return null;
-  const [places, settings, remotes, index] = await Promise.all(
-    [PLACES, LIST, REMOTES, INDEX].map((args) => ask(git, args, cwd, env)),
-  );
-  if (!places || !settings || !remotes || !index) return null;
+  const [places, settings, remotes, index] = await Promise.all([
+    ...[PLACES, LIST, REMOTES].map((args) => ask(git, args, cwd, env)),
+    askIndex(git, cwd, env),
+  ]);
+  if (!places || !settings || !remotes) return null;
   if (/^fatal: not a git repository \(or any/mu.test(places.error))
     return { state: null, files: stamps(levels) };
   // Before the first commit Git says all of it and then fails.
@@ -251,7 +252,9 @@ async function readOnce(folder: string, given: Environment): Promise<GitRead> {
   // Older ways to write a remote down, which the settings do not show.
   const legacy = ['remotes', 'branches'].map((name) => join(commonDir!, name));
   if (legacy.some((path) => namesIn(path).length > 0)) return null;
-  const nested = await readNested(git, env, commonDir!, linksIn(index, top));
+  const links = index && linksIn(index, top);
+  if (!links) return null;
+  const nested = await readNested(git, env, commonDir!, links);
   if (nested === null) return null;
   const hooks = gitHooks(hooksDir!);
   const home = env['HOME'] ?? env['USERPROFILE'] ?? '';
@@ -339,12 +342,29 @@ function pushAddresses(out: string): Map<string, string[]> {
   return found;
 }
 
-/** The folders the index holds as repositories of their own, whatever `.gitmodules` says. */
-const linksIn = (index: Answer, top: string): string[] =>
-  index.out
+async function askIndex(git: string, cwd: string, env: Environment): Promise<Answer | null> {
+  const index = await ask(git, INDEX, cwd, env);
+  // Git before 2.35 does not know the option, nor an index that would need it.
+  return index?.code === 129
+    ? ask(
+        git,
+        INDEX.filter((arg) => arg !== '--sparse'),
+        cwd,
+        env,
+      )
+    : index;
+}
+/**
+ * The folders the index holds as repositories of their own, whatever `.gitmodules` says; null when
+ * Git could not read it. A repository without files of its own has none.
+ */
+function linksIn({ code, out, error }: Answer, top: string): string[] | null {
+  if (code !== 0) return /must be run in a work tree/u.test(error) ? [] : null;
+  return out
     .split('\0')
     .flatMap((line) => /^160000 [^\t]*\t([^]+)$/u.exec(line)?.[1] ?? [])
     .map((path) => join(top, path));
+}
 
 type Nested = Readonly<{
   entries: readonly ConfigEntry[];
@@ -386,9 +406,11 @@ async function readNested(
         if (kept?.index === held && isCurrent(kept.files)) return kept;
         const [settings, index] = await Promise.all([
           ask(git, [`--git-dir=${gitDir}`, ...LIST], folder ?? gitDir, env),
-          folder === undefined ? undefined : ask(git, INDEX, folder, env),
+          folder === undefined ? undefined : askIndex(git, folder, env),
         ]);
         if (settings === null || index === null) return null;
+        const links = index === undefined ? [] : linksIn(index, folder!);
+        if (links === null) return null;
         const entries = settings.code === 0 ? parseSettings(settings.out, folder ?? gitDir) : [];
         if (entries === null) return null;
         const read: Nested = {
@@ -398,7 +420,7 @@ async function readNested(
             ...['HEAD', 'config', 'config.worktree', 'commondir'].map((name) => join(at, name)),
             ...sourcesOf(entries, env['HOME'] ?? ''),
           ]),
-          links: index === undefined ? [] : linksIn(index, folder!),
+          links,
           index: held,
         };
         if (nestedRead.size >= 1_000) nestedRead.clear();
@@ -682,9 +704,18 @@ export function newSettings(
     ...newNested(state, before).filter(
       ({ key, value }) => !isHarmlessSetting(key, value) && key !== 'core.worktree',
     ),
-  ].map(({ key }) => key);
+  ].map(({ key }) => settingName(key));
   return [...new Set(names)];
 }
+/**
+ * A setting's name as the user is shown it and may write it: `url.<address>.insteadOf` holds an
+ * address, which may hold a password, and a name comes from a file.
+ */
+export const settingName = (key: string): string =>
+  key
+    .replace(/:\/\/[^\s]*@/gu, '://')
+    .replace(/[^\w./-]/gu, '_')
+    .slice(0, 80);
 
 export const hasAlias = (state: GitState, name: string): boolean =>
   values(state, `alias.${name.toLowerCase()}`).length > 0;

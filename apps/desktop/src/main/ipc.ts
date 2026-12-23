@@ -844,6 +844,7 @@ import {
   digestOf,
   reviewCommand,
 } from './command-review';
+import { redactForSend } from './provider-disclosure-classifier';
 import { readCommandMaterials } from './command-review-materials';
 import { GitBaselines } from './git-baselines';
 import { MutationLeaseBusyError, MutationQuarantinedError } from './mutation-lease';
@@ -7569,7 +7570,7 @@ export class IpcRouter {
       ...reviewCase,
       digest: digestOf([said, key]),
       /** Names only: a value may be a secret. */
-      newSettings: materials.git?.newSettings ?? [],
+      newSettings: (materials.git?.newSettings ?? []).map((name) => redactForSend(name, 'plain')),
       record: (decision: Awaited<ReturnType<AutoReviewer['review']>>) =>
         this.commandReviews.record(
           turnId,
@@ -7578,6 +7579,8 @@ export class IpcRouter {
           decision.decision === 'allow_once' || decision.decision === 'deny'
             ? decision.reason
             : null,
+          // Main could not read it: the agent is told to write it otherwise, and no reviewer was asked.
+          !materials.marks.includes('opaque'),
         ),
       stillValid: () => starts(stillValid()),
       allowedByPerson: (): boolean => {

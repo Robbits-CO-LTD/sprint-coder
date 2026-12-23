@@ -441,3 +441,18 @@ it('stores digests only, and nothing while there is nothing to tell', async () =
   await end(baselines, 't1');
   expect(stored.size).toBe(0);
 });
+
+it('counts what is written as soon as the reading is over, however quick that was', async () => {
+  let asked = 0;
+  const baselines = new GitBaselines(
+    store,
+    (_taskId, turnId) => busy.has(turnId),
+    // Without Git the first reading ends at once, as it does on a fast computer.
+    async () => (asked++ === 0 ? { ...environment(), PATH: '' } : environment()),
+  );
+  await turn(baselines, 't1', () => {
+    makeRepository(join(root, 'new/.git'), `[remote "origin"]\n\turl = ${OTHER}\n`);
+  });
+  await begin(baselines, 'task', 't2', [root]);
+  expect(await changed(baselines, 'git -C new push')).toEqual([OTHER]);
+});

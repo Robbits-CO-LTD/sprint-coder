@@ -305,9 +305,9 @@ export function ownLines(text: string): string[] {
 
 const CALLS_OFF =
   /ないで(?!す)|しなくて|するな|やめ|止め|止ま|とめて|とまって|中止|中断|禁止|待って|待った|まって|取り消|キャンセル|ストップ|だめ|ダメ|駄目|保留|無し|なし|ナシ|いらない|要らない|不要|見送|(?:まだ|後で|あとで)(?=[\s、]*$)|\b(?:no|nope|stop|wait|skip|cancel|abort|never ?mind|not (?:yet|needed)|hold (?:on|off)|do not|don't|changed my mind)\b/gu;
-/** Not to stop on the way, to stop once it is done, or that the user is the one who waits. */
+/** Not to stop, ask or forget on the way, to stop once it is done, or that the user is the one who waits. */
 const GOES_ON_WITHOUT_STOP =
-  /(?:止[めま]ら?|やめ|待た|とまら)(?:ないで|ず)|[止と]まるな|待って(?:る|い?ます)|(?:(?<!ようとし|だっ|よかっ)[ただ]ら[、\s]*(?:そこで)?|(?:作っ|出し|上げ|あげ)て[、\s]*(?:そこで)?|[てで][、\s]*そこで|(?<!前)まで[でに][、\s]*|てから[、\s]*)(?:止[めま]|と[まめ]|やめ|待)|\bdo(?:n't| not) (?:stop|wait)\b/gu;
+  /(?:止ま|とま)(?:って(?:い?(?:る|た|ない|ます|ません))|った|りました)|(?:止[めま]ら?|やめ|待た|とまら|[聞訊き]か|(?:忘|わす)れ)(?:ないで|ず)|[止と]まるな|待って(?:る|い?ます)|(?:(?<!ようとし|だっ|よかっ)[ただ]ら[、\s]*(?:そこで|作業を)?|(?:作っ|出し|上げ|あげ)て[、\s]*(?:そこで)?|[てで][、\s]*そこで|(?<!前)まで[でに][、\s]*|てから[、\s]*)(?:止[めま]|と[まめ]|やめ|待)|\bdo(?:n't| not) (?:stop|wait)\b/gu;
 /** Of those, what only asks to pause: to go on takes it back. */
 const PAUSES =
   /止[めま]|と[まめ]って|待っ[てた]|まって|ストップ|\b(?:stop|wait|hold (?:on|off))\b/gu;
@@ -364,11 +364,16 @@ function names(text: string, name: string): boolean {
 }
 
 const GOES_ON =
-  /^(?:はい|うん|ええ|いい(?:よ|です|ね|と思います)|おk|ok|okay|okです|了解|(?:お願い|おねがい)(?:します|ね)?|頼む|頼みます|やって(?:ください|ね)?|続けて(?:ください|ね)?|続き(?:を|も)?(?:お願い(?:します)?|して|やって)?|進めて(?:ください|ね)?|再開(?:して(?:ください)?)?|どうぞ|よろしく(?:お願いします)?|それで(?:お願いします)?|yes|y|yep|sure|please|do(?: it)?|go(?: ahead| on)?|continue|proceed|resume|keep going|sounds good|looks good|lgtm|👍\p{Emoji_Modifier}?|[\s、。,.!])+$/u;
+  /^(?:はい|うん|ええ|いい(?:よ|です|ね|と思います)|おk|ok|okay|okです|了解|(?:お願い|おねがい)(?:します|ね)?|頼む|頼みます|頼んだ|やって(?:ください|ね)?|続けて(?:ください|ね)?|続行(?:して)?(?:ください)?|続き(?:を|も|から)?(?:お願い(?:します)?|して|やって)?|最後まで(?:お願い(?:します)?|やって)?|進め(?:て|ちゃって)(?:ください|ね)?|(?:お?任せ|おまかせ)(?:します|る|ます)?|(?:推奨|おすすめ)(?:案)?で|(?:[1-9]番?|[a-e]\s?案?)で|再開(?:して(?:ください)?)?|(?:再試行|リトライ)(?:して)?|もう(?:一度|一回)|どうぞ|よろしく(?:お願いします|です)?|それで(?:お願いします)?|yes|y|yep|sure|please|do(?: it)?|go(?: ahead| on)?|continue|proceed|resume|keep going|sounds good|looks good|lgtm|👍\p{Emoji_Modifier}?|[\s、。,.!])+$/u;
+/** What stands before that, and alone says nothing of it. */
+const BEFORE_GOING_ON =
+  /^(?:わかった|分かった|わかりました|了解(?:です|しました)|大丈夫(?:です)?|問題(?:ない|なし|ありません)(?:です)?|ありがとう(?:ございます)?|なるほど|そのまま|全部|両方|やっぱり?|(?:なんで|また)?止ま(?:って(?:い?(?:る|た))|った)(?:の|よ|けど|ね)?\??|止まらないで|止まらずに|[\s、。,.!])+/u;
+const FRIENDLY = /(?![🙅✋🛑❌🚫👎⛔👍])\p{Extended_Pictographic}[\p{Emoji_Modifier}\uFE0F]*/gu;
 
 /** A message that only says to go on with what was asked before. */
 export const onlyGoesOn = (text: string): boolean =>
-  text.length <= 40 && GOES_ON.test(normal(text));
+  text.length <= 40 &&
+  GOES_ON.test(normal(text).replace(FRIENDLY, ' ').replace(BEFORE_GOING_ON, '').trim());
 
 /** Whether the answer holds: Main checks only what is certain, and only to refuse. */
 export function isAsked(

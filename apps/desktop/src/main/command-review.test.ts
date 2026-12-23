@@ -1383,7 +1383,14 @@ describe("what Main checks of the review's answer", () => {
     'main には push しないで',
     'テストは消さないで',
     '止まらないで続けて',
+    'いちいちきかないで',
+    'わすれないでね',
     '止まらないで',
+    '止まってる？',
+    '止まった？',
+    'また止まってる',
+    'なんで止まったの？',
+    '止まってない？',
     'まだ？',
     '問題ないです',
     "don't stop",
@@ -1411,10 +1418,29 @@ describe("what Main checks of the review's answer", () => {
       'sounds good',
       'LGTM',
       '👍',
+      '続きからやって',
+      'はい、それで最後までやって',
+      'やっぱ続けて',
+      'おk、進めちゃって',
+      '1でお願い',
+      'A案で進めて',
+      'B でお願い',
+      '1番で',
+      '続行',
+      'おまかせ',
+      '推奨で',
+      'わかった、進めて',
+      '了解です、お願いします',
+      'お願いします🙏',
+      '止まってるよ、続けて',
+      'なんで止まったの？続けて',
     ])
       expect(after(text), text).toBe(true);
+    for (const text of ['わかった', 'ありがとう', '止まってる？', '🛑', 'お願い✋', '全部やめて'])
+      expect(after(text), text).toBe(false);
     expect(after('次はテストを足して')).toBe(false);
     expect(after('やっぱりやめて')).toBe(false);
+    expect(after('やっぱり')).toBe(false);
     // However often they say it.
     const goesOn = Array.from({ length: 6 }, (_, i) => said('続けて', 'earlier', `g${i}`));
     expect(holds([said('push して', 'earlier'), ...goesOn, '続けて'], 'push して')).toBe(true);
@@ -1791,6 +1817,18 @@ describe("Main's conclusion", () => {
 });
 
 describe('the count of refusals in a Turn', () => {
+  it('leaves out what was refused only for how it is written', () => {
+    const ledger = new CommandReviewLedger();
+    ledger.settled('t', 'a', 'one');
+    for (let i = 0; i < 9; i++) ledger.record('t', 'a', `n${i}`, 'command_redirect_unclear', false);
+    expect(ledger.settled('t', 'a', 'two')).toBeNull();
+    expect(ledger.settled('t', 'a', 'n0')).toBe('command_redirect_unclear');
+    // Not without end.
+    for (let i = 9; i < 20; i++)
+      ledger.record('t', 'a', `n${i}`, 'command_redirect_unclear', false);
+    expect(ledger.settled('t', 'a', 'two')).toBe('command_review_stopped');
+  });
+
   it('reuses a refusal, never an allowance, and starts again when the user speaks', () => {
     const ledger = new CommandReviewLedger();
     ledger.record('t', 'a', 'one', 'command_allow_requested');
