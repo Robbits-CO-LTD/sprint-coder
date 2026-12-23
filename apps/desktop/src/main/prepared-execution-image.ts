@@ -1090,6 +1090,15 @@ export function getTrustedWindowsSystemDirectory(): string {
   return windowsAddon().getTrustedSystemDirectory();
 }
 
+/**
+ * Opens a file so that nobody can write, rename or delete it until this process ends, and returns
+ * the bytes read through that handle.
+ */
+export function holdWindowsImage(path: string): Readonly<{ bytes: Buffer; release: () => void }> {
+  const { id, bytes } = windowsAddon().holdPreparedExecutionImage(path);
+  return { bytes, release: () => windowsAddon().closePreparedExecutionImage(id) };
+}
+
 function readWindowsImage(path: string, allowHardlinks: boolean, label: string): Buffer {
   try {
     return windowsAddon().readNoReparseImageFile(path, allowHardlinks);
