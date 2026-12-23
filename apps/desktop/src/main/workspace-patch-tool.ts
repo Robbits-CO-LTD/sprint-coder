@@ -21,6 +21,7 @@ import { isIssuedPathGuard, revalidatePathGuard, type PathGuard } from './path-g
 import {
   assessProviderDisclosure,
   assessStrictProviderDisclosure,
+  WITHHELD_FILE,
   type ProviderDisclosureAssessment,
 } from './provider-disclosure-classifier';
 
@@ -344,7 +345,7 @@ export async function executeWorkspacePatch(
     throw error;
   }
   assertApprovedPatchTarget(plan, approvedGuard, 'update');
-  assertNoRedactionWrittenBack(plan);
+  assertNoRedactionWrittenBack(plan, [request.edits]);
 
   const saga = await applyPatchSaga(deps, {
     id: (deps.newId ?? randomUUID)(),
@@ -415,7 +416,10 @@ export async function executeWorkspacePatchBatch(
     operations: request.operations,
   });
   assertApprovedBatchTargets(plan, approvedGuards);
-  assertNoRedactionWrittenBack(plan);
+  assertNoRedactionWrittenBack(
+    plan,
+    request.operations.map((operation) => (operation.kind === 'update' ? operation.edits : [])),
+  );
   const saga = await applyPatchSaga(deps, {
     id: (deps.newId ?? randomUUID)(),
     taskId: context.taskId,
@@ -468,6 +472,58 @@ const MOVED_MASK_MESSAGE =
 const LOST_VALUE_MESSAGE =
   '伏せ字 [REDACTED…] にした値の行を消しながら、その伏せ字を別の場所に書こうとしたため、変更していません。元の値が失われます。値の行は元の場所に残してください。';
 
+const MASKED_ANCHOR_MESSAGE =
+  'oldText の伏せ字 [REDACTED…] が、伏せ字にした別の値の行とも同じに見え、どちらの行か決められないため、変更していません。伏せ字の無い前後の行を目印として oldText に足してください（次の行の項目名だけでも構いません）。値の行は元のまま残してください。';
+
+type TextEdits = readonly Readonly<{ oldText: string; newText: string }>[];
+
+/** Where the edits change the text, in order, without what each of them writes again as it was. */
+function changesOf(text: string, edits: TextEdits): { from: number; to: number }[] {
+  return edits
+    .filter(({ oldText, newText }) => oldText !== newText)
+    .map(({ oldText, newText }) => {
+      let to = oldText.length;
+      let end = newText.length;
+      while (to > 0 && end > 0 && oldText[to - 1] === newText[end - 1]) {
+        to -= 1;
+        end -= 1;
+      }
+      let from = 0;
+      while (from < to && from < end && oldText[from] === newText[from]) from += 1;
+      const at = text.indexOf(oldText);
+      return { from: at + from, to: at + to };
+    })
+    .sort((left, right) => left.from - right.from || left.to - right.to);
+}
+
+/**
+ * Whether an anchor on a mask the file really holds reads like another place in a copy of the file.
+ * It is unique in the file, so that other place is a value the copy masks, and may be the one meant.
+ */
+function anchorsElsewhere(text: string, copies: readonly string[], edits: TextEdits): boolean {
+  const own = [...text.matchAll(/\[REDACTED[A-Z_]*\]?/gu)];
+  const breaks = (within: string, to = within.length): number => {
+    let count = 0;
+    for (let at = within.indexOf('\n'); at >= 0 && at < to; at = within.indexOf('\n', at + 1))
+      count += 1;
+    return count;
+  };
+  return edits.some(({ oldText }) => {
+    const at = text.indexOf(oldText);
+    if (!own.some(({ 0: mask, index }) => at < index + mask.length && index < at + oldText.length))
+      return false;
+    return copies.some((copy) => {
+      const shown = copy.indexOf(oldText);
+      // It was not taken from this copy.
+      if (shown < 0) return false;
+      if (copy.includes(oldText, shown + 1)) return true;
+      // A key of many lines is masked as one, so some lines may be gone above the same place.
+      const gone = breaks(text, at) - breaks(copy, shown);
+      return gone < 0 || gone > breaks(text) - breaks(copy);
+    });
+  });
+}
+
 /**
  * A failed anchor is answered with the file's current text. The agent that anchored to a masked line
  * must not get the real line back that way, so text the masked copy does not hold is left out.
@@ -493,22 +549,33 @@ function withoutHiddenText(
  * the mask would be all that is left of the value. A line of such a file that itself holds the text may
  * move: once in the whole patch, to a file that does not have it already, whatever the order. Where
  * the patch takes out a line whose value was masked and that the agent was shown just like it, in any
- * file, it cannot be told which of the two it writes, and the patch is refused.
+ * file, it cannot be told which of the two it writes, and the patch is refused. So is an edit that is
+ * anchored to a mask which reads like such a line (`anchorsElsewhere`).
  */
 function assertNoRedactionWrittenBack(
   plan: Awaited<ReturnType<typeof prepareStructuredPatch>>,
+  /** Those of each operation of the plan. */
+  edits: readonly TextEdits[],
 ): void {
   const linesOf = (text: string): string[] => text.split(/\r?\n/u).map((line) => line.trim());
   const masked = (text: string): string[] =>
     linesOf(text).filter((line) => line.includes('[REDACTED'));
   const hidden = (preImage: string | null, path: string): boolean =>
     preImage !== null && assessProviderDisclosure(preImage, path).classification !== 'safe';
+  const judged = new Map<string, string[]>();
+  /** Either copy may have been read, as the preset may have changed since. */
+  const copiesOf = (preImage: string, path: string): string[] => {
+    const copies =
+      judged.get(path) ??
+      [assessProviderDisclosure, assessStrictProviderDisclosure].map(
+        (assess) => assess(preImage, path).redactedContent,
+      );
+    judged.set(path, copies);
+    return copies;
+  };
   /** Each line of a file that a copy of it shows with a mask in place of a value, once. */
   const maskedLines = (preImage: string, path: string): { masks: string[]; value: string }[] => {
-    // Either copy may have been read, as the preset may have changed since.
-    const copies = [assessProviderDisclosure, assessStrictProviderDisclosure].map((assess) =>
-      linesOf(assess(preImage, path).redactedContent),
-    );
+    const copies = copiesOf(preImage, path).map(linesOf);
     return linesOf(preImage).flatMap((value, index) => {
       const masks = copies
         .map((copy) => copy[index] ?? '')
@@ -555,7 +622,10 @@ function assertNoRedactionWrittenBack(
     .filter((line) => !lost.has(line));
   const refused = new Set(missing(written, movable));
   /** Whether an edit writes such a mask where a line that reads like it was taken out. */
-  const replaced = ({ path, preImage, postImage }: (typeof plan.operations)[number]): boolean => {
+  const replaced = (
+    { path, preImage, postImage }: (typeof plan.operations)[number],
+    operation: number,
+  ): boolean => {
     if (preImage === null || postImage === null || preImage === postImage) return false;
     const own = new Set(masked(preImage));
     if (own.size === 0) return false;
@@ -571,7 +641,43 @@ function assertNoRedactionWrittenBack(
     let same = 0;
     const rest = Math.min(before.length, after.length) - start;
     while (same < rest && before.at(-1 - same) === after.at(-1 - same)) same += 1;
-    return after.slice(start, after.length - same).some((line) => masks.has(line));
+    if (!after.slice(start, after.length - same).some((line) => masks.has(line))) return false;
+    // A mask between two edits may stand as it was. Then nothing is lost while the values stay too.
+    const changes = changesOf(preImage, edits[operation]!);
+    const copies = copiesOf(preImage, path)
+      .filter((copy) => copy !== WITHHELD_FILE)
+      .map(linesOf);
+    let next = 0;
+    const changesValue = before.some((value, index) => {
+      const at = preImage.indexOf(value, next);
+      next = preImage.indexOf('\n', at + value.length) + 1;
+      const isChanged = copies.map((copy) => {
+        const shown = copy[index] ?? '';
+        if (shown === value) return false;
+        // The rest of a value of many lines is shown as empty lines.
+        const head = shown.slice(0, Math.max(0, shown.indexOf('[REDACTED')));
+        const tail = shown.slice(shown.lastIndexOf(']') + 1);
+        const isAround =
+          head.length + tail.length < value.length &&
+          value.startsWith(head) &&
+          value.endsWith(tail);
+        const from = at + (isAround ? head.length : 0);
+        const to = at + value.length - (isAround ? tail.length : 0);
+        return changes.some((change) => change.from < to && change.to > from);
+      });
+      // What one copy shows may be changed by who read it there, but not where such a mask stands for it.
+      return copies.some((copy) => masks.has(copy[index] ?? ''))
+        ? isChanged.includes(true)
+        : !isChanged.includes(false);
+    });
+    if (changesValue) return true;
+    // The lines that lie whole between the changes.
+    const text = `\n${preImage}\n`;
+    const untouched = [...changes, { from: preImage.length + 1, to: 0 }].flatMap(
+      ({ from }, index) =>
+        linesOf(text.slice(index === 0 ? 0 : changes[index - 1]!.to + 1, from + 1)).slice(1, -1),
+    );
+    return missing(after, untouched).some((line) => masks.has(line));
   };
   if (
     added.some(
@@ -583,6 +689,17 @@ function assertNoRedactionWrittenBack(
     throw new WorkspacePatchRejection(HIDDEN_LINE_MESSAGE);
   if (deleted.length > 0 && refused.size > 0) throw new WorkspacePatchRejection(MOVED_MASK_MESSAGE);
   if (written.some((line) => lost.has(line))) throw new WorkspacePatchRejection(LOST_VALUE_MESSAGE);
+  if (
+    plan.operations.some(
+      ({ path, preImage, postImage }, operation) =>
+        preImage !== null &&
+        preImage !== postImage &&
+        edits[operation]!.length > 0 &&
+        preImage.includes('[REDACTED') &&
+        anchorsElsewhere(preImage, copiesOf(preImage, path), edits[operation]!),
+    )
+  )
+    throw new WorkspacePatchRejection(MASKED_ANCHOR_MESSAGE);
 }
 
 function assertApprovedBatchTargets(

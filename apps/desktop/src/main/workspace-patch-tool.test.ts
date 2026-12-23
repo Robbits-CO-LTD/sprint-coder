@@ -1125,7 +1125,12 @@ describe('writing a mask back', () => {
   it.each([
     ['another line of that file', SECRET, 'tokyo', 'osaka'],
     ['a safe file that already holds the text', 'a [REDACTED] b\n', 'b', '[REDACTED] c'],
-    ['a line that removes a mask', `${SECRET}[REDACTED]\n`, '[REDACTED]\n', '\n'],
+    [
+      'a line that removes a mask',
+      `${SECRET}[REDACTED]\n`,
+      'region=tokyo\n[REDACTED]\n',
+      'region=tokyo\n',
+    ],
   ])('still edits %s', async (_label, content, oldText, newText) => {
     const { deps, applied, patchWriteGuard, patchReadGuard } = await harness(content);
     await executeWorkspacePatch(
@@ -1412,6 +1417,46 @@ describe('writing a mask back', () => {
       APART,
     ],
     [
+      'renames the field of a value on the other side of such a mask',
+      [
+        ['region=tokyo', 'region=osaka'],
+        ['[production]\npassword=', '[production]\ndb_password='],
+      ],
+      '',
+      1,
+      APART,
+    ],
+    [
+      'renames it with the value in the edit',
+      [
+        ['region=tokyo', 'region=osaka'],
+        ['password=hunter22', 'db_password=hunter22'],
+      ],
+      '',
+      1,
+      APART,
+    ],
+    [
+      'refuses to leave such a mask in the place of a value',
+      [
+        ['[example]', '[production]'],
+        ['[production]\npassword=hunter22\n', ''],
+      ],
+      '',
+      0,
+      APART,
+    ],
+    [
+      'refuses to trade such a mask for a value that gets another name',
+      [
+        ['[example]\npassword=[REDACTED]\n', ''],
+        ['[production]\npassword=', '[production]\npassword=[REDACTED]\nold='],
+      ],
+      '',
+      0,
+      APART,
+    ],
+    [
       'refuses the mask in place of one of two equal values',
       [
         ['region=tokyo', 'region=osaka'],
@@ -1450,6 +1495,114 @@ describe('writing a mask back', () => {
         await expect(run).rejects.toMatchObject({ name: 'WorkspacePatchRejection', message });
       else await run;
       expect(applied).toHaveLength(count);
+    },
+  );
+
+  // The strict copy, and for a password either copy, shows the value just like the example.
+  const PASSWORDS =
+    '[example]\npassword=[REDACTED]\nport=1\n[production]\npassword=hunter22\nport=2\n';
+  const KEY = '-----BEGIN PRIVATE KEY-----\nabcd\nefgh\n-----END PRIVATE KEY-----\n';
+  it.each([
+    ['refuses it by its line alone', SECTIONS, [['host=[REDACTED]', 'host=new.internal']], 0],
+    ['refuses a part of the line', SECTIONS, [['=[REDACTED', '=new']], 0],
+    ['refuses it in the ordinary copy', PASSWORDS, [['password=[REDACTED]', 'password=x']], 0],
+    [
+      'refuses it beside a sound edit',
+      PASSWORDS,
+      [
+        ['port=2', 'port=3'],
+        ['password=[REDACTED]\n', ''],
+      ],
+      0,
+    ],
+    [
+      'edits it by the line before',
+      SECTIONS,
+      [['[example]\nhost=[REDACTED]', '[example]\nhost=new.internal']],
+      1,
+    ],
+    [
+      'edits it by the line after',
+      PASSWORDS,
+      [['password=[REDACTED]\nport=1', 'password=\nport=1']],
+      1,
+    ],
+    [
+      'edits it by the name on the line after, where that is a value',
+      'password=[REDACTED]\npassword=hunter22\n',
+      [['password=[REDACTED]\npassword=', 'password=x\npassword=']],
+      1,
+    ],
+    [
+      'edits it between two keys that are masked as one line each',
+      `${KEY}${SECTIONS}${KEY}`,
+      [['[example]\nhost=[REDACTED]', '[example]\nhost=new.internal']],
+      1,
+    ],
+    [
+      'edits it where nothing else reads like it',
+      `# a [REDACTED] b\n${SECTIONS}`,
+      [['a [REDACTED] b', 'c']],
+      1,
+    ],
+    ['edits it in a safe file', 'a [REDACTED]\nb=1\n', [['[REDACTED]', 'c']], 1],
+  ] as [string, string, [string, string][], number][])(
+    'anchors to a mask the file holds: %s',
+    async (_label, original, pairs, count) => {
+      for (const batch of [false, true]) {
+        const { workspace, identity, deps, applied } = await harness();
+        await writeFile(join(workspace, 'src', 'a.ini'), original);
+        const guard = (operation: 'read' | 'write') =>
+          createPathGuard({
+            rootId: 'root-a',
+            workspacePath: workspace,
+            expectedRootIdentityDigest: identity.rootIdentityDigest,
+            targetPath: 'src/a.ini',
+            operation,
+          });
+        const path = 'src/a.ini';
+        const edits = pairs.map(([oldText, newText]) => ({ oldText, newText }));
+        const { reference: revision } = await deps.revisions.readGuarded({
+          owner: context,
+          guard: await guard('read'),
+          policyEpoch: 1,
+        });
+        const run = batch
+          ? executeWorkspacePatchBatch(
+              {
+                operations: [
+                  { kind: 'mkdir', path: 'src/new-directory' },
+                  { kind: 'update', path, revision, edits },
+                ],
+              },
+              context,
+              { ...deps, ...strict },
+              [
+                await createPathGuard({
+                  rootId: 'root-a',
+                  workspacePath: workspace,
+                  expectedRootIdentityDigest: identity.rootIdentityDigest,
+                  targetPath: 'src/new-directory',
+                  operation: 'write',
+                }),
+                await guard('write'),
+              ],
+            )
+          : executeWorkspacePatch(
+              { path, edits },
+              context,
+              { ...deps, ...strict },
+              await guard('write'),
+              await guard('read'),
+            );
+        if (count === 0)
+          await expect(run).rejects.toMatchObject({
+            name: 'WorkspacePatchRejection',
+            message: expect.stringContaining('前後の行を目印'),
+          });
+        else await run;
+        expect(applied).toHaveLength(count);
+      }
     },
   );
 
