@@ -11,7 +11,11 @@ type Outcome = Readonly<{ id: string; state: 'completed' | 'failed' | 'waiting_r
  * 自動で始まった Turn に渡す案内（`system` の文脈）。件数・実行の ID・状態だけを書く。担当の報告は、
  * 人やウェブから来た文を含み得る資料なので、本文も要約もここには入れない。
  */
-export function teamAutoContinueGuidance(outcomes: readonly Outcome[], working = 0): string {
+export function teamAutoContinueGuidance(
+  outcomes: readonly Outcome[],
+  working = 0,
+  unverified: readonly Readonly<{ id: string; count: number }>[] = [],
+): string {
   const count = (state: Outcome['state']) =>
     outcomes.filter((outcome) => outcome.state === state).length;
   const rest = outcomes.length - LISTED_EXECUTIONS;
@@ -25,6 +29,18 @@ export function teamAutoContinueGuidance(outcomes: readonly Outcome[], working =
     ...(working > 0
       ? [
           `動いている担当の作業: ${String(working)}件。\`team_get_status\`で確かめ、同じ作業を重ねて頼まない。`,
+        ]
+      : []),
+    ...(unverified.length > 0
+      ? [
+          '担当に確かめる道具が無く、未確認のまま終わった完了条件がある作業:',
+          ...unverified
+            .slice(0, LISTED_EXECUTIONS)
+            .map(({ id, count }) => `- ${id}: 未確認 ${String(count)}件`),
+          ...(unverified.length > LISTED_EXECUTIONS
+            ? [`- ほか ${String(unverified.length - LISTED_EXECUTIONS)}件`]
+            : []),
+          'まだ確かめていなければ、終わる前に、統合後のファイルで自分で動かして確かめる（条件の文は`team_get_status`の`unverifiedCriteria`）。確かめて通るまで「完了」と言わない。確かめられない時は、どの条件が未確認かを利用者に伝える。',
         ]
       : []),
     '決まり:',

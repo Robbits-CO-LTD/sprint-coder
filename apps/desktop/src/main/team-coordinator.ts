@@ -7243,6 +7243,10 @@ export class TeamCoordinator {
         const judged = judgeWorkerCompletion(
           doneCriteria,
           workerCompletionSchema.parse(result.completion),
+          {
+            write: accessMode === 'workspace-write',
+            hasScreen: desktopControlWorker(leader.taskId, worker.id) !== undefined,
+          },
         );
         if (run !== undefined && run.stopReason !== null) {
           run.stopping = true;
@@ -7652,6 +7656,7 @@ export class TeamCoordinator {
         );
     const lifecycles = this.persistence.listTeamWorkerLifecycles(teamId);
     const limits = this.limitSummaries(teamId, executions);
+    const unverified = this.persistence.listUnverifiedTeamCriteria(teamId);
     return teamDetailSchema.parse({
       team: snapshot.team,
       workers: snapshot.agents.map((agent) => {
@@ -7708,6 +7713,9 @@ export class TeamCoordinator {
             ? 'budget'
             : execution.queueReason,
         ...limits.execution(execution),
+        ...(unverified.has(execution.id)
+          ? { unverifiedCriteria: unverified.get(execution.id) }
+          : {}),
         waitingForWorker: waitingWorkers.has(execution.id),
         workerQueueDepth: waitingByWorker.get(execution.assigneeAgentId) ?? 0,
         connectionId: execution.modelSelection.connectionId,

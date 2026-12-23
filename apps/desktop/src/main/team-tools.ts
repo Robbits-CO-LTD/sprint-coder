@@ -95,6 +95,9 @@ const teamToolDefinition = (
 const MANAGER_WRITE_REQUIREMENTS =
   '子に編集を委譲するManagerは、雇用時writeCapable: trueとManager自身への割当access: workspace-writeの両方が必要です。調査だけのManagerはread-onlyを使います。';
 
+const WORKER_TOOL_LIMITS =
+  '担当が使えるのはファイルの読み書きと検索だけで、コマンド（構文検査・テスト・ビルド）も画面の確認も実行できません（画面は、デスクトップ操作を渡した担当を除く）。doneCriteriaには読み書きだけで満たせることを書き、動かして確かめることは、統合の後に自分で行います。';
+
 export const TEAM_HIRE_WORKER_TOOL = teamToolDefinition(
   'team_hire_worker',
   'hire-worker',
@@ -323,9 +326,9 @@ export const TEAM_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   team_list_models:
     '利用可能なConnectionとモデルをsource付き能力情報で検索します。Worker雇用前の選定に使います。続きはnextCursorをそのままcursorに渡します。cursorのエラーが返ったら、cursorを省略して先頭からやり直します。',
   team_hire_worker: `自分の直下にWorkerまたはManagerを雇用します。leafはagentKind=workerかつmanagerPolicyなし、ManagerはagentKind=managerかつmaxDelegationLevelsを自分より下へ許可する相対段数で指定します。${MANAGER_WRITE_REQUIREMENTS}`,
-  team_assign_task: `自分の直下Workerへtaskを割り当て、execution IDを返します。${MANAGER_WRITE_REQUIREMENTS}`,
-  team_assign_tasks: `複数の直下Workerへtaskを1回でまとめて割り当てます（1〜${TEAM_ASSIGN_TASKS_MAX}件）。複数のWorkerへ割り当てるときはteam_assign_taskを繰り返さずこれを使うと、全員が同時に動き始めます。各要素はteam_assign_taskと同じ検証を受けて個別に成否が決まるので、results[].okを確認し、原因を解消してから失敗した要素だけを出し直します。長い指示が多くて1回に収まらないときは、件数を減らして数回に分けます。${MANAGER_WRITE_REQUIREMENTS}`,
-  team_assign_mission: `10〜30分単位の2〜12工程を順番に実行する永続Missionを作成します。長時間のコーディングに使います。${MANAGER_WRITE_REQUIREMENTS}`,
+  team_assign_task: `自分の直下Workerへtaskを割り当て、execution IDを返します。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS}`,
+  team_assign_tasks: `複数の直下Workerへtaskを1回でまとめて割り当てます（1〜${TEAM_ASSIGN_TASKS_MAX}件）。複数のWorkerへ割り当てるときはteam_assign_taskを繰り返さずこれを使うと、全員が同時に動き始めます。各要素はteam_assign_taskと同じ検証を受けて個別に成否が決まるので、results[].okを確認し、原因を解消してから失敗した要素だけを出し直します。長い指示が多くて1回に収まらないときは、件数を減らして数回に分けます。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS}`,
+  team_assign_mission: `10〜30分単位の2〜12工程を順番に実行する永続Missionを作成します。長時間のコーディングに使います。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS}`,
   team_resume_mission:
     '再開待ちのMissionを、既存の部分変更を検査する新しいAttemptとして再開します。',
   team_resume_execution:
@@ -335,7 +338,8 @@ export const TEAM_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   team_get_status:
     '現在のTeam階層、Agent、execution、待機状態を取得します。waitingForWorkerは同じWorkerの先行実行待ち、workerQueueDepthはそのWorkerを待っている実行件数です。Manager/Workerには権限内の祖先・自分の配下だけが返ります。',
   team_wait_events: '指定cursor以降の配下Worker報告を取得します。',
-  team_wait_reports: '配下Workerの新しい完了報告を待ちます。',
+  team_wait_reports:
+    '配下Workerの新しい完了報告を待ちます。verificationにworker-unverified-criteriaがある報告は、作業は終わっていますが未確認の条件が残っています。統合後のファイルで自分で確かめます。',
   team_send_message: '同じTeamのAgentへ監査される直接messageを送信します。',
   team_read_messages: '自分宛ての未読Team messageをsequence順に取得します。',
   team_send_to_worker: '既存Workerへ直接messageを送信します。',

@@ -106,6 +106,8 @@ export type LiveStageLane = {
    * ended, and is neither a failure nor the whole of the work.
    */
   partial?: true;
+  /** On a `completed` lane, how many done criteria its Worker had no tool to check. */
+  unverified?: number;
   /**
    * Set on a `waiting` lane whose job cannot begin as the plan stands: a job it waits for, or one
    * further back, failed or was canceled (`blockedExecutions`). It waits for no turn of its own.
@@ -352,6 +354,10 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
     const recorded = stuck && standing === 'completed' ? ('waiting' as const) : standing;
     const status =
       recorded === 'running' && waitingLanes.has(worker.id) ? ('waiting' as const) : recorded;
+    const unverified = own.reduce(
+      (total, { unverifiedCriteria }) => total + (unverifiedCriteria?.length ?? 0),
+      0,
+    );
     const activities = activitiesByWorker.get(worker.id) ?? [];
     const stoppedAt = workerStoppedAt(worker, activities);
     const startedAt = min([
@@ -374,6 +380,7 @@ export function buildLiveStage(input: LiveStageInput, outline = false): LiveStag
       model: worker.requestedModel,
       status,
       ...(status === 'completed' && direct?.answer?.status === 'partial' ? { partial: true } : {}),
+      ...(status === 'completed' && unverified > 0 ? { unverified } : {}),
       ...(status === 'waiting' && stuck ? { blocked: true } : {}),
       startedAt,
       endedAt: !hasEnded(status)

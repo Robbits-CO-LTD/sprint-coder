@@ -41,6 +41,13 @@ describe('自動の続きの文', () => {
     expect(text).not.toContain('execution-44');
   });
 
+  it('未確認のまま終わった条件は、件数だけを並べ、確かめるまで完了と言わせない', () => {
+    expect(teamAutoContinueGuidance([{ id: 'a', state: 'completed' }])).not.toContain('未確認');
+    const text = teamAutoContinueGuidance([], 0, [{ id: 'execution-a', count: 2 }]);
+    expect(text).toContain('- execution-a: 未確認 2件');
+    expect(text).toContain('確かめて通るまで「完了」と言わない');
+  });
+
   it('Leader の手順は渡していない道具を案内せず、Manager の手順には残る', () => {
     expect(BUILTIN_TEAM_SKILL_CONTENT).not.toMatch(/team_send_message|team_read_messages/u);
     expect(MANAGER_MCP_SYSTEM_PROMPT).toContain('team_send_message');

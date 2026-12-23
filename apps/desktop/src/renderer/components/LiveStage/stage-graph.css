@@ -66,11 +66,13 @@
 .stage-graph .is-approval,
 .stage-graph .is-resume,
 .stage-graph .is-partial,
+.stage-graph .is-unverified,
 .stage-graph .is-blocked,
 .stage-graph .is-quiet,
 .sg-detail .is-approval,
 .sg-detail .is-resume,
 .sg-detail .is-partial,
+.sg-detail .is-unverified,
 .sg-detail .is-blocked,
 .sg-detail .is-quiet {
   --sg-c: var(--warning);
@@ -539,7 +541,8 @@ button.sg-rest:hover {
 .sg-node.is-completed {
   border-color: color-mix(in srgb, var(--success) 46%, var(--sg-edge));
 }
-.sg-node.is-partial {
+.sg-node.is-partial,
+.sg-node.is-unverified {
   border-color: color-mix(in srgb, var(--warning) 60%, var(--sg-edge));
 }
 .sg-node.is-queued,
