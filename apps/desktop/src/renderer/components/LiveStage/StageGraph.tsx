@@ -844,9 +844,15 @@ function linksOf(graph: StageGraphModel, id: string): Link[] {
               : `失敗の報告が届いた${count}`
             : `${outward ? '報告した' : '報告が届いた'}${count}${failed > 0 ? `（失敗 ${failed}件）` : ''}`
           : edge.kind === 'after'
-            ? outward
-              ? 'これが終わったら始まる'
-              : 'これが終わってから始まる'
+            ? edge.records.every(
+                (record) => record.source === 'dependency' && record.waits === 'order',
+              )
+              ? outward
+                ? '順番が後の仕事（待たずに始まる）'
+                : '順番が前の仕事（待たずに始まる）'
+              : outward
+                ? 'これが終わったら始まる'
+                : 'これが終わってから始まる'
             : outward
               ? madeWord(graph.nodes.find((node) => node.id === otherId)?.artifact ?? null)
               : '行った';

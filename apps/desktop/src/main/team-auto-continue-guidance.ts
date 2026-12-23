@@ -18,6 +18,12 @@ export function teamAutoContinueGuidance(
   working = 0,
   overdue: readonly Readonly<{ id: string; expectedMinutes: number | null }>[] = [],
   unverified: readonly Readonly<{ id: string; count: number }>[] = [],
+  blocked: readonly Readonly<{
+    id: string;
+    waitsFor: string;
+    endedAs: string;
+    byManager?: boolean;
+  }>[] = [],
 ): string {
   const count = (state: Outcome['state']) =>
     outcomes.filter((outcome) => outcome.state === state).length;
@@ -32,6 +38,18 @@ export function teamAutoContinueGuidance(
     ...(working > 0
       ? [
           `動いている担当の作業: ${String(working)}件。\`team_get_status\`で確かめ、同じ作業を重ねて頼まない。`,
+        ]
+      : []),
+    ...(blocked.length > 0
+      ? [
+          `前の仕事が失敗か取り消しになり、始められない作業: ${String(blocked.length)}件`,
+          ...blocked
+            .slice(0, LISTED_EXECUTIONS)
+            .map(
+              ({ id, waitsFor, endedAs, byManager }) =>
+                `- ${id}: 待っていた ${waitsFor} が ${endedAs}${byManager === true ? '（Manager が頼んだ作業。取り消して割り当て直す）' : ''}`,
+            ),
+          'failed は、前の仕事を同じ指示で別の担当へ頼み直すと、終わり次第始まる。指示を変えるなら、待っている作業を`team_cancel_execution`で取り消して割り当て直す。利用者が止めた作業は頼み直さない。',
         ]
       : []),
     ...(overdue.length > 0

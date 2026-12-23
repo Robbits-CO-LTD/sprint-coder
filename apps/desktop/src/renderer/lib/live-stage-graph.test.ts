@@ -412,6 +412,28 @@ describe('buildStageGraph', () => {
     ]);
   });
 
+  it('draws what a job waits for from its own record, and waits for no plain order', () => {
+    const { executions, workers } = chain(3);
+    const [first, second, third] = executions.map((item) => ({ ...item, missionId: null }));
+    const wait = (kind: 'artifact' | 'order') => ({
+      executionId: 's1',
+      kind,
+      reason: null,
+      state: 'waiting' as const,
+    });
+    const graph = graphOf(
+      team(workers, [
+        first!,
+        { ...second!, dependsOn: [wait('artifact')] },
+        { ...third!, dependsOn: [wait('order')] },
+      ]),
+    );
+    expect(graph.mode).toBe('jobs');
+    expect(lines(graph, 'after')).toEqual(['job:s1>job:s2', 'job:s1>job:s3']);
+    expect(at(graph, 'job:s2').waitReason).toBe('dependencies');
+    expect(at(graph, 'job:s3').waitReason).toBeNull();
+  });
+
   it('draws no order between jobs when the plan does not carry it', () => {
     const { executions, workers } = chain(3);
     const plan = mission(executions, null);

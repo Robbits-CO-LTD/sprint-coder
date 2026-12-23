@@ -4983,7 +4983,7 @@ export class IpcRouter {
       IPC_CHANNELS.teamsStopWorker,
       teamWorkerRefSchema,
       workerSummarySchema,
-      (input) => this.teamCoordinator.stopWorker(input.taskId, input.agentId),
+      (input) => this.teamCoordinator.stopWorker(input.taskId, input.agentId, { byUser: true }),
     );
     this.handleTeamMutation(
       IPC_CHANNELS.teamsStopAll,

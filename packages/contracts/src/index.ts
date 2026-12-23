@@ -1049,6 +1049,14 @@ export type TeamExecutionIsolation = z.infer<typeof teamExecutionIsolationSchema
 
 /** 仕事の見込みの分（最大 1 日）。 */
 export const teamExpectedMinutesSchema = z.number().int().min(1).max(1_440);
+/**
+ * A note in brackets at the end of a goal that says only that the job was given again. The whole
+ * note has to be such words: one that also narrows the job (「後任は当たり判定を除く」) stays part
+ * of the goal.
+ */
+export const TEAM_REPLACEMENT_NOTE =
+  /\s*[（(]\s*(?:(?:(?:前任|前の担当)者?(?:の|が)?)?(?:失敗|停止|中断)?(?:した|による|により|に伴う|のため)?の?(?:後任|交代|引き継ぎ|やり直し|出し直し|再割り当て)|(?:replacement|retry|redo)(?: (?:for|of|after) (?:the |a )?(?:failed|previous) (?:worker|attempt|job))?)\s*[）)]$/iu;
+
 export const teamExecutionSummarySchema = z
   .object({
     waitingForWorker: z.boolean().optional(),
@@ -1121,6 +1129,21 @@ export const teamExecutionSummarySchema = z
     expectedMinutes: teamExpectedMinutesSchema.optional(),
     /** 動いている仕事が、待ち時間を除いて見込みを過ぎた時だけある。 */
     overdue: z.literal(true).optional(),
+    /** 先に終わる必要がある仕事。`order`（ただの順番）は開始を止めない。依存の無い仕事には無い。 */
+    dependsOn: z
+      .array(
+        z
+          .object({
+            executionId: idSchema,
+            kind: z.enum(['artifact', 'same-place', 'order']),
+            reason: z.string().max(200).nullable(),
+            state: z.enum(['done', 'waiting', 'blocked']),
+            endedAs: z.enum(['failed', 'canceled']).optional(),
+          })
+          .strict(),
+      )
+      .max(12)
+      .optional(),
     assignedAt: timestampSchema,
     queuedAt: timestampSchema.nullable(),
     startedAt: timestampSchema.nullable(),

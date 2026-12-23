@@ -92,6 +92,14 @@ import { sendableTeamText } from './provider-disclosure-classifier';
 import { safeGitSpawnSync } from './safe-git';
 import { secureLogger } from './secure-logger';
 import { TeamExecutionScheduler, type TeamExecutionJob } from './team-execution-scheduler';
+import {
+  checkTeamDependencies,
+  planTeamAssignmentOrder,
+  TeamDependencyError,
+  teamDependenciesMet,
+  type TeamDependencyInput,
+  type TeamDependencyRequest,
+} from './team-dependencies';
 import { ExpectedTimeClock } from './team-expected-time';
 import { TeamIntegrationScheduler } from './team-integration-scheduler';
 import { ConnectionAdmissionController, type ConnectionWaitReason } from './connection-admission';
@@ -214,6 +222,8 @@ export type TeamTaskAssignment = Readonly<{
   accessMode?: TeamExecutionAccess;
   /** 見込みの分（任意）。過ぎても実行は止めず、画面と頼んだ側に知らせるだけ。 */
   expectedMinutes?: number;
+  /** 先に終わる必要がある仕事（任意）。`assignment` はこの配列の中の位置。 */
+  dependsOn?: readonly TeamDependencyRequest[];
 }>;
 /** One element of a batched assignment (issue #864): its execution, or why it was refused. */
 export type TeamBatchAssignmentOutcome =
@@ -698,6 +708,8 @@ export class TeamCoordinator {
    * steps are recorded, so a summary never queries the log on every progress publish. */
   private readonly workerActivityLogs = new Map<string, WorkerActivityEntry[]>();
   /** Per Team: when it was last published, and the pending progress publish, if any (#863). */
+  /** 依存のある Team で、最後に見た「始められる仕事」の並び。 */
+  private readonly readyDependencies = new Map<string, string>();
   private readonly progressPublishes = new Map<
     string,
     { lastPublishedAt: number; pending: ReturnType<typeof setTimeout> | null }
@@ -1547,6 +1559,7 @@ export class TeamCoordinator {
       throw new Error('Execution does not belong to Task Team');
     if (this.persistence.getTeamLimitStop(execution, this.limitView(team.id)) === null)
       throw new TeamResumeRefusedError('この作業は、もう上限で止まっていません。');
+    this.silenceDependencyWaiters(team.id, [executionId]);
     await this.cancelExecution(taskId, executionId);
     return this.detail(team.id);
   }
@@ -1974,6 +1987,7 @@ export class TeamCoordinator {
       doneCriteria: readonly string[];
       accessMode?: TeamExecutionAccess;
       expectedMinutes?: number;
+      dependsOn?: readonly TeamDependencyInput[];
     },
     contextOwner?: TeamContextOwner,
   ): Promise<TeamExecutionSubmission> {
@@ -1985,6 +1999,7 @@ export class TeamCoordinator {
       doneCriteria: readonly string[];
       accessMode?: TeamExecutionAccess;
       expectedMinutes?: number;
+      dependsOn?: readonly TeamDependencyInput[];
     },
     requesterAgentId: string,
     contextOwner?: TeamContextOwner,
@@ -2010,18 +2025,36 @@ export class TeamCoordinator {
     return this.enqueueNewWork(taskId, assertRequester, async () => {
       let writeEligibility: Promise<unknown> | undefined;
       const outcomes: TeamBatchAssignmentOutcome[] = [];
-      for (const assignment of assignments) {
+      // 同じ依頼の中の仕事を待つ物は、相手を先に割り当てて ID に置き換える。
+      const { order, refused } = planTeamAssignmentOrder(assignments);
+      for (const [index, error] of refused) outcomes[index] = { ok: false, error };
+      for (const index of order) {
+        const { dependsOn, ...assignment } = assignments[index]!;
         try {
+          const dependencies = dependsOn?.map(
+            ({ executionId, assignment: position, kind, reason }) => {
+              const target = position === undefined ? undefined : outcomes[position];
+              if (target?.ok === false)
+                throw new TeamDependencyError(
+                  `待つ相手（assignment ${String(position)}）を割り当てられませんでした。`,
+                );
+              return { executionId: target?.submission.executionId ?? executionId!, kind, reason };
+            },
+          );
           const submission = await this.admitAssignment(
-            { ...assignment, taskId },
+            {
+              ...assignment,
+              ...(dependencies === undefined ? {} : { dependsOn: dependencies }),
+              taskId,
+            },
             requesterAgentId,
             contextOwner,
             assertRequester,
             () => (writeEligibility ??= this.requireWorkspaceWriteEligibility(taskId)),
           );
-          outcomes.push({ ok: true, submission });
+          outcomes[index] = { ok: true, submission };
         } catch (error) {
-          outcomes.push({ ok: false, error });
+          outcomes[index] = { ok: false, error };
         }
       }
       return outcomes;
@@ -4401,6 +4434,7 @@ export class TeamCoordinator {
       doneCriteria: readonly string[];
       accessMode?: TeamExecutionAccess;
       expectedMinutes?: number;
+      dependsOn?: readonly TeamDependencyInput[];
     },
     requesterAgentId: string | null,
     contextOwner?: TeamContextOwner,
@@ -4419,6 +4453,7 @@ export class TeamCoordinator {
       doneCriteria: readonly string[];
       accessMode?: TeamExecutionAccess;
       expectedMinutes?: number;
+      dependsOn?: readonly TeamDependencyInput[];
     },
     requesterAgentId: string | null,
     contextOwner: TeamContextOwner | undefined,
@@ -4458,6 +4493,20 @@ export class TeamCoordinator {
         )
     )
       throw new Error('Worker already has a pending execution');
+    if (input.dependsOn !== undefined) {
+      const ancestors = new Set<string>();
+      for (
+        let id: string | null = requester.id;
+        id !== null && id !== team.leaderAgentId && !ancestors.has(id);
+        id = snapshot.agents.find((agent) => agent.id === id)?.parentAgentId ?? null
+      )
+        ancestors.add(id);
+      checkTeamDependencies(
+        input.dependsOn,
+        this.persistence.listTeamExecutions(team.id),
+        ancestors,
+      );
+    }
 
     const now = this.isoNow();
     const execution = this.persistence.createTeamExecution({
@@ -4467,6 +4516,7 @@ export class TeamCoordinator {
       instruction: input.content,
       accessMode: input.accessMode ?? 'read-only',
       ...(input.expectedMinutes === undefined ? {} : { expectedMinutes: input.expectedMinutes }),
+      ...(input.dependsOn === undefined ? {} : { dependencies: input.dependsOn }),
       now,
       ...(contextOwner === undefined ? {} : { contextOwner }),
     });
@@ -6298,6 +6348,18 @@ export class TeamCoordinator {
     }
   }
 
+  /** 利用者の停止の前に呼ぶ。知らせの印を残せなくても、停止は止めない。 */
+  private silenceDependencyWaiters(teamId: string, executionIds: readonly string[]): void {
+    try {
+      this.persistence.silenceTeamDependencyWaiters(teamId, executionIds, this.isoNow());
+    } catch {
+      secureLogger.error('Stopped dependencies could not be recorded', undefined, {
+        category: 'team',
+        event: 'team_dependency_silence_failed',
+      });
+    }
+  }
+
   private isEnded(executionId: string): boolean {
     return ['completed', 'failed', 'canceled'].includes(
       this.persistence.getTeamExecution(executionId).state,
@@ -6321,7 +6383,12 @@ export class TeamCoordinator {
    * 1 人を止める。停止の形は `stopAll` と同じで、担当を止めるのも待つのも順番待ちの外で行う。ほかの操作や
    * ほかの停止を待たず、待たせもしない。
    */
-  async stopWorker(taskId: string, agentId: string): Promise<WorkerSummary> {
+  async stopWorker(
+    taskId: string,
+    agentId: string,
+    /** 画面からの停止だけ true。待つ仕事があっても Leader を起こさない。 */
+    options: Readonly<{ byUser?: boolean }> = {},
+  ): Promise<WorkerSummary> {
     const deadline = Date.now() + STOP_WAIT_LIMIT_MS;
     const team = this.persistence.getTeamByTask(taskId);
     if (team === null) throw new Error('Team not found');
@@ -6329,6 +6396,17 @@ export class TeamCoordinator {
       .getTeamSnapshot(team.id)
       .agents.find(({ id, kind }) => id === agentId && kind === 'worker');
     if (worker === undefined) throw new Error('Worker not found');
+    const silence = () => {
+      if (options.byUser === true)
+        this.silenceDependencyWaiters(
+          team.id,
+          this.persistence
+            .listTeamExecutions(team.id)
+            .filter(({ id, assigneeAgentId }) => assigneeAgentId === worker.id && !this.isEnded(id))
+            .map(({ id }) => id),
+        );
+    };
+    silence();
     const release = this.holdWork(worker.id);
     try {
       await this.haltWorker(team.id, worker.id, deadline);
@@ -6345,9 +6423,10 @@ export class TeamCoordinator {
       return this.workerSummary(stopped);
     } finally {
       // 先に並んでいた操作がこの担当に渡した作業も、始めさせずに取り消す。
-      const swept = this.enqueue(taskId, () =>
-        this.cancelUnstartedWorkIfPossible(team.id, worker.id),
-      );
+      const swept = this.enqueue(taskId, () => {
+        silence();
+        return this.cancelUnstartedWorkIfPossible(team.id, worker.id);
+      });
       void swept.then(release, release);
     }
   }
@@ -6789,6 +6868,9 @@ export class TeamCoordinator {
       ...(input.paceKey === undefined ? {} : { paceKey: input.paceKey }),
       ...this.connectionSchedulingFields(execution, input.taskId, input.teamId),
       isReady: () =>
+        teamDependenciesMet(
+          this.persistence.getTeamDependencyViews(input.teamId).get(input.executionId),
+        ) &&
         !this.graphIntegrationWorkers.has(execution.assigneeAgentId) &&
         !this.persistence.hasGraphResourceOwnerForWorker(execution.assigneeAgentId),
       onWorkerWaitChanged: () => this.emit(input.taskId, input.teamId),
@@ -6996,11 +7078,29 @@ export class TeamCoordinator {
   /** 人が再開するまで動かない実行か。Mission では、再開待ちの工程の後ろで待つ工程も含む。 */
   private isParkedForResume(
     execution: Pick<TeamExecutionRecord, 'id' | 'state' | 'teamId'>,
+    parkedSeen: Set<string> = new Set(),
   ): boolean {
     const { id, state } = execution;
     if (this.waitsForTeamLimit(execution)) return true;
     if (state === 'waiting_resume') return !this.graphScheduledExecutions.has(id);
     if (state !== 'assigned' && state !== 'queued') return false;
+    // 前の仕事が行き止まりか、人が再開するまで動かないなら、待つ側も自分では進まない。
+    const waits = this.persistence.getTeamDependencyViews(execution.teamId).get(id);
+    if (
+      waits !== undefined &&
+      waits.some(
+        (wait) =>
+          wait.kind !== 'order' &&
+          (wait.state === 'blocked' ||
+            (wait.state === 'waiting' &&
+              !parkedSeen.has(wait.executionId) &&
+              this.isParkedForResume(
+                this.persistence.getTeamExecution(wait.executionId),
+                parkedSeen.add(id),
+              ))),
+      )
+    )
+      return true;
     const mission = this.persistence.getTeamMissionForExecution(id);
     if (mission === null) return false;
     if (mission.mode !== 'graph') return state === 'assigned' && mission.state === 'waiting_resume';
@@ -7717,6 +7817,7 @@ export class TeamCoordinator {
     const lifecycles = this.persistence.listTeamWorkerLifecycles(teamId);
     const limits = this.limitSummaries(teamId, executions);
     const unverified = this.persistence.listUnverifiedTeamCriteria(teamId);
+    const dependencies = this.persistence.getTeamDependencyViews(teamId);
     return teamDetailSchema.parse({
       team: snapshot.team,
       workers: snapshot.agents.map((agent) => {
@@ -7776,6 +7877,7 @@ export class TeamCoordinator {
         ...(unverified.has(execution.id)
           ? { unverifiedCriteria: unverified.get(execution.id) }
           : {}),
+        ...(dependencies.has(execution.id) ? { dependsOn: dependencies.get(execution.id) } : {}),
         ...(execution.expectedMinutes === null
           ? {}
           : { expectedMinutes: execution.expectedMinutes }),
@@ -9500,11 +9602,28 @@ export class TeamCoordinator {
   }
 
   /** Publishes the Team now. Use for state changes and for answers to a person's action. */
+  /**
+   * 統合の再開など、Scheduler の外で前の仕事が終わることがある。始められる仕事が変わった時だけ回し直す:
+   * 接続の空きを待つ工程は回すたびに画面を更新するので、毎回回し直すと止まらなくなる。
+   */
+  private notifyDependencyReadiness(teamId: string): void {
+    const waits = this.persistence.getTeamDependencyViews(teamId);
+    if (waits.size === 0) return;
+    const ready = [...waits]
+      .filter(([, views]) => teamDependenciesMet(views))
+      .map(([id]) => id)
+      .join(' ');
+    if (this.readyDependencies.get(teamId) === ready) return;
+    this.readyDependencies.set(teamId, ready);
+    this.executionScheduler.notifyReadinessChanged();
+  }
+
   private emit(taskId: string, teamId: string): void {
     const throttle = this.progressPublishes.get(teamId);
     if (throttle?.pending != null) clearTimeout(throttle.pending);
     // Recorded before publishing, so a publish that throws still opens a new progress window.
     this.progressPublishes.set(teamId, { lastPublishedAt: performance.now(), pending: null });
+    this.notifyDependencyReadiness(teamId);
     this.publish(taskId, this.detail(teamId));
   }
 

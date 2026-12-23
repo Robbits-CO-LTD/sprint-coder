@@ -53,10 +53,18 @@ import {
   TeamTextHoldsValueError,
 } from './team-worker-criteria';
 import {
+  planTeamAssignmentOrder,
+  TEAM_DEPENDENCY_KINDS,
+  TEAM_DEPENDENCY_MAX,
+  TEAM_DEPENDENCY_REASON_MAX,
+  TeamDependencyError,
+} from './team-dependencies';
+import {
   TEAM_ASSIGN_TASKS_MAX,
   TEAM_ASSIGN_TASKS_MAX_BYTES,
   TEAM_ASSIGN_TASKS_TOO_LARGE_MESSAGE,
   TEAM_CORE_MCP_TOOL_NAMES,
+  TEAM_DEPENDS_ON_DESCRIPTION,
   TEAM_EXPECTED_MINUTES_DESCRIPTION,
 } from '../runtime-host/team-mcp-tool-contract';
 
@@ -177,6 +185,21 @@ export const TEAM_READ_MESSAGES_TOOL = teamToolDefinition(
 );
 
 const EXPECTED_MINUTES_PROPERTY = { type: 'integer', minimum: 1, maximum: 1_440 };
+const dependsOnProperty = (batch: boolean) => ({
+  type: 'array',
+  maxItems: TEAM_DEPENDENCY_MAX,
+  items: {
+    type: 'object',
+    properties: {
+      executionId: { type: 'string' },
+      ...(batch ? { assignment: { type: 'integer', minimum: 0 } } : {}),
+      kind: { type: 'string', enum: [...TEAM_DEPENDENCY_KINDS] },
+      reason: { type: 'string' },
+    },
+    required: ['kind'],
+    additionalProperties: false,
+  },
+});
 
 export const TEAM_ASSIGN_TASK_TOOL = teamToolDefinition(
   'team_assign_task',
@@ -187,6 +210,7 @@ export const TEAM_ASSIGN_TASK_TOOL = teamToolDefinition(
     doneCriteria: { type: 'array', items: { type: 'string' } },
     access: { type: 'string', enum: ['read-only', 'workspace-write'] },
     expectedMinutes: EXPECTED_MINUTES_PROPERTY,
+    dependsOn: dependsOnProperty(false),
   },
   ['workerId', 'objective', 'doneCriteria'],
 );
@@ -207,6 +231,7 @@ export const TEAM_ASSIGN_TASKS_TOOL = teamToolDefinition(
           doneCriteria: { type: 'array', items: { type: 'string' } },
           access: { type: 'string', enum: ['read-only', 'workspace-write'] },
           expectedMinutes: EXPECTED_MINUTES_PROPERTY,
+          dependsOn: dependsOnProperty(true),
         },
         required: ['workerId', 'objective', 'doneCriteria'],
         additionalProperties: false,
@@ -341,8 +366,8 @@ export const TEAM_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   team_list_models:
     '利用可能なConnectionとモデルをsource付き能力情報で検索します。Worker雇用前の選定に使います。続きはnextCursorをそのままcursorに渡します。cursorのエラーが返ったら、cursorを省略して先頭からやり直します。',
   team_hire_worker: `自分の直下にWorkerまたはManagerを雇用します。leafはagentKind=workerかつmanagerPolicyなし、ManagerはagentKind=managerかつmaxDelegationLevelsを自分より下へ許可する相対段数で指定します。${MANAGER_WRITE_REQUIREMENTS}`,
-  team_assign_task: `自分の直下Workerへtaskを割り当て、execution IDを返します。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS} expectedMinutes: ${TEAM_EXPECTED_MINUTES_DESCRIPTION}`,
-  team_assign_tasks: `複数の直下Workerへtaskを1回でまとめて割り当てます（1〜${TEAM_ASSIGN_TASKS_MAX}件）。複数のWorkerへ割り当てるときはteam_assign_taskを繰り返さずこれを使うと、全員が同時に動き始めます。各要素はteam_assign_taskと同じ検証を受けて個別に成否が決まるので、results[].okを確認し、原因を解消してから失敗した要素だけを出し直します。長い指示が多くて1回に収まらないときは、件数を減らして数回に分けます。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS}`,
+  team_assign_task: `自分の直下Workerへtaskを割り当て、execution IDを返します。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS} expectedMinutes: ${TEAM_EXPECTED_MINUTES_DESCRIPTION} dependsOn: ${TEAM_DEPENDS_ON_DESCRIPTION}`,
+  team_assign_tasks: `複数の直下Workerへtaskを1回でまとめて割り当てます（1〜${TEAM_ASSIGN_TASKS_MAX}件）。複数のWorkerへ割り当てるときはteam_assign_taskを繰り返さずこれを使うと、全員が同時に動き始めます。各要素はteam_assign_taskと同じ検証を受けて個別に成否が決まるので、results[].okを確認し、原因を解消してから失敗した要素だけを出し直します。長い指示が多くて1回に収まらないときは、件数を減らして数回に分けます。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS} dependsOn: ${TEAM_DEPENDS_ON_DESCRIPTION}`,
   team_assign_mission: `10〜30分単位の2〜12工程を順番に実行する永続Missionを作成します。長時間のコーディングに使います。${WORKER_TOOL_LIMITS}${MANAGER_WRITE_REQUIREMENTS}`,
   team_resume_mission:
     '再開待ちのMissionを、既存の部分変更を検査する新しいAttemptとして再開します。',
@@ -487,6 +512,20 @@ export function teamToolError(error: unknown): {
       ? { code: error.code }
       : {}),
   };
+}
+
+/** 待つ理由も画面と Leader に出るので、指示と同じく秘密の値を断る。 */
+function assertReasonsHoldNoValue(
+  assignment: Readonly<{ dependsOn?: readonly { reason?: string | undefined }[] | undefined }>,
+): void {
+  assertTextsHoldNoValue(
+    Object.fromEntries(
+      (assignment.dependsOn ?? []).map(({ reason }, index) => [
+        `dependsOn[${String(index)}].reason`,
+        reason ?? '',
+      ]),
+    ),
+  );
 }
 
 /** Whether a message goes to the Leader or to the Agent that hired its sender. */
@@ -671,6 +710,19 @@ const assignArgsSchema = z
     doneCriteria: z.array(z.string().min(1).max(1_000)).min(1).max(20),
     access: z.enum(['read-only', 'workspace-write']).default('read-only'),
     expectedMinutes: teamExpectedMinutesSchema.optional(),
+    dependsOn: z
+      .array(
+        z
+          .object({
+            executionId: z.string().min(1).max(128).optional(),
+            assignment: z.number().int().min(0).optional(),
+            kind: z.enum(TEAM_DEPENDENCY_KINDS),
+            reason: z.string().max(TEAM_DEPENDENCY_REASON_MAX).optional(),
+          })
+          .strict(),
+      )
+      .max(TEAM_DEPENDENCY_MAX)
+      .optional(),
   })
   .strict();
 const assignTasksArgsSchema = z
@@ -1297,6 +1349,9 @@ async function runTeamTool(
         )
           throw readOnlyDelegationError();
         assertTaskHoldsNoValue(request);
+        assertReasonsHoldNoValue(request);
+        const invalid = planTeamAssignmentOrder([request]).refused.get(0);
+        if (invalid !== undefined) throw invalid;
         const assignInput = {
           taskId,
           targetAgentId: request.workerId,
@@ -1306,6 +1361,15 @@ async function runTeamTool(
           ...(request.expectedMinutes === undefined
             ? {}
             : { expectedMinutes: request.expectedMinutes }),
+          ...(request.dependsOn === undefined
+            ? {}
+            : {
+                dependsOn: request.dependsOn.map(({ executionId, kind, reason }) => ({
+                  executionId: executionId!,
+                  kind,
+                  reason,
+                })),
+              }),
         };
         const execution =
           options.requesterAgentId === undefined
@@ -1354,16 +1418,34 @@ async function runTeamTool(
       const readOnlyCeiling =
         options.requesterAgentId !== undefined &&
         (options.accessCeiling ?? 'read-only') === 'read-only';
-      const refusals = request.assignments.map((assignment) => {
+      const invalid = planTeamAssignmentOrder(request.assignments).refused;
+      const refusals: unknown[] = request.assignments.map((assignment, index) => {
         if (readOnlyCeiling && assignment.access === 'workspace-write')
           return readOnlyDelegationError();
         try {
           assertTaskHoldsNoValue(assignment);
-          return undefined;
+          assertReasonsHoldNoValue(assignment);
+          return invalid.get(index);
         } catch (error) {
           return error;
         }
       });
+      // 断った要素を待つ要素も割り当てない。
+      for (let found = true; found;) {
+        found = false;
+        for (const [index, assignment] of request.assignments.entries()) {
+          if (refusals[index] !== undefined) continue;
+          const target = assignment.dependsOn?.find(
+            ({ assignment: position }) =>
+              position !== undefined && refusals[position] !== undefined,
+          );
+          if (target === undefined) continue;
+          refusals[index] = new TeamDependencyError(
+            `待つ相手（assignment ${String(target.assignment)}）を割り当てられませんでした。`,
+          );
+          found = true;
+        }
+      }
       const admissible = request.assignments
         .map((assignment, index) => ({ assignment, index }))
         .filter(({ index }) => refusals[index] === undefined);
@@ -1379,6 +1461,20 @@ async function runTeamTool(
             ...(assignment.expectedMinutes === undefined
               ? {}
               : { expectedMinutes: assignment.expectedMinutes }),
+            ...(assignment.dependsOn === undefined
+              ? {}
+              : {
+                  dependsOn: assignment.dependsOn.map((dependency) =>
+                    dependency.assignment === undefined
+                      ? dependency
+                      : {
+                          ...dependency,
+                          assignment: admissible.findIndex(
+                            ({ index }) => index === dependency.assignment,
+                          ),
+                        },
+                  ),
+                }),
           })),
           options.requesterAgentId ?? null,
           options.contextOwner,
