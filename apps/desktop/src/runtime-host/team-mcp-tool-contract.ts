@@ -8,6 +8,10 @@ export const TEAM_ASSIGN_TASKS_MAX = TEAM_DEFAULT_CONCURRENT_EXECUTIONS;
 export const TEAM_EXPECTED_MINUTES_DESCRIPTION =
   'Optional estimate in minutes. Work past it is never stopped: the user sees that it takes longer than expected and you are told once. Set it for work you expect to be long.';
 
+/** `reviewOfExecutionId`（任意）の説明。API と CLI の道具の両方で使う。 */
+export const TEAM_REVIEW_OF_DESCRIPTION =
+  'Optional ID of completed workspace-write work to check. Assign it read-only to a Worker other than its author.';
+
 /** The most bytes of unparsed request the Team MCP bridge holds before it drops the connection. */
 export const TEAM_BRIDGE_MAX_REQUEST_BYTES = 1024 * 1024;
 

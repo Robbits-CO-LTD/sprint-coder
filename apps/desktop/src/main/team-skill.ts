@@ -34,6 +34,7 @@ MCPサーバー \`team\` の実結果だけを使う。ツール名を文章へ�
 3. Taskフローは\`team_assign_task\`へ\`workerId\`、\`objective\`、\`doneCriteria\`、\`access\`（任意で見込み分\`expectedMinutes\`）を渡し、execution IDを記録する。scope、nonGoals、targetPaths、constraintsは追加フィールドにせず\`objective\`本文へ含める。accessはread-onlyかworkspace-write。workspace-writeはファイルを変えることが完了条件の作業に付ける。子に編集を委譲するManager自身への割当も\`access: "workspace-write"\`が必要。leafは自身の変更が必要だが、Managerはその実行で割り当てた子のworkspace-write作業がcompletedなら、自身の変更なしでもこの条件を満たせる。自身も子もファイルを変えなければ失敗になる。「確認して必要なら直す」作業は、まずread-onlyで確認し、変更が必要と分かってからworkspace-writeで割り当て直す。queuedは失敗ではない。複数Workerには\`team_assign_tasks\`の\`assignments\`へ全件を入れて1回で出し、results[].okが偽の要素は直して出し直す。
 4. Missionフローは\`team_assign_mission\`へ全体のobjective、doneCriteria、2〜12工程のstepsを渡す。各工程へworkerId、objective、doneCriteria、accessを明示し、accessは3と同じ基準で選び、workspace-writeはwriteCapableなWorkerだけに割り当てる。
    担当はファイルの読み書きと検索しかできず、コマンド（構文検査、テスト、ビルド）も画面の確認もできない。doneCriteriaには読み書きだけで満たせることを書き、動かして確かめることは統合の後に自分で行う。
+大事な書き込みは別の担当に検査させる（\`reviewOfExecutionId\`、読取のみ）。小物は省く（費用増）
 5. 実行中は\`team_get_status\`で状態を確認する。liveOutput等はworkerIdとsectionで取る。逸脱、誤実装、重複作業には\`team_steer_execution\`をexecutionId付きで呼ぶ。runningへのsteerは同じexecution IDの新attemptになる。不要なら\`team_cancel_execution\`をexecutionId付きで呼ぶ。Team Policyを迂回しない。
 6. 記録した全execution IDについて\`team_wait_reports\`を繰り返し、終端reportを集める。
 

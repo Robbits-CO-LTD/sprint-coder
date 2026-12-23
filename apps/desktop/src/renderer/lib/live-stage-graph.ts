@@ -1,4 +1,5 @@
 import type { TeamDetail, TeamExecutionSummary, TeamMissionSummary } from '../types/sprint-coder';
+import { teamCheckOf, type TeamCheck } from './team-check';
 import {
   AGAIN_TEXT,
   LEADER_LANE_ID,
@@ -106,6 +107,8 @@ export type StageGraphNode = {
   redoneBy?: string;
   /** Set on a `completed` node with a done criterion its Worker had no tool to check. */
   unverified?: true;
+  /** Set on a `completed` node that wrote files: who has checked the result. */
+  check?: TeamCheck;
   assignedAt: number | null;
   startedAt: number | null;
   endedAt: number | null;
@@ -678,6 +681,7 @@ function laneNode(lane: LiveStageLane, stage: LiveStage, parentId: string | null
     ...(lane.partial === true ? { partial: true } : {}),
     ...redoneBy(lane, stage),
     ...(lane.unverified === undefined ? {} : { unverified: true }),
+    ...(lane.check === undefined ? {} : { check: lane.check }),
     startedAt: lane.startedAt,
     endedAt: lane.endedAt,
     line: lane.latest,
@@ -720,6 +724,7 @@ function jobNode(
     state: withApproval(known.state, approvalIds),
     ...(known.state === 'failed' ? redoneBy(lane, stage) : {}),
     ...(execution.unverifiedCriteria === undefined ? {} : { unverified: true }),
+    ...checkOf(execution),
     assignedAt: epoch(execution.assignedAt),
     startedAt: epoch(execution.startedAt),
     endedAt: isTerminalExecutionState(execution.state) ? epoch(execution.completedAt) : null,
@@ -739,6 +744,11 @@ function jobNode(
     resume: known.state === 'resume' ? resumeOf(execution, planned) : null,
     executionIds: [execution.id],
   });
+}
+
+function checkOf(execution: Parameters<typeof teamCheckOf>[0]): { check?: TeamCheck } {
+  const check = teamCheckOf(execution);
+  return check === undefined ? {} : { check };
 }
 
 function jobId(executionId: string): string {

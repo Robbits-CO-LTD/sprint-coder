@@ -1121,6 +1121,16 @@ export const teamExecutionSummarySchema = z
     expectedMinutes: teamExpectedMinutesSchema.optional(),
     /** 動いている仕事が、待ち時間を除いて見込みを過ぎた時だけある。 */
     overdue: z.literal(true).optional(),
+    /** 別の担当の検査の結果。`outdated` は、対象がその後で変わった前の版の検査。 */
+    review: z
+      .object({
+        result: z.enum(['passed', 'needs_fix', 'outdated']),
+        reviewExecutionId: idSchema,
+        reviewerAgentId: idSchema,
+        note: z.string().max(300),
+      })
+      .strict()
+      .optional(),
     assignedAt: timestampSchema,
     queuedAt: timestampSchema.nullable(),
     startedAt: timestampSchema.nullable(),

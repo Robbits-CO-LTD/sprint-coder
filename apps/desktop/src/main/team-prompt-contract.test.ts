@@ -82,7 +82,7 @@ describe('Leader guidance names only tools that exist', () => {
 });
 
 describe('Leader guidance describes the real assign-task arguments', () => {
-  // The guidance tells the Leader that `team_assign_task` takes these three and nothing else, and
+  // The guidance tells the Leader that `team_assign_task` takes these and nothing else, and
   // that everything else belongs in the objective text. That sentence is only safe while it matches
   // the schema the call is validated against.
   const schema = TEAM_ASSIGN_TASK_TOOL.inputSchema as {
@@ -91,7 +91,14 @@ describe('Leader guidance describes the real assign-task arguments', () => {
   };
 
   it('names exactly the accepted arguments', () => {
-    const promised = ['workerId', 'objective', 'doneCriteria', 'access', 'expectedMinutes'];
+    const promised = [
+      'workerId',
+      'objective',
+      'doneCriteria',
+      'access',
+      'expectedMinutes',
+      'reviewOfExecutionId',
+    ];
     expect(Object.keys(schema.properties).slice().sort()).toEqual(promised.slice().sort());
     for (const argument of promised)
       expect(BUILTIN_TEAM_SKILL_CONTENT).toContain(`\`${argument}\``);

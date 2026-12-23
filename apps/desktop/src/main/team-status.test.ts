@@ -221,3 +221,30 @@ describe('Team status', () => {
     expect(teamWorkerStatus(detail, 'nobody', 'overview')).toBeNull();
   });
 });
+
+describe('検査の区別', () => {
+  const review = (result: string) => ({
+    result,
+    reviewExecutionId: 'r',
+    reviewerAgentId: 'b',
+    note: '当たり判定がずれます',
+  });
+
+  it('担当の報告だけ、確認済み、直す所があるを分けて返す', () => {
+    const { team: summary } = teamStatusSummary(
+      team({
+        workers: [worker('a')],
+        executions: [
+          execution('e1', 'a', 'completed', { review: review('needs_fix') }),
+          execution('e2', 'a', 'completed', { review: review('passed') }),
+          execution('e3', 'a', 'completed'),
+        ],
+      }) as unknown as TeamDetail,
+    );
+    const text = JSON.stringify(summary);
+    expect(text).toContain('"check":"直す所がある","checkNote":"当たり判定がずれます"');
+    expect(text).toContain('"check":"別の担当が確認済み"');
+    expect(text).toContain('"check":"担当の報告だけ"');
+    expect(text).toContain('直す所があるとされた作業が1件');
+  });
+});

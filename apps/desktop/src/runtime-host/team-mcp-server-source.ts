@@ -26,6 +26,7 @@ import {
   TEAM_ASSIGN_TASKS_TOO_LARGE_MESSAGE,
   TEAM_BRIDGE_MAX_REQUEST_BYTES,
   TEAM_EXPECTED_MINUTES_DESCRIPTION,
+  TEAM_REVIEW_OF_DESCRIPTION,
 } from './team-mcp-tool-contract';
 export { TEAM_MCP_TOOL_NAMES } from './team-mcp-tool-contract';
 
@@ -203,6 +204,7 @@ const TOOLS = [
         doneCriteria: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20 },
         access: { type: 'string', enum: ['read-only', 'workspace-write'] },
         expectedMinutes: { type: 'integer', minimum: 1, maximum: 1440, description: '${TEAM_EXPECTED_MINUTES_DESCRIPTION}' },
+        reviewOfExecutionId: { type: 'string', description: '${TEAM_REVIEW_OF_DESCRIPTION}' },
       },
       required: ['workerId', 'objective', 'doneCriteria'],
       additionalProperties: false,
@@ -227,6 +229,7 @@ const TOOLS = [
               doneCriteria: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20 },
               access: { type: 'string', enum: ['read-only', 'workspace-write'] },
               expectedMinutes: { type: 'integer', minimum: 1, maximum: 1440, description: '${TEAM_EXPECTED_MINUTES_DESCRIPTION}' },
+              reviewOfExecutionId: { type: 'string', description: '${TEAM_REVIEW_OF_DESCRIPTION}' },
             },
             required: ['workerId', 'objective', 'doneCriteria'],
             additionalProperties: false,
