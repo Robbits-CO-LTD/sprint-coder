@@ -455,6 +455,46 @@ async function windowsRawDacl(path: string, sddl: string): Promise<void> {
   });
 }
 
+/**
+ * Windows only: reads a path's resource attribute entries as SDDL, after first replacing them with
+ * `replace` when given. Like `windowsRawDacl`, nothing is passed on to existing children.
+ */
+async function windowsResourceAttributes(path: string, replace?: string): Promise<string> {
+  const script = [
+    'Add-Type -TypeDefinition @"',
+    'using System; using System.Runtime.InteropServices;',
+    'public static class Attributes {',
+    '  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]',
+    '  public static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string s, uint r, out IntPtr d, IntPtr l);',
+    '  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]',
+    '  public static extern bool SetFileSecurityW(string p, uint i, IntPtr d);',
+    '  [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]',
+    '  public static extern uint GetNamedSecurityInfoW(string n, int t, uint i, IntPtr o, IntPtr g, IntPtr d, IntPtr s, out IntPtr sd);',
+    '  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]',
+    '  public static extern bool ConvertSecurityDescriptorToStringSecurityDescriptorW(IntPtr sd, uint r, uint i, out IntPtr s, IntPtr l);',
+    '}',
+    '"@',
+    '$path = $env:SPRINT_CODER_DACL_PATH',
+    'if ($env:SPRINT_CODER_DACL_REPLACE) {',
+    '  $new = [IntPtr]::Zero',
+    '  if (-not [Attributes]::ConvertStringSecurityDescriptorToSecurityDescriptorW($env:SPRINT_CODER_DACL_REPLACE, 1, [ref]$new, [IntPtr]::Zero)) { exit 3 }',
+    '  if (-not [Attributes]::SetFileSecurityW($path, 0x20, $new)) { exit 4 }',
+    '}',
+    '$descriptor = [IntPtr]::Zero',
+    '$text = [IntPtr]::Zero',
+    'if ([Attributes]::GetNamedSecurityInfoW($path, 1, 0x20, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$descriptor) -ne 0) { exit 5 }',
+    'if (-not [Attributes]::ConvertSecurityDescriptorToStringSecurityDescriptorW($descriptor, 1, 0x20, [ref]$text, [IntPtr]::Zero)) { exit 6 }',
+    '[Runtime.InteropServices.Marshal]::PtrToStringUni($text)',
+  ].join('\n');
+  const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', script], {
+    env: windowsPowerShellEnv({
+      SPRINT_CODER_DACL_PATH: path,
+      SPRINT_CODER_DACL_REPLACE: replace ?? '',
+    }),
+  });
+  return stdout.trim();
+}
+
 /** Windows only: the integrity label icacls prints for a file, or null when it has none. */
 async function windowsLabel(path: string): Promise<string | null> {
   const { stdout } = await execFileAsync('icacls.exe', [path]);
@@ -1327,6 +1367,105 @@ describe('NativeSafeFs authority boundary', () => {
         await expect(revision(join(input.workspace, name))).resolves.toEqual(previous);
       }
       await expect(reservedLeaves(input.workspace)).resolves.toEqual([]);
+      await boundary.closeSession(session);
+    });
+
+    it('updates and deletes files that carry a resource attribute their folder passes down', async () => {
+      // Windows marks Downloads, and with it everything created there, with "IMAGELOAD".
+      const input = await fixture();
+      await windowsResourceAttributes(input.workspace, 'S:(RA;OICI;;;;WD;("IMAGELOAD",TU,0x0,1))');
+      const sourcePath = join(input.workspace, 'downloaded.js');
+      await writeFile(sourcePath, 'before\n');
+      const attributes = await windowsResourceAttributes(sourcePath);
+      expect(attributes).toContain('"IMAGELOAD"');
+      const boundary = mutationBoundary(fixtureBoundary(input));
+      const session = await boundary.openSession({ ...input, fence: '874' });
+      const replacement = Buffer.from('after\n');
+      let update = nativeIntent({
+        session,
+        kind: 'update',
+        sourceSegments: ['downloaded.js'],
+        expectedSource: await revision(sourcePath),
+        artifactBytes: replacement,
+        id: 'intent-attribute-update',
+      });
+      await expect(boundary.preflightIntentEffect(session, update)).resolves.toEqual({
+        allowed: true,
+      });
+      update = await stageNativeIntent(boundary, session, update, replacement);
+      update = transitionNativeMutationIntent(update, { state: 'effect_pending' });
+      const effectObservation = await boundary.applyIntentEffect(session, update);
+      update = transitionNativeMutationIntent(update, {
+        state: 'effect_observed',
+        effectObservation,
+      });
+      update = transitionNativeMutationIntent(update, { state: 'cleanup_pending' });
+      await boundary.cleanupIntentAuxiliary(session, update);
+      await expect(readFile(sourcePath, 'utf8')).resolves.toBe('after\n');
+      await expect(windowsResourceAttributes(sourcePath)).resolves.toBe(attributes);
+      const removal = async (id: string) =>
+        boundary.preflightIntentEffect(
+          session,
+          nativeIntent({
+            session,
+            kind: 'delete',
+            sourceSegments: ['downloaded.js'],
+            expectedSource: await revision(sourcePath),
+            id,
+          }),
+        );
+      await expect(removal('intent-attribute-delete')).resolves.toEqual({ allowed: true });
+      const refused = {
+        allowed: false,
+        reason:
+          'このファイルは追加のアクセス制御の設定を持つため、Windows では更新・削除できません',
+      };
+      // The folder no longer passes this value down, so a new copy would not get it back.
+      await windowsResourceAttributes(input.workspace, 'S:(RA;OICI;;;;WD;("IMAGELOAD",TU,0x0,2))');
+      await expect(removal('intent-attribute-moved')).resolves.toEqual(refused);
+      // Nor is a value given to the file itself that the folder does not pass down.
+      await windowsResourceAttributes(sourcePath, 'S:(RA;;;;;WD;("IMAGELOAD",TU,0x0,3))');
+      await expect(removal('intent-attribute-own')).resolves.toEqual(refused);
+      await expect(reservedLeaves(input.workspace)).resolves.toEqual([]);
+      await boundary.closeSession(session);
+    });
+
+    it('refuses a file whose conditional entry would see an attribute it does not have', async () => {
+      const input = await fixture();
+      const sourcePath = join(input.workspace, 'moved.js');
+      await writeFile(sourcePath, 'before\n');
+      const boundary = mutationBoundary(fixtureBoundary(input));
+      const session = await boundary.openSession({ ...input, fence: '875' });
+      const preflight = async (kind: 'update' | 'delete', id: string) =>
+        boundary.preflightIntentEffect(
+          session,
+          nativeIntent({
+            session,
+            kind,
+            sourceSegments: ['moved.js'],
+            expectedSource: await revision(sourcePath),
+            ...(kind === 'update' ? { artifactBytes: Buffer.from('after\n') } : {}),
+            id,
+          }),
+        );
+      const refused = {
+        allowed: false,
+        reason:
+          'このファイルは追加のアクセス制御の設定を持つため、Windows では更新・削除できません',
+      };
+      // Moved into a folder that marks its new files: the file itself has no mark.
+      await windowsResourceAttributes(input.workspace, 'S:(RA;OICI;;;;WD;("IMAGELOAD",TU,0x0,1))');
+      await expect(windowsResourceAttributes(sourcePath)).resolves.not.toContain('IMAGELOAD');
+      await expect(preflight('update', 'intent-moved-plain')).resolves.toEqual({ allowed: true });
+      // Everyone may read it once it has the mark, which the new copy would get.
+      const grant = '(XA;;FR;;;WD;(@RESOURCE.IMAGELOAD == 1))';
+      await windowsRawDacl(sourcePath, `D:P(A;;FA;;;{user})${grant}`);
+      await expect(preflight('update', 'intent-moved-update')).resolves.toEqual(refused);
+      await expect(preflight('delete', 'intent-moved-delete')).resolves.toEqual(refused);
+      // With the same marks on both sides, the entry decides as it did.
+      await windowsResourceAttributes(sourcePath, 'S:(RA;;;;;WD;("IMAGELOAD",TU,0x0,1))');
+      await expect(preflight('update', 'intent-moved-same')).resolves.toEqual({ allowed: true });
+      await expect(readFile(sourcePath, 'utf8')).resolves.toBe('before\n');
       await boundary.closeSession(session);
     });
 
