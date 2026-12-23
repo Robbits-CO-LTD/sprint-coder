@@ -51,6 +51,7 @@ import {
   type WorkerCompletion,
   type WorkerReport,
   type WorkerSummary,
+  type TeamExclusiveResource,
 } from '@sprint-coder/contracts';
 import { createHash } from 'node:crypto';
 import { lstat, realpath as fsRealpath } from 'node:fs/promises';
@@ -88,11 +89,33 @@ import {
 import { TeamRepeatGuard, waitsForTeam, type WorkerToolCall } from './team-repeat-guard';
 import { killProcessTree } from './process-tree';
 import { redactSecrets } from './secret-redactor';
+import { teamReviewInstruction, teamReviews } from './team-review';
+import {
+  objectiveWithoutHandover,
+  repeatedFailureBeforeResume,
+  repeatedFailureFor,
+  repeatedlyFailedExecutionIds,
+  teamHandover,
+  TeamRepeatedFailureError,
+} from './team-failure';
 import { sendableTeamText } from './provider-disclosure-classifier';
 import { safeGitSpawnSync } from './safe-git';
 import { secureLogger } from './secure-logger';
 import { TeamExecutionScheduler, type TeamExecutionJob } from './team-execution-scheduler';
+import {
+  checkTeamDependencies,
+  planTeamAssignmentOrder,
+  TeamDependencyError,
+  teamDependenciesMet,
+  TEAM_REVISED_APPROACH_MARK,
+  type TeamDependencyInput,
+  type TeamDependencyRequest,
+} from './team-dependencies';
+import { TEAM_EXCLUSIVE_MANAGER_MESSAGE } from './team-exclusive';
 import { ExpectedTimeClock } from './team-expected-time';
+import { TeamInbox } from './team-inbox';
+import { TEAM_NUDGE_CONTENT, type TeamMessageKind } from './team-mail';
+import { TeamWorkerWatch } from './team-watch';
 import { TeamIntegrationScheduler } from './team-integration-scheduler';
 import { ConnectionAdmissionController, type ConnectionWaitReason } from './connection-admission';
 import {
@@ -214,6 +237,10 @@ export type TeamTaskAssignment = Readonly<{
   accessMode?: TeamExecutionAccess;
   /** 見込みの分（任意）。過ぎても実行は止めず、画面と頼んだ側に知らせるだけ。 */
   expectedMinutes?: number;
+  /** 先に終わる必要がある仕事（任意）。`assignment` はこの配列の中の位置。 */
+  dependsOn?: readonly TeamDependencyRequest[];
+  reviewOfExecutionId?: string;
+  revisedApproach?: string;
 }>;
 /** One element of a batched assignment (issue #864): its execution, or why it was refused. */
 export type TeamBatchAssignmentOutcome =
@@ -698,12 +725,16 @@ export class TeamCoordinator {
    * steps are recorded, so a summary never queries the log on every progress publish. */
   private readonly workerActivityLogs = new Map<string, WorkerActivityEntry[]>();
   /** Per Team: when it was last published, and the pending progress publish, if any (#863). */
+  /** 依存のある Team で、最後に見た「始められる仕事」の並び。 */
+  private readonly readyDependencies = new Map<string, string>();
   private readonly progressPublishes = new Map<
     string,
     { lastPublishedAt: number; pending: ReturnType<typeof setTimeout> | null }
   >();
   private readonly runningUsage = new Set<TeamAttemptUsageRecorder>();
   private readonly workerRuns = new Map<string, WorkerRun>();
+  private readonly workerWatches = new Map<string, TeamWorkerWatch>();
+  private teamInbox: TeamInbox | null = null;
   /** 待ち行列を 1 回見る間だけ使い回す答え。 */
   private readonly fullTeams = new Map<string, TeamLimitHold>();
   private readonly executionScheduler: TeamExecutionScheduler;
@@ -876,11 +907,112 @@ export class TeamCoordinator {
       });
   }
 
+  /** 担当と Leader の間の連絡の上限と、道具の返事に添えて届ける所。 */
+  get inbox(): TeamInbox {
+    return (this.teamInbox ??= new TeamInbox(this.persistence));
+  }
+
+  /** 実行ごとの見張り。見込みの超過か長い無反応で、担当に 1 回だけ声をかける。 */
+  private startWatch(
+    taskId: string,
+    teamId: string,
+    executionId: string | undefined,
+  ): TeamWorkerWatch | null {
+    if (executionId === undefined) return null;
+    this.persistence.teamMail.restartWatch(executionId);
+    const state = this.persistence.teamMail.watchState(executionId);
+    const safely = (action: () => void) => () => {
+      try {
+        action();
+      } catch (error) {
+        // 見張れなくても、担当の実行は続ける。
+        secureLogger.warn('Team watch could not run', {
+          executionId,
+          error: error instanceof Error ? error.name : 'unknown',
+        });
+      }
+    };
+    return new TeamWorkerWatch({
+      estimated: state.estimated,
+      nudged: state.nudged,
+      isAwaitingAnswer: () => {
+        try {
+          const { assigneeAgentId } = this.persistence.getTeamExecution(executionId);
+          const { leaderAgentId } = this.persistence.getTeam(teamId);
+          // ほかの担当への質問では誰も起きないので、そちらは無反応に数え続ける。
+          return this.persistence.teamMail
+            .openQuestions(teamId)
+            .some(
+              (question) =>
+                question.sourceAgentId === assigneeAgentId &&
+                question.targetAgentId === leaderAgentId,
+            );
+        } catch {
+          return false;
+        }
+      },
+      isOverdue: () => {
+        try {
+          return this.persistence.teamMail.watchState(executionId).overdue;
+        } catch {
+          // 閉じた後などで読めない時は、次の確認に任せる。
+          return false;
+        }
+      },
+      nudge: safely(() => this.nudgeWorker(taskId, teamId, executionId)),
+      escalate: safely(() => {
+        if (this.persistence.teamMail.markStalled(executionId, this.isoNow()))
+          this.emit(taskId, teamId);
+      }),
+      resumed: safely(() => {
+        if (this.persistence.teamMail.clearStalled(executionId)) this.emit(taskId, teamId);
+      }),
+    });
+  }
+
+  /** 知らせるだけの連絡を置く。担当の実行は中断せず、次に道具を使った時に届く。 */
+  private nudgeWorker(taskId: string, teamId: string, executionId: string): void {
+    if (!this.persistence.teamMail.markNudged(executionId, this.isoNow())) return;
+    const { assigneeAgentId } = this.persistence.getTeamExecution(executionId);
+    const message = this.persistence.createTeamMessage({
+      teamId,
+      sourceAgentId: this.persistence.getTeam(teamId).leaderAgentId,
+      targetAgentId: assigneeAgentId,
+      content: TEAM_NUDGE_CONTENT,
+    });
+    this.persistence.teamMail.annotate(message.id, { kind: 'nudge', origin: 'app' });
+    this.acknowledgeDirectMessage(message.id);
+    this.emit(taskId, teamId);
+  }
+
+  private acknowledgeDirectMessage(messageId: string): void {
+    const now = this.isoNow();
+    this.persistence.createTeamDelivery({ messageId, now });
+    this.persistence.transitionTeamMessageState(messageId, 'dispatching');
+    this.persistence.transitionTeamDelivery({ messageId, to: 'dispatched', now });
+    this.persistence.transitionTeamMessageState(messageId, 'delivered');
+    this.persistence.transitionTeamDelivery({ messageId, to: 'acked', now });
+  }
+
   /**
    * 担当の道具を 1 回動かす。上限に届いた担当の道具は始めず、動いている間に届いたら、終わってから止める。
    * ほかの担当の報告を待つだけの道具は、終わるのを待たない。`call` は、同じ操作の繰り返しを見るため。
    */
   async runWorkerTool<T>(
+    workerId: string,
+    action: () => Promise<T>,
+    call?: WorkerToolCall,
+  ): Promise<T> {
+    // 道具を動かしている間（配下を待つ間も）は、止まりに数えない。
+    const resume = this.workerWatches.get(workerId)?.pause();
+    try {
+      return await this.runLimitedTool(workerId, action, call);
+    } finally {
+      resume?.();
+    }
+  }
+
+  private async runLimitedTool<T>(
     workerId: string,
     action: () => Promise<T>,
     call?: WorkerToolCall,
@@ -1547,6 +1679,7 @@ export class TeamCoordinator {
       throw new Error('Execution does not belong to Task Team');
     if (this.persistence.getTeamLimitStop(execution, this.limitView(team.id)) === null)
       throw new TeamResumeRefusedError('この作業は、もう上限で止まっていません。');
+    this.silenceDependencyWaiters(team.id, [executionId]);
     await this.cancelExecution(taskId, executionId);
     return this.detail(team.id);
   }
@@ -1647,6 +1780,7 @@ export class TeamCoordinator {
     requesterAgentId: string,
     targetAgentId: string,
     content: string,
+    options: { kind?: TeamMessageKind; replyTo?: string } = {},
   ): Promise<TeamMessageSummary> {
     // Stop owns the Task queue while awaiting runtime unwinding. A canceled direct
     // runtime must not wait behind that stop to finish its last message callback.
@@ -1662,27 +1796,26 @@ export class TeamCoordinator {
       if (!snapshot.agents.some(({ id }) => id === targetAgentId))
         throw new Error('Target Agent not found in Team');
       this.assertMessageRateRoom(team.id);
+      const kind = options.kind ?? 'note';
+      const source = snapshot.agents.find(({ id }) => id === requesterAgentId)!;
+      const target = snapshot.agents.find(({ id }) => id === targetAgentId)!;
+      this.inbox.assertSendable({
+        source,
+        target,
+        content,
+        kind,
+        replyToId: options.replyTo,
+        now: this.now(),
+      });
       const message = this.persistence.createTeamMessage({
         teamId: team.id,
         sourceAgentId: requesterAgentId,
         targetAgentId,
         content,
       });
+      this.persistence.teamMail.annotate(message.id, { kind, replyToId: options.replyTo });
       this.recordMessage(team.id);
-      const now = this.isoNow();
-      this.persistence.createTeamDelivery({ messageId: message.id, now });
-      this.persistence.transitionTeamMessageState(message.id, 'dispatching');
-      this.persistence.transitionTeamDelivery({
-        messageId: message.id,
-        to: 'dispatched',
-        now,
-      });
-      this.persistence.transitionTeamMessageState(message.id, 'delivered');
-      this.persistence.transitionTeamDelivery({
-        messageId: message.id,
-        to: 'acked',
-        now,
-      });
+      this.acknowledgeDirectMessage(message.id);
       this.diagnostic?.({
         event: 'team.message.routed',
         taskId,
@@ -1704,7 +1837,7 @@ export class TeamCoordinator {
   }
 
   async hireWorker(
-    input: TeamHireWorkerInput,
+    input: TeamHireWorkerInput & { continueFrom?: string },
     childManagerPolicy: ManagerHirePolicy | null = null,
     admission?: { delayMs: number; signal?: AbortSignal },
     contextOwner?: TeamContextOwner,
@@ -1713,7 +1846,7 @@ export class TeamCoordinator {
   }
 
   async hireWorkerAs(
-    input: TeamHireWorkerInput,
+    input: TeamHireWorkerInput & { continueFrom?: string },
     requesterAgentId: string,
     childManagerPolicy: ManagerHirePolicy | null = null,
     admission?: { delayMs: number; signal?: AbortSignal },
@@ -1722,7 +1855,7 @@ export class TeamCoordinator {
   }
 
   private async hireWorkerWithAuthority(
-    input: TeamHireWorkerInput,
+    input: TeamHireWorkerInput & { continueFrom?: string },
     requesterAgentId: string | null,
     childManagerPolicy: ManagerHirePolicy | null,
     admission?: { delayMs: number; signal?: AbortSignal },
@@ -1862,10 +1995,14 @@ export class TeamCoordinator {
               maxConcurrentWorkers:
                 persistedManagerPolicy.maxDirectChildren ?? team.policy.maxConcurrentExecutions,
             });
+      const objective =
+        input.continueFrom === undefined
+          ? input.objective
+          : this.continuedObjective(team.id, requesterAgentId, input.continueFrom, input.objective);
       const worker = this.persistence.registerTeamWorker({
         teamId: team.id,
         role: input.role,
-        objective: input.objective,
+        objective,
         contextInheritancePolicy: input.contextInheritancePolicy,
         parentCapabilityCeiling: childCeiling,
         writeCapable: input.writeCapable,
@@ -1880,6 +2017,8 @@ export class TeamCoordinator {
           ? {}
           : { blueprintRoleKey: input.blueprintRoleKey }),
       });
+      if (input.continueFrom !== undefined)
+        this.persistence.recordTeamContinuation(worker.id, input.continueFrom);
       let reservations: readonly TeamBudgetReservationRecord[] = [];
       try {
         reservations = this.persistence.reserveTeamBudget({
@@ -1959,6 +2098,59 @@ export class TeamCoordinator {
     });
   }
 
+  /** 後任の目的に、前任の記録を資料として添える。渡す先への送信可否は、実行の時の関門が確かめる。 */
+  private continuedObjective(
+    teamId: string,
+    requesterAgentId: string | null,
+    fromWorkerId: string,
+    objective: string,
+  ): string {
+    const predecessor = this.persistence
+      .getTeamSnapshot(teamId)
+      .agents.find(({ id, kind }) => id === fromWorkerId && kind === 'worker');
+    if (
+      predecessor === undefined ||
+      (requesterAgentId !== null && predecessor.parentAgentId !== requesterAgentId)
+    )
+      throw new Error('continueFrom must name a Worker of this Team that you hired');
+    if (!['done', 'failed', 'stopped'].includes(predecessor.state))
+      throw new Error('continueFrom must name a Worker whose work has ended');
+    const handover = teamHandover(
+      { role: predecessor.role, objective: predecessor.objective ?? '' },
+      this.persistence.listTeamTries(teamId).filter(({ workerId }) => workerId === fromWorkerId),
+    );
+    return `${objective}\n\n${handover}`;
+  }
+
+  /**
+   * 同じ条件で 2 回失敗した中身の割り当てを断る。人の発言で始まった Turn では 1 度だけで、
+   * アプリが自分で始めた Turn では、中身を変えるまで始めない。
+   */
+  private assertNotRepeatingFailure(
+    taskId: string,
+    teamId: string,
+    candidate: Readonly<{ instruction: string; doneCriteria: readonly string[] }>,
+    // まとめての割り当てで、この呼び出しの中ですでに断った鍵。同じ中身の後続も断る。
+    refused: Set<string>,
+  ): void {
+    const repeated = repeatedFailureFor(
+      this.persistence.listTeamTries(teamId),
+      this.persistence.listTeamContinuations(teamId),
+      candidate,
+    );
+    if (repeated === null) return;
+    const turnId = this.persistence.getActiveTurnId(taskId);
+    const automatic = turnId !== null && this.persistence.isAutoStartedTurn(taskId, turnId);
+    if (
+      this.persistence.claimTeamRepeatRefusal(teamId, repeated.key) ||
+      automatic ||
+      refused.has(repeated.key)
+    ) {
+      refused.add(repeated.key);
+      throw new TeamRepeatedFailureError(repeated);
+    }
+  }
+
   async sendToWorker(
     input: TeamSendMessageInput,
     contextOwner?: TeamContextOwner,
@@ -1974,6 +2166,9 @@ export class TeamCoordinator {
       doneCriteria: readonly string[];
       accessMode?: TeamExecutionAccess;
       expectedMinutes?: number;
+      dependsOn?: readonly TeamDependencyInput[];
+      reviewOfExecutionId?: string;
+      revisedApproach?: string;
     },
     contextOwner?: TeamContextOwner,
   ): Promise<TeamExecutionSubmission> {
@@ -1985,6 +2180,10 @@ export class TeamCoordinator {
       doneCriteria: readonly string[];
       accessMode?: TeamExecutionAccess;
       expectedMinutes?: number;
+      dependsOn?: readonly TeamDependencyInput[];
+      exclusive?: TeamExclusiveResource;
+      reviewOfExecutionId?: string;
+      revisedApproach?: string;
     },
     requesterAgentId: string,
     contextOwner?: TeamContextOwner,
@@ -2010,18 +2209,38 @@ export class TeamCoordinator {
     return this.enqueueNewWork(taskId, assertRequester, async () => {
       let writeEligibility: Promise<unknown> | undefined;
       const outcomes: TeamBatchAssignmentOutcome[] = [];
-      for (const assignment of assignments) {
+      const refusedRepeats = new Set<string>();
+      // 同じ依頼の中の仕事を待つ物は、相手を先に割り当てて ID に置き換える。
+      const { order, refused } = planTeamAssignmentOrder(assignments);
+      for (const [index, error] of refused) outcomes[index] = { ok: false, error };
+      for (const index of order) {
+        const { dependsOn, ...assignment } = assignments[index]!;
         try {
+          const dependencies = dependsOn?.map(
+            ({ executionId, assignment: position, kind, reason }) => {
+              const target = position === undefined ? undefined : outcomes[position];
+              if (target?.ok === false)
+                throw new TeamDependencyError(
+                  `待つ相手（assignment ${String(position)}）を割り当てられませんでした。`,
+                );
+              return { executionId: target?.submission.executionId ?? executionId!, kind, reason };
+            },
+          );
           const submission = await this.admitAssignment(
-            { ...assignment, taskId },
+            {
+              ...assignment,
+              ...(dependencies === undefined ? {} : { dependsOn: dependencies }),
+              taskId,
+            },
             requesterAgentId,
             contextOwner,
             assertRequester,
             () => (writeEligibility ??= this.requireWorkspaceWriteEligibility(taskId)),
+            refusedRepeats,
           );
-          outcomes.push({ ok: true, submission });
+          outcomes[index] = { ok: true, submission };
         } catch (error) {
-          outcomes.push({ ok: false, error });
+          outcomes[index] = { ok: false, error };
         }
       }
       return outcomes;
@@ -3657,6 +3876,24 @@ export class TeamCoordinator {
       const worker = this.persistence
         .getTeamSnapshot(team.id)
         .agents.find(({ id }) => id === execution.assigneeAgentId);
+      // AI が自動で始めた Turn は、2 回失敗した仕事を同じまま続けない。画面からの再開は止めない。
+      const turnId = this.persistence.getActiveTurnId(taskId);
+      if (
+        (requesterAgentId !== null || contextOwner !== undefined) &&
+        turnId !== null &&
+        this.persistence.isAutoStartedTurn(taskId, turnId)
+      ) {
+        const repeated = repeatedFailureBeforeResume(
+          this.persistence.listTeamTries(team.id),
+          this.persistence.listTeamContinuations(team.id),
+          {
+            instruction: execution.instruction.content,
+            doneCriteria: this.persistence.getTeamExecutionDispatch(execution.id).doneCriteria,
+            assignedAt: execution.assignedAt,
+          },
+        );
+        if (repeated !== null) throw new TeamRepeatedFailureError(repeated);
+      }
       if (requesterAgentId !== null || contextOwner !== undefined)
         this.assertAgentMayResume(execution.id);
       if (team.state !== 'active' || worker === undefined)
@@ -4401,6 +4638,10 @@ export class TeamCoordinator {
       doneCriteria: readonly string[];
       accessMode?: TeamExecutionAccess;
       expectedMinutes?: number;
+      dependsOn?: readonly TeamDependencyInput[];
+      exclusive?: TeamExclusiveResource;
+      reviewOfExecutionId?: string;
+      revisedApproach?: string;
     },
     requesterAgentId: string | null,
     contextOwner?: TeamContextOwner,
@@ -4419,11 +4660,16 @@ export class TeamCoordinator {
       doneCriteria: readonly string[];
       accessMode?: TeamExecutionAccess;
       expectedMinutes?: number;
+      dependsOn?: readonly TeamDependencyInput[];
+      exclusive?: TeamExclusiveResource;
+      reviewOfExecutionId?: string;
+      revisedApproach?: string;
     },
     requesterAgentId: string | null,
     contextOwner: TeamContextOwner | undefined,
     assertRequester: () => void,
     requireWriteEligibility: () => Promise<unknown>,
+    refusedRepeats: Set<string> = new Set(),
   ): Promise<TeamExecutionSubmission> {
     const team = this.persistence.getTeamByTask(input.taskId);
     if (team === null || team.state !== 'active') throw new Error('Team must be active');
@@ -4447,6 +4693,8 @@ export class TeamCoordinator {
         throw new Error('workspace-write execution requires a write-capable Worker');
       await requireWriteEligibility();
     }
+    if (input.exclusive !== undefined && worker.canDelegate)
+      throw new Error(TEAM_EXCLUSIVE_MANAGER_MESSAGE);
     assertRequester();
     if (
       this.persistence
@@ -4458,15 +4706,53 @@ export class TeamCoordinator {
         )
     )
       throw new Error('Worker already has a pending execution');
+    if (input.dependsOn !== undefined) {
+      const ancestors = new Set<string>();
+      for (
+        let id: string | null = requester.id;
+        id !== null && id !== team.leaderAgentId && !ancestors.has(id);
+        id = snapshot.agents.find((agent) => agent.id === id)?.parentAgentId ?? null
+      )
+        ancestors.add(id);
+      checkTeamDependencies(
+        input.dependsOn,
+        this.persistence.listTeamExecutions(team.id),
+        ancestors,
+      );
+    }
 
+    if (input.revisedApproach === undefined && input.reviewOfExecutionId === undefined)
+      this.assertNotRepeatingFailure(
+        input.taskId,
+        team.id,
+        { instruction: input.content, doneCriteria: input.doneCriteria },
+        refusedRepeats,
+      );
+    const revised =
+      input.revisedApproach === undefined
+        ? input.content
+        : `${input.content}\n\n${TEAM_REVISED_APPROACH_MARK}${input.revisedApproach}`;
+    // 検査の仕事には、結果の書き方と対象の指示を足す。対象の確認は、仕事を作る DB 処理の中でする。
+    const content =
+      input.reviewOfExecutionId === undefined
+        ? revised
+        : revised +
+          teamReviewInstruction(
+            this.persistence.getTeamExecution(input.reviewOfExecutionId).instruction.content,
+          );
     const now = this.isoNow();
     const execution = this.persistence.createTeamExecution({
       teamId: team.id,
       assigneeAgentId: worker.id,
       createdByAgentId: requester.id,
-      instruction: input.content,
+      instruction: content,
       accessMode: input.accessMode ?? 'read-only',
       ...(input.expectedMinutes === undefined ? {} : { expectedMinutes: input.expectedMinutes }),
+      ...(input.dependsOn === undefined ? {} : { dependencies: input.dependsOn }),
+      ...(input.exclusive === undefined ? {} : { exclusive: input.exclusive }),
+      ...(input.reviewOfExecutionId === undefined
+        ? {}
+        : { reviewOfExecutionId: input.reviewOfExecutionId }),
       now,
       ...(contextOwner === undefined ? {} : { contextOwner }),
     });
@@ -4474,7 +4760,7 @@ export class TeamCoordinator {
       teamId: team.id,
       sourceAgentId: requester.id,
       targetAgentId: worker.id,
-      content: input.content,
+      content,
       executionId: execution.id,
     });
     const teamTask = this.persistence.createTeamTask({
@@ -4482,7 +4768,7 @@ export class TeamCoordinator {
       messageId: message.id,
       assigneeAgentId: worker.id,
       createdByAgentId: requester.id,
-      description: input.content,
+      description: content,
       doneCriteria: input.doneCriteria,
       now,
     });
@@ -6298,6 +6584,18 @@ export class TeamCoordinator {
     }
   }
 
+  /** 利用者の停止の前に呼ぶ。知らせの印を残せなくても、停止は止めない。 */
+  private silenceDependencyWaiters(teamId: string, executionIds: readonly string[]): void {
+    try {
+      this.persistence.silenceTeamDependencyWaiters(teamId, executionIds, this.isoNow());
+    } catch {
+      secureLogger.error('Stopped dependencies could not be recorded', undefined, {
+        category: 'team',
+        event: 'team_dependency_silence_failed',
+      });
+    }
+  }
+
   private isEnded(executionId: string): boolean {
     return ['completed', 'failed', 'canceled'].includes(
       this.persistence.getTeamExecution(executionId).state,
@@ -6321,7 +6619,12 @@ export class TeamCoordinator {
    * 1 人を止める。停止の形は `stopAll` と同じで、担当を止めるのも待つのも順番待ちの外で行う。ほかの操作や
    * ほかの停止を待たず、待たせもしない。
    */
-  async stopWorker(taskId: string, agentId: string): Promise<WorkerSummary> {
+  async stopWorker(
+    taskId: string,
+    agentId: string,
+    /** 画面からの停止だけ true。待つ仕事があっても Leader を起こさない。 */
+    options: Readonly<{ byUser?: boolean }> = {},
+  ): Promise<WorkerSummary> {
     const deadline = Date.now() + STOP_WAIT_LIMIT_MS;
     const team = this.persistence.getTeamByTask(taskId);
     if (team === null) throw new Error('Team not found');
@@ -6329,6 +6632,17 @@ export class TeamCoordinator {
       .getTeamSnapshot(team.id)
       .agents.find(({ id, kind }) => id === agentId && kind === 'worker');
     if (worker === undefined) throw new Error('Worker not found');
+    const silence = () => {
+      if (options.byUser === true)
+        this.silenceDependencyWaiters(
+          team.id,
+          this.persistence
+            .listTeamExecutions(team.id)
+            .filter(({ id, assigneeAgentId }) => assigneeAgentId === worker.id && !this.isEnded(id))
+            .map(({ id }) => id),
+        );
+    };
+    silence();
     const release = this.holdWork(worker.id);
     try {
       await this.haltWorker(team.id, worker.id, deadline);
@@ -6345,9 +6659,10 @@ export class TeamCoordinator {
       return this.workerSummary(stopped);
     } finally {
       // 先に並んでいた操作がこの担当に渡した作業も、始めさせずに取り消す。
-      const swept = this.enqueue(taskId, () =>
-        this.cancelUnstartedWorkIfPossible(team.id, worker.id),
-      );
+      const swept = this.enqueue(taskId, () => {
+        silence();
+        return this.cancelUnstartedWorkIfPossible(team.id, worker.id);
+      });
       void swept.then(release, release);
     }
   }
@@ -6788,7 +7103,16 @@ export class TeamCoordinator {
       teamLimit: input.teamLimit,
       ...(input.paceKey === undefined ? {} : { paceKey: input.paceKey }),
       ...this.connectionSchedulingFields(execution, input.taskId, input.teamId),
+      ...(execution.exclusive === null
+        ? {}
+        : {
+            exclusive: execution.exclusive,
+            onResourceWaitChanged: () => this.emit(input.taskId, input.teamId),
+          }),
       isReady: () =>
+        teamDependenciesMet(
+          this.persistence.getTeamDependencyViews(input.teamId).get(input.executionId),
+        ) &&
         !this.graphIntegrationWorkers.has(execution.assigneeAgentId) &&
         !this.persistence.hasGraphResourceOwnerForWorker(execution.assigneeAgentId),
       onWorkerWaitChanged: () => this.emit(input.taskId, input.teamId),
@@ -6996,11 +7320,29 @@ export class TeamCoordinator {
   /** 人が再開するまで動かない実行か。Mission では、再開待ちの工程の後ろで待つ工程も含む。 */
   private isParkedForResume(
     execution: Pick<TeamExecutionRecord, 'id' | 'state' | 'teamId'>,
+    parkedSeen: Set<string> = new Set(),
   ): boolean {
     const { id, state } = execution;
     if (this.waitsForTeamLimit(execution)) return true;
     if (state === 'waiting_resume') return !this.graphScheduledExecutions.has(id);
     if (state !== 'assigned' && state !== 'queued') return false;
+    // 前の仕事が行き止まりか、人が再開するまで動かないなら、待つ側も自分では進まない。
+    const waits = this.persistence.getTeamDependencyViews(execution.teamId).get(id);
+    if (
+      waits !== undefined &&
+      waits.some(
+        (wait) =>
+          wait.kind !== 'order' &&
+          (wait.state === 'blocked' ||
+            (wait.state === 'waiting' &&
+              !parkedSeen.has(wait.executionId) &&
+              this.isParkedForResume(
+                this.persistence.getTeamExecution(wait.executionId),
+                parkedSeen.add(id),
+              ))),
+      )
+    )
+      return true;
     const mission = this.persistence.getTeamMissionForExecution(id);
     if (mission === null) return false;
     if (mission.mode !== 'graph') return state === 'assigned' && mission.state === 'waiting_resume';
@@ -7231,6 +7573,8 @@ export class TeamCoordinator {
             };
       if (run !== undefined) this.workerRuns.set(worker.id, run);
       const clock = this.startExpectedTime(leader.taskId, teamId, executionId);
+      const watch = this.startWatch(leader.taskId, teamId, executionId);
+      if (watch !== null) this.workerWatches.set(worker.id, watch);
       try {
         // Enter running before invoking the runtime so adapters that do not emit the optional
         // accepted event still follow the durable task lifecycle. An accepted event is then an
@@ -7254,9 +7598,11 @@ export class TeamCoordinator {
               onApprovalWait: () => {
                 const endWait = onApprovalWait();
                 const endPause = clock?.pause();
+                const endWatch = watch?.pause();
                 return () => {
                   endWait();
                   endPause?.();
+                  endWatch?.();
                 };
               },
               onEvent: (event) => {
@@ -7267,6 +7613,7 @@ export class TeamCoordinator {
                   return;
                 }
                 observe(event);
+                watch?.observe(event);
                 const direct = this.directOwners.get(worker.id);
                 if (
                   executionId === undefined &&
@@ -7355,6 +7702,9 @@ export class TeamCoordinator {
         break;
       } finally {
         clock?.stop();
+        watch?.stop();
+        if (watch !== null && this.workerWatches.get(worker.id) === watch)
+          this.workerWatches.delete(worker.id);
         if (usageRecorder !== undefined) {
           usageRecorder.finish();
           this.runningUsage.delete(usageRecorder);
@@ -7717,6 +8067,16 @@ export class TeamCoordinator {
     const lifecycles = this.persistence.listTeamWorkerLifecycles(teamId);
     const limits = this.limitSummaries(teamId, executions);
     const unverified = this.persistence.listUnverifiedTeamCriteria(teamId);
+    const asking = new Set(
+      this.persistence.teamMail.openQuestions(teamId).map(({ sourceAgentId }) => sourceAgentId),
+    );
+    const stalled = this.persistence.teamMail.stalledExecutions(teamId);
+    const dependencies = this.persistence.getTeamDependencyViews(teamId);
+    const reviews = teamReviews(this.persistence.listTeamExecutionReviews(teamId));
+    const repeatedlyFailed = repeatedlyFailedExecutionIds(
+      this.persistence.listTeamTries(teamId),
+      this.persistence.listTeamContinuations(teamId),
+    );
     return teamDetailSchema.parse({
       team: snapshot.team,
       workers: snapshot.agents.map((agent) => {
@@ -7776,13 +8136,26 @@ export class TeamCoordinator {
         ...(unverified.has(execution.id)
           ? { unverifiedCriteria: unverified.get(execution.id) }
           : {}),
+        ...(dependencies.has(execution.id) ? { dependsOn: dependencies.get(execution.id) } : {}),
         ...(execution.expectedMinutes === null
           ? {}
           : { expectedMinutes: execution.expectedMinutes }),
+        ...(repeatedlyFailed.has(execution.id)
+          ? { repeatedFailure: repeatedlyFailed.get(execution.id) }
+          : {}),
         ...(execution.state === 'running' && execution.overdueAt !== null
           ? { overdue: true as const }
           : {}),
+        ...(execution.state === 'running' && asking.has(execution.assigneeAgentId)
+          ? { awaitingAnswer: true as const }
+          : {}),
+        ...(stalled.has(execution.id) ? { noMovement: true as const } : {}),
+        ...(reviews.has(execution.id) ? { review: reviews.get(execution.id) } : {}),
         waitingForWorker: waitingWorkers.has(execution.id),
+        ...(() => {
+          const waitingForResource = this.executionScheduler.waitingForResource(execution.id);
+          return waitingForResource === null ? {} : { waitingForResource };
+        })(),
         workerQueueDepth: waitingByWorker.get(execution.assigneeAgentId) ?? 0,
         connectionId: execution.modelSelection.connectionId,
         requestedModel: execution.modelSelection.requestedModel,
@@ -9438,7 +9811,7 @@ export class TeamCoordinator {
       kind: agent.kind,
       role: agent.role,
       state: agent.state,
-      objective: agent.objective,
+      objective: agent.objective === null ? null : objectiveWithoutHandover(agent.objective),
       writeCapable: agent.writeCapable,
       currentActivity: agent.currentActivity,
       engine: agent.runtimeKind,
@@ -9500,11 +9873,28 @@ export class TeamCoordinator {
   }
 
   /** Publishes the Team now. Use for state changes and for answers to a person's action. */
+  /**
+   * 統合の再開など、Scheduler の外で前の仕事が終わることがある。始められる仕事が変わった時だけ回し直す:
+   * 接続の空きを待つ工程は回すたびに画面を更新するので、毎回回し直すと止まらなくなる。
+   */
+  private notifyDependencyReadiness(teamId: string): void {
+    const waits = this.persistence.getTeamDependencyViews(teamId);
+    if (waits.size === 0) return;
+    const ready = [...waits]
+      .filter(([, views]) => teamDependenciesMet(views))
+      .map(([id]) => id)
+      .join(' ');
+    if (this.readyDependencies.get(teamId) === ready) return;
+    this.readyDependencies.set(teamId, ready);
+    this.executionScheduler.notifyReadinessChanged();
+  }
+
   private emit(taskId: string, teamId: string): void {
     const throttle = this.progressPublishes.get(teamId);
     if (throttle?.pending != null) clearTimeout(throttle.pending);
     // Recorded before publishing, so a publish that throws still opens a new progress window.
     this.progressPublishes.set(teamId, { lastPublishedAt: performance.now(), pending: null });
+    this.notifyDependencyReadiness(teamId);
     this.publish(taskId, this.detail(teamId));
   }
 

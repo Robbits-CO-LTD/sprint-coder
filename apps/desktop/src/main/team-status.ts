@@ -1,4 +1,4 @@
-import type { TeamDetail } from '@sprint-coder/contracts';
+import { teamResourceWaitText, type TeamDetail } from '@sprint-coder/contracts';
 
 /**
  * `team_get_status` の返し。Team の記録（`TeamDetail`）は、担当の出力や全部の報告を含んで大きく、
@@ -81,6 +81,22 @@ function reportGist(message: TeamDetail['messages'][number], max: number) {
   });
 }
 
+const CHECK_WORDS = {
+  report_only: '担当の報告だけ',
+  passed: '別の担当が確認済み',
+  needs_fix: '直す所がある',
+  outdated: '前の版の検査（今の版は担当の報告だけ）',
+} as const;
+
+/** 書き終えた仕事が、誰まで確かめた物か。 */
+function checkOf({ accessMode, state, review }: Execution) {
+  if (accessMode !== 'workspace-write' || state !== 'completed') return {};
+  return {
+    check: CHECK_WORDS[review?.result ?? 'report_only'],
+    checkNote: review?.result === 'needs_fix' ? clip(review.note, 160) : undefined,
+  };
+}
+
 function executionGist(execution: Execution) {
   const { isolation, limit } = execution;
   return present({
@@ -88,6 +104,10 @@ function executionGist(execution: Execution) {
     state: execution.state,
     access: execution.accessMode,
     queueReason: execution.queueReason,
+    waitingFor:
+      execution.waitingForResource === undefined
+        ? undefined
+        : teamResourceWaitText(execution.waitingForResource),
     waitingForWorker: execution.waitingForWorker === true ? true : undefined,
     workerQueueDepth: execution.workerQueueDepth || undefined,
     terminalReason: execution.terminalReason,
@@ -98,6 +118,18 @@ function executionGist(execution: Execution) {
         ? undefined
         : isolation.phase,
     stoppedByLimit: limit?.stopped?.kind,
+    awaitingAnswer: execution.awaitingAnswer,
+    noMovement: execution.noMovement,
+    // 始まっていない仕事だけ、何を待っているかを出す。
+    waitsFor:
+      execution.state === 'assigned' || execution.state === 'queued'
+        ? execution.dependsOn?.filter(({ kind, state }) => kind !== 'order' && state !== 'done')
+        : undefined,
+    ...checkOf(execution),
+    repeatedFailure:
+      execution.repeatedFailure === undefined
+        ? undefined
+        : `同じ所で${execution.repeatedFailure}回失敗`,
   });
 }
 
@@ -119,8 +151,18 @@ function nextSteps(detail: TeamDetail, viewerId: string): string[] {
   const open = own.filter(({ state }) => !ENDED_EXECUTIONS.has(state));
   const waiting = open.filter(({ state }) => state === 'waiting_resume');
   const held = waiting.filter(({ limit }) => limit?.stopped != null).length;
-  const working = open.length - waiting.length;
+  const stuck = open.filter(
+    ({ state, dependsOn }) =>
+      (state === 'assigned' || state === 'queued') &&
+      dependsOn?.some((wait) => wait.state === 'blocked'),
+  );
+  const blocked = stuck.length;
+  const stoppedByUser = stuck.filter(({ dependsOn }) =>
+    dependsOn?.some((wait) => wait.stoppedByUser === true),
+  ).length;
+  const working = open.length - waiting.length - blocked;
   const failed = [...latest.values()].filter(({ state }) => state === 'failed').length;
+  const needsFix = own.filter(({ review }) => review?.result === 'needs_fix').length;
   const idle = detail.workers.filter(
     ({ id, parentAgentId, state }) =>
       parentAgentId === viewerId && !ENDED_WORKERS.has(state) && !latest.has(id),
@@ -135,7 +177,19 @@ function nextSteps(detail: TeamDetail, viewerId: string): string[] {
     waiting.length > held
       ? `再開待ちが${waiting.length - held}件。途中の成果を確かめ、team_resume_execution（Missionはteam_resume_mission）で続ける。`
       : null,
+    needsFix > 0
+      ? `別の担当の検査で直す所があるとされた作業が${needsFix}件。内容を確かめ、直すか理由を伝える。`
+      : null,
     failed > 0 ? `最後の作業が失敗した担当が${failed}人。報告で理由を確かめる。` : null,
+    stoppedByUser > 0
+      ? `利用者が止めた作業を待つ作業が${stoppedByUser}件。利用者が頼むまで、頼み直さない。`
+      : null,
+    blocked > stoppedByUser
+      ? `前の仕事が失敗か取り消しで始められない作業が${blocked - stoppedByUser}件。前の仕事を同じ指示で頼み直す（同じ失敗で断られたらrevisedApproachを添える）か、取り消して割り当て直す。`
+      : null,
+    own.some(({ repeatedFailure }) => repeatedFailure !== undefined)
+      ? '同じ所で2回以上失敗した作業がある。同じ中身で割り当て直さず、前提・やり方・分け方を見直す。'
+      : null,
     idle > 0 ? `まだ作業の無い担当が${idle}人。割り当てるか、停止する。` : null,
     working > 0
       ? `動いているか順番待ちの作業が${working}件。team_wait_reportsで報告を待つ。`

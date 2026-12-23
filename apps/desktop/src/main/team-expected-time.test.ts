@@ -129,6 +129,9 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
       finishTurn(f, h.turns[0]!);
       h.auto.turnEnded(f.taskId, h.turns[0]!, 'completed');
       expect(h.auto.isCheckIn(h.turns[0]!)).toBe(false);
+      // 声かけの後に動きがあれば、長いままでも 2 回目は起こさない。
+      for (const { onEvent } of f.runtime.inputs)
+        onEvent?.({ type: 'outputDelta', text: '続けています' });
       vi.advanceTimersByTime(300 * MINUTE);
       expect(h.pass()).toBe('idle');
       // 指示を変えてやり直しても、同じ仕事では 2 回目は無い。

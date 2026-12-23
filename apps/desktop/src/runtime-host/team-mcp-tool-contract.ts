@@ -8,6 +8,18 @@ export const TEAM_ASSIGN_TASKS_MAX = TEAM_DEFAULT_CONCURRENT_EXECUTIONS;
 export const TEAM_EXPECTED_MINUTES_DESCRIPTION =
   'Optional estimate in minutes. Work past it is never stopped: the user sees that it takes longer than expected and you are told once. Set it for work you expect to be long.';
 
+/** `dependsOn`（任意）の説明。API と CLI の道具の両方で使う。 */
+export const TEAM_DEPENDS_ON_DESCRIPTION =
+  'Optional. Work that must complete first; this one waits and then starts by itself. kind: artifact, same-place, or order (record only, never waits). In team_assign_tasks, assignment is the 0-based index in the same call instead of executionId.';
+/** `reviewOfExecutionId`（任意）の説明。API と CLI の道具の両方で使う。 */
+export const TEAM_REVIEW_OF_DESCRIPTION =
+  'Optional ID of completed workspace-write work to check. Assign it read-only to a Worker other than its author.';
+/** 同じ失敗を繰り返した後の割り当てと、後任の雇用（どちらも任意）の説明。 */
+export const TEAM_REVISED_APPROACH_DESCRIPTION =
+  'Optional. After the same criteria failed twice, say what you changed in premises, method or split.';
+export const TEAM_CONTINUE_FROM_DESCRIPTION =
+  'Optional ID of an ended Worker. The new Worker gets its report summary and changed files as reference only; no permissions carry over.';
+
 /** The most bytes of unparsed request the Team MCP bridge holds before it drops the connection. */
 export const TEAM_BRIDGE_MAX_REQUEST_BYTES = 1024 * 1024;
 

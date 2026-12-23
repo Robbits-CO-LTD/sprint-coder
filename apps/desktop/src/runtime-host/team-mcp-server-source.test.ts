@@ -6,9 +6,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface, type Interface } from 'node:readline';
 import { afterEach, describe, expect, it } from 'vitest';
-import { SKILL_INSTALL_INPUT_JSON_SCHEMA } from '@sprint-coder/contracts';
+import {
+  SKILL_INSTALL_INPUT_JSON_SCHEMA,
+  teamExclusiveResourceSchema,
+} from '@sprint-coder/contracts';
 import { TEAM_MCP_SERVER_SOURCE, TEAM_MCP_TOOL_NAMES } from './team-mcp-server-source';
-import { TEAM_HIRE_WORKER_TOOL } from '../main/team-tools';
+import {
+  TEAM_ASSIGN_TASK_TOOL,
+  TEAM_ASSIGN_TASKS_TOOL,
+  TEAM_HIRE_WORKER_TOOL,
+  TEAM_SEND_MESSAGE_TOOL,
+} from '../main/team-tools';
 import { GRAPH_TOOLS } from '../main/graph-tools';
 import { TEAM_ASSIGN_TASKS_MAX, WORKER_TEAM_MCP_TOOL_NAMES } from './team-mcp-tool-contract';
 
@@ -361,6 +369,41 @@ describe('team-mcp-server-source (MCP stdio handshake)', () => {
         assignments: { minItems: 1, maxItems: TEAM_ASSIGN_TASKS_MAX, items: singleSchema },
       },
     });
+    // CLI の Leader が見る schema にも、API と同じ割り当ての項目がある。
+    const cliProperties = singleSchema?.['properties'] as Record<string, unknown>;
+    const apiSchema = TEAM_ASSIGN_TASK_TOOL.inputSchema as Record<string, unknown>;
+    expect(Object.keys(cliProperties).sort()).toEqual(
+      Object.keys(apiSchema['properties'] as Record<string, unknown>).sort(),
+    );
+    expect(cliProperties['exclusive']).toMatchObject({
+      type: 'string',
+      enum: teamExclusiveResourceSchema.options,
+      description: expect.stringContaining('Manager'),
+    });
+    // 入れ子まで項目名が同じ（雇用と連絡、まとめての割り当ての各要素）。
+    const names = (schema: unknown): unknown => {
+      const node = schema as { properties?: Record<string, unknown>; items?: unknown };
+      if (node.items !== undefined) return [names(node.items)];
+      return Object.fromEntries(
+        Object.entries(node.properties ?? {})
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([key, value]) => [key, key === 'managerPolicy' ? null : names(value)]),
+      );
+    };
+    for (const api of [
+      TEAM_HIRE_WORKER_TOOL,
+      TEAM_SEND_MESSAGE_TOOL,
+      TEAM_ASSIGN_TASK_TOOL,
+      TEAM_ASSIGN_TASKS_TOOL,
+    ]) {
+      const cli = names(tools.find(({ name }) => name === api.providerName)?.inputSchema) as object;
+      // `desktopControl` は CLI では設定で出し入れするので、ここでは比べない。
+      const listed = (value: object) =>
+        Object.keys(value).filter((key) => key !== 'desktopControl');
+      expect(listed(cli), api.providerName).toEqual(listed(names(api.inputSchema) as object));
+      if (api === TEAM_ASSIGN_TASKS_TOOL)
+        expect(cli).toEqual(names(TEAM_ASSIGN_TASKS_TOOL.inputSchema));
+    }
   });
 
   it('publishes exactly the Worker inventory and excludes the Manager-only hire tool', async () => {

@@ -1047,8 +1047,29 @@ export const teamExecutionIsolationSchema = z
   });
 export type TeamExecutionIsolation = z.infer<typeof teamExecutionIsolationSchema>;
 
+/** 同じ PC の同じ Task で、同時に 1 つの仕事だけが使える資源。 */
+export const teamExclusiveResourceSchema = z.enum(['full-test', 'game-engine', 'build', 'device']);
+export type TeamExclusiveResource = z.infer<typeof teamExclusiveResourceSchema>;
+export function teamResourceWaitText(resource: TeamExclusiveResource): string {
+  const name = {
+    'full-test': '全体の試験',
+    'game-engine': 'ゲームエンジンを使う作業',
+    build: 'ビルド',
+    device: '実機を使う作業',
+  }[resource];
+  return `ほかの担当の${name}が終わるのを待っています`;
+}
+
 /** 仕事の見込みの分（最大 1 日）。 */
 export const teamExpectedMinutesSchema = z.number().int().min(1).max(1_440);
+/**
+ * A note in brackets at the end of a goal that says only that the job was given again. The whole
+ * note has to be such words: one that also narrows the job (「後任は当たり判定を除く」) stays part
+ * of the goal.
+ */
+export const TEAM_REPLACEMENT_NOTE =
+  /\s*[（(]\s*(?:(?:(?:前任|前の担当)者?(?:の|が)?)?(?:失敗|停止|中断)?(?:した|による|により|に伴う|のため)?の?(?:後任|交代|引き継ぎ|やり直し|出し直し|再割り当て)|(?:replacement|retry|redo)(?: (?:for|of|after) (?:the |a )?(?:failed|previous) (?:worker|attempt|job))?)\s*[）)]$/iu;
+
 export const teamExecutionSummarySchema = z
   .object({
     waitingForWorker: z.boolean().optional(),
@@ -1121,6 +1142,40 @@ export const teamExecutionSummarySchema = z
     expectedMinutes: teamExpectedMinutesSchema.optional(),
     /** 動いている仕事が、待ち時間を除いて見込みを過ぎた時だけある。 */
     overdue: z.literal(true).optional(),
+    /** 担当の質問が返事待ちの時だけある。 */
+    awaitingAnswer: z.literal(true).optional(),
+    /** 声をかけても担当の動きが無い時だけある。担当は止めていない。 */
+    noMovement: z.literal(true).optional(),
+    /** 先に終わる必要がある仕事。`order`（ただの順番）は開始を止めない。依存の無い仕事には無い。 */
+    dependsOn: z
+      .array(
+        z
+          .object({
+            executionId: idSchema,
+            kind: z.enum(['artifact', 'same-place', 'order']),
+            reason: z.string().max(200).nullable(),
+            state: z.enum(['done', 'waiting', 'blocked']),
+            endedAs: z.enum(['failed', 'canceled']).optional(),
+            stoppedByUser: z.literal(true).optional(),
+          })
+          .strict(),
+      )
+      .max(12)
+      .optional(),
+    /** 順番待ちの仕事が、ほかの担当の使う資源が空くのを待っている時だけある。 */
+    waitingForResource: teamExclusiveResourceSchema.optional(),
+    /** 別の担当の検査の結果。`outdated` は、対象がその後で変わった前の版の検査。 */
+    review: z
+      .object({
+        result: z.enum(['passed', 'needs_fix', 'outdated']),
+        reviewExecutionId: idSchema,
+        reviewerAgentId: idSchema,
+        note: z.string().max(300),
+      })
+      .strict()
+      .optional(),
+    /** 同じ完了条件で 2 回以上失敗した仕事の、最後の失敗だけにある失敗の回数。 */
+    repeatedFailure: z.number().int().min(2).optional(),
     assignedAt: timestampSchema,
     queuedAt: timestampSchema.nullable(),
     startedAt: timestampSchema.nullable(),

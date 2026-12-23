@@ -1,4 +1,5 @@
 import type { TeamDetail, TeamExecutionSummary, TeamMissionSummary } from '../types/sprint-coder';
+import { teamCheckOf, type TeamCheck } from './team-check';
 import {
   AGAIN_TEXT,
   LEADER_LANE_ID,
@@ -80,7 +81,10 @@ export type StageNodeResume = {
 
 type MissionStep = TeamMissionSummary['steps'][number];
 /** `same-worker`: its own Worker has another job to finish first. */
-export type StageQueueReason = TeamQueueReason | 'same-worker';
+export type StageQueueReason =
+  | TeamQueueReason
+  | 'same-worker'
+  | `exclusive:${NonNullable<TeamExecutionSummary['waitingForResource']>}`;
 export type StageWaitReason = NonNullable<NonNullable<MissionStep['graph']>['waitReason']>;
 
 export type StageGraphNode = {
@@ -106,6 +110,8 @@ export type StageGraphNode = {
   redoneBy?: string;
   /** Set on a `completed` node with a done criterion its Worker had no tool to check. */
   unverified?: true;
+  /** Set on a `completed` node that wrote files: who has checked the result. */
+  check?: TeamCheck;
   assignedAt: number | null;
   startedAt: number | null;
   endedAt: number | null;
@@ -167,6 +173,14 @@ export type StageAfterRecord = {
     /** The plan is sequential: each step begins when the one before it has completed. */
     | { source: 'mission-order'; ordinal: number; afterOrdinal: number }
   );
+/** A job's own recorded dependency (`dependsOn`). `order` is a record only: it never waits. */
+export type StageDependencyRecord = {
+  id: string;
+  source: 'dependency';
+  dependsOn: string;
+  waits: NonNullable<TeamExecutionSummary['dependsOn']>[number]['kind'];
+  reason: string | null;
+};
 export type StageMadeRecord = { source: 'artifact'; id: string; at: number | null };
 
 /** A line of any kind carries at least one record of exactly that kind. */
@@ -174,7 +188,7 @@ export type StageGraphEdge = EdgeBase &
   (
     | { kind: 'assigned'; records: NonEmpty<StageAssignedRecord> }
     | { kind: 'reported'; records: NonEmpty<StageReportedRecord> }
-    | { kind: 'after'; records: NonEmpty<StageAfterRecord> }
+    | { kind: 'after'; records: NonEmpty<StageAfterRecord | StageDependencyRecord> }
     | { kind: 'made'; records: NonEmpty<StageMadeRecord> }
   );
 export type StageGraphEdgeKind = StageGraphEdge['kind'];
@@ -270,7 +284,10 @@ export function buildStageGraph(
   const mode: StageGraphMode =
     leader === undefined
       ? 'empty'
-      : executions.some(({ id, missionId }) => missionId !== null || steps.has(id))
+      : executions.some(
+            ({ id, missionId, dependsOn }) =>
+              missionId !== null || steps.has(id) || dependsOn !== undefined,
+          )
         ? 'jobs'
         : workerLanes.length > 0
           ? 'workers'
@@ -569,6 +586,30 @@ export function buildStageGraph(
           target.afterIds.push(from.id);
       }
     }
+  if (mode === 'jobs')
+    for (const execution of executions) {
+      const target = known.get(jobId(execution.id));
+      if (target === undefined) continue;
+      for (const { executionId, kind, reason, state } of execution.dependsOn ?? []) {
+        if (kind !== 'order' && state === 'waiting' && target.state === 'queued')
+          target.waitReason = 'dependencies';
+        const from = known.get(jobId(executionId));
+        if (from === undefined) {
+          lines.skip('after', execution.id, 'unknown-end');
+          continue;
+        }
+        if (
+          lines.add('after', from.id, target.id, {
+            source: 'dependency',
+            id: execution.id,
+            dependsOn: executionId,
+            waits: kind,
+            reason,
+          })
+        )
+          target.afterIds.push(from.id);
+      }
+    }
   return finish(mode, nodes, lines, stage);
 }
 
@@ -681,6 +722,7 @@ function laneNode(lane: LiveStageLane, stage: LiveStage, parentId: string | null
     ...(lane.partial === true ? { partial: true } : {}),
     ...redoneBy(lane, stage),
     ...(lane.unverified === undefined ? {} : { unverified: true }),
+    ...(lane.check === undefined ? {} : { check: lane.check }),
     startedAt: lane.startedAt,
     endedAt: lane.endedAt,
     line: lane.latest,
@@ -723,6 +765,7 @@ function jobNode(
     state: withApproval(known.state, approvalIds),
     ...(known.state === 'failed' ? redoneBy(lane, stage) : {}),
     ...(execution.unverifiedCriteria === undefined ? {} : { unverified: true }),
+    ...checkOf(execution),
     assignedAt: epoch(execution.assignedAt),
     startedAt: epoch(execution.startedAt),
     endedAt: isTerminalExecutionState(execution.state) ? epoch(execution.completedAt) : null,
@@ -746,6 +789,11 @@ function jobNode(
     resume: known.state === 'resume' ? resumeOf(execution, planned) : null,
     executionIds: [execution.id],
   });
+}
+
+function checkOf(execution: Parameters<typeof teamCheckOf>[0]): { check?: TeamCheck } {
+  const check = teamCheckOf(execution);
+  return check === undefined ? {} : { check };
 }
 
 function jobId(executionId: string): string {
@@ -840,6 +888,8 @@ function queueReasonOf(
   state: StageNodeState | null,
 ): StageQueueReason | null {
   if (state !== 'queued') return null;
+  if (execution.waitingForResource !== undefined)
+    return `exclusive:${execution.waitingForResource}`;
   if (execution.waitingForWorker === true) return 'same-worker';
   if (execution.state === 'waiting_rate_limit') return 'rate_limit';
   if (execution.state === 'waiting_verification') return 'verification';

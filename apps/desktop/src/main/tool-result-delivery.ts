@@ -13,3 +13,12 @@ export function toolResultDelivered(result: unknown): void {
   deliveries.delete(result);
   delivered?.();
 }
+
+/** 先に登録された呼び出しを残したまま、足す。 */
+export function alsoWhenToolResultDelivered(result: object, delivered: () => void): void {
+  const earlier = deliveries.get(result);
+  deliveries.set(result, () => {
+    earlier?.();
+    delivered();
+  });
+}
