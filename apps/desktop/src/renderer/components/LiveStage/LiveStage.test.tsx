@@ -1282,6 +1282,11 @@ describe('LiveStage when the updates stop', () => {
       expect(bar.textContent).toContain('最後に届いた時点');
       click('[data-testid="live-stage-refresh"]');
       expect(onRefresh).toHaveBeenCalledTimes(1);
+      // The press is seen to be taken, and a second one while it asks asks nothing more.
+      const refresh = container.querySelector('[data-testid="live-stage-refresh"]')!;
+      expect(refresh.textContent).toBe('取り直しています…');
+      click('[data-testid="live-stage-refresh"]');
+      expect(onRefresh).toHaveBeenCalledTimes(1);
       // Stopping stays in reach while the stage is not sure of what it shows.
       if (phase === 'running' || phase === 'waiting')
         expect(

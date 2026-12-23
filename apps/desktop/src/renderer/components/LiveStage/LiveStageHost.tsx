@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ComponentProps } from 'react';
 import './live-stage.css';
-import { LiveStage } from './LiveStage';
+import { LiveStage, RefreshButton } from './LiveStage';
 import { useAppStore } from '../../store/appStore';
 import { useTeamAutoContinue } from '../ChatSurface/TeamAutoContinueNotice';
 import { usePersistentHistoryEntries } from '../usePersistentHistoryEntries';
@@ -415,14 +415,11 @@ function StageEntry({ taskId, writing }: { taskId: string; writing: WritingWatch
       </span>
       <span className="stage-entry-actions">
         {stale && (
-          <button
-            type="button"
+          <RefreshButton
             className="stage-entry-refresh"
-            data-testid="stage-entry-refresh"
-            onClick={() => retryTeamUpdates(taskId)}
-          >
-            取り直す
-          </button>
+            testId="stage-entry-refresh"
+            onRefresh={() => retryTeamUpdates(taskId)}
+          />
         )}
         <button
           type="button"

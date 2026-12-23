@@ -117,9 +117,22 @@ export function blockedExecutions(
     execution !== undefined &&
     (execution.state === 'assigned' || execution.state === 'queued') &&
     executionWorkPhase(execution) === null;
+  // A job its stopped Worker never closed is over as well, whatever its row still says: nobody
+  // is left to complete it, so what waits for it is told the same as behind a canceled one.
+  const stoppedWorkers = new Set(
+    team?.workers.flatMap(({ id, state }) => (state === 'stopped' ? [id] : [])),
+  );
   const endOf = (executionId: string | undefined): BlockedBy | null => {
-    const state = executionId === undefined ? undefined : byId.get(executionId)?.state;
+    const execution = executionId === undefined ? undefined : byId.get(executionId);
+    const state = execution?.state;
     if (state === 'failed' || state === 'canceled') return state;
+    if (
+      execution !== undefined &&
+      state !== 'completed' &&
+      state !== 'waiting_resume' &&
+      stoppedWorkers.has(execution.assigneeAgentId)
+    )
+      return 'canceled';
     return (executionId === undefined ? undefined : blocked.get(executionId)) ?? null;
   };
   for (const mission of team?.missions ?? []) {
