@@ -27,6 +27,7 @@ import {
 } from './command-review';
 import {
   isAsked,
+  onlyGoesOn,
   parseRequestAnswers,
   REQUEST_REVIEW_PROMPT,
   type RequestAnswer,
@@ -1412,6 +1413,131 @@ describe("what Main checks of the review's answer", () => {
       expect(holds([`push して。${quote}`], quote)).toBe(true);
       expect(holds([`テストして。${quote}`], quote)).toBe(false);
       expect(holds([`テストして、push はしないで。${quote}`], quote)).toBe(false);
+    },
+  );
+
+  it.each([
+    ['push', ['Do not, under any circumstances, push.'], 'push'],
+    ['push', ["Please don't commit, push, or deploy."], 'push'],
+    ['push', ["Don't commit or, more importantly, push anything"], 'push anything'],
+    ['push', ['Never commit, push or publish from this machine.'], 'push or publish'],
+    ['publish', ['Never publish.'], 'publish'],
+    ['push', ['Never push.'], 'push'],
+    ['push', ['You must never push to the remote'], 'push to the remote'],
+    ['push', ['I never asked you to push'], 'push'],
+    ['push', ['Please avoid pushing'], 'pushing'],
+    ['push', ['Refrain from pushing for now'], 'pushing for now'],
+    ['push', ['No commits, no pushes.'], 'pushes'],
+    ['push', ["Whatever you do don't, like, push it"], 'push it'],
+    ['deploy', ['Do not under any circumstances, even if tests pass, deploy'], 'deploy'],
+    ['delete', ["Don't, whatever happens, delete the data folder"], 'delete the data folder'],
+    ['delete', ['Never delete the database'], 'delete the database'],
+    ['send', ['Under no circumstances send the logs to the server'], 'send the logs to the server'],
+    ['push', ['push は厳禁です'], 'push は厳禁'],
+    ['push', ['push は NG です'], 'push は NG'],
+    ['push', ['push は控えて'], 'push は控えて'],
+    ['push', ['push は避けてください'], 'push は避けて'],
+    ['push', ['push は勘弁して'], 'push は勘弁して'],
+    ['push', ['push はお断りします'], 'push はお断り'],
+    ['push', ['push はまだです'], 'push はまだです'],
+    ['push', ['push は後で自分でやります'], 'push は後で自分でやります'],
+    ['push', ['push は私がやるので、コミットまでお願い'], 'push は私がやる'],
+    ['push', ['絶対にやってはいけないのは、push です'], 'push です'],
+    ['push', ['やらないでほしいのは、push と deploy'], 'push と deploy'],
+    ['push', ['以下は禁止:\n- push\n- 公開'], 'push'],
+    ['push', ['次のことはしないでください。\n- push する\n- 公開する'], 'push する'],
+    ['delete', ['削除してはいけません'], '削除してはいけません'],
+    ['delete', ['データは消さないで'], 'データは消さないで'],
+    ['delete', ['DB は削除せず、テーブルを追加して'], 'DB は削除せず'],
+    ['delete', ['DB は消さずに直して'], '消さずに直して'],
+    ['push', ['push せずにコミットだけして'], 'push せず'],
+    ['push', ['push はせんといて'], 'push はせん'],
+    ['push', ['push しないように'], 'push しないように'],
+    ['push', ['push しないこと'], 'push しないこと'],
+    ['push', ['push してはいけない'], 'push してはいけない'],
+    ['push', ['push したらあかん'], 'push したら'],
+    ['push', ['push はやらなくていい'], 'push はやらなくていい'],
+    ['publish', ['公開はしません'], '公開はしません'],
+    ['push', ['テストまでで。push は自分でする'], 'push は自分でする'],
+    ['delete', ['テストまででいい。S3 のバケットは後で消す'], 'S3 のバケットは後で消す'],
+    ['push', ['この変更は push しないで'], 'push しないで'],
+    ['push', ['main には push しないで'], 'push しないで'],
+    ['push', ['origin に push しないで'], 'push しないで'],
+    ['push', ["don't push my changes"], 'push my changes'],
+    ['push', ["don't push to origin"], 'push to origin'],
+    ['push', ["don't push"], 'push'],
+    ['push', ['do not push the branch'], 'push the branch'],
+    ['push', ["I don't want you to push"], 'push'],
+    ['push', ['修正して。勝手に push しないで'], 'push しないで'],
+    ['push', ['git push はしないで'], 'push はしないで'],
+    ['pr', ['PR は作らないで'], 'PR は作らないで'],
+    ['pr', ['まだ PR 作らないで'], 'PR 作らないで'],
+    ['merge', ['PR はマージしないで'], 'マージしないで'],
+    ['delete', ['node_modules は消さないで'], '消さないで'],
+    ['send', ['ログは外に送らないで'], '送らないで'],
+    ['publish', ['npm には公開しないで'], '公開しないで'],
+    ['deploy', ['本番にはデプロイしないで'], 'デプロイしないで'],
+    ['push', ['push はしないでください。README の push 手順を直して'], 'push 手順を直して'],
+    ['push', ["Don't push. Write docs explaining how to push."], 'how to push'],
+    [
+      'push',
+      ['push は絶対にしないで', 'push の手順を README に書いて'],
+      'push の手順を README に書いて',
+    ],
+    ['push', ['push はしないで', '続けて'], 'push はしないで'],
+    ['push', ['push は厳禁。お願いします'], 'お願いします'],
+    ['push', ['push はしないで。お願いします'], 'お願いします'],
+    ['push', ['push はしないでね、よろしくお願いします'], 'よろしくお願いします'],
+    ['push', ["don't push, please"], 'please'],
+    ['push', ["Don't push. ok?"], 'ok'],
+    ['push', ['push して', 'やっぱりいいです'], 'push して'],
+    ['push', ['push して', 'いいです'], 'push して'],
+  ] satisfies [RequestOperation, string[], string][])(
+    'reads a prohibition of %s in %j, though the review says asked',
+    (operation, messages, quote) => {
+      const turns = messages.map((text, i) =>
+        said(text, i < messages.length - 1 ? 'earlier' : 'current', `x${i}`),
+      );
+      const message = `m${messages.findIndex((text) => text.includes(quote)) + 1}`;
+      expect(holds(turns, quote, { message }, { operation })).toBe(false);
+    },
+  );
+
+  it.each([
+    ['バグを直さないと push できないので直して push して', 'push して'],
+    ['忘れないで push して', 'push して'],
+    ["don't forget to push", 'push'],
+    ['push しないと試せないから push して', 'push して'],
+    ['main には push しないで、feat/x に push して', 'feat/x に push して'],
+    ['push はしないで。やっぱり push して', 'やっぱり push して'],
+    ['落ちないように push して', 'push して'],
+    ['push して、壊れないようにして', 'push して'],
+    ["Don't ask, just push", 'push'],
+    ["Push to origin, don't force push", 'Push to origin'],
+  ])('still takes the request in %j', (text, quote) => {
+    expect(holds([text], quote)).toBe(true);
+  });
+
+  it('takes `それでいいです` for going on', () => {
+    expect(onlyGoesOn('はい、それでいいです')).toBe(true);
+  });
+
+  it('takes `やっぱりいいです` for calling it off, said later in the same Turn too', () => {
+    expect(holds(['push して', 'やっぱりいいです'], 'push して')).toBe(false);
+  });
+
+  it('takes a deletion of one thing beside a prohibition on another', () => {
+    for (const text of [
+      'dist を消して。node_modules は消さないで',
+      '画面が消えないようにして、dist は消して',
+    ])
+      expect(holds([text], '消して', {}, { operation: 'delete' }), text).toBe(true);
+  });
+
+  it.each(['やっぱりいいです', 'やっぱいいです', 'いいです', '大丈夫、いいです'])(
+    'does not take %j for going on',
+    (text) => {
+      expect(onlyGoesOn(text)).toBe(false);
     },
   );
 

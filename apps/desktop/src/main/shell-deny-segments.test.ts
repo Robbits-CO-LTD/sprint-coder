@@ -229,3 +229,10 @@ describe('what stands in `${…}` of a POSIX shell', () => {
       ]);
   });
 });
+
+it.each(['<<"a\nb" git push', 'cat <<"a\nb"; git push', 'cat <<"E\n" && git push\nx\n'])(
+  'reads what stands beside a heredoc whose marker holds a line break: %j',
+  (line) => {
+    expect(shellDenyReadings(line, false)).toContainEqual(['git', 'push']);
+  },
+);

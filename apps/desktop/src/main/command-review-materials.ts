@@ -88,8 +88,10 @@ const PACKAGE_MANAGERS = words('npm pnpm yarn bun');
 const PACKAGE_RUNNERS = words('npx pnpx bunx');
 /** Tools whose arguments are files to read or change, never to run. */
 const FILE_TOOLS = words('git gh eslint prettier tsc');
-/** Move a file or change what is noted of it, and run nothing in it. */
-const MOVERS = words('mv move move-item mi ren rename rename-item rni chmod chown chgrp');
+/** Change what is noted of a file, and run nothing in it. */
+const NOTES_ONLY = words('chmod chown chgrp');
+/** Move a file and run nothing in it: a command after them may, under the name it then has. */
+const MOVERS = words('mv move move-item mi ren rename rename-item rni');
 const READERS = words(
   'cat type gc get-content more less head tail bat strings xxd od hexdump base64 cp copy copy-item grep egrep rg findstr select-string sls awk sed sort nl tac curl certutil openssl jq diff',
 );
@@ -218,7 +220,7 @@ const MAX_ROUNDS = 3;
 const MAX_COLLECT_MS = 10_000;
 /** Options of `kubectl` and `oc` whose value is the next word. */
 const KUBE_VALUE =
-  /^(?:-n|-s|-v|--(?:namespace|context|cluster|user|kubeconfig|server|token|as|as-group|as-uid|username|password|certificate-authority|client-certificate|client-key|request-timeout|cache-dir|tls-server-name|profile|profile-output|log-flush-frequency|loglevel))$/u;
+  /^(?:-n|-s|-v|--(?:namespace|context|cluster|user|kubeconfig|server|token|as|as-group|as-uid|username|password|certificate-authority|client-certificate|client-key|request-timeout|cache-dir|tls-server-name|profile|profile-output|log-flush-frequency|loglevel|kuberc|as-user-extra))$/u;
 
 /** The command as the reviewer reads it, and everything Main itself can tell about it. */
 export async function readCommandMaterials(
@@ -293,6 +295,8 @@ class MaterialReader {
   private readonly asks = new Map<string, RequestNeed>();
   /** Files the line itself writes, and hooks nobody saw before: both have to be told apart below. */
   private readonly writes = new Set<string>();
+  /** Folders into which the line puts files it does not name, and what their names may be. */
+  private readonly fills: { folder: string; named: RegExp }[] = [];
   private readonly newHooks = new Set<string>();
   /** Branches the line itself moves to. */
   private readonly switched: string[] = [];
@@ -394,7 +398,15 @@ class MaterialReader {
             (script) => script.path.split(', ').includes(this.shown(path)) && !script.truncated,
           ),
       ) ||
-      [...this.files.keys()].some((path) => this.writes.has(folded(path)))
+      [...this.files.keys()].some(
+        (path) =>
+          this.writes.has(folded(path)) ||
+          this.fills.some(
+            ({ folder, named }) =>
+              isAtOrBelow(folder, folded(path)) &&
+              named.test(relative(folder, folded(path)).split(/[\\/]/u)[0]!),
+          ),
+      )
     )
       this.marks.add('opaque');
     if (
@@ -1032,7 +1044,12 @@ class MaterialReader {
       else if (verb && !/^(?:get|describe|logs?|explain|version|config|diff|top)$/u.test(verb))
         deploy();
       // The value of an option may stand before it: `get -o yaml secret app`.
-      if (verb === 'get' && what.some((word) => /(?:^|,)secrets?(?:$|[,./])/u.test(word)))
+      if (
+        (verb === 'get' &&
+          (what.some((word) => /(?:^|[,/])secrets?(?:$|[,./?])/u.test(word)) ||
+            has(/^--raw=.*\/secrets?(?:$|[/?])/iu))) ||
+        (verb === 'config' && has(/^--raw(?:=true)?$/u))
+      )
         this.credential();
     } else if (/^(?:aws|gcloud|gsutil|az|doctl|heroku)$/u.test(name)) {
       if (has(/^(?:rb|rm|remove|delete[\w-]*|terminate[\w-]*|destroy)$/u)) destroy();
@@ -1267,11 +1284,25 @@ class MaterialReader {
         args.find((arg, i) => !arg.startsWith('-') && !isValue(i));
       if (path !== undefined) this.readWrite(path, cwds);
     } else if (/^(?:cp|copy|copy-item|cpi|mv|move|move-item|mi|install|ln)$/u.test(name)) {
-      const to = after(/^-dest\w*$/iu) ?? plain.at(-1);
-      if (to === undefined || plain.length < 2) return;
+      // The place may come first: `mv -t . a/build.js`, `Move-Item -Destination . a/build.js`.
+      const first =
+        after(/^(?:-des\w*|--t[\w-]*)$/iu) ??
+        (/^(?:cp|mv|install|ln)$/u.test(name) ? after(/^-[a-zA-Z]*t$/u) : undefined) ??
+        args
+          .map((arg) => /^(?:-des\w*:|--t[\w-]*=|-[a-su-zA-Z]*t)(.+)$/iu.exec(arg)?.[1])
+          .find(
+            (value) => value !== undefined && /^(?:cp|mv|install|ln)$|item|^mi$|^cpi$/u.test(name),
+          );
+      const to = first ?? plain.at(-1);
+      const sources = (first === undefined ? plain.slice(0, -1) : plain.filter((arg) => arg !== to))
+        .flatMap((from) => from.split(','))
+        .filter(Boolean);
+      if (to === undefined || sources.length === 0) return;
       this.readWrite(to, cwds);
-      for (const from of plain.slice(0, -1))
+      for (const from of sources) {
         this.readWrite(join(to, basename(nativePath(from))), cwds);
+        this.readFill(from, to, cwds);
+      }
     } else if (/^(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)$/u.test(name)) {
       const to = after(
         name === 'wget' ? /^(?:-O|--output-document)$/u : /^(?:-\w*o|--output|-outf\w*)$/iu,
@@ -1279,6 +1310,28 @@ class MaterialReader {
       if (to !== undefined) this.readWrite(to, cwds);
     } else if (/^(?:sed|perl)$/u.test(name) && args.some((arg) => /^-[a-z]*i/u.test(arg)))
       for (const path of plain.slice(1)) this.readWrite(path, cwds);
+  }
+
+  /** A folder, or the files a pattern takes, put into `to`: which files that writes is not named. */
+  private readFill(from: string, to: string, cwds: readonly string[] | null): void {
+    const source = nativePath(this.known(from));
+    const target = nativePath(this.known(to));
+    if (undecided(target)) return;
+    const last = basename(source);
+    const pattern = /[*?[{$`]/u.test(source);
+    for (const cwd of cwds ?? []) {
+      if (!pattern && isFile(resolve(cwd, source))) continue;
+      const folder = folded(resolve(cwd, target));
+      // What stands in a folder keeps its name; a pattern of names lets only those through.
+      const named =
+        /^[\w.*?-]+$/u.test(last) && last.includes('*')
+          ? new RegExp(
+              `^${last.replace(/[.-]/gu, '\\$&').replace(/\*/gu, '.*').replace(/\?/gu, '.')}$`,
+              'iu',
+            )
+          : /(?:)/u;
+      this.fills.push({ folder, named });
+    }
   }
 
   private readWrite(raw: string, cwds: readonly string[] | null): void {
@@ -1854,7 +1907,10 @@ class MaterialReader {
     // Asked to run no script while it installs, it runs none of the project's.
     const quiet =
       args.includes('--ignore-scripts') &&
-      !args.some((arg) => /^(?:false|--no-ignore-scripts|--ignore-scripts=.*)$/u.test(arg));
+      // npm takes any clear beginning of the option, and the last one counts.
+      !args.some(
+        (arg) => arg === 'false' || (/^-+(?:no-)?ig/u.test(arg) && arg !== '--ignore-scripts'),
+      );
     // npm then runs the script alone. What stands after `--` is the script's.
     const end = args.indexOf('--');
     const alone =
@@ -2027,7 +2083,9 @@ class MaterialReader {
       return;
     }
     if (/[\\/]/u.test(word) || SCRIPT.test(word)) this.readProgram(word, cwds, source);
-    if (FILE_TOOLS.has(name) || READERS.has(name) || MOVERS.has(name)) return;
+    if (FILE_TOOLS.has(name) || READERS.has(name) || NOTES_ONLY.has(name)) return;
+    if (MOVERS.has(name) && source === 'line' && !/[;&|\n]/u.test(this.target.shellLine ?? ''))
+      return;
     for (const arg of args)
       if (SCRIPT.test(arg) && !undecided(arg))
         for (const cwd of cwds ?? []) {
@@ -2753,11 +2811,12 @@ function workspaceFolders(
   root: string,
   member: string,
   late: () => boolean,
-  /** pnpm takes a name without its scope where only one package has it. */
-  unscoped: boolean,
+  /** pnpm takes a name, never a bare folder, and one without its scope where one package has it. */
+  byName: boolean,
 ): string[] {
   const direct = join(root, member);
-  if (member !== '*' && isFile(join(direct, 'package.json'))) return [direct];
+  if (member !== '*' && (!byName || member.startsWith('.')) && isFile(join(direct, 'package.json')))
+    return [direct];
   const read = (path: string): { name?: unknown; workspaces?: unknown } => {
     try {
       return JSON.parse(readFileSync(path, 'utf8')) as { name?: unknown; workspaces?: unknown };
@@ -2779,7 +2838,7 @@ function workspaceFolders(
     ...(Array.isArray(listed) ? listed.map(String) : []),
     ...[...pnpm.matchAll(/^[^\S\r\n]*-\s*["']?([^"'\s#]+)/gmu)].map(([, pattern]) => pattern!),
   ];
-  const packages = [...new Set(patterns)]
+  const below = [...new Set(patterns)]
     .flatMap((pattern) => {
       if (late()) return [];
       const parent = join(root, pattern.replace(/\/\*{1,2}$/u, ''));
@@ -2791,10 +2850,13 @@ function workspaceFolders(
       }
     })
     .filter((folder) => !late() && isFile(join(folder, 'package.json')));
-  if (member === '*') return packages.slice(0, 30);
+  if (member === '*') return below.slice(0, 30);
+  const packages = byName ? [root, ...below] : below;
   const names = packages.map((folder) => String(read(join(folder, 'package.json')).name));
   const exact = packages.filter((_folder, i) => names[i] === member);
-  if (exact.length > 0 || !unscoped || member.startsWith('@')) return exact.slice(0, 30);
+  if (exact.length > 0 || !byName || member.startsWith('@')) return exact.slice(0, 30);
+  // Another may have the name where these patterns are not followed to.
+  if (!patterns.every((pattern) => /^[\w@./-]+(?:\/\*)?$/u.test(pattern))) return [];
   const bare = packages.filter((_folder, i) => names[i]!.replace(/^@[^/]+\//u, '') === member);
   return bare.length === 1 ? bare : [];
 }

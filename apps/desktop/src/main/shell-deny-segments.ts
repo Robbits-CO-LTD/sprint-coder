@@ -52,7 +52,7 @@ const hereStringEnds = (line: string, at: number, quote: string): boolean =>
   straight(line[at + 1] ?? '') === quote[1] && line[at + 2] === '@';
 /** `${any name}` of PowerShell, whatever it holds. */
 const NAMED_IN_BRACES = /^\$\{(?:`[^]|[^`{}])*\}/u;
-const HEREDOC = /^<<(-?)(?!<)[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\[^\n]|[^\s'"\\;&|<>()])+)/u;
+const HEREDOC = /^<<(-?)(?!<)[ \t]*((?:'[^']*'|"[^"]*"|\\[^\n]|[^\s'"\\;&|<>()])+)/u;
 
 /**
  * Every command a shell line visibly names, as argv, to compare with the person's deny rules.
