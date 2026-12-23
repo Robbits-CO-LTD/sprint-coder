@@ -1402,7 +1402,7 @@ describe('secret boundary copy', () => {
     for (const text of [SECTION_DESCRIPTION, KEY_BOUNDARY_HINT]) {
       expect(text).not.toMatch(/保存されず|保存しません|保存されません/);
     }
-    expect(KEY_BOUNDARY_HINT).toContain('Main');
+    expect(KEY_BOUNDARY_HINT).toContain('この端末の安全な保管領域');
     expect(KEY_BOUNDARY_HINT).toContain('消去');
     expect(KEY_BOUNDARY_HINT).toContain('安全な保管領域');
     // Said once, beside the field it is about, rather than twice at two lengths.

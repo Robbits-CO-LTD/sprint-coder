@@ -4961,6 +4961,19 @@ button.composer-permission-chip[aria-expanded='true'] {
   align-items: center;
   gap: 12px;
   padding: 0 20px;
+  /* A narrow canvas scrolls the row sideways; 「すべて停止」 stays at its right end throughout. */
+  overflow: auto hidden;
+  scrollbar-width: none;
+  scroll-padding-right: 120px;
+}
+.team-header-overlay > button {
+  flex: none;
+  white-space: nowrap;
+}
+.team-header-overlay > .team-stop-all-btn {
+  position: sticky;
+  right: 0;
+  background: var(--bg-app);
 }
 .team-back-btn {
   display: flex;
@@ -5017,8 +5030,10 @@ button.composer-permission-chip[aria-expanded='true'] {
 /* The Canvas header is a fixed 52px overlay above the canvas, so the chip must stay on one line:
    when space runs out it is clipped with an ellipsis (like .team-title) instead of wrapping the
    counts onto extra lines that spill over the Worker cards. The text stays in the DOM, so screen
-   readers still read every count. The List header grows with its content and keeps wrapping. */
-.team-header-overlay .team-status-chip:has(.team-work-counts) {
+   readers still read every count. The List header grows with
+   its content and keeps wrapping. */
+.team-header-overlay .team-status-chip {
+  flex: 0 1 auto;
   min-width: 4em;
   white-space: nowrap;
   overflow: hidden;
@@ -7585,6 +7600,10 @@ button.composer-permission-chip[aria-expanded='true'] {
 }
 .settings-missing {
   color: var(--danger);
+  display: inline-flex;
+}
+.settings-attention {
+  color: var(--warning);
   display: inline-flex;
 }
 

@@ -17,10 +17,10 @@ export function SurfaceHeader({
         L
       </div>
       <div className="role-line">
-        <span className="role-name">Assistant</span>
-        <span className="role-sub">{isNode ? `Team Leader · ${title}` : title}</span>
+        <span className="role-name">アシスタント</span>
+        <span className="role-sub">{title}</span>
       </div>
-      {isNode && <span className="leader-chip">Leader</span>}
+      {isNode && <span className="leader-chip">まとめ役</span>}
     </div>
   );
 }

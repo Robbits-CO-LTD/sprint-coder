@@ -75,11 +75,11 @@ export const EFFORT_LEVELS: readonly ClaudeEffort[] = [
 ];
 
 export const EFFORT_LABEL: Record<ClaudeEffort, string> = {
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'X-High',
-  max: 'Max',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: 'より高',
+  max: '最大',
   ultracode: 'Ultracode',
 };
 
@@ -97,7 +97,7 @@ export function effortUnavailableReason(
   kind: RuntimeKind,
   claudeAvailable: boolean,
 ): string | null {
-  if (kind !== 'claude') return 'Claude Runtime選択時にEffortを変更できます';
+  if (kind !== 'claude') return 'Claudeのモデルを選んでいる時に、考える深さを変えられます';
   if (!claudeAvailable) return RUNTIME_CLI_MISSING_HINT.claude;
   return null;
 }

@@ -452,7 +452,7 @@ describe('Timeline history (issue #842)', () => {
     });
     const html = await render();
     expect(html).toContain('<span>implementer</span><span>再開済み</span>');
-    expect(html).not.toContain('Workerが失敗を報告');
+    expect(html).not.toContain('担当が失敗を報告');
   });
 
   it('renders no marker when nothing was interrupted', async () => {
@@ -524,7 +524,7 @@ describe('Timeline history (issue #842)', () => {
     });
     const html = await render();
     expect(html).toContain('Team内訳');
-    expect(html).toContain('再開待ち: Workerが失敗を報告');
+    expect(html).toContain('再開待ち: 担当が失敗を報告');
     // A Worker that is merely idle keeps its existing wording.
     expect(html).toContain('<span>reviewer</span><span>待機中</span>');
     expect(html).toContain('<span>writer</span><span>完了</span>');

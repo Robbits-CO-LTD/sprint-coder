@@ -43,15 +43,15 @@ export function TeamRetainedWorktreesTrigger({
       data-testid="team-retained-worktrees-open"
       onClick={onOpen}
     >
-      {`残っているworktree（${count}件）`}
+      {`残っている作業場所（${count}件）`}
     </button>
   );
 }
 
 const UNINTEGRATED_DISCARD_BODY =
-  'このworktreeの変更はWorkspaceに統合されていません。破棄すると元に戻せません。';
+  'この作業場所の変更は作業フォルダーに統合されていません。破棄すると元に戻せません。';
 export const SUBMODULE_DISCARD_WARNING =
-  'このworktreeにはsubmoduleがあります。submoduleの中のコミットはこのworktreeにしか無い可能性があり、Workspaceのsubmoduleがそれを参照していることがあります。破棄すると元に戻せません。';
+  'この作業場所にはsubmoduleがあります。submoduleの中のコミットはこの作業場所にしか無い可能性があり、作業フォルダーのsubmoduleがそれを参照していることがあります。破棄すると元に戻せません。';
 
 /**
  * What the discard confirmation says. A worktree whose change is not in the Workspace may hold the
@@ -69,30 +69,30 @@ export function retainedWorktreeDiscardWarning(
     case 'confirmed':
       return submodule === null
         ? {
-            title: '残っているworktreeを削除しますか？',
-            body: '変更はWorkspaceに統合済みです。残っている隔離worktreeを削除します。',
+            title: '残っている作業場所を削除しますか？',
+            body: '変更は作業フォルダーに統合済みです。残っている作業場所を削除します。',
             submodule: null,
-            note: '統合の後でこのworktreeに残ったファイルがあれば、それも削除され元に戻せません。',
+            note: '統合の後でこの作業場所に残ったファイルがあれば、それも削除され元に戻せません。',
           }
         : {
-            title: 'submoduleのあるworktreeを破棄しますか？',
+            title: 'submoduleのある作業場所を破棄しますか？',
             body: SUBMODULE_DISCARD_WARNING,
             submodule: null,
-            note: '記録上の変更はWorkspaceに入っていますが、submoduleの中のコミットまでは確かめられません。',
+            note: '記録上の変更は作業フォルダーに入っていますが、submoduleの中のコミットまでは確かめられません。',
           };
     case 'unconfirmed':
       return {
         title: '統合を確認できない変更を破棄しますか？',
         body: UNINTEGRATED_DISCARD_BODY,
         submodule,
-        note: '統合したと記録されていますが、今のWorkspaceの履歴には見つかりません。このworktreeにしか残っていない可能性があります。',
+        note: '統合したと記録されていますが、今の作業フォルダーの履歴には見つかりません。この作業場所にしか残っていない可能性があります。',
       };
     case 'none':
       return {
         title: '統合されていない変更を破棄しますか？',
         body: UNINTEGRATED_DISCARD_BODY,
         submodule,
-        note: 'Workerが作ったコミットも、未コミットのファイルも、すべて削除されます。',
+        note: '担当が作ったコミットも、未コミットのファイルも、すべて削除されます。',
       };
   }
 }
@@ -178,7 +178,7 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
         return;
       const api = window.sprintCoder?.teams;
       if (typeof api?.listRetainedWorktrees !== 'function') {
-        setError('この環境では残っているworktreeを確認できません。');
+        setError('この環境では残っている作業場所を確認できません。');
         return;
       }
       const request = cursor === undefined ? ++requestRef.current : requestRef.current;
@@ -325,7 +325,7 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
   async function discard(worktree: TeamRetainedWorktree): Promise<string | null> {
     const api = window.sprintCoder?.teams;
     if (typeof api?.discardRetainedWorktree !== 'function')
-      return 'この環境ではworktreeを破棄できません。';
+      return 'この環境では作業場所を破棄できません。';
     setBusy(true);
     try {
       const next = await api.discardRetainedWorktree(worktreeRef(taskId, worktree));
@@ -339,7 +339,9 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
       setError(null);
       inspectTokensRef.current.delete(worktreeKey(worktree));
       setInspections(({ [worktreeKey(worktree)]: _gone, ...rest }) => rest);
-      setNotice(`${worktree.role}のRepo ${worktree.repositoryOrdinal}のworktreeを破棄しました。`);
+      setNotice(
+        `${worktree.role}のリポジトリ ${worktree.repositoryOrdinal}の作業場所を破棄しました。`,
+      );
       return null;
     } catch (err) {
       return describeError(err);
@@ -373,7 +375,7 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
     >
       <div className="team-policy-body">
         <header className="team-policy-header">
-          <h2 id={`${baseId}-title`}>{`残っているworktree（${list?.total ?? 0}件）`}</h2>
+          <h2 id={`${baseId}-title`}>{`残っている作業場所（${list?.total ?? 0}件）`}</h2>
           <button
             ref={refreshRef}
             id={`${baseId}-refresh`}
@@ -389,7 +391,7 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
             type="button"
             className="settings-close"
             data-testid="team-retained-close"
-            aria-label="残っているworktreeの一覧を閉じる"
+            aria-label="残っている作業場所の一覧を閉じる"
             disabled={busy}
             onClick={closeAndRestoreFocus}
           >
@@ -398,7 +400,7 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
         </header>
 
         <p className="settings-note" id={`${baseId}-note`}>
-          Workerの作業用に作った隔離worktreeのうち、自動では片付けなかったものです。中身を確認してから、不要なものを破棄できます。
+          担当の作業用に作った作業場所のうち、自動では片付けなかったものです。中身を確認してから、不要なものを破棄できます。
         </p>
 
         {error !== null && (
@@ -414,10 +416,10 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
           <p className="settings-hint">{loading ? '読み込み中…' : ''}</p>
         ) : worktrees.length === 0 ? (
           <p className="settings-hint" data-testid="team-retained-empty">
-            残っているworktreeはありません。
+            残っている作業場所はありません。
           </p>
         ) : (
-          <ul className="team-retained-list" aria-label="残っているworktree">
+          <ul className="team-retained-list" aria-label="残っている作業場所">
             {worktrees.map((worktree) => {
               const key = worktreeKey(worktree);
               const itemId = `${baseId}-${worktree.executionId}-${worktree.repositoryOrdinal}`;
@@ -430,11 +432,11 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
                   aria-labelledby={`${itemId}-heading`}
                 >
                   <h3 id={`${itemId}-heading`} className="team-retained-heading" tabIndex={-1}>
-                    {`${worktree.role} · Repo ${worktree.repositoryOrdinal}`}
+                    {`${worktree.role} · リポジトリ ${worktree.repositoryOrdinal}`}
                   </h3>
                   <dl className="team-retained-facts">
                     <div>
-                      <dt>repository</dt>
+                      <dt>リポジトリ</dt>
                       <dd>{worktree.repoPath}</dd>
                     </div>
                     <div>
@@ -454,7 +456,7 @@ function RetainedWorktreesDialogContent({ taskId, detail, onClose }: RetainedDia
                       <dd data-testid="team-retained-changed-count">{`${worktree.changedFileCount}件`}</dd>
                     </div>
                     <div>
-                      <dt>worktree</dt>
+                      <dt>作業場所</dt>
                       <dd>
                         {worktree.worktreePath}
                         {/* Without its folder, Git's record may still keep the submodule store a
@@ -692,15 +694,15 @@ function DiscardConfirmDialog({
         </div>
         <dl className="team-retained-facts">
           <div>
-            <dt>Worker</dt>
-            <dd>{`${worktree.role} · Repo ${worktree.repositoryOrdinal}`}</dd>
+            <dt>担当</dt>
+            <dd>{`${worktree.role} · リポジトリ ${worktree.repositoryOrdinal}`}</dd>
           </div>
           <div>
-            <dt>repository</dt>
+            <dt>リポジトリ</dt>
             <dd>{worktree.repoPath}</dd>
           </div>
           <div>
-            <dt>worktree</dt>
+            <dt>作業場所</dt>
             <dd>{worktree.worktreePath}</dd>
           </div>
         </dl>

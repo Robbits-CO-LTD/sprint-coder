@@ -361,11 +361,13 @@ describe('hierarchy vocabulary', () => {
     const workerParent = { role: 'Builder', canDelegate: false, managerPolicy: null };
     const plain = { depth: 2, canDelegate: false, managerPolicy: null };
     expect(describeHierarchy({ depth: 1, canDelegate: true, managerPolicy }, null)).toBe(
-      'Manager · 深さ1 · 親: Leader',
+      '取りまとめ役 · 深さ1 · 親: まとめ役',
     );
-    expect(describeHierarchy(plain, managerParent)).toBe('Worker · 深さ2 · 親: Reviewer (Manager)');
+    expect(describeHierarchy(plain, managerParent)).toBe(
+      '担当 · 深さ2 · 親: Reviewer (取りまとめ役)',
+    );
     expect(describeHierarchy({ ...plain, depth: 4 }, workerParent)).toBe(
-      'Worker · 深さ4 · 親: Builder',
+      '担当 · 深さ4 · 親: Builder',
     );
   });
 

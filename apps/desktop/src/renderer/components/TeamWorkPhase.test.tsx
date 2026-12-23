@@ -266,7 +266,7 @@ describe.each(['canvas', 'list'] as const)('%s work phase projection', (view) =>
         ),
       );
       const card = container.querySelector('[data-testid="team-worker"]')!;
-      expect(card.getAttribute('aria-label')).toBe(`Worker 担当 · ${label}`);
+      expect(card.getAttribute('aria-label')).toBe(`担当 担当 · ${label}`);
       expect(card.querySelector('.team-status')?.textContent).toBe(label);
       if (view === 'canvas') {
         expect(card.querySelector('.w-glance-state')?.textContent).toBe(

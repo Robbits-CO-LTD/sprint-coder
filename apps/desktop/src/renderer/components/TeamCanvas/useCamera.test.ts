@@ -2,7 +2,13 @@
 import { act, createElement, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MIN_SCALE, NESTED_SCROLLPORTS, preservesNestedScroll, useCamera } from './useCamera';
+import {
+  MIN_SCALE,
+  NESTED_SCROLLPORTS,
+  preservesNestedScroll,
+  scrollsHeaderRow,
+  useCamera,
+} from './useCamera';
 import { canvasCameraSchema } from '@sprint-coder/contracts';
 
 describe('preservesNestedScroll', () => {
@@ -292,5 +298,30 @@ describe('camera pointer capture', () => {
     const target = { x: 0, y: 0, w: 40000, h: 40000 };
     expect(camera.camToFit([target]).s).toBe(MIN_SCALE);
     expect(camera.camToFocus(target).s).toBe(MIN_SCALE);
+  });
+});
+
+describe('scrollsHeaderRow', () => {
+  const wheel = (
+    scrollWidth: number,
+    input: { deltaX?: number; deltaY?: number; ctrlKey?: boolean },
+  ) => {
+    const row = { scrollWidth, clientWidth: 600, scrollLeft: 10 };
+    const target = {
+      closest: (selector: string) => (selector === '.team-header-overlay' ? row : null),
+    } as unknown as EventTarget;
+    const taken = scrollsHeaderRow({ target, deltaX: 0, deltaY: 0, ctrlKey: false, ...input });
+    return { taken, scrollLeft: row.scrollLeft };
+  };
+
+  it('brings hidden header buttons into view with either wheel direction', () => {
+    expect(wheel(800, { deltaY: 100 })).toEqual({ taken: true, scrollLeft: 110 });
+    expect(wheel(800, { deltaX: 40, deltaY: 5 })).toEqual({ taken: true, scrollLeft: 50 });
+  });
+
+  it('leaves the wheel to the camera when every button is in view, or for a pinch', () => {
+    expect(wheel(600, { deltaY: 100 })).toEqual({ taken: false, scrollLeft: 10 });
+    expect(wheel(800, { deltaY: 100, ctrlKey: true })).toEqual({ taken: false, scrollLeft: 10 });
+    expect(scrollsHeaderRow({ target: null, deltaX: 0, deltaY: 9, ctrlKey: false })).toBe(false);
   });
 });

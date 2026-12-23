@@ -111,7 +111,7 @@ export const EMPTY_TEXT = '登録済みの接続はまだありません。';
 // description now says what the section is for and nothing else.
 export const SECTION_DESCRIPTION = '組み込みCLIと外部APIの接続先を管理します。';
 export const KEY_BOUNDARY_HINT =
-  '入力したキーは送信後に画面から消去し、Mainプロセスが端末の安全な保管領域へ保存します。';
+  '入力したキーは送信後に画面から消去し、この端末の安全な保管領域へ保存します。';
 
 export const PROVIDER_FORM_OPTIONS = [
   { key: 'openai', label: 'OpenAI API', scoped: true },
