@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { PREVIEW_COUNT, TurnDiffCard, formatWorkDuration } from './TurnDiffCard';
@@ -124,7 +125,39 @@ describe('<TurnDiffCard />', () => {
     const entries = manyEntries(5);
     entries[4] = entry({ ordinal: 5, path: 'src/f4.ts', status: 'external_drift' });
     const html = renderToStaticMarkup(<TurnDiffCard diff={diffOf(entries)} />);
-    expect(html).toContain('編集の後で変わったファイル 1件');
+    expect(html).toContain('編集の後に内容が変わっているファイル 1件');
+  });
+
+  it('says a file changed after its edit calmly, without claiming who changed it', () => {
+    const html = renderToStaticMarkup(
+      <TurnDiffCard diff={diffOf([entry({ status: 'external_drift' })])} />,
+    );
+    expect(html).toContain('<span class="turn-diff-drift">内容が変化</span>');
+    expect(html).not.toContain('編集後に変更あり');
+    const css = readFileSync(new URL('../index.css', import.meta.url), 'utf8');
+    for (const [rule] of css.matchAll(/[^{}]*\.turn-diff-drift(?:-note)?\b[^{]*\{[^}]*\}/gu))
+      expect(rule).not.toContain('--danger');
+  });
+
+  it('gives no line count when a partial count found nothing', () => {
+    const html = renderToStaticMarkup(
+      <TurnDiffCard
+        diff={diffOf(manyEntries(1))}
+        lineStats={{ added: 0, deleted: 0, incomplete: true }}
+      />,
+    );
+    expect(html).not.toContain('data-testid="turn-diff-line-stats"');
+    expect(html).not.toContain('一部不明');
+  });
+
+  it('keeps a complete count of zero, which is a real number', () => {
+    const html = renderToStaticMarkup(
+      <TurnDiffCard
+        diff={diffOf(manyEntries(1))}
+        lineStats={{ added: 0, deleted: 0, incomplete: false }}
+      />,
+    );
+    expect(html).toContain('data-testid="turn-diff-line-stats"');
   });
 
   it('renders nothing at all for a Turn that wrote no files', () => {
