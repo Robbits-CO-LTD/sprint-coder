@@ -246,7 +246,7 @@ export function workerGlance(
     state,
     line:
       worker.state === 'ready' || worker.state === 'waiting'
-        ? 'Leaderからの依頼を待っています'
+        ? 'まとめ役からの依頼を待っています'
         : '',
   };
 }

@@ -256,7 +256,7 @@ export function TeamPolicyDialog({
 
         <div className="settings-group">
           <label className="settings-field" htmlFor={`${fieldId}-depth`}>
-            <span className="settings-field-label">Workerの階層の深さ</span>
+            <span className="settings-field-label">担当の階層の深さ</span>
             <select
               id={`${fieldId}-depth`}
               data-testid="team-policy-max-depth"
@@ -273,13 +273,13 @@ export function TeamPolicyDialog({
             </select>
           </label>
           <p className="settings-hint" id={`${fieldId}-depth-desc`}>
-            Workerがさらに下のWorkerを雇える段数です。1にすると、Leaderが直接雇うWorkerだけになります。
+            担当がさらに下の担当を雇える段数です。1にすると、まとめ役が直接雇う担当だけになります。
           </p>
         </div>
 
         <div className="settings-group">
           <label className="settings-field" htmlFor={`${fieldId}-concurrency`}>
-            <span className="settings-field-label">同時に動かせるWorkerの数</span>
+            <span className="settings-field-label">同時に動かせる担当の数</span>
             <select
               id={`${fieldId}-concurrency`}
               data-testid="team-policy-max-concurrent"
@@ -298,7 +298,7 @@ export function TeamPolicyDialog({
             </select>
           </label>
           <p className="settings-hint" id={`${fieldId}-concurrency-desc`}>
-            このTeamで同じ時間に作業できるWorkerの上限です。少なくすると順番待ちが増えますが、負荷は下がります。
+            このTeamで同じ時間に作業できる担当の上限です。少なくすると順番待ちが増えますが、負荷は下がります。
             アプリ全体の上限（設定 &gt; Team）を超えては動きません。
           </p>
         </div>
@@ -317,9 +317,9 @@ export function TeamPolicyDialog({
               }
             />
             <span>
-              <strong>Worker同士が直接やり取りすることを許可する</strong>
+              <strong>担当どうしが直接やり取りすることを許可する</strong>
               <small id={`${fieldId}-direct-messages-desc`}>
-                オフにすると、やり取りはかならずLeaderを通ります。
+                オフにすると、やり取りはかならずまとめ役を通ります。
               </small>
             </span>
           </label>

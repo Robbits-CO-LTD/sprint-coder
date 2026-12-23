@@ -217,7 +217,7 @@ describe('teamRunProgress', () => {
     ];
     expect(teamRunProgress(detail(workers))).toEqual({
       label: 'Team実行中',
-      detail: '3人のWorkerへ依頼中',
+      detail: '3人の担当へ依頼中',
     });
     expect(currentTeamWorkerCount(detail(workers))).toBe(3);
   });
@@ -239,7 +239,7 @@ describe('teamRunProgress', () => {
           { id: 'old-r3', workerId: 'old-3' },
         ]),
       ),
-    ).toEqual({ label: 'Team実行中', detail: '3人のWorkerへ依頼中' });
+    ).toEqual({ label: 'Team実行中', detail: '3人の担当へ依頼中' });
   });
 });
 
@@ -361,14 +361,14 @@ describe('describeMessagePeer', () => {
       direction: 'incoming',
       peerAgentId: LEADER,
       peerLabel: LEADER_MESSAGE_PEER_LABEL,
-      tagLabel: 'Leaderから',
+      tagLabel: 'まとめ役から',
     });
     // The outgoing side used to read "報告" regardless of where it was actually going.
     expect(peerOf(message(SELF, LEADER))).toEqual({
       direction: 'outgoing',
       peerAgentId: LEADER,
       peerLabel: LEADER_MESSAGE_PEER_LABEL,
-      tagLabel: 'Leaderへ',
+      tagLabel: 'まとめ役へ',
     });
   });
 
@@ -395,11 +395,11 @@ describe('describeMessagePeer', () => {
       direction: 'incoming',
       peerAgentId: 'agent-gone',
       peerLabel: UNKNOWN_MESSAGE_PEER_LABEL,
-      tagLabel: 'Agentから',
+      tagLabel: '担当から',
     });
-    expect(peerOf(message(SELF, 'agent-gone'))).toMatchObject({ tagLabel: 'Agentへ' });
+    expect(peerOf(message(SELF, 'agent-gone'))).toMatchObject({ tagLabel: '担当へ' });
     // A recorded-but-empty id, and an agent whose role is blank, are the same "not known" fact.
-    expect(peerOf(message('', SELF))).toMatchObject({ tagLabel: 'Agentから' });
+    expect(peerOf(message('', SELF))).toMatchObject({ tagLabel: '担当から' });
     const blankRole = describeMessagePeer(message(SIBLING, SELF), {
       agentId: SELF,
       leaderAgentId: LEADER,
@@ -435,7 +435,7 @@ describe('describeMessagePeer', () => {
         .sort((a, b) => a.seq - b.seq);
       return (limit === undefined ? rows : rows.slice(-limit)).map((m) => peerOf(m).tagLabel);
     };
-    expect(select()).toEqual(['Leaderから', '倫理担当から', '倫理担当へ', 'Leaderへ']);
+    expect(select()).toEqual(['まとめ役から', '倫理担当から', '倫理担当へ', 'まとめ役へ']);
     expect(select(4)).toEqual(select());
   });
 });

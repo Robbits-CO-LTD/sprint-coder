@@ -61,7 +61,7 @@ describe('Settings > Team: app-wide Worker concurrency', () => {
 
     expect(select(container).value).toBe('50');
     expect(select(container).disabled).toBe(false);
-    expect(container.textContent).toContain('アプリ全体で同時に動かせるWorkerの数');
+    expect(container.textContent).toContain('アプリ全体で同時に動かせる担当の数');
     expect(container.textContent).toContain('CPU・メモリの負荷');
     expect(container.textContent).toContain('サブスクリプションの利用上限');
     const options = [...select(container).options].map(({ value }) => Number(value));

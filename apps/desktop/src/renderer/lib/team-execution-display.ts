@@ -24,9 +24,9 @@ export const EXECUTION_STATE_LABELS: Readonly<Record<TeamExecutionState, string>
 
 export const QUEUE_REASON_LABELS: Readonly<Record<TeamQueueReason, string>> = {
   global_concurrency: 'Team全体の同時実行上限',
-  connection_concurrency: 'Connectionの同時実行上限',
+  connection_concurrency: '接続先の同時実行上限',
   verification: '接続の再確認',
-  rate_limit: 'Provider rate limit',
+  rate_limit: '接続先の利用制限',
   budget: 'Team全体の上限に達したため待機',
   recovery: '再起動から復元',
   automatic_retry: '安全な自動再試行',
@@ -42,7 +42,7 @@ export const BUILTIN_CONNECTION_LABELS: Readonly<Record<string, string>> = {
   'builtin:grok-cli': 'Grok CLI',
 };
 
-export const UNKNOWN_CONNECTION_LABEL = 'Connection不明';
+export const UNKNOWN_CONNECTION_LABEL = '接続先不明';
 export const EMPTY_INSTRUCTION_LABEL = '指示プレビューなし';
 export const UNKNOWN_STATE_LABEL = '状態不明';
 
@@ -51,7 +51,7 @@ export const UNKNOWN_STATE_LABEL = '状態不明';
  * それは割り当て結果（team_assign_task/team_assign_mission）の writeScopeNote の役目。 */
 export const WRITE_SCOPE_LABELS: Readonly<Record<TeamExecutionSummary['accessMode'], string>> = {
   'read-only': '読み取り専用（依頼どおり）',
-  'workspace-write': 'Workspaceへ書き込み（隔離worktreeで変更し、完了後に統合）',
+  'workspace-write': '作業フォルダーへ書き込み（別の作業場所で変更し、完了後に統合）',
 };
 
 export function writeScopeLabel(accessMode: TeamExecutionSummary['accessMode']): string {
@@ -92,13 +92,13 @@ export function writeScopeLabel(accessMode: TeamExecutionSummary['accessMode']):
  * 'workspace_write_unverified' を新設した今も、この経路は自由記述のままで挙動を変えていない。
  */
 export const TERMINAL_REASON_LABELS: Readonly<Record<string, string>> = {
-  heartbeat_timeout: 'Workerの応答が途絶えたため停止',
+  heartbeat_timeout: '担当の応答が途絶えたため停止',
   idle_timeout: '進捗が止まったため停止',
   hard_timeout: '実行時間の上限に到達',
   runtime_failure: '実行時エラー',
   user_canceled: '利用者がキャンセル',
   stop_unconfirmed: '強制停止',
-  worker_reported_failure: 'Workerが失敗を報告',
+  worker_reported_failure: '担当が失敗を報告',
   workspace_write_unverified: '書き込みを確認できず失敗',
   rate_limited: 'レート制限で停止',
   egress_denied: '送信前の検査で送信を止めた',
@@ -195,6 +195,32 @@ export function workerWorkPhase(
     : executionWorkPhase(execution);
 }
 
+/** 担当の状態の呼び名。保存する値は英語のままで、画面に出す時だけ言い換える。 */
+const WORKER_STATE_LABELS: Readonly<Record<string, string>> = {
+  invited: '準備中',
+  spawning: '準備中',
+  ready: '待機中',
+  busy: '処理中',
+  waiting: '待機中',
+  done: '完了',
+  failed: '失敗',
+  stopped: '停止済み',
+};
+
+const TEAM_STATE_LABELS: Readonly<Record<string, string>> = {
+  draft: '準備中',
+  forming: '編成中',
+  active: '進行中',
+  paused: '一時停止',
+  winding_down: '終了処理中',
+  completed: '完了',
+  failed: '失敗',
+};
+
+export function teamStateLabel(state: string): string {
+  return TEAM_STATE_LABELS[state] ?? UNKNOWN_STATE_LABEL;
+}
+
 export function workerStatusLabel(
   worker: Readonly<{ state: string }>,
   execution: TeamExecutionSummary | null,
@@ -208,11 +234,7 @@ export function workerStatusLabel(
   )
     return describeExecution(execution).stateLabel;
   return phase === null
-    ? worker.state === 'stopped'
-      ? '停止済み'
-      : worker.state === 'busy'
-        ? '処理中'
-        : worker.state
+    ? (WORKER_STATE_LABELS[worker.state] ?? UNKNOWN_STATE_LABEL)
     : WORK_PHASE_LABELS[phase];
 }
 
@@ -319,7 +341,7 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
     phase !== null
       ? WORK_PHASE_LABELS[phase]
       : workerWaiting
-        ? '担当Workerの終了待ち'
+        ? '担当の終了待ち'
         : (execution.unverifiedCriteria?.length ?? 0) > 0
           ? '完了（未確認あり）'
           : executionStateLabel(execution.state);
@@ -336,7 +358,7 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
           ? '同じ操作の繰り返しで停止'
           : '上限に達して停止'
       : workerWaiting
-        ? '同じWorkerの先行実行が終了するまで待機'
+        ? '同じ担当の先行実行が終了するまで待機'
         : queueReasonLabel(execution.queueReason)
     : null;
   const queueOrdinalLabel =
@@ -348,7 +370,7 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
   if (waitReasonLabel !== null) parts.push(`理由 ${waitReasonLabel}`);
   if (waitingSinceLabel !== null) parts.push(`待機開始 ${waitingSinceLabel}`);
   if (queueOrdinalLabel !== null) parts.push(queueOrdinalLabel);
-  parts.push(`Connection ${connection}`);
+  parts.push(`接続先 ${connection}`);
   const progressLabel =
     execution.lastProgressAt === null ? null : formatClockTime(execution.lastProgressAt);
   const attemptReasonLabel =

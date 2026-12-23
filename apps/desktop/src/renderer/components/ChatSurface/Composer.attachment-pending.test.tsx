@@ -647,7 +647,7 @@ it('keeps the measured limit and internal budget separate from the next request'
     }),
   );
   await advancePreview();
-  expect(container.querySelector('.ctx-usage-wrap')?.textContent).toContain('直近入力 13,603');
+  expect(container.querySelector('.ctx-usage-wrap')?.textContent).toContain('前回送った量 13,603');
   expect(previewPanel().textContent).toContain('稼働上限不明');
   expect(estimate.mock.calls.at(-1)?.[0].contextLimit).toBeNull();
   fill('稼働上限', '8192');

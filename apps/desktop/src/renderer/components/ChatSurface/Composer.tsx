@@ -2428,8 +2428,8 @@ function effortChoicesFor(runtime: RuntimeState): {
         // there is no advertised level set to choose from and its own default applies.
         disabledReason:
           runtime.model === 'auto'
-            ? 'モデルをAuto以外にするとEffortを変更できます'
-            : 'このモデルはEffortの選択肢を公開していません',
+            ? 'モデルをAuto以外にすると、考える深さを変えられます'
+            : 'このモデルは、考える深さを選べません',
       };
     return {
       choices: efforts.map(({ id, description }) => ({
@@ -2449,7 +2449,7 @@ function effortChoicesFor(runtime: RuntimeState): {
   return {
     choices: [],
     selected: '',
-    disabledReason: 'Codex/Claude Runtime選択時にEffortを変更できます',
+    disabledReason: 'CodexかClaudeのモデルを選んでいる時に、考える深さを変えられます',
   };
 }
 
@@ -2497,9 +2497,7 @@ function ModelEffortSettings() {
           </label>
         )}
       <label className="model-effort-label">
-        <span>
-          推論の強さ <small>Effort</small>
-        </span>
+        <span>考える深さ</span>
         <select
           data-testid="effort-selector"
           value={selectedChoice?.id ?? ''}
@@ -2519,7 +2517,9 @@ function ModelEffortSettings() {
           ))}
         </select>
       </label>
-      <p>{enabled ? selectedChoice?.description : (disabledReason ?? 'Effortを変更できません')}</p>
+      <p>
+        {enabled ? selectedChoice?.description : (disabledReason ?? '考える深さは変えられません')}
+      </p>
     </div>
   );
 }

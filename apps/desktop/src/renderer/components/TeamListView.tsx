@@ -13,12 +13,14 @@ import { TEAM_LIMIT_KIND_LABELS, limitAmountText, usedAmountText } from '../lib/
 import { TeamRetainedWorktreesDialog, TeamRetainedWorktreesTrigger } from './TeamRetainedWorktrees';
 import {
   latestExecutionForWorker,
+  teamStateLabel,
   workerStatusLabel,
   workerWorkPhase,
 } from '../lib/team-execution-display';
 import {
   canStopAllTeamWork,
   currentTeamWorkerCount,
+  teamHeadcountText,
   teamWorkPhaseSummary,
 } from '../lib/team-progress';
 import { retainedWorktreeCount } from '../lib/team-retained-worktrees';
@@ -95,7 +97,7 @@ export function TeamListView({
         ref={sectionRef}
         className="team-list-view"
         data-testid="team-list"
-        aria-label="Team list"
+        aria-label="Teamの一覧"
         aria-labelledby="team-list-title"
         tabIndex={-1}
       >
@@ -107,7 +109,7 @@ export function TeamListView({
               : 'Teamを準備しています'}
         </h2>
         <button type="button" className="team-back-btn" data-testid="team-back" onClick={onBack}>
-          Chatに戻る
+          会話に戻る
         </button>
         <button
           type="button"
@@ -115,7 +117,7 @@ export function TeamListView({
           data-testid="team-view-toggle"
           onClick={onSwitchToCanvasView}
         >
-          Canvas表示
+          キャンバスで表示
         </button>
       </section>
     );
@@ -134,7 +136,7 @@ export function TeamListView({
       ref={sectionRef}
       className="team-list-view"
       data-testid="team-list"
-      aria-label="Team list"
+      aria-label="Teamの一覧"
       aria-labelledby="team-list-title"
       tabIndex={-1}
     >
@@ -143,11 +145,11 @@ export function TeamListView({
         data-testid="team-list-header"
         id={`team-agent-${detail.team.leaderAgentId}`}
         tabIndex={-1}
-        aria-label={`Leader · ${detail.team.state}`}
+        aria-label={`まとめ役 · ${teamStateLabel(detail.team.state)}`}
       >
         <div className="tlv-header-main">
           <button type="button" className="team-back-btn" data-testid="team-back" onClick={onBack}>
-            <ArrowLeft size={14} /> Chatに戻る
+            <ArrowLeft size={14} /> 会話に戻る
           </button>
           <h2 id="team-list-title" className="team-title">
             {task.title}
@@ -158,7 +160,7 @@ export function TeamListView({
               verbatim) and, like it, no denominator: the Worker count is dynamic — see the note on
               TeamCanvas's `liveText`. */}
           <span className="team-status-chip">
-            {`${detail.team.state} · Worker ${currentWorkerCount}人`}
+            {`${teamStateLabel(detail.team.state)} · ${teamHeadcountText(detail)}`}
             {phaseSummary !== null && (
               <span className="team-work-counts" data-testid="team-work-counts">
                 {phaseSummary.split(' · ').map((part, index) => (
@@ -174,9 +176,9 @@ export function TeamListView({
             className="team-view-toggle-btn"
             data-testid="team-view-toggle"
             onClick={onSwitchToCanvasView}
-            title="Team Canvasに切り替え"
+            title="キャンバスの表示に切り替え"
           >
-            <LayoutGrid size={14} /> Canvas表示
+            <LayoutGrid size={14} /> キャンバスで表示
           </button>
           <TeamPolicyTrigger onOpen={() => setPolicyOpen(true)} />
           <TeamRetainedWorktreesTrigger
@@ -197,18 +199,18 @@ export function TeamListView({
       </header>
       {loadFailed && (
         <p className="sys-notice team-stale-notice" role="alert" data-testid="team-stale-notice">
-          Teamの更新を受信できません。Chatに戻って開き直してください
+          Teamの更新を受信できません。会話に戻って開き直してください
         </p>
       )}
       <div className="team-limit-banner">
         <TeamLimitTotalNotice taskId={task.id} team={detail} />
       </div>
       <div aria-live="polite" className="visually-hidden">
-        {`Team status: ${detail.team.state}, workers ${currentWorkerCount}${phaseSummary === null ? '' : `, ${phaseSummary}`}`}
+        {`Teamの状態: ${teamStateLabel(detail.team.state)}、${teamHeadcountText(detail)}${phaseSummary === null ? '' : `、${phaseSummary}`}`}
       </div>
 
       <div className="tlv-body">
-        <ul className="tlv-workers" aria-label="Worker一覧">
+        <ul className="tlv-workers" aria-label="担当の一覧">
           {workers.map((worker) => {
             const canStop =
               !stoppingAll &&
@@ -237,7 +239,7 @@ export function TeamListView({
                 data-parent-agent-id={parentAgentOf(worker, allWorkers)?.id ?? ''}
                 id={`team-agent-${worker.id}`}
                 tabIndex={-1}
-                aria-label={`Worker ${worker.role} · ${statusLabel}`}
+                aria-label={`担当 ${worker.role} · ${statusLabel}`}
               >
                 <div className="tlv-worker-heading">
                   <div>
@@ -340,7 +342,7 @@ export function TeamListView({
                       </span>
                     </p>
                     <p className="team-exec-row" data-testid="team-worker-model-connection">
-                      <span className="team-exec-key">Connection</span>
+                      <span className="team-exec-key">接続先</span>
                       <span className="team-exec-value team-exec-instruction">
                         {model.connectionLabel}
                       </span>
@@ -389,15 +391,15 @@ export function TeamListView({
                 ) : (
                   <dl className="tlv-usage">
                     <div>
-                      <dt>Tokens</dt>
+                      <dt>トークン</dt>
                       <dd>{worker.usage.tokens}</dd>
                     </div>
                     <div>
                       <dt>時間</dt>
-                      <dd>{worker.usage.timeMs}ms</dd>
+                      <dd>{durationText(worker.usage.timeMs)}</dd>
                     </div>
                     <div>
-                      <dt>Tools</dt>
+                      <dt>道具の回数</dt>
                       <dd>{worker.usage.toolCalls}</dd>
                     </div>
                   </dl>
@@ -432,12 +434,12 @@ export function TeamListView({
             );
           })}
           {currentWorkerCount === 0 && (
-            <li className="tlv-empty">Leaderに依頼すると、必要に応じてWorkerを雇用します</li>
+            <li className="tlv-empty">まとめ役に依頼すると、必要に応じて担当を雇います</li>
           )}
         </ul>
 
         <div className="tlv-timeline">
-          <h3>Message timeline</h3>
+          <h3>やり取りの記録</h3>
           {detail.messages.length === 0 ? (
             <p className="tlv-empty">まだ通信はありません。</p>
           ) : (
@@ -453,7 +455,8 @@ export function TeamListView({
                   </button>
                   <p>{messageText(message)}</p>
                   <small>
-                    {message.deliveryState ?? message.state} · attempt {message.attempt}
+                    {DELIVERY_LABELS[message.deliveryState ?? message.state]} · {message.attempt}
+                    回目
                   </small>
                 </li>
               ))}
@@ -481,6 +484,26 @@ export function TeamListView({
   );
 }
 
+const DELIVERY_LABELS: Readonly<
+  Record<NonNullable<TeamMessageSummary['deliveryState']> | TeamMessageSummary['state'], string>
+> = {
+  created: '送る前',
+  persisted: '送る前',
+  dispatching: '送信中',
+  dispatched: '送信中',
+  delivered: '届いた',
+  acknowledged: '受け取り済み',
+  acked: '受け取り済み',
+  timedOut: '時間切れ',
+  failed: '失敗',
+};
+
+function durationText(ms: number): string {
+  const seconds = Math.floor(ms / 1_000);
+  const minutes = Math.floor(seconds / 60);
+  return minutes > 0 ? `${minutes}分${seconds % 60}秒` : `${seconds}秒`;
+}
+
 function statusDotClass(state: WorkerSummary['state']): string {
   if (state === 'ready' || state === 'waiting') return 'ready';
   if (state === 'busy' || state === 'spawning' || state === 'invited') return 'busy';
@@ -498,8 +521,8 @@ function agentLabel(
   team: { leaderAgentId: string },
   workers: readonly { id: string; role: string }[],
 ): string {
-  if (kind === 'leader' || agentId === team.leaderAgentId) return 'Leader';
-  return workers.find((w) => w.id === agentId)?.role ?? 'Worker';
+  if (kind === 'leader' || agentId === team.leaderAgentId) return 'まとめ役';
+  return workers.find((w) => w.id === agentId)?.role ?? '担当';
 }
 
 // Worker report messages are structured envelopes; unwrap `{summary}` when present (mirrors

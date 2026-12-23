@@ -93,7 +93,7 @@ describe('workerGlance', () => {
   it('names the state in words and says what an idle Worker is waiting for', () => {
     expect(workerGlance(idle, [])).toEqual({
       state: '待機中',
-      line: 'Leaderからの依頼を待っています',
+      line: 'まとめ役からの依頼を待っています',
     });
     expect(workerGlance({ ...idle, state: 'done' }, [])).toEqual({ state: '完了', line: '' });
     expect(workerGlance({ ...idle, state: 'stopped' }, []).state).toBe('停止済み');
