@@ -29,6 +29,7 @@ import {
   SqlitePersistenceClient,
   type ApprovalRequestInput,
   type TeamExecutionIsolationRecord,
+  type TeamTaskRecord,
 } from './persistence';
 import { RetiredManagedLocalError } from './retired-managed-local';
 import { ApprovalCoordinator } from './approval-coordinator';
@@ -4510,6 +4511,114 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
       },
     );
 
+    type TaskStatus = TeamTaskRecord['status'];
+    const oldTaskOutcomes = {
+      created: ['canceled', 'canceled'],
+      assigned: ['canceled', 'canceled'],
+      running: ['blocked', 'canceled'],
+      waiting: ['canceled', 'canceled'],
+      blocked: ['canceled', 'canceled'],
+      completed: ['completed', 'completed'],
+      failed: ['failed', 'failed'],
+      canceled: ['canceled', 'canceled'],
+    } satisfies Record<TaskStatus, [paused: TaskStatus, retired: TaskStatus]>;
+
+    describe.each(Object.entries(oldTaskOutcomes))(
+      'old Graph TeamTask in %s',
+      (status, [paused, retired]) => {
+        let f: ReturnType<typeof fixture>;
+        let missionId: string;
+        let executionId: string;
+        let taskId: string;
+
+        beforeEach(() => {
+          f = fixture();
+          const mission = f.persistence.createGraphTeamMission(f.input);
+          missionId = mission.id;
+          executionId = mission.steps[0]!.executionId;
+          taskId = f.persistence.getTeamExecutionDispatch(executionId).teamTaskId;
+        });
+        afterEach(() => f.persistence.close());
+
+        // Seed each persisted state independently of the Attempt, including pre-assignment.
+        function seedOldTask() {
+          const db = new Database(f.path);
+          try {
+            db.prepare('UPDATE team_tasks SET status = ? WHERE id = ?').run(status, taskId);
+          } finally {
+            db.close();
+          }
+        }
+
+        function start(reason: 'initial' | 'manual_resume' = 'initial') {
+          return f.persistence.beginGraphAttempt({
+            missionId,
+            stepKey: 'a',
+            generation: 1,
+            reservationId: reserve(f, missionId).id,
+            reason,
+            now,
+          });
+        }
+
+        function interrupt({ attempt, reservation }: ReturnType<typeof start>) {
+          f.persistence.transitionTeamAttempt({ attemptId: attempt.id, to: 'running', now });
+          f.persistence.interruptGraphStep({
+            missionId,
+            stepKey: 'a',
+            generation: 1,
+            reservationId: reservation.id,
+            attemptId: attempt.id,
+            outcome: 'failed',
+            reason: 'runtime_failure',
+            confirmation: { kind: 'attempt-stopped', attemptId: attempt.id },
+            now,
+          });
+        }
+
+        it('handles interruption', () => {
+          seedOldTask();
+          interrupt(start());
+          expect(f.persistence.getTeamTask(taskId).status).toBe(paused);
+        });
+
+        it.each(['undispatched', 'created', 'running'])('recovers on restart (%s)', (phase) => {
+          if (phase !== 'undispatched') {
+            const { attempt } = start();
+            if (phase === 'running')
+              f.persistence.transitionTeamAttempt({ attemptId: attempt.id, to: 'running', now });
+          }
+          seedOldTask();
+          f.persistence.recoverInterruptedTeamExecutions(now);
+          expect(f.persistence.getTeamExecution(executionId).state).toBe('waiting_resume');
+          expect(f.persistence.getTeamTask(taskId).status).toBe(paused);
+        });
+
+        it('retires the old request on manual resume and assigns a new one', () => {
+          f.persistence.transitionTeamExecution({ executionId, to: 'waiting_resume', now });
+          seedOldTask();
+          start('manual_resume');
+          const latest = f.persistence.getTeamExecutionDispatch(executionId);
+          expect(latest.teamTaskId).not.toBe(taskId);
+          expect(f.persistence.getTeamTask(latest.teamTaskId).status).toBe('assigned');
+          expect(f.persistence.getTeamDelivery(latest.messageId)?.state).toBe('persisted');
+          expect(f.persistence.getTeamTask(taskId).status).toBe(retired);
+        });
+
+        it('checks both the old and latest requests on final cancellation', () => {
+          f.persistence.transitionTeamExecution({ executionId, to: 'waiting_resume', now });
+          const resumed = start('manual_resume');
+          const latest = f.persistence.getTeamExecutionDispatch(executionId);
+          f.persistence.transitionTeamTask(latest.teamTaskId, 'running', now);
+          interrupt(resumed);
+          seedOldTask();
+          f.persistence.cancelQueuedTeamExecution(executionId, now);
+          expect(f.persistence.getTeamTask(taskId).status).toBe(retired);
+          expect(f.persistence.getTeamTask(latest.teamTaskId).status).toBe('canceled');
+        });
+      },
+    );
+
     it.each([true, false])('pauses only the failed branch, with stop confirmed=%s', (stopped) => {
       const f = fixture(undefined, false, ['a', 'b', 'c']);
       const plan = structuredClone(f.plan);
@@ -4598,6 +4707,7 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
         now,
       });
       expect(resumed.attempt.id).not.toBe(a.attempt.id);
+      expect(f.persistence.getTeamTask(a.dispatch.teamTaskId).status).toBe('canceled');
       expect(() => f.persistence.interruptGraphStep(interruption)).toThrow('owner mismatch');
       expect(
         f.persistence.listGraphResourceReservations(mission.id).find((row) => row.id === held.id)

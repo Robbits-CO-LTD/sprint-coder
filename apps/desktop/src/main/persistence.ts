@@ -11922,11 +11922,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
         const task = this.db
           .prepare('SELECT id FROM team_tasks WHERE message_id = ?')
           .get(message.id) as { id: string } | undefined;
-        if (task !== undefined) {
-          const currentTask = this.getTeamTask(task.id);
-          if (!['completed', 'failed', 'canceled'].includes(currentTask.status))
-            this.transitionTeamTask(task.id, 'canceled', now);
-        }
+        if (task !== undefined) this.settleDispatchTask(task.id, 'cancel', now);
       }
       return canceled;
     })();
@@ -12747,6 +12743,8 @@ export class SqlitePersistenceClient implements PersistenceClient {
       this.transitionTeamMissionWithAdmission(graph.missionId, 'running', input.now, true);
       if (resuming) {
         const dispatch = this.getTeamExecutionDispatch(execution.id);
+        // 再開は新しい依頼に置き換える。旧 blocked も最終取消と同じく canceled にして履歴に残す。
+        this.settleDispatchTask(dispatch.teamTaskId, 'cancel', input.now);
         const message = this.createTeamMessage({
           teamId: execution.teamId,
           sourceAgentId: execution.createdByAgentId,
@@ -13264,7 +13262,6 @@ export class SqlitePersistenceClient implements PersistenceClient {
         throw new Error('Graph interruption owner mismatch');
       this.readGraphResourceReservation(reservation);
       const dispatch = this.getTeamExecutionDispatch(execution.id);
-      const task = this.getTeamTask(dispatch.teamTaskId);
       this.transitionTeamAttempt({
         attemptId: attempt.id,
         to:
@@ -13282,9 +13279,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
         { executionId: execution.id, to: 'waiting_resume', now: input.now },
         true,
       );
-      if (task.status === 'running') this.transitionTeamTask(task.id, 'blocked', input.now);
-      else if (['pending', 'assigned', 'accepted'].includes(task.status))
-        this.transitionTeamTask(task.id, 'canceled', input.now);
+      this.settleDispatchTask(dispatch.teamTaskId, 'interrupt', input.now);
       if (input.confirmation.kind === 'attempt-stopped')
         this.releaseGraphResources({
           reservationId: reservation.id,
@@ -14641,10 +14636,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
           this.transitionTeamExecution({ executionId: execution.id, to: 'waiting_resume', now });
         this.parkTeamMissionForResume(execution.id, now);
         const dispatch = this.getTeamExecutionDispatch(execution.id);
-        const task = this.getTeamTask(dispatch.teamTaskId);
-        if (task.status === 'running') this.transitionTeamTask(task.id, 'blocked', now);
-        else if (['created', 'assigned', 'waiting', 'blocked'].includes(task.status))
-          this.transitionTeamTask(task.id, 'canceled', now);
+        this.settleDispatchTask(dispatch.teamTaskId, 'interrupt', now);
       }
       // A graph step that was agreed but never dispatched owns no Attempt, so the query above
       // cannot see it: `queueGraphStep` moves a step to `queued` on its own and only
@@ -14672,10 +14664,8 @@ export class SqlitePersistenceClient implements PersistenceClient {
         undispatchedParked += 1;
         this.transitionTeamExecution({ executionId: undispatched.id, to: 'waiting_resume', now });
         this.parkTeamMissionForResume(undispatched.id, now);
-        const task = this.getTeamTask(this.getTeamExecutionDispatch(undispatched.id).teamTaskId);
-        // A manual resume mints its own message/task/delivery, so the undelivered one retires here.
-        if (['created', 'assigned', 'waiting', 'blocked'].includes(task.status))
-          this.transitionTeamTask(task.id, 'canceled', now);
+        const dispatch = this.getTeamExecutionDispatch(undispatched.id);
+        this.settleDispatchTask(dispatch.teamTaskId, 'interrupt', now);
       }
       const running = this.db
         .prepare(
@@ -14729,8 +14719,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
           this.transitionTeamExecution({ executionId: execution.id, to: 'waiting_resume', now });
           this.parkTeamMissionForResume(execution.id, now);
           const dispatch = this.getTeamExecutionDispatch(execution.id);
-          if (this.getTeamTask(dispatch.teamTaskId).status === 'running')
-            this.transitionTeamTask(dispatch.teamTaskId, 'blocked', now);
+          this.settleDispatchTask(dispatch.teamTaskId, 'interrupt', now);
           continue;
         }
         const writable = execution.accessMode === 'workspace-write';
@@ -15105,6 +15094,14 @@ export class SqlitePersistenceClient implements PersistenceClient {
         input.now,
       );
     return this.getTeamTask(id);
+  }
+
+  private settleDispatchTask(taskId: string, action: 'interrupt' | 'cancel', now: string): void {
+    const { status } = this.getTeamTask(taskId);
+    if (action === 'interrupt' && status === 'running')
+      this.transitionTeamTask(taskId, 'blocked', now);
+    else if (teamTaskTransitions[status].includes('canceled'))
+      this.transitionTeamTask(taskId, 'canceled', now);
   }
 
   transitionTeamTask(
