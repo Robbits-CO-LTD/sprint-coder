@@ -10,6 +10,21 @@ import {
 } from './team-tools';
 
 describe('自動の続きの文', () => {
+  it('通常の失敗と同じ行で、利用者が止めた相手だけを頼み直さないよう伝える', () => {
+    const text = teamAutoContinueGuidance([], 0, [], [], undefined, [
+      { id: 'w', waitsFor: 'b', endedAs: 'failed', stoppedIds: ['a', 'c'] },
+      { id: 'x', waitsFor: 'd', endedAs: 'canceled', stoppedByUser: true },
+      { id: 'y', waitsFor: 'e', endedAs: 'failed' },
+    ]);
+    expect(text.split('\n')).toEqual(
+      expect.arrayContaining([
+        '- w: 待っていた b が failed（利用者が止めた a、c は頼み直さない）',
+        '- x: 待っていた d が canceled（利用者が止めた作業。頼み直さない）',
+        '- y: 待っていた e が failed',
+      ]),
+    );
+  });
+
   it('10. 固定文は、担当の採用を必須にする依頼にも、Skill の取り込みにも当たらない', () => {
     expect(requiresTeamWorkersInput(TEAM_AUTO_CONTINUE_REQUEST)).toBe(false);
     expect(isTeamScenarioInput(TEAM_AUTO_CONTINUE_REQUEST)).toBe(false);
