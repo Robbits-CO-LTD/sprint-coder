@@ -262,10 +262,18 @@ it('shows the Team stop stage and a next action without blaming the CLI', async 
       details!.setAttribute('open', '');
       await vi.waitFor(() => expect(getFailureDiagnostic).toHaveBeenCalledOnce());
     });
-    expect(container.textContent).toContain('Worker');
+    expect(container.textContent).toContain('Teamの担当が作成されませんでした。');
     expect(container.textContent).toContain('割り当て');
     expect(container.textContent).not.toContain('CLIの動作');
   });
+});
+
+it('names the 担当 when checking the workspace stopped its creation', async () => {
+  useAppStore.setState({
+    messagesByTask: { 'task-1': [message({ id: 'a', turnId: 'first' })] },
+    turnFailuresByTask: { 'task-1': { first: 'team_workspace_unavailable' } },
+  });
+  expect(await render()).toContain('作業フォルダーの確認で担当の作成が止まりました。');
 });
 
 it('distinguishes a recorded failure with unknown cause from a missing record', async () => {

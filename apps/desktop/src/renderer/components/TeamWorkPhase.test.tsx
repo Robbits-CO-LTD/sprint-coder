@@ -491,7 +491,7 @@ it('says on the Canvas card, in the List and on the status line that a Worker ha
   const text = '6分間、新しい反応がありません。待つことも、解雇して止めることもできます。';
   expect(notices()).toEqual([text, text]);
   expect(onStatusLine()).toBe(
-    'Worker「担当」から6分間、新しい反応がありません。待つことも、Team画面で止めることもできます。',
+    '担当「担当」から6分間、新しい反応がありません。待つことも、Team画面で止めることもできます。',
   );
 
   await show();

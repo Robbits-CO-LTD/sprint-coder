@@ -47,10 +47,10 @@ export function quietWorkerText(minutes: number): string {
 
 /** About a silent Worker, said away from its card. `stopHere`: 止めるボタンを同じ知らせに添える時。 */
 export function quietWorkerElsewhereText(role: string, minutes: number, stopHere = false): string {
-  return `Worker「${role}」から${quietSinceText(minutes)}待つことも、${stopHere ? '解雇して' : 'Team画面で'}止めることもできます。`;
+  return `担当「${role}」から${quietSinceText(minutes)}待つことも、${stopHere ? '解雇して' : 'Team画面で'}止めることもできます。`;
 }
 
 export const QUIET_TURN_ANNOUNCEMENT =
   '新しい反応がしばらくありません。待つことも、停止することもできます。';
 export const QUIET_WORKER_ANNOUNCEMENT =
-  'Workerから新しい反応がしばらくありません。待つことも、Team画面で止めることもできます。';
+  '担当から新しい反応がしばらくありません。待つことも、Team画面で止めることもできます。';

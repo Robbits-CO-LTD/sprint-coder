@@ -13,9 +13,9 @@ export const TURN_FAILURE_TEXT: Record<TurnFailureReason, string> = {
   cli_stop_unconfirmed:
     'CLIが止まったか確認できませんでした。アプリを再起動してから、もう一度お試しください。',
   team_workers_missing:
-    'TeamのWorkerが作成されませんでした。割り当てに必要なコマンドの結果とモデルの選択を確認してください。',
+    'Teamの担当が作成されませんでした。割り当てに必要なコマンドの結果とモデルの選択を確認してください。',
   team_workspace_unavailable:
-    '作業フォルダーの確認でWorkerの作成が止まりました。プロジェクトの作業フォルダーと権限を確認してください。',
+    '作業フォルダーの確認で担当の作成が止まりました。プロジェクトの作業フォルダーと権限を確認してください。',
   team_skill_unavailable:
     'Teamの起動に必要なSkillを準備できませんでした。アプリを再起動してください。',
   team_mcp_unavailable:

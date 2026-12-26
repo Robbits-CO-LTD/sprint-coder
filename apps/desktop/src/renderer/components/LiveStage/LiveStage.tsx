@@ -1568,10 +1568,8 @@ function FileGroups({
         <p className="ls-more">
           ほか 担当 {hidden.length}（ファイル{' '}
           {amountText(
-            hidden.reduce(
-              (sum, { files, unnamed }) => sum + files.length + (unnamed?.count ?? 0),
-              0,
-            ),
+            distinctFiles(hidden.flatMap(({ files }) => files)) +
+              hidden.reduce((sum, { unnamed }) => sum + (unnamed?.count ?? 0), 0),
             hidden.some(({ unnamed }) => unnamed?.atLeast === true),
             '件',
           )}
