@@ -205,6 +205,62 @@ describe('secret redactor', () => {
   const JWT = `eyJ${'h'.repeat(20)}.${'p'.repeat(30)}.${'s'.repeat(30)}`;
   const KEY = '-----BEGIN RSA PRIVATE KEY-----\nMIIEsynthetic\n-----END RSA PRIVATE KEY-----';
 
+  it('masks quoted credential names without changing the JSON around the value', () => {
+    for (const name of [
+      'token',
+      'secret',
+      'password',
+      'access_token',
+      'api_key',
+      'apiKey',
+      'client_secret',
+      'refreshToken',
+      'authToken',
+      'private_key',
+      'cookie',
+      'AWS_SECRET_ACCESS_KEY',
+    ]) {
+      const input = JSON.stringify({ [name]: 'a "b", c\\', count: 12 });
+      const expected = JSON.stringify({ [name]: '[REDACTED]', count: 12 });
+      expect(redactSecrets(input, false)).toBe(input);
+      expect(redactSecrets(input)).toBe(expected);
+      expect(bytes(input)).toBe(expected);
+    }
+  });
+
+  it.each([
+    ['{"token": "x", "secret":"y"}', '{"token": "[REDACTED]", "secret":"[REDACTED]"}'],
+    ["{'token': 'a \\'b c'}", "{'token': '[REDACTED]'}"],
+    ['"token" = "value"', '"token" = "[REDACTED]"'],
+    ['"apiKey"\r\n :\n "a b"', '"apiKey"\r\n :\n "[REDACTED]"'],
+    [JSON.stringify('{"token":"a\\"b"}'), JSON.stringify('{"token":"[REDACTED]"}')],
+    ['token: "a b"', 'token:[REDACTED]'],
+  ])('masks a string field at every split (%#)', (input, expected) => {
+    expect(redactSecrets(input)).toBe(expected);
+    for (let at = 1; at < input.length; at += 1)
+      expect(stream([input.slice(0, at), input.slice(at)])).toBe(expected);
+    expect(bytes(input)).toBe(expected);
+  });
+
+  it('leaves non-string and empty fields, other names and prose alone', () => {
+    const input =
+      '{"token":12345,"password":false,"secret":null,"apiKey":true,"authToken":"",' +
+      '"tokens":12,"mytoken":"example","message":"the token bucket"}';
+    expect(redactSecrets(input)).toBe(input);
+    expect(bytes(input)).toBe(input);
+  });
+
+  it('keeps the quotes and the next field when a string exceeds the carry', () => {
+    const value = 'a'.repeat(5_000) + '" b, ' + 'c'.repeat(5_000) + '\\';
+    for (const encode of [(s: string) => s, (s: string) => JSON.stringify(s)]) {
+      const input = encode(JSON.stringify({ client_secret: value, other: 'ok' }));
+      const expected = encode(JSON.stringify({ client_secret: '[REDACTED]', other: 'ok' }));
+      expect(redactSecrets(input)).toBe(expected);
+      expect(stream([input])).toBe(expected);
+      expect(bytes(input)).toBe(expected);
+    }
+  });
+
   it('redacts a private key whose last newline is missing or comes later', () => {
     for (const input of [KEY, `before\n${KEY}`, `${KEY}\n${KEY}`, `${KEY} tail`]) {
       const whole = redactSecrets(input);
@@ -228,6 +284,8 @@ describe('secret redactor', () => {
   });
 
   it.each([
+    ['a quoted field', '"client_secret" : "abc def ghi"'],
+    ['an escaped field', JSON.stringify('{"token":"abc def ghi"}')],
     ['a provider token', 'sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'],
     ['a bearer token', 'Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'],
     ['a JWT', JWT],
@@ -571,6 +629,33 @@ describe('secret redactor', () => {
         at = next;
       }
       expect(stream(chunks)).not.toMatch(/Zq7|7Zq|q7Z/);
+    }
+  });
+
+  it('agrees with the original JWT rule on segment lengths, boundaries and overlapping starts', () => {
+    const original = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+    const parts = ['', 'a'.repeat(7), 'a'.repeat(8), 'eyJ-'.repeat(4), '--------', 'a_b-1234-'];
+    for (const prefix of ['', '_', '-', 'x', 'eyJ-', 'eyJ-'.repeat(5)]) {
+      for (const header of parts) {
+        for (const payload of parts) {
+          for (const signature of parts) {
+            const input = [' ', '-', '_', '.']
+              .map((gap) => `${prefix}eyJ${header}.${payload}.${signature}${gap}${JWT}`)
+              .join(' ');
+            expect(redactSecrets(input)).toBe(input.replace(original, '[REDACTED_JWT]'));
+          }
+        }
+      }
+    }
+  });
+
+  it('scans 500 KB of repeated JWT starts in under a second, even with a partial tail', () => {
+    for (const tail of ['', '.aaaaaaaa', '.aaaaaaaa.aaaaaaa', '.aaaaaaaa.aaaaaaaa']) {
+      const input = 'eyJ-'.repeat(125_000) + tail;
+      const start = performance.now();
+      const result = redactSecrets(input);
+      expect(performance.now() - start).toBeLessThan(1_000);
+      expect(result).toBe(tail === '.aaaaaaaa.aaaaaaaa' ? '[REDACTED_JWT]' : input);
     }
   });
 

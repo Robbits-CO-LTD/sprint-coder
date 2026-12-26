@@ -26,6 +26,8 @@ const PRIVATE_KEY_BLOCK =
 const COMPOUND = 'api[_-]?key|(?:access|auth)[_-]?token|password|passwd';
 const COMPOUND_FIELD = `${COMPOUND}|refresh[_-]?token|client[_-]?secret|private[_-]?key|cookie`;
 const WHOLE = 'token|secret|(?:aws[_-]?)?(?:access[_-]?key[_-]?id|secret[_-]?access[_-]?key)';
+const FIELD_NAME = `(?:${COMPOUND_FIELD}|${WHOLE})`;
+const QUOTED_NAME = `(?:"${FIELD_NAME}"|'${FIELD_NAME}'|\\\\"${FIELD_NAME}\\\\")`;
 // In source text `\n` before a name is a line break, not a letter of it.
 export const CREDENTIAL_NAME = `(?:(?:(?<![a-z0-9])|(?<=\\\\[nrt]))(?:${WHOLE})|${COMPOUND_FIELD})`;
 const QUOTED = `"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'`;
@@ -43,7 +45,7 @@ const HIDDEN_NAME = new RegExp(
 // A later line that begins with an assignment or an entry of its own is not the value of an open
 // name: taken for one, its name would be hidden and its value shown.
 const STARTS_ANOTHER = new RegExp(
-  `^\\s*(?:(?:export\\s+)?(?:[a-z0-9_.-]{0,64}[_.-])?(?:${COMPOUND}|${WHOLE})["']?\\s*[:=]|(?:Bearer|login)\\s)`,
+  `^\\s*(?:(?:${QUOTED_NAME}|(?:export\\s+)?(?:[a-z0-9_.-]{0,64}[_.-])?(?:${COMPOUND}|${WHOLE})["']?)\\s*[:=]|(?:Bearer|login)\\s)`,
   'i',
 );
 /** The names that a file or a send is also checked for, with a quoted name as in JSON. */
@@ -62,7 +64,7 @@ const OPEN_NETRC_ENTRY =
 // A name's value may be on a later line. This matches text, with its whitespace collapsed, that ends
 // between the two.
 const OPEN_LABEL = new RegExp(
-  `(?:(?<![a-z0-9])(?:${COMPOUND}|${WHOLE})(?: | ?[:=] ?)|\\bBearer )$`,
+  `(?:(?:${QUOTED_NAME}|(?<![a-z0-9])(?:${COMPOUND}|${WHOLE}))(?: | ?[:=] ?)|\\bBearer )$`,
   'i',
 );
 
@@ -70,8 +72,10 @@ const OPEN_LABEL = new RegExp(
 type SecretShape = {
   pattern: RegExp;
   mark: string;
-  /** Where a secret too long to hold ends. One with no `end` cannot be that long. */
+  /** Where a secret too long to hold ends. Group 1, if present, is an incomplete escape to keep. */
   end?: RegExp;
+  /** Skip the opening delimiter before looking for the end. */
+  openingLength?: number;
   /** What of the dropped text is kept, for an `end` that may be split. */
   keep?: RegExp;
   /**
@@ -93,6 +97,22 @@ const runEnd = (other: string, takes: RegExp | undefined = /^login/i) => ({
 });
 type Cut = { at: number; secret?: SecretShape | undefined };
 const LABEL = `((?<![a-z0-9])(?:${COMPOUND}|${WHOLE})\\s*[:=]\\s*)`;
+// Only string values of quoted names are masked. Keep both delimiters, including when the JSON
+// itself was stringified: then \" closes the value, \\\" is data and four backslashes are data.
+const QUOTED_FIELDS: readonly SecretShape[] = ['"', "'", '\\"'].map((quote) => {
+  const escaped = quote.length === 2;
+  const delimiter = escaped ? '\\\\"' : quote;
+  const unit = escaped
+    ? /(?:[^\\"]|\\{4}|\\{3}"|\\{1,3}[^\\"])/.source
+    : `(?:\\\\[\\s\\S]|[^${quote}\\\\])`;
+  const value = `${unit}*(?:${delimiter}|(\\\\{0,${escaped ? 3 : 1}}$))`;
+  return {
+    pattern: new RegExp(`(${QUOTED_NAME}\\s*[:=]\\s*)${delimiter}(?!${delimiter})${value}`, 'gi'),
+    mark: `${quote}[REDACTED]${quote}`,
+    openingLength: quote.length,
+    end: new RegExp(`^${value}`),
+  };
+});
 const NETRC_SHAPE: SecretShape = {
   pattern: /(\blogin\s+\S+\s+password\s+)\S+/gi,
   mark: '[REDACTED]',
@@ -123,6 +143,7 @@ const JWT_SHAPE: SecretShape = {
 };
 // Of two that begin at the same place, the first here says where the secret ends.
 const SECRET_SHAPES: readonly SecretShape[] = [
+  ...QUOTED_FIELDS,
   {
     pattern: new RegExp(
       `()${PRIVATE_KEY_BEGIN.source}[\\s\\S]*?(?:${PRIVATE_KEY_END.source}|($))`,
@@ -182,6 +203,10 @@ class Redactor implements StreamingSecretRedactor {
     for (;;) {
       if (this.dropping !== undefined) {
         const end = this.dropping.end?.exec(this.pending);
+        if (end?.[1] !== undefined) {
+          this.pending = end[1];
+          return output;
+        }
         if (end == null) {
           const { keep, namesNext } = this.dropping;
           this.pending =
@@ -203,7 +228,7 @@ class Redactor implements StreamingSecretRedactor {
       } else if (secret?.end !== undefined && this.pending.length > CARRY_CHARACTERS) {
         this.dropping = secret;
         // Without its first character, an opening quote is not taken for the closing one.
-        this.pending = this.pending.slice(1);
+        this.pending = this.pending.slice(secret.openingLength ?? 1);
       } else return output;
     }
   }
@@ -358,8 +383,12 @@ function lastPrivateKeyEnd(input: string): number {
 export function redactSecrets(input: string, labels = true): string {
   // No key is closed after the last end, and each beginning there would be read to the end of the text.
   const closed = lastPrivateKeyEnd(input);
+  let text = `${input.slice(0, closed).replace(PRIVATE_KEY_BLOCK, '[REDACTED_PRIVATE_KEY]')}${input.slice(closed)}`;
+  if (labels) {
+    for (const { pattern, mark } of QUOTED_FIELDS) text = text.replace(pattern, `$1${mark}`);
+  }
   return (
-    `${input.slice(0, closed).replace(PRIVATE_KEY_BLOCK, '[REDACTED_PRIVATE_KEY]')}${input.slice(closed)}`
+    text
       .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, 'Bearer [REDACTED]')
       // AWS long-term/temporary access key IDs are self-identifying by prefix and fixed length,
       // so this catches one embedded inline in output with no surrounding `KEY=` label at all.
@@ -380,7 +409,11 @@ export function redactSecrets(input: string, labels = true): string {
       .replace(NETRC_PASSWORD, '$1[REDACTED]')
       // A bare JWT (three dot-separated base64url segments, header starting `eyJ`) can appear
       // without any `token=`/`Authorization:` label at all (e.g. a cookie value, a URL fragment).
-      .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
+      // Consume even a failed header once: a later -eyJ in the same run has the same dots and tail.
+      .replace(
+        /\beyJ[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b)?/g,
+        (match: string, tail?: string) => (tail === undefined ? match : '[REDACTED_JWT]'),
+      )
       .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '[REDACTED_SLACK_TOKEN]')
       .replace(/\bglpat-[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_GITLAB_TOKEN]')
       .replace(
