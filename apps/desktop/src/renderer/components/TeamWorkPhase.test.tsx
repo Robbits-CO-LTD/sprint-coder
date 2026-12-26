@@ -188,7 +188,11 @@ describe.each(['canvas', 'list'] as const)('%s work phase projection', (view) =>
   it('keeps direct work visible when the only persisted execution is terminal history', () => {
     const row = execution('completed');
     row.state = 'completed';
-    useAppStore.setState({ teamByTask: { [task.id]: detail(row) } });
+    const team = detail(row);
+    team.workers = [
+      { ...worker, currentActivity: 'Claude tool call started (mcp__managed__run_tests)' },
+    ];
+    useAppStore.setState({ teamByTask: { [task.id]: team } });
     act(() =>
       root.render(
         view === 'list' ? (
@@ -206,6 +210,9 @@ describe.each(['canvas', 'list'] as const)('%s work phase projection', (view) =>
     );
     const card = container.querySelector('[data-testid="team-worker"]')!;
     expect(card.querySelector('.team-status')?.textContent).toBe('作業中');
+    expect(
+      card.querySelector(view === 'canvas' ? '.w-run-detail' : '.tlv-activity')?.textContent,
+    ).toBe(view === 'canvas' ? 'run_tests' : '現在: run_tests');
     if (view === 'canvas')
       expect(card.querySelector('.w-glance-state')?.textContent).toBe('思考中');
     expect(container.querySelector('[data-testid="team-work-counts"]')?.textContent).toContain(
