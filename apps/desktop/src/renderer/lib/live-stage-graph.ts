@@ -25,6 +25,7 @@ import {
   executionWorkPhase,
   isTerminalExecutionState,
   latestExecutionForWorker,
+  primaryExecutionWait,
   type TeamQueueReason,
 } from './team-execution-display';
 import { finalReportText } from './worker-thread';
@@ -126,9 +127,9 @@ export type StageGraphNode = {
   queueReason: StageQueueReason | null;
   /**
    * Set on a planned job that cannot begin as the plan stands: a job it waits for, or one further
-   * back, ended this way without completing (`blockedExecutions`). It is still `queued` on record.
+   * back, ended this way without completing. The record may omit how it ended.
    */
-  blockedBy: BlockedBy | null;
+  blockedBy: BlockedBy | 'unknown' | null;
   resume: StageNodeResume | null;
   executionIds: string[];
   artifact: LiveStageArtifact | null;
@@ -385,7 +386,7 @@ export function buildStageGraph(
             : null,
         assignedAt: epoch(current?.request.createdAt ?? latest?.assignedAt),
         line: partialLine(current) ?? base.line,
-        queueReason: latest === null ? null : queueReasonOf(latest, state),
+        ...(latest === null ? {} : stageWaitOf(latest, state)),
         resume: state === 'resume' && latest !== null ? resumeOf(latest, undefined) : null,
         executionIds: own.map(({ id }) => id),
       });
@@ -590,9 +591,7 @@ export function buildStageGraph(
     for (const execution of executions) {
       const target = known.get(jobId(execution.id));
       if (target === undefined) continue;
-      for (const { executionId, kind, reason, state } of execution.dependsOn ?? []) {
-        if (kind !== 'order' && state === 'waiting' && target.state === 'queued')
-          target.waitReason = 'dependencies';
+      for (const { executionId, kind, reason } of execution.dependsOn ?? []) {
         const from = known.get(jobId(executionId));
         if (from === undefined) {
           lines.skip('after', execution.id, 'unknown-end');
@@ -784,8 +783,7 @@ function jobNode(
           ? laneFiles(stage, lane.id, true)
           : null,
     waitReason: planned?.step.graph?.waitReason ?? null,
-    queueReason: queueReasonOf(execution, known.state),
-    blockedBy: known.state === 'queued' ? known.blockedBy : null,
+    ...stageWaitOf(execution, known.state, known.blockedBy),
     resume: known.state === 'resume' ? resumeOf(execution, planned) : null,
     executionIds: [execution.id],
   });
@@ -883,17 +881,27 @@ function resumeHow(
     : null;
 }
 
-function queueReasonOf(
+function stageWaitOf(
   execution: TeamExecutionSummary,
   state: StageNodeState | null,
-): StageQueueReason | null {
-  if (state !== 'queued') return null;
-  if (execution.waitingForResource !== undefined)
-    return `exclusive:${execution.waitingForResource}`;
-  if (execution.waitingForWorker === true) return 'same-worker';
-  if (execution.state === 'waiting_rate_limit') return 'rate_limit';
-  if (execution.state === 'waiting_verification') return 'verification';
-  return execution.queueReason;
+  blockedBy: BlockedBy | null = null,
+): Partial<Pick<StageGraphNode, 'waitReason' | 'queueReason' | 'blockedBy'>> {
+  if (state !== 'queued') return {};
+  const wait = primaryExecutionWait(execution, blockedBy !== null);
+  switch (wait.kind) {
+    case 'blocked':
+      return { blockedBy: blockedBy ?? 'unknown' };
+    case 'dependencies':
+      return { waitReason: 'dependencies' };
+    case 'resource':
+      return { queueReason: `exclusive:${wait.resource}` };
+    case 'same-worker':
+      return { queueReason: 'same-worker' };
+    case 'queue':
+      if (execution.state === 'waiting_rate_limit') return { queueReason: 'rate_limit' };
+      if (execution.state === 'waiting_verification') return { queueReason: 'verification' };
+      return { queueReason: wait.reason };
+  }
 }
 
 /** An open approval waits for a person, however its node stood when it was asked for. */

@@ -15,6 +15,7 @@ import type {
 } from '../types/sprint-coder';
 import type { TurnRuntimeState } from '../store/task-turn-projection';
 import { buildLiveStage, LEADER_LANE_ID, type LiveStageInput } from './live-stage';
+import { describeExecution } from './team-execution-display';
 import {
   buildStageGraph,
   layoutStageGraph,
@@ -434,6 +435,43 @@ describe('buildStageGraph', () => {
     expect(at(graph, 'job:s3').waitReason).toBeNull();
   });
 
+  it('chooses the same main wait as the Team list without dropping the dependency line', () => {
+    const { executions, workers } = chain(2);
+    const before = { executionId: 's1', kind: 'artifact', reason: null, state: 'waiting' } as const;
+    const busy = { waitingForResource: 'build', waitingForWorker: true } as const;
+    const compare = (overrides: Partial<TeamExecutionSummary>, label: string) => {
+      const job = { ...executions[1]!, ...overrides };
+      const graph = graphOf(team(workers, [executions[0]!, job]));
+      expect(describeExecution(job).waitReasonLabel).toContain(label);
+      expect(lines(graph, 'after')).toEqual(['job:s1>job:s2']);
+      return at(graph, 'job:s2');
+    };
+    const limited = { ...busy, queueReason: 'budget' } as const;
+    const blocked = { ...before, state: 'blocked', endedAs: 'failed' } as const;
+    expect(compare({ ...limited, dependsOn: [blocked] }, '始められません').blockedBy).toBe(
+      'failed',
+    );
+    const unrecorded = { ...before, state: 'blocked' } as const;
+    expect(compare({ ...limited, dependsOn: [unrecorded] }, '始められません').blockedBy).toBe(
+      'unknown',
+    );
+    expect(compare({ ...limited, dependsOn: [before] }, '上限')).toMatchObject({
+      blockedBy: null,
+      waitReason: null,
+      queueReason: 'budget',
+    });
+    expect(compare({ ...busy, dependsOn: [before] }, '前の仕事').waitReason).toBe('dependencies');
+    const order = { ...before, kind: 'order' } as const;
+    expect(compare({ ...busy, dependsOn: [order] }, 'ビルド')).toMatchObject({
+      waitReason: null,
+      queueReason: 'exclusive:build',
+    });
+    expect(compare({ waitingForWorker: true, dependsOn: [order] }, '同じ担当').queueReason).toBe(
+      'same-worker',
+    );
+    expect(compare({ dependsOn: [order] }, '実行枠').queueReason).toBeNull();
+  });
+
   it('draws no order between jobs when the plan does not carry it', () => {
     const { executions, workers } = chain(3);
     const plan = mission(executions, null);
@@ -776,9 +814,8 @@ describe('buildStageGraph', () => {
         .queueReason;
     const queued = { state: 'queued', startedAt: null } as const;
     expect(reason({ ...queued, queueReason: 'budget' })).toBe('budget');
-    expect(reason({ ...queued, queueReason: 'budget', waitingForWorker: true })).toBe(
-      'same-worker',
-    );
+    expect(reason({ ...queued, queueReason: 'budget', waitingForWorker: true })).toBe('budget');
+    expect(reason({ ...queued, waitingForWorker: true })).toBe('same-worker');
     expect(reason({ state: 'waiting_rate_limit' })).toBe('rate_limit');
     expect(reason({ state: 'waiting_verification' })).toBe('verification');
     expect(reason({ state: 'running', queueReason: 'budget' })).toBeNull();
