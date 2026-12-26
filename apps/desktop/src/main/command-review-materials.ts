@@ -214,10 +214,10 @@ const QUIET = words(
 /** Each may show another folder in which the command uses Git. */
 const MAX_ROUNDS = 3;
 /**
- * All the waiting for Git of one collection. A question may take 3 s twice, so one that had to be
+ * All the waiting for Git of one collection. A question may take 10 s twice, so one that had to be
  * asked again still leaves time to compare what was read.
  */
-const MAX_COLLECT_MS = 10_000;
+const MAX_COLLECT_MS = 30_000;
 /** Options of `kubectl` and `oc` whose value is the next word. */
 const KUBE_VALUE =
   /^(?:-n|-s|-v|--(?:namespace|context|cluster|user|kubeconfig|server|token|as|as-group|as-uid|username|password|certificate-authority|client-certificate|client-key|request-timeout|cache-dir|tls-server-name|profile|profile-output|log-flush-frequency|loglevel|kuberc|as-user-extra))$/u;

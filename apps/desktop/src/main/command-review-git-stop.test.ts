@@ -115,11 +115,15 @@ describe('collecting what the review reads', () => {
     expect((await cut()).materials.digest).not.toBe(first);
   });
 
-  it('reads a Git that takes 1.7 s to answer each question', async () => {
-    hung.late = 1_700;
-    const { materials } = await collect({});
-    expect(materials.marks).not.toContain('opaque');
-  });
+  it.each([1_700, 4_000])(
+    'reads a Git that takes %i ms to answer each question',
+    async (late) => {
+      hung.late = late;
+      const { materials } = await collect({});
+      expect(materials.marks).not.toContain('opaque');
+    },
+    60_000,
+  );
 
   it('reads as ever within the limit', async () => {
     const { materials } = await collect({ signal: new AbortController().signal });

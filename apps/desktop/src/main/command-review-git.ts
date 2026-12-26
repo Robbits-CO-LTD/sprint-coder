@@ -56,10 +56,11 @@ const MAX_ANSWER_BYTES = 64 * 1024 * 1024;
 const MAX_NESTED = 200;
 /**
  * One question. What takes longer is asked once more, then nobody can tell. Long, because Apple's
- * `/usr/bin/git` only hands on to the real one and can take seconds to start; how long whoever waits
- * is held up has a limit and a stop of its own.
+ * `/usr/bin/git` only hands on to the real one and can take seconds to start, as can any Git on some
+ * Windows PCs while several are asked at once; how long whoever waits is held up has a limit and a
+ * stop of its own.
  */
-const MAX_ASK_MS = 3_000;
+const MAX_ASK_MS = 10_000;
 const MAX_ASKED_AT_ONCE = 8;
 
 const isFile = (path: string): boolean => {
@@ -520,7 +521,7 @@ const foldersIn = (folder: string): string[] => {
 
 const MAX_REPOSITORIES = 200;
 const MAX_FOLDERS = 600;
-const MAX_READ_MS = 5_000;
+const MAX_READ_MS = 15_000;
 
 /**
  * The Workspace's repositories: its own, and those kept in its folders, down to `repos/me/tool`.
