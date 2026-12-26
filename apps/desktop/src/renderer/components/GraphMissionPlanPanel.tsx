@@ -52,6 +52,10 @@ export function GraphMissionPlanPanel({
         !['completed', 'failed', 'canceled'].includes(mission.state),
     );
   const updating = Boolean(mission?.graph && mission.graph.semanticRevision !== view.revision);
+  const executions = new Map(team?.executions.map((item) => [item.id, item]));
+  const hasUnverifiedCriteria = (step: TeamMissionStepSummary) =>
+    step.state === 'completed' &&
+    (executions.get(step.executionId)?.unverifiedCriteria?.length ?? 0) > 0;
   const rootLabel = useWorkspaceRootLabels(taskId);
   const workers = plan.steps.map((step) => {
     const worker = team?.workers.find((worker) => worker.id === step.workerId);
@@ -102,7 +106,9 @@ export function GraphMissionPlanPanel({
         ) : (
           <p role="status" data-testid="graph-mission-state">
             {mission.state === 'completed'
-              ? 'すべての工程が完了しました。'
+              ? mission.steps.some(hasUnverifiedCriteria)
+                ? 'すべての工程が完了しましたが、未確認の完了条件が残っています。'
+                : 'すべての工程が完了しました。'
               : '合意した計画の実行状況'}
           </p>
         )}
@@ -140,8 +146,7 @@ export function GraphMissionPlanPanel({
                           // The step's own state is what the line above shows (issue #841).
                           state: execution.state,
                           terminalReason:
-                            team?.executions.find((item) => item.id === execution.executionId)
-                              ?.terminalReason ?? null,
+                            executions.get(execution.executionId)?.terminalReason ?? null,
                         });
                     return (
                       <>
@@ -150,7 +155,9 @@ export function GraphMissionPlanPanel({
                             ? waitLabels[execution.graph.waitReason]
                             : execution.graph?.stepResumePending
                               ? '再開済み · 依存の完了待ち'
-                              : executionLabels[execution.state]}
+                              : hasUnverifiedCriteria(execution)
+                                ? '完了（未確認あり）'
+                                : executionLabels[execution.state]}
                           {execution.graph?.resourceState === 'quarantined'
                             ? ' · 資源を保持して停止確認待ち'
                             : ''}

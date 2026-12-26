@@ -528,7 +528,7 @@ describe('LiveStage', () => {
       render(quiet(31), { onStopWorker });
       const bars = container.querySelectorAll('[data-testid="live-stage-quiet"]');
       expect(bars).toHaveLength(1);
-      expect(bars[0]!.textContent).toContain('Worker「通知」から31分間、動きがありません。');
+      expect(bars[0]!.textContent).toContain('担当「通知」から31分間、動きがありません。');
       click('[data-testid="live-stage-quiet-stop"]');
       expect(onStopWorker).toHaveBeenCalledExactlyOnceWith('通知');
 
@@ -569,7 +569,7 @@ describe('LiveStage', () => {
       byTime();
       // The longest silence speaks at the top, in the words the conversation uses for a Worker.
       expect(container.querySelector('[data-testid="live-stage-quiet"]')!.textContent).toBe(
-        'Worker「通知」から12分間、新しい反応がありません。待つことも、Team画面で止めることもできます。',
+        '担当「通知」から12分間、新しい反応がありません。待つことも、Team画面で止めることもできます。',
       );
       const rows = [...container.querySelectorAll<HTMLElement>('[data-stage-row]')];
       expect(rows.map((row) => row.classList.contains('is-quiet'))).toEqual([false, true, true]);
@@ -578,7 +578,7 @@ describe('LiveStage', () => {
       // A silent lane is not said to be going on.
       expect(rows[2]!.querySelector('.ls-now em')!.textContent).not.toContain('進行中');
       expect(container.querySelector('[role="status"]')!.textContent).toContain(
-        'Workerから新しい反応がしばらくありません。待つことも、Team画面で止めることもできます。',
+        '担当から新しい反応がしばらくありません。待つことも、Team画面で止めることもできます。',
       );
 
       render(stage('running', { lanes: [lane('leader', { quietSince: t0 + 27 * MINUTE })] }));
@@ -807,6 +807,33 @@ describe('LiveStage', () => {
     expect(
       [...container.querySelectorAll('.ls-group .ls-more')].map((line) => line.textContent),
     ).toEqual(['ほか、名前の記録がないファイル 2件（未反映）']);
+  });
+
+  it('counts distinct files across the hidden lanes and adds their unnamed files', () => {
+    const shown = Array.from({ length: 120 }, (_, i) => `visible-${i}.ts`);
+    const labels = [...shown, 'app › src/a.ts', 'src\\a.ts', 'web › src/a.ts'];
+    const lanes = labels.map((_, i) => lane(String(i), { status: 'completed' }));
+    render(
+      stage('completed', {
+        lanes,
+        artifacts: labels.map((label, i) => ({
+          id: `file:${i}`,
+          kind: 'file',
+          label,
+          by: lanes[i]!.id,
+          at: t0,
+          ok: null,
+          exitCode: null,
+        })),
+        unnamedFiles: [
+          { by: '120', count: 2, atLeast: false },
+          { by: '121', count: 1, atLeast: true },
+        ],
+      }),
+    );
+    expect(container.querySelector('.ls-made-files > .ls-more')?.textContent).toBe(
+      'ほか 担当 3（ファイル 5件以上）',
+    );
   });
 
   it('makes what was made the subject of finished work: files under each lane, images first', () => {

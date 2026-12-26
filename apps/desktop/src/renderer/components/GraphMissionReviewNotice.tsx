@@ -4,9 +4,9 @@ import type { GraphMissionReview, GraphSourceCheckInput } from '@sprint-coder/co
 const messages: Record<GraphMissionReview['issues'][number]['code'], string> = {
   plan_missing: '実行計画案がありません。',
   team_unavailable: '利用できるTeamを確認できません。',
-  worker_unavailable: '担当Workerをこのタスクで確認できません。',
-  worker_busy: '担当Workerに未完了の作業があります。',
-  write_denied: '担当Workerは書込み可能として登録されていません。',
+  worker_unavailable: '担当をこのタスクで確認できません。',
+  worker_busy: '担当に未完了の作業があります。',
+  write_denied: '担当は書込み可能として登録されていません。',
   root_unavailable: 'Workspaceの参照先を確認できません。',
   root_changed: 'Workspaceの実体が変更されています。',
   path_unavailable: '変更範囲のパスを確認できません。',

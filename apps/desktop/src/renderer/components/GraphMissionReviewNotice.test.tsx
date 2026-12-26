@@ -40,6 +40,32 @@ it('discards a previous view or review result and hides a match while source val
   }
 });
 
+it('calls the assignee 担当 in every review issue about it', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const input = { taskId: 'a', instanceId: 'view-a', renderRevision: 1 };
+  const reviewMission = async () => ({
+    ...input,
+    matched: false,
+    issues: ['worker_unavailable', 'worker_busy', 'write_denied'].map((code) => ({ code })),
+  });
+  vi.stubGlobal('sprintCoder', { graphs: { reviewMission } });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(<GraphMissionReviewNotice input={input} reviewKey="ready" />),
+    );
+    expect([...container.querySelectorAll('li')].map((li) => li.textContent)).toEqual([
+      '担当をこのタスクで確認できません。',
+      '担当に未完了の作業があります。',
+      '担当は書込み可能として登録されていません。',
+    ]);
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
 it('binds start to the reviewed context, prevents duplicate starts, and offers fresh review after failure', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const input = { taskId: 'a', instanceId: 'view-a', renderRevision: 1 };

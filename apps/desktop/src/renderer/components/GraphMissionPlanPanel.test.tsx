@@ -283,6 +283,61 @@ it('drops the start hint once the plan has run and names roots by their Workspac
   }
 });
 
+it('marks only the completed steps with unverified criteria and warns for their plan', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  seed({ stepResumeAvailable: false, integrationResumeAvailable: false });
+  const team = useAppStore.getState().teamByTask['task-1']!;
+  const mission = team.missions[0]!;
+  const step = mission.steps[0]!;
+  const keys = ['a', 'b'];
+  const steps = keys.map((key) => ({ ...plan.steps[0]!, key, nodeId: key }));
+  const finish = (unverifiedCriteria: string[]) =>
+    useAppStore.setState({
+      teamByTask: {
+        'task-1': {
+          ...team,
+          missions: [
+            {
+              ...mission,
+              state: 'completed',
+              steps: keys.map((key) => ({
+                ...step,
+                executionId: `execution-${key}`,
+                state: 'completed',
+                graph: { ...step.graph!, key },
+              })),
+            },
+          ],
+          executions: [
+            { ...team.executions[0]!, id: 'other', unverifiedCriteria: ['Other'] },
+            { ...team.executions[0]!, id: 'execution-b', state: 'completed', unverifiedCriteria },
+            { ...team.executions[0]!, state: 'completed' },
+          ],
+        },
+      },
+    });
+  finish(['Reviewed']);
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const status = () => container.querySelector('[data-testid="graph-mission-state"]')?.textContent;
+  const labels = () =>
+    [...container.querySelectorAll('[data-testid="graph-step-state"]')].map((p) => p.textContent);
+  try {
+    await act(async () =>
+      root.render(
+        <GraphMissionPlanPanel view={view} plan={{ ...plan, steps }} sourceStamp={null} />,
+      ),
+    );
+    expect(labels()).toEqual(['完了', '完了（未確認あり）']);
+    expect(status()).toContain('未確認の完了条件が残っています。');
+    await act(async () => finish([]));
+    expect(labels()).toEqual(['完了', '完了']);
+    expect(status()).toBe('すべての工程が完了しました。');
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it('keeps the start hint on a plan that has not started yet', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('sprintCoder', { graphs: {} });
