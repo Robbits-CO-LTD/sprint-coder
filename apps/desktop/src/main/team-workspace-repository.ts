@@ -99,9 +99,13 @@ export function workspaceRepositoryProblemOf(
  */
 export const TEAM_OFFER_WORKSPACE_CACHE_TTL_MS = 2 * 60_000;
 /** 渡すだけの Turn のための確かめで、git の 1 回の実行を待つ上限。 */
-export const TEAM_OFFER_WORKSPACE_CHECK_TIMEOUT_MS = 3_000;
-/** 確かめ全体（Workspace の確認と git）を待つ上限。Turn の開始をこれ以上は待たせない。 */
-export const TEAM_OFFER_WORKSPACE_CHECK_DEADLINE_MS = 5_000;
+export const TEAM_OFFER_WORKSPACE_CHECK_TIMEOUT_MS = 10_000;
+/**
+ * 確かめ全体（Workspace の確認と git）を待つ上限。Turn の開始をこれ以上は待たせない。確かめは git を
+ * 3 回起動する。起動だけで 1〜2 秒かかる Windows PC では 7 秒を超えることがあり、5 秒では Team が
+ * 理由も出ずに渡らなかった。
+ */
+export const TEAM_OFFER_WORKSPACE_CHECK_DEADLINE_MS = 15_000;
 
 type CachedAnswer = Readonly<{ workspaceKey: string; ready: boolean; checkedAtMs: number }>;
 

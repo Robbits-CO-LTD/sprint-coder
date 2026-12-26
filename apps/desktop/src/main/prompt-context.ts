@@ -35,7 +35,9 @@ import { GITHUB_WRITE_GUIDANCE, githubToolGuidance } from '../github-issue-reque
 export const PROMPT_CONTEXT_VERSION = 1;
 const MAX_WORKSPACE_RULE_BYTES = 32 * 1024;
 const MAX_WORKSPACE_RULE_TOTAL_BYTES = 96 * 1024;
-const PROMPT_GIT_OPTIONS = { timeout: 2_000, maxBuffer: 64 * 1024 };
+// On some Windows PCs merely starting git takes 1-2 seconds. A limit that short dropped the rules
+// in subfolders and the branch without a word; a normal git still answers in milliseconds.
+const PROMPT_GIT_OPTIONS = { timeout: 10_000, maxBuffer: 64 * 1024 };
 /** How many folders' git probes run at once when a Turn's prompt context is captured. */
 const PROMPT_GIT_CONCURRENCY = 8;
 
