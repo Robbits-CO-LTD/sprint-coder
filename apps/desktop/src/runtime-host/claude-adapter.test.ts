@@ -323,7 +323,8 @@ describe('Claude runtime probe', () => {
     await mkdir(join(executable, '..'), { recursive: true });
     await writeFile(executable, '');
 
-    expect(resolveClaudeCommand('claude', 'win32', root)).toBe(executable);
+    // The home is passed too: a developer's own `.local/bin/claude.exe` would be found first.
+    expect(resolveClaudeCommand('claude', 'win32', root, null, root)).toBe(executable);
   });
 
   it('falls back to the Windows user profile when APPDATA is absent', async () => {

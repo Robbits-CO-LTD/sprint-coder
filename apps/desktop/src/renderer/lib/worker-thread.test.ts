@@ -55,8 +55,28 @@ describe('work step presentation', () => {
     expect(workStepLabel('依頼を処理中')).toBe('依頼を処理中');
   });
 
+  it.each([
+    ['Claude tool call started (mcp__managed__run_tests)', 'run_tests'],
+    ['Codex tool call started (exec_command)', 'exec_command'],
+    ['managed tool call started (exec_command)', 'exec_command'],
+    ['Grok tool call finished (read_file)', 'read_file'],
+    ['Codex tool call finished', 'ツールを実行'],
+    ['Grok host tool call', 'ツールを実行'],
+    ['Codex command started', 'コマンドを実行'],
+    ['Codex command finished', 'コマンドを実行'],
+  ])('presents %s as a step name', (label, expected) => {
+    expect(workStepLabel(label)).toBe(expected);
+  });
+
+  it('keeps sentences containing runtime labels intact', () => {
+    const sentence = 'Claude tool call started (read_file) の記録';
+    expect(workStepLabel(sentence)).toBe(sentence);
+  });
+
   it('picks an icon from what the step did', () => {
     const at = '2026-10-20T10:00:00.000Z';
+    const label = 'Claude tool call started (mcp__search_server__read_file)';
+    expect(workStepIcon({ kind: 'activity', label, at })).toBe('read');
     expect(workStepIcon({ kind: 'fileChange', label: '編集 a.ts', at })).toBe('edit');
     expect(workStepIcon({ kind: 'activity', label: 'Workerがgrepを実行中', at })).toBe('search');
     expect(workStepIcon({ kind: 'activity', label: 'Workerがread_fileを実行中', at })).toBe('read');

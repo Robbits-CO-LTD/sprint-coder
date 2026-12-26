@@ -53,8 +53,16 @@ export function workerThread(
  * read_fileを実行中`); in a log of finished steps the tool name alone says it.
  */
 const TOOL_CALL_LABEL = /^(?:Worker|Manager)が(.+)を実行中$/;
+const CLI_TOOL_CALL =
+  /^(?:Claude|Codex|managed|Grok) tool call (?:started|finished)(?: \(([^()\s]*)\))?$/;
+const CLI_COMMAND = /^(?:Claude|Codex|managed|Grok) command (?:started|finished)$/;
 
 export function workStepLabel(label: string): string {
+  const call = CLI_TOOL_CALL.exec(label);
+  if (call || label === 'Grok host tool call') {
+    return call?.[1]?.replace(/^mcp__.+?__(?=.)/, '') || 'ツールを実行';
+  }
+  if (CLI_COMMAND.test(label)) return 'コマンドを実行';
   return TOOL_CALL_LABEL.exec(label)?.[1] ?? label;
 }
 
@@ -64,7 +72,7 @@ export function workStepIcon(step: WorkerActivityEntry): WorkStepIcon {
   if (step.kind === 'fileChange') return 'edit';
   // A runtime stage (依頼を処理中, 方針を組み立て中…) is a status, not a tool the Worker ran.
   if (!TOOL_CALL_LABEL.test(step.label) && step.label.endsWith('中')) return 'status';
-  const label = step.label.toLowerCase();
+  const label = workStepLabel(step.label).toLowerCase();
   if (/(search|grep|glob|find|検索)/.test(label)) return 'search';
   if (/(read|list|view|cat|読)/.test(label)) return 'read';
   return 'tool';

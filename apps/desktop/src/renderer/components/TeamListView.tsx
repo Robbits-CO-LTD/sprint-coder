@@ -5,7 +5,7 @@ import { TeamExecutionStatus } from './TeamExecutionStatus';
 import { WorkStep } from './WorkStep';
 import { WorkerOverdueNotice } from './WorkerOverdueNotice';
 import { WorkerQuietNotice } from './WorkerQuietNotice';
-import { executionNeedsAttention } from '../lib/worker-thread';
+import { executionNeedsAttention, workStepLabel } from '../lib/worker-thread';
 import { TeamMessageMarkdown } from './TeamMessageMarkdown';
 import { TeamPolicyDialog, TeamPolicyTrigger } from './TeamPolicyDialog';
 import { TeamLimitTotalNotice } from './TeamLimitNotice';
@@ -279,12 +279,13 @@ export function TeamListView({
                   現在:{' '}
                   {(phase !== null && phase !== 'working') || execution?.state === 'waiting_resume'
                     ? statusLabel
-                    : (worker.currentActivity ??
-                      (worker.state === 'done'
+                    : worker.currentActivity !== null
+                      ? workStepLabel(worker.currentActivity)
+                      : worker.state === 'done'
                         ? '完了'
                         : worker.state === 'stopped'
                           ? '停止済み'
-                          : '待機'))}
+                          : '待機'}
                 </p>
                 <WorkerOverdueNotice execution={execution} />
                 <WorkerQuietNotice
