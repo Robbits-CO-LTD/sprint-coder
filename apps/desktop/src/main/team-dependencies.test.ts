@@ -3,6 +3,7 @@ import { runTestFileInElectron } from './electron-test-runtime';
 import { SqlitePersistenceClient } from './persistence';
 import { TeamAutoContinue } from './team-auto-continue';
 import {
+  checkTeamDependencies,
   planTeamAssignmentOrder,
   teamDependenciesMet,
   teamDependencyViews,
@@ -44,6 +45,46 @@ const on = (executionId: string, dependsOnId: string, kind: 'artifact' | 'order'
 });
 
 describe('仕事の依存の判定', () => {
+  it('親へ戻る待ちだけを断り、循環、完了済みの仕事、ただの順番で誤って断らない', () => {
+    const list = [
+      execution('parent', 'running'),
+      execution('a', 'queued'),
+      execution('b', 'queued'),
+      execution('done', 'completed'),
+    ];
+    const check = (waits: ReturnType<typeof on>[]) =>
+      checkTeamDependencies(
+        [{ executionId: 'a', kind: 'same-place' }],
+        list,
+        new Set(['worker-manager', 'worker-parent']),
+        teamDependencyViews(list, waits),
+      );
+    const cycle = [on('a', 'b'), on('b', 'a')];
+    expect(() => check([...cycle, on('b', 'parent')])).toThrow('互いに待って進みません');
+    expect(() =>
+      check([...cycle, on('b', 'parent', 'order'), on('a', 'done'), on('done', 'parent')]),
+    ).not.toThrow();
+  });
+
+  it.each(['failed', 'canceled'])('直接・間接の待ちを %s の後任で判定する', (state) => {
+    const list = [
+      execution('old', state),
+      execution('waiter', 'queued'),
+      execution('next', 'running', '2026-01-03T00:00:00.000Z'),
+    ];
+    const check = (executionId: string) =>
+      checkTeamDependencies(
+        [{ executionId, kind: 'artifact' }],
+        list,
+        new Set(['worker-next']),
+        teamDependencyViews(list, [on('waiter', 'old')]),
+      );
+    expect(() => check('old')).toThrow('互いに待って進みません');
+    expect(() => check('waiter')).toThrow('互いに待って進みません');
+    list.push(execution('done', 'completed', '2026-01-04T00:00:00.000Z'));
+    expect(() => check('waiter')).not.toThrow();
+  });
+
   it('ただの順番は止めず、ほかは完了まで待つ', () => {
     const views = teamDependencyViews(
       [execution('a', 'running'), execution('b', 'queued'), execution('c', 'queued')],
@@ -170,6 +211,68 @@ function autoContinue(f: LimitedTeam) {
 
 if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
   describe('仕事の依存（DB）', () => {
+    it.each(['直接', '別の Manager の部下経由'])(
+      '自分の完了を待つ相手は単発でも一括でも断る（%s）',
+      async (route) => {
+        const f = await teamAfterTurn(1);
+        const hire = (role: string, parent?: string) =>
+          f.coordinator.hireWorkerAs(
+            {
+              taskId: f.taskId,
+              role,
+              objective: 'work',
+              contextInheritancePolicy: 'none',
+              writeCapable: false,
+            },
+            parent ?? f.persistence.getTeam(f.teamId).leaderAgentId,
+            parent === undefined
+              ? { maxDirectChildren: 1, maxDelegationLevels: 1, allowManagerChildren: false }
+              : null,
+          );
+        const assign = (targetAgentId: string) => ({
+          targetAgentId,
+          content: 'work',
+          doneCriteria: ['done'],
+        });
+        const manager = await hire('Manager');
+        const child = await hire('child', manager.id);
+        const current = await f.coordinator.assignTask({ taskId: f.taskId, ...assign(manager.id) });
+        await soon(() => expect(f.runtime.isRunning(manager.id)).toBe(true));
+        const dependsOn = [{ executionId: current.executionId, kind: 'artifact' }] as const;
+        const other = route === '直接' ? null : await hire('other');
+        const target = await f.coordinator.assignTask({
+          taskId: f.taskId,
+          ...assign(other?.id ?? f.workers[0]!),
+          ...(other === null ? { dependsOn } : {}),
+        });
+        if (other !== null) {
+          await soon(() => expect(f.runtime.isRunning(other.id)).toBe(true));
+          const helper = await hire('helper', other.id);
+          await f.coordinator.assignTaskAs(
+            { taskId: f.taskId, ...assign(helper.id), dependsOn },
+            other.id,
+          );
+        }
+        const request = {
+          ...assign(child.id),
+          dependsOn: [{ executionId: target.executionId, kind: 'same-place' }] as const,
+        };
+        await expect(
+          f.coordinator.assignTaskAs({ taskId: f.taskId, ...request }, manager.id),
+        ).rejects.toThrow('互いに待って進みません');
+        const results = await f.coordinator.assignTasks(f.taskId, [request], manager.id);
+        expect(results).toMatchObject([
+          { ok: false, error: { message: expect.stringContaining('互いに待って進みません') } },
+        ]);
+        expect(
+          f.persistence
+            .listTeamExecutions(f.teamId)
+            .some(({ assigneeAgentId }) => assigneeAgentId === child.id),
+        ).toBe(false);
+      },
+      70_000,
+    );
+
     it('前の仕事が終わるまで始めず、終わったら自動で始まる', async () => {
       const f = await teamAfterTurn();
       const { waiter, first } = await assignBoth(f);

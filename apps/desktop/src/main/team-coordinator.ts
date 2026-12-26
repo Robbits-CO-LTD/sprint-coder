@@ -4696,14 +4696,13 @@ export class TeamCoordinator {
     if (input.exclusive !== undefined && worker.canDelegate)
       throw new Error(TEAM_EXCLUSIVE_MANAGER_MESSAGE);
     assertRequester();
+    const executions = this.persistence.listTeamExecutions(team.id);
     if (
-      this.persistence
-        .listTeamExecutions(team.id)
-        .some(
-          (execution) =>
-            execution.assigneeAgentId === worker.id &&
-            !['completed', 'failed', 'canceled'].includes(execution.state),
-        )
+      executions.some(
+        (execution) =>
+          execution.assigneeAgentId === worker.id &&
+          !['completed', 'failed', 'canceled'].includes(execution.state),
+      )
     )
       throw new Error('Worker already has a pending execution');
     if (input.dependsOn !== undefined) {
@@ -4716,8 +4715,20 @@ export class TeamCoordinator {
         ancestors.add(id);
       checkTeamDependencies(
         input.dependsOn,
-        this.persistence.listTeamExecutions(team.id),
+        executions,
         ancestors,
+        ancestors.size === 0 ? new Map() : this.persistence.getTeamDependencyViews(team.id),
+        ({ id, assigneeAgentId }) => {
+          // Manager が別の仕事で頼んだ部下の報告までは待ちに数えない。
+          if (!snapshot.agents.find((agent) => agent.id === assigneeAgentId)?.canDelegate)
+            return [];
+          const children: string[] = [];
+          this.findManagerAssignment(team.id, assigneeAgentId, (child, running) => {
+            if (running === id) children.push(child);
+            return undefined;
+          });
+          return children;
+        },
       );
     }
 
@@ -6161,7 +6172,13 @@ export class TeamCoordinator {
     if (attempt.providerCallOrdinal >= DEFAULT_RATE_LIMIT_RETRY_COUNT) return false;
     const delayMs = rateLimitRetryDelayMs(attempt.providerCallOrdinal, error.retryAfterMs);
     if (delayMs === null) return false;
-    const waitingAttempt = this.persistence.recordTeamAttemptRateLimited(attempt.id, this.isoNow());
+    const now = this.now();
+    const notBeforeMs = now.getTime() + delayMs;
+    const waitingAttempt = this.persistence.recordTeamAttemptRateLimited(
+      attempt.id,
+      now.toISOString(),
+      notBeforeMs,
+    );
     const waitingExecution = this.persistence.getTeamExecution(input.executionId);
     const requeued = this.executionScheduler.requeueActive(input.executionId, {
       executionId: input.executionId,
@@ -6170,7 +6187,7 @@ export class TeamCoordinator {
       ...this.connectionSchedulingFields(waitingExecution, input.taskId, input.teamId),
       workerId: waitingExecution.assigneeAgentId,
       onWorkerWaitChanged: () => this.emit(input.taskId, input.teamId),
-      notBeforeMs: this.now().getTime() + delayMs,
+      notBeforeMs,
       run: () =>
         this.runScheduledExecution({
           ...input,
@@ -6992,6 +7009,10 @@ export class TeamCoordinator {
       for (const queued of this.persistence.listQueuedTeamExecutions(team.id)) {
         const mission = this.persistence.getTeamMissionForExecution(queued.id);
         if (mission?.mode === 'graph') continue;
+        // 接続の空き待ちも waiting_rate_limit になる。429 で試行を残した時だけ同じ配信を続ける。
+        const retry =
+          queued.startedAt === null ? null : this.persistence.getTeamRateLimitRetry(queued.id);
+        const pausedWrite = retry !== null && queued.accessMode === 'workspace-write';
         const missionStep = mission?.steps.find(({ executionId }) => executionId === queued.id);
         const previousCheckpoint =
           missionStep === undefined
@@ -6999,21 +7020,24 @@ export class TeamCoordinator {
             : (mission?.steps.find(({ ordinal }) => ordinal === missionStep.ordinal - 1)
                 ?.checkpoint ?? null);
         if (
-          mission !== null &&
-          previousCheckpoint !== null &&
-          previousCheckpoint.gitHead !== null &&
-          !this.workspaceFingerprintMatches(task.id, previousCheckpoint)
+          pausedWrite ||
+          (mission !== null &&
+            previousCheckpoint !== null &&
+            previousCheckpoint.gitHead !== null &&
+            !this.workspaceFingerprintMatches(task.id, previousCheckpoint))
         ) {
           this.persistence.transitionTeamExecution({
             executionId: queued.id,
             to: 'waiting_resume',
             now: this.isoNow(),
           });
-          if (mission.state === 'running')
+          if (mission?.state === 'running')
             this.persistence.transitionTeamMission(mission.id, 'waiting_resume', this.isoNow());
           this.persistence.setWorkerCurrentActivity(
             queued.assigneeAgentId,
-            'チェックポイント後にWorkspaceが変更されたため再開待ち',
+            pausedWrite
+              ? '書き込み作業の再試行前にアプリが閉じたため再開待ち'
+              : 'チェックポイント後にWorkspaceが変更されたため再開待ち',
             this.isoNow(),
           );
           this.emit(task.id, team.id);
@@ -7024,7 +7048,7 @@ export class TeamCoordinator {
         // present the resume decision. Integration-specific waiting states are handled below.
         if (queued.state === 'waiting_resume') continue;
         const execution =
-          queued.state === 'queued'
+          queued.state === 'queued' || retry !== null
             ? queued
             : this.persistence.transitionTeamExecution({
                 executionId: queued.id,
@@ -7045,6 +7069,7 @@ export class TeamCoordinator {
           executionId: execution.id,
           doneCriteria: dispatch.doneCriteria,
           attemptStartReason: 'app_restart',
+          ...retry,
           // A recovered assignment is paced as a fresh one is (Issue #854): the pace window lives
           // in memory, so without this a backlog left at restart would all start at once.
           // Mission steps are not paced on either path.
@@ -7088,6 +7113,7 @@ export class TeamCoordinator {
     executionId: string;
     doneCriteria: readonly string[];
     resumeAttemptId?: string;
+    notBeforeMs?: number;
     attemptStartReason?: TeamAttemptStartReason;
     paceKey?: string;
   }): void {
@@ -7101,6 +7127,7 @@ export class TeamCoordinator {
       workerId: execution.assigneeAgentId,
       teamId: input.teamId,
       teamLimit: input.teamLimit,
+      ...(input.notBeforeMs === undefined ? {} : { notBeforeMs: input.notBeforeMs }),
       ...(input.paceKey === undefined ? {} : { paceKey: input.paceKey }),
       ...this.connectionSchedulingFields(execution, input.taskId, input.teamId),
       ...(execution.exclusive === null

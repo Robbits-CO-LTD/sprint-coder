@@ -5705,6 +5705,7 @@ export const teamAttemptStartReasons = [
   'app_restart',
 ] as const;
 export type TeamAttemptStartReason = (typeof teamAttemptStartReasons)[number];
+type TeamRateLimitRetry = Readonly<{ resumeAttemptId: string; notBeforeMs: number }>;
 export type TeamAttemptRecord = Readonly<{
   id: string;
   executionId: string;
@@ -6152,7 +6153,12 @@ export interface PersistenceClient {
     now: string;
     terminalReason?: string | null;
   }): TeamAttemptRecord;
-  recordTeamAttemptRateLimited(attemptId: string, now: string): TeamAttemptRecord;
+  recordTeamAttemptRateLimited(
+    attemptId: string,
+    now: string,
+    notBeforeMs?: number,
+  ): TeamAttemptRecord;
+  getTeamRateLimitRetry(executionId: string): TeamRateLimitRetry | null;
   /**
    * 動いている試行を止めるよう頼まれた事を、止める前に残す。止め終わる前にアプリが閉じても、開き直した
    * 時に「中断」ではなく「止めた」として扱えるようにする。
@@ -11759,6 +11765,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
       queueReason?: TeamQueueReason | null;
     },
     graphAdmission: boolean,
+    retry?: TeamRateLimitRetry,
   ): TeamExecutionRecord {
     return this.db.transaction(() => {
       const current = this.getTeamExecution(input.executionId);
@@ -11840,7 +11847,13 @@ export class SqlitePersistenceClient implements PersistenceClient {
         type,
         subjectAgentId: next.assigneeAgentId,
         executionId: next.id,
-        payload: { from: current.state, to: next.state, queueReason: next.queueReason },
+        attemptId: retry?.resumeAttemptId ?? null,
+        payload: {
+          from: current.state,
+          to: next.state,
+          queueReason: next.queueReason,
+          notBeforeMs: retry?.notBeforeMs,
+        },
         now: input.now,
       });
       return next;
@@ -12066,7 +12079,7 @@ export class SqlitePersistenceClient implements PersistenceClient {
     })();
   }
 
-  recordTeamAttemptRateLimited(attemptId: string, now: string): TeamAttemptRecord {
+  recordTeamAttemptRateLimited(attemptId: string, now: string, notBeforeMs = 0): TeamAttemptRecord {
     return this.db.transaction(() => {
       const current = this.getTeamAttempt(attemptId);
       if (current.state !== 'running')
@@ -12080,14 +12093,29 @@ export class SqlitePersistenceClient implements PersistenceClient {
         )
         .run(now, attemptId);
       if (updated.changes !== 1) throw new TeamConflictError();
-      const execution = this.getTeamExecution(current.executionId);
-      this.transitionTeamExecution({
-        executionId: execution.id,
-        to: 'waiting_rate_limit',
-        now,
-      });
+      this.transitionTeamExecutionWithAdmission(
+        { executionId: current.executionId, to: 'waiting_rate_limit', now },
+        false,
+        { resumeAttemptId: attemptId, notBeforeMs },
+      );
       return this.getTeamAttempt(attemptId);
     })();
+  }
+
+  /** 待ち時間を記録する前の DB でも、待っている試行と配信の回数は引き継ぐ。 */
+  getTeamRateLimitRetry(executionId: string): TeamRateLimitRetry | null {
+    return (
+      this.db
+        .prepare<[string], TeamRateLimitRetry>(
+          `SELECT a.id AS resumeAttemptId, COALESCE((
+             SELECT json_extract(payload_json, '$.notBeforeMs') FROM team_v2_activity_events
+             WHERE execution_id = a.execution_id AND attempt_id = a.id AND type = 'execution_waiting'
+             ORDER BY seq DESC LIMIT 1
+           ), 0) AS notBeforeMs
+           FROM team_attempts a WHERE a.execution_id = ? AND a.state = 'waiting_rate_limit'`,
+        )
+        .get(executionId) ?? null
+    );
   }
 
   requestTeamAttemptStop(executionId: string, now: string): void {

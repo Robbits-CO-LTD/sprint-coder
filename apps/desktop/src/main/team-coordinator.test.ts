@@ -12743,6 +12743,148 @@ if (runsWithElectronAbi)
       persistence.close();
     });
 
+    it.each(['retry', 'stop'])('recovers a read-only 429 wait after restart (%s)', async (mode) => {
+      const directory = mkdtempSync(join(tmpdir(), 'sprint-coder-team-429-'));
+      cleanup.push(directory);
+      const path = join(directory, 'test.sqlite3');
+      const first = new SqlitePersistenceClient(path);
+      let now = Date.now();
+      const clock = () => new Date(now);
+      const scheduler = new TeamExecutionScheduler(1);
+      const runtime = new TestWorkerRuntime();
+      vi.spyOn(runtime, 'execute').mockRejectedValue(new ProviderRateLimitedError('429', 45_000));
+      const coordinator = new TeamCoordinator(
+        first,
+        runtime,
+        undefined,
+        clock,
+        undefined,
+        scheduler,
+      );
+      const task = first.createTask('Restart during Retry-After');
+      const worker = await coordinator.hireWorker({
+        taskId: task.id,
+        role: 'reader',
+        objective: 'read',
+        contextInheritancePolicy: 'none',
+        writeCapable: false,
+      });
+      const { executionId } = await coordinator.assignTask({
+        taskId: task.id,
+        targetAgentId: worker.id,
+        content: 'read',
+        doneCriteria: ['done'],
+      });
+      await waitFor(() => first.getTeamExecution(executionId).state === 'waiting_rate_limit');
+      const attempt = first.listTeamAttempts(executionId)[0]!;
+      const dispatch = first.getTeamExecutionDispatch(executionId);
+      expect(attempt).toMatchObject({ state: 'waiting_rate_limit', providerCallOrdinal: 1 });
+      expect(first.getTeamDelivery(dispatch.messageId)).toMatchObject({
+        state: 'timedOut',
+        attempt: 1,
+      });
+      expect(first.getTeamBudgetStatus(worker.teamId).every(({ reserved }) => reserved === 0)).toBe(
+        true,
+      );
+      if (mode === 'stop') await coordinator.stopWorker(task.id, worker.id, { byUser: true });
+      else expect(scheduler.cancelQueued(executionId)).toBe(true);
+      first.close();
+
+      now += 20_000;
+      const reopened = new SqlitePersistenceClient(path);
+      try {
+        reopened.initializeMutationRecovery('restart', clock().toISOString());
+        const reserve = vi.spyOn(reopened, 'reserveTeamBudget');
+        const settle = vi.spyOn(reopened, 'settleTeamBudget');
+        const second = new TestWorkerRuntime();
+        const execute = vi.spyOn(second, 'execute');
+        const jobs = new TeamExecutionScheduler(1, undefined, undefined, () => now);
+        new TeamCoordinator(reopened, second, undefined, clock, undefined, jobs).recoverOnStartup();
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(reserve).not.toHaveBeenCalled();
+        expect(execute).not.toHaveBeenCalled();
+        now += 25_000;
+        jobs.notifyReadinessChanged();
+        await new Promise((resolve) => setImmediate(resolve));
+        if (mode === 'stop') {
+          expect(reopened.getTeamExecution(executionId).state).toBe('canceled');
+          expect(execute).not.toHaveBeenCalled();
+          expect(reserve).not.toHaveBeenCalled();
+          return;
+        }
+        expect(reopened.getTeamExecution(executionId).state).toBe('completed');
+        expect(execute).toHaveBeenCalledOnce();
+        expect(reopened.listTeamAttempts(executionId)).toMatchObject([
+          { id: attempt.id, state: 'completed', ordinal: 1, providerCallOrdinal: 1 },
+        ]);
+        expect(reopened.getTeamExecutionDispatch(executionId)).toEqual(dispatch);
+        expect(reopened.getTeamTask(dispatch.teamTaskId).status).toBe('completed');
+        expect(reopened.getTeamDelivery(dispatch.messageId)).toMatchObject({
+          state: 'acked',
+          attempt: 2,
+        });
+        expect(reserve).toHaveBeenCalledOnce();
+        expect(settle).toHaveBeenCalledOnce();
+        expect(
+          reopened.getTeamBudgetStatus(worker.teamId).every(({ reserved }) => reserved === 0),
+        ).toBe(true);
+      } finally {
+        reopened.close();
+      }
+    });
+
+    it('keeps a writable 429 wait on manual resume after restart', async () => {
+      const persistence = createPersistence();
+      const task = persistence.createTask('Restart a rate-limited write');
+      const coordinator = new TeamCoordinator(persistence, new TestWorkerRuntime());
+      const worker = await coordinator.hireWorker({
+        taskId: task.id,
+        role: 'writer',
+        objective: 'write',
+        contextInheritancePolicy: 'none',
+        writeCapable: true,
+      });
+      const now = new Date().toISOString();
+      const mission = persistence.createTeamMission({
+        teamId: worker.teamId,
+        createdByAgentId: persistence.getTaskLeader(task.id).id,
+        objective: 'write and check',
+        doneCriteria: ['done'],
+        steps: [
+          {
+            workerId: worker.id,
+            objective: 'write',
+            access: 'workspace-write',
+            doneCriteria: ['done'],
+          },
+          { workerId: worker.id, objective: 'check', access: 'read-only', doneCriteria: ['done'] },
+        ],
+        now,
+      });
+      persistence.transitionTeamMission(mission.id, 'running', now);
+      const { executionId } = mission.steps[0]!;
+      persistence.transitionTeamExecution({
+        executionId,
+        to: 'queued',
+        queueReason: 'global_concurrency',
+        now,
+      });
+      persistence.transitionTeamExecution({ executionId, to: 'running', now });
+      const attempt = persistence.createTeamAttempt(executionId, now);
+      persistence.transitionTeamAttempt({ attemptId: attempt.id, to: 'running', now });
+      persistence.recordTeamAttemptRateLimited(attempt.id, now);
+      persistence.initializeMutationRecovery('restart', now);
+      coordinator.recoverOnStartup();
+      expect(persistence.getTeamExecution(executionId).state).toBe('waiting_resume');
+      expect(persistence.getTeamMission(mission.id).state).toBe('waiting_resume');
+      persistence.prepareTeamMissionResume({ missionId: mission.id, executionId, now });
+      expect(persistence.getTeamAttempt(attempt.id)).toMatchObject({
+        state: 'canceled',
+        terminalReason: 'superseded_by_resume',
+      });
+      persistence.close();
+    });
+
     it('rehydrates an interrupted attempt into the Scheduler after app restart', async () => {
       const directory = mkdtempSync(join(tmpdir(), 'sprint-coder-team-rehydrate-'));
       cleanup.push(directory);
