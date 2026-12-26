@@ -282,6 +282,40 @@ describe('prompt context compiler', () => {
     }
   });
 
+  it('keeps nested rules and the branch when each git call takes several seconds', async () => {
+    const root = await realpath(
+      await mkdtemp(join(process.platform === 'win32' ? process.cwd() : tmpdir(), 'rules-slow-')),
+    );
+    const slowMs = 5_000;
+    const list = vi
+      .spyOn(safeGit, 'safeGitExecFile')
+      .mockImplementation(async (_cwd, _command, { timeout }) =>
+        timeout > slowMs ? 'nested/AGENTS.md\0' : null,
+      );
+    const git = vi
+      .spyOn(safeGit, 'gitExecFile')
+      .mockImplementation(async (_file, args, { timeout }) => {
+        if (timeout === undefined || timeout <= slowMs)
+          throw Object.assign(new Error('timed out'), { code: null, killed: true });
+        if (args.includes('--show-current')) return { stdout: 'main\n', stderr: '' };
+        return { stdout: args.includes('--show-scope') ? 'command\0false\0' : '', stderr: '' };
+      });
+    try {
+      await mkdir(join(root, 'nested'));
+      await writeFile(join(root, 'nested', 'AGENTS.md'), 'nested guidance');
+      const captured = await capturePromptWorkspace({
+        ...workspace,
+        roots: [{ ...workspace.roots[0]!, path: root }],
+      });
+      expect(captured.workspaceRules.map(({ content }) => content)).toEqual(['nested guidance']);
+      expect(captured.vcs).toEqual([{ root, branch: 'main', changes: [] }]);
+    } finally {
+      list.mockRestore();
+      git.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('is deterministic and applies deeper workspace rules later', () => {
     const rules: PromptWorkspaceRule[] = [
       { path: '/work/repo/src/AGENTS.md', scope: '/work/repo/src', depth: 1, content: 'deep' },
