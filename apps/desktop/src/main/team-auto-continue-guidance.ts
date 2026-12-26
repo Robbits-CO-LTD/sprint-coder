@@ -28,6 +28,7 @@ export function teamAutoContinueGuidance(
     endedAs: string;
     byManager?: boolean;
     stoppedByUser?: boolean;
+    stoppedIds?: readonly string[];
   }>[] = [],
 ): string {
   const count = (state: Outcome['state']) =>
@@ -50,10 +51,17 @@ export function teamAutoContinueGuidance(
           `前の仕事が失敗か取り消しになり、始められない作業: ${String(blocked.length)}件`,
           ...blocked
             .slice(0, LISTED_EXECUTIONS)
-            .map(
-              ({ id, waitsFor, endedAs, byManager, stoppedByUser }) =>
-                `- ${id}: 待っていた ${waitsFor} が ${endedAs}${stoppedByUser === true ? '（利用者が止めた作業。頼み直さない）' : byManager === true ? '（Manager が頼んだ作業。取り消して割り当て直す）' : ''}`,
-            ),
+            .map(({ id, waitsFor, endedAs, byManager, stoppedByUser, stoppedIds = [] }) => {
+              const line = `- ${id}: 待っていた ${waitsFor} が ${endedAs}`;
+              if (stoppedByUser === true) return `${line}（利用者が止めた作業。頼み直さない）`;
+              const manager =
+                byManager === true ? '（Manager が頼んだ作業。取り消して割り当て直す）' : '';
+              const stopped =
+                stoppedIds.length > 0
+                  ? `（利用者が止めた ${stoppedIds.join('、')} は頼み直さない）`
+                  : '';
+              return line + manager + stopped;
+            }),
           ...(blocked.some(({ stoppedByUser }) => stoppedByUser !== true)
             ? [
                 'failed は、前の仕事を同じ指示で別の担当へ頼み直すと、終わり次第始まる（同じ失敗で断られたら、`revisedApproach`を添える）。指示を変えるなら、待っている作業を`team_cancel_execution`で取り消して割り当て直す。利用者が止めた作業は頼み直さない。',

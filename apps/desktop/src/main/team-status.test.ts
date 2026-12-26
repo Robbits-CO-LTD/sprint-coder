@@ -81,6 +81,25 @@ const summaryOf = (detail: TeamDetail, requester?: string) =>
   teamStatusSummary(detail, requester).team as Summary;
 
 describe('Team status', () => {
+  it('同じ作業の停止待ちと通常失敗を両方数え、動いている件数からは一度だけ引く', () => {
+    const detail = team({
+      workers: [worker('w'), worker('other')],
+      executions: [
+        execution('wait', 'w', 'queued', {
+          dependsOn: [
+            { executionId: 'a', state: 'blocked', endedAs: 'canceled', stoppedByUser: true },
+            { executionId: 'b', state: 'blocked', endedAs: 'failed' },
+          ],
+        }),
+        execution('run', 'other', 'running'),
+      ],
+    });
+    const next = summaryOf(detail).next!.join();
+    expect(next).toContain('利用者が止めた作業を待つ作業が1件');
+    expect(next).toContain('前の仕事が失敗か取り消しで始められない作業が1件');
+    expect(next).toContain('動いているか順番待ちの作業が1件');
+  });
+
   it('gives the gist of each Worker, and none of its output or report in full', () => {
     const detail = team({
       workers: [worker('a'), worker('b', { state: 'done' })],

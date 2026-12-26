@@ -113,6 +113,24 @@ async function assignBoth(f: LimitedTeam, kind = 'artifact') {
   return { waiter: result.results[0]!.executionId!, first: result.results[1]!.executionId! };
 }
 
+async function waitForTwo(f: LimitedTeam, reverse = false) {
+  const assign = async (worker: number, content: string, ids: string[] = []) =>
+    (
+      await f.coordinator.assignTask({
+        taskId: f.taskId,
+        targetAgentId: f.workers[worker]!,
+        content,
+        doneCriteria: ['できている'],
+        dependsOn: ids.map((executionId) => ({ executionId, kind: 'artifact' })),
+      })
+    ).executionId;
+  const a = await assign(0, '絵を作る');
+  const b = await assign(1, '音を作る');
+  const waiter = await assign(2, 'まとめる', reverse ? [b, a] : [a, b]);
+  await soon(() => expect(f.runtime.inputs).toHaveLength(2));
+  return { a, b, waiter };
+}
+
 async function teamAfterTurn(workers = 2) {
   const f = await limitedTeam({ workers });
   f.persistence.setTaskModelSelection(f.taskId, {
@@ -225,6 +243,72 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
         { state: 'blocked' },
       ]);
       h.auto.dispose();
+    }, 70_000);
+
+    it.each([
+      ['AB', '停止先行'],
+      ['BA', '停止先行'],
+      ['AB', '失敗先行'],
+      ['BA', '失敗先行'],
+    ])(
+      '利用者の停止と通常失敗を区別し、一度だけ知らせる（%s、%s）',
+      async (order, timing) => {
+        const f = await teamAfterTurn(3);
+        const { a, b, waiter } = await waitForTwo(f, order === 'BA');
+        const fail = async () => {
+          f.runtime.finish(f.workers[1]!, 'failed');
+          await soon(() => expect(f.state(b)).toBe('failed'));
+        };
+        if (timing === '失敗先行') await fail();
+        await f.coordinator.stopWorker(f.taskId, f.workers[0]!, { byUser: true });
+        await soon(() => expect(f.state(a)).toBe('canceled'));
+        if (timing === '停止先行') {
+          expect(f.persistence.getTeamAutoContinueStatus(f.taskId).state).toBe('idle');
+          await fail();
+        }
+        const h = autoContinue(f);
+        h.auto.continueNow(f.taskId);
+        expect(h.turns).toHaveLength(1);
+        const guidance = f.persistence
+          .prepareContext(f.taskId, h.turns[0]!)
+          .fragments.find(({ id }) => id.startsWith('team-auto-continue:'))!.content;
+        expect(guidance).toContain(
+          `- ${waiter}: 待っていた ${b} が failed（利用者が止めた ${a} は頼み直さない）`,
+        );
+        // Leader が結果を読んだ形にする。残る起こす理由は、始められない仕事だけになる。
+        f.persistence.markLeaderHandledTeamOutcomes(
+          f.taskId,
+          f.persistence.getLatestTeamSeqs(f.taskId),
+        );
+        finishTurn(f, h.turns[0]!);
+        h.auto.turnEnded(f.taskId, h.turns[0]!, 'completed');
+        h.auto.dispose();
+        f.close();
+        const reopened = new SqlitePersistenceClient(f.path);
+        try {
+          const waits = reopened.getTeamDependencyViews(f.teamId).get(waiter)!;
+          expect(waits.filter((wait) => wait.stoppedByUser)).toMatchObject([{ executionId: a }]);
+          expect(waits.find((wait) => wait.executionId === b)?.endedAs).toBe('failed');
+          expect(reopened.getTeamAutoContinueStatus(f.taskId).state).toBe('idle');
+        } finally {
+          reopened.close();
+        }
+      },
+      70_000,
+    );
+
+    it('同時に止めた二つの仕事を待つ行には両方とも印を付ける', async () => {
+      const f = await teamAfterTurn(3);
+      const { a, b, waiter } = await waitForTwo(f);
+      f.persistence.silenceTeamDependencyWaiters(f.teamId, [a, b], new Date().toISOString());
+      for (const id of [a, b]) await f.coordinator.cancelExecution(f.taskId, id);
+      await soon(() =>
+        expect(f.summary(waiter).dependsOn).toMatchObject([
+          { executionId: a, stoppedByUser: true },
+          { executionId: b, stoppedByUser: true },
+        ]),
+      );
+      expect(f.persistence.getTeamAutoContinueStatus(f.taskId).state).toBe('idle');
     }, 70_000);
 
     it.each(['artifact', 'chain'])(

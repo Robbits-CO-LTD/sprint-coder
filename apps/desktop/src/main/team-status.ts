@@ -157,6 +157,9 @@ function nextSteps(detail: TeamDetail, viewerId: string): string[] {
       dependsOn?.some((wait) => wait.state === 'blocked'),
   );
   const blocked = stuck.length;
+  const failedDependencies = stuck.filter(({ dependsOn }) =>
+    dependsOn?.some((wait) => wait.state === 'blocked' && !wait.stoppedByUser),
+  ).length;
   const stoppedByUser = stuck.filter(({ dependsOn }) =>
     dependsOn?.some((wait) => wait.stoppedByUser === true),
   ).length;
@@ -184,8 +187,8 @@ function nextSteps(detail: TeamDetail, viewerId: string): string[] {
     stoppedByUser > 0
       ? `利用者が止めた作業を待つ作業が${stoppedByUser}件。利用者が頼むまで、頼み直さない。`
       : null,
-    blocked > stoppedByUser
-      ? `前の仕事が失敗か取り消しで始められない作業が${blocked - stoppedByUser}件。前の仕事を同じ指示で頼み直す（同じ失敗で断られたらrevisedApproachを添える）か、取り消して割り当て直す。`
+    failedDependencies > 0
+      ? `前の仕事が失敗か取り消しで始められない作業が${failedDependencies}件。前の仕事を同じ指示で頼み直す（同じ失敗で断られたらrevisedApproachを添える）か、取り消して割り当て直す。`
       : null,
     own.some(({ repeatedFailure }) => repeatedFailure !== undefined)
       ? '同じ所で2回以上失敗した作業がある。同じ中身で割り当て直さず、前提・やり方・分け方を見直す。'

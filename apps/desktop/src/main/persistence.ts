@@ -11424,6 +11424,16 @@ export class SqlitePersistenceClient implements PersistenceClient {
       : teamDependencyViews(this.listTeamExecutions(teamId), rows);
   }
 
+  // view の executionId は後任のことがあるため、元の依存行とは待つ側ごとの rowid 順で対応させる。
+  private teamDependencyRow(waiterId: string, index: number) {
+    return this.db
+      .prepare(
+        `SELECT rowid, told_at IS NOT NULL AS told FROM team_execution_dependencies
+         WHERE execution_id = ? ORDER BY rowid LIMIT 1 OFFSET ?`,
+      )
+      .get(waiterId, index) as { rowid: number; told: number };
+  }
+
   /**
    * 利用者が `executionIds` の作業を止める前に呼ぶ。それを待つ仕事（その先で待つ仕事も）は、知らせた扱いに
    * して Leader を起こさない。人が止めた後に、アプリから勝手に始めないため。
@@ -11438,17 +11448,15 @@ export class SqlitePersistenceClient implements PersistenceClient {
     const tell = this.db.prepare(
       `UPDATE team_execution_dependencies
        SET told_at = COALESCE(told_at, ?), stopped_by_user_at = ?
-       WHERE execution_id = ?`,
+       WHERE rowid = ?`,
     );
     // Set は、回している間に足した物も順に回る。
     for (const id of stopped)
       for (const [waiterId, waits] of views)
-        if (
-          !stopped.has(waiterId) &&
-          waits.some((wait) => wait.kind !== 'order' && wait.executionId === id)
-        ) {
+        for (const [index, wait] of waits.entries()) {
+          if (wait.kind === 'order' || wait.executionId !== id) continue;
           stopped.add(waiterId);
-          tell.run(now, now, waiterId);
+          tell.run(now, now, this.teamDependencyRow(waiterId, index).rowid);
         }
   }
 
@@ -11457,31 +11465,34 @@ export class SqlitePersistenceClient implements PersistenceClient {
     id: string;
     waitsFor: string;
     endedAs: string;
+    dependencyRowId: number;
     told: boolean;
     byManager: boolean;
     stoppedByUser: boolean;
+    stoppedIds: readonly string[];
   }>[] {
     const views = this.getTeamDependencyViews(teamId);
     if (views.size === 0) return [];
-    const untold = this.db.prepare(
-      'SELECT 1 FROM team_execution_dependencies WHERE execution_id = ? AND told_at IS NULL',
-    );
     const { leaderAgentId } = this.getTeam(teamId);
     return this.listTeamExecutions(teamId).flatMap((execution) => {
       if (execution.state !== 'assigned' && execution.state !== 'queued') return [];
-      const blocked = views.get(execution.id)?.find(({ state }) => state === 'blocked');
-      return blocked?.endedAs === undefined
-        ? []
-        : [
-            {
-              id: execution.id,
-              waitsFor: blocked.executionId,
-              endedAs: blocked.endedAs,
-              told: untold.get(execution.id) === undefined,
-              byManager: execution.createdByAgentId !== leaderAgentId,
-              stoppedByUser: blocked.stoppedByUser === true,
-            },
-          ];
+      const waits = views.get(execution.id) ?? [];
+      const blocked = waits.filter(({ state }) => state === 'blocked');
+      const reason = blocked.find((wait) => !wait.stoppedByUser) ?? blocked[0];
+      if (reason?.endedAs === undefined) return [];
+      const row = this.teamDependencyRow(execution.id, waits.indexOf(reason));
+      return [
+        {
+          id: execution.id,
+          waitsFor: reason.executionId,
+          endedAs: reason.endedAs,
+          dependencyRowId: row.rowid,
+          told: row.told === 1,
+          byManager: execution.createdByAgentId !== leaderAgentId,
+          stoppedByUser: reason.stoppedByUser === true,
+          stoppedIds: blocked.filter((wait) => wait.stoppedByUser).map((wait) => wait.executionId),
+        },
+      ];
     });
   }
 
@@ -17918,13 +17929,13 @@ ${stopNotice}`,
       if (status.state !== 'ready') return { status, started: null, activitySeq };
       const woken = this.teamRowForTask(taskId);
       if (woken !== null)
-        for (const { id } of this.blockedTeamExecutions(woken.id))
+        for (const { dependencyRowId } of this.blockedTeamExecutions(woken.id))
           this.db
             .prepare(
               `UPDATE team_execution_dependencies SET told_at = ?
-               WHERE execution_id = ? AND told_at IS NULL`,
+               WHERE rowid = ? AND told_at IS NULL`,
             )
-            .run(new Date().toISOString(), id);
+            .run(new Date().toISOString(), dependencyRowId);
       if (status.goalWaitingSince !== null) {
         const goalTurnId = this.getTaskRow(taskId).goal_turn_id;
         const goal = goalTurnId === null ? null : this.continueGoalAfterTurn(taskId, goalTurnId);
