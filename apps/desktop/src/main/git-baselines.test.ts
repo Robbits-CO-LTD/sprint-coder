@@ -195,8 +195,8 @@ describe('what a Turn changed in the Git settings', () => {
   it('is unknown when it came before the settings were read', async () => {
     const baselines = start();
     baselines.begin('task', 't1', [root]);
-    // Longer than nothing at all could take to write.
-    const until = Date.now() + 25;
+    // Later than the start by twice what a file's time may be off, as whatever may write waits.
+    const until = Date.now() + 40;
     while (Date.now() < until);
     config(OTHER, '[core]\n\tfsmonitor = ./x.sh\n');
     await baselines.ready();
