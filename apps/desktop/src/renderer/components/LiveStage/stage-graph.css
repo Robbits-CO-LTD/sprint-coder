@@ -1033,14 +1033,12 @@ button.sg-rest:hover {
     sg-breathe 2.6s ease-in-out 0.7s infinite;
 }
 /* Somebody joined and the others make room: they glide there, and the lines come back once they
-   stand. Only with しっかり; the script sets the class for as long (GLIDE_MS). */
+   stand. Only with しっかり. */
 .stage-graph[data-motion='full'].is-gliding .sg-node,
 .stage-graph[data-motion='full'].is-gliding .sg-group {
-  transition:
-    left 0.42s cubic-bezier(0.2, 0.8, 0.2, 1),
-    top 0.42s cubic-bezier(0.2, 0.8, 0.2, 1),
-    width 0.42s cubic-bezier(0.2, 0.8, 0.2, 1),
-    height 0.42s cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition-property: left, top, width, height;
+  transition-duration: var(--sg-glide-duration, 0.42s);
+  transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .stage-graph[data-motion='full'].is-gliding .sg-wires {
   animation: sg-fade 0.3s ease-out 0.24s both;

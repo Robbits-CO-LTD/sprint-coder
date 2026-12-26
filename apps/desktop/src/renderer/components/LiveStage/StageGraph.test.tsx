@@ -259,6 +259,38 @@ describe('StageGraph', () => {
     }
   });
 
+  it('keeps approval lines hidden for the CSS glide duration after the last move', () => {
+    vi.useFakeTimers();
+    try {
+      const initial = graphOf(base(), baseEdges());
+      const joined = graphOf(
+        [...base(), node('音', 'agent')],
+        [...baseEdges(), assigned('leader', '音')],
+      );
+      render(initial);
+      const graph = host.querySelector<HTMLElement>('.stage-graph')!;
+      const gliding = () => graph.classList.contains('is-gliding');
+      for (const motion of ['none', 'calm'] as const) {
+        render(joined, { motion });
+        expect(gliding()).toBe(false);
+        render(initial, { motion });
+      }
+      render(joined);
+      expect(gliding()).toBe(true);
+      const duration = graph.style.getPropertyValue('--sg-glide-duration');
+      expect(duration).toMatch(/^\d+ms$/u);
+      const ms = Number.parseInt(duration, 10);
+      act(() => void vi.advanceTimersByTime(ms));
+      render(initial);
+      act(() => void vi.advanceTimersByTime(ms + 79));
+      expect(gliding()).toBe(true);
+      act(() => void vi.advanceTimersByTime(1));
+      expect(gliding()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('says on the box and in the details that a file is gone, and what is only counted', () => {
     const files = {
       total: 4,
@@ -678,10 +710,15 @@ describe('StageGraph', () => {
         view.dispatchEvent(new Event('scroll'));
       });
     const more = (side: 'left' | 'right') => host.querySelector<HTMLElement>(`.sg-more.is-${side}`);
+    const press = (type: 'keydown' | 'keyup', key: string, repeat = false) =>
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent(type, { key, repeat, bubbles: true, cancelable: true }),
+      );
     scrollTo(0);
     expect(more('left')).toBeNull();
     more('right')!.focus();
     expect(document.activeElement).toBe(more('right'));
+    expect(press('keydown', 'Enter', true)).toBe(true);
 
     // The last box comes into sight: there is nothing further, and the button goes.
     scrollTo(4000);
@@ -695,6 +732,16 @@ describe('StageGraph', () => {
     expect(more('left')).toBeNull();
     // The box at that edge has it, when one is in sight.
     expect((document.activeElement as HTMLElement).dataset.node).toBe('request');
+    // jsdom does not issue native button clicks. Only repeated Enter should lose its default action.
+    expect(press('keydown', 'Enter', true)).toBe(false);
+    expect(press('keyup', 'Enter')).toBe(true);
+    expect(press('keydown', 'Enter')).toBe(true);
+    expect(press('keydown', ' ')).toBe(true);
+    expect(press('keydown', ' ', true)).toBe(true);
+    expect(press('keyup', ' ')).toBe(true);
+    expect(onSelect).not.toHaveBeenCalled();
+    act(() => (document.activeElement as HTMLElement).click());
+    expect(onSelect).toHaveBeenCalledWith('request');
 
     // A button that leaves without having the keyboard takes nothing with it.
     const other = document.createElement('button');
@@ -732,5 +779,6 @@ describe('StageGraph', () => {
     // The line to an approval card is out of sight for as long as the boxes glide, however often
     // they are moved on the way: not for a time of its own, which would run out before they stand.
     expect(graphCss).toMatch(/\.is-gliding \.sg-approval-lines \{\s*visibility: hidden;\s*\}/u);
+    expect(graphCss).toContain('transition-duration: var(--sg-glide-duration, 0.42s)');
   });
 });

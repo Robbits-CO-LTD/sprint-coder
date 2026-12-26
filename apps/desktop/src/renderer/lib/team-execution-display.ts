@@ -346,7 +346,6 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
         : (execution.unverifiedCriteria?.length ?? 0) > 0
           ? '完了（未確認あり）'
           : executionStateLabel(execution.state);
-  const dependencyWait = dependencyWaitText(execution);
   const connection = connectionLabel(execution.connectionId);
   const instruction = instructionLabel(execution.instructionPreview);
 
@@ -359,17 +358,7 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
         : execution.limit.stopped.kind === 'repeat'
           ? '同じ操作の繰り返しで停止'
           : '上限に達して停止'
-      : // 待ちが重なる時は、人が手を打つ物（行き止まり、次に上限）を先に出す。
-        dependencyWait?.blocked === true
-        ? dependencyWait.text
-        : execution.queueReason === 'budget'
-          ? queueReasonLabel(execution.queueReason)
-          : (dependencyWait?.text ??
-            (execution.waitingForResource !== undefined
-              ? teamResourceWaitText(execution.waitingForResource)
-              : workerWaiting
-                ? '同じ担当の先行実行が終了するまで待機'
-                : queueReasonLabel(execution.queueReason)))
+      : executionWaitText(execution)
     : null;
   const queueOrdinalLabel =
     isWaiting && typeof execution.queueOrdinal === 'number'
@@ -409,18 +398,45 @@ export function describeExecution(execution: TeamExecutionSummary): TeamExecutio
   };
 }
 
-/** 始まっていない仕事が前の仕事を待っている時の理由。`order`（ただの順番）は待たない。 */
-function dependencyWaitText(
+type ExecutionWait =
+  | { kind: 'blocked' | 'dependencies' | 'same-worker' }
+  | { kind: 'resource'; resource: NonNullable<TeamExecutionSummary['waitingForResource']> }
+  | { kind: 'queue'; reason: TeamExecutionSummary['queueReason'] };
+
+export const BLOCKED_DEPENDENCY_TEXT = '前の仕事が失敗か取り消しのため、始められません';
+
+/** 一覧と進行グラフで、人が手を打つ待ち（行き止まり、次に上限）を先に出す。 */
+export function primaryExecutionWait(
   execution: TeamExecutionSummary,
-): Readonly<{ text: string; blocked: boolean }> | null {
-  if (execution.state !== 'queued') return null;
-  const waits = (execution.dependsOn ?? []).filter(
-    ({ kind, state }) => kind !== 'order' && state !== 'done',
-  );
-  if (waits.length === 0) return null;
-  return waits.some(({ state }) => state === 'blocked')
-    ? { text: '前の仕事が失敗か取り消しのため、始められません', blocked: true }
-    : { text: '前の仕事が終わるのを待っています', blocked: false };
+  blocked = false,
+): ExecutionWait {
+  const waits =
+    execution.state === 'queued' || execution.state === 'assigned'
+      ? execution.dependsOn?.filter(({ kind }) => kind !== 'order')
+      : undefined;
+  if (blocked || waits?.some(({ state }) => state === 'blocked')) return { kind: 'blocked' };
+  if (execution.queueReason === 'budget') return { kind: 'queue', reason: 'budget' };
+  if (waits?.some(({ state }) => state === 'waiting')) return { kind: 'dependencies' };
+  if (execution.waitingForResource !== undefined)
+    return { kind: 'resource', resource: execution.waitingForResource };
+  if (execution.waitingForWorker === true) return { kind: 'same-worker' };
+  return { kind: 'queue', reason: execution.queueReason };
+}
+
+function executionWaitText(execution: TeamExecutionSummary): string {
+  const wait = primaryExecutionWait(execution);
+  switch (wait.kind) {
+    case 'blocked':
+      return BLOCKED_DEPENDENCY_TEXT;
+    case 'dependencies':
+      return '前の仕事が終わるのを待っています';
+    case 'resource':
+      return teamResourceWaitText(wait.resource);
+    case 'same-worker':
+      return '同じ担当の先行実行が終了するまで待機';
+    case 'queue':
+      return queueReasonLabel(wait.reason);
+  }
 }
 
 /** 動いている仕事が見込みを過ぎた時の知らせ。待ち時間を除いて Main が決め、画面では数えない。 */

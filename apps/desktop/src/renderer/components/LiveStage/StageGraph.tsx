@@ -49,6 +49,7 @@ import {
   splitPath,
 } from '../../lib/live-stage-view';
 import { isStalled, quietMinutes } from '../../lib/quiet-worker';
+import { BLOCKED_DEPENDENCY_TEXT } from '../../lib/team-execution-display';
 import './stage-graph.css';
 
 // The live stage's main picture while work goes on: how the work hangs together. Lines are one SVG
@@ -115,7 +116,7 @@ const FRESH_WINDOW = 60_000;
 /** How long a light, or its still mark, stays after the record arrived. */
 const LIGHT_MS = 6_000;
 const APPEAR_MS = 1_400;
-/** How long boxes take to their new places. The style sheet says the same. */
+/** How long boxes take to reach their new places, before approval lines can return. */
 const GLIDE_MS = 420;
 const NAMED_CHIPS = 8;
 /** However many need a person, the line above the picture holds no more buttons than this. */
@@ -164,6 +165,7 @@ const STATE_ORDER: readonly ShownState[] = [
 const BLOCKED_WORD: Record<NonNullable<StageGraphNode['blockedBy']>, string> = {
   failed: '手前の仕事が失敗したため、始められません',
   canceled: '手前の仕事が取り消されたため、始められません',
+  unknown: BLOCKED_DEPENDENCY_TEXT,
 };
 const WAIT_WORD: Record<StageWaitReason, string> = {
   dependencies: '前の仕事を待っています',
@@ -1609,6 +1611,7 @@ export function StageGraph({
         className === undefined ? '' : ` ${className}`
       }`}
       data-testid="stage-graph"
+      style={{ '--sg-glide-duration': `${GLIDE_MS}ms` } as CSSProperties}
       data-motion={motion}
       data-mode={graph.mode}
       aria-label="仕事のつながり"
@@ -1681,6 +1684,10 @@ export function StageGraph({
           countBeyond();
         }}
         onFocus={onFocus}
+        onKeyDown={(event) => {
+          // Holding Enter on a paging button can move focus to a box before the key is released.
+          if (event.key === 'Enter' && event.repeat) event.preventDefault();
+        }}
         onWheel={onWheel}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
