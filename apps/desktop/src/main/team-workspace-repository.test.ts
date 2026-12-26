@@ -81,6 +81,24 @@ describe('TeamOfferWorkspaceGate (issue #1241)', () => {
     expect(unreadable.check).not.toHaveBeenCalled();
   });
 
+  it('still offers when a slow git takes eight seconds, and gives up on one that hangs', async () => {
+    vi.useFakeTimers();
+    try {
+      const slow = gate({ check: () => new Promise((resolve) => setTimeout(resolve, 8_000)) });
+      const offered = slow.instance.refresh('task-1');
+      await vi.advanceTimersByTimeAsync(8_000);
+      await expect(offered).resolves.toBe(true);
+      expect(slow.instance.isReady('task-1')).toBe(true);
+
+      const hung = gate({ check: () => new Promise<void>(() => undefined) });
+      const refused = hung.instance.refresh('task-1');
+      await vi.advanceTimersByTimeAsync(15_000);
+      await expect(refused).resolves.toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not offer a Task without a Workspace, and never asks Git for it', async () => {
     const g = gate({ workspaceKey: () => null });
     await expect(g.instance.refresh('task-1')).resolves.toBe(false);
