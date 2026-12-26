@@ -199,13 +199,15 @@ export function isTeamDependencyBlocked(views: readonly TeamDependencyView[] | u
 }
 
 /**
- * 割り当ての時の確認。同じ Team に無い ID、自分や親が今やっている仕事（互いに待って進まない）、失敗や
+ * 割り当ての時の確認。同じ Team に無い ID、自分や親の仕事に戻る待ち（互いに待って進まない）、失敗や
  * 取り消しで終わっていて後任もいない仕事は断る。
  */
 export function checkTeamDependencies(
   dependencies: readonly TeamDependencyInput[],
   executions: readonly Execution[],
   ancestorAgentIds: ReadonlySet<string>,
+  views: ReadonlyMap<string, readonly TeamDependencyView[]>,
+  delegated?: (execution: Execution) => readonly string[],
 ): void {
   const byId = new Map(executions.map((execution) => [execution.id, execution]));
   const seen = new Set<string>();
@@ -219,17 +221,29 @@ export function checkTeamDependencies(
       throw new TeamDependencyError(`dependsOn に同じ仕事が2回あります: ${executionId}`);
     seen.add(executionId);
     if (kind === 'order') continue;
-    if (!ENDED.has(target.state) && ancestorAgentIds.has(target.assigneeAgentId))
-      throw new TeamDependencyError(
-        `dependsOn に、頼む側が今やっている仕事は指定できません（互いに待って進みません）: ${executionId}`,
-      );
-    if (
-      (target.state === 'failed' || target.state === 'canceled') &&
-      successorOf(target, '', executions) === null
-    )
+    const first =
+      target.state === 'failed' || target.state === 'canceled'
+        ? successorOf(target, '', executions)
+        : target;
+    if (first === null)
       throw new TeamDependencyError(
         `dependsOn の仕事は失敗か取り消しで終わっています: ${executionId}。やり直した仕事の ID を指定してください。`,
       );
+    if (ancestorAgentIds.size === 0) continue;
+    // 記録済みの待ちは、開始判定と同じ後任をたどる。循環していても各仕事は一度だけ見る。
+    const reached = new Set([first.id]);
+    for (const id of reached) {
+      const current = byId.get(id);
+      if (current === undefined || ENDED.has(current.state)) continue;
+      if (ancestorAgentIds.has(current.assigneeAgentId))
+        throw new TeamDependencyError(
+          `dependsOn の待ち先に、頼む側が今やっている仕事が含まれます（互いに待って進みません）: ${executionId}`,
+        );
+      for (const wait of views.get(id) ?? [])
+        if (wait.kind !== 'order' && wait.state !== 'done') reached.add(wait.executionId);
+      if (current.state === 'running')
+        for (const child of delegated?.(current) ?? []) reached.add(child);
+    }
   }
 }
 
