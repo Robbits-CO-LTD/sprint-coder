@@ -39,6 +39,7 @@ import type {
   CommandSandboxCapability,
   FileChange,
   GeneratedImage,
+  ShownImage,
   ImageAttachmentCapability,
   ImageAttachmentMetadata,
   QueuedInput,
@@ -294,6 +295,7 @@ type AppState = {
   /** Images generated per task, oldest first (issue #11). Metadata only — bytes are fetched by the
    * card that displays them, so switching tasks never drags base64 through the store. */
   imagesByTask: Record<string, GeneratedImage[]>;
+  shownImagesByTask: Record<string, ShownImage[]>;
   /** Files each Turn changed, newest last (issue #37). Keyed by task and kept in arrival order,
    * which is the order the edits actually happened. */
   fileChangesByTask: Record<string, { seq: number; turnId: string; changes: FileChange[] }[]>;
@@ -1618,6 +1620,17 @@ export function handleTurnEvent(
       });
       break;
     }
+    case 'image.shown': {
+      if (ev.image.taskId !== taskId || ev.image.turnId !== ev.turnId) break;
+      apply((state) => {
+        const existing = state.shownImagesByTask[taskId] ?? [];
+        if (existing.some((image) => image.id === ev.image.id)) return {};
+        return {
+          shownImagesByTask: { ...state.shownImagesByTask, [taskId]: [...existing, ev.image] },
+        };
+      });
+      break;
+    }
     case 'image.generated': {
       apply((state) => {
         const existing = state.imagesByTask[taskId] ?? [];
@@ -2053,6 +2066,7 @@ export const useAppStore = create<AppState>((set, get) => {
     turnOutcomesByTask: {},
     latestFailedTurnIdByTask: {},
     imagesByTask: {},
+    shownImagesByTask: {},
     fileChangesByTask: {},
     liveEditTaskId: null,
     resolvingApprovalIds: {},
@@ -2797,35 +2811,40 @@ export const useAppStore = create<AppState>((set, get) => {
           : Promise.resolve(null);
       // Replay starts after the snapshot's lastSeq. Read persisted messages afterwards so a
       // terminal event already covered by the snapshot cannot leave its message out of history.
-      const [messagesResult, snapshot, commandsResult, approvalHistoryResult] = await Promise.all([
-        snapshotRequest
-          .then(() => sprintCoder.tasks.messages(taskId))
-          .then((v) => ({ ok: true as const, v }))
-          .catch((err: unknown) => ({ ok: false as const, err })),
-        snapshotRequest,
-        typeof sprintCoder.commands?.list === 'function'
-          ? snapshotRequest
-              .then(() => sprintCoder.commands.list(taskId))
-              .then(async (commands) => {
-                const cards = await Promise.all(
-                  commands.map(async (command): Promise<CommandCardState> => {
-                    const output = await sprintCoder.commands
-                      .outputTail({ taskId, commandId: command.id, maxBytes: 131_072 })
-                      .catch(() => ({ items: [] as CommandOutputRecord[] }));
-                    return { command, tail: projectCommandTail(output.items) };
-                  }),
-                );
-                return { ok: true as const, cards };
-              })
-              .catch((err: unknown) => ({ ok: false as const, err }))
-          : Promise.resolve({ ok: true as const, cards: [] as CommandCardState[] }),
-        typeof sprintCoder.approvals?.listRecent === 'function'
-          ? sprintCoder.approvals
-              .listRecent(taskId)
-              .then((approvals) => ({ ok: true as const, approvals }))
-              .catch((err: unknown) => ({ ok: false as const, err }))
-          : Promise.resolve({ ok: true as const, approvals: [] as ApprovalSummary[] }),
-      ]);
+      const [messagesResult, snapshot, commandsResult, approvalHistoryResult, shownImages] =
+        await Promise.all([
+          snapshotRequest
+            .then(() => sprintCoder.tasks.messages(taskId))
+            .then((v) => ({ ok: true as const, v }))
+            .catch((err: unknown) => ({ ok: false as const, err })),
+          snapshotRequest,
+          typeof sprintCoder.commands?.list === 'function'
+            ? snapshotRequest
+                .then(() => sprintCoder.commands.list(taskId))
+                .then(async (commands) => {
+                  const cards = await Promise.all(
+                    commands.map(async (command): Promise<CommandCardState> => {
+                      const output = await sprintCoder.commands
+                        .outputTail({ taskId, commandId: command.id, maxBytes: 131_072 })
+                        .catch(() => ({ items: [] as CommandOutputRecord[] }));
+                      return { command, tail: projectCommandTail(output.items) };
+                    }),
+                  );
+                  return { ok: true as const, cards };
+                })
+                .catch((err: unknown) => ({ ok: false as const, err }))
+            : Promise.resolve({ ok: true as const, cards: [] as CommandCardState[] }),
+          typeof sprintCoder.approvals?.listRecent === 'function'
+            ? sprintCoder.approvals
+                .listRecent(taskId)
+                .then((approvals) => ({ ok: true as const, approvals }))
+                .catch((err: unknown) => ({ ok: false as const, err }))
+            : Promise.resolve({ ok: true as const, approvals: [] as ApprovalSummary[] }),
+          // Use the same cut as messages, so an image covered by lastSeq cannot fall between reads.
+          snapshotRequest
+            .then(() => sprintCoder.images?.listShown?.(taskId))
+            .catch(() => undefined),
+        ]);
 
       // Nothing from these reads lands unless this is still the newest selection (issue #863): a
       // reselection of the same Task (A→B→A, or clicking the selected Task again) starts newer
@@ -2857,6 +2876,9 @@ export const useAppStore = create<AppState>((set, get) => {
             if (!known.has(command.turnId)) awaiting.add(command.turnId);
       }
       const restoreHistory = (state: AppState): Partial<AppState> => ({
+        ...(shownImages && {
+          shownImagesByTask: { ...state.shownImagesByTask, [taskId]: shownImages },
+        }),
         awaitingTurnIdsByTask: { ...state.awaitingTurnIdsByTask, [taskId]: awaiting },
         loadingMessages: false,
         ...(messagesResult.ok

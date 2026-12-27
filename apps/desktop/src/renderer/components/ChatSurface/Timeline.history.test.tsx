@@ -65,6 +65,89 @@ async function render(
   }
 }
 
+it('places only this Turn’s shown images, once, and leaves other Markdown sources inert', async () => {
+  const taskId = 'task-1';
+  const turnId = 'turn-1';
+  const image = (id: string, turn = turnId) => ({
+    taskId,
+    turnId: turn,
+    id,
+    caption: id,
+    byteLength: 3,
+    createdAt: '2026-10-18T00:00:00.000Z',
+  });
+  const readShown = vi.fn(async ({ imageId }: { imageId: string }) => ({
+    id: imageId,
+    mimeType: 'image/png',
+    base64: 'AAAA',
+  }));
+  vi.stubGlobal('sprintCoder', { images: { readShown } });
+  useAppStore.setState({
+    messagesByTask: {
+      [taskId]: [
+        message({ id: 'question' }),
+        message({
+          id: 'answer',
+          author: 'assistant',
+          content: [
+            '前 ![図](sprint-image:here) 後',
+            '![再掲](sprint-image:here) ![不明](sprint-image:unknown) ![別](sprint-image:other)',
+            '![外部](https://example.test/a) ![平文](http://example.test/b) ![ローカル](file:///a) ![直接](data:image/png;base64,AAAA)',
+            '`![例](sprint-image:after)` 最後',
+          ].join('\n\n'),
+        }),
+      ],
+    },
+    shownImagesByTask: { [taskId]: [image('other', 'turn-2'), image('after')] },
+  });
+  const event = { type: 'image.shown' as const, taskId, turnId, seq: 1, image: image('here') };
+  for (let i = 0; i < 2; i++) handleTurnEvent(taskId, event, useAppStore.setState);
+  expect(useAppStore.getState().shownImagesByTask[taskId]).toHaveLength(3);
+  await render((container) => {
+    expect([...container.querySelectorAll('img')].map((img) => img.alt)).toEqual([
+      'AI の説明「here」',
+      'AI の説明「after」',
+    ]);
+    expect(container.textContent).toContain('前 AI の説明「here」 後');
+    expect(container.textContent).toContain('最後AI の説明「after」');
+    expect(
+      [...container.querySelectorAll('.md-image-plain')].map((node) => node.textContent),
+    ).toEqual(['不明', '別', '外部', '平文', 'ローカル', '直接']);
+    expect(container.querySelectorAll('img[src="data:image/png;base64,AAAA"]')).toHaveLength(2);
+  });
+  expect(readShown.mock.calls.map(([input]) => input)).toEqual([
+    { taskId, imageId: 'here' },
+    { taskId, imageId: 'after' },
+  ]);
+});
+
+it('shows sent attachments and keeps the name and reason for missing bytes', async () => {
+  const taskId = 'task-1';
+  const readMessage = vi.fn(async ({ attachmentId }: { attachmentId: string }) => {
+    if (attachmentId === 'old') throw new Error('missing');
+    return { id: attachmentId, mimeType: 'image/webp', base64: 'AAAA' };
+  });
+  vi.stubGlobal('sprintCoder', { attachments: { readMessage } });
+  const attachments = ['sent', 'old'].map((id) => ({
+    id,
+    fileName: id + '.webp',
+    mimeType: 'image/webp' as const,
+    byteLength: 3,
+    createdAt: '2026-10-18T00:00:00.000Z',
+  }));
+  useAppStore.setState({
+    messagesByTask: { [taskId]: [message({ id: 'question', attachments })] },
+  });
+  await render((container) => {
+    expect(container.querySelector('.msg-user img')?.getAttribute('src')).toBe(
+      'data:image/webp;base64,AAAA',
+    );
+    expect(container.textContent).toContain('old.webp');
+    expect(container.textContent).toContain('添付画像のデータが見つからないか、壊れています。');
+    expect(readMessage).toHaveBeenCalledWith({ taskId, attachmentId: 'sent' });
+  });
+});
+
 it('shows saved Skill use once beside its own Turn, not in the Composer', async () => {
   const activation = (turnId: string, name: string) => ({
     turnId,
@@ -538,6 +621,56 @@ describe('Timeline history (issue #842)', () => {
     expect(html).toContain('<span>writer</span><span>完了</span>');
     expect(html).not.toContain('<span>writer</span><span>失敗');
   });
+});
+
+it('reads shown images after the snapshot and de-duplicates replay on reopening a Task', async () => {
+  const taskId = 'task-1';
+  const image = {
+    taskId,
+    turnId: 'turn-1',
+    id: 'saved',
+    caption: '保存済み',
+    byteLength: 3,
+    createdAt: '2026-10-18T00:00:00.000Z',
+  };
+  let finish!: (snapshot: TurnSnapshot) => void;
+  const pending = new Promise<TurnSnapshot>((resolve) => {
+    finish = resolve;
+  });
+  const listShown = vi.fn(async () => [image]);
+  const readShown = vi.fn(async () => ({ id: image.id, mimeType: 'image/png', base64: 'AAAA' }));
+  vi.stubGlobal('sprintCoder', {
+    tasks: {
+      messages: async () => [
+        message({ id: 'user' }),
+        message({ id: 'answer', author: 'assistant', content: '![図](sprint-image:saved)' }),
+      ],
+    },
+    images: { listShown, readShown },
+    turns: { snapshot: () => pending, subscribe: () => () => undefined },
+  });
+  const selected = useAppStore.getState().selectTask(taskId);
+  expect(listShown).not.toHaveBeenCalled();
+  finish(
+    turnSnapshotSchema.parse({
+      lastSeq: 2,
+      activeTurn: null,
+      queued: [],
+      contextUsage: { usedTokens: 0, hardCapTokens: 100, projectTokens: 0, fragments: [] },
+    }),
+  );
+  await selected;
+  expect(listShown).toHaveBeenCalledWith(taskId);
+  expect(useAppStore.getState().shownImagesByTask[taskId]).toEqual([image]);
+  handleTurnEvent(
+    taskId,
+    { type: 'image.shown', taskId, turnId: image.turnId, seq: 3, image },
+    useAppStore.setState,
+  );
+  await render((container) => {
+    expect(container.querySelectorAll('.shown-image img')).toHaveLength(1);
+  });
+  expect(readShown).toHaveBeenCalledOnce();
 });
 
 it('keeps a stop notice committed while the selected Task snapshot is pending', async () => {

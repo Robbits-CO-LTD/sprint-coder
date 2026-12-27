@@ -126,6 +126,9 @@ import {
   generatedImageSchema,
   generatedImageBytesSchema,
   generatedImageRefSchema,
+  shownImageSchema,
+  shownImageRefSchema,
+  conversationImageBytesSchema,
   goalControlInputSchema,
   goalResumeInputSchema,
   goalRunResultSchema,
@@ -583,6 +586,13 @@ const api: SprintCoderApi = {
         IPC_CHANNELS.attachmentsPreview,
         imageAttachmentPreviewInputSchema,
         imageAttachmentPreviewSchema,
+        input,
+      ),
+    readMessage: (input) =>
+      invoke(
+        IPC_CHANNELS.attachmentsReadMessage,
+        imageAttachmentPreviewInputSchema,
+        conversationImageBytesSchema,
         input,
       ),
     remove: (input) =>
@@ -1079,12 +1089,24 @@ const api: SprintCoderApi = {
       invoke(IPC_CHANNELS.filesSave, fileSaveInputSchema, fileSaveResultSchema, input),
   },
   images: {
+    listShown: (taskId) =>
+      invoke(IPC_CHANNELS.imagesListShown, taskIdPayloadSchema, z.array(shownImageSchema), {
+        taskId,
+      }),
+    readShown: (input) =>
+      invoke(
+        IPC_CHANNELS.imagesReadShown,
+        shownImageRefSchema,
+        conversationImageBytesSchema,
+        input,
+      ),
     list: (taskId) =>
       invoke(IPC_CHANNELS.imagesList, taskIdPayloadSchema, z.array(generatedImageSchema), {
         taskId,
       }),
-    read: (imageId) =>
+    read: (taskId, imageId) =>
       invoke(IPC_CHANNELS.imagesRead, generatedImageRefSchema, generatedImageBytesSchema, {
+        taskId,
         imageId,
       }),
   },

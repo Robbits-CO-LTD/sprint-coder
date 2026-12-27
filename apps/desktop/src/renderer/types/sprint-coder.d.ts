@@ -29,6 +29,7 @@ export type {
   TurnDiffEntry,
   TurnDiff,
   GeneratedImage,
+  ShownImage,
   FileChange,
   FileChangeRecord,
   FileOpenResult,

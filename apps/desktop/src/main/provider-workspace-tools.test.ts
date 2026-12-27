@@ -17,7 +17,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import sharp from 'sharp';
-import { providerWorkspaceToolFailure } from './provider-tool-result';
+import { formatProviderToolResult, providerWorkspaceToolFailure } from './provider-tool-result';
 import { runtimeToolResultFits } from '../runtime-host/protocol';
 import { codexDynamicToolResponseFromManaged } from '../runtime-host/codex-adapter';
 import {
@@ -301,6 +301,7 @@ function solidPicture(): Promise<Buffer> {
 
 async function harness(
   options: {
+    imageLimit?: 'count' | 'bytes';
     beforeExecute?: (root: string) => boolean;
     project?: boolean;
     mayRead?: (path: string) => boolean;
@@ -330,7 +331,14 @@ async function harness(
   const rootIdentity = options.project
     ? (await workspaceMutationBinding(root)).rootIdentityDigest
     : undefined;
+  const showImage = vi.fn(
+    (_input: { taskId: string; turnId: string; bytes: Buffer; caption: string | null }) =>
+      options.imageLimit
+        ? { limit: options.imageLimit }
+        : { id: 'a974a22d-34f8-45ae-9ab0-13fbfc990ce4' },
+  );
   const tools = new ProviderWorkspaceTools({
+    showImage,
     workspaceFor: () => workspace,
     ...(options.mayRead === undefined ? {} : { workspaceReadFilter: () => options.mayRead! }),
     rootIdentityFor: () => (options.project ? rootIdentity : undefined),
@@ -355,7 +363,7 @@ async function harness(
     policyEpoch: 1,
   } as const;
   const snapshot = tools.startTurn(context, 'ollama');
-  return { root, tools, context, snapshot, authorizationGuards, disclosureFacts };
+  return { root, tools, context, snapshot, authorizationGuards, disclosureFacts, showImage };
 }
 
 it.each(['web_search', 'web_read'])('never exposes or dispatches %s', async (providerName) => {
@@ -1521,6 +1529,7 @@ describe('Provider workspace read tools', () => {
       'read_file',
       'request_user_input',
       'search_workspace',
+      'show_image',
       'update_plan',
       'view_image',
     ]);
@@ -2157,6 +2166,151 @@ describe('Provider workspace read tools', () => {
     });
   });
 
+  it.each(['codex', 'claude', 'grok', 'ollama', 'openai'])(
+    'offers show_image to %s without a vision or write capability',
+    async (provider) => {
+      const { tools, context } = await harness();
+      const catalog = tools.previewCatalog(context, provider);
+      const show = catalog.entries.find((entry) => entry.providerName === 'show_image');
+      expect(show).toMatchObject({ sideEffect: 'read', requiredCapabilities: ['workspace.read'] });
+      expect(
+        providerToolsFromSnapshot(catalog).find((t) => t.name === 'show_image')?.description,
+      ).toContain('view_image');
+    },
+  );
+
+  it.each(['png', 'jpeg', 'webp'] as const)(
+    'shows a guarded %s as a canonical PNG and returns only a marker',
+    async (format) => {
+      const { root, tools, context, showImage, authorizationGuards } = await harness();
+      const source = await sharp(await solidPicture())
+        .toFormat(format)
+        .toBuffer();
+      await writeFile(
+        join(root, 'diagram'),
+        Buffer.concat([source, Buffer.from('trailing-metadata')]),
+      );
+      const result = await tools.broker.dispatch({
+        ...context,
+        callId: 'show',
+        providerName: 'show_image',
+        input: { path: 'diagram', rootId: 'root-a', caption: '図' },
+      });
+      expect(result).toEqual({
+        shown: true,
+        marker: '![画像](sprint-image:a974a22d-34f8-45ae-9ab0-13fbfc990ce4)',
+      });
+      expect(JSON.parse(formatProviderToolResult('openai', 'show_image', result))).toEqual({
+        ok: true,
+        result,
+      });
+      expect(
+        codexDynamicToolResponseFromManaged({ success: true, output: result }, 'not_given')
+          .contentItems,
+      ).toEqual([{ type: 'inputText', text: JSON.stringify(result) }]);
+      expect(authorizationGuards).toHaveLength(1);
+      expect(showImage).toHaveBeenCalledTimes(1);
+      const [input] = showImage.mock.calls[0]!;
+      expect(input).toMatchObject({
+        taskId: context.taskId,
+        turnId: context.turnId,
+        caption: '図',
+      });
+      expect(input.bytes.includes('trailing-metadata')).toBe(false);
+      expect((await sharp(input.bytes).metadata()).format).toBe('png');
+    },
+  );
+
+  it.each(['bytes', 'count'] as const)(
+    'explains the show_image %s limit to the model',
+    async (imageLimit) => {
+      const { root, tools, context } = await harness({ imageLimit });
+      await writeFile(join(root, 'diagram.png'), await solidPicture());
+      const error = await tools.broker
+        .dispatch({
+          ...context,
+          callId: 'show',
+          providerName: 'show_image',
+          input: { path: 'diagram.png' },
+        })
+        .catch(providerWorkspaceToolFailure);
+      expect(error).toContain('SHOW_IMAGE_LIMIT');
+      expect(error).toContain(imageLimit === 'bytes' ? '16 MiB' : '4 枚');
+    },
+  );
+
+  it('never stores invalid, oversized, withheld or outside Workspace images', async () => {
+    const { root, tools, context, showImage } = await harness({
+      mayRead: (path) => !path.endsWith('blocked.png'),
+    });
+    const outside = await mkdtemp(join(tmpdir(), 'sprint-outside-'));
+    roots.push(outside);
+    await writeFile(join(outside, 'ok.png'), await solidPicture());
+    await writeFile(join(root, 'bad.png'), Buffer.from('<svg/>'));
+    await writeFile(join(root, 'big.png'), Buffer.alloc(5 * 1024 * 1024 + 1));
+    await writeFile(join(root, 'blocked.png'), await solidPicture());
+    await writeFile(join(root, 'secrets.png'), await solidPicture());
+    for (const [path, code] of [
+      ['bad.png', 'IMAGE_FORMAT_UNSUPPORTED'],
+      ['big.png', 'IMAGE_SIZE_UNSUPPORTED'],
+      ['blocked.png', 'PROJECT_SETTINGS_DENY'],
+      ['secrets.png', 'SENSITIVE_IMAGE'],
+      [join(outside, 'ok.png'), 'PATH_ESCAPE'],
+    ] as const)
+      await expect(
+        tools.broker.dispatch({
+          ...context,
+          callId: code,
+          providerName: 'show_image',
+          input: { path },
+        }),
+      ).rejects.toMatchObject({ code });
+    expect(showImage).not.toHaveBeenCalled();
+  });
+
+  it('refuses show_image through a linked directory even inside the Workspace', async ({
+    skip,
+  }) => {
+    const { root, tools, context, showImage } = await harness();
+    await mkdir(join(root, 'real'));
+    await writeFile(join(root, 'real', 'image.png'), await solidPicture());
+    const outside = await mkdtemp(join(tmpdir(), 'sprint-image-alias-'));
+    roots.push(outside);
+    try {
+      await symlink(
+        root,
+        join(outside, 'alias'),
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
+      await symlink(
+        join(root, 'real'),
+        join(root, 'link'),
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
+    } catch (error) {
+      if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM')
+        return skip('Cannot create links');
+      throw error;
+    }
+    await expect(
+      tools.broker.dispatch({
+        ...context,
+        callId: 'link',
+        providerName: 'show_image',
+        input: { path: 'link/image.png' },
+      }),
+    ).rejects.toMatchObject({ code: 'IMAGE_LINK_DENIED' });
+    expect(showImage).not.toHaveBeenCalled();
+    // The same Workspace named through an alias above its root is not a link inside it.
+    await tools.broker.dispatch({
+      ...context,
+      callId: 'alias',
+      providerName: 'show_image',
+      input: { path: join(outside, 'alias', 'real', 'image.png') },
+    });
+    expect(showImage).toHaveBeenCalledTimes(1);
+  });
+
   it('canonicalizes a supported image before returning it through a guarded handle', async () => {
     const { root, tools, context } = await harness();
     const metadataSentinel = 'VIEW_IMAGE_METADATA_SENTINEL';
@@ -2228,7 +2382,7 @@ describe('Provider workspace read tools', () => {
     const { root, tools, context } = await harness();
     await writeFile(join(root, 'one.png'), await solidPicture());
     linkSync(join(root, 'one.png'), join(root, 'two.png'));
-    for (const providerName of ['view_image', 'read_file'])
+    for (const providerName of ['view_image', 'show_image', 'read_file'])
       await expect(
         tools.broker.dispatch({
           ...context,

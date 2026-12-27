@@ -96,6 +96,9 @@ async function fixture(
   };
   const revisions = new FileRevisionRegistry();
   const tools = new ManagedCodingHarness({
+    showImage: () => {
+      throw new Error('unexpected image');
+    },
     workspaceFor: () => ({
       ...workspace,
       roots: workspace.roots.map((root) => ({ ...root, path: isolated })),
@@ -257,6 +260,7 @@ describe('Manager integrated result read boundary', () => {
       ['list_workspace', {}],
       ['search_workspace', { query: 'x' }],
       ['view_image', {}],
+      ['show_image', {}],
       ['create_file', { content: 'x' }],
       ['apply_patch', { edits: [{ oldText: 'x', newText: 'y' }] }],
     ] as const)

@@ -39,6 +39,7 @@ import {
   emptyPayloadSchema,
   geminiConnectionCreateInputSchema,
   generatedImageRefSchema,
+  shownImageRefSchema,
   goalControlInputSchema,
   goalResumeInputSchema,
   goalStartInputSchema,
@@ -223,7 +224,7 @@ import { SkillSettingsError, skillSettingsPublicError } from './skill-settings-s
 import { SkillStoreError } from './skill-store';
 import { CommandRunner, CommandRunnerError, prepareExecutionSpec } from './command-runner';
 import { ManagedCodingHarness, READ_FILE_TOOL } from './provider-workspace-tools';
-import type { RuntimeTeamMcpOption } from '../runtime-host/protocol';
+import type { RuntimeTeamMcpOption, RuntimeWorkspaceSet } from '../runtime-host/protocol';
 import { ManagedCommandSessions } from './managed-command-sessions';
 import { workspaceMutationBinding } from './path-guard';
 import { ToolImageBridge } from './tool-image-bridge';
@@ -4577,7 +4578,7 @@ describe('Main image attachment dispatch boundary', () => {
       kind: 'claude' | 'codex' | 'grok' | 'provider',
       taskId: string,
       runtimeTurnId: string,
-      runtimeWorkspace: { primaryRootId: string | null; digest: string; roots: readonly never[] },
+      runtimeWorkspace: RuntimeWorkspaceSet,
       canDelegate: boolean,
       writeScope: 'read-only' | 'workspace-write' | 'full',
       executionId?: string,
@@ -4704,6 +4705,61 @@ describe('Main image attachment dispatch boundary', () => {
       expect(runWorkerTool.mock.calls).toEqual([
         ['worker-1', expect.any(Function), { name: 'read_file', input: { path: 'a.ts' } }],
       ]);
+    });
+
+    it('keeps show_image out of every Worker catalog when the main Turn can show images', async () => {
+      const harness = new ManagedCodingHarness({
+        workspaceFor: () => null,
+        rootIdentityFor: () => undefined,
+        policyEpochFor: () => 1,
+        authorizer: () => ({ decision: 'deny', reason: 'test' }),
+        showImage: () => {
+          throw new Error('unexpected call');
+        },
+      });
+      const router = Object.assign(Object.create(IpcRouter.prototype), {
+        managedWorkerTurn: new Map(),
+        managedCodingHarness: harness,
+        persistence: {
+          getActiveTurnId: () => 'parent',
+          readTurnWorkspaceSetForTask: () => ({ digest: 'workspace' }),
+          getPermissionPolicy: () => ({ policyEpoch: 1 }),
+        },
+      });
+      try {
+        const parent = harness.startTurn(
+          { taskId: 'task', turnId: 'parent', workspaceId: 'workspace', policyEpoch: 1 },
+          'codex',
+        );
+        expect(parent.entries.map((entry) => entry.providerName)).toContain('show_image');
+        for (const kind of ['codex', 'claude', 'grok', 'provider'] as const) {
+          const catalog = await prepareWorkerManagedCatalog.call(
+            router,
+            kind,
+            'task',
+            `worker-${kind}`,
+            {
+              primaryRootId: 'root',
+              digest: 'x'.repeat(64),
+              roots: [{ rootId: 'root', path: process.cwd(), label: 'Worker', role: 'primary' }],
+            },
+            false,
+            'read-only',
+          );
+          expect(catalog).toMatchObject({
+            entries: expect.arrayContaining([
+              expect.objectContaining({ providerName: 'view_image' }),
+            ]),
+          });
+          expect(catalog).not.toMatchObject({
+            entries: expect.arrayContaining([
+              expect.objectContaining({ providerName: 'show_image' }),
+            ]),
+          });
+        }
+      } finally {
+        await harness.dispose();
+      }
     });
 
     it('gives the command tool only to a CLI Worker the Leader marked, with the Team cursors on', async () => {
@@ -9754,6 +9810,8 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.filesRecover]: filePathPayloadSchema,
   [IPC_CHANNELS.filesSave]: fileSaveInputSchema,
   [IPC_CHANNELS.imagesList]: taskIdPayloadSchema,
+  [IPC_CHANNELS.imagesListShown]: taskIdPayloadSchema,
+  [IPC_CHANNELS.imagesReadShown]: shownImageRefSchema,
   [IPC_CHANNELS.imagesRead]: generatedImageRefSchema,
   [IPC_CHANNELS.attachmentsCapability]: taskIdPayloadSchema,
   [IPC_CHANNELS.attachmentsDrop]: imageAttachmentDropInputSchema,
@@ -9761,6 +9819,7 @@ const CHANNEL_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   [IPC_CHANNELS.attachmentsPaste]: taskIdPayloadSchema,
   [IPC_CHANNELS.attachmentsListDraft]: taskIdPayloadSchema,
   [IPC_CHANNELS.attachmentsPreview]: imageAttachmentPreviewInputSchema,
+  [IPC_CHANNELS.attachmentsReadMessage]: imageAttachmentPreviewInputSchema,
   [IPC_CHANNELS.attachmentsRemove]: imageAttachmentRemoveInputSchema,
   [IPC_CHANNELS.settingsSetCodexEffort]: runtimeCodexEffortSetInputSchema,
   [IPC_CHANNELS.modelsCatalogQuery]: modelCatalogQueryInputSchema,

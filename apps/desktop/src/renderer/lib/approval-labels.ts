@@ -16,6 +16,7 @@ const TOOL_LABEL: Readonly<Record<string, string>> = {
   create_directory: 'フォルダーを作成',
   read_file: 'ファイルを読む',
   view_image: '画像を見る',
+  show_image: '会話に画像を表示する',
   list_workspace: 'フォルダーを一覧表示',
   search_workspace: 'ファイルを検索',
   request_user_input: 'AIからの確認',
@@ -150,6 +151,7 @@ const READ_KIND: Readonly<Record<string, keyof typeof READ_WORDING>> = {
   list_external_directory: 'list',
   search_workspace: 'search',
   view_image: 'image',
+  show_image: 'image',
 };
 
 /** The words of a card of a tool that only reads, or null for any other card. */

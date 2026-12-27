@@ -1380,6 +1380,7 @@ describe('LiveStage when the updates stop', () => {
 describe('LiveStage images', () => {
   const image = (id: string) => ({
     id: `image:${id}`,
+    imageTaskId: 'task-1',
     kind: 'image' as const,
     label: '画像',
     by: 'leader',
@@ -1403,7 +1404,7 @@ describe('LiveStage images', () => {
     const read = vi.fn(() => new Promise((resolve) => (answer = resolve)));
     vi.stubGlobal('sprintCoder', { images: { read } });
     render(done(['late']));
-    expect(read).toHaveBeenCalledWith('late');
+    expect(read).toHaveBeenCalledWith('task-1', 'late');
     act(() => root.unmount());
     root = createRoot(container);
     await act(async () => answer({ mimeType: 'image/png', base64: 'AAAA' }));

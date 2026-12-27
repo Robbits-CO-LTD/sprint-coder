@@ -2168,7 +2168,7 @@ export const imageAttachmentPreviewSchema = z
     height: z.number().int().min(1).max(IMAGE_ATTACHMENT_PREVIEW_MAX_EDGE),
     /** base64 of a downscaled copy. The renderer turns this into a `data:` URL, so showing a
      * thumbnail can neither read the filesystem nor issue a request (same rule as generated
-     * images). Full-size bytes never leave Main. */
+     * images). A draft never exposes full-size bytes. */
     base64: z.string().min(1).max(2_000_000),
   })
   .strict();
@@ -2405,6 +2405,32 @@ export const generatedImageSchema = z
   .strict();
 export type GeneratedImage = z.infer<typeof generatedImageSchema>;
 
+/** A Workspace image explicitly shown to the user. Each Turn owns its own opaque ids. */
+export const SHOWN_IMAGE_CAPTION_MAX_LENGTH = 160;
+export const shownImageSchema = z
+  .object({
+    id: z.uuid(),
+    taskId: idSchema,
+    turnId: idSchema,
+    caption: z.string().min(1).max(SHOWN_IMAGE_CAPTION_MAX_LENGTH).nullable(),
+    byteLength: imageAttachmentMetadataSchema.shape.byteLength,
+    createdAt: timestampSchema,
+  })
+  .strict();
+export type ShownImage = z.infer<typeof shownImageSchema>;
+export const shownImageRefSchema = z.object({ taskId: idSchema, imageId: z.uuid() }).strict();
+export const conversationImageBytesSchema = z
+  .object({
+    id: idSchema,
+    mimeType: imageAttachmentMimeTypeSchema,
+    base64: z
+      .string()
+      .min(1)
+      .max(Math.ceil(IMAGE_ATTACHMENT_MAX_BYTES / 3) * 4),
+  })
+  .strict();
+export type ConversationImageBytes = z.infer<typeof conversationImageBytesSchema>;
+
 /**
  * How much of the filesystem this Turn's Runtime may write (issue #37).
  *
@@ -2590,7 +2616,9 @@ export const generatedImageBytesSchema = z
     base64: z.string().max(24_000_000),
   })
   .strict();
-export const generatedImageRefSchema = z.object({ imageId: digestSchema }).strict();
+export const generatedImageRefSchema = z
+  .object({ taskId: idSchema, imageId: digestSchema })
+  .strict();
 
 export const TURN_DIFF_DISPLAY_PATH_MAX_LENGTH = 8_704;
 export const turnDiffEntrySchema = z
@@ -3258,6 +3286,13 @@ export const turnEventSchema = z.discriminatedUnion('type', [
       type: z.literal('image.generated'),
       ...turnEventBase,
       image: generatedImageSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('image.shown'),
+      ...turnEventBase,
+      image: shownImageSchema,
     })
     .strict(),
 ]);
@@ -6011,6 +6046,7 @@ export interface SprintCoderApi {
     listDraft(taskId: string): Promise<ImageAttachmentMetadata[]>;
     /** Downscaled bytes as base64, for a `data:` URL thumbnail. Rejects an unknown draft. */
     preview(input: { taskId: string; attachmentId: string }): Promise<ImageAttachmentPreview>;
+    readMessage(input: { taskId: string; attachmentId: string }): Promise<ConversationImageBytes>;
     remove(input: { taskId: string; attachmentId: string }): Promise<void>;
     /** Observes native drops. The Renderer cannot supply a path or initiate a drop. */
     subscribeDrop(listener: (event: ImageAttachmentDropEvent) => void): () => void;
@@ -6194,8 +6230,13 @@ export interface SprintCoderApi {
   };
   images: {
     list(taskId: string): Promise<GeneratedImage[]>;
+    listShown(taskId: string): Promise<ShownImage[]>;
+    readShown(input: { taskId: string; imageId: string }): Promise<ConversationImageBytes>;
     /** Bytes as base64, for a `data:` URL. Rejects an unknown id. */
-    read(imageId: string): Promise<{ id: string; mimeType: 'image/png'; base64: string }>;
+    read(
+      taskId: string,
+      imageId: string,
+    ): Promise<{ id: string; mimeType: 'image/png'; base64: string }>;
   };
   settings: {
     getRuntime(taskId?: string): Promise<RuntimeSettings>;
@@ -6380,6 +6421,7 @@ export const IPC_CHANNELS = {
   attachmentsDrop: 'sprint-coder:attachments:drop',
   attachmentsListDraft: 'sprint-coder:attachments:list-draft',
   attachmentsPreview: 'sprint-coder:attachments:preview',
+  attachmentsReadMessage: 'sprint-coder:attachments:read-message',
   attachmentsRemove: 'sprint-coder:attachments:remove',
   projectsList: 'sprint-coder:projects:list',
   projectsPickFolders: 'sprint-coder:projects:pick-folders',
@@ -6476,6 +6518,8 @@ export const IPC_CHANNELS = {
   desktopControlOpenPermissionSettings: 'sprint-coder:desktop-control:open-permission-settings',
   runtimeFailureDiagnosticGet: 'sprint-coder:runtime:failure-diagnostic:get',
   imagesList: 'sprint-coder:images:list',
+  imagesListShown: 'sprint-coder:images:list-shown',
+  imagesReadShown: 'sprint-coder:images:read-shown',
   filesList: 'sprint-coder:files:list',
   filesPick: 'sprint-coder:files:pick',
   filesOpen: 'sprint-coder:files:open',

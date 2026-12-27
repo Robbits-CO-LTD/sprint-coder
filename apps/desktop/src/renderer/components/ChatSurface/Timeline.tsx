@@ -9,6 +9,7 @@ import type {
   ApprovalSummary,
   AutoPermissionDecision,
   ChatMessage,
+  ShownImage,
   TeamActivitySummary,
   TeamDetail,
   TeamExecutionSummary,
@@ -44,6 +45,7 @@ import { ApprovalAuditRow, ApprovalCanceledRow } from '../ApprovalAuditRow';
 import { AutoDecisionAuditGroup } from '../AutoDecisionAuditRow';
 import { TurnDiffCard } from '../TurnDiffCard';
 import { GeneratedImageCard, MissingGeneratedImageNotice } from '../GeneratedImageCard';
+import { ShownImageCard } from '../ConversationImage';
 import { FileChangeCard } from '../FileChangeCard';
 import { IMAGEGEN_PREFIX } from './imagegen';
 import { useLiveFileEdits } from '../../lib/useLiveFileEdits';
@@ -362,6 +364,17 @@ export function Timeline({
   const turnFailures = useAppStore((s) => s.turnFailuresByTask[taskId]);
   const turnOutcomes = useAppStore((s) => s.turnOutcomesByTask[taskId]);
   const images = useAppStore((s) => s.imagesByTask[taskId]) ?? NO_IMAGES;
+  const shownImages = useAppStore((s) => s.shownImagesByTask[taskId]);
+  const shownByTurn = useMemo(() => {
+    const grouped = new Map<string, ShownImage[]>();
+    for (const image of shownImages ?? []) {
+      if (image.taskId !== taskId) continue;
+      const group = grouped.get(image.turnId) ?? [];
+      group.push(image);
+      grouped.set(image.turnId, group);
+    }
+    return grouped;
+  }, [taskId, shownImages]);
   const fileChanges = useAppStore((s) => s.fileChangesByTask[taskId]) ?? NO_FILE_CHANGES;
   const graphVersions = useAppStore((s) => s.graphVersionsByTask[taskId]);
   const liveFileEdits = useLiveFileEdits();
@@ -727,7 +740,12 @@ export function Timeline({
     );
   }
 
-  function renderItems(items: typeof ordered.live, streaming: boolean, message?: ChatMessage) {
+  function renderItems(
+    items: typeof ordered.live,
+    streaming: boolean,
+    replyImages: ShownImage[] | undefined,
+    message?: ChatMessage,
+  ) {
     if (!items.length) return null;
     let source = '';
     const cards = [];
@@ -740,6 +758,7 @@ export function Timeline({
     const action = message && draftAction(message);
     return (
       <OrderedReply
+        images={replyImages}
         detachedAnswer={
           tail?.kind === 'summary' || tail?.kind === 'fallback' ? tail.content : undefined
         }
@@ -768,6 +787,18 @@ export function Timeline({
   }
   if (turn && ordered.live.length)
     rows.push({ turnId: turn.turnId, items: ordered.live, streaming: true });
+  // A Turn may include several user messages. Keep one destination even if it ended without text.
+  const imageRows = new Map<string, number>();
+  if (shownByTurn.size)
+    rows.forEach((row, index) => {
+      if (!row.turnId || !shownByTurn.has(row.turnId)) return;
+      if (
+        'items' in row ||
+        row.author === 'assistant' ||
+        (row.author === 'user' && !imageRows.has(row.turnId))
+      )
+        imageRows.set(row.turnId, index);
+    });
 
   // Display only: never add these rows to messages, action targets or derived history.
   const before = new Map<number, SeparateRow[]>();
@@ -936,6 +967,8 @@ export function Timeline({
 
           {rows.map((message, index) => {
             const turnId = message.turnId;
+            const replyImages =
+              turnId && imageRows.get(turnId) === index ? shownByTurn.get(turnId) : undefined;
             // Keep OrderedReply at the same child index when a live row becomes durable.
             const precedingSupplements = before.get(index)?.map(renderSeparate);
             const skillNotice =
@@ -956,7 +989,7 @@ export function Timeline({
               return (
                 <div key={JSON.stringify([taskId, message.turnId])} style={{ display: 'contents' }}>
                   {precedingSupplements}
-                  {renderItems(message.items, message.streaming)}
+                  {renderItems(message.items, message.streaming, replyImages)}
                   {skillNotice}
                 </div>
               );
@@ -1064,9 +1097,11 @@ export function Timeline({
               >
                 {precedingSupplements}
                 {projected ? (
-                  renderItems(projected, stillRunning, message)
+                  renderItems(projected, stillRunning, replyImages, message)
                 ) : (
                   <MessageBubble
+                    taskId={taskId}
+                    images={replyImages}
                     author={message.author}
                     content={message.content}
                     attachments={message.attachments}
@@ -1187,6 +1222,8 @@ export function Timeline({
                 {turnImages.map((image) => (
                   <GeneratedImageCard key={image.id} image={image} />
                 ))}
+                {message.author === 'user' &&
+                  replyImages?.map((image) => <ShownImageCard key={image.id} image={image} />)}
                 {imageRequestUnfulfilled && <MissingGeneratedImageNotice />}
                 {workspaceDiff !== null && (
                   <TurnDiffCard

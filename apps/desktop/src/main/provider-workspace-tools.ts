@@ -10,6 +10,9 @@ import type { Dirent } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 import {
   SKILL_INSTALL_INPUT_JSON_SCHEMA,
+  SHOWN_IMAGE_CAPTION_MAX_LENGTH,
+  IMAGE_ATTACHMENT_MAX_COUNT,
+  IMAGE_ATTACHMENT_MAX_TOTAL_BYTES,
   settingsProposalInputSchema,
   type EffectiveWorkspaceSet,
   type ProviderTool,
@@ -438,6 +441,30 @@ export const VIEW_IMAGE_TOOL = createToolDefinition({
   maxOutputBytes: 8 * 1024 * 1024,
 });
 
+export const SHOW_IMAGE_TOOL = createToolDefinition({
+  ...VIEW_IMAGE_TOOL,
+  toolId: createToolId({
+    provider: 'builtin',
+    namespace: 'provider-workspace',
+    name: 'show-image',
+    version: '1',
+  }),
+  providerName: 'show_image',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      rootId: { type: 'string' },
+      path: { type: 'string', minLength: 1 },
+      caption: { type: 'string', maxLength: SHOWN_IMAGE_CAPTION_MAX_LENGTH },
+    },
+    required: ['path'],
+    additionalProperties: false,
+  },
+  description:
+    'Show the user a Workspace PNG, JPEG or WebP (up to 5 MiB) in the conversation. Put the returned Markdown marker where it belongs in your answer. For inspection only, use view_image.',
+  maxOutputBytes: 1024,
+});
+
 function auxiliaryTool(
   name: string,
   providerName: string,
@@ -606,6 +633,7 @@ const descriptions = new Map([
   [LIST_WORKSPACE_TOOL.providerName, LIST_WORKSPACE_TOOL.description],
   [READ_FILE_TOOL.providerName, READ_FILE_TOOL.description],
   [SEARCH_WORKSPACE_TOOL.providerName, SEARCH_WORKSPACE_TOOL.description],
+  [SHOW_IMAGE_TOOL.providerName, SHOW_IMAGE_TOOL.description],
   [
     VIEW_IMAGE_TOOL.providerName,
     'View one PNG, JPEG, or WebP image inside the selected workspace. Symlinks and oversized files are refused.',
@@ -657,6 +685,12 @@ export type ManagedTeamResultReadRequest = Readonly<{
 }>;
 
 type WorkspaceToolDeps = Readonly<{
+  showImage?(input: {
+    taskId: string;
+    turnId: string;
+    bytes: Buffer;
+    caption: string | null;
+  }): { id: string } | { limit: 'count' | 'bytes' };
   workspaceFor(taskId: string, turnId: string, callId?: string): EffectiveWorkspaceSet | null;
   rootIdentityFor(turnId: string, rootId: string, callId?: string): string | undefined;
   workspaceReadFilter?(
@@ -777,6 +811,7 @@ type AuxiliaryTurnState = {
 };
 
 type PreparedWorkspaceInput = Readonly<{
+  caption?: string;
   kind: 'list' | 'read' | 'search' | 'view-image' | 'create' | 'create-directory' | 'patch';
   rootId: string;
   rootLabel: string;
@@ -872,6 +907,7 @@ export class ManagedCodingHarness {
     if (deps.proposeSettingsChange !== undefined) registry.register(PROPOSE_SETTINGS_CHANGE_TOOL);
     registry.register(SEARCH_WORKSPACE_TOOL);
     registry.register(VIEW_IMAGE_TOOL);
+    if (deps.showImage) registry.register(SHOW_IMAGE_TOOL);
     registry.register(UPDATE_PLAN_TOOL);
     registry.register(REQUEST_USER_INPUT_TOOL);
     registry.register(APPROVAL_PROBE_TOOL);
@@ -1006,6 +1042,29 @@ export class ManagedCodingHarness {
       resourceClaims: (input) => workspaceClaims(input as PreparedWorkspaceInput, 'read'),
       execute: async (input) => viewWorkspaceImage(input as PreparedWorkspaceInput),
     });
+    const showImage = deps.showImage;
+    if (showImage)
+      this.broker.registerImplementation({
+        toolId: SHOW_IMAGE_TOOL.toolId,
+        implementationKind: 'built-in',
+        prepare: (input, context, control) =>
+          this.prepare('view-image', input, context, control.callId),
+        resourceClaims: (input) => workspaceClaims(input as PreparedWorkspaceInput, 'read'),
+        execute: async (input, { taskId, turnId }, control) => {
+          const prepared = input as PreparedWorkspaceInput;
+          const { bytes } = await readWorkspaceImage(prepared);
+          control.signal?.throwIfAborted();
+          const result = showImage({ taskId, turnId, bytes, caption: prepared.caption ?? null });
+          if ('limit' in result)
+            throw new WorkspaceToolRejection(
+              'SHOW_IMAGE_LIMIT',
+              result.limit === 'count'
+                ? `1 回の回答で表示できる画像は ${IMAGE_ATTACHMENT_MAX_COUNT} 枚までです。`
+                : `1 回の回答で表示できる画像は合計 ${IMAGE_ATTACHMENT_MAX_TOTAL_BYTES / 1024 / 1024} MiB までです。`,
+            );
+          return { shown: true, marker: `![画像](sprint-image:${result.id})` };
+        },
+      });
     if (deps.workspaceEdit !== undefined) {
       this.broker.registerImplementation({
         toolId: WORKSPACE_CREATE_FILE_TOOL.toolId,
@@ -1116,6 +1175,7 @@ export class ManagedCodingHarness {
       READ_FILE_TOOL.toolId,
       SEARCH_WORKSPACE_TOOL.toolId,
       VIEW_IMAGE_TOOL.toolId,
+      ...(this.deps.showImage ? [SHOW_IMAGE_TOOL.toolId] : []),
       UPDATE_PLAN_TOOL.toolId,
       REQUEST_USER_INPUT_TOOL.toolId,
       ...(this.deps.graphs ? GRAPH_TOOLS.map((tool) => tool.toolId) : []),
@@ -1674,7 +1734,7 @@ export class ManagedCodingHarness {
     )
       throw new WorkspaceToolRejection(
         'SENSITIVE_IMAGE',
-        '名前から秘密の情報と見られるため、この画像は AI に渡しません。',
+        '名前から秘密の情報を含む可能性があるため、この画像は読みません。',
       );
     if (kind === 'read' || kind === 'view-image') {
       // Disclosure classification itself reads the file before the approval card is prepared.
@@ -1713,6 +1773,7 @@ export class ManagedCodingHarness {
       guard,
       workspace,
       ...(kind === 'read' ? { raw: Object.freeze({ ...request }) } : {}),
+      ...(kind === 'view-image' && request.caption ? { caption: request.caption } : {}),
       ...(disclosure === undefined ? {} : { disclosure }),
       ...(teamResultSource === undefined
         ? {}
@@ -2657,16 +2718,24 @@ function disclosureFacts(
   return Object.freeze({ ...facts, providerId });
 }
 
-async function viewWorkspaceImage(input: PreparedWorkspaceInput): Promise<{
-  rootId: string;
-  rootLabel: string;
-  path: string;
-  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
-  byteLength: number;
-  sha256: string;
-  dataUrl: string;
-}> {
+async function viewWorkspaceImage(input: PreparedWorkspaceInput) {
+  const canonical = await readWorkspaceImage(input);
+  return {
+    rootId: input.rootId,
+    rootLabel: input.rootLabel,
+    path: input.relativePath,
+    mimeType: canonical.mimeType,
+    byteLength: canonical.bytes.byteLength,
+    sha256: canonical.sha256,
+    dataUrl: `data:${canonical.mimeType};base64,${canonical.bytes.toString('base64')}`,
+  };
+}
+
+async function readWorkspaceImage(input: PreparedWorkspaceInput) {
   assertPreparedWorkspaceInput(input, 'view-image');
+  // The chain starts at the Workspace, so a Workspace opened through an alias stays readable.
+  if (input.guard.chain.some((entry) => entry.linkTarget !== null))
+    throw new WorkspaceToolRejection('IMAGE_LINK_DENIED', 'リンク先の画像は読めません。');
   const handle = await openGuardedExistingFile(input.guard, 'read');
   try {
     const stat = await handle.stat();
@@ -2674,12 +2743,12 @@ async function viewWorkspaceImage(input: PreparedWorkspaceInput): Promise<{
     if (stat.nlink !== 1)
       throw new WorkspaceToolRejection(
         'HARDLINK_READ_DENIED',
-        'Reading multiply-linked files is not allowed',
+        'ハードリンクのある画像は読めません。',
       );
     if (stat.size < 1 || stat.size > MAX_IMAGE_BYTES)
       throw new WorkspaceToolRejection(
         'IMAGE_SIZE_UNSUPPORTED',
-        `view_image accepts files from 1 to ${MAX_IMAGE_BYTES} bytes`,
+        '画像は 1 バイト以上、5 MiB 以下にしてください。',
       );
     const candidate = Buffer.allocUnsafe(MAX_IMAGE_BYTES + 1);
     let offset = 0;
@@ -2696,34 +2765,30 @@ async function viewWorkspaceImage(input: PreparedWorkspaceInput): Promise<{
     if (offset < 1 || offset > MAX_IMAGE_BYTES)
       throw new WorkspaceToolRejection(
         'IMAGE_SIZE_UNSUPPORTED',
-        `view_image accepts files from 1 to ${MAX_IMAGE_BYTES} bytes`,
+        '画像は 1 バイト以上、5 MiB 以下にしてください。',
       );
     const finalStat = await handle.stat();
     await revalidatePathGuard(input.guard);
-    if (finalStat.size !== stat.size || finalStat.size !== offset)
+    if (
+      finalStat.size !== stat.size ||
+      finalStat.size !== offset ||
+      finalStat.nlink !== 1 ||
+      finalStat.mtimeMs !== stat.mtimeMs ||
+      finalStat.ctimeMs !== stat.ctimeMs
+    )
       throw new WorkspaceToolRejection(
         'IMAGE_SIZE_UNSUPPORTED',
-        'view_image file changed while it was being read',
+        '読み込み中に画像が変更されました。',
       );
     const bytes = candidate.subarray(0, offset);
-    let canonical: Awaited<ReturnType<typeof canonicalizeProviderToolImage>>;
     try {
-      canonical = await canonicalizeProviderToolImage(bytes);
+      return await canonicalizeProviderToolImage(bytes);
     } catch {
       throw new WorkspaceToolRejection(
         'IMAGE_FORMAT_UNSUPPORTED',
-        'view_image accepts PNG, JPEG, or WebP bytes',
+        'PNG、JPEG、WebP の画像を読み込めませんでした。形式とサイズを確認してください。',
       );
     }
-    return {
-      rootId: input.rootId,
-      rootLabel: input.rootLabel,
-      path: input.relativePath,
-      mimeType: canonical.mimeType,
-      byteLength: canonical.bytes.byteLength,
-      sha256: canonical.sha256,
-      dataUrl: `data:${canonical.mimeType};base64,${canonical.bytes.toString('base64')}`,
-    };
   } finally {
     await handle.close();
   }
@@ -2866,6 +2931,7 @@ function parseWorkspaceInput(
   input: unknown,
   requirePath: boolean,
 ): {
+  caption?: string;
   rootId?: string;
   path: string;
   teamResultExecutionId?: string;
@@ -2916,6 +2982,7 @@ function parseWorkspaceInput(
   return {
     ...(typeof record['rootId'] === 'string' ? { rootId: record['rootId'] } : {}),
     path: typeof record['path'] === 'string' ? record['path'] : '.',
+    ...(typeof record['caption'] === 'string' ? { caption: record['caption'].trim() } : {}),
     ...(typeof record['teamResultExecutionId'] === 'string'
       ? { teamResultExecutionId: record['teamResultExecutionId'] }
       : {}),
