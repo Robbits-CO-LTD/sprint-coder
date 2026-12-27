@@ -1385,7 +1385,11 @@ function StageFrame({
     if (!unread) return;
     const read = window.sprintCoder?.images?.read;
     let cancelled = false;
-    void (typeof read === 'function' ? read(imageId) : Promise.reject(new Error('no images')))
+    void (
+      typeof read === 'function' && artifact.imageTaskId
+        ? read(artifact.imageTaskId, imageId)
+        : Promise.reject(new Error('no images'))
+    )
       .then((bytes) => {
         // A read that answers after the frame has left is let go: nothing is kept for a picture
         // nobody is looking at.
@@ -1400,7 +1404,7 @@ function StageFrame({
     return () => {
       cancelled = true;
     };
-  }, [imageId, unread]);
+  }, [imageId, unread, artifact.imageTaskId]);
   return (
     <figure className={`ls-frame${fresh ? ' is-new' : ''}`}>
       <span className="ls-glass">

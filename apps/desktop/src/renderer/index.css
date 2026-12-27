@@ -1790,7 +1790,8 @@ body.is-resizing-sidebar iframe {
 }
 .message-attachment-chip {
   display: flex;
-  align-items: baseline;
+  flex-direction: column;
+  align-items: flex-start;
   gap: 6px;
   min-width: 0;
   max-width: 100%;
@@ -1800,6 +1801,7 @@ body.is-resizing-sidebar iframe {
   font-size: 12px;
 }
 .message-attachment-name {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -7438,6 +7440,8 @@ button.composer-permission-chip[aria-expanded='true'] {
 
 /* ---------- Generated image card (issue #11) ---------- */
 .genimg-card {
+  box-sizing: border-box;
+  min-width: 0;
   margin: 0;
   align-self: flex-start;
   max-width: 100%;
@@ -7449,12 +7453,61 @@ button.composer-permission-chip[aria-expanded='true'] {
   border-radius: var(--r-lg);
   background: var(--bg-panel);
 }
+.shown-image {
+  width: fit-content;
+  margin-block: 8px;
+  overflow-wrap: anywhere;
+}
+.conversation-image {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  cursor: zoom-in;
+}
+.conversation-image:focus-visible {
+  outline: 2px solid var(--text-primary);
+  outline-offset: 2px;
+}
 .genimg {
   display: block;
   max-width: min(420px, 100%);
+  max-height: min(440px, 55vh);
+  object-fit: contain;
   height: auto;
   border-radius: var(--r-sm);
   background: var(--bg-app);
+}
+.message-attachment-chip .genimg,
+.message-attachment-chip .genimg-placeholder {
+  max-width: min(180px, 100%);
+  max-height: 128px;
+}
+.conversation-image-dialog {
+  margin: auto;
+  padding: 12px;
+  max-width: 94vw;
+  max-height: 94vh;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-lg);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+}
+.conversation-image-dialog::backdrop {
+  background: rgba(var(--shade-rgb), calc(0.65 * var(--scrim-k)));
+}
+.conversation-image-dialog button {
+  display: block;
+  margin: 0 0 8px auto;
+}
+.conversation-image-dialog img {
+  display: block;
+  width: 88vw;
+  height: 78vh;
+  object-fit: contain;
 }
 .genimg-placeholder {
   display: grid;

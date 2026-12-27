@@ -1447,6 +1447,7 @@ if (runsWithElectronAbi)
     it('atomically binds same-Task drafts to direct Turn history and restart events', () => {
       const { persistence, path } = createPersistence();
       const task = persistence.createTask('accept attachments');
+      const other = persistence.createTask('other');
       const first = persistence.createDraftImageAttachment({
         taskId: task.id,
         fileName: 'first.png',
@@ -1461,6 +1462,7 @@ if (runsWithElectronAbi)
         bytes: Buffer.from('canonical-second'),
         createdAt: '2026-08-05T00:00:01.000Z',
       });
+      expect(persistence.readMessageImageAttachment(task.id, first.id)).toBeNull();
       persistence.setTaskModelSelection(task.id, {
         connectionId: 'builtin:codex-cli',
         requestedProvider: 'openai',
@@ -1514,6 +1516,11 @@ if (runsWithElectronAbi)
         expect.objectContaining({ id: second.id, fileName: 'second.webp' }),
         expect.objectContaining({ id: first.id, fileName: 'first.png' }),
       ]);
+      expect(reopened.readMessageImageAttachment(task.id, first.id)?.bytes).toEqual(
+        Buffer.from('canonical-first'),
+      );
+      expect(reopened.readMessageImageAttachment(other.id, first.id)).toBeNull();
+      expect(reopened.readDraftImageAttachment(task.id, first.id)).toBeNull();
       expect(
         reopened.listEventsAfter(task.id, 0).find(({ type }) => type === 'turn.accepted'),
       ).toMatchObject({ userMessage: { attachments: [{ id: second.id }, { id: first.id }] } });
@@ -1524,6 +1531,7 @@ if (runsWithElectronAbi)
       tamper
         .prepare('UPDATE image_attachments SET bytes = ? WHERE id = ?')
         .run(Buffer.from('corrupted-second'), second.id);
+      expect(reopened.readMessageImageAttachment(task.id, second.id)).toBeNull();
       expect(() => reopened.getAcceptedImageAttachments(task.id, started.turnId)).toThrow(
         ImageAttachmentAcceptanceError,
       );
@@ -1532,6 +1540,11 @@ if (runsWithElectronAbi)
         .run(Buffer.from('canonical-second'), second.id);
       tamper.prepare('DELETE FROM image_attachments WHERE id = ?').run(first.id);
       tamper.close();
+      expect(reopened.listMessages(task.id)[0]?.attachments.map((item) => item.fileName)).toEqual([
+        'second.webp',
+        'first.png',
+      ]);
+      expect(reopened.readMessageImageAttachment(task.id, first.id)).toBeNull();
       expect(() => reopened.getAcceptedImageAttachments(task.id, started.turnId)).toThrow(
         ImageAttachmentAcceptanceError,
       );
@@ -4817,6 +4830,81 @@ if (runsWithElectronAbi)
       persistence.close();
     });
 
+    it('keeps shown images per Turn across restarts and cascades Turn and Task deletion', () => {
+      const { persistence, path } = createPersistence();
+      const first = persistence.createTask().id;
+      const second = persistence.createTask().id;
+      const bytes = Buffer.from('89504e470d0a1a0a01020304', 'hex');
+      const show = (taskId: string) => {
+        const { turnId } = persistence.startTurn(taskId, '画像を見せて');
+        const input = { taskId, turnId, caption: '図', bytes };
+        const saved = persistence.recordShownImage(input);
+        if ('limit' in saved) throw new Error('unexpected limit');
+        expect(persistence.recordShownImage(input)).toEqual({ id: saved.id, event: null });
+        expect(saved.event).toMatchObject({
+          type: 'image.shown',
+          taskId,
+          turnId,
+          image: { id: saved.id, caption: '図' },
+        });
+        expect(() =>
+          persistence.recordShownImage({ ...input, taskId: taskId === first ? second : first }),
+        ).toThrow();
+        finishTurn(persistence, taskId, turnId);
+        return { turnId, id: saved.id };
+      };
+      const a = show(first),
+        b = show(first),
+        c = show(second);
+      expect(new Set([a.id, b.id, c.id]).size).toBe(3);
+      persistence.close();
+      const reopened = new SqlitePersistenceClient(path);
+      expect(reopened.listShownImages(first)).toMatchObject([a, b]);
+      expect(reopened.listShownImages(second)).toMatchObject([c]);
+      expect(reopened.readShownImage(first, b.id)).toEqual(bytes);
+      expect(reopened.readShownImage(first, c.id)).toBeNull();
+      const events = reopened.listEventsAfter(first, 0).filter((e) => e.type === 'image.shown');
+      expect(events).toHaveLength(2);
+      expect(JSON.stringify(events)).not.toMatch(/bytes|base64|data:image/i);
+      reopened.close();
+      const db = new Database(path);
+      try {
+        db.pragma('foreign_keys = ON');
+        db.prepare('DELETE FROM turns WHERE id = ?').run(a.turnId);
+        db.prepare('DELETE FROM tasks WHERE id = ?').run(second);
+        expect(db.prepare('SELECT id FROM shown_images').all()).toEqual([{ id: b.id }]);
+      } finally {
+        db.close();
+      }
+    });
+
+    it('bounds shown images by count and total canonical bytes without extra events', () => {
+      const { persistence } = createPersistence();
+      try {
+        const taskId = persistence.createTask().id;
+        for (const limit of ['count', 'bytes']) {
+          const { turnId } = persistence.startTurn(taskId, '画像');
+          const save = (value: number) => {
+            const bytes = Buffer.alloc(limit === 'count' ? 32 : 5 * 1024 * 1024, value);
+            Buffer.from('89504e470d0a1a0a', 'hex').copy(bytes);
+            return persistence.recordShownImage({ taskId, turnId, bytes, caption: null });
+          };
+          const count = limit === 'count' ? 4 : 3;
+          for (let i = 0; i < count; i++) expect(save(i)).toHaveProperty('id');
+          expect(save(count)).toEqual({ limit });
+          expect(save(0)).toMatchObject({ event: null });
+          expect(
+            persistence
+              .listEventsAfter(taskId, 0)
+              .filter((e) => e.type === 'image.shown' && e.turnId === turnId),
+          ).toHaveLength(count);
+          finishTurn(persistence, taskId, turnId);
+        }
+      } finally {
+        persistence.close();
+      }
+    });
+
     it('takes custody of a generated image and announces it on the Turn event stream', () => {
       // issue #11. The bytes come from a directory the Codex CLI owns, so their *contents* are the
       // only thing worth trusting — hence the magic-byte gate rather than a filename check.
@@ -4839,7 +4927,8 @@ if (runsWithElectronAbi)
       expect(recorded?.image.byteLength).toBe(png.byteLength);
 
       expect(persistence.listGeneratedImages(task.id)).toHaveLength(1);
-      const read = persistence.readGeneratedImage(recorded!.image.id);
+      expect(persistence.readGeneratedImage('other-task', recorded!.image.id)).toBeNull();
+      const read = persistence.readGeneratedImage(task.id, recorded!.image.id);
       expect(read?.bytes.equals(png)).toBe(true);
       persistence.close();
     });
@@ -4883,7 +4972,7 @@ if (runsWithElectronAbi)
 
     it('returns null for an unknown image id rather than throwing', () => {
       const { persistence } = createPersistence();
-      expect(persistence.readGeneratedImage('a'.repeat(64))).toBeNull();
+      expect(persistence.readGeneratedImage('task', 'a'.repeat(64))).toBeNull();
       persistence.close();
     });
 
@@ -15076,6 +15165,7 @@ if (runsWithElectronAbi)
         { version: 122 },
         { version: 123 },
         { version: 124 },
+        { version: 125 },
       ]);
       expect(
         migrated

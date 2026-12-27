@@ -241,6 +241,9 @@ import {
   generatedImageSchema,
   generatedImageBytesSchema,
   generatedImageRefSchema,
+  shownImageSchema,
+  shownImageRefSchema,
+  conversationImageBytesSchema,
   goalControlInputSchema,
   goalResumeInputSchema,
   goalRunResultSchema,
@@ -2400,6 +2403,11 @@ export class IpcRouter {
         this.managedCodingHarness.hasActiveCommandSessions(taskId, turnId),
     );
     this.managedCodingHarness = new ManagedCodingHarness({
+      showImage: (input) => {
+        const result = this.persistence.recordShownImage(input);
+        if ('event' in result && result.event) this.publish(result.event);
+        return result;
+      },
       revokedCapabilitiesFor: (taskId) =>
         this.persistence.getPermissionPolicy(taskId).revokedCapabilities,
       workspaceFor: (taskId, turnId, callId) =>
@@ -3163,6 +3171,20 @@ export class IpcRouter {
       imageAttachmentPreviewInputSchema,
       imageAttachmentPreviewSchema,
       (input) => this.attachmentDraftStore.preview(input.taskId, input.attachmentId),
+    );
+    this.handle(
+      IPC_CHANNELS.attachmentsReadMessage,
+      imageAttachmentPreviewInputSchema,
+      conversationImageBytesSchema,
+      ({ taskId, attachmentId }) => {
+        const found = this.persistence.readMessageImageAttachment(taskId, attachmentId);
+        if (!found) throw new NotFoundError('Message image not found');
+        return {
+          id: attachmentId,
+          mimeType: found.metadata.mimeType,
+          base64: found.bytes.toString('base64'),
+        };
+      },
     );
     this.handleMutation(
       IPC_CHANNELS.attachmentsRemove,
@@ -4092,6 +4114,22 @@ export class IpcRouter {
       (input) => this.persistence.listFileChanges(input.taskId),
     );
     this.handle(
+      IPC_CHANNELS.imagesListShown,
+      taskIdPayloadSchema,
+      z.array(shownImageSchema),
+      ({ taskId }) => this.persistence.listShownImages(taskId),
+    );
+    this.handle(
+      IPC_CHANNELS.imagesReadShown,
+      shownImageRefSchema,
+      conversationImageBytesSchema,
+      ({ taskId, imageId }) => {
+        const bytes = this.persistence.readShownImage(taskId, imageId);
+        if (!bytes) throw new NotFoundError('Shown image not found');
+        return { id: imageId, mimeType: 'image/png', base64: bytes.toString('base64') };
+      },
+    );
+    this.handle(
       IPC_CHANNELS.imagesList,
       taskIdPayloadSchema,
       z.array(generatedImageSchema),
@@ -4102,7 +4140,7 @@ export class IpcRouter {
       generatedImageRefSchema,
       generatedImageBytesSchema,
       (input) => {
-        const found = this.persistence.readGeneratedImage(input.imageId);
+        const found = this.persistence.readGeneratedImage(input.taskId, input.imageId);
         if (found === null) throw new NotFoundError('Generated image not found');
         // base64 rather than a path or a file:// URL: the renderer builds a `data:` URL from it, so
         // displaying an image can neither touch the filesystem nor issue a request (ADR-004).

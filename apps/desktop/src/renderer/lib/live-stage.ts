@@ -237,6 +237,7 @@ export type LiveStageArtifact = {
   /** Stable across rebuilds. For an image it ends in the id `images.read` takes. */
   id: string;
   kind: 'file' | 'check' | 'image';
+  imageTaskId?: string;
   label: string;
   /** A lane id; null when the record does not say whose it is. */
   by: string | null;
@@ -1170,6 +1171,7 @@ function stageArtifacts(
     .filter(({ turnId, createdAt }) => !isEarlier(turnId, epoch(createdAt)))
     .map((image): LiveStageArtifact => ({
       id: `image:${image.id}`,
+      imageTaskId: image.taskId,
       kind: 'image',
       label: '画像',
       by: LEADER_LANE_ID,

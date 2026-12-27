@@ -17,6 +17,8 @@ import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { GRAPH_INLINE_FENCE_LANG, parseGraphInlineReference } from '@sprint-coder/contracts';
 import { InlineGraphCard } from './InlineGraphCard';
+import type { ShownImage } from '../types/sprint-coder';
+import { ShownImageCard } from './ConversationImage';
 
 // Assistant Markdown rendering (FR-CHAT-07, §12.3). Raw HTML stays disabled by construction:
 // we deliberately do not use rehype-raw, so react-markdown/remark-rehype drop any embedded HTML
@@ -52,6 +54,53 @@ function SafeImage({ alt, src }: ComponentPropsWithoutRef<'img'>) {
       {label}
     </span>
   );
+}
+
+// Resolve only actual Markdown image nodes, after parsing and any command-card partitioning.
+// The binding lives on this parsed node alone. No URL from the document becomes an image src.
+const boundImages = new WeakMap<Element, ShownImage>();
+function DocumentImage({
+  node,
+  ...props
+}: ComponentPropsWithoutRef<'img'> & { node?: Element | undefined }) {
+  const image = node && boundImages.get(node);
+  return image ? <ShownImageCard image={image} /> : <SafeImage {...props} />;
+}
+
+function placeImages(images: readonly ShownImage[] | undefined) {
+  if (!images?.length) return [];
+  return [
+    () => (tree: Root) => {
+      const byMarker = new Map(images.map((image) => [`sprint-image:${image.id}`, image]));
+      const used = new Set<string>();
+      function visit(parent: Root | Element) {
+        for (const child of parent.children) {
+          if (child.type !== 'element') continue;
+          if (child.tagName !== 'img') {
+            // A preview button cannot be nested inside a link.
+            if (child.tagName !== 'a') visit(child);
+            continue;
+          }
+          const src = child.properties.src;
+          const image = typeof src === 'string' && byMarker.get(src);
+          if (!image) continue;
+          child.properties = {};
+          if (used.has(image.id)) child.tagName = 'span';
+          else {
+            boundImages.set(child, image);
+            used.add(image.id);
+          }
+        }
+      }
+      visit(tree);
+      for (const image of byMarker.values()) {
+        if (used.has(image.id)) continue;
+        const node: Element = { type: 'element', tagName: 'img', properties: {}, children: [] };
+        boundImages.set(node, image);
+        tree.children.push(node);
+      }
+    },
+  ];
 }
 
 type MarkdownElementProps<Tag extends 'pre' | 'table'> = ComponentPropsWithoutRef<Tag> & {
@@ -326,10 +375,12 @@ function TableBlock({ children, node, ...rest }: MarkdownElementProps<'table'>) 
 export const Markdown = memo(function Markdown({
   content,
   isStreaming = false,
+  images,
   layout,
 }: {
   content: string;
   isStreaming?: boolean;
+  images?: readonly ShownImage[] | undefined;
   layout?: DocumentLayout;
 }) {
   const components = useMemo(
@@ -338,7 +389,7 @@ export const Markdown = memo(function Markdown({
       pre: (props: MarkdownElementProps<'pre'>) => (
         <PreBlock {...props} isStreaming={isStreaming} />
       ),
-      img: SafeImage,
+      img: DocumentImage,
       table: TableBlock,
     }),
     [isStreaming],
@@ -348,6 +399,7 @@ export const Markdown = memo(function Markdown({
       <LayoutContext.Provider value={layout}>
         <ResolvedDocument
           content={content}
+          images={images}
           offsets={layout.offsets}
           repository={layout.repository}
           workEnd={layout.workEnd}
@@ -358,7 +410,11 @@ export const Markdown = memo(function Markdown({
   }
   return (
     <div className="md-body">
-      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMermaidBudget]} components={components}>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkMermaidBudget]}
+        rehypePlugins={placeImages(images)}
+        components={components}
+      >
         {content}
       </ReactMarkdown>
     </div>
@@ -381,12 +437,14 @@ type DocumentLayout = {
 const ResolvedDocument = memo(
   function ResolvedDocument({
     content,
+    images,
     offsets,
     repository,
     workEnd,
     components,
   }: {
     repository: DocumentLayout['repository'];
+    images: readonly ShownImage[] | undefined;
     workEnd: number | undefined;
     content: string;
     offsets: readonly number[];
@@ -403,6 +461,7 @@ const ResolvedDocument = memo(
         ]}
         rehypePlugins={[
           () => (tree: Root) => partitionDocument(tree, content, offsets, repository),
+          ...placeImages(images),
         ]}
         components={{ ...components, article: DocumentRow }}
       >
@@ -412,6 +471,7 @@ const ResolvedDocument = memo(
   },
   (a, b) =>
     a.content === b.content &&
+    a.images === b.images &&
     a.workEnd === b.workEnd &&
     a.components === b.components &&
     a.repository?.start === b.repository?.start &&

@@ -180,6 +180,36 @@ describe('public contracts', () => {
     });
   });
 
+  it('keeps conversation image bytes out of events and scopes reads to a Task', () => {
+    const taskId = 'task';
+    const turnId = 'turn';
+    const id = 'a974a22d-34f8-45ae-9ab0-13fbfc990ce4';
+    const image = {
+      id,
+      taskId,
+      turnId,
+      caption: '図',
+      byteLength: 12,
+      createdAt: '2026-08-05T00:00:00.000Z',
+    };
+    const event = { type: 'image.shown', seq: 1, taskId, turnId, image };
+    expect(turnEventSchema.parse(event)).toEqual(event);
+    expect(
+      turnEventSchema.safeParse({ ...event, image: { ...image, base64: 'AAAA' } }).success,
+    ).toBe(false);
+    expect(contracts.shownImageRefSchema.safeParse({ imageId: id }).success).toBe(false);
+    expect(contracts.generatedImageRefSchema.safeParse({ imageId: 'a'.repeat(64) }).success).toBe(
+      false,
+    );
+    expect(
+      contracts.conversationImageBytesSchema.safeParse({
+        id,
+        mimeType: 'image/svg+xml',
+        base64: 'AAAA',
+      }).success,
+    ).toBe(false);
+  });
+
   it('bounds public image attachment draft metadata', () => {
     const attachment = {
       id: 'attachment-1',

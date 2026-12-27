@@ -128,8 +128,9 @@ describe('検査と依存は、同じ失敗の通算と食い違わない', () =
   });
 });
 
-/** 合流した版（120〜124）が足した物。 */
+/** 119 以降の版が足した物。 */
 const ADDED_TABLES = [
+  'shown_images',
   'team_execution_dependencies',
   'team_execution_reviews',
   'team_worker_continuations',
@@ -227,6 +228,7 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
       old.persistence.createTask('古い仕事');
       old.close();
       const db = new Database(old.path);
+      db.exec('DROP INDEX turn_events_accepted_task_idx');
       for (const table of ADDED_TABLES) db.exec(`DROP TABLE ${table}`);
       for (const [table, columns] of Object.entries(ADDED_COLUMNS))
         for (const column of columns) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
@@ -236,7 +238,7 @@ if (process.env.SPRINT_CODER_ELECTRON_DB_TEST === '1')
       expect(upgraded.listTasks()).toHaveLength(1);
       upgraded.close();
       const expected = schemaOf(fresh.path);
-      expect(expected.versions).toHaveLength(6);
+      expect(expected.versions).toHaveLength(7);
       expect(schemaOf(old.path)).toEqual(expected);
     });
 

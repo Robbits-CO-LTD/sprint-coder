@@ -2,10 +2,13 @@ import { parseGithubActionInput } from '../../github-issue-request';
 import { TEAM_AUTO_CONTINUE_REQUEST } from '@sprint-coder/contracts';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Element } from 'hast';
-import type { ChatMessage } from '../types/sprint-coder';
+import type { ChatMessage, ShownImage } from '../types/sprint-coder';
+import { ConversationImage } from './ConversationImage';
 import { Markdown } from './Markdown';
 
 type Props = {
+  taskId?: string;
+  images?: readonly ShownImage[] | undefined;
   author: ChatMessage['author'];
   content: string;
   attachments?: ChatMessage['attachments'];
@@ -16,6 +19,8 @@ type Props = {
 };
 
 export function MessageBubble({
+  taskId,
+  images,
   author,
   content,
   attachments = [],
@@ -49,6 +54,14 @@ export function MessageBubble({
           <ul className="message-attachment-list" aria-label="この送信で参照した画像">
             {attachments.map((attachment) => (
               <li key={attachment.id} className="message-attachment-chip">
+                {taskId && (
+                  <ConversationImage
+                    source="attachment"
+                    taskId={taskId}
+                    id={attachment.id}
+                    alt={`添付画像「${attachment.fileName}」`}
+                  />
+                )}
                 <span className="message-attachment-name">{attachment.fileName}</span>
                 <span className="message-attachment-meta">
                   {attachment.mimeType.replace('image/', '').toUpperCase()} ·{' '}
@@ -68,6 +81,7 @@ export function MessageBubble({
       return (
         <ReplyDocument
           source={content}
+          images={images}
           cards={[]}
           start={0}
           candidate={draft}
@@ -80,7 +94,7 @@ export function MessageBubble({
   }
   return (
     <AssistantBubble isStreaming={isStreaming}>
-      <Markdown content={content} isStreaming={isStreaming} />
+      <Markdown content={content} isStreaming={isStreaming} images={images} />
     </AssistantBubble>
   );
 }
@@ -98,6 +112,7 @@ function AssistantBubble({ children, isStreaming }: { children: ReactNode; isStr
 
 type DraftActions = Pick<Props, 'onUseIssueDraft' | 'isDraftCurrent'>;
 type ReplyProps = DraftActions & {
+  images?: readonly ShownImage[] | undefined;
   source: string;
   cards: { offset: number; element: ReactNode }[];
   isStreaming: boolean;
@@ -138,6 +153,7 @@ type Draft = { text: string; fenced: boolean; repository: string };
 
 function ReplyDocument({
   source,
+  images,
   cards,
   isStreaming,
   start,
@@ -173,6 +189,7 @@ function ReplyDocument({
   return (
     <Markdown
       content={source}
+      images={images}
       isStreaming={isStreaming}
       layout={{
         offsets,

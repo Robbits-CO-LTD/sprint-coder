@@ -211,6 +211,8 @@ import {
   type FileChange,
   type FileChangeRecord,
   type GeneratedImage,
+  type ShownImage,
+  shownImageSchema,
   generatedImageSchema,
   imageAttachmentMetadataSchema,
   imageAttachmentMetadataListSchema,
@@ -5189,6 +5191,25 @@ const migrations = [
     `,
   },
   TEAM_FAILURE_MIGRATION,
+  {
+    version: 125,
+    checksum: 'workspace-shown-images-v125',
+    sql: `
+      CREATE TABLE shown_images (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        caption TEXT,
+        byte_length INTEGER NOT NULL CHECK (byte_length BETWEEN 1 AND 5242880),
+        sha256 TEXT NOT NULL,
+        bytes BLOB NOT NULL CHECK (length(bytes) = byte_length),
+        created_at TEXT NOT NULL,
+        UNIQUE (turn_id, sha256)
+      );
+      CREATE INDEX shown_images_task_idx ON shown_images(task_id, created_at);
+      CREATE INDEX turn_events_accepted_task_idx ON turn_events(task_id) WHERE type = 'turn.accepted';
+    `,
+  },
 ];
 
 /**
@@ -5264,6 +5285,9 @@ export type DraftImageAttachmentInput = Readonly<{
   bytes: Buffer;
   createdAt?: string;
 }>;
+
+type ShownImageInput = Pick<ShownImage, 'taskId' | 'turnId' | 'caption'> & { bytes: Buffer };
+type ShownImageResult = { id: string; event: TurnEvent | null } | { limit: 'count' | 'bytes' };
 
 export type DraftImageAttachmentBytes = Readonly<{
   metadata: ImageAttachmentMetadata;
@@ -6530,6 +6554,10 @@ export interface PersistenceClient {
   createDraftImageAttachment(input: DraftImageAttachmentInput): ImageAttachmentMetadata;
   listDraftImageAttachments(taskId: string): ImageAttachmentMetadata[];
   readDraftImageAttachment(taskId: string, attachmentId: string): DraftImageAttachmentBytes | null;
+  readMessageImageAttachment(
+    taskId: string,
+    attachmentId: string,
+  ): DraftImageAttachmentBytes | null;
   getAcceptedImageAttachments(taskId: string, turnId: string): AcceptedImageAttachment[];
   removeDraftImageAttachment(taskId: string, attachmentId: string): void;
   getDraftSkillSelections(taskId: string): TurnSkillSelection[];
@@ -7062,8 +7090,14 @@ export interface PersistenceClient {
     byteLength: number;
   }): TurnEvent;
   listGeneratedImages(taskId: string): GeneratedImage[];
+  recordShownImage(input: ShownImageInput): ShownImageResult;
+  listShownImages(taskId: string): ShownImage[];
+  readShownImage(taskId: string, imageId: string): Buffer | null;
   listFileChanges(taskId: string): FileChangeRecord[];
-  readGeneratedImage(imageId: string): { image: GeneratedImage; bytes: Buffer } | null;
+  readGeneratedImage(
+    taskId: string,
+    imageId: string,
+  ): { image: GeneratedImage; bytes: Buffer } | null;
   close(): void;
 }
 
@@ -16479,13 +16513,30 @@ ${stopNotice}`,
   }
 
   readDraftImageAttachment(taskId: string, attachmentId: string): DraftImageAttachmentBytes | null {
+    return this.readAttachment(taskId, attachmentId, 'draft');
+  }
+
+  readMessageImageAttachment(
+    taskId: string,
+    attachmentId: string,
+  ): DraftImageAttachmentBytes | null {
+    return this.readAttachment(taskId, attachmentId, 'message');
+  }
+
+  private readAttachment(
+    taskId: string,
+    attachmentId: string,
+    state: 'draft' | 'message',
+  ): DraftImageAttachmentBytes | null {
     this.assertTask(taskId);
     const row = this.db
       .prepare(
         `SELECT * FROM image_attachments
-         WHERE id = ? AND task_id = ? AND state = 'draft' AND message_id IS NULL`,
+         WHERE id = ? AND task_id = ? AND state = ?
+           AND ((state = 'draft' AND message_id IS NULL)
+             OR (state = 'message' AND message_id IS NOT NULL AND message_ordinal IS NOT NULL))`,
       )
-      .get(attachmentId, taskId) as ImageAttachmentRow | undefined;
+      .get(attachmentId, taskId, state) as ImageAttachmentRow | undefined;
     if (row === undefined) return null;
     // Same integrity gate the accepted path uses: bytes that no longer match what was recorded are
     // treated as absent rather than rendered.
@@ -21810,6 +21861,23 @@ ${stopNotice}`,
       attachments.push(toImageAttachmentMetadata(row));
       attachmentsByMessage.set(row.message_id, attachments);
     }
+    // Acceptance kept the names and order even when an older history no longer has the blobs.
+    // Restore only display metadata. Reading pixels still requires a matching message attachment.
+    const accepted = this.db
+      .prepare(
+        `SELECT t.user_message_id AS id, json_extract(e.payload_json, '$.userMessage.attachments') AS metadata
+       FROM turn_events e JOIN turns t ON t.id = e.turn_id AND t.task_id = e.task_id
+       WHERE e.task_id = ? AND e.type = 'turn.accepted'
+         AND CASE WHEN json_valid(e.payload_json) THEN
+           json_array_length(e.payload_json, '$.userMessage.attachments') > 0
+           AND json_extract(e.payload_json, '$.userMessage.id') = t.user_message_id END`,
+      )
+      .all(taskId) as { id: string; metadata: string }[];
+    for (const { id, metadata } of accepted) {
+      const list = imageAttachmentMetadataListSchema.safeParse(JSON.parse(metadata));
+      if (list.success && list.data.length > (attachmentsByMessage.get(id)?.length ?? 0))
+        attachmentsByMessage.set(id, list.data);
+    }
     return messages.map((row) =>
       toMessage(
         row,
@@ -23398,6 +23466,66 @@ ${stopNotice}`,
       );
   }
 
+  // Only the guarded image reader supplies these bytes, always re-encoded as PNG.
+  recordShownImage({ taskId, turnId, caption, bytes }: ShownImageInput): ShownImageResult {
+    if (!isPngBuffer(bytes)) throw new Error('Expected a canonical PNG');
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    return this.db.transaction((): ShownImageResult => {
+      if (
+        this.getActiveTurnId(taskId) !== turnId ||
+        this.getTurn(taskId, turnId).state === 'canceling'
+      )
+        throw new Error('Image requires an active Turn');
+      const rows = this.db
+        .prepare('SELECT id, sha256, byte_length FROM shown_images WHERE turn_id = ?')
+        .all(turnId) as { id: string; sha256: string; byte_length: number }[];
+      const prior = rows.find((row) => row.sha256 === digest);
+      if (prior) return { id: prior.id, event: null };
+      if (rows.length >= IMAGE_ATTACHMENT_MAX_COUNT) return { limit: 'count' };
+      if (
+        rows.reduce((sum, row) => sum + row.byte_length, bytes.byteLength) >
+        IMAGE_ATTACHMENT_MAX_TOTAL_BYTES
+      )
+        return { limit: 'bytes' };
+      const image = shownImageSchema.parse({
+        id: randomUUID(),
+        taskId,
+        turnId,
+        caption,
+        byteLength: bytes.byteLength,
+        createdAt: new Date().toISOString(),
+      });
+      this.db
+        .prepare(
+          `INSERT INTO shown_images(id, task_id, turn_id, caption, byte_length, sha256, bytes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(image.id, taskId, turnId, caption, bytes.byteLength, digest, bytes, image.createdAt);
+      return {
+        id: image.id,
+        event: this.appendEvent({ type: 'image.shown', taskId, turnId, image }),
+      };
+    })();
+  }
+
+  listShownImages(taskId: string): ShownImage[] {
+    return this.db
+      .prepare(
+        `SELECT id, task_id AS taskId, turn_id AS turnId, caption, byte_length AS byteLength,
+              created_at AS createdAt FROM shown_images WHERE task_id = ? ORDER BY created_at, rowid`,
+      )
+      .all(taskId)
+      .map((row) => shownImageSchema.parse(row));
+  }
+
+  readShownImage(taskId: string, imageId: string): Buffer | null {
+    const row = this.db
+      .prepare('SELECT bytes, sha256 FROM shown_images WHERE id = ? AND task_id = ?')
+      .get(imageId, taskId) as { bytes: Buffer; sha256: string } | undefined;
+    if (!row || createHash('sha256').update(row.bytes).digest('hex') !== row.sha256) return null;
+    return row.bytes;
+  }
+
   /**
    * Takes custody of a generated image, in the same transaction as the Turn event that announces it.
    *
@@ -23549,9 +23677,13 @@ ${stopNotice}`,
     return rows.map(toGeneratedImage);
   }
 
-  readGeneratedImage(imageId: string): { image: GeneratedImage; bytes: Buffer } | null {
-    const row = this.db.prepare('SELECT * FROM generated_images WHERE id = ?').get(imageId) as
-      (GeneratedImageRow & { bytes: Buffer }) | undefined;
+  readGeneratedImage(
+    taskId: string,
+    imageId: string,
+  ): { image: GeneratedImage; bytes: Buffer } | null {
+    const row = this.db
+      .prepare('SELECT * FROM generated_images WHERE id = ? AND task_id = ?')
+      .get(imageId, taskId) as (GeneratedImageRow & { bytes: Buffer }) | undefined;
     if (row === undefined) return null;
     return { image: toGeneratedImage(row), bytes: row.bytes };
   }
