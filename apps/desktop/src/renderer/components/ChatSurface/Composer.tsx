@@ -62,8 +62,10 @@ import {
 } from '../../../github-issue-request';
 import type { ComposerMenuItem } from './ComposerMenu';
 import { SlashCommandMenu, type SlashMenuItem } from './SlashCommandMenu';
+import { openSideChat, runSideCommand } from '../SideChat/actions';
 import {
   filterSlashCommands,
+  sideQuestion,
   inheritedProjectForNewTask,
   removeSlashToken,
   shouldOpenTeamCanvas,
@@ -857,18 +859,32 @@ export function Composer({ taskId }: { taskId: string }) {
     (!localImport && unavailableSkill) ||
     githubActionHasExtras;
   const issueApprovalDisabled = sendBlockedByState || sending || turnActionPending !== null;
-  const actionPolicy = composerActionPolicy({
-    supplement,
-    webSearch,
-    turnStatus: turn?.status === 'canceling' ? 'canceling' : turnActive ? 'running' : 'idle',
-    hasDraft: sendText.trim().length > 0,
-    canQueue,
-    canStopAndSend,
-    canCancel,
-    actionPending: sending || turnActionPending !== null,
-    sendBlocked,
-  });
+  const side = sideQuestion(sendText);
+  const actionPolicy = composerActionPolicy(
+    side !== null
+      ? {
+          turnStatus: 'idle',
+          hasDraft: true,
+          canQueue: false,
+          canStopAndSend: false,
+          canCancel: false,
+          actionPending: sending,
+          sendBlocked: false,
+        }
+      : {
+          supplement,
+          webSearch,
+          turnStatus: turn?.status === 'canceling' ? 'canceling' : turnActive ? 'running' : 'idle',
+          hasDraft: sendText.trim().length > 0,
+          canQueue,
+          canStopAndSend,
+          canCancel,
+          actionPending: sending || turnActionPending !== null,
+          sendBlocked,
+        },
+  );
   const officialOffer =
+    side === null &&
     officialAstra &&
     runtime.officialPersistentOffer?.taskId === taskId &&
     runtime.officialPersistentOffer.connectionId === connection &&
@@ -1021,6 +1037,10 @@ export function Composer({ taskId }: { taskId: string }) {
   }
 
   function handleSend(officialPersistentToken?: string) {
+    if (side !== null) {
+      void runSideCommand(taskId, sendText, side);
+      return;
+    }
     if (officialPersistentToken && (!confirmed || consumed.current)) return;
     setOfficialConsent(false);
     const state = useAppStore.getState();
@@ -1298,9 +1318,16 @@ export function Composer({ taskId }: { taskId: string }) {
   }
 
   function runSlashCommand(command: SlashCommand) {
-    removeActiveSlashToken();
+    if (command.id === 'side' && side !== null) {
+      void runSideCommand(taskId, sendText, side);
+      return;
+    }
+    removeActiveSlashToken(command.id !== 'side');
     setSlashDismissedDraft(null);
     switch (command.id) {
+      case 'side':
+        openSideChat();
+        break;
       case 'new':
         void createTask(inheritedProjectForNewTask(currentProjectId));
         break;
@@ -1426,7 +1453,12 @@ export function Composer({ taskId }: { taskId: string }) {
   }
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (composing || e.nativeEvent.isComposing) return;
+    if (composing || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (side !== null && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSend();
+      return;
+    }
     const { selectionStart, selectionEnd, value } = e.currentTarget;
     if (
       e.key === ' ' &&
@@ -1531,6 +1563,7 @@ export function Composer({ taskId }: { taskId: string }) {
             target={target}
             onPreviewFocusReturn={restorePreviewFocus}
             previewText={
+              side === null &&
               !turnActive &&
               !webSearchRequested &&
               !goalRequested &&

@@ -155,6 +155,8 @@ it.each([false, true])(
       'managedCodingHarness',
       'mockRuntime',
       'taskTitleRuntimes',
+      'sideChat',
+      'sideChatRuntimes',
       'codexRuntime',
       'teamWorkerRuntime',
       'compatibleRuntime',
@@ -186,7 +188,7 @@ it.each([false, true])(
     expect(confirmationSignal?.aborted).toBe(true);
     await expect(pendingConfirmation).resolves.toBe(false);
     await expect(fullAccessConfirmation.confirm(async () => true)).resolves.toBe(false);
-    expect(dispose).toHaveBeenCalledTimes(10);
+    expect(dispose).toHaveBeenCalledTimes(12);
     expect(saveRunningUsage).toHaveBeenCalledTimes(2);
     expect(disposeApprovals).toHaveBeenCalledTimes(1);
     expect(disposeGraphSources).toHaveBeenCalledTimes(1);

@@ -12,6 +12,7 @@ import { useLiveStage } from '../lib/use-live-stage';
 import type { LiveStage } from '../lib/live-stage';
 import { PanelLeft } from './icons';
 import { TeamGraphButton } from './TeamGraphPanel';
+import { shortcut, toggleSideChat } from './SideChat/actions';
 import { SIDEBAR_SHORTCUT_ARIA, SIDEBAR_SHORTCUT_LABEL } from '../lib/sidebar-preference';
 import type { TurnStatus } from '../store/appStore';
 import type { TaskSummary } from '../types/sprint-coder';
@@ -91,6 +92,7 @@ export function TaskHeader({
 }) {
   const renameTask = useAppStore((s) => s.renameTask);
   const teamViewOpen = useAppStore((s) => s.teamViewOpen);
+  const sideChatOpen = useAppStore((s) => s.sideChatOpen);
   const teamBusy = useAppStore((s) => s.teamBusy);
   // A Team starts from the conversation and opens its view by itself, so the button is only the
   // way back to a Team this task already has (after its view was closed).
@@ -252,6 +254,18 @@ export function TaskHeader({
           <span className="task-header-status-dot" />
           {statusLabel}
         </span>
+      )}
+      {!task.archived && (
+        <button
+          type="button"
+          className="side-toggle"
+          data-testid="side-chat-toggle"
+          title={'サイドチャット（' + shortcut + '）'}
+          aria-pressed={sideChatOpen}
+          onClick={toggleSideChat}
+        >
+          サイドチャット
+        </button>
       )}
       {onToggleStage !== undefined && (hasWork || stageShowing) && (
         <button

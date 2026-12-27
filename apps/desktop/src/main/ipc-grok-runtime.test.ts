@@ -17,7 +17,13 @@ import { ModelCatalogService } from './model-catalog-service';
 import type { StartedTurn } from './persistence';
 import type { RuntimeHostClient } from './runtime-host';
 import type { RuntimeCanonicalEvent } from '../runtime-host/protocol';
-import { authorizeGrokProviderEgress, dispatchAfterGrokProviderEgress } from './provider-egress';
+import {
+  authorizeGrokProviderEgress,
+  dispatchAfterGrokProviderEgress,
+  authorizeOfficialApiProviderEgress,
+} from './provider-egress';
+import { createTaskTitleContext } from './model-task-title';
+import type { SideChatJob } from './side-chat';
 import type * as ProviderEgressModule from './provider-egress';
 
 vi.mock('electron', () => ({
@@ -70,14 +76,16 @@ type RouterProbe = {
     request: TitleRequest,
     kind: CliKind,
     model: string,
-    purpose: 'title' | 'permission-review',
+    purpose: 'title' | 'permission-review' | 'side-chat',
     signal?: AbortSignal,
+    job?: SideChatJob,
   ): Promise<string | null>;
   generateProviderText(
     request: TitleRequest,
     connectionId: string,
-    purpose: 'permission-review',
+    purpose: 'permission-review' | 'side-chat',
     signal: AbortSignal,
+    job?: SideChatJob,
   ): Promise<string | null>;
   routeCliTaskTitleEvent(
     kind: CliKind,
@@ -879,6 +887,141 @@ describe('Grok CLI Main routing', () => {
       ],
     });
   });
+
+  it('runs side chat on a separate read-only host and caps effort at an available level', async () => {
+    const { router, grok: titleHost, codex } = createHarness();
+    const sideHost = {
+      start: vi.fn<RuntimeHostClient['start']>(() => true),
+      cancel: vi.fn(async () => undefined),
+      probe: vi.fn(),
+    };
+    Object.assign(router, { sideChatRuntimes: { get: () => sideHost } });
+    let ready!: (report: unknown) => void;
+    sideHost.probe.mockReturnValue(new Promise((resolve) => (ready = resolve)));
+    const controller = new AbortController();
+    const onDelta = vi.fn();
+    const job: SideChatJob = {
+      signal: controller.signal,
+      purpose: 'side-chat',
+      prompt: '相談',
+      context: createTaskTitleContext('task-grok', '資料'),
+      maxLength: 32000,
+      timeoutMs: 180000,
+      onDelta,
+    };
+    const result = router.generateCliText(
+      { ...started, taskId: 'task-grok' },
+      'codex',
+      'gpt-test',
+      'side-chat',
+      job.signal,
+      job,
+    );
+    await vi.waitFor(() => expect(sideHost.probe).toHaveBeenCalledOnce());
+    expect(sideHost.start).not.toHaveBeenCalled();
+    ready({
+      available: true,
+      readiness: 'ready',
+      models: [
+        {
+          id: 'gpt-test',
+          displayName: 'test',
+          description: '',
+          defaultEffort: 'high',
+          efforts: [
+            { id: 'low', description: '' },
+            { id: 'high', description: '' },
+          ],
+        },
+      ],
+    });
+    await vi.waitFor(() => expect(sideHost.start).toHaveBeenCalledOnce());
+    expect(codex.probe).not.toHaveBeenCalled();
+    const call = sideHost.start.mock.calls[0]!;
+    expect(call[3]).toBeNull();
+    expect(call[5].entries).toEqual([]);
+    expect(call[8]).toBe('low');
+    expect(call[9]).toBe('read-only');
+    router.routeCliTaskTitleEvent('codex', call[0], call[1], {
+      type: 'delta',
+      messageId: 'msg',
+      delta: '答え',
+    });
+    expect(onDelta).toHaveBeenCalledWith('答え');
+    controller.abort();
+    expect(sideHost.cancel).toHaveBeenCalledExactlyOnceWith(call[0], call[1]);
+    expect(titleHost.cancel).not.toHaveBeenCalled();
+    expect(codex.cancel).not.toHaveBeenCalled();
+    await expect(result).resolves.toBeNull();
+  });
+
+  it.each([true, false])(
+    'scans all side chat records before provider execution (allowed=%s)',
+    async (allowed) => {
+      const { router, persistence } = createHarness();
+      const connection = { id: 'connection', providerId: 'provider' };
+      const execute = vi.fn(async function* (_connection: unknown, _request: unknown) {
+        yield { type: 'output_delta', text: 'x'.repeat(9000) };
+        yield { type: 'completed' };
+      });
+      Object.assign(persistence, { getProviderConnection: () => connection });
+      Object.assign(router, {
+        taskTitleProviderAborts: { track: () => () => undefined },
+        ensureProviderEndpointConsent: async () => connection,
+        providerVerification: { requireVerifiedForExecution: async () => connection },
+        providerEgressTrustForConnection: () => 'trusted-local',
+        providerRegistry: { resolve: () => ({ cancel: async () => undefined, execute }) },
+      });
+      const gate = vi.mocked(authorizeOfficialApiProviderEgress, { partial: true });
+      gate.mockReturnValueOnce({ allowed });
+      const signal = new AbortController().signal;
+      const onDelta = vi.fn();
+      const context = createTaskTitleContext('task-grok', 'メインの資料');
+      context.fragments.push(
+        { ...context.fragments[0]!, id: 'second', trust: 'assistant', content: '途中の回答' },
+        { ...context.fragments[0]!, id: 'third', content: '今回の質問' },
+      );
+      const pending = router.generateProviderText(
+        {
+          ...started,
+          taskId: 'task-grok',
+          text: '今回の質問',
+          modelSelection: {
+            connectionId: connection.id,
+            requestedProvider: connection.providerId,
+            requestedModel: 'model',
+          },
+        },
+        connection.id,
+        'side-chat',
+        signal,
+        {
+          purpose: 'side-chat',
+          signal,
+          onDelta,
+          context,
+          prompt: '指示',
+          timeoutMs: 180000,
+          maxLength: 32000,
+        },
+      );
+      if (allowed) {
+        await expect(pending).resolves.toHaveLength(9000);
+        expect(onDelta).toHaveBeenCalledOnce();
+      } else {
+        await expect(pending).rejects.toThrow('許可');
+        expect(execute).not.toHaveBeenCalled();
+      }
+      const messages = [
+        { role: 'system', content: '指示' },
+        { role: 'user', content: 'メインの資料' },
+        { role: 'assistant', content: '途中の回答' },
+        { role: 'user', content: '今回の質問' },
+      ];
+      expect(gate.mock.calls.at(-1)?.[0].prompt).toBe(JSON.stringify({ messages }));
+      if (allowed) expect(execute.mock.calls[0]?.[1]).toMatchObject({ messages });
+    },
+  );
 
   it('cancels just the review CLI execution when its tool call stops', async () => {
     const { router, grok } = createHarness();

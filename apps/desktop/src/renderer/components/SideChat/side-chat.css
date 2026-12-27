@@ -1,0 +1,187 @@
+/* Keep the Graph instance and its draft alive behind the conversation. */
+.app-shell:has(> .side-chat) > .graph-panel {
+  display: none;
+}
+.side-chat {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 clamp(330px, 32vw, 500px);
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg-panel);
+  border-left: 1px solid var(--hairline);
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.side-chat header,
+.side-buttons,
+.side-quote {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.side-chat header {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--hairline);
+}
+.side-chat header > div {
+  margin-right: auto;
+}
+.side-chat h2 {
+  font-size: 15px;
+  margin: 0;
+}
+.side-chat small,
+.side-chat blockquote {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.side-chat button,
+.side-selection,
+.side-toggle {
+  font: inherit;
+  font-size: 13px;
+  border-radius: 7px;
+  color: var(--text-primary);
+  padding: 5px 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--hairline);
+  cursor: pointer;
+}
+.side-toggle {
+  flex: none;
+  white-space: nowrap;
+}
+.side-toggle[aria-pressed='true'] {
+  background: var(--accent-muted);
+  border-color: var(--accent);
+}
+.side-chat button:hover:not(:disabled),
+.side-toggle:hover {
+  background: var(--bg-hover);
+}
+.side-chat button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.side-chat :focus-visible,
+.side-selection:focus-visible,
+.side-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.side-log {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 16px;
+  user-select: text;
+}
+.side-chat .side-log:focus-visible {
+  outline-offset: -3px;
+}
+.side-empty {
+  display: grid;
+  gap: 10px;
+  margin: 10% 0;
+}
+.side-empty button {
+  text-align: left;
+  padding: 10px 12px;
+}
+.side-chat article + article {
+  margin-top: 22px;
+}
+.side-user {
+  background: var(--bg-selected);
+  border-radius: 12px;
+  padding: 10px 14px;
+  margin-left: 8%;
+}
+.side-answer > :first-child {
+  margin-top: 4px;
+}
+.side-answer > :last-child {
+  margin-bottom: 0;
+}
+.side-answer pre,
+.side-answer table {
+  max-width: 100%;
+  overflow: auto;
+}
+.side-chat blockquote {
+  border-left: 2px solid var(--accent);
+  padding-left: 10px;
+  white-space: pre-wrap;
+  max-height: 6em;
+  overflow: auto;
+  margin: 6px 0;
+}
+.side-quote blockquote {
+  flex: 1;
+  min-width: 0;
+}
+.side-buttons {
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.side-chat footer {
+  padding: 12px 16px;
+  border-top: 1px solid var(--hairline);
+  max-height: 65%;
+  overflow: auto;
+}
+.side-chat footer .side-buttons {
+  justify-content: flex-end;
+}
+.side-chat textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  max-height: 30vh;
+  min-height: 60px;
+  font: inherit;
+  color: inherit;
+  background: var(--bg-app);
+  border: 1px solid var(--border-strong);
+  padding: 10px;
+  border-radius: 9px;
+}
+.side-chat .side-primary,
+.side-selection {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.side-chat .side-primary:hover:not(:disabled),
+.side-selection:hover {
+  background: var(--accent-hover);
+}
+.side-selection {
+  position: fixed;
+  z-index: 25;
+  box-shadow: 0 4px 18px rgba(var(--shade-rgb), 0.24);
+}
+.side-chat [role='alert'],
+.side-chat [role='status'] {
+  margin-bottom: 8px;
+}
+@media (max-width: 900px) {
+  .side-chat {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: min(420px, 100%);
+    z-index: 20;
+  }
+}
+@media (max-width: 1440px) {
+  .team-list-view + .side-chat {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: min(460px, 100%);
+    z-index: 20;
+  }
+}

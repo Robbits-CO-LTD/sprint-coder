@@ -255,6 +255,8 @@ import {
   imageAttachmentPreviewSchema,
   imageAttachmentRemoveInputSchema,
   taskArchivedInputSchema,
+  sideChatSendSchema,
+  sideChatViewSchema,
   taskCreateInputSchema,
   taskDraftInputSchema,
   type WebSearchEligibilityInput,
@@ -1077,6 +1079,13 @@ import {
 } from './model-task-title';
 import { TaskTitleAbortRegistry, TaskTitleRuntimePool } from './task-title-runtime-pool';
 import {
+  SideChatService,
+  SideChatFailure,
+  SideChatRequestError,
+  mockSideChat,
+  type SideChatJob,
+} from './side-chat';
+import {
   assertNotRetiredManagedLocal,
   isRetiredManagedLocal,
   RetiredManagedLocalError,
@@ -1208,18 +1217,21 @@ type RuntimeDiagnosticContext = Readonly<{
 type TaskTitleRequest = Pick<StartedTurn, 'text' | 'runtimeKind' | 'model' | 'modelSelection'> & {
   taskId: string;
 };
-type SkillComparisonJob = { prompt: string; signal: AbortSignal; context: PreparedContext };
+type ReadOnlyJob =
+  | SideChatJob
+  | { purpose?: 'skill-review'; prompt: string; signal: AbortSignal; context: PreparedContext };
 type AuxiliaryModelRequest = Pick<TaskTitleRequest, 'taskId' | 'text' | 'modelSelection'> & {
   /** Instructions of a permission review that reads the command itself, at low effort. */
   reviewPrompt?: string;
 };
-type AuxiliaryPurpose = 'title' | 'permission-review' | 'skill-review';
+type AuxiliaryPurpose = 'title' | 'permission-review' | 'skill-review' | 'side-chat';
 type WorkerExecutionBinding = Readonly<{
   executionId: string;
   agentId: string;
   modelSelection: ModelSelection;
 }>;
 type CliTaskTitleJob = {
+  stream?: SideChatJob;
   taskId: string;
   purpose: AuxiliaryPurpose;
   kind: 'codex' | 'claude' | 'grok';
@@ -1447,6 +1459,32 @@ export class IpcRouter {
   private readonly claudeRuntime: RuntimeHostClient;
   private readonly grokRuntime: RuntimeHostClient;
   private readonly taskTitleRuntimes: TaskTitleRuntimePool<RuntimeHostClient>;
+  private readonly sideChatRuntimes: TaskTitleRuntimePool<RuntimeHostClient>;
+  private readonly sideChat = new SideChatService({
+    read: (taskId) => ({
+      goal: this.persistence.getTask(taskId).goal,
+      messages: this.persistence.listMessages(taskId),
+      activeTurn: this.persistence.snapshot(taskId).activeTurn,
+    }),
+    generate: ({ taskId, text }, job) => {
+      const selection = this.persistence.getImageAttachmentAcceptanceSelection(taskId);
+      const { connectionId, requestedProvider } = selection.modelSelection;
+      if (
+        isExternalAcpConnection(connectionId) ||
+        isRetiredManagedLocal(connectionId, requestedProvider)
+      )
+        throw new SideChatFailure('unsupported');
+      if (!connectionId && selection.runtimeKind === 'mock') {
+        if (!this.allowsMockRuntime()) throw new SideChatFailure('unsupported');
+        return mockSideChat(job);
+      }
+      return this.generateReadOnlyText({ ...selection, text }, job);
+    },
+    publish: (view) => {
+      if (!this.disposed && !this.window.isDestroyed() && !this.window.webContents.isDestroyed())
+        this.window.webContents.send(IPC_CHANNELS.sideChatUpdated, view);
+    },
+  });
   private readonly taskTitleProviderAborts = new TaskTitleAbortRegistry();
   private disposed = false;
   private readonly updateInstallMutationGate = new UpdateInstallMutationGate();
@@ -2718,7 +2756,12 @@ export class IpcRouter {
       (_taskId, turnId, identity) => this.teamMcpBridge.bindRuntimeProcess(turnId, identity),
       genericManagedRuntimeTools.grokRuntime,
     );
-    this.taskTitleRuntimes = new TaskTitleRuntimePool(
+    this.taskTitleRuntimes = this.createReadOnlyPool();
+    this.sideChatRuntimes = this.createReadOnlyPool();
+  }
+
+  private createReadOnlyPool() {
+    return new TaskTitleRuntimePool<RuntimeHostClient>(
       (kind) =>
         new RuntimeHostClient(
           (taskId, turnId, event) => this.routeCliTaskTitleEvent(kind, taskId, turnId, event),
@@ -2732,6 +2775,20 @@ export class IpcRouter {
   }
 
   register(): void {
+    this.handle(IPC_CHANNELS.sideChatGet, taskIdPayloadSchema, sideChatViewSchema, ({ taskId }) =>
+      this.sideChat.get(taskId),
+    );
+    this.handle(IPC_CHANNELS.sideChatSend, sideChatSendSchema, sideChatViewSchema, (input) => {
+      if (this.persistence.getTask(input.taskId).archived) throw new SideChatRequestError(false);
+      return this.sideChat.send(input);
+    });
+    this.handle(IPC_CHANNELS.sideChatCancel, taskIdPayloadSchema, z.undefined(), ({ taskId }) => {
+      this.sideChat.cancel(taskId);
+      return undefined;
+    });
+    this.handle(IPC_CHANNELS.sideChatClear, taskIdPayloadSchema, sideChatViewSchema, ({ taskId }) =>
+      this.sideChat.clear(taskId),
+    );
     const validateGraphUpdate = (input: GraphMissionUpdateInput) => {
       const document = this.graphs?.liveDocument(
         input.taskId,
@@ -4416,6 +4473,7 @@ export class IpcRouter {
           // Kept after the refusal above: an archive that passes still ends the Task's
           // desktop-control session (and its cursors), and stops a run that slipped through.
           // A hire still checking the Workspace must not create a Worker in an archived Task.
+          this.sideChat.archive(input.taskId);
           this.teamCoordinator.revokePendingHires(input.taskId);
           void this.endArchivedTaskDesktopControl(input.taskId);
         }
@@ -6011,6 +6069,8 @@ export class IpcRouter {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.sideChat.dispose();
+    this.sideChatRuntimes.dispose();
     // Before anything below can fail, and again once the Workers can report no more.
     this.teamCoordinator.saveRunningUsage();
     this.teamAutoContinue?.dispose();
@@ -10752,9 +10812,9 @@ export class IpcRouter {
     }
   }
 
-  private async generateReadOnlyText(request: TaskTitleRequest, review?: SkillComparisonJob) {
+  private async generateReadOnlyText(request: TaskTitleRequest, review?: ReadOnlyJob) {
     const builtin = builtinRuntimeForModelSelection(request.modelSelection);
-    const purpose = review ? 'skill-review' : 'title';
+    const purpose = review?.purpose ?? (review ? 'skill-review' : 'title');
     if (builtin)
       return this.generateCliText(
         request,
@@ -10795,10 +10855,11 @@ export class IpcRouter {
     model: string,
     purpose: AuxiliaryPurpose,
     signal?: AbortSignal,
-    review?: SkillComparisonJob,
+    review?: ReadOnlyJob,
   ): Promise<string | null> {
     if (this.disposed) return null;
     signal?.throwIfAborted();
+    const stream = review?.purpose === 'side-chat' ? review : undefined;
     const executionId = randomUUID();
     const prompt =
       review?.prompt ??
@@ -10835,37 +10896,51 @@ export class IpcRouter {
       round: 1,
       toolCatalogDigest: catalog.digest,
     });
-    if (!egress.allowed) return null;
+    if (!egress.allowed) {
+      if (stream) throw new SideChatFailure('denied');
+      return null;
+    }
 
     let effort: string | undefined;
     if (kind === 'claude') effort = reviewsCommand ? 'low' : this.persistence.getEffort();
     else if (kind === 'codex') {
-      const capability = await this.codexRuntime.probe();
+      // start() clamps against its own host's model list, which is empty until that host answers.
+      const probed = stream ? this.sideChatRuntimes.get(kind) : this.codexRuntime;
+      const capability = await probed.probe();
       if (this.disposed) return null;
       signal?.throwIfAborted();
-      effort =
-        clampCodexEffort(
-          reviewsCommand ? 'low' : this.persistence.getCodexEffort(),
-          capability.models,
-          model,
-        ) || undefined;
+      const stored = reviewsCommand ? 'low' : this.persistence.getCodexEffort();
+      effort = clampCodexEffort(stored, capability.models, model) || undefined;
+      if (stream && model !== 'auto') {
+        const options = capability.models.find((m) => m.id === model)?.efforts;
+        const allowed = ['none', 'minimal', 'low', 'medium'];
+        const ceiling = allowed.indexOf(stored);
+        effort = allowed
+          .slice(0, ceiling < 0 ? allowed.length : ceiling + 1)
+          .reverse()
+          .find((level) => options?.some((option) => option.id === level));
+      }
     }
+    if (stream && kind === 'claude' && effort !== 'low') effort = 'medium';
 
     return await new Promise<string | null>((resolve) => {
       signal?.throwIfAborted();
+      const host = stream ? this.sideChatRuntimes.get(kind) : this.taskTitleRuntimeFor(kind);
       const cancel = () => {
         const job = this.cliTaskTitleJobs.get(executionId);
         if (job === undefined) return;
         this.cliTaskTitleJobs.delete(executionId);
         clearTimeout(job.timer);
         job.resolve(null);
-        void this.taskTitleRuntimeFor(kind)
-          .cancel(request.taskId, executionId)
-          .catch(() => undefined);
+        void host.cancel(request.taskId, executionId).catch(() => undefined);
       };
-      const timer = setTimeout(cancel, review ? 120_000 : MODEL_TASK_TITLE_TIMEOUT_MS);
+      const timer = setTimeout(
+        cancel,
+        stream?.timeoutMs ?? (review ? 120_000 : MODEL_TASK_TITLE_TIMEOUT_MS),
+      );
       signal?.addEventListener('abort', cancel, { once: true });
       this.cliTaskTitleJobs.set(executionId, {
+        ...(stream ? { stream } : {}),
         taskId: request.taskId,
         purpose,
         kind,
@@ -10876,7 +10951,7 @@ export class IpcRouter {
           resolve(output);
         },
       });
-      this.taskTitleRuntimeFor(kind).start(
+      host.start(
         request.taskId,
         executionId,
         prompt,
@@ -10898,17 +10973,18 @@ export class IpcRouter {
     connectionId: string,
     purpose: AuxiliaryPurpose,
     signal?: AbortSignal,
-    review?: SkillComparisonJob,
+    review?: ReadOnlyJob,
   ): Promise<string | null> {
     if (this.disposed) return null;
     signal?.throwIfAborted();
+    const stream = review?.purpose === 'side-chat' ? review : undefined;
     const controller = new AbortController();
     const onAbort = () => controller.abort(signal?.reason);
     signal?.addEventListener('abort', onAbort, { once: true });
     const releaseController = this.taskTitleProviderAborts.track(controller);
     const timer = setTimeout(
       () => controller.abort(),
-      review ? 120_000 : MODEL_TASK_TITLE_TIMEOUT_MS,
+      stream?.timeoutMs ?? (review ? 120_000 : MODEL_TASK_TITLE_TIMEOUT_MS),
     );
     const executionId = randomUUID();
     let modelLease: ProviderModelLease | undefined;
@@ -10937,7 +11013,9 @@ export class IpcRouter {
             request.reviewPrompt ??
             (purpose === 'title' ? TASK_TITLE_PROMPT : AUTO_REVIEW_PROMPT),
         },
-        { role: 'user', content: request.text },
+        ...(stream
+          ? providerMessagesFromContext(context.fragments, executionId)
+          : [{ role: 'user' as const, content: request.text }]),
       ];
       const payload = JSON.stringify({ messages });
       const trust = this.providerEgressTrustForConnection(connection);
@@ -10960,7 +11038,10 @@ export class IpcRouter {
         connection.providerId,
         trust,
       );
-      if (!egress.allowed) return null;
+      if (!egress.allowed) {
+        if (stream) throw new SideChatFailure('denied');
+        return null;
+      }
 
       const runtime = this.providerRegistry.resolve(connection);
       modelLease = await acquireProviderModelLease(runtime, connection, modelId, controller.signal);
@@ -10981,12 +11062,16 @@ export class IpcRouter {
             controller.abort();
             return null;
           }
-          output += event.text.slice(0, 8_192 - output.length);
+          stream?.onDelta(event.text);
+          output += event.text.slice(0, (stream?.maxLength ?? 8_192) - output.length);
         } else if (event.type === 'error' || event.type === 'tool_call') return null;
         else if (event.type === 'completed') return output;
       }
-      return purpose === 'permission-review' ? null : output;
-    } catch {
+      return purpose === 'permission-review' || stream ? null : output;
+    } catch (error) {
+      if (error instanceof SideChatFailure) throw error;
+      if (stream && error instanceof ProviderEndpointConsentRequiredError)
+        throw new SideChatFailure('denied');
       return null;
     } finally {
       clearTimeout(timer);
@@ -11020,8 +11105,10 @@ export class IpcRouter {
         .catch(() => undefined);
       return;
     }
-    if (event.type === 'delta' && job.output.length < 8_192)
-      job.output += event.delta.slice(0, 8_192 - job.output.length);
+    if (event.type === 'delta') {
+      job.stream?.onDelta(event.delta);
+      job.output += event.delta.slice(0, (job.stream?.maxLength ?? 8_192) - job.output.length);
+    }
     if (event.type !== 'completed') return;
     clearTimeout(job.timer);
     this.cliTaskTitleJobs.delete(turnId);
@@ -14842,6 +14929,7 @@ function providerProfileCreatePublicError(
 
 export function toPublicError(error: unknown): PublicError {
   if (
+    error instanceof SideChatRequestError ||
     error instanceof TeamWorkspaceRepositoryError ||
     error instanceof OfficialSelectionError ||
     error instanceof UserTextHoldsValueError
