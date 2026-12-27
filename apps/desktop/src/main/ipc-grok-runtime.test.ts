@@ -893,24 +893,11 @@ describe('Grok CLI Main routing', () => {
     const sideHost = {
       start: vi.fn<RuntimeHostClient['start']>(() => true),
       cancel: vi.fn(async () => undefined),
+      probe: vi.fn(),
     };
     Object.assign(router, { sideChatRuntimes: { get: () => sideHost } });
-    codex.probe.mockResolvedValue({
-      available: true,
-      readiness: 'ready',
-      models: [
-        {
-          id: 'gpt-test',
-          displayName: 'test',
-          description: '',
-          defaultEffort: 'high',
-          efforts: [
-            { id: 'low', description: '' },
-            { id: 'high', description: '' },
-          ],
-        },
-      ],
-    });
+    let ready!: (report: unknown) => void;
+    sideHost.probe.mockReturnValue(new Promise((resolve) => (ready = resolve)));
     const controller = new AbortController();
     const onDelta = vi.fn();
     const job: SideChatJob = {
@@ -930,7 +917,26 @@ describe('Grok CLI Main routing', () => {
       job.signal,
       job,
     );
+    await vi.waitFor(() => expect(sideHost.probe).toHaveBeenCalledOnce());
+    expect(sideHost.start).not.toHaveBeenCalled();
+    ready({
+      available: true,
+      readiness: 'ready',
+      models: [
+        {
+          id: 'gpt-test',
+          displayName: 'test',
+          description: '',
+          defaultEffort: 'high',
+          efforts: [
+            { id: 'low', description: '' },
+            { id: 'high', description: '' },
+          ],
+        },
+      ],
+    });
     await vi.waitFor(() => expect(sideHost.start).toHaveBeenCalledOnce());
+    expect(codex.probe).not.toHaveBeenCalled();
     const call = sideHost.start.mock.calls[0]!;
     expect(call[3]).toBeNull();
     expect(call[5].entries).toEqual([]);

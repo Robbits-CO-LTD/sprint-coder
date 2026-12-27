@@ -7,7 +7,7 @@ import { Composer } from '../ChatSurface/Composer';
 import { filterSlashCommands, SLASH_COMMANDS } from '../ChatSurface/slash-commands';
 import { SideChatPanel } from './SideChatPanel';
 import { TimelineSelection } from './TimelineSelection';
-import { receiveSideChat, sideChatShortcut } from './actions';
+import { receiveSideChat, runSideCommand, sideChatShortcut } from './actions';
 
 const view = { taskId: 'a', revision: 1, running: false, messages: [] };
 const running: TurnRuntimeState = {
@@ -266,6 +266,35 @@ it('keeps the editable text when a turn wins the race with start', async () => {
   expect(host.querySelector('textarea')?.value).toBe('助言');
   expect(turns.queue).not.toHaveBeenCalled();
   expect(useAppStore.getState().draftByTask.a).toBe('下書き');
+});
+it('holds panel and slash questions until a model change is saved', async () => {
+  let save!: () => void;
+  const selection = {
+    connectionId: 'local',
+    requestedProvider: 'provider',
+    requestedModel: 'model',
+  };
+  Object.assign(window.sprintCoder!, {
+    models: {
+      setSelection: () => new Promise((resolve) => (save = () => resolve(selection))),
+    },
+  });
+  await renderPanel();
+  let change!: Promise<void>;
+  act(() => {
+    change = useAppStore.getState().setModelSelection('a', selection);
+  });
+  await key('Enter');
+  await act(async () => runSideCommand('a', '/btw 進捗', '進捗'));
+  expect(send).not.toHaveBeenCalled();
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('モデルを切り替えています');
+  expect(useAppStore.getState().sideChatDraftByTask.a).toBe('助言');
+  await act(async () => {
+    save();
+    await change;
+  });
+  await key('Enter');
+  expect(send).toHaveBeenCalledExactlyOnceWith({ taskId: 'a', text: '助言' });
 });
 it('leaves the advice box on Escape without closing the panel or losing the draft', async () => {
   await renderPanel();

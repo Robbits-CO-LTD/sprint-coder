@@ -231,6 +231,8 @@ type AppState = {
   sideChatOpen: boolean;
   sideChatDraftByTask: Record<string, string>;
   sideChatQuoteByTask: Record<string, string | undefined>;
+  /** A model or runtime change for this Task has not been saved by Main yet. */
+  modelSelectionPendingByTask: Record<string, boolean | undefined>;
   sideChatViewByTask: Record<string, SideChatView | undefined>;
   // Optimistic send recovery owns a value only while its captured revision is still current.
   // Every user mutation and recovery advances the revision, so value-level ABA cannot roll back it.
@@ -1913,6 +1915,7 @@ export const useAppStore = create<AppState>((set, get) => {
       (pendingAttachmentSelectionChanges.get(taskId) ?? 0) + 1,
     );
     set((state) => ({
+      modelSelectionPendingByTask: { ...state.modelSelectionPendingByTask, [taskId]: true },
       attachmentCapabilityByTask: { ...state.attachmentCapabilityByTask, [taskId]: undefined },
       attachmentRequestRevisionByTask: {
         ...state.attachmentRequestRevisionByTask,
@@ -1926,6 +1929,9 @@ export const useAppStore = create<AppState>((set, get) => {
         return;
       }
       pendingAttachmentSelectionChanges.delete(taskId);
+      set((state) => ({
+        modelSelectionPendingByTask: { ...state.modelSelectionPendingByTask, [taskId]: false },
+      }));
       await get().refreshDraftAttachments(taskId);
     };
   }
@@ -2024,6 +2030,7 @@ export const useAppStore = create<AppState>((set, get) => {
     sideChatOpen: false,
     sideChatDraftByTask: {},
     sideChatQuoteByTask: {},
+    modelSelectionPendingByTask: {},
     sideChatViewByTask: {},
     draftRevisionByTask: {},
     goalDraftRecoveryRevisionByTask: {},

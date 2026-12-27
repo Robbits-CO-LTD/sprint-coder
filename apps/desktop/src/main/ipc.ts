@@ -10904,7 +10904,9 @@ export class IpcRouter {
     let effort: string | undefined;
     if (kind === 'claude') effort = reviewsCommand ? 'low' : this.persistence.getEffort();
     else if (kind === 'codex') {
-      const capability = await this.codexRuntime.probe();
+      // start() clamps against its own host's model list, which is empty until that host answers.
+      const probed = stream ? this.sideChatRuntimes.get(kind) : this.codexRuntime;
+      const capability = await probed.probe();
       if (this.disposed) return null;
       signal?.throwIfAborted();
       const stored = reviewsCommand ? 'low' : this.persistence.getCodexEffort();

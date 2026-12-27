@@ -64,6 +64,9 @@ export async function askSideChat(
   if (!text.trim() || text.trim().length > 20000) return '質問は1〜20,000文字で入力してください。';
   if (sending.has(taskId) || useAppStore.getState().sideChatViewByTask[taskId]?.running)
     return '回答中です。回答を待つか停止してください。';
+  // The picker already shows the new model while Main still holds the previous connection.
+  if (useAppStore.getState().modelSelectionPendingByTask[taskId])
+    return 'モデルを切り替えています。終わってからもう一度送ってください。';
   sending.add(taskId);
   try {
     receiveSideChat(await api.send({ taskId, text, ...(quote ? { quote } : {}) }));
