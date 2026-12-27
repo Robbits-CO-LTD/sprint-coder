@@ -19,6 +19,7 @@ import { GRAPH_INLINE_FENCE_LANG, parseGraphInlineReference } from '@sprint-code
 import { InlineGraphCard } from './InlineGraphCard';
 import type { ShownImage } from '../types/sprint-coder';
 import { ShownImageCard } from './ConversationImage';
+import { VisualBlock } from './visual/VisualBlock';
 
 // Assistant Markdown rendering (FR-CHAT-07, §12.3). Raw HTML stays disabled by construction:
 // we deliberately do not use rehype-raw, so react-markdown/remark-rehype drop any embedded HTML
@@ -142,6 +143,8 @@ const MAX_MERMAID_SOURCE_LENGTH = 20_000;
 const MAX_MERMAID_LINES = 300;
 const MAX_MERMAID_DIAGRAMS = 4;
 const MAX_MERMAID_TOTAL_SOURCE_LENGTH = 40_000;
+const MAX_VISUAL_BLOCKS = 4;
+const MAX_VISUAL_TOTAL_LENGTH = 40_000;
 const MERMAID_RESOURCE_REFERENCE =
   /(?:https?:)?\/\/|(?:data|file|javascript|vbscript):|url\s*\(|<\s*(?:img|image|link|style)\b|@\{[^}]*\bimg\s*:|\b(?:image|icon|themeCSS)\s*:/i;
 let nextMermaidId = 1;
@@ -160,6 +163,19 @@ function graphAnchorSource(children: ReactNode): string | null {
 
 function PreBlock(props: MarkdownElementProps<'pre'> & { isStreaming: boolean }) {
   const { isStreaming, children, ...rest } = props;
+  if (isValidElement<{ className?: string; children?: ReactNode }>(children)) {
+    const language = children.props.className;
+    if (language === 'language-sprint-visual' || language === 'language-sprint-visual-fallback') {
+      if (isStreaming) return <p>図を準備しています</p>;
+      return (
+        <VisualBlock
+          source={String(children.props.children ?? '').replace(/\n$/, '')}
+          code={children}
+          overBudget={language === 'language-sprint-visual-fallback'}
+        />
+      );
+    }
+  }
   const anchor = graphAnchorSource(children);
   if (anchor !== null) {
     // Main appends this block when a graph tool renders a diagram mid-reply, so unlike Mermaid it
@@ -411,7 +427,7 @@ export const Markdown = memo(function Markdown({
   return (
     <div className="md-body">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMermaidBudget]}
+        remarkPlugins={[remarkGfm, remarkDiagramBudget]}
         rehypePlugins={placeImages(images)}
         components={components}
       >
@@ -457,7 +473,7 @@ const ResolvedDocument = memo(
           () => (tree: ReturnType<typeof documentParser.parse>) => {
             if (workEnd !== undefined) separateSummary(tree, content, workEnd);
           },
-          remarkMermaidBudget,
+          remarkDiagramBudget,
         ]}
         rehypePlugins={[
           () => (tree: Root) => partitionDocument(tree, content, offsets, repository),
@@ -710,10 +726,12 @@ function partitionDocument(
   ];
 }
 
-function remarkMermaidBudget() {
+function remarkDiagramBudget() {
   return (tree: unknown): void => {
     let diagrams = 0;
     let totalSourceLength = 0;
+    let visuals = 0;
+    let visualLength = 0;
     const walk = (node: unknown): void => {
       if (typeof node !== 'object' || node === null) return;
       const record = node as {
@@ -727,6 +745,12 @@ function remarkMermaidBudget() {
         totalSourceLength += typeof record.value === 'string' ? record.value.length : 0;
         if (diagrams > MAX_MERMAID_DIAGRAMS || totalSourceLength > MAX_MERMAID_TOTAL_SOURCE_LENGTH)
           record.lang = 'mermaid-fallback';
+      }
+      if (record.type === 'code' && record.lang === 'sprint-visual') {
+        visuals += 1;
+        visualLength += typeof record.value === 'string' ? record.value.length : 0;
+        if (visuals > MAX_VISUAL_BLOCKS || visualLength > MAX_VISUAL_TOTAL_LENGTH)
+          record.lang = 'sprint-visual-fallback';
       }
       if (Array.isArray(record.children)) for (const child of record.children) walk(child);
     };

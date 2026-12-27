@@ -1,0 +1,116 @@
+.md-visual {
+  margin: 6px 0 12px;
+  padding: 14px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-lg);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.visual-stack,
+.visual-comparison {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.md-visual :is(h3, p, figure, dl, dd) {
+  margin: 0;
+}
+.visual-comparison {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr));
+  gap: 8px;
+}
+.visual-card {
+  padding: 12px;
+  background: var(--bg-elevated);
+  border-radius: var(--r-md);
+}
+.visual-card span,
+.visual-card dt,
+.visual-axis {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.visual-card dl > div {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline-strong);
+}
+.visual-card output {
+  display: block;
+  font-size: 22px;
+  font-weight: 600;
+}
+.visual-card small {
+  margin-left: 4px;
+  font-size: 14px;
+}
+.visual-control {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  align-items: center;
+  gap: 6px 12px;
+}
+.visual-control :is(input, select) {
+  grid-column: 1 / -1;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.visual-control select {
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font: inherit;
+}
+.md-visual :is(summary, input, select):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 3px;
+}
+.visual-chart figcaption {
+  font-weight: 600;
+  font-size: 15px;
+}
+.visual-chart summary {
+  margin-top: 8px;
+  color: var(--info);
+  cursor: pointer;
+}
+.visual-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 8px 0;
+}
+.visual-legend span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.visual-legend svg {
+  flex: none;
+}
+.visual-x {
+  text-align: center;
+}
+.visual-chart,
+.visual-plot {
+  min-width: 0;
+  max-width: 100%;
+}
+.visual-plot {
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+}
+.visual-chart table {
+  min-width: 0;
+  font-size: 13px;
+}
+.visual-chart td {
+  text-align: right;
+}

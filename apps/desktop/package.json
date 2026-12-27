@@ -18,6 +18,8 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@json-render/core": "0.24.0",
+    "@json-render/react": "0.24.0",
     "@sprint-coder/contracts": "*",
     "@sprint-coder/domain": "*",
     "better-sqlite3": "13.0.3",
@@ -25,6 +27,7 @@
     "mermaid": "11.16.1",
     "parse5": "7.3.0",
     "react-markdown": "^10.1.0",
+    "recharts": "3.11.3",
     "remark-gfm": "^4.0.1",
     "remark-parse": "^11.0.0",
     "sharp": "0.35.5",

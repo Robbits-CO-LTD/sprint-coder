@@ -37,6 +37,12 @@ import {
   turnStartInputSchema,
 } from '@sprint-coder/contracts';
 import { assistantPreferencesPromptContent } from './assistant-preferences-prompt';
+import {
+  CONTEXT_SYSTEM_PROMPT,
+  WORKER_SYSTEM_PROMPT,
+  estimateTokens,
+  type PreparedContext,
+} from './context-ledger';
 import { applyWorkerContextInheritance } from './team-worker-runtime';
 import { WITHDRAWN_APPROVALS_FRAGMENT_ID_PREFIX } from './context-reminder';
 import {
@@ -251,6 +257,17 @@ function reviewerFixture() {
       nativeModeConsentRequired: false,
     },
   };
+}
+
+/** A Worker's reply is not drawn on screen, so its base prompt alone leaves out the figures. */
+function asWorkerFragment(fragment: PreparedContext['fragments'][number]) {
+  return fragment.content === CONTEXT_SYSTEM_PROMPT
+    ? {
+        ...fragment,
+        content: WORKER_SYSTEM_PROMPT,
+        tokenEstimate: estimateTokens(WORKER_SYSTEM_PROMPT),
+      }
+    : fragment;
 }
 
 if (runsWithElectronAbi)
@@ -5965,9 +5982,9 @@ if (runsWithElectronAbi)
           expect(teamSkillCount(received)).toBe(policy === 'full_fork' ? 1 : 0);
           if (policy === 'full_fork')
             expect(received.fragments).toEqual(
-              leaderContext.fragments.filter(
-                ({ id }) => !id.startsWith(TEAM_USAGE_OFFER_FRAGMENT_PREFIX),
-              ),
+              leaderContext.fragments
+                .filter(({ id }) => !id.startsWith(TEAM_USAGE_OFFER_FRAGMENT_PREFIX))
+                .map(asWorkerFragment),
             );
           persistence.close();
         },
@@ -6251,9 +6268,9 @@ if (runsWithElectronAbi)
           ).toBe(policy === 'full_fork');
           if (policy === 'full_fork')
             expect(received.fragments).toEqual(
-              leaderContext.fragments.filter(
-                ({ id }) => !id.startsWith('settings:assistant-preferences:'),
-              ),
+              leaderContext.fragments
+                .filter(({ id }) => !id.startsWith('settings:assistant-preferences:'))
+                .map(asWorkerFragment),
             );
           persistence.close();
         },

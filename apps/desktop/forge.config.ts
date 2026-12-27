@@ -509,6 +509,7 @@ const config: ForgeConfig = {
       resolve(__dirname, '../../docs/licenses/codex-license.txt'),
       resolve(__dirname, '../../docs/licenses/codex-notice.txt'),
       resolve(__dirname, '..', '..', 'docs', 'licenses', 'unicode-license.txt'),
+      resolve(__dirname, '../../docs/licenses/sprint-visual-licenses.txt'),
       ...FONT_LICENSE_RESOURCES,
       ...bundledNodeResources(),
       ...sandboxRunnerResources(),
