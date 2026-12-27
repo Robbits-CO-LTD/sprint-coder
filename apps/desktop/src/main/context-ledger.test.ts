@@ -16,6 +16,8 @@ describe('ContextLedger calculations', () => {
     expect(SPRINT_CODER_IDENTITY_PROMPT).not.toContain('ログ');
     expect(CONTEXT_SYSTEM_PROMPT).toContain('Mermaid fenced code block');
     expect(CONTEXT_SYSTEM_PROMPT).toContain('単純な事実や一段階の説明では図を使わない');
+    expect(CONTEXT_SYSTEM_PROMPT).toContain('sprint-visual fenced code block');
+    expect(CONTEXT_SYSTEM_PROMPT).toContain('文章や表で足りる時は使いません');
   });
   it('estimates tokens as the ceiling of Unicode character count divided by three', () => {
     expect(estimateTokens('')).toBe(0);

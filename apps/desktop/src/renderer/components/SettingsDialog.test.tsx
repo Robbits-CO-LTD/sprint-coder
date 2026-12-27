@@ -224,6 +224,16 @@ describe('which body the flag selects', () => {
     }
   });
 
+  it('displays the bundled visual library notices in both settings layouts', () => {
+    stubBridge();
+    for (const html of [workspace(), legacy()]) {
+      expect(html).toContain('@json-render/core');
+      expect(html).toContain('@json-render/react');
+      expect(html).toContain('Copyright 2025 Vercel Inc.');
+      expect(html).toContain('Copyright (c) 2015-present recharts');
+    }
+  });
+
   it('credits the three bundled fonts under their own SIL Open Font License', () => {
     stubBridge();
     for (const html of [workspace(), legacy()]) {

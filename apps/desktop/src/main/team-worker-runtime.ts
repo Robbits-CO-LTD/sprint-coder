@@ -24,7 +24,15 @@ import {
   type WorkerRuntimeResult,
 } from './team-coordinator';
 import type { AgentRecord } from './persistence';
-import { joinParts, partsOf, type ContextPart, type PreparedContext } from './context-ledger';
+import {
+  CONTEXT_SYSTEM_PROMPT,
+  WORKER_SYSTEM_PROMPT,
+  estimateTokens,
+  joinParts,
+  partsOf,
+  type ContextPart,
+  type PreparedContext,
+} from './context-ledger';
 import { serializeCliExecutionPayload } from '../runtime-host/execution-payload';
 import {
   runtimeWorkspaceSetFromLegacyPath,
@@ -1242,7 +1250,22 @@ export function applyWorkerContextInheritance(
     worker.contextInheritancePolicy === 'selected_items'
   )
     return { ...sealed, fragments: globalInstructions, compacted: false };
-  if (worker.contextInheritancePolicy === 'full_fork') return sealed;
+  // Only the Leader's reply is displayed as Markdown. Keep the original seal untouched.
+  if (worker.contextInheritancePolicy === 'full_fork')
+    return {
+      ...sealed,
+      fragments: sealed.fragments.map((fragment) =>
+        fragment.source === 'system' &&
+        fragment.trust === 'system' &&
+        fragment.content === CONTEXT_SYSTEM_PROMPT
+          ? {
+              ...fragment,
+              content: WORKER_SYSTEM_PROMPT,
+              tokenEstimate: estimateTokens(WORKER_SYSTEM_PROMPT),
+            }
+          : fragment,
+      ),
+    };
   const relevant = sealed.fragments.filter(
     ({ source, trust }) =>
       (source === 'history' || source === 'compaction') &&

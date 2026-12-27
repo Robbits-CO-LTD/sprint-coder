@@ -7,7 +7,7 @@ import {
   type ToolDefinition,
 } from '@sprint-coder/domain';
 import type { AgentRecord } from './persistence';
-import type { PreparedContext } from './context-ledger';
+import { CONTEXT_SYSTEM_PROMPT, estimateTokens, type PreparedContext } from './context-ledger';
 import { assessProviderEgressDisclosure } from './provider-disclosure-classifier';
 import { authorizeCodexProviderEgress, fragmentForEgressScan } from './provider-egress';
 import type * as PromptContextModule from './prompt-context';
@@ -2169,6 +2169,33 @@ describe('RuntimeHostTeamWorkerRuntime Manager MCP', () => {
         messages,
       ).fragments,
     ).toEqual([]);
+  });
+
+  it('keeps the visual guide out of Worker reports without changing the Leader seal', () => {
+    const system = {
+      id: 'system',
+      taskId: 'task-1',
+      source: 'system' as const,
+      trust: 'system' as const,
+      content: CONTEXT_SYSTEM_PROMPT,
+      tokenEstimate: estimateTokens(CONTEXT_SYSTEM_PROMPT),
+      createdAt: '2026-07-31T00:00:00.000Z',
+      messageId: null,
+    };
+    const { fragments } = applyWorkerContextInheritance(
+      { ...worker(false), contextInheritancePolicy: 'full_fork' },
+      {
+        fragments: [system],
+        projectItems: [],
+        projectSnapshotDigest: null,
+        usageEvents: [],
+        compacted: false,
+      },
+    );
+    expect(system.content).toContain('sprint-visual');
+    expect(fragments[0]!.content).not.toContain('sprint-visual');
+    expect(fragments[0]!.content).toContain('Mermaid fenced code block');
+    expect(fragments[0]!.tokenEstimate).toBe(estimateTokens(fragments[0]!.content));
   });
 
   it('applies conversation policy without removing sealed Project items', () => {

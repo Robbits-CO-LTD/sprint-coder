@@ -59,6 +59,7 @@ import licenseText from '../../../../../LICENSE?raw';
 import geistLicenseText from '../../../../../docs/licenses/geist-ofl.txt?raw';
 import plexSansJpLicenseText from '../../../../../docs/licenses/ibm-plex-sans-jp-ofl.txt?raw';
 import plemolJpLicenseText from '../../../../../docs/licenses/plemoljp-ofl.txt?raw';
+import visualLicenseText from '../../../../../docs/licenses/sprint-visual-licenses.txt?raw';
 import {
   readSoundEffectPreferences,
   setSoundEffectsEnabled,
@@ -1081,6 +1082,10 @@ function LicenseGroup() {
       <details className="settings-license-details" data-testid="settings-font-license-details">
         <summary>フォントのライセンス全文を表示</summary>
         <pre data-testid="settings-font-license-text">{BUNDLED_FONT_LICENSE_TEXT}</pre>
+      </details>
+      <details className="settings-license-details">
+        <summary>会話内の図解に使うライブラリのライセンス</summary>
+        <pre>{visualLicenseText.trim()}</pre>
       </details>
     </div>
   );

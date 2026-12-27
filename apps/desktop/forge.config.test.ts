@@ -158,6 +158,20 @@ describe('native package target', () => {
     expect(typeof config.hooks?.postPackage).toBe('function');
   });
 
+  it('ships the visual component licenses with the app', () => {
+    const path = resolve(__dirname, '../../docs/licenses/sprint-visual-licenses.txt');
+    expect(config.packagerConfig?.extraResource).toContain(path);
+    const text = readFileSync(path, 'utf8');
+    for (const name of ['@json-render/core', '@json-render/react', 'recharts']) {
+      const dir = resolve(__dirname, '../../node_modules', name);
+      const { version } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+      expect(text).toContain(name + ' ' + version);
+      expect(text.replace(/\s+/g, ' ')).toContain(
+        readFileSync(join(dir, 'LICENSE'), 'utf8').trim().replace(/\s+/g, ' '),
+      );
+    }
+  });
+
   it('ships the SIL Open Font License text of every bundled font beside the app', () => {
     // The fonts themselves travel inside the renderer build (.vite), which the package keeps.
     expect(shouldIgnoreFromPackage('/.vite/renderer/main_window/assets/Geist.woff2')).toBe(false);
