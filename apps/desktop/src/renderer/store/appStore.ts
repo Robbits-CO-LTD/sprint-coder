@@ -17,6 +17,7 @@ import {
 } from '@sprint-coder/contracts';
 import type {
   GraphView,
+  SideChatView,
   DesktopControlActivity,
   ImageAttachmentDropEvent,
   ModelSelection,
@@ -227,6 +228,10 @@ type AppState = {
   webSearchByTask: AppState['supplementByTask'];
   stopWebSearch(taskId: string, attempt: string): void;
   draftByTask: Record<string, string>;
+  sideChatOpen: boolean;
+  sideChatDraftByTask: Record<string, string>;
+  sideChatQuoteByTask: Record<string, string | undefined>;
+  sideChatViewByTask: Record<string, SideChatView | undefined>;
   // Optimistic send recovery owns a value only while its captured revision is still current.
   // Every user mutation and recovery advances the revision, so value-level ABA cannot roll back it.
   draftRevisionByTask: Record<string, number | undefined>;
@@ -498,17 +503,20 @@ type AppState = {
     officialPersistentToken?: string,
     withModelId?: boolean,
     withWebSearch?: boolean,
+    source?: 'advice',
   ): Promise<string | null>;
   queueMessage(
     taskId: string,
     text: string,
     skills?: readonly TurnSkillSelection[],
+    source?: 'advice',
   ): Promise<boolean>;
   steerMessage(taskId: string, text: string, expectedTurnId: string): Promise<void>;
   stopAndSend(
     taskId: string,
     text: string,
     skills?: readonly TurnSkillSelection[],
+    source?: 'advice',
   ): Promise<StopAndSendResult>;
   cancelActiveTurn(taskId: string, startNextQueued?: boolean): Promise<boolean>;
   showToast(message: string): void;
@@ -2013,6 +2021,10 @@ export const useAppStore = create<AppState>((set, get) => {
       stopAttempt('webSearchByTask', taskId, attempt);
     },
     draftByTask: {},
+    sideChatOpen: false,
+    sideChatDraftByTask: {},
+    sideChatQuoteByTask: {},
+    sideChatViewByTask: {},
     draftRevisionByTask: {},
     goalDraftRecoveryRevisionByTask: {},
     draftAttachmentsByTask: {},
@@ -3368,6 +3380,13 @@ export const useAppStore = create<AppState>((set, get) => {
       try {
         const updated = await window.sprintCoder.tasks.setArchived(taskId, archived);
         set((state) => ({
+          ...(archived
+            ? {
+                sideChatDraftByTask: { ...state.sideChatDraftByTask, [taskId]: '' },
+                sideChatQuoteByTask: { ...state.sideChatQuoteByTask, [taskId]: undefined },
+                sideChatViewByTask: { ...state.sideChatViewByTask, [taskId]: undefined },
+              }
+            : {}),
           tasks: state.tasks.map((t) =>
             t.id !== taskId
               ? t
@@ -4143,20 +4162,23 @@ export const useAppStore = create<AppState>((set, get) => {
       officialPersistentToken,
       withModelId = false,
       withWebSearch = false,
+      source,
     ) {
-      if (!text.trim() || !window.sprintCoder) return null;
+      const advice = source === 'advice';
+      const unavailable = advice ? 'メインの状態が変わりました。送信先を確認してください。' : null;
+      if (!text.trim() || !window.sprintCoder) return unavailable;
       const busy = () => get().supplementByTask[taskId] || get().webSearchByTask[taskId];
-      if (busy()) return null;
+      if (busy() || (advice && get().sendingByTask[taskId])) return unavailable;
       const separate = withModelId || withWebSearch;
       const attemptKey = withWebSearch ? 'webSearchByTask' : 'supplementByTask';
       const token = get().persistentToken;
       const submittedSelection = separate ? get().modelPicker.selection : null;
       const submittedRevision = get().draftRevisionByTask[taskId] ?? 0;
-      const selectionRead = skillSelectionBeforeSend(taskId);
+      const selectionRead = advice ? null : skillSelectionBeforeSend(taskId);
       if (selectionRead && !(await selectionRead)) return 'Skill の選択を読み込めませんでした';
-      if (attachmentDraftIsUnresolved(get(), taskId))
+      if (!advice && attachmentDraftIsUnresolved(get(), taskId))
         return '画像の準備が完了してから送信してください';
-      if (notifyPendingPermissionChange(get(), taskId)) return null;
+      if (notifyPendingPermissionChange(get(), taskId)) return unavailable;
       const selectedSkills = [...(skills ?? get().skillSelectionByTask[taskId] ?? [])];
       const selectedAttachmentIds = [...attachmentIds];
       const draftsById = new Map(
@@ -4170,8 +4192,8 @@ export const useAppStore = create<AppState>((set, get) => {
         return attachment === undefined ? [] : [attachment];
       });
       const turn = get().turnByTask[taskId];
-      if (turn && (turn.status === 'running' || turn.status === 'canceling')) return null;
-      const ownsDraft = (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision;
+      if (turn && (turn.status === 'running' || turn.status === 'canceling')) return unavailable;
+      const ownsDraft = !advice && (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision;
       if (
         token !== get().persistentToken ||
         (officialPersistentToken !== undefined &&
@@ -4192,7 +4214,7 @@ export const useAppStore = create<AppState>((set, get) => {
             get().selectedTaskId !== taskId))
       )
         return '持続モードの設定が変わったため、送信しませんでした。再選択してください。';
-      if (busy()) return null;
+      if (busy()) return unavailable;
       if (withWebSearch && (withModelId || token || officialPersistentToken))
         return 'Web検索は選択IDの補足や持続モードと併用できません。';
       if (withModelId && (token || officialPersistentToken))
@@ -4476,7 +4498,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         const code = errorCode(err);
         if (get().contextInput?.sendId === optimisticId) set({ contextInput: null });
-        const message = code === 'TURN_ACTIVE' ? null : describeError(err);
+        const message = code === 'TURN_ACTIVE' ? unavailable : describeError(err);
         // Main consumes the offer even when an ordinary start fails before turn.accepted.
         // Never replace a newer offer or refresh a different Task after a late rejection.
         const current = get();
@@ -4512,7 +4534,7 @@ export const useAppStore = create<AppState>((set, get) => {
           };
         });
         if (restoredDraft) persistDraftDebounced(taskId, text);
-        if (code === 'TURN_ACTIVE') {
+        if (!advice && code === 'TURN_ACTIVE') {
           get().showToast('すでに実行中です。もう一度送信するとキューに追加されます');
         }
         return message;
@@ -4527,7 +4549,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null;
     },
 
-    async queueMessage(taskId: string, text: string, skills) {
+    async queueMessage(taskId: string, text: string, skills, source) {
       if (
         !text.trim() ||
         !window.sprintCoder ||
@@ -4535,11 +4557,11 @@ export const useAppStore = create<AppState>((set, get) => {
       )
         return false;
       const submittedRevision = get().draftRevisionByTask[taskId] ?? 0;
-      const selectionRead = skillSelectionBeforeSend(taskId);
+      const selectionRead = source ? null : skillSelectionBeforeSend(taskId);
       if (selectionRead && !(await selectionRead)) return false;
       if (notifyPendingPermissionChange(get(), taskId)) return false;
       const selectedSkills = [...(skills ?? get().skillSelectionByTask[taskId] ?? [])];
-      const ownsDraft = (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision;
+      const ownsDraft = !source && (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision;
       const draftRevision = submittedRevision + 1;
       if (ownsDraft) {
         set((state) => clearSubmittedDraft(state, taskId, draftRevision));
@@ -4616,7 +4638,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    async stopAndSend(taskId: string, text: string, skills) {
+    async stopAndSend(taskId: string, text: string, skills, source) {
       if (
         !text.trim() ||
         !window.sprintCoder ||
@@ -4624,14 +4646,14 @@ export const useAppStore = create<AppState>((set, get) => {
       )
         return { completed: false, draftRestored: false };
       const submittedRevision = get().draftRevisionByTask[taskId] ?? 0;
-      const selectionRead = skillSelectionBeforeSend(taskId);
+      const selectionRead = source ? null : skillSelectionBeforeSend(taskId);
       if (selectionRead && !(await selectionRead))
         return { completed: false, draftRestored: false };
       if (notifyPendingPermissionChange(get(), taskId))
         return { completed: false, draftRestored: false };
       const selectedSkills = [...(skills ?? get().skillSelectionByTask[taskId] ?? [])];
       const activeTurn = get().turnByTask[taskId];
-      const ownsDraft = (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision;
+      const ownsDraft = !source && (get().draftRevisionByTask[taskId] ?? 0) === submittedRevision;
       const draftRevision = submittedRevision + 1;
       set((state) => ({
         ...(ownsDraft ? clearSubmittedDraft(state, taskId, draftRevision) : {}),

@@ -1,4 +1,9 @@
-export type SlashCommandId = 'new' | 'goal' | 'team' | 'image';
+export type SlashCommandId = 'new' | 'goal' | 'team' | 'image' | 'side';
+
+export function sideQuestion(input: string): string | null {
+  const match = /^\/(?:side|btw)(?:\s+([\s\S]*))?$/iu.exec(input.trim());
+  return match ? (match[1]?.trim() ?? '') : null;
+}
 
 export type SlashCommand = Readonly<{
   id: SlashCommandId;
@@ -36,6 +41,13 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
     label: '画像を生成',
     description: '次の送信で画像生成を呼び出します',
     keywords: ['imagegen', '画像', '生成'],
+  },
+  {
+    id: 'side',
+    command: '/side',
+    label: 'サイドチャット',
+    description: '別の会話を開きます。質問を続けるとすぐに聞けます',
+    keywords: ['btw', '相談'],
   },
 ] as const;
 

@@ -8,6 +8,9 @@ import { showUnassignedTaskWorkspaceNote, useAppStore } from './store/appStore';
 import { Sidebar } from './components/Sidebar';
 import { TaskHeader } from './components/TaskHeader';
 import { GraphPanel } from './components/GraphPanel';
+import { SideChatPanel } from './components/SideChat/SideChatPanel';
+import { TimelineSelection } from './components/SideChat/TimelineSelection';
+import { receiveSideChat, sideChatShortcut } from './components/SideChat/actions';
 import { SurfaceLayer, captureSurfaceState } from './components/ChatSurface/SurfaceLayer';
 import type { CapturedSurfaceState } from './components/ChatSurface/SurfaceLayer';
 import { TeamCanvas } from './components/TeamCanvas/TeamCanvas';
@@ -127,6 +130,13 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [focusProviderSettings, setFocusProviderSettings] = useState(false);
   const graphOpenRequest = useAppStore((s) => s.graphOpenRequest);
+  const sideChatOpen = useAppStore((s) => s.sideChatOpen);
+  const selectedTask = tasks.find((t) => t.id === selectedTaskId) ?? null;
+  const teamCanvasActive = teamViewOpen && teamViewPreference === 'canvas' && selectedTask !== null;
+  const showTeamCanvas = (teamCanvasActive || exiting) && selectedTask !== null;
+  const sideAvailable = !!selectedTask && !selectedTask.archived && !showTeamCanvas;
+  const sideShowing = sideChatOpen && sideAvailable;
+  useEffect(() => window.sprintCoder?.sideChat?.subscribe(receiveSideChat), []);
   // The graph panel has no button. It opens when a graph is rendered for the selected Task (Main's
   // `graphsUpdated` push) or when the inline card in the transcript asks for it again, and closing
   // it only dismisses that request; switching Tasks leaves it behind with the graph it showed.
@@ -195,7 +205,10 @@ export default function App() {
   // stops taking width from the conversation at all.
   const narrowViewport = useMediaQuery(NARROW_VIEWPORT_QUERY);
   const compactGraphViewport = useMediaQuery('(max-width: 1440px)');
-  const sidebarOverlay = narrowViewport || (graphOpen && !teamViewOpen && compactGraphViewport);
+  const sidebarOverlay =
+    narrowViewport ||
+    (sideShowing && (compactGraphViewport || teamViewOpen)) ||
+    (graphOpen && !teamViewOpen && compactGraphViewport);
   const [sidebarCollapsed, setSidebarCollapsedState] = useState(() =>
     defaultSidebarCollapsed(sidebarOverlay, readStoredSidebarCollapsed()),
   );
@@ -271,13 +284,11 @@ export default function App() {
     writeStoredTeamViewPreference(preference);
   }, []);
 
-  const selectedTask = tasks.find((t) => t.id === selectedTaskId) ?? null;
   const showWorkspaceNote = useAppStore(
     (state) => selectedTask === null && showUnassignedTaskWorkspaceNote(state),
   );
   // List mode (Slice 6.1 item 4) is a plain "chat layout + a team panel" — it never touches
   // `surfaceMode`/the Canvas FLIP, so only 'canvas' preference ever drives the morph below.
-  const teamCanvasActive = teamViewOpen && teamViewPreference === 'canvas' && selectedTask !== null;
   // `!exiting` guards against a narrow edge case: the Canvas's own "List表示" toggle button is
   // reachable during the ~220ms fade tail of a Canvas exit, and flipping the preference there
   // must not make this component and TeamCanvas (still finishing its own exit) render at once.
@@ -285,10 +296,11 @@ export default function App() {
     teamViewOpen && teamViewPreference === 'list' && !exiting && selectedTask !== null;
   // A docked right panel takes its width before the conversation does, so the sidebar's limit is
   // measured against what is left. Overlay forms (narrow window, compact graph) take nothing.
-  const sidebarRoom = sidebarAvailableWidth(viewportWidth, {
-    graph: graphOpen && selectedTask !== null && !teamViewOpen && !sidebarOverlay,
-    teamList: teamListActive && !narrowViewport,
-  });
+  const sidebarRoom =
+    sidebarAvailableWidth(viewportWidth, {
+      graph: graphOpen && !sideShowing && selectedTask !== null && !teamViewOpen && !sidebarOverlay,
+      teamList: teamListActive && !narrowViewport,
+    }) - (sideShowing && !sidebarOverlay ? Math.min(viewportWidth * 0.32, 500) : 0);
   const paintedSidebarWidth = clampSidebarWidth(sidebarWidth, sidebarRoom);
   // Render-time sync (not an effect — react-hooks/set-state-in-effect convention, see
   // TaskHeader/GoalChip): keep `surfaceMode` following `teamCanvasActive`, except during
@@ -302,7 +314,11 @@ export default function App() {
     setSurfaceMode('main');
   }
 
-  const showTeamCanvas = (teamCanvasActive || exiting) && selectedTask !== null;
+  useEffect(() => {
+    if (!sideAvailable) return;
+    window.addEventListener('keydown', sideChatShortcut);
+    return () => window.removeEventListener('keydown', sideChatShortcut);
+  }, [sideAvailable]);
   // The live stage lies over the conversation inside `.main`; the conversation stays mounted under
   // it. The Team Canvas is a whole-window mode of its own, so the stage steps aside for it.
   const stageChoice = useStageChoice(selectedTaskId);
@@ -654,6 +670,9 @@ export default function App() {
               onSwitchToListView={switchToListView}
             />
           )}
+          {sideAvailable && selectedTask && (
+            <TimelineSelection key={'quote-' + selectedTask.id} taskId={selectedTask.id} />
+          )}
           {graphOpen && selectedTask && !teamViewOpen ? (
             <GraphPanel
               key={selectedTask.id}
@@ -672,6 +691,9 @@ export default function App() {
               onBack={requestExitTeamList}
               onSwitchToCanvasView={switchToCanvasView}
             />
+          )}
+          {sideShowing && selectedTask && (
+            <SideChatPanel key={'side-' + selectedTask.id} taskId={selectedTask.id} />
           )}
           {/* Outside `.main` and every Team surface: <dialog showModal> renders in the browser's top
           layer, so it is never clipped by `.team-canvas`'s `overflow: clip`, and it stays mounted

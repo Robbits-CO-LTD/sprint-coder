@@ -209,6 +209,21 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+it('opens the side chat from the header and restores the main input on shortcut and Escape', async () => {
+  const toggle = q<HTMLButtonElement>('side-chat-toggle')!;
+  await act(async () => toggle.click());
+  expect(toggle.getAttribute('aria-pressed')).toBe('true');
+  expect(q('side-chat-panel')?.contains(document.activeElement)).toBe(true);
+  await press(';', { ctrlKey: true });
+  expect(q('side-chat-panel')).toBeNull();
+  expect(document.activeElement).toBe(composer());
+  await press(';', { ctrlKey: true });
+  expect(q('side-chat-panel')).not.toBeNull();
+  await press('Escape');
+  expect(document.activeElement).toBe(composer());
+  expect(cancelActiveTurn).not.toHaveBeenCalled();
+});
+
 describe('the stage that Team work brings up by itself', () => {
   it('opens after a request is sent from the input, which has the focus back and nothing in it', async () => {
     await send('集計を作って');

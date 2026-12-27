@@ -158,6 +158,8 @@ import {
   taskPinnedInputSchema,
   taskRenameInputSchema,
   taskSummarySchema,
+  sideChatSendSchema,
+  sideChatViewSchema,
   taskRunningWorkSchema,
   taskSkillSelectionInputSchema,
   teamDetailSchema,
@@ -486,6 +488,24 @@ const api: SprintCoderApi = {
     set: async (theme) => {
       if (!isThemeId(theme)) return { saved: false };
       return ipcRenderer.invoke(WINDOW_THEME_CHANNELS.set, theme);
+    },
+  },
+  sideChat: {
+    get: (taskId) =>
+      invoke(IPC_CHANNELS.sideChatGet, taskIdPayloadSchema, sideChatViewSchema, { taskId }),
+    send: (input) =>
+      invoke(IPC_CHANNELS.sideChatSend, sideChatSendSchema, sideChatViewSchema, input),
+    cancel: (taskId) =>
+      invoke(IPC_CHANNELS.sideChatCancel, taskIdPayloadSchema, z.undefined(), { taskId }),
+    clear: (taskId) =>
+      invoke(IPC_CHANNELS.sideChatClear, taskIdPayloadSchema, sideChatViewSchema, { taskId }),
+    subscribe: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, raw: unknown): void => {
+        const parsed = sideChatViewSchema.safeParse(raw);
+        if (parsed.success) listener(parsed.data);
+      };
+      ipcRenderer.on(IPC_CHANNELS.sideChatUpdated, handler);
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.sideChatUpdated, handler);
     },
   },
   tasks: {

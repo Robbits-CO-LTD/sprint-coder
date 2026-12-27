@@ -2195,6 +2195,51 @@ export const chatMessageSchema = z
   .strict();
 export type ChatMessage = z.infer<typeof chatMessageSchema>;
 
+const sideChatTextSchema = z.string().trim().min(1).max(20_000);
+const sideChatQuoteSchema = z.string().max(8_000);
+export const sideChatSendSchema = z
+  .object({
+    taskId: idSchema,
+    text: sideChatTextSchema,
+    quote: sideChatQuoteSchema.optional(),
+  })
+  .strict();
+export type SideChatSend = z.infer<typeof sideChatSendSchema>;
+
+const sideChatBase = { id: idSchema, createdAt: timestampSchema };
+export const sideChatMessageSchema = z.discriminatedUnion('role', [
+  z
+    .object({
+      ...sideChatBase,
+      role: z.literal('user'),
+      text: sideChatTextSchema,
+      quote: sideChatQuoteSchema.nullable(),
+      state: z.literal('done'),
+      error: z.null(),
+    })
+    .strict(),
+  z
+    .object({
+      ...sideChatBase,
+      role: z.literal('assistant'),
+      text: z.string().max(32_000),
+      quote: z.null(),
+      state: z.enum(['done', 'streaming', 'failed', 'canceled']),
+      error: z.string().max(200).nullable(),
+    })
+    .strict(),
+]);
+export type SideChatMessage = z.infer<typeof sideChatMessageSchema>;
+export const sideChatViewSchema = z
+  .object({
+    taskId: idSchema,
+    revision: z.number().int().nonnegative(),
+    messages: z.array(sideChatMessageSchema).max(40),
+    running: z.boolean(),
+  })
+  .strict();
+export type SideChatView = z.infer<typeof sideChatViewSchema>;
+
 export const turnStageSchema = z.enum(['understanding', 'planning', 'executing', 'synthesizing']);
 export type TurnStage = z.infer<typeof turnStageSchema>;
 
@@ -5970,6 +6015,13 @@ export interface SprintCoderApi {
   /** Asks Main to keep the chosen theme for this profile and to recolour the window's own parts.
    * The themes and the page's side of a change are in apps/desktop (src/window-theme.ts). */
   theme: { set(theme: string): Promise<{ saved: boolean }> };
+  sideChat: {
+    get(taskId: string): Promise<SideChatView>;
+    send(input: SideChatSend): Promise<SideChatView>;
+    cancel(taskId: string): Promise<void>;
+    clear(taskId: string): Promise<SideChatView>;
+    subscribe(listener: (view: SideChatView) => void): () => void;
+  };
   tasks: {
     list(): Promise<TaskSummary[]>;
     /** Receives non-persisted Task summary updates such as a completed generated title. */
@@ -6359,6 +6411,11 @@ export const IPC_CHANNELS = {
   graphsUpdated: 'sprint-coder:graphs:updated',
   appGetInfo: 'sprint-coder:app:get-info',
   tasksList: 'sprint-coder:tasks:list',
+  sideChatGet: 'sprint-coder:side-chat:get',
+  sideChatSend: 'sprint-coder:side-chat:send',
+  sideChatCancel: 'sprint-coder:side-chat:cancel',
+  sideChatClear: 'sprint-coder:side-chat:clear',
+  sideChatUpdated: 'sprint-coder:side-chat:updated',
   /** Push-only (webContents.send), never bound to an ipcMain.handle input schema. */
   tasksUpdated: 'sprint-coder:tasks:updated',
   tasksCreate: 'sprint-coder:tasks:create',

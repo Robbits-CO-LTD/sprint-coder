@@ -43,6 +43,7 @@ function archiveRouter(state: {
     return { id: taskId, archived };
   });
   const revokePendingHires = vi.fn();
+  const archiveSideChat = vi.fn();
   const endArchivedTaskDesktopControl = vi.fn(async () => undefined);
   Object.assign(router, {
     handle: (channel: string, _input: unknown, _output: unknown, handler: Handler) =>
@@ -63,6 +64,7 @@ function archiveRouter(state: {
     // Workers whose Turn exit is not yet confirmed (the Team runtime's own count; issue #1263).
     cliTeamWorkerRuntime: { unsettledWorkerCount: () => state.unconfirmedWorkers ?? 0 },
     teamCoordinator: { revokePendingHires },
+    sideChat: { archive: archiveSideChat },
     endArchivedTaskDesktopControl,
   });
   router.register();
@@ -75,7 +77,14 @@ function archiveRouter(state: {
       handler(payload, {}, { operationId: `op-${operation}`, taskId: 'task-1', payload }),
     );
   };
-  return { router, archive, setArchived, revokePendingHires, endArchivedTaskDesktopControl };
+  return {
+    router,
+    archive,
+    setArchived,
+    revokePendingHires,
+    endArchivedTaskDesktopControl,
+    archiveSideChat,
+  };
 }
 
 async function refusal(promise: Promise<unknown>) {
@@ -218,9 +227,16 @@ describe('archiving a Task that still moves is refused (issue #1225)', () => {
   });
 
   it('archives a Task with nothing moving, and still ends its desktop control (PR #1224)', async () => {
-    const { archive, setArchived, revokePendingHires, endArchivedTaskDesktopControl } =
-      archiveRouter({ recorded: IDLE, commands: 0 });
+    const {
+      archive,
+      setArchived,
+      revokePendingHires,
+      endArchivedTaskDesktopControl,
+      archiveSideChat,
+    } = archiveRouter({ recorded: IDLE, commands: 0 });
+    expect(archiveSideChat).not.toHaveBeenCalled();
     await expect(archive(true)).resolves.toEqual({ id: 'task-1', archived: true });
+    expect(archiveSideChat).toHaveBeenCalledWith('task-1');
     expect(setArchived).toHaveBeenCalledExactlyOnceWith('task-1', true);
     expect(revokePendingHires).toHaveBeenCalledWith('task-1');
     expect(endArchivedTaskDesktopControl).toHaveBeenCalledWith('task-1');
